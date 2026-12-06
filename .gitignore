@@ -1,0 +1,14 @@
+# Perl
+blib/
+*.bak
+*.tmp
+MYMETA.*
+# Debian build artifacts
+debian/.debhelper/
+debian/hearthd/
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+*.deb
+*.buildinfo
+*.changes

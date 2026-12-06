@@ -1,0 +1,5 @@
+# /etc/hearth/hearth.conf  — the base config. Everything off by default.
+# Drop-ins in /etc/hearth/config.d/ are included last and override this file.
+base_domain: example.com
+# features: {}            # enabled via `hearth enable <feature>`
+include: /etc/hearth/config.d/
