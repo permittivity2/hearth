@@ -29,6 +29,14 @@ sub settings ($cfg) {
 
 sub dsn ($s) { return "dbi:Pg:dbname=$s->{name};host=$s->{host};port=$s->{port};connect_timeout=5" }   # a dead host must not hang doctor
 
+# Can this process read the password it would need? Unprivileged `hearth status` must not
+# report "cannot connect" just because the secret is root-only.
+sub secret_readable ($db) {
+    my $s = settings($db);
+    return 1 unless defined $s->{password_file};
+    return -r $s->{password_file} ? 1 : 0;
+}
+
 # Problems with the block, offline (for `hearth status`); empty = fine.
 sub validate ($db) {
     return ('database must be a mapping (host, port, name, user, password_file)') unless ref $db eq 'HASH';

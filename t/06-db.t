@@ -229,4 +229,16 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like join("\n", @{ $dead->check->{problems} }), qr/cannot connect to the database as the suite role: cannot connect to the database hearth on 127\.0\.0\.1:5432 as hearth: connection refused/, 'unreachable as the suite role';
 }
 
+
+# ---- an unprivileged `hearth status` cannot read the password: the connection check is skipped, not failed
+{
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/nonexistent.password\n");
+    my $cfgu = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    local $pg{lsclusters} = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
+    my $um = Hearth::DB->new(cli => cli_stub($cfgu), name => 'db', config => $cfgu, fcfg => { enabled => 1 }, runner => $runner, connect => sub { die "must not be called\n" });
+    is_deeply [ grep { /connect/ } @{ $um->check->{problems} } ], [], 'no connection check without a readable secret';
+    ok !Hearth::DB::Client::secret_readable($cfgu->load), 'secret not readable';
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+}
+
 done_testing;

@@ -87,7 +87,7 @@ sub check ($self) {
         if ($arc == 0) {
             my $c = $self->clusters;
             push @problems, 'postgresql is running but no cluster is online (pg_lsclusters)' unless grep { $_->{status} =~ /online/ } @$c;
-            if (defined $db && !@problems) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
+            if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
         }
     }
     return { problems => \@problems, notes => \@notes };
