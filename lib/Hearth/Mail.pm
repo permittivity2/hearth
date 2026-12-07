@@ -396,7 +396,7 @@ sub postfix_settings ($self) {
     my ($crt, $key) = $self->tls_files;
     my %s = (
         myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
-        inet_interfaces => 'all', inet_protocols => 'all',
+        inet_interfaces => 'all', inet_protocols => 'all', smtp_address_preference => 'ipv4',
         mydestination => '', local_recipient_maps => '', mynetworks => '127.0.0.0/8 [::1]/128',
         virtual_mailbox_domains => join(', ', $self->domains),
         virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',

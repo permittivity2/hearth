@@ -152,7 +152,7 @@ sub desired ($self) {
                 my $zone = lc($e->{zone} // $bd);
                 next unless $z{$zone};
                 my $name = lc($e->{name} // '@');
-                $name = $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : $name =~ /\./ ? $name : "$name.$zone";
+                $name = _qualify($name, $zone);
                 push @{ $z{$zone} }, { name => $name, type => uc $e->{type}, content => ($e->{content} // $ip), ttl => ($e->{ttl} // $ttl) };
             }
         }
@@ -174,7 +174,7 @@ sub desired ($self) {
         my $zone = lc($e->{zone} // $bd);
         next unless $z{$zone};
         my $name = lc($e->{name} // '@');
-        $name = $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : "$name.$zone";
+        $name = _qualify($name, $zone);
         my $type = uc($e->{type} // '');
         push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl) };
         $override{$zone}{"$name|$type"} = 1;
@@ -187,6 +187,10 @@ sub desired ($self) {
     return \%z;
 }
 sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
+
+# a record name from config or a module: '@' is the apex, a trailing dot means as written, a name already
+# under the zone is left alone, anything else is relative -- dots and all, so 'hearth1._domainkey' lands in the zone
+sub _qualify ($name, $zone) { $name = lc $name; return $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : _under($name, $zone) ? $name : "$name.$zone" }
 
 sub check ($self) {
     my (@problems, @notes);
@@ -382,10 +386,12 @@ sub _next_serial ($old) { my $t = time; return (defined $old && $old =~ /^\d+$/ 
 
 sub status_text ($self) {
     my ($addr) = $self->listen_addrs;
+    my $pub = $self->public_ip;
+    my $where = (defined $pub && $pub ne $addr) ? "$addr, public_ip $pub" : $addr;
     return 'no address to listen on' unless $addr;
     my $r = eval { $self->probe($addr, $self->base_domain, 'SOA') };
     return "not answering on $addr" unless $r;
-    return $r->{aa} && @{ $r->{answers} } ? sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $addr)
+    return $r->{aa} && @{ $r->{answers} } ? sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $where)
                                            : "answering on $addr but not authoritative for " . $self->base_domain . " yet";
 }
 
@@ -431,6 +437,8 @@ sub cmd_test ($self, @args) {
     $name = lc($name // $self->base_domain);
     $type = uc($type // ($name eq $self->base_domain ? 'SOA' : 'A'));
     my ($addr) = $self->listen_addrs;
+    my $pub = $self->public_ip;
+    my $where = (defined $pub && $pub ne $addr) ? "$addr, public_ip $pub" : $addr;
     die "dns: no address to ask (features.dns.listen)\n" unless $addr;
     my $r = $self->probe($addr, $name, $type);
     if ($self->opt('json')) { $self->json({ server => $addr, name => $name, type => $type, %$r }); return $r->{rcode} eq 'NOERROR' ? 0 : 1 }

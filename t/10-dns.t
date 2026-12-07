@@ -193,7 +193,7 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
 %probe = ();
 is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->status_text, 'not answering on 10.50.0.5', 'status when pdns is down';
 $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'SOA', ttl => 300, data => 'ns1.home.test hostmaster.home.test 5 10800 3600 604800 3600' } ] };
-is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example'])->status_text, 'serving 2 zones on 10.50.0.5', 'status when serving';
+is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example'])->status_text, 'serving 2 zones on 10.50.0.5, public_ip 203.0.113.5', 'status when serving';
 my ($rc, $out, $err) = run('dns', 'zones');
 is $rc, 0, 'zones ok' or diag $err; like $out, qr/^home\.test\s+NATIVE\s+\d+\s+\d+\s+hearth$/m, 'zone row'; like $out, qr/^other\.example\s+NATIVE/m, 'other zone row';
 ($rc, $out, $err) = run('dns', 'records');
@@ -251,5 +251,16 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply dns(public_ip => '203.0.113.5')->check->{problems}, [], 'not running: left to the unit check';
     $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'SOA', ttl => 300, data => 'x' } ] };
 }
+
+# record names: relative unless already under the zone or written with a trailing dot (0.26.4: the DKIM
+# selector 'hearth1._domainkey' was taken for a qualified name and never answered -- Gmail said dkim=permerror)
+is Hearth::DNS::_qualify('hearth1._domainkey', 'home.test'), 'hearth1._domainkey.home.test', 'a dotted relative name is still relative';
+is Hearth::DNS::_qualify('mail.home.test', 'home.test'), 'mail.home.test', 'a name already under the zone is left alone';
+is Hearth::DNS::_qualify('home.test', 'home.test'), 'home.test', 'the zone itself';
+is Hearth::DNS::_qualify('ext.other.example.', 'home.test'), 'ext.other.example', 'a trailing dot means as written';
+is Hearth::DNS::_qualify('@', 'home.test'), 'home.test', '@ is the apex';
+is Hearth::DNS::_qualify('WWW', 'home.test'), 'www.home.test', 'lower-cased';
+my $dk = dns(public_ip => '203.0.113.5', records => [ { name => 'sel._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=x"' } ])->desired;
+ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ $dk->{'home.test'} }), 'a dotted config record name lands inside the zone');
 
 done_testing;
