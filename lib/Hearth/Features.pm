@@ -16,8 +16,8 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #   footprint: { ram_mb: 64, disk_mb: 50 }
 #   certified: { nginx: ['1.24', '1.26'] }   # version prefixes we have tested
 #   managers:                         # optional: alternative unit sets, chosen by
-#     systemd: { units: [...] }       #   features.<name>.manager in the config
-#     patroni: { units: [], mask: [postgresql.service], note: '...' }
+#     systemd: { units: [...], packages: [...] }   #   features.<name>.manager in the config
+#     patroni: { units: [], mask: [postgresql.service], packages: [patroni], note: '...' }
 #   default_manager: systemd
 #   module: Hearth::Registrar       # optional: Perl class behind `hearth <name> <verb>`
 
@@ -53,6 +53,19 @@ sub units_for ($self, $name, $fcfg = {}) {
         unless $m->{managers}{$mgr};
     my $set = $m->{managers}{$mgr};
     return ([ @{ $set->{units} // [] } ], [ @{ $set->{mask} // [] } ], $mgr);
+}
+
+# Packages to install for this feature under the given feature config: the
+# manifest's plus the chosen manager's.
+sub packages_for ($self, $name, $fcfg = {}) {
+    my $m = $self->get($name);
+    my @p = @{ $m->{packages} };
+    if ($m->{managers}) {
+        my (undef, undef, $mgr) = $self->units_for($name, $fcfg);
+        push @p, @{ $m->{managers}{$mgr}{packages} // [] };
+    }
+    my %seen;
+    return grep { !$seen{$_}++ } @p;
 }
 
 sub footprint ($self, @names) {
@@ -104,6 +117,9 @@ sub _validate ($m, $name) {
             croak "feature manifest for $name: manager '$k' must be a mapping\n" unless ref $mg->{$k} eq 'HASH';
             _check_units($mg->{$k}{units} // [], $name);
             _check_units($mg->{$k}{mask}  // [], $name);
+            my $pk = $mg->{$k}{packages} // [];
+            croak "feature manifest for $name: manager '$k': packages must be a list\n" unless ref $pk eq 'ARRAY';
+            for my $p (@$pk) { croak "feature manifest for $name: bad package name '$p'\n" unless $p =~ /^[a-z0-9][a-z0-9+.-]+$/ }
         }
         croak "feature manifest for $name: default_manager must name one of the managers\n"
             unless defined $m->{default_manager} && $mg->{ $m->{default_manager} };

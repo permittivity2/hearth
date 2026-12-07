@@ -1,0 +1,204 @@
+package Hearth::DB;
+use v5.36;
+use parent 'Hearth::Module';
+use Hearth::Util qw(run_cmd table read_secret write_secret errmsg bool);
+use Hearth::DB::Client;
+use Hearth::DB::Schema;
+
+# Feature module `db`: PostgreSQL for the suite. The manifest gates the
+# distribution's postgresql.service (manager systemd, the default) or Patroni's
+# unit (manager patroni, HA nodes: hearth never touches the stock unit there).
+#
+# What this module adds on top of the units:
+#   reconcile (after `hearth enable db` / `hearth apply`, systemd manager only):
+#     create the `hearth` role and database on the local cluster, store the
+#     role's password in /etc/hearth/secrets/db.password, write the top-level
+#     `database:` block to /etc/hearth/config.d/database.yml, create the
+#     schema_migrations table and apply every module's pending migrations.
+#   hearth db status   clusters on this machine (pg_lsclusters) + a live probe
+#   hearth db psql     psql as the suite's role (or --superuser for postgres)
+#   hearth db migrate  apply pending schema migrations
+#   hearth db init     what reconcile does, by hand
+
+sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
+sub password_file { return secrets_dir() . '/db.password' }
+
+sub init ($self, %o) {
+    $self->{runner}  = $o{runner};      # injectable command runner (tests)
+    $self->{connect} = $o{connect};     # injectable sub ($cfg) -> dbh (tests)
+}
+
+sub verbs ($self) {
+    return (
+        { name => 'status',  summary => 'the clusters on this machine and a live connection probe', code => 'cmd_status', root => 1 },
+        { name => 'psql',    args => '[--superuser] [psql args]', summary => "a psql session as the suite's role (or as postgres)", code => 'cmd_psql', root => 1 },
+        { name => 'init',    summary => 'create the role, database and schema bookkeeping (what enable does)', code => 'cmd_init', root => 1 },
+        { name => 'migrate', args => '[<module>]', summary => 'apply pending schema migrations', code => 'cmd_migrate', root => 1 },
+    );
+}
+
+# ---- helpers ------------------------------------------------------------------
+
+sub runner ($self) { return $self->{runner} // \&run_cmd }
+sub manager ($self) { return $self->fcfg->{manager} // 'systemd' }
+sub db_cfg ($self) { return $self->config->load->{database} }
+
+# pg_lsclusters -> [ { version, cluster, port, status, owner, data_dir, log } ]
+sub clusters ($self) {
+    my ($rc, $out, $err) = $self->runner->('pg_lsclusters', '--no-header');
+    return [] if $rc == 127;                        # postgresql-common not installed
+    die "pg_lsclusters failed: " . ($err || $out) . "\n" if $rc != 0;
+    my @c;
+    for my $line (split /\n/, $out) {
+        my @f = split ' ', $line;
+        next unless @f >= 6;
+        my ($ver, $name, $port, $status, $owner, $dir, @log) = @f;
+        push @c, { version => $ver, cluster => $name, port => $port, status => $status, owner => $owner, data_dir => $dir, log => join(' ', @log) };
+    }
+    return \@c;
+}
+
+sub connect ($self) {
+    my $cfg = $self->config->load;
+    return $self->{connect} ? $self->{connect}->($cfg) : Hearth::DB::Client->connect($cfg);
+}
+
+sub status_text ($self) {
+    my $c = eval { $self->clusters } // [];
+    return 'patroni-managed' if $self->manager eq 'patroni';
+    return 'no cluster yet' unless @$c;
+    return join(', ', map { "pg $_->{version}/$_->{cluster} :$_->{port} $_->{status}" } @$c);
+}
+
+sub check ($self) {
+    my (@problems, @notes);
+    my $cfg = eval { $self->config->load };
+    my $db = $cfg ? $cfg->{database} : undef;
+    if (defined $db) { push @problems, Hearth::DB::Client::validate($db) }
+    elsif ($self->manager eq 'patroni') { push @notes, 'no database: block in the config; on a Patroni node set it by hand (host, port, name, user, password_file)' }
+    else { push @notes, 'no database: block yet; `sudo hearth apply` (or hearth db init) provisions the hearth role and database once postgresql runs' }
+    return { problems => \@problems, notes => \@notes };
+}
+
+# ---- reconcile: provision once the cluster runs ------------------------------------
+
+sub reconcile ($self) {
+    return () if $self->manager ne 'systemd';
+    my @changed;
+    my $c = $self->clusters;
+    my ($online) = grep { $_->{status} =~ /online/ } @$c;
+    unless ($online) {
+        die "no online postgresql cluster yet (pg_lsclusters: " . (@$c ? join('; ', map { "$_->{version}/$_->{cluster} $_->{status}" } @$c) : 'none') . ")\n";
+    }
+    my $pwf = password_file();
+    my $pw;
+    if (-f $pwf) { $pw = read_secret($pwf) }
+    else {
+        $pw = _random(32);
+        write_secret($pwf, $pw) unless $self->dry_run;
+        push @changed, "wrote $pwf";
+    }
+    # role + database on the local cluster, as the postgres superuser; the
+    # password travels on psql's stdin, never on a command line
+    my $sql = <<"SQL";
+DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hearth') THEN CREATE ROLE hearth LOGIN; END IF; END \$\$;
+ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';
+SELECT 'CREATE DATABASE hearth OWNER hearth ENCODING ''UTF8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth')\\gexec
+SQL
+    unless ($self->dry_run) {
+        my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $online->{port}, '-d', 'postgres', '-f', '-', { stdin => $sql });
+        die "creating the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    }
+    push @changed, 'role and database hearth present';
+    my $db = $self->db_cfg;
+    my %want = (host => '127.0.0.1', port => $online->{port} + 0, name => 'hearth', user => 'hearth', password_file => $pwf);
+    if (!$db || grep { ($db->{$_} // '') ne $want{$_} } keys %want) {
+        $self->config->update_dropin('database', sub ($doc) { $doc->{database} = \%want },
+            "# The suite's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n")
+            unless $self->dry_run;
+        push @changed, 'database: block written (config.d/database.yml)';
+    }
+    unless ($self->dry_run) {
+        my $dbh = $self->connect;
+        my $schema = Hearth::DB::Schema->new(dbh => $dbh);
+        $schema->ensure;
+        my $applied = $schema->apply_all;
+        push @changed, map { "migrated $_ to " . sprintf('%03d', $applied->{$_}[-1]{version}) } sort keys %$applied;
+    }
+    return @changed;
+}
+
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+# ---- verbs ---------------------------------------------------------------------
+
+sub cmd_status ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth db status [--json]\n" if @args;
+    my $c = $self->clusters;
+    my $db = $self->db_cfg;
+    my ($probe, $perr);
+    if ($db) {
+        my $dbh = eval { $self->connect };
+        if ($dbh) {
+            $probe = eval { my ($v) = $dbh->selectrow_array('SELECT version()'); $v } // 'connected';
+            $probe =~ s/^(PostgreSQL \S+).*/$1/;
+        }
+        else { $perr = errmsg($@) }
+    }
+    if ($self->opt('json')) {
+        $self->json({ manager => $self->manager, clusters => $c, database => $db, probe => $probe, probe_error => $perr });
+        return $perr ? 1 : 0;
+    }
+    $self->say("manager: " . $self->manager);
+    $self->say(@$c ? table([ 'VERSION', 'CLUSTER', 'PORT', 'STATUS', 'OWNER', 'DATA' ], map { [ $_->{version}, $_->{cluster}, $_->{port}, $_->{status}, $_->{owner}, $_->{data_dir} ] } @$c)
+                   : 'no postgresql cluster on this machine');
+    if ($db) {
+        $self->say(sprintf 'database: %s@%s:%s/%s -- %s', $db->{user} // 'hearth', $db->{host} // '127.0.0.1', $db->{port} // 5432, $db->{name} // 'hearth',
+            $probe ? "connected ($probe)" : "NOT CONNECTED: $perr");
+    }
+    else { $self->say('database: not configured yet (sudo hearth apply provisions it once a cluster is online)') }
+    return $perr ? 1 : 0;
+}
+
+sub cmd_psql ($self, @args) {
+    my %o;
+    if (@args && $args[0] eq '--superuser') { shift @args; $o{superuser} = 1 }
+    if ($o{superuser}) {
+        my $c = $self->clusters;
+        my ($online) = grep { $_->{status} =~ /online/ } @$c;
+        die "no online postgresql cluster on this machine\n" unless $online;
+        exec 'runuser', '-u', 'postgres', '--', 'psql', '-p', $online->{port}, @args or die "cannot run runuser/psql: $!\n";
+    }
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    local $ENV{PGPASSWORD} = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
+    exec 'psql', '-h', $s->{host}, '-p', $s->{port}, '-U', $s->{user}, '-d', $s->{name}, @args or die "cannot run psql: $!\n";
+}
+
+sub cmd_init ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth db init\n" if @args;
+    my @changed = $self->reconcile;
+    $self->say(@changed ? map { "  $_" } @changed : 'nothing to do');
+    return 0;
+}
+
+sub cmd_migrate ($self, @args) {
+    $self->getopts(\@args);
+    my ($module) = @args;
+    die "usage: hearth db migrate [<module>]\n" if @args > 1;
+    my $schema = Hearth::DB::Schema->new(dbh => $self->connect);
+    $schema->ensure;
+    my $applied = defined $module ? { $module => [ $schema->apply($module) ] } : $schema->apply_all;
+    my @lines = map { my $m = $_; map { sprintf '  %s: %03d_%s', $m, $_->{version}, $_->{name} } @{ $applied->{$m} } } sort keys %$applied;
+    $self->say(@lines ? ('applied:', @lines) : 'schema up to date');
+    return 0;
+}
+
+1;

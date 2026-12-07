@@ -1,7 +1,7 @@
 package Hearth::Apply;
 use v5.36;
 use Carp qw(croak);
-use Hearth::Util qw(bool);
+use Hearth::Util qw(bool errmsg);
 
 # The reconcile step. For every feature hearth knows (every manifest):
 #   enabled in config      -> packages installed (unless install => 0), units
@@ -21,6 +21,7 @@ sub new ($class, %opt) {
         state    => $opt{state}    // croak('state required'),
         install  => $opt{install}  // 1,
         only     => $opt{only},                  # arrayref of feature names, or undef = all
+        modules  => $opt{modules},               # sub ($name) -> the feature's module object, or undef
         log      => $opt{log}      // sub { },
     }, $class;
     return $self;
@@ -49,8 +50,11 @@ sub _feature ($self, $name, $cfg, $r) {
     my $managed    = $self->{state}->managed($name);
 
     if ($enabled) {
-        $self->_ensure_on($name, $m, $units, $mask, $manager, $r);
+        my @pkgs = $self->{features}->packages_for($name, $fcfg // {});
+        my $errs = @{ $r->{errors} };
+        $self->_ensure_on($name, $m, \@pkgs, $units, $mask, $manager, $r);
         $self->{state}->manage($name);
+        $self->_reconcile_module($name, $m, $r) if $self->{install} && @{ $r->{errors} } == $errs;
     }
     elsif ($configured || $managed) {
         $self->_ensure_off($name, $units, $mask, $r);
@@ -65,7 +69,20 @@ sub _feature ($self, $name, $cfg, $r) {
     }
 }
 
-sub _ensure_on ($self, $name, $m, $units, $mask, $manager, $r) {
+# A feature module may finish its own setup once its units run (create the
+# database role, ...). Idempotent; interactive applies only, never --boot.
+sub _reconcile_module ($self, $name, $m, $r) {
+    return unless $m->{module} && $self->{modules};
+    my $mod = eval { $self->{modules}->($name) }
+        or do { push @{ $r->{errors} }, "$name: module failed to load: " . errmsg($@); return };
+    return unless $mod->can('reconcile');
+    my @changed = eval { $mod->reconcile($r) };
+    if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
+    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+    return;
+}
+
+sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
     my $sd = $self->{systemd};
     my @changed;
 
@@ -76,7 +93,7 @@ sub _ensure_on ($self, $name, $m, $units, $mask, $manager, $r) {
         push @changed, "masked $u";
     }
 
-    my @missing = $self->{node}->missing_packages(@{ $m->{packages} });
+    my @missing = $self->{node}->missing_packages(@$pkgs);
     if (@missing) {
         if (!$self->{install}) {
             push @{ $r->{warnings} }, "$name: packages not installed (@missing); run `hearth apply` or `hearth enable $name` to install them";
@@ -102,7 +119,7 @@ sub _ensure_on ($self, $name, $m, $units, $mask, $manager, $r) {
             $st = $sd->show($u);
         }
         if ($st->{LoadState} eq 'not-found') {
-            push @{ $r->{errors} }, "$name: unit $u not found" . (@{ $m->{packages} } ? " (packages: @{$m->{packages}})" : '');
+            push @{ $r->{errors} }, "$name: unit $u not found" . (@$pkgs ? " (packages: @$pkgs)" : '');
             next;
         }
         push @changed, "tied $u to hearth.target" if $sd->add_dropin($u) | $sd->add_want($u);

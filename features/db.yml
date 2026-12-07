@@ -1,0 +1,20 @@
+name: db
+summary: PostgreSQL -- the suite's database (a local instance, or Patroni-managed on an HA node)
+module: Hearth::DB
+ports: [5432]
+footprint:
+  ram_mb: 256
+  disk_mb: 300
+certified:
+  postgresql: ['16', '17', '18']
+managers:
+  systemd:
+    packages: [postgresql]
+    units: [postgresql.service]
+    note: the distribution's postgresql.service; the cluster's instance unit hangs off it (PartOf)
+  patroni:
+    packages: [patroni]
+    units: [patroni.service]
+    mask: [postgresql.service]
+    note: Patroni owns postgres on this node; the stock unit stays masked; hearth does not provision roles here
+default_manager: systemd

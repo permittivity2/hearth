@@ -1,0 +1,174 @@
+# The db feature: per-manager packages, the connection settings, schema
+# migrations against a fake handle, provisioning on reconcile with a fake
+# runner (the password goes on psql's stdin, never on its command line), and
+# the Apply hook that runs a module's reconcile after enable -- never at boot.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Features;
+use Hearth::Systemd;
+use Hearth::Node;
+use Hearth::State;
+use Hearth::Apply;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::DB;
+use Hearth::DB::Client;
+use Hearth::DB::Schema;
+
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state secrets schema);
+chmod 0700, "$d/secrets";
+$ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
+$ENV{HEARTH_SCHEMA_DIR}  = "$d/schema";
+spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
+spew_atomic("$d/features/demo.yml", "name: demo\nsummary: d\nmodule: Hearth::Module::DemoDB\n");
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+
+# ---- manifest: managers carry packages
+my $f = Hearth::Features->new(dir => "$d/features");
+ok $f->get('db'), 'db manifest valid';
+is_deeply [ $f->packages_for('db') ], ['postgresql'], 'default manager packages';
+is_deeply [ $f->packages_for('db', { manager => 'patroni' }) ], ['patroni'], 'patroni manager packages';
+my ($u, $mask, $mgr) = $f->units_for('db', { manager => 'patroni' });
+is_deeply [ $u, $mask, $mgr ], [ ['patroni.service'], ['postgresql.service'], 'patroni' ], 'patroni gates its unit and masks the stock one';
+like exception(sub { Hearth::Features::_validate({ name => 'x', managers => { a => { packages => 'nope' } }, default_manager => 'a' }, 'x') }), qr/packages must be a list/, 'manager packages validated';
+
+# ---- connection settings
+like exception(sub { Hearth::DB::Client::settings({}) }), qr/no database configured/, 'no block -> clear error';
+my $s = Hearth::DB::Client::settings({ database => { host => 'db.home.test', name => 'suite' } });
+is $s->{port}, 5432, 'port default'; is $s->{user}, 'hearth', 'user default';
+is Hearth::DB::Client::dsn($s), 'dbi:Pg:dbname=suite;host=db.home.test;port=5432', 'dsn';
+spew_atomic("$d/secrets/db.password", "pw\n", 0600);
+is_deeply [ Hearth::DB::Client::validate({ host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }) ], [], 'valid block';
+like join("\n", Hearth::DB::Client::validate({ port => 70000, name => 'Bad Name', password_file => "$d/secrets/none" })), qr/port must be 1-65535.*not a plain identifier.*does not exist/s, 'block problems';
+
+# ---- schema migrations against a fake handle
+{
+    package FakeDBH;
+    sub new { bless { rows => [], sql => [], tx => 0, fail_on => undef, rolled => 0 }, shift }
+    sub do ($self, $sql, $attr = undef, @bind) {
+        push @{ $self->{sql} }, $sql;
+        die "boom: bad sql\n" if $self->{fail_on} && $sql =~ /\Q$self->{fail_on}\E/;
+        if ($sql =~ /^INSERT INTO schema_migrations/) { push @{ $self->{pending_rows} }, { module => $bind[0], version => $bind[1], name => $bind[2] } }
+        return 1;
+    }
+    sub selectall_arrayref ($self, $sql, $attr, @bind) { return [ grep { $_->{module} eq $bind[0] } @{ $self->{rows} } ] }
+    sub selectrow_array ($self, $sql) { return ('PostgreSQL 18.1 on x86_64, compiled by gcc') }
+    sub begin_work ($self) { $self->{tx}++; $self->{pending_rows} = [] }
+    sub commit ($self) { push @{ $self->{rows} }, @{ delete $self->{pending_rows} // [] }; $self->{tx}-- }
+    sub rollback ($self) { delete $self->{pending_rows}; $self->{rolled}++; $self->{tx}-- }
+}
+mkdir "$d/schema/demo";
+spew_atomic("$d/schema/demo/001_init.sql", "CREATE TABLE demo_things (id serial PRIMARY KEY);\n");
+spew_atomic("$d/schema/demo/002_more.sql", "ALTER TABLE demo_things ADD COLUMN name text;\n");
+my $dbh = FakeDBH->new;
+my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$d/schema");
+ok $schema->ensure, 'ensure runs';
+like $dbh->{sql}[0], qr/CREATE TABLE IF NOT EXISTS schema_migrations/, 'bookkeeping table';
+is_deeply [ map { $_->{version} } $schema->available('demo') ], [ 1, 2 ], 'migrations found in order';
+is_deeply [ $schema->modules ], ['demo'], 'modules with migrations';
+my @done = $schema->apply('demo');
+is scalar @done, 2, 'both applied';
+is_deeply [ map { $_->{version} } $schema->applied('demo') ], [ 1, 2 ], 'recorded';
+ok((grep { /CREATE TABLE demo_things/ } @{ $dbh->{sql} }), 'migration sql ran');
+is scalar($schema->pending('demo')), 0, 'nothing pending';
+is_deeply [ $schema->apply('demo') ], [], 'second apply is a no-op';
+is $dbh->{tx}, 0, 'transactions balanced';
+spew_atomic("$d/schema/demo/003_bad.sql", "THIS IS NOT SQL;\n");
+$dbh->{fail_on} = 'NOT SQL';
+like exception(sub { $schema->apply('demo') }), qr/schema demo: migration 003_bad failed: boom: bad sql/, 'failure names the file';
+is $dbh->{rolled}, 1, 'rolled back';
+is_deeply [ map { $_->{version} } $schema->applied('demo') ], [ 1, 2 ], 'failed one not recorded';
+unlink "$d/schema/demo/003_bad.sql";
+spew_atomic("$d/schema/demo/002_dup.sql", "x");
+like exception(sub { $schema->available('demo') }), qr/two migrations numbered 002/, 'duplicate numbers refused';
+unlink "$d/schema/demo/002_dup.sql";
+
+# ---- the module: clusters, status_text, check, reconcile
+my @cmds;
+my %pg = (lsclusters => "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n");
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
+    return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
+    return (0, '', '') if $cmd[0] eq 'runuser';
+    return (127, '', 'not found');
+};
+my $fake = FakeDBH->new;
+require Hearth::CLI;
+sub cli_stub ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
+my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+my $mod = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { $fake });
+is_deeply $mod->clusters, [ { version => 18, cluster => 'main', port => 5432, status => 'online', owner => 'postgres', data_dir => '/var/lib/postgresql/18/main', log => '/var/log/postgresql/postgresql-18-main.log' } ], 'pg_lsclusters parsed';
+is $mod->status_text, 'pg 18/main :5432 online', 'status text';
+like join("\n", @{ $mod->check->{notes} }), qr/no database: block yet/, 'note before provisioning';
+unlink "$d/secrets/db.password";
+my @ch = $mod->reconcile;
+like "@ch", qr/wrote .*db\.password/, 'password written';
+like "@ch", qr/role and database hearth present/, 'role step reported';
+like "@ch", qr/database: block written/, 'config written';
+like "@ch", qr/migrated demo to 002/, 'migrations applied on reconcile';
+is((stat "$d/secrets/db.password")[2] & 0777, 0600, 'password file 0600');
+my $pw = slurp("$d/secrets/db.password") =~ s/\s+$//r;
+like $pw, qr/^[A-Za-z0-9]{32}$/, 'random password shape';
+my ($psql) = grep { $_->{argv}[0] eq 'runuser' } @cmds;
+ok $psql, 'psql run as postgres';
+is_deeply [ @{ $psql->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser';
+unlike "@{ $psql->{argv} }", qr/\Q$pw\E/, 'password NOT on the command line';
+like $psql->{stdin}, qr/ALTER ROLE hearth WITH LOGIN PASSWORD '\Q$pw\E'/, 'password on stdin';
+like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth/, 'database created if missing';
+ok -f "$d/config.d/database.yml", 'database drop-in written';
+is_deeply $cfg->load->{database}, { host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'database block in the effective config';
+is_deeply $mod->check->{problems}, [], 'no problems after provisioning' or diag explain $mod->check;
+my @again = $mod->reconcile;
+unlike "@again", qr/wrote|block written|migrated/, 'second reconcile changes nothing new' or diag explain \@again;
+my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner);
+is_deeply [ $pm->reconcile ], [], 'patroni: nothing provisioned';
+is $pm->status_text, 'patroni-managed', 'patroni status text';
+$pg{lsclusters} = '';
+like exception(sub { $mod->reconcile }), qr/no online postgresql cluster yet/, 'reconcile waits for a cluster';
+$pg{lsclusters} = "18  main    5432 down   postgres /var/lib/postgresql/18/main /var/log/x.log\n";
+like exception(sub { $mod->reconcile }), qr/18\/main down/, 'reports a down cluster';
+is $mod->status_text, 'pg 18/main :5432 down', 'status text shows down';
+
+# ---- Apply runs a module's reconcile after enable, not at boot
+{
+    package Hearth::Module::DemoDB;
+    use parent 'Hearth::Module';
+    our @CALLS;
+    our $FAIL = 0;
+    sub reconcile ($self, $r) { push @CALLS, 'reconcile'; die "demo setup broke\n" if $FAIL; return ('set up') }
+}
+$INC{'Hearth/Module/DemoDB.pm'} = 1;
+my @sys;
+my $sysrunner = sub (@cmd) {
+    pop @cmd if ref $cmd[-1];
+    push @sys, join ' ', @cmd;
+    return (0, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nFragmentPath=\n", '') if $cmd[0] eq 'systemctl' && grep { $_ eq 'show' } @cmd;
+    return (1, '', 'no packages found') if $cmd[0] eq 'dpkg-query';
+    return (0, '', '');
+};
+spew_atomic("$d/config.d/demo.yml", "features:\n  demo:\n    enabled: true\n");
+my $demo = Hearth::Module::DemoDB->new(name => 'demo', config => $cfg, fcfg => { enabled => 1 });
+sub world (%o) {
+    my $c = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    return Hearth::Apply->new(config => $c, features => Hearth::Features->new(dir => "$d/features"),
+        systemd => Hearth::Systemd->new(runner => $sysrunner, etc_dir => "$d/etc"), node => Hearth::Node->new(runner => $sysrunner, proc => "$d/noproc"),
+        state => Hearth::State->new(path => "$d/state/state.yml"), only => ['demo'], modules => sub ($n) { $demo }, %o);
+}
+my $r = world()->run;
+is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+is_deeply \@Hearth::Module::DemoDB::CALLS, ['reconcile'], 'reconcile called after an interactive enable';
+like "@{ $r->{changed} }", qr/demo: set up/, 'its changes reported';
+@Hearth::Module::DemoDB::CALLS = ();
+$r = world(install => 0)->run;
+is_deeply \@Hearth::Module::DemoDB::CALLS, [], 'not called at boot (--boot / --no-install)';
+$Hearth::Module::DemoDB::FAIL = 1;
+$r = world()->run;
+like "@{ $r->{errors} }", qr/^demo: demo setup broke$/m, 'a failing reconcile is an error, not a crash' or diag explain $r;
+
+sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+done_testing;

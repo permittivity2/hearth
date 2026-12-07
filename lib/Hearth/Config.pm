@@ -92,18 +92,26 @@ sub set_feature ($self, $name, %set) {
 # features.<name> in <conf_d>/<name>.yml and changes it in place.
 sub update_feature ($self, $name, $edit) {
     croak "bad feature name '$name'\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
-    my $dir  = $self->conf_d;
-    my $path = "$dir/$name.yml";
+    return $self->update_dropin($name, sub ($doc) {
+        $doc->{features} = {} unless ref $doc->{features} eq 'HASH';
+        my $f = $doc->{features}{$name};
+        $f = { enabled => bool($f) } unless ref $f eq 'HASH';
+        $edit->($f);
+        $doc->{features}{$name} = $f;
+    }, "# Hearth manages features.$name.enabled here (and what `hearth $name ...` verbs\n"
+     . "# write); add your own settings for this feature under features.$name.\n");
+}
+
+# Read-modify-write one drop-in, <conf_d>/<basename>.yml: $edit->($doc) gets the
+# whole document (a hash) and changes it in place. Top-level blocks a module
+# owns (database: ...) go through here.
+sub update_dropin ($self, $basename, $edit, $note = '') {
+    croak "bad drop-in name '$basename'\n" unless $basename =~ /^[a-z][a-z0-9-]*$/;
+    my $path = $self->conf_d . "/$basename.yml";
     my $doc  = -f $path ? (_load_yaml($path) // {}) : {};
     $doc = {} unless ref $doc eq 'HASH';
-    $doc->{features} = {} unless ref $doc->{features} eq 'HASH';
-    my $f = $doc->{features}{$name};
-    $f = { enabled => bool($f) } unless ref $f eq 'HASH';
-    $edit->($f);
-    $doc->{features}{$name} = $f;
-    my $header = "# $path -- written by hearth on " . _today() . ".\n"
-               . "# Hearth manages features.$name.enabled here (and what `hearth $name ...` verbs\n"
-               . "# write); add your own settings for this feature under features.$name.\n"
+    $edit->($doc);
+    my $header = "# $path -- written by hearth on " . _today() . ".\n" . $note
                . "# Comments in this file are not preserved.\n";
     spew_atomic($path, $header . _dump_yaml($doc));
     return $path;
@@ -177,6 +185,13 @@ sub _validate ($cfg) {
             && $bd =~ /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i;
     for my $name (sort keys %{ $cfg->{features} }) {
         $cfg->{features}{$name}{enabled} = bool($cfg->{features}{$name}{enabled});
+    }
+    if (exists $cfg->{database}) {
+        require Hearth::DB::Client;
+        croak "config error: database must be a mapping (host, port, name, user, password_file)\n" unless ref $cfg->{database} eq 'HASH';
+        for my $k (qw(host name user)) {
+            croak "config error: database.$k must be a plain value\n" if ref $cfg->{database}{$k};
+        }
     }
     return 1;
 }

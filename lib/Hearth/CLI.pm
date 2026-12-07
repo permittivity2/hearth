@@ -98,7 +98,8 @@ sub apply_obj ($self, %o) {
     return Hearth::Apply->new(
         config => $self->config, features => $self->features, systemd => $self->systemd,
         node => $self->node, state => $self->state, log => $self->logger,
-        install => !($self->{opt}{'no-install'} || $self->{opt}{boot}), %o,
+        install => !($self->{opt}{'no-install'} || $self->{opt}{boot}),
+        modules => sub ($n) { $self->module($n) }, %o,
     );
 }
 
@@ -216,7 +217,7 @@ sub cmd_status ($self, $name = undef, @rest) {
         $mem // '?', $fp->{ram_mb}, $disk // '?', scalar(@enabled), scalar($self->features->names));
     $self->say('');
     $self->say(table([ 'FEATURE', 'STATE', 'UNITS', 'LISTENING' ],
-        map { [ $_->{name}, $_->{state}, join('  ', map { "$_->{unit} $_->{status}" } @{ $_->{units} }) || $_->{module_text} || '-', $_->{listening} || '-' ] } @rows));
+        map { [ $_->{name}, $_->{state}, _units_text($_), $_->{listening} || '-' ] } @rows));
     $self->say('', map { "warning: $_" } @warn) if @warn;
     return $bad ? 1 : 0;
 }
@@ -226,7 +227,7 @@ sub cmd_features ($self, @rest) {
     my @m = $self->features->all;
     if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@m); return 0 }
     $self->say(table([ 'FEATURE', 'RAM MB', 'DISK MB', 'PACKAGES', 'SUMMARY' ],
-        map { [ $_->{name}, $_->{footprint}{ram_mb}, $_->{footprint}{disk_mb}, join(' ', @{ $_->{packages} }) || '-', $_->{summary} ] } @m));
+        map { [ $_->{name}, $_->{footprint}{ram_mb}, $_->{footprint}{disk_mb}, join(' ', $self->features->packages_for($_->{name})) || '-', $_->{summary} ] } @m));
     $self->say('', "manifests: " . $self->features->dir);
     return 0;
 }
@@ -279,6 +280,13 @@ sub usage ($self, $rc, $msg = undef) {
 }
 
 # ---- helpers ---------------------------------------------------------------
+
+# the UNITS column: each unit with its state, then the module's own line
+sub _units_text ($row, $empty = '-') {
+    my @parts = map { $_->{status} ? "$_->{unit} $_->{status}" : $_->{unit} } @{ $row->{units} };
+    push @parts, $row->{module_text} if defined $row->{module_text} && length $row->{module_text};
+    return join('  ', @parts) || $empty;
+}
 
 sub lock ($self) {
     return undef if $self->{opt}{'dry-run'};
@@ -351,7 +359,7 @@ sub feature_line ($self, $name) {
     delete $self->{config};
     my $r = $self->feature_row($name);
     return sprintf '%s: %s  %s%s', $name, $r->{state},
-        join('  ', map { $_->{status} ? "$_->{unit} $_->{status}" : $_->{unit} } @{ $r->{units} }) || $r->{module_text} || '(no units)',
+        _units_text($r, '(no units)'),
         $r->{listening} ? "  listening: $r->{listening}" : '';
 }
 

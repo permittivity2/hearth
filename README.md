@@ -54,6 +54,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Feature modules:** a feature can bring commands of its own (`hearth <feature> <verb>`); the first is the
   **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
   check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
+- **Database:** `hearth enable db` installs PostgreSQL and provisions the suite's role, database and schema
+  migrations; `manager: patroni` for HA nodes where Patroni owns postgres (`docs/db.md`). Every module reaches
+  the database through one `database:` block, local or remote.
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

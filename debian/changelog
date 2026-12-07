@@ -1,3 +1,45 @@
+hearthd (0.3.0) unstable; urgency=medium
+
+  [core]
+  * Manifests: a manager may carry its own packages (managers.<m>.packages);
+    Features->packages_for(name, fcfg) is what apply installs.
+  * Apply: after an interactive enable/apply (never --boot) a feature module's
+    reconcile() runs once its units are up, so a module can finish its own
+    setup; its changes and errors are reported like any other.
+  * Hearth::Config->update_dropin for top-level blocks a module owns;
+    database: validated. Hearth::Util::run_cmd takes { stdin => ... } so a
+    secret can reach a command without touching its command line.
+  * hearth status: the UNITS column shows the units and then the module's own
+    line (e.g. "postgresql.service active  pg 18/main :5432 online").
+
+  [db]
+  * New feature `db` (hearth enable db): PostgreSQL. manager systemd (default:
+    the distribution's postgresql + postgresql.service) or patroni (gates
+    patroni.service, keeps postgresql.service masked, installs patroni, never
+    provisions). On reconcile with the systemd manager: hearth role with a
+    random password in /etc/hearth/secrets/db.password, hearth database, the
+    database: block in config.d/database.yml, schema_migrations table, and
+    every module's pending migrations. Verbs: status (clusters + live probe),
+    psql [--superuser], init, migrate [<module>].
+  * Hearth::DB::Client (one DSN for the suite, from database:) and
+    Hearth::DB::Schema (per-module NNN_name.sql, one transaction each,
+    recorded in schema_migrations; failure names the file).
+
+  [packaging]
+  * Depends on libdbi-perl, libdbd-pg-perl; /usr/share/hearth/schema created;
+    Suggests postgresql.
+
+  [docs]
+  * docs/db.md, hearth(8) db section, README.
+
+  [tests]
+  * t/06-db.t: manager packages, connection settings, migrations against a
+    fake handle (order, bookkeeping, rollback, duplicates), reconcile with a
+    fake runner (password on stdin only), patroni hands-off, Apply's
+    reconcile hook (interactive yes, boot no, failure = error).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:40:39 -0600
+
 hearthd (0.2.1) unstable; urgency=medium
 
   [registrar]

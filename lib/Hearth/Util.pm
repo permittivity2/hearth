@@ -10,11 +10,21 @@ our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret w
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
+# A trailing hashref holds options: { stdin => "text fed to the command" } --
+# the way to hand a command a secret without putting it on its command line.
 sub run_cmd (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     my ($efh, undef) = tempfile(UNLINK => 1);
+    my $ifh;
+    if (defined $opt->{stdin}) {
+        ($ifh, undef) = tempfile(UNLINK => 1);
+        print {$ifh} $opt->{stdin};
+        seek $ifh, 0, 0;
+    }
     my $pid = open(my $ofh, '-|') // die "fork: $!\n";
     if (!$pid) {
         open STDERR, '>&', $efh or exit 126;
+        if ($ifh) { open STDIN, '<&', $ifh or exit 126 }
         exec { $cmd[0] } @cmd;
         exit 127;
     }

@@ -130,6 +130,23 @@ terminal) and stores it in F</etc/hearth/secrets/registrar-E<lt>nameE<gt>.key>,
 root-only; it is never on a command line or in output. Namecheap registers IPv4
 glue only. Full reference: F</usr/share/doc/hearthd/registrar.md>.
 
+=head2 db
+
+PostgreSQL for the suite. C<hearth enable db> installs it, gates
+B<postgresql.service> (or B<patroni.service> with C<manager: patroni>, the
+stock unit masked) and, once the cluster is online, provisions the C<hearth>
+role and database, stores the password in F</etc/hearth/secrets/db.password>,
+writes the C<database:> block to F</etc/hearth/config.d/database.yml> and
+applies every module's pending schema migrations
+(F</usr/share/hearth/schema/E<lt>moduleE<gt>/NNN_name.sql>).
+
+  hearth db status                 clusters here + a live connection probe
+  hearth db psql [--superuser] [args]
+  hearth db init                   what enable does, by hand (idempotent)
+  hearth db migrate [<module>]     apply pending schema migrations
+
+Full reference: F</usr/share/doc/hearthd/db.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
