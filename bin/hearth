@@ -100,6 +100,12 @@ Every check in one place: the target, the last apply, each feature's units and
 module checks, RAM against the declared footprints, disk. Exit 1 if anything is
 wrong; B<--json> for machines.
 
+=item B<fleet> [B<status>|B<doctor>] [I<node>...]
+
+The same for every node in C<fleet.nodes> (ssh targets; this one may be among
+them), over ssh with C<sudo -n> on the node, in one table. Exit 1 if any node is
+not ok or unreachable; B<--json> returns every node's answer.
+
 =item B<E<lt>featureE<gt>> I<verb> [I<args>]
 
 A feature with commands of its own (its manifest names a Perl module). B<hearth

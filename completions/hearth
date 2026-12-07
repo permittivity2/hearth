@@ -3,7 +3,7 @@
 _hearth() {
     local cur prev words cword
     _init_completion 2>/dev/null || { COMPREPLY=(); cur=${COMP_WORDS[COMP_CWORD]}; prev=${COMP_WORDS[COMP_CWORD-1]}; words=("${COMP_WORDS[@]}"); cword=$COMP_CWORD; }
-    local commands="status features enable disable start stop restart apply config logs doctor version help"
+    local commands="status features enable disable start stop restart apply config logs doctor fleet version help"
     local features
     features=$(ls /usr/share/hearth/features/ 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')
     local options="--force --no-install --boot --dry-run --json --verbose --quiet --help --version"
@@ -27,6 +27,7 @@ _hearth() {
     case $first in
         enable|disable|start|stop|restart|status|logs)
             COMPREPLY=($(compgen -W "$features" -- "$cur")); return ;;
+        fleet) COMPREPLY=($(compgen -W "status doctor" -- "$cur")); return ;;
         features|apply|config|doctor|version|help) return ;;
     esac
     # a feature's verbs: ask hearth itself

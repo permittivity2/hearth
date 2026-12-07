@@ -19,7 +19,7 @@ my %COMMANDS = (
     start    => \&cmd_start,    stop     => \&cmd_stop,    restart => \&cmd_restart,
     status   => \&cmd_status,   apply    => \&cmd_apply,
     features => \&cmd_features, config   => \&cmd_config,
-    logs     => \&cmd_logs,     doctor   => \&cmd_doctor,
+    logs     => \&cmd_logs,     doctor   => \&cmd_doctor,  fleet => \&cmd_fleet,
     version  => \&cmd_version,  help     => \&cmd_help,
 );
 
@@ -259,6 +259,30 @@ sub cmd_logs ($self, $name = undef, @rest) {
     exec { $cmd[0] } @cmd or die "cannot run journalctl: $!\n";
 }
 
+# every node's status or doctor, over ssh, in one table (fleet.nodes, or nodes on the command line)
+sub cmd_fleet ($self, $what = 'status', @nodes) {
+    die "usage: hearth fleet [status|doctor] [<node>...]   (fleet.nodes in the config)\n" unless $what =~ /^(status|doctor)$/;
+    require Hearth::Fleet;
+    my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
+    my @a = $what eq 'status' ? $fleet->status(@nodes) : $fleet->doctor(@nodes);
+    my $bad = grep { $_->{error} || ($what eq 'status' ? !$_->{ok} : !$_->{healthy}) } @a;
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@a); return $bad ? 1 : 0 }
+    if ($what eq 'status') {
+        $self->say(table([ 'NODE', 'HEARTH', 'ENABLED', 'STATE' ], $fleet->status_rows(@a)));
+        for my $node (grep { !$_->{error} && @{ $_->{warnings} // [] } } @a) { $self->say("  " . ($node->{hostname} // $node->{node}) . ": $_") for @{ $node->{warnings} } }
+    }
+    else {
+        for my $node (@a) {
+            my $name = $node->{hostname} // $node->{node};
+            if ($node->{error}) { $self->say("$name: UNREACHABLE: $node->{error}"); next }
+            $self->say("$name: " . ($node->{healthy} ? 'healthy' : scalar(@{ $node->{problems} // [] }) . ' problem' . (@{ $node->{problems} // [] } == 1 ? '' : 's')));
+            $self->say("  BAD  $_") for @{ $node->{problems} // [] };
+        }
+    }
+    $self->say($bad ? "$bad of " . scalar(@a) . " node" . (@a == 1 ? '' : 's') . ' not ok' : scalar(@a) . ' node' . (@a == 1 ? '' : 's') . ', all ok');
+    return $bad ? 1 : 0;
+}
+
 # journalctl options from the command line: -f, -n N (or -nN, --lines N), --since WHEN (or --since=WHEN)
 sub _logs_options (@rest) {
     my @jopt;
@@ -343,6 +367,7 @@ usage: hearth <command> [options]
   config                 print the effective config and where it came from
   logs [<feature>] [-f] [-n N] [--since=<when>]   journal of the feature's units (or all of Hearth)
   doctor                 every check in one place (exit 1 if anything is wrong)
+  fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help)
   version | help
@@ -360,7 +385,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|fleet|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 
@@ -431,7 +456,7 @@ sub feature_row ($self, $name, $cfg = undef) {
         }
         else { push @warn, "$name: module failed to load: " . errmsg($@); $problem = 1 }
     }
-    my @on = grep { $listening->{$_} } @{ $m->{ports} };
+    my @on = $enabled ? grep { $listening->{$_} } @{ $m->{ports} } : ();   # a port is only "ours" when the feature is on
     for my $pkg (sort keys %{ $m->{certified} }) {
         my $v = $self->node->pkg_version($pkg) // next;
         my $ok = Hearth::Node::version_certified($v, $m->{certified}{$pkg});
