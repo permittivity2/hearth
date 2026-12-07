@@ -13,7 +13,7 @@ sudo install -d /etc/apt/keyrings
 curl -fsSL https://projects.silverliningsllc.com/apt/silverlinings-archive-keyring.asc \
   | sudo tee /etc/apt/keyrings/silverlinings.asc >/dev/null
 echo 'deb [signed-by=/etc/apt/keyrings/silverlinings.asc] https://projects.silverliningsllc.com/apt unstable main' \
-  | sudo tee /etc/apt/sources.list.d/hearth.list
+  | sudo tee /etc/apt/sources.list.d/silverlinings.list
 sudo apt update && sudo apt install hearthd
 ```
 
@@ -109,7 +109,7 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Firewall:** `hearth enable firewall` closes input with nftables and opens only what the enabled features listen on
   (the db port only from its allow networks), ssh from `admin_nets`; its own table, so bad-ips and other tables under
   `/etc/nftables.d/` are untouched by a reload (`docs/firewall.md`).
-- **bad-ips:** `hearth enable badips` installs [bad-ips](https://projects.thedude.vip/bad-ips/) -- attacks found in the
+- **bad-ips:** `hearth enable badips` installs [bad-ips](https://projects.silverliningsllc.com/bad-ips/) -- attacks found in the
   logs dropped with nftables and shared between nodes through one list -- and drives it: role, never-block list from
   the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs
   (`docs/badips.md`).

@@ -1,6 +1,6 @@
 # badips -- the distributed ban list, driven by hearth
 
-[bad-ips](https://projects.thedude.vip/bad-ips/) watches the logs for attacks (ssh, Postfix, Dovecot,
+[bad-ips](https://projects.silverliningsllc.com/bad-ips/) watches the logs for attacks (ssh, Postfix, Dovecot,
 nginx probes), drops the offending addresses with nftables, and shares every ban through one
 PostgreSQL list so that an address caught on one node is dropped on every node. It is its own
 project and package; `hearth enable badips` installs it (from the Hearth apt repo), writes its

@@ -142,7 +142,7 @@ jobs:
           if curl -fsS -m 10 -o /dev/null https://projects.silverliningsllc.com/apt/dists/unstable/Release; then
             sudo install -d /etc/apt/keyrings
             curl -fsS -m 20 https://projects.silverliningsllc.com/apt/silverlinings-archive-keyring.asc | sudo tee /etc/apt/keyrings/silverlinings.asc >/dev/null
-            echo "deb [signed-by=/etc/apt/keyrings/silverlinings.asc] https://projects.silverliningsllc.com/apt unstable main" | sudo tee /etc/apt/sources.list.d/hearth.list >/dev/null
+            echo "deb [signed-by=/etc/apt/keyrings/silverlinings.asc] https://projects.silverliningsllc.com/apt unstable main" | sudo tee /etc/apt/sources.list.d/silverlinings.list >/dev/null
             sudo apt-get update -qq
             sudo hearth enable badips
             test ! -f /usr/local/etc/badips.conf
