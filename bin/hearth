@@ -24,6 +24,10 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth apply [--no-install|--boot]
   hearth <feature> <verb> [args]      (hearth <feature> help)
   hearth config
+  hearth logs [<feature>] [-f] [--lines N] [--since=<when>]
+  hearth doctor
+  hearth fleet status|doctor|upgrade|apply [<node>...] | fleet key
+  hearth export | hearth import
   hearth version | help
 
 =head1 DESCRIPTION
