@@ -84,6 +84,13 @@ sub module ($self, $name) {
     };
 }
 
+# the module object for a feature that has one, else undef (never dies here)
+sub module_if_any ($self, $name) {
+    my $m = eval { $self->features->get($name) } or return undef;
+    return undef unless $m->{module};
+    return eval { $self->module($name) };
+}
+
 sub ensure_enabled ($self, $name) {
     die "$name is not enabled (sudo hearth enable $name)\n" unless $self->config->is_enabled($name);
     return 1;
@@ -180,7 +187,7 @@ sub unit_verb ($self, $verb, $name = undef, @rest) {
     if (defined $name) {
         $self->feature_arg($verb, $name);
         die "$name is not enabled (hearth enable $name)\n" unless $self->config->is_enabled($name);
-        (my $u) = $self->features->units_for($name, $self->config->feature($name));
+        (my $u) = $self->features->units_for($name, $self->config->feature($name), $self->module_if_any($name));
         die "$name has no units hearth manages here\n" unless @$u;
         @units = @$u;
     }
@@ -314,7 +321,7 @@ sub feature_row ($self, $name, $cfg = undef) {
     $cfg //= $self->config->load;
     my $m    = $self->features->get($name);
     my $fcfg = $cfg->{features}{$name};
-    my ($units, $mask, $manager) = $self->features->units_for($name, $fcfg // {});
+    my ($units, $mask, $manager) = $self->features->units_for($name, $fcfg // {}, $self->module_if_any($name));
     my $enabled = $fcfg && bool($fcfg->{enabled}) ? 1 : 0;
     my $state = $enabled ? 'enabled' : (defined $fcfg || $self->state->managed($name)) ? 'off' : '-';
     my $sd = $self->systemd;

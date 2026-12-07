@@ -64,10 +64,16 @@ sub run ($self) {
     return \%r;
 }
 
+# the feature's module object when it has one and the CLI gave us a loader
+sub _module ($self, $name, $m) {
+    return undef unless $m->{module} && $self->{modules};
+    return eval { $self->{modules}->($name) };
+}
+
 sub _feature ($self, $name, $cfg, $r) {
     my $m    = $self->{features}->get($name);
     my $fcfg = $cfg->{features}{$name};
-    my ($units, $mask, $manager) = $self->{features}->units_for($name, $fcfg // {});
+    my ($units, $mask, $manager) = $self->{features}->units_for($name, $fcfg // {}, $self->_module($name, $m));
     my $enabled    = $fcfg && bool($fcfg->{enabled});
     my $configured = defined $fcfg;
     my $managed    = $self->{state}->managed($name);
@@ -130,6 +136,15 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
     }
 
     my @missing = $self->{node}->missing_packages(@$pkgs);
+    # before the packages: a module may preseed debconf or prepare the ground for a postinst
+    if (@missing && $self->{install} && $self->{modules}) {
+        my $mod = $self->_module($name, $m);
+        if ($mod && $mod->can('pre_install')) {
+            my @c = eval { $mod->pre_install(@missing) };
+            if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
+            push @changed, @c;
+        }
+    }
     if (@missing) {
         if (!$self->{install}) {
             push @{ $r->{warnings} }, "$name: packages not installed (@missing); run `hearth apply` or `hearth enable $name` to install them";

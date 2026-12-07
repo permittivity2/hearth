@@ -97,6 +97,11 @@ jobs:
           sudo hearth backup list
           sudo hearth backup check
           hearth status
+          # webmail for real: roundcube behind nginx on the identity-backed dovecot
+          sudo hearth enable webmail
+          sudo hearth webmail status
+          curl -fsS -H "Host: webmail.example.com" http://127.0.0.1/ | grep -i roundcube >/dev/null
+          hearth status
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

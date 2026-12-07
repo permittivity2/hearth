@@ -57,15 +57,19 @@ sub by_command ($self, $word) {
 }
 
 # Units hearth manages for this feature under the given feature config:
-# returns (\@units_to_run, \@units_to_keep_masked, $manager_or_undef).
-sub units_for ($self, $name, $fcfg = {}) {
+# returns (\@units_to_run, \@units_to_keep_masked, $manager_or_undef). A module
+# may add units whose names are only known on the machine (php8.5-fpm.service):
+# pass it as $mod and its units() are appended.
+sub units_for ($self, $name, $fcfg = {}, $mod = undef) {
     my $m = $self->get($name);
-    return ([ @{ $m->{units} } ], [], undef) unless $m->{managers};
+    my @extra = ($mod && $mod->can('units')) ? $mod->units : ();
+    _check_units(\@extra, $name) if @extra;
+    return ([ @{ $m->{units} }, @extra ], [], undef) unless $m->{managers};
     my $mgr = $fcfg->{manager} // $m->{default_manager};
     croak "feature $name: unknown manager '$mgr' (choose one of: " . join(', ', sort keys %{ $m->{managers} }) . ")\n"
         unless $m->{managers}{$mgr};
     my $set = $m->{managers}{$mgr};
-    return ([ @{ $set->{units} // [] } ], [ @{ $set->{mask} // [] } ], $mgr);
+    return ([ @{ $set->{units} // [] }, @extra ], [ @{ $set->{mask} // [] } ], $mgr);
 }
 
 # Packages to install for this feature under the given feature config: the

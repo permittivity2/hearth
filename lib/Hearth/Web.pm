@@ -89,7 +89,8 @@ sub sites ($self) {
             for my $hs ($mod->http_sites) {
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : 'root';
-                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => ($hs->{auth} ? 1 : 0) };
+                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => ($hs->{auth} ? 1 : 0),
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()) };
             }
         }
     }
@@ -143,6 +144,18 @@ EOT
         proxy_set_header X-Hearth-Email \$hearth_email;
         proxy_set_header X-Hearth-Roles \$hearth_roles;
 EOT
+    # a PHP application: static files from the root, .php through php-fpm
+    my $php = !$site->{php} ? '' : <<"EOT";
+    location ~ \\.php\$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:$site->{php};
+    }
+    location ~ ^/(config|temp|logs|SQL|bin|installer)(/|\$) { deny all; }
+    location ~ /\\. { deny all; }
+    client_max_body_size 50m;
+EOT
+    my $try = $site->{php} ? '$uri $uri/ /index.php?$query_string' : '$uri $uri/ =404';
+    my $index = $site->{php} ? 'index.php index.html' : 'index.html index.htm';
     my $body = $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $auth_pre    location / {
 $auth_in        proxy_pass $site->{proxy};
@@ -156,10 +169,11 @@ $auth_hdr
     }
 EOT
 $auth_pre    root $site->{root};
-    index index.html index.htm;
+    index $index;
     location / {
-$auth_in        try_files \$uri \$uri/ =404;
+$auth_in        try_files $try;
     }
+$php
 EOT
     return <<"EOT";
 # Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name

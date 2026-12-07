@@ -74,6 +74,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   real one, and MX/SPF published by the dns feature (`docs/mail.md`).
 - **Backups:** `hearth enable backup` runs nightly borg backups of the database dump, `/etc/hearth` and the
   mailboxes to a local or SSH repository, with a keep policy and a status check (`docs/backup.md`).
+- **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix,
+  provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

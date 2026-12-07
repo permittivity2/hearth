@@ -1,3 +1,31 @@
+hearthd (0.11.0) unstable; urgency=medium
+
+  [webmail]
+  * New feature `webmail` (hearth enable webmail; needs mail and web):
+    Roundcube behind nginx at webmail.<base_domain>, on this machine's Dovecot
+    (IMAP, STARTTLS) and Postfix (submission) with the account credentials.
+    No debconf: the module seeds "no dbconfig, no web server" before the
+    packages install, then provisions the roundcube role and database on the
+    suite's cluster, loads the distribution's schema, writes
+    /etc/roundcube/config.inc.php (DSN, IMAP/SMTP, des_key from a secret,
+    username_domain = base_domain, installer off) and gates the versioned
+    php-fpm unit it works out from apt before the install. Verbs: webmail
+    status | url.
+
+  [web]
+  * PHP sites: a site with php: <php-fpm socket> serves .php through php-fpm
+    (fastcgi) and routes to index.php; Roundcube's internals are denied.
+
+  [core]
+  * Modules may name units only known on the machine (units(): php8.5-fpm)
+    and run pre_install() before their packages are installed (debconf).
+  * The backup report shows small archives in KB/B.
+
+  [docs]
+  * docs/webmail.md, hearth(8), README; CI enables webmail and fetches it.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:19:45 -0600
+
 hearthd (0.10.2) unstable; urgency=medium
 
   [backup]

@@ -194,7 +194,7 @@ sub run_backup ($self) {
     my ($out) = $self->borg_ok('create', '--stats', '--json', '--compression', $self->compression, '--exclude-caches', $self->repository . "::$archive", @paths);
     my $stats = eval { JSON::PP->new->decode($out) } // {};
     my $size = $stats->{archive}{stats}{deduplicated_size};
-    push @report, "archive $archive" . (defined $size ? sprintf(' (%.1f MB new)', $size / 1048576) : '');
+    push @report, "archive $archive" . (defined $size ? ' (' . _human($size) . ' new)' : '');
     # 3. prune + compact
     my $k = $self->keep;
     $self->borg_ok('prune', '--keep-daily', $k->{daily}, '--keep-weekly', $k->{weekly}, '--keep-monthly', $k->{monthly}, $self->repository);
