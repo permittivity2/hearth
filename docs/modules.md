@@ -26,6 +26,7 @@ sub verbs ($self) {
     );
 }
 sub check ($self)       { return { problems => [...], notes => [...] } }   # for `hearth status`
+sub reconcile ($self)   { ...; return ('created the role') }                # after enable/apply, once units run (not at boot)
 sub status_text ($self) { return '2 accounts, 1 domain pinned' }           # UNITS column when there are no units
 sub cmd_domains ($self, @args) {
     my $o = $self->getopts(\@args, 'provider=s');       # the verb's own options

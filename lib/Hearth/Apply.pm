@@ -71,12 +71,13 @@ sub _feature ($self, $name, $cfg, $r) {
 
 # A feature module may finish its own setup once its units run (create the
 # database role, ...). Idempotent; interactive applies only, never --boot.
+# reconcile() takes no arguments and returns the list of things it changed.
 sub _reconcile_module ($self, $name, $m, $r) {
     return unless $m->{module} && $self->{modules};
     my $mod = eval { $self->{modules}->($name) }
         or do { push @{ $r->{errors} }, "$name: module failed to load: " . errmsg($@); return };
     return unless $mod->can('reconcile');
-    my @changed = eval { $mod->reconcile($r) };
+    my @changed = eval { $mod->reconcile };
     if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
     push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
     return;

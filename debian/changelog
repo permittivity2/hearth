@@ -1,3 +1,13 @@
+hearthd (0.3.1) unstable; urgency=medium
+
+  [core]
+  * Apply called a module's reconcile() with the result hash while the db
+    module declared none: "Too many arguments" on the first real
+    `hearth enable db` (units came up, provisioning did not). reconcile()
+    takes no arguments; the test module now matches the contract.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:43:23 -0600
+
 hearthd (0.3.0) unstable; urgency=medium
 
   [core]

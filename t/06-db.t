@@ -140,7 +140,7 @@ is $mod->status_text, 'pg 18/main :5432 down', 'status text shows down';
     use parent 'Hearth::Module';
     our @CALLS;
     our $FAIL = 0;
-    sub reconcile ($self, $r) { push @CALLS, 'reconcile'; die "demo setup broke\n" if $FAIL; return ('set up') }
+    sub reconcile ($self) { push @CALLS, 'reconcile'; die "demo setup broke\n" if $FAIL; return ('set up') }
 }
 $INC{'Hearth/Module/DemoDB.pm'} = 1;
 my @sys;
