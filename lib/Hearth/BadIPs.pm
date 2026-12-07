@@ -26,10 +26,13 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool read_secret write_secr
 #                                        # and the database host, which are never banned anyway
 #       never_block_v6: [2001:db8::/32]
 #
-# Files under /usr/local/etc/badips.d/ (root:badips 0640): 94-hearth-role.conf,
-# 95-hearth-never-block.conf, 96-hearth-db.conf (only when the role uses the
-# list), 97-hearth-rules.conf (the shipped nginx rules pointed at the web
-# feature's logs). The package's own 10-80 files stay as shipped. There is no
+# Files under /usr/local/etc/badips.d/ (root:badips 0640): 94-role.conf (the
+# name the fleet's orchestrator uses too, so hearth replaces its file on a node
+# that had one), 95-hearth-never-block.conf, 96-hearth-db.conf (only when the
+# role uses the list), 97-hearth-rules.conf (the shipped nginx rules pointed at
+# the web feature's logs). The package's own 10-80 files stay as shipped; the
+# fleet orchestrator's 95-fleet.conf / 96-fleet-db.conf leftovers are removed
+# (they would set the same keys twice, which bad-ips refuses). There is no
 # /usr/local/etc/badips.conf: that file means standalone mode, and the role
 # file -- written before the package is installed -- keeps its postinst from
 # setting that up.
@@ -38,6 +41,9 @@ use constant HDR => "# Managed by hearth (badips feature) -- do not edit: change
 use constant NEVER_V4 => [qw(127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4 0.0.0.0/8)];
 use constant NEVER_V6 => [qw(::1/128 fe80::/10 fc00::/7 ff00::/8 ::/128)];
 use constant ROLES => { block => 1, watch => 1, report => 1, off => 1 };
+use constant LEFTOVERS => [qw(95-fleet.conf 96-fleet-db.conf)];     # the fleet orchestrator's files: same keys, so they must go
+use constant OLD_OURS  => [qw(94-hearth-role.conf)];                # hearthd 0.28.0 wrote the role under this name
+sub _orchestrators ($text) { return ($text // '') =~ /^# Written by \S+ install-orchestrators\/badips-orchestrate\.sh/m ? 1 : 0 }   # the fleet's orchestrator
 
 sub conf_dir    ($self) { return $self->{conf_dir} // $ENV{HEARTH_BADIPS_CONF_DIR} // '/usr/local/etc/badips.d' }
 sub conf_main   ($self) { return $self->{conf_main} // $ENV{HEARTH_BADIPS_CONF_MAIN} // '/usr/local/etc/badips.conf' }
@@ -109,7 +115,7 @@ sub never_block_v6 ($self) {
 
 # ---- the files ---------------------------------------------------------------------------
 
-sub role_file  ($self) { return $self->conf_dir . '/94-hearth-role.conf' }
+sub role_file  ($self) { return $self->conf_dir . '/94-role.conf' }
 sub never_file ($self) { return $self->conf_dir . '/95-hearth-never-block.conf' }
 sub db_file    ($self) { return $self->conf_dir . '/96-hearth-db.conf' }
 sub rules_file ($self) { return $self->conf_dir . '/97-hearth-rules.conf' }
@@ -176,9 +182,35 @@ sub _put ($self, $path, $text) {
 
 sub firewall_ports ($self) { return () }      # it opens nothing; it only drops
 
+# a role file that is neither hearth's nor the fleet orchestrator's is somebody's: not touched
+sub _role_file_ok ($self) {
+    my $rf = $self->role_file;
+    return 1 unless -f $rf;
+    my $t = slurp($rf);
+    return 1 if _ours($t) || _orchestrators($t);
+    die "badips: $rf exists and is not hearth's (nor the fleet orchestrator's): look at it, then remove it\n";
+}
+# the fleet orchestrator's leftovers set the same keys (never_block_cidrs, db_*) and bad-ips
+# refuses two files for one key; hearthd 0.28.0's own role file name is retired the same way
+sub retire_leftovers ($self) {
+    my @c;
+    for my $name (@{ +LEFTOVERS }, @{ +OLD_OURS }) {
+        my $p = $self->conf_dir . "/$name";
+        next unless -f $p;
+        my $t = slurp($p);
+        next unless _orchestrators($t) || _ours($t);
+        if ($self->dry_run) { push @c, "would remove $p"; next }
+        unlink $p or die "cannot remove $p: $!\n";
+        $self->{conf_changed} = 1;
+        push @c, "removed " . (_ours($t) ? "hearth's old $p" : "the fleet orchestrator's leftover $p");
+    }
+    return @c;
+}
+
 # before the package: the role file, so the postinst sees role mode and sets up no standalone badips.conf
 sub pre_install ($self, @missing) {
     return () unless grep { $_ eq 'bad-ips' } @missing;
+    $self->_role_file_ok;
     my @c = $self->_put($self->role_file, $self->role_text);
     return @c ? ('wrote the role before the package (role mode: the postinst sets up no standalone badips.conf)') : ();
 }
@@ -186,6 +218,8 @@ sub pre_install ($self, @missing) {
 sub prepare ($self) {
     my @changed;
     my $cfg = $self->config->load;
+    $self->_role_file_ok;
+    push @changed, $self->retire_leftovers;
     my $pw;
     if ($self->uses_list) {
         die "badips: no database configured yet (hearth enable db provisions one)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
@@ -222,12 +256,13 @@ sub prepare ($self) {
         die 'badips: ' . $self->conf_main . " exists: that is standalone mode and it would shadow the role; remove it (hearth keeps everything in " . $self->conf_dir . ")\n";
     }
     if (!$self->dry_run && -x $self->bin) {
-        my ($rc, $out, $err) = $self->runner->($self->bin, '--test-config');
-        die "badips: bad_ips --test-config refuses the configuration:\n" . _problems($out . $err) . "\n" if $rc != 0;
+        my ($rc, $out, $err) = $self->test_config;
+        die "badips: bad_ips --test-config refuses the configuration:\n" . _problems($err, $out) . "\n" if $rc != 0;
     }
     return @changed;
 }
-sub _problems ($text) { my @l = grep { /\S/ } split /\n/, $text; return join("\n", map { "  $_" } @l[0 .. ($#l < 11 ? $#l : 11)]) }
+# the errors (stderr) first, then what it understood, at most a dozen lines
+sub _problems ($err, $out) { my @l = grep { /\S/ } (split(/\n/, $err // ''), split(/\n/, $out // '')); return join("\n", map { "  $_" } @l[0 .. ($#l < 11 ? $#l : 11)]) }
 
 # the daemon reads its files at start: a changed configuration restarts it (when it runs)
 sub reconcile ($self) {
@@ -254,9 +289,9 @@ sub disabled ($self) {
 sub _active ($self) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', unit()); return $rc == 0 ? 1 : 0 }
 sub table_loaded ($self) { my ($rc) = $self->runner->('nft', 'list', 'table', 'inet', 'badips'); return $rc == 0 ? 1 : 0 }
 sub test_config ($self) {
-    return (1, 'bad_ips is not installed') unless -x $self->bin;
+    return (1, '', 'bad_ips is not installed') unless -x $self->bin;
     my ($rc, $out, $err) = $self->runner->($self->bin, '--test-config');
-    return ($rc, $out . $err);
+    return ($rc, $out // '', $err // '');
 }
 
 # bans on the shared list: [active, from this node] -- as the badips login (root reads the secret)
@@ -281,8 +316,8 @@ sub check ($self) {
     push @problems, "never_block: '$_' is not a network" for grep { !_valid_net($_) } _list($self->fcfg->{never_block}), _list($self->fcfg->{never_block_v6});
     return { problems => \@problems, notes => \@notes } if @problems || !$self->is_root;
     push @problems, $self->conf_main . ' exists: standalone mode would shadow the role (remove it)' if -f $self->conf_main;
-    my ($rc, $text) = $self->test_config;
-    push @problems, 'bad_ips --test-config refuses the configuration: ' . ((grep { /\S/ } split /\n/, $text)[0] // '?') if $rc != 0;
+    my ($rc, $out, $err) = $self->test_config;
+    push @problems, 'bad_ips --test-config refuses the configuration: ' . ((grep { /\S/ } (split(/\n/, $err), split(/\n/, $out)))[0] // '?') if $rc != 0;
     if (!@problems && ($self->role eq 'block' || $self->role eq 'watch') && $self->_active && !$self->table_loaded) {
         push @notes, 'no table inet badips yet (the daemon builds it once it has the list)';
     }
@@ -303,7 +338,7 @@ sub cmd_status ($self, @args) {
     my $o = @args ? $self->getopts(\@args, 'json') : {};
     die "usage: hearth badips status [--json]\n" if @args;
     my $root = $self->is_root;
-    my ($rc, $text) = $root ? $self->test_config : (undef, '');
+    my ($rc) = $root ? $self->test_config : (undef);
     my $active = $root ? $self->_active : undef;
     my $table  = $root ? $self->table_loaded : undef;
     my $c = $root ? $self->counts : undef;
@@ -325,8 +360,9 @@ sub cmd_status ($self, @args) {
 
 sub cmd_test ($self, @args) {
     die "usage: hearth badips test\n" if @args;
-    my ($rc, $text) = $self->test_config;
-    $self->say($text =~ s/\s+$//r);
+    my ($rc, $out, $err) = $self->test_config;
+    $self->say($out =~ s/\s+$//r) if $out =~ /\S/;
+    $self->say_err($err =~ s/\s+$//r) if $err =~ /\S/;
     return $rc == 0 ? 0 : 1;
 }
 sub _pass ($self, $verb, @args) {

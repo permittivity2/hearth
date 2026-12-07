@@ -21,10 +21,13 @@ features:
 
 ## What hearth writes
 Under `/usr/local/etc/badips.d/`, root:badips 0640, alongside the package's own `10-80` files:
-- `94-hearth-role.conf` -- the role (`watch` is `role = block` with `dry_run = 1`), the interfaces.
+- `94-role.conf` -- the role (`watch` is `role = block` with `dry_run = 1`), the interfaces.
   Written **before the package is installed**, so its postinst sees role mode and sets up no
   standalone `/usr/local/etc/badips.conf` (that file would shadow the role; hearth refuses to run
-  with it there).
+  with it there). The name is the one the fleet's orchestrator uses, so on a node that had bad-ips
+  from the fleet, hearth's role replaces the fleet's; the orchestrator's `95-fleet.conf` and
+  `96-fleet-db.conf` are removed (bad-ips refuses two files setting one key). A role file that is
+  nobody's hearth knows is left alone and the apply stops.
 - `95-hearth-never-block.conf` -- what is never banned: the private and loopback ranges, the
   firewall feature's `admin_nets` and `trusted_nets`, every address in `fleet.nodes`, the database
   host, and `never_block` / `never_block_v6`.

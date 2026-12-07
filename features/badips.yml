@@ -1,7 +1,6 @@
 name: badips
 summary: bad-ips, the distributed ban list -- attacks found in the logs dropped with nftables and shared through the suite database
 module: Hearth::BadIPs
-requires: [db]
 packages: [bad-ips]
 units: [bad_ips.service]
 ports: []

@@ -90,7 +90,7 @@ like $rt, qr/\[rule:nginx-catchall-flood\]\nsource  = \/var\/log\/nginx\/hearth-
 # ---- pre_install: the role file before the package
 @cmds = ();
 my @c = bi()->pre_install('bad-ips');
-like "@c", qr/wrote the role before the package \(role mode/, 'said'; like slurp("$d/badips.d/94-hearth-role.conf"), qr/role = block/, 'role file';
+like "@c", qr/wrote the role before the package \(role mode/, 'said'; like slurp("$d/badips.d/94-role.conf"), qr/role = block/, 'role file';
 is_deeply [ bi()->pre_install('nginx') ], [], 'nothing when bad-ips is not among the missing packages';
 is_deeply [ bi()->pre_install('bad-ips') ], [], 'already there: nothing';
 
@@ -103,20 +103,20 @@ like $fakedb->{sql}[0][1], qr/^CREATE ROLE badips LOGIN PASSWORD '.{32}';\nALTER
 is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the suite database';
 like $fakedb->{sql}[1][1], qr/^CREATE SCHEMA IF NOT EXISTS badips AUTHORIZATION badips;\nSET ROLE badips;\nSET search_path TO badips;\nCREATE TABLE IF NOT EXISTS jailed_ips/, 'schema sql: as badips, in its schema, the shipped file';
 like "@c", qr/wrote \Q$d\E\/badips\.d\/95-hearth-never-block\.conf/, 'never-block written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/97-hearth-rules\.conf/, 'rules written';
-unlike "@c", qr/94-hearth-role/, 'the role file was already right';
+unlike "@c", qr/94-role/, 'the role file was already right';
 my $pw = slurp("$d/secrets/badips.password"); chomp $pw; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = \Q$pw\E\n/, 'the password in the db file';
 ok((grep { "@$_" =~ /bad_ips --test-config$/ } @cmds), '--test-config ran');
 is_deeply [ bi()->prepare ], [], 'second prepare: nothing';
 # a refused configuration stops the apply with bad_ips's words
 $st{test_rc} = 1; $st{test_out} = "role: block\n";
 spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n    interfaces: [eth9]\n");
-eval { bi()->prepare }; like $@, qr/^badips: bad_ips --test-config refuses the configuration:\n  role: block\n  rule x: broken\n$/, 'refused: dies with the output';
+eval { bi()->prepare }; like $@, qr/^badips: bad_ips --test-config refuses the configuration:\n  rule x: broken\n  role: block\n$/, 'refused: dies with the errors first, then the output';
 $st{test_rc} = 0; spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n");
 # standalone badips.conf in the way
 spew_atomic("$d/badips.conf", "[global]\n"); eval { bi()->prepare }; like $@, qr/badips\.conf exists: that is standalone mode/, 'main conf refused'; unlink "$d/badips.conf";
 # role off: no database work, the db file goes
 @c = bi(fcfg => { role => 'off' })->prepare;
-like "@c", qr/updated \Q$d\E\/badips\.d\/94-hearth-role\.conf/, 'role rewritten'; like "@c", qr/removed \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db file gone';
+like "@c", qr/updated \Q$d\E\/badips\.d\/94-role\.conf/, 'role rewritten'; like "@c", qr/removed \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db file gone';
 ok !-f "$d/badips.d/96-hearth-db.conf", 'really'; is scalar @{ $fakedb->{sql} }, 2, 'no more sql';
 @c = bi()->prepare; like "@c", qr/wrote .*96-hearth-db\.conf/, 'back to block: db file again (the secret is reused)';
 is slurp("$d/secrets/badips.password") =~ s/\n\z//r, $pw, 'same password';
@@ -137,10 +137,26 @@ ok((grep { "@$_" eq 'systemctl --no-ask-password restart -- bad_ips.service' } @
 $st{active} = 0; $r = bi(); $r->prepare;
 is_deeply [ $r->reconcile ], [], 'changed but not running: apply starts it';
 
+# ---- leftovers: the fleet orchestrator's files go, somebody else's role file stops the apply
+my $orch = "# Written by homelab install-orchestrators/badips-orchestrate.sh -- edit there, not here.\n[global]\n";
+spew_atomic("$d/badips.d/94-role.conf", $orch . "role = off\n"); spew_atomic("$d/badips.d/95-fleet.conf", $orch . "never_block_cidrs = 10.0.0.0/8\n");
+spew_atomic("$d/badips.d/96-fleet-db.conf", $orch . "db_host = x\n"); spew_atomic("$d/badips.d/94-hearth-role.conf", Hearth::BadIPs::HDR() . "[global]\nrole = block\n");
+spew_atomic("$d/badips.d/98-mine.conf", "[global]\nblock_interfaces = eth0\n");
+@c = bi()->prepare;
+like "@c", qr/removed the fleet orchestrator's leftover .*95-fleet\.conf/, '95-fleet.conf gone'; like "@c", qr/removed the fleet orchestrator's leftover .*96-fleet-db\.conf/, '96-fleet-db.conf gone';
+like "@c", qr/removed hearth's old .*94-hearth-role\.conf/, 'the 0.28.0 name retired'; like "@c", qr/updated .*94-role\.conf/, 'the fleet role file is now hearth\'s';
+ok !-e "$d/badips.d/$_", "$_ really gone" for qw(95-fleet.conf 96-fleet-db.conf 94-hearth-role.conf);
+ok -f "$d/badips.d/98-mine.conf", 'an unknown file is not touched'; unlink "$d/badips.d/98-mine.conf";
+like slurp("$d/badips.d/94-role.conf"), qr/^# Managed by hearth/, 'ours now';
+spew_atomic("$d/badips.d/94-role.conf", "[global]\nrole = report\n");
+eval { bi()->prepare }; like $@, qr/94-role\.conf exists and is not hearth's \(nor the fleet orchestrator's\)/, 'a stranger\'s role file stops the apply';
+eval { bi()->pre_install('bad-ips') }; like $@, qr/not hearth's/, 'pre_install too';
+unlink "$d/badips.d/94-role.conf"; bi()->prepare;
+
 # ---- disabled: role off, the login gone
 @c = bi()->disabled;
-like "@c", qr/updated .*94-hearth-role\.conf/, 'role file'; like "@c", qr/removed .*96-hearth-db\.conf/, 'db file';
-like slurp("$d/badips.d/94-hearth-role.conf"), qr/role = off/, 'says off';
+like "@c", qr/updated .*94-role\.conf/, 'role file'; like "@c", qr/removed .*96-hearth-db\.conf/, 'db file';
+like slurp("$d/badips.d/94-role.conf"), qr/role = off/, 'says off';
 is_deeply [ bi()->disabled ], [], 'twice: nothing';
 bi()->prepare;
 
@@ -151,7 +167,7 @@ like join("\n", @{ bi()->check->{notes} }), qr/no table inet badips yet \(the da
 $st{table} = 1; is_deeply bi()->check->{notes}, [], 'table there: quiet';
 is_deeply bi(fcfg => { role => 'report' }, counts => sub { [ 0, 0 ] })->check->{notes}, [], 'report: no table expected';
 $st{test_rc} = 1; $st{test_out} = "rule nginx-probe (97-hearth-rules.conf): source '/x' must be an absolute path\n";
-like join("\n", @{ bi()->check->{problems} }), qr/bad_ips --test-config refuses the configuration: rule nginx-probe/, 'refused: a problem'; $st{test_rc} = 0; $st{test_out} = "role: block\n";
+like join("\n", @{ bi()->check->{problems} }), qr/bad_ips --test-config refuses the configuration: rule x: broken/, 'refused: a problem (the error line, not the summary)'; $st{test_rc} = 0; $st{test_out} = "role: block\n";
 spew_atomic("$d/badips.conf", "[global]\n"); like join("\n", @{ bi()->check->{problems} }), qr/badips\.conf exists: standalone mode would shadow the role/, 'main conf: a problem'; unlink "$d/badips.conf";
 is bi(counts => sub { [ 12, 3 ] })->status_text, 'block; shared list: 12 active bans (3 from here)', 'status';
 is bi(fcfg => { role => 'watch' }, counts => sub { [ 1, 0 ] })->status_text, 'watch (block, dry run); shared list: 1 active ban (0 from here)', 'watch status';
