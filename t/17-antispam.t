@@ -66,7 +66,7 @@ like $f->{'worker-controller.inc'}, qr/bind_socket = "127\.0\.0\.1:11334";\nsecu
 is $f->{'actions.conf'}, "reject = 15;\nadd_header = 6;\ngreylist = 4;\n", 'actions from the scores'; is $f->{'greylist.conf'}, "enabled = false;\n", 'greylist off';
 is $f->{'dkim_signing.conf'}, "enabled = false;   # opendkim signs (mail feature)\n", 'rspamd does not sign';
 like $f->{'classifier-bayes.conf'}, qr/backend = "redis";\nautolearn = true;/, 'bayes on redis';
-is $f->{'milter_headers.conf'}, "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\n", 'the headers rspamd adds (every routine a real one: 3.8 has no "x-spam")';
+is $f->{'milter_headers.conf'}, "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\nskip_local = false;\nskip_authenticated = true;\n", 'the headers rspamd adds (real routines only; on local-origin mail too, not on authenticated submissions)';
 is as(greylist => 1, autolearn => 0, spam_score => 8, reject_score => 20)->rspamd_files->{'actions.conf'}, "reject = 20;\nadd_header = 8;\ngreylist = 6;\n", 'scores from config';
 
 # ---- prepare: files, configtest, sieve, the mail feature re-rendered

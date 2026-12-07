@@ -116,7 +116,9 @@ sub rspamd_files ($self) {
         'worker-controller.inc' => "bind_socket = \"127.0.0.1:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n",
         'redis.conf'            => "servers = \"127.0.0.1:6379\";\n",
         'classifier-bayes.conf' => "backend = \"redis\";\nautolearn = $auto;\nnew_schema = true;\nexpire = 8640000;\n",
-        'milter_headers.conf'   => "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\n",
+        # headers on every scanned message, also from loopback and private addresses (a relay node
+        # of the fleet): the Junk rule needs X-Spam-Status wherever the mail came in
+        'milter_headers.conf'   => "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\nskip_local = false;\nskip_authenticated = true;\n",
         'dkim_signing.conf'     => "enabled = false;   # opendkim signs (mail feature)\n",
         'greylist.conf'         => "enabled = $grey;\n",
         'actions.conf'          => "reject = " . $self->reject_score . ";\nadd_header = " . $self->spam_score . ";\ngreylist = " . ($self->spam_score - 2) . ";\n",

@@ -8,7 +8,9 @@
 - Likely spam (score >= `spam_score`, default 6) is **marked** (`X-Spam-Status: Yes, score=...`,
   `X-Spamd-Result`, `X-Spam-Level`) and Dovecot **files it into Junk** on delivery (a Sieve rule that runs
   before any rule of the user's; the Junk folder is created and subscribed for everyone).
-- Everything else is delivered as usual, with the scan result in its headers.
+- Everything else is delivered as usual, with the scan result in its headers -- also when it came in from
+  a loopback or private address (another node of the fleet relaying), not when it was an authenticated
+  submission of your own.
 - **Redis** holds rspamd's statistics, greylisting and Bayes data. Bayes learns on its own from clear spam
   and clear ham (`autolearn`); `hearth antispam learn spam|ham < message` teaches it by hand.
 - DKIM signing stays with opendkim (mail feature); rspamd's own signer is off. Locally submitted mail
