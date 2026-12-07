@@ -226,7 +226,8 @@ sub cmd_alias ($self, $action = '', @args) {
         my $o = $self->getopts(\@args, 'forward-to=s');
         my ($address, $email) = @args;
         die $usage unless defined $address && defined $email && @args == 2;
-        die "usage: hearth account alias add: '$address' is not an email address\n" unless _email_ok($address);
+        # an address, or @domain: a catch-all -- Postfix looks the full address up first, then @domain
+        die "usage: hearth account alias add: '$address' is not an email address (or \@domain for a catch-all)\n" unless _email_ok($address) || $address =~ /^@[^\s@]+\.[^\s@]+$/;
         die "usage: hearth account alias add: --forward-to '$o->{'forward-to'}' is not an email address\n" if defined $o->{'forward-to'} && !_email_ok($o->{'forward-to'});
         my $a = $self->_find($email);
         die "identity: $address is an account, not free for an alias\n" if $self->store->find($address);

@@ -182,6 +182,10 @@ is $rc, 0, 'alias added' or diag $err; like $out, qr/alias sales\@example\.test 
 is $rc, 1, 'duplicate alias refused (case-insensitively)'; like $err, qr/already an alias/, 'says so';
 ($rc, $out, $err) = run('account', 'alias', 'add', 'ann@example.test', 'ann@example.test');
 is $rc, 1, 'an account address cannot be an alias'; like $err, qr/is an account/, 'says so';
+($rc, $out, $err) = run('account', 'alias', 'add', '@example.test', 'ann@example.test');
+is $rc, 0, 'a catch-all alias (@domain) is allowed' or diag $err; like $out, qr/alias \@example\.test -> ann\@example\.test added/, 'catch-all added';
+($rc, $out, $err) = run('account', 'alias', 'add', '@', 'ann@example.test'); is $rc, 2, 'a bare @ is not';
+run('account', 'alias', 'remove', '@example.test');
 ($rc, $out, $err) = run('account', 'alias', 'add', 'out@example.test', 'ann@example.test', '--forward-to', 'ann@elsewhere.test');
 is $rc, 0, 'forwarding alias'; like $out, qr/forwarding to ann\@elsewhere\.test/, 'forward reported';
 ($rc, $out, $err) = run('account', 'alias', 'add', 'x@example.test', 'ann@example.test', '--forward-to', 'nope');
