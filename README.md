@@ -69,6 +69,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **DNS:** `hearth enable dns` serves `base_domain` with PowerDNS on the suite's database; the records are
   derived from the nameservers, this node's address, the web sites and the config, and rewritten on apply
   (`docs/dns.md`).
+- **Mail:** `hearth enable mail` runs Postfix and Dovecot for `base_domain`; every account is a mailbox (Dovecot
+  checks the account password), with LMTP delivery, submission over TLS, a self-signed certificate until the
+  real one, and MX/SPF published by the dns feature (`docs/mail.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

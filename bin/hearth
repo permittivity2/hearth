@@ -213,6 +213,23 @@ every global IPv4, never the loopback). Needs db.
 
 Full reference: F</usr/share/doc/hearthd/dns.md>.
 
+=head2 mail
+
+Postfix and Dovecot for base_domain, generated from the config and the
+identity schema: every active account is a mailbox and signs in with its
+account password (Dovecot's SQL passdb against identity.credentials), mail is
+looked up in identity.accounts and delivered over LMTP to maildirs under
+F</var/mail/vhosts>. Inbound on 25, submission on 587 (TLS, then AUTH), IMAP
+on 143/993, a self-signed certificate until the certificates feature. With
+the dns feature, MX, SPF and the mail host's A record are published. Needs
+identity.
+
+  hearth mail status
+  hearth mail test <email>
+  hearth mail queue
+
+Full reference: F</usr/share/doc/hearthd/mail.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.

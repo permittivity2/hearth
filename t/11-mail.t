@@ -1,0 +1,154 @@
+# The mail feature: rendered dovecot/postfix configuration, the postconf plan,
+# prepare with fakes (vmail, role, self-signed cert, files), reload decisions,
+# the DNS records it publishes, status and the test verb -- no daemons here.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Mail;
+use Hearth::DNS;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state secrets tls postfix dovecot dovecot/conf.d spool spool/private vhosts);
+chmod 0700, "$d/secrets";
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(mail dns identity db);
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+spew_atomic("$d/dovecot/conf.d/10-auth.conf", "auth_mechanisms = plain\n!include auth-system.conf.ext\n");
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_POSTFIX_DIR} = "$d/postfix"; $ENV{HEARTH_DOVECOT_DIR} = "$d/dovecot"; $ENV{HEARTH_POSTFIX_QUEUE} = "$d/spool";
+
+my (@cmds, %pc, %active);
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
+    my $j = "@cmd";
+    if ($cmd[0] eq 'postconf') {
+        if ($cmd[1] eq '-h') { return exists $pc{ $cmd[2] } ? (0, "$pc{$cmd[2]}\n", '') : (1, '', "postconf: warning: $cmd[2]: unknown parameter") }
+        if ($cmd[1] eq '-e') { for (@cmd[2 .. $#cmd]) { my ($k, $v) = /^(\S+) = (.*)$/s; $pc{$k} = $v } return (0, '', '') }
+        if ($cmd[1] eq '-M') { return $pc{_sub} ? (0, "submission inet n - y - - smtpd\n", '') : (1, '', '') if $cmd[2] eq 'submission/inet'; $pc{_sub} = 1; return (0, '', '') }
+        if ($cmd[1] eq '-P') { if (@cmd == 3 && $cmd[2] !~ /=/) { my ($k) = $cmd[2] =~ m{/([^/]+)$}; return exists $pc{"sub.$k"} ? (0, "submission/inet/$k = $pc{\"sub.$k\"}\n", '') : (1, '', '') } for (@cmd[2 .. $#cmd]) { my ($k, $v) = m{^submission/inet/([^=]+)=(.*)$}s; $pc{"sub.$k"} = $v } return (0, '', '') }
+        if ($cmd[1] eq '-MX') { delete $pc{_sub}; return (0, '', '') }
+    }
+    if ($cmd[0] eq 'openssl') { my ($k) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-keyout' } 0 .. $#cmd; my ($c) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd; spew_atomic($k, "KEY\n"); spew_atomic($c, "CERT\n"); return (0, '', '') }
+    if ($cmd[0] eq 'doveconf') { return (0, 'ok', '') }
+    if ($j =~ /is-active -- (\S+)/) { return ($active{$1} ? 0 : 3, '', '') }
+    if ($cmd[0] eq 'postqueue') { return (0, "Mail queue is empty\n", '') }
+    if ($cmd[0] eq 'sendmail') { return (0, '', '') }
+    return (0, '', '');
+};
+{
+    package FakeDBModule;
+    sub new { bless { roles => {}, sql => [], port => 5432 }, shift }
+    sub local_port ($self) { return $self->{port} }
+    sub role_exists ($self, $r) { return $self->{roles}{$r} ? 1 : 0 }
+    sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{mail} = 1 if $sql =~ /CREATE ROLE mail/; '' }
+    sub superuser_value ($self, @) { '' }
+}
+my $fakedb = FakeDBModule->new;
+my %banner;
+require Hearth::CLI;
+sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
+sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, db => $fakedb, probe => sub ($port) { $banner{$port} }) }
+
+# ---- config views + checks
+my $m = mail();
+is $m->mail_host, 'mail.home.test', 'mail host under base_domain'; is mail(hostname => 'mx.other.example')->mail_host, 'mx.other.example', 'a dotted hostname is used as is';
+is_deeply [ mail(domains => ['other.example', 'home.test'])->domains ], [ 'home.test', 'other.example' ], 'domains: base_domain first, no duplicates';
+ok $m->submission, 'submission on by default'; ok !mail(submission => 0)->submission, 'can be turned off';
+is_deeply mail()->check->{problems}, [], 'good config';
+like join("\n", @{ mail(hostname => 'bad host', domains => ['-x'], mailbox_root => 'rel')->check->{problems} }), qr/hostname 'bad host.home.test'.*domain '-x'.*mailbox_root must be/s, 'problems found';
+
+# ---- DNS records it publishes
+my @dr = mail(domains => ['other.example'])->dns_records;
+is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ { zone => 'home.test', name => '@', type => 'MX', content => '10 mail.home.test' }, { zone => 'other.example', name => '@', type => 'MX', content => '10 mail.home.test' } ], 'MX for every mail domain';
+is_deeply [ map { $_->{content} } grep { $_->{type} eq 'TXT' } @dr ], [ '"v=spf1 mx -all"', '"v=spf1 mx -all"' ], 'SPF for every mail domain';
+is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ { zone => 'home.test', name => 'mail.home.test', type => 'A', content => undef } ], 'the mail host\'s A, at public_ip (undef)';
+# ...and the dns feature picks them up
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+{
+    no warnings 'redefine';
+    my $orig = \&Hearth::CLI::module;
+    *Hearth::CLI::module = sub ($self, $name) { my $mm = $orig->($self, $name); if ($mm->isa('Hearth::Mail')) { $mm->{runner} = $runner; $mm->{db} = $fakedb; $mm->{probe} = sub ($p) { $banner{$p} } } $mm };
+}
+my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+my $dns = Hearth::DNS->new(cli => cli($cfg), name => 'dns', config => $cfg, fcfg => { enabled => 1, public_ip => '203.0.113.5', listen => ['10.0.0.5'] }, runner => $runner, db => $fakedb);
+my $want = $dns->desired;
+my %byk = map { ("$_->{name} $_->{type}" => $_) } @{ $want->{'home.test'} };
+is $byk{'home.test MX'}{content}, '10 mail.home.test', 'dns: MX from the mail module'; is $byk{'mail.home.test A'}{content}, '203.0.113.5', 'dns: the mail host at public_ip'; is $byk{'home.test TXT'}{content}, '"v=spf1 mx -all"', 'dns: SPF';
+
+# ---- rendered files
+my $dc = mail()->dovecot_conf('pw-123');
+like $dc, qr/^sql_driver = pgsql$/m, 'dovecot: pgsql'; like $dc, qr/^pgsql 127\.0\.0\.1 \{\n  parameters \{\n    port = 5432\n    dbname = hearth\n    user = mail\n    password = pw-123\n/m, 'dovecot: connection block';
+like $dc, qr/default_password_scheme = SHA512-CRYPT/, 'dovecot: our hash scheme'; like $dc, qr/FROM identity\.accounts a JOIN identity\.credentials c ON c\.account_id = a\.account_id AND c\.kind = 'password' WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'dovecot: passdb query against identity';
+like $dc, qr{'\Q$d\E/vhosts/' \|\| split_part\(lower\(email\), '\@', 2\)}, 'dovecot: userdb home under the mailbox root'; like $dc, qr{unix_listener \Q$d\E/spool/private/dovecot-lmtp \{}, 'dovecot: lmtp on the postfix socket';
+like $dc, qr{ssl_server_cert_file = \Q$d\E/tls/mail\.crt}, 'dovecot: our certificate';
+my $cf = mail()->pgsql_cf('pw-123', Hearth::Mail::mailbox_query());
+like $cf, qr/^hosts = 127\.0\.0\.1:5432\nuser = mail\npassword = pw-123\ndbname = hearth\nquery = SELECT 1 FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/m, 'postfix pgsql map';
+my $set = mail(domains => ['other.example'])->postfix_settings;
+is $set->{virtual_mailbox_domains}, 'home.test, other.example', 'postfix: mail domains'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
+is $set->{smtpd_sasl_auth_enable}, 'no', 'postfix: no AUTH on 25'; like $set->{smtpd_relay_restrictions}, qr/reject_unauth_destination/, 'postfix: no open relay';
+
+# ---- prepare with fakes
+@cmds = (); %pc = (inet_interfaces => 'loopback-only', myhostname => 'ct', mydestination => '$myhostname, localhost');
+my $pm = mail();
+my @ch = $pm->prepare;
+SKIP: { skip 'a vmail user exists here', 1 if getpwnam('vmail'); like "@ch", qr/created group vmail.*created user vmail/, 'vmail account' }
+like "@ch", qr/created \Q$d\E\/vhosts/, 'mailbox root created' if 0;   # exists already in this test tree
+like "@ch", qr/wrote .*mail\.password/, 'mail role password'; like "@ch", qr/created database role mail/, 'role created';
+my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
+like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';
+like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;/, 'column-scoped grants';
+is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
+like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
+my ($ossl) = grep { $_->{argv}[0] eq 'openssl' } @cmds; like "@{ $ossl->{argv} }", qr/-subj \/CN=mail\.home\.test .*subjectAltName=DNS:mail\.home\.test,DNS:imap\.home\.test,DNS:smtp\.home\.test/, 'cert names';
+like "@ch", qr/wrote .*90-hearth\.conf/, 'dovecot conf written'; is((stat "$d/dovecot/conf.d/90-hearth.conf")[2] & 0777, 0640, 'dovecot conf 0640');
+like "@ch", qr/turned off dovecot's system-user login/, 'auth-system include commented'; like slurp("$d/dovecot/conf.d/10-auth.conf"), qr/^#!include auth-system\.conf\.ext/m, 'commented in place';
+ok((grep { "@{ $_->{argv} }" eq 'doveconf -n' } @cmds), 'doveconf -n checked the result');
+like "@ch", qr/wrote .*hearth-mailbox\.cf/, 'postfix map written'; is((stat "$d/postfix/hearth-mailbox.cf")[2] & 0777, 0640, 'map 0640');
+like "@ch", qr/postfix: set .*inet_interfaces.*myhostname.*virtual_mailbox_maps/, 'postconf plan lists changed settings';
+is $pc{inet_interfaces}, 'all', 'setting applied'; is $pc{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'lmtp applied';
+like "@ch", qr/postfix: submission service on 587/, 'submission added'; ok $pc{_sub}, 'master.cf service'; is $pc{'sub.smtpd_tls_security_level'}, 'encrypt', 'submission requires TLS';
+ok $pm->{dovecot_changed} && $pm->{postfix_changed}, 'both daemons need a reload';
+my @again = grep { !/created (group|user) vmail/ } mail()->prepare;
+is_deeply \@again, [], 'second prepare: nothing' or diag explain \@again;
+my @off = mail(submission => 0)->prepare;
+like "@off", qr/submission service removed/, 'submission can be removed'; ok !$pc{_sub}, 'master.cf service gone';
+
+# ---- reconcile reloads only what changed and runs
+%active = ('dovecot.service' => 1, 'postfix.service' => 1); @cmds = ();
+my $rm = mail(); $rm->{dovecot_changed} = 1;
+like join(' ', $rm->reconcile), qr/restarted dovecot/, 'dovecot restarted'; unlike join(' ', @{ $_ }{argv}), qr/reload -- postfix/, 'postfix not touched' for @cmds;
+%active = ('dovecot.service' => 0, 'postfix.service' => 1);
+my $rm2 = mail(); $rm2->{dovecot_changed} = 1; $rm2->{postfix_changed} = 1;
+is_deeply [ $rm2->reconcile ], ['reloaded postfix'], 'only running daemons are reloaded';
+
+# ---- status + test
+%banner = (25 => '220 mail.home.test ESMTP Postfix', 143 => '* OK [CAPABILITY IMAP4rev2] Dovecot ready.');
+mkdir "$d/vhosts/home.test"; mkdir "$d/vhosts/home.test/ann"; mkdir "$d/vhosts/home.test/bob";
+is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 'status text';
+%banner = (25 => '220 x', 143 => undef);
+is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap NOT answering, 2 mailboxes', 'imap down shows';
+%banner = (25 => '220 mail.home.test ESMTP Postfix', 587 => '220 mail.home.test ESMTP Postfix', 143 => '* OK Dovecot ready.', 993 => "\x16\x03");
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
+sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
+my ($rc, $out, $err) = run('mail', 'status');
+is $rc, 0, 'status ok' or diag $err; like $out, qr/^mail for home\.test at mail\.home\.test\n  smtp 25:        220 mail\.home\.test ESMTP Postfix\n  submission 587: 220/m, 'status text'; like $out, qr/mailboxes:      2 under/, 'mailbox count'; like $out, qr/queue:          0 messages/, 'queue parsed';
+mkdir "$d/vhosts/home.test/ann/new";
+{   # the test verb: sendmail gets the message on stdin; a file appears
+    no warnings 'redefine';
+    local *Hearth::Mail::_ls = sub ($dir) { opendir my $dh, $dir or return (); my @f = grep { !/^\./ } readdir $dh; closedir $dh; if (!@f && $dir =~ m{/ann/new$}) { my ($s) = grep { $_->{argv}[0] eq 'sendmail' } @cmds; if ($s) { my ($st) = $s->{stdin} =~ /Subject: (\S+)/; spew_atomic("$dir/1.msg", "Subject: $st\n"); return ('1.msg') } } return @f };
+    @cmds = ();
+    ($rc, $out, $err) = run('mail', 'test', 'ann@home.test');
+    is $rc, 0, 'test delivered' or diag $err; like $out, qr/delivered to \Q$d\E\/vhosts\/home\.test\/ann\/new\/1\.msg/, 'names the file';
+    my ($s) = grep { $_->{argv}[0] eq 'sendmail' } @cmds; like $s->{stdin}, qr/^To: ann\@home\.test$/m, 'sent to the account';
+}
+($rc, $out, $err) = run('mail', 'test', 'ann@elsewhere.test');
+is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'says so';
+
+done_testing;

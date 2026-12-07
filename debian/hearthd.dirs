@@ -1,4 +1,3 @@
 etc/hearth/config.d
-etc/hearth/secrets
 var/lib/hearth
 usr/share/hearth/schema

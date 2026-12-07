@@ -1,0 +1,413 @@
+package Hearth::Mail;
+use v5.36;
+use parent 'Hearth::Module';
+use File::Path qw(make_path);
+use IO::Socket::INET;
+use IO::Select;
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
+use Hearth::DB::Client;
+
+# Feature module `mail`: Postfix + Dovecot for base_domain, generated from the
+# config and the identity schema -- every active account is a mailbox, its
+# password is the account password (Dovecot checks identity.credentials, our
+# SHA512-CRYPT hashes), mail lands in /var/mail/vhosts/<domain>/<user>.
+#
+#   features:
+#     mail:
+#       enabled: true
+#       hostname: mail                 # the MX host under base_domain (mail.<base_domain>)
+#       domains: [other.example]       # more mail domains (accounts with those emails)
+#       mailbox_root: /var/mail/vhosts
+#       submission: true               # port 587 (TLS required, then AUTH); default true
+#
+# TLS: a self-signed certificate for mail.<base_domain> is made on enable so
+# STARTTLS/IMAPS work from day one; the certificates feature will replace it.
+# The DNS feature publishes MX, A and SPF for the mail domains (dns_records).
+#
+# Postfix:  inbound 25 (STARTTLS may), submission 587 (TLS, SASL via Dovecot),
+#           virtual mailboxes looked up in identity.accounts (pgsql), LMTP to Dovecot.
+# Dovecot:  IMAP 143 (STARTTLS) / 993, LMTP on a postfix socket, SQL passdb/userdb
+#           against identity, maildir under mailbox_root.
+
+sub secrets_dir   { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
+sub password_file { return secrets_dir() . '/mail.password' }
+sub tls_dir       ($self) { return $self->{tls_dir} // $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' }
+sub postfix_dir   ($self) { return $self->{postfix_dir} // $ENV{HEARTH_POSTFIX_DIR} // '/etc/postfix' }
+sub dovecot_dir   ($self) { return $self->{dovecot_dir} // $ENV{HEARTH_DOVECOT_DIR} // '/etc/dovecot' }
+sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX_QUEUE} // '/var/spool/postfix' }
+sub runner        ($self) { return $self->{runner} // \&run_cmd }
+
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe) }
+
+sub verbs ($self) {
+    return (
+        { name => 'status', summary => 'are postfix and dovecot answering, how many mailboxes exist, what is queued', code => 'cmd_status', root => 1 },
+        { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
+        { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1 },
+    );
+}
+
+# ---- the config ----------------------------------------------------------------
+
+sub base_domain ($self) { return lc $self->config->load->{base_domain} }
+sub mail_host ($self) { my $h = lc($self->fcfg->{hostname} // 'mail'); return $h =~ /\./ ? $h : "$h." . $self->base_domain }
+sub domains ($self) {
+    my $d = $self->fcfg->{domains} // [];
+    my %seen;
+    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)));
+}
+sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhosts' }
+sub submission ($self) { return !exists $self->fcfg->{submission} || bool($self->fcfg->{submission}) }
+
+sub check ($self) {
+    my (@problems, @notes);
+    push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
+    push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
+    push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
+    my $cfg = eval { $self->config->load };
+    push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it' if -f $self->tls_dir . '/mail.crt' && !-f $self->tls_dir . '/mail.crt.issued';
+    return { problems => \@problems, notes => \@notes };
+}
+
+# what the dns feature publishes for us: MX + A for the mail host, SPF for every domain
+sub dns_records ($self) {
+    my $mx = $self->mail_host;
+    my @r;
+    for my $zone ($self->domains) {
+        push @r, { zone => $zone, name => '@', type => 'MX', content => "10 $mx" };
+        push @r, { zone => $zone, name => '@', type => 'TXT', content => '"v=spf1 mx -all"' };
+    }
+    push @r, { zone => $self->base_domain, name => $mx, type => 'A', content => undef } if _under($mx, $self->base_domain);   # content undef = public_ip
+    return @r;
+}
+sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
+
+# ---- rendered files --------------------------------------------------------------
+
+sub pgsql_cf ($self, $pw, $query) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    return "# Managed by hearth (mail feature) -- do not edit.\nhosts = $s->{host}:$s->{port}\nuser = mail\npassword = $pw\ndbname = $s->{name}\nquery = $query\n";
+}
+sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
+
+sub dovecot_conf ($self, $pw) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    my $root = $self->mailbox_root;
+    my $tls = $self->tls_dir;
+    my $queue = $self->postfix_queue;
+    return <<"EOT";
+# Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
+# Accounts are the mailboxes: passwords and users come from the identity schema.
+sql_driver = pgsql
+pgsql $s->{host} {
+  parameters {
+    port = $s->{port}
+    dbname = $s->{name}
+    user = mail
+    password = $pw
+  }
+}
+passdb sql {
+  default_password_scheme = SHA512-CRYPT
+  query = SELECT lower(a.email) AS user, c.secret_hash AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'
+  result_success = return-ok
+  result_failure = return-fail
+}
+userdb sql {
+  query = SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(email), '\@', 2) || '/' || split_part(lower(email), '\@', 1) AS home FROM identity.accounts WHERE lower(email) = lower('%{user}') AND status = 'active'
+}
+mail_driver = maildir
+mail_path = $root/%{user|domain}/%{user|username}
+mail_inbox_path = $root/%{user|domain}/%{user|username}
+mail_uid = vmail
+mail_gid = vmail
+first_valid_uid = 100
+ssl = yes
+ssl_server_cert_file = $tls/mail.crt
+ssl_server_key_file = $tls/mail.key
+auth_mechanisms = plain login
+service lmtp {
+  unix_listener $queue/private/dovecot-lmtp {
+    mode = 0600
+    user = postfix
+    group = postfix
+  }
+}
+service auth {
+  unix_listener $queue/private/auth {
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
+service imap-login {
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+  }
+}
+EOT
+}
+
+# main.cf settings, in postconf's key = value form
+sub postfix_settings ($self) {
+    my $bd = $self->base_domain;
+    my $tls = $self->tls_dir;
+    my %s = (
+        myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
+        inet_interfaces => 'all', inet_protocols => 'all',
+        mydestination => '', local_recipient_maps => '', mynetworks => '127.0.0.0/8 [::1]/128',
+        virtual_mailbox_domains => join(', ', $self->domains),
+        virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',
+        virtual_transport => 'lmtp:unix:private/dovecot-lmtp',
+        smtpd_sasl_type => 'dovecot', smtpd_sasl_path => 'private/auth', smtpd_sasl_auth_enable => 'no',
+        smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
+        smtpd_tls_cert_file => "$tls/mail.crt", smtpd_tls_key_file => "$tls/mail.key",
+        smtpd_tls_security_level => 'may', smtp_tls_security_level => 'may',
+        smtpd_tls_protocols => '>=TLSv1.2', smtpd_tls_mandatory_protocols => '>=TLSv1.2',
+        smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
+        smtpd_relay_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
+        smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
+        message_size_limit => '52428800',
+    );
+    return \%s;
+}
+
+# master.cf: the submission service, as postconf -M/-P see it
+sub submission_params {
+    return (
+        syslog_name => 'postfix/submission', smtpd_tls_security_level => 'encrypt', smtpd_sasl_auth_enable => 'yes',
+        smtpd_tls_auth_only => 'yes', smtpd_reject_unlisted_recipient => 'no',
+        smtpd_relay_restrictions => 'permit_sasl_authenticated,reject', smtpd_recipient_restrictions => 'permit_sasl_authenticated,reject',
+    );
+}
+
+# ---- prepare: users, role, TLS, files -----------------------------------------------
+
+sub db_module ($self) { return $self->{db} // $self->cli->module('db') }
+
+sub prepare ($self) {
+    my @changed;
+    my $cfg = $self->config->load;
+    die "mail: no database configured yet (hearth enable db provisions one)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    # the mailbox owner
+    unless (getgrnam('vmail')) { $self->_run('groupadd', '--system', 'vmail') unless $self->dry_run; push @changed, 'created group vmail' }
+    unless (getpwnam('vmail')) {
+        $self->_run('useradd', '--system', '--gid', 'vmail', '--home-dir', $self->mailbox_root, '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'Hearth mailboxes', 'vmail') unless $self->dry_run;
+        push @changed, 'created user vmail';
+    }
+    my $root = $self->mailbox_root;
+    unless (-d $root) {
+        unless ($self->dry_run) { make_path($root); my ($u, $g) = ((getpwnam('vmail'))[2], (getgrnam('vmail'))[2]); chown $u, $g, $root if defined $u && $> == 0; chmod 0770, $root }
+        push @changed, "created $root";
+    }
+    # the mail role: reads accounts and credentials, nothing else
+    my $pwf = password_file();
+    my ($pw, $new_pw);
+    if (-f $pwf) { $pw = read_secret($pwf) } else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
+    my $db = $self->db_module;
+    if (defined $db->local_port) {
+        my $s = Hearth::DB::Client::settings($cfg);
+        if (!$db->role_exists('mail')) {
+            $db->superuser_sql("CREATE ROLE mail LOGIN PASSWORD '$pw';\n") unless $self->dry_run;
+            push @changed, 'created database role mail';
+        }
+        elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
+        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\n", $s->{name}) unless $self->dry_run;
+    }
+    else { push @changed, 'remote database: the mail role (SELECT on identity.accounts and identity.credentials) must exist already' }
+    # a certificate from day one (self-signed until the certificates feature)
+    my $tls = $self->tls_dir;
+    if (!-f "$tls/mail.crt" || !-f "$tls/mail.key") {
+        unless ($self->dry_run) {
+            make_path($tls);
+            my $host = $self->mail_host;
+            $self->_run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650', '-subj', "/CN=$host",
+                        '-addext', "subjectAltName=DNS:$host,DNS:imap." . $self->base_domain . ",DNS:smtp." . $self->base_domain,
+                        '-keyout', "$tls/mail.key", '-out', "$tls/mail.crt");
+            chmod 0600, "$tls/mail.key"; chmod 0644, "$tls/mail.crt";
+        }
+        push @changed, "made a self-signed certificate for " . $self->mail_host . " ($tls/mail.crt)";
+    }
+    # dovecot
+    my $dconf = $self->dovecot_dir . '/conf.d/90-hearth.conf';
+    if ($self->_write_if_changed($dconf, $self->dovecot_conf($pw), 0640, 'dovecot')) { push @changed, "wrote $dconf"; $self->{dovecot_changed} = 1 }
+    my $auth = $self->dovecot_dir . '/conf.d/10-auth.conf';
+    if (-f $auth && slurp($auth) =~ /^!include auth-system\.conf\.ext/m) {
+        unless ($self->dry_run) { my $t = slurp($auth); $t =~ s/^!include auth-system\.conf\.ext/#!include auth-system.conf.ext   # hearth: accounts come from the identity schema, not the system/m; spew_atomic($auth, $t) }
+        push @changed, 'turned off dovecot\'s system-user login';
+        $self->{dovecot_changed} = 1;
+    }
+    if ($self->{dovecot_changed} && !$self->dry_run) {
+        my ($rc, $out, $err) = $self->runner->('doveconf', '-n');
+        die "dovecot rejects the configuration: " . errmsg($err || $out) . "\n" if $rc != 0;
+    }
+    # postfix
+    my $mcf = $self->postfix_dir . '/hearth-mailbox.cf';
+    if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
+    my $set = $self->postfix_settings;
+    my @diff;
+    for my $k (sort keys %$set) {
+        my ($rc, $out) = $self->runner->('postconf', '-h', $k);
+        my $cur = $rc == 0 ? ($out =~ s/\s+$//r) : undef;
+        push @diff, $k if !defined $cur || $cur ne $set->{$k};
+    }
+    if (@diff) {
+        $self->_run('postconf', '-e', map { "$_ = $set->{$_}" } @diff) unless $self->dry_run;
+        push @changed, 'postfix: set ' . join(', ', @diff);
+        $self->{postfix_changed} = 1;
+    }
+    my ($mrc, $mout) = $self->runner->('postconf', '-M', 'submission/inet');
+    my $have_sub = $mrc == 0 && $mout =~ /^submission\s/m;
+    if ($self->submission) {
+        my %p = submission_params();
+        my @need;
+        push @need, 'service' unless $have_sub;
+        for my $k (sort keys %p) {
+            my ($prc, $pout) = $have_sub ? $self->runner->('postconf', '-P', "submission/inet/$k") : (1, '');
+            push @need, $k if $prc != 0 || ($pout =~ /=\s*(.*)$/ ? $1 ne $p{$k} : 1);
+        }
+        if (@need) {
+            unless ($self->dry_run) {
+                $self->_run('postconf', '-M', 'submission/inet=submission inet n - y - - smtpd') unless $have_sub;
+                $self->_run('postconf', '-P', map { "submission/inet/$_=$p{$_}" } sort keys %p);
+            }
+            push @changed, 'postfix: submission service on 587 (TLS, then AUTH)';
+            $self->{postfix_changed} = 1;
+        }
+    }
+    elsif ($have_sub) {
+        $self->_run('postconf', '-MX', 'submission/inet') unless $self->dry_run;
+        push @changed, 'postfix: submission service removed';
+        $self->{postfix_changed} = 1;
+    }
+    return @changed;
+}
+
+sub _write_if_changed ($self, $path, $text, $mode, $group) {
+    return 0 if -f $path && slurp($path) eq $text;
+    unless ($self->dry_run) {
+        make_path((split m{/(?=[^/]+$)}, $path)[0]);
+        spew_atomic($path, $text, $mode);
+        my $gid = (getgrnam($group))[2];
+        chown 0, $gid, $path if defined $gid && $> == 0;
+    }
+    return 1;
+}
+
+# ---- reconcile: reload what changed, then make sure both answer -----------------------------
+
+sub reconcile ($self) {
+    my @changed;
+    unless ($self->dry_run) {
+        if ($self->{dovecot_changed} && $self->_active('dovecot.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'dovecot.service'); push @changed, 'restarted dovecot' }
+        if ($self->{postfix_changed} && $self->_active('postfix.service')) { $self->_run('systemctl', '--no-ask-password', 'reload', '--', 'postfix.service'); push @changed, 'reloaded postfix' }
+    }
+    return @changed;
+}
+
+sub _active ($self, $unit) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $unit); return $rc == 0 }
+
+# a banner from a TCP port: "220 ..." for SMTP, "* OK" for IMAP
+sub banner ($self, $port) {
+    return $self->{probe}->($port) if $self->{probe};
+    my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 3) or return undef;
+    IO::Select->new($sock)->can_read(3) or return undef;
+    $sock->recv(my $buf, 512);
+    close $sock;
+    return $buf =~ s/\s+$//r;
+}
+
+sub mailbox_count ($self) {
+    my $root = $self->mailbox_root;
+    my $n = 0;
+    opendir my $dh, $root or return 0;
+    for my $dom (grep { !/^\./ && -d "$root/$_" } readdir $dh) {
+        opendir my $uh, "$root/$dom" or next;
+        $n += grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh;
+        closedir $uh;
+    }
+    closedir $dh;
+    return $n;
+}
+
+sub status_text ($self) {
+    my $smtp = $self->banner(25);
+    my $imap = $self->banner(143);
+    my @p;
+    push @p, defined $smtp && $smtp =~ /^220/ ? 'smtp' : 'smtp NOT answering';
+    push @p, defined $imap && $imap =~ /^\* OK/ ? 'imap' : 'imap NOT answering';
+    my $n = $self->mailbox_count;
+    return join(', ', @p) . ", $n mailbox" . ($n == 1 ? '' : 'es');
+}
+
+# ---- verbs ---------------------------------------------------------------------------
+
+sub cmd_status ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth mail status [--json]\n" if @args;
+    my %b = map { $_ => $self->banner($_) } (25, 587, 143, 993);
+    my ($qrc, $qout) = $self->runner->('postqueue', '-p');
+    my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
+    my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued,
+                 smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $self->tls_dir . '/mail.crt' ? $self->tls_dir . '/mail.crt' : undef) };
+    if ($self->opt('json')) { $self->json($data); return 0 }
+    $self->say("mail for " . join(', ', $self->domains) . " at " . $self->mail_host,
+        '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
+        '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
+        "  mailboxes:      " . $self->mailbox_count . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
+        '  tls:            ' . (-f $self->tls_dir . '/mail.crt' ? $self->tls_dir . '/mail.crt (self-signed until the certificates feature)' : 'none'));
+    return (defined $b{25} && defined $b{143}) ? 0 : 1;
+}
+
+sub cmd_queue ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth mail queue\n" if @args;
+    my ($rc, $out, $err) = $self->runner->('postqueue', '-p');
+    $self->say(errmsg($out || $err) || 'Mail queue is empty');
+    return $rc == 0 ? 0 : 1;
+}
+
+# deliver a message to an account on this machine and watch for it
+sub cmd_test ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth mail test <email>\n" if !defined $email || @args;
+    die "mail: '$email' is not an email address\n" unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    my ($user, $domain) = map { lc } split /@/, $email;
+    die "mail: $domain is not a mail domain here (" . join(', ', $self->domains) . ")\n" unless grep { $_ eq $domain } $self->domains;
+    my $dir = $self->mailbox_root . "/$domain/$user/new";
+    my %before = -d $dir ? map { $_ => 1 } _ls($dir) : ();
+    my $stamp = "hearth-mail-test-" . time . "-$$";
+    my $msg = "From: hearth\@$domain\nTo: $email\nSubject: $stamp\n\nThis is hearth mail test $stamp.\n";
+    if ($self->dry_run) { $self->say("mail: would send a test message to $email"); return 0 }
+    my ($rc, $out, $err) = $self->runner->('sendmail', '-t', '-oi', { stdin => $msg });
+    die "mail: sendmail failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    for (1 .. 50) {
+        my @new = grep { !$before{$_} } (-d $dir ? _ls($dir) : ());
+        for my $f (@new) {
+            if (slurp("$dir/$f") =~ /\Q$stamp\E/) { $self->say("mail: delivered to $dir/$f"); return 0 }
+        }
+        select(undef, undef, undef, 0.2);
+    }
+    die "mail: the test message to $email did not arrive in $dir within 10 s (hearth mail queue, journalctl -u postfix -u dovecot)\n";
+}
+sub _ls ($dir) { opendir my $dh, $dir or return (); my @f = grep { !/^\./ } readdir $dh; closedir $dh; return @f }
+
+sub _run ($self, @cmd) {
+    my ($rc, $out, $err) = $self->runner->(@cmd);
+    die "$cmd[0] failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return 1;
+}
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+1;

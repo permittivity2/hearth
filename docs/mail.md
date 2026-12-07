@@ -1,0 +1,48 @@
+# mail -- Postfix and Dovecot for base_domain, with your accounts as mailboxes
+
+`hearth enable mail` (needs `identity`) installs Postfix and Dovecot and generates their configuration
+from `base_domain` and the identity schema. **Every active account is a mailbox**: Dovecot checks the
+account's password in `identity.credentials` (SHA512-CRYPT, the hash `hearth account` stores), Postfix
+accepts mail for any active account's address, and mail lands in `/var/mail/vhosts/<domain>/<user>`.
+
+```yaml
+features:
+  mail:
+    enabled: true
+    hostname: mail                 # the MX host under base_domain (mail.<base_domain>)
+    domains: [other.example]       # more mail domains (accounts with those emails are mailboxes too)
+    mailbox_root: /var/mail/vhosts
+    submission: true               # port 587: TLS required, then AUTH with the account password
+```
+
+What runs:
+
+- **Postfix**: port 25 inbound (STARTTLS offered, no AUTH), port 587 submission (TLS required, SASL
+  through Dovecot, only for accounts), virtual mailboxes looked up in `identity.accounts` through
+  `postfix-pgsql`, delivery to Dovecot over LMTP (a socket), no relay for strangers.
+- **Dovecot**: IMAP on 143 (STARTTLS) and 993, LMTP for Postfix, SQL passdb/userdb against the identity
+  schema with a read-only `mail` database role (SELECT on a few columns of `identity.accounts` and
+  `identity.credentials`), maildir storage owned by `vmail`.
+- **TLS from day one**: a self-signed certificate for `mail.<base_domain>` is made on enable
+  (`/etc/hearth/tls/mail.crt`); the certificates feature will replace it with a real one. Until then
+  clients must accept the self-signed certificate.
+- **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>` and an SPF
+  record (`v=spf1 mx -all`), and `mail.<base_domain>` an A record at `public_ip`.
+
+Hearth owns `/etc/dovecot/conf.d/90-hearth.conf`, `/etc/postfix/hearth-mailbox.cf`, the main.cf
+settings it lists (applied with `postconf -e`, only the ones that differ) and the submission service
+in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
+so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
+
+## Verbs
+
+```
+sudo hearth mail status          are smtp/submission/imap/imaps answering, mailboxes, queue, tls
+sudo hearth mail test <email>    send a message to an account here and watch it land in the mailbox
+sudo hearth mail queue           postqueue -p
+```
+
+## Not yet
+
+DKIM signing and DMARC, aliases and forwarding, quotas, spam filtering, the real certificate. The
+fleet's current mail stack has all of these; they come to Hearth one at a time.

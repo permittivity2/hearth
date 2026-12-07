@@ -116,6 +116,23 @@ sub desired ($self) {
         }
         $z{$zone} = \@r;
     }
+    # records other enabled modules publish (mail: MX, SPF, the mail host's A);
+    # content undef means "this node's public_ip"
+    if (my $cli = $self->cli) {
+        for my $n (grep { $_ ne 'dns' } $cli->features->names) {
+            my $m = eval { $cli->features->get($n) } or next;
+            next unless $m->{module} && $cli->config->is_enabled($n);
+            my $mod = eval { $cli->module($n) } or next;
+            next unless $mod->can('dns_records');
+            for my $e ($mod->dns_records) {
+                my $zone = lc($e->{zone} // $bd);
+                next unless $z{$zone};
+                my $name = lc($e->{name} // '@');
+                $name = $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : $name =~ /\./ ? $name : "$name.$zone";
+                push @{ $z{$zone} }, { name => $name, type => uc $e->{type}, content => ($e->{content} // $ip), ttl => ($e->{ttl} // $ttl) };
+            }
+        }
+    }
     # the config's records: a config record for a name+type replaces whatever
     # hearth derived for it (your www A beats the derived one); several config
     # records of one name+type (two MX) all stay

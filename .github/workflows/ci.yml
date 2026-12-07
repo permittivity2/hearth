@@ -84,6 +84,13 @@ jobs:
           hearth dns test
           hearth dns test login.example.com A
           hearth status
+          # mail for real: postfix + dovecot on the identity schema; a message to an account lands in its mailbox
+          echo "ci-password" | sudo hearth account add mailbox@example.com --name Mailbox
+          sudo hearth enable mail
+          sudo hearth mail status
+          sudo hearth mail test mailbox@example.com
+          sudo hearth dns records | grep " MX " >/dev/null
+          hearth status
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

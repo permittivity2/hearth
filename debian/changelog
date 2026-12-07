@@ -1,3 +1,42 @@
+hearthd (0.8.0) unstable; urgency=medium
+
+  [mail]
+  * New feature `mail` (hearth enable mail; needs identity): Postfix and
+    Dovecot for base_domain and features.mail.domains, generated from the
+    config and the identity schema. Every active account is a mailbox: Dovecot
+    checks identity.credentials (SHA512-CRYPT) through a read-only `mail`
+    database role, Postfix looks recipients up in identity.accounts
+    (postfix-pgsql) and delivers over LMTP to maildirs under /var/mail/vhosts
+    (user vmail). Inbound 25 (STARTTLS offered), submission 587 (TLS required,
+    SASL via Dovecot), IMAP 143/993. A self-signed certificate for
+    mail.<base_domain> is made on enable until the certificates feature.
+    Hearth owns conf.d/90-hearth.conf, hearth-mailbox.cf, the main.cf settings
+    it lists (postconf -e, only what differs) and the submission service
+    (postconf -M/-P); dovecot's system-user login is turned off; doveconf -n
+    gates a restart. Verbs: mail status | test <email> | queue.
+
+  [dns]
+  * Other modules publish records through dns_records(): the mail feature adds
+    MX and SPF for every mail domain and the mail host's A record at public_ip.
+
+  [packaging]
+  * CI: creates an account, enables mail, sends a message to it and sees it
+    land, checks the MX in the zone.
+
+  [docs]
+  * docs/mail.md, hearth(8) mail section, README.
+
+  [tests]
+  * t/11-mail.t: rendered dovecot and postfix configuration, the postconf plan
+    (only changed settings), prepare with fakes (vmail, role and column grants
+    via stdin SQL, self-signed cert, 0640 files, auth-system turned off,
+    doveconf check), reload decisions, DNS records through the dns feature,
+    status and the test verb.
+  * Fixes: the secrets directory is created in postinst (not shipped) so
+    upgrades no longer reset its mode; purge removes it.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:47:34 -0600
+
 hearthd (0.7.1) unstable; urgency=medium
 
   [dns]
