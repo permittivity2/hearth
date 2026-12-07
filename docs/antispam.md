@@ -5,9 +5,9 @@
 - Postfix hands every message arriving over SMTP to rspamd (a milter on `127.0.0.1:11332`).
 - Clear junk (score >= `reject_score`, default 15) is **rejected at SMTP time** -- the sender's server
   gets a 5xx, nothing is stored.
-- Likely spam (score >= `spam_score`, default 6) is **marked** (`X-Spam: Yes`, `X-Spamd-Result`,
-  `X-Spam-Status`) and Dovecot **files it into Junk** on delivery (a Sieve rule that runs before any
-  rule of the user's; the Junk folder is created and subscribed for everyone).
+- Likely spam (score >= `spam_score`, default 6) is **marked** (`X-Spam-Status: Yes, score=...`,
+  `X-Spamd-Result`, `X-Spam-Level`) and Dovecot **files it into Junk** on delivery (a Sieve rule that runs
+  before any rule of the user's; the Junk folder is created and subscribed for everyone).
 - Everything else is delivered as usual, with the scan result in its headers.
 - **Redis** holds rspamd's statistics, greylisting and Bayes data. Bayes learns on its own from clear spam
   and clear ham (`autolearn`); `hearth antispam learn spam|ham < message` teaches it by hand.

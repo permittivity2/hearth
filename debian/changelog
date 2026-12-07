@@ -1,3 +1,14 @@
+hearthd (0.17.1) unstable; urgency=medium
+
+  [antispam]
+  * rspamd loads its rules before it listens: wait for it (up to 30 s) after
+    a restart, so hearth enable antispam and hearth antispam test see it up.
+  * Only real milter_headers routines (rspamd 3.8 has no "x-spam"); the Junk
+    rule matches X-Spam-Status: Yes instead.
+  * rspamd not answering is a problem in hearth doctor, not a note.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 02:20:00 -0600
+
 hearthd (0.17.0) unstable; urgency=medium
 
   [antispam]

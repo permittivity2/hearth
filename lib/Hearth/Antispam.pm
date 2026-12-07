@@ -6,8 +6,8 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg bool);
 
 # Feature module `antispam`: rspamd in front of the mail feature's Postfix (a
 # milter on 127.0.0.1:11332), with Redis for its statistics, greylisting and
-# Bayes; spam is marked (X-Spam: Yes, X-Spamd-Result) and Dovecot files it into
-# Junk on delivery (a Sieve rule), outright junk is rejected at SMTP time.
+# Bayes; spam is marked (X-Spam-Status: Yes, X-Spamd-Result) and Dovecot files it
+# into Junk on delivery (a Sieve rule), outright junk is rejected at SMTP time.
 # opendkim keeps signing (rspamd's own signer stays off). Everything listens on
 # localhost only; rspamd's controller trusts localhost, so `rspamc` works as root.
 #
@@ -48,8 +48,7 @@ sub check ($self) {
     for my $k (qw(spam_score reject_score)) { push @problems, "$k must be a number" unless $self->$k =~ /^-?\d+(\.\d+)?$/ }
     push @problems, 'reject_score must be above spam_score' if !@problems && $self->reject_score <= $self->spam_score;
     push @notes, 'greylisting is on: a sender\'s first mail waits a few minutes' if $self->greylist;
-    my $st = $self->stats;
-    push @notes, 'rspamd is not answering on 127.0.0.1:11334 (hearth antispam status)' unless $st;
+    push @problems, 'rspamd is not answering on 127.0.0.1:11334 (hearth logs antispam)' unless $self->stats;
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -99,7 +98,7 @@ sub sieve_text ($self) {
     return <<'EOT';
 # Managed by hearth (antispam feature) -- do not edit. Runs before every user's own Sieve script.
 require ["fileinto", "mailbox"];
-if header :is "X-Spam" "Yes" {
+if header :matches "X-Spam-Status" "Yes*" {
     fileinto :create "Junk";
     stop;
 }
@@ -117,7 +116,7 @@ sub rspamd_files ($self) {
         'worker-controller.inc' => "bind_socket = \"127.0.0.1:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n",
         'redis.conf'            => "servers = \"127.0.0.1:6379\";\n",
         'classifier-bayes.conf' => "backend = \"redis\";\nautolearn = $auto;\nnew_schema = true;\nexpire = 8640000;\n",
-        'milter_headers.conf'   => "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"x-spam\", \"authentication-results\"];\n",
+        'milter_headers.conf'   => "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\n",
         'dkim_signing.conf'     => "enabled = false;   # opendkim signs (mail feature)\n",
         'greylist.conf'         => "enabled = $grey;\n",
         'actions.conf'          => "reject = " . $self->reject_score . ";\nadd_header = " . $self->spam_score . ";\ngreylist = " . ($self->spam_score - 2) . ";\n",
@@ -172,9 +171,19 @@ sub reconcile ($self) {
     my @changed;
     if ($self->{rspamd_changed} && !$self->dry_run) {
         my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'rspamd.service');
-        if ($arc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'rspamd.service'); push @changed, 'restarted rspamd' }
+        if ($arc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'rspamd.service'); push @changed, 'restarted rspamd' . ($self->wait_up ? '' : ' (not answering yet)') }
     }
     return @changed;
+}
+
+# rspamd loads its rules before it listens: give it up to 30 s (HEARTH_RSPAMD_WAIT) to answer
+sub wait_up ($self) {
+    my $deadline = time + ($ENV{HEARTH_RSPAMD_WAIT} // 30);
+    while (1) {
+        return 1 if $self->stats;
+        return 0 if time >= $deadline;
+        select(undef, undef, undef, 0.5);
+    }
 }
 
 # ---- status -----------------------------------------------------------------------------

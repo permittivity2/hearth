@@ -56,7 +56,7 @@ my $x24 = $a->dovecot_conf_extra(1);
 like $x24, qr/^protocol lmtp \{\n  mail_plugins \{\n    sieve = yes\n  \}\n\}\nsieve_script hearth_before \{\n  type = before\n  path = \Q$d\E\/sieve\/hearth-before\.sieve\n\}\nnamespace inbox \{\n  mailbox Junk \{\n    auto = subscribe\n    special_use = \\Junk\n  \}\n\}\n$/, 'dovecot 2.4 extra' or diag $x24;
 my $x23 = $a->dovecot_conf_extra(0);
 like $x23, qr/^protocol lmtp \{\n  mail_plugins = \$mail_plugins sieve\n\}\nplugin \{\n  sieve_before = \Q$d\E\/sieve\/hearth-before\.sieve\n\}\nnamespace inbox/, 'dovecot 2.3 extra' or diag $x23;
-like $a->sieve_text, qr/require \["fileinto", "mailbox"\];\nif header :is "X-Spam" "Yes" \{\n    fileinto :create "Junk";\n    stop;\n\}/, 'the sieve rule';
+like $a->sieve_text, qr/require \["fileinto", "mailbox"\];\nif header :matches "X-Spam-Status" "Yes\*" \{\n    fileinto :create "Junk";\n    stop;\n\}/, 'the sieve rule';
 
 # ---- rspamd's local.d
 my $f = $a->rspamd_files;
@@ -66,6 +66,7 @@ like $f->{'worker-controller.inc'}, qr/bind_socket = "127\.0\.0\.1:11334";\nsecu
 is $f->{'actions.conf'}, "reject = 15;\nadd_header = 6;\ngreylist = 4;\n", 'actions from the scores'; is $f->{'greylist.conf'}, "enabled = false;\n", 'greylist off';
 is $f->{'dkim_signing.conf'}, "enabled = false;   # opendkim signs (mail feature)\n", 'rspamd does not sign';
 like $f->{'classifier-bayes.conf'}, qr/backend = "redis";\nautolearn = true;/, 'bayes on redis';
+is $f->{'milter_headers.conf'}, "use = [\"x-spamd-result\", \"x-spam-level\", \"x-spam-status\", \"authentication-results\"];\n", 'the headers rspamd adds (every routine a real one: 3.8 has no "x-spam")';
 is as(greylist => 1, autolearn => 0, spam_score => 8, reject_score => 20)->rspamd_files->{'actions.conf'}, "reject = 20;\nadd_header = 8;\ngreylist = 6;\n", 'scores from config';
 
 # ---- prepare: files, configtest, sieve, the mail feature re-rendered
@@ -95,7 +96,9 @@ $rsp{active} = 0; is_deeply [ $c->reconcile ], [], 'no restart when rspamd is no
 # ---- stats and status
 is_deeply $a->stats, { scanned => 120, spam => 7, marked => 11, ham => 100, learned => 3 }, 'rspamc stat parsed';
 is $a->status_text, '120 scanned, 7 rejected, 11 marked', 'status text';
-$rsp{down} = 1; is $a->stats, undef, 'not answering -> undef'; is $a->status_text, 'rspamd not answering', 'status text (down)'; like join("\n", @{ $a->check->{notes} }), qr/rspamd is not answering/, 'noted'; $rsp{down} = 0;
+$rsp{down} = 1; is $a->stats, undef, 'not answering -> undef'; is $a->status_text, 'rspamd not answering', 'status text (down)'; like join("\n", @{ $a->check->{problems} }), qr/rspamd is not answering/, 'a problem, not a note';
+{ local $ENV{HEARTH_RSPAMD_WAIT} = 0; ok !$a->wait_up, 'wait_up gives up at the deadline'; $a->{rspamd_changed} = 1; is_deeply [ $a->reconcile ], [ 'restarted rspamd (not answering yet)' ], 'reconcile says when rspamd is slow' }
+$rsp{down} = 0; ok $a->wait_up, 'wait_up when it answers';
 
 # ---- verbs
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
