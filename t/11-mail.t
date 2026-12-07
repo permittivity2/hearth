@@ -115,6 +115,8 @@ like $cf, qr/^hosts = 127\.0\.0\.1:5432\nuser = mail\npassword = pw-123\ndbname 
 my $set = mail(domains => ['other.example'])->postfix_settings;
 is $set->{virtual_mailbox_domains}, 'home.test, other.example', 'postfix: mail domains'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
 is $set->{smtpd_sasl_auth_enable}, 'no', 'postfix: no AUTH on 25'; like $set->{smtpd_relay_restrictions}, qr/reject_unauth_destination/, 'postfix: no open relay';
+is $set->{virtual_alias_maps}, "proxy:pgsql:$d/postfix/hearth-alias.cf", 'postfix: aliases from the identity schema';
+like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND a\.status = 'active'$/, 'alias query: deliver to the account or forward outside';
 
 # ---- prepare with fakes
 @cmds = (); %pc = (inet_interfaces => 'loopback-only', myhostname => 'ct', mydestination => '$myhostname, localhost');
@@ -125,7 +127,8 @@ like "@ch", qr/created \Q$d\E\/vhosts/, 'mailbox root created' if 0;   # exists 
 like "@ch", qr/wrote .*mail\.password/, 'mail role password'; like "@ch", qr/created database role mail/, 'role created';
 my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';
-like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;/, 'column-scoped grants';
+like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;\nGRANT SELECT \(alias_id, address, account_id, forward_to\) ON identity\.aliases TO mail;/, 'column-scoped grants (aliases too)';
+like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written';
 is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
 like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
 my ($ossl) = grep { $_->{argv}[0] eq 'openssl' } @cmds; like "@{ $ossl->{argv} }", qr/-subj \/CN=mail\.home\.test .*subjectAltName=DNS:mail\.home\.test,DNS:imap\.home\.test,DNS:smtp\.home\.test/, 'cert names';

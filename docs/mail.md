@@ -53,5 +53,7 @@ sudo hearth mail queue           postqueue -p
 
 ## Not yet
 
-Aliases and forwarding, quotas, spam filtering, the real certificate, DKIM key rotation. The
+Quotas, spam filtering, the real certificate, DKIM key rotation. Aliases: `hearth account alias add sales@example.com ann@example.com`
+(delivers to the account) or `--forward-to someone@elsewhere.example`; Postfix looks them up in
+`identity.aliases`. The
 fleet's current mail stack has all of these; they come to Hearth one at a time.

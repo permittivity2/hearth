@@ -177,5 +177,21 @@ $Hearth::Module::DemoDB::FAIL = 1;
 $r = world()->run;
 like "@{ $r->{errors} }", qr/^demo: demo setup broke$/m, 'a failing reconcile is an error, not a crash' or diag explain $r;
 
+# a full apply runs the collecting features (web, dns) after the others
+$Hearth::Module::DemoDB::FAIL = 0;
+{
+    package Hearth::Module::Collector;
+    use parent 'Hearth::Module';
+    sub reconcile_after_others { 1 }
+    sub reconcile ($self) { push @Hearth::Module::DemoDB::CALLS, 'collector'; return () }
+}
+$INC{'Hearth/Module/Collector.pm'} = 1;
+spew_atomic("$d/features/aaa.yml", "name: aaa\nsummary: sorts first\nmodule: Hearth::Module::Collector\n");
+spew_atomic("$d/config.d/aaa.yml", "features:\n  aaa:\n    enabled: true\n");
+my $collector = Hearth::Module::Collector->new(name => 'aaa', config => $cfg, fcfg => { enabled => 1 });
+@Hearth::Module::DemoDB::CALLS = ();
+world(only => undef, modules => sub ($n) { $n eq 'aaa' ? $collector : $demo })->run;
+is_deeply \@Hearth::Module::DemoDB::CALLS, [ 'reconcile', 'collector' ], 'the collector reconciles after the feature that sorts before it';
+
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 done_testing;

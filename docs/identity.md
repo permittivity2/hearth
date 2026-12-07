@@ -16,6 +16,8 @@ sudo hearth account role <email> grant|revoke <role>
 sudo hearth account roles
 sudo hearth account deprovision <email> [--purge] [--dry-run]
 sudo hearth account sessions purge                       delete expired sessions
+sudo hearth account alias add <address> <email> [--forward-to <outside>]   an extra address for an account
+sudo hearth account alias remove <address> | list [<email>]
 sudo hearth account check-schema                         the deletability rule, live
 ```
 
@@ -41,4 +43,5 @@ before such a table reaches a database.
 `schema/identity/001_accounts.sql`: `identity.accounts` (email unique case-insensitively, status
 active|disabled|deleted, timestamps), `identity.roles` (admin, user), `identity.account_roles`,
 `identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
-to an account leaves an event; SET NULL on purge).
+to an account leaves an event; SET NULL on purge). `002_aliases.sql`: `identity.aliases` (an extra address
+that delivers to the account or forwards to an outside address; CASCADE).

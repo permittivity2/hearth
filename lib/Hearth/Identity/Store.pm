@@ -108,6 +108,28 @@ sub delete_session ($self, $id) {
 sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => $email, client => $client }); 1 }
 sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }
 
+# ---- aliases ----
+sub aliases_of ($self, $id) {
+    return @{ $self->{dbh}->selectall_arrayref('SELECT alias_id, address, forward_to, created_at FROM identity.aliases WHERE account_id = ? ORDER BY lower(address)', { Slice => {} }, $id) };
+}
+sub all_aliases ($self) {
+    return @{ $self->{dbh}->selectall_arrayref('SELECT l.alias_id, l.address, l.forward_to, l.created_at, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) ORDER BY lower(l.address)', { Slice => {} }) };
+}
+sub find_alias ($self, $address) {
+    return $self->{dbh}->selectrow_hashref('SELECT l.alias_id, l.address, l.account_id, l.forward_to, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = lower(?)', undef, $address);
+}
+sub add_alias ($self, $id, $address, $forward_to = undef) {
+    my ($aid) = $self->{dbh}->selectrow_array('INSERT INTO identity.aliases (address, account_id, forward_to) VALUES (?, ?, ?) RETURNING alias_id', undef, $address, $id, $forward_to);
+    $self->_audit($id, 'alias.added', { address => $address, forward_to => $forward_to });
+    return $aid;
+}
+sub remove_alias ($self, $address) {
+    my $a = $self->find_alias($address) or return 0;
+    $self->{dbh}->do('DELETE FROM identity.aliases WHERE alias_id = ?', undef, $a->{alias_id});
+    $self->_audit($a->{account_id}, 'alias.removed', { address => $a->{address} });
+    return 1;
+}
+
 sub purge_sessions ($self) {
     return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
 }

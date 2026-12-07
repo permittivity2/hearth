@@ -67,6 +67,11 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub schema_offenders ($self) { return $self->{offenders} }
     sub purge ($self, $id) { delete $self->{accounts}{$id}; $self->_rec('purge', $id); 1 }
     sub count ($self) { my @a = values %{ $self->{accounts} }; return (scalar @a, scalar grep { $_->{status} eq 'active' } @a) }
+    sub aliases_of ($self, $id) { return sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} // {} } }
+    sub all_aliases ($self) { return map { { %$_, email => $self->{accounts}{ $_->{account_id} }{email} } } sort { $a->{address} cmp $b->{address} } values %{ $self->{aliases} // {} } }
+    sub find_alias ($self, $addr) { my ($l) = grep { lc $_->{address} eq lc $addr } values %{ $self->{aliases} // {} }; return $l ? { %$l, email => $self->{accounts}{ $l->{account_id} }{email} } : undef }
+    sub add_alias ($self, $id, $addr, $fwd = undef) { my $aid = ++$self->{next_alias}; $self->{aliases}{$aid} = { alias_id => $aid, address => $addr, account_id => $id, forward_to => $fwd, created_at => '2026-12-07 00:00:00+00' }; $self->_rec('add_alias', $addr); $aid }
+    sub remove_alias ($self, $addr) { my $l = $self->find_alias($addr) or return 0; delete $self->{aliases}{ $l->{alias_id} }; $self->_rec('remove_alias', $addr); 1 }
 }
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
@@ -151,6 +156,25 @@ ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
 
+# aliases: extra addresses for an account, or forwards
+($rc, $out, $err) = run('account', 'alias', 'list');
+is $rc, 0, 'alias list (none)'; like $out, qr/no aliases/, 'none yet';
+($rc, $out, $err) = run('account', 'alias', 'add', 'sales@example.test', 'ann@example.test');
+is $rc, 0, 'alias added' or diag $err; like $out, qr/alias sales\@example\.test -> ann\@example\.test added/, 'add reported';
+($rc, $out, $err) = run('account', 'alias', 'add', 'Sales@example.test', 'ann@example.test');
+is $rc, 1, 'duplicate alias refused (case-insensitively)'; like $err, qr/already an alias/, 'says so';
+($rc, $out, $err) = run('account', 'alias', 'add', 'ann@example.test', 'ann@example.test');
+is $rc, 1, 'an account address cannot be an alias'; like $err, qr/is an account/, 'says so';
+($rc, $out, $err) = run('account', 'alias', 'add', 'out@example.test', 'ann@example.test', '--forward-to', 'ann@elsewhere.test');
+is $rc, 0, 'forwarding alias'; like $out, qr/forwarding to ann\@elsewhere\.test/, 'forward reported';
+($rc, $out, $err) = run('account', 'alias', 'add', 'x@example.test', 'ann@example.test', '--forward-to', 'nope');
+is $rc, 2, 'bad forward address is a usage error';
+($rc, $out, $err) = run('account', 'alias', 'list');
+like $out, qr/^out\@example\.test\s+ann\@example\.test\s+ann\@elsewhere\.test\s+2026-12-07$/m, 'forward row'; like $out, qr/^sales\@example\.test\s+ann\@example\.test\s+-\s+2026-12-07$/m, 'delivery row';
+($rc, $out, $err) = run('account', 'alias', 'list', 'ann@example.test');
+like $out, qr/sales\@example\.test/, 'one account\'s aliases';
+($rc, $out, $err) = run('account', 'alias', 'remove', 'out@example.test');
+is $rc, 0, 'alias removed'; ($rc, $out, $err) = run('account', 'alias', 'remove', 'out@example.test'); is $rc, 1, 'removing twice fails';
 ($rc, $out, $err) = run('account', 'sessions', 'purge');
 like $out, qr/3 expired sessions deleted/, 'sessions purge';
 ($rc, $out, $err) = run('account', 'roles');

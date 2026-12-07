@@ -32,6 +32,17 @@ sub run ($self) {
     my $cfg = $self->{config}->load;
     my %r = (changed => [], warnings => [], errors => []);
     my @names = $self->{only} ? @{ $self->{only} } : $self->{features}->names;
+    # features that collect from others (web: sites, dns: records) go last, so a
+    # full apply sees what the others just set up (a new DKIM key, a new site)
+    if (!$self->{only} && $self->{install} && $self->{modules}) {
+        my (@first, @last);
+        for my $name (@names) {
+            my $m = eval { $self->{features}->get($name) };
+            my $mod = $m && $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled}) ? eval { $self->{modules}->($name) } : undef;
+            push @{ $mod && $mod->can('reconcile_after_others') ? \@last : \@first }, $name;
+        }
+        @names = (@first, @last);
+    }
     for my $name (@names) {
         eval { $self->_feature($name, $cfg, \%r); 1 }
             or push @{ $r{errors} }, "$name: " . ($@ =~ s/\s+$//r);

@@ -146,6 +146,8 @@ sub pgsql_cf ($self, $pw, $query) {
     return "# Managed by hearth (mail feature) -- do not edit.\nhosts = $s->{host}:$s->{port}\nuser = mail\npassword = $pw\ndbname = $s->{name}\nquery = $query\n";
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
+# an alias delivers to its account's address, or forwards outside
+sub alias_query { "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND a.status = 'active'" }
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
@@ -302,6 +304,7 @@ sub postfix_settings ($self) {
         mydestination => '', local_recipient_maps => '', mynetworks => '127.0.0.0/8 [::1]/128',
         virtual_mailbox_domains => join(', ', $self->domains),
         virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',
+        virtual_alias_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-alias.cf',
         virtual_transport => 'lmtp:unix:private/dovecot-lmtp',
         smtpd_sasl_type => 'dovecot', smtpd_sasl_path => 'private/auth', smtpd_sasl_auth_enable => 'no',
         smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
@@ -363,7 +366,7 @@ sub prepare ($self) {
             push @changed, 'created database role mail';
         }
         elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
-        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\n", $s->{name}) unless $self->dry_run;
+        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to) ON identity.aliases TO mail;\n", $s->{name}) unless $self->dry_run;
     }
     else { push @changed, 'remote database: the mail role (SELECT on identity.accounts and identity.credentials) must exist already' }
     # a certificate from day one (self-signed until the certificates feature)
@@ -423,6 +426,8 @@ sub prepare ($self) {
     # postfix
     my $mcf = $self->postfix_dir . '/hearth-mailbox.cf';
     if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
+    my $acf = $self->postfix_dir . '/hearth-alias.cf';
+    if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, alias_query()), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
     my $set = $self->postfix_settings;
     my @diff;
     for my $k (sort keys %$set) {

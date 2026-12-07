@@ -27,6 +27,9 @@ sub verbs ($self) {
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions', code => 'cmd_sessions', root => 1 },
+        { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
+        { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
+        { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1 },
         { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1 },
     );
 }
@@ -175,6 +178,45 @@ sub cmd_deprovision ($self, @args) {
         else { $self->store->set_status($a->{account_id}, 'deleted'); $self->say("identity: $email deprovisioned") }
     }
     return 0;
+}
+
+sub cmd_alias ($self, $action = '', @args) {
+    my $usage = "usage: hearth account alias add <address> <email> [--forward-to <address>] | remove <address> | list [<email>]\n";
+    if ($action eq 'add') {
+        my $o = $self->getopts(\@args, 'forward-to=s');
+        my ($address, $email) = @args;
+        die $usage unless defined $address && defined $email && @args == 2;
+        die "usage: hearth account alias add: '$address' is not an email address\n" unless _email_ok($address);
+        die "usage: hearth account alias add: --forward-to '$o->{'forward-to'}' is not an email address\n" if defined $o->{'forward-to'} && !_email_ok($o->{'forward-to'});
+        my $a = $self->_find($email);
+        die "identity: $address is an account, not free for an alias\n" if $self->store->find($address);
+        die "identity: $address is already an alias\n" if $self->store->find_alias($address);
+        if ($self->dry_run) { $self->say("identity: would add alias $address -> $email" . ($o->{'forward-to'} ? " (forwarding to $o->{'forward-to'})" : '')); return 0 }
+        $self->store->add_alias($a->{account_id}, lc $address, $o->{'forward-to'});
+        $self->say("identity: alias $address -> $email" . ($o->{'forward-to'} ? " (forwarding to $o->{'forward-to'})" : '') . ' added');
+        return 0;
+    }
+    if ($action eq 'remove') {
+        $self->getopts(\@args);
+        my ($address) = @args;
+        die $usage unless defined $address && @args == 1;
+        die "identity: no alias $address\n" unless $self->store->find_alias($address);
+        if ($self->dry_run) { $self->say("identity: would remove alias $address"); return 0 }
+        $self->store->remove_alias($address);
+        $self->say("identity: alias $address removed");
+        return 0;
+    }
+    if ($action eq 'list') {
+        $self->getopts(\@args);
+        my ($email) = @args;
+        die $usage if @args > 1;
+        my @rows = defined $email ? map { { %$_, email => $email } } $self->store->aliases_of($self->_find($email)->{account_id}) : $self->store->all_aliases;
+        if ($self->opt('json')) { $self->json(\@rows); return 0 }
+        $self->say(@rows ? table([ 'ALIAS', 'DELIVERS TO', 'FORWARDS TO', 'SINCE' ], map { [ $_->{address}, $_->{email}, $_->{forward_to} // '-', substr($_->{created_at} // '', 0, 10) ] } @rows)
+                         : 'no aliases' . (defined $email ? " for $email" : ''));
+        return 0;
+    }
+    die $usage;
 }
 
 sub cmd_sessions ($self, $action = '', @args) {
