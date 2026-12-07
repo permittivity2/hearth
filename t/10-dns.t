@@ -139,6 +139,7 @@ like $conf, qr/^launch=gpgsql$/m, 'gpgsql backend'; like $conf, qr/^gpgsql-passw
 like $conf, qr/^local-address=10\.50\.0\.5$/m, 'binds the configured address only'; like $conf, qr/^gpgsql-user=pdns$/m, 'as pdns'; like $conf, qr/^gpgsql-dbname=hearth$/m, 'the suite database';
 is((stat "$d/pdns/pdns.d/hearth.conf")[2] & 0777, 0640, 'config 0640');
 ok $pm->{config_changed}, 'remembers the config changed (pdns needs a restart)';
+ok Hearth::DNS->can('reconcile_after_others') && Hearth::DNS->reconcile_after_others, 'dns re-derives after other features change (an aggregator like web)';
 my $pm2 = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5']);
 @ch = grep { !/created (group|user) pdns/ } $pm2->prepare;   # no real pdns account on this machine: those two repeat
 is_deeply \@ch, [], 'second prepare: nothing (but the account lines)' or diag explain \@ch;

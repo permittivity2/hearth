@@ -88,6 +88,7 @@ like $dc, qr/^sql_driver = pgsql$/m, 'dovecot: pgsql'; like $dc, qr/^pgsql 127\.
 like $dc, qr/default_password_scheme = SHA512-CRYPT/, 'dovecot: our hash scheme'; like $dc, qr/FROM identity\.accounts a JOIN identity\.credentials c ON c\.account_id = a\.account_id AND c\.kind = 'password' WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'dovecot: passdb query against identity';
 like $dc, qr{'\Q$d\E/vhosts/' \|\| split_part\(lower\(email\), '\@', 2\)}, 'dovecot: userdb home under the mailbox root'; like $dc, qr{unix_listener \Q$d\E/spool/private/dovecot-lmtp \{}, 'dovecot: lmtp on the postfix socket';
 like $dc, qr{ssl_server_cert_file = \Q$d\E/tls/mail\.crt}, 'dovecot: our certificate';
+like $dc, qr/^protocol lmtp \{\n  auth_username_format = %\{user \| lower\}\n\}/m, 'dovecot: LMTP keeps the domain in the lookup (Debian strips it)';
 my $cf = mail()->pgsql_cf('pw-123', Hearth::Mail::mailbox_query());
 like $cf, qr/^hosts = 127\.0\.0\.1:5432\nuser = mail\npassword = pw-123\ndbname = hearth\nquery = SELECT 1 FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/m, 'postfix pgsql map';
 my $set = mail(domains => ['other.example'])->postfix_settings;
@@ -115,6 +116,7 @@ like "@ch", qr/postfix: set .*inet_interfaces.*myhostname.*virtual_mailbox_maps/
 is $pc{inet_interfaces}, 'all', 'setting applied'; is $pc{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'lmtp applied';
 like "@ch", qr/postfix: submission service on 587/, 'submission added'; ok $pc{_sub}, 'master.cf service'; is $pc{'sub.smtpd_tls_security_level'}, 'encrypt', 'submission requires TLS';
 ok $pm->{dovecot_changed} && $pm->{postfix_changed}, 'both daemons need a reload';
+ok $pm->{postfix_restart}, 'inet_interfaces changed: postfix needs a restart, not a reload';
 my @again = grep { !/created (group|user) vmail/ } mail()->prepare;
 is_deeply \@again, [], 'second prepare: nothing' or diag explain \@again;
 my @off = mail(submission => 0)->prepare;
@@ -127,6 +129,8 @@ like join(' ', $rm->reconcile), qr/restarted dovecot/, 'dovecot restarted'; unli
 %active = ('dovecot.service' => 0, 'postfix.service' => 1);
 my $rm2 = mail(); $rm2->{dovecot_changed} = 1; $rm2->{postfix_changed} = 1;
 is_deeply [ $rm2->reconcile ], ['reloaded postfix'], 'only running daemons are reloaded';
+my $rm3 = mail(); $rm3->{postfix_changed} = 1; $rm3->{postfix_restart} = 1;
+is_deeply [ $rm3->reconcile ], ['restarted postfix (listening addresses changed)'], 'restart when the listening addresses changed';
 
 # ---- status + test
 %banner = (25 => '220 mail.home.test ESMTP Postfix', 143 => '* OK [CAPABILITY IMAP4rev2] Dovecot ready.');

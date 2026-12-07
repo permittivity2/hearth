@@ -1,3 +1,21 @@
+hearthd (0.8.1) unstable; urgency=medium
+
+  [mail]
+  * Delivery works: Debian's Dovecot 2.4 strips the domain before an LMTP
+    lookup (20-lmtp.conf: %{user | username | lower}), so every recipient was
+    "User doesn't exist" on the first live enable. The generated config keeps
+    the full address for LMTP; mail_home is set under the mailbox root too.
+  * Status: an implicit-TLS port (993) that accepts the connection counts as
+    answering; it said "not answering" because it waits for the client.
+  * A change of inet_interfaces/inet_protocols restarts postfix (a reload
+    ignores them -- postfix said so in the log).
+
+  [dns]
+  * The dns feature re-derives its zones after any partial apply, so enabling
+    mail publishes MX/SPF at once instead of on the next full apply.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:53:06 -0600
+
 hearthd (0.8.0) unstable; urgency=medium
 
   [mail]

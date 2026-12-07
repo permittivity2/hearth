@@ -36,6 +36,8 @@ use Hearth::DNS::Probe;
 
 my @TYPES = qw(A AAAA CNAME MX TXT SRV NS PTR CAA);
 
+sub reconcile_after_others { 1 }     # re-derive the zones when another feature (web sites, mail) changed
+
 sub pdns_dir     ($self) { return $self->{pdns_dir} // $ENV{HEARTH_PDNS_DIR} // '/etc/powerdns' }
 sub schema_file  ($self) { return $self->{schema_file} // $ENV{HEARTH_PDNS_SCHEMA} // '/usr/share/pdns-backend-pgsql/schema/schema.pgsql.sql' }
 sub secrets_dir  { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }

@@ -118,8 +118,14 @@ userdb sql {
   query = SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(email), '\@', 2) || '/' || split_part(lower(email), '\@', 1) AS home FROM identity.accounts WHERE lower(email) = lower('%{user}') AND status = 'active'
 }
 mail_driver = maildir
+mail_home = $root/%{user|domain}/%{user|username}
 mail_path = $root/%{user|domain}/%{user|username}
 mail_inbox_path = $root/%{user|domain}/%{user|username}
+# The distribution's 20-lmtp.conf strips the domain for LMTP lookups
+# (%{user | username | lower}); our accounts are full addresses.
+protocol lmtp {
+  auth_username_format = %{user | lower}
+}
 mail_uid = vmail
 mail_gid = vmail
 first_valid_uid = 100
@@ -259,6 +265,7 @@ sub prepare ($self) {
         $self->_run('postconf', '-e', map { "$_ = $set->{$_}" } @diff) unless $self->dry_run;
         push @changed, 'postfix: set ' . join(', ', @diff);
         $self->{postfix_changed} = 1;
+        $self->{postfix_restart} = 1 if grep { /^inet_(interfaces|protocols)$/ } @diff;   # a reload ignores these
     }
     my ($mrc, $mout) = $self->runner->('postconf', '-M', 'submission/inet');
     my $have_sub = $mrc == 0 && $mout =~ /^submission\s/m;
@@ -304,18 +311,24 @@ sub reconcile ($self) {
     my @changed;
     unless ($self->dry_run) {
         if ($self->{dovecot_changed} && $self->_active('dovecot.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'dovecot.service'); push @changed, 'restarted dovecot' }
-        if ($self->{postfix_changed} && $self->_active('postfix.service')) { $self->_run('systemctl', '--no-ask-password', 'reload', '--', 'postfix.service'); push @changed, 'reloaded postfix' }
+        if ($self->{postfix_changed} && $self->_active('postfix.service')) {
+            my $verb = $self->{postfix_restart} ? 'restart' : 'reload';
+            $self->_run('systemctl', '--no-ask-password', $verb, '--', 'postfix.service');
+            push @changed, $verb eq 'restart' ? 'restarted postfix (listening addresses changed)' : 'reloaded postfix';
+        }
     }
     return @changed;
 }
 
 sub _active ($self, $unit) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $unit); return $rc == 0 }
 
-# a banner from a TCP port: "220 ..." for SMTP, "* OK" for IMAP
+# a banner from a TCP port: "220 ..." for SMTP, "* OK" for IMAP; an implicit-TLS
+# port (993) says nothing until the client speaks, so a connection that stays
+# open counts as answering ('' -- defined, empty)
 sub banner ($self, $port) {
     return $self->{probe}->($port) if $self->{probe};
     my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 3) or return undef;
-    IO::Select->new($sock)->can_read(3) or return undef;
+    return '' unless IO::Select->new($sock)->can_read($port == 993 || $port == 465 ? 1 : 3);
     $sock->recv(my $buf, 512);
     close $sock;
     return $buf =~ s/\s+$//r;
