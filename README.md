@@ -32,6 +32,17 @@ sudo hearth disable web     # stops + masks it — "off" is asserted, not just u
 Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in
 `/etc/hearth/config.d/`, written by `hearth enable|disable`. `man hearth` has the rest.
 
+Day two, from any node:
+
+```sh
+sudo hearth doctor                 # every check, exit 1 if anything is wrong (the monitor feature mails you when this changes)
+sudo hearth fleet status           # every node in fleet.nodes in one table; hearth fleet doctor for their checks
+sudo hearth fleet upgrade          # apt-get install hearthd on every node in turn (each upgrade applies itself)
+sudo hearth backup drill           # extract the latest archive and read the database dump back
+sudo hearth account audit --last 20  # who signed in, what failed, what changed
+hearth logs mail -f                # a feature's journal
+```
+
 A second machine joins the suite with one pipe (the database node must `features.db.listen` on an
 address the others reach):
 
