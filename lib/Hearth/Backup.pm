@@ -163,7 +163,7 @@ sub reconcile ($self) {
 
 sub run_backup ($self) {
     my $now = $self->{now} ? $self->{now}->() : time;
-    my $stamp = strftime('%Y-%m-%dT%H-%M', localtime $now);
+    my $stamp = strftime('%Y-%m-%dT%H-%M-%S', localtime $now);
     my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
     my $archive = "$host-$stamp";
     my @report;
@@ -255,6 +255,8 @@ sub cmd_info ($self, @args) {
         'status: ' . $self->status_text);
     return 0;
 }
+
+sub _human ($bytes) { return $bytes >= 1048576 ? sprintf('%.1f MB', $bytes / 1048576) : $bytes >= 1024 ? sprintf('%.0f KB', $bytes / 1024) : "$bytes B" }
 
 sub _random ($n) {
     my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);

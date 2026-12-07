@@ -71,10 +71,10 @@ like "@ch", qr/schedule: \*-\*-\* 02:30:00/, 'schedule drop-in'; like slurp("$d/
 # ---- run
 @cmds = ();
 my @r = bk(paths => ['/srv/x'])->run_backup;
-like "@r", qr/dumped database hearth.*archive ct-\d{4}-\d\d-\d\dT\d\d-\d\d \(2\.0 MB new\).*pruned to 14 daily, 8 weekly, 12 monthly/s, 'run report' or diag explain \@r;
+like "@r", qr/dumped database hearth.*archive ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \(2\.0 MB new\).*pruned to 14 daily, 8 weekly, 12 monthly/s, 'run report' or diag explain \@r;
 my @argv = map { "@{ $_->{argv} }" } @cmds;
 like $argv[0], qr/^runuser -u postgres -- pg_dump -Fc -p 5432 -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'database dumped as postgres on the local cluster';
-like $argv[1], qr/^borg create --stats --json --compression zstd --exclude-caches \Q$d\E\/repo::ct-\d{4}-\d\d-\d\dT\d\d-\d\d \Q$d\E\/etc_hearth \/srv\/x \Q$d\E\/stage$/, 'borg create with config, extras and the stage';
+like $argv[1], qr/^borg create --stats --json --compression zstd --exclude-caches \Q$d\E\/repo::ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \Q$d\E\/etc_hearth \/srv\/x \Q$d\E\/stage$/, 'borg create with config, extras and the stage';
 like $argv[2], qr/^borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 \Q$d\E\/repo$/, 'prune'; like $argv[3], qr/^borg compact \Q$d\E\/repo$/, 'compact';
 ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 3, 'every borg call had the passphrase in its environment');
 my $st = bk()->state;
@@ -106,7 +106,7 @@ $repo{create_fail} = 0;
 ($rc, $out, $err) = run('backup', 'run');
 is $rc, 0, 'next run ok' or diag $err; like $out, qr/archive \S+-\d{4}-/, 'report printed';
 ($rc, $out, $err) = run('backup', 'list');
-is $rc, 0, 'list'; like $out, qr/^ct-\d{4}-\d\d-\d\dT\d\d-\d\d\s+2026-12-07 03:00:00$/m, 'archive row';
+is $rc, 0, 'list'; like $out, qr/^ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\s+2026-12-07 03:00:00$/m, 'archive row';
 ($rc, $out, $err) = run('backup', 'check');
 is $rc, 0, 'check ok'; like $out, qr/repository: ok \(borg check\)/, 'borg check ran';
 ($rc, $out, $err) = run('backup', 'info');
