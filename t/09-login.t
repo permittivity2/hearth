@@ -46,6 +46,7 @@ require Hearth::Login;
     sub find_alias ($self, $address) { my $a = $self->{aliases}{ lc $address } or return undef; return { %$a, email => $self->{accounts}{ $a->{account_id} }{email} } }
     sub add_alias ($self, $id, $address, $forward_to = undef) { die "duplicate key value\n" if $self->{aliases}{ lc $address }; $self->{aliases}{ lc $address } = { alias_id => ++$self->{next_alias}, address => $address, account_id => $id, forward_to => $forward_to, created_at => 'now' }; push @{ $self->{audit} }, "alias.added:$address"; return $self->{next_alias} }
     sub remove_alias ($self, $address) { return 0 unless delete $self->{aliases}{ lc $address }; push @{ $self->{audit} }, "alias.removed:$address"; 1 }
+    sub set_alias_enabled ($self, $address, $on) { my $a = $self->{aliases}{ lc $address } or return 0; $a->{enabled} = $on ? 1 : 0; push @{ $self->{audit} }, ($on ? 'alias.enabled' : 'alias.disabled') . ":$address"; 1 }
 }
 
 my $store = FakeStore->new;
@@ -111,6 +112,18 @@ is $store->{aliases}{'fwd@home.test'}{forward_to}, 'me@elsewhere.example', 'forw
 $t->get_ok('/account')->content_like(qr/fwd\@home\.test.*forwards to me\@elsewhere\.example/s);
 $t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'fwd@home.test' })->status_is(302);
 ok !$store->{aliases}{'fwd@home.test'}, 'alias removed';
+# pause and resume; a random alias
+$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
+is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'paused'; is $store->{audit}[-1], 'alias.disabled:shop@home.test', 'audited';
+$t->get_ok('/account')->content_like(qr/shop\@home\.test paused: mail to it is refused/)->content_like(qr/<tr class="paused"><td>shop\@home\.test<\/td><td><small>paused<\/small>/)->content_like(qr/>resume</);
+$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
+is $store->{aliases}{'shop@home.test'}{enabled}, 1, 'resumed'; $t->get_ok('/account')->content_like(qr/shop\@home\.test resumed/);
+$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/) if $store->{aliases}{'other@home.test'};
+$t->post_ok('/account/aliases' => \%origin => form => { random => 1 })->status_is(302);
+my ($rand) = grep { /^[a-z]+-[a-z]+-\d\d\@home\.test$/ } keys %{ $store->{aliases} };
+ok $rand, "a random alias was made ($rand)"; is $store->{aliases}{$rand}{account_id}, 1, 'for ann'; ok !$store->{aliases}{$rand}{forward_to}, 'to the mailbox';
+$t->get_ok('/account')->content_like(qr/\Q$rand\E now delivers to your mailbox/);
+delete $store->{aliases}{$rand};
 $store->{aliases}{'other@home.test'} = { alias_id => 99, address => 'other@home.test', account_id => 2, forward_to => undef, created_at => 'now' };
 $t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/);
 ok $store->{aliases}{'other@home.test'}, 'someone else\'s alias stays';

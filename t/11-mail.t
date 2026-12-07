@@ -130,7 +130,7 @@ my $set = mail(domains => ['other.example'])->postfix_settings;
 is $set->{virtual_mailbox_domains}, 'home.test, other.example', 'postfix: mail domains'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
 is $set->{smtpd_sasl_auth_enable}, 'no', 'postfix: no AUTH on 25'; like $set->{smtpd_relay_restrictions}, qr/reject_unauth_destination/, 'postfix: no open relay';
 is $set->{virtual_alias_maps}, "proxy:pgsql:$d/postfix/hearth-alias.cf", 'postfix: aliases from the identity schema';
-like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND a\.status = 'active'$/, 'alias query: deliver to the account or forward outside';
+like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND l\.enabled AND a\.status = 'active'$/, 'alias query: deliver to the account or forward outside';
 
 # ---- prepare with fakes
 @cmds = (); %pc = (inet_interfaces => 'loopback-only', myhostname => 'ct', mydestination => '$myhostname, localhost');

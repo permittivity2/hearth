@@ -78,6 +78,7 @@ sub startup ($self) {
     $act->post('/password')->to('main#password');
     $act->post('/aliases')->to('main#alias_add');
     $act->post('/aliases/remove')->to('main#alias_remove');
+    $act->post('/aliases/toggle')->to('main#alias_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
     # the admin page: accounts, roles, password resets -- for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
@@ -157,14 +158,29 @@ sub password ($c) {
     return $c->redirect_to('/account');
 }
 
+# a random alias name, memorable enough to type: word-word-NN
+my @WORDS = qw(amber birch cedar coral delta ember fable grove harbor ivory jade kestrel lantern maple north olive pebble quartz river
+                slate thistle umber violet willow yarrow zephyr anvil basil canyon dune falcon glacier heron island juniper lagoon meadow nova);
+sub random_alias_name ($domain) {
+    my @c = ('a' .. 'z');
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, 3 or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    my @b = map { ord } split //, $bytes;
+    return sprintf('%s-%s-%02d@%s', $WORDS[ $b[0] % @WORDS ], $WORDS[ $b[1] % @WORDS ], $b[2] % 100, $domain);
+}
+
 # an alias: a name under one of our domains (a bare name goes under base_domain),
-# optionally forwarding to an outside address
+# optionally forwarding to an outside address; or a random one (random=1)
 sub alias_add ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
     my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
     my $forward = lc($c->param('forward_to') // ''); $forward =~ s/^\s+|\s+$//g;
     my @domains = @{ $c->app->alias_domains };
+    if ($c->param('random')) {
+        for (1 .. 20) { $address = random_alias_name($domains[0]); last unless $store->find($address) || $store->find_alias($address) }
+    }
     $address .= '@' . $domains[0] if length $address && $address !~ /@/;
     my ($local, $domain) = $address =~ /^([^@]+)@([^@]+)$/ ? ($1, $2) : ('', '');
     return $c->account(error => 'An alias looks like name or name@' . $domains[0] . '.') unless length $local && $local =~ /^[a-z0-9][a-z0-9._+-]{0,63}$/ && length $domain;
@@ -185,6 +201,19 @@ sub alias_remove ($c) {
     return $c->account(error => 'That alias is not yours.') unless $a && $a->{account_id} == $s->{account_id};
     $store->remove_alias($address);
     $c->flash(notice => "$address removed.");
+    return $c->redirect_to('/account');
+}
+
+# pause (mail to it is refused) or resume one of your aliases
+sub alias_toggle ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $address = lc($c->param('address') // '');
+    my $a = $store->find_alias($address);
+    return $c->account(error => 'That alias is not yours.') unless $a && $a->{account_id} == $s->{account_id};
+    my $on = ($a->{enabled} // 1) ? 0 : 1;
+    $store->set_alias_enabled($address, $on);
+    $c->flash(notice => $on ? "$address resumed: mail to it reaches you again." : "$address paused: mail to it is refused until you resume it.");
     return $c->redirect_to('/account');
 }
 
@@ -369,6 +398,7 @@ table.aliases{width:100%;border-collapse:collapse}table.aliases td{padding:.3em 
 table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;background:#888}
 table.accounts td:last-child{text-align:right;white-space:nowrap}table.accounts form.inline input{width:9em;display:inline;padding:.2em .4em;margin-right:.2em}
 tr.disabled td{color:#888}input.check{width:auto;display:inline;margin-right:.4em}
+tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{text-decoration:none}form.inline-form{margin:1em 0}
 </style></head><body>
 <%= content %>
 <p><small><%= app->base_domain %> · signed in with Hearth</small></p>
@@ -417,17 +447,23 @@ tr.disabled td{color:#888}input.check{width:auto;display:inline;margin-right:.4e
 </form>
 
 <h2>Aliases <small>(<%= scalar @$aliases %> of <%= $max_aliases %>)</small></h2>
-<p><small>Extra addresses that reach you. A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</small></p>
+<p><small>Extra addresses that reach you. Hand one out instead of your real address; pause it when it leaks (mail to a paused alias is refused). A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</small></p>
 % if (@$aliases) {
 <table class="aliases">
 % for my $a (@$aliases) {
-  <tr><td><%= $a->{address} %></td><td><small><%= $a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox' %></small></td>
-      <td><form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small">remove</button></form></td></tr>
+%   my $on = $a->{enabled} // 1;
+  <tr class="<%= $on ? 'on' : 'paused' %>"><td><%= $a->{address} %></td><td><small><%= $on ? ($a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox') : 'paused' %></small></td>
+      <td><form method="post" action="/account/aliases/toggle"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small"><%= $on ? 'pause' : 'resume' %></button></form>
+          <form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small">remove</button></form></td></tr>
 % }
 </table>
 % } else {
 <p><small>No aliases yet.</small></p>
 % }
+<form method="post" action="/account/aliases" class="inline-form">
+  <input type="hidden" name="random" value="1">
+  <button type="submit">Make a random alias</button> <small>(word-word-number@<%= $domains->[0] %>, to your mailbox)</small>
+</form>
 <form method="post" action="/account/aliases">
   <label for="address">New alias</label>
   <input id="address" name="address" type="text" placeholder="shop, or shop@<%= $domains->[0] %>" required>

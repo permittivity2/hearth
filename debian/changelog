@@ -1,3 +1,20 @@
+hearthd (0.26.0) unstable; urgency=medium
+
+  [identity]
+  * Aliases can be paused: hearth account alias disable|enable <address>
+    (identity.aliases.enabled, migration 004); the list shows the state.
+
+  [mail]
+  * Postfix resolves only enabled aliases: mail to a paused one is refused
+    at SMTP time -- the masked-address use (hand one out, turn it off when
+    it leaks).
+
+  [login]
+  * The account page pauses and resumes aliases, and makes random ones
+    (word-word-NN@base_domain) with one click.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 10:20:00 -0600
+
 hearthd (0.25.2) unstable; urgency=medium
 
   [cli]

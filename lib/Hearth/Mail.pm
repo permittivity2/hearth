@@ -198,7 +198,7 @@ sub pgsql_cf ($self, $pw, $query) {
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
 # an alias delivers to its account's address, or forwards outside
-sub alias_query { "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND a.status = 'active'" }
+sub alias_query { "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'" }
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.

@@ -18,6 +18,7 @@ sudo hearth account deprovision <email> [--purge] [--dry-run]
 sudo hearth account sessions purge                       delete expired sessions
 sudo hearth account alias add <address> <email> [--forward-to <outside>]   an extra address for an account
 sudo hearth account alias remove <address> | list [<email>]
+sudo hearth account alias disable|enable <address>          pause an alias (mail to it is refused) or resume it
 sudo hearth account check-schema                         the deletability rule, live
 ```
 

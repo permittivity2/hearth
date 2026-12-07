@@ -86,6 +86,7 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub find_alias ($self, $addr) { my ($l) = grep { lc $_->{address} eq lc $addr } values %{ $self->{aliases} // {} }; return $l ? { %$l, email => $self->{accounts}{ $l->{account_id} }{email} } : undef }
     sub add_alias ($self, $id, $addr, $fwd = undef) { my $aid = ++$self->{next_alias}; $self->{aliases}{$aid} = { alias_id => $aid, address => $addr, account_id => $id, forward_to => $fwd, created_at => '2026-12-07 00:00:00+00' }; $self->_rec('add_alias', $addr); $aid }
     sub remove_alias ($self, $addr) { my $l = $self->find_alias($addr) or return 0; delete $self->{aliases}{ $l->{alias_id} }; $self->_rec('remove_alias', $addr); 1 }
+    sub set_alias_enabled ($self, $addr, $on) { my $l = $self->find_alias($addr) or return 0; $self->{aliases}{ $l->{alias_id} }{enabled} = $on ? 1 : 0; $self->_rec($on ? 'alias_enabled' : 'alias_disabled', $addr); 1 }
 }
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
@@ -186,7 +187,12 @@ is $rc, 0, 'forwarding alias'; like $out, qr/forwarding to ann\@elsewhere\.test/
 ($rc, $out, $err) = run('account', 'alias', 'add', 'x@example.test', 'ann@example.test', '--forward-to', 'nope');
 is $rc, 2, 'bad forward address is a usage error';
 ($rc, $out, $err) = run('account', 'alias', 'list');
-like $out, qr/^out\@example\.test\s+ann\@example\.test\s+ann\@elsewhere\.test\s+2026-12-07$/m, 'forward row'; like $out, qr/^sales\@example\.test\s+ann\@example\.test\s+-\s+2026-12-07$/m, 'delivery row';
+like $out, qr/^out\@example\.test\s+ann\@example\.test\s+ann\@elsewhere\.test\s+on\s+2026-12-07$/m, 'forward row'; like $out, qr/^sales\@example\.test\s+ann\@example\.test\s+-\s+on\s+2026-12-07$/m, 'delivery row';
+($rc, $out, $err) = run('account', 'alias', 'disable', 'sales@example.test');
+is $rc, 0, 'alias disabled' or diag $err; like $out, qr/alias sales\@example\.test paused: mail to it is refused/, 'says paused';
+($rc, $out, $err) = run('account', 'alias', 'list'); like $out, qr/^sales\@example\.test\s+ann\@example\.test\s+-\s+paused\s+/m, 'listed as paused';
+($rc, $out, $err) = run('account', 'alias', 'enable', 'sales@example.test'); like $out, qr/resumed/, 'resumed';
+($rc, $out, $err) = run('account', 'alias', 'disable', 'nothere@example.test'); is $rc, 1, 'unknown alias'; like $err, qr/no alias nothere/, 'says so';
 ($rc, $out, $err) = run('account', 'alias', 'list', 'ann@example.test');
 like $out, qr/sales\@example\.test/, 'one account\'s aliases';
 ($rc, $out, $err) = run('account', 'alias', 'remove', 'out@example.test');

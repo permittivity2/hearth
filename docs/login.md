@@ -26,7 +26,9 @@ Where `/` lands once signed in. Self-service for the account:
 - **Password** -- change it (the current one is required); every *other* session is signed out.
 - **Aliases** -- extra addresses that reach you: a bare name (`shop`) goes under `base_domain`, or a full
   address under `base_domain` or one of the mail feature's `domains`. With a forwarding address the mail
-  goes there instead of your mailbox. Up to `features.login.max_aliases` (default 50). They are the same
+  goes there instead of your mailbox. "Make a random alias" hands out a `word-word-NN@<base_domain>`
+  you can give to one party; **pause** it when it leaks (Postfix refuses mail to a paused alias, the sender
+  sees a bounce) and resume it later. Up to `features.login.max_aliases` (default 50). They are the same
   `identity.aliases` that `hearth account alias` manages and that Postfix resolves live, so a new alias
   receives mail at once.
 - **Sessions** -- where you are signed in, and "sign out everywhere else".
@@ -36,6 +38,7 @@ GET  /account                  the page (sends you to /login?next=/account when 
 POST /account/password         current, password, password2
 POST /account/aliases          address, forward_to (optional)
 POST /account/aliases/remove   address
+POST /account/aliases/toggle   address (pause <-> resume)
 POST /account/sessions/clear
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of

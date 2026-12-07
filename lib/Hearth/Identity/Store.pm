@@ -130,13 +130,20 @@ sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT cou
 
 # ---- aliases ----
 sub aliases_of ($self, $id) {
-    return @{ $self->{dbh}->selectall_arrayref('SELECT alias_id, address, forward_to, created_at FROM identity.aliases WHERE account_id = ? ORDER BY lower(address)', { Slice => {} }, $id) };
+    return @{ $self->{dbh}->selectall_arrayref('SELECT alias_id, address, forward_to, enabled, created_at FROM identity.aliases WHERE account_id = ? ORDER BY lower(address)', { Slice => {} }, $id) };
 }
 sub all_aliases ($self) {
-    return @{ $self->{dbh}->selectall_arrayref('SELECT l.alias_id, l.address, l.forward_to, l.created_at, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) ORDER BY lower(l.address)', { Slice => {} }) };
+    return @{ $self->{dbh}->selectall_arrayref('SELECT l.alias_id, l.address, l.forward_to, l.enabled, l.created_at, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) ORDER BY lower(l.address)', { Slice => {} }) };
 }
 sub find_alias ($self, $address) {
-    return $self->{dbh}->selectrow_hashref('SELECT l.alias_id, l.address, l.account_id, l.forward_to, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = lower(?)', undef, $address);
+    return $self->{dbh}->selectrow_hashref('SELECT l.alias_id, l.address, l.account_id, l.forward_to, l.enabled, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = lower(?)', undef, $address);
+}
+# pause (mail to it is refused) or resume an alias
+sub set_alias_enabled ($self, $address, $enabled) {
+    my $a = $self->find_alias($address) or return 0;
+    $self->{dbh}->do('UPDATE identity.aliases SET enabled = ? WHERE alias_id = ?', undef, ($enabled ? 1 : 0), $a->{alias_id});
+    $self->_audit($a->{account_id}, $enabled ? 'alias.enabled' : 'alias.disabled', { address => $a->{address} });
+    return 1;
 }
 sub add_alias ($self, $id, $address, $forward_to = undef) {
     my ($aid) = $self->{dbh}->selectrow_array('INSERT INTO identity.aliases (address, account_id, forward_to) VALUES (?, ?, ?) RETURNING alias_id', undef, $address, $id, $forward_to);

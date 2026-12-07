@@ -210,7 +210,18 @@ sub cmd_deprovision ($self, @args) {
 }
 
 sub cmd_alias ($self, $action = '', @args) {
-    my $usage = "usage: hearth account alias add <address> <email> [--forward-to <address>] | remove <address> | list [<email>]\n";
+    my $usage = "usage: hearth account alias add <address> <email> [--forward-to <address>] | remove <address> | disable|enable <address> | list [<email>]\n";
+    if ($action eq 'disable' || $action eq 'enable') {
+        $self->getopts(\@args);
+        my ($address) = @args;
+        die $usage unless defined $address && @args == 1;
+        die "identity: no alias $address\n" unless $self->store->find_alias($address);
+        my $on = $action eq 'enable' ? 1 : 0;
+        if ($self->dry_run) { $self->say("identity: would " . ($on ? 'resume' : 'pause') . " alias $address"); return 0 }
+        $self->store->set_alias_enabled($address, $on);
+        $self->say("identity: alias $address " . ($on ? 'resumed: mail to it is delivered again' : 'paused: mail to it is refused until it is enabled again'));
+        return 0;
+    }
     if ($action eq 'add') {
         my $o = $self->getopts(\@args, 'forward-to=s');
         my ($address, $email) = @args;
@@ -241,7 +252,7 @@ sub cmd_alias ($self, $action = '', @args) {
         die $usage if @args > 1;
         my @rows = defined $email ? map { { %$_, email => $email } } $self->store->aliases_of($self->_find($email)->{account_id}) : $self->store->all_aliases;
         if ($self->opt('json')) { $self->json(\@rows); return 0 }
-        $self->say(@rows ? table([ 'ALIAS', 'DELIVERS TO', 'FORWARDS TO', 'SINCE' ], map { [ $_->{address}, $_->{email}, $_->{forward_to} // '-', substr($_->{created_at} // '', 0, 10) ] } @rows)
+        $self->say(@rows ? table([ 'ALIAS', 'DELIVERS TO', 'FORWARDS TO', 'STATE', 'SINCE' ], map { [ $_->{address}, $_->{email}, $_->{forward_to} // '-', (($_->{enabled} // 1) ? 'on' : 'paused'), substr($_->{created_at} // '', 0, 10) ] } @rows)
                          : 'no aliases' . (defined $email ? " for $email" : ''));
         return 0;
     }
