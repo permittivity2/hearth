@@ -1,3 +1,19 @@
+hearthd (0.20.0) unstable; urgency=medium
+
+  [backup]
+  * hearth backup extract <archive>|latest --to <dir>: an archive's files
+    into a directory with their original paths, never over the live system.
+  * hearth backup drill: extract the latest archive to a scratch directory,
+    read the database dump back with pg_restore --list, count the config
+    files, clean up, record the result (a missing or failed drill shows in
+    hearth backup check and doctor).
+  * The restore notes in the docs: config, mailboxes, database.
+
+  [core]
+  * run_cmd takes a working directory (cwd) for the child.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 05:55:00 -0600
+
 hearthd (0.19.2) unstable; urgency=medium
 
   [monitor]

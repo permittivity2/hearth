@@ -29,10 +29,19 @@ my $runner = sub (@cmd) {
         return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
         if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
         if ($cmd[1] eq 'create') { my ($name) = $cmd[-2] =~ /::(.*)$/ ? $1 : (grep { /::/ } @cmd)[0] =~ /::(.*)$/; push @{ $repo{archives} }, $name; return $repo{create_fail} ? (2, '', 'borg: Connection refused') : (0, '{"archive":{"stats":{"deduplicated_size":2097152}}}', '') }
-        if ($cmd[1] eq 'list') { return (0, '{"archives":[' . join(',', map { qq({"name":"$_","time":"2026-12-07T03:00:00.000000"}) } @{ $repo{archives} // [] }) . ']}', '') }
+        if ($cmd[1] eq 'list') { my @a = @{ $repo{archives} // [] }; @a = @a ? ($a[-1]) : () if grep { $_ eq '--last' } @cmd;
+                                 return (0, '{"archives":[' . join(',', map { qq({"name":"$_","time":"2026-12-07T03:00:00.000000"}) } @a) . ']}', '') }
         if ($cmd[1] eq 'check') { return (0, '', '') }
+        if ($cmd[1] eq 'extract') {   # writes into the working directory, like borg
+            my $cwd = $opt->{cwd} // die 'extract without cwd';
+            my ($aname) = $cmd[-1] =~ /::(.*)$/; return (2, '', 'Archive does not exist') unless grep { $_ eq $aname } @{ $repo{archives} // [] };
+            spew_atomic("$cwd$d/etc_hearth/hearth.conf", "base_domain: home.test\n"); spew_atomic("$cwd$d/etc_hearth/secrets/db.password", "pw\n");
+            spew_atomic("$cwd$d/stage/hearth.pgdump", 'PGDMP' . ('x' x 3000));
+            return (0, '', '');
+        }
         return (0, '', '');
     }
+    if ($cmd[0] eq 'pg_restore') { return $repo{dump_bad} ? (1, '', 'pg_restore: error: input file does not appear to be a valid archive') : (0, ";\n; Archive created at 2026-12-07\n;\n1; 0 0 ENCODING - ENCODING\n2; 0 0 STDSTRINGS - STDSTRINGS\n215; 1259 16400 TABLE identity accounts hearth\n216; 1259 16410 TABLE identity sessions hearth\n", '') }
     return (0, '', '') if $cmd[0] eq 'runuser' || $cmd[0] eq 'pg_dump' || $cmd[0] eq 'systemctl';
     return (0, 'ct\n', '') if $cmd[0] eq 'hostname';
     return (0, '', '');
@@ -113,5 +122,39 @@ is $rc, 0, 'check ok'; like $out, qr/repository: ok \(borg check\)/, 'borg check
 like $out, qr/^repository: \Q$d\E\/repo/m, 'info'; like $out, qr/keep: 14 daily, 8 weekly, 12 monthly · compression zstd · schedule \*-\*-\* 03:00:00/, 'policy line';
 ($rc, $out, $err) = run('status');
 like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m, 'status text' or diag $out;
+
+# ---- restoring: extract into a directory, the drill
+{
+    sub bv ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
+    my $rb = bk();
+    is $rb->latest_archive, $repo{archives}[-1], 'latest archive from borg list --last 1';
+    my ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest');
+    like $x, qr/^usage: hearth backup extract/, 'extract needs --to';
+    ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', 'relative'); like $x, qr/--to must be an absolute path/, 'absolute path';
+    my $to = "$d/restore";
+    @cmds = ();
+    ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', $to);
+    is $rc, 0, 'extract ok' or diag $x; like $out, qr/^extracted \Q$repo{archives}[-1]\E into \Q$to\E \(3 files, original paths underneath\)\nNothing was put back in place/, 'extract report' or diag $out;
+    my ($ex) = grep { $_->{argv}[1] eq 'extract' } @cmds; like "@{ $ex->{argv} }", qr/^borg extract \Q$d\E\/repo::\Q$repo{archives}[-1]\E$/, 'borg extract of the archive'; ok $ex->{env}{BORG_PASSPHRASE}, 'passphrase in the environment';
+    ok -f "$to$d/etc_hearth/hearth.conf" && -f "$to$d/stage/hearth.pgdump", 'files under the directory with their original paths'; is((stat $to)[2] & 0777, 0700, 'restore directory is private');
+    ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', $to); like $x, qr/is not empty/, 'refuses a non-empty directory';
+    ($rc, $out, $err, $x) = bv($rb, 'extract', 'nope', '--to', "$d/restore2"); like $x, qr/borg extract failed: Archive does not exist/, 'unknown archive';
+    # the drill
+    like join("\n", @{ $rb->check->{notes} }), qr/no restore drill yet/, 'noted before any drill';
+    @cmds = ();
+    ($rc, $out, $err, $x) = bv($rb, 'drill');
+    is $rc, 0, 'drill ok' or diag $x;
+    like $out, qr/^  archive \Q$repo{archives}[-1]\E\n  3 files extracted into \Q$d\E\/stage\/drill-\d{8}T\d{6}\n  database dump \/.*\/stage\/hearth\.pgdump: readable, 4 objects, \d+ KB\n  2 files under \Q$d\E\/etc_hearth\n  scratch directory removed\ndrill ok: the latest archive extracts and its database dump reads back\n$/, 'drill report' or diag $out;
+    ok((grep { $_->{argv}[0] eq 'pg_restore' && $_->{argv}[1] eq '--list' } @cmds), 'pg_restore --list ran');
+    ok !grep({ /^drill-/ } do { opendir my $dh, "$d/stage"; readdir $dh }), 'scratch directory gone';
+    is $rb->state->{drill_status}, 'ok', 'drill recorded'; unlike join("\n", @{ $rb->check->{notes} }), qr/no restore drill yet/, 'note gone';
+    $repo{dump_bad} = 1;
+    ($rc, $out, $err, $x) = bv($rb, 'drill');
+    like $x, qr/^backup drill: pg_restore cannot read \/.*hearth\.pgdump: pg_restore: error: input file does not appear to be a valid archive/, 'a dump that does not read back fails the drill';
+    is $rb->state->{drill_status}, 'failed', 'failure recorded'; like join("\n", @{ $rb->check->{problems} }), qr/the last restore drill failed/, 'a problem for doctor';
+    ok !grep({ /^drill-/ } do { opendir my $dh, "$d/stage"; readdir $dh }), 'scratch directory gone after a failure too';
+    $repo{dump_bad} = 0;
+    { my $dry = bk(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = bv($dry, 'drill'); like $out, qr/^would extract .* and read the database dump back/, 'dry run' }
+}
 
 done_testing;

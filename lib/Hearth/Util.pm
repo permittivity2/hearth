@@ -25,6 +25,7 @@ sub run_cmd (@cmd) {
     if (!$pid) {
         open STDERR, '>&', $efh or exit 126;
         if ($ifh) { open STDIN, '<&', $ifh or exit 126 }
+        if (defined $opt->{cwd}) { chdir $opt->{cwd} or exit 126 }
         exec { $cmd[0] } @cmd;
         exit 127;
     }

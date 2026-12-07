@@ -1,7 +1,8 @@
 package Hearth::Backup;
 use v5.36;
 use parent 'Hearth::Module';
-use File::Path qw(make_path);
+use File::Path qw(make_path remove_tree);
+use File::Find ();
 use POSIX qw(strftime);
 use YAML::XS ();
 use JSON::PP ();
@@ -40,6 +41,8 @@ sub verbs ($self) {
         { name => 'list',  summary => 'the archives in the repository', code => 'cmd_list', root => 1 },
         { name => 'check', summary => 'is the last backup recent and did it succeed; borg check of the repository', code => 'cmd_check', root => 1 },
         { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1 },
+        { name => 'extract', args => '<archive>|latest --to <dir>', summary => 'restore an archive\'s files into a directory (nothing is put back in place)', code => 'cmd_extract', root => 1 },
+        { name => 'drill', summary => 'restore drill: extract the latest archive to a scratch directory, read the database dump back, report', code => 'cmd_drill', root => 1 },
     );
 }
 
@@ -81,6 +84,8 @@ sub check ($self) {
         push @problems, sprintf('the last successful backup is %.0f days old (%s)', $age / 86400, $st->{last_run}) if $st->{status} eq 'ok' && $age > 2 * 86400;
     }
     push @notes, 'keep a copy of ' . passphrase_file() . ' somewhere else: without it the repository cannot be read' if -f passphrase_file() && !$st->{last_run};
+    push @notes, 'no restore drill yet: hearth backup drill extracts the latest archive and reads the dump back' if $st->{last_run} && !$st->{last_drill};
+    push @problems, "the last restore drill failed ($st->{last_drill}): $st->{drill_error}" if ($st->{drill_status} // 'ok') eq 'failed';
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -253,6 +258,81 @@ sub cmd_info ($self, @args) {
     $self->say("repository: $data->{repository}" . (defined $data->{unique_size_mb} ? " ($data->{unique_size_mb} MB stored)" : ''),
         "paths: " . join(', ', @{ $data->{paths} }), "keep: $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly · compression $data->{compression} · schedule $data->{schedule}",
         'status: ' . $self->status_text);
+    return 0;
+}
+
+# ---- restoring: into a directory, never over the live system ----------------------------
+
+sub latest_archive ($self) {
+    my ($out) = $self->borg_ok('list', '--json', '--last', '1', $self->repository);
+    my $j = eval { JSON::PP->new->decode($out) } // {};
+    my $a = ($j->{archives} && @{ $j->{archives} }) ? $j->{archives}[-1]{name} : undef;
+    die 'no archives in ' . $self->repository . " yet (hearth backup run)\n" unless defined $a;
+    return $a;
+}
+
+# borg extract writes into the current directory: run it inside $dir (empty or new); returns the file count
+sub extract ($self, $archive, $dir) {
+    make_path($dir) unless -d $dir;
+    opendir my $dh, $dir or die "cannot open $dir: $!\n";
+    my @in = grep { !/^\.\.?$/ } readdir $dh;
+    closedir $dh;
+    die "$dir is not empty\n" if @in;
+    chmod 0700, $dir;
+    my ($rc, $out, $err) = $self->borg('extract', $self->repository . "::$archive", { cwd => $dir });
+    die "borg extract failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    my $n = 0;
+    File::Find::find({ wanted => sub { $n++ if -f $_ }, no_chdir => 1 }, $dir);
+    return $n;
+}
+
+sub cmd_extract ($self, @args) {
+    my $o = $self->getopts(\@args, 'to=s');
+    my $archive = shift @args;
+    die "usage: hearth backup extract <archive>|latest --to <dir>\n" if !defined $archive || @args || !defined $o->{to};
+    die "--to must be an absolute path\n" unless $o->{to} =~ m{^/};
+    $archive = $self->latest_archive if $archive eq 'latest';
+    if ($self->dry_run) { $self->say("would extract $archive into $o->{to}"); return 0 }
+    my $n = $self->extract($archive, $o->{to});
+    $self->say("extracted $archive into $o->{to} ($n files, original paths underneath)",
+               'Nothing was put back in place. The restore notes: /usr/share/doc/hearthd/backup.md');
+    return 0;
+}
+
+# the drill: can the latest archive be read back? Extract it to a scratch directory under
+# the stage, list the database dump with pg_restore, count what came out, clean up.
+sub cmd_drill ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup drill\n" if @args;
+    my $now = $self->{now} ? $self->{now}->() : time;
+    my $archive = $self->latest_archive;
+    my $dir = $self->stage_dir . '/drill-' . strftime('%Y%m%dT%H%M%S', localtime $now);
+    if ($self->dry_run) { $self->say("would extract $archive into $dir and read the database dump back"); return 0 }
+    my @report = ("archive $archive");
+    my ($ok, $err) = (1, undef);
+    eval {
+        my $n = $self->extract($archive, $dir);
+        push @report, "$n files extracted into $dir";
+        my @dumps;
+        File::Find::find({ wanted => sub { push @dumps, $_ if -f $_ && /\.pgdump$/ }, no_chdir => 1 }, $dir);
+        for my $dump (@dumps) {
+            my ($rc, $out, $perr) = $self->runner->('pg_restore', '--list', $dump);
+            my $short = $dump =~ s{^\Q$dir\E}{}r;
+            die "pg_restore cannot read $short: " . errmsg($perr || $out) . "\n" if $rc != 0;
+            my $entries = grep { /^\d+;/ } split /\n/, $out;
+            push @report, sprintf('database dump %s: readable, %d objects, %s', $short, $entries, _human(-s $dump));
+        }
+        push @report, 'no database dump in the archive' unless @dumps;
+        my $etc = "$dir" . $self->etc_hearth;
+        if (-d $etc) { my $c = 0; File::Find::find({ wanted => sub { $c++ if -f $_ }, no_chdir => 1 }, $etc); push @report, "$c files under " . $self->etc_hearth }
+        1;
+    } or do { $ok = 0; $err = errmsg($@) };
+    remove_tree($dir) if -d $dir;
+    push @report, 'scratch directory removed';
+    $self->save_state(last_drill => strftime('%Y-%m-%d %H:%M', localtime $now), drill_epoch => $now, drill_status => ($ok ? 'ok' : 'failed'), drill_error => $err);
+    $self->say(map { "  $_" } @report);
+    die "backup drill: $err\n" unless $ok;
+    $self->say('drill ok: the latest archive extracts and its database dump reads back');
     return 0;
 }
 
