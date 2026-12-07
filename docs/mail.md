@@ -72,3 +72,8 @@ sudo hearth mail quota ann@example.com          ann@example.com: limit 2 GB (the
 sudo hearth mail quota ann@example.com 5G       raise one account
 sudo hearth mail quota ann@example.com default  back to features.mail.quota
 ```
+
+## Brute force
+Postfix limits AUTH attempts to 30 per client per minute (`smtpd_client_auth_rate_limit`, clients in
+`mynetworks` exempt) and Dovecot delays failed logins (`auth_failure_delay`, its default 2 s); the account
+password is the mail password, so the login service's own throttle (`docs/login.md`) covers the web side.

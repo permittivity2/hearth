@@ -57,3 +57,9 @@ sudo hearth web test        nginx -t
 
 `hearth apply` (and `hearth enable web`) writes the files; `hearth status` counts the sites and flags
 problems in the site configuration (an invalid host, a relative root, two sites claiming one host).
+
+## Safety headers
+Every site hearth writes sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` and
+`Referrer-Policy: strict-origin-when-cross-origin` (proxied answers included). With TLS and
+`https_redirect` on, `Strict-Transport-Security: max-age=15552000` too -- browsers then refuse plain HTTP
+for the names for 180 days, so turn the redirect on only once every site is meant to be https.

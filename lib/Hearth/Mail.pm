@@ -407,6 +407,7 @@ sub postfix_settings ($self) {
         smtpd_tls_security_level => 'may', smtp_tls_security_level => 'may',
         smtpd_tls_protocols => '>=TLSv1.2', smtpd_tls_mandatory_protocols => '>=TLSv1.2',
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
+        smtpd_client_auth_rate_limit => '30',        # AUTH attempts per client per minute (anvil; mynetworks exempt): brute force gets slow
         smtpd_relay_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
         smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',

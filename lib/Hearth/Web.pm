@@ -199,6 +199,9 @@ EOT
     my $tls = $site->{tls};
     my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";
     my ($ssl, $redirect) = ('', '');
+    # the same few safety headers on every site (proxied answers included); HSTS once plain HTTP only redirects
+    my $headers = "    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n";
+    $headers .= "    add_header Strict-Transport-Security \"max-age=15552000\" always;\n" if $tls && $site->{https_redirect};
     if ($tls) {
         $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
              . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
@@ -214,7 +217,7 @@ ${redirect}server {
 $listen$ssl    server_name $server_name;
     access_log /var/log/nginx/hearth-$name.access.log;
     error_log  /var/log/nginx/hearth-$name.error.log;
-$body}
+$headers$body}
 EOT
 }
 

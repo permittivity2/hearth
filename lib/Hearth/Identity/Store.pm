@@ -105,7 +105,17 @@ sub delete_session ($self, $id) {
     $self->_audit($s->{account_id}, 'logout', {});
     return 1;
 }
-sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => $email, client => $client }); 1 }
+sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
+# failed sign-ins in the last N minutes for this address or from this client (the throttle)
+sub recent_failures ($self, $email, $client, $minutes = 15) {
+    my ($n) = $self->{dbh}->selectrow_array(<<'SQL', undef, $minutes, lc $email, $client // '');
+SELECT count(*) FROM identity.audit
+ WHERE event = 'login.failed' AND at > now() - make_interval(mins => ?)
+   AND (details->>'email' = ? OR details->>'client' = ?)
+SQL
+    return $n + 0;
+}
+sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
 # an account's live sessions, newest first
 sub sessions_of ($self, $id) {
     return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };

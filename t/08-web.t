@@ -246,4 +246,26 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     $active = 1; $web_http = undef;
 }
 
+
+# ---- safety headers on every site; HSTS only with TLS + redirect
+{
+    my $wh = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    my ($s) = $wh->sites; my %b = map { $_->{name} => $_ } @$s;
+    my $r = $wh->render($b{app});
+    like $r, qr/    error_log  \/var\/log\/nginx\/hearth-app\.error\.log;\n    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n/, 'the three headers after the logs' or diag $r;
+    unlike $r, qr/Strict-Transport-Security/, 'no HSTS on plain HTTP';
+    mkdir "$d/tls"; local $ENV{HEARTH_TLS_DIR} = "$d/tls";
+    spew_atomic("$d/tls/node-fullchain.crt", "cert\n"); spew_atomic("$d/tls/node.key", "key\n");
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n");
+    $wh = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } }, https_redirect => 0);
+    ($s) = $wh->sites; %b = map { $_->{name} => $_ } @$s;
+    unlike $wh->render($b{app}), qr/Strict-Transport-Security/, 'TLS without the redirect: no HSTS (plain HTTP still serves)';
+    $wh = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } }, https_redirect => 1);
+    ($s) = $wh->sites; %b = map { $_->{name} => $_ } @$s;
+    $r = $wh->render($b{app});
+    like $r, qr/add_header Strict-Transport-Security "max-age=15552000" always;/, 'TLS with the redirect: HSTS';
+    like $r, qr/return 301 https:.*\n\}\nserver \{\n(?:.*\n)*?    add_header Strict-Transport-Security/s, 'HSTS in the https server block';
+    unlink "$d/config.d/certificates.yml";
+}
+
 done_testing;

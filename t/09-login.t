@@ -27,7 +27,9 @@ require Hearth::Login;
                                return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; push @{ $self->{audit} }, 'logout'; 1 }
-    sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; 1 }
+    sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; 1 }
+    sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
+    sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; 1 }
     sub sessions_of ($self, $id) { return map { { %$_ } } sort { $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
@@ -143,6 +145,19 @@ my $gone = $t->tx->res->cookie('hearth_session'); ok $gone && $gone->value eq ''
 $t->get_ok('/whoami')->status_is(401);
 # healthz when the database is down
 { no warnings 'redefine'; local *FakeStore::count_sessions = sub { die "down\n" }; $t->get_ok('/healthz')->status_is(503)->json_is('/db' => 'error') }
+# the throttle: ten failures for an address (or from a client) in 15 minutes, then 429 even with the right password
+{
+    my $t6 = Test::Mojo->new('Hearth::Login::App'); $t6->app->hearth({ base_domain => 'home.test', features => { login => { max_failures => 3 } } }); $t6->app->store($store); $t6->ua->max_redirects(0);
+    $store->{failures} = [];
+    $t6->post_ok('/login' => form => { email => 'ann@home.test', password => 'wrong' })->status_is(401) for 1 .. 3;
+    $t6->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(429)->header_is('Retry-After' => 900)->text_like('.error' => qr/Too many failed sign-ins/);
+    is $store->{audit}[-1], 'login.throttled:ann@home.test', 'throttling audited';
+    # another address from the same client is throttled too (the fake counts the client)
+    $t6->post_ok('/login' => form => { email => 'off@home.test', password => 'x' })->status_is(429);
+    # once the failures age out, sign-in works again
+    $store->{failures} = [];
+    $t6->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+}
 
 # ---- the CLI-side module
 my $d = tempdir(CLEANUP => 1);

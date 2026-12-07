@@ -204,7 +204,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
                                                         { zone => 'other.example', name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=none; rua=mailto:postmaster@other.example"' } ], 'DMARC per domain';
     ok !(grep { $_->{name} =~ /_domainkey/ } @dr), 'no DKIM record before the key exists';
     my $set = $k->postfix_settings;
-    is $set->{smtpd_milters}, 'inet:127.0.0.1:8891', 'postfix talks to the milter'; is $set->{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'sendmail path signed too (opendkim only: rspamd scans SMTP arrivals)'; is $set->{milter_default_action}, 'accept', 'milter down = still deliver';
+    is $set->{smtpd_client_auth_rate_limit}, '30', 'AUTH attempts rate-limited per client'; is $set->{smtpd_milters}, 'inet:127.0.0.1:8891', 'postfix talks to the milter'; is $set->{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'sendmail path signed too (opendkim only: rspamd scans SMTP arrivals)'; is $set->{milter_default_action}, 'accept', 'milter down = still deliver';
     is mail(dkim => 0)->postfix_settings->{smtpd_milters}, '', 'no milter when dkim is off';
     my $conf = $k->opendkim_conf;
     like $conf, qr/^Socket\s+inet:8891\@127\.0\.0\.1$/m, 'opendkim on loopback 8891 (postfix is chrooted)'; like $conf, qr{^KeyTable\s+\Q$d\E/dkim/KeyTable$}m, 'key table'; like $conf, qr{^SigningTable\s+refile:\Q$d\E/dkim/SigningTable$}m, 'signing table';

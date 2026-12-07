@@ -41,6 +41,8 @@ sub store ($self, @set) {
 }
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
 has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_aliases} : undef) // 50 };
+# the throttle: this many failed sign-ins for an address or from a client in 15 minutes, and sign-in is refused for a while
+has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_failures} : undef) // 10 };
 has cookie_name  => 'hearth_session';
 # the domains an alias may live in: base_domain and the mail feature's extra domains
 has alias_domains => sub ($self) {
@@ -195,6 +197,15 @@ sub login ($c) {
     my $pw    = $c->param('password') // '';
     my $next  = $c->param('next') // '';
     my $store = $c->app->store;
+    # too many failures lately, for this address or from this client: refuse before even checking
+    my $client = $c->tx->remote_address;
+    my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
+    if ($fails >= $c->app->max_failures) {
+        eval { $store->login_throttled($email, $client) };
+        $c->stash(error => 'Too many failed sign-ins for this address or from here. Wait 15 minutes and try again.', email => $email, next => $next);
+        $c->res->headers->header('Retry-After' => 900);
+        return $c->render('form', status => 429);
+    }
     my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
     my $ok = $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($pw, $store->password_hash($a->{account_id}));
     if (!$ok) {

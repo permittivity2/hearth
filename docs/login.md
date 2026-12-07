@@ -70,3 +70,10 @@ features:
 sudo hearth login status     is the daemon answering, which version, database ok
 hearth login url             http://login.<base_domain>/
 ```
+
+## Brute force
+Ten failed sign-ins in 15 minutes for an address, or from one client address, and the login service
+refuses further attempts for that address or client with `429 Too Many Requests` (`Retry-After: 900`),
+right password or not, until the failures age out. Every refusal is an `identity.audit` event
+(`login.throttled`). `features.login.max_failures` sets the number. The count comes from the audit log,
+so it holds across restarts and nodes sharing a database.
