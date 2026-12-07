@@ -4,7 +4,7 @@ set -e
 # Removing hearthd hands every feature back to plain systemd, as if Hearth had
 # never managed it: units it masked are unmasked, units it tied to
 # hearth.target get their own boot wiring back (systemctl enable), and its ties
-# and drop-ins go. Nothing is stopped. Purge additionally deletes the written
+# and drop-ins go. No daemon is stopped. Purge additionally deletes the written
 # config and the state. Both run on `remove` and on `purge`, idempotently.
 hand_back() {
     [ -d /run/systemd/system ] || return 0
@@ -26,6 +26,9 @@ hand_back() {
         rmdir "$(dirname "$f")" 2>/dev/null || true
     done
     systemctl --system daemon-reload >/dev/null 2>&1 || true
+    # With the PartOf drop-ins gone and systemd reloaded, stopping the target no
+    # longer reaches any daemon; it only clears the now-unit-less target.
+    deb-systemd-invoke stop hearth.target >/dev/null 2>&1 || true
 }
 
 case "$1" in

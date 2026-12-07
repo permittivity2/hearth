@@ -11,7 +11,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends debhelper lintian libyaml-libyaml-perl perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl
       - name: Syntax
         run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
       - name: Tests
