@@ -1,3 +1,44 @@
+hearthd (0.7.0) unstable; urgency=medium
+
+  [dns]
+  * New feature `dns` (hearth enable dns; needs db): PowerDNS with the
+    PostgreSQL backend on the suite's database, authoritative for base_domain
+    and features.dns.zones. Records are derived, not edited: SOA (serial
+    bumped on change), NS per nameserver, A records for the apex, the
+    nameservers and every host the web feature serves (at public_ip), plus
+    the config's records (a config record for a derived name wins). Hearth
+    owns the zones it writes. Before pdns starts: the pdns user, a pdns
+    database role (password in /etc/hearth/secrets/dns.password), the pdns
+    schema from the distribution's schema.pgsql.sql, and
+    /etc/powerdns/pdns.d/hearth.conf (gpgsql, listen addresses, AXFR off);
+    pdns binds the node's global addresses, never the loopback (systemd-
+    resolved's stub stays). Verbs: dns zones | records [<zone>] | test.
+  * Hearth::DNS::Probe: a small core-Perl DNS client (UDP; A, AAAA, NS, SOA,
+    CNAME, MX, TXT, PTR, SRV decoded) for `hearth dns test` and status.
+
+  [db]
+  * For other modules: local_port, superuser_sql, superuser_value,
+    role_exists (the local cluster's superuser, SQL on stdin).
+
+  [core]
+  * Apply runs a module's prepare() after its packages are installed and
+    before its units start (the distribution's files exist by then), and
+    reports its changes in order.
+
+  [packaging]
+  * CI: enables dns on the runner and queries it.
+
+  [docs]
+  * docs/dns.md, hearth(8) dns section, README.
+
+  [tests]
+  * t/10-dns.t: probe packets (compression pointers, SOA), derived records,
+    config checks, prepare with fakes (role SQL via stdin, schema into the
+    suite database, config 0640), sync with serial bumps and idempotence,
+    restart on config change, verbs.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:33:41 -0600
+
 hearthd (0.6.2) unstable; urgency=medium
 
   [login]

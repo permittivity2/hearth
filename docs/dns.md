@@ -1,0 +1,58 @@
+# dns -- authoritative DNS for base_domain
+
+`hearth enable dns` (needs `db`) installs PowerDNS with its PostgreSQL backend on the suite's database
+and serves `base_domain` authoritatively. You do not edit records: hearth derives them and rewrites
+the zones on every `hearth apply`.
+
+What the zone for `base_domain` contains:
+
+- `SOA` (primary `ns1.<base_domain>`, contact `hostmaster.<base_domain>`, serial bumped on change) and one
+  `NS` per nameserver;
+- `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
+  (`www`, `login`, your sites), all pointing at `public_ip`;
+- the extra records from the config.
+
+```yaml
+features:
+  dns:
+    enabled: true
+    public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4)
+    listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 on this node; never the
+                                  # loopback, so systemd-resolved's stub on 127.0.0.53 is left alone)
+    nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1])
+    hostmaster: hostmaster        # SOA contact, hostmaster@base_domain
+    ttl: 300
+    zones: [other.example]        # more zones: SOA + NS, plus the records you list for them
+    records:
+      - { name: mail, type: A, content: 203.0.113.6 }           # mail.<base_domain>
+      - { name: '@', type: MX, content: '10 mail.example.com.' }
+      - { zone: other.example, name: '@', type: A, content: 203.0.113.5 }
+```
+
+A config record for a derived name (say `www`) replaces the derived one. Hearth owns the zones it
+writes: anything else found in them is removed on apply. Zones created by other means are listed by
+`hearth dns zones` but left alone.
+
+Delegation is the registrar's job: `hearth registrar ns <base_domain> set ns1.<base_domain> ...` and
+`hearth registrar glue <base_domain> ns1.<base_domain> set <public_ip>` (the registrar feature).
+
+## How it runs
+
+Before `pdns.service` starts, hearth creates the `pdns` system user (the package would, but hearth needs
+the config file owned by it first), a `pdns` database role with its own password
+(`/etc/hearth/secrets/dns.password`), the `pdns` schema in the suite's database loaded from the
+distribution's `schema.pgsql.sql`, and `/etc/powerdns/pdns.d/hearth.conf` (gpgsql backend, the listen
+addresses, AXFR off, no DNSSEC yet). A changed configuration restarts pdns; record changes are live at
+once (the backend reads the database).
+
+With a remote database the role and schema must exist already; hearth tells you.
+
+## Verbs
+
+```
+sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
+sudo hearth dns records [<zone>]      what is in the database for a zone
+hearth dns test [<name> [<type>]]     ask this node's pdns (default: SOA of base_domain); exit 1 if it fails
+```
+
+`hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".

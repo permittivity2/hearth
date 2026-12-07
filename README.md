@@ -66,6 +66,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Login:** `hearth enable login` runs Hearth's own login service behind nginx at `login.<base_domain>`; one
   session cookie for every site under `base_domain`, `/whoami` for other services, every event audited
   (`docs/login.md`).
+- **DNS:** `hearth enable dns` serves `base_domain` with PowerDNS on the suite's database; the records are
+  derived from the nameservers, this node's address, the web sites and the config, and rewritten on apply
+  (`docs/dns.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

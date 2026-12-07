@@ -134,6 +134,34 @@ sub reconcile ($self) {
     return @changed;
 }
 
+# ---- for other modules: the local cluster's superuser, when there is one ------------
+
+# the online local cluster's port, or undef (remote database, patroni, not up)
+sub local_port ($self) {
+    return undef if $self->manager ne 'systemd';
+    my $c = eval { $self->clusters } // [];
+    my ($online) = grep { $_->{status} =~ /online/ } @$c;
+    return $online ? $online->{port} : undef;
+}
+
+# run SQL as the postgres superuser on the local cluster (SQL on stdin, never argv)
+sub superuser_sql ($self, $sql, $db = 'postgres') {
+    my $port = $self->local_port // die "no local postgresql cluster to run superuser SQL on (remote database: do this by hand)\n";
+    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', $db, '-f', '-', { stdin => $sql });
+    die "superuser SQL failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return $out;
+}
+
+# one value from a superuser query (-At), or undef
+sub superuser_value ($self, $query, $db = 'postgres') {
+    my $port = $self->local_port // return undef;
+    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', $db, '-c', $query);
+    die "superuser query failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return $out =~ s/\s+\z//r;
+}
+
+sub role_exists ($self, $role) { return ($self->superuser_value("SELECT count(*) FROM pg_roles WHERE rolname = '$role'") // 0) + 0 }
+
 # (role exists?, database exists?) on the local cluster
 sub _exists ($self, $port) {
     my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c',

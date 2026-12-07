@@ -1,0 +1,12 @@
+name: dns
+summary: Authoritative DNS (PowerDNS) for base_domain -- the records follow the sites and features on this node
+module: Hearth::DNS
+requires: [db]
+packages: [pdns-server, pdns-backend-pgsql]
+units: [pdns.service]
+ports: [53]
+footprint:
+  ram_mb: 48
+  disk_mb: 30
+certified:
+  pdns-server: ['4.8', '4.9', '5.0']

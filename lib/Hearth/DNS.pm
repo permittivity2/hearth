@@ -1,0 +1,380 @@
+package Hearth::DNS;
+use v5.36;
+use parent 'Hearth::Module';
+use File::Path qw(make_path);
+use DBI;
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
+use Hearth::DB::Client;
+use Hearth::DNS::Probe;
+
+# Feature module `dns`: PowerDNS, authoritative for base_domain (and any zones
+# you list), with the generic PostgreSQL backend on the suite's database. The
+# records are not edited by hand: they are derived from base_domain, the
+# nameservers, this node's public address, the web feature's sites, and the
+# extra records in the config, and written on every `hearth apply`.
+#
+#   features:
+#     dns:
+#       enabled: true
+#       public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4)
+#       listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 here; never the loopback,
+#                                     # so systemd-resolved's stub on 127.0.0.53 is left alone)
+#       nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1]); point them at public_ip at
+#                                     # the registrar: hearth registrar ns / glue
+#       hostmaster: hostmaster        # SOA contact, hostmaster@base_domain
+#       ttl: 300
+#       zones: [other.example]        # more zones (SOA + NS; add records below)
+#       records:
+#         - { name: mail, type: A, content: 203.0.113.6 }            # mail.<base_domain>
+#         - { name: '@', type: MX, content: '10 mail.example.com.' }
+#         - { zone: other.example, name: '@', type: A, content: 203.0.113.5 }
+#
+# The daemon runs as the distribution's pdns user with its own database role
+# (pdns, password in /etc/hearth/secrets/dns.password, schema pdns in the
+# suite's database). Hearth owns the zones it writes: records it did not
+# derive are removed from those zones.
+
+my @TYPES = qw(A AAAA CNAME MX TXT SRV NS PTR CAA);
+
+sub pdns_dir     ($self) { return $self->{pdns_dir} // $ENV{HEARTH_PDNS_DIR} // '/etc/powerdns' }
+sub schema_file  ($self) { return $self->{schema_file} // $ENV{HEARTH_PDNS_SCHEMA} // '/usr/share/pdns-backend-pgsql/schema/schema.pgsql.sql' }
+sub secrets_dir  { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
+sub password_file { return secrets_dir() . '/dns.password' }
+sub runner       ($self) { return $self->{runner} // \&run_cmd }
+
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe) }
+
+sub verbs ($self) {
+    return (
+        { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1 },
+        { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1 },
+        { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test' },
+    );
+}
+
+# ---- what the config asks for ------------------------------------------------------------
+
+sub base_domain ($self) { return lc $self->config->load->{base_domain} }
+sub ttl ($self) { return $self->fcfg->{ttl} // 300 }
+sub hostmaster ($self) { return ($self->fcfg->{hostmaster} // 'hostmaster') . '.' . $self->base_domain }
+
+# this node's global IPv4 addresses (eth order), from `ip`
+sub node_ips ($self) {
+    return @{ $self->{node_ips} } if $self->{node_ips};
+    my ($rc, $out) = $self->runner->('ip', '-4', '-o', 'addr', 'show', 'scope', 'global');
+    return () if $rc != 0;
+    return map { m{inet (\d+\.\d+\.\d+\.\d+)/} ? $1 : () } split /\n/, $out;
+}
+
+sub public_ip ($self) {
+    return $self->fcfg->{public_ip} if defined $self->fcfg->{public_ip};
+    my ($ip) = $self->node_ips;
+    return $ip;
+}
+
+sub listen_addrs ($self) {
+    my $l = $self->fcfg->{listen};
+    return map { lc } (ref $l eq 'ARRAY' ? @$l : defined $l ? ($l) : $self->node_ips);
+}
+
+sub nameservers ($self) {
+    my $bd = $self->base_domain;
+    my $ns = $self->fcfg->{nameservers} // ['ns1'];
+    return map { my $n = lc $_; $n =~ /\./ ? $n : "$n.$bd" } (ref $ns eq 'ARRAY' ? @$ns : ($ns));
+}
+
+sub zones ($self) {
+    my $z = $self->fcfg->{zones} // [];
+    my %seen;
+    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $z eq 'ARRAY' ? @$z : ($z)));
+}
+
+# the web feature's host names, when it is enabled
+sub site_hosts ($self) {
+    my $cli = $self->cli or return ();
+    return () unless $cli->config->is_enabled('web') && $cli->features->exists('web');
+    my $web = eval { $cli->module('web') } or return ();
+    my ($sites) = eval { $web->sites };
+    return () unless $sites;
+    return map { @{ $_->{hosts} } } @$sites;
+}
+
+# { zone => [ { name, type, content, ttl } ... ] }  -- SOA serial is 0 here; the sync picks it
+sub desired ($self) {
+    my $bd  = $self->base_domain;
+    my $ip  = $self->public_ip // die "dns: no public_ip and no global IPv4 address on this node\n";
+    my $ttl = $self->ttl;
+    my @ns  = $self->nameservers;
+    my %z;
+    for my $zone ($self->zones) {
+        my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl });
+        push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl } } @ns;
+        if ($zone eq $bd) {
+            push @r, { name => $bd, type => 'A', content => $ip, ttl => $ttl };
+            push @r, map { { name => $_, type => 'A', content => $ip, ttl => $ttl } } grep { $_ ne $bd && _under($_, $bd) } @ns;
+            push @r, map { { name => $_, type => 'A', content => $ip, ttl => $ttl } } grep { _under($_, $bd) } $self->site_hosts;
+        }
+        $z{$zone} = \@r;
+    }
+    # the config's records: a config record for a name+type replaces whatever
+    # hearth derived for it (your www A beats the derived one); several config
+    # records of one name+type (two MX) all stay
+    my $extra = $self->fcfg->{records} // [];
+    my (%cfg_recs, %override);
+    for my $e (ref $extra eq 'ARRAY' ? @$extra : ()) {
+        next unless ref $e eq 'HASH';
+        my $zone = lc($e->{zone} // $bd);
+        next unless $z{$zone};
+        my $name = lc($e->{name} // '@');
+        $name = $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : "$name.$zone";
+        my $type = uc($e->{type} // '');
+        push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl) };
+        $override{$zone}{"$name|$type"} = 1;
+    }
+    for my $zone (keys %z) {
+        my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
+        my %seen;
+        $z{$zone} = [ grep { !$seen{"$_->{name}|$_->{type}|$_->{content}"}++ } @all ];
+    }
+    return \%z;
+}
+sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
+
+sub check ($self) {
+    my (@problems, @notes);
+    my $f = $self->fcfg;
+    push @problems, "public_ip '$f->{public_ip}' is not an IPv4 address" if defined $f->{public_ip} && !valid_ipv4($f->{public_ip});
+    push @problems, "listen address '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } $self->listen_addrs;
+    push @problems, "listen: pdns must not take the loopback ($_), systemd-resolved lives there" for grep { /^127\./ } $self->listen_addrs;
+    push @problems, "nameserver '$_' is not a host name" for grep { !valid_hostname($_) } $self->nameservers;
+    push @problems, "zone '$_' is not a domain name" for grep { !valid_hostname($_) } $self->zones;
+    push @problems, 'ttl must be a whole number of seconds' if defined $f->{ttl} && $f->{ttl} !~ /^\d+$/;
+    my $extra = $f->{records} // [];
+    if (ref $extra ne 'ARRAY') { push @problems, 'records must be a list of { name, type, content }' }
+    else {
+        my $i = 0;
+        for my $e (@$extra) {
+            $i++;
+            if (ref $e ne 'HASH') { push @problems, "record $i must be a mapping { name, type, content }"; next }
+            push @problems, "record $i: type '" . ($e->{type} // '') . "' is not one of @TYPES" unless grep { $_ eq uc($e->{type} // '') } @TYPES;
+            push @problems, "record $i: content is missing" unless defined $e->{content} && length $e->{content};
+            push @problems, "record $i: zone '$e->{zone}' is not served here (add it to zones)" if defined $e->{zone} && !grep { $_ eq lc $e->{zone} } $self->zones;
+        }
+    }
+    my $cfg = eval { $self->config->load };
+    push @notes, 'dns needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    push @notes, 'no public_ip set and no global IPv4 address found' unless defined $self->public_ip;
+    return { problems => \@problems, notes => \@notes };
+}
+
+# ---- prepare: user, database role + schema, pdns config ------------------------------------------
+
+sub db_module ($self) {
+    return $self->{db} if $self->{db};
+    my $cli = $self->cli or die "dns: needs the hearth CLI to reach the db feature\n";
+    return $cli->module('db');
+}
+
+sub pdns_conf_text ($self, $pw) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    my $listen = join ',', $self->listen_addrs;
+    return <<"EOT";
+# Managed by hearth (dns feature) -- do not edit; change features.dns and run `hearth apply`.
+launch=gpgsql
+gpgsql-host=$s->{host}
+gpgsql-port=$s->{port}
+gpgsql-dbname=$s->{name}
+gpgsql-user=pdns
+gpgsql-password=$pw
+gpgsql-dnssec=no
+local-address=$listen
+local-port=53
+disable-axfr=yes
+security-poll-suffix=
+EOT
+}
+
+sub prepare ($self) {
+    my @changed;
+    my $cfg = $self->config->load;
+    die "dns: no database configured yet (hearth enable db provisions one)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    unless (getgrnam('pdns')) { $self->_run('groupadd', '--system', 'pdns') unless $self->dry_run; push @changed, 'created group pdns' }
+    unless (getpwnam('pdns')) {
+        $self->_run('useradd', '--system', '--gid', 'pdns', '--home-dir', '/var/lib/powerdns', '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'PowerDNS', 'pdns') unless $self->dry_run;
+        push @changed, 'created user pdns';
+    }
+    my $pwf = password_file();
+    my ($pw, $new_pw);
+    if (-f $pwf) { $pw = read_secret($pwf) }
+    else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
+    # the pdns role and schema on the local cluster (a remote database: do it by hand)
+    my $db = $self->db_module;
+    if (defined $db->local_port) {
+        my $s = Hearth::DB::Client::settings($cfg);
+        if (!$db->role_exists('pdns')) {
+            $db->superuser_sql("CREATE ROLE pdns LOGIN PASSWORD '$pw';\nALTER ROLE pdns SET search_path = pdns;\n") unless $self->dry_run;
+            push @changed, 'created database role pdns';
+        }
+        elsif ($new_pw) { $db->superuser_sql("ALTER ROLE pdns WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the pdns role password' }
+        my $has = $db->superuser_value("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'pdns' AND table_name = 'domains'", $s->{name});
+        if (!$has) {
+            my $file = $self->schema_file;
+            die "dns: the PowerDNS schema file $file is missing (is pdns-backend-pgsql installed?)\n" unless -f $file;
+            $db->superuser_sql("CREATE SCHEMA IF NOT EXISTS pdns AUTHORIZATION pdns;\nSET ROLE pdns;\nSET search_path TO pdns;\n" . slurp($file), $s->{name}) unless $self->dry_run;
+            push @changed, 'created the pdns schema in the suite database';
+        }
+    }
+    else { push @changed, 'remote database: the pdns role and schema must exist already' }
+    # pdns reads its config as pdns
+    my $dir = $self->pdns_dir . '/pdns.d';
+    make_path($dir) unless -d $dir || $self->dry_run;
+    my $path = "$dir/hearth.conf";
+    my $text = $self->pdns_conf_text($pw);
+    if (!-f $path || slurp($path) ne $text) {
+        unless ($self->dry_run) {
+            spew_atomic($path, $text, 0640);
+            my $gid = (getgrnam('pdns'))[2];
+            chown 0, $gid, $path if defined $gid && $> == 0;
+        }
+        push @changed, (-f $path ? 'updated' : 'wrote') . " $path";
+        $self->{config_changed} = 1;
+    }
+    for my $stale ("$dir/pdns.local.gpgsql.conf", "$dir/bind.conf") {
+        next unless -e $stale;
+        unlink $stale unless $self->dry_run;
+        push @changed, "removed the distribution's $stale (hearth.conf replaces it)";
+        $self->{config_changed} = 1;
+    }
+    return @changed;
+}
+
+# ---- reconcile: the zones and records in the database --------------------------------------------
+
+sub connect ($self) {
+    return $self->{dbh} //= do {
+        if ($self->{connect}) { $self->{connect}->($self->config->load) }
+        else {
+            my $s = Hearth::DB::Client::settings($self->config->load);
+            my $dbh = DBI->connect(Hearth::DB::Client::dsn($s), 'pdns', read_secret(password_file()), { RaiseError => 1, PrintError => 0, AutoCommit => 1 })
+                or die "dns: cannot connect to the database as pdns: " . ($DBI::errstr // '?') . "\n";
+            $dbh->do('SET search_path TO pdns');
+            $dbh->do('SET client_min_messages TO warning');
+            $dbh;
+        }
+    };
+}
+
+sub reconcile ($self) {
+    my @changed;
+    my $dbh = $self->connect;
+    my $want = $self->desired;
+    for my $zone (sort keys %$want) {
+        my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
+        if (!defined $id) {
+            ($id) = $dbh->selectrow_array("INSERT INTO domains (name, type) VALUES (?, 'NATIVE') RETURNING id", undef, $zone) unless $self->dry_run;
+            push @changed, "added zone $zone";
+        }
+        my $cur = $dbh->selectall_arrayref('SELECT name, type, content, ttl FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [];
+        my ($old_serial) = map { (split ' ', $_->{content})[2] } grep { $_->{type} eq 'SOA' } @$cur;
+        my $key = sub ($r) { join '|', $r->{name}, $r->{type}, ($r->{type} eq 'SOA' ? _soa_noserial($r->{content}) : $r->{content}), $r->{ttl} };
+        my %have = map { $key->($_) => 1 } @$cur;
+        my %need = map { $key->($_) => 1 } @{ $want->{$zone} };
+        next if join("\n", sort keys %have) eq join("\n", sort keys %need);
+        my $serial = _next_serial($old_serial);
+        unless ($self->dry_run) {
+            $dbh->begin_work;
+            eval {
+                $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id);
+                for my $r (@{ $want->{$zone} }) {
+                    my $content = $r->{type} eq 'SOA' ? _soa_with_serial($r->{content}, $serial) : $r->{content};
+                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, 0, false, true)',
+                        undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl});
+                }
+                $dbh->commit;
+                1;
+            } or do { my $e = $@; eval { $dbh->rollback }; die "dns: writing zone $zone failed: " . errmsg($e) . "\n" };
+        }
+        push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar @{ $want->{$zone} }, $serial);
+    }
+    if ($self->{config_changed} && !$self->dry_run) {
+        my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
+        if ($rc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'pdns.service'); push @changed, 'restarted pdns (new configuration)' }
+    }
+    return @changed;
+}
+
+sub _soa_noserial ($c) { my @f = split ' ', $c; $f[2] = '0' if @f > 2; return join ' ', @f }
+sub _soa_with_serial ($c, $serial) { my @f = split ' ', $c; $f[2] = $serial; return join ' ', @f }
+sub _next_serial ($old) { my $t = time; return (defined $old && $old =~ /^\d+$/ && $old >= $t) ? $old + 1 : $t }
+
+sub status_text ($self) {
+    my ($addr) = $self->listen_addrs;
+    return 'no address to listen on' unless $addr;
+    my $r = eval { $self->probe($addr, $self->base_domain, 'SOA') };
+    return "not answering on $addr" unless $r;
+    return $r->{aa} && @{ $r->{answers} } ? sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $addr)
+                                           : "answering on $addr but not authoritative for " . $self->base_domain . " yet";
+}
+
+sub probe ($self, $server, $name, $type) {
+    return $self->{probe} ? $self->{probe}->($server, $name, $type) : Hearth::DNS::Probe::query($server, $name, $type);
+}
+
+# ---- verbs --------------------------------------------------------------------------------------
+
+sub cmd_zones ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth dns zones [--json]\n" if @args;
+    my $dbh = $self->connect;
+    my $rows = $dbh->selectall_arrayref(<<'SQL', { Slice => {} });
+SELECT d.name, d.type, count(r.id) AS records,
+       (SELECT split_part(content, ' ', 3) FROM records s WHERE s.domain_id = d.id AND s.type = 'SOA' LIMIT 1) AS serial
+  FROM domains d LEFT JOIN records r ON r.domain_id = d.id GROUP BY d.id ORDER BY d.name
+SQL
+    my %mine = map { $_ => 1 } $self->zones;
+    if ($self->opt('json')) { $self->json([ map { { %$_, managed => ($mine{ $_->{name} } ? 1 : 0) } } @$rows ]); return 0 }
+    $self->say(@$rows ? table([ 'ZONE', 'TYPE', 'RECORDS', 'SERIAL', 'MANAGED' ], map { [ $_->{name}, $_->{type}, $_->{records}, $_->{serial} // '-', $mine{ $_->{name} } ? 'hearth' : '' ] } @$rows)
+                      : 'no zones yet (hearth apply writes them)');
+    return 0;
+}
+
+sub cmd_records ($self, @args) {
+    $self->getopts(\@args);
+    my $zone = lc(shift @args // $self->base_domain);
+    die "usage: hearth dns records [<zone>] [--json]\n" if @args;
+    my $dbh = $self->connect;
+    my $rows = $dbh->selectall_arrayref('SELECT r.name, r.type, r.ttl, r.content FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = ? ORDER BY r.name, r.type, r.content', { Slice => {} }, $zone);
+    if ($self->opt('json')) { $self->json($rows); return 0 }
+    $self->say(@$rows ? table([ 'NAME', 'TYPE', 'TTL', 'CONTENT' ], map { [ $_->{name}, $_->{type}, $_->{ttl}, $_->{content} ] } @$rows) : "no records for $zone");
+    return 0;
+}
+
+sub cmd_test ($self, @args) {
+    $self->getopts(\@args);
+    my ($name, $type) = @args;
+    die "usage: hearth dns test [<name> [<type>]]\n" if @args > 2;
+    $name = lc($name // $self->base_domain);
+    $type = uc($type // ($name eq $self->base_domain ? 'SOA' : 'A'));
+    my ($addr) = $self->listen_addrs;
+    die "dns: no address to ask (features.dns.listen)\n" unless $addr;
+    my $r = $self->probe($addr, $name, $type);
+    if ($self->opt('json')) { $self->json({ server => $addr, name => $name, type => $type, %$r }); return $r->{rcode} eq 'NOERROR' ? 0 : 1 }
+    $self->say(sprintf('%s %s @%s: %s%s', $name, $type, $addr, $r->{rcode}, $r->{aa} ? ' (authoritative)' : ''),
+        map { sprintf('  %s %s %s %s', $_->{name}, $_->{ttl}, $_->{type}, $_->{data}) } @{ $r->{answers} });
+    return $r->{rcode} eq 'NOERROR' && @{ $r->{answers} } ? 0 : 1;
+}
+
+sub _run ($self, @cmd) {
+    my ($rc, $out, $err) = $self->runner->(@cmd);
+    die "$cmd[0] failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return 1;
+}
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+1;

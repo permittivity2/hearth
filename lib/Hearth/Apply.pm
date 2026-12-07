@@ -64,8 +64,6 @@ sub _feature ($self, $name, $cfg, $r) {
     if ($enabled) {
         my @pkgs = $self->{features}->packages_for($name, $fcfg // {});
         my $errs = @{ $r->{errors} };
-        $self->_prepare_module($name, $m, $r) if $self->{install};
-        return if @{ $r->{errors} } > $errs;
         $self->_ensure_on($name, $m, \@pkgs, $units, $mask, $manager, $r);
         $self->{state}->manage($name);
         $self->_reconcile_module($name, $m, $r) if $self->{install} && @{ $r->{errors} } == $errs;
@@ -86,14 +84,13 @@ sub _feature ($self, $name, $cfg, $r) {
 # Before a feature's units start, its module may prepare the ground (a service
 # account, file permissions): prepare(), interactive applies only.
 sub _prepare_module ($self, $name, $m, $r) {
-    return unless $m->{module} && $self->{modules};
+    return () unless $m->{module} && $self->{modules};
     my $mod = eval { $self->{modules}->($name) }
-        or do { push @{ $r->{errors} }, "$name: module failed to load: " . errmsg($@); return };
-    return unless $mod->can('prepare');
+        or do { push @{ $r->{errors} }, "$name: module failed to load: " . errmsg($@); return () };
+    return () unless $mod->can('prepare');
     my @changed = eval { $mod->prepare };
-    if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
-    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
-    return;
+    if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return () }
+    return @changed;
 }
 
 # A feature module may finish its own setup once its units run (create the
@@ -136,6 +133,17 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
         }
         $self->{node}->apt_install(@missing);
         push @changed, "installed @missing";
+    }
+
+    # the module prepares the ground now that its packages are here and before
+    # any unit starts: a service account, a database role, config files
+    if ($self->{install}) {
+        my $errs = @{ $r->{errors} };
+        push @changed, $self->_prepare_module($name, $m, $r);
+        if (@{ $r->{errors} } > $errs) {
+            push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+            return;
+        }
     }
 
     for my $u (@$units) {

@@ -198,6 +198,21 @@ reports the version. Needs identity and web.
 
 Full reference: F</usr/share/doc/hearthd/login.md>.
 
+=head2 dns
+
+PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the
+PostgreSQL backend on the suite's database. Records are derived -- SOA, NS for
+C<nameservers>, A records for the apex, the nameservers, every host the web
+feature serves, all at C<public_ip> -- plus C<records> from the config, and
+rewritten on every apply (the serial bumps). pdns binds C<listen> (default:
+every global IPv4, never the loopback). Needs db.
+
+  hearth dns zones
+  hearth dns records [<zone>]
+  hearth dns test [<name> [<type>]]
+
+Full reference: F</usr/share/doc/hearthd/dns.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
