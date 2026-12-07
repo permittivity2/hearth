@@ -21,6 +21,21 @@ features:
         proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
 ```
 
+## Sites behind the login
+
+Add `auth: true` to a site and nginx asks the login service who the visitor is before serving anything
+(`auth_request` against `/whoami`); strangers are sent to `http://login.<base_domain>/login?next=...`
+and come back signed in. A proxied app receives `X-Hearth-Account`, `X-Hearth-Email` and
+`X-Hearth-Roles` headers set by nginx from the login service's answer, so it never handles passwords.
+Needs `hearth enable login`.
+
+```yaml
+    sites:
+      docs:
+        root: /srv/docs
+        auth: true
+```
+
 The landing page lives in `/var/www/hearth/landing/index.html`; hearth writes it once and keeps your
 edits. Other features bring their own sites when they are enabled (a module's `http_sites()`), and
 `hearth web sites` shows where each came from.

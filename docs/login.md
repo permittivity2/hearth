@@ -15,8 +15,10 @@ GET|POST /logout       ends the session
 GET  /healthz          {"ok":true,"hearthd":"0.6.0","db":"ok"}
 ```
 
-Other services check a visitor by calling `/whoami` with the cookie (or, later, through nginx's
-`auth_request`). Every sign-in, failure and sign-out is an `identity.audit` event.
+Other services check a visitor by calling `/whoami` with the cookie, or let nginx do it: a web site
+with `auth: true` uses `auth_request` against `/whoami` and forwards `X-Hearth-Account`,
+`X-Hearth-Email` and `X-Hearth-Roles` to the app (`docs/web.md`). Every sign-in, failure and sign-out
+is an `identity.audit` event.
 
 ## Config
 

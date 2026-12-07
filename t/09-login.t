@@ -60,6 +60,7 @@ is $store->{sessions}{ $cookie->value }{account_id}, 1, 'session for ann';
 my $sid = $cookie->value;
 
 $t->get_ok('/whoami')->status_is(200)->json_is('/email' => 'ann@home.test')->json_is('/roles' => [qw(admin user)])->json_is('/account_id' => 1);
+$t->header_is('X-Hearth-Email' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->header_is('X-Hearth-Roles' => 'admin,user');   # for nginx auth_request
 ok $store->{touched}{$sid}, 'session touched';
 $t->get_ok('/')->status_is(200)->text_like('h1' => qr/Signed in/)->content_like(qr/ann\@home\.test/);
 # bearer token, no cookie

@@ -85,6 +85,24 @@ like $t, qr/listen 80;\n\s+listen \[::\]:80;\n\s+server_name app\.home\.test;/, 
 like $t, qr/proxy_pass http:\/\/127\.0\.0\.1:3000;/, 'proxy_pass'; like $t, qr/proxy_set_header X-Forwarded-Proto \$scheme;/, 'forwarded headers';
 $t = $w->render($by{wiki});
 like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ \{\n\s+try_files \$uri \$uri\/ =404;/, 'static site';
+# behind the login: auth_request against the login service, strangers sent to sign in
+{
+    my $wa = web(sites => { docs => { root => '/srv/docs', auth => 1 }, app => { proxy => 'http://127.0.0.1:3000', auth => 'yes' } });
+    my ($sa, $pa) = $wa->sites;
+    like "@$pa", qr/site docs: auth needs the login feature/, 'auth without the login feature is a problem';
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n    listen: http://127.0.0.1:8099\n");
+    ($sa, $pa) = web(sites => { docs => { root => '/srv/docs', auth => 1 }, app => { proxy => 'http://127.0.0.1:3000', auth => 'yes' } })->sites;
+    is_deeply $pa, [], 'fine once login is enabled' or diag explain $pa;
+    my %bya = map { $_->{name} => $_ } @$sa;
+    my $ta = $wa->render($bya{docs});
+    like $ta, qr/location = \/_hearth\/auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099\/whoami;/, 'auth subrequest goes to the login service where it listens';
+    like $ta, qr/location \@hearth_signin \{\n\s+return 302 http:\/\/login\.home\.test\/login\?next=\$scheme:\/\/\$host\$request_uri;/, 'strangers are sent to sign in and come back';
+    like $ta, qr/location \/ \{\n\s+auth_request \/_hearth\/auth;\n.*?error_page 401 = \@hearth_signin;\n\s+try_files/s, 'static site protected';
+    my $tp = $wa->render($bya{app});
+    like $tp, qr/auth_request \/_hearth\/auth;.*?proxy_pass http:\/\/127\.0\.0\.1:3000;\n\s+proxy_set_header X-Hearth-Account \$hearth_account;\n\s+proxy_set_header X-Hearth-Email \$hearth_email;\n\s+proxy_set_header X-Hearth-Roles \$hearth_roles;/s, 'proxied app learns who it is from X-Hearth-* headers';
+    unlike $w->render($by{wiki}), qr/auth_request/, 'a plain site has none of it';
+    unlink "$d/config.d/login.yml";
+}
 
 # ---- reconcile into the temp tree
 @cmds = ();

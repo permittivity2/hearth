@@ -76,8 +76,8 @@ sub sites ($self) {
         if (defined $c->{proxy} && defined $c->{root}) { push @problems, "site $name: root and proxy are alternatives"; next }
         if ($kind eq 'root' && $c->{root} !~ m{^/}) { push @problems, "site $name: root must be an absolute path"; next }
         if ($kind eq 'proxy' && $c->{proxy} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: proxy must be a URL like http://127.0.0.1:3000"; next }
-        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy)$/ }
-        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config' };
+        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|auth)$/ }
+        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => (bool($c->{auth}) ? 1 : 0) };
     }
     # sites other enabled modules bring
     if (my $cli = $self->cli) {
@@ -89,9 +89,15 @@ sub sites ($self) {
             for my $hs ($mod->http_sites) {
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : 'root';
-                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n };
+                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => ($hs->{auth} ? 1 : 0) };
             }
         }
+    }
+    # sites behind the login need the login service
+    if (my @auth = grep { $_->{auth} } @s) {
+        my $login_on = $self->cli && $self->cli->config->is_enabled('login');
+        push @problems, "site $_->{name}: auth needs the login feature (sudo hearth enable login)" for grep { !$login_on } @auth;
+        for (@auth) { $_->{login_url} = $self->login_url; $_->{login_listen} = $self->login_listen }
     }
     my %seen;
     for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
@@ -100,13 +106,47 @@ sub sites ($self) {
     return (\@s, \@problems);
 }
 
+# where the login service listens / signs people in (for sites with auth: true)
+sub login_listen ($self) {
+    my $f = $self->config->load->{features}{login};
+    return (ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081';
+}
+sub login_url ($self) { return 'http://login.' . $self->base_domain . '/login' }
+
 sub render ($self, $site) {
     my $name = $site->{name};
     my $server_name = join ' ', @{ $site->{hosts} };
     my $default = $site->{default} ? ' default_server' : '';
+    # behind the login: nginx asks the login service who this is (auth_request),
+    # passes the answer to the app in X-Hearth-* headers, and sends strangers to sign in
+    my $auth_pre = !$site->{auth} ? '' : <<"EOT";
+    location = /_hearth/auth {
+        internal;
+        proxy_pass $site->{login_listen}/whoami;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI \$request_uri;
+    }
+    location \@hearth_signin {
+        return 302 $site->{login_url}?next=\$scheme://\$host\$request_uri;
+    }
+EOT
+    my $auth_in = !$site->{auth} ? '' : <<"EOT";
+        auth_request /_hearth/auth;
+        auth_request_set \$hearth_account \$upstream_http_x_hearth_account;
+        auth_request_set \$hearth_email \$upstream_http_x_hearth_email;
+        auth_request_set \$hearth_roles \$upstream_http_x_hearth_roles;
+        error_page 401 = \@hearth_signin;
+EOT
+    my $auth_hdr = !$site->{auth} ? '' : <<"EOT";
+        proxy_set_header X-Hearth-Account \$hearth_account;
+        proxy_set_header X-Hearth-Email \$hearth_email;
+        proxy_set_header X-Hearth-Roles \$hearth_roles;
+EOT
     my $body = $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
-    location / {
-        proxy_pass $site->{proxy};
+$auth_pre    location / {
+$auth_in        proxy_pass $site->{proxy};
+$auth_hdr
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
@@ -115,10 +155,10 @@ sub render ($self, $site) {
         proxy_set_header X-Forwarded-Host \$host;
     }
 EOT
-    root $site->{root};
+$auth_pre    root $site->{root};
     index index.html index.htm;
     location / {
-        try_files \$uri \$uri/ =404;
+$auth_in        try_files \$uri \$uri/ =404;
     }
 EOT
     return <<"EOT";

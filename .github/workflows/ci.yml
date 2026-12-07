@@ -71,7 +71,8 @@ jobs:
           echo "ci-password" | sudo hearth account add ann@example.test --role admin
           sudo hearth enable login
           sudo hearth login status
-          hearth web sites | grep -q "^login "
+          hearth web sites
+          hearth --json web sites | grep -q '"name" : "login"'
           curl -fsS -H "Host: login.example.com" http://127.0.0.1/login | grep -q "Sign in to example.com"
           curl -fsS -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=ann@example.test&password=ci-password" http://127.0.0.1/login | grep -q 302
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/whoami | grep -q '"email":"ann.test"'

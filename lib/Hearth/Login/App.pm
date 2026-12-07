@@ -100,6 +100,11 @@ sub logout ($c) {
 sub whoami ($c) {
     $c->res->headers->cache_control('no-store');
     my $s = $c->current or return $c->render(json => { error => 'not signed in' }, status => 401);
+    # headers too: nginx's auth_request hands them to the protected app
+    my $h = $c->res->headers;
+    $h->header('X-Hearth-Account' => $s->{account_id});
+    $h->header('X-Hearth-Email' => $s->{email});
+    $h->header('X-Hearth-Roles' => $s->{roles} // '');
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
                          roles => [ grep { length } split /,/, $s->{roles} // '' ], expires_at => "$s->{expires_at}" });
 }
