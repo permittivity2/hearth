@@ -142,13 +142,16 @@ sub http_get (%o) {
     require IO::Select;
     my $host = $o{host} // die "http_get: host required\n";
     my $path = $o{path} // '/';
-    my $sock = IO::Socket::INET->new(PeerAddr => $o{peer} // '127.0.0.1', PeerPort => $o{port} // 80, Proto => 'tcp', Timeout => $o{timeout} // 5)
-        or return { success => 0, status => 599, reason => "cannot connect: $@", content => '' };
+    my %peer = (PeerAddr => $o{peer} // '127.0.0.1', PeerPort => $o{port} // ($o{ssl} ? 443 : 80), Proto => 'tcp', Timeout => $o{timeout} // 5);
+    # ssl: a liveness probe of this node's own :443 -- the certificate itself is the certificates feature's business
+    my $sock = $o{ssl} ? do { require IO::Socket::SSL; IO::Socket::SSL->new(%peer, SSL_verify_mode => 0, SSL_hostname => $host) }
+                       : IO::Socket::INET->new(%peer)
+        or return { success => 0, status => 599, reason => 'cannot connect: ' . ($@ || ($o{ssl} && $IO::Socket::SSL::SSL_ERROR) || 'no answer'), content => '' };
     print {$sock} "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: hearth\r\nConnection: close\r\n\r\n";
     my $buf = '';
     my $sel = IO::Select->new($sock);
-    while ($sel->can_read($o{timeout} // 5)) {
-        my $n = sysread $sock, my $chunk, 65536;
+    while (($o{ssl} && $sock->pending) || $sel->can_read($o{timeout} // 5)) {
+        my $n = $sock->sysread(my $chunk, 65536);
         last unless $n;
         $buf .= $chunk;
         last if length $buf > ($o{max} // 1_000_000);
