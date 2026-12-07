@@ -1,3 +1,20 @@
+hearthd (0.28.0) unstable; urgency=medium
+
+  [badips]
+  * New feature: bad-ips (the distributed ban list, its own package in the
+    Hearth apt repo) driven by hearth. The role (block, watch, report, off)
+    is written before the package is installed so its postinst sets up no
+    standalone badips.conf; the never-block list is the private ranges plus
+    the firewall feature's admin and trusted networks, fleet.nodes, the
+    database host and features.badips.never_block; a badips login and
+    schema (bad-ips's own schema.sql) on the suite database, so every node
+    on that database shares one list; the shipped nginx rules pointed at
+    the web feature's logs; bad_ips --test-config gates every apply; a
+    changed file restarts the daemon. Verbs status, test, list, ban, unban,
+    why. hearth export|import carries badips.password.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 11:50:00 -0600
+
 hearthd (0.27.0) unstable; urgency=medium
 
   [firewall]

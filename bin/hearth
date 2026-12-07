@@ -346,6 +346,24 @@ is kept as F</etc/nftables.conf.before-hearth>.
 
 Full reference: F</usr/share/doc/hearthd/firewall.md>.
 
+=head2 badips
+
+bad-ips, the distributed ban list (its own project, in the Hearth apt repo),
+driven by hearth: installed, configured in role mode (block, watch, report,
+off) from the suite's config and the enabled features, a login and schema on
+the suite database so every node shares one list, its daemon gated like any
+other feature. The firewall feature's networks, the fleet and the database
+host are never banned.
+
+  hearth badips status [--json]
+  hearth badips test
+  hearth badips list [...]
+  hearth badips ban <address> [...]
+  hearth badips unban <address> [--hours N] [--reason TEXT]
+  hearth badips why <address>
+
+Full reference: F</usr/share/doc/hearthd/badips.md>.
+
 =head2 monitor
 
 C<hearth doctor> every 15 minutes (hearth-monitor.timer) -- this node, or every

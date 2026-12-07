@@ -138,6 +138,26 @@ jobs:
           curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ | grep "<h1>example.com</h1>" >/dev/null
           sudo hearth firewall test
           hearth status | grep "^firewall" | grep "ssh from anywhere" >/dev/null
+          # badips: bad-ips (its own package, from the Hearth apt repo) driven by hearth -- when that repo answers
+          if curl -fsS -m 10 -o /dev/null https://projects.silverliningsllc.com/apt/dists/unstable/Release; then
+            sudo install -d /etc/apt/keyrings
+            curl -fsS -m 20 https://projects.silverliningsllc.com/apt/silverlinings-archive-keyring.asc | sudo tee /etc/apt/keyrings/silverlinings.asc >/dev/null
+            echo "deb [signed-by=/etc/apt/keyrings/silverlinings.asc] https://projects.silverliningsllc.com/apt unstable main" | sudo tee /etc/apt/sources.list.d/hearth.list >/dev/null
+            sudo apt-get update -qq
+            sudo hearth enable badips
+            test ! -f /usr/local/etc/badips.conf
+            grep "role = block" /usr/local/etc/badips.d/94-hearth-role.conf >/dev/null
+            sudo grep "db_user = badips" /usr/local/etc/badips.d/96-hearth-db.conf >/dev/null
+            sudo hearth badips test
+            sudo hearth badips status
+            systemctl is-active bad_ips.service
+            sudo hearth badips ban 203.0.113.9 >/dev/null
+            sudo hearth badips list | grep "203.0.113.9" >/dev/null
+            sudo hearth badips unban 203.0.113.9 --hours 1 >/dev/null
+            hearth status
+          else
+            echo "the Hearth apt repo did not answer: the badips smoke test is skipped"
+          fi
           # monitor: doctor on a timer; the first run records, a test mail goes through postfix to the local account
           sudo hearth enable monitor
           sudo hearth monitor run | grep -E "first run: recorded|unchanged" >/dev/null   # the timer may have run first

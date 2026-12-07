@@ -1,0 +1,174 @@
+# The badips feature: bad-ips driven by hearth -- the role file before the package
+# (no standalone badips.conf), the never-block list from the firewall feature, the
+# fleet and the database host, the login + schema on the suite database, the
+# db/rules files, --test-config gating, restart on change, disable, check, status,
+# the pass-through verbs.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::BadIPs;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features secrets badips.d share);
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(badips firewall web db);
+spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n");
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.50.0.5\n  port: 5432\n  name: hearth\n  user: hearth\n");
+spew_atomic("$d/share/schema.sql", "CREATE TABLE IF NOT EXISTS jailed_ips (id bigserial PRIMARY KEY);\n");
+spew_atomic("$d/bad_ips", "#!/bin/sh\nexit 0\n", 0755);
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
+
+my (@cmds, %st);
+%st = (test_rc => 0, test_out => "role: block\ndatabase: hearth on 10.50.0.5:5432 as badips, schema badips\n  reachable; 0 rows\n", active => 0, table => 0);
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, [@cmd];
+    my $line = "@cmd";
+    if ($line =~ /bad_ips --test-config$/)             { return ($st{test_rc}, $st{test_out}, $st{test_rc} ? "rule x: broken\n" : '') }
+    if ($line =~ /bad_ips (list|ban|unban|why)\b(.*)$/) { return (0, "$1:$2\n", '') }
+    if ($line eq 'systemctl --no-ask-password is-active -- bad_ips.service') { return ($st{active} ? 0 : 3, '', '') }
+    if ($line eq 'nft list table inet badips')          { return ($st{table} ? 0 : 1, '', '') }
+    return (0, '', '');
+};
+{ package FakeDB; sub new ($c, %o) { bless { local => 1, roles => {}, sql => [], tables => 0, %o }, $c }
+  sub local_port ($s) { $s->{local} ? 5432 : undef }
+  sub role_exists ($s, $r) { $s->{roles}{$r} ? 1 : 0 }
+  sub superuser_sql ($s, $sql, $db = 'postgres') { push @{ $s->{sql} }, [ $db, $sql ]; $s->{roles}{badips} = 1 if $sql =~ /CREATE ROLE badips/; $s->{tables} = 1 if $sql =~ /CREATE SCHEMA/; return 1 }
+  sub superuser_value ($s, $q, $db = 'postgres') { return $s->{tables} } }
+{ package FakeNode; sub hostname { 'ct57' } }
+require Hearth::CLI;
+my $err = '';
+sub cli ($cfg) { open my $e, '>', \$err; return bless { out => \*STDOUT, err => $e, opt => {}, config => $cfg, node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
+my $fakedb;
+sub bi (%o) {
+    my %fcfg = %{ delete $o{fcfg} // {} };
+    my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    return Hearth::BadIPs->new(cli => cli($cfg), name => 'badips', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner,
+                               conf_dir => "$d/badips.d", conf_main => "$d/badips.conf", bin => "$d/bad_ips", schema_file => "$d/share/schema.sql",
+                               db => $fakedb, is_root => 1, %o);
+}
+sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
+
+# ---- config
+$fakedb = FakeDB->new;
+my $m = bi();
+is $m->role, 'block', 'block by default'; ok $m->uses_list, 'uses the list'; is_deeply [ $m->interfaces ], [], 'every interface';
+is_deeply bi(fcfg => { role => 'Report' })->check->{problems}, [], 'roles are case-insensitive';
+like join("\n", @{ bi(fcfg => { role => 'maybe', interfaces => ['eth 0'], never_block => ['300.1.1.1'], never_block_v6 => ['nope'] })->check->{problems} }),
+    qr/role 'maybe' is not one of block, watch, report, off\ninterfaces: 'eth 0' is not an interface name\nnever_block: '300\.1\.1\.1' is not a network\nnever_block: 'nope' is not a network/, 'config problems';
+is_deeply [ $m->firewall_ports ], [], 'opens nothing';
+
+# ---- never block: the private ranges, then the firewall's nets, the fleet, the database host, the config
+is_deeply [ $m->never_block_v4 ], [ qw(127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4 0.0.0.0/8 10.50.0.5) ], 'defaults + the database host';
+is_deeply [ $m->never_block_v6 ], [ qw(::1/128 fe80::/10 fc00::/7 ff00::/8 ::/128) ], 'v6 defaults';
+spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: true\n    admin_nets: [203.0.113.0/24, 2001:DB8::/32]\n    trusted_nets: [10.50.0.0/22]\n");
+spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.50.0.6, node7.home.test]\n");
+my $n = bi(fcfg => { never_block => [ '198.51.100.7', '2001:db8:1::/48', '10.50.0.5' ], never_block_v6 => ['2001:db8:2::/48'] });
+is_deeply [ $n->never_block_v4 ], [ qw(127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4 0.0.0.0/8 203.0.113.0/24 10.50.0.0/22 10.50.0.6 10.50.0.5 198.51.100.7) ],
+    'firewall admin + trusted nets, the fleet address (not the name), the database host, the config -- no duplicates';
+is_deeply [ $n->never_block_v6 ], [ qw(::1/128 fe80::/10 fc00::/7 ff00::/8 ::/128 2001:db8::/32 2001:db8:1::/48 2001:db8:2::/48) ], 'v6 from the firewall and both config keys, lower-cased';
+
+# ---- the files
+like $n->role_text, qr/^# Managed by hearth \(badips feature\).*\n\[global\]\nrole = block\ndry_run = 0\nblock_interfaces = \nmetrics_dir =\n$/s, 'block role file';
+like bi(fcfg => { role => 'watch', interfaces => [ 'eth6', 'eth7' ] })->role_text, qr/\nrole = block\ndry_run = 1\nblock_interfaces = eth6, eth7\n/, 'watch = block, dry run';
+like bi(fcfg => { role => 'report' })->role_text, qr/\nrole = report\nmetrics_dir =\n$/, 'report'; unlike bi(fcfg => { role => 'report' })->role_text, qr/block_interfaces/, 'no interfaces for report';
+like bi(fcfg => { role => 'off' })->role_text, qr/\nrole = off\n/, 'off';
+like $n->never_text, qr/\[global\]\nnever_block_cidrs = 127\.0\.0\.0\/8,10\.0\.0\.0\/8,.*,198\.51\.100\.7\nnever_block_cidrs_v6 = ::1\/128,.*,2001:db8:2::\/48\n$/, 'never-block file';
+like $n->db_text('s3cret'), qr/\[global\]\ndb_host = 10\.50\.0\.5\ndb_port = 5432\ndb_name = hearth\ndb_user = badips\ndb_password = s3cret\ndb_schema = badips\ndb_ssl_mode = prefer\n$/, 'db file';
+is $n->rules_text, '', 'no rules file without the web feature';
+spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
+my $rt = bi()->rules_text;
+like $rt, qr/\[rule:nginx-probe\]\nsource  = \/var\/log\/nginx\/access\.log, \/var\/log\/nginx\/hearth-landing\.access\.log\nformat  = nginx\nmatch   = .*\ncount   = 3\nwindow  = 600\nban     = 604800\nservice = http\n/, 'the shipped probe rule, whole, on the web feature\'s logs';
+like $rt, qr/\[rule:nginx-catchall-flood\]\nsource  = \/var\/log\/nginx\/hearth-landing\.access\.log\n.*\ncount   = 50\nwindow  = 600\nban     = 86400\nservice = http\n$/s, 'the catch-all flood rule on the landing site\'s log';
+
+# ---- pre_install: the role file before the package
+@cmds = ();
+my @c = bi()->pre_install('bad-ips');
+like "@c", qr/wrote the role before the package \(role mode/, 'said'; like slurp("$d/badips.d/94-hearth-role.conf"), qr/role = block/, 'role file';
+is_deeply [ bi()->pre_install('nginx') ], [], 'nothing when bad-ips is not among the missing packages';
+is_deeply [ bi()->pre_install('bad-ips') ], [], 'already there: nothing';
+
+# ---- prepare: secret, role, schema, the four files, --test-config
+@cmds = (); $fakedb = FakeDB->new;
+@c = bi()->prepare;
+like "@c", qr/wrote \Q$d\E\/secrets\/badips\.password/, 'secret made'; ok -f "$d/secrets/badips.password", 'file';
+like "@c", qr/created database role badips/, 'role'; like "@c", qr/created the badips schema in the suite database/, 'schema';
+like $fakedb->{sql}[0][1], qr/^CREATE ROLE badips LOGIN PASSWORD '.{32}';\nALTER ROLE badips SET search_path = badips;\n$/, 'role sql';
+is $fakedb->{sql}[1][0], 'hearth', 'schema loaded into the suite database';
+like $fakedb->{sql}[1][1], qr/^CREATE SCHEMA IF NOT EXISTS badips AUTHORIZATION badips;\nSET ROLE badips;\nSET search_path TO badips;\nCREATE TABLE IF NOT EXISTS jailed_ips/, 'schema sql: as badips, in its schema, the shipped file';
+like "@c", qr/wrote \Q$d\E\/badips\.d\/95-hearth-never-block\.conf/, 'never-block written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db written'; like "@c", qr/wrote \Q$d\E\/badips\.d\/97-hearth-rules\.conf/, 'rules written';
+unlike "@c", qr/94-hearth-role/, 'the role file was already right';
+my $pw = slurp("$d/secrets/badips.password"); chomp $pw; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = \Q$pw\E\n/, 'the password in the db file';
+ok((grep { "@$_" =~ /bad_ips --test-config$/ } @cmds), '--test-config ran');
+is_deeply [ bi()->prepare ], [], 'second prepare: nothing';
+# a refused configuration stops the apply with bad_ips's words
+$st{test_rc} = 1; $st{test_out} = "role: block\n";
+spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n    interfaces: [eth9]\n");
+eval { bi()->prepare }; like $@, qr/^badips: bad_ips --test-config refuses the configuration:\n  role: block\n  rule x: broken\n$/, 'refused: dies with the output';
+$st{test_rc} = 0; spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n");
+# standalone badips.conf in the way
+spew_atomic("$d/badips.conf", "[global]\n"); eval { bi()->prepare }; like $@, qr/badips\.conf exists: that is standalone mode/, 'main conf refused'; unlink "$d/badips.conf";
+# role off: no database work, the db file goes
+@c = bi(fcfg => { role => 'off' })->prepare;
+like "@c", qr/updated \Q$d\E\/badips\.d\/94-hearth-role\.conf/, 'role rewritten'; like "@c", qr/removed \Q$d\E\/badips\.d\/96-hearth-db\.conf/, 'db file gone';
+ok !-f "$d/badips.d/96-hearth-db.conf", 'really'; is scalar @{ $fakedb->{sql} }, 2, 'no more sql';
+@c = bi()->prepare; like "@c", qr/wrote .*96-hearth-db\.conf/, 'back to block: db file again (the secret is reused)';
+is slurp("$d/secrets/badips.password") =~ s/\n\z//r, $pw, 'same password';
+# the database on another node: the secret must come from there
+unlink "$d/secrets/badips.password"; $fakedb = FakeDB->new(local => 0);
+eval { bi()->prepare }; like $@, qr/the database is on another node; bring .*badips\.password over/, 'remote database without the secret';
+spew_atomic("$d/secrets/badips.password", "fromnode1", 0600);
+@c = bi()->prepare; like "@c", qr/updated .*96-hearth-db\.conf/, 'remote database with the secret: just the file'; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = fromnode1/, 'carried password';
+is scalar @{ $fakedb->{sql} }, 0, 'no sql on a remote database';
+$fakedb = FakeDB->new(roles => { badips => 1 }, tables => 1);
+
+# ---- reconcile: restart on change, when the daemon runs
+my $r = bi(); @cmds = (); $st{active} = 1;
+is_deeply [ $r->reconcile ], [], 'nothing changed: no restart';
+$r = bi(fcfg => { interfaces => ['eth6'] }); $r->prepare; @cmds = ();
+is_deeply [ $r->reconcile ], ['restarted bad_ips'], 'changed and running: restarted';
+ok((grep { "@$_" eq 'systemctl --no-ask-password restart -- bad_ips.service' } @cmds), 'the restart');
+$st{active} = 0; $r = bi(); $r->prepare;
+is_deeply [ $r->reconcile ], [], 'changed but not running: apply starts it';
+
+# ---- disabled: role off, the login gone
+@c = bi()->disabled;
+like "@c", qr/updated .*94-hearth-role\.conf/, 'role file'; like "@c", qr/removed .*96-hearth-db\.conf/, 'db file';
+like slurp("$d/badips.d/94-hearth-role.conf"), qr/role = off/, 'says off';
+is_deeply [ bi()->disabled ], [], 'twice: nothing';
+bi()->prepare;
+
+# ---- check / status
+is_deeply bi()->check->{problems}, [], 'all good';
+$st{active} = 1; $st{table} = 0;
+like join("\n", @{ bi()->check->{notes} }), qr/no table inet badips yet \(the daemon builds it once it has the list\)/, 'no table: a note';
+$st{table} = 1; is_deeply bi()->check->{notes}, [], 'table there: quiet';
+is_deeply bi(fcfg => { role => 'report' }, counts => sub { [ 0, 0 ] })->check->{notes}, [], 'report: no table expected';
+$st{test_rc} = 1; $st{test_out} = "rule nginx-probe (97-hearth-rules.conf): source '/x' must be an absolute path\n";
+like join("\n", @{ bi()->check->{problems} }), qr/bad_ips --test-config refuses the configuration: rule nginx-probe/, 'refused: a problem'; $st{test_rc} = 0; $st{test_out} = "role: block\n";
+spew_atomic("$d/badips.conf", "[global]\n"); like join("\n", @{ bi()->check->{problems} }), qr/badips\.conf exists: standalone mode would shadow the role/, 'main conf: a problem'; unlink "$d/badips.conf";
+is bi(counts => sub { [ 12, 3 ] })->status_text, 'block; shared list: 12 active bans (3 from here)', 'status';
+is bi(fcfg => { role => 'watch' }, counts => sub { [ 1, 0 ] })->status_text, 'watch (block, dry run); shared list: 1 active ban (0 from here)', 'watch status';
+is bi(fcfg => { role => 'off' })->status_text, 'off', 'off status';
+is bi(counts => sub { undef })->status_text, 'block; shared list: not readable', 'list unreachable';
+is bi(is_root => 0)->status_text, 'block; shared list: not readable', 'unprivileged';
+
+# ---- verbs
+my ($rc, $out, $x) = run_verb(bi(counts => sub { [ 2, 1 ] }), 'status');
+is $rc, 0, 'status ok';
+like $out, qr/^badips: role block\n  daemon:      running\n  config:      accepted by bad_ips --test-config\n  table:       inet badips loaded\n  shared list: 2 active bans, 1 reported from here\n  never block: 127\.0\.0\.0\/8, .*\n  never \(v6\):  ::1\/128, .*\n$/, 'status text' or diag $out;
+($rc, $out) = run_verb(bi(counts => sub { [ 2, 1 ] }), 'status', '--json'); like $out, qr/"from_here" : 1/, 'json'; like $out, qr/"role" : "block"/, 'json role';
+($rc, $out) = run_verb(bi(), 'test'); is $out, "role: block\n", 'test prints --test-config'; is $rc, 0, 'ok';
+@cmds = (); ($rc, $out) = run_verb(bi(), 'list', '--all'); is $out, "list: --all\n", 'list passes through';
+($rc, $out) = run_verb(bi(), 'unban', '203.0.113.9', '--hours', '2'); is $out, "unban: 203.0.113.9 --hours 2\n", 'unban passes through';
+($rc, $out) = run_verb(bi(), 'why', '203.0.113.9'); is $out, "why: 203.0.113.9\n", 'why';
+($rc, $out, $x) = run_verb(bi(), 'why'); like $x, qr/^usage: hearth badips why <address>/, 'usage';
+($rc, $out, $x) = run_verb(bi(), 'ban'); like $x, qr/^usage: hearth badips ban/, 'ban usage';
+
+done_testing;
