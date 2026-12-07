@@ -32,6 +32,14 @@ sudo hearth disable web     # stops + masks it — "off" is asserted, not just u
 Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in
 `/etc/hearth/config.d/`, written by `hearth enable|disable`. `man hearth` has the rest.
 
+A second machine joins the suite with one pipe (the database node must `features.db.listen` on an
+address the others reach):
+
+```sh
+ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'   # base_domain, database, secrets, the CA, the fleet list
+ssh node-b 'sudo hearth enable identity login web'                   # the same accounts, the same CA, on node-b
+```
+
 A feature with commands of its own, the registrar:
 
 ```sh

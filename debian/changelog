@@ -1,3 +1,19 @@
+hearthd (0.23.0) unstable; urgency=medium
+
+  [core]
+  * A node joins the suite with one pipe: hearth export prints the suite's
+    identity as a YAML bundle (base_domain, the database reached at this
+    node's listen address, the suite's role passwords, the Hearth CA, the
+    fleet list -- secrets inside: pipe it), hearth import reads it on stdin
+    and writes the drop-ins, secrets and CA. Idempotent; refuses a database
+    that only listens on localhost.
+
+  [certificates]
+  * hearth cert ca import says when the CA is already the one in place; the
+    import reissues the node certificate only when the feature is enabled.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 08:10:00 -0600
+
 hearthd (0.22.1) unstable; urgency=medium
 
   [core]

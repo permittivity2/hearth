@@ -241,7 +241,7 @@ eval { $nodns->prepare }; like $@, qr/letsencrypt needs the dns feature/, 'prepa
     ok((glob("$d2/ca/ca-*.key")), 'the old key kept aside'); is((stat "$d2/ca/ca.key")[2] & 0777, 0600, 'imported key 0600');
     # the same bundle again: nothing to keep aside, nothing to reissue
     open $in, '<', \$bundle; $b->{cli}{in} = $in;
-    ($rc, $out) = run_verb($b, 'ca', 'import'); like $out, qr/^imported the CA .*\n$/s, 'idempotent'; unlike $out, qr/kept the previous|issued/, 'no churn';
+    ($rc, $out) = run_verb($b, 'ca', 'import'); like $out, qr/^this node already uses that CA \(nothing changed\)\n$/, 'idempotent'; unlike $out, qr/kept the previous|issued/, 'no churn';
     # bad input
     open $in, '<', \"garbage\n"; $b->{cli}{in} = $in; ($rc, $out, $err, $x) = run_verb($b, 'ca', 'import'); like $x, qr/no private key in the input/, 'garbage refused';
     my ($key_only) = $bundle =~ /(-----BEGIN (?:EC )?PRIVATE KEY-----.*?-----END (?:EC )?PRIVATE KEY-----)/s;

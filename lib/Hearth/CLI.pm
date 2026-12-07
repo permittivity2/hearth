@@ -20,6 +20,7 @@ my %COMMANDS = (
     status   => \&cmd_status,   apply    => \&cmd_apply,
     features => \&cmd_features, config   => \&cmd_config,
     logs     => \&cmd_logs,     doctor   => \&cmd_doctor,  fleet => \&cmd_fleet,
+    export   => \&cmd_export,   import   => \&cmd_import,
     version  => \&cmd_version,  help     => \&cmd_help,
 );
 
@@ -294,6 +295,24 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     return $bad ? 1 : 0;
 }
 
+# a node joins the suite: `ssh a 'sudo hearth export' | ssh b 'sudo hearth import'` (Hearth::Join)
+sub cmd_export ($self, @rest) {
+    die "usage: hearth export\n" if @rest;
+    $self->need_root('export');
+    require Hearth::Join;
+    print { $self->{out} } Hearth::Join->new(cli => $self)->bundle;
+    return 0;
+}
+sub cmd_import ($self, @rest) {
+    die "usage: hearth import < bundle   (what hearth export printed on another node)\n" if @rest;
+    $self->need_root('import');
+    require Hearth::Join;
+    my $text = do { local $/; my $in = $self->{in} // \*STDIN; <$in> } // '';
+    my @c = Hearth::Join->new(cli => $self)->import_bundle($text);
+    $self->say(@c ? ((map { "  $_" } @c), 'this node is part of the suite now: sudo hearth enable identity login web ... as needed') : 'nothing to change: this node already has the suite\'s identity');
+    return 0;
+}
+
 # journalctl options from the command line: -f, -n N (or -nN, --lines N), --since WHEN (or --since=WHEN)
 sub _logs_options (@rest) {
     my @jopt;
@@ -387,6 +406,8 @@ usage: hearth <command> [options]
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
   fleet key              make the root-only key hearth uses to reach the nodes; prints the half to authorize
+  export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
+  import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help)
   version | help
@@ -404,7 +425,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|fleet|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|fleet|export|import|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 

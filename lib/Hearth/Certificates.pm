@@ -363,6 +363,15 @@ sub cmd_ca ($self, @args) {
     my ($key) = $bundle =~ /(-----BEGIN (?:EC |RSA )?PRIVATE KEY-----.*?-----END (?:EC |RSA )?PRIVATE KEY-----)/s
         or die "no private key in the input (expected what `hearth cert ca export` prints)\n";
     my ($crt) = $bundle =~ /(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)/s or die "no certificate in the input\n";
+    my @c = $self->import_ca($key, $crt);
+    $self->say(@c ? @c : 'this node already uses that CA (nothing changed)');
+    return 0;
+}
+
+# install a CA (key + certificate PEM) as this node's: checked, the previous one kept aside,
+# the node certificate reissued with it when the feature is enabled; returns what changed
+sub import_ca ($self, $key, $crt) {
+    s/\s+$// for $key, $crt;
     my $tmp = File::Temp->newdir;
     spew_atomic("$tmp/ca.key", "$key\n", 0600);
     spew_atomic("$tmp/ca.crt", "$crt\n", 0644);
@@ -375,6 +384,7 @@ sub cmd_ca ($self, @args) {
     my $dir = $self->ca_dir;
     make_path($dir) unless -d $dir;
     chmod 0755, $dir;
+    return () if -f $self->ca_cert && -f $self->ca_key && slurp($self->ca_cert) eq "$crt\n" && slurp($self->ca_key) eq "$key\n";   # the same CA already
     if (-f $self->ca_cert && slurp($self->ca_cert) ne "$crt\n") {
         my $stamp = POSIX::strftime('%Y%m%dT%H%M%S', localtime $self->now);
         rename $self->ca_cert, "$dir/ca-$stamp.crt"; rename $self->ca_key, "$dir/ca-$stamp.key" if -f $self->ca_key;
@@ -383,9 +393,8 @@ sub cmd_ca ($self, @args) {
     spew_atomic($self->ca_key, "$key\n", 0600);
     spew_atomic($self->ca_cert, "$crt\n", 0644);
     push @c, "imported the CA $subject (sha256 " . ($self->ca_fingerprint // '?') . ')';
-    push @c, $self->issue_if_needed;
-    $self->say(@c);
-    return 0;
+    push @c, $self->issue_if_needed if !$self->cli || $self->cli->config->is_enabled($self->name);
+    return @c;
 }
 
 sub cmd_deploy ($self, @args) {
