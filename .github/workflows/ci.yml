@@ -146,7 +146,7 @@ jobs:
             sudo apt-get update -qq
             sudo hearth enable badips
             test ! -f /usr/local/etc/badips.conf
-            grep "role = block" /usr/local/etc/badips.d/94-hearth-role.conf >/dev/null
+            sudo grep "role = block" /usr/local/etc/badips.d/94-role.conf >/dev/null
             sudo grep "db_user = badips" /usr/local/etc/badips.d/96-hearth-db.conf >/dev/null
             sudo hearth badips test
             sudo hearth badips status
