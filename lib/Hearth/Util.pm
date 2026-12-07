@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
@@ -66,3 +66,49 @@ sub lock_file ($path) {
 }
 
 1;
+
+# ---- added with the module layer (0.2.0) -------------------------------------
+
+# Column-aligned text table: table(\@header, \@row, \@row, ...) -> lines.
+sub table ($head, @rows) {
+    my @w = map { length } @$head;
+    for my $r (@rows) { for my $i (0 .. $#$r) { my $l = length($r->[$i] // ''); $w[$i] = $l if $l > $w[$i] } }
+    my $fmt = join('  ', map { "%-$w[$_]s" } 0 .. $#w - 1) . "  %s";
+    return map { sprintf($fmt, map { $_ // '' } @$_) =~ s/\s+$//r } $head, @rows;
+}
+
+# A secret lives in its own file (root, 0600), is read at use and is never put
+# on a command line, in a log or in an error message. The error text names the
+# file, never its content.
+sub read_secret ($path) {
+    die "secret file $path does not exist\n" unless -e $path;
+    die "secret file $path is not a regular file\n" unless -f _;
+    open my $fh, '<', $path or die "cannot read secret file $path: $!\n";
+    local $/;
+    my $s = <$fh> // '';
+    close $fh;
+    $s =~ s/\s+\z//;
+    die "secret file $path is empty\n" unless length $s;
+    return $s;
+}
+
+# Owner-only: the directory 0700, the file 0600.
+sub write_secret ($path, $content) {
+    my $dir = dirname($path);
+    make_path($dir, { mode => 0700 }) unless -d $dir;
+    chmod 0700, $dir;
+    spew_atomic($path, "$content\n", 0600);
+    return $path;
+}
+
+# A registrable domain or a host name: lower-case labels, at least two.
+sub valid_hostname ($h) {
+    return defined $h && !ref $h
+        && $h =~ /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/ ? 1 : 0;
+}
+sub valid_domain ($d) { return valid_hostname($d) }
+
+sub valid_ipv4 ($ip) {
+    return 0 unless defined $ip && $ip =~ /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+    return (grep { $_ > 255 } $1, $2, $3, $4) ? 0 : 1;
+}

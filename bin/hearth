@@ -22,6 +22,7 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth disable <feature>
   hearth start|stop|restart [<feature>]
   hearth apply [--no-install|--boot]
+  hearth <feature> <verb> [args]      (hearth <feature> help)
   hearth config
   hearth version | help
 
@@ -88,6 +89,14 @@ after hearth-apply.service, so waiting inside it would deadlock the boot.
 
 Prints the effective configuration and the files it was merged from.
 
+=item B<E<lt>featureE<gt>> I<verb> [I<args>]
+
+A feature with commands of its own (its manifest names a Perl module). B<hearth
+E<lt>featureE<gt> help> lists the verbs; they run only when the feature is
+enabled, and the ones that change things need root. Options a verb takes come
+after it (C<--provider>, C<--yaml>, ...); the global ones (C<--json>,
+C<--dry-run>) work everywhere. See L</FEATURE MODULES>.
+
 =back
 
 =head1 OPTIONS
@@ -96,9 +105,35 @@ B<--force>/B<-f> enable past the RAM check. B<--dry-run>/B<-n> print what
 would change and change nothing. B<--json> machine-readable output for
 status, features and config. B<--verbose>/B<-v>, B<--quiet>/B<-q>.
 
+=head1 FEATURE MODULES
+
+=head2 registrar
+
+Your domains at their registrars through one provider interface; Namecheap
+first. No daemon, no packages.
+
+  hearth registrar providers                        the configured accounts
+  hearth registrar provider add <name> --type namecheap --user <login>
+                                  --client-ip <ipv4> [--sandbox] [--key-file <path>]
+  hearth registrar provider remove <name> | check [<name>]
+  hearth registrar domains [--provider <name>]      every domain, live
+  hearth registrar domain map <domain> <provider> | unmap <domain>
+  hearth registrar info <domain>
+  hearth registrar ns <domain> [set <ns1> <ns2> [...] | default]
+  hearth registrar glue <domain> <host> [set <ipv4> | delete]
+  hearth registrar contacts <domain> [--yaml] | set <file.yml>
+  hearth registrar search <name> [<name>...]
+  hearth registrar buy <domain>                     not implemented yet
+
+B<provider add> reads the API key from standard input (a hidden prompt on a
+terminal) and stores it in F</etc/hearth/secrets/registrar-E<lt>nameE<gt>.key>,
+root-only; it is never on a command line or in output. Namecheap registers IPv4
+glue only. Full reference: F</usr/share/doc/hearthd/registrar.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
+F</etc/hearth/secrets/> secrets, one root-only file each, named from the config.
 F</usr/share/hearth/features/*.yml> feature manifests. F</var/lib/hearth/>
 state (which features hearth has managed here, which units it masked).
 F</etc/systemd/system/hearth.target.wants/> and

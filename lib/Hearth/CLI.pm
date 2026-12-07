@@ -1,6 +1,6 @@
 package Hearth::CLI;
 use v5.36;
-use Getopt::Long qw(GetOptionsFromArray :config bundling no_ignore_case);
+use Getopt::Long qw(GetOptionsFromArray :config bundling no_ignore_case pass_through);
 use JSON::PP ();
 use YAML::XS ();
 use Hearth;
@@ -10,7 +10,7 @@ use Hearth::Systemd;
 use Hearth::Node;
 use Hearth::State;
 use Hearth::Apply;
-use Hearth::Util qw(bool lock_file);
+use Hearth::Util qw(bool lock_file table);
 
 use constant LOCK => '/run/lock/hearth.lock';
 
@@ -24,6 +24,10 @@ my %COMMANDS = (
 
 # exit codes: 0 ok · 1 something is wrong on the box (status) or an action
 # failed · 2 usage/config error · 3 needs root
+#
+# `hearth <feature> <verb> ...` goes to the feature's module (manifest key
+# `module:`); unknown options pass through the global parser so a module can
+# take its own (--type, --provider, ...). Built-in commands reject leftovers.
 sub run ($class, @argv) {
     my $self = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, $class;
     my $opt = $self->{opt};
@@ -33,13 +37,20 @@ sub run ($class, @argv) {
         'version|V' => sub { $self->cmd_version; exit 0 },
     ) or return $self->usage(2);
     my $cmd = shift @argv // 'status';
-    my $fn = $COMMANDS{$cmd} or return $self->usage(2, "unknown command '$cmd'");
-    my $rc = eval { $self->$fn(@argv) };
+    my $fn = $COMMANDS{$cmd};
+    my $rc = eval {
+        if ($fn) {
+            if (my ($bad) = grep { /^--?[^-]/ } @argv) { die "usage: unknown option '$bad'\n" }
+            return $self->$fn(@argv);
+        }
+        return $self->run_module($cmd, @argv);
+    };
     if ($@) {
         my $e = $@ =~ s/\s+$//r;
-        $e =~ s/\s*\bat \S+ line \d+\.?$//;          # Carp location suffix: not for users
+        $e =~ s/\s*\bat \S+ line \d+\.?$//m;         # Carp location suffix: not for users
+        if ($e =~ /^usage:/) { $self->say_err($e); return 2 }
         $self->say_err("hearth: $e");
-        return $e =~ /^config error|^unknown feature|^feature .*: unknown manager/ ? 2 : 1;
+        return $e =~ /^config error|^unknown feature|^feature .*: unknown manager|^unknown command/ ? 2 : 1;
     }
     return $rc // 0;
 }
@@ -55,6 +66,28 @@ sub logger   ($self) { return sub ($msg) { $self->say_err(($self->{opt}{'dry-run
 
 sub say     ($self, @l) { print {$self->{out}} map { "$_\n" } @l unless $self->{opt}{quiet} && !$self->{opt}{json} }
 sub say_err ($self, @l) { print {$self->{err}} map { "$_\n" } @l }
+
+# `hearth <feature> <verb> ...` for a feature whose manifest names a module.
+sub run_module ($self, $name, @args) {
+    die "unknown command '$name' (hearth help lists them)\n" unless $self->features->exists($name);
+    my $class = $self->features->get($name)->{module}
+        or die "usage: $name has no commands of its own (hearth status $name, hearth enable $name)\n";
+    return $self->module($name)->run(@args);
+}
+
+sub module ($self, $name) {
+    return $self->{module}{$name} //= do {
+        my $class = $self->features->get($name)->{module} or die "$name has no module\n";
+        (my $file = "$class.pm") =~ s{::}{/}g;
+        require $file;
+        $class->new(cli => $self, name => $name, config => $self->config, fcfg => $self->config->feature($name));
+    };
+}
+
+sub ensure_enabled ($self, $name) {
+    die "$name is not enabled (sudo hearth enable $name)\n" unless $self->config->is_enabled($name);
+    return 1;
+}
 
 sub need_root ($self, $what) {
     return 1 if $> == 0 || $self->{opt}{'dry-run'} || $ENV{HEARTH_NO_ROOT_CHECK};
@@ -183,8 +216,8 @@ sub cmd_status ($self, $name = undef, @rest) {
     $self->say(sprintf 'node: RAM %s MB (enabled features need %d MB) · disk / %s MB free · %d of %d features enabled',
         $mem // '?', $fp->{ram_mb}, $disk // '?', scalar(@enabled), scalar($self->features->names));
     $self->say('');
-    $self->say(_table([ 'FEATURE', 'STATE', 'UNITS', 'LISTENING' ],
-        map { [ $_->{name}, $_->{state}, join('  ', map { "$_->{unit} $_->{status}" } @{ $_->{units} }) || '-', $_->{listening} || '-' ] } @rows));
+    $self->say(table([ 'FEATURE', 'STATE', 'UNITS', 'LISTENING' ],
+        map { [ $_->{name}, $_->{state}, join('  ', map { "$_->{unit} $_->{status}" } @{ $_->{units} }) || $_->{module_text} || '-', $_->{listening} || '-' ] } @rows));
     $self->say('', map { "warning: $_" } @warn) if @warn;
     return $bad ? 1 : 0;
 }
@@ -193,7 +226,7 @@ sub cmd_features ($self, @rest) {
     die "usage: hearth features [--json]\n" if @rest;
     my @m = $self->features->all;
     if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@m); return 0 }
-    $self->say(_table([ 'FEATURE', 'RAM MB', 'DISK MB', 'PACKAGES', 'SUMMARY' ],
+    $self->say(table([ 'FEATURE', 'RAM MB', 'DISK MB', 'PACKAGES', 'SUMMARY' ],
         map { [ $_->{name}, $_->{footprint}{ram_mb}, $_->{footprint}{disk_mb}, join(' ', @{ $_->{packages} }) || '-', $_->{summary} ] } @m));
     $self->say('', "manifests: " . $self->features->dir);
     return 0;
@@ -225,6 +258,8 @@ usage: hearth <command> [options]
   apply                  make the machine match the config (what enable/disable run;
                          hearth-apply.service runs `apply --boot` before hearth.target)
   config                 print the effective config and where it came from
+  <feature> <verb>       a feature's own commands, e.g. hearth registrar domains
+                         (hearth <feature> help lists them)
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing
@@ -240,7 +275,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 
@@ -287,6 +322,17 @@ sub feature_row ($self, $name, $cfg = undef) {
         push @u, { unit => $unit, status => $status, tied => ($sd->has_want($unit) ? JSON::PP::true : JSON::PP::false) };
     }
     push @u, { unit => "(managed by $manager)", status => '' } if $manager && !@$units;
+    my $module_text;
+    if ($m->{module} && $enabled) {                       # the module's view of its config
+        my $mod = eval { $self->module($name) };
+        if ($mod) {
+            my $c = $mod->check;
+            push @warn, map { "$name: $_" } @{ $c->{problems} // [] }, @{ $c->{notes} // [] };
+            $problem = 1 if @{ $c->{problems} // [] };
+            $module_text = $mod->status_text;
+        }
+        else { my $e = $@ =~ s/\s+$//r; push @warn, "$name: module failed to load: $e"; $problem = 1 }
+    }
     my @on = grep { $listening->{$_} } @{ $m->{ports} };
     for my $pkg (sort keys %{ $m->{certified} }) {
         my $v = $self->node->pkg_version($pkg) // next;
@@ -298,6 +344,7 @@ sub feature_row ($self, $name, $cfg = undef) {
         name => $name, state => $state, enabled => ($enabled ? JSON::PP::true : JSON::PP::false),
         units => \@u, listening => join(',', @on), ports => $m->{ports}, manager => $manager,
         footprint => $m->{footprint}, warnings => \@warn, problem => ($problem ? JSON::PP::true : JSON::PP::false),
+        module => $m->{module}, module_text => $module_text,
     };
 }
 
@@ -305,15 +352,8 @@ sub feature_line ($self, $name) {
     delete $self->{config};
     my $r = $self->feature_row($name);
     return sprintf '%s: %s  %s%s', $name, $r->{state},
-        join('  ', map { $_->{status} ? "$_->{unit} $_->{status}" : $_->{unit} } @{ $r->{units} }) || '(no units)',
+        join('  ', map { $_->{status} ? "$_->{unit} $_->{status}" : $_->{unit} } @{ $r->{units} }) || $r->{module_text} || '(no units)',
         $r->{listening} ? "  listening: $r->{listening}" : '';
-}
-
-sub _table ($head, @rows) {
-    my @w = map { length } @$head;
-    for my $r (@rows) { for my $i (0 .. $#$r) { my $l = length($r->[$i] // ''); $w[$i] = $l if $l > $w[$i] } }
-    my $fmt = join('  ', map { "%-$w[$_]s" } 0 .. $#w - 1) . "  %s";
-    return map { sprintf($fmt, map { $_ // '' } @$_) =~ s/\s+$//r } $head, @rows;
 }
 
 1;

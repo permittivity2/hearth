@@ -29,6 +29,18 @@ sudo hearth disable web     # stops + masks it — "off" is asserted, not just u
 Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in
 `/etc/hearth/config.d/`, written by `hearth enable|disable`. `man hearth` has the rest.
 
+A feature with commands of its own, the registrar:
+
+```sh
+sudo hearth enable registrar
+sudo hearth registrar provider add main --type namecheap --user <login> --client-ip <whitelisted ipv4>
+#   (the API key is typed at a hidden prompt or piped in -- never on the command line)
+sudo hearth registrar provider check main
+sudo hearth registrar domains
+sudo hearth registrar glue example.org ns1.example.org set 203.0.113.53
+sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
+```
+
 ## What it is
 - **One package (`hearthd`), one version** for the whole suite.
 - **Config-gated:** `/etc/hearth/hearth.conf` + `/etc/hearth/config.d/`; everything off by default; no debconf.
@@ -39,6 +51,9 @@ Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in p
   checks the machine's RAM against the enabled features' declared footprints first.
 - **Certify, don't pin:** security updates to the underlying daemons always flow; `hearth status` warns when a
   running version is outside the set we've tested.
+- **Feature modules:** a feature can bring commands of its own (`hearth <feature> <verb>`); the first is the
+  **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
+  check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

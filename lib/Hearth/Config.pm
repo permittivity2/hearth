@@ -75,9 +75,22 @@ sub enabled_features ($self) {
 }
 
 # `hearth enable|disable` writes exactly one drop-in per feature,
-# <conf_d>/<feature>.yml, and owns only features.<name>.enabled in it; any
-# other keys the user put under features.<name> there are kept.
+# <conf_d>/<feature>.yml. Hearth owns features.<name>.enabled there (and the keys
+# a feature module manages through update_feature); other keys the user put
+# under features.<name> in that file are kept.
 sub set_feature ($self, $name, %set) {
+    return $self->update_feature($name, sub ($f) {
+        for my $k (keys %set) {
+            my $v = $set{$k};
+            $v = $v ? JSON::PP::true : JSON::PP::false if $k eq 'enabled';
+            $f->{$k} = $v;
+        }
+    });
+}
+
+# Read-modify-write the feature's drop-in: $edit->($f) gets the hash under
+# features.<name> in <conf_d>/<name>.yml and changes it in place.
+sub update_feature ($self, $name, $edit) {
     croak "bad feature name '$name'\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
     my $dir  = $self->conf_d;
     my $path = "$dir/$name.yml";
@@ -86,15 +99,12 @@ sub set_feature ($self, $name, %set) {
     $doc->{features} = {} unless ref $doc->{features} eq 'HASH';
     my $f = $doc->{features}{$name};
     $f = { enabled => bool($f) } unless ref $f eq 'HASH';
-    for my $k (keys %set) {
-        my $v = $set{$k};
-        $v = $v ? JSON::PP::true : JSON::PP::false if $k eq 'enabled';
-        $f->{$k} = $v;
-    }
+    $edit->($f);
     $doc->{features}{$name} = $f;
-    my $header = "# $path -- written by `hearth enable|disable $name` on " . _today() . ".\n"
-               . "# Hearth owns only features.$name.enabled here; add your own settings for this\n"
-               . "# feature under features.$name. Comments in this file are not preserved.\n";
+    my $header = "# $path -- written by hearth on " . _today() . ".\n"
+               . "# Hearth manages features.$name.enabled here (and what `hearth $name ...` verbs\n"
+               . "# write); add your own settings for this feature under features.$name.\n"
+               . "# Comments in this file are not preserved.\n";
     spew_atomic($path, $header . _dump_yaml($doc));
     return $path;
 }

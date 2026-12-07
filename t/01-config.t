@@ -45,7 +45,7 @@ $c = Hearth::Config->new(conf_path => "$d/hearth.conf");
 spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: false\n    relay: smtp.home.test\n");
 my $p = $c->set_feature('mail', enabled => 1);
 is $p, "$d/config.d/mail.yml", 'drop-in path';
-like slurp($p), qr/^# .*written by `hearth enable\|disable mail`/, 'header comment';
+like slurp($p), qr/^# .*written by hearth on \d{4}-\d\d-\d\d/m, 'header comment';
 like slurp($p), qr/enabled: true/, 'boolean written as true';
 like slurp($p), qr/relay: smtp\.home\.test/, 'other keys kept';
 ok Hearth::Config->new(conf_path => "$d/hearth.conf")->is_enabled('mail'), 'mail now enabled';

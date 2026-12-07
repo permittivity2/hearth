@@ -1,0 +1,81 @@
+package Hearth::Module;
+use v5.36;
+use Carp qw(croak);
+use Getopt::Long qw(GetOptionsFromArray);
+use JSON::PP ();
+
+# A feature module is the Perl code behind `hearth <feature> <verb> ...`. The
+# feature's manifest names the class (module: Hearth::Registrar); the CLI loads
+# it when the first word on the command line is that feature.
+#
+# A subclass provides:
+#   verbs()  -> list of { name, args, summary, code => 'method', root => 0|1 }
+#               (`help` is built in; `root` verbs need root, like enable/disable)
+#   check()  -> { problems => [...], notes => [...] }  config trouble for `hearth status`
+#               (a problem makes status exit 1; a note is just printed)
+#   status_text() -> one short string shown in the UNITS column when the feature
+#               has no units of its own (optional)
+# and the verb methods, which get the remaining command-line words. Options a
+# verb takes are parsed with $self->getopts(\@args, spec...). Output goes through
+# $self->say / $self->json; errors are plain `die "...\n"` (exit 1), or
+# `die "usage: ...\n"` for a usage error (exit 2).
+
+sub new ($class, %o) {
+    my $self = bless {
+        cli    => $o{cli},
+        name   => $o{name},
+        config => $o{config},
+        fcfg   => (ref $o{fcfg} eq 'HASH' ? $o{fcfg} : {}),
+    }, $class;
+    $self->init(%o) if $self->can('init');
+    return $self;
+}
+
+sub name   ($self) { $self->{name} }
+sub cli    ($self) { $self->{cli} }
+sub config ($self) { $self->{config} }
+sub fcfg   ($self) { $self->{fcfg} }
+sub opt    ($self, $k) { $self->{cli} ? $self->{cli}{opt}{$k} : undef }
+sub dry_run ($self) { $self->opt('dry-run') ? 1 : 0 }
+
+sub say     ($self, @l) { $self->{cli}->say(@l) }
+sub say_err ($self, @l) { $self->{cli}->say_err(@l) }
+sub json    ($self, $data) { print { $self->{cli}{out} } JSON::PP->new->canonical->pretty->encode($data); 1 }
+
+sub verbs ($self) { return () }
+sub check ($self) { return { problems => [], notes => [] } }
+sub status_text ($self) { return undef }
+
+sub usage_text ($self) {
+    my $n = $self->name;
+    my @v = $self->verbs;
+    my $w = 0;
+    for (@v) { my $l = length(_vhead($_)); $w = $l if $l > $w && $l <= 44 }   # longer heads wrap
+    return join "\n", "usage: hearth $n <verb> [args]  (hearth $n help)", '',
+        (map { my $h = _vhead($_);
+               length($h) > $w ? ("  $h", sprintf("  %-${w}s  %s", '', $_->{summary})) : sprintf("  %-${w}s  %s", $h, $_->{summary}) } @v), '';
+}
+sub _vhead ($v) { return $v->{args} ? "$v->{name} $v->{args}" : $v->{name} }
+
+sub run ($self, $verb = undef, @args) {
+    $verb //= 'help';
+    if ($verb eq 'help' || $verb eq '--help' || $verb eq '-h') { $self->say($self->usage_text); return 0 }
+    my ($v) = grep { $_->{name} eq $verb } $self->verbs;
+    die "usage: hearth " . $self->name . ": unknown verb '$verb'\n" . $self->usage_text unless $v;
+    $self->{cli}->ensure_enabled($self->name);
+    $self->{cli}->need_root($self->name . " $verb") if $v->{root};
+    my $m = $v->{code} // "cmd_$verb";
+    return $self->$m(@args) // 0;
+}
+
+# Parse a verb's own options out of its argument list (the global ones were
+# taken by the CLI already). Dies with a usage error on an unknown option.
+sub getopts ($self, $args, @spec) {
+    my %o;
+    local $SIG{__WARN__} = sub { die "usage: hearth " . $self->name . ": $_[0]" };
+    GetOptionsFromArray($args, \%o, @spec);
+    if (my ($bad) = grep { /^--?[^-]/ } @$args) { die "usage: hearth " . $self->name . ": unknown option '$bad'\n" }
+    return \%o;
+}
+
+1;

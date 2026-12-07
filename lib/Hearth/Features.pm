@@ -19,6 +19,7 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #     systemd: { units: [...] }       #   features.<name>.manager in the config
 #     patroni: { units: [], mask: [postgresql.service], note: '...' }
 #   default_manager: systemd
+#   module: Hearth::Registrar       # optional: Perl class behind `hearth <name> <verb>`
 
 sub new ($class, %opt) {
     return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {} }, $class;
@@ -79,6 +80,8 @@ sub _validate ($m, $name) {
     $m->{ports}    //= [];
     $m->{footprint} = { ram_mb => 0, disk_mb => 0, %{ $m->{footprint} // {} } };
     $m->{certified} //= {};
+    croak "feature manifest for $name: module must be a Hearth:: class name\n"
+        if defined $m->{module} && $m->{module} !~ /^Hearth::[A-Z][A-Za-z0-9]*(?:::[A-Z][A-Za-z0-9]*)*$/;
     for my $k (qw(packages units ports)) {
         croak "feature manifest for $name: $k must be a list\n" unless ref $m->{$k} eq 'ARRAY';
     }

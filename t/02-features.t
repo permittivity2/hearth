@@ -14,7 +14,7 @@ for my $n (@names) {
     my $m = eval { $shipped->get($n) };
     ok $m, "manifest $n valid" or diag $@;
     ok length $m->{summary}, "$n has a summary";
-    ok @{ $m->{units} } || $m->{managers}, "$n names units";
+    ok @{ $m->{units} } || $m->{managers} || $m->{module}, "$n names units, a manager set or a module";
 }
 is_deeply $shipped->footprint('web'), { ram_mb => 64, disk_mb => 60 }, 'web footprint';
 

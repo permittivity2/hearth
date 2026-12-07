@@ -1,3 +1,46 @@
+hearthd (0.2.0) unstable; urgency=medium
+
+  [core]
+  * Feature modules: a manifest may name a Perl class (module: Hearth::X) and
+    `hearth <feature> <verb> ...` dispatches to it. Verbs run only when the
+    feature is enabled, root-marked verbs need root, `die "usage: ..."` is
+    exit 2, unknown options pass through the global parser to the module.
+    `hearth status` runs the module's config check (problems fail status,
+    notes are printed) and shows its status text in the UNITS column.
+  * Hearth::Config->update_feature: read-modify-write a feature's drop-in so a
+    module can own its own keys without touching the user's.
+  * Hearth::Util: table(), read_secret()/write_secret() (own file, root, 0600;
+    never on a command line or in an error), valid_domain/hostname/ipv4.
+
+  [registrar]
+  * New feature `registrar` (hearth enable registrar): your domains at their
+    registrars through one provider interface; Namecheap first. Verbs:
+    providers, provider add|remove|check, domains, domain map|unmap, info,
+    ns [set|default], glue [set|delete], contacts [set], search, buy (stub).
+    `provider add` reads the API key from stdin and stores it under
+    /etc/hearth/secrets/. Account resolution: --provider, the pin, the only
+    account, or whichever account lists the domain. Namecheap: XML API over
+    HTTPS (XML::LibXML with entities and network off), paging, SLD/TLD split
+    at the first dot, IPv4-only glue, error envelope reported as
+    "<command> failed: <number> <text>".
+
+  [packaging]
+  * Depends on libxml-libxml-perl and libio-socket-ssl-perl; /etc/hearth/secrets
+    (0700) created; docs/*.md installed; debian/copyright carries the full
+    AGPL-3.0 text (it is not in common-licenses); LICENSE file in the repo.
+  * CI: the smoke test enables the registrar, adds and removes an account.
+
+  [docs]
+  * docs/modules.md (how to write a feature module), docs/registrar.md,
+    hearth(8) FEATURE MODULES section, README.
+
+  [tests]
+  * t/04-modules.t (dispatcher, with an in-line demo module) and
+    t/05-registrar.t (canned Namecheap answers, request parameters, error
+    envelope, account resolution, config checks, every verb). 243 tests.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:25:26 -0600
+
 hearthd (0.1.4) unstable; urgency=medium
 
   [packaging]

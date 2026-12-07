@@ -11,7 +11,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl
       - name: Syntax
         run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
       - name: Tests
@@ -38,6 +38,16 @@ jobs:
           after=$(systemctl show -p ExecMainStartTimestampMonotonic --value hearth-apply.service)
           test "$after" != "$before" || { echo "upgrade did not re-run hearth-apply.service"; exit 1; }
           systemctl is-active hearth.target
+          # a feature module: enable, its verbs dispatch, status shows it
+          sudo hearth enable registrar
+          hearth registrar help
+          sudo hearth registrar providers
+          hearth status
+          sudo hearth registrar provider add demo --type namecheap --user demo --client-ip 203.0.113.5 <<< "not-a-real-key"
+          sudo hearth registrar providers
+          sudo test "$(stat -c %a /etc/hearth/secrets/registrar-demo.key)" = 600
+          sudo hearth registrar provider remove demo
+          sudo hearth disable registrar
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

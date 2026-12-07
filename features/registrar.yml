@@ -1,0 +1,9 @@
+name: registrar
+summary: Domain registrar API -- domains, nameservers, glue records, contacts (Namecheap first)
+module: Hearth::Registrar
+packages: []
+units: []
+ports: []
+footprint:
+  ram_mb: 0
+  disk_mb: 1

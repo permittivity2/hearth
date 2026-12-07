@@ -5,6 +5,8 @@ set -e
 
 case "$1" in
     configure)
+        # secrets (API keys) live here, one file each, root only
+        chmod 0700 /etc/hearth/secrets 2>/dev/null || true
         if [ -z "$2" ]; then
             # First install: hearth.target is the boot handle for every feature
             # enabled on this machine.
