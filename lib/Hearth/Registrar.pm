@@ -166,7 +166,7 @@ sub provider_add ($self, @args) {
     $cfg{sandbox}  = JSON::PP::true if $o->{sandbox};
     my $desc = "$type, user $o->{user}, client IP $o->{'client-ip'}" . ($o->{sandbox} ? ', sandbox' : '');
     if ($self->dry_run) { $self->say("registrar: would add account $name ($desc) with its key in $key_file"); return 0 }
-    my $key = defined $o->{'key-file'} ? undef : $self->read_key_from_stdin($name);
+    my $key = defined $o->{'key-file'} ? undef : $self->read_secret_stdin("API key for $name");
     write_secret($key_file, $key) if defined $key;
     my $path = $self->config->update_feature('registrar', sub ($f) {
         $f->{providers} = {} unless ref $f->{providers} eq 'HASH';
@@ -175,18 +175,6 @@ sub provider_add ($self, @args) {
     $self->say("registrar: account $name added ($desc)", "  key:    $key_file", "  config: $path",
                "  next:   sudo hearth registrar provider check $name");
     return 0;
-}
-
-sub read_key_from_stdin ($self, $name) {
-    my $tty = -t STDIN;
-    my $err = $self->{cli}{err};
-    if ($tty) { print {$err} "API key for $name (not echoed): "; system('stty', '-echo') }
-    my $key = <STDIN>;
-    if ($tty) { system('stty', 'echo'); print {$err} "\n" }
-    die "registrar: no API key was given on stdin (pipe it in, or type it at the prompt)\n" unless defined $key;
-    $key =~ s/^\s+|\s+$//g;
-    die "registrar: the API key is empty\n" unless length $key;
-    return $key;
 }
 
 sub provider_remove ($self, @args) {

@@ -12,6 +12,7 @@ module: Hearth::Registrar
 ```
 
 Then `hearth registrar <verb> ...` dispatches to that class. `hearth <feature> help` lists the verbs.
+A `command:` key puts the verbs under another word (`identity` answers to `hearth account ...`).
 
 ## The class
 

@@ -20,6 +20,7 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #     patroni: { units: [], mask: [postgresql.service], packages: [patroni], note: '...' }
 #   default_manager: systemd
 #   module: Hearth::Registrar       # optional: Perl class behind `hearth <name> <verb>`
+#   command: account                # optional: the word on the command line, if not the name
 
 sub new ($class, %opt) {
     return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {} }, $class;
@@ -42,6 +43,17 @@ sub get ($self, $name) {
 }
 
 sub all ($self) { return map { $self->get($_) } $self->names }
+
+# The feature whose module answers to this command-line word (its name, or its
+# manifest's `command:`), or undef.
+sub by_command ($self, $word) {
+    return $word if $self->exists($word);
+    for my $n ($self->names) {
+        my $m = eval { $self->get($n) } or next;
+        return $n if defined $m->{command} && $m->{command} eq $word;
+    }
+    return undef;
+}
 
 # Units hearth manages for this feature under the given feature config:
 # returns (\@units_to_run, \@units_to_keep_masked, $manager_or_undef).
@@ -95,6 +107,10 @@ sub _validate ($m, $name) {
     $m->{certified} //= {};
     croak "feature manifest for $name: module must be a Hearth:: class name\n"
         if defined $m->{module} && $m->{module} !~ /^Hearth::[A-Z][A-Za-z0-9]*(?:::[A-Z][A-Za-z0-9]*)*$/;
+    croak "feature manifest for $name: command needs a module\n" if defined $m->{command} && !defined $m->{module};
+    croak "feature manifest for $name: command must be a lower-case word\n"
+        if defined $m->{command} && $m->{command} !~ /^[a-z][a-z0-9-]*$/;
+    $m->{command} //= $name if $m->{module};
     for my $k (qw(packages units ports)) {
         croak "feature manifest for $name: $k must be a list\n" unless ref $m->{$k} eq 'ARRAY';
     }

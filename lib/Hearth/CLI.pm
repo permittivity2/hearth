@@ -67,8 +67,8 @@ sub say     ($self, @l) { print {$self->{out}} map { "$_\n" } @l unless $self->{
 sub say_err ($self, @l) { print {$self->{err}} map { "$_\n" } @l }
 
 # `hearth <feature> <verb> ...` for a feature whose manifest names a module.
-sub run_module ($self, $name, @args) {
-    die "unknown command '$name' (hearth help lists them)\n" unless $self->features->exists($name);
+sub run_module ($self, $word, @args) {
+    my $name = $self->features->by_command($word) // die "unknown command '$word' (hearth help lists them)\n";
     my $class = $self->features->get($name)->{module}
         or die "usage: $name has no commands of its own (hearth status $name, hearth enable $name)\n";
     return $self->module($name)->run(@args);
@@ -79,7 +79,8 @@ sub module ($self, $name) {
         my $class = $self->features->get($name)->{module} or die "$name has no module\n";
         (my $file = "$class.pm") =~ s{::}{/}g;
         require $file;
-        $class->new(cli => $self, name => $name, config => $self->config, fcfg => $self->config->feature($name));
+        $class->new(cli => $self, name => $name, command => $self->features->get($name)->{command} // $name,
+                    config => $self->config, fcfg => $self->config->feature($name));
     };
 }
 
@@ -258,8 +259,8 @@ usage: hearth <command> [options]
   apply                  make the machine match the config (what enable/disable run;
                          hearth-apply.service runs `apply --boot` before hearth.target)
   config                 print the effective config and where it came from
-  <feature> <verb>       a feature's own commands, e.g. hearth registrar domains
-                         (hearth <feature> help lists them)
+  <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
+                         hearth db status, hearth account list  (hearth <feature> help)
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing

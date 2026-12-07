@@ -1,0 +1,169 @@
+# The identity module: the schema's deletability rule (static), password
+# hashing, and the account verbs against a fake store (the SQL itself is
+# exercised live on a real cluster).
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Features;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Identity;
+use Hearth::Identity::Password;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state);
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+spew_atomic("$d/features/identity.yml", slurp("$root/features/identity.yml"));
+
+ok Hearth::Features->new(dir => "$d/features")->get('identity'), 'identity manifest valid';
+
+# ---- design for deletability: every account_id column references accounts with CASCADE or SET NULL
+my @sql = glob("$root/schema/*/*.sql");
+ok @sql >= 1, 'schema files shipped';
+my $tables = 0;
+for my $file (@sql) {
+    my $text = slurp($file);
+    while ($text =~ /CREATE TABLE\s+(\S+)\s*\((.*?)\n\);/sg) {
+        my ($table, $body) = ($1, $2);
+        next if $table eq 'identity.accounts';
+        next unless $body =~ /^\s*account_id\s/m;
+        $tables++;
+        like $body, qr/account_id\s+bigint\s+(?:NOT NULL\s+)?REFERENCES identity\.accounts \(account_id\) ON DELETE (CASCADE|SET NULL)/,
+            "$table: account_id cascades (or SET NULLs) from identity.accounts";
+    }
+}
+ok $tables >= 4, "the rule was checked on $tables tables";
+like slurp("$root/schema/identity/001_accounts.sql"), qr/CREATE UNIQUE INDEX accounts_email_key ON identity\.accounts \(lower\(email\)\)/, 'emails unique case-insensitively';
+
+# ---- passwords
+my $h = Hearth::Identity::Password::hash('correct horse battery staple');
+like $h, qr/^\$6\$rounds=100000\$[.\/A-Za-z0-9]{16}\$/, 'SHA-512 crypt with 100000 rounds and a 16-char salt';
+ok Hearth::Identity::Password::verify('correct horse battery staple', $h), 'verifies';
+ok !Hearth::Identity::Password::verify('wrong', $h), 'rejects the wrong one';
+ok !Hearth::Identity::Password::verify('correct horse battery staple', undef), 'no hash, no login';
+isnt Hearth::Identity::Password::hash('x'), Hearth::Identity::Password::hash('x'), 'fresh salt every time';
+like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be empty/, 'empty password refused';
+
+# ---- the verbs against a fake store
+{
+    package FakeStore;
+    sub new { bless { accounts => {}, next => 1, calls => [], roles => { admin => 'may administer', user => 'ordinary' }, sessions_purged => 3,
+                      offenders => [], walk => [ { schema => 'identity', table => 'sessions', column => 'account_id', on_delete => 'CASCADE' },
+                                                 { schema => 'identity', table => 'audit', column => 'account_id', on_delete => 'SET NULL' } ] }, shift }
+    sub _rec ($self, @c) { push @{ $self->{calls} }, [@c] }
+    sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
+    sub list ($self, %o) { return [ map { { %$_, roles => join(',', sort @{ $_->{roles} }) } } sort { $a->{email} cmp $b->{email} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub roles_of ($self, $id) { return sort @{ $self->{accounts}{$id}{roles} } }
+    sub known_roles ($self) { return map { { role => $_, description => $self->{roles}{$_} } } sort keys %{ $self->{roles} } }
+    sub create ($self, %a) { my $id = $self->{next}++; $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', created_at => '2026-12-07 00:00:00+00', roles => [ @{ $a{roles} // [] } ], hash => $a{secret_hash} }; $self->_rec('create', $a{email}); return $id }
+    sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; $self->_rec('set_password', $id); 1 }
+    sub set_status ($self, $id, $st) { $self->{accounts}{$id}{status} = $st; $self->_rec('set_status', $id, $st); 1 }
+    sub grant ($self, $id, $r) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r); 1 }
+    sub revoke ($self, $id, $r) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
+    sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
+    sub owned_rows ($self, $id) { return [ map { { %$_, rows => ($id ? 2 : 0) } } @{ $self->{walk} } ] }
+    sub schema_offenders ($self) { return $self->{offenders} }
+    sub purge ($self, $id) { delete $self->{accounts}{$id}; $self->_rec('purge', $id); 1 }
+    sub count ($self) { my @a = values %{ $self->{accounts} }; return (scalar @a, scalar grep { $_->{status} eq 'active' } @a) }
+}
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+require Hearth::CLI;
+my $store = FakeStore->new;
+{
+    no warnings 'redefine';
+    my $orig = \&Hearth::CLI::module;
+    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); $m->{store} = $store if $m->isa('Hearth::Identity'); $m };
+}
+sub run (@argv) {
+    my ($out, $err) = ('', '');
+    open my $o, '>', \$out; open my $e, '>', \$err;
+    my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) }
+    close $o; close $e;
+    return ($rc, $out, $err);
+}
+spew_atomic("$d/config.d/identity.yml", "features:\n  identity:\n    enabled: true\n");
+
+my ($rc, $out, $err) = run('status');
+like $out, qr/warning: identity: identity needs the database/, 'status says the database is missing' or diag $out;
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+
+($rc, $out, $err) = run('account', 'list');
+is $rc, 0, 'list ok' or diag $err; like $out, qr/no accounts yet/, 'empty list';
+
+{ open my $in, '<', \"s3cret-pass\n"; local *STDIN = $in; ($rc, $out, $err) = run('account', 'add', 'ann@example.test', '--name', 'Ann', '--role', 'admin') }
+is $rc, 0, 'add ok' or diag $err;
+like $out, qr/account ann\@example\.test created \(#1\), roles: admin/, 'add reported';
+unlike $out . $err, qr/s3cret-pass/, 'password never printed';
+like $store->{accounts}{1}{hash}, qr/^\$6\$/, 'stored hashed';
+ok Hearth::Identity::Password::verify('s3cret-pass', $store->{accounts}{1}{hash}), 'stored hash verifies';
+
+($rc, $out, $err) = run('account', 'add', 'ann@example.test');
+is $rc, 1, 'duplicate refused'; like $err, qr/already exists/, 'says so';
+($rc, $out, $err) = run('account', 'add', 'not-an-email');
+is $rc, 2, 'bad email is a usage error';
+($rc, $out, $err) = run('account', 'add', 'bob@example.test', '--role', 'king');
+is $rc, 2, 'unknown role is a usage error'; like $err, qr/unknown role 'king'/, 'names it';
+($rc, $out, $err) = run('account', 'add', 'bob@example.test', '--no-password');
+is $rc, 0, 'no-password account' or diag $err; like $out, qr/no password/, 'says so'; ok !defined $store->{accounts}{2}{hash}, 'no hash stored';
+
+($rc, $out, $err) = run('account', 'list');
+like $out, qr/^ann\@example\.test\s+Ann\s+active\s+admin\s+2026-12-07$/m, 'ann row' or diag $out;
+like $out, qr/^bob\@example\.test\s+active\s+-/m, 'bob row (no roles)';
+
+($rc, $out, $err) = run('account', 'show', 'ann@example.test');
+is $rc, 0, 'show ok'; like $out, qr/name: Ann · status: active · roles: admin/, 'show line'; like $out, qr/identity\.sessions\s+CASCADE\s+2/, 'owned rows walk shown';
+($rc, $out, $err) = run('account', 'show', 'zed@example.test');
+is $rc, 1, 'unknown account'; like $err, qr/no account with the email zed/, 'says so';
+
+($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'user');
+is $rc, 0, 'grant'; is_deeply $store->{accounts}{2}{roles}, ['user'], 'role granted';
+($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'revoke', 'user');
+is_deeply $store->{accounts}{2}{roles}, [], 'role revoked';
+($rc, $out, $err) = run('account', 'role', 'bob@example.test', 'grant', 'king');
+is $rc, 1, 'unknown role refused on grant';
+
+{ open my $in, '<', \"new-pass\n"; local *STDIN = $in; ($rc, $out, $err) = run('account', 'passwd', 'bob@example.test') }
+is $rc, 0, 'passwd'; ok Hearth::Identity::Password::verify('new-pass', $store->{accounts}{2}{hash}), 'new password stored';
+
+($rc, $out, $err) = run('account', 'disable', 'bob@example.test');
+like $out, qr/bob\@example\.test is now disabled \(sessions ended\)/, 'disabled'; is $store->{accounts}{2}{status}, 'disabled', 'status set';
+($rc, $out, $err) = run('account', 'disable', 'bob@example.test');
+like $out, qr/already disabled/, 'idempotent disable';
+($rc, $out, $err) = run('account', 'enable', 'bob@example.test');
+is $store->{accounts}{2}{status}, 'active', 're-enabled';
+
+($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'bob@example.test');
+is $rc, 0, 'dry-run deprovision'; like $out, qr/^would deprovision bob/, 'says would'; is $store->{accounts}{2}{status}, 'active', 'nothing changed';
+($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test');
+like $out, qr/bob\@example\.test deprovisioned/, 'soft-deleted'; is $store->{accounts}{2}{status}, 'deleted', 'status deleted';
+($rc, $out, $err) = run('account', 'enable', 'bob@example.test');
+is $rc, 1, 'a deprovisioned account cannot be re-enabled'; like $err, qr/stay gone/, 'says so';
+($rc, $out, $err) = run('account', 'list');
+unlike $out, qr/bob/, 'deprovisioned hidden by default';
+($rc, $out, $err) = run('account', 'list', '--all');
+like $out, qr/^bob\@example\.test\s+deleted/m, 'shown with --all';
+($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'bob@example.test', '--purge');
+like $out, qr/^would purge bob\@example\.test: delete the account and every row it owns \(4 rows\)/, 'purge dry-run counts the walk';
+ok exists $store->{accounts}{2}, 'still there';
+($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
+like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
+
+($rc, $out, $err) = run('account', 'sessions', 'purge');
+like $out, qr/3 expired sessions deleted/, 'sessions purge';
+($rc, $out, $err) = run('account', 'roles');
+like $out, qr/^admin\s+may administer/m, 'roles listed';
+
+($rc, $out, $err) = run('account', 'check-schema');
+is $rc, 0, 'schema ok'; like $out, qr/2 tables cascade from identity\.accounts/, 'walk listed'; like $out, qr/^ok: every table/m, 'ok line';
+$store->{offenders} = [ { schema => 'drive', table => 'files', on_delete => undef } ];
+($rc, $out, $err) = run('account', 'check-schema');
+is $rc, 1, 'offender fails the check'; like $out, qr/drive\.files \(no foreign key\)/, 'offender named';
+
+($rc, $out, $err) = run('status');
+like $out, qr/^identity\s+enabled\s+1 account \(1 active\)/m, 'status text counts accounts' or diag $out;
+
+sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+done_testing;

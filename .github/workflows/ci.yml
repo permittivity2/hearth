@@ -48,6 +48,17 @@ jobs:
           sudo stat -c %a /etc/hearth/secrets/registrar-demo.key | grep -qx 600   # root-only key file
           sudo hearth registrar provider remove demo
           sudo hearth disable registrar
+          # the database and identity for real: PostgreSQL on the runner, provisioning, accounts, the deletability rule
+          sudo hearth enable db
+          sudo hearth db status
+          sudo hearth enable identity
+          echo "ci-password" | sudo hearth account add admin@example.test --name Admin --role admin
+          sudo hearth account list
+          sudo hearth account show admin@example.test
+          sudo hearth account check-schema
+          sudo hearth account deprovision admin@example.test --dry-run
+          sudo hearth account deprovision admin@example.test --purge
+          hearth status
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

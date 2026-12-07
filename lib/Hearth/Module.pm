@@ -22,8 +22,9 @@ use JSON::PP ();
 
 sub new ($class, %o) {
     my $self = bless {
-        cli    => $o{cli},
-        name   => $o{name},
+        cli     => $o{cli},
+        name    => $o{name},
+        command => $o{command} // $o{name},     # the word on the command line
         config => $o{config},
         fcfg   => (ref $o{fcfg} eq 'HASH' ? $o{fcfg} : {}),
     }, $class;
@@ -31,7 +32,8 @@ sub new ($class, %o) {
     return $self;
 }
 
-sub name   ($self) { $self->{name} }
+sub name    ($self) { $self->{name} }
+sub command ($self) { $self->{command} }
 sub cli    ($self) { $self->{cli} }
 sub config ($self) { $self->{config} }
 sub fcfg   ($self) { $self->{fcfg} }
@@ -47,7 +49,7 @@ sub check ($self) { return { problems => [], notes => [] } }
 sub status_text ($self) { return undef }
 
 sub usage_text ($self) {
-    my $n = $self->name;
+    my $n = $self->command;
     my @v = $self->verbs;
     my $w = 0;
     for (@v) { my $l = length(_vhead($_)); $w = $l if $l > $w && $l <= 44 }   # longer heads wrap
@@ -61,20 +63,35 @@ sub run ($self, $verb = undef, @args) {
     $verb //= 'help';
     if ($verb eq 'help' || $verb eq '--help' || $verb eq '-h') { $self->say($self->usage_text); return 0 }
     my ($v) = grep { $_->{name} eq $verb } $self->verbs;
-    die "usage: hearth " . $self->name . ": unknown verb '$verb'\n" . $self->usage_text unless $v;
+    die "usage: hearth " . $self->command . ": unknown verb '$verb'\n" . $self->usage_text unless $v;
     $self->{cli}->ensure_enabled($self->name);
     $self->{cli}->need_root($self->name . " $verb") if $v->{root};
     my $m = $v->{code} // "cmd_$verb";
     return $self->$m(@args) // 0;
 }
 
+# A secret from standard input: a hidden prompt on a terminal, one line from a
+# pipe otherwise. Never an argument -- arguments show up in `ps` and shell
+# histories.
+sub read_secret_stdin ($self, $what) {
+    my $tty = -t STDIN;
+    my $err = $self->{cli}{err};
+    if ($tty) { print {$err} "$what (not echoed): "; system('stty', '-echo') }
+    my $line = <STDIN>;
+    if ($tty) { system('stty', 'echo'); print {$err} "\n" }
+    die "no $what was given on stdin (pipe it in, or type it at the prompt)\n" unless defined $line;
+    $line =~ s/^\s+|\s+$//g;
+    die "the $what is empty\n" unless length $line;
+    return $line;
+}
+
 # Parse a verb's own options out of its argument list (the global ones were
 # taken by the CLI already). Dies with a usage error on an unknown option.
 sub getopts ($self, $args, @spec) {
     my %o;
-    local $SIG{__WARN__} = sub { die "usage: hearth " . $self->name . ": $_[0]" };
+    local $SIG{__WARN__} = sub { die "usage: hearth " . $self->command . ": $_[0]" };
     GetOptionsFromArray($args, \%o, @spec);
-    if (my ($bad) = grep { /^--?[^-]/ } @$args) { die "usage: hearth " . $self->name . ": unknown option '$bad'\n" }
+    if (my ($bad) = grep { /^--?[^-]/ } @$args) { die "usage: hearth " . $self->command . ": unknown option '$bad'\n" }
     return \%o;
 }
 

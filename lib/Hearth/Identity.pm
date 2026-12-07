@@ -1,0 +1,208 @@
+package Hearth::Identity;
+use v5.36;
+use parent 'Hearth::Module';
+use Hearth::Util qw(table errmsg);
+use Hearth::DB::Client;
+use Hearth::DB::Schema;
+use Hearth::Identity::Store;
+use Hearth::Identity::Password;
+
+# Feature module `identity`: the suite's accounts, roles and sessions. No daemon
+# yet -- the schema (schema/identity/*.sql, applied on enable) and the
+# `hearth account` verbs. Every account-owned table cascades from
+# identity.accounts, so deprovisioning is one delete and `check-schema` proves
+# the rule holds for every module's tables (REWRITE-PLAN §K).
+
+sub init ($self, %o) { $self->{connect} = $o{connect}; $self->{store} = $o{store} }   # tests inject
+
+sub verbs ($self) {
+    return (
+        { name => 'list', args => '[--all]', summary => 'accounts (--all includes deprovisioned ones)', code => 'cmd_list', root => 1 },
+        { name => 'add', args => '<email> [--name <display name>] [--role <role>]... [--no-password]', summary => 'create an account; the password is read from stdin, never from the command line', code => 'cmd_add', root => 1 },
+        { name => 'show', args => '<email>', summary => 'details, roles, and every table holding rows of this account', code => 'cmd_show', root => 1 },
+        { name => 'passwd', args => '<email>', summary => 'set a new password (read from stdin)', code => 'cmd_passwd', root => 1 },
+        { name => 'disable', args => '<email>', summary => 'lock the account and end its sessions', code => 'cmd_disable', root => 1 },
+        { name => 'enable', args => '<email>', summary => 'unlock it', code => 'cmd_enable', root => 1 },
+        { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
+        { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1 },
+        { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
+        { name => 'sessions', args => 'purge', summary => 'delete expired sessions', code => 'cmd_sessions', root => 1 },
+        { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1 },
+    );
+}
+
+sub dbh ($self) {
+    return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
+}
+sub store ($self) { return $self->{store} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
+
+# Apply identity's own migrations once there is a database (db may have been
+# enabled after identity).
+sub reconcile ($self) {
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    $schema->ensure;
+    my @d = $schema->apply('identity');
+    return @d ? ('migrated identity to ' . sprintf('%03d', $d[-1]{version})) : ();
+}
+
+sub check ($self) {
+    my (@problems, @notes);
+    my $cfg = eval { $self->config->load };
+    push @notes, 'identity needs the database: `sudo hearth enable db`, or a database: block for a remote cluster'
+        unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    return { problems => \@problems, notes => \@notes };
+}
+
+sub status_text ($self) {
+    my $cfg = eval { $self->config->load } or return undef;
+    my $db = $cfg->{database};
+    return undef unless ref $db eq 'HASH' && %$db;
+    return undef if defined $db->{password_file} && !-r $db->{password_file};   # status runs unprivileged: say nothing rather than fail
+    my ($all, $active) = eval { $self->store->count };
+    return defined $all ? sprintf('%d account%s (%d active)', $all, $all == 1 ? '' : 's', $active) : undef;
+}
+
+# ---- verbs ---------------------------------------------------------------------
+
+sub cmd_list ($self, @args) {
+    my $o = $self->getopts(\@args, 'all');
+    die "usage: hearth account list [--all] [--json]\n" if @args;
+    my $rows = $self->store->list(all => $o->{all});
+    if ($self->opt('json')) { $self->json($rows); return 0 }
+    $self->say(@$rows ? table([ 'EMAIL', 'NAME', 'STATUS', 'ROLES', 'CREATED' ],
+        map { [ $_->{email}, $_->{display_name} // '', $_->{status}, $_->{roles} || '-', substr($_->{created_at} // '', 0, 10) ] } @$rows)
+        : 'no accounts yet (hearth account add <email>)');
+    return 0;
+}
+
+sub cmd_add ($self, @args) {
+    my $o = $self->getopts(\@args, 'name=s', 'role=s@', 'no-password');
+    my $email = shift @args;
+    die "usage: hearth account add <email> [--name <display name>] [--role <role>]... [--no-password]\n" if !defined $email || @args;
+    die "usage: hearth account add: '$email' is not an email address\n" unless _email_ok($email);
+    my @roles = @{ $o->{role} // [] };
+    my %known = map { $_->{role} => 1 } $self->store->known_roles;
+    die "usage: hearth account add: unknown role '$_' (hearth account roles)\n" for grep { !$known{$_} } @roles;
+    die "identity: an account with the email $email already exists\n" if $self->store->find($email);
+    if ($self->dry_run) { $self->say("identity: would create $email" . (@roles ? " with roles @roles" : '')); return 0 }
+    my $hash = $o->{'no-password'} ? undef : Hearth::Identity::Password::hash($self->read_secret_stdin("password for $email"));
+    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => $hash, roles => \@roles);
+    $self->say("identity: account $email created (#$id)" . (@roles ? ", roles: @roles" : '') . ($o->{'no-password'} ? ', no password (hearth account passwd to set one)' : ''));
+    return 0;
+}
+
+sub cmd_show ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth account show <email> [--json]\n" if !defined $email || @args;
+    my $a = $self->_find($email);
+    my @roles = $self->store->roles_of($a->{account_id});
+    my $owned = $self->store->owned_rows($a->{account_id});
+    if ($self->opt('json')) { $self->json({ %$a, roles => \@roles, owned => $owned }); return 0 }
+    $self->say("$a->{email} (#$a->{account_id})",
+        sprintf('  name: %s · status: %s · roles: %s', $a->{display_name} // '-', $a->{status}, @roles ? join(', ', @roles) : '-'),
+        sprintf('  created %s%s%s', $a->{created_at} // '?', $a->{disabled_at} ? " · disabled $a->{disabled_at}" : '', $a->{deleted_at} ? " · deleted $a->{deleted_at}" : ''),
+        '  rows owned:', map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned);
+    return 0;
+}
+
+sub cmd_passwd ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth account passwd <email>\n" if !defined $email || @args;
+    my $a = $self->_find($email);
+    die "identity: $email is deprovisioned\n" if $a->{status} eq 'deleted';
+    if ($self->dry_run) { $self->say("identity: would set a new password for $email"); return 0 }
+    $self->store->set_password($a->{account_id}, Hearth::Identity::Password::hash($self->read_secret_stdin("new password for $email")));
+    $self->say("identity: password set for $email");
+    return 0;
+}
+
+sub cmd_disable ($self, @args) { $self->_status_verb('disable', 'disabled', @args) }
+sub cmd_enable  ($self, @args) { $self->_status_verb('enable',  'active',   @args) }
+
+sub _status_verb ($self, $verb, $status, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth account $verb <email>\n" if !defined $email || @args;
+    my $a = $self->_find($email);
+    die "identity: $email is deprovisioned; deprovisioned accounts stay gone\n" if $a->{status} eq 'deleted';
+    if ($a->{status} eq $status) { $self->say("identity: $email is already $status"); return 0 }
+    if ($self->dry_run) { $self->say("identity: would mark $email $status"); return 0 }
+    $self->store->set_status($a->{account_id}, $status);
+    $self->say("identity: $email is now $status" . ($status eq 'disabled' ? ' (sessions ended)' : ''));
+    return 0;
+}
+
+sub cmd_role ($self, @args) {
+    $self->getopts(\@args);
+    my ($email, $action, $role) = @args;
+    die "usage: hearth account role <email> grant|revoke <role>\n" unless defined $email && defined $action && defined $role && @args == 3 && $action =~ /^(grant|revoke)$/;
+    my $a = $self->_find($email);
+    my %known = map { $_->{role} => 1 } $self->store->known_roles;
+    die "identity: unknown role '$role' (hearth account roles)\n" unless $known{$role};
+    if ($self->dry_run) { $self->say("identity: would $action $role for $email"); return 0 }
+    $action eq 'grant' ? $self->store->grant($a->{account_id}, $role) : $self->store->revoke($a->{account_id}, $role);
+    $self->say("identity: $role " . ($action eq 'grant' ? 'granted to' : 'revoked from') . " $email");
+    return 0;
+}
+
+sub cmd_roles ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth account roles\n" if @args;
+    my @r = $self->store->known_roles;
+    if ($self->opt('json')) { $self->json(\@r); return 0 }
+    $self->say(table([ 'ROLE', 'DESCRIPTION' ], map { [ $_->{role}, $_->{description} ] } @r));
+    return 0;
+}
+
+sub cmd_deprovision ($self, @args) {
+    my $o = $self->getopts(\@args, 'purge');
+    my $email = shift @args;
+    die "usage: hearth account deprovision <email> [--purge] [--dry-run]\n" if !defined $email || @args;
+    my $a = $self->_find($email);
+    my $owned = $self->store->owned_rows($a->{account_id});
+    my $total = 0; $total += $_->{rows} for @$owned;
+    my $what = $o->{purge} ? "purge $email: delete the account and every row it owns ($total row" . ($total == 1 ? '' : 's') . ')'
+                           : "deprovision $email: status deleted, sessions and credentials removed (--purge deletes the rest)";
+    $self->say(($self->dry_run ? 'would ' : 'will ') . $what, map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned);
+    return 0 if $self->dry_run;
+    if ($o->{purge}) { $self->store->purge($a->{account_id}); $self->say("identity: $email purged") }
+    else {
+        if ($a->{status} eq 'deleted') { $self->say("identity: $email was already deprovisioned") }
+        else { $self->store->set_status($a->{account_id}, 'deleted'); $self->say("identity: $email deprovisioned") }
+    }
+    return 0;
+}
+
+sub cmd_sessions ($self, $action = '', @args) {
+    $self->getopts(\@args);
+    die "usage: hearth account sessions purge\n" unless $action eq 'purge' && !@args;
+    if ($self->dry_run) { $self->say('identity: would delete expired sessions'); return 0 }
+    my $n = $self->store->purge_sessions;
+    $self->say("identity: $n expired session" . ($n == 1 ? '' : 's') . ' deleted');
+    return 0;
+}
+
+sub cmd_check_schema ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth account check-schema\n" if @args;
+    my $bad = $self->store->schema_offenders;
+    my $walk = $self->store->owned_rows(0);
+    if ($self->opt('json')) { $self->json({ offenders => $bad, cascading => $walk }); return @$bad ? 1 : 0 }
+    $self->say(sprintf('%d table%s cascade from identity.accounts: %s', scalar @$walk, @$walk == 1 ? '' : 's', join(', ', map { "$_->{schema}.$_->{table} ($_->{on_delete})" } @$walk) || '-'));
+    if (@$bad) {
+        $self->say("NOT OK -- tables with an account_id that do not cascade from identity.accounts:", map { "  $_->{schema}.$_->{table}" . ($_->{on_delete} ? " (ON DELETE $_->{on_delete})" : ' (no foreign key)') } @$bad);
+        return 1;
+    }
+    $self->say('ok: every table with an account_id cascades (or SET NULLs) from identity.accounts');
+    return 0;
+}
+
+sub _find ($self, $email) {
+    die "identity: '$email' is not an email address\n" unless _email_ok($email);
+    return $self->store->find($email) // die "identity: no account with the email $email\n";
+}
+sub _email_ok ($e) { return defined $e && $e =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? 1 : 0 }
+
+1;

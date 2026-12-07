@@ -1,3 +1,35 @@
+hearthd (0.4.0) unstable; urgency=medium
+
+  [identity]
+  * New feature `identity` (hearth enable identity): the suite's accounts,
+    roles and sessions. schema/identity/001_accounts.sql (identity.accounts
+    with a case-insensitive unique email, roles admin/user, account_roles,
+    credentials, sessions, audit) is applied on enable through the db
+    feature's migration runner. Verbs: hearth account list|add|show|passwd|
+    disable|enable|role|roles|deprovision [--purge] [--dry-run]|sessions
+    purge|check-schema. Passwords come from stdin and are stored as SHA-512
+    crypt(3) hashes (100000 rounds).
+  * Design for deletability (REWRITE-PLAN §K): every account-owned table
+    references identity.accounts ON DELETE CASCADE (audit: SET NULL), so
+    --purge is one cascading delete; --dry-run walks the foreign keys and
+    counts rows; check-schema finds offenders in the live catalog and
+    t/07-identity.t checks the shipped SQL statically.
+
+  [core]
+  * Hearth::Module::read_secret_stdin shared by the registrar and identity.
+  * A manifest may name the command-line word for its verbs (command: account
+    on the identity feature); the feature name keeps working too.
+
+  [packaging]
+  * schema/ installed under /usr/share/hearth/schema.
+  * CI: the smoke test now enables db (PostgreSQL on the runner), provisions,
+    enables identity, creates and purges an account, runs check-schema.
+
+  [docs]
+  * docs/identity.md, hearth(8) identity section, README.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:54:49 -0600
+
 hearthd (0.3.3) unstable; urgency=medium
 
   [db]

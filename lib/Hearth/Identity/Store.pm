@@ -1,0 +1,147 @@
+package Hearth::Identity::Store;
+use v5.36;
+use JSON::PP ();
+
+# The SQL behind `hearth account`. One object per database handle; every method
+# is one small statement or transaction. Emails are matched case-insensitively.
+
+sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
+sub dbh ($self) { $self->{dbh} }
+
+sub find ($self, $email) {
+    return $self->{dbh}->selectrow_hashref(
+        'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at FROM identity.accounts WHERE lower(email) = lower(?)',
+        undef, $email);
+}
+
+sub list ($self, %o) {
+    my $where = $o{all} ? '' : "WHERE a.status <> 'deleted'";
+    return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} });
+SELECT a.account_id, a.email, a.display_name, a.status, a.created_at,
+       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles
+  FROM identity.accounts a LEFT JOIN identity.account_roles r USING (account_id)
+  $where
+ GROUP BY a.account_id ORDER BY lower(a.email)
+SQL
+}
+
+sub roles_of ($self, $id) {
+    return map { $_->[0] } @{ $self->{dbh}->selectall_arrayref('SELECT role FROM identity.account_roles WHERE account_id = ? ORDER BY role', undef, $id) };
+}
+sub known_roles ($self) {
+    return @{ $self->{dbh}->selectall_arrayref('SELECT role, description FROM identity.roles ORDER BY role', { Slice => {} }) };
+}
+
+sub create ($self, %a) {
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $id = eval {
+        my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email, display_name) VALUES (?, ?) RETURNING account_id', undef, $a{email}, $a{display_name});
+        $dbh->do('INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, ?, ?)', undef, $id, 'password', $a{secret_hash}) if defined $a{secret_hash};
+        $dbh->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?)', undef, $id, $_) for @{ $a{roles} // [] };
+        $self->_audit($id, 'account.created', { email => $a{email}, roles => $a{roles} // [] });
+        $dbh->commit;
+        $id;
+    };
+    if (!defined $id) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    return $id;
+}
+
+sub set_password ($self, $id, $hash) {
+    $self->{dbh}->do(<<'SQL', undef, $id, $hash);
+INSERT INTO identity.credentials (account_id, kind, secret_hash) VALUES (?, 'password', ?)
+ON CONFLICT (account_id, kind) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, created_at = now()
+SQL
+    $self->_audit($id, 'password.set', {});
+    return 1;
+}
+
+sub password_hash ($self, $id) {
+    my ($h) = $self->{dbh}->selectrow_array("SELECT secret_hash FROM identity.credentials WHERE account_id = ? AND kind = 'password'", undef, $id);
+    return $h;
+}
+
+sub set_status ($self, $id, $status) {
+    my $dbh = $self->{dbh};
+    my $stamp = $status eq 'disabled' ? 'disabled_at = now()' : $status eq 'deleted' ? 'deleted_at = now()' : 'disabled_at = NULL, deleted_at = NULL';
+    $dbh->begin_work;
+    eval {
+        $dbh->do("UPDATE identity.accounts SET status = ?, updated_at = now(), $stamp WHERE account_id = ?", undef, $status, $id);
+        if ($status ne 'active') {
+            $dbh->do('DELETE FROM identity.sessions WHERE account_id = ?', undef, $id);
+            $dbh->do('DELETE FROM identity.credentials WHERE account_id = ?', undef, $id) if $status eq 'deleted';
+        }
+        $self->_audit($id, "account.$status", {});
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return 1;
+}
+
+sub grant  ($self, $id, $role) { $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role); $self->_audit($id, 'role.granted', { role => $role }); 1 }
+sub revoke ($self, $id, $role) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
+
+sub purge_sessions ($self) {
+    return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
+}
+
+# The deprovision walk: every table with a foreign key to identity.accounts,
+# with its ON DELETE rule and how many rows belong to this account.
+sub owned_rows ($self, $id) {
+    my $fks = $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} });
+SELECT n.nspname AS schema, c.relname AS table, a.attname AS column,
+       CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'd' THEN 'SET DEFAULT' END AS on_delete
+  FROM pg_constraint con
+  JOIN pg_class c ON c.oid = con.conrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = con.conkey[1]
+ WHERE con.contype = 'f' AND con.confrelid = 'identity.accounts'::regclass AND array_length(con.conkey, 1) = 1
+ ORDER BY 1, 2
+SQL
+    for my $fk (@$fks) {
+        my ($n) = $self->{dbh}->selectrow_array(sprintf('SELECT count(*) FROM %s.%s WHERE %s = ?', _q($fk->{schema}), _q($fk->{table}), _q($fk->{column})), undef, $id);
+        $fk->{rows} = $n + 0;
+    }
+    return $fks;
+}
+
+# Tables anywhere with an account_id column that do NOT reference
+# identity.accounts with CASCADE or SET NULL: the §K rule's offenders.
+sub schema_offenders ($self) {
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} });
+SELECT n.nspname AS schema, c.relname AS table,
+       (SELECT CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'other' END
+          FROM pg_constraint con
+         WHERE con.conrelid = c.oid AND con.contype = 'f' AND con.confrelid = 'identity.accounts'::regclass
+           AND a.attnum = ANY (con.conkey) LIMIT 1) AS on_delete
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid AND c.relkind = 'r'
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE a.attname = 'account_id' AND NOT a.attisdropped
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+   AND NOT (n.nspname = 'identity' AND c.relname = 'accounts')
+   AND coalesce((SELECT CASE con.confdeltype WHEN 'c' THEN 1 WHEN 'n' THEN 1 ELSE 0 END
+                   FROM pg_constraint con
+                  WHERE con.conrelid = c.oid AND con.contype = 'f' AND con.confrelid = 'identity.accounts'::regclass
+                    AND a.attnum = ANY (con.conkey) LIMIT 1), 0) = 0
+ ORDER BY 1, 2
+SQL
+}
+
+sub purge ($self, $id) {
+    $self->_audit($id, 'account.purged', {});
+    return $self->{dbh}->do('DELETE FROM identity.accounts WHERE account_id = ?', undef, $id) + 0;
+}
+
+sub count ($self) {
+    my ($all, $active) = $self->{dbh}->selectrow_array("SELECT count(*), count(*) FILTER (WHERE status = 'active') FROM identity.accounts");
+    return ($all + 0, $active + 0);
+}
+
+sub _audit ($self, $id, $event, $details) {
+    $self->{dbh}->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $id, $event, JSON::PP->new->canonical->encode($details));
+}
+sub _q ($ident) { return '"' . ($ident =~ s/"/""/gr) . '"' }
+sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBD::Pg::\S+ failed: //; return $e }
+
+1;

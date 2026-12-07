@@ -144,6 +144,19 @@ like $out, qr/"problem" : true/, 'json row flags the problem';
 ($rc, $out, $err) = run('help');
 like $out, qr/<feature> <verb>\s+a feature's own commands/, 'help mentions feature commands';
 
+# a manifest may put its verbs under another word
+spew_atomic("$d/features/people.yml", "name: people\nsummary: p\nmodule: Hearth::Module::Demo\ncommand: folk\n");
+spew_atomic("$d/config.d/people.yml", "features:\n  people:\n    enabled: true\n");
+($rc, $out, $err) = run('folk', 'hello', 'you');
+is $rc, 0, 'command alias dispatches' or diag $err; is $out, "hello you\n", 'to the module';
+($rc, $out, $err) = run('people', 'hello');
+is $rc, 0, 'the feature name still works';
+($rc, $out, $err) = run('folk', 'nope');
+like $err, qr/usage: hearth folk: unknown verb/, 'usage uses the command word';
+spew_atomic("$d/features/badcmd.yml", "name: badcmd\nsummary: b\ncommand: x\n");
+like exception(sub { Hearth::Features->new(dir => "$d/features")->get('badcmd') }), qr/command needs a module/, 'command without a module rejected';
+unlink "$d/features/badcmd.yml";
+
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 
 done_testing;

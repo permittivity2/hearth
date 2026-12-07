@@ -147,6 +147,28 @@ applies every module's pending schema migrations
 
 Full reference: F</usr/share/doc/hearthd/db.md>.
 
+=head2 identity
+
+Accounts, roles and sessions: the identity schema (applied on enable; needs the
+database) and the C<hearth account> verbs. Passwords are read from standard
+input, never from the command line.
+
+  hearth account list [--all]
+  hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
+  hearth account show <email>
+  hearth account passwd <email>
+  hearth account disable|enable <email>
+  hearth account role <email> grant|revoke <role>
+  hearth account roles
+  hearth account deprovision <email> [--purge] [--dry-run]
+  hearth account sessions purge
+  hearth account check-schema
+
+Deprovisioning is a cascading delete by schema rule: every table that belongs
+to an account references identity.accounts ON DELETE CASCADE (an audit log may
+SET NULL). B<check-schema> verifies that live. Full reference:
+F</usr/share/doc/hearthd/identity.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.

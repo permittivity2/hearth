@@ -57,6 +57,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Database:** `hearth enable db` installs PostgreSQL and provisions the suite's role, database and schema
   migrations; `manager: patroni` for HA nodes where Patroni owns postgres (`docs/db.md`). Every module reaches
   the database through one `database:` block, local or remote.
+- **Identity:** `hearth enable identity` applies the accounts/roles/sessions schema; `hearth account add|show|
+  disable|deprovision ...` manage accounts. Deprovisioning is one cascading delete by schema rule, checked in CI
+  and live (`docs/identity.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

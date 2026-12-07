@@ -1,0 +1,44 @@
+# identity -- accounts, roles and sessions
+
+`hearth enable identity` applies the identity schema to the suite's database (so `db` must be
+enabled, or a `database:` block must point at a cluster) and gives you the `hearth account` verbs.
+There is no daemon yet; the login service will sit on this schema.
+
+## Verbs
+
+```
+sudo hearth account list [--all]                         accounts (--all includes deprovisioned ones)
+sudo hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
+sudo hearth account show <email>                         details, roles, every table holding its rows
+sudo hearth account passwd <email>                       new password (stdin)
+sudo hearth account disable|enable <email>               disable ends its sessions
+sudo hearth account role <email> grant|revoke <role>
+sudo hearth account roles
+sudo hearth account deprovision <email> [--purge] [--dry-run]
+sudo hearth account sessions purge                       delete expired sessions
+sudo hearth account check-schema                         the deletability rule, live
+```
+
+Passwords are read from standard input (a hidden prompt on a terminal, or piped), never taken as
+arguments. They are stored as SHA-512 crypt(3) hashes with 100000 rounds.
+
+## Deprovisioning
+
+`deprovision` soft-deletes: status `deleted`, sessions and credentials removed, the row kept (grace
+period; the email stays reserved). `--purge` deletes the account row, and **every row the account owns
+anywhere goes with it** -- that is the schema rule, not a sweep:
+
+> Every table that belongs to an account carries `account_id REFERENCES identity.accounts (account_id)
+> ON DELETE CASCADE` (an audit log may use `ON DELETE SET NULL` to keep its rows and lose the link).
+
+`--dry-run` walks the foreign keys and prints each table with its rule and how many rows would go.
+`check-schema` queries the catalog for any table with an `account_id` column that breaks the rule and
+exits 1 if one exists; `t/07-identity.t` checks the shipped migrations statically so a build fails
+before such a table reaches a database.
+
+## Schema
+
+`schema/identity/001_accounts.sql`: `identity.accounts` (email unique case-insensitively, status
+active|disabled|deleted, timestamps), `identity.roles` (admin, user), `identity.account_roles`,
+`identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
+to an account leaves an event; SET NULL on purge).
