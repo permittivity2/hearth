@@ -58,12 +58,19 @@ sub domains ($self) {
 }
 sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhosts' }
 sub submission ($self) { return !exists $self->fcfg->{submission} || bool($self->fcfg->{submission}) }
+sub dkim ($self) { return !exists $self->fcfg->{dkim} || bool($self->fcfg->{dkim}) }
+sub dkim_selector ($self) { return lc($self->fcfg->{dkim_selector} // 'hearth1') }
+sub dkim_dir ($self) { return $self->{dkim_dir} // $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
+sub opendkim_conf_path ($self) { return $self->{opendkim_conf} // $ENV{HEARTH_OPENDKIM_CONF} // '/etc/opendkim.conf' }
+sub dmarc_policy ($self) { return lc($self->fcfg->{dmarc_policy} // 'none') }
 
 sub check ($self) {
     my (@problems, @notes);
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
+    push @problems, "dkim_selector '" . $self->dkim_selector . "' must be letters, digits and dashes" unless $self->dkim_selector =~ /^[a-z0-9][a-z0-9-]*$/;
+    push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it' if -f $self->tls_dir . '/mail.crt' && !-f $self->tls_dir . '/mail.crt.issued';
@@ -79,7 +86,56 @@ sub dns_records ($self) {
         push @r, { zone => $zone, name => '@', type => 'TXT', content => '"v=spf1 mx -all"' };
     }
     push @r, { zone => $self->base_domain, name => $mx, type => 'A', content => undef } if _under($mx, $self->base_domain);   # content undef = public_ip
+    for my $zone ($self->domains) {
+        push @r, { zone => $zone, name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=' . $self->dmarc_policy . "; rua=mailto:postmaster\@$zone\"" };
+        if ($self->dkim && (my $p = $self->dkim_public_key($zone))) {
+            push @r, { zone => $zone, name => $self->dkim_selector . '._domainkey', type => 'TXT', content => _txt_chunks("v=DKIM1; k=rsa; p=$p") };
+        }
+    }
     return @r;
+}
+# a TXT record longer than 255 bytes is several quoted strings
+sub _txt_chunks ($s) { return join ' ', map { "\"$_\"" } ($s =~ /(.{1,255})/g) }
+
+# the base64 body of the domain's DKIM public key, or undef before the key exists
+sub dkim_public_key ($self, $zone) {
+    my $f = $self->dkim_dir . "/$zone/" . $self->dkim_selector . '.public';
+    return undef unless -f $f;
+    my $pem = slurp($f);
+    $pem =~ s/-----(BEGIN|END) PUBLIC KEY-----//g;
+    $pem =~ s/\s+//g;
+    return length $pem ? $pem : undef;
+}
+
+sub opendkim_conf ($self) {
+    my $dir = $self->dkim_dir;
+    return <<"EOT";
+# Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
+Syslog                  yes
+SyslogSuccess           yes
+UMask                   007
+Canonicalization        relaxed/simple
+Mode                    sv
+SubDomains              no
+OversignHeaders         From
+UserID                  opendkim
+Socket                  inet:8891\@127.0.0.1
+PidFile                 /run/opendkim/opendkim.pid
+TrustAnchorFile         /usr/share/dns/root.key
+KeyTable                $dir/KeyTable
+SigningTable            refile:$dir/SigningTable
+InternalHosts           $dir/TrustedHosts
+ExternalIgnoreList      $dir/TrustedHosts
+EOT
+}
+sub dkim_tables ($self) {
+    my ($dir, $sel) = ($self->dkim_dir, $self->dkim_selector);
+    my (@key, @sign);
+    for my $zone ($self->domains) {
+        push @key, "$sel._domainkey.$zone $zone:$sel:$dir/$zone/$sel.private";
+        push @sign, "*\@$zone $sel._domainkey.$zone";
+    }
+    return (join("\n", @key) . "\n", join("\n", @sign) . "\n", "127.0.0.1\n::1\nlocalhost\n");
 }
 sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
 
@@ -257,6 +313,13 @@ sub postfix_settings ($self) {
         smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
+    if ($self->dkim) {
+        $s{smtpd_milters} = 'inet:127.0.0.1:8891';
+        $s{non_smtpd_milters} = '$smtpd_milters';
+        $s{milter_default_action} = 'accept';
+        $s{milter_protocol} = '6';
+    }
+    else { $s{smtpd_milters} = ''; $s{non_smtpd_milters} = '' }
     return \%s;
 }
 
@@ -315,6 +378,29 @@ sub prepare ($self) {
             chmod 0600, "$tls/mail.key"; chmod 0644, "$tls/mail.crt";
         }
         push @changed, "made a self-signed certificate for " . $self->mail_host . " ($tls/mail.crt)";
+    }
+    # DKIM: a key per mail domain, signed on the way in by the opendkim milter
+    if ($self->dkim) {
+        my ($dir, $sel) = ($self->dkim_dir, $self->dkim_selector);
+        for my $zone ($self->domains) {
+            my $priv = "$dir/$zone/$sel.private";
+            next if -f $priv && -f "$dir/$zone/$sel.public";
+            unless ($self->dry_run) {
+                make_path("$dir/$zone");
+                $self->_run('openssl', 'genrsa', '-out', $priv, '2048');
+                $self->_run('openssl', 'rsa', '-in', $priv, '-pubout', '-out', "$dir/$zone/$sel.public");
+                my $gid = (getgrnam('opendkim'))[2];
+                chown 0, $gid, $priv if defined $gid && $> == 0;
+                chmod 0640, $priv; chmod 0644, "$dir/$zone/$sel.public";
+            }
+            push @changed, "made a DKIM key for $zone (selector $sel)";
+            $self->{dns_changed} = 1;
+        }
+        my ($kt, $st, $th) = $self->dkim_tables;
+        for my $f ([ 'KeyTable', $kt ], [ 'SigningTable', $st ], [ 'TrustedHosts', $th ]) {
+            if ($self->_write_if_changed("$dir/$f->[0]", $f->[1], 0644, 'opendkim')) { push @changed, "wrote $dir/$f->[0]"; $self->{opendkim_changed} = 1 }
+        }
+        if ($self->_write_if_changed($self->opendkim_conf_path, $self->opendkim_conf, 0644, 'opendkim')) { push @changed, 'wrote ' . $self->opendkim_conf_path; $self->{opendkim_changed} = 1 }
     }
     # dovecot (2.3 keeps the SQL part in its own file; 2.4 has it inline)
     my $dconf = $self->dovecot_dir . '/conf.d/90-hearth.conf';
@@ -393,6 +479,7 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
 sub reconcile ($self) {
     my @changed;
     unless ($self->dry_run) {
+        if ($self->{opendkim_changed} && $self->_active('opendkim.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'opendkim.service'); push @changed, 'restarted opendkim' }
         if ($self->{dovecot_changed} && $self->_active('dovecot.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'dovecot.service'); push @changed, 'restarted dovecot' }
         if ($self->{postfix_changed} && $self->_active('postfix.service')) {
             my $verb = $self->{postfix_restart} ? 'restart' : 'reload';
@@ -486,7 +573,12 @@ sub cmd_test ($self, @args) {
     for (1 .. 50) {
         my @new = grep { !$before{$_} } (-d $dir ? _ls($dir) : ());
         for my $f (@new) {
-            if (slurp("$dir/$f") =~ /\Q$stamp\E/) { $self->say("mail: delivered to $dir/$f"); return 0 }
+            my $text = slurp("$dir/$f");
+            if ($text =~ /\Q$stamp\E/) {
+                my $signed = $text =~ /^DKIM-Signature:/m ? ', DKIM-signed' : ($self->dkim ? ', NOT DKIM-signed' : '');
+                $self->say("mail: delivered to $dir/$f$signed");
+                return 0;
+            }
         }
         select(undef, undef, undef, 0.2);
     }

@@ -1,3 +1,21 @@
+hearthd (0.9.0) unstable; urgency=medium
+
+  [mail]
+  * DKIM signing: opendkim (installed on enable, gated like the rest) signs
+    every message leaving through Postfix -- submission and the sendmail path
+    -- with a 2048-bit key per mail domain made on enable
+    (/etc/hearth/dkim/<domain>/<selector>.private, root:opendkim 0640).
+    Hearth writes /etc/opendkim.conf and the KeyTable/SigningTable/
+    TrustedHosts; the milter listens on 127.0.0.1:8891 because Postfix runs
+    chrooted; milter_default_action=accept so a stopped milter never blocks
+    mail. `hearth mail test` says whether the delivered copy was DKIM-signed.
+  * DNS: every mail domain gets its DKIM public key at <selector>._domainkey
+    (long keys split into 255-byte quoted strings) and a DMARC record
+    (p= from dmarc_policy, default none; reports to postmaster@<domain>).
+  * Config: dkim (default true), dkim_selector (hearth1), dmarc_policy.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:58:38 -0600
+
 hearthd (0.8.2) unstable; urgency=medium
 
   [mail]

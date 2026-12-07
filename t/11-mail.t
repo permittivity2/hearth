@@ -22,6 +22,7 @@ spew_atomic("$d/dovecot/conf.d/10-auth.conf", "auth_mechanisms = plain\n!include
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_POSTFIX_DIR} = "$d/postfix"; $ENV{HEARTH_DOVECOT_DIR} = "$d/dovecot"; $ENV{HEARTH_POSTFIX_QUEUE} = "$d/spool";
+$ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf";
 
 my (@cmds, %pc, %active);
 my $runner = sub (@cmd) {
@@ -35,7 +36,13 @@ my $runner = sub (@cmd) {
         if ($cmd[1] eq '-P') { if (@cmd == 3 && $cmd[2] !~ /=/) { my ($k) = $cmd[2] =~ m{/([^/]+)$}; return exists $pc{"sub.$k"} ? (0, "submission/inet/$k = $pc{\"sub.$k\"}\n", '') : (1, '', '') } for (@cmd[2 .. $#cmd]) { my ($k, $v) = m{^submission/inet/([^=]+)=(.*)$}s; $pc{"sub.$k"} = $v } return (0, '', '') }
         if ($cmd[1] eq '-MX') { delete $pc{_sub}; return (0, '', '') }
     }
-    if ($cmd[0] eq 'openssl') { my ($k) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-keyout' } 0 .. $#cmd; my ($c) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd; spew_atomic($k, "KEY\n"); spew_atomic($c, "CERT\n"); return (0, '', '') }
+    if ($cmd[0] eq 'openssl') {
+        my ($out) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd;
+        if ($cmd[1] eq 'req') { my ($k) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-keyout' } 0 .. $#cmd; spew_atomic($k, "KEY\n"); spew_atomic($out, "CERT\n"); return (0, '', '') }
+        if ($cmd[1] eq 'genrsa') { spew_atomic($out, "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"); return (0, '', '') }
+        if ($cmd[1] eq 'rsa') { spew_atomic($out, "-----BEGIN PUBLIC KEY-----\n" . join("\n", ('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA' . 'x' x 20) x 7) . "\n-----END PUBLIC KEY-----\n"); return (0, '', '') }
+        return (0, '', '');
+    }
     if ($cmd[0] eq 'doveconf') { return (0, 'ok', '') }
     if ($cmd[0] eq 'dovecot' && $cmd[1] eq '--version') { return (0, ($pc{_dovecot} // '2.4.2 (0962ed2104)') . "\n", '') }
     if ($j =~ /is-active -- (\S+)/) { return ($active{$1} ? 0 : 3, '', '') }
@@ -68,7 +75,7 @@ like join("\n", @{ mail(hostname => 'bad host', domains => ['-x'], mailbox_root 
 # ---- DNS records it publishes
 my @dr = mail(domains => ['other.example'])->dns_records;
 is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ { zone => 'home.test', name => '@', type => 'MX', content => '10 mail.home.test' }, { zone => 'other.example', name => '@', type => 'MX', content => '10 mail.home.test' } ], 'MX for every mail domain';
-is_deeply [ map { $_->{content} } grep { $_->{type} eq 'TXT' } @dr ], [ '"v=spf1 mx -all"', '"v=spf1 mx -all"' ], 'SPF for every mail domain';
+is_deeply [ map { $_->{content} } grep { $_->{type} eq 'TXT' && $_->{content} =~ /spf1/ } @dr ], [ '"v=spf1 mx -all"', '"v=spf1 mx -all"' ], 'SPF for every mail domain';
 is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ { zone => 'home.test', name => 'mail.home.test', type => 'A', content => undef } ], 'the mail host\'s A, at public_ip (undef)';
 # ...and the dns feature picks them up
 spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
@@ -168,5 +175,43 @@ mkdir "$d/vhosts/home.test/ann/new";
 }
 ($rc, $out, $err) = run('mail', 'test', 'ann@elsewhere.test');
 is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'says so';
+
+# ---- DKIM + DMARC (from a clean slate: earlier prepares already made the home.test key)
+{
+    require File::Path; File::Path::remove_tree("$d/dkim"); unlink "$d/opendkim.conf";
+    my $k = mail(domains => ['other.example']);
+    ok $k->dkim, 'dkim on by default'; is $k->dkim_selector, 'hearth1', 'default selector'; is $k->dmarc_policy, 'none', 'DMARC starts at p=none';
+    like join("\n", @{ mail(dkim_selector => 'Bad Sel', dmarc_policy => 'maybe')->check->{problems} }), qr/dkim_selector 'bad sel'.*dmarc_policy must be/s, 'dkim/dmarc config checked';
+    my @dr = $k->dns_records;
+    is_deeply [ grep { $_->{name} eq '_dmarc' } @dr ], [ { zone => 'home.test', name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=none; rua=mailto:postmaster@home.test"' },
+                                                        { zone => 'other.example', name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=none; rua=mailto:postmaster@other.example"' } ], 'DMARC per domain';
+    ok !(grep { $_->{name} =~ /_domainkey/ } @dr), 'no DKIM record before the key exists';
+    my $set = $k->postfix_settings;
+    is $set->{smtpd_milters}, 'inet:127.0.0.1:8891', 'postfix talks to the milter'; is $set->{non_smtpd_milters}, '$smtpd_milters', 'sendmail path signed too'; is $set->{milter_default_action}, 'accept', 'milter down = still deliver';
+    is mail(dkim => 0)->postfix_settings->{smtpd_milters}, '', 'no milter when dkim is off';
+    my $conf = $k->opendkim_conf;
+    like $conf, qr/^Socket\s+inet:8891\@127\.0\.0\.1$/m, 'opendkim on loopback 8891 (postfix is chrooted)'; like $conf, qr{^KeyTable\s+\Q$d\E/dkim/KeyTable$}m, 'key table'; like $conf, qr{^SigningTable\s+refile:\Q$d\E/dkim/SigningTable$}m, 'signing table';
+    my ($kt, $st, $th) = $k->dkim_tables;
+    is $kt, "hearth1._domainkey.home.test home.test:hearth1:$d/dkim/home.test/hearth1.private\nhearth1._domainkey.other.example other.example:hearth1:$d/dkim/other.example/hearth1.private\n", 'KeyTable rows';
+    is $st, "*\@home.test hearth1._domainkey.home.test\n*\@other.example hearth1._domainkey.other.example\n", 'SigningTable rows';
+    @cmds = ();
+    my @ch = $k->prepare;
+    like "@ch", qr/made a DKIM key for home\.test \(selector hearth1\).*made a DKIM key for other\.example/, 'keys made per domain';
+    ok -f "$d/dkim/home.test/hearth1.private" && -f "$d/dkim/home.test/hearth1.public", 'key files';
+    is((stat "$d/dkim/home.test/hearth1.private")[2] & 0777, 0640, 'private key 0640');
+    like "@ch", qr/wrote \Q$d\E\/dkim\/KeyTable.*wrote \Q$d\E\/dkim\/SigningTable.*wrote \Q$d\E\/dkim\/TrustedHosts.*wrote \Q$d\E\/opendkim\.conf/, 'tables and conf written';
+    ok $k->{opendkim_changed}, 'opendkim needs a restart';
+    my @again = grep { !/created (group|user) vmail/ } mail(domains => ['other.example'])->prepare;
+    is_deeply \@again, [], 'second prepare: nothing' or diag explain \@again;
+    @dr = mail(domains => ['other.example'])->dns_records;
+    my ($dk) = grep { $_->{name} eq 'hearth1._domainkey' && $_->{zone} eq 'home.test' } @dr;
+    ok $dk, 'DKIM record once the key exists';
+    like $dk->{content}, qr/^"v=DKIM1; k=rsa; p=MIIBIjAN.{200,}" "/, 'long key split into 255-byte quoted chunks';
+    my $joined = join '', $dk->{content} =~ /"([^"]*)"/g;
+    is $joined, 'v=DKIM1; k=rsa; p=' . mail()->dkim_public_key('home.test'), 'chunks join back to the record';
+    %active = ('opendkim.service' => 1, 'postfix.service' => 1, 'dovecot.service' => 0); @cmds = ();
+    my $r = mail(domains => ['other.example']); $r->{opendkim_changed} = 1;
+    like join(' ', $r->reconcile), qr/restarted opendkim/, 'opendkim restarted';
+}
 
 done_testing;

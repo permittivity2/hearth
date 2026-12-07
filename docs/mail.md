@@ -13,6 +13,9 @@ features:
     domains: [other.example]       # more mail domains (accounts with those emails are mailboxes too)
     mailbox_root: /var/mail/vhosts
     submission: true               # port 587: TLS required, then AUTH with the account password
+    dkim: true                     # sign outgoing mail (opendkim); a key per domain, selector below
+    dkim_selector: hearth1
+    dmarc_policy: none             # the published DMARC policy: none | quarantine | reject
 ```
 
 What runs:
@@ -26,8 +29,14 @@ What runs:
 - **TLS from day one**: a self-signed certificate for `mail.<base_domain>` is made on enable
   (`/etc/hearth/tls/mail.crt`); the certificates feature will replace it with a real one. Until then
   clients must accept the self-signed certificate.
-- **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>` and an SPF
-  record (`v=spf1 mx -all`), and `mail.<base_domain>` an A record at `public_ip`.
+- **DKIM**: opendkim signs everything leaving through Postfix (submission and the sendmail path) with a
+  2048-bit key per mail domain (`/etc/hearth/dkim/<domain>/<selector>.private`, made on enable). Hearth owns
+  `/etc/opendkim.conf` and the Key/Signing/TrustedHosts tables; the milter listens on 127.0.0.1:8891 (Postfix
+  runs chrooted, so no socket). `milter_default_action = accept`: a stopped milter never blocks mail.
+- **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
+  (`v=spf1 mx -all`), the DKIM public key at `<selector>._domainkey` and a DMARC record (`p=` from
+  `dmarc_policy`, reports to `postmaster@<domain>`); `mail.<base_domain>` gets an A record at `public_ip`.
+  Start with `dmarc_policy: none`, tighten to `quarantine` and `reject` once the reports look right.
 
 Hearth owns `/etc/dovecot/conf.d/90-hearth.conf`, `/etc/postfix/hearth-mailbox.cf`, the main.cf
 settings it lists (applied with `postconf -e`, only the ones that differ) and the submission service
@@ -44,5 +53,5 @@ sudo hearth mail queue           postqueue -p
 
 ## Not yet
 
-DKIM signing and DMARC, aliases and forwarding, quotas, spam filtering, the real certificate. The
+Aliases and forwarding, quotas, spam filtering, the real certificate, DKIM key rotation. The
 fleet's current mail stack has all of these; they come to Hearth one at a time.
