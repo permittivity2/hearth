@@ -98,6 +98,23 @@ ok !-e "$d/nginx/sites-enabled/default", 'default link gone'; ok -f "$d/nginx/si
 ok -f "$d/nginx/sites-available/mine.conf", 'the user\'s own file untouched';
 for (qw(landing app wiki)) { ok -f "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf written"; is readlink("$d/nginx/sites-enabled/hearth-$_.conf"), "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf enabled" }
 like "@ch", qr/reloaded nginx/, 'reloaded';
+# the reload settles: an "old worker" in a fake /proc that vanishes
+mkdir "$d/proc"; mkdir "$d/proc/4242"; spew_atomic("$d/proc/4242/cmdline", "nginx: worker process\0");
+{
+    local $ENV{HEARTH_PROC} = "$d/proc";
+    my @saved = @cmds;                         # the settle test adds commands; the assertion below counts the first run's
+    my $w5 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } });
+    is_deeply [ $w5->_workers ], [4242], 'worker found in /proc';
+    my $t0 = time;
+    my @c5 = $w5->reconcile;
+    like "@c5", qr/reloaded nginx \(old workers still finishing requests\)/, 'waits up to 5 s for old workers, then says so';
+    cmp_ok time - $t0, '>=', 4, 'it did wait';
+    unlink "$d/proc/4242/cmdline"; rmdir "$d/proc/4242";
+    my $w6 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } });
+    @c5 = $w6->reconcile;
+    like "@c5", qr/reloaded nginx$/, 'no old workers: reload reported settled';
+    @cmds = @saved;
+}
 is_deeply [ grep { /nginx -t|reload/ } @cmds ], [ 'nginx -t', 'systemctl --no-ask-password reload -- nginx.service' ], 'tested, then reloaded';
 @cmds = ();
 is_deeply [ $w->reconcile ], [], 'second reconcile: nothing' or diag explain [ $w->reconcile ];
@@ -152,7 +169,7 @@ like $out, qr/server_name shop\.home\.test;/, 'render a module site';
 is $rc, 1, 'unknown site'; like $err, qr/no site named 'nope'/, 'says so';
 ($rc, $out, $err) = run('status');
 like $out, qr/^web\s+-\s+nginx\.service not installed/m, 'web not enabled in this config? it is enabled...' if 0;
-like $out, qr/^web\s+enabled\s+nginx\.service not installed\s+3 sites \(2 not written yet: hearth apply\)/m, 'status text counts sites' or diag $out;
+like $out, qr/^web\s+enabled\s+nginx\.service .*?3 sites \(2 not written yet: hearth apply\)/m, 'status text counts sites (whatever state the real nginx unit is in on this machine)' or diag $out;
 like $out, qr/warning: web: site wiki: root \/srv\/wiki does not exist yet/, 'missing root noted';
 spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: relative\n");
 ($rc, $out, $err) = run('status');

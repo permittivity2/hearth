@@ -208,12 +208,36 @@ sub reconcile ($self) {
         }
         my ($arc, $active) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
         if ($arc == 0) {
+            my %old = map { $_ => 1 } $self->_workers;
             my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
             die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
-            push @changed, 'reloaded nginx';
+            # a reload is asynchronous: the master re-reads the config and swaps its
+            # workers. Wait for the old workers to go, so the new sites answer the
+            # moment this returns (and `hearth apply && curl` means something).
+            my $settled = 0;
+            for (1 .. 50) {
+                if (!grep { $old{$_} } $self->_workers) { $settled = 1; last }
+                select(undef, undef, undef, 0.1);
+            }
+            push @changed, $settled ? 'reloaded nginx' : 'reloaded nginx (old workers still finishing requests)';
         }
     }
     return @changed;
+}
+
+# PIDs of the nginx worker processes (from /proc; HEARTH_PROC points tests elsewhere)
+sub _workers ($self) {
+    my $proc = $ENV{HEARTH_PROC} // '/proc';
+    opendir my $dh, $proc or return ();
+    my @w;
+    for my $pid (grep { /^\d+$/ } readdir $dh) {
+        open my $fh, '<', "$proc/$pid/cmdline" or next;
+        my $cmd = <$fh> // '';
+        close $fh;
+        push @w, $pid if $cmd =~ /^nginx: worker process/;
+    }
+    closedir $dh;
+    return @w;
 }
 
 sub check ($self) {
