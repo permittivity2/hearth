@@ -81,6 +81,20 @@ my $t = $web->render({ name => 'webmail', hosts => ['webmail.home.test'], kind =
 like $t, qr/index index\.php index\.html;\n\s+location \/ \{\n\s+try_files \$uri \$uri\/ \/index\.php\?\$query_string;/, 'php site routes to index.php';
 like $t, qr/location ~ \\\.php\$ \{\n\s+include snippets\/fastcgi-php\.conf;\n\s+fastcgi_pass unix:\/run\/php\/php8\.5-fpm\.sock;/, 'php through php-fpm'; like $t, qr/location ~ \^\/\(config\|temp\|logs\|SQL\|bin\|installer\)/, 'roundcube internals denied';
 
+# the PHP 8.5 workaround: guard Roundcube's array_first(), once
+spew_atomic("$d/bootstrap.php", "<?php\n/**\n * First element\n */\nfunction array_first(\$array)\n{\n    if (is_array(\$array)) {\n        reset(\$array);\n        foreach (\$array as \$element) {\n            return \$element;\n        }\n    }\n}\n\nfunction something_else()\n{\n    return 1;\n}\n");
+{
+    local $ENV{HEARTH_ROUNDCUBE_BOOTSTRAP} = "$d/bootstrap.php";
+    my @w = wm()->php85_workaround;
+    like "@w", qr/worked around Roundcube's array_first\(\) clashing with PHP 8\.5/, 'workaround applied for PHP 8.5';
+    my $src = slurp("$d/bootstrap.php");
+    like $src, qr/^if \(!function_exists\('array_first'\)\) \{   \/\/ hearth: PHP 8\.5 has array_first built in\nfunction array_first\(\$array\)\n\{\n(?:.*\n)*?\}\n\}\n\nfunction something_else\(\)/m, 'declaration guarded, the rest untouched';
+    is_deeply [ wm()->php85_workaround ], [], 'idempotent';
+    my $w84 = wm(); $w84->{php_version} = '8.4';
+    spew_atomic("$d/bootstrap.php", "<?php\nfunction array_first(\$array)\n{\n    return 1;\n}\n");
+    is_deeply [ $w84->php85_workaround ], [], 'nothing to do on PHP 8.4';
+}
+
 # status
 is wm()->status_text, 'not answering (HTTP 502 Bad Gateway)', 'down';
 $http{res} = { success => 1, status => 200, reason => 'OK', content => '<html><title>Mail :: Welcome</title><script>rcmail.set_env({"rcversion":10611})</script>Roundcube Webmail</html>' };

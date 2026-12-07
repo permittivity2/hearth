@@ -1,3 +1,17 @@
+hearthd (0.11.1) unstable; urgency=medium
+
+  [webmail]
+  * Roundcube 1.6 declares array_first(), which PHP 8.5 (Ubuntu 26.04) has
+    built in, so every page died with "Cannot redeclare function
+    array_first()". The module guards that declaration in bootstrap.php
+    (idempotent; a Roundcube upgrade may undo it and the next apply redoes
+    it) until a fixed Roundcube ships.
+  * The status probe asks nginx for the webmail host with a plain HTTP GET
+    (Hearth::Util::http_get): HTTP::Tiny cannot send a Host header that
+    differs from the URL, so the probe always failed.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:24:50 -0600
+
 hearthd (0.11.0) unstable; urgency=medium
 
   [webmail]

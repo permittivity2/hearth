@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
@@ -129,6 +129,33 @@ sub errmsg ($e) {
     $e =~ s/\s+\z//;
     $e =~ s/\s*\bat \S+ line \d+\.?\s*\z//;
     return $e;
+}
+
+# A plain HTTP/1.1 GET to a local server for a given Host name (HTTP::Tiny cannot
+# send a Host that differs from the URL): http_get(host => "webmail.example.com",
+# path => "/", peer => "127.0.0.1", port => 80) -> { success, status, reason, headers, content }.
+sub http_get (%o) {
+    require IO::Socket::INET;
+    require IO::Select;
+    my $host = $o{host} // die "http_get: host required\n";
+    my $path = $o{path} // '/';
+    my $sock = IO::Socket::INET->new(PeerAddr => $o{peer} // '127.0.0.1', PeerPort => $o{port} // 80, Proto => 'tcp', Timeout => $o{timeout} // 5)
+        or return { success => 0, status => 599, reason => "cannot connect: $@", content => '' };
+    print {$sock} "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: hearth\r\nConnection: close\r\n\r\n";
+    my $buf = '';
+    my $sel = IO::Select->new($sock);
+    while ($sel->can_read($o{timeout} // 5)) {
+        my $n = sysread $sock, my $chunk, 65536;
+        last unless $n;
+        $buf .= $chunk;
+        last if length $buf > ($o{max} // 1_000_000);
+    }
+    close $sock;
+    my ($head, $body) = split /\r?\n\r?\n/, $buf, 2;
+    my ($status, $reason) = ($head // '') =~ m{^HTTP/1\.[01] (\d{3}) ?(.*)} ? ($1, $2) : (599, 'no HTTP response');
+    my %h;
+    for (split /\r?\n/, $head // '') { $h{lc $1} = $2 if /^([^:\s]+):\s*(.*)$/ }
+    return { success => ($status >= 200 && $status < 300 ? 1 : 0), status => $status + 0, reason => $reason, headers => \%h, content => $body // '' };
 }
 
 1;

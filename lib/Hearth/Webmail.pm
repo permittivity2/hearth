@@ -24,6 +24,23 @@ sub password_file ($self) { return $self->secrets_dir . '/webmail.password' }
 sub des_key_file ($self) { return $self->secrets_dir . '/webmail.des_key' }
 sub roundcube_dir ($self) { return $self->{roundcube_dir} // $ENV{HEARTH_ROUNDCUBE_DIR} // '/etc/roundcube' }
 sub public_html { return '/var/lib/roundcube/public_html' }
+sub bootstrap_php ($self) { return $self->{bootstrap_php} // $ENV{HEARTH_ROUNDCUBE_BOOTSTRAP} // '/usr/share/roundcube/program/lib/Roundcube/bootstrap.php' }
+
+# Roundcube 1.6 declares array_first(), which PHP 8.5 has built in: every page
+# dies with "Cannot redeclare function array_first()". Guard the declaration
+# (idempotent; a package upgrade may undo it, the next apply redoes it).
+sub php85_workaround ($self) {
+    my $v = $self->php_version // return ();
+    return () unless $v >= 8.5;
+    my $f = $self->bootstrap_php;
+    return () unless -f $f;
+    my $src = slurp($f);
+    return () if $src !~ /^function array_first\(/m || $src =~ /function_exists\('array_first'\)/;
+    my $n = ($src =~ s/^(function array_first\(\$array\)\n\{\n(?:(?!\}\n).*\n)*\}\n)/if (!function_exists('array_first')) {   \/\/ hearth: PHP $v has array_first built in\n$1}\n/m);
+    return () unless $n;
+    spew_atomic($f, $src, 0644) unless $self->dry_run;
+    return ("worked around Roundcube's array_first() clashing with PHP $v ($f)");
+}
 sub var_dir ($self) { return $self->{var_dir} // $ENV{HEARTH_ROUNDCUBE_VAR} // '/var' }   # tests point this elsewhere
 sub log_dir ($self) { return $self->var_dir . '/log/roundcube' }
 sub temp_dir ($self) { return $self->var_dir . '/lib/roundcube/temp' }
@@ -150,6 +167,7 @@ sub prepare ($self) {
         }
         push @changed, "wrote $conf";
     }
+    push @changed, $self->php85_workaround;
     for my $d ($self->log_dir, $self->temp_dir) {
         next if -d $d || $self->dry_run;
         make_path($d);
@@ -162,10 +180,8 @@ sub prepare ($self) {
 
 sub health ($self) {
     my $host = $self->host;
-    my $res = $self->{http} ? $self->{http}->($host) : do {
-        require HTTP::Tiny;
-        HTTP::Tiny->new(timeout => 5)->get('http://127.0.0.1/', { headers => { Host => $host } });
-    };
+    # ask nginx on this machine for the webmail host
+    my $res = $self->{http} ? $self->{http}->($host) : Hearth::Util::http_get(host => $host, path => '/', peer => '127.0.0.1');
     return { up => 0, error => "HTTP $res->{status} $res->{reason}" } unless $res->{success};
     return { up => 0, error => 'answers, but not Roundcube' } unless ($res->{content} // '') =~ /roundcube/i;
     my ($ver) = ($res->{content} // '') =~ /rcversion["']?\s*[:=]\s*["']?(\d[\d.]*)/;
