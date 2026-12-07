@@ -237,4 +237,19 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is $rc, 2, 'usage error';
 }
 
+
+# ---- liveness: pdns running but not answering for the zone is a problem
+{
+    $dbm{active} = 1;
+    $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'SOA', ttl => 300, data => 'ns1.home.test hostmaster.home.test 5 10800 3600 604800 3600' } ] };
+    is_deeply dns(public_ip => '203.0.113.5')->check->{problems}, [], 'answering: no problem';
+    $probe{res} = { rcode => 'SERVFAIL', aa => 0, answers => [] };
+    like join("\n", @{ dns(public_ip => '203.0.113.5')->check->{problems} }), qr/pdns is running but does not answer for home\.test on 10\.0\.0\.5/, 'SERVFAIL is a problem';
+    $probe{res} = undef;
+    like join("\n", @{ dns(public_ip => '203.0.113.5')->check->{problems} }), qr/pdns is running but does not answer for home\.test on 10\.0\.0\.5: no answer from 10\.0\.0\.5 within 2s/, 'no answer at all';
+    $dbm{active} = 0;
+    is_deeply dns(public_ip => '203.0.113.5')->check->{problems}, [], 'not running: left to the unit check';
+    $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'SOA', ttl => 300, data => 'x' } ] };
+}
+
 done_testing;

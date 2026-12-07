@@ -48,6 +48,8 @@ my $m = wm();
 is $m->host, 'webmail.home.test', 'host under base_domain'; is wm(host => 'mail.other.example')->host, 'mail.other.example', 'dotted host as is';
 is $m->php_version, '8.5', 'PHP version from apt-cache before the package exists'; is_deeply [ $m->units ], ['php8.5-fpm.service'], 'the versioned php-fpm unit'; is $m->php_socket, '/run/php/php8.5-fpm.sock', 'socket path';
 is_deeply [ $m->http_sites ], [ { name => 'webmail', host => 'webmail.home.test', root => '/var/lib/roundcube/public_html', php => '/run/php/php8.5-fpm.sock', auth => 0 } ], 'brings a PHP site';
+like join("\n", @{ $m->check->{problems} }), qr/php8\.5-fpm\.service is running but webmail does not answer: HTTP 502/, 'php-fpm up but Roundcube not answering is a problem';
+$http{res} = { success => 1, status => 200, reason => 'OK', content => 'Roundcube Webmail rcversion:10611' };
 is_deeply $m->check->{problems}, [], 'good config';
 
 # debconf seeded before the roundcube packages
@@ -96,6 +98,7 @@ spew_atomic("$d/bootstrap.php", "<?php\n/**\n * First element\n */\nfunction arr
 }
 
 # status
+delete $http{res};
 is wm()->status_text, 'not answering (HTTP 502 Bad Gateway)', 'down';
 $http{res} = { success => 1, status => 200, reason => 'OK', content => '<html><title>Mail :: Welcome</title><script>rcmail.set_env({"rcversion":10611})</script>Roundcube Webmail</html>' };
 is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';

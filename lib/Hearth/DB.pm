@@ -81,6 +81,15 @@ sub check ($self) {
     if (defined $db) { push @problems, Hearth::DB::Client::validate($db) }
     elsif ($self->manager eq 'patroni') { push @notes, 'no database: block in the config; on a Patroni node set it by hand (host, port, name, user, password_file)' }
     else { push @notes, 'no database: block yet; `sudo hearth apply` (or hearth db init) provisions the hearth role and database once postgresql runs' }
+    # a cluster that runs but cannot be used is a problem a unit check misses
+    if ($self->manager eq 'systemd') {
+        my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'postgresql.service');
+        if ($arc == 0) {
+            my $c = $self->clusters;
+            push @problems, 'postgresql is running but no cluster is online (pg_lsclusters)' unless grep { $_->{status} =~ /online/ } @$c;
+            if (defined $db && !@problems) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
+        }
+    }
     return { problems => \@problems, notes => \@notes };
 }
 

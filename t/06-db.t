@@ -43,7 +43,7 @@ like exception(sub { Hearth::Features::_validate({ name => 'x', managers => { a 
 like exception(sub { Hearth::DB::Client::settings({}) }), qr/no database configured/, 'no block -> clear error';
 my $s = Hearth::DB::Client::settings({ database => { host => 'db.home.test', name => 'suite' } });
 is $s->{port}, 5432, 'port default'; is $s->{user}, 'hearth', 'user default';
-is Hearth::DB::Client::dsn($s), 'dbi:Pg:dbname=suite;host=db.home.test;port=5432', 'dsn';
+is Hearth::DB::Client::dsn($s), 'dbi:Pg:dbname=suite;host=db.home.test;port=5432;connect_timeout=5', 'dsn (with a connect timeout: a dead host must not hang doctor)';
 spew_atomic("$d/secrets/db.password", "pw\n", 0600);
 is_deeply [ Hearth::DB::Client::validate({ host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }) ], [], 'valid block';
 like join("\n", Hearth::DB::Client::validate({ port => 70000, name => 'Bad Name', password_file => "$d/secrets/none" })), qr/port must be 1-65535.*not a plain identifier.*does not exist/s, 'block problems';
@@ -217,4 +217,16 @@ world(only => undef, modules => sub ($n) { $n eq 'aaa' ? $collector : $demo })->
 is_deeply \@Hearth::Module::DemoDB::CALLS, [ 'reconcile', 'collector' ], 'the collector reconciles after the feature that sorts before it';
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+
+# ---- liveness: postgresql running with no cluster online, or unreachable as the suite role
+{
+    local $pg{lsclusters} = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
+    my $lm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { $fake });
+    is_deeply $lm->check->{problems}, [], 'online and reachable: no problem';
+    { local $pg{lsclusters} = "18  main    5432 down   postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
+      like join("\n", @{ $lm->check->{problems} }), qr/postgresql is running but no cluster is online/, 'no cluster online' }
+    my $dead = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { die "cannot connect to the database hearth on 127.0.0.1:5432 as hearth: connection refused\n" });
+    like join("\n", @{ $dead->check->{problems} }), qr/cannot connect to the database as the suite role: cannot connect to the database hearth on 127\.0\.0\.1:5432 as hearth: connection refused/, 'unreachable as the suite role';
+}
+
 done_testing;

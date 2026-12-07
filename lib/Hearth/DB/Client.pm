@@ -27,7 +27,7 @@ sub settings ($cfg) {
     };
 }
 
-sub dsn ($s) { return "dbi:Pg:dbname=$s->{name};host=$s->{host};port=$s->{port}" }
+sub dsn ($s) { return "dbi:Pg:dbname=$s->{name};host=$s->{host};port=$s->{port};connect_timeout=5" }   # a dead host must not hang doctor
 
 # Problems with the block, offline (for `hearth status`); empty = fine.
 sub validate ($db) {

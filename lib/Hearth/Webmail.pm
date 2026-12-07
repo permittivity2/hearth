@@ -82,6 +82,11 @@ sub check ($self) {
     push @notes, 'no php-fpm found yet (installed on enable)' unless $self->php_version;
     my $cfg = eval { $self->config->load };
     push @notes, 'webmail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    # php-fpm running but Roundcube not answering is a problem a unit check misses
+    if (my ($u) = $self->units) {
+        my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $u);
+        if ($arc == 0) { my $h = $self->health; push @problems, "$u is running but webmail does not answer: $h->{error}" unless $h->{up} }
+    }
     return { problems => \@problems, notes => \@notes };
 }
 

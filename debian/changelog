@@ -1,3 +1,18 @@
+hearthd (0.21.1) unstable; urgency=medium
+
+  [core]
+  * Daemons that run but do not answer are problems in hearth doctor (and
+    so in the monitor's mail): nginx on :80 (connection refused or 5xx for
+    base_domain), PowerDNS not answering the zone's SOA, PostgreSQL with no
+    cluster online or unreachable as the suite role, Postfix on 25, Dovecot
+    on 143, php-fpm up but Roundcube not answering, identity's database out
+    of reach. Each only while its unit is active (a stopped unit is the unit
+    check's problem). Before, doctor said healthy with IMAP down.
+  * Database connections time out after 5 s (a dead host must not hang
+    doctor or the monitor).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 06:50:00 -0600
+
 hearthd (0.21.0) unstable; urgency=medium
 
   [certificates]

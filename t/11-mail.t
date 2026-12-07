@@ -326,4 +326,15 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     $fdbh->{quota_table} = 0; ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test'); like $x, qr/mail schema is not in place yet/, 'needs the schema'; $fdbh->{quota_table} = 1;
 }
 
+
+# ---- liveness: postfix/dovecot running but not answering are problems
+{
+    %active = ('postfix.service' => 1, 'dovecot.service' => 1); %banner = ();
+    like join("\n", @{ mail()->check->{problems} }), qr/postfix is running but smtp \(25\) does not answer\ndovecot is running but imap \(143\) does not answer/, 'both silent: two problems';
+    %banner = (25 => '220 mail.home.test ESMTP Postfix', 143 => '* OK Dovecot ready.');
+    is_deeply mail()->check->{problems}, [], 'both answering: none';
+    %active = (); %banner = ();
+    is_deeply mail()->check->{problems}, [], 'not running: left to the unit check';
+}
+
 done_testing;

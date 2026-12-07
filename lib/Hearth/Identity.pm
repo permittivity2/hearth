@@ -53,6 +53,8 @@ sub check ($self) {
     my $cfg = eval { $self->config->load };
     push @notes, 'identity needs the database: `sudo hearth enable db`, or a database: block for a remote cluster'
         unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    # the accounts live in the database: not reaching it is a problem (a remote cluster has no unit here)
+    if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) { eval { $self->store->count; 1 } or push @problems, 'cannot reach the database: ' . errmsg($@) }
     return { problems => \@problems, notes => \@notes };
 }
 

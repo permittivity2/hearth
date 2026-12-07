@@ -122,6 +122,9 @@ sub check ($self) {
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it (sudo hearth enable certificates)' if ($self->tls_files)[2] eq 'self-signed' && -f ($self->tls_files)[0];
+    # daemons that run but do not answer are a problem a unit check misses
+    if ($self->_active('postfix.service')) { my $b = $self->banner(25); push @problems, 'postfix is running but smtp (25) does not answer' unless defined $b && $b =~ /^220/ }
+    if ($self->_active('dovecot.service')) { my $b = $self->banner(143); push @problems, 'dovecot is running but imap (143) does not answer' unless defined $b && $b =~ /^\* OK/ }
     return { problems => \@problems, notes => \@notes };
 }
 

@@ -36,7 +36,7 @@ sub nginx_dir ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '
 sub www_dir   ($self) { return $self->{www_dir}   // $ENV{HEARTH_WWW_DIR}   // '/var/www/hearth' }
 sub runner    ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_dir www_dir runner) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_dir www_dir runner http) }
 
 sub verbs ($self) {
     return (
@@ -338,6 +338,12 @@ sub check ($self) {
     my @notes;
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
         push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
+    }
+    # nginx running but not answering (or failing) for base_domain is a problem a unit check misses
+    my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
+    if ($arc == 0) {
+        my $res = $self->{http} ? $self->{http}->($self->base_domain) : Hearth::Util::http_get(host => $self->base_domain, path => '/', peer => '127.0.0.1', port => 80);
+        push @$problems, q(nginx is running but ) . ($res->{status} == 599 ? q(not answering on 127.0.0.1:80) : "answers HTTP $res->{status} for " . $self->base_domain) if !$res->{success} && $res->{status} >= 500;
     }
     return { problems => $problems, notes => \@notes };
 }

@@ -30,7 +30,7 @@ $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
 }
 $INC{'Hearth/Module/Shop.pm'} = 1;
 
-my (@cmds, $nginx_rc, $active);
+my (@cmds, $nginx_rc, $active, $web_http);
 ($nginx_rc, $active) = (0, 1);
 my $runner = sub (@cmd) {
     pop @cmd if ref $cmd[-1];
@@ -46,7 +46,7 @@ require Hearth::CLI;
     *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); $m->{runner} = $runner if $m->isa('Hearth::Web'); $m };
 }
 sub cli ($cfg) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI'; $c }
-sub web (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Web->new(cli => cli($cfg), name => 'web', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner) }
+sub web (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Web->new(cli => cli($cfg), name => 'web', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, http => sub ($host) { $web_http // { success => 1, status => 200, reason => 'OK' } }) }
 
 # ---- the site set
 my ($sites, $problems) = web()->sites;
@@ -227,6 +227,23 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ $wt->tls_changed ], [], 'nothing when nginx is not running';
     $active = 1;
     unlink "$d/config.d/certificates.yml";
+}
+
+
+# ---- liveness: a running daemon that does not answer is a problem (what the monitor must see)
+{
+    $active = 1;
+    $web_http = { success => 0, status => 599, reason => 'Internal Exception' };
+    like join("\n", @{ web()->check->{problems} }), qr/nginx is running but not answering on 127\.0\.0\.1:80/, 'running, not answering';
+    $web_http = { success => 0, status => 502, reason => 'Bad Gateway' };
+    like join("\n", @{ web()->check->{problems} }), qr/nginx is running but answers HTTP 502 for home\.test/, 'running, failing';
+    $web_http = { success => 0, status => 301, reason => 'Moved Permanently' };
+    is_deeply web()->check->{problems}, [], 'a redirect (https) is fine';
+    $web_http = { success => 0, status => 404, reason => 'Not Found' };
+    is_deeply web()->check->{problems}, [], 'a 404 (no landing) is fine';
+    $active = 0; $web_http = { success => 0, status => 599, reason => 'x' };
+    is_deeply web()->check->{problems}, [], 'not running: the unit check says so, not this one';
+    $active = 1; $web_http = undef;
 }
 
 done_testing;

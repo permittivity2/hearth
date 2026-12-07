@@ -212,6 +212,16 @@ sub check ($self) {
     my $cfg = eval { $self->config->load };
     push @notes, 'dns needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @notes, 'no public_ip set and no global IPv4 address found' unless defined $self->public_ip;
+    # pdns running but not answering for the zone is a problem a unit check misses
+    my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
+    if ($arc == 0 && $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
+        my ($server) = $self->listen_addrs;
+        my $bd = $self->base_domain;
+        my $r = $server ? eval { $self->probe($server, $bd, 'SOA') } : undef;
+        my $perr = $@;
+        push @problems, "pdns is running but does not answer for $bd" . ($server ? " on $server" : '') . ($perr ? ': ' . errmsg($perr) : '')
+            unless $r && ($r->{rcode} // '') eq 'NOERROR' && @{ $r->{answers} // [] };
+    }
     return { problems => \@problems, notes => \@notes };
 }
 
