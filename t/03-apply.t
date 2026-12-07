@@ -98,6 +98,7 @@ like "@{$r->{changed}}", qr/installed nginx.*unmasked nginx\.service.*tied nginx
 my @sc = grep { /^systemctl/ } @cmds;
 my ($mask_i)    = grep { $cmds[$_] =~ /systemctl .*mask --runtime -- nginx\.service/ } 0 .. $#cmds;
 ok((grep { /systemctl .*unmask --runtime -- nginx\.service/ } @cmds), 'the pre-install mask is a runtime one, and is lifted as such');
+is scalar(grep { /systemctl .*unmask --runtime -- nginx\.service/ } @cmds), 1, 'lifted once (right after the install, whatever systemd says)';
 my ($install_i) = grep { $cmds[$_] =~ /^apt-get .*install/ } 0 .. $#cmds;
 ok(defined $mask_i && defined $install_i && $mask_i < $install_i, 'masked before apt install') or diag "mask=$mask_i install=$install_i";
 is $unit{'nginx.service'}{ActiveState}, 'active', 'nginx running';

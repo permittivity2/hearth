@@ -168,15 +168,20 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
         # not configured yet; unmasked below once everything is in place. A
         # runtime mask (under /run): a package that ships its unit under /etc
         # would otherwise find hearth's symlink in its way.
+        my @rt;
         for my $u (@$units) {
             next if $sd->is_masked($u);
             $sd->mask_runtime($u);
+            push @rt, $u;
         }
         $self->{node}->apt_install(@missing);
         push @changed, "installed @missing";
         # a package that drops its unit under /etc/systemd/system (or over the mask symlink)
         # is not known to systemd until it re-reads: do it now, not at the end of the apply
         $sd->daemon_reload;
+        # the runtime mask comes off whatever systemd now says: a unit file under /etc outranks
+        # a mask under /run, so for such a unit the mask never bit and would stay behind
+        if (@rt) { $sd->unmask_runtime(@rt); push @changed, map { "unmasked $_" } @rt }
     }
 
     # the module prepares the ground now that its packages are here and before
