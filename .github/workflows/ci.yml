@@ -91,6 +91,12 @@ jobs:
           sudo hearth mail test mailbox@example.com
           sudo hearth dns records | grep " MX " >/dev/null
           hearth status
+          # backups for real: borg repository on the runner, a run, the archive listed
+          sudo hearth enable backup
+          sudo hearth backup run
+          sudo hearth backup list
+          sudo hearth backup check
+          hearth status
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

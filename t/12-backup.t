@@ -1,0 +1,117 @@
+# The backup feature: config checks, the passphrase and repository on prepare
+# (borg sees the passphrase in its environment, never on its command line), the
+# run (database dump, borg create/prune/compact, state), staleness, verbs.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Backup;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state secrets etc_hearth stage sysd);
+chmod 0700, "$d/secrets";
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(backup db);
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/sysd"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_BACKUP_STATE} = "$d/state/backup.yml"; $ENV{HEARTH_BACKUP_STAGE} = "$d/stage"; $ENV{HEARTH_ETC} = "$d/etc_hearth";
+
+my (@cmds, %repo);
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, { argv => [@cmd], env => { BORG_PASSPHRASE => $ENV{BORG_PASSPHRASE}, PGPASSWORD => $ENV{PGPASSWORD} } };
+    if ($cmd[0] eq 'borg') {
+        return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
+        if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
+        if ($cmd[1] eq 'create') { my ($name) = $cmd[-2] =~ /::(.*)$/ ? $1 : (grep { /::/ } @cmd)[0] =~ /::(.*)$/; push @{ $repo{archives} }, $name; return $repo{create_fail} ? (2, '', 'borg: Connection refused') : (0, '{"archive":{"stats":{"deduplicated_size":2097152}}}', '') }
+        if ($cmd[1] eq 'list') { return (0, '{"archives":[' . join(',', map { qq({"name":"$_","time":"2026-12-07T03:00:00.000000"}) } @{ $repo{archives} // [] }) . ']}', '') }
+        if ($cmd[1] eq 'check') { return (0, '', '') }
+        return (0, '', '');
+    }
+    return (0, '', '') if $cmd[0] eq 'runuser' || $cmd[0] eq 'pg_dump' || $cmd[0] eq 'systemctl';
+    return (0, 'ct\n', '') if $cmd[0] eq 'hostname';
+    return (0, '', '');
+};
+{ package FakeDBModule; sub new { bless { port => 5432 }, shift } sub local_port ($self) { $self->{port} } }
+my $fakedb = FakeDBModule->new;
+require Hearth::CLI;
+my $NOW = 1_796_600_000;
+sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
+{ package FakeNode; sub hostname { 'ct' } }
+sub bk (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Backup->new(cli => cli($cfg), name => 'backup', config => $cfg, fcfg => { enabled => 1, repository => "$d/repo", %fcfg }, runner => $runner, db => $fakedb, now => sub { $NOW }) }
+
+# ---- config
+my $b = bk();
+is $b->repository, "$d/repo", 'repository'; ok !$b->is_remote, 'local'; ok bk(repository => 'ssh://u@h:22/./x')->is_remote, 'ssh is remote';
+is_deeply $b->keep, { daily => 14, weekly => 8, monthly => 12 }, 'keep defaults'; is_deeply bk(keep => { daily => 3 })->keep, { daily => 3, weekly => 8, monthly => 12 }, 'keep merges';
+is_deeply [ $b->paths ], ["$d/etc_hearth"], '/etc/hearth always'; is_deeply [ bk(paths => ['/srv/x'])->paths ], [ "$d/etc_hearth", '/srv/x' ], 'extra paths';
+is_deeply bk()->check->{problems}, [], 'good config';
+like join("\n", @{ bk(repository => 'relative', keep => { daily => 'x' }, compression => 'brotli', paths => ['rel'])->check->{problems} }), qr/repository must be.*keep\.daily must be.*compression must be.*paths must be a list of absolute/s, 'problems';
+like join("\n", @{ bk()->check->{notes} }), qr/no backup has run yet/, 'note before the first run';
+is $b->status_text, 'no backup yet', 'status before';
+
+# ---- prepare
+@cmds = ();
+my @ch = $b->prepare;
+like "@ch", qr/made a passphrase for the repository .*backup\.passphrase.*initialised the borg repository \Q$d\E\/repo/, 'passphrase + init';
+ok -f "$d/secrets/backup.passphrase", 'passphrase file'; is((stat "$d/secrets/backup.passphrase")[2] & 0777, 0600, 'passphrase 0600');
+my $pw = slurp("$d/secrets/backup.passphrase") =~ s/\s+$//r; like $pw, qr/^[A-Za-z0-9]{48}$/, 'random passphrase';
+my ($init) = grep { $_->{argv}[1] eq 'init' } @cmds;
+is_deeply $init->{argv}, [ 'borg', 'init', '--encryption=repokey-blake2', "$d/repo" ], 'borg init argv'; is $init->{env}{BORG_PASSPHRASE}, $pw, 'passphrase in the environment'; unlike "@{ $init->{argv} }", qr/\Q$pw\E/, 'never on the command line';
+is_deeply [ bk()->prepare ], [], 'second prepare: nothing' or diag explain [ bk()->prepare ];
+@ch = bk(schedule => '*-*-* 02:30:00')->prepare;
+like "@ch", qr/schedule: \*-\*-\* 02:30:00/, 'schedule drop-in'; like slurp("$d/sysd/hearth-backup.timer.d/hearth-schedule.conf"), qr/^\[Timer\]\nOnCalendar=\nOnCalendar=\*-\*-\* 02:30:00$/m, 'drop-in resets then sets OnCalendar';
+@ch = bk()->prepare; like "@ch", qr/schedule back to the default/, 'drop-in removed without a schedule'; ok !-e "$d/sysd/hearth-backup.timer.d/hearth-schedule.conf", 'gone';
+
+# ---- run
+@cmds = ();
+my @r = bk(paths => ['/srv/x'])->run_backup;
+like "@r", qr/dumped database hearth.*archive ct-\d{4}-\d\d-\d\dT\d\d-\d\d \(2\.0 MB new\).*pruned to 14 daily, 8 weekly, 12 monthly/s, 'run report' or diag explain \@r;
+my @argv = map { "@{ $_->{argv} }" } @cmds;
+like $argv[0], qr/^runuser -u postgres -- pg_dump -Fc -p 5432 -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'database dumped as postgres on the local cluster';
+like $argv[1], qr/^borg create --stats --json --compression zstd --exclude-caches \Q$d\E\/repo::ct-\d{4}-\d\d-\d\dT\d\d-\d\d \Q$d\E\/etc_hearth \/srv\/x \Q$d\E\/stage$/, 'borg create with config, extras and the stage';
+like $argv[2], qr/^borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 \Q$d\E\/repo$/, 'prune'; like $argv[3], qr/^borg compact \Q$d\E\/repo$/, 'compact';
+ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 3, 'every borg call had the passphrase in its environment');
+my $st = bk()->state;
+is $st->{status}, 'ok', 'state ok'; like $st->{archive}, qr/^ct-\d{4}-\d\d-\d\dT/, 'archive recorded'; is $st->{epoch}, $NOW, 'epoch';
+is bk()->status_text, 'last backup 0 min ago (' . $st->{archive} . ')', 'status after';
+is_deeply bk()->check->{problems}, [], 'fresh backup: no problem';
+$NOW += 3 * 86400;
+like join("\n", @{ bk()->check->{problems} }), qr/the last successful backup is 3 days old/, 'stale backup is a problem'; like bk()->status_text, qr/^last backup 3 d ago/, 'age in days';
+$NOW -= 3 * 86400;
+# a remote database: pg_dump over the network with PGPASSWORD
+$fakedb->{port} = undef; spew_atomic("$d/secrets/db.password", "dbpw\n", 0600);
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.0.0.9\n  port: 6432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/db.password\n");
+@cmds = (); bk()->run_backup;
+like "@{ $cmds[0]{argv} }", qr/^pg_dump -Fc -h 10\.0\.0\.9 -p 6432 -U hearth -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'remote dump'; is $cmds[0]{env}{PGPASSWORD}, 'dbpw', 'PGPASSWORD from the secret file'; unlike "@{ $cmds[0]{argv} }", qr/dbpw/, 'not on argv';
+$fakedb->{port} = 5432;
+# a failed run is recorded
+$repo{create_fail} = 1;
+sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
+{
+    no warnings 'redefine';
+    my $orig = \&Hearth::CLI::module;
+    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); if ($m->isa('Hearth::Backup')) { $m->{runner} = $runner; $m->{db} = $fakedb; $m->{now} = sub { $NOW } } $m };
+}
+spew_atomic("$d/config.d/backup.yml", "features:\n  backup:\n    enabled: true\n    repository: $d/repo\n");
+my ($rc, $out, $err) = run('backup', 'run');
+is $rc, 1, 'a failed backup exits 1'; like $err, qr/borg create failed: borg: Connection refused/, 'says why';
+is bk()->state->{status}, 'failed', 'failure recorded'; like join("\n", @{ bk()->check->{problems} }), qr/the last backup failed/, 'and is a problem'; like bk()->status_text, qr/FAILED/, 'status shows it';
+$repo{create_fail} = 0;
+($rc, $out, $err) = run('backup', 'run');
+is $rc, 0, 'next run ok' or diag $err; like $out, qr/archive \S+-\d{4}-/, 'report printed';
+($rc, $out, $err) = run('backup', 'list');
+is $rc, 0, 'list'; like $out, qr/^ct-\d{4}-\d\d-\d\dT\d\d-\d\d\s+2026-12-07 03:00:00$/m, 'archive row';
+($rc, $out, $err) = run('backup', 'check');
+is $rc, 0, 'check ok'; like $out, qr/repository: ok \(borg check\)/, 'borg check ran';
+($rc, $out, $err) = run('backup', 'info');
+like $out, qr/^repository: \Q$d\E\/repo/m, 'info'; like $out, qr/keep: 14 daily, 8 weekly, 12 monthly · compression zstd · schedule \*-\*-\* 03:00:00/, 'policy line';
+($rc, $out, $err) = run('status');
+like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m, 'status text' or diag $out;
+
+done_testing;

@@ -1,3 +1,35 @@
+hearthd (0.10.0) unstable; urgency=medium
+
+  [backup]
+  * New feature `backup` (hearth enable backup): borg. On enable a passphrase
+    (/etc/hearth/secrets/backup.passphrase -- keep a copy elsewhere) and the
+    repository (a local path or ssh://, repokey-blake2) are made and
+    hearth-backup.timer is gated like every other unit. `hearth backup run`
+    (nightly at 03:00 + jitter, or by hand) dumps the suite's database
+    (pg_dump -Fc as postgres on a local cluster, over the network otherwise),
+    sends the dump, /etc/hearth and the mailboxes (plus features.backup.paths)
+    with borg create, prunes to keep {daily, weekly, monthly} and compacts;
+    the result is recorded in /var/lib/hearth/backup.yml. The passphrase and
+    the database password reach borg and pg_dump through the environment,
+    never a command line. Verbs: backup run | list | check | info. Status
+    shows the last backup and flags a failed or stale (> 2 days) one.
+    features.backup.schedule writes a drop-in on the timer.
+
+  [packaging]
+  * hearth-backup.{service,timer} shipped; CI enables backup, runs one and
+    lists it.
+
+  [docs]
+  * docs/backup.md (incl. how to restore by hand), hearth(8), README.
+
+  [tests]
+  * t/12-backup.t: config checks, prepare (passphrase 0600, borg init with the
+    passphrase in the environment only), the schedule drop-in, the run
+    sequence and its state, staleness, remote database dumps with PGPASSWORD,
+    a failed run recorded and reported, the verbs.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:09:13 -0600
+
 hearthd (0.9.1) unstable; urgency=medium
 
   [identity]

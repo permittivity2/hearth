@@ -72,6 +72,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Mail:** `hearth enable mail` runs Postfix and Dovecot for `base_domain`; every account is a mailbox (Dovecot
   checks the account password), with LMTP delivery, submission over TLS, a self-signed certificate until the
   real one, and MX/SPF published by the dns feature (`docs/mail.md`).
+- **Backups:** `hearth enable backup` runs nightly borg backups of the database dump, `/etc/hearth` and the
+  mailboxes to a local or SSH repository, with a keep policy and a status check (`docs/backup.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

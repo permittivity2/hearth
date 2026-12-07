@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth backup -- nightly
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the backup feature.
+# features.backup.schedule writes a drop-in that overrides OnCalendar.
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=30min
+Persistent=true

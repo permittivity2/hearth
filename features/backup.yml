@@ -1,0 +1,10 @@
+name: backup
+summary: Backups with borg -- the suite's database, mailboxes and config, on a schedule, to a local path or an SSH repository
+module: Hearth::Backup
+packages: [borgbackup]
+units: [hearth-backup.timer]
+footprint:
+  ram_mb: 64
+  disk_mb: 40
+certified:
+  borgbackup: ['1.2', '1.4']

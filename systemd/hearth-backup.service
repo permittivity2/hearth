@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth backup -- dump the database and send everything to the borg repository
+Documentation=man:hearth(8)
+After=postgresql.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth backup run
+Nice=10
+IOSchedulingClass=idle

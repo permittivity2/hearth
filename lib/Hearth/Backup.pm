@@ -1,0 +1,265 @@
+package Hearth::Backup;
+use v5.36;
+use parent 'Hearth::Module';
+use File::Path qw(make_path);
+use POSIX qw(strftime);
+use YAML::XS ();
+use JSON::PP ();
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret errmsg bool);
+use Hearth::DB::Client;
+
+# Feature module `backup`: borg. Every night (hearth-backup.timer) `hearth backup
+# run` dumps the suite's database, then sends the dump, /etc/hearth (config,
+# secrets, TLS and DKIM keys) and the mailboxes to the repository, prunes to the
+# keep policy and compacts. The repository is a local path or ssh://; the
+# passphrase lives in /etc/hearth/secrets/backup.passphrase (made on enable).
+# Keep a copy of that passphrase somewhere else: without it the backups are noise.
+#
+#   features:
+#     backup:
+#       enabled: true
+#       repository: /var/backups/hearth/borg       # or ssh://backup@host:22/./hearth (root's ssh key must be known there)
+#       keep: { daily: 14, weekly: 8, monthly: 12 }
+#       paths: [/srv/wiki]                         # extra paths; /etc/hearth and the mailboxes are always in
+#       schedule: "*-*-* 03:00:00"                 # systemd OnCalendar
+#       compression: zstd
+
+sub secrets_dir     { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
+sub passphrase_file { return secrets_dir() . '/backup.passphrase' }
+sub state_file      ($self) { return $self->{state_file} // $ENV{HEARTH_BACKUP_STATE} // '/var/lib/hearth/backup.yml' }
+sub stage_dir       ($self) { return $self->{stage_dir} // $ENV{HEARTH_BACKUP_STAGE} // '/var/backups/hearth/stage' }
+sub systemd_etc     ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
+sub etc_hearth      ($self) { return $self->{etc_hearth} // $ENV{HEARTH_ETC} // '/etc/hearth' }
+sub runner          ($self) { return $self->{runner} // \&run_cmd }
+
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db state_file stage_dir systemd_etc etc_hearth now) }
+
+sub verbs ($self) {
+    return (
+        { name => 'run',   summary => 'back up now: database dump, config, mailboxes -> repository, then prune', code => 'cmd_run', root => 1 },
+        { name => 'list',  summary => 'the archives in the repository', code => 'cmd_list', root => 1 },
+        { name => 'check', summary => 'is the last backup recent and did it succeed; borg check of the repository', code => 'cmd_check', root => 1 },
+        { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1 },
+    );
+}
+
+# ---- config ----------------------------------------------------------------------
+
+sub repository ($self) { return $self->fcfg->{repository} // '/var/backups/hearth/borg' }
+sub is_remote ($self) { return $self->repository =~ m{^ssh://} ? 1 : 0 }
+sub keep ($self) { my $k = $self->fcfg->{keep}; return { daily => 14, weekly => 8, monthly => 12, %{ ref $k eq 'HASH' ? $k : {} } } }
+sub compression ($self) { return $self->fcfg->{compression} // 'zstd' }
+sub schedule ($self) { return $self->fcfg->{schedule} }
+sub paths ($self) {
+    my @p = ($self->etc_hearth);
+    if (my $cli = $self->cli) {
+        if ($cli->config->is_enabled('mail') && $cli->features->exists('mail')) {
+            my $mail = eval { $cli->module('mail') };
+            push @p, $mail->mailbox_root if $mail && -d $mail->mailbox_root;
+        }
+    }
+    my $extra = $self->fcfg->{paths} // [];
+    push @p, map { "$_" } (ref $extra eq 'ARRAY' ? @$extra : ($extra));
+    my %seen;
+    return grep { !$seen{$_}++ } @p;
+}
+
+sub check ($self) {
+    my (@problems, @notes);
+    my $repo = $self->repository;
+    push @problems, "repository must be an absolute path or ssh://user\@host[:port]/path (got '$repo')" unless $repo =~ m{^/} || $repo =~ m{^ssh://[^/\s]+/\S+$};
+    my $k = $self->keep;
+    for my $w (qw(daily weekly monthly)) { push @problems, "keep.$w must be a whole number" unless ($k->{$w} // '') =~ /^\d+$/ }
+    push @problems, 'compression must be like zstd, lz4, zlib or none' unless $self->compression =~ /^(none|lz4|zstd(,\d+)?|zlib(,\d+)?|lzma(,\d+)?)$/;
+    my $extra = $self->fcfg->{paths} // [];
+    push @problems, 'paths must be a list of absolute paths' if ref $extra ne 'ARRAY' || grep { !m{^/} } @$extra;
+    my $st = $self->state;
+    if (!$st->{last_run}) { push @notes, 'no backup has run yet (hearth backup run, or wait for the nightly timer)' }
+    else {
+        push @problems, "the last backup failed ($st->{last_run}): $st->{error}" if $st->{status} ne 'ok';
+        my $age = ($self->{now} ? $self->{now}->() : time) - ($st->{epoch} // 0);
+        push @problems, sprintf('the last successful backup is %.0f days old (%s)', $age / 86400, $st->{last_run}) if $st->{status} eq 'ok' && $age > 2 * 86400;
+    }
+    push @notes, 'keep a copy of ' . passphrase_file() . ' somewhere else: without it the repository cannot be read' if -f passphrase_file() && !$st->{last_run};
+    return { problems => \@problems, notes => \@notes };
+}
+
+sub state ($self) {
+    my $f = $self->state_file;
+    return {} unless -f $f;
+    my $s = eval { local $YAML::XS::Boolean = 'JSON::PP'; YAML::XS::Load(slurp($f)) };
+    return ref $s eq 'HASH' ? $s : {};
+}
+sub save_state ($self, %s) {
+    my $f = $self->state_file;
+    make_path((split m{/(?=[^/]+$)}, $f)[0]);
+    local $YAML::XS::Boolean = 'JSON::PP';
+    spew_atomic($f, "# Hearth backup state -- written by `hearth backup run`; not configuration.\n" . YAML::XS::Dump({ %{ $self->state }, %s }));
+}
+
+sub status_text ($self) {
+    my $st = $self->state;
+    return 'no backup yet' unless $st->{last_run};
+    my $age = ($self->{now} ? $self->{now}->() : time) - ($st->{epoch} // 0);
+    my $when = $age < 3600 ? int($age / 60) . ' min ago' : $age < 86400 ? int($age / 3600) . ' h ago' : int($age / 86400) . ' d ago';
+    return $st->{status} eq 'ok' ? "last backup $when ($st->{archive})" : "last backup FAILED $when";
+}
+
+# ---- borg, with the passphrase in the environment (never on a command line) ---------
+
+sub borg ($self, @args) {
+    local $ENV{BORG_PASSPHRASE} = read_secret(passphrase_file());
+    local $ENV{BORG_RSH} = 'ssh -o BatchMode=yes';
+    local $ENV{BORG_RELOCATED_REPO_ACCESS_IS_OK} = 'yes';
+    return $self->runner->('borg', @args);
+}
+sub borg_ok ($self, @args) {
+    my ($rc, $out, $err) = $self->borg(@args);
+    die "borg $args[0] failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return ($out, $err);
+}
+
+# ---- prepare: passphrase, repository, schedule --------------------------------------
+
+sub prepare ($self) {
+    my @changed;
+    my $pwf = passphrase_file();
+    unless (-f $pwf) {
+        write_secret($pwf, _random(48)) unless $self->dry_run;
+        push @changed, "made a passphrase for the repository ($pwf) -- keep a copy of it somewhere else";
+    }
+    my $repo = $self->repository;
+    if (!$self->is_remote && !-d $repo) { make_path($repo) unless $self->dry_run }
+    my $exists = $self->is_remote ? do { my ($rc) = $self->borg('info', '--json', $repo); $rc == 0 } : -f "$repo/config";
+    unless ($exists || $self->dry_run) {
+        $self->borg_ok('init', '--encryption=repokey-blake2', $repo);
+        push @changed, "initialised the borg repository $repo";
+    }
+    push @changed, "would initialise the borg repository $repo" if !$exists && $self->dry_run;
+    # the schedule, as a drop-in on the shipped timer
+    my $dir = $self->systemd_etc . '/hearth-backup.timer.d';
+    my $drop = "$dir/hearth-schedule.conf";
+    if (my $sched = $self->schedule) {
+        my $text = "# Managed by hearth (backup feature): features.backup.schedule\n[Timer]\nOnCalendar=\nOnCalendar=$sched\n";
+        if (!-f $drop || slurp($drop) ne $text) {
+            unless ($self->dry_run) { make_path($dir); spew_atomic($drop, $text) }
+            push @changed, "schedule: $sched ($drop)";
+            $self->{reload} = 1;
+        }
+    }
+    elsif (-f $drop) { unlink $drop unless $self->dry_run; push @changed, 'schedule back to the default (03:00 nightly)'; $self->{reload} = 1 }
+    return @changed;
+}
+
+sub reconcile ($self) {
+    return () unless $self->{reload} && !$self->dry_run;
+    $self->runner->('systemctl', '--no-ask-password', 'daemon-reload');
+    my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'hearth-backup.timer');
+    $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'hearth-backup.timer') if $rc == 0;
+    return ('timer reloaded');
+}
+
+# ---- the backup itself --------------------------------------------------------------
+
+sub run_backup ($self) {
+    my $now = $self->{now} ? $self->{now}->() : time;
+    my $stamp = strftime('%Y-%m-%dT%H-%M', localtime $now);
+    my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
+    my $archive = "$host-$stamp";
+    my @report;
+    my $stage = $self->stage_dir;
+    make_path($stage);
+    chmod 0700, $stage;
+    # 1. the database
+    my $cfg = $self->config->load;
+    if (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
+        my $s = Hearth::DB::Client::settings($cfg);
+        my $dump = "$stage/$s->{name}.pgdump";
+        my $db = $self->{db} // ($self->cli ? eval { $self->cli->module('db') } : undef);
+        if ($db && defined $db->local_port) {
+            my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'pg_dump', '-Fc', '-p', $db->local_port, '-f', $dump, $s->{name});
+            die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+        }
+        else {
+            local $ENV{PGPASSWORD} = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
+            my ($rc, $out, $err) = $self->runner->('pg_dump', '-Fc', '-h', $s->{host}, '-p', $s->{port}, '-U', $s->{user}, '-f', $dump, $s->{name});
+            die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+        }
+        push @report, "dumped database $s->{name}";
+    }
+    # 2. the archive
+    my @paths = ($self->paths, $stage);
+    my ($out) = $self->borg_ok('create', '--stats', '--json', '--compression', $self->compression, '--exclude-caches', $self->repository . "::$archive", @paths);
+    my $stats = eval { JSON::PP->new->decode($out) } // {};
+    my $size = $stats->{archive}{stats}{deduplicated_size};
+    push @report, "archive $archive" . (defined $size ? sprintf(' (%.1f MB new)', $size / 1048576) : '');
+    # 3. prune + compact
+    my $k = $self->keep;
+    $self->borg_ok('prune', '--keep-daily', $k->{daily}, '--keep-weekly', $k->{weekly}, '--keep-monthly', $k->{monthly}, $self->repository);
+    $self->borg_ok('compact', $self->repository);
+    push @report, "pruned to $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly";
+    $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, archive => $archive, status => 'ok', error => undef, paths => \@paths);
+    return @report;
+}
+
+sub cmd_run ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup run\n" if @args;
+    if ($self->dry_run) { $self->say('backup: would dump the database and archive ' . join(', ', $self->paths) . ' to ' . $self->repository); return 0 }
+    my @r = eval { $self->run_backup };
+    if ($@) {
+        my $e = errmsg($@);
+        my $now = $self->{now} ? $self->{now}->() : time;
+        $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, status => 'failed', error => $e);
+        die "backup: $e\n";
+    }
+    $self->say(map { "  $_" } @r);
+    return 0;
+}
+
+sub cmd_list ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup list [--json]\n" if @args;
+    my ($out) = $self->borg_ok('list', '--json', $self->repository);
+    my $j = eval { JSON::PP->new->decode($out) } // {};
+    my @a = @{ $j->{archives} // [] };
+    if ($self->opt('json')) { $self->json(\@a); return 0 }
+    $self->say(@a ? table([ 'ARCHIVE', 'WHEN' ], map { [ $_->{name}, $_->{time} =~ s/T/ /r =~ s/\.\d+$//r ] } @a) : 'no archives yet (hearth backup run)');
+    return 0;
+}
+
+sub cmd_check ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup check\n" if @args;
+    my $c = $self->check;
+    $self->say("problem: $_") for @{ $c->{problems} };
+    $self->say($self->status_text);
+    my ($rc, $out, $err) = $self->borg('check', '--repository-only', $self->repository);
+    $self->say($rc == 0 ? 'repository: ok (borg check)' : 'repository: BROKEN -- ' . errmsg($err || $out));
+    return (@{ $c->{problems} } || $rc != 0) ? 1 : 0;
+}
+
+sub cmd_info ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup info [--json]\n" if @args;
+    my ($out) = $self->borg_ok('info', '--json', $self->repository);
+    my $j = eval { JSON::PP->new->decode($out) } // {};
+    my $k = $self->keep;
+    my $data = { repository => $self->repository, keep => $k, paths => [ $self->paths ], compression => $self->compression, schedule => ($self->schedule // '*-*-* 03:00:00'),
+                 unique_size_mb => (defined $j->{cache}{stats}{unique_csize} ? sprintf('%.1f', $j->{cache}{stats}{unique_csize} / 1048576) : undef), state => $self->state };
+    if ($self->opt('json')) { $self->json($data); return 0 }
+    $self->say("repository: $data->{repository}" . (defined $data->{unique_size_mb} ? " ($data->{unique_size_mb} MB stored)" : ''),
+        "paths: " . join(', ', @{ $data->{paths} }), "keep: $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly · compression $data->{compression} · schedule $data->{schedule}",
+        'status: ' . $self->status_text);
+    return 0;
+}
+
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+1;

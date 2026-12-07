@@ -230,6 +230,18 @@ identity.
 
 Full reference: F</usr/share/doc/hearthd/mail.md>.
 
+=head2 backup
+
+Nightly borg backups (B<hearth-backup.timer>): a C<pg_dump> of the suite's
+database, F</etc/hearth> and the mailboxes go to C<features.backup.repository>
+(a local path or C<ssh://>), pruned to C<keep>. The passphrase is made on
+enable in F</etc/hearth/secrets/backup.passphrase>: keep a copy elsewhere.
+Status flags a failed or stale (two days) backup.
+
+  hearth backup run | list | check | info
+
+Full reference: F</usr/share/doc/hearthd/backup.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
