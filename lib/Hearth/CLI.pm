@@ -10,7 +10,7 @@ use Hearth::Systemd;
 use Hearth::Node;
 use Hearth::State;
 use Hearth::Apply;
-use Hearth::Util qw(bool lock_file table);
+use Hearth::Util qw(bool lock_file table errmsg);
 
 use constant LOCK => '/run/lock/hearth.lock';
 
@@ -46,8 +46,7 @@ sub run ($class, @argv) {
         return $self->run_module($cmd, @argv);
     };
     if ($@) {
-        my $e = $@ =~ s/\s+$//r;
-        $e =~ s/\s*\bat \S+ line \d+\.?$//m;         # Carp location suffix: not for users
+        my $e = errmsg($@);                            # no Carp location suffix for users
         if ($e =~ /^usage:/) { $self->say_err($e); return 2 }
         $self->say_err("hearth: $e");
         return $e =~ /^config error|^unknown feature|^feature .*: unknown manager|^unknown command/ ? 2 : 1;
@@ -331,7 +330,7 @@ sub feature_row ($self, $name, $cfg = undef) {
             $problem = 1 if @{ $c->{problems} // [] };
             $module_text = $mod->status_text;
         }
-        else { my $e = $@ =~ s/\s+$//r; push @warn, "$name: module failed to load: $e"; $problem = 1 }
+        else { push @warn, "$name: module failed to load: " . errmsg($@); $problem = 1 }
     }
     my @on = grep { $listening->{$_} } @{ $m->{ports} };
     for my $pkg (sort keys %{ $m->{certified} }) {

@@ -1,7 +1,6 @@
 package Hearth::Registrar::Provider::Namecheap;
 use v5.36;
 use parent 'Hearth::Registrar::Provider';
-use Carp qw(croak);
 use HTTP::Tiny;
 use XML::LibXML;
 use Hearth;
@@ -49,9 +48,13 @@ sub validate_cfg ($class, $name, $cfg) {
         if defined $cfg->{client_ip} && !valid_ipv4($cfg->{client_ip});
     if (defined $cfg->{api_key_file} && !ref $cfg->{api_key_file}) {
         my $f = $cfg->{api_key_file};
-        if    (!-e $f) { push @p, "provider '$name': api_key_file $f does not exist" }
-        elsif (!-f $f) { push @p, "provider '$name': api_key_file $f is not a regular file" }
-        elsif ((stat _)[2] & 0077) { push @p, "provider '$name': api_key_file $f is readable by others (chmod 0600)" }
+        my @st = stat $f;
+        if (!@st) {                                   # EACCES = not root, cannot tell: nothing to report
+            if ($!{ENOENT} || $!{ENOTDIR}) { push @p, "provider '$name': api_key_file $f does not exist" }
+            elsif (!$!{EACCES})          { push @p, "provider '$name': api_key_file $f: $!" }
+        }
+        elsif (!-f _)          { push @p, "provider '$name': api_key_file $f is not a regular file" }
+        elsif ($st[2] & 0077) { push @p, "provider '$name': api_key_file $f is readable by others (chmod 0600)" }
     }
     push @p, "provider '$name': endpoint must be an https URL"
         if defined $cfg->{endpoint} && $cfg->{endpoint} !~ m{^https?://};
@@ -78,18 +81,18 @@ sub call ($self, $command, %p) {
         ApiKey  => $self->api_key, ClientIp => $c->{client_ip}, Command => $command, %p,
     );
     my $res = $self->http->($self->endpoint, \%form);
-    croak sprintf("namecheap (%s): HTTP %s %s%s\n", $self->{name}, $res->{status} // '?', $res->{reason} // '',
+    die sprintf("namecheap (%s): HTTP %s %s%s\n", $self->{name}, $res->{status} // '?', $res->{reason} // '',
         ($res->{status} // 0) == 599 ? ": " . ($res->{content} // '') =~ s/\s+$//r : '') unless $res->{success};
     my $doc = eval { XML::LibXML->load_xml(string => $res->{content}, no_network => 1, load_ext_dtd => 0, expand_entities => 0) }
-        or croak "namecheap ($self->{name}): unreadable response to $command: " . ($@ =~ s/\s+$//r) . "\n";
+        or die "namecheap ($self->{name}): unreadable response to $command: " . ($@ =~ s/\s+$//r) . "\n";
     my $root = $doc->documentElement;
-    croak "namecheap ($self->{name}): unexpected response to $command (<" . $root->localname . ">)\n"
+    die "namecheap ($self->{name}): unexpected response to $command (<" . $root->localname . ">)\n"
         unless $root->localname eq 'ApiResponse';
     if (($root->getAttribute('Status') // '') ne 'OK') {
         my @err = map { ($_->getAttribute('Number') // '?') . ' ' . ($_->textContent =~ s/\s+/ /gr) } _kids(_kid($root, 'Errors'), 'Error');
-        croak "namecheap ($self->{name}): $command failed: " . (join('; ', @err) || 'no reason given') . "\n";
+        die "namecheap ($self->{name}): $command failed: " . (join('; ', @err) || 'no reason given') . "\n";
     }
-    return _kid($root, 'CommandResponse') // croak "namecheap ($self->{name}): no CommandResponse to $command\n";
+    return _kid($root, 'CommandResponse') // die "namecheap ($self->{name}): no CommandResponse to $command\n";
 }
 
 # ---- the interface -----------------------------------------------------------
@@ -126,7 +129,7 @@ sub domains ($self) {
 sub info ($self, $domain) {
     _check_domain($domain);
     my $cr = $self->call('namecheap.domains.getInfo', DomainName => $domain);
-    my $r = _kid($cr, 'DomainGetInfoResult') or croak "namecheap ($self->{name}): no DomainGetInfoResult for $domain\n";
+    my $r = _kid($cr, 'DomainGetInfoResult') or die "namecheap ($self->{name}): no DomainGetInfoResult for $domain\n";
     my ($dd, $dns, $wg, $mr) = map { _kid($r, $_) } qw(DomainDetails DnsDetails Whoisguard Modificationrights);
     return {
         name => lc($r->getAttribute('DomainName') // $domain), provider => $self->{name},
@@ -149,7 +152,7 @@ sub info ($self, $domain) {
 sub nameservers ($self, $domain) {
     my ($sld, $tld) = _split(_check_domain($domain));
     my $cr = $self->call('namecheap.domains.dns.getList', SLD => $sld, TLD => $tld);
-    my $r = _kid($cr, 'DomainDNSGetListResult') or croak "namecheap ($self->{name}): no DomainDNSGetListResult for $domain\n";
+    my $r = _kid($cr, 'DomainDNSGetListResult') or die "namecheap ($self->{name}): no DomainDNSGetListResult for $domain\n";
     return {
         domain => $domain, our_dns => _tf($r->getAttribute('IsUsingOurDNS')),
         premium_dns => _tf($r->getAttribute('IsPremiumDNS')), free_dns => _tf($r->getAttribute('IsUsingFreeDNS')),
@@ -159,11 +162,11 @@ sub nameservers ($self, $domain) {
 
 sub set_nameservers ($self, $domain, @ns) {
     my ($sld, $tld) = _split(_check_domain($domain));
-    croak "registrar: at least two nameservers are needed\n" unless @ns >= 2;
-    croak "registrar: '$_' is not a host name\n" for grep { !valid_hostname($_) } @ns;
+    die "registrar: at least two nameservers are needed\n" unless @ns >= 2;
+    die "registrar: '$_' is not a host name\n" for grep { !valid_hostname($_) } @ns;
     my $cr = $self->call('namecheap.domains.dns.setCustom', SLD => $sld, TLD => $tld, Nameservers => join(',', @ns));
     my $r = _kid($cr, 'DomainDNSSetCustomResult');
-    croak "namecheap ($self->{name}): nameservers for $domain were not updated\n" unless $r && _tf($r->getAttribute('Updated'));
+    die "namecheap ($self->{name}): nameservers for $domain were not updated\n" unless $r && _tf($r->getAttribute('Updated'));
     return 1;
 }
 
@@ -171,7 +174,7 @@ sub set_default_nameservers ($self, $domain) {
     my ($sld, $tld) = _split(_check_domain($domain));
     my $cr = $self->call('namecheap.domains.dns.setDefault', SLD => $sld, TLD => $tld);
     my $r = _kid($cr, 'DomainDNSSetDefaultResult');
-    croak "namecheap ($self->{name}): nameservers for $domain were not updated\n" unless $r && _tf($r->getAttribute('Updated'));
+    die "namecheap ($self->{name}): nameservers for $domain were not updated\n" unless $r && _tf($r->getAttribute('Updated'));
     return 1;
 }
 
@@ -179,7 +182,7 @@ sub glue ($self, $domain, $host) {
     my ($sld, $tld) = _split(_check_domain($domain));
     _check_glue_host($domain, $host);
     my $cr = $self->call('namecheap.domains.ns.getInfo', SLD => $sld, TLD => $tld, Nameserver => $host);
-    my $r = _kid($cr, 'DomainNSInfoResult') or croak "namecheap ($self->{name}): no DomainNSInfoResult for $host\n";
+    my $r = _kid($cr, 'DomainNSInfoResult') or die "namecheap ($self->{name}): no DomainNSInfoResult for $host\n";
     my $st = _kid($r, 'NameserverStatuses');
     return {
         domain => $domain, host => lc($r->getAttribute('Nameserver') // $host), ip => $r->getAttribute('IP'),
@@ -191,21 +194,21 @@ sub glue ($self, $domain, $host) {
 sub glue_set ($self, $domain, $host, $ip) {
     my ($sld, $tld) = _split(_check_domain($domain));
     _check_glue_host($domain, $host);
-    croak "registrar: '$ip' is not an IPv4 address (Namecheap registers IPv4 glue only)\n" unless valid_ipv4($ip);
+    die "registrar: '$ip' is not an IPv4 address (Namecheap registers IPv4 glue only)\n" unless valid_ipv4($ip);
     my $cur = eval { $self->glue($domain, $host) };
     my $lookup_err = $@;
     if ($cur) {
         return { action => 'unchanged', host => $host, ip => $ip } if ($cur->{ip} // '') eq $ip;
         my $cr = $self->call('namecheap.domains.ns.update', SLD => $sld, TLD => $tld, Nameserver => $host, OldIP => $cur->{ip}, IP => $ip);
         my $r = _kid($cr, 'DomainNSUpdateResult');
-        croak "namecheap ($self->{name}): glue record $host was not updated\n" unless $r && _tf($r->getAttribute('IsSuccess'));
+        die "namecheap ($self->{name}): glue record $host was not updated\n" unless $r && _tf($r->getAttribute('IsSuccess'));
         return { action => 'updated', host => $host, ip => $ip, old_ip => $cur->{ip} };
     }
     my $cr = eval { $self->call('namecheap.domains.ns.create', SLD => $sld, TLD => $tld, Nameserver => $host, IP => $ip) };
-    croak "namecheap ($self->{name}): could not read glue record $host (" . ($lookup_err =~ s/\s+$//r) . ") and could not create it (" . ($@ =~ s/\s+$//r) . ")\n"
+    die "namecheap ($self->{name}): could not read glue record $host (" . ($lookup_err =~ s/\s+$//r) . ") and could not create it (" . ($@ =~ s/\s+$//r) . ")\n"
         unless $cr;
     my $r = _kid($cr, 'DomainNSCreateResult');
-    croak "namecheap ($self->{name}): glue record $host was not created\n" unless $r && _tf($r->getAttribute('IsSuccess'));
+    die "namecheap ($self->{name}): glue record $host was not created\n" unless $r && _tf($r->getAttribute('IsSuccess'));
     return { action => 'created', host => $host, ip => $ip };
 }
 
@@ -214,14 +217,14 @@ sub glue_delete ($self, $domain, $host) {
     _check_glue_host($domain, $host);
     my $cr = $self->call('namecheap.domains.ns.delete', SLD => $sld, TLD => $tld, Nameserver => $host);
     my $r = _kid($cr, 'DomainNSDeleteResult');
-    croak "namecheap ($self->{name}): glue record $host was not deleted\n" unless $r && _tf($r->getAttribute('IsSuccess'));
+    die "namecheap ($self->{name}): glue record $host was not deleted\n" unless $r && _tf($r->getAttribute('IsSuccess'));
     return 1;
 }
 
 sub contacts ($self, $domain) {
     _check_domain($domain);
     my $cr = $self->call('namecheap.domains.getContacts', DomainName => $domain);
-    my $r = _kid($cr, 'DomainContactsResult') or croak "namecheap ($self->{name}): no DomainContactsResult for $domain\n";
+    my $r = _kid($cr, 'DomainContactsResult') or die "namecheap ($self->{name}): no DomainContactsResult for $domain\n";
     my %out;
     for my $role (@ROLES) {
         my $node = _kid($r, $ROLE{$role}) or next;
@@ -239,7 +242,7 @@ sub contacts ($self, $domain) {
 # All four roles are required by the API; every role needs the required fields.
 sub set_contacts ($self, $domain, $contacts) {
     _check_domain($domain);
-    croak "registrar: contacts must be a mapping of registrant/admin/tech/billing\n" unless ref $contacts eq 'HASH';
+    die "registrar: contacts must be a mapping of registrant/admin/tech/billing\n" unless ref $contacts eq 'HASH';
     my (%form, @missing);
     for my $role (@ROLES) {
         my $c = $contacts->{$role};
@@ -251,17 +254,17 @@ sub set_contacts ($self, $domain, $contacts) {
             $form{ $ROLE{$role} . $theirs } = $c->{$ours};
         }
         my @unknown = grep { my $k = $_; !grep { $_->[0] eq $k } @FIELDS } sort keys %$c;
-        croak "registrar: unknown contact field(s) for $role: @unknown (known: " . join(', ', map { $_->[0] } @FIELDS) . ")\n" if @unknown;
+        die "registrar: unknown contact field(s) for $role: @unknown (known: " . join(', ', map { $_->[0] } @FIELDS) . ")\n" if @unknown;
     }
-    croak "registrar: contacts are missing required fields: " . join(', ', @missing) . "\n" if @missing;
+    die "registrar: contacts are missing required fields: " . join(', ', @missing) . "\n" if @missing;
     my $cr = $self->call('namecheap.domains.setContacts', DomainName => $domain, %form);
     my $r = _kid($cr, 'DomainSetContactResult');
-    croak "namecheap ($self->{name}): contacts for $domain were not updated\n" unless $r && _tf($r->getAttribute('IsSuccess'));
+    die "namecheap ($self->{name}): contacts for $domain were not updated\n" unless $r && _tf($r->getAttribute('IsSuccess'));
     return 1;
 }
 
 sub check_available ($self, @names) {
-    croak "registrar: '$_' is not a domain name\n" for grep { !valid_hostname($_) } @names;
+    die "registrar: '$_' is not a domain name\n" for grep { !valid_hostname($_) } @names;
     my $cr = $self->call('namecheap.domains.check', DomainList => join(',', @names));
     return map { {
         domain => lc($_->getAttribute('Domain') // ''), available => _tf($_->getAttribute('Available')),
@@ -272,10 +275,10 @@ sub check_available ($self, @names) {
 
 # ---- helpers ------------------------------------------------------------------
 
-sub _check_domain ($d) { croak "registrar: '" . ($d // '') . "' is not a domain name\n" unless valid_hostname($d); return $d }
+sub _check_domain ($d) { die "registrar: '" . ($d // '') . "' is not a domain name\n" unless valid_hostname($d); return $d }
 sub _check_glue_host ($domain, $host) {
-    croak "registrar: '" . ($host // '') . "' is not a host name\n" unless valid_hostname($host);
-    croak "registrar: a glue record must be a host under the domain ($host is not under $domain)\n" unless $host =~ /\.\Q$domain\E$/;
+    die "registrar: '" . ($host // '') . "' is not a host name\n" unless valid_hostname($host);
+    die "registrar: a glue record must be a host under the domain ($host is not under $domain)\n" unless $host =~ /\.\Q$domain\E$/;
     return $host;
 }
 # Namecheap wants SLD and TLD apart: example.co.uk -> example + co.uk

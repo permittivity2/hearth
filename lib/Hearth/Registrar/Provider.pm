@@ -1,6 +1,5 @@
 package Hearth::Registrar::Provider;
 use v5.36;
-use Carp qw(croak);
 
 # A registrar account. One class per provider type; the registrar module talks
 # to this interface only. Every method dies with a one-line message on failure.
@@ -25,10 +24,10 @@ my %TYPES = (namecheap => 'Hearth::Registrar::Provider::Namecheap');
 sub types { return sort keys %TYPES }
 
 sub create ($class, $name, $cfg, %o) {
-    croak "registrar: provider '$name' must be a mapping\n" unless ref $cfg eq 'HASH';
+    die "registrar: provider '$name' must be a mapping\n" unless ref $cfg eq 'HASH';
     my $type = $cfg->{type} // '';
     my $impl = $TYPES{$type}
-        or croak "registrar: provider '$name': unknown type '$type' (one of: " . join(', ', $class->types) . ")\n";
+        or die "registrar: provider '$name': unknown type '$type' (one of: " . join(', ', $class->types) . ")\n";
     (my $file = "$impl.pm") =~ s{::}{/}g;
     require $file;
     return $impl->new(name => $name, cfg => $cfg, %o);
@@ -49,13 +48,13 @@ sub new ($class, %o) { return bless { name => $o{name}, cfg => $o{cfg} // {}, ht
 
 sub name ($self) { $self->{name} }
 sub cfg  ($self) { $self->{cfg} }
-sub type ($self) { croak ref($self) . " must define type()" }
+sub type ($self) { die ref($self) . " must define type()\n" }
 sub validate_cfg ($class, $name, $cfg) { return () }
 
 for my $m (qw(domains info nameservers set_nameservers set_default_nameservers glue glue_set glue_delete
               contacts set_contacts check_available verify)) {
     no strict 'refs';
-    *{$m} = sub ($self, @) { croak "registrar: $m is not supported by " . $self->type . " accounts\n" };
+    *{$m} = sub ($self, @) { die "registrar: $m is not supported by " . $self->type . " accounts\n" };
 }
 
 1;

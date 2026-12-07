@@ -1,3 +1,22 @@
+hearthd (0.2.1) unstable; urgency=medium
+
+  [registrar]
+  * Error text from the registrar carried a Perl code location ("at
+    Registrar.pm line 222") in `provider check` and `domains`: the provider
+    code now uses plain die and every printed error goes through
+    Hearth::Util::errmsg (seen on the first live call to the real API, which
+    also proved the HTTPS transport and the error envelope: "1011102 API Key
+    is invalid or API access has not been enabled").
+  * `hearth status` run without root reported a root-only key file as
+    missing; permission denied now means "cannot tell", not a problem.
+  * `domains` no longer prefixes an account's error with its name twice.
+
+  [packaging]
+  * docs/*.md stay uncompressed (dh_compress -X.md), as hearth(8) names them.
+  * CI: the key-file permission check ran stat unprivileged (0.2.0 CI red).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:31:04 -0600
+
 hearthd (0.2.0) unstable; urgency=medium
 
   [core]

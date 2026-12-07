@@ -45,7 +45,7 @@ jobs:
           hearth status
           sudo hearth registrar provider add demo --type namecheap --user demo --client-ip 203.0.113.5 <<< "not-a-real-key"
           sudo hearth registrar providers
-          sudo test "$(stat -c %a /etc/hearth/secrets/registrar-demo.key)" = 600
+          sudo stat -c %a /etc/hearth/secrets/registrar-demo.key | grep -qx 600   # root-only key file
           sudo hearth registrar provider remove demo
           sudo hearth disable registrar
       - uses: actions/upload-artifact@v4

@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
@@ -65,7 +65,6 @@ sub lock_file ($path) {
     return $fh;
 }
 
-1;
 
 # ---- added with the module layer (0.2.0) -------------------------------------
 
@@ -112,3 +111,14 @@ sub valid_ipv4 ($ip) {
     return 0 unless defined $ip && $ip =~ /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
     return (grep { $_ > 255 } $1, $2, $3, $4) ? 0 : 1;
 }
+
+# An exception as a one-line message for people: trailing whitespace and any
+# Carp "at FILE line N." suffix gone.
+sub errmsg ($e) {
+    $e = "$e";
+    $e =~ s/\s+\z//;
+    $e =~ s/\s*\bat \S+ line \d+\.?\s*\z//;
+    return $e;
+}
+
+1;

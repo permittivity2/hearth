@@ -126,6 +126,14 @@ is_deeply $nc->verify, { ok => 1, domains => 3 }, 'verify counts domains';
 
 like exception(sub { $nc->info('alpha.invalid.') }), qr/not a domain name/, 'domain validated before the call';
 like exception(sub { $nc->call('namecheap.domains.nothing') }), qr/namecheap \(main\): namecheap\.domains\.nothing failed: 2030166 Domain is invalid/, 'API error envelope -> error number + text';
+unlike exception(sub { $nc->call('namecheap.domains.nothing') }), qr/ at \S+ line \d+/, 'errors carry no code location';
+SKIP: {
+    skip 'root can read anything', 1 if $> == 0;
+    mkdir "$d/locked"; spew_atomic("$d/locked/k.key", "x\n", 0600); chmod 0000, "$d/locked";
+    is_deeply [ Hearth::Registrar::Provider->validate('x', { type => 'namecheap', api_user => 'u', api_key_file => "$d/locked/k.key", client_ip => '203.0.113.5' }) ], [],
+        'a key file this user may not look at is not reported as missing (status runs unprivileged)';
+    chmod 0700, "$d/locked";
+}
 my $down = Hearth::Registrar::Provider->create('down', { type => 'namecheap', api_user => 'u', api_key_file => "$d/secrets/main.key", client_ip => '203.0.113.5', endpoint => 'https://down.example/xml' }, http => $http);
 like exception(sub { $down->domains }), qr/HTTP 599 Internal Exception: connection refused/, 'transport failure reported';
 {

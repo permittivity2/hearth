@@ -17,5 +17,8 @@ override_dh_auto_clean:
 # PartOf=hearth.target, so that would stop the whole box's services because the
 # manager package went away. hearth-apply.service (no [Install]) is left to
 # debhelper, minus any start/restart: a restart on upgrade is never wanted.
+override_dh_compress:
+	dh_compress -X.md
+
 override_dh_installsystemd:
 	dh_installsystemd -Xhearth.target --no-start --no-restart-after-upgrade --no-stop-on-upgrade

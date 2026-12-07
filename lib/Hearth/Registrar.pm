@@ -1,10 +1,9 @@
 package Hearth::Registrar;
 use v5.36;
 use parent 'Hearth::Module';
-use Carp qw(croak);
 use YAML::XS ();
 use JSON::PP ();
-use Hearth::Util qw(table write_secret valid_domain valid_hostname valid_ipv4 bool slurp);
+use Hearth::Util qw(table write_secret valid_domain valid_hostname valid_ipv4 bool slurp errmsg);
 use Hearth::Registrar::Provider;
 
 # Feature module `registrar`: your domains at their registrars, through one
@@ -221,7 +220,7 @@ sub provider_check ($self, @args) {
         if (@p) { $self->say("$n: NOT OK -- $_") for @p; $bad++; next }
         my $r = eval { $self->provider($n)->verify };
         if ($r) { $self->say("$n: ok ($r->{domains} domain" . ($r->{domains} == 1 ? '' : 's') . ")") }
-        else    { $self->say("$n: FAILED -- " . ($@ =~ s/\s+$//r)); $bad++ }
+        else    { $self->say("$n: FAILED -- " . errmsg($@)); $bad++ }
     }
     return $bad ? 1 : 0;
 }
@@ -235,7 +234,7 @@ sub cmd_domains ($self, @args) {
     my (@rows, @errors);
     for my $n (@names) {
         my @d = eval { $self->domains_of($n) };
-        if ($@) { push @errors, "$n: " . ($@ =~ s/\s+$//r); next }
+        if ($@) { push @errors, errmsg($@); next }   # the message names the account already
         push @rows, map { { %$_, pinned => (($map->{ $_->{name} } // '') eq $n ? 1 : 0) } } @d;
     }
     @rows = sort { $a->{name} cmp $b->{name} } @rows;
