@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use DBI;
+use YAML::XS ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
 use Hearth::DB::Client;
 use Hearth::DNS::Probe;
@@ -51,6 +52,7 @@ sub verbs ($self) {
         { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1 },
         { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1 },
         { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test' },
+        { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls', code => 'cmd_challenge', root => 1 },
     );
 }
 
@@ -101,6 +103,26 @@ sub site_hosts ($self) {
     return map { @{ $_->{hosts} } } @$sites;
 }
 
+# ---- DNS-01 challenges (the certificates feature, through hearth-certbot-hook) ------------
+#
+# `hearth dns challenge set <name> <value>` publishes "<value>" as a TXT record at
+# _acme-challenge.<name> (several values per name coexist); `clear <name>` removes
+# them. They live in a small state file so the derived record set stays the one
+# source of truth: every sync re-reads it.
+sub challenges_file ($self) { return $self->{challenges_file} // $ENV{HEARTH_DNS_CHALLENGES} // '/var/lib/hearth/dns-challenges.yml' }
+sub challenges ($self) {
+    my $f = $self->challenges_file;
+    return {} unless -f $f;
+    my $c = eval { YAML::XS::Load(slurp($f)) };
+    return ref $c eq 'HASH' ? $c : {};
+}
+sub save_challenges ($self, $c) {
+    my $f = $self->challenges_file;
+    if (!%$c) { unlink $f; return }
+    make_path((split m{/(?=[^/]+$)}, $f)[0]);
+    spew_atomic($f, "# Hearth: pending DNS-01 challenges -- written by `hearth dns challenge`; not configuration.\n" . YAML::XS::Dump($c));
+}
+
 # { zone => [ { name, type, content, ttl } ... ] }  -- SOA serial is 0 here; the sync picks it
 sub desired ($self) {
     my $bd  = $self->base_domain;
@@ -134,6 +156,13 @@ sub desired ($self) {
                 push @{ $z{$zone} }, { name => $name, type => uc $e->{type}, content => ($e->{content} // $ip), ttl => ($e->{ttl} // $ttl) };
             }
         }
+    }
+    # pending DNS-01 proofs: TXT at _acme-challenge.<name>, short-lived
+    my $ch = $self->challenges;
+    for my $name (sort keys %$ch) {
+        my ($zone) = sort { length $b <=> length $a } grep { _under(lc $name, $_) } keys %z;
+        next unless $zone;
+        push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60 } } @{ $ch->{$name} };
     }
     # the config's records: a config record for a name+type replaces whatever
     # hearth derived for it (your www A beats the derived one); several config
@@ -398,6 +427,23 @@ sub cmd_test ($self, @args) {
     $self->say(sprintf('%s %s @%s: %s%s', $name, $type, $addr, $r->{rcode}, $r->{aa} ? ' (authoritative)' : ''),
         map { sprintf('  %s %s %s %s', $_->{name}, $_->{ttl}, $_->{type}, $_->{data}) } @{ $r->{answers} });
     return $r->{rcode} eq 'NOERROR' && @{ $r->{answers} } ? 0 : 1;
+}
+
+sub cmd_challenge ($self, @args) {
+    my ($verb, $name, $value) = @args;
+    die "usage: hearth dns challenge set <name> <value> | clear <name>\n"
+        unless defined $verb && (($verb eq 'set' && @args == 3 && length $value) || ($verb eq 'clear' && @args == 2));
+    $name = lc($name =~ s/\.$//r);
+    die "challenge: '$name' is not a host name\n" unless valid_hostname($name);
+    die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless grep { _under($name, $_) } $self->zones;
+    my $c = $self->challenges;
+    if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }
+    else { delete $c->{$name} }
+    $self->save_challenges($c);
+    my @changed = $self->reconcile;
+    $self->runner->('pdns_control', 'purge');          # the packet and query caches: the proof must be visible now
+    $self->say(($verb eq 'set' ? "published _acme-challenge.$name TXT" : "removed the _acme-challenge.$name records"), @changed);
+    return 0;
 }
 
 sub _run ($self, @cmd) {

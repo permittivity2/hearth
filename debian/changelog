@@ -1,3 +1,37 @@
+hearthd (0.15.0) unstable; urgency=medium
+
+  [certificates]
+  * New feature: one TLS certificate for every name the node serves
+    (base_domain, the web sites, the mail host) in /etc/hearth/tls/.
+    manager internal (default): a CA made on the node signs it; hearth cert
+    ca prints the CA to install on devices. manager letsencrypt: certbot
+    with DNS-01 challenges the dns feature answers (hearth dns challenge),
+    ECDSA keys, certbot's own timer masked. hearth-certificates.timer
+    reissues when a name is added or expiry nears, and nginx, Postfix and
+    Dovecot are reloaded. Verbs: status, issue, renew, ca, deploy.
+
+  [web]
+  * Every site listens on :443 with the node certificate when the
+    certificates feature has one. features.web.https_redirect (default on
+    with Let's Encrypt, off with the internal CA) makes :80 redirect.
+  * The sign-in link of sites behind the login is https when TLS is on.
+
+  [mail]
+  * Postfix and Dovecot serve the node certificate when the certificates
+    feature has one, the self-signed one otherwise; reloaded on a new one.
+  * hearth mail status says which certificate is served.
+
+  [dns]
+  * hearth dns challenge set|clear: _acme-challenge TXT records for DNS-01
+    proofs, kept in /var/lib/hearth/dns-challenges.yml and derived into the
+    zone like every other record; PowerDNS caches purged after a change.
+
+  [cli]
+  * hearth doctor --json carries the hostname and version, so hearth fleet
+    doctor names the nodes.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 01:07:45 -0600
+
 hearthd (0.14.0) unstable; urgency=medium
 
   [cli]

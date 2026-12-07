@@ -196,4 +196,37 @@ is $rc, 1, 'a config problem fails status'; like $out, qr/site wiki: root must b
 is $rc, 1, 'sites exits 1 on problems'; like $err, qr/problem: site wiki/, 'problem printed';
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+# ---- TLS: with the certificates feature on and a node certificate present, :443 too
+{
+    mkdir "$d/tls"; local $ENV{HEARTH_TLS_DIR} = "$d/tls";
+    my $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    ok !$wt->tls, 'no TLS without the certificates feature';
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n");
+    $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    ok !$wt->tls, 'no TLS until the certificate exists';
+    spew_atomic("$d/tls/node-fullchain.crt", "cert\n"); spew_atomic("$d/tls/node.key", "key\n");
+    $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    is_deeply $wt->tls, { crt => "$d/tls/node-fullchain.crt", key => "$d/tls/node.key" }, 'TLS files found';
+    is_deeply [ $wt->tls_names ], [ 'home.test', 'www.home.test', 'app.home.test', 'shop.home.test' ], 'the names every site answers to (the shop module is on)';
+    my ($s) = $wt->sites; my %b = map { $_->{name} => $_ } @$s;
+    my $r = $wt->render($b{landing});
+    like $r, qr/listen 80 default_server;\n\s+listen \[::\]:80 default_server;\n\s+listen 443 ssl default_server;\n\s+listen \[::\]:443 ssl default_server;\n\s+ssl_certificate \Q$d\E\/tls\/node-fullchain\.crt;\n\s+ssl_certificate_key \Q$d\E\/tls\/node\.key;\n\s+ssl_protocols TLSv1\.2 TLSv1\.3;/, 'landing on 80 and 443 with the node certificate' or diag $r;
+    unlike $r, qr/return 301/, 'no redirect by default with the internal CA (not every device trusts it yet)';
+    is $wt->login_url, 'https://login.home.test/login', 'the sign-in link is https now';
+    # Let's Encrypt (or https_redirect: true): plain HTTP only redirects
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    ($s) = $wt->sites; %b = map { $_->{name} => $_ } @$s;
+    $r = $wt->render($b{app});
+    like $r, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name app\.home\.test;\n    return 301 https:\/\/\$host\$request_uri;\n\}\nserver \{\n    listen 443 ssl;\n    listen \[::\]:443 ssl;\n/m, 'letsencrypt: :80 redirects, the site lives on :443' or diag $r;
+    ok !web(https_redirect => 0)->https_redirect, 'https_redirect: false overrides'; ok web(https_redirect => 1)->https_redirect, 'https_redirect: true';
+    # tls_changed reloads nginx when it runs
+    @cmds = (); $active = 1;
+    is_deeply [ $wt->tls_changed ], [ 'reloaded nginx' ], 'tls_changed reloads nginx'; ok((grep { /systemctl --no-ask-password reload -- nginx\.service/ } @cmds), 'the reload command');
+    $active = 0; @cmds = ();
+    is_deeply [ $wt->tls_changed ], [], 'nothing when nginx is not running';
+    $active = 1;
+    unlink "$d/config.d/certificates.yml";
+}
+
 done_testing;

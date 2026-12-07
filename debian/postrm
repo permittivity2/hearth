@@ -39,7 +39,7 @@ case "$1" in
         hand_back
         deb-systemd-helper purge hearth.target >/dev/null 2>&1 || true
         deb-systemd-helper disable hearth.target >/dev/null 2>&1 || true
-        rm -rf /etc/hearth/config.d /etc/hearth/secrets /var/lib/hearth
+        rm -rf /etc/hearth/config.d /etc/hearth/secrets /etc/hearth/ca /etc/hearth/tls /etc/hearth/dkim /var/lib/hearth
         rmdir /etc/hearth 2>/dev/null || true
         ;;
 esac

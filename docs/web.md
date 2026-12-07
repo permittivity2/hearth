@@ -40,8 +40,12 @@ The landing page lives in `/var/www/hearth/landing/index.html`; hearth writes it
 edits. Other features bring their own sites when they are enabled (a module's `http_sites()`), and
 `hearth web sites` shows where each came from.
 
-Plain HTTP on port 80 for now. TLS, certificates and the HTTPS redirect arrive with the certificates
-feature; the site files will then grow a 443 server block.
+## TLS
+With the **certificates feature** enabled and its node certificate in place (`/etc/hearth/tls/node-fullchain.crt`),
+every site also listens on **:443** with it (TLS 1.2/1.3). `features.web.https_redirect: true` makes :80 answer
+only with a redirect to https; the default is on with `manager: letsencrypt` and off with the internal CA (not
+every device trusts it yet). The sign-in link of sites behind the login becomes https too. See
+`docs/certificates.md`.
 
 ## Verbs
 

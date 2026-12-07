@@ -217,4 +217,26 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     like join(' ', $r->reconcile), qr/restarted opendkim/, 'opendkim restarted';
 }
 
+# ---- the certificates feature's node certificate, once it has one
+{
+    my ($crt, $key, $kind) = mail()->tls_files;
+    is_deeply [ $crt, $kind ], [ "$d/tls/mail.crt", 'self-signed' ], 'self-signed without the certificates feature';
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n");
+    is((mail()->tls_files)[2], 'self-signed', 'still self-signed until the node certificate exists');
+    spew_atomic("$d/tls/node-fullchain.crt", "chain\n"); spew_atomic("$d/tls/node.key", "key\n");
+    is_deeply [ mail()->tls_files ], [ "$d/tls/node-fullchain.crt", "$d/tls/node.key", 'certificates' ], 'the node certificate once it exists';
+    like mail()->dovecot_conf('pw'), qr{ssl_server_cert_file = \Q$d\E/tls/node-fullchain\.crt\nssl_server_key_file = \Q$d\E/tls/node\.key}, 'dovecot points at it';
+    like mail()->dovecot_conf_23, qr{ssl_cert = <\Q$d\E/tls/node-fullchain\.crt\nssl_key = <\Q$d\E/tls/node\.key}, 'dovecot 2.3 too';
+    is mail()->postfix_settings->{smtpd_tls_cert_file}, "$d/tls/node-fullchain.crt", 'postfix too';
+    is_deeply [ mail()->tls_names ], [ 'mail.home.test', 'imap.home.test', 'smtp.home.test' ], 'the names mail needs covered';
+    unlike join("\n", @{ mail()->check->{notes} }), qr/self-signed/, 'no self-signed note any more';
+    # tls_changed: re-render, then reload (or restart when the config changed) and reload postfix
+    %active = ('postfix.service' => 1, 'dovecot.service' => 1, 'opendkim.service' => 1); @cmds = ();
+    my @tc = mail()->tls_changed;
+    like "@tc", qr/(restarted|reloaded) dovecot/, 'dovecot picks up the certificate'; like "@tc", qr/reloaded postfix/, 'postfix reloaded';
+    @cmds = (); @tc = mail()->tls_changed;
+    like "@tc", qr/reloaded dovecot/, 'unchanged config: a reload, not a restart'; ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password reload -- dovecot\.service/ } @cmds), 'the dovecot reload command');
+    unlink "$d/config.d/certificates.yml", "$d/tls/node-fullchain.crt", "$d/tls/node.key";
+}
+
 done_testing;

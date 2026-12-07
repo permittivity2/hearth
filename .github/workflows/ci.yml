@@ -102,6 +102,19 @@ jobs:
           sudo hearth webmail status
           curl -fsS -H "Host: webmail.example.com" http://127.0.0.1/ | grep -i roundcube >/dev/null
           hearth status
+          # certificates: the internal CA signs one certificate for every name; nginx serves it on :443, mail too
+          sudo hearth enable certificates
+          sudo hearth cert status
+          sudo hearth cert ca > /tmp/hearth-ca.crt
+          curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ | grep "<h1>example.com</h1>" >/dev/null
+          curl -fsS --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 https://webmail.example.com/ | grep -i roundcube >/dev/null
+          curl -fsS -c /tmp/jar2 -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=ann@example.test&password=ci-password" https://login.example.com/login
+          echo QUIT | openssl s_client -connect 127.0.0.1:993 -servername mail.example.com -CAfile /tmp/hearth-ca.crt 2>/dev/null | grep "Verify return code: 0 (ok)" >/dev/null
+          echo QUIT | openssl s_client -connect 127.0.0.1:587 -starttls smtp -servername mail.example.com -CAfile /tmp/hearth-ca.crt 2>/dev/null | grep "Verify return code: 0 (ok)" >/dev/null
+          sudo hearth mail status | grep "node-fullchain.crt (certificates)" >/dev/null
+          sudo hearth cert renew | grep "the certificate is current" >/dev/null
+          hearth status
+          sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

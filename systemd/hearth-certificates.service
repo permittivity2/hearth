@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth certificates -- reissue or renew the node certificate when due
+Documentation=man:hearth(8)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth cert renew

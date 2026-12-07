@@ -1,0 +1,20 @@
+name: certificates
+summary: TLS certificates for every site and for mail -- a Hearth CA on this node, or Let's Encrypt through the dns feature (DNS-01)
+module: Hearth::Certificates
+command: cert
+footprint:
+  ram_mb: 8
+  disk_mb: 10
+certified:
+  openssl: ['3']
+managers:
+  internal:
+    packages: [openssl]
+    units: [hearth-certificates.timer]
+    note: a CA made on this node signs one certificate for every name hearth serves here; install it on your devices (hearth cert ca)
+  letsencrypt:
+    packages: [openssl, certbot]
+    units: [hearth-certificates.timer]
+    mask: [certbot.timer]
+    note: certbot, with DNS-01 challenges the dns feature answers; renewal runs from hearth-certificates.timer, certbot's own timer stays masked
+default_manager: internal

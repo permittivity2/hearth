@@ -1,0 +1,22 @@
+#!/usr/bin/perl
+# hearth-certbot-hook -- certbot's --manual-auth-hook / --manual-cleanup-hook for Hearth.
+# certbot sets CERTBOT_DOMAIN and CERTBOT_VALIDATION; the proof is a TXT record at
+# _acme-challenge.<domain>, which the dns feature publishes (hearth dns challenge).
+use v5.36;
+
+my $mode = shift // '';
+my ($domain, $validation) = ($ENV{CERTBOT_DOMAIN}, $ENV{CERTBOT_VALIDATION});
+die "usage: hearth-certbot-hook auth|cleanup   (run by certbot, which sets CERTBOT_DOMAIN and CERTBOT_VALIDATION)\n"
+    unless $mode =~ /^(auth|cleanup)$/ && defined $domain && length $domain;
+my $hearth = $ENV{HEARTH_BIN} // '/usr/bin/hearth';
+if ($mode eq 'auth') {
+    die "CERTBOT_VALIDATION is not set\n" unless defined $validation && length $validation;
+    system($hearth, 'dns', 'challenge', 'set', $domain, $validation) == 0 or die "hearth dns challenge set failed\n";
+    # PowerDNS answers from the database at once; its caches are purged by the
+    # challenge verb. A short pause for good measure before Let's Encrypt looks.
+    sleep($ENV{HEARTH_CHALLENGE_SETTLE} // 20);
+}
+else {
+    system($hearth, 'dns', 'challenge', 'clear', $domain) == 0 or die "hearth dns challenge clear failed\n";
+}
+exit 0;

@@ -321,7 +321,7 @@ sub cmd_doctor ($self, @rest) {
     push @{ (defined $mem && $fp->{ram_mb} > $mem) ? \@bad : \@ok }, sprintf('RAM: %d MB declared by the enabled features, %s MB on this machine', $fp->{ram_mb}, $mem // '?');
     my $disk = $self->node->disk_avail_mb;
     push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
-    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode({ ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) }); return @bad ? 1 : 0 }
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode({ hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) }); return @bad ? 1 : 0 }
     $self->say(map { "  ok   $_" } @ok);
     $self->say(map { "  BAD  $_" } @bad);
     $self->say(map { "  note $_" } @note);

@@ -25,7 +25,10 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 #
 # Other feature modules can bring their own sites: a module method http_sites()
 # returning { name, host, root|proxy } entries (a login service, a web app).
-# Plain HTTP on :80 for now; TLS arrives with the certificates feature.
+# TLS: when the certificates feature is enabled and has issued the node
+# certificate, every site also listens on :443 with it. features.web.https_redirect
+# makes :80 answer only "go to https" (default: on with Let's Encrypt, off with the
+# internal CA, whose certificate not every device trusts yet).
 
 sub reconcile_after_others { 1 }     # re-collect sites when another feature was enabled or disabled
 
@@ -100,6 +103,7 @@ sub sites ($self) {
         push @problems, "site $_->{name}: auth needs the login feature (sudo hearth enable login)" for grep { !$login_on } @auth;
         for (@auth) { $_->{login_url} = $self->login_url; $_->{login_listen} = $self->login_listen }
     }
+    if (my $tls = $self->tls) { my $redirect = $self->https_redirect; for (@s) { $_->{tls} = $tls; $_->{https_redirect} = $redirect } }
     my %seen;
     for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
     my %host;
@@ -112,7 +116,24 @@ sub login_listen ($self) {
     my $f = $self->config->load->{features}{login};
     return (ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081';
 }
-sub login_url ($self) { return 'http://login.' . $self->base_domain . '/login' }
+sub login_url ($self) { return ($self->tls ? 'https' : 'http') . '://login.' . $self->base_domain . '/login' }
+
+# the node certificate, when the certificates feature is enabled and has one
+sub tls_dir ($self) { return $self->{tls_dir} // $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' }
+sub tls ($self) {
+    my $cli = $self->cli or return undef;
+    return undef unless $cli->config->is_enabled('certificates');
+    my ($crt, $key) = ($self->tls_dir . '/node-fullchain.crt', $self->tls_dir . '/node.key');
+    return (-f $crt && -f $key) ? { crt => $crt, key => $key } : undef;
+}
+sub https_redirect ($self) {
+    my $f = $self->fcfg;
+    return bool($f->{https_redirect}) if exists $f->{https_redirect};
+    my $c = $self->config->feature('certificates');
+    return (($c->{manager} // 'internal') eq 'letsencrypt') ? 1 : 0;
+}
+# the names the certificate must cover (for the certificates feature): every site's hosts
+sub tls_names ($self) { my ($sites) = $self->sites; return map { @{ $_->{hosts} } } @$sites }
 
 sub render ($self, $site) {
     my $name = $site->{name};
@@ -175,13 +196,22 @@ $auth_in        try_files $try;
     }
 $php
 EOT
+    my $tls = $site->{tls};
+    my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";
+    my ($ssl, $redirect) = ('', '');
+    if ($tls) {
+        $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
+             . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
+        if ($site->{https_redirect}) {     # plain HTTP only says "go to https"
+            $redirect = "server {\n$listen    server_name $server_name;\n    return 301 https://\$host\$request_uri;\n}\n";
+            $listen = '';
+        }
+    }
     return <<"EOT";
 # Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name
 # in /etc/hearth/config.d/ and run \`hearth apply\`; \`hearth web render $name\` shows the result.
-server {
-    listen 80$default;
-    listen [::]:80$default;
-    server_name $server_name;
+${redirect}server {
+$listen$ssl    server_name $server_name;
     access_log /var/log/nginx/hearth-$name.access.log;
     error_log  /var/log/nginx/hearth-$name.error.log;
 $body}
@@ -262,24 +292,30 @@ sub reconcile ($self) {
             for my $p (sort keys %backup) { defined $backup{$p} ? spew_atomic($p, $backup{$p}) : unlink $p }
             die "nginx rejected the new configuration; the previous files were put back: " . errmsg($err || $out) . "\n";
         }
-        my ($arc, $active) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
-        if ($arc == 0) {
-            my %old = map { $_ => 1 } $self->_workers;
-            my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
-            die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
-            # a reload is asynchronous: the master re-reads the config and swaps its
-            # workers. Wait for the old workers to go, so the new sites answer the
-            # moment this returns (and `hearth apply && curl` means something).
-            my $settled = 0;
-            for (1 .. 50) {
-                if (!grep { $old{$_} } $self->_workers) { $settled = 1; last }
-                select(undef, undef, undef, 0.1);
-            }
-            push @changed, $settled ? 'reloaded nginx' : 'reloaded nginx (old workers still finishing requests)';
-        }
+        push @changed, $self->_reload_nginx;
     }
     return @changed;
 }
+
+# reload nginx when it runs. A reload is asynchronous: the master re-reads the
+# config and swaps its workers; wait for the old workers to go, so the new sites
+# answer the moment this returns (and `hearth apply && curl` means something).
+sub _reload_nginx ($self) {
+    my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
+    return () unless $arc == 0;
+    my %old = map { $_ => 1 } $self->_workers;
+    my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
+    die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
+    my $settled = 0;
+    for (1 .. 50) {
+        if (!grep { $old{$_} } $self->_workers) { $settled = 1; last }
+        select(undef, undef, undef, 0.1);
+    }
+    return ($settled ? 'reloaded nginx' : 'reloaded nginx (old workers still finishing requests)');
+}
+
+# the certificates feature (re)issued the node certificate: nginx must re-read it
+sub tls_changed ($self) { return $self->_reload_nginx }
 
 # PIDs of the nginx worker processes (from /proc; HEARTH_PROC points tests elsewhere)
 sub _workers ($self) {

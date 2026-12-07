@@ -208,4 +208,33 @@ is $rc, 1, 'nxdomain exits 1'; like $out, qr/nope\.home\.test A \@10\.50\.0\.5: 
 like $out, qr/^dns\s+enabled\s+pdns\.service .*answering on 10\.50\.0\.5 but not authoritative/m, 'status text when pdns answers but has no zone yet' or diag $out;
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+# ---- DNS-01 challenges: a state file, derived TXT records, the verb syncs and purges the caches
+{
+    local $ENV{HEARTH_DNS_CHALLENGES} = "$d/challenges.yml";
+    my $cm = dns();
+    is_deeply $cm->challenges, {}, 'no challenges';
+    $cm->save_challenges({ 'home.test' => ['tok1', 'tok2'], 'www.home.test' => ['tok3'], 'elsewhere.example' => ['x'] });
+    my $want = $cm->desired;
+    my @txt = grep { $_->{type} eq 'TXT' && $_->{name} =~ /^_acme-challenge\./ } @{ $want->{'home.test'} };
+    is_deeply [ map { "$_->{name} $_->{content} $_->{ttl}" } @txt ], [ '_acme-challenge.home.test "tok1" 60', '_acme-challenge.home.test "tok2" 60', '_acme-challenge.www.home.test "tok3" 60' ], 'challenge TXT records derived, several per name, ttl 60' or diag explain \@txt;
+    ok !grep({ $_->{name} =~ /elsewhere/ } map { @$_ } values %$want), 'a name outside every zone is ignored';
+    $cm->save_challenges({});
+    ok !-e "$d/challenges.yml", 'an empty set removes the state file';
+    @cmds = ();
+    my ($rc, $out, $err) = run('dns', 'challenge', 'set', 'Home.test.', 'tok9');
+    is $rc, 0, 'challenge set' or diag $err; like $out, qr/published _acme-challenge\.home\.test TXT/, 'says so';
+    is_deeply dns()->challenges, { 'home.test' => ['tok9'] }, 'stored (lowercased, no trailing dot)';
+    ok((grep { "@{ $_->{argv} }" eq 'pdns_control purge' } @cmds), 'pdns caches purged');
+    ok((grep { $_->{type} eq 'TXT' && $_->{name} eq '_acme-challenge.home.test' && $_->{content} eq '"tok9"' } @{ $dbh->{records} }), 'the record is in the database now') or diag explain $dbh->{records};
+    run('dns', 'challenge', 'set', 'home.test', 'tok9');
+    is_deeply dns()->challenges, { 'home.test' => ['tok9'] }, 'the same value once';
+    ($rc, $out) = run('dns', 'challenge', 'clear', 'home.test');
+    like $out, qr/removed the _acme-challenge\.home\.test records/, 'cleared'; is_deeply dns()->challenges, {}, 'state gone';
+    ok !grep({ $_->{type} eq 'TXT' && $_->{name} =~ /_acme-challenge/ } @{ $dbh->{records} }), 'and out of the database';
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'nope.example', 'v');
+    is $rc, 1, 'a name outside the zones is refused'; like $err, qr/not under a zone hearth serves here/, 'says why';
+    ($rc, $out, $err) = run('dns', 'challenge', 'bogus');
+    is $rc, 2, 'usage error';
+}
+
 done_testing;

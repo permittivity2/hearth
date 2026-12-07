@@ -51,6 +51,24 @@ sub verbs ($self) {
 
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub mail_host ($self) { my $h = lc($self->fcfg->{hostname} // 'mail'); return $h =~ /\./ ? $h : "$h." . $self->base_domain }
+
+# the certificate mail serves: the certificates feature's node certificate when
+# that feature has one, else the self-signed one made on enable
+sub tls_files ($self) {
+    my $tls = $self->tls_dir;
+    my $cli = $self->cli;
+    return ("$tls/node-fullchain.crt", "$tls/node.key", 'certificates') if $cli && $cli->config->is_enabled('certificates') && -f "$tls/node-fullchain.crt" && -f "$tls/node.key";
+    return ("$tls/mail.crt", "$tls/mail.key", 'self-signed');
+}
+# the names the certificate must cover (for the certificates feature)
+sub tls_names ($self) { return ($self->mail_host, 'imap.' . $self->base_domain, 'smtp.' . $self->base_domain) }
+# the certificates feature (re)issued the node certificate: point at it and reload
+sub tls_changed ($self) {
+    my @c = $self->prepare;                               # re-render (nothing changes when the paths are the same)
+    $self->{postfix_changed} = 1; $self->{dovecot_reload} = 1;
+    push @c, $self->reconcile;
+    return @c;
+}
 sub domains ($self) {
     my $d = $self->fcfg->{domains} // [];
     my %seen;
@@ -73,7 +91,7 @@ sub check ($self) {
     push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
-    push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it' if -f $self->tls_dir . '/mail.crt' && !-f $self->tls_dir . '/mail.crt.issued';
+    push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it (sudo hearth enable certificates)' if ($self->tls_files)[2] eq 'self-signed' && -f ($self->tls_files)[0];
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -176,6 +194,7 @@ EOT
 sub dovecot_conf_23 ($self) {
     my $root = $self->mailbox_root;
     my $tls = $self->tls_dir;
+    my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
     my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
     return <<"EOT";
@@ -195,8 +214,8 @@ mail_uid = vmail
 mail_gid = vmail
 first_valid_uid = 100
 ssl = yes
-ssl_cert = <$tls/mail.crt
-ssl_key = <$tls/mail.key
+ssl_cert = <$crt
+ssl_key = <$key
 auth_mechanisms = plain login
 service lmtp {
   unix_listener $queue/private/dovecot-lmtp {
@@ -231,6 +250,7 @@ sub dovecot_conf ($self, $pw) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $root = $self->mailbox_root;
     my $tls = $self->tls_dir;
+    my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
     return <<"EOT";
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
@@ -266,8 +286,8 @@ mail_uid = vmail
 mail_gid = vmail
 first_valid_uid = 100
 ssl = yes
-ssl_server_cert_file = $tls/mail.crt
-ssl_server_key_file = $tls/mail.key
+ssl_server_cert_file = $crt
+ssl_server_key_file = $key
 auth_mechanisms = plain login
 service lmtp {
   unix_listener $queue/private/dovecot-lmtp {
@@ -298,6 +318,7 @@ EOT
 sub postfix_settings ($self) {
     my $bd = $self->base_domain;
     my $tls = $self->tls_dir;
+    my ($crt, $key) = $self->tls_files;
     my %s = (
         myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
         inet_interfaces => 'all', inet_protocols => 'all',
@@ -308,7 +329,7 @@ sub postfix_settings ($self) {
         virtual_transport => 'lmtp:unix:private/dovecot-lmtp',
         smtpd_sasl_type => 'dovecot', smtpd_sasl_path => 'private/auth', smtpd_sasl_auth_enable => 'no',
         smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
-        smtpd_tls_cert_file => "$tls/mail.crt", smtpd_tls_key_file => "$tls/mail.key",
+        smtpd_tls_cert_file => $crt, smtpd_tls_key_file => $key,
         smtpd_tls_security_level => 'may', smtp_tls_security_level => 'may',
         smtpd_tls_protocols => '>=TLSv1.2', smtpd_tls_mandatory_protocols => '>=TLSv1.2',
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
@@ -486,6 +507,7 @@ sub reconcile ($self) {
     unless ($self->dry_run) {
         if ($self->{opendkim_changed} && $self->_active('opendkim.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'opendkim.service'); push @changed, 'restarted opendkim' }
         if ($self->{dovecot_changed} && $self->_active('dovecot.service')) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'dovecot.service'); push @changed, 'restarted dovecot' }
+        elsif ($self->{dovecot_reload} && $self->_active('dovecot.service')) { $self->_run('systemctl', '--no-ask-password', 'reload', '--', 'dovecot.service'); push @changed, 'reloaded dovecot' }
         if ($self->{postfix_changed} && $self->_active('postfix.service')) {
             my $verb = $self->{postfix_restart} ? 'restart' : 'reload';
             $self->_run('systemctl', '--no-ask-password', $verb, '--', 'postfix.service');
@@ -539,16 +561,17 @@ sub cmd_status ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth mail status [--json]\n" if @args;
     my %b = map { $_ => $self->banner($_) } (25, 587, 143, 993);
+    my ($crt, undef, $kind) = $self->tls_files;
     my ($qrc, $qout) = $self->runner->('postqueue', '-p');
     my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
     my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued,
-                 smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $self->tls_dir . '/mail.crt' ? $self->tls_dir . '/mail.crt' : undef) };
+                 smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef) };
     if ($self->opt('json')) { $self->json($data); return 0 }
     $self->say("mail for " . join(', ', $self->domains) . " at " . $self->mail_host,
         '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
         '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
         "  mailboxes:      " . ($self->mailbox_count // '?') . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
-        '  tls:            ' . (-f $self->tls_dir . '/mail.crt' ? $self->tls_dir . '/mail.crt (self-signed until the certificates feature)' : 'none'));
+        '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'));
     return (defined $b{25} && defined $b{143}) ? 0 : 1;
 }
 

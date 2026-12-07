@@ -1,0 +1,96 @@
+# certificates -- TLS for every site and for mail
+
+`hearth enable certificates` gives this node **one certificate for every name it serves**:
+`base_domain`, every site of the web feature (landing, login, webmail, your own sites) and the
+mail host names. It lands in `/etc/hearth/tls/`:
+
+| file | what |
+|---|---|
+| `node.key` | the private key (0600, root) |
+| `node.crt` | the certificate |
+| `node-fullchain.crt` | certificate + issuer chain -- what nginx, Postfix and Dovecot are pointed at |
+| `ca.crt` | the Hearth CA certificate (internal manager only; a copy of `/etc/hearth/ca/ca.crt`) |
+
+The web feature then listens on **:443** with it (every site), and the mail feature serves it on
+25/587 (STARTTLS), 143 (STARTTLS) and 993 (IMAPS) instead of its self-signed certificate. Nothing to
+configure on their side: they look for `node-fullchain.crt` whenever the certificates feature is enabled.
+
+## Two ways to get the certificate: `manager`
+
+```yaml
+features:
+  certificates:
+    enabled: true
+    manager: internal            # or letsencrypt
+```
+
+### `internal` (default) -- a CA made on this node
+`/etc/hearth/ca/ca.key` + `ca.crt` ("Hearth CA <base_domain>", EC P-256, ten years) are made on
+enable; the node certificate (EC P-256, one year by default) is signed by it. Nothing leaves the
+machine and nothing has to be reachable from the internet -- the right answer for a homelab that is
+not (yet) public.
+
+Browsers trust it once the CA certificate is installed on the device:
+
+```sh
+sudo hearth cert ca > hearth-ca.crt        # then import it: Keychain / certmgr / the browser's authorities / update-ca-certificates
+```
+
+Until that is done, browsers warn (and plain HTTP stays available: the web feature does not redirect
+to https with the internal CA unless you set `features.web.https_redirect: true`).
+
+### `letsencrypt` -- certbot with DNS-01 challenges answered by the dns feature
+```yaml
+features:
+  certificates:
+    enabled: true
+    manager: letsencrypt
+    email: hostmaster@example.com   # the Let's Encrypt account (default hostmaster@<base_domain>)
+    staging: false                  # true: Let's Encrypt's staging CA (test certificates, no rate limits)
+```
+Requires the **dns feature on this node**, and the zone it serves must be `base_domain`'s *public* zone
+(delegated to this node's PowerDNS). Then no port has to be open for the proof: certbot calls
+`/usr/libexec/hearth/hearth-certbot-hook`, which runs `hearth dns challenge set <name> <token>`; the
+dns feature publishes the `_acme-challenge.<name>` TXT record (ttl 60, PowerDNS caches purged) and
+removes it afterwards (`clear`). Certificates are ECDSA. certbot's own timer stays masked; renewal
+goes through Hearth's (below), which runs `certbot renew` and copies the result into place
+(`hearth cert deploy`). With Let's Encrypt the web feature **redirects :80 to https** by default
+(`features.web.https_redirect`).
+
+*Status 2026-12-07: the internal manager is live-tested; the letsencrypt path has unit tests (a fake
+certbot) but no live test yet -- it needs a publicly delegated zone.*
+
+## When a new certificate is issued
+`hearth apply` and the daily **`hearth-certificates.timer`** (`hearth cert renew`, 04:30 + up to 1 h)
+issue a new certificate when
+
+- there is none yet,
+- a **name was added** (a new site, mail enabled, `names:` changed),
+- it expires within `renew_days` (default 30) -- for letsencrypt, certbot's own 30-day rule,
+- the CA changed (internal).
+
+After every new certificate the enabled features that use it are told (`tls_changed`): nginx is
+reloaded, Postfix reloaded, Dovecot reloaded (restarted when its config had to change).
+
+## Options
+```yaml
+features:
+  certificates:
+    names: [extra.example.net]   # names besides the derived ones (they must point at this node)
+    days: 365                    # internal: validity of the node certificate
+    renew_days: 30               # reissue this many days before expiry
+```
+
+## Verbs
+```
+hearth cert status [--json]    the names, the certificate, who signed it, when it expires, what is due
+hearth cert issue              a new certificate now
+hearth cert renew [--force]    reissue if due (what the timer runs)
+hearth cert ca                 print the Hearth CA certificate (internal)
+hearth cert deploy             letsencrypt: copy certbot's current certificate into place and reload
+```
+
+## Removing
+`hearth disable certificates` stops the timer. The web feature drops :443 at the next apply; mail keeps
+pointing at the node certificate until its next `hearth apply`, which puts the self-signed one back.
+The CA and the certificate files stay (they are in every backup); `apt purge hearthd` removes them.

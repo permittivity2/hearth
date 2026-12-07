@@ -272,10 +272,30 @@ mail and web.
 
 Full reference: F</usr/share/doc/hearthd/webmail.md>.
 
+=head2 certificates (hearth cert)
+
+One certificate for every name this node serves (base_domain, the web sites, the
+mail host), in F</etc/hearth/tls/>; the web feature listens on :443 with it and
+the mail feature serves it. C<manager: internal> (default) signs it with a CA
+made on this node -- install that CA on your devices; C<manager: letsencrypt>
+asks Let's Encrypt through certbot, proving the names with DNS-01 challenges the
+dns feature answers (no open port needed; the zone must be public). Reissued by
+hearth-certificates.timer when a name is added or expiry nears; nginx, Postfix
+and Dovecot are reloaded.
+
+  hearth cert status [--json]
+  hearth cert issue
+  hearth cert renew [--force]
+  hearth cert ca
+  hearth cert deploy
+
+Full reference: F</usr/share/doc/hearthd/certificates.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
 F</etc/hearth/secrets/> secrets, one root-only file each, named from the config.
+F</etc/hearth/tls/> the node certificate; F</etc/hearth/ca/> the Hearth CA.
 F</usr/share/hearth/features/*.yml> feature manifests. F</var/lib/hearth/>
 state (which features hearth has managed here, which units it masked).
 F</etc/systemd/system/hearth.target.wants/> and

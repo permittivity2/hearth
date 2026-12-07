@@ -1,0 +1,351 @@
+package Hearth::Certificates;
+use v5.36;
+use parent 'Hearth::Module';
+use File::Path qw(make_path);
+use File::Temp ();
+use Time::Piece ();
+use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
+
+# Feature module `certificates` (on the command line: hearth cert): one certificate
+# for every name this node serves -- base_domain, the web feature's sites, the mail
+# host -- written to /etc/hearth/tls/node.key, node.crt and node-fullchain.crt,
+# where the web feature (nginx on :443) and the mail feature (Postfix, Dovecot)
+# pick it up. Two ways to get it, chosen by features.certificates.manager:
+#
+#   internal (default)  a CA made on this node (/etc/hearth/ca) signs it. Nothing
+#                       leaves the machine and nothing has to be reachable from the
+#                       internet; install the CA certificate on your devices
+#                       (hearth cert ca) and every site is green. Reissued when a
+#                       name is added or 30 days before it expires.
+#   letsencrypt         certbot asks Let's Encrypt, proving the names with DNS-01
+#                       challenges the dns feature answers (hearth dns challenge),
+#                       so no port has to be open for the proof -- but the zone must
+#                       be base_domain's public one, delegated to this dns feature.
+#                       Renewal: the same timer runs certbot renew and copies the
+#                       result into place (hearth cert deploy).
+#
+# hearth-certificates.timer runs `hearth cert renew` daily. After a new
+# certificate, every enabled feature with a tls_changed() method is told
+# (web reloads nginx, mail reloads Postfix and Dovecot).
+#
+#   features:
+#     certificates:
+#       enabled: true
+#       manager: internal              # or letsencrypt
+#       names: [extra.example.net]     # names besides the derived ones
+#       email: hostmaster@example.com  # the Let's Encrypt account (default hostmaster@<base_domain>)
+#       staging: false                 # Let's Encrypt's staging environment (test certificates)
+#       days: 365                      # internal: how long a certificate lasts
+#       renew_days: 30                 # reissue this many days before it expires
+
+sub tls_dir   ($self) { return $self->{tls_dir} // $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' }
+sub ca_dir    ($self) { return $self->{ca_dir} // $ENV{HEARTH_CA_DIR} // '/etc/hearth/ca' }
+sub le_dir    ($self) { return $self->{le_dir} // $ENV{HEARTH_LETSENCRYPT_DIR} // '/etc/letsencrypt' }
+sub hook_path ($self) { return $self->{hook_path} // $ENV{HEARTH_CERTBOT_HOOK} // '/usr/libexec/hearth/hearth-certbot-hook' }
+sub runner    ($self) { return $self->{runner} // \&run_cmd }
+sub now       ($self) { return $self->{now} ? $self->{now}->() : time }
+
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner tls_dir ca_dir le_dir hook_path now) }
+
+sub verbs ($self) {
+    return (
+        { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires', code => 'cmd_status' },
+        { name => 'issue',  summary => 'a new certificate now (hearth apply and the timer issue one when due)', code => 'cmd_issue', root => 1 },
+        { name => 'renew',  args => '[--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily', code => 'cmd_renew', root => 1 },
+        { name => 'ca',     summary => 'print the Hearth CA certificate (install it on your devices)', code => 'cmd_ca' },
+        { name => 'deploy', summary => "letsencrypt: copy certbot's current certificate into place and reload the services", code => 'cmd_deploy', root => 1 },
+    );
+}
+
+# ---- config -----------------------------------------------------------------------------
+
+sub manager     ($self) { return $self->fcfg->{manager} // 'internal' }
+sub base_domain ($self) { return lc $self->config->load->{base_domain} }
+sub email       ($self) { return $self->fcfg->{email} // ('hostmaster@' . $self->base_domain) }
+sub staging     ($self) { return bool($self->fcfg->{staging} // 0) }
+sub days        ($self) { return $self->fcfg->{days} // 365 }
+sub renew_days  ($self) { return $self->fcfg->{renew_days} // 30 }
+sub extra_names ($self) { my $n = $self->fcfg->{names} // []; return map { lc } (ref $n eq 'ARRAY' ? @$n : ($n)) }
+
+# the enabled feature modules other than this one (they say which names they serve
+# -- tls_names() -- and hear about a new certificate -- tls_changed())
+sub consumers ($self) {
+    my $cli = $self->cli or return ();
+    my @m;
+    for my $n (grep { $_ ne $self->name } $cli->features->names) {
+        my $m = eval { $cli->features->get($n) } or next;
+        next unless $m->{module} && $cli->config->is_enabled($n);
+        my $mod = eval { $cli->module($n) } or next;
+        push @m, $mod;
+    }
+    return @m;
+}
+
+# every name this node serves: base_domain first (the subject), then what the enabled
+# features say, then the config's extra names
+sub names ($self) {
+    my @n = ($self->base_domain);
+    for my $mod ($self->consumers) { push @n, map { lc } $mod->tls_names if $mod->can('tls_names') }
+    push @n, $self->extra_names;
+    my %seen;
+    return grep { !$seen{$_}++ } @n;
+}
+
+sub dns_available ($self) { my $cli = $self->cli or return 0; return ($cli->config->is_enabled('dns') && $cli->features->exists('dns')) ? 1 : 0 }
+
+# ---- files ------------------------------------------------------------------------------
+
+sub key_file   ($self) { return $self->tls_dir . '/node.key' }
+sub cert_file  ($self) { return $self->tls_dir . '/node.crt' }
+sub chain_file ($self) { return $self->tls_dir . '/node-fullchain.crt' }
+sub ca_cert    ($self) { return $self->ca_dir . '/ca.crt' }
+sub ca_key     ($self) { return $self->ca_dir . '/ca.key' }
+sub have_cert  ($self) { return (-f $self->key_file && -f $self->cert_file && -f $self->chain_file) ? 1 : 0 }
+sub le_live    ($self) { return $self->le_dir . '/live/hearth' }
+
+# what a certificate file says: subject, issuer, names, expiry
+sub cert_info ($self, $file) {
+    return undef unless -f $file;
+    my ($rc, $out) = $self->runner->('openssl', 'x509', '-in', $file, '-noout', '-subject', '-issuer', '-enddate', '-ext', 'subjectAltName');
+    return undef if $rc != 0;
+    my %i = (file => $file);
+    ($i{subject}) = $out =~ /^subject=\s*(.*)$/m;
+    ($i{issuer})  = $out =~ /^issuer=\s*(.*)$/m;
+    ($i{not_after_text}) = $out =~ /^notAfter=(.*)$/m;
+    $i{names} = [ map { lc } $out =~ /DNS:([^\s,]+)/g ];
+    if ($i{not_after_text}) {
+        my $t = $i{not_after_text} =~ s/\s+/ /gr =~ s/ GMT$//r;
+        my $tp = eval { Time::Piece->strptime($t, '%b %d %H:%M:%S %Y') };
+        $i{not_after} = $tp ? $tp->epoch : undef;
+    }
+    return \%i;
+}
+sub days_left ($self, $info) { return undef unless $info && defined $info->{not_after}; return ($info->{not_after} - $self->now) / 86400 }
+
+sub verify_against_ca ($self) {
+    return 0 unless -f $self->ca_cert && -f $self->cert_file;
+    my ($rc) = $self->runner->('openssl', 'verify', '-CAfile', $self->ca_cert, $self->cert_file);
+    return $rc == 0 ? 1 : 0;
+}
+
+# why a new certificate is needed now, or undef
+sub reason_to_issue ($self) {
+    return 'no certificate yet' unless $self->have_cert;
+    my $info = $self->cert_info($self->cert_file) or return 'the certificate cannot be read';
+    my %have = map { $_ => 1 } @{ $info->{names} };
+    my @missing = grep { !$have{$_} } $self->names;
+    return 'new name' . (@missing == 1 ? '' : 's') . ': ' . join(', ', @missing) if @missing;
+    my $left = $self->days_left($info);
+    if (defined $left) {
+        return 'it has expired' if $left < 0;
+        return sprintf('it expires in %d day%s', $left, int($left) == 1 ? '' : 's') if $left < $self->renew_days;
+    }
+    return 'the CA changed' if $self->manager eq 'internal' && !$self->verify_against_ca;
+    return undef;
+}
+
+# ---- the internal CA -------------------------------------------------------------------
+
+sub _openssl ($self, @args) {
+    my ($rc, $out, $err) = $self->runner->('openssl', @args);
+    die "openssl $args[0] failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return $out;
+}
+
+sub ensure_ca ($self) {
+    return () if -f $self->ca_key && -f $self->ca_cert;
+    unless ($self->dry_run) {
+        my $dir = $self->ca_dir;
+        make_path($dir) unless -d $dir;
+        chmod 0755, $dir;                      # the certificate is public; the key is 0600
+        $self->_openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-sha256', '-days', '3650',
+                        '-subj', '/O=Hearth/CN=Hearth CA ' . $self->base_domain,
+                        '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+                        '-keyout', $self->ca_key, '-out', $self->ca_cert);
+        chmod 0600, $self->ca_key; chmod 0644, $self->ca_cert;
+    }
+    return ('made the Hearth CA for ' . $self->base_domain . ' (' . $self->ca_cert . ') -- install it on your devices: hearth cert ca');
+}
+
+# a key and a certificate for every name, signed by the CA; returns the number of names
+sub issue_internal ($self) {
+    my @names = $self->names;
+    my $tls = $self->tls_dir;
+    make_path($tls) unless -d $tls;
+    my $tmp = File::Temp->newdir(DIR => $tls);
+    my ($key, $csr, $crt, $ext) = map { "$tmp/$_" } qw(node.key node.csr node.crt ext.cnf);
+    spew_atomic($ext, "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\n"
+                    . "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=" . join(',', map { "DNS:$_" } @names) . "\n");
+    $self->_openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', $key);
+    $self->_openssl('req', '-new', '-key', $key, '-subj', "/CN=$names[0]", '-out', $csr);
+    $self->_openssl('x509', '-req', '-in', $csr, '-CA', $self->ca_cert, '-CAkey', $self->ca_key, '-CAcreateserial', '-days', $self->days, '-sha256', '-extfile', $ext, '-out', $crt);
+    spew_atomic($self->key_file, slurp($key), 0600);
+    spew_atomic($self->cert_file, slurp($crt), 0644);
+    spew_atomic($self->chain_file, slurp($crt) . slurp($self->ca_cert), 0644);
+    spew_atomic("$tls/ca.crt", slurp($self->ca_cert), 0644);
+    return scalar @names;
+}
+
+# ---- Let's Encrypt through certbot ---------------------------------------------------
+
+sub issue_letsencrypt ($self, %o) {
+    die "certificates: letsencrypt needs the dns feature on this node to answer the DNS-01 challenges (sudo hearth enable dns)\n" unless $self->dns_available;
+    my @names = $self->names;
+    my $hook = $self->hook_path;
+    my ($rc, $out, $err) = $self->runner->('certbot', 'certonly', '--non-interactive', '--agree-tos', '--email', $self->email, '--cert-name', 'hearth',
+        '--manual', '--preferred-challenges', 'dns', '--manual-auth-hook', "$hook auth", '--manual-cleanup-hook', "$hook cleanup",
+        '--key-type', 'ecdsa', '--renew-with-new-domains', ($self->staging ? ('--staging') : ()), ($o{force} ? ('--force-renewal') : ()),
+        (map { ('-d', $_) } @names));
+    die "certbot failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return scalar @names;
+}
+
+# certbot's current certificate into place; 1 when something changed
+sub deploy_letsencrypt ($self) {
+    my $live = $self->le_live;
+    die "certbot has no certificate named hearth yet ($live)\n" unless -f "$live/fullchain.pem" && -f "$live/privkey.pem";
+    my $same = -f $self->chain_file && -f $self->key_file && slurp($self->chain_file) eq slurp("$live/fullchain.pem") && slurp($self->key_file) eq slurp("$live/privkey.pem");
+    return 0 if $same;
+    make_path($self->tls_dir) unless -d $self->tls_dir;
+    spew_atomic($self->key_file, slurp("$live/privkey.pem"), 0600);
+    spew_atomic($self->cert_file, slurp(-f "$live/cert.pem" ? "$live/cert.pem" : "$live/fullchain.pem"), 0644);
+    spew_atomic($self->chain_file, slurp("$live/fullchain.pem"), 0644);
+    return 1;
+}
+
+# ---- issue when due, tell the consumers -------------------------------------------------
+
+sub notify ($self) {
+    my @changed;
+    for my $mod ($self->consumers) {
+        next unless $mod->can('tls_changed');
+        my @c = eval { $mod->tls_changed };
+        push @changed, $@ ? ($mod->name . ': ' . errmsg($@)) : (map { $mod->name . ": $_" } @c);
+    }
+    return @changed;
+}
+
+sub issue_if_needed ($self, %o) {
+    my $why = $o{force} ? 'asked to' : $self->reason_to_issue;
+    return () unless $why;
+    my $n = scalar $self->names;
+    return ("would issue a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)") if $self->dry_run;
+    my @changed;
+    if ($self->manager eq 'internal') {
+        $self->issue_internal;
+        push @changed, "issued a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why; valid " . $self->days . ' days; ' . $self->cert_file . ')';
+    }
+    else {
+        $self->issue_letsencrypt(force => $o{force});
+        $self->deploy_letsencrypt;
+        push @changed, "Let's Encrypt issued a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)";
+    }
+    push @changed, $self->notify;
+    return @changed;
+}
+
+sub prepare ($self) {
+    my $m = $self->manager;
+    die "certificates: manager must be internal or letsencrypt (got '$m')\n" unless $m =~ /^(internal|letsencrypt)$/;
+    my @changed;
+    push @changed, $self->ensure_ca if $m eq 'internal';
+    push @changed, $self->issue_if_needed;
+    return @changed;
+}
+
+# ---- status -----------------------------------------------------------------------------
+
+sub check ($self) {
+    my (@problems, @notes);
+    my $m = $self->manager;
+    push @problems, "manager must be internal or letsencrypt (got '$m')" unless $m =~ /^(internal|letsencrypt)$/;
+    push @problems, "names: '$_' is not a host name" for grep { !valid_hostname($_) } $self->extra_names;
+    push @problems, 'days and renew_days must be whole numbers' unless $self->days =~ /^\d+$/ && $self->renew_days =~ /^\d+$/;
+    if ($m eq 'letsencrypt') {
+        push @problems, 'letsencrypt needs the dns feature on this node (sudo hearth enable dns)' unless $self->dns_available;
+        push @problems, "email '" . $self->email . "' is not an address" unless $self->email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        push @notes, "Let's Encrypt staging: the certificate is not trusted by browsers (features.certificates.staging)" if $self->staging;
+    }
+    if (!$self->have_cert) { push @notes, 'no certificate yet (hearth apply issues one)' }
+    else {
+        my $info = $self->cert_info($self->cert_file);
+        my $left = $self->days_left($info);
+        if (defined $left && $left < 0) { push @problems, 'the certificate has expired (hearth cert renew)' }
+        elsif (my $why = $self->reason_to_issue) { push @notes, "a new certificate is due: $why (hearth cert renew)" }
+    }
+    return { problems => \@problems, notes => \@notes };
+}
+
+sub status_text ($self) {
+    return 'no certificate yet' unless $self->have_cert;
+    my $info = $self->cert_info($self->cert_file) or return 'certificate unreadable';
+    my $left = $self->days_left($info);
+    my $n = scalar @{ $info->{names} };
+    return sprintf('%s, %d name%s%s', $self->manager eq 'internal' ? 'Hearth CA' : "Let's Encrypt", $n, $n == 1 ? '' : 's',
+                   defined $left ? ($left < 0 ? ', EXPIRED' : sprintf(', %d days left', $left)) : '');
+}
+
+# ---- verbs ------------------------------------------------------------------------------
+
+sub cmd_status ($self, @args) {
+    die "usage: hearth cert status [--json]\n" if grep { $_ ne '--json' } @args;
+    my $info = $self->have_cert ? $self->cert_info($self->cert_file) : undef;
+    my $left = $self->days_left($info);
+    my $data = { manager => $self->manager, names => [ $self->names ], due => $self->reason_to_issue,
+                 ca => ($self->manager eq 'internal' && -f $self->ca_cert ? $self->ca_cert : undef),
+                 certificate => ($info ? { file => $self->cert_file, chain => $self->chain_file, key => $self->key_file, names => $info->{names}, subject => $info->{subject},
+                                           issuer => $info->{issuer}, not_after => $info->{not_after_text}, days_left => (defined $left ? int($left) : undef) } : undef) };
+    if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
+    $self->say('certificates: ' . $self->manager . ($self->manager eq 'letsencrypt' && $self->staging ? ' (staging)' : ''),
+               '  names:        ' . join(' ', @{ $data->{names} }));
+    if ($info) {
+        $self->say('  certificate:  ' . $self->cert_file . ' (chain ' . $self->chain_file . ')', "  issuer:       $info->{issuer}",
+                   '  expires:      ' . ($info->{not_after_text} // '?') . (defined $left ? sprintf(' (%d days)', $left) : ''),
+                   '  covers:       ' . join(' ', @{ $info->{names} }));
+    }
+    else { $self->say('  certificate:  none yet (hearth apply)') }
+    $self->say('  ca:           ' . $data->{ca} . ' (hearth cert ca prints it)') if $data->{ca};
+    $self->say('  due:          ' . $data->{due}) if $data->{due};
+    return $data->{due} && $info ? 1 : 0;
+}
+
+sub cmd_issue ($self, @args) {
+    die "usage: hearth cert issue\n" if @args;
+    my @c = ($self->manager eq 'internal' ? $self->ensure_ca : (), $self->issue_if_needed(force => 1));
+    $self->say(@c);
+    return 0;
+}
+
+sub cmd_renew ($self, @args) {
+    die "usage: hearth cert renew [--force]\n" if grep { $_ ne '--force' } @args;
+    my $force = grep { $_ eq '--force' } @args;
+    my @c;
+    if ($self->manager eq 'letsencrypt' && $self->have_cert && !$force) {
+        # certbot decides when (30 days before expiry); hearth copies the result into place
+        my ($rc, $out, $err) = $self->runner->('certbot', 'renew', '--non-interactive', '--cert-name', 'hearth');
+        die "certbot renew failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+        push @c, "Let's Encrypt renewed the certificate", $self->notify if $self->deploy_letsencrypt;
+    }
+    push @c, $self->ensure_ca if $self->manager eq 'internal';
+    push @c, $self->issue_if_needed(force => $force);
+    $self->say(@c ? @c : 'the certificate is current (' . $self->status_text . ')');
+    return 0;
+}
+
+sub cmd_ca ($self, @args) {
+    die "usage: hearth cert ca\n" if @args;
+    die "the CA is only for manager internal (this node uses " . $self->manager . ")\n" unless $self->manager eq 'internal';
+    die 'no CA yet (hearth apply makes it): ' . $self->ca_cert . "\n" unless -f $self->ca_cert;
+    print { $self->{cli}{out} } slurp($self->ca_cert);
+    return 0;
+}
+
+sub cmd_deploy ($self, @args) {
+    die "usage: hearth cert deploy\n" if @args;
+    die "deploy is for manager letsencrypt (this node uses " . $self->manager . ")\n" unless $self->manager eq 'letsencrypt';
+    my @c = $self->deploy_letsencrypt ? ('copied the Let\'s Encrypt certificate into ' . $self->tls_dir, $self->notify) : ('the certificate in place is already the current one');
+    $self->say(@c);
+    return 0;
+}
+
+1;

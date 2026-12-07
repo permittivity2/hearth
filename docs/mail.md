@@ -27,8 +27,10 @@ What runs:
   schema with a read-only `mail` database role (SELECT on a few columns of `identity.accounts` and
   `identity.credentials`), maildir storage owned by `vmail`.
 - **TLS from day one**: a self-signed certificate for `mail.<base_domain>` is made on enable
-  (`/etc/hearth/tls/mail.crt`); the certificates feature will replace it with a real one. Until then
-  clients must accept the self-signed certificate.
+  (`/etc/hearth/tls/mail.crt`). With the **certificates feature** enabled, Postfix and Dovecot serve its node
+  certificate instead (`/etc/hearth/tls/node-fullchain.crt`: the Hearth CA's, or Let's Encrypt's) and are
+  reloaded whenever it is renewed; `hearth mail status` shows which one is in use. Until then clients must
+  accept the self-signed certificate.
 - **DKIM**: opendkim signs everything leaving through Postfix (submission and the sendmail path) with a
   2048-bit key per mail domain (`/etc/hearth/dkim/<domain>/<selector>.private`, made on enable). Hearth owns
   `/etc/opendkim.conf` and the Key/Signing/TrustedHosts tables; the milter listens on 127.0.0.1:8891 (Postfix
