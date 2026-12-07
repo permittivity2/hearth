@@ -331,7 +331,7 @@ sub cmd_import ($self, @rest) {
     return 0;
 }
 
-# journalctl options from the command line: -f, -n N (or -nN, --lines N), --since WHEN (or --since=WHEN)
+# journalctl options from the command line: -f, --lines N (-n N too, though the global -n means dry-run), --since WHEN (or --since=WHEN)
 sub _logs_options (@rest) {
     my @jopt;
     while (@rest) {
@@ -341,7 +341,7 @@ sub _logs_options (@rest) {
         elsif ($a =~ /^(?:-n|--lines)=?(\d+)$/) { push @jopt, '-n', $1 }
         elsif ($a eq '--since' && @rest) { push @jopt, '--since', shift @rest }
         elsif ($a =~ /^--since=(.+)$/) { push @jopt, '--since', $1 }
-        else { die "usage: hearth logs [<feature>] [-f] [-n N] [--since <when>]\n" }
+        else { die "usage: hearth logs [<feature>] [-f] [--lines N] [--since <when>]\n" }
     }
     push @jopt, '-n', '100' unless grep { $_ eq '-n' } @jopt;
     return @jopt;
@@ -420,7 +420,7 @@ usage: hearth <command> [options]
   apply                  make the machine match the config (what enable/disable run;
                          hearth-apply.service runs `apply --boot` before hearth.target)
   config                 print the effective config and where it came from
-  logs [<feature>] [-f] [-n N] [--since=<when>]   journal of the feature's units (or all of Hearth)
+  logs [<feature>] [-f] [--lines N] [--since=<when>]   journal of the feature's units (or all of Hearth)
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
   fleet key              make the root-only key hearth uses to reach the nodes; prints the half to authorize

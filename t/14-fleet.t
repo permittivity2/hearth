@@ -110,7 +110,7 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         if ($last =~ /apt-get .*install hearthd/) {
             return (100, '', "E: Unable to locate package hearthd") if $apt_fail{$node};
             my $was = $ver{$node}; $ver{$node} = '0.25.0';
-            return (0, $was eq '0.25.0' ? "hearthd is already the newest version (0.25.0).\n" : "Setting up hearthd (0.25.0) ...\n  login: restarted hearth-login (ran 0.24.0, now 0.25.0)\n", '');
+            return (0, $was eq '0.25.0' ? "hearthd is already the newest version (0.25.0).\n" : "The following packages will be upgraded:\n  hearthd\nSetting up hearthd (0.25.0) ...\n  login: restarted hearth-login (ran 0.24.0, now 0.25.0)\n", '');
         }
         return (0, "  nothing to change\n", '') if $last eq 'sudo -n hearth apply';
         return (0, qq({"hearth":"$ver{$node}","hostname":"host-) . ($node =~ /(\d+)$/)[0] . qq(","ok":true,"features":[]}), '') if $last eq 'status';

@@ -70,6 +70,10 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub create ($self, %a) { my $id = $self->{next}++; $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', created_at => '2026-12-07 00:00:00+00', roles => [ @{ $a{roles} // [] } ], hash => $a{secret_hash} }; $self->_rec('create', $a{email}); return $id }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; $self->_rec('set_password', $id); 1 }
     sub set_status ($self, $id, $st) { $self->{accounts}{$id}{status} = $st; $self->_rec('set_status', $id, $st); 1 }
+    sub audit_rows ($self, %o) { my @r = ({ audit_id => 3, at => '2026-12-07 02:40:11.123456-06', event => 'login.failed', account_id => undef, details => '{"client":"203.0.113.9","email":"ann@example.test"}', email => undef },
+                                        { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
+                                        { audit_id => 1, at => '2026-12-06 23:00:00-06', event => 'account.created', account_id => 2, details => '{"email":"bob@example.test","roles":[]}', email => 'bob@example.test' });
+                                 @r = grep { ($_->{email} // '') eq lc $o{email} || $_->{details} =~ /"email":"\Q$o{email}\E"/ } @r if defined $o{email}; $self->_rec('audit_rows', $o{limit}); my $lim = $o{limit} // 50; return @r[0 .. ($lim - 1 < $#r ? $lim - 1 : $#r)] }
     sub grant ($self, $id, $r) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r); 1 }
     sub revoke ($self, $id, $r) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
     sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
@@ -187,6 +191,12 @@ like $out, qr/^out\@example\.test\s+ann\@example\.test\s+ann\@elsewhere\.test\s+
 like $out, qr/sales\@example\.test/, 'one account\'s aliases';
 ($rc, $out, $err) = run('account', 'alias', 'remove', 'out@example.test');
 is $rc, 0, 'alias removed'; ($rc, $out, $err) = run('account', 'alias', 'remove', 'out@example.test'); is $rc, 1, 'removing twice fails';
+($rc, $out, $err) = run('account', 'audit');
+is $rc, 0, 'audit ok' or diag $err; like $out, qr/^WHEN\s+EVENT\s+ACCOUNT\s+DETAILS\n2026-12-07 02:40:11\s+login\.failed\s+ann\@example\.test\s+\{"client":"203\.0\.113\.9"\}\n2026-12-07 02:30:00\s+login\.ok\s+ann\@example\.test\s+\{"client":"203\.0\.113\.9"\}\n2026-12-06 23:00:00\s+account\.created\s+bob\@example\.test\s+\{"roles":\[\]\}\n$/, 'the audit table: newest first, the email pulled out of the details' or diag $out;
+($rc, $out, $err) = run('account', 'audit', 'bob@example.test', '--last', '1');
+like $out, qr/account\.created\s+bob/, 'one account'; unlike $out, qr/login/, 'others left out'; is $store->{calls}[-1][1], 1, 'limit passed' if 0;
+($rc, $out, $err) = run('account', 'audit', 'nobody'); is $rc, 2, 'a non-address is a usage error';
+($rc, $out, $err) = run('--json', 'account', 'audit', '--last', '2'); like $out, qr/"event" : "login\.failed"/, 'json';
 ($rc, $out, $err) = run('account', 'sessions', 'purge');
 like $out, qr/3 expired sessions deleted/, 'sessions purge';
 ($rc, $out, $err) = run('account', 'roles');

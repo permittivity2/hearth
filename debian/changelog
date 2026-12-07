@@ -1,3 +1,16 @@
+hearthd (0.25.1) unstable; urgency=medium
+
+  [identity]
+  * hearth account audit [<email>] [-n <count>]: the audit log newest first
+    (sign-ins, failures, throttles, password/role/alias/status changes), for
+    everyone or one address; --json for the rows.
+
+  [cli]
+  * hearth fleet upgrade shows only the postinst's apply lines from apt's
+    output, not apt's own package list.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 09:40:00 -0600
+
 hearthd (0.25.0) unstable; urgency=medium
 
   [cli]

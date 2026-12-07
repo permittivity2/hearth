@@ -92,7 +92,7 @@ waiting inside it would deadlock the boot.
 
 Prints the effective configuration and the files it was merged from.
 
-=item B<logs> [I<feature>] [B<-f>] [B<-n> I<N>] [B<--since=>I<when>]
+=item B<logs> [I<feature>] [B<-f>] [B<--lines> I<N>] [B<--since=>I<when>]
 
 The journal of the feature's units (and the module's), or of every enabled
 feature plus hearth-apply.service. Runs journalctl.

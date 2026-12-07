@@ -49,3 +49,9 @@ active|disabled|deleted, timestamps), `identity.roles` (admin, user), `identity.
 `identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
 to an account leaves an event; SET NULL on purge). `002_aliases.sql`: `identity.aliases` (an extra address
 that delivers to the account or forwards to an outside address; CASCADE).
+
+## The audit log
+Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in
+`identity.audit`. `sudo hearth account audit [<email>] [--last <count>]` shows them newest first (default 50;
+`--json` for the raw rows), for everyone or for one address -- failed sign-ins name the address they were
+for even though no account is linked.

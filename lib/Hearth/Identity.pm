@@ -1,6 +1,7 @@
 package Hearth::Identity;
 use v5.36;
 use parent 'Hearth::Module';
+use JSON::PP ();
 use Hearth::Util qw(table errmsg);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
@@ -27,6 +28,7 @@ sub verbs ($self) {
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions', code => 'cmd_sessions', root => 1 },
+        { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1 },
         { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1 },
@@ -244,6 +246,23 @@ sub cmd_alias ($self, $action = '', @args) {
         return 0;
     }
     die $usage;
+}
+
+sub cmd_audit ($self, @args) {
+    my $o = $self->getopts(\@args, 'last=i');
+    my $email = shift @args;
+    die "usage: hearth account audit [<email>] [--last <count>]\n" if @args || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) || (defined $o->{last} && $o->{last} < 1);
+    my @rows = $self->store->audit_rows(email => $email, limit => $o->{last} // 50);
+    if ($self->opt('json')) { $self->json(\@rows); return 0 }
+    my @t;
+    for my $r (@rows) {
+        my $d = ref $r->{details} ? $r->{details} : (eval { JSON::PP->new->decode($r->{details} // '{}') } // {});
+        my $who = $r->{email} // $d->{email} // '-';
+        my %rest = %$d; delete $rest{email};
+        push @t, [ ($r->{at} =~ s/\.\d+//r =~ s/[+-]\d\d(:\d\d)?$//r), $r->{event}, $who, (%rest ? JSON::PP->new->canonical->encode(\%rest) : '') ];
+    }
+    $self->say(@t ? table([ 'WHEN', 'EVENT', 'ACCOUNT', 'DETAILS' ], @t) : 'no audit events' . (defined $email ? " for $email" : ''));
+    return 0;
 }
 
 sub cmd_sessions ($self, $action = '', @args) {

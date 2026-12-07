@@ -99,7 +99,7 @@ sub upgrade ($self, @nodes) {
         if ($rc != 0) { push @rows, { node => $node, hostname => $before->{hostname}, was => $before->{hearth}, error => 'apt failed: ' . errmsg($err || $out) }; last }
         my $after = $self->ask($node, 'status');
         push @rows, { node => $node, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} ? 1 : 0),
-                      changed => [ grep { /^  / } split /\n/, $out ] };   # the postinst's apply lines
+                      changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $out ] };   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
     }
     return @rows;
 }

@@ -150,6 +150,19 @@ sub remove_alias ($self, $address) {
     return 1;
 }
 
+# the audit log, newest first: everything, or one account's (by id, or by the address an
+# event names -- failed sign-ins carry the email, not an account id)
+sub audit_rows ($self, %o) {
+    my (@where, @bind);
+    if (defined $o{email}) {
+        push @where, "(acc.email IS NOT NULL AND lower(acc.email) = lower(?) OR a.details->>'email' = lower(?))";
+        push @bind, $o{email}, $o{email};
+    }
+    my $sql = 'SELECT a.audit_id, a.at, a.event, a.account_id, a.details::text AS details, acc.email FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)'
+            . (@where ? ' WHERE ' . join(' AND ', @where) : '') . ' ORDER BY a.at DESC, a.audit_id DESC LIMIT ?';
+    return @{ $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, @bind, $o{limit} // 50) };
+}
+
 sub purge_sessions ($self) {
     return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
 }
