@@ -490,7 +490,7 @@ sub prepare ($self) {
             push @changed, 'created database role mail';
         }
         elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
-        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to) ON identity.aliases TO mail;\n", $s->{name}) unless $self->dry_run;
+        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n", $s->{name}) unless $self->dry_run;
         push @changed, $self->ensure_schema unless $self->dry_run;
         $db->superuser_sql("GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n", $s->{name}) if $self->quota_table_ok && !$self->dry_run;
     }

@@ -141,7 +141,7 @@ like "@ch", qr/created \Q$d\E\/vhosts/, 'mailbox root created' if 0;   # exists 
 like "@ch", qr/wrote .*mail\.password/, 'mail role password'; like "@ch", qr/created database role mail/, 'role created';
 my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';
-like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;\nGRANT SELECT \(alias_id, address, account_id, forward_to\) ON identity\.aliases TO mail;/, 'column-scoped grants (aliases too)';
+like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;\nGRANT SELECT \(alias_id, address, account_id, forward_to, enabled\) ON identity\.aliases TO mail;/, 'column-scoped grants (aliases too)';
 like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written';
 is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
 like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
