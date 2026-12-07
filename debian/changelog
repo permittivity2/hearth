@@ -1,3 +1,12 @@
+hearthd (0.26.8) unstable; urgency=medium
+
+  [certificates]
+  * hearth cert renew --force reissues again: the global option parser owns
+    --force/-f, so the verb never saw it and answered "the certificate is
+    current". Found live on the internet-facing test node.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 11:30:00 -0600
+
 hearthd (0.26.7) unstable; urgency=medium
 
   [webmail]

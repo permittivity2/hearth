@@ -319,7 +319,7 @@ sub cmd_issue ($self, @args) {
 
 sub cmd_renew ($self, @args) {
     die "usage: hearth cert renew [--force]\n" if grep { $_ ne '--force' } @args;
-    my $force = grep { $_ eq '--force' } @args;
+    my $force = $self->opt('force') || grep { $_ eq '--force' } @args;   # the global parser owns --force/-f, so it arrives as an option
     my @c;
     if ($self->manager eq 'letsencrypt' && $self->have_cert && !$force) {
         # certbot decides when (30 days before expiry); hearth copies the result into place
