@@ -1,3 +1,18 @@
+hearthd (0.13.0) unstable; urgency=medium
+
+  [db]
+  * Other nodes may use this cluster: features.db.listen (addresses postgres
+    binds besides localhost) and features.db.allow (networks that may connect
+    with a password, scram-sha-256) are written as the cluster's
+    conf.d/hearth.conf and a marked block in pg_hba.conf; a change restarts
+    postgres; dropping them closes the cluster again. Status flags allow
+    without listen.
+
+  [cli]
+  * hearth logs takes -n 3 and --since <when> as separate words too.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:32:52 -0600
+
 hearthd (0.12.0) unstable; urgency=medium
 
   [cli]

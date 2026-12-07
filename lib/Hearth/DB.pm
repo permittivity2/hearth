@@ -1,7 +1,8 @@
 package Hearth::DB;
 use v5.36;
 use parent 'Hearth::Module';
-use Hearth::Util qw(run_cmd table read_secret write_secret errmsg bool);
+use File::Path qw(make_path);
+use Hearth::Util qw(run_cmd table read_secret write_secret errmsg bool slurp spew_atomic);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
 
@@ -72,12 +73,68 @@ sub status_text ($self) {
 
 sub check ($self) {
     my (@problems, @notes);
+    push @problems, "listen address '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->listen_addrs;
+    push @problems, "allow network '$_' must be like 203.0.113.0/24" for grep { !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/ } $self->allow_nets;
+    push @problems, 'allow lists networks but listen names no address: nobody can reach the cluster from outside' if scalar($self->allow_nets) && !scalar($self->listen_addrs);
     my $cfg = eval { $self->config->load };
     my $db = $cfg ? $cfg->{database} : undef;
     if (defined $db) { push @problems, Hearth::DB::Client::validate($db) }
     elsif ($self->manager eq 'patroni') { push @notes, 'no database: block in the config; on a Patroni node set it by hand (host, port, name, user, password_file)' }
     else { push @notes, 'no database: block yet; `sudo hearth apply` (or hearth db init) provisions the hearth role and database once postgresql runs' }
     return { problems => \@problems, notes => \@notes };
+}
+
+# ---- other nodes: who may reach this cluster ----------------------------------------------
+#
+#   features:
+#     db:
+#       listen: [203.0.113.9]       # addresses postgres binds besides localhost (default: none)
+#       allow: [203.0.113.0/24]     # networks that may connect with a password (scram-sha-256)
+#
+# Written as the cluster's conf.d/hearth.conf and a pg_hba line; a change restarts postgres.
+
+sub listen_addrs ($self) { my $l = $self->fcfg->{listen} // []; return map { lc } (ref $l eq 'ARRAY' ? @$l : ($l)) }
+sub allow_nets ($self) { my $a = $self->fcfg->{allow} // []; return (ref $a eq 'ARRAY' ? @$a : ($a)) }
+
+sub pg_conf_dir ($self, $cluster) { return ($self->{pg_etc} // $ENV{HEARTH_PG_ETC} // '/etc/postgresql') . "/$cluster->{version}/$cluster->{cluster}" }
+
+sub cluster_access_conf ($self) {
+    my @l = ('localhost', $self->listen_addrs);
+    return "# Managed by hearth (db feature) -- do not edit; change features.db.listen and run `hearth apply`.\nlisten_addresses = '" . join(', ', @l) . "'\n";
+}
+
+# the pg_hba lines hearth owns (between markers), replacing any earlier set
+sub hba_block ($self) {
+    my @nets = $self->allow_nets;
+    return '' unless @nets;
+    return join('', "# BEGIN hearth (features.db.allow) -- do not edit between the markers\n",
+        (map { sprintf("host    all             all             %-23s scram-sha-256\n", $_) } @nets),
+        "# END hearth\n");
+}
+
+# returns 1 when postgres must be restarted
+sub apply_cluster_access ($self, $online) {
+    my $changed = 0;
+    my $dir = $self->pg_conf_dir($online);
+    return 0 unless -d $dir;
+    my $conf = "$dir/conf.d/hearth.conf";
+    my $want = $self->cluster_access_conf;
+    if ($self->listen_addrs || -f $conf) {
+        if (!$self->listen_addrs) { if (-f $conf) { unlink $conf unless $self->dry_run; $changed = 1 } }
+        elsif (!-f $conf || slurp($conf) ne $want) {
+            unless ($self->dry_run) { make_path("$dir/conf.d"); spew_atomic($conf, $want, 0644); my ($u, $g) = ((getpwnam('postgres'))[2], (getgrnam('postgres'))[2]); chown $u, $g, $conf if defined $u && $> == 0 }
+            $changed = 1;
+        }
+    }
+    my $hba = "$dir/pg_hba.conf";
+    if (-f $hba) {
+        my $text = slurp($hba);
+        my $block = $self->hba_block;
+        my $new = $text =~ s/# BEGIN hearth .*?# END hearth\n//sr;
+        $new .= $block if length $block;
+        if ($new ne $text) { spew_atomic($hba, $new, 0640) unless $self->dry_run; my ($u, $g) = ((getpwnam('postgres'))[2], (getgrnam('postgres'))[2]); chown $u, $g, $hba if defined $u && $> == 0 && !$self->dry_run; $changed = 1 }
+    }
+    return $changed;
 }
 
 # ---- reconcile: provision once the cluster runs ------------------------------------
@@ -89,6 +146,15 @@ sub reconcile ($self) {
     my ($online) = grep { $_->{status} =~ /online/ } @$c;
     unless ($online) {
         die "no online postgresql cluster yet (pg_lsclusters: " . (@$c ? join('; ', map { "$_->{version}/$_->{cluster} $_->{status}" } @$c) : 'none') . ")\n";
+    }
+    if ($self->apply_cluster_access($online)) {
+        my @l = $self->listen_addrs;
+        push @changed, 'postgres listens on ' . (@l ? join(', ', 'localhost', @l) : 'localhost only') . (scalar($self->allow_nets) ? ', allows ' . join(', ', $self->allow_nets) : '');
+        unless ($self->dry_run) {
+            my ($rc, $out, $err) = $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'postgresql.service');
+            die "postgresql restart failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+            push @changed, 'restarted postgresql';
+        }
     }
     my $pwf = password_file();
     my ($pw, $new_pw);

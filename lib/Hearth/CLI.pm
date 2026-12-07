@@ -236,14 +236,7 @@ sub cmd_status ($self, $name = undef, @rest) {
 
 # journalctl for a feature's units (and its module's units), or for all of Hearth
 sub cmd_logs ($self, $name = undef, @rest) {
-    my @jopt;
-    for my $a (@rest) {
-        if ($a =~ /^(-f|--follow)$/) { push @jopt, '-f' }
-        elsif ($a =~ /^(?:-n|--lines)=?(\d*)$/) { push @jopt, '-n', ($1 || 100) }
-        elsif ($a =~ /^--since=(.+)$/) { push @jopt, '--since', $1 }
-        else { die "usage: hearth logs [<feature>] [-f] [-n N] [--since=<when>]\n" }
-    }
-    push @jopt, '-n', '100' unless grep { $_ eq '-n' } @jopt;
+    my @jopt = _logs_options(@rest);
     my @units;
     if (defined $name) {
         $self->feature_arg('logs', $name);
@@ -264,6 +257,22 @@ sub cmd_logs ($self, $name = undef, @rest) {
     my @cmd = ('journalctl', '--no-pager', (map { ('-u', $_) } @units), @jopt);
     $self->say_err('  ' . join(' ', @cmd)) if $self->{opt}{verbose};
     exec { $cmd[0] } @cmd or die "cannot run journalctl: $!\n";
+}
+
+# journalctl options from the command line: -f, -n N (or -nN, --lines N), --since WHEN (or --since=WHEN)
+sub _logs_options (@rest) {
+    my @jopt;
+    while (@rest) {
+        my $a = shift @rest;
+        if    ($a =~ /^(-f|--follow)$/) { push @jopt, '-f' }
+        elsif ($a =~ /^(?:-n|--lines)$/ && @rest && $rest[0] =~ /^\d+$/) { push @jopt, '-n', shift @rest }
+        elsif ($a =~ /^(?:-n|--lines)=?(\d+)$/) { push @jopt, '-n', $1 }
+        elsif ($a eq '--since' && @rest) { push @jopt, '--since', shift @rest }
+        elsif ($a =~ /^--since=(.+)$/) { push @jopt, '--since', $1 }
+        else { die "usage: hearth logs [<feature>] [-f] [-n N] [--since <when>]\n" }
+    }
+    push @jopt, '-n', '100' unless grep { $_ eq '-n' } @jopt;
+    return @jopt;
 }
 
 # everything hearth can check about this machine, in one place; exit 1 if anything is wrong

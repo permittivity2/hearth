@@ -23,6 +23,9 @@ mkdir "$d/$_" for qw(config.d features etc state secrets schema);
 chmod 0700, "$d/secrets";
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
 $ENV{HEARTH_SCHEMA_DIR}  = "$d/schema";
+$ENV{HEARTH_PG_ETC} = "$d/pgetc";
+mkdir "$d/pgetc"; mkdir "$d/pgetc/18"; mkdir "$d/pgetc/18/main";
+spew_atomic("$d/pgetc/18/main/pg_hba.conf", "local   all   all   peer\nhost    all   all   127.0.0.1/32   scram-sha-256\n");
 spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
 spew_atomic("$d/features/demo.yml", "name: demo\nsummary: d\nmodule: Hearth::Module::DemoDB\n");
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
@@ -95,6 +98,7 @@ my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
+    return (0, '', '') if $cmd[0] eq 'systemctl';
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
         return (0, "$have{role}|$have{db}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
@@ -132,6 +136,25 @@ is_deeply $cfg->load->{database}, { host => '127.0.0.1', port => 5432, name => '
 is_deeply $mod->check->{problems}, [], 'no problems after provisioning' or diag explain $mod->check;
 my @again = $mod->reconcile;
 is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain \@again;
+# other nodes: listen + allow -> conf.d/hearth.conf, a pg_hba block, a restart; and back
+{
+    my $mn = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, listen => ['203.0.113.9'], allow => ['203.0.113.0/24', '198.51.100.0/24'] }, runner => $runner, connect => sub { $fake });
+    is_deeply $mn->check->{problems}, [], 'listen/allow config ok';
+    like join("\n", @{ Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, listen => ['nope'], allow => ['bad'] }, runner => $runner)->check->{problems} }), qr/listen address 'nope'.*allow network 'bad'/s, 'listen/allow checked';
+    like join("\n", @{ Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, allow => ['203.0.113.0/24'] }, runner => $runner)->check->{problems} }), qr/allow lists networks but listen names no address/, 'allow without listen is pointless';
+    @cmds = ();
+    my @ch = $mn->reconcile;
+    like "@ch", qr/postgres listens on localhost, 203\.0\.113\.9, allows 203\.0\.113\.0\/24, 198\.51\.100\.0\/24.*restarted postgresql/, 'access opened and postgres restarted' or diag explain \@ch;
+    is slurp("$d/pgetc/18/main/conf.d/hearth.conf"), "# Managed by hearth (db feature) -- do not edit; change features.db.listen and run `hearth apply`.\nlisten_addresses = 'localhost, 203.0.113.9'\n", 'conf.d written';
+    like slurp("$d/pgetc/18/main/pg_hba.conf"), qr/^local   all   all   peer\nhost    all   all   127\.0\.0\.1\/32   scram-sha-256\n# BEGIN hearth .*\nhost    all             all             203\.0\.113\.0\/24\s+scram-sha-256\nhost\s+all\s+all\s+198\.51\.100\.0\/24\s+scram-sha-256\n# END hearth\n$/s, 'pg_hba block appended, the rest kept';
+    ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password restart -- postgresql\.service/ } @cmds), 'restart command');
+    @cmds = ();
+    is_deeply [ grep { /listens|restarted/ } $mn->reconcile ], [], 'second run: nothing' or diag explain [ $mn->reconcile ];
+    my $back = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { $fake });
+    @ch = $back->reconcile;
+    like "@ch", qr/postgres listens on localhost only.*restarted postgresql/, 'closed again when the config drops listen/allow';
+    ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'conf.d file removed'; unlike slurp("$d/pgetc/18/main/pg_hba.conf"), qr/hearth/, 'pg_hba block removed';
+}
 my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner);
 is_deeply [ $pm->reconcile ], [], 'patroni: nothing provisioned';
 is $pm->status_text, 'patroni-managed', 'patroni status text';
