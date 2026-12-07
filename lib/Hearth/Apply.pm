@@ -165,11 +165,12 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
             return;
         }
         # Mask first so the packages' postinst cannot start a daemon hearth has
-        # not configured yet; unmasked below once everything is in place.
+        # not configured yet; unmasked below once everything is in place. A
+        # runtime mask (under /run): a package that ships its unit under /etc
+        # would otherwise find hearth's symlink in its way.
         for my $u (@$units) {
             next if $sd->is_masked($u);
-            $sd->mask($u);
-            $self->{state}->note_masked($u);
+            $sd->mask_runtime($u);
         }
         $self->{node}->apt_install(@missing);
         push @changed, "installed @missing";
@@ -191,10 +192,11 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
 
     for my $u (@$units) {
         my $st = $sd->show($u);
-        if ($st->{LoadState} eq 'masked') {
-            $sd->unmask($u);
-            $self->{state}->note_unmasked($u);
-            push @changed, "unmasked $u";
+        for (1 .. 2) {                                  # the pre-install mask (runtime), an "off" mask (persistent), or both
+            last unless $st->{LoadState} eq 'masked';
+            if ($sd->mask_kind($u) eq 'runtime') { $sd->unmask_runtime($u) }
+            else { $sd->unmask($u); $self->{state}->note_unmasked($u) }
+            push @changed, "unmasked $u" unless grep { $_ eq "unmasked $u" } @changed;
             $st = $sd->show($u);
         }
         if ($st->{LoadState} eq 'not-found') {        # once more after a re-read: a unit file may have just appeared

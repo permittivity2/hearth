@@ -40,11 +40,16 @@ my $runner = sub (@cmd) {
             my $s = $unit{$u} // { LoadState => 'not-found', ActiveState => 'inactive' };
             return (0, join('', map { "$_=" . ($s->{$_} // '') . "\n" } qw(LoadState ActiveState SubState UnitFileState FragmentPath)), '');
         }
-        shift @cmd while @cmd && $cmd[0] =~ /^--/ && $cmd[0] ne '--';   # --no-block, --quiet
+        my $runtime = grep { $_ eq '--runtime' } @cmd;
+        shift @cmd while @cmd && $cmd[0] =~ /^--/ && $cmd[0] ne '--';   # --no-block, --quiet, --runtime
         shift @cmd if @cmd && $cmd[0] eq '--';
         for my $u (@cmd) {
-            if    ($verb eq 'mask')   { $unit{$u} = { %{ $unit{$u} // {} }, LoadState => 'masked', ActiveState => 'inactive' } }
-            elsif ($verb eq 'unmask') { $unit{$u}{LoadState} = $pkg{ $unit{$u}{pkg} // '' } ? 'loaded' : 'not-found' }
+            if    ($verb eq 'mask')   { $unit{$u} = { %{ $unit{$u} // {} }, LoadState => 'masked', ActiveState => 'inactive', UnitFileState => ($runtime ? 'masked-runtime' : 'masked') } }
+            elsif ($verb eq 'unmask') {   # the kind must match: a persistent unmask leaves a runtime mask, and the other way round
+                my $is_rt = ($unit{$u}{UnitFileState} // '') eq 'masked-runtime';
+                next if ($runtime && !$is_rt) || (!$runtime && $is_rt);
+                $unit{$u}{LoadState} = $pkg{ $unit{$u}{pkg} // '' } ? 'loaded' : 'not-found'; $unit{$u}{UnitFileState} = 'disabled';
+            }
             elsif ($verb eq 'start')  { return (1, '', "Unit $u not found.") if ($unit{$u}{LoadState} // '') ne 'loaded'; $unit{$u}{ActiveState} = 'active' }
             elsif ($verb eq 'stop')   { $unit{$u}{ActiveState} = 'inactive' }
             elsif ($verb eq 'disable') { }
@@ -91,7 +96,8 @@ $r = $apply->run;
 is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
 like "@{$r->{changed}}", qr/installed nginx.*unmasked nginx\.service.*tied nginx\.service.*started nginx\.service/, 'enable sequence' or diag explain $r;
 my @sc = grep { /^systemctl/ } @cmds;
-my ($mask_i)    = grep { $cmds[$_] =~ /systemctl .*mask -- nginx\.service/ } 0 .. $#cmds;
+my ($mask_i)    = grep { $cmds[$_] =~ /systemctl .*mask --runtime -- nginx\.service/ } 0 .. $#cmds;
+ok((grep { /systemctl .*unmask --runtime -- nginx\.service/ } @cmds), 'the pre-install mask is a runtime one, and is lifted as such');
 my ($install_i) = grep { $cmds[$_] =~ /^apt-get .*install/ } 0 .. $#cmds;
 ok(defined $mask_i && defined $install_i && $mask_i < $install_i, 'masked before apt install') or diag "mask=$mask_i install=$install_i";
 is $unit{'nginx.service'}{ActiveState}, 'active', 'nginx running';

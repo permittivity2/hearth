@@ -1,3 +1,17 @@
+hearthd (0.28.3) unstable; urgency=medium
+
+  [apply]
+  * The pre-install mask is a runtime mask (under /run). The persistent
+    one put hearth's symlink at /etc/systemd/system/<unit>, and a package
+    that ships its unit there as a conffile (bad-ips) then either kept the
+    symlink (dpkg 1.22: "unit not found" once unmasked -- CI) or refused to
+    unpack (dpkg 1.23). Both kinds are lifted after the install.
+  * systemctl mask falls back to a runtime mask when the unit's own file
+    lives under /etc ("already exists"); hearth apply --boot asserts "off"
+    again at every boot.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 12:05:00 -0600
+
 hearthd (0.28.2) unstable; urgency=medium
 
   [apply]

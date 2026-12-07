@@ -65,8 +65,30 @@ sub _job    ($self, $verb, @u) { $self->_change($verb, $verb, ($self->{no_block}
 sub start   ($self, @u) { $self->_job('start',   @u) }
 sub stop    ($self, @u) { $self->_job('stop',    @u) }
 sub restart ($self, @u) { $self->_job('restart', @u) }
-sub mask    ($self, @u) { $self->_change('mask',    'mask',    '--', @u) }
+# A persistent mask is a symlink at /etc/systemd/system/<unit>. A unit whose own file
+# lives there (bad-ips ships its unit under /etc, as a conffile) cannot be masked that
+# way -- systemctl says the file already exists -- so it is held with a runtime mask
+# (under /run) instead; `hearth apply --boot` asserts "off" again at every boot.
+sub mask ($self, @u) {
+    $self->{log}->("systemctl mask -- @u");
+    return 1 if $self->{dry_run};
+    my ($rc, $out, $err) = $self->systemctl('mask', '--', @u);
+    return 1 if $rc == 0;
+    return $self->mask_runtime(@u) if ($err // '') =~ /already exists/;
+    croak "systemctl mask -- @u failed (exit $rc): " . ($err || $out);
+}
 sub unmask  ($self, @u) { $self->_change('unmask',  'unmask',  '--', @u) }
+# the pre-install mask: a package's postinst must not start a daemon hearth has not
+# configured yet. Under /run, so a unit the package ships under /etc (a conffile, dpkg
+# would keep the symlink or refuse) is not in the way, and gone at the next boot anyway.
+sub mask_runtime   ($self, @u) { $self->_change('mask --runtime',   'mask',   '--runtime', '--', @u) }
+sub unmask_runtime ($self, @u) { $self->_change('unmask --runtime', 'unmask', '--runtime', '--', @u) }
+# '' (not masked), 'runtime' (under /run) or 'persistent' (under /etc)
+sub mask_kind ($self, $unit) {
+    my $st = $self->show($unit);
+    return '' unless $st->{LoadState} eq 'masked';
+    return ($st->{UnitFileState} // '') eq 'masked-runtime' ? 'runtime' : 'persistent';
+}
 sub reset_failed ($self, @u) { $self->{dry_run} or $self->systemctl('reset-failed', '--', @u); 1 }
 
 # Drop the unit's own [Install] wiring (e.g. multi-user.target.wants/nginx.service
