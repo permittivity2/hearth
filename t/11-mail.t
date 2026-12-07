@@ -22,7 +22,7 @@ spew_atomic("$d/dovecot/conf.d/10-auth.conf", "auth_mechanisms = plain\n!include
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_POSTFIX_DIR} = "$d/postfix"; $ENV{HEARTH_DOVECOT_DIR} = "$d/dovecot"; $ENV{HEARTH_POSTFIX_QUEUE} = "$d/spool";
-$ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf";
+$ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf"; $ENV{HEARTH_MAIL_GRANTS_STATE} = "$d/state/mail-grants.sql";
 
 my (@cmds, %pc, %active);
 our %doveadm;
@@ -138,6 +138,7 @@ my $pm = mail();
 my @ch = $pm->prepare;
 SKIP: { skip 'a vmail user exists here', 1 if getpwnam('vmail'); like "@ch", qr/created group vmail.*created user vmail/, 'vmail account' }
 like "@ch", qr/created \Q$d\E\/vhosts/, 'mailbox root created' if 0;   # exists already in this test tree
+like "@ch", qr/database grants for the mail role recorded \(postfix and dovecot reload to pick them up\)/, 'the first prepare records the grants and reloads'; ok $pm->{postfix_changed} && $pm->{dovecot_reload}, 'marked for reload'; ok -f "$d/state/mail-grants.sql", 'grants state file';
 like "@ch", qr/wrote .*mail\.password/, 'mail role password'; like "@ch", qr/created database role mail/, 'role created';
 my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';

@@ -1,3 +1,14 @@
+hearthd (0.26.2) unstable; urgency=medium
+
+  [mail]
+  * When the mail role's database grants change, Postfix and Dovecot are
+    reloaded: their long-lived lookup processes kept answering 451
+    "temporary lookup failure" after a column was granted, until a reload
+    (seen live after 0.26.1). The applied grants are remembered in
+    /var/lib/hearth/mail-grants.sql.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 10:50:00 -0600
+
 hearthd (0.26.1) unstable; urgency=medium
 
   [mail]

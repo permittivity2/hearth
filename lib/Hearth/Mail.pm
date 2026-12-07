@@ -38,6 +38,7 @@ sub tls_dir       ($self) { return $self->{tls_dir} // $ENV{HEARTH_TLS_DIR} // '
 sub postfix_dir   ($self) { return $self->{postfix_dir} // $ENV{HEARTH_POSTFIX_DIR} // '/etc/postfix' }
 sub dovecot_dir   ($self) { return $self->{dovecot_dir} // $ENV{HEARTH_DOVECOT_DIR} // '/etc/dovecot' }
 sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX_QUEUE} // '/var/spool/postfix' }
+sub grants_state_file ($self) { return $self->{grants_state} // $ENV{HEARTH_MAIL_GRANTS_STATE} // '/var/lib/hearth/mail-grants.sql' }
 sub runner        ($self) { return $self->{runner} // \&run_cmd }
 
 sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate) }
@@ -490,9 +491,20 @@ sub prepare ($self) {
             push @changed, 'created database role mail';
         }
         elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
-        $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n", $s->{name}) unless $self->dry_run;
         push @changed, $self->ensure_schema unless $self->dry_run;
-        $db->superuser_sql("GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n", $s->{name}) if $self->quota_table_ok && !$self->dry_run;
+        my $grants = "GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n"
+                  . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '');
+        $db->superuser_sql($grants, $s->{name}) unless $self->dry_run;
+        # a grant that changed must reach Postfix's and Dovecot's open database connections:
+        # their long-lived lookup processes kept failing after a new column was granted (seen
+        # live as 451 "temporary lookup failure" until a reload)
+        my $gf = $self->grants_state_file;
+        my $had = -f $gf;
+        if (!$had || slurp($gf) ne $grants) {
+            unless ($self->dry_run) { make_path((split m{/(?=[^/]+$)}, $gf)[0]); spew_atomic($gf, $grants, 0600) }
+            push @changed, 'database grants for the mail role ' . ($had ? 'changed' : 'recorded') . ' (postfix and dovecot reload to pick them up)';
+            $self->{postfix_changed} = 1; $self->{dovecot_reload} = 1;
+        }
     }
     else {
         push @changed, $self->ensure_schema unless $self->dry_run;
