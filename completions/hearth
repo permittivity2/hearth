@@ -27,7 +27,7 @@ _hearth() {
     case $first in
         enable|disable|start|stop|restart|status|logs)
             COMPREPLY=($(compgen -W "$features" -- "$cur")); return ;;
-        fleet) COMPREPLY=($(compgen -W "status doctor" -- "$cur")); return ;;
+        fleet) COMPREPLY=($(compgen -W "status doctor upgrade apply key" -- "$cur")); return ;;
         features|apply|config|doctor|export|import|version|help) return ;;
     esac
     # a feature's verbs: ask hearth itself

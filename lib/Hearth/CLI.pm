@@ -263,9 +263,27 @@ sub cmd_logs ($self, $name = undef, @rest) {
 
 # every node's status or doctor, over ssh, in one table (fleet.nodes, or nodes on the command line)
 sub cmd_fleet ($self, $what = 'status', @nodes) {
-    die "usage: hearth fleet [status|doctor] [<node>...] | hearth fleet key   (fleet.nodes, fleet.user in the config)\n" unless $what =~ /^(status|doctor|key)$/;
+    die "usage: hearth fleet [status|doctor|upgrade|apply] [<node>...] | hearth fleet key   (fleet.nodes, fleet.user in the config)\n" unless $what =~ /^(status|doctor|key|upgrade|apply)$/;
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
+    if ($what eq 'upgrade' || $what eq 'apply') {
+        $self->need_root("fleet $what");
+        my @rows = $what eq 'upgrade' ? $fleet->upgrade(@nodes) : $fleet->apply_all(@nodes);
+        my $bad = grep { $_->{error} || !$_->{ok} } @rows;
+        if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@rows); return $bad ? 1 : 0 }
+        for my $r (@rows) {
+            my $name = $r->{hostname} // $r->{node};
+            if ($r->{error}) { $self->say("$name: FAILED: $r->{error}"); next }
+            if ($what eq 'upgrade') {
+                $self->say("$name: " . (($r->{was} // '?') eq ($r->{now} // '?') ? "already $r->{now}" : "$r->{was} -> $r->{now}") . ($r->{ok} ? '' : ' (NOT ok afterwards: hearth fleet doctor)'));
+                $self->say(map { '  ' . ($_ =~ s/^\s+//r) } @{ $r->{changed} // [] });
+            }
+            else { $self->say("$name: applied" . ($r->{ok} ? '' : ' with errors')); $self->say(map { '  ' . ($_ =~ s/^\s+//r) } grep { /\S/ } split /\n/, $r->{out} // '') }
+        }
+        my $n = scalar @rows;
+        $self->say($bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok' . ($what eq 'upgrade' && $bad && @rows < (@nodes || $fleet->nodes) ? ' -- stopped there, the rest untouched' : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok');
+        return $bad ? 1 : 0;
+    }
     if ($what eq 'key') {
         die "usage: hearth fleet key\n" if @nodes;
         $self->need_root('fleet key');
@@ -406,6 +424,8 @@ usage: hearth <command> [options]
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
   fleet key              make the root-only key hearth uses to reach the nodes; prints the half to authorize
+  fleet upgrade [<node>...]   apt-get install hearthd on every node, one after the other (stops at a failure)
+  fleet apply [<node>...]     hearth apply on every node
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,

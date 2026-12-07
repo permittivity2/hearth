@@ -96,4 +96,61 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     $runner = $saved;
 }
 
+# ---- fleet upgrade: apt on each node, version before and after; stops at a failing node. fleet apply.
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n  user: ops\n");
+    my $cfgu = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my (%ver, %apt_fail);
+    %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.24.0');
+    my $fr = sub (@cmd) {
+        pop @cmd if ref $cmd[-1];
+        push @cmds, [@cmd];
+        my ($node) = grep { /@/ } @cmd;
+        my $last = $cmd[-1];
+        if ($last =~ /apt-get .*install hearthd/) {
+            return (100, '', "E: Unable to locate package hearthd") if $apt_fail{$node};
+            my $was = $ver{$node}; $ver{$node} = '0.25.0';
+            return (0, $was eq '0.25.0' ? "hearthd is already the newest version (0.25.0).\n" : "Setting up hearthd (0.25.0) ...\n  login: restarted hearth-login (ran 0.24.0, now 0.25.0)\n", '');
+        }
+        return (0, "  nothing to change\n", '') if $last eq 'sudo -n hearth apply';
+        return (0, qq({"hearth":"$ver{$node}","hostname":"host-) . ($node =~ /(\d+)$/)[0] . qq(","ok":true,"features":[]}), '') if $last eq 'status';
+        return (255, '', 'unexpected');
+    };
+    my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfgu, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), runner => $fr);
+    $fu->{runner} = $fr;   # the fleet-key block above left Hearth::Fleet::new injecting the other runner
+    @cmds = ();
+    my @rows = $fu->upgrade;
+    is scalar @rows, 2, 'both nodes'; is_deeply [ map { "$_->{was}->$_->{now}" } @rows ], [ '0.24.0->0.25.0', '0.24.0->0.25.0' ], 'versions before and after';
+    is_deeply $rows[0]{changed}, [ '  login: restarted hearth-login (ran 0.24.0, now 0.25.0)' ], 'what the upgrade applied';
+    like "@{ $cmds[1] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 (?:-i \S+ -o IdentitiesOnly=yes -o UserKnownHostsFile=\S+ -o StrictHostKeyChecking=accept-new )?ops\@10\.0\.0\.5 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get -q update >\/dev\/null && apt-get -q -y install hearthd'$/, 'the apt command, one shell string through sudo -n';
+    is scalar(grep { $_->[-1] =~ /apt-get/ } @cmds), 2, 'apt ran on both';
+    # a failing node stops the roll-out
+    %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.24.0'); %apt_fail = ('ops@10.0.0.5' => 1); @cmds = ();
+    @rows = $fu->upgrade;
+    is scalar @rows, 1, 'stopped after the first node'; like $rows[0]{error}, qr/^apt failed: E: Unable to locate package hearthd/, 'its error';
+    is $ver{'ops@10.0.0.6'}, '0.24.0', 'the second node was not touched';
+    %apt_fail = ();
+    # fleet apply
+    @cmds = (); @rows = $fu->apply_all;
+    is_deeply [ map { $_->{ok} } @rows ], [ 1, 1 ], 'applied on both'; like "@{ $cmds[1] }", qr/ops\@10\.0\.0\.5 sudo -n hearth apply$/, 'the apply command';
+    # through the CLI
+    {
+        no warnings 'redefine';
+        local *Hearth::Fleet::new = sub ($class, %o) { bless { cli => $o{cli}, runner => $fr }, $class };
+        %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.25.0');
+        my ($rc, $out, $err) = run('fleet', 'upgrade');
+        is $rc, 0, 'fleet upgrade ok' or diag $err;
+        like $out, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n/, 'the report' or diag $out;
+        like $out, qr/^2 nodes, all ok$/m, 'summary';
+        %apt_fail = ('ops@10.0.0.6' => 1); %ver = ('ops@10.0.0.5' => '0.25.0', 'ops@10.0.0.6' => '0.24.0');
+        ($rc, $out, $err) = run('fleet', 'upgrade');
+        is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: apt failed: E: Unable to locate package hearthd\n1 of 2 nodes not ok$/m, 'failure reported';
+        %apt_fail = ();
+        ($rc, $out, $err) = run('fleet', 'apply');
+        is $rc, 0, 'fleet apply ok'; like $out, qr/^host-5: applied\n  nothing to change\nhost-6: applied\n  nothing to change\n2 nodes, all ok$/m, 'apply report' or diag $out;
+        ($rc, $out, $err) = run('fleet', 'nonsense');
+        is $rc, 2, 'usage';
+    }
+}
+
 done_testing;

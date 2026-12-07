@@ -76,6 +76,48 @@ sub ask ($self, $node, $what) {
     return { node => $node, %$j };
 }
 
+# one shell command on a node, through sudo -n unless we go in as root; the command is one
+# string the node's shell parses (ssh joins separate words with spaces and loses the quoting)
+sub run_on ($self, $node, $command) {
+    my $target = $self->target($node);
+    my $user = $target =~ /^([^@]+)@/ ? $1 : undef;
+    my $sudo = (defined $user && $user eq 'root') ? '' : 'sudo -n ';
+    return $self->{runner}->('ssh', $self->ssh_opts, $target, "$sudo$command");
+}
+
+# `hearth fleet upgrade`: apt-get install hearthd on every node, one after the other, each
+# node's version before and after; stops at the first node whose apt fails (do not roll a
+# broken upgrade across the fleet). The upgrade applies itself on the node (postinst).
+sub upgrade ($self, @nodes) {
+    @nodes = $self->nodes unless @nodes;
+    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet upgrade <node>...)\n" unless @nodes;
+    my @rows;
+    for my $node (@nodes) {
+        my $before = $self->ask($node, 'status');
+        if ($before->{error}) { push @rows, { node => $node, error => $before->{error} }; next }
+        my ($rc, $out, $err) = $self->run_on($node, "env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get -q update >/dev/null && apt-get -q -y install hearthd'");
+        if ($rc != 0) { push @rows, { node => $node, hostname => $before->{hostname}, was => $before->{hearth}, error => 'apt failed: ' . errmsg($err || $out) }; last }
+        my $after = $self->ask($node, 'status');
+        push @rows, { node => $node, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} ? 1 : 0),
+                      changed => [ grep { /^  / } split /\n/, $out ] };   # the postinst's apply lines
+    }
+    return @rows;
+}
+
+# `hearth fleet apply`: hearth apply on every node (after a config change pushed around)
+sub apply_all ($self, @nodes) {
+    @nodes = $self->nodes unless @nodes;
+    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet apply <node>...)\n" unless @nodes;
+    my @rows;
+    for my $node (@nodes) {
+        my $before = $self->ask($node, 'status');
+        if ($before->{error}) { push @rows, { node => $node, error => $before->{error} }; next }
+        my ($rc, $out, $err) = $self->run_on($node, 'hearth apply');
+        push @rows, { node => $node, hostname => $before->{hostname}, ok => ($rc == 0 ? 1 : 0), out => $out, error => ($rc == 0 ? undef : errmsg($err || $out)) };
+    }
+    return @rows;
+}
+
 sub status ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet status <node>...)\n" unless @nodes;

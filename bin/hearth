@@ -110,6 +110,13 @@ them), over ssh as C<fleet.user> with C<sudo -n> on the node, in one table.
 Exit 1 if any node is not ok or unreachable; B<--json> returns every node's
 answer.
 
+=item B<fleet upgrade> [I<node>...]
+
+C<apt-get install hearthd> on every node in C<fleet.nodes>, one after the
+other, each node's version before and after and what its upgrade applied.
+Stops at the first node whose apt fails, so a broken upgrade does not roll
+across the fleet. B<fleet apply> runs C<hearth apply> on every node instead.
+
 =item B<fleet key>
 
 Makes the fleet key, F</etc/hearth/fleet/id_ed25519> (root only), and prints
