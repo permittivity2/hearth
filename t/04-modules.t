@@ -155,6 +155,8 @@ spew_atomic("$d/config.d/demo.yml", "features:\n  demo:\n    enabled: true\n");
 like $out, qr/"healthy" : (true|false)/, 'json doctor';
 ($rc, $out, $err) = run('logs', 'nosuch');
 is $rc, 2, 'logs of an unknown feature is a usage error';
+($rc, $out, $err) = run('logs', 'nosuch', '--lines', '3');
+unlike $err, qr/unknown option/, '--lines reaches the logs command (not rejected as a global leftover)'; like $err, qr/nosuch/, 'and the unknown feature is what fails';
 is_deeply [ Hearth::CLI::_logs_options('-n', '3', '-f', '--since', 'yesterday') ], [ '-n', '3', '-f', '--since', 'yesterday' ], 'logs options: separate values';
 is_deeply [ Hearth::CLI::_logs_options('-n5', '--since=1h') ], [ '-n', '5', '--since', '1h' ], 'logs options: joined values';
 is_deeply [ Hearth::CLI::_logs_options() ], [ '-n', '100' ], 'logs options: default 100 lines';

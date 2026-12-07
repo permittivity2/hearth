@@ -42,7 +42,7 @@ sub run ($class, @argv) {
     my $fn = $COMMANDS{$cmd};
     my $rc = eval {
         if ($fn) {
-            if (my ($bad) = grep { /^--?[^-]/ } @argv) { die "usage: unknown option '$bad'\n" }
+            if ($cmd ne 'logs' && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since)
             return $self->$fn(@argv);
         }
         return $self->run_module($cmd, @argv);
