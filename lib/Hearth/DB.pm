@@ -91,25 +91,25 @@ sub reconcile ($self) {
         die "no online postgresql cluster yet (pg_lsclusters: " . (@$c ? join('; ', map { "$_->{version}/$_->{cluster} $_->{status}" } @$c) : 'none') . ")\n";
     }
     my $pwf = password_file();
-    my $pw;
+    my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) }
     else {
         $pw = _random(32);
         write_secret($pwf, $pw) unless $self->dry_run;
         push @changed, "wrote $pwf";
+        $new_pw = 1;
     }
+    my ($have_role, $have_db) = $self->_exists($online->{port});
     # role + database on the local cluster, as the postgres superuser; the
     # password travels on psql's stdin, never on a command line
-    my $sql = <<"SQL";
-DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hearth') THEN CREATE ROLE hearth LOGIN; END IF; END \$\$;
-ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';
-SELECT 'CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C.UTF-8'' LC_CTYPE ''C.UTF-8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth')\\gexec
-SQL
-    unless ($self->dry_run) {
-        my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $online->{port}, '-d', 'postgres', '-f', '-', { stdin => $sql });
-        die "creating the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
-    }
-    push @changed, 'role and database hearth present';
+    my @sql;
+    push @sql, "CREATE ROLE hearth LOGIN;" unless $have_role;
+    push @sql, "ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';" if !$have_role || $new_pw;
+    push @sql, "CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';" unless $have_db;
+    $self->_superuser_sql($online->{port}, join("\n", @sql) . "\n") if @sql && !$self->dry_run;
+    push @changed, 'created role hearth' unless $have_role;
+    push @changed, 'set the role password' if $have_role && $new_pw;
+    push @changed, 'created database hearth' unless $have_db;
     my $db = $self->db_cfg;
     my %want = (host => '127.0.0.1', port => $online->{port} + 0, name => 'hearth', user => 'hearth', password_file => $pwf);
     if (!$db || grep { ($db->{$_} // '') ne $want{$_} } keys %want) {
@@ -119,13 +119,34 @@ SQL
         push @changed, 'database: block written (config.d/database.yml)';
     }
     unless ($self->dry_run) {
-        my $dbh = $self->connect;
+        my $dbh = eval { $self->connect };
+        if (!$dbh && $have_role && !$new_pw) {           # the stored password no longer fits the role: make it fit
+            $self->_superuser_sql($online->{port}, "ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';\n");
+            push @changed, 'reset the role password from ' . $pwf;
+            $dbh = $self->connect;
+        }
+        die $@ unless $dbh;
         my $schema = Hearth::DB::Schema->new(dbh => $dbh);
         $schema->ensure;
         my $applied = $schema->apply_all;
         push @changed, map { "migrated $_ to " . sprintf('%03d', $applied->{$_}[-1]{version}) } sort keys %$applied;
     }
     return @changed;
+}
+
+# (role exists?, database exists?) on the local cluster
+sub _exists ($self, $port) {
+    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c',
+        "SELECT (SELECT count(*) FROM pg_roles WHERE rolname = 'hearth'), (SELECT count(*) FROM pg_database WHERE datname = 'hearth')");
+    die "asking postgres about the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    my ($r, $d) = split /\|/, ($out =~ s/\s+//gr);
+    return (($r // 0) + 0, ($d // 0) + 0);
+}
+
+sub _superuser_sql ($self, $port, $sql) {
+    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => $sql });
+    die "creating the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    return 1;
 }
 
 sub _random ($n) {

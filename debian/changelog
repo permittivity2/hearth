@@ -1,3 +1,14 @@
+hearthd (0.3.3) unstable; urgency=medium
+
+  [db]
+  * Reconcile asks postgres what exists and reports only what it changed
+    ("created role hearth", "created database hearth"); a steady-state
+    `hearth apply` is quiet again ("nothing to change"). A stored password
+    that no longer fits the role is reset from the secret file and reported.
+  * No NOTICE chatter: hearth's connections set client_min_messages=warning.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 22:48:57 -0600
+
 hearthd (0.3.2) unstable; urgency=medium
 
   [db]

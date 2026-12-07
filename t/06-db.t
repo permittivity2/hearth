@@ -90,11 +90,18 @@ unlink "$d/schema/demo/002_dup.sql";
 # ---- the module: clusters, status_text, check, reconcile
 my @cmds;
 my %pg = (lsclusters => "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n");
+my %have = (role => 0, db => 0);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
-    return (0, '', '') if $cmd[0] eq 'runuser';
+    if ($cmd[0] eq 'runuser') {
+        my $q = $cmd[-1] // '';
+        return (0, "$have{role}|$have{db}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
+        $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE/;
+        $have{db}   = 1 if ($opt->{stdin} // '') =~ /CREATE DATABASE/;
+        return (0, '', '');
+    }
     return (127, '', 'not found');
 };
 my $fake = FakeDBH->new;
@@ -108,23 +115,23 @@ like join("\n", @{ $mod->check->{notes} }), qr/no database: block yet/, 'note be
 unlink "$d/secrets/db.password";
 my @ch = $mod->reconcile;
 like "@ch", qr/wrote .*db\.password/, 'password written';
-like "@ch", qr/role and database hearth present/, 'role step reported';
+like "@ch", qr/created role hearth/, 'role creation reported'; like "@ch", qr/created database hearth/, 'database creation reported';
 like "@ch", qr/database: block written/, 'config written';
 like "@ch", qr/migrated demo to 002/, 'migrations applied on reconcile';
 is((stat "$d/secrets/db.password")[2] & 0777, 0600, 'password file 0600');
 my $pw = slurp("$d/secrets/db.password") =~ s/\s+$//r;
 like $pw, qr/^[A-Za-z0-9]{32}$/, 'random password shape';
-my ($psql) = grep { $_->{argv}[0] eq 'runuser' } @cmds;
+my ($psql) = grep { $_->{argv}[0] eq 'runuser' && defined $_->{stdin} } @cmds;   # the SQL run, not the existence query
 ok $psql, 'psql run as postgres';
 is_deeply [ @{ $psql->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser';
 unlike "@{ $psql->{argv} }", qr/\Q$pw\E/, 'password NOT on the command line';
 like $psql->{stdin}, qr/ALTER ROLE hearth WITH LOGIN PASSWORD '\Q$pw\E'/, 'password on stdin';
-like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C\.UTF-8''/, 'database created from template0 as UTF-8 whatever the cluster default';
+like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8'/, 'database created from template0 as UTF-8 whatever the cluster default';
 ok -f "$d/config.d/database.yml", 'database drop-in written';
 is_deeply $cfg->load->{database}, { host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'database block in the effective config';
 is_deeply $mod->check->{problems}, [], 'no problems after provisioning' or diag explain $mod->check;
 my @again = $mod->reconcile;
-unlike "@again", qr/wrote|block written|migrated/, 'second reconcile changes nothing new' or diag explain \@again;
+is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain \@again;
 my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner);
 is_deeply [ $pm->reconcile ], [], 'patroni: nothing provisioned';
 is $pm->status_text, 'patroni-managed', 'patroni status text';

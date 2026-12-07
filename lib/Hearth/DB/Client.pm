@@ -56,6 +56,7 @@ sub connect ($class, $cfg, %o) {
         DBI->connect(dsn($s), $s->{user}, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1, pg_enable_utf8 => 1, %{ $o{attr} // {} } });
     };
     die "cannot connect to the database $s->{name} on $s->{host}:$s->{port} as $s->{user}: " . _clean($@ || $DBI::errstr // 'unknown error') . "\n" unless $dbh;
+    $dbh->do('SET client_min_messages TO warning');     # no NOTICE chatter from IF NOT EXISTS and friends
     return $dbh;
 }
 
