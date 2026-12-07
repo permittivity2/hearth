@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth monitor -- check this node (or the fleet) and mail when the problems change
+Documentation=man:hearth(8)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth monitor run
+SuccessExitStatus=1

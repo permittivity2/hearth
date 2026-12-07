@@ -1,0 +1,39 @@
+# monitor -- doctor on a timer, a mail when something changes
+
+`hearth enable monitor` runs **`hearth doctor` every 15 minutes** (`hearth-monitor.timer`) and
+sends **one mail when the set of problems changes**: something broke, something more broke, or
+everything recovered ("all clear"). No change, no mail -- and the first run after enabling only records
+what it sees. Every run is a line in the journal (`hearth logs monitor`) and the current picture is in
+`/var/lib/hearth/monitor.yml`.
+
+```yaml
+features:
+  monitor:
+    enabled: true
+    mail_to: you@example.com        # default hostmaster@<base_domain>
+    mail_from: hearth@example.com   # default hearth@<base_domain>
+    interval: 15min                 # a systemd time span: 5min, 1h, 300s
+    fleet: true                     # watch every node in fleet.nodes (default true when it is set)
+```
+
+## What it watches
+- **This node** (default): everything `hearth doctor` checks -- hearth.target, the last apply, every
+  enabled feature's units and module checks (mail queue, backup age, certificate expiry, ...), RAM
+  against the declared footprints, disk.
+- **The fleet**, when `fleet.nodes` is set in the config: `hearth fleet doctor` asks every node over ssh
+  (this one included) and an unreachable node is a problem too. Run the monitor on one node per fleet
+  (two would mail twice).
+
+## How the mail goes out
+Through the local `/usr/sbin/sendmail` -- the mail feature's Postfix when it is enabled here, or any
+other sendmail you install. Without one the alert still goes to the journal and
+`hearth monitor status` says so. `hearth monitor test` sends a test mail. The envelope sender is
+`mail_from`; the Subject is `[hearth] N problems on <host>` (or `across N nodes`) and `[hearth] all clear`.
+
+## Verbs
+```
+hearth monitor run              check now and mail if the problems changed (what the timer runs)
+hearth monitor status [--json]  the last check, the open problems and since when, the last alert
+hearth monitor test             send a test mail to mail_to
+```
+`hearth status` shows the same in one line (`2 problems since 2026-12-07 03:10 (checked 3 min ago)`).

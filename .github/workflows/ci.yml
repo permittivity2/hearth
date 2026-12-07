@@ -115,6 +115,14 @@ jobs:
           sudo hearth cert renew | grep "the certificate is current" >/dev/null
           hearth status
           sudo hearth doctor
+          # monitor: doctor on a timer; the first run records, a test mail goes through postfix to the local account
+          sudo hearth enable monitor
+          sudo hearth monitor run | grep "first run: recorded" >/dev/null
+          sudo hearth monitor run | grep "unchanged" >/dev/null
+          echo "mon-password" | sudo hearth account add hostmaster@example.com --name Hostmaster >/dev/null
+          sudo hearth monitor test | grep "sent a test mail" >/dev/null
+          sudo hearth monitor status
+          hearth status
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

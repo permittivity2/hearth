@@ -291,6 +291,20 @@ and Dovecot are reloaded.
 
 Full reference: F</usr/share/doc/hearthd/certificates.md>.
 
+=head2 monitor
+
+C<hearth doctor> every 15 minutes (hearth-monitor.timer) -- this node, or every
+node in C<fleet.nodes> through C<hearth fleet doctor> -- and one mail through
+the local sendmail when the set of problems changes: broke, changed, or all
+clear again. The first run only records. Options: mail_to, mail_from, interval,
+fleet.
+
+  hearth monitor run
+  hearth monitor status [--json]
+  hearth monitor test
+
+Full reference: F</usr/share/doc/hearthd/monitor.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.

@@ -1,0 +1,8 @@
+name: monitor
+summary: hearth doctor on a timer -- this node, or every node in fleet.nodes -- and a mail when the problems change
+module: Hearth::Monitor
+packages: []
+units: [hearth-monitor.timer]
+footprint:
+  ram_mb: 8
+  disk_mb: 1

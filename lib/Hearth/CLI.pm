@@ -302,6 +302,18 @@ sub _logs_options (@rest) {
 # everything hearth can check about this machine, in one place; exit 1 if anything is wrong
 sub cmd_doctor ($self, @rest) {
     die "usage: hearth doctor\n" if @rest;
+    my $d = $self->doctor_data;
+    my ($ok, $bad, $note) = @$d{qw(ok problems notes)};
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode($d); return @$bad ? 1 : 0 }
+    $self->say(map { "  ok   $_" } @$ok);
+    $self->say(map { "  BAD  $_" } @$bad);
+    $self->say(map { "  note $_" } @$note);
+    $self->say(@$bad ? scalar(@$bad) . ' problem' . (@$bad == 1 ? '' : 's') : 'healthy');
+    return @$bad ? 1 : 0;
+}
+
+# what `hearth doctor` knows, as data (the monitor feature and --json use it)
+sub doctor_data ($self) {
     my $cfg = $self->config->load;
     my (@ok, @bad, @note);
     my $sd = $self->systemd;
@@ -321,12 +333,7 @@ sub cmd_doctor ($self, @rest) {
     push @{ (defined $mem && $fp->{ram_mb} > $mem) ? \@bad : \@ok }, sprintf('RAM: %d MB declared by the enabled features, %s MB on this machine', $fp->{ram_mb}, $mem // '?');
     my $disk = $self->node->disk_avail_mb;
     push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
-    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode({ hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) }); return @bad ? 1 : 0 }
-    $self->say(map { "  ok   $_" } @ok);
-    $self->say(map { "  BAD  $_" } @bad);
-    $self->say(map { "  note $_" } @note);
-    $self->say(@bad ? scalar(@bad) . ' problem' . (@bad == 1 ? '' : 's') : 'healthy');
-    return @bad ? 1 : 0;
+    return { hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) };
 }
 
 sub cmd_features ($self, @rest) {

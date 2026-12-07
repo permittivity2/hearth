@@ -78,6 +78,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   mailboxes to a local or SSH repository, with a keep policy and a status check (`docs/backup.md`).
 - **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix,
   provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
+- **Monitor:** `hearth enable monitor` runs `hearth doctor` (or `hearth fleet doctor`) every 15 minutes and mails
+  you once when the problems change -- broke, changed, or all clear again (`docs/monitor.md`).
 - **Certificates:** `hearth enable certificates` issues one certificate for every name the node serves -- from a
   Hearth CA made on the node (install it on your devices: `hearth cert ca`) or from Let's Encrypt through the dns
   feature's DNS-01 answers; every site gets :443 and mail serves it too; renewed by a timer (`docs/certificates.md`).

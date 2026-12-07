@@ -12,3 +12,5 @@ completions/hearth usr/share/bash-completion/completions
 systemd/hearth-certificates.service usr/lib/systemd/system
 systemd/hearth-certificates.timer usr/lib/systemd/system
 bin/hearth-certbot-hook usr/libexec/hearth
+systemd/hearth-monitor.service usr/lib/systemd/system
+systemd/hearth-monitor.timer usr/lib/systemd/system
