@@ -1,0 +1,277 @@
+package Hearth::Web;
+use v5.36;
+use parent 'Hearth::Module';
+use File::Path qw(make_path);
+use Hearth;
+use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
+
+# Feature module `web`: nginx, with its sites generated from the config and from
+# base_domain. Every file hearth writes is /etc/nginx/sites-available/hearth-<name>.conf
+# (linked from sites-enabled); anything else in there is yours and left alone.
+#
+#   features:
+#     web:
+#       enabled: true
+#       landing: true           # a landing site at <base_domain> and www.<base_domain> (default true)
+#       default_server: true    # the landing answers for unknown hosts too and replaces nginx's
+#                               # stock "default" site (default true)
+#       sites:
+#         wiki:                 # -> hearth-wiki.conf
+#           host: wiki          # a bare word is a name under base_domain; a dotted name is used as is
+#           root: /srv/wiki     # static files ...
+#         app:
+#           host: app.example.net
+#           proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
+#
+# Other feature modules can bring their own sites: a module method http_sites()
+# returning { name, host, root|proxy } entries (a login service, a web app).
+# Plain HTTP on :80 for now; TLS arrives with the certificates feature.
+
+sub nginx_dir ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '/etc/nginx' }
+sub www_dir   ($self) { return $self->{www_dir}   // $ENV{HEARTH_WWW_DIR}   // '/var/www/hearth' }
+sub runner    ($self) { return $self->{runner} // \&run_cmd }
+
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_dir www_dir runner) }
+
+sub verbs ($self) {
+    return (
+        { name => 'sites', summary => 'the sites hearth manages here and whether each is in place', code => 'cmd_sites' },
+        { name => 'render', args => '<name>', summary => 'print the nginx config hearth writes for a site', code => 'cmd_render' },
+        { name => 'test', summary => 'nginx -t', code => 'cmd_test', root => 1 },
+    );
+}
+
+# ---- the desired site set --------------------------------------------------------
+
+sub base_domain ($self) { return $self->config->load->{base_domain} }
+
+sub host_for ($self, $h) {
+    return $h =~ /\./ ? lc $h : lc($h) . '.' . $self->base_domain;
+}
+
+# [ { name, hosts => [...], kind => root|proxy, root|proxy, default => 0|1, source => config|landing|<module> } ]
+sub sites ($self) {
+    my $f = $self->fcfg;
+    my (@s, @problems);
+    my $landing = !exists $f->{landing} || bool($f->{landing});
+    my $default = !exists $f->{default_server} || bool($f->{default_server});
+    if ($landing) {
+        my $bd = $self->base_domain;
+        push @s, { name => 'landing', hosts => [ $bd, "www.$bd" ], kind => 'root', root => $self->www_dir . '/landing',
+                   default => ($default ? 1 : 0), source => 'landing' };
+    }
+    my $sites = $f->{sites};
+    if (defined $sites && ref $sites ne 'HASH') { push @problems, 'sites must be a mapping: name -> { host, root | proxy }' }
+    for my $name (sort keys %{ ref $sites eq 'HASH' ? $sites : {} }) {
+        my $c = $sites->{$name};
+        if ($name !~ /^[a-z][a-z0-9-]*$/) { push @problems, "site name '$name' must be lower-case letters, digits and dashes"; next }
+        if ($name eq 'landing') { push @problems, "site name 'landing' is hearth's own"; next }
+        if (ref $c ne 'HASH') { push @problems, "site $name must be a mapping { host, root | proxy }"; next }
+        my @hosts = map { $self->host_for($_) } (ref $c->{host} eq 'ARRAY' ? @{ $c->{host} } : defined $c->{host} ? ($c->{host}) : ($name));
+        push @problems, "site $name: '$_' is not a host name" for grep { !valid_hostname($_) } @hosts;
+        my $kind = defined $c->{proxy} ? 'proxy' : defined $c->{root} ? 'root' : undef;
+        if (!$kind) { push @problems, "site $name needs root: <directory> or proxy: http://host:port"; next }
+        if (defined $c->{proxy} && defined $c->{root}) { push @problems, "site $name: root and proxy are alternatives"; next }
+        if ($kind eq 'root' && $c->{root} !~ m{^/}) { push @problems, "site $name: root must be an absolute path"; next }
+        if ($kind eq 'proxy' && $c->{proxy} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: proxy must be a URL like http://127.0.0.1:3000"; next }
+        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy)$/ }
+        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config' };
+    }
+    # sites other enabled modules bring
+    if (my $cli = $self->cli) {
+        for my $n (grep { $_ ne 'web' } $cli->features->names) {
+            my $m = eval { $cli->features->get($n) } or next;
+            next unless $m->{module} && $cli->config->is_enabled($n);
+            my $mod = eval { $cli->module($n) } or next;
+            next unless $mod->can('http_sites');
+            for my $hs ($mod->http_sites) {
+                my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
+                my $kind = defined $hs->{proxy} ? 'proxy' : 'root';
+                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n };
+            }
+        }
+    }
+    my %seen;
+    for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
+    my %host;
+    for my $site (@s) { for (@{ $site->{hosts} }) { push @problems, "host $_ is claimed by both $host{$_} and $site->{name}" if $host{$_} && $host{$_} ne $site->{name}; $host{$_} //= $site->{name} } }
+    return (\@s, \@problems);
+}
+
+sub render ($self, $site) {
+    my $name = $site->{name};
+    my $server_name = join ' ', @{ $site->{hosts} };
+    my $default = $site->{default} ? ' default_server' : '';
+    my $body = $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
+    location / {
+        proxy_pass $site->{proxy};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+    }
+EOT
+    root $site->{root};
+    index index.html index.htm;
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+EOT
+    return <<"EOT";
+# Managed by hearth (web feature, hearthd $Hearth::VERSION) -- do not edit. Change features.web.sites.$name
+# in /etc/hearth/config.d/ and run \`hearth apply\`; \`hearth web render $name\` shows the result.
+server {
+    listen 80$default;
+    listen [::]:80$default;
+    server_name $server_name;
+    access_log /var/log/nginx/hearth-$name.access.log;
+    error_log  /var/log/nginx/hearth-$name.error.log;
+$body}
+EOT
+}
+
+sub landing_html ($self) {
+    my $bd = $self->base_domain;
+    return <<"EOT";
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$bd</title>
+<style>body{font:18px/1.5 system-ui,sans-serif;max-width:40em;margin:12vh auto;padding:0 1em;color:#222}h1{font-weight:600}small{color:#666}</style>
+</head><body>
+<h1>$bd</h1>
+<p>This machine is run by <strong>Hearth</strong>. Nothing is published here yet.</p>
+<p><small>Replace this page: edit index.html in the landing site's directory, or turn the landing site off with
+<code>features.web.landing: false</code>.</small></p>
+</body></html>
+EOT
+}
+
+# ---- reconcile ----------------------------------------------------------------------
+
+sub reconcile ($self) {
+    my ($sites, $problems) = $self->sites;
+    die join('; ', @$problems) . "\n" if @$problems;
+    my $dir = $self->nginx_dir;
+    my ($avail, $enabled) = ("$dir/sites-available", "$dir/sites-enabled");
+    die "nginx is not installed here ($avail missing)\n" unless -d $avail;
+    make_path($enabled) unless -d $enabled;
+    my (@changed, %backup, $touched);
+    # the landing site's files, once (your edits are kept)
+    for my $s (grep { $_->{source} eq 'landing' } @$sites) {
+        if (!-f "$s->{root}/index.html") {
+            unless ($self->dry_run) { make_path($s->{root}, { mode => 0755 }); spew_atomic("$s->{root}/index.html", $self->landing_html) }
+            push @changed, "wrote the landing page ($s->{root}/index.html)";
+        }
+    }
+    my %want = map { ("hearth-$_->{name}.conf" => $_) } @$sites;
+    for my $file (sort keys %want) {
+        my $text = $self->render($want{$file});
+        my $path = "$avail/$file";
+        my $old = -f $path ? slurp($path) : undef;
+        if (!defined $old || $old ne $text) {
+            $backup{$path} = $old;
+            spew_atomic($path, $text) unless $self->dry_run;
+            push @changed, (defined $old ? 'updated' : 'wrote') . " site $want{$file}{name} (" . join(', ', @{ $want{$file}{hosts} }) . ')';
+            $touched++;
+        }
+        my $link = "$enabled/$file";
+        if (!-l $link || (readlink($link) // '') ne $path) {
+            unless ($self->dry_run) { unlink $link; symlink $path, $link or die "cannot link $link: $!\n" }
+            push @changed, "enabled site $want{$file}{name}" if defined $old && $old eq $text;   # file was fine, link was missing
+            $touched++;
+        }
+    }
+    for my $d ($avail, $enabled) {
+        opendir my $dh, $d or next;
+        for my $f (sort grep { /^hearth-[a-z][a-z0-9-]*\.conf$/ && !$want{$_} } readdir $dh) {
+            $backup{"$d/$f"} = -l "$d/$f" ? undef : slurp("$d/$f");
+            unlink "$d/$f" unless $self->dry_run;
+            push @changed, "removed site " . ($f =~ s/^hearth-(.*)\.conf$/$1/r) if $d eq $avail;
+            $touched++;
+        }
+        closedir $dh;
+    }
+    if (my ($landing) = grep { $_->{default} } @$sites) {
+        if (-e "$enabled/default") {
+            unlink "$enabled/default" unless $self->dry_run;
+            push @changed, "disabled nginx's stock default site (the landing site answers for unknown hosts now)";
+            $touched++;
+        }
+    }
+    if ($touched && !$self->dry_run) {
+        my ($rc, $out, $err) = $self->runner->('nginx', '-t');
+        if ($rc != 0) {
+            for my $p (sort keys %backup) { defined $backup{$p} ? spew_atomic($p, $backup{$p}) : unlink $p }
+            die "nginx rejected the new configuration; the previous files were put back: " . errmsg($err || $out) . "\n";
+        }
+        my ($arc, $active) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
+        if ($arc == 0) {
+            my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
+            die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
+            push @changed, 'reloaded nginx';
+        }
+    }
+    return @changed;
+}
+
+sub check ($self) {
+    my ($sites, $problems) = eval { $self->sites };
+    return { problems => [ errmsg($@) ], notes => [] } if $@;
+    my @notes;
+    for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
+        push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
+    }
+    return { problems => $problems, notes => \@notes };
+}
+
+sub status_text ($self) {
+    my ($sites, $problems) = eval { $self->sites };
+    return 'sites: config error' if $@ || @$problems;
+    my $avail = $self->nginx_dir . '/sites-available';
+    my $missing = grep { !-f "$avail/hearth-$_->{name}.conf" } @$sites;
+    my $n = @$sites;
+    return sprintf('%d site%s%s', $n, $n == 1 ? '' : 's', $missing ? " ($missing not written yet: hearth apply)" : '');
+}
+
+# ---- verbs ---------------------------------------------------------------------------
+
+sub cmd_sites ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth web sites [--json]\n" if @args;
+    my ($sites, $problems) = $self->sites;
+    my $dir = $self->nginx_dir;
+    my @rows = map { {
+        %$_, file => "$dir/sites-available/hearth-$_->{name}.conf",
+        written => (-f "$dir/sites-available/hearth-$_->{name}.conf" ? 1 : 0), enabled => (-l "$dir/sites-enabled/hearth-$_->{name}.conf" ? 1 : 0),
+    } } @$sites;
+    if ($self->opt('json')) { $self->json({ sites => \@rows, problems => $problems }); return @$problems ? 1 : 0 }
+    $self->say(table([ 'SITE', 'HOSTS', 'SERVES', 'FROM', 'STATE' ],
+        map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), $_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{root}, $_->{source},
+                $_->{written} && $_->{enabled} ? 'in place' : $_->{written} ? 'written, not enabled' : 'not written (hearth apply)' ] } @rows)) if @rows;
+    $self->say('no sites') unless @rows;
+    $self->say_err("problem: $_") for @$problems;
+    return @$problems ? 1 : 0;
+}
+
+sub cmd_render ($self, @args) {
+    $self->getopts(\@args);
+    my $name = shift @args;
+    die "usage: hearth web render <name>\n" if !defined $name || @args;
+    my ($sites, $problems) = $self->sites;
+    my ($s) = grep { $_->{name} eq $name } @$sites;
+    die "web: no site named '$name' (hearth web sites)\n" unless $s;
+    print { $self->{cli}{out} } $self->render($s);
+    return 0;
+}
+
+sub cmd_test ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth web test\n" if @args;
+    my ($rc, $out, $err) = $self->runner->('nginx', '-t');
+    $self->say(errmsg($err || $out) || ($rc == 0 ? 'nginx: configuration ok' : 'nginx -t failed'));
+    return $rc == 0 ? 0 : 1;
+}
+
+1;

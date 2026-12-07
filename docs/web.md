@@ -1,0 +1,40 @@
+# web -- nginx with sites generated from base_domain
+
+`hearth enable web` installs nginx, gates `nginx.service` under `hearth.target`, and writes the
+sites you configure (plus a landing site) as `/etc/nginx/sites-available/hearth-<name>.conf`, linked
+from `sites-enabled`. Files hearth did not write are never touched. Every change is tested with
+`nginx -t` before nginx is reloaded; a rejected configuration is rolled back and reported.
+
+```yaml
+features:
+  web:
+    enabled: true
+    landing: true           # a landing page at <base_domain> and www.<base_domain> (default true)
+    default_server: true    # it answers for unknown hosts too and replaces nginx's stock "default"
+                            # site (default true)
+    sites:
+      wiki:                 # -> /etc/nginx/sites-available/hearth-wiki.conf
+        host: wiki          # a bare word is a name under base_domain (wiki.example.com);
+        root: /srv/wiki     # a dotted name is used as is. Static files ...
+      app:
+        host: app.example.net
+        proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
+```
+
+The landing page lives in `/var/www/hearth/landing/index.html`; hearth writes it once and keeps your
+edits. Other features bring their own sites when they are enabled (a module's `http_sites()`), and
+`hearth web sites` shows where each came from.
+
+Plain HTTP on port 80 for now. TLS, certificates and the HTTPS redirect arrive with the certificates
+feature; the site files will then grow a 443 server block.
+
+## Verbs
+
+```
+hearth web sites            every site hearth manages here: hosts, what it serves, source, state
+hearth web render <name>    the nginx config hearth writes for a site
+sudo hearth web test        nginx -t
+```
+
+`hearth apply` (and `hearth enable web`) writes the files; `hearth status` counts the sites and flags
+problems in the site configuration (an invalid host, a relative root, two sites claiming one host).

@@ -59,6 +59,14 @@ jobs:
           sudo hearth account deprovision admin@example.test --dry-run
           sudo hearth account deprovision admin@example.test --purge
           hearth status
+          # the web feature for real: nginx, the landing site, a proxy site from config
+          sudo hearth enable web
+          curl -fsS -H "Host: example.com" http://127.0.0.1/ | grep -q "<h1>example.com</h1>"
+          printf "features:\n  web:\n    enabled: true\n    sites:\n      app:\n        proxy: http://127.0.0.1:9\n" | sudo tee /etc/hearth/config.d/web.yml >/dev/null
+          sudo hearth apply
+          hearth web sites
+          sudo hearth web test
+          test -L /etc/nginx/sites-enabled/hearth-app.conf
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

@@ -1,9 +1,6 @@
-# Feature manifest: web -- the HTTP server (nginx) that serves sites and fronts
-# the suite's web apps. First proving feature of the skeleton: it installs stock
-# nginx with its default site; Hearth-generated vhosts (from base_domain) come
-# as the web feature is built out.
 name: web
-summary: HTTP server (nginx); serves sites and fronts the suite's web apps
+summary: HTTP server (nginx); serves the landing site and the suite's web apps from base_domain
+module: Hearth::Web
 packages: [nginx]
 units: [nginx.service]
 ports: [80, 443]
@@ -11,4 +8,4 @@ footprint:
   ram_mb: 64
   disk_mb: 60
 certified:
-  nginx: ['1.26', '1.28']
+  nginx: ['1.24', '1.26', '1.28']

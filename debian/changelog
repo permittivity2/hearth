@@ -1,3 +1,32 @@
+hearthd (0.5.0) unstable; urgency=medium
+
+  [web]
+  * The web feature grows a module: nginx sites generated from the config and
+    base_domain. features.web.sites.<name> with host (a bare word is a name
+    under base_domain, a dotted name is used as is) and root (static) or
+    proxy (a local service) -> /etc/nginx/sites-available/hearth-<name>.conf,
+    linked from sites-enabled; a landing site at base_domain + www (written
+    once, edits kept) that is the default server and replaces nginx's stock
+    "default" site unless default_server: false. Other modules bring sites
+    via http_sites(). Every change is nginx -t checked and rolled back if
+    rejected; nginx is reloaded only when something changed and it runs.
+    Verbs: web sites | render <name> | test. Status counts the sites and
+    flags configuration problems; a missing root is a note.
+  * nginx 1.24 added to the certified versions (Ubuntu 24.04, exercised in CI).
+
+  [identity]
+  * deprovision --purge says how many rows go and how many audit rows are
+    kept unlinked, instead of counting both as deletions.
+
+  [packaging]
+  * CI: the smoke test enables web, fetches the landing page, adds a proxy
+    site from config and applies it.
+
+  [docs]
+  * docs/web.md, hearth(8) web section, README.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:01:07 -0600
+
 hearthd (0.4.0) unstable; urgency=medium
 
   [identity]

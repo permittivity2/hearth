@@ -1,0 +1,164 @@
+# The web module: sites from config and base_domain, rendering, reconcile into
+# a temp nginx tree with a fake nginx -t / systemctl, rollback on a rejected
+# config, stale-site removal, the stock default site, modules bringing sites.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Web;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state nginx nginx/sites-available nginx/sites-enabled www);
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+spew_atomic("$d/features/web.yml", slurp("$root/features/web.yml"));
+spew_atomic("$d/features/shop.yml", "name: shop\nsummary: s\nmodule: Hearth::Module::Shop\n");
+spew_atomic("$d/nginx/sites-available/default", "server { listen 80 default_server; }\n");
+symlink "$d/nginx/sites-available/default", "$d/nginx/sites-enabled/default";
+spew_atomic("$d/nginx/sites-available/mine.conf", "server { listen 8080; }\n");   # the user's own file: never touched
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+
+{
+    package Hearth::Module::Shop;
+    use parent 'Hearth::Module';
+    sub http_sites ($self) { return ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000' }) }
+}
+$INC{'Hearth/Module/Shop.pm'} = 1;
+
+my (@cmds, $nginx_rc, $active);
+($nginx_rc, $active) = (0, 1);
+my $runner = sub (@cmd) {
+    pop @cmd if ref $cmd[-1];
+    push @cmds, join ' ', @cmd;
+    return ($nginx_rc, '', $nginx_rc ? 'nginx: [emerg] unexpected "}" in /etc/nginx/sites-enabled/hearth-bad.conf:3' : 'nginx: configuration file /etc/nginx/nginx.conf test is successful') if "@cmd" eq 'nginx -t';
+    return ($active ? 0 : 3, $active ? "active\n" : "inactive\n", '') if "@cmd" =~ /is-active/;
+    return (0, '', '');
+};
+require Hearth::CLI;
+{
+    no warnings 'redefine';
+    my $orig = \&Hearth::CLI::module;
+    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); $m->{runner} = $runner if $m->isa('Hearth::Web'); $m };
+}
+sub cli ($cfg) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI'; $c }
+sub web (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Web->new(cli => cli($cfg), name => 'web', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner) }
+
+# ---- the site set
+my ($sites, $problems) = web()->sites;
+is_deeply $problems, [], 'no problems by default';
+is scalar @$sites, 1, 'landing only';
+is_deeply $sites->[0]{hosts}, [ 'home.test', 'www.home.test' ], 'landing hosts from base_domain';
+ok $sites->[0]{default}, 'landing is the default server';
+($sites, $problems) = web(landing => 0)->sites;
+is scalar @$sites, 0, 'landing can be turned off';
+($sites, $problems) = web(default_server => 0)->sites;
+ok !$sites->[0]{default}, 'default_server can be turned off';
+($sites, $problems) = web(sites => { wiki => { host => 'wiki', root => '/srv/wiki' }, app => { host => 'app.example.net', proxy => 'http://127.0.0.1:3000' }, bare => { root => '/srv/bare' } })->sites;
+is_deeply $problems, [], 'valid sites';
+is_deeply [ map { $_->{name} } @$sites ], [qw(landing app bare wiki)], 'sorted after the landing';
+is_deeply [ map { @{ $_->{hosts} } } @$sites[1 .. 3] ], [ 'app.example.net', 'bare.home.test', 'wiki.home.test' ], 'bare words become names under base_domain; dotted names stay';
+($sites, $problems) = web(sites => { 'Bad Name' => {}, landing => { root => '/x' }, nothing => { host => 'n' }, both => { root => '/a', proxy => 'http://x:1' }, rel => { root => 'srv' }, badproxy => { proxy => 'ftp://x' }, extra => { root => '/a', colour => 'red' }, dup => { host => 'www', root => '/w' } })->sites;
+like "@$problems", qr/'Bad Name' must be lower-case/, 'bad name';
+like "@$problems", qr/'landing' is hearth's own/, 'landing reserved';
+like "@$problems", qr/site nothing needs root/, 'root or proxy required';
+like "@$problems", qr/site both: root and proxy are alternatives/, 'not both';
+like "@$problems", qr/site rel: root must be an absolute path/, 'absolute root';
+like "@$problems", qr/site badproxy: proxy must be a URL/, 'proxy url';
+like "@$problems", qr/site extra: unknown key 'colour'/, 'unknown key';
+like "@$problems", qr/host www\.home\.test is claimed by both landing and dup/, 'host clash';
+
+# ---- rendering
+my $w = web(sites => { wiki => { root => '/srv/wiki' }, app => { proxy => 'http://127.0.0.1:3000' } });
+($sites) = $w->sites;
+my %by = map { $_->{name} => $_ } @$sites;
+my $t = $w->render($by{landing});
+like $t, qr/^# Managed by hearth \(web feature, hearthd \d/m, 'managed header';
+like $t, qr/listen 80 default_server;\n\s+listen \[::\]:80 default_server;\n\s+server_name home\.test www\.home\.test;/, 'landing server block';
+like $t, qr{root \Q$d\E/www/landing;}, 'landing root';
+$t = $w->render($by{app});
+like $t, qr/listen 80;\n\s+listen \[::\]:80;\n\s+server_name app\.home\.test;/, 'proxy site has no default_server';
+like $t, qr/proxy_pass http:\/\/127\.0\.0\.1:3000;/, 'proxy_pass'; like $t, qr/proxy_set_header X-Forwarded-Proto \$scheme;/, 'forwarded headers';
+$t = $w->render($by{wiki});
+like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ \{\n\s+try_files \$uri \$uri\/ =404;/, 'static site';
+
+# ---- reconcile into the temp tree
+@cmds = ();
+my @ch = $w->reconcile;
+like "@ch", qr/wrote the landing page/, 'landing page written';
+ok -f "$d/www/landing/index.html", 'index.html exists'; like slurp("$d/www/landing/index.html"), qr/<h1>home\.test<\/h1>/, 'landing names the base_domain';
+like "@ch", qr/wrote site landing \(home\.test, www\.home\.test\)/, 'landing site written';
+like "@ch", qr/wrote site app \(app\.home\.test\)/, 'app written'; like "@ch", qr/wrote site wiki/, 'wiki written';
+like "@ch", qr/disabled nginx's stock default site/, 'stock default removed';
+ok !-e "$d/nginx/sites-enabled/default", 'default link gone'; ok -f "$d/nginx/sites-available/default", 'default file kept';
+ok -f "$d/nginx/sites-available/mine.conf", 'the user\'s own file untouched';
+for (qw(landing app wiki)) { ok -f "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf written"; is readlink("$d/nginx/sites-enabled/hearth-$_.conf"), "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf enabled" }
+like "@ch", qr/reloaded nginx/, 'reloaded';
+is_deeply [ grep { /nginx -t|reload/ } @cmds ], [ 'nginx -t', 'systemctl --no-ask-password reload -- nginx.service' ], 'tested, then reloaded';
+@cmds = ();
+is_deeply [ $w->reconcile ], [], 'second reconcile: nothing' or diag explain [ $w->reconcile ];
+is_deeply \@cmds, [], 'no nginx -t or reload when nothing changed';
+# user edits the landing page: kept
+spew_atomic("$d/www/landing/index.html", "<h1>mine</h1>\n");
+$w->reconcile;
+is slurp("$d/www/landing/index.html"), "<h1>mine</h1>\n", 'edited landing page kept';
+# a site disappears from the config: its files go
+my $w2 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+@cmds = ();
+@ch = $w2->reconcile;
+like "@ch", qr/removed site wiki/, 'stale site removed'; ok !-e "$d/nginx/sites-available/hearth-wiki.conf" && !-e "$d/nginx/sites-enabled/hearth-wiki.conf", 'wiki files gone';
+like "@ch", qr/reloaded nginx/, 'reloaded after removal';
+# a change nginx rejects: rollback
+my $before = slurp("$d/nginx/sites-available/hearth-app.conf");
+my $w3 = web(sites => { app => { proxy => 'http://127.0.0.1:3001' }, bad => { root => '/srv/bad' } });
+$nginx_rc = 1;
+like exception(sub { $w3->reconcile }), qr/nginx rejected the new configuration; the previous files were put back: nginx: \[emerg\]/, 'rejected config reported';
+is slurp("$d/nginx/sites-available/hearth-app.conf"), $before, 'app config rolled back';
+ok !-e "$d/nginx/sites-available/hearth-bad.conf", 'new bad site removed again';
+$nginx_rc = 0;
+# nginx not running: write, test, no reload
+$active = 0; @cmds = ();
+@ch = $w3->reconcile;
+unlike "@ch", qr/reloaded/, 'no reload when nginx is down'; ok((grep { /nginx -t/ } @cmds), 'still tested');
+$active = 1;
+# dry run writes nothing
+my $w4 = web(sites => { app => { proxy => 'http://127.0.0.1:3001' }, bad => { root => '/srv/bad' }, extra => { root => '/srv/extra' } });
+$w4->{cli}{opt}{'dry-run'} = 1;
+@ch = $w4->reconcile;
+like "@ch", qr/wrote site extra/, 'dry run reports'; ok !-e "$d/nginx/sites-available/hearth-extra.conf", 'dry run writes nothing';
+
+# ---- modules bringing sites, status, check, verbs through the CLI
+spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: /srv/wiki\n");
+spew_atomic("$d/config.d/shop.yml", "features:\n  shop:\n    enabled: true\n");
+sub run (@argv) {
+    my ($out, $err) = ('', '');
+    open my $o, '>', \$out; open my $e, '>', \$err;
+    my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) }
+    close $o; close $e;
+    return ($rc, $out, $err);
+}
+my ($rc, $out, $err) = run('web', 'sites');
+is $rc, 0, 'sites ok' or diag $err;
+like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\S+\/www\/landing\s+landing\s+in place/m, 'landing row';
+like $out, qr/^shop\s+shop\.home\.test\s+proxy http:\/\/127\.0\.0\.1:4000\s+shop\s+not written/m, 'a module\'s site appears with its source';
+like $out, qr/^wiki\s+wiki\.home\.test\s+\/srv\/wiki\s+config\s+not written/m, 'config site row';
+($rc, $out, $err) = run('web', 'render', 'shop');
+like $out, qr/server_name shop\.home\.test;/, 'render a module site';
+($rc, $out, $err) = run('web', 'render', 'nope');
+is $rc, 1, 'unknown site'; like $err, qr/no site named 'nope'/, 'says so';
+($rc, $out, $err) = run('status');
+like $out, qr/^web\s+-\s+nginx\.service not installed/m, 'web not enabled in this config? it is enabled...' if 0;
+like $out, qr/^web\s+enabled\s+nginx\.service not installed\s+3 sites \(2 not written yet: hearth apply\)/m, 'status text counts sites' or diag $out;
+like $out, qr/warning: web: site wiki: root \/srv\/wiki does not exist yet/, 'missing root noted';
+spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: relative\n");
+($rc, $out, $err) = run('status');
+is $rc, 1, 'a config problem fails status'; like $out, qr/site wiki: root must be an absolute path/, 'problem shown';
+($rc, $out, $err) = run('web', 'sites');
+is $rc, 1, 'sites exits 1 on problems'; like $err, qr/problem: site wiki/, 'problem printed';
+
+sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+done_testing;

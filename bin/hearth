@@ -169,6 +169,22 @@ to an account references identity.accounts ON DELETE CASCADE (an audit log may
 SET NULL). B<check-schema> verifies that live. Full reference:
 F</usr/share/doc/hearthd/identity.md>.
 
+=head2 web
+
+nginx with its sites generated from the config and B<base_domain>:
+C<features.web.sites.E<lt>nameE<gt>> with C<host> (a bare word means a name
+under base_domain), and C<root> (static files) or C<proxy> (a local service).
+A landing site answers at base_domain and for unknown hosts unless turned off.
+Files are F</etc/nginx/sites-available/hearth-E<lt>nameE<gt>.conf>; others
+are never touched; every change is tested with C<nginx -t> and rolled back if
+rejected. Plain HTTP for now.
+
+  hearth web sites
+  hearth web render <name>
+  hearth web test
+
+Full reference: F</usr/share/doc/hearthd/web.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.

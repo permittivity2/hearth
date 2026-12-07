@@ -60,6 +60,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Identity:** `hearth enable identity` applies the accounts/roles/sessions schema; `hearth account add|show|
   disable|deprovision ...` manage accounts. Deprovisioning is one cascading delete by schema rule, checked in CI
   and live (`docs/identity.md`).
+- **Web sites from `base_domain`:** the `web` feature writes nginx sites from the config (static roots or
+  reverse proxies, `wiki` meaning `wiki.<base_domain>`), a landing page, and the sites other features bring;
+  changes are `nginx -t`-checked and rolled back if rejected (`docs/web.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

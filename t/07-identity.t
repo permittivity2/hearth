@@ -146,7 +146,7 @@ unlike $out, qr/bob/, 'deprovisioned hidden by default';
 ($rc, $out, $err) = run('account', 'list', '--all');
 like $out, qr/^bob\@example\.test\s+deleted/m, 'shown with --all';
 ($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'bob@example.test', '--purge');
-like $out, qr/^would purge bob\@example\.test: delete the account and every row it owns \(4 rows\)/, 'purge dry-run counts the walk';
+like $out, qr/^would purge bob\@example\.test: delete the account and the 2 rows it owns \(2 audit rows kept, unlinked\)/, 'purge dry-run counts the walk';
 ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';

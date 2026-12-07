@@ -162,8 +162,10 @@ sub cmd_deprovision ($self, @args) {
     die "usage: hearth account deprovision <email> [--purge] [--dry-run]\n" if !defined $email || @args;
     my $a = $self->_find($email);
     my $owned = $self->store->owned_rows($a->{account_id});
-    my $total = 0; $total += $_->{rows} for @$owned;
-    my $what = $o->{purge} ? "purge $email: delete the account and every row it owns ($total row" . ($total == 1 ? '' : 's') . ')'
+    my ($del, $kept) = (0, 0);
+    for (@$owned) { $_->{on_delete} eq 'SET NULL' ? ($kept += $_->{rows}) : ($del += $_->{rows}) }
+    my $what = $o->{purge} ? "purge $email: delete the account and the $del row" . ($del == 1 ? '' : 's') . " it owns"
+                             . ($kept ? " ($kept audit row" . ($kept == 1 ? '' : 's') . ' kept, unlinked)' : '')
                            : "deprovision $email: status deleted, sessions and credentials removed (--purge deletes the rest)";
     $self->say(($self->dry_run ? 'would ' : 'will ') . $what, map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned);
     return 0 if $self->dry_run;
