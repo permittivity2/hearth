@@ -1,0 +1,39 @@
+# bash completion for hearth -- commands, features and each feature's verbs.
+# Installed as /usr/share/bash-completion/completions/hearth.
+_hearth() {
+    local cur prev words cword
+    _init_completion 2>/dev/null || { COMPREPLY=(); cur=${COMP_WORDS[COMP_CWORD]}; prev=${COMP_WORDS[COMP_CWORD-1]}; words=("${COMP_WORDS[@]}"); cword=$COMP_CWORD; }
+    local commands="status features enable disable start stop restart apply config logs doctor version help"
+    local features
+    features=$(ls /usr/share/hearth/features/ 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')
+    local options="--force --no-install --boot --dry-run --json --verbose --quiet --help --version"
+    if [[ $cur == -* ]]; then
+        COMPREPLY=($(compgen -W "$options" -- "$cur")); return
+    fi
+    # the first word: a command or a feature with verbs
+    local first=""
+    local i
+    for ((i = 1; i < cword; i++)); do
+        [[ ${words[i]} == -* ]] && continue
+        first=${words[i]}; break
+    done
+    if [[ -z $first ]]; then
+        local with_verbs
+        with_verbs=$(grep -ls '^module:' /usr/share/hearth/features/*.yml 2>/dev/null | xargs -r -n1 basename 2>/dev/null | sed 's/\.yml$//' | tr '\n' ' ')
+        local aliases
+        aliases=$(grep -hs '^command:' /usr/share/hearth/features/*.yml 2>/dev/null | awk '{print $2}' | tr '\n' ' ')
+        COMPREPLY=($(compgen -W "$commands $with_verbs $aliases" -- "$cur")); return
+    fi
+    case $first in
+        enable|disable|start|stop|restart|status|logs)
+            COMPREPLY=($(compgen -W "$features" -- "$cur")); return ;;
+        features|apply|config|doctor|version|help) return ;;
+    esac
+    # a feature's verbs: ask hearth itself
+    if [[ $((cword - i)) -eq 1 ]]; then
+        local verbs
+        verbs=$(hearth "$first" help 2>/dev/null | awk 'NR > 2 && /^  [a-z]/ {print $1}' | sort -u | tr '\n' ' ')
+        COMPREPLY=($(compgen -W "$verbs help" -- "$cur"))
+    fi
+}
+complete -F _hearth hearth

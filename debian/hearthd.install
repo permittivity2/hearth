@@ -8,3 +8,4 @@ systemd/hearth-identity-purge.service usr/lib/systemd/system
 systemd/hearth-identity-purge.timer usr/lib/systemd/system
 systemd/hearth-backup.service usr/lib/systemd/system
 systemd/hearth-backup.timer usr/lib/systemd/system
+completions/hearth usr/share/bash-completion/completions

@@ -1,3 +1,21 @@
+hearthd (0.12.0) unstable; urgency=medium
+
+  [cli]
+  * hearth logs [<feature>] [-f] [-n N] [--since=<when>]: the journal of a
+    feature's units (including a module's), or of everything Hearth runs.
+  * hearth doctor: every check in one place (target, last apply, each
+    feature's units and module checks, RAM footprints, disk); exit 1 if
+    anything is wrong; --json.
+  * Bash completion for commands, features and each feature's verbs
+    (/usr/share/bash-completion/completions/hearth).
+
+  [core]
+  * write_secret no longer resets the secrets directory to 0700 when it
+    already exists (the login feature opens it to the hearth group; every
+    secret written during an upgrade undid that).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:28:05 -0600
+
 hearthd (0.11.1) unstable; urgency=medium
 
   [webmail]

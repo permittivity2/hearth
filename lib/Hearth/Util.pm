@@ -104,8 +104,10 @@ sub read_secret ($path) {
 # Owner-only: the directory 0700, the file 0600.
 sub write_secret ($path, $content) {
     my $dir = dirname($path);
-    make_path($dir, { mode => 0700 }) unless -d $dir;
-    chmod 0700, $dir;
+    unless (-d $dir) {                  # a new directory is owner-only; an existing one keeps its mode
+        make_path($dir, { mode => 0700 });   # (a daemon feature may have opened it to the hearth group)
+        chmod 0700, $dir;
+    }
     spew_atomic($path, "$content\n", 0600);
     return $path;
 }

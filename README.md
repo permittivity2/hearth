@@ -23,6 +23,7 @@ Then enable what you want on that machine:
 hearth features             # what this version knows, with RAM/disk footprints
 sudo hearth enable web      # installs nginx, ties it to hearth.target, starts it
 hearth status               # what's enabled here and whether it's running (exit 1 if not)
+hearth doctor               # every check in one place; hearth logs mail -f follows a feature's journal
 sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
 ```
 

@@ -19,6 +19,7 @@ my %COMMANDS = (
     start    => \&cmd_start,    stop     => \&cmd_stop,    restart => \&cmd_restart,
     status   => \&cmd_status,   apply    => \&cmd_apply,
     features => \&cmd_features, config   => \&cmd_config,
+    logs     => \&cmd_logs,     doctor   => \&cmd_doctor,
     version  => \&cmd_version,  help     => \&cmd_help,
 );
 
@@ -233,6 +234,68 @@ sub cmd_status ($self, $name = undef, @rest) {
     return $bad ? 1 : 0;
 }
 
+# journalctl for a feature's units (and its module's units), or for all of Hearth
+sub cmd_logs ($self, $name = undef, @rest) {
+    my @jopt;
+    for my $a (@rest) {
+        if ($a =~ /^(-f|--follow)$/) { push @jopt, '-f' }
+        elsif ($a =~ /^(?:-n|--lines)=?(\d*)$/) { push @jopt, '-n', ($1 || 100) }
+        elsif ($a =~ /^--since=(.+)$/) { push @jopt, '--since', $1 }
+        else { die "usage: hearth logs [<feature>] [-f] [-n N] [--since=<when>]\n" }
+    }
+    push @jopt, '-n', '100' unless grep { $_ eq '-n' } @jopt;
+    my @units;
+    if (defined $name) {
+        $self->feature_arg('logs', $name);
+        (my $u) = $self->features->units_for($name, $self->config->feature($name), $self->module_if_any($name));
+        @units = @$u;
+        push @units, Hearth::Systemd::APPLY if !@units;
+    }
+    else {
+        my $cfg = $self->config->load;
+        for my $n ($self->features->names) {
+            next unless $self->config->is_enabled($n);
+            (my $u) = $self->features->units_for($n, $cfg->{features}{$n} // {}, $self->module_if_any($n));
+            push @units, @$u;
+        }
+        push @units, Hearth::Systemd::APPLY;
+    }
+    die(($name // 'hearth') . " has no units to show logs for\n") unless @units;
+    my @cmd = ('journalctl', '--no-pager', (map { ('-u', $_) } @units), @jopt);
+    $self->say_err('  ' . join(' ', @cmd)) if $self->{opt}{verbose};
+    exec { $cmd[0] } @cmd or die "cannot run journalctl: $!\n";
+}
+
+# everything hearth can check about this machine, in one place; exit 1 if anything is wrong
+sub cmd_doctor ($self, @rest) {
+    die "usage: hearth doctor\n" if @rest;
+    my $cfg = $self->config->load;
+    my (@ok, @bad, @note);
+    my $sd = $self->systemd;
+    my $t = $sd->show(Hearth::Systemd::TARGET);
+    push @{ $t->{UnitFileState} eq 'enabled' ? \@ok : \@bad }, "hearth.target is " . ($t->{UnitFileState} || 'not installed') . " (" . $t->{ActiveState} . ")";
+    my $a = $sd->show(Hearth::Systemd::APPLY);
+    push @{ ($a->{ActiveState} // '') eq 'failed' ? \@bad : \@ok }, "hearth-apply.service last result: " . ($a->{ActiveState} eq 'failed' ? 'FAILED' : 'ok');
+    for my $n ($self->features->names) {
+        my $row = $self->feature_row($n, $cfg);
+        next unless $row->{enabled} || $row->{state} eq 'off';
+        if ($row->{problem}) { push @bad, join('; ', (map { "$n: $_->{unit} $_->{status}" } grep { $_->{status} ne 'active' && $_->{unit} !~ /^\(/ } @{ $row->{units} }), @{ $row->{warnings} }) }
+        else { push @ok, "$n: " . ($row->{enabled} ? 'enabled and running' : 'off and stopped') }
+        push @note, @{ $row->{warnings} } unless $row->{problem};
+    }
+    my $fp = $self->features->footprint(grep { $self->features->exists($_) } $self->config->enabled_features);
+    my $mem = $self->node->mem_total_mb;
+    push @{ (defined $mem && $fp->{ram_mb} > $mem) ? \@bad : \@ok }, sprintf('RAM: %d MB declared by the enabled features, %s MB on this machine', $fp->{ram_mb}, $mem // '?');
+    my $disk = $self->node->disk_avail_mb;
+    push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode({ ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) }); return @bad ? 1 : 0 }
+    $self->say(map { "  ok   $_" } @ok);
+    $self->say(map { "  BAD  $_" } @bad);
+    $self->say(map { "  note $_" } @note);
+    $self->say(@bad ? scalar(@bad) . ' problem' . (@bad == 1 ? '' : 's') : 'healthy');
+    return @bad ? 1 : 0;
+}
+
 sub cmd_features ($self, @rest) {
     die "usage: hearth features [--json]\n" if @rest;
     my @m = $self->features->all;
@@ -269,6 +332,8 @@ usage: hearth <command> [options]
   apply                  make the machine match the config (what enable/disable run;
                          hearth-apply.service runs `apply --boot` before hearth.target)
   config                 print the effective config and where it came from
+  logs [<feature>] [-f] [-n N] [--since=<when>]   journal of the feature's units (or all of Hearth)
+  doctor                 every check in one place (exit 1 if anything is wrong)
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help)
   version | help
@@ -286,7 +351,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 

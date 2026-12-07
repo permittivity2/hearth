@@ -143,6 +143,20 @@ like $out, qr/"problem" : true/, 'json row flags the problem';
 
 ($rc, $out, $err) = run('help');
 like $out, qr/<feature> <verb>\s+a feature's own commands/, 'help mentions feature commands';
+like $out, qr/^\s+logs \[<feature>\]/m, 'help lists logs'; like $out, qr/^\s+doctor\s+every check/m, 'help lists doctor';
+
+# doctor: every check in one place
+($rc, $out, $err) = run('doctor');
+is $rc, 1, 'doctor finds the problem demo has' or diag $out;
+like $out, qr/^\s+BAD  demo: broken is set/m, 'the module problem is listed'; like $out, qr/^\s+(ok|BAD)\s+hearth\.target is /m, 'target checked';
+like $out, qr/^\s+ok\s+RAM: 0 MB declared/m, 'RAM checked'; like $out, qr/^\d+ problems?$/m, 'summary';
+spew_atomic("$d/config.d/demo.yml", "features:\n  demo:\n    enabled: true\n");
+($rc, $out, $err) = run('--json', 'doctor');
+like $out, qr/"healthy" : (true|false)/, 'json doctor';
+($rc, $out, $err) = run('logs', 'nosuch');
+is $rc, 2, 'logs of an unknown feature is a usage error';
+($rc, $out, $err) = run('logs', 'demo', '--bogus');
+is $rc, 2, 'logs rejects unknown options'; like $err, qr/^usage: /, 'logs usage';
 
 # a manifest may put its verbs under another word
 spew_atomic("$d/features/people.yml", "name: people\nsummary: p\nmodule: Hearth::Module::Demo\ncommand: folk\n");
