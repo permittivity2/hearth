@@ -103,7 +103,7 @@ sub reconcile ($self) {
     my $sql = <<"SQL";
 DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hearth') THEN CREATE ROLE hearth LOGIN; END IF; END \$\$;
 ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';
-SELECT 'CREATE DATABASE hearth OWNER hearth ENCODING ''UTF8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth')\\gexec
+SELECT 'CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C.UTF-8'' LC_CTYPE ''C.UTF-8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth')\\gexec
 SQL
     unless ($self->dry_run) {
         my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $online->{port}, '-d', 'postgres', '-f', '-', { stdin => $sql });

@@ -75,6 +75,11 @@ sub version_certified ($version, $prefixes) {
 }
 
 sub apt_install ($self, @pkgs) {
+    # A daemon's postinst inherits our locale: pg_createcluster takes its encoding
+    # from it, and an unset or C locale means SQL_ASCII. Give it UTF-8.
+    local $ENV{LANG}   = ($ENV{LANG}   // '') =~ /^(C|POSIX)?$/ ? 'C.UTF-8' : $ENV{LANG};
+    local $ENV{LC_ALL} = ($ENV{LC_ALL} // '') =~ /^(C|POSIX)$/  ? 'C.UTF-8' : $ENV{LC_ALL};
+    delete $ENV{LC_ALL} unless defined $ENV{LC_ALL};
     return 1 unless @pkgs;
     $self->{log}->("apt-get install @pkgs");
     return 1 if $self->{dry_run};

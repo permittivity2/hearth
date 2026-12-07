@@ -119,7 +119,7 @@ ok $psql, 'psql run as postgres';
 is_deeply [ @{ $psql->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser';
 unlike "@{ $psql->{argv} }", qr/\Q$pw\E/, 'password NOT on the command line';
 like $psql->{stdin}, qr/ALTER ROLE hearth WITH LOGIN PASSWORD '\Q$pw\E'/, 'password on stdin';
-like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth/, 'database created if missing';
+like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C\.UTF-8''/, 'database created from template0 as UTF-8 whatever the cluster default';
 ok -f "$d/config.d/database.yml", 'database drop-in written';
 is_deeply $cfg->load->{database}, { host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'database block in the effective config';
 is_deeply $mod->check->{problems}, [], 'no problems after provisioning' or diag explain $mod->check;
