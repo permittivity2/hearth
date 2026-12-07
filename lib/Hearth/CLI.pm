@@ -108,6 +108,7 @@ sub apply_obj ($self, %o) {
         config => $self->config, features => $self->features, systemd => $self->systemd,
         node => $self->node, state => $self->state, log => $self->logger,
         install => !($self->{opt}{'no-install'} || $self->{opt}{boot}),
+        reconcile => !$self->{opt}{boot},                # --no-install still renders and reconciles (an upgrade's postinst)
         modules => sub ($n) { $self->module($n) }, %o,
     );
 }
@@ -391,8 +392,8 @@ usage: hearth <command> [options]
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing
-         --no-install  apply without installing packages
-         --boot        what hearth-apply.service runs: no installs, unit starts are queued
+         --no-install  apply without installing packages (configs, migrations, restarts still happen; an upgrade runs this)
+         --boot        what hearth-apply.service runs: no installs, no module work, unit starts are queued
          --json  machine-readable status/features/config    --verbose (-v)   --quiet (-q)
 
 config: /etc/hearth/hearth.conf + /etc/hearth/config.d/*.yml (drop-ins override)

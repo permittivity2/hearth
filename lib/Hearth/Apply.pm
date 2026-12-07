@@ -20,6 +20,7 @@ sub new ($class, %opt) {
         node     => $opt{node}     // croak('node required'),
         state    => $opt{state}    // croak('state required'),
         install  => $opt{install}  // 1,
+        reconcile => $opt{reconcile} // $opt{install} // 1,   # run the module hooks (prepare, reconcile); every apply but --boot
         only     => $opt{only},                  # arrayref of feature names, or undef = all
         modules  => $opt{modules},               # sub ($name) -> the feature's module object, or undef
         log      => $opt{log}      // sub { },
@@ -34,7 +35,7 @@ sub run ($self) {
     my @names = $self->{only} ? @{ $self->{only} } : $self->{features}->names;
     # features that collect from others (web: sites, dns: records) go last, so a
     # full apply sees what the others just set up (a new DKIM key, a new site)
-    if (!$self->{only} && $self->{install} && $self->{modules}) {
+    if (!$self->{only} && $self->{reconcile} && $self->{modules}) {
         my (@first, @last);
         for my $name (@names) {
             my $m = eval { $self->{features}->get($name) };
@@ -49,7 +50,7 @@ sub run ($self) {
     }
     # a partial apply (hearth enable X) still lets the modules that collect from
     # others (the web feature and its sites) catch up
-    if ($self->{only} && $self->{install} && $self->{modules}) {
+    if ($self->{only} && $self->{reconcile} && $self->{modules}) {
         my %done = map { $_ => 1 } @names;
         for my $name (grep { !$done{$_} } $self->{features}->names) {
             my $m = eval { $self->{features}->get($name) } or next;
@@ -83,7 +84,7 @@ sub _feature ($self, $name, $cfg, $r) {
         my $errs = @{ $r->{errors} };
         $self->_ensure_on($name, $m, \@pkgs, $units, $mask, $manager, $r);
         $self->{state}->manage($name);
-        $self->_reconcile_module($name, $m, $r) if $self->{install} && @{ $r->{errors} } == $errs;
+        $self->_reconcile_module($name, $m, $r) if $self->{reconcile} && @{ $r->{errors} } == $errs;
     }
     elsif ($configured || $managed) {
         $self->_ensure_off($name, $units, $mask, $r);
@@ -163,7 +164,7 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
 
     # the module prepares the ground now that its packages are here and before
     # any unit starts: a service account, a database role, config files
-    if ($self->{install}) {
+    if ($self->{reconcile}) {
         my $errs = @{ $r->{errors} };
         push @changed, $self->_prepare_module($name, $m, $r);
         if (@{ $r->{errors} } > $errs) {

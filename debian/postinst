@@ -16,6 +16,16 @@ case "$1" in
         fi
         if [ -d /run/systemd/system ]; then
             systemctl --system daemon-reload >/dev/null 2>&1 || true
+            if [ -n "$2" ]; then
+                # Upgrade: render what the new code renders differently (configs,
+                # schema migrations) and restart the daemons that need it -- without
+                # installing anything (apt is busy with us). A failure must not
+                # fail the upgrade; `sudo hearth apply` picks it up.
+                if ! hearth apply --no-install; then
+                    sleep 5   # another hearth (a timer, the boot apply) may have held the lock
+                    hearth apply --no-install || echo "hearthd: hearth apply --no-install failed; run: sudo hearth apply" >&2
+                fi
+            fi
             # Start the target. First install: turns Hearth on (a no-op on an
             # empty config). Upgrade: the target is already active, so this
             # leaves every running daemon alone and only runs

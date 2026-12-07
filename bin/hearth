@@ -81,9 +81,12 @@ re-assert the configuration. C<hearth disable> is the off switch.
 Makes the machine match the configuration: every enabled feature running,
 every feature configured off (or that hearth ever managed) stopped and masked.
 B<hearth-apply.service> runs C<hearth apply --boot> before hearth.target at
-boot; B<--boot> and B<--no-install> skip package installation. B<--boot> also
-queues unit starts and stops instead of waiting for them: the units are ordered
-after hearth-apply.service, so waiting inside it would deadlock the boot.
+boot; B<--boot> and B<--no-install> skip package installation. B<--no-install>
+still does the features' own work (configs rendered, schema migrations, the
+daemons that need it restarted) -- it is what a package upgrade runs from its
+postinst. B<--boot> does none of that and queues unit starts and stops instead
+of waiting for them: the units are ordered after hearth-apply.service, so
+waiting inside it would deadlock the boot.
 
 =item B<config>
 

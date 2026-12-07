@@ -184,4 +184,29 @@ is Hearth::Node::version_certified('1:1.26.0-1', ['1.26']), 1, 'epoch stripped';
 is Hearth::Node::version_certified('1.260.1', ['1.26']), 0, 'no false prefix match';
 is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
 
+# 9. install vs reconcile: --no-install (what an upgrade's postinst runs) still does the
+#    features' own work; --boot does none of it; a full apply does both
+{
+    spew_atomic("$d/features/hooky.yml", "name: hooky\nsummary: h\nmodule: Hearth::Module::Hooky\nunits: []\n");
+    { package Hearth::Module::Hooky; use parent 'Hearth::Module'; our @calls; sub prepare ($self) { push @calls, 'prepare'; return ('prepared') } sub reconcile ($self) { push @calls, 'reconcile'; return ('reconciled') } }
+    $INC{'Hearth/Module/Hooky.pm'} = 1;
+    my $hooky = Hearth::Module::Hooky->new(name => 'hooky', config => $cfg, fcfg => { enabled => 1 });
+    $cfg->set_feature('hooky', enabled => 1);
+    my ($c2, $s2, $a2) = world(install => 0, reconcile => 1, modules => sub ($n) { $hooky });
+    @Hearth::Module::Hooky::calls = (); my $n0 = scalar @cmds;
+    my $r2 = $a2->run;
+    is_deeply \@Hearth::Module::Hooky::calls, ['prepare', 'reconcile'], '--no-install: the module hooks run' or diag explain $r2;
+    like "@{ $r2->{changed} }", qr/hooky: prepared.*hooky: reconciled/, 'and report what they did';
+    ok !grep({ /^apt-get .*install/ } @cmds[$n0 .. $#cmds]), 'without apt';
+    ($c2, $s2, $a2) = world(install => 0, modules => sub ($n) { $hooky });      # --boot: reconcile follows install (off)
+    @Hearth::Module::Hooky::calls = ();
+    $a2->run;
+    is_deeply \@Hearth::Module::Hooky::calls, [], '--boot: no module work';
+    ($c2, $s2, $a2) = world(modules => sub ($n) { $hooky });
+    @Hearth::Module::Hooky::calls = ();
+    $a2->run;
+    is_deeply \@Hearth::Module::Hooky::calls, ['prepare', 'reconcile'], 'a full apply: both';
+    $cfg->set_feature('hooky', enabled => 0);
+}
+
 done_testing;
