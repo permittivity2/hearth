@@ -1,0 +1,44 @@
+hearthd (0.1.0) unstable; urgency=medium
+
+  First skeleton: the one-package, config-gated model end to end, with one
+  proving feature (web = nginx). Per-subsystem sections, as every release.
+
+  [core]
+  * Config: /etc/hearth/hearth.conf + include: /etc/hearth/config.d/ (drop-ins
+    read last, in name order, and override); base_domain (default example.com);
+    features.<name> as a mapping or a bare true/false; validated, no debconf.
+  * Feature manifests in /usr/share/hearth/features/<name>.yml: packages,
+    units, ports, footprint (ram_mb/disk_mb), certified versions, optional
+    managers (e.g. systemd vs patroni unit sets).
+  * Apply (reconcile): enabled -> packages installed (pre-masked so a postinst
+    cannot start an unconfigured daemon), unmasked, tied to hearth.target,
+    started; configured off or ever managed -> stopped + masked + untied;
+    never touched -> left alone and reported. Idempotent; state in
+    /var/lib/hearth.
+  * systemd: hearth.target (WantedBy multi-user) + hearth-apply.service, a plain
+    oneshot (no RemainAfterExit) that runs `hearth apply --boot` before the
+    target. Each enabled unit gets a <unit>.d/hearth.conf drop-in with
+    PartOf=hearth.target, so stopping the target stops the daemons; the unit's
+    own [Install] wiring is removed so the target is the one boot handle.
+
+  [cli]
+  * hearth status [<feature>] (exit 1 when an enabled feature is not running;
+    --json), features, enable (RAM footprint check, --force), disable,
+    start|stop|restart [<feature>], apply [--boot|--no-install] [--dry-run],
+    config, version, help; man page hearth(8).
+  * Certify-not-pin: status warns when an installed daemon version is outside
+    the manifest's certified set; never blocks an upgrade.
+
+  [features]
+  * web: nginx, 80/443, 64 MB RAM / 60 MB disk, certified nginx 1.26 and 1.28.
+    Stock nginx with its default site for now.
+
+  [packaging]
+  * Native source, debhelper 13, perl_makemaker; depends only on perl,
+    libyaml-libyaml-perl, systemd, apt. No restart of hearth.target on upgrade
+    (it would bounce every daemon); postinst re-runs the apply step instead.
+    Purge unmasks every unit hearth masked and removes its ties and state.
+  * Tests: config merge/override, manifests, reconcile against a fake systemd,
+    and a guard that no brand/domain/fleet literal is in shipped code.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 20:30:00 -0600

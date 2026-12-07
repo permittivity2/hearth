@@ -3,9 +3,10 @@
 Self-hosted **email · DNS · drive · calendar · notes · SSO** and more — a full home-server suite that installs
 as **one package** and turns features on per machine from config. Everything is off until you enable it.
 
-> ⚠️ Early scaffold — under active development, not ready to run yet.
+> ⚠️ Early — `hearthd` 0.1 is the skeleton: the config, the CLI, the systemd gating and one proving feature
+> (`web` = nginx). The suite's features arrive one by one on top of it. Not for production yet.
 
-## Install (once published)
+## Install
 
 ```sh
 sudo install -d /etc/apt/keyrings
@@ -19,18 +20,34 @@ sudo apt update && sudo apt install hearthd
 Then enable what you want on that machine:
 
 ```sh
-hearth enable dovecot      # installs + configures + starts the feature
-hearth status              # what's enabled here, and its health
-hearth disable dovecot
+hearth features             # what this version knows, with RAM/disk footprints
+sudo hearth enable web      # installs nginx, ties it to hearth.target, starts it
+hearth status               # what's enabled here and whether it's running (exit 1 if not)
+sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
 ```
+
+Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in
+`/etc/hearth/config.d/`, written by `hearth enable|disable`. `man hearth` has the rest.
 
 ## What it is
 - **One package (`hearthd`), one version** for the whole suite.
-- **Config-gated:** `/etc/hearth/hearth.conf` + `/etc/hearth/config.d/`; everything off by default.
-- **Generic:** set `base_domain` and it's yours — no hardcoded brand or domain.
-- **Lean:** the install is small; a feature installs its dependencies only when you `enable` it.
+- **Config-gated:** `/etc/hearth/hearth.conf` + `/etc/hearth/config.d/`; everything off by default; no debconf.
+- **systemd-native:** `hearth.target` is the boot handle; `hearth-apply.service` reconciles the config before
+  it; each enabled daemon stays its own unit, `PartOf=hearth.target`.
+- **Generic:** set `base_domain` and it's yours — no hardcoded brand or domain (a test enforces it).
+- **Lean:** the install is small; a feature installs its packages only when you `enable` it, and `enable`
+  checks the machine's RAM against the enabled features' declared footprints first.
+- **Certify, don't pin:** security updates to the underlying daemons always flow; `hearth status` warns when a
+  running version is outside the set we've tested.
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 
-## Status
-Pre-release scaffold. License: TBD. Packages: https://projects.silverliningsllc.com/apt/
+## Developing
+
+```sh
+prove -l t                      # tests (hermetic: a fake systemd, temp dirs)
+dpkg-buildpackage -us -uc -b    # builds ../hearthd_<version>_all.deb
+```
+
+Shipped code is Perl (`lib/Hearth/`, `bin/hearth`); feature manifests are `features/<name>.yml`.
+License: AGPL-3.0-or-later. Packages: https://projects.silverliningsllc.com/apt/

@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth -- apply the configuration (reconcile enabled and disabled features)
+Documentation=man:hearth(8)
+Before=hearth.target
+ConditionPathExists=/etc/hearth/hearth.conf
+
+# A plain oneshot that exits: never RemainAfterExit here, and never a wrapper
+# around the daemons -- each daemon stays its own unit under hearth.target.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth apply --boot

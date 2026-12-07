@@ -1,0 +1,46 @@
+#!/bin/sh
+set -e
+
+# Removing hearthd hands every feature back to plain systemd, as if Hearth had
+# never managed it: units it masked are unmasked, units it tied to
+# hearth.target get their own boot wiring back (systemctl enable), and its ties
+# and drop-ins go. Nothing is stopped. Purge additionally deletes the written
+# config and the state. Both run on `remove` and on `purge`, idempotently.
+hand_back() {
+    [ -d /run/systemd/system ] || return 0
+    if [ -f /var/lib/hearth/masked-units ]; then
+        while read -r u; do
+            [ -n "$u" ] && deb-systemd-helper unmask "$u" >/dev/null 2>&1 || true
+        done < /var/lib/hearth/masked-units
+    fi
+    for l in /etc/systemd/system/hearth.target.wants/*; do
+        [ -e "$l" ] || [ -L "$l" ] || continue
+        u="$(basename "$l")"
+        rm -f "$l"
+        deb-systemd-helper enable "$u" >/dev/null 2>&1 || true
+    done
+    rmdir /etc/systemd/system/hearth.target.wants 2>/dev/null || true
+    for f in /etc/systemd/system/*.d/hearth.conf; do
+        [ -e "$f" ] || continue
+        rm -f "$f"
+        rmdir "$(dirname "$f")" 2>/dev/null || true
+    done
+    systemctl --system daemon-reload >/dev/null 2>&1 || true
+}
+
+case "$1" in
+    remove)
+        hand_back
+        ;;
+    purge)
+        hand_back
+        deb-systemd-helper purge hearth.target >/dev/null 2>&1 || true
+        deb-systemd-helper disable hearth.target >/dev/null 2>&1 || true
+        rm -rf /etc/hearth/config.d /var/lib/hearth
+        rmdir /etc/hearth 2>/dev/null || true
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

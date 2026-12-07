@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+case "$1" in
+    configure)
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null 2>&1 || true
+        fi
+        if [ -z "$2" ]; then
+            # First install: hearth.target is the boot handle for every feature
+            # enabled here; starting it runs hearth-apply.service (a no-op on an
+            # empty config).
+            deb-systemd-helper enable hearth.target >/dev/null 2>&1 || true
+            if [ -d /run/systemd/system ]; then
+                deb-systemd-invoke start hearth.target >/dev/null 2>&1 || true
+            fi
+        elif [ -d /run/systemd/system ]; then
+            # Upgrade: re-run the apply step so changed manifests take effect.
+            # Never restart hearth.target -- it would bounce every daemon.
+            deb-systemd-invoke start hearth-apply.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,174 @@
+package Hearth::Config;
+use v5.36;
+use YAML::XS ();
+use JSON::PP ();
+use Carp qw(croak);
+use File::Path qw(make_path);
+use Hearth::Util qw(bool slurp spew_atomic);
+
+use constant DEFAULT_CONF   => '/etc/hearth/hearth.conf';
+use constant DEFAULT_CONF_D => '/etc/hearth/config.d';
+
+# The effective config is: built-in defaults, then hearth.conf, then every
+# drop-in named by its `include:` (a directory -> its *.yml/*.yaml in name
+# order, or a single file), later sources overriding earlier ones key by key.
+# `features.<name>` may be written as a bare true/false; it is normalised to
+# { enabled => 1|0 } before merging so a drop-in can override just `enabled`.
+
+sub new ($class, %opt) {
+    return bless {
+        conf_path => $opt{conf_path} // $ENV{HEARTH_CONF} // DEFAULT_CONF,
+        conf_d    => $opt{conf_d}    // $ENV{HEARTH_CONF_D},   # undef: from include:
+    }, $class;
+}
+
+sub defaults { return { base_domain => 'example.com', features => {} } }
+
+sub conf_path ($self) { $self->{conf_path} }
+
+# Where `hearth enable` writes: explicit option/env, else the conf's include:
+# (first directory), else the default.
+sub conf_d ($self) {
+    return $self->{conf_d} if defined $self->{conf_d};
+    my $doc = -f $self->{conf_path} ? _load_yaml($self->{conf_path}) : {};
+    for my $inc (_includes($doc)) { return $inc =~ s{/+$}{}r if $inc =~ m{/$} || -d $inc || !-e $inc }
+    return DEFAULT_CONF_D;
+}
+
+sub sources ($self) { $self->load; return @{ $self->{sources} } }
+
+sub load ($self) {
+    my $cfg = defaults();
+    my @sources;
+    if (-f $self->{conf_path}) {
+        my $doc = _load_yaml($self->{conf_path});
+        push @sources, $self->{conf_path};
+        $cfg = _merge($cfg, _normalise($doc, $self->{conf_path}));
+        for my $inc (_includes($doc)) {
+            for my $file (_expand_include($inc)) {
+                my $d = _load_yaml($file);
+                push @sources, $file;
+                $cfg = _merge($cfg, _normalise($d, $file));
+            }
+        }
+    }
+    if (defined $self->{conf_d} && -d $self->{conf_d}) {   # explicit override dir
+        for my $file (_expand_include($self->{conf_d})) {
+            next if grep { $_ eq $file } @sources;
+            push @sources, $file;
+            $cfg = _merge($cfg, _normalise(_load_yaml($file), $file));
+        }
+    }
+    delete $cfg->{include};
+    _validate($cfg);
+    $self->{sources} = \@sources;
+    return $cfg;
+}
+
+sub feature ($self, $name) { return $self->load->{features}{$name} // { enabled => 0 } }
+
+sub is_enabled ($self, $name) { return bool($self->feature($name)->{enabled}) }
+
+sub enabled_features ($self) {
+    my $f = $self->load->{features};
+    return sort grep { bool($f->{$_}{enabled}) } keys %$f;
+}
+
+# `hearth enable|disable` writes exactly one drop-in per feature,
+# <conf_d>/<feature>.yml, and owns only features.<name>.enabled in it; any
+# other keys the user put under features.<name> there are kept.
+sub set_feature ($self, $name, %set) {
+    croak "bad feature name '$name'\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
+    my $dir  = $self->conf_d;
+    my $path = "$dir/$name.yml";
+    my $doc  = -f $path ? (_load_yaml($path) // {}) : {};
+    $doc = {} unless ref $doc eq 'HASH';
+    $doc->{features} = {} unless ref $doc->{features} eq 'HASH';
+    my $f = $doc->{features}{$name};
+    $f = { enabled => bool($f) } unless ref $f eq 'HASH';
+    for my $k (keys %set) {
+        my $v = $set{$k};
+        $v = $v ? JSON::PP::true : JSON::PP::false if $k eq 'enabled';
+        $f->{$k} = $v;
+    }
+    $doc->{features}{$name} = $f;
+    my $header = "# $path -- written by `hearth enable|disable $name` on " . _today() . ".\n"
+               . "# Hearth owns only features.$name.enabled here; add your own settings for this\n"
+               . "# feature under features.$name. Comments in this file are not preserved.\n";
+    spew_atomic($path, $header . _dump_yaml($doc));
+    return $path;
+}
+
+# ---- internals -------------------------------------------------------------
+
+sub _today { my @t = localtime; return sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3] }
+
+sub _load_yaml ($path) {
+    local $YAML::XS::Boolean = 'JSON::PP';
+    my $doc = eval { YAML::XS::Load(slurp($path)) };
+    croak "config error in $path: $@" if $@;
+    return {} unless defined $doc;
+    croak "config error in $path: top level must be a mapping (key: value)\n" unless ref $doc eq 'HASH';
+    return $doc;
+}
+
+sub _dump_yaml ($doc) {
+    local $YAML::XS::Boolean = 'JSON::PP';
+    return YAML::XS::Dump($doc);
+}
+
+sub _includes ($doc) {
+    my $inc = $doc->{include};
+    return () unless defined $inc;
+    return ref $inc eq 'ARRAY' ? @$inc : ($inc);
+}
+
+sub _expand_include ($inc) {
+    $inc =~ s{/+$}{};
+    return () unless -e $inc;
+    return ($inc) if -f $inc;
+    opendir my $dh, $inc or croak "config: cannot read include directory $inc: $!\n";
+    my @files = sort map { "$inc/$_" } grep { /^[^.].*\.ya?ml$/ && -f "$inc/$_" } readdir $dh;
+    closedir $dh;
+    return @files;
+}
+
+sub _normalise ($doc, $file) {
+    my %d = %$doc;
+    if (exists $d{features}) {
+        my $f = $d{features} // {};
+        croak "config error in $file: features must be a mapping of feature -> settings\n"
+            unless ref $f eq 'HASH';
+        my %nf;
+        for my $name (keys %$f) {
+            croak "config error in $file: bad feature name '$name'\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
+            my $v = $f->{$name};
+            if (ref $v eq 'HASH') { $nf{$name} = { %$v, (exists $v->{enabled} ? (enabled => bool($v->{enabled})) : ()) } }
+            else                  { $nf{$name} = { enabled => bool($v) } }
+        }
+        $d{features} = \%nf;
+    }
+    return \%d;
+}
+
+sub _merge ($base, $over) {
+    return $over unless ref $base eq 'HASH' && ref $over eq 'HASH';
+    my %out = %$base;
+    for my $k (keys %$over) {
+        $out{$k} = exists $out{$k} ? _merge($out{$k}, $over->{$k}) : $over->{$k};
+    }
+    return \%out;
+}
+
+sub _validate ($cfg) {
+    my $bd = $cfg->{base_domain};
+    croak "config error: base_domain must be a DNS name (got '" . ($bd // '') . "')\n"
+        unless defined $bd && !ref $bd
+            && $bd =~ /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i;
+    for my $name (sort keys %{ $cfg->{features} }) {
+        $cfg->{features}{$name}{enabled} = bool($cfg->{features}{$name}{enabled});
+    }
+    return 1;
+}
+
+1;

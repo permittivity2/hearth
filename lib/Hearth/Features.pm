@@ -1,0 +1,119 @@
+package Hearth::Features;
+use v5.36;
+use YAML::XS ();
+use Carp qw(croak);
+use Hearth::Util qw(slurp);
+
+use constant DEFAULT_DIR => '/usr/share/hearth/features';
+
+# A feature is described by a manifest, /usr/share/hearth/features/<name>.yml:
+#
+#   name: web
+#   summary: one line
+#   packages: [nginx]                 # stock packages installed on `hearth enable`
+#   units: [nginx.service]            # the systemd units hearth gates
+#   ports: [80, 443]                  # ports the feature listens on (for status)
+#   footprint: { ram_mb: 64, disk_mb: 50 }
+#   certified: { nginx: ['1.24', '1.26'] }   # version prefixes we have tested
+#   managers:                         # optional: alternative unit sets, chosen by
+#     systemd: { units: [...] }       #   features.<name>.manager in the config
+#     patroni: { units: [], mask: [postgresql.service], note: '...' }
+#   default_manager: systemd
+
+sub new ($class, %opt) {
+    return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {} }, $class;
+}
+
+sub dir ($self) { $self->{dir} }
+
+sub names ($self) {
+    opendir my $dh, $self->{dir} or croak "cannot read feature manifests in $self->{dir}: $!\n";
+    my @n = sort map { s/\.yml$//r } grep { /^[a-z][a-z0-9-]*\.yml$/ } readdir $dh;
+    closedir $dh;
+    return @n;
+}
+
+sub exists ($self, $name) { return $name =~ /^[a-z][a-z0-9-]*$/ && -f "$self->{dir}/$name.yml" }
+
+sub get ($self, $name) {
+    croak "unknown feature '$name' (hearth features lists the available ones)\n" unless $self->exists($name);
+    return $self->{cache}{$name} //= _validate(_load("$self->{dir}/$name.yml"), $name);
+}
+
+sub all ($self) { return map { $self->get($_) } $self->names }
+
+# Units hearth manages for this feature under the given feature config:
+# returns (\@units_to_run, \@units_to_keep_masked, $manager_or_undef).
+sub units_for ($self, $name, $fcfg = {}) {
+    my $m = $self->get($name);
+    return ([ @{ $m->{units} } ], [], undef) unless $m->{managers};
+    my $mgr = $fcfg->{manager} // $m->{default_manager};
+    croak "feature $name: unknown manager '$mgr' (choose one of: " . join(', ', sort keys %{ $m->{managers} }) . ")\n"
+        unless $m->{managers}{$mgr};
+    my $set = $m->{managers}{$mgr};
+    return ([ @{ $set->{units} // [] } ], [ @{ $set->{mask} // [] } ], $mgr);
+}
+
+sub footprint ($self, @names) {
+    my %sum = (ram_mb => 0, disk_mb => 0);
+    for my $n (@names) {
+        my $fp = $self->get($n)->{footprint};
+        $sum{$_} += $fp->{$_} for keys %sum;
+    }
+    return \%sum;
+}
+
+sub _load ($path) {
+    my $doc = eval { YAML::XS::Load(slurp($path)) };
+    croak "feature manifest $path: $@" if $@;
+    croak "feature manifest $path: must be a mapping\n" unless ref $doc eq 'HASH';
+    return $doc;
+}
+
+sub _validate ($m, $name) {
+    croak "feature manifest for $name: name field '$m->{name}' does not match file name\n"
+        unless ($m->{name} // '') eq $name;
+    $m->{summary}  //= '';
+    $m->{packages} //= [];
+    $m->{units}    //= [];
+    $m->{ports}    //= [];
+    $m->{footprint} = { ram_mb => 0, disk_mb => 0, %{ $m->{footprint} // {} } };
+    $m->{certified} //= {};
+    for my $k (qw(packages units ports)) {
+        croak "feature manifest for $name: $k must be a list\n" unless ref $m->{$k} eq 'ARRAY';
+    }
+    _check_units($m->{units}, $name);
+    for my $p (@{ $m->{packages} }) {
+        croak "feature manifest for $name: bad package name '$p'\n" unless $p =~ /^[a-z0-9][a-z0-9+.-]+$/;
+    }
+    for my $p (@{ $m->{ports} }) {
+        croak "feature manifest for $name: bad port '$p'\n" unless $p =~ /^\d+$/ && $p > 0 && $p < 65536;
+    }
+    for my $k (qw(ram_mb disk_mb)) {
+        croak "feature manifest for $name: footprint.$k must be a whole number of MB\n"
+            unless $m->{footprint}{$k} =~ /^\d+$/;
+    }
+    croak "feature manifest for $name: certified must map package -> list of version prefixes\n"
+        unless ref $m->{certified} eq 'HASH' && !grep { ref $_ ne 'ARRAY' } values %{ $m->{certified} };
+    if (my $mg = $m->{managers}) {
+        croak "feature manifest for $name: managers must be a mapping\n" unless ref $mg eq 'HASH' && %$mg;
+        for my $k (sort keys %$mg) {
+            croak "feature manifest for $name: manager '$k' must be a mapping\n" unless ref $mg->{$k} eq 'HASH';
+            _check_units($mg->{$k}{units} // [], $name);
+            _check_units($mg->{$k}{mask}  // [], $name);
+        }
+        croak "feature manifest for $name: default_manager must name one of the managers\n"
+            unless defined $m->{default_manager} && $mg->{ $m->{default_manager} };
+    }
+    return $m;
+}
+
+sub _check_units ($units, $name) {
+    croak "feature manifest for $name: units must be a list\n" unless ref $units eq 'ARRAY';
+    for my $u (@$units) {
+        croak "feature manifest for $name: '$u' is not a systemd unit name\n"
+            unless $u =~ /^[A-Za-z0-9:_.@\\-]+\.(service|socket|timer|target|path|mount)$/;
+    }
+}
+
+1;

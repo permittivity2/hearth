@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends debhelper lintian libyaml-libyaml-perl perl
+      - name: Syntax
+        run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
+      - name: Tests
+        run: prove -l -v t
+      - name: Build the package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist && mv ../hearthd_*.deb ../hearthd_*.buildinfo ../hearthd_*.changes dist/
+          dpkg-deb -I dist/hearthd_*.deb
+          dpkg-deb -c dist/hearthd_*.deb
+      - name: Lintian
+        run: lintian --fail-on error,warning dist/hearthd_*.deb
+      - name: Install and smoke-test
+        run: |
+          sudo apt-get install -y ./dist/hearthd_*.deb
+          hearth version
+          hearth features
+          sudo hearth apply
+          hearth status || true
+          systemctl is-enabled hearth.target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hearthd-deb
+          path: dist/

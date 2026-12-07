@@ -1,0 +1,112 @@
+#!/usr/bin/perl
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";   # harmless when installed; lets ./bin/hearth run from a checkout
+use Hearth::CLI;
+
+exit Hearth::CLI->run(@ARGV);
+
+__END__
+
+=head1 NAME
+
+hearth - enable, disable and inspect Hearth features on this machine
+
+=head1 SYNOPSIS
+
+B<hearth> [I<options>] I<command> [I<feature>]
+
+  hearth status [<feature>]
+  hearth features
+  hearth enable <feature>
+  hearth disable <feature>
+  hearth start|stop|restart [<feature>]
+  hearth apply [--no-install|--boot]
+  hearth config
+  hearth version | help
+
+=head1 DESCRIPTION
+
+Hearth ships a whole self-hosted suite as one package, B<hearthd>, with every
+feature off by default. A feature is turned on per machine with
+C<hearth enable>, which installs the stock packages the feature needs, ties
+their systemd units to B<hearth.target>, and starts them. C<hearth disable>
+stops and masks them, so "off" is a state the machine is held in, not merely
+the absence of configuration.
+
+The configuration is F</etc/hearth/hearth.conf> followed by the drop-ins in
+F</etc/hearth/config.d/>, which are read last and override it. C<hearth
+enable> and C<hearth disable> write one drop-in per feature,
+F</etc/hearth/config.d/E<lt>featureE<gt>.yml>, and own only its
+C<features.E<lt>featureE<gt>.enabled> key.
+
+=head1 COMMANDS
+
+=over 4
+
+=item B<status> [I<feature>]
+
+The enabled set and each unit's state (active, FAILED, masked, not installed),
+which declared ports are listening, RAM oversubscription, and any installed
+daemon version outside the certified set. Exits 1 when an enabled feature is
+not fully running, so it doubles as a health check.
+
+=item B<features>
+
+The features this version of hearthd knows, with their declared RAM and disk
+footprints and the packages each installs.
+
+=item B<enable> I<feature>
+
+Sums the RAM footprints of the enabled features plus this one against the
+machine's RAM and refuses when over (B<--force> overrides), writes the drop-in,
+installs missing packages, unmasks, ties the units to hearth.target and starts
+them. Idempotent.
+
+=item B<disable> I<feature>
+
+Writes C<enabled: false> to the drop-in, stops and masks the units, and
+removes hearth's ties to them.
+
+=item B<start>, B<stop>, B<restart> [I<feature>]
+
+Acts on the feature's units, or with no feature on B<hearth.target>: every
+enabled daemon is C<PartOf=hearth.target>, so stopping the target stops them.
+
+=item B<apply>
+
+Makes the machine match the configuration: every enabled feature running,
+every feature configured off (or that hearth ever managed) stopped and masked.
+B<hearth-apply.service> runs C<hearth apply --boot> before hearth.target at
+boot; B<--boot> and B<--no-install> skip package installation.
+
+=item B<config>
+
+Prints the effective configuration and the files it was merged from.
+
+=back
+
+=head1 OPTIONS
+
+B<--force>/B<-f> enable past the RAM check. B<--dry-run>/B<-n> print what
+would change and change nothing. B<--json> machine-readable output for
+status, features and config. B<--verbose>/B<-v>, B<--quiet>/B<-q>.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.
+F</usr/share/hearth/features/*.yml> feature manifests. F</var/lib/hearth/>
+state (which features hearth has managed here, which units it masked).
+F</etc/systemd/system/hearth.target.wants/> and
+F</etc/systemd/system/E<lt>unitE<gt>.d/hearth.conf> the ties hearth writes.
+
+=head1 EXIT STATUS
+
+0 fine. 1 an action failed, or (status) something enabled is not running.
+2 usage or configuration error. 3 the command needs root.
+
+=head1 SEE ALSO
+
+L<systemctl(1)>, F</usr/share/doc/hearthd/>, L<https://github.com/permittivity2/hearth>
+
+=cut

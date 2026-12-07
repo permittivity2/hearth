@@ -1,0 +1,92 @@
+package Hearth::Node;
+use v5.36;
+use Carp qw(croak);
+use Hearth::Util qw(run_cmd slurp);
+
+# Facts about this machine that hearth reads: RAM, free disk, listening TCP
+# ports, installed package versions; plus the one thing it changes outside
+# systemd: installing stock packages with apt. Paths/runner are injectable.
+
+sub new ($class, %opt) {
+    return bless {
+        runner   => $opt{runner}  // \&run_cmd,
+        proc     => $opt{proc}    // $ENV{HEARTH_PROC} // '/proc',
+        dry_run  => $opt{dry_run} // 0,
+        log      => $opt{log}     // sub { },
+        root     => $opt{root}    // '/',
+    }, $class;
+}
+
+sub hostname ($self) {
+    my $h = eval { slurp("$self->{proc}/sys/kernel/hostname") } // '';
+    chomp $h;
+    return $h || 'localhost';
+}
+
+sub mem_total_mb ($self) {
+    my $mi = eval { slurp("$self->{proc}/meminfo") } // '';
+    return $mi =~ /^MemTotal:\s+(\d+)\s*kB/m ? int($1 / 1024) : undef;
+}
+
+sub disk_avail_mb ($self, $path = undef) {
+    my ($rc, $out) = $self->{runner}->('df', '-Pm', '--', $path // $self->{root});
+    return undef unless $rc == 0;
+    my @l = split /\n/, $out;
+    return undef unless @l >= 2;
+    my @f = split ' ', $l[-1];
+    return $f[3] =~ /^\d+$/ ? $f[3] + 0 : undef;
+}
+
+# set of TCP ports in LISTEN state (v4 + v6), from /proc/net
+sub listening_ports ($self) {
+    my %p;
+    for my $f ("$self->{proc}/net/tcp", "$self->{proc}/net/tcp6") {
+        my $t = eval { slurp($f) } // next;
+        for my $line (split /\n/, $t) {
+            my @f = split ' ', $line;
+            next unless @f > 3 && $f[3] eq '0A';          # 0A = LISTEN
+            next unless $f[1] =~ /:([0-9A-Fa-f]{4})$/;
+            $p{ hex $1 } = 1;
+        }
+    }
+    return \%p;
+}
+
+sub pkg_version ($self, $pkg) {
+    my ($rc, $out) = $self->{runner}->('dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', '--', $pkg);
+    return undef unless $rc == 0 && $out =~ /^installed (\S+)/;
+    return $1;
+}
+
+sub pkg_installed ($self, $pkg) { return defined $self->pkg_version($pkg) }
+
+sub missing_packages ($self, @pkgs) { return grep { !$self->pkg_installed($_) } @pkgs }
+
+# Version prefix match against a feature's certified list: '1.26' certifies
+# 1.26.x (and Debian's 1.26.0-1ubuntu2). Returns 1 if ok, 0 if untested,
+# undef if nothing is certified for that package.
+sub version_certified ($version, $prefixes) {
+    return undef unless $prefixes && @$prefixes;
+    my $v = $version =~ s/^\d+://r;                       # strip epoch
+    for my $p (@$prefixes) {
+        return 1 if $v eq $p || $v =~ /^\Q$p\E[.~+-]/;
+    }
+    return 0;
+}
+
+sub apt_install ($self, @pkgs) {
+    return 1 unless @pkgs;
+    $self->{log}->("apt-get install @pkgs");
+    return 1 if $self->{dry_run};
+    local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', 'update');
+    $self->{log}->("apt-get update failed (exit $rc); trying the install anyway") unless $rc == 0;
+    ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', '--no-install-recommends',
+        '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', @pkgs);
+    croak "apt-get install @pkgs failed (exit $rc):\n" . _tail($err || $out) unless $rc == 0;
+    return 1;
+}
+
+sub _tail ($s, $n = 15) { my @l = split /\n/, $s; return join "\n", @l[ (@l > $n ? -$n : 0) .. -1 ] }
+
+1;

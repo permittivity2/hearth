@@ -1,0 +1,19 @@
+use strict;
+use warnings;
+use ExtUtils::MakeMaker;
+
+WriteMakefile(
+    NAME             => 'Hearth',
+    VERSION_FROM     => 'lib/Hearth.pm',
+    ABSTRACT         => 'One config-gated package for a self-hosted suite',
+    AUTHOR           => 'Jeff Gardner <mailmasker-api01@forge.name>',
+    LICENSE          => 'agpl_3',
+    MIN_PERL_VERSION => '5.036',
+    INSTALLDIRS      => 'vendor',
+    PREREQ_PM        => { 'YAML::XS' => '0.67', 'JSON::PP' => '0' },
+    TEST_REQUIRES    => { 'Test::More' => '1.3' },
+    EXE_FILES        => ['bin/hearth'],
+    MAN1PODS         => {},                 # the man page is hearth(8), built in debian/rules
+    test             => { TESTS => 't/*.t' },
+    clean            => { FILES => 'Hearth-* *.deb *.changes *.buildinfo' },
+);

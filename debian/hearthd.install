@@ -1,0 +1,4 @@
+etc/hearth/hearth.conf etc/hearth
+features/*.yml usr/share/hearth/features
+systemd/hearth.target usr/lib/systemd/system
+systemd/hearth-apply.service usr/lib/systemd/system

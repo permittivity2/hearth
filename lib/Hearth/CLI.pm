@@ -1,0 +1,318 @@
+package Hearth::CLI;
+use v5.36;
+use Getopt::Long qw(GetOptionsFromArray :config bundling no_ignore_case);
+use JSON::PP ();
+use YAML::XS ();
+use Hearth;
+use Hearth::Config;
+use Hearth::Features;
+use Hearth::Systemd;
+use Hearth::Node;
+use Hearth::State;
+use Hearth::Apply;
+use Hearth::Util qw(bool lock_file);
+
+use constant LOCK => '/run/lock/hearth.lock';
+
+my %COMMANDS = (
+    enable   => \&cmd_enable,   disable  => \&cmd_disable,
+    start    => \&cmd_start,    stop     => \&cmd_stop,    restart => \&cmd_restart,
+    status   => \&cmd_status,   apply    => \&cmd_apply,
+    features => \&cmd_features, config   => \&cmd_config,
+    version  => \&cmd_version,  help     => \&cmd_help,
+);
+
+# exit codes: 0 ok · 1 something is wrong on the box (status) or an action
+# failed · 2 usage/config error · 3 needs root
+sub run ($class, @argv) {
+    my $self = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, $class;
+    my $opt = $self->{opt};
+    GetOptionsFromArray(\@argv, $opt,
+        'force|f', 'no-install', 'boot', 'dry-run|n', 'json', 'verbose|v', 'quiet|q',
+        'help|h' => sub { $self->cmd_help; exit 0 },
+        'version|V' => sub { $self->cmd_version; exit 0 },
+    ) or return $self->usage(2);
+    my $cmd = shift @argv // 'status';
+    my $fn = $COMMANDS{$cmd} or return $self->usage(2, "unknown command '$cmd'");
+    my $rc = eval { $self->$fn(@argv) };
+    if ($@) {
+        my $e = $@ =~ s/\s+$//r;
+        $e =~ s/\s*\bat \S+ line \d+\.?$//;          # Carp location suffix: not for users
+        $self->say_err("hearth: $e");
+        return $e =~ /^config error|^unknown feature|^feature .*: unknown manager/ ? 2 : 1;
+    }
+    return $rc // 0;
+}
+
+# ---- wiring ----------------------------------------------------------------
+
+sub config   ($self) { $self->{config}   //= Hearth::Config->new }
+sub features ($self) { $self->{features} //= Hearth::Features->new }
+sub node     ($self) { $self->{node}     //= Hearth::Node->new(dry_run => $self->{opt}{'dry-run'}, log => $self->logger) }
+sub state    ($self) { $self->{state}    //= Hearth::State->new(dry_run => $self->{opt}{'dry-run'}) }
+sub systemd  ($self) { $self->{systemd}  //= Hearth::Systemd->new(dry_run => $self->{opt}{'dry-run'}, log => $self->logger) }
+sub logger   ($self) { return sub ($msg) { $self->say_err(($self->{opt}{'dry-run'} ? 'would: ' : '  ') . $msg) if $self->{opt}{verbose} || $self->{opt}{'dry-run'} } }
+
+sub say     ($self, @l) { print {$self->{out}} map { "$_\n" } @l unless $self->{opt}{quiet} && !$self->{opt}{json} }
+sub say_err ($self, @l) { print {$self->{err}} map { "$_\n" } @l }
+
+sub need_root ($self, $what) {
+    return 1 if $> == 0 || $self->{opt}{'dry-run'} || $ENV{HEARTH_NO_ROOT_CHECK};
+    $self->say_err("hearth $what needs root: sudo hearth $what");
+    exit 3;
+}
+
+sub apply_obj ($self, %o) {
+    return Hearth::Apply->new(
+        config => $self->config, features => $self->features, systemd => $self->systemd,
+        node => $self->node, state => $self->state, log => $self->logger,
+        install => !($self->{opt}{'no-install'} || $self->{opt}{boot}), %o,
+    );
+}
+
+sub report ($self, $r) {
+    $self->say("  $_") for @{ $r->{changed} };
+    $self->say_err("warning: $_") for @{ $r->{warnings} };
+    $self->say_err("error: $_") for @{ $r->{errors} };
+    return @{ $r->{errors} } ? 1 : 0;
+}
+
+sub feature_arg ($self, $cmd, $name) {
+    die "usage: hearth $cmd <feature>   (hearth features lists them)\n" unless defined $name;
+    $self->features->get($name);   # dies with the unknown-feature message
+    return $name;
+}
+
+# ---- commands --------------------------------------------------------------
+
+sub cmd_enable ($self, $name = undef, @rest) {
+    $name = $self->feature_arg('enable', $name);
+    die "usage: hearth enable <feature>\n" if @rest;
+    $self->need_root("enable $name");
+    my $lock = $self->lock;
+
+    my $fp = $self->footprint_check($name);
+    if ($fp->{over_ram}) {
+        my $msg = "$name needs $fp->{need_ram} MB RAM with what is already enabled; this machine has $fp->{total_ram} MB";
+        die "$msg -- use --force to enable anyway\n" unless $self->{opt}{force};
+        $self->say_err("warning: $msg (forced)");
+    }
+    $self->say_err("warning: $name needs about $fp->{need_disk} MB of disk; / has $fp->{avail_disk} MB free")
+        if $fp->{over_disk};
+
+    my $was = $self->config->is_enabled($name);
+    my $path = $self->config->set_feature($name, enabled => 1) unless $self->{opt}{'dry-run'};
+    $self->say($self->{opt}{'dry-run'} ? "$name: would enable" : $was ? "$name: already enabled; re-applying" : "$name: enabled ($path)");
+    delete $self->{config};                              # re-read with the new drop-in
+    my $rc = $self->report($self->apply_obj(only => [$name])->run);
+    $self->say($self->feature_line($name));
+    return $rc;
+}
+
+sub cmd_disable ($self, $name = undef, @rest) {
+    $name = $self->feature_arg('disable', $name);
+    die "usage: hearth disable <feature>\n" if @rest;
+    $self->need_root("disable $name");
+    my $lock = $self->lock;
+    my $path = $self->config->set_feature($name, enabled => 0) unless $self->{opt}{'dry-run'};
+    $self->say($self->{opt}{'dry-run'} ? "$name: would disable" : "$name: disabled ($path)");
+    delete $self->{config};
+    my $rc = $self->report($self->apply_obj(only => [$name])->run);
+    $self->say($self->feature_line($name));
+    return $rc;
+}
+
+sub cmd_apply ($self, @rest) {
+    die "usage: hearth apply [--no-install|--boot] [--dry-run]\n" if @rest;
+    $self->need_root('apply');
+    my $lock = $self->lock;
+    my $r = $self->apply_obj->run;
+    $self->say("nothing to change") unless @{ $r->{changed} } || @{ $r->{errors} };
+    my $rc = $self->report($r);
+    return $self->{opt}{boot} ? 0 : $rc;   # at boot, a warning must not fail the unit
+}
+
+sub cmd_start   ($self, @a) { $self->unit_verb('start',   @a) }
+sub cmd_stop    ($self, @a) { $self->unit_verb('stop',    @a) }
+sub cmd_restart ($self, @a) { $self->unit_verb('restart', @a) }
+
+sub unit_verb ($self, $verb, $name = undef, @rest) {
+    die "usage: hearth $verb [<feature>]\n" if @rest;
+    $self->need_root($verb);
+    my @units;
+    if (defined $name) {
+        $self->feature_arg($verb, $name);
+        die "$name is not enabled (hearth enable $name)\n" unless $self->config->is_enabled($name);
+        (my $u) = $self->features->units_for($name, $self->config->feature($name));
+        die "$name has no units hearth manages here\n" unless @$u;
+        @units = @$u;
+    }
+    else { @units = (Hearth::Systemd::TARGET) }
+    $self->systemd->$verb(@units);
+    $self->say(defined $name ? $self->feature_line($name) : "hearth: $verb " . join(', ', @units));
+    return 0;
+}
+
+sub cmd_status ($self, $name = undef, @rest) {
+    die "usage: hearth status [<feature>] [--json]\n" if @rest;
+    $self->feature_arg('status', $name) if defined $name;
+    my $cfg = $self->config->load;
+    my @names = defined $name ? ($name) : $self->features->names;
+    my @rows = map { $self->feature_row($_, $cfg) } @names;
+    my @enabled = $self->config->enabled_features;
+    my $fp = $self->features->footprint(grep { $self->features->exists($_) } @enabled);
+    my $mem = $self->node->mem_total_mb;
+    my $disk = $self->node->disk_avail_mb;
+    my @warn;
+    push @warn, "RAM oversubscribed: enabled features need $fp->{ram_mb} MB, this machine has $mem MB"
+        if defined $mem && $fp->{ram_mb} > $mem;
+    for my $r (@rows) { push @warn, @{ $r->{warnings} } }
+    for my $n (@enabled) { push @warn, "$n is enabled in the config but there is no such feature" unless $self->features->exists($n) }
+    my $bad = grep { $_->{problem} } @rows;
+    $bad++ if defined $mem && $fp->{ram_mb} > $mem;
+
+    if ($self->{opt}{json}) {
+        print {$self->{out}} JSON::PP->new->canonical->pretty->encode({
+            hearth => $Hearth::VERSION, hostname => $self->node->hostname, base_domain => $cfg->{base_domain},
+            ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, disk_avail_mb => $disk,
+            features => \@rows, warnings => \@warn, ok => ($bad ? JSON::PP::false : JSON::PP::true),
+        });
+        return $bad ? 1 : 0;
+    }
+    $self->say(sprintf 'hearth %s on %s -- base_domain %s', $Hearth::VERSION, $self->node->hostname, $cfg->{base_domain});
+    $self->say(sprintf 'node: RAM %s MB (enabled features need %d MB) · disk / %s MB free · %d of %d features enabled',
+        $mem // '?', $fp->{ram_mb}, $disk // '?', scalar(@enabled), scalar($self->features->names));
+    $self->say('');
+    $self->say(_table([ 'FEATURE', 'STATE', 'UNITS', 'LISTENING' ],
+        map { [ $_->{name}, $_->{state}, join('  ', map { "$_->{unit} $_->{status}" } @{ $_->{units} }) || '-', $_->{listening} || '-' ] } @rows));
+    $self->say('', map { "warning: $_" } @warn) if @warn;
+    return $bad ? 1 : 0;
+}
+
+sub cmd_features ($self, @rest) {
+    die "usage: hearth features [--json]\n" if @rest;
+    my @m = $self->features->all;
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@m); return 0 }
+    $self->say(_table([ 'FEATURE', 'RAM MB', 'DISK MB', 'PACKAGES', 'SUMMARY' ],
+        map { [ $_->{name}, $_->{footprint}{ram_mb}, $_->{footprint}{disk_mb}, join(' ', @{ $_->{packages} }) || '-', $_->{summary} ] } @m));
+    $self->say('', "manifests: " . $self->features->dir);
+    return 0;
+}
+
+sub cmd_config ($self, @rest) {
+    die "usage: hearth config [--json]\n" if @rest;
+    my $cfg = $self->config->load;
+    if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode($cfg); return 0 }
+    $self->say("# effective config, merged from:", map { "#   $_" } $self->config->sources);
+    { local $YAML::XS::Boolean = 'JSON::PP'; print {$self->{out}} YAML::XS::Dump($cfg) }
+    return 0;
+}
+
+sub cmd_version ($self, @) { $self->say("hearth $Hearth::VERSION"); return 0 }
+
+sub cmd_help ($self, @) {
+    $self->say(<<"EOT");
+hearth $Hearth::VERSION -- one package, features enabled per machine from config
+
+usage: hearth <command> [options]
+
+  status [<feature>]     what is enabled here and whether it is running (exit 1 if not)
+  features               the features this version knows, with their footprints
+  enable <feature>       turn a feature on: install its packages, tie its units to
+                         hearth.target, start it      (writes /etc/hearth/config.d/<feature>.yml)
+  disable <feature>      turn it off: stop + mask its units ("off" is asserted)
+  start|stop|restart [<feature>]   the feature's units, or all of Hearth (hearth.target)
+  apply                  make the machine match the config (what enable/disable run;
+                         hearth-apply.service runs `apply --boot` before hearth.target)
+  config                 print the effective config and where it came from
+  version | help
+
+options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing
+         --no-install / --boot  apply without installing packages
+         --json  machine-readable status/features/config    --verbose (-v)   --quiet (-q)
+
+config: /etc/hearth/hearth.conf + /etc/hearth/config.d/*.yml (drop-ins override)
+manifests: /usr/share/hearth/features/   state: /var/lib/hearth/
+EOT
+    return 0;
+}
+
+sub usage ($self, $rc, $msg = undef) {
+    $self->say_err("hearth: $msg") if $msg;
+    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|version|help  (hearth help for details)");
+    return $rc;
+}
+
+# ---- helpers ---------------------------------------------------------------
+
+sub lock ($self) {
+    return undef if $self->{opt}{'dry-run'};
+    return lock_file($ENV{HEARTH_LOCK} // LOCK);
+}
+
+sub footprint_check ($self, $name) {
+    my @enabled = grep { $_ ne $name && $self->features->exists($_) } $self->config->enabled_features;
+    my $fp = $self->features->footprint(@enabled, $name);
+    my $mem = $self->node->mem_total_mb;
+    my $avail = $self->node->disk_avail_mb;
+    my $new = $self->features->get($name)->{footprint};
+    return {
+        need_ram => $fp->{ram_mb}, total_ram => $mem, over_ram => (defined $mem && $fp->{ram_mb} > $mem) ? 1 : 0,
+        need_disk => $new->{disk_mb}, avail_disk => $avail, over_disk => (defined $avail && $new->{disk_mb} > $avail) ? 1 : 0,
+    };
+}
+
+# one feature's status as data
+sub feature_row ($self, $name, $cfg = undef) {
+    $cfg //= $self->config->load;
+    my $m    = $self->features->get($name);
+    my $fcfg = $cfg->{features}{$name};
+    my ($units, $mask, $manager) = $self->features->units_for($name, $fcfg // {});
+    my $enabled = $fcfg && bool($fcfg->{enabled}) ? 1 : 0;
+    my $state = $enabled ? 'enabled' : (defined $fcfg || $self->state->managed($name)) ? 'off' : '-';
+    my $sd = $self->systemd;
+    my $listening = $self->node->listening_ports;
+    my (@u, @warn, $problem);
+    for my $unit (@$units, @$mask) {
+        my $st = $sd->show($unit);
+        my $status = $st->{LoadState} eq 'not-found' ? 'not installed'
+                   : $st->{LoadState} eq 'masked'    ? 'masked'
+                   : $st->{ActiveState} eq 'active'  ? 'active'
+                   : $st->{ActiveState} eq 'failed'  ? 'FAILED'
+                   : $st->{ActiveState};
+        my $should_run = $enabled && grep { $_ eq $unit } @$units;
+        $problem = 1 if $should_run && $status ne 'active';
+        $problem = 1 if !$enabled && $state eq 'off' && $status eq 'active';
+        push @u, { unit => $unit, status => $status, tied => ($sd->has_want($unit) ? JSON::PP::true : JSON::PP::false) };
+    }
+    push @u, { unit => "(managed by $manager)", status => '' } if $manager && !@$units;
+    my @on = grep { $listening->{$_} } @{ $m->{ports} };
+    for my $pkg (sort keys %{ $m->{certified} }) {
+        my $v = $self->node->pkg_version($pkg) // next;
+        my $ok = Hearth::Node::version_certified($v, $m->{certified}{$pkg});
+        push @warn, "$name: $pkg $v is untested with hearth $Hearth::VERSION (certified: " . join(', ', @{ $m->{certified}{$pkg} }) . ")"
+            if defined $ok && !$ok;
+    }
+    return {
+        name => $name, state => $state, enabled => ($enabled ? JSON::PP::true : JSON::PP::false),
+        units => \@u, listening => join(',', @on), ports => $m->{ports}, manager => $manager,
+        footprint => $m->{footprint}, warnings => \@warn, problem => ($problem ? JSON::PP::true : JSON::PP::false),
+    };
+}
+
+sub feature_line ($self, $name) {
+    delete $self->{config};
+    my $r = $self->feature_row($name);
+    return sprintf '%s: %s  %s%s', $name, $r->{state},
+        join('  ', map { $_->{status} ? "$_->{unit} $_->{status}" : $_->{unit} } @{ $r->{units} }) || '(no units)',
+        $r->{listening} ? "  listening: $r->{listening}" : '';
+}
+
+sub _table ($head, @rows) {
+    my @w = map { length } @$head;
+    for my $r (@rows) { for my $i (0 .. $#$r) { my $l = length($r->[$i] // ''); $w[$i] = $l if $l > $w[$i] } }
+    my $fmt = join('  ', map { "%-$w[$_]s" } 0 .. $#w - 1) . "  %s";
+    return map { sprintf($fmt, map { $_ // '' } @$_) =~ s/\s+$//r } $head, @rows;
+}
+
+1;

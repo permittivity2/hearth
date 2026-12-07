@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth -- the features enabled on this machine
+Documentation=man:hearth(8) https://github.com/permittivity2/hearth
+Wants=hearth-apply.service
+After=hearth-apply.service
+
+[Install]
+WantedBy=multi-user.target

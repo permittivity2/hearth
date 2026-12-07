@@ -1,0 +1,142 @@
+package Hearth::Apply;
+use v5.36;
+use Carp qw(croak);
+use Hearth::Util qw(bool);
+
+# The reconcile step. For every feature hearth knows (every manifest):
+#   enabled in config      -> packages installed (unless install => 0), units
+#                             unmasked, tied to hearth.target, running
+#   configured off, or     -> units stopped + masked + untied: "off" is asserted,
+#   managed by hearth once    not merely unconfigured
+#   neither                -> left alone; a running unit is reported, not touched
+# Runs from `hearth enable|disable|apply` and, with install => 0, from
+# hearth-apply.service before hearth.target at boot. Idempotent.
+
+sub new ($class, %opt) {
+    my $self = bless {
+        config   => $opt{config}   // croak('config required'),
+        features => $opt{features} // croak('features required'),
+        systemd  => $opt{systemd}  // croak('systemd required'),
+        node     => $opt{node}     // croak('node required'),
+        state    => $opt{state}    // croak('state required'),
+        install  => $opt{install}  // 1,
+        only     => $opt{only},                  # arrayref of feature names, or undef = all
+        log      => $opt{log}      // sub { },
+    }, $class;
+    return $self;
+}
+
+# Returns { changed => [...], warnings => [...], errors => [...] }
+sub run ($self) {
+    my $cfg = $self->{config}->load;
+    my %r = (changed => [], warnings => [], errors => []);
+    my @names = $self->{only} ? @{ $self->{only} } : $self->{features}->names;
+    for my $name (@names) {
+        eval { $self->_feature($name, $cfg, \%r); 1 }
+            or push @{ $r{errors} }, "$name: " . ($@ =~ s/\s+$//r);
+    }
+    eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
+    $self->{state}->save;
+    return \%r;
+}
+
+sub _feature ($self, $name, $cfg, $r) {
+    my $m    = $self->{features}->get($name);
+    my $fcfg = $cfg->{features}{$name};
+    my ($units, $mask, $manager) = $self->{features}->units_for($name, $fcfg // {});
+    my $enabled    = $fcfg && bool($fcfg->{enabled});
+    my $configured = defined $fcfg;
+    my $managed    = $self->{state}->managed($name);
+
+    if ($enabled) {
+        $self->_ensure_on($name, $m, $units, $mask, $manager, $r);
+        $self->{state}->manage($name);
+    }
+    elsif ($configured || $managed) {
+        $self->_ensure_off($name, $units, $mask, $r);
+        $self->{state}->manage($name) if $configured;
+    }
+    else {
+        for my $u (@$units) {
+            push @{ $r->{warnings} }, "$name: $u is running but the feature is not enabled in hearth"
+                . " (not touched; `hearth enable $name` adopts it, `hearth disable $name` asserts it off)"
+                if $self->{systemd}->is_active($u);
+        }
+    }
+}
+
+sub _ensure_on ($self, $name, $m, $units, $mask, $manager, $r) {
+    my $sd = $self->{systemd};
+    my @changed;
+
+    for my $u (@$mask) {                                # e.g. the Debian postgresql unit under Patroni:
+        next if $sd->is_masked($u);                     # held masked, before any install so no postinst starts it
+        $sd->mask($u);
+        $self->{state}->note_masked($u);
+        push @changed, "masked $u";
+    }
+
+    my @missing = $self->{node}->missing_packages(@{ $m->{packages} });
+    if (@missing) {
+        if (!$self->{install}) {
+            push @{ $r->{warnings} }, "$name: packages not installed (@missing); run `hearth apply` or `hearth enable $name` to install them";
+            return;
+        }
+        # Mask first so the packages' postinst cannot start a daemon hearth has
+        # not configured yet; unmasked below once everything is in place.
+        for my $u (@$units) {
+            next if $sd->is_masked($u);
+            $sd->mask($u);
+            $self->{state}->note_masked($u);
+        }
+        $self->{node}->apt_install(@missing);
+        push @changed, "installed @missing";
+    }
+
+    for my $u (@$units) {
+        my $st = $sd->show($u);
+        if ($st->{LoadState} eq 'masked') {
+            $sd->unmask($u);
+            $self->{state}->note_unmasked($u);
+            push @changed, "unmasked $u";
+            $st = $sd->show($u);
+        }
+        if ($st->{LoadState} eq 'not-found') {
+            push @{ $r->{errors} }, "$name: unit $u not found" . (@{ $m->{packages} } ? " (packages: @{$m->{packages}})" : '');
+            next;
+        }
+        push @changed, "tied $u to hearth.target" if $sd->add_dropin($u) | $sd->add_want($u);
+        if ($sd->disable_stock($u)) {                   # removes every symlink incl. ours
+            $sd->add_want($u);
+            push @changed, "took over $u from its own boot wiring";
+        }
+        if ($st->{ActiveState} ne 'active') {
+            $sd->reset_failed($u) if $st->{ActiveState} eq 'failed';
+            $sd->start($u);
+            push @changed, "started $u";
+        }
+    }
+    push @changed, "manager: $manager" if $manager && !@$units && !@changed;
+    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+}
+
+sub _ensure_off ($self, $name, $units, $mask, $r) {
+    my $sd = $self->{systemd};
+    my @changed;
+    for my $u (@$units, @$mask) {
+        my $st = $sd->show($u);
+        if ($st->{ActiveState} =~ /^(active|activating|reloading)$/) {
+            $sd->stop($u);
+            push @changed, "stopped $u";
+        }
+        if ($st->{LoadState} ne 'masked' && $st->{LoadState} ne 'not-found') {
+            $sd->mask($u);
+            $self->{state}->note_masked($u);
+            push @changed, "masked $u";
+        }
+        push @changed, "untied $u" if $sd->remove_want($u) | $sd->remove_dropin($u);
+    }
+    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+}
+
+1;

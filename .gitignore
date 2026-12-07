@@ -12,3 +12,12 @@ debian/*.debhelper.log
 *.deb
 *.buildinfo
 *.changes
+# generated at build time
+debian/hearth.8
+debian/debhelper-build-stamp
+debian/*.debhelper
+debian/.debhelper/
+dist/
+Makefile
+Makefile.old
+pm_to_blib
