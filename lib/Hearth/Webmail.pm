@@ -183,10 +183,14 @@ sub prepare ($self) {
     return @changed;
 }
 
+# probe the site the way the web feature serves it: over TLS once the node has a certificate
+sub tls ($self) { my $w = eval { $self->cli->module('web') }; return ($w && $w->can('tls') && $w->tls) ? 1 : 0 }
+sub url ($self) { return ($self->tls ? 'https' : 'http') . '://' . $self->host . '/' }
+
 sub health ($self) {
     my $host = $self->host;
     # ask nginx on this machine for the webmail host
-    my $res = $self->{http} ? $self->{http}->($host) : Hearth::Util::http_get(host => $host, path => '/', peer => '127.0.0.1');
+    my $res = $self->{http} ? $self->{http}->($host) : Hearth::Util::http_get(host => $host, path => '/', peer => '127.0.0.1', ($self->tls ? (port => 443, ssl => 1) : ()));
     return { up => 0, error => "HTTP $res->{status} $res->{reason}" } unless $res->{success};
     return { up => 0, error => 'answers, but not Roundcube' } unless ($res->{content} // '') =~ /roundcube/i;
     my ($ver) = ($res->{content} // '') =~ /rcversion["']?\s*[:=]\s*["']?(\d[\d.]*)/;
@@ -195,7 +199,7 @@ sub health ($self) {
 
 sub status_text ($self) {
     my $h = $self->health;
-    return $h->{up} ? 'answering at http://' . $self->host . '/' . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})";
+    return $h->{up} ? 'answering at ' . $self->url . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})";
 }
 
 sub cmd_status ($self, @args) {
@@ -204,7 +208,7 @@ sub cmd_status ($self, @args) {
     my $h = $self->health;
     my $data = { host => $self->host, php => $self->php_version, php_socket => $self->php_socket, up => ($h->{up} ? 1 : 0), error => $h->{error} };
     if ($self->opt('json')) { $self->json($data); return $h->{up} ? 0 : 1 }
-    $self->say("webmail: " . ($h->{up} ? 'answering' : "not answering ($h->{error})") . " at http://" . $self->host . '/', '  php-fpm: ' . ($self->php_version // '?') . ' (' . $self->php_socket . ')');
+    $self->say("webmail: " . ($h->{up} ? 'answering' : "not answering ($h->{error})") . " at " . $self->url, '  php-fpm: ' . ($self->php_version // '?') . ' (' . $self->php_socket . ')');
     return $h->{up} ? 0 : 1;
 }
 

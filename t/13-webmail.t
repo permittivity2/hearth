@@ -102,5 +102,6 @@ delete $http{res};
 is wm()->status_text, 'not answering (HTTP 502 Bad Gateway)', 'down';
 $http{res} = { success => 1, status => 200, reason => 'OK', content => '<html><title>Mail :: Welcome</title><script>rcmail.set_env({"rcversion":10611})</script>Roundcube Webmail</html>' };
 is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
+{ no warnings 'redefine'; local *Hearth::Webmail::tls = sub { 1 }; is wm()->status_text, 'answering at https://webmail.home.test/ (php 8.5)', 'https once the web feature serves TLS'; }
 
 done_testing;
