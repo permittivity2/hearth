@@ -1,3 +1,16 @@
+hearthd (0.8.2) unstable; urgency=medium
+
+  [mail]
+  * Dovecot 2.3 (Debian 12, Ubuntu 24.04) and 2.4 (Debian 13, Ubuntu 26.04)
+    speak different configuration languages: the generated config is rendered
+    for the version installed (2.3 keeps the SQL passdb/userdb in
+    hearth-sql.conf.ext with connect=/password_query/user_query, mail_location
+    and ssl_cert = <file). The CI runner's 2.3 rejected the 2.4 syntax.
+  * Status run without root no longer claims "0 mailboxes" when it cannot
+    look into the mailbox root; it says nothing (or "?" in mail status).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:55:39 -0600
+
 hearthd (0.8.1) unstable; urgency=medium
 
   [mail]

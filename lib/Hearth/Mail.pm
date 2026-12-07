@@ -91,7 +91,85 @@ sub pgsql_cf ($self, $pw, $query) {
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
 
+# Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
+# and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
+sub dovecot_version ($self) {
+    return $self->{dovecot_version} //= do {
+        my ($rc, $out) = $self->runner->('dovecot', '--version');
+        $rc == 0 && $out =~ /^(\d+\.\d+)/ ? $1 : '2.4';
+    };
+}
+sub dovecot_is_24 ($self) { return ($self->dovecot_version // 2.4) >= 2.4 ? 1 : 0 }
+
+# 2.3: the SQL part lives in its own file (hearth-sql.conf.ext), as 2.3 wants it
+sub dovecot_sql_ext ($self, $pw) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    my $root = $self->mailbox_root;
+    return <<"EOT";
+# Managed by hearth (mail feature) -- do not edit. Dovecot 2.3 SQL passdb/userdb against the identity schema.
+driver = pgsql
+connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
+default_pass_scheme = SHA512-CRYPT
+password_query = SELECT lower(a.email) AS user, c.secret_hash AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
+user_query = SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(email), '\@', 2) || '/' || split_part(lower(email), '\@', 1) AS home FROM identity.accounts WHERE lower(email) = lower('%u') AND status = 'active'
+EOT
+}
+
+sub dovecot_conf_23 ($self) {
+    my $root = $self->mailbox_root;
+    my $tls = $self->tls_dir;
+    my $queue = $self->postfix_queue;
+    my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
+    return <<"EOT";
+# Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
+# Accounts are the mailboxes: passwords and users come from the identity schema (Dovecot 2.3 syntax).
+passdb {
+  driver = sql
+  args = $ext
+}
+userdb {
+  driver = sql
+  args = $ext
+}
+mail_location = maildir:$root/%d/%n
+mail_home = $root/%d/%n
+mail_uid = vmail
+mail_gid = vmail
+first_valid_uid = 100
+ssl = yes
+ssl_cert = <$tls/mail.crt
+ssl_key = <$tls/mail.key
+auth_mechanisms = plain login
+service lmtp {
+  unix_listener $queue/private/dovecot-lmtp {
+    mode = 0600
+    user = postfix
+    group = postfix
+  }
+}
+service auth {
+  unix_listener $queue/private/auth {
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
+service imap-login {
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+  }
+}
+protocol lmtp {
+  auth_username_format = %Lu
+}
+EOT
+}
+
 sub dovecot_conf ($self, $pw) {
+    return $self->dovecot_conf_23 unless $self->dovecot_is_24;
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $root = $self->mailbox_root;
     my $tls = $self->tls_dir;
@@ -238,9 +316,14 @@ sub prepare ($self) {
         }
         push @changed, "made a self-signed certificate for " . $self->mail_host . " ($tls/mail.crt)";
     }
-    # dovecot
+    # dovecot (2.3 keeps the SQL part in its own file; 2.4 has it inline)
     my $dconf = $self->dovecot_dir . '/conf.d/90-hearth.conf';
-    if ($self->_write_if_changed($dconf, $self->dovecot_conf($pw), 0640, 'dovecot')) { push @changed, "wrote $dconf"; $self->{dovecot_changed} = 1 }
+    if ($self->_write_if_changed($dconf, $self->dovecot_conf($pw), 0640, 'dovecot')) { push @changed, "wrote $dconf (dovecot " . $self->dovecot_version . ")"; $self->{dovecot_changed} = 1 }
+    my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
+    if (!$self->dovecot_is_24) {
+        if ($self->_write_if_changed($ext, $self->dovecot_sql_ext($pw), 0640, 'dovecot')) { push @changed, "wrote $ext"; $self->{dovecot_changed} = 1 }
+    }
+    elsif (-e $ext) { unlink $ext unless $self->dry_run; push @changed, "removed $ext (2.3 leftover)"; $self->{dovecot_changed} = 1 }
     my $auth = $self->dovecot_dir . '/conf.d/10-auth.conf';
     if (-f $auth && slurp($auth) =~ /^!include auth-system\.conf\.ext/m) {
         unless ($self->dry_run) { my $t = slurp($auth); $t =~ s/^!include auth-system\.conf\.ext/#!include auth-system.conf.ext   # hearth: accounts come from the identity schema, not the system/m; spew_atomic($auth, $t) }
@@ -334,10 +417,11 @@ sub banner ($self, $port) {
     return $buf =~ s/\s+$//r;
 }
 
+# how many mailboxes exist under the root; undef when this user may not look (the root is vmail's, 0770)
 sub mailbox_count ($self) {
     my $root = $self->mailbox_root;
     my $n = 0;
-    opendir my $dh, $root or return 0;
+    opendir my $dh, $root or return (-d $root && !-r _ ? undef : 0);
     for my $dom (grep { !/^\./ && -d "$root/$_" } readdir $dh) {
         opendir my $uh, "$root/$dom" or next;
         $n += grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh;
@@ -354,7 +438,7 @@ sub status_text ($self) {
     push @p, defined $smtp && $smtp =~ /^220/ ? 'smtp' : 'smtp NOT answering';
     push @p, defined $imap && $imap =~ /^\* OK/ ? 'imap' : 'imap NOT answering';
     my $n = $self->mailbox_count;
-    return join(', ', @p) . ", $n mailbox" . ($n == 1 ? '' : 'es');
+    return join(', ', @p) . (defined $n ? ", $n mailbox" . ($n == 1 ? '' : 'es') : '');
 }
 
 # ---- verbs ---------------------------------------------------------------------------
@@ -371,7 +455,7 @@ sub cmd_status ($self, @args) {
     $self->say("mail for " . join(', ', $self->domains) . " at " . $self->mail_host,
         '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
         '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
-        "  mailboxes:      " . $self->mailbox_count . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
+        "  mailboxes:      " . ($self->mailbox_count // '?') . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
         '  tls:            ' . (-f $self->tls_dir . '/mail.crt' ? $self->tls_dir . '/mail.crt (self-signed until the certificates feature)' : 'none'));
     return (defined $b{25} && defined $b{143}) ? 0 : 1;
 }

@@ -37,6 +37,7 @@ my $runner = sub (@cmd) {
     }
     if ($cmd[0] eq 'openssl') { my ($k) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-keyout' } 0 .. $#cmd; my ($c) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd; spew_atomic($k, "KEY\n"); spew_atomic($c, "CERT\n"); return (0, '', '') }
     if ($cmd[0] eq 'doveconf') { return (0, 'ok', '') }
+    if ($cmd[0] eq 'dovecot' && $cmd[1] eq '--version') { return (0, ($pc{_dovecot} // '2.4.2 (0962ed2104)') . "\n", '') }
     if ($j =~ /is-active -- (\S+)/) { return ($active{$1} ? 0 : 3, '', '') }
     if ($cmd[0] eq 'postqueue') { return (0, "Mail queue is empty\n", '') }
     if ($cmd[0] eq 'sendmail') { return (0, '', '') }
@@ -89,6 +90,19 @@ like $dc, qr/default_password_scheme = SHA512-CRYPT/, 'dovecot: our hash scheme'
 like $dc, qr{'\Q$d\E/vhosts/' \|\| split_part\(lower\(email\), '\@', 2\)}, 'dovecot: userdb home under the mailbox root'; like $dc, qr{unix_listener \Q$d\E/spool/private/dovecot-lmtp \{}, 'dovecot: lmtp on the postfix socket';
 like $dc, qr{ssl_server_cert_file = \Q$d\E/tls/mail\.crt}, 'dovecot: our certificate';
 like $dc, qr/^protocol lmtp \{\n  auth_username_format = %\{user \| lower\}\n\}/m, 'dovecot: LMTP keeps the domain in the lookup (Debian strips it)';
+# Dovecot 2.3 (Debian 12, Ubuntu 24.04): the older configuration language, SQL in its own file
+{
+    local $pc{_dovecot} = '2.3.21 (47349e2482)';
+    my $m23 = mail();
+    is $m23->dovecot_version, '2.3', 'version detected'; ok !$m23->dovecot_is_24, 'not 2.4';
+    my $c23 = $m23->dovecot_conf('pw-123');
+    unlike $c23, qr/sql_driver|passdb sql|pgsql 127/, '2.3 config has none of the 2.4 syntax';
+    like $c23, qr/^passdb \{\n  driver = sql\n  args = \Q$d\E\/dovecot\/hearth-sql\.conf\.ext\n\}/m, '2.3 passdb block'; like $c23, qr{^mail_location = maildir:\Q$d\E/vhosts/%d/%n$}m, '2.3 mail_location'; like $c23, qr{^ssl_cert = <\Q$d\E/tls/mail\.crt$}m, '2.3 ssl_cert with the < prefix';
+    my $ext = $m23->dovecot_sql_ext('pw-123');
+    like $ext, qr/^driver = pgsql\nconnect = host=127\.0\.0\.1 port=5432 dbname=hearth user=mail password=pw-123\ndefault_pass_scheme = SHA512-CRYPT\npassword_query = SELECT lower\(a\.email\) AS user, c\.secret_hash AS password FROM identity\.accounts a JOIN/m, '2.3 sql ext file';
+    like $ext, qr/user_query = SELECT .vmail. AS uid, .vmail. AS gid, .\Q$d\E\/vhosts\/. \|\| split_part/, '2.3 user_query';
+}
+is mail()->dovecot_version, '2.4', 'back on 2.4';
 my $cf = mail()->pgsql_cf('pw-123', Hearth::Mail::mailbox_query());
 like $cf, qr/^hosts = 127\.0\.0\.1:5432\nuser = mail\npassword = pw-123\ndbname = hearth\nquery = SELECT 1 FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/m, 'postfix pgsql map';
 my $set = mail(domains => ['other.example'])->postfix_settings;
