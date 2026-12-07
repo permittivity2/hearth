@@ -134,7 +134,7 @@ like "@ch", qr/made the Hearth CA.*issued a certificate for 5 names \(the CA cha
 # ---- verbs
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
 my ($rc, $out, $err, $x) = run_verb($c, 'status');
-is $rc, 0, 'status ok'; like $out, qr/^certificates: internal\n  names:        home\.test mail\.home\.test shop\.home\.test shop2\.home\.test new\.home\.test\n  certificate:  .*node\.crt \(chain .*node-fullchain\.crt\)\n  issuer:       .*Hearth CA home\.test\n  expires:      .* \(36[45] days\)\n  covers:       home\.test .*\n  ca:           .*ca\.crt \(hearth cert ca prints it\)\n$/, 'status text' or diag $out;
+is $rc, 0, 'status ok'; like $out, qr/^certificates: internal\n  names:        home\.test mail\.home\.test shop\.home\.test shop2\.home\.test new\.home\.test\n  certificate:  .*node\.crt \(chain .*node-fullchain\.crt\)\n  issuer:       .*Hearth CA home\.test\n  expires:      .* \(36[45] days\)\n  covers:       home\.test .*\n  ca:           .*ca\.crt \(hearth cert ca prints it\)\n  ca sha256:    [0-9A-F:]+\n$/, 'status text' or diag $out;
 ($rc, $out) = run_verb($c, 'status', '--json');
 like $out, qr/"days_left" : 36[45]/, 'status json'; like $out, qr/"manager" : "internal"/, 'json manager';
 ($rc, $out) = run_verb($c, 'ca');
@@ -212,6 +212,43 @@ eval { $nodns->prepare }; like $@, qr/letsencrypt needs the dns feature/, 'prepa
     my ($brc, undef, $berr) = run_cmd($^X, "$root/bin/hearth-certbot-hook", 'auth', { stdin => '' });
     local $ENV{CERTBOT_DOMAIN} = ''; ($brc, undef, $berr) = run_cmd($^X, "$root/bin/hearth-certbot-hook", 'auth');
     isnt $brc, 0, 'hook without CERTBOT_DOMAIN fails'; like $berr, qr/usage: hearth-certbot-hook/, 'usage';
+}
+
+# ---- one CA for the fleet: export on one node, import on another, the leaf verifies against the shared CA
+{
+    my $a = certs();   # the node with the CA made above (internal)
+    my ($rc, $out, $err, $x) = run_verb($a, 'ca', 'export');
+    is $rc, 0, 'export ok' or diag $x; like $out, qr/^-----BEGIN (EC )?PRIVATE KEY-----\n.*-----END (EC )?PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\n.*-----END CERTIFICATE-----\n$/s, 'the bundle: key then certificate';
+    my $bundle = $out;
+    my $fp_a = $a->ca_fingerprint; like $fp_a, qr/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/, 'sha256 fingerprint';
+    ($rc, $out) = run_verb($a, 'status'); like $out, qr/^  ca sha256:    \Q$fp_a\E$/m, 'status shows the fingerprint';
+    # node b: its own CA and certificate first
+    my $d2 = tempdir(CLEANUP => 1);
+    mkdir "$d2/$_" for qw(tls ca);
+    my $b = Hearth::Certificates->new(cli => cli(Hearth::Config->new(conf_path => "$d/hearth.conf")), name => 'certificates', command => 'cert', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => $runner, now => sub { $NOW }, tls_dir => "$d2/tls", ca_dir => "$d2/ca");
+    @told = (); my @ch = $b->prepare;
+    like "@ch", qr/made the Hearth CA.*issued a certificate/, 'node b has its own CA and certificate';
+    isnt $b->ca_fingerprint, $fp_a, 'two different CAs';
+    my ($vrc) = run_cmd('openssl', 'verify', '-CAfile', "$d/ca/ca.crt", "$d2/tls/node.crt"); isnt $vrc, 0, 'node b\'s certificate does not verify against a\'s CA yet';
+    # import a's CA on b
+    open my $in, '<', \$bundle; $b->{cli}{in} = $in; @told = ();
+    ($rc, $out, $err, $x) = run_verb($b, 'ca', 'import');
+    is $rc, 0, 'import ok' or diag $x;
+    like $out, qr/kept the previous CA as \Q$d2\E\/ca\/ca-\d{8}T\d{6}\.crt and \.key\nimported the CA .*Hearth CA home\.test \(sha256 \Q$fp_a\E\)\nissued a certificate for \d+ names \(the CA changed/, 'import report' or diag $out;
+    is $b->ca_fingerprint, $fp_a, 'same CA now'; is slurp("$d2/ca/ca.crt"), slurp("$d/ca/ca.crt"), 'same certificate bytes';
+    ($vrc) = run_cmd('openssl', 'verify', '-CAfile', "$d/ca/ca.crt", "$d2/tls/node.crt"); is $vrc, 0, 'node b\'s new certificate verifies against the shared CA';
+    is_deeply \@told, [ 'mailish', 'shop' ], 'consumers told after the import';
+    ok((glob("$d2/ca/ca-*.key")), 'the old key kept aside'); is((stat "$d2/ca/ca.key")[2] & 0777, 0600, 'imported key 0600');
+    # the same bundle again: nothing to keep aside, nothing to reissue
+    open $in, '<', \$bundle; $b->{cli}{in} = $in;
+    ($rc, $out) = run_verb($b, 'ca', 'import'); like $out, qr/^imported the CA .*\n$/s, 'idempotent'; unlike $out, qr/kept the previous|issued/, 'no churn';
+    # bad input
+    open $in, '<', \"garbage\n"; $b->{cli}{in} = $in; ($rc, $out, $err, $x) = run_verb($b, 'ca', 'import'); like $x, qr/no private key in the input/, 'garbage refused';
+    my ($key_only) = $bundle =~ /(-----BEGIN (?:EC )?PRIVATE KEY-----.*?-----END (?:EC )?PRIVATE KEY-----)/s;
+    my $other_crt = slurp("$d2/ca/" . (map { s{.*/}{}r } grep { /\.crt$/ } glob("$d2/ca/ca-*.crt"))[0]);
+    open $in, '<', \"$key_only\n$other_crt"; $b->{cli}{in} = $in; ($rc, $out, $err, $x) = run_verb($b, 'ca', 'import'); like $x, qr/the key does not belong to the certificate/, 'a mismatched pair refused';
+    open $in, '<', \($key_only . "\n" . slurp("$d/tls/node.crt")); $b->{cli}{in} = $in; ($rc, $out, $err, $x) = run_verb($b, 'ca', 'import'); like $x, qr/key does not belong|not a CA/, 'a leaf certificate refused';
+    ($rc, $out, $err, $x) = run_verb($b, 'ca', 'nonsense'); like $x, qr/^usage: hearth cert ca \[export\|import\]/, 'usage';
 }
 
 done_testing;

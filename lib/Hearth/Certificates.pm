@@ -4,6 +4,7 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use File::Temp ();
 use Time::Piece ();
+use POSIX ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 
 # Feature module `certificates` (on the command line: hearth cert): one certificate
@@ -52,7 +53,7 @@ sub verbs ($self) {
         { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires', code => 'cmd_status' },
         { name => 'issue',  summary => 'a new certificate now (hearth apply and the timer issue one when due)', code => 'cmd_issue', root => 1 },
         { name => 'renew',  args => '[--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily', code => 'cmd_renew', root => 1 },
-        { name => 'ca',     summary => 'print the Hearth CA certificate (install it on your devices)', code => 'cmd_ca' },
+        { name => 'ca',     args => '[export|import]', summary => 'print the Hearth CA certificate (install it on your devices); export/import the CA to share one across the fleet', code => 'cmd_ca' },
         { name => 'deploy', summary => "letsencrypt: copy certbot's current certificate into place and reload the services", code => 'cmd_deploy', root => 1 },
     );
 }
@@ -292,7 +293,7 @@ sub cmd_status ($self, @args) {
     my $info = $self->have_cert ? $self->cert_info($self->cert_file) : undef;
     my $left = $self->days_left($info);
     my $data = { manager => $self->manager, names => [ $self->names ], due => $self->reason_to_issue,
-                 ca => ($self->manager eq 'internal' && -f $self->ca_cert ? $self->ca_cert : undef),
+                 ca => ($self->manager eq 'internal' && -f $self->ca_cert ? $self->ca_cert : undef), ca_fingerprint => ($self->manager eq 'internal' ? $self->ca_fingerprint : undef),
                  certificate => ($info ? { file => $self->cert_file, chain => $self->chain_file, key => $self->key_file, names => $info->{names}, subject => $info->{subject},
                                            issuer => $info->{issuer}, not_after => $info->{not_after_text}, days_left => (defined $left ? int($left) : undef) } : undef) };
     if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
@@ -304,7 +305,7 @@ sub cmd_status ($self, @args) {
                    '  covers:       ' . join(' ', @{ $info->{names} }));
     }
     else { $self->say('  certificate:  none yet (hearth apply)') }
-    $self->say('  ca:           ' . $data->{ca} . ' (hearth cert ca prints it)') if $data->{ca};
+    $self->say('  ca:           ' . $data->{ca} . ' (hearth cert ca prints it)' . ($data->{ca_fingerprint} ? "\n  ca sha256:    $data->{ca_fingerprint}" : '')) if $data->{ca};
     $self->say('  due:          ' . $data->{due}) if $data->{due};
     return $data->{due} && $info ? 1 : 0;
 }
@@ -332,11 +333,58 @@ sub cmd_renew ($self, @args) {
     return 0;
 }
 
+sub ca_fingerprint ($self) {
+    return undef unless -f $self->ca_cert;
+    my ($rc, $out) = $self->runner->('openssl', 'x509', '-in', $self->ca_cert, '-noout', '-fingerprint', '-sha256');
+    return $rc == 0 && $out =~ /Fingerprint=(\S+)/i ? $1 : undef;
+}
+
+# hearth cert ca            print the CA certificate (install it on your devices)
+# hearth cert ca export     the CA's key and certificate as one PEM bundle on stdout -- for a pipe to
+#                           another node's `hearth cert ca import`, so the whole fleet shares one CA
+# hearth cert ca import     read such a bundle on stdin, install it as this node's CA (the old one is kept
+#                           aside), reissue the node certificate with it, reload the services
 sub cmd_ca ($self, @args) {
-    die "usage: hearth cert ca\n" if @args;
+    my $what = shift @args // 'show';
+    die "usage: hearth cert ca [export|import]\n" if @args || $what !~ /^(show|export|import)$/;
     die "the CA is only for manager internal (this node uses " . $self->manager . ")\n" unless $self->manager eq 'internal';
-    die 'no CA yet (hearth apply makes it): ' . $self->ca_cert . "\n" unless -f $self->ca_cert;
-    print { $self->{cli}{out} } slurp($self->ca_cert);
+    if ($what eq 'show') {
+        die 'no CA yet (hearth apply makes it): ' . $self->ca_cert . "\n" unless -f $self->ca_cert;
+        print { $self->{cli}{out} } slurp($self->ca_cert);
+        return 0;
+    }
+    $self->cli->need_root("cert ca $what");
+    if ($what eq 'export') {
+        die 'no CA yet (hearth apply makes it): ' . $self->ca_cert . "\n" unless -f $self->ca_cert && -f $self->ca_key;
+        print { $self->{cli}{out} } slurp($self->ca_key) . slurp($self->ca_cert);
+        return 0;
+    }
+    my $bundle = do { local $/; my $in = $self->{cli}{in} // \*STDIN; <$in> } // '';
+    my ($key) = $bundle =~ /(-----BEGIN (?:EC |RSA )?PRIVATE KEY-----.*?-----END (?:EC |RSA )?PRIVATE KEY-----)/s
+        or die "no private key in the input (expected what `hearth cert ca export` prints)\n";
+    my ($crt) = $bundle =~ /(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)/s or die "no certificate in the input\n";
+    my $tmp = File::Temp->newdir;
+    spew_atomic("$tmp/ca.key", "$key\n", 0600);
+    spew_atomic("$tmp/ca.crt", "$crt\n", 0644);
+    my $pub_key = $self->_openssl('pkey', '-in', "$tmp/ca.key", '-pubout');
+    my $pub_crt = $self->_openssl('x509', '-in', "$tmp/ca.crt", '-pubkey', '-noout');
+    die "the key does not belong to the certificate\n" unless $pub_key eq $pub_crt;
+    die "the certificate is not a CA (no CA:TRUE)\n" unless $self->_openssl('x509', '-in', "$tmp/ca.crt", '-noout', '-ext', 'basicConstraints') =~ /CA:TRUE/;
+    my ($subject) = $self->_openssl('x509', '-in', "$tmp/ca.crt", '-noout', '-subject') =~ /^subject=\s*(.*)$/m;
+    my @c;
+    my $dir = $self->ca_dir;
+    make_path($dir) unless -d $dir;
+    chmod 0755, $dir;
+    if (-f $self->ca_cert && slurp($self->ca_cert) ne "$crt\n") {
+        my $stamp = POSIX::strftime('%Y%m%dT%H%M%S', localtime $self->now);
+        rename $self->ca_cert, "$dir/ca-$stamp.crt"; rename $self->ca_key, "$dir/ca-$stamp.key" if -f $self->ca_key;
+        push @c, "kept the previous CA as $dir/ca-$stamp.crt and .key";
+    }
+    spew_atomic($self->ca_key, "$key\n", 0600);
+    spew_atomic($self->ca_cert, "$crt\n", 0644);
+    push @c, "imported the CA $subject (sha256 " . ($self->ca_fingerprint // '?') . ')';
+    push @c, $self->issue_if_needed;
+    $self->say(@c);
     return 0;
 }
 

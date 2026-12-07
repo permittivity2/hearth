@@ -105,6 +105,7 @@ jobs:
           sudo hearth backup run
           sudo hearth backup list
           sudo hearth backup check
+          sudo hearth backup drill
           hearth status
           # webmail for real: roundcube behind nginx on the identity-backed dovecot
           sudo hearth enable webmail

@@ -94,3 +94,17 @@ hearth cert deploy             letsencrypt: copy certbot's current certificate i
 `hearth disable certificates` stops the timer. The web feature drops :443 at the next apply; mail keeps
 pointing at the node certificate until its next `hearth apply`, which puts the self-signed one back.
 The CA and the certificate files stay (they are in every backup); `apt purge hearthd` removes them.
+
+## One CA for the whole fleet
+Each node makes its own CA, so with two nodes your devices would have to trust two. Share one instead:
+export it from the node that has the CA you want and import it on every other node, over a pipe (the key
+never touches a command line or a file in between):
+
+```sh
+ssh node-a 'sudo hearth cert ca export' | ssh node-b 'sudo hearth cert ca import'
+```
+`import` checks the bundle (a private key and a CA certificate that belong together), keeps the node's
+previous CA aside as `/etc/hearth/ca/ca-<stamp>.{crt,key}`, installs the new one, reissues the node
+certificate with it and reloads nginx, Postfix and Dovecot. `hearth cert status` shows the CA's sha256
+fingerprint, so you can see that every node agrees. New nodes: import before enabling the web and mail
+features, or right after -- it is the same command either way.

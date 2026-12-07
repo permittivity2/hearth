@@ -1,3 +1,19 @@
+hearthd (0.21.0) unstable; urgency=medium
+
+  [certificates]
+  * One CA for the fleet: hearth cert ca export prints the CA's key and
+    certificate as a PEM bundle, hearth cert ca import reads one on stdin
+    (checked: a key and a CA certificate that belong together), keeps the
+    previous CA aside, installs it, reissues the node certificate and
+    reloads the services -- ssh a 'sudo hearth cert ca export' | ssh b
+    'sudo hearth cert ca import'. hearth cert status shows the CA's sha256
+    fingerprint.
+
+  [backup]
+  * CI runs the restore drill.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 06:20:00 -0600
+
 hearthd (0.20.0) unstable; urgency=medium
 
   [backup]
