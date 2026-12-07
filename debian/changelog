@@ -1,3 +1,16 @@
+hearthd (0.18.2) unstable; urgency=medium
+
+  [identity]
+  * hearth account deprovision also sees what other features hold for the
+    account outside the database (a feature's account_objects/account_purge
+    hooks): listed with the rows, deleted with --purge after the database.
+
+  [mail]
+  * The mailbox is such an object: deprovision --purge removes the Maildir
+    and says how big it was.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 04:10:00 -0600
+
 hearthd (0.18.1) unstable; urgency=medium
 
   [login]

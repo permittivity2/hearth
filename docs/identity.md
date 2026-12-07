@@ -34,6 +34,10 @@ anywhere goes with it** -- that is the schema rule, not a sweep:
 > ON DELETE CASCADE` (an audit log may use `ON DELETE SET NULL` to keep its rows and lose the link).
 
 `--dry-run` walks the foreign keys and prints each table with its rule and how many rows would go.
+Things an account owns **outside the database** are part of the walk too: an enabled feature can
+implement `account_objects($email)` (describe them) and `account_purge($email)` (remove them); the mail
+feature does, for the mailbox. They are listed with the rows (`mail: mailbox   DELETE   /var/mail/vhosts/example.com/ann (12 MB)`)
+and `--purge` removes them after the database rows are gone.
 `check-schema` queries the catalog for any table with an `account_id` column that breaks the rule and
 exits 1 if one exists; `t/07-identity.t` checks the shipped migrations statically so a build fails
 before such a table reaches a database.

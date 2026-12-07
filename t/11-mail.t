@@ -260,4 +260,19 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     unlike mail()->dovecot_conf('pw'), qr/helper/, 'gone when the feature is off';
 }
 
+# ---- what mail holds for an account outside the database: the Maildir, for deprovision --purge
+{
+    my $mm = mail();
+    is $mm->mailbox_dir('Zed@Home.test'), "$d/vhosts/home.test/zed", 'mailbox path from the address, lowercased';
+    is $mm->mailbox_dir('garbage'), undef, 'no path for a non-address'; is $mm->mailbox_dir('../x@../y'), undef, 'no path tricks';
+    is_deeply [ $mm->account_objects('zed@home.test') ], [], 'nothing before a mailbox exists';
+    mkdir "$d/vhosts/home.test"; mkdir "$d/vhosts/home.test/zed"; mkdir "$d/vhosts/home.test/zed/cur";
+    spew_atomic("$d/vhosts/home.test/zed/cur/1.eml", 'x' x 2_000_000); spew_atomic("$d/vhosts/home.test/zed/dovecot.index", 'i' x 100);
+    my @o = $mm->account_objects('zed@home.test');
+    is scalar @o, 1, 'one object'; is $o[0]{what}, 'mailbox', 'a mailbox'; is $o[0]{path}, "$d/vhosts/home.test/zed", 'its path'; like $o[0]{detail}, qr/^\Q$d\E\/vhosts\/home\.test\/zed \(2 MB\)$/, 'with its size';
+    is_deeply [ $mm->account_purge('zed@home.test') ], [ "removed the mailbox $d/vhosts/home.test/zed (2 MB)" ], 'purge removes it and says so';
+    ok !-e "$d/vhosts/home.test/zed", 'gone'; ok -d "$d/vhosts/home.test", 'the domain directory stays';
+    is_deeply [ $mm->account_purge('zed@home.test') ], [], 'nothing to do twice';
+}
+
 done_testing;

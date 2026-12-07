@@ -1,7 +1,8 @@
 package Hearth::Mail;
 use v5.36;
 use parent 'Hearth::Module';
-use File::Path qw(make_path);
+use File::Path qw(make_path remove_tree);
+use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
@@ -560,6 +561,31 @@ sub banner ($self, $port) {
 }
 
 # how many mailboxes exist under the root; undef when this user may not look (the root is vmail's, 0770)
+# ---- what mail holds for an account outside the database: its Maildir ------------------
+sub mailbox_dir ($self, $email) {
+    my ($local, $domain) = lc($email) =~ /^([^@\/]+)@([^@\/]+)$/ or return undef;
+    return $self->mailbox_root . "/$domain/$local";
+}
+sub _dir_size_mb ($dir) {
+    my $bytes = 0;
+    File::Find::find({ wanted => sub { $bytes += -s $_ if -f $_ }, no_chdir => 1 }, $dir) if -d $dir;
+    return int($bytes / 1048576 + 0.5);
+}
+# for `hearth account deprovision`: the mailbox, when there is one
+sub account_objects ($self, $email) {
+    my $dir = $self->mailbox_dir($email) or return ();
+    return () unless -d $dir;
+    return ({ what => 'mailbox', path => $dir, detail => sprintf('%s (%d MB)', $dir, _dir_size_mb($dir)) });
+}
+sub account_purge ($self, $email) {
+    my $dir = $self->mailbox_dir($email) or return ();
+    return () unless -d $dir;
+    my $mb = _dir_size_mb($dir);
+    remove_tree($dir);
+    die "could not remove the mailbox $dir\n" if -d $dir;
+    return ("removed the mailbox $dir ($mb MB)");
+}
+
 sub mailbox_count ($self) {
     my $root = $self->mailbox_root;
     my $n = 0;

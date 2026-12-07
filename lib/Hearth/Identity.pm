@@ -159,6 +159,20 @@ sub cmd_roles ($self, @args) {
     return 0;
 }
 
+# the enabled features that hold things for an account outside the database:
+# account_objects($email) describes them, account_purge($email) removes them
+sub object_modules ($self) {
+    my $cli = $self->cli or return ();
+    my @m;
+    for my $n (grep { $_ ne $self->name } $cli->features->names) {
+        my $m = eval { $cli->features->get($n) } or next;
+        next unless $m->{module} && $cli->config->is_enabled($n);
+        my $mod = eval { $cli->module($n) } or next;
+        push @m, $mod if $mod->can('account_objects') && $mod->can('account_purge');
+    }
+    return @m;
+}
+
 sub cmd_deprovision ($self, @args) {
     my $o = $self->getopts(\@args, 'purge');
     my $email = shift @args;
@@ -167,12 +181,23 @@ sub cmd_deprovision ($self, @args) {
     my $owned = $self->store->owned_rows($a->{account_id});
     my ($del, $kept) = (0, 0);
     for (@$owned) { $_->{on_delete} eq 'SET NULL' ? ($kept += $_->{rows}) : ($del += $_->{rows}) }
+    # what other features hold for the account outside the database (mail: the mailbox)
+    my @objects = map { my $m = $_; map { { %$_, feature => $m->name } } eval { $m->account_objects($email) } } $self->object_modules;
     my $what = $o->{purge} ? "purge $email: delete the account and the $del row" . ($del == 1 ? '' : 's') . " it owns"
                              . ($kept ? " ($kept audit row" . ($kept == 1 ? '' : 's') . ' kept, unlinked)' : '')
+                             . (@objects ? ', and ' . join(', ', map { "its $_->{what} ($_->{feature})" } @objects) : '')
                            : "deprovision $email: status deleted, sessions and credentials removed (--purge deletes the rest)";
-    $self->say(($self->dry_run ? 'would ' : 'will ') . $what, map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned);
+    $self->say(($self->dry_run ? 'would ' : 'will ') . $what, (map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned),
+               (map { sprintf('    %-32s %-9s %s', "$_->{feature}: $_->{what}", ($o->{purge} ? 'DELETE' : 'kept'), $_->{detail}) } @objects));
     return 0 if $self->dry_run;
-    if ($o->{purge}) { $self->store->purge($a->{account_id}); $self->say("identity: $email purged") }
+    if ($o->{purge}) {
+        $self->store->purge($a->{account_id});
+        $self->say("identity: $email purged");
+        for my $m ($self->object_modules) {
+            my @c = eval { $m->account_purge($email) };
+            $self->say($@ ? $m->name . ': ' . errmsg($@) : (map { $m->name . ": $_" } @c));
+        }
+    }
     else {
         if ($a->{status} eq 'deleted') { $self->say("identity: $email was already deprovisioned") }
         else { $self->store->set_status($a->{account_id}, 'deleted'); $self->say("identity: $email deprovisioned") }

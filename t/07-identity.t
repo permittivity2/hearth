@@ -16,6 +16,16 @@ my $d = tempdir(CLEANUP => 1);
 mkdir "$d/$_" for qw(config.d features etc state);
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 spew_atomic("$d/features/identity.yml", slurp("$root/features/identity.yml"));
+spew_atomic("$d/features/holder.yml", "name: holder\nsummary: holds things for accounts\nmodule: Hearth::Module::Holder\n");
+spew_atomic("$d/config.d/holder.yml", "features:\n  holder:\n    enabled: true\n");
+{
+    package Hearth::Module::Holder;
+    use parent 'Hearth::Module';
+    our @purged;
+    sub account_objects ($self, $email) { return $email =~ /^bob/ ? ({ what => 'mailbox', path => "/m/$email", detail => "/m/$email (3 MB)" }) : () }
+    sub account_purge ($self, $email) { push @purged, $email; return ("removed /m/$email (3 MB)") }
+}
+$INC{'Hearth/Module/Holder.pm'} = 1;
 
 ok Hearth::Features->new(dir => "$d/features")->get('identity'), 'identity manifest valid';
 
@@ -151,10 +161,12 @@ unlike $out, qr/bob/, 'deprovisioned hidden by default';
 ($rc, $out, $err) = run('account', 'list', '--all');
 like $out, qr/^bob\@example\.test\s+deleted/m, 'shown with --all';
 ($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'bob@example.test', '--purge');
-like $out, qr/^would purge bob\@example\.test: delete the account and the 2 rows it owns \(2 audit rows kept, unlinked\)/, 'purge dry-run counts the walk';
+like $out, qr/^would purge bob\@example\.test: delete the account and the 2 rows it owns \(2 audit rows kept, unlinked\), and its mailbox \(holder\)/, 'purge dry-run counts the walk and the objects other features hold';
+like $out, qr/^    holder: mailbox\s+DELETE\s+\/m\/bob\@example\.test \(3 MB\)$/m, 'the mailbox is listed'; is_deeply \@Hearth::Module::Holder::purged, [], 'dry run purges nothing';
 ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
+like $out, qr/^holder: removed \/m\/bob\@example\.test \(3 MB\)$/m, 'the other feature removed its object'; is_deeply \@Hearth::Module::Holder::purged, ['bob@example.test'], 'after the database purge';
 
 # aliases: extra addresses for an account, or forwards
 ($rc, $out, $err) = run('account', 'alias', 'list');
