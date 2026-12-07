@@ -328,8 +328,9 @@ sub status_text ($self) {
     my $r = $self->role;
     my $head = $r eq 'watch' ? 'watch (block, dry run)' : $r;
     return $head if $r eq 'off';
-    my $c = $self->is_root ? $self->counts : undef;
-    return "$head; shared list: " . (ref $c ? "$c->[0] active ban" . ($c->[0] == 1 ? '' : 's') . " ($c->[1] from here)" : 'not readable') ;
+    return $head unless $self->is_root;            # the list needs the secret: root's business
+    my $c = $self->counts;
+    return "$head; shared list: " . (ref $c ? "$c->[0] active ban" . ($c->[0] == 1 ? '' : 's') . " ($c->[1] from here)" : 'not reachable');
 }
 
 # ---- verbs ---------------------------------------------------------------------------------

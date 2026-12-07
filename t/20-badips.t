@@ -172,8 +172,8 @@ spew_atomic("$d/badips.conf", "[global]\n"); like join("\n", @{ bi()->check->{pr
 is bi(counts => sub { [ 12, 3 ] })->status_text, 'block; shared list: 12 active bans (3 from here)', 'status';
 is bi(fcfg => { role => 'watch' }, counts => sub { [ 1, 0 ] })->status_text, 'watch (block, dry run); shared list: 1 active ban (0 from here)', 'watch status';
 is bi(fcfg => { role => 'off' })->status_text, 'off', 'off status';
-is bi(counts => sub { undef })->status_text, 'block; shared list: not readable', 'list unreachable';
-is bi(is_root => 0)->status_text, 'block; shared list: not readable', 'unprivileged';
+is bi(counts => sub { undef })->status_text, 'block; shared list: not reachable', 'list unreachable';
+is bi(is_root => 0)->status_text, 'block', 'unprivileged: the role, no list (the secret is root\'s)';
 
 # ---- verbs
 my ($rc, $out, $x) = run_verb(bi(counts => sub { [ 2, 1 ] }), 'status');

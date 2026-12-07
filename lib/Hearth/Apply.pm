@@ -173,6 +173,9 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
         }
         $self->{node}->apt_install(@missing);
         push @changed, "installed @missing";
+        # a package that drops its unit under /etc/systemd/system (or over the mask symlink)
+        # is not known to systemd until it re-reads: do it now, not at the end of the apply
+        $sd->daemon_reload;
     }
 
     # the module prepares the ground now that its packages are here and before
@@ -192,6 +195,10 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
             $sd->unmask($u);
             $self->{state}->note_unmasked($u);
             push @changed, "unmasked $u";
+            $st = $sd->show($u);
+        }
+        if ($st->{LoadState} eq 'not-found') {        # once more after a re-read: a unit file may have just appeared
+            $sd->daemon_reload;
             $st = $sd->show($u);
         }
         if ($st->{LoadState} eq 'not-found') {
