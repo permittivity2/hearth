@@ -97,6 +97,7 @@ spew_atomic("$d/hearth.conf", "base_domain: home.test\n");
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my $mod = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $http);
+$mod->{wait_tries} = 2;   # tests must not wait 10 s for a daemon that is not there
 is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081' } ], 'brings the login site';
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
@@ -108,7 +109,7 @@ SKIP: {
 }
 $health{res} = { success => 1, status => 200, reason => 'OK', content => '{"ok":true,"hearthd":"0.0.1","db":"ok"}' };
 @cmds = ();
-like join(' ', $mod->reconcile), qr/restarted hearth-login \(ran 0\.0\.1, now \Q$Hearth::VERSION\E\)/, 'an old daemon is restarted';
+like join(' ', $mod->reconcile), qr/restarted hearth-login \(ran 0\.0\.1, now \Q$Hearth::VERSION\E\)/, 'an old daemon is restarted (and answers again)';
 like "@cmds", qr/systemctl --no-ask-password restart -- hearth-login\.service/, 'restart command';
 $health{res}{content} = qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"});
 is_deeply [ $mod->reconcile ], [], 'current daemon left alone';

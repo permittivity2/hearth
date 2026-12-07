@@ -1,3 +1,17 @@
+hearthd (0.6.2) unstable; urgency=medium
+
+  [login]
+  * After starting or restarting hearth-login, apply waits (up to 10 s) for
+    /healthz to answer, so a site behind the login works the moment
+    `hearth apply` returns (the first live test hit a 502 from the auth
+    subrequest during the restart and nginx turned it into a 500).
+
+  [packaging]
+  * postinst set /etc/hearth/secrets back to 0700 on every upgrade, undoing
+    the hearth group access the login feature had opened; first install only.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:23:34 -0600
+
 hearthd (0.6.1) unstable; urgency=medium
 
   [web]

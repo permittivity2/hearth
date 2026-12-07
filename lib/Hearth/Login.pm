@@ -73,12 +73,30 @@ sub prepare ($self) {
     return @changed;
 }
 
-# After the unit runs: a daemon left over from an older hearthd is restarted.
+# After the unit runs: wait for the daemon to answer (it was just started), and
+# restart one left over from an older hearthd -- then wait again, so the login
+# site works the moment `hearth apply` returns.
 sub reconcile ($self) {
-    my $h = $self->health;
-    return () unless $h->{up} && defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION;
-    $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'hearth-login.service') unless $self->dry_run;
-    return ("restarted hearth-login (ran $h->{hearthd}, now $Hearth::VERSION)");
+    my @changed;
+    my $h = $self->wait_up;
+    return () unless $h->{up};
+    if (defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION) {
+        $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'hearth-login.service') unless $self->dry_run;
+        my $h2 = $self->dry_run ? $h : $self->wait_up;
+        push @changed, "restarted hearth-login (ran $h->{hearthd}, now $Hearth::VERSION" . ($h2->{up} ? ')' : '; not answering yet)');
+    }
+    return @changed;
+}
+
+# the daemon's health, giving it up to ~10 s to come up after a start or restart
+sub wait_up ($self) {
+    my $h;
+    for my $i (1 .. ($self->{wait_tries} // 50)) {
+        $h = $self->health;
+        last if $h->{up};
+        select(undef, undef, undef, 0.2);
+    }
+    return $h;
 }
 
 sub check ($self) {
