@@ -72,6 +72,8 @@ removes hearth's ties to them.
 
 Acts on the feature's units, or with no feature on B<hearth.target>: every
 enabled daemon is C<PartOf=hearth.target>, so stopping the target stops them.
+Stopping is temporary: the next boot, C<hearth apply> and an upgrade of hearthd
+re-assert the configuration. C<hearth disable> is the off switch.
 
 =item B<apply>
 

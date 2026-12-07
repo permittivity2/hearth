@@ -32,6 +32,12 @@ jobs:
           sudo hearth apply
           hearth status || true
           systemctl is-enabled hearth.target
+          # upgrade path: a reinstall runs postinst with $2 set and must re-run the apply oneshot
+          before=$(systemctl show -p ExecMainStartTimestampMonotonic --value hearth-apply.service)
+          sudo apt-get install -y --reinstall ./dist/hearthd_*.deb
+          after=$(systemctl show -p ExecMainStartTimestampMonotonic --value hearth-apply.service)
+          test "$after" != "$before" || { echo "upgrade did not re-run hearth-apply.service"; exit 1; }
+          systemctl is-active hearth.target
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb
