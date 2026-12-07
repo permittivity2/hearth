@@ -106,6 +106,16 @@ sub delete_session ($self, $id) {
     return 1;
 }
 sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => $email, client => $client }); 1 }
+# an account's live sessions, newest first
+sub sessions_of ($self, $id) {
+    return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };
+}
+# "sign out everywhere else": every session of the account but one; returns how many went
+sub delete_other_sessions ($self, $id, $keep) {
+    my $n = $self->{dbh}->do('DELETE FROM identity.sessions WHERE account_id = ? AND session_id <> ?', undef, $id, $keep // '') + 0;
+    $self->_audit($id, 'sessions.cleared', { count => $n }) if $n;
+    return $n;
+}
 sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }
 
 # ---- aliases ----

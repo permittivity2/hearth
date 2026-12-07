@@ -37,7 +37,9 @@ C<hearth enable login>.
 Routes: C</login> (form; C<?next=> only goes to a relative path or a host under
 base_domain), C</whoami> (the signed-in account as JSON, from the cookie or
 C<Authorization: Bearer>; 401 otherwise), C</logout>, C</healthz> (JSON with
-the hearthd version and the database state).
+the hearthd version and the database state), and the account page C</account>
+(password, alias addresses, sessions; its POSTs must come from a page under
+base_domain).
 
 =head1 FILES
 

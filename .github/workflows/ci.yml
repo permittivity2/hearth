@@ -76,6 +76,11 @@ jobs:
           curl -fsS -H "Host: login.example.com" http://127.0.0.1/login | grep "Sign in to example.com" >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=ann@example.test&password=ci-password" http://127.0.0.1/login | grep 302 >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/whoami | grep '"email":"ann@example.test"' >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
+          # the account page: an alias added from the page is a real identity alias
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "Your account" >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "address=shop" http://127.0.0.1/account/aliases | grep 302 >/dev/null
+          sudo hearth account alias list | grep "shop@example.com" >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: https://evil.example" --data "address=bad" http://127.0.0.1/account/aliases | grep 403 >/dev/null
           systemctl is-active hearth-identity-purge.timer
           # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
           sudo hearth enable dns

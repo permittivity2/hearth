@@ -1,3 +1,20 @@
+hearthd (0.18.0) unstable; urgency=medium
+
+  [login]
+  * The account page: login.<base_domain>/account (where / now lands when
+    signed in). Change the password (current one required; every other
+    session is signed out), add and remove alias addresses under base_domain
+    or a mail domain -- a bare name goes under base_domain, optionally
+    forwarding to an outside address, capped by features.login.max_aliases
+    (50) -- see your sessions and sign out everywhere else. The POSTs must
+    come from a page under base_domain (Origin/Referer), on top of the
+    SameSite=Lax cookie.
+
+  [identity]
+  * Store: sessions_of, delete_other_sessions (audited as sessions.cleared).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 03:20:00 -0600
+
 hearthd (0.17.2) unstable; urgency=medium
 
   [antispam]

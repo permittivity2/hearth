@@ -15,13 +15,29 @@ use Hearth::Identity::Password;
 #   POST /login     email + password -> session cookie, 302 to next
 #   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer), 401 otherwise
 #   GET  /logout    end the session
-#   GET  /          who is signed in, or the form
+#   GET  /          the account page when signed in, else the form
+#
+# Self-service, signed in (the account page at /account):
+#   POST /account/password          change the password (current one required)
+#   POST /account/aliases           add an alias address (under base_domain or a mail domain), optionally forwarding outside
+#   POST /account/aliases/remove    remove one of your aliases
+#   POST /account/sessions/clear    sign out everywhere else
+# These POSTs must come from a page of ours: the Origin (or Referer) header has to be
+# under base_domain, on top of the SameSite=Lax cookie.
 
 has hearth       => sub ($self) { Hearth::Config->new->load };
 has store        => sub ($self) { Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth)) };
 has base_domain  => sub ($self) { $self->hearth->{base_domain} };
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
+has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_aliases} : undef) // 50 };
 has cookie_name  => 'hearth_session';
+# the domains an alias may live in: base_domain and the mail feature's extra domains
+has alias_domains => sub ($self) {
+    my $m = $self->hearth->{features}{mail};
+    my $extra = ref $m eq 'HASH' ? $m->{domains} : undef;
+    my %seen;
+    return [ grep { !$seen{$_}++ } map { lc } ($self->base_domain, (ref $extra eq 'ARRAY' ? @$extra : ())) ];
+};
 
 sub startup ($self) {
     $self->secrets([ _random(32) ]);          # only for Mojolicious' own flash/CSRF cookie; sessions live in the database
@@ -42,6 +58,14 @@ sub startup ($self) {
     $r->post('/login')->to('main#login');
     $r->any([qw(GET POST)] => '/logout')->to('main#logout');
     $r->get('/whoami')->to('main#whoami');
+    # the account page and its actions: signed in, and the POSTs from a page of ours
+    my $me = $r->under('/account')->to('main#signed_in');
+    $me->get('/')->to('main#account');
+    my $act = $me->under('/')->to('main#same_origin');
+    $act->post('/password')->to('main#password');
+    $act->post('/aliases')->to('main#alias_add');
+    $act->post('/aliases/remove')->to('main#alias_remove');
+    $act->post('/sessions/clear')->to('main#sessions_clear');
 }
 
 sub _random ($n) {
@@ -54,6 +78,7 @@ sub _random ($n) {
 
 package Hearth::Login::App::Controller::Main;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
+use Mojo::Util ();
 use Hearth;
 use Hearth::Identity::Password;
 
@@ -65,7 +90,88 @@ sub healthz ($c) {
 
 sub index ($c) {
     my $s = $c->current or return $c->redirect_to('/login');
-    $c->render('index', s => $s);
+    return $c->redirect_to('/account');
+}
+
+# ---- the account page ---------------------------------------------------------------
+
+# under('/account'): a session, or off to the form (and back here afterwards)
+sub signed_in ($c) {
+    my $s = $c->current;
+    return 1 if $s;
+    $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
+    return undef;
+}
+
+# the POSTs under /account must come from a page under base_domain
+sub same_origin ($c) {
+    my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
+    my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
+    my $bd = $c->app->base_domain;
+    return 1 if length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/ || $host eq lc($c->req->url->to_abs->host // ''));
+    $c->render(text => "This request did not come from a page of $bd.\n", status => 403);
+    return undef;
+}
+
+sub account ($c, %o) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my @aliases  = eval { $store->aliases_of($s->{account_id}) };
+    my @sessions = eval { $store->sessions_of($s->{account_id}) };
+    $c->stash(s => $s, aliases => \@aliases, sessions => \@sessions, domains => $c->app->alias_domains, max_aliases => $c->app->max_aliases,
+              notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
+    return $c->render('account', status => ($o{error} ? 400 : 200));
+}
+
+sub password ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my ($cur, $new, $again) = map { $c->param($_) // '' } qw(current password password2);
+    return $c->account(error => 'The current password is not right.') unless Hearth::Identity::Password::verify($cur, $store->password_hash($s->{account_id}));
+    return $c->account(error => 'The new password must be at least 10 characters.') if length($new) < 10;
+    return $c->account(error => 'The two copies of the new password differ.') if $new ne $again;
+    $store->set_password($s->{account_id}, Hearth::Identity::Password::hash($new));
+    $store->delete_other_sessions($s->{account_id}, $s->{session_id});
+    $c->flash(notice => 'Password changed. Every other session was signed out.');
+    return $c->redirect_to('/account');
+}
+
+# an alias: a name under one of our domains (a bare name goes under base_domain),
+# optionally forwarding to an outside address
+sub alias_add ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
+    my $forward = lc($c->param('forward_to') // ''); $forward =~ s/^\s+|\s+$//g;
+    my @domains = @{ $c->app->alias_domains };
+    $address .= '@' . $domains[0] if length $address && $address !~ /@/;
+    my ($local, $domain) = $address =~ /^([^@]+)@([^@]+)$/ ? ($1, $2) : ('', '');
+    return $c->account(error => 'An alias looks like name or name@' . $domains[0] . '.') unless length $local && $local =~ /^[a-z0-9][a-z0-9._+-]{0,63}$/ && length $domain;
+    return $c->account(error => "Aliases can only be under " . join(', ', @domains) . '.') unless grep { $_ eq $domain } @domains;
+    return $c->account(error => 'The forwarding address is not an email address.') if length $forward && $forward !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return $c->account(error => "You already have " . $c->app->max_aliases . ' aliases.') if scalar($store->aliases_of($s->{account_id})) >= $c->app->max_aliases;
+    return $c->account(error => "$address is taken.") if $store->find($address) || $store->find_alias($address);
+    eval { $store->add_alias($s->{account_id}, $address, length $forward ? $forward : undef) } or return $c->account(error => "$address could not be added: " . ($@ =~ s/\s+$//r));
+    $c->flash(notice => "$address now " . (length $forward ? "forwards to $forward." : 'delivers to your mailbox.'));
+    return $c->redirect_to('/account');
+}
+
+sub alias_remove ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $address = lc($c->param('address') // '');
+    my $a = $store->find_alias($address);
+    return $c->account(error => 'That alias is not yours.') unless $a && $a->{account_id} == $s->{account_id};
+    $store->remove_alias($address);
+    $c->flash(notice => "$address removed.");
+    return $c->redirect_to('/account');
+}
+
+sub sessions_clear ($c) {
+    my $s = $c->current;
+    my $n = $c->app->store->delete_other_sessions($s->{account_id}, $s->{session_id});
+    $c->flash(notice => $n ? "Signed out of $n other session" . ($n == 1 ? '' : 's') . '.' : 'No other sessions.');
+    return $c->redirect_to('/account');
 }
 
 sub form ($c) {
@@ -149,6 +255,9 @@ h1{font-weight:600;font-size:1.4em}label{display:block;margin:.8em 0 .2em}
 input{font:inherit;width:100%;padding:.5em;border:1px solid #bbb;border-radius:4px;box-sizing:border-box}
 button{font:inherit;margin-top:1em;padding:.6em 1.2em;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer}
 .error{background:#fde8e8;border:1px solid #f5b5b5;padding:.6em .8em;border-radius:4px}small{color:#666}
+.notice{background:#e6f4ea;border:1px solid #a8d5b5;padding:.6em .8em;border-radius:4px}h2{font-size:1.1em;margin-top:2em}
+table.aliases{width:100%;border-collapse:collapse}table.aliases td{padding:.3em .2em;border-bottom:1px solid #eee;vertical-align:middle}
+table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;background:#888}
 </style></head><body>
 <%= content %>
 <p><small><%= app->base_domain %> · signed in with Hearth</small></p>
@@ -169,9 +278,54 @@ button{font:inherit;margin-top:1em;padding:.6em 1.2em;border:0;border-radius:4px
   <button type="submit">Sign in</button>
 </form>
 
-@@ index.html.ep
-% layout 'hearth', title => 'Signed in';
-<h1>Signed in</h1>
+@@ account.html.ep
+% layout 'hearth', title => 'Your account';
+<h1>Your account</h1>
+% if ($error) {
+<p class="error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="notice"><%= $notice %></p>
+% }
 <p><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
-roles: <%= $s->{roles} || 'none' %> · session until <%= $s->{expires_at} %></p>
+<small>roles: <%= $s->{roles} || 'none' %> · this session until <%= $s->{expires_at} %></small></p>
 <form method="post" action="/logout"><button type="submit">Sign out</button></form>
+
+<h2>Password</h2>
+<form method="post" action="/account/password">
+  <label for="current">Current password</label>
+  <input id="current" name="current" type="password" autocomplete="current-password" required>
+  <label for="password">New password <small>(10 characters or more)</small></label>
+  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="10">
+  <label for="password2">New password, again</label>
+  <input id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10">
+  <button type="submit">Change password</button>
+</form>
+
+<h2>Aliases <small>(<%= scalar @$aliases %> of <%= $max_aliases %>)</small></h2>
+<p><small>Extra addresses that reach you. A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</small></p>
+% if (@$aliases) {
+<table class="aliases">
+% for my $a (@$aliases) {
+  <tr><td><%= $a->{address} %></td><td><small><%= $a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox' %></small></td>
+      <td><form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small">remove</button></form></td></tr>
+% }
+</table>
+% } else {
+<p><small>No aliases yet.</small></p>
+% }
+<form method="post" action="/account/aliases">
+  <label for="address">New alias</label>
+  <input id="address" name="address" type="text" placeholder="shop, or shop@<%= $domains->[0] %>" required>
+  <label for="forward_to">Forward to <small>(optional, an outside address)</small></label>
+  <input id="forward_to" name="forward_to" type="email" placeholder="you@elsewhere.example">
+  <button type="submit">Add alias</button>
+</form>
+
+<h2>Sessions <small>(<%= scalar @$sessions %>)</small></h2>
+% for my $x (@$sessions) {
+<p><small><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %> · from <%= $x->{client} // '?' %> · last seen <%= $x->{last_seen_at} %> · until <%= $x->{expires_at} %></small></p>
+% }
+% if (@$sessions > 1) {
+<form method="post" action="/account/sessions/clear"><button type="submit">Sign out everywhere else</button></form>
+% }

@@ -20,6 +20,27 @@ with `auth: true` uses `auth_request` against `/whoami` and forwards `X-Hearth-A
 `X-Hearth-Email` and `X-Hearth-Roles` to the app (`docs/web.md`). Every sign-in, failure and sign-out
 is an `identity.audit` event.
 
+## The account page: `login.<base_domain>/account`
+Where `/` lands once signed in. Self-service for the account:
+
+- **Password** -- change it (the current one is required); every *other* session is signed out.
+- **Aliases** -- extra addresses that reach you: a bare name (`shop`) goes under `base_domain`, or a full
+  address under `base_domain` or one of the mail feature's `domains`. With a forwarding address the mail
+  goes there instead of your mailbox. Up to `features.login.max_aliases` (default 50). They are the same
+  `identity.aliases` that `hearth account alias` manages and that Postfix resolves live, so a new alias
+  receives mail at once.
+- **Sessions** -- where you are signed in, and "sign out everywhere else".
+
+```
+GET  /account                  the page (sends you to /login?next=/account when signed out)
+POST /account/password         current, password, password2
+POST /account/aliases          address, forward_to (optional)
+POST /account/aliases/remove   address
+POST /account/sessions/clear
+```
+The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
+the SameSite=Lax cookie; anything else gets 403.
+
 ## Config
 
 ```yaml
@@ -28,6 +49,7 @@ features:
     enabled: true
     listen: http://127.0.0.1:8081   # where the daemon listens; nginx proxies login.<base_domain> to it
     session_days: 30
+    max_aliases: 50                 # per account, on the account page
 ```
 
 ## How it runs

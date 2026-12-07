@@ -29,6 +29,13 @@ require Hearth::Login;
     sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; push @{ $self->{audit} }, 'logout'; 1 }
     sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
+    sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; 1 }
+    sub sessions_of ($self, $id) { return map { { %$_ } } sort { $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
+    sub delete_other_sessions ($self, $id, $keep) { my @gone = grep { $self->{sessions}{$_}{account_id} == $id && $_ ne $keep } keys %{ $self->{sessions} }; delete $self->{sessions}{$_} for @gone; return scalar @gone }
+    sub aliases_of ($self, $id) { return map { { %$_ } } sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} // {} } }
+    sub find_alias ($self, $address) { my $a = $self->{aliases}{ lc $address } or return undef; return { %$a, email => $self->{accounts}{ $a->{account_id} }{email} } }
+    sub add_alias ($self, $id, $address, $forward_to = undef) { die "duplicate key value\n" if $self->{aliases}{ lc $address }; $self->{aliases}{ lc $address } = { alias_id => ++$self->{next_alias}, address => $address, account_id => $id, forward_to => $forward_to, created_at => 'now' }; push @{ $self->{audit} }, "alias.added:$address"; return $self->{next_alias} }
+    sub remove_alias ($self, $address) { return 0 unless delete $self->{aliases}{ lc $address }; push @{ $self->{audit} }, "alias.removed:$address"; 1 }
 }
 
 my $store = FakeStore->new;
@@ -62,7 +69,8 @@ my $sid = $cookie->value;
 $t->get_ok('/whoami')->status_is(200)->json_is('/email' => 'ann@home.test')->json_is('/roles' => [qw(admin user)])->json_is('/account_id' => 1);
 $t->header_is('X-Hearth-Email' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->header_is('X-Hearth-Roles' => 'admin,user');   # for nginx auth_request
 ok $store->{touched}{$sid}, 'session touched';
-$t->get_ok('/')->status_is(200)->text_like('h1' => qr/Signed in/)->content_like(qr/ann\@home\.test/);
+$t->get_ok('/')->status_is(302)->header_is(Location => '/account');
+$t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/No aliases yet/)->content_like(qr/Sessions <small>\(1\)/);
 # bearer token, no cookie
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
 $t2->get_ok('/whoami' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/email' => 'ann@home.test');
@@ -77,6 +85,57 @@ my $t4 = Test::Mojo->new('Hearth::Login::App'); $t4->app->hearth($t->app->hearth
 $t4->post_ok('/login' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
 my $c4 = $t4->tx->res->cookie('hearth_session');
 is $c4->domain, 'home.test', 'cookie shared across base_domain'; ok $c4->secure, 'Secure behind TLS';
+
+# ---- the account page: aliases, sessions, password (POSTs must come from a page of ours)
+my %origin = (Origin => 'http://login.home.test');
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'Shop' })->status_is(302)->header_is(Location => '/account');
+is_deeply [ map { $_->{address} } $store->aliases_of(1) ], ['shop@home.test'], 'a bare name goes under base_domain, lowercased';
+$t->get_ok('/account')->status_is(200)->content_like(qr/shop\@home\.test now delivers to your mailbox/)->content_like(qr/Aliases <small>\(1 of 50\)/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'shop@home.test' })->status_is(400)->text_like('.error' => qr/shop\@home\.test is taken/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/is taken/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'x@evil.test' })->status_is(400)->text_like('.error' => qr/only be under home\.test/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'bad name!' })->status_is(400)->text_like('.error' => qr/looks like name or name\@home\.test/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'fwd', forward_to => 'nope' })->status_is(400)->text_like('.error' => qr/forwarding address is not an email address/);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'fwd', forward_to => 'Me@Elsewhere.example' })->status_is(302);
+is $store->{aliases}{'fwd@home.test'}{forward_to}, 'me@elsewhere.example', 'forwarding alias stored (lowercased)';
+$t->get_ok('/account')->content_like(qr/fwd\@home\.test.*forwards to me\@elsewhere\.example/s);
+$t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'fwd@home.test' })->status_is(302);
+ok !$store->{aliases}{'fwd@home.test'}, 'alias removed';
+$store->{aliases}{'other@home.test'} = { alias_id => 99, address => 'other@home.test', account_id => 2, forward_to => undef, created_at => 'now' };
+$t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/);
+ok $store->{aliases}{'other@home.test'}, 'someone else\'s alias stays';
+# the mail feature's extra domains count too; a cap on aliases
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7, max_aliases => 2 }, mail => { domains => ['Other.Example'] } } });
+delete $t->app->{$_} for qw(alias_domains max_aliases);
+is_deeply $t->app->alias_domains, ['home.test', 'other.example'], 'alias domains: base_domain plus the mail feature\'s';
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'sales@other.example' })->status_is(302);
+$t->post_ok('/account/aliases' => \%origin => form => { address => 'third' })->status_is(400)->text_like('.error' => qr/already have 2 aliases/);
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(alias_domains max_aliases);
+# not from a page of ours: refused
+$t->post_ok('/account/aliases' => form => { address => 'x' })->status_is(403)->content_like(qr/did not come from a page of home\.test/);
+$t->post_ok('/account/aliases' => { Origin => 'https://evil.test' } => form => { address => 'x' })->status_is(403);
+$t->post_ok('/account/aliases' => { Referer => 'https://wiki.home.test/page' } => form => { address => 'viaref' })->status_is(302);
+# sessions: a second one, then sign out everywhere else
+$store->create_session(session_id => 'z' x 48, account_id => 1, days => 7, client => '203.0.113.9');
+my $nsess = scalar $store->sessions_of(1);   # the logins above left several
+$t->get_ok('/account')->content_like(qr/Sessions <small>\(\Q$nsess\E\)/)->content_like(qr/another .{1,3} from 203\.0\.113\.9/)->element_exists('form[action="/account/sessions/clear"]');
+$t->post_ok('/account/sessions/clear' => \%origin)->status_is(302);
+ok !$store->{sessions}{'z' x 48}, 'the other session is gone'; ok $store->{sessions}{$sid}, 'this one stays';
+is scalar $store->sessions_of(1), 1, 'only this session is left';
+$t->get_ok('/account')->content_like(qr/Signed out of \d+ other sessions?/)->content_like(qr/Sessions <small>\(1\)/);
+# password: wrong current, mismatch, too short, then a real change (which signs out the other sessions)
+$t->post_ok('/account/password' => \%origin => form => { current => 'wrong', password => 'new sesame pw!', password2 => 'new sesame pw!' })->status_is(400)->text_like('.error' => qr/current password is not right/);
+$t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'new sesame pw!', password2 => 'other' })->status_is(400)->text_like('.error' => qr/two copies/);
+$t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'short', password2 => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
+$store->create_session(session_id => 'y' x 48, account_id => 1, days => 7, client => 'elsewhere');
+$t->post_ok('/account/password' => \%origin => form => { current => 'open sesame', password => 'new sesame pw!', password2 => 'new sesame pw!' })->status_is(302)->header_is(Location => '/account');
+ok Hearth::Identity::Password::verify('new sesame pw!', $store->password_hash(1)), 'password changed'; ok !$store->{sessions}{'y' x 48}, 'other sessions signed out'; ok $store->{sessions}{$sid}, 'this one kept';
+$t->get_ok('/account')->content_like(qr/Password changed/);
+$store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
+# not signed in: the account page sends you to the form, and back afterwards
+my $t5 = Test::Mojo->new('Hearth::Login::App'); $t5->app->hearth($t->app->hearth); $t5->app->store($store); $t5->ua->max_redirects(0);
+$t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Faccount');
+$t5->post_ok('/account/aliases' => \%origin => form => { address => 'x' })->status_is(302);
 # logout
 $t->post_ok('/logout')->status_is(302)->header_is(Location => '/login');
 ok !exists $store->{sessions}{$sid}, 'session deleted'; is $store->{audit}[-1], 'logout', 'logout audited';
