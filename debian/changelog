@@ -1,3 +1,12 @@
+hearthd (0.10.1) unstable; urgency=medium
+
+  [backup]
+  * The stage directory was root-only, so pg_dump run as postgres could not
+    write the dump (first live run). The stage is owned by postgres when the
+    local superuser dumps; root reads it regardless.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 00:12:06 -0600
+
 hearthd (0.10.0) unstable; urgency=medium
 
   [backup]

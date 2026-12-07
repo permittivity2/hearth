@@ -177,6 +177,8 @@ sub run_backup ($self) {
         my $dump = "$stage/$s->{name}.pgdump";
         my $db = $self->{db} // ($self->cli ? eval { $self->cli->module('db') } : undef);
         if ($db && defined $db->local_port) {
+            # the superuser dumps as postgres, so postgres must be able to write the stage (root can always read it)
+            if ((my $uid = (getpwnam('postgres'))[2]) && $> == 0) { chown $uid, 0, $stage }
             my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'pg_dump', '-Fc', '-p', $db->local_port, '-f', $dump, $s->{name});
             die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
         }
