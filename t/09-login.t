@@ -11,6 +11,7 @@ use Hearth::Util qw(spew_atomic);
 use Hearth::Identity::Password;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
+$ENV{MOJO_REVERSE_PROXY} = 1;   # as hearth-login.service runs it: the client address comes from nginx's X-Forwarded-For
 require Hearth::Login::App;
 require Hearth::Login;
 
@@ -199,6 +200,9 @@ $t->get_ok('/whoami')->status_is(401);
     is $store->{audit}[-1], 'login.throttled:ann@home.test', 'throttling audited';
     # another address from the same client is throttled too (the fake counts the client)
     $t6->post_ok('/login' => form => { email => 'off@home.test', password => 'x' })->status_is(429);
+    # behind nginx the client is whoever X-Forwarded-For names, not nginx itself: another visitor is not throttled
+    $t6->post_ok('/login' => { 'X-Forwarded-For' => '203.0.113.77' } => form => { email => 'off@home.test', password => 'x' })->status_is(401);
+    is $store->{failures}[-1][1], '203.0.113.77', 'the failure is recorded against the forwarded address';
     # once the failures age out, sign-in works again
     $store->{failures} = [];
     $t6->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);

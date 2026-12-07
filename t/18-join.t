@@ -67,7 +67,7 @@ spew_atomic("$n/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certifi
 my @ch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) });
 like "@ch", qr/base_domain home\.test/, 'base_domain set'; like "@ch", qr/database 203\.0\.113\.10:6432\/hearth as hearth/, 'database set';
 like "@ch", qr/wrote \Q$n\E\/secrets\/db\.password/, 'db password written'; like "@ch", qr/wrote \Q$n\E\/secrets\/mail\.password/, 'mail password written';
-like "@ch", qr/imported the CA O=Hearth, CN=Hearth CA home\.test \(sha256 /, 'CA imported'; unlike "@ch", qr/issued a certificate/, 'no certificate issued while the feature is off';
+like "@ch", qr/imported the CA O ?= ?Hearth, CN ?= ?Hearth CA home\.test \(sha256 /, 'CA imported (OpenSSL 3.0 spaces its subject, 3.5 does not)'; unlike "@ch", qr/issued a certificate/, 'no certificate issued while the feature is off';
 like "@ch", qr/fleet: 203\.0\.113\.9 203\.0\.113\.11/, 'fleet set';
 my $ncfg = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load });
 is $ncfg->{base_domain}, 'home.test', 'the drop-in overrides base_domain';
