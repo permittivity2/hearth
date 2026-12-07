@@ -46,6 +46,7 @@ sub password_file { return secrets_dir() . '/dns.password' }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 
 sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe) }
+sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 53, proto => 'tcp' }) }   # the firewall feature: DNS is udp and tcp
 
 sub verbs ($self) {
     return (

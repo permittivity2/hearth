@@ -129,6 +129,15 @@ jobs:
           sudo hearth cert renew | grep "the certificate is current" >/dev/null
           hearth status
           sudo hearth doctor
+          # firewall: nftables from the enabled features, its own table; the loopback tests above keep working
+          sudo hearth enable firewall
+          sudo hearth firewall status
+          sudo nft list table inet hearth | grep "tcp dport { 25, 53, 80, 143, 443, 587, 993 } accept" >/dev/null
+          sudo nft list table inet hearth | grep "udp dport 53 accept" >/dev/null
+          test -f /etc/nftables.conf.before-hearth
+          curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ | grep "<h1>example.com</h1>" >/dev/null
+          sudo hearth firewall test
+          hearth status | grep "^firewall" | grep "ssh from anywhere" >/dev/null
           # monitor: doctor on a timer; the first run records, a test mail goes through postfix to the local account
           sudo hearth enable monitor
           sudo hearth monitor run | grep -E "first run: recorded|unchanged" >/dev/null   # the timer may have run first
@@ -146,6 +155,10 @@ jobs:
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt mailbox@example.com -T /tmp/gtube.eml; then echo "GTUBE was accepted"; exit 1; fi
           sudo hearth mail test mailbox@example.com
           hearth status
+          # firewall off: the table goes, the kept file comes back
+          sudo hearth disable firewall | grep "deleted table inet hearth" >/dev/null
+          if sudo nft list table inet hearth 2>/dev/null; then echo "table inet hearth still there"; exit 1; fi
+          test ! -f /etc/nftables.conf.before-hearth
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

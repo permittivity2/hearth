@@ -32,6 +32,7 @@ sub verbs ($self) {
 
 sub listen ($self) { return $self->fcfg->{listen} // 'http://127.0.0.1:8081' }
 sub http_sites ($self) { return ({ name => 'login', host => 'login', proxy => $self->listen }) }
+sub firewall_ports ($self) { return () }      # listens on the loopback; nginx fronts it
 
 sub health ($self) {
     my $url = $self->listen =~ s{/+$}{}r . '/healthz';

@@ -1,0 +1,57 @@
+# firewall -- nftables derived from the enabled features
+
+`hearth enable firewall` closes this node's input and opens only what the enabled features listen
+on: the web feature's 80/443, the mail feature's 25/587/143/993, the dns feature's 53 (tcp and udp),
+the db feature's 5432 **only from its `allow` networks**. Daemons that listen on the loopback (the
+login service, rspamd) open nothing. ssh is allowed from `admin_nets` -- or from anywhere until you
+set it, which `hearth status` notes. Output and the established side of every connection are always
+allowed; nothing is forwarded.
+
+```yaml
+features:
+  firewall:
+    enabled: true
+    admin_nets: [203.0.113.0/24]     # ssh (22) only from here; IPv6 networks work too
+    trusted_nets: [198.51.100.0/24]  # everything accepted from here (the fleet's planes)
+    open:                            # more ports
+      - port: 8443                   # a port or a range: 6000-6100
+        proto: tcp                   # default tcp
+        from: [203.0.113.0/24]       # default anywhere
+    icmp: true                       # answer ping (default true)
+```
+
+## Its own table
+The rules live in `table inet hearth`, written to `/etc/nftables.conf` in the atomic form
+(`table inet hearth {}` / `flush table inet hearth` / the table), so a reload replaces hearth's rules
+and **touches no other table**. The file ends with `include "/etc/nftables.d/*"`: anything else that
+lives in nftables -- bad-ips's sets, your own tables -- goes there and loads with the file at boot.
+`nftables.service` is enabled (never masked) so the ruleset is there before the network.
+
+The first `hearth apply` with the feature on takes the file over: the previous `/etc/nftables.conf`
+is kept as `/etc/nftables.conf.before-hearth`, the previous ruleset is flushed once (a foreign
+`table inet filter` with its own drop policy must not stay underneath), and hearth's is loaded.
+Later applies only rewrite and reload when the derived rules changed -- a feature enabled, a config
+change -- and `hearth status` notes "the rules changed ... hearth apply" until they do. Every
+write is preceded by `nft -c`; a ruleset nftables rejects is never written.
+
+`hearth disable firewall` deletes the table (input is open again) and puts the kept file back, or
+leaves a file with no rules of its own that still includes `/etc/nftables.d/`.
+
+## Not locking yourself out
+Your current ssh session is an established connection and keeps working whatever you set. The next
+one must come from `admin_nets` (or `trusted_nets`): when `hearth apply` runs over ssh from an
+address outside them, it warns. Every rule hearth writes is in `hearth firewall rules` before
+anything is loaded, and `hearth firewall test` runs `nft -c` on it.
+
+## A module's say
+A feature module can replace its manifest's `ports:` with `firewall_ports()`, returning
+`{ port, proto, from }` entries -- the db feature restricts 5432 to `features.db.allow`, the mail
+feature drops 587 when `submission: false`, the dns feature adds udp.
+
+## Verbs
+```
+hearth firewall status [--json]   what is loaded, and what the enabled features open
+hearth firewall rules             the ruleset hearth derives (what /etc/nftables.conf gets)
+hearth firewall test              nft -c on it (root)
+hearth firewall live              nft list table inet hearth (root)
+```

@@ -1,3 +1,24 @@
+hearthd (0.27.0) unstable; urgency=medium
+
+  [firewall]
+  * New feature: nftables for this node, derived from the enabled features.
+    Input closed except what they listen on (web 80/443, mail 25/587/143/993,
+    dns 53 tcp+udp, the db port only from features.db.allow; loopback daemons
+    open nothing), ssh from admin_nets (from anywhere until set -- status
+    notes it), everything from trusted_nets, more ports from `open`, ping on
+    by default. Its own table (inet hearth) in /etc/nftables.conf in the
+    atomic reload form, with /etc/nftables.d/* included for bad-ips and
+    other tables; the file it replaces is kept as
+    /etc/nftables.conf.before-hearth and the previous ruleset flushed once.
+    nft -c before every write; a warning when the ssh client running apply
+    is outside admin_nets. Verbs status, rules, test, live. Disabling
+    deletes the table and puts the kept file back.
+  * Modules may say what they open: firewall_ports() on mail, dns, db,
+    login and antispam; the manifest's ports otherwise.
+  * Apply calls a module's disabled() when its feature is off.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 11:40:00 -0600
+
 hearthd (0.26.8) unstable; urgency=medium
 
   [certificates]

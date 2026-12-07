@@ -104,6 +104,8 @@ sub check ($self) {
 
 sub listen_addrs ($self) { my $l = $self->fcfg->{listen} // []; return map { lc } (ref $l eq 'ARRAY' ? @$l : ($l)) }
 sub allow_nets ($self) { my $a = $self->fcfg->{allow} // []; return (ref $a eq 'ARRAY' ? @$a : ($a)) }
+# the firewall feature: 5432 only from the allow networks (nothing when there are none)
+sub firewall_ports ($self) { my @n = $self->allow_nets; return @n ? ({ port => 5432, proto => 'tcp', from => [@n] }) : () }
 
 sub pg_conf_dir ($self, $cluster) { return ($self->{pg_etc} // $ENV{HEARTH_PG_ETC} // '/etc/postgresql') . "/$cluster->{version}/$cluster->{cluster}" }
 

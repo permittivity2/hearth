@@ -330,6 +330,22 @@ and Dovecot are reloaded.
 
 Full reference: F</usr/share/doc/hearthd/certificates.md>.
 
+=head2 firewall
+
+nftables for this node, derived from the enabled features: input closed except
+what they listen on (web 80/443, mail 25/587/143/993, dns 53, the db port only
+from its allow networks), ssh from admin_nets, everything from trusted_nets, more
+ports from C<open>. Its own table (C<inet hearth>) in F</etc/nftables.conf>, which
+includes F</etc/nftables.d/*> for bad-ips and other tables; the file it replaced
+is kept as F</etc/nftables.conf.before-hearth>.
+
+  hearth firewall status [--json]
+  hearth firewall rules
+  hearth firewall test
+  hearth firewall live
+
+Full reference: F</usr/share/doc/hearthd/firewall.md>.
+
 =head2 monitor
 
 C<hearth doctor> every 15 minutes (hearth-monitor.timer) -- this node, or every

@@ -89,6 +89,7 @@ sub _feature ($self, $name, $cfg, $r) {
     elsif ($configured || $managed) {
         $self->_ensure_off($name, $units, $mask, $r);
         $self->{state}->manage($name) if $configured;
+        $self->_disabled_module($name, $m, $r) if $self->{reconcile};
     }
     else {
         for my $u (@$units) {
@@ -109,6 +110,18 @@ sub _prepare_module ($self, $name, $m, $r) {
     my @changed = eval { $mod->prepare };
     if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return () }
     return @changed;
+}
+
+# A feature module may undo what only it knows about when its feature is off (the
+# firewall's table and file): disabled(), idempotent, interactive applies only.
+sub _disabled_module ($self, $name, $m, $r) {
+    return unless $m->{module} && $self->{modules};
+    my $mod = eval { $self->{modules}->($name) } or return;
+    return unless $mod->can('disabled');
+    my @changed = eval { $mod->disabled };
+    if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
+    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+    return;
 }
 
 # A feature module may finish its own setup once its units run (create the

@@ -55,6 +55,7 @@ sub check ($self) {
 # ---- what the mail feature renders for us -------------------------------------------
 
 sub postfix_milters ($self) { return 'inet:127.0.0.1:11332' }
+sub firewall_ports ($self) { return () }      # rspamd and redis listen on the loopback only
 
 sub sieve_script ($self) { return $self->sieve_dir . '/hearth-before.sieve' }
 

@@ -83,6 +83,8 @@ sub tls_files ($self) {
 }
 # the names the certificate must cover (for the certificates feature)
 sub tls_names ($self) { return ($self->mail_host, 'imap.' . $self->base_domain, 'smtp.' . $self->base_domain) }
+# the firewall feature: smtp in, submission when on, imap and imaps
+sub firewall_ports ($self) { return map { { port => $_, proto => 'tcp' } } (25, ($self->submission ? (587) : ()), 143, 993) }
 # the certificates feature (re)issued the node certificate: point at it and reload
 sub tls_changed ($self) {
     my @c = $self->prepare;                               # re-render (nothing changes when the paths are the same)

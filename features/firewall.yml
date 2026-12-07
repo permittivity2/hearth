@@ -1,0 +1,9 @@
+name: firewall
+summary: nftables for this node, derived from the enabled features -- input closed except what they listen on, ssh from admin_nets
+module: Hearth::Firewall
+packages: [nftables]
+units: []
+ports: []
+footprint:
+  ram_mb: 2
+  disk_mb: 1
