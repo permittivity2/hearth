@@ -1,3 +1,15 @@
+hearthd (0.19.0) unstable; urgency=medium
+
+  [mail]
+  * Mailbox quotas: features.mail.quota (default 2G, 0 unlimited) for every
+    mailbox, hearth mail quota <email> <size>|default for one account, kept
+    in the new mail schema (mail.quotas, owned by the account) and read by
+    Dovecot's userdb query; the quota plugin rendered for Dovecot 2.3 and
+    2.4. The mail schema's migrations are applied by hearth apply (the
+    config never references the table before it exists).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 04:45:00 -0600
+
 hearthd (0.18.2) unstable; urgency=medium
 
   [identity]

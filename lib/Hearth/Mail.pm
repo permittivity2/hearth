@@ -7,6 +7,7 @@ use IO::Socket::INET;
 use IO::Select;
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
 use Hearth::DB::Client;
+use Hearth::DB::Schema;
 
 # Feature module `mail`: Postfix + Dovecot for base_domain, generated from the
 # config and the identity schema -- every active account is a mailbox, its
@@ -20,6 +21,7 @@ use Hearth::DB::Client;
 #       domains: [other.example]       # more mail domains (accounts with those emails)
 #       mailbox_root: /var/mail/vhosts
 #       submission: true               # port 587 (TLS required, then AUTH); default true
+#       quota: 2G                      # every mailbox's limit (0: unlimited); hearth mail quota <email> <size> overrides one
 #
 # TLS: a self-signed certificate for mail.<base_domain> is made on enable so
 # STARTTLS/IMAPS work from day one; the certificates feature will replace it.
@@ -38,14 +40,31 @@ sub dovecot_dir   ($self) { return $self->{dovecot_dir} // $ENV{HEARTH_DOVECOT_D
 sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX_QUEUE} // '/var/spool/postfix' }
 sub runner        ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate) }
 
 sub verbs ($self) {
     return (
         { name => 'status', summary => 'are postfix and dovecot answering, how many mailboxes exist, what is queued', code => 'cmd_status', root => 1 },
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
         { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1 },
+        { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
     );
+}
+
+# ---- the suite database (quotas live there) --------------------------------------------
+
+sub dbh ($self) { return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
+# is the mail schema (mail.quotas) in place? Rendered config must not reference it before it is.
+sub quota_table_ok ($self) {
+    return $self->{quota_table_ok} if defined $self->{quota_table_ok};
+    my ($ok) = eval { $self->dbh->selectrow_array("SELECT to_regclass('mail.quotas') IS NOT NULL") };
+    return $self->{quota_table_ok} = ($ok ? 1 : 0);
+}
+# apply the mail schema's pending migrations when the database is reachable
+sub ensure_schema ($self) {
+    my @done = eval { ($self->{migrate} // sub { Hearth::DB::Schema->new(dbh => $self->dbh)->apply('mail') })->() };
+    delete $self->{quota_table_ok} if @done;
+    return @done ? ('mail schema migrated to ' . sprintf('%03d', $done[-1]{version})) : ();
 }
 
 # ---- the config ----------------------------------------------------------------
@@ -82,9 +101,19 @@ sub dkim_selector ($self) { return lc($self->fcfg->{dkim_selector} // 'hearth1')
 sub dkim_dir ($self) { return $self->{dkim_dir} // $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
 sub opendkim_conf_path ($self) { return $self->{opendkim_conf} // $ENV{HEARTH_OPENDKIM_CONF} // '/etc/opendkim.conf' }
 sub dmarc_policy ($self) { return lc($self->fcfg->{dmarc_policy} // 'none') }
+# the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 0
+sub quota_mb ($self) {
+    my $q = $self->fcfg->{quota} // '2G';
+    return 0 if $q =~ /^(0|unlimited|none)$/i;
+    return _parse_size($q) // 2048;
+}
+sub _parse_size ($s) { return defined $s && $s =~ /^(\d+)\s*([MmGg])?$/ ? ($2 && lc $2 eq 'g' ? $1 * 1024 : $1 + 0) : undef }
+sub _size_text ($mb) { return $mb ? ($mb % 1024 == 0 ? ($mb / 1024) . ' GB' : "$mb MB") : 'unlimited' }
 
 sub check ($self) {
     my (@problems, @notes);
+    my $q = $self->fcfg->{quota} // '2G';
+    push @problems, "quota must be like 500M, 2G or 0 (got '$q')" unless $q =~ /^(0|unlimited|none)$/i || defined _parse_size($q);
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
@@ -178,17 +207,35 @@ sub dovecot_version ($self) {
 }
 sub dovecot_is_24 ($self) { return ($self->dovecot_version // 2.4) >= 2.4 ? 1 : 0 }
 
+# Dovecot's userdb query: uid, gid and home for an active account -- and its quota
+# once the mail schema is in place (the account's own row, else features.mail.quota)
+sub userdb_sql ($self, $is24) {
+    my $root = $self->mailbox_root;
+    my $u = $is24 ? '%{user}' : '%u';
+    my $def = $self->quota_mb;
+    my ($quota, $join) = ('', '');
+    if ($self->quota_table_ok) {
+        $quota = $is24 ? ", coalesce(q.quota_mb::text || 'M', '" . ($def ? "${def}M" : '0') . "') AS quota_storage_size"
+                       : ", '*:storage=' || coalesce(q.quota_mb::text, '$def') || 'M' AS quota_rule";
+        $join = ' LEFT JOIN mail.quotas q USING (account_id)';
+    }
+    return "SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(a.email), '\@', 2) || '/' || split_part(lower(a.email), '\@', 1) AS home$quota"
+         . " FROM identity.accounts a$join WHERE lower(a.email) = lower('$u') AND a.status = 'active'";
+}
+sub quota_size_24 ($self) { my $d = $self->quota_mb; return $d ? "${d}M" : '0' }
+
 # 2.3: the SQL part lives in its own file (hearth-sql.conf.ext), as 2.3 wants it
 sub dovecot_sql_ext ($self, $pw) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $root = $self->mailbox_root;
+    my $userdb = $self->userdb_sql(0);
     return <<"EOT";
 # Managed by hearth (mail feature) -- do not edit. Dovecot 2.3 SQL passdb/userdb against the identity schema.
 driver = pgsql
 connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
 default_pass_scheme = SHA512-CRYPT
 password_query = SELECT lower(a.email) AS user, c.secret_hash AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
-user_query = SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(email), '\@', 2) || '/' || split_part(lower(email), '\@', 1) AS home FROM identity.accounts WHERE lower(email) = lower('%u') AND status = 'active'
+user_query = $userdb
 EOT
 }
 
@@ -198,6 +245,7 @@ sub dovecot_conf_23 ($self) {
     my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
     my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
+    my $qdef = $self->quota_mb;
     return <<"EOT" . $self->dovecot_extras(0);
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
 # Accounts are the mailboxes: passwords and users come from the identity schema (Dovecot 2.3 syntax).
@@ -214,6 +262,14 @@ mail_home = $root/%d/%n
 mail_uid = vmail
 mail_gid = vmail
 first_valid_uid = 100
+mail_plugins = \$mail_plugins quota
+protocol imap {
+  mail_plugins = \$mail_plugins imap_quota
+}
+plugin {
+  quota = maildir:User quota
+  quota_rule = *:storage=${qdef}M
+}
 ssl = yes
 ssl_cert = <$crt
 ssl_key = <$key
@@ -253,6 +309,8 @@ sub dovecot_conf ($self, $pw) {
     my $tls = $self->tls_dir;
     my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
+    my $userdb = $self->userdb_sql(1);
+    my $qsize = $self->quota_size_24;
     return <<"EOT" . $self->dovecot_extras(1);
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
 # Accounts are the mailboxes: passwords and users come from the identity schema.
@@ -272,12 +330,24 @@ passdb sql {
   result_failure = return-fail
 }
 userdb sql {
-  query = SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(email), '\@', 2) || '/' || split_part(lower(email), '\@', 1) AS home FROM identity.accounts WHERE lower(email) = lower('%{user}') AND status = 'active'
+  query = $userdb
 }
 mail_driver = maildir
 mail_home = $root/%{user|domain}/%{user|username}
 mail_path = $root/%{user|domain}/%{user|username}
 mail_inbox_path = $root/%{user|domain}/%{user|username}
+# quotas: features.mail.quota for everyone, mail.quotas (hearth mail quota) for one account
+mail_plugins {
+  quota = yes
+}
+protocol imap {
+  mail_plugins {
+    imap_quota = yes
+  }
+}
+quota_storage_size = $qsize
+quota "User quota" {
+}
 # The distribution's 20-lmtp.conf strips the domain for LMTP lookups
 # (%{user | username | lower}); our accounts are full addresses.
 protocol lmtp {
@@ -417,8 +487,13 @@ sub prepare ($self) {
         }
         elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
         $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to) ON identity.aliases TO mail;\n", $s->{name}) unless $self->dry_run;
+        push @changed, $self->ensure_schema unless $self->dry_run;
+        $db->superuser_sql("GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n", $s->{name}) if $self->quota_table_ok && !$self->dry_run;
     }
-    else { push @changed, 'remote database: the mail role (SELECT on identity.accounts and identity.credentials) must exist already' }
+    else {
+        push @changed, $self->ensure_schema unless $self->dry_run;
+        push @changed, 'remote database: the mail role (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must exist already';
+    }
     # a certificate from day one (self-signed until the certificates feature)
     my $tls = $self->tls_dir;
     if (!-f "$tls/mail.crt" || !-f "$tls/mail.key") {
@@ -561,6 +636,36 @@ sub banner ($self, $port) {
 }
 
 # how many mailboxes exist under the root; undef when this user may not look (the root is vmail's, 0770)
+# ---- quotas -------------------------------------------------------------------------------
+
+sub cmd_quota ($self, @args) {
+    my ($email, $size) = @args;
+    die "usage: hearth mail quota <email> [<size>|default]   (a size like 500M or 2G, 0 for unlimited)\n" if !defined $email || @args > 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    my $dbh = $self->dbh;
+    my ($id) = $dbh->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
+    die "no account $email\n" unless defined $id;
+    die "the mail schema is not in place yet (sudo hearth apply)\n" unless $self->quota_table_ok;
+    if (defined $size) {
+        if ($size eq 'default') {
+            $dbh->do('DELETE FROM mail.quotas WHERE account_id = ?', undef, $id);
+            $self->say("$email: back to the default quota (" . _size_text($self->quota_mb) . ')');
+        }
+        else {
+            my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : _parse_size($size);
+            die "size must be like 500M, 2G or 0 (unlimited), got '$size'\n" unless defined $mb;
+            $dbh->do('INSERT INTO mail.quotas (account_id, quota_mb) VALUES (?, ?) ON CONFLICT (account_id) DO UPDATE SET quota_mb = EXCLUDED.quota_mb, updated_at = now()', undef, $id, $mb);
+            $self->say("$email: quota " . _size_text($mb));
+        }
+    }
+    my ($own) = $dbh->selectrow_array('SELECT quota_mb FROM mail.quotas WHERE account_id = ?', undef, $id);
+    my $limit = $own // $self->quota_mb;
+    my ($rc, $out) = $self->runner->('doveadm', 'quota', 'get', '-u', lc $email);
+    my ($used_kb) = $rc == 0 && $out =~ /^User quota\s+STORAGE\s+(\d+)/m ? $1 : undef;
+    $self->say(sprintf('%s: limit %s (%s)%s', $email, _size_text($limit), defined $own ? 'set for this account' : 'the default',
+                       defined $used_kb ? ', used ' . _size_text(int($used_kb / 1024 + 0.5)) : ''));
+    return 0;
+}
+
 # ---- what mail holds for an account outside the database: its Maildir ------------------
 sub mailbox_dir ($self, $email) {
     my ($local, $domain) = lc($email) =~ /^([^@\/]+)@([^@\/]+)$/ or return undef;

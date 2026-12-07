@@ -25,9 +25,23 @@ $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{H
 $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf";
 
 my (@cmds, %pc, %active);
+our %doveadm;
+{
+    package FakeSuiteDBH;
+    sub new { bless { quota_table => 1, quotas => {}, accounts => { 'ann@home.test' => 1 } }, shift }
+    sub selectrow_array ($self, $sql, $attr = undef, @b) {
+        return ($self->{quota_table} ? 1 : 0) if $sql =~ /to_regclass/;
+        return (exists $self->{accounts}{ lc $b[0] } ? ($self->{accounts}{ lc $b[0] }) : ()) if $sql =~ /SELECT account_id FROM identity\.accounts/;
+        return (defined $self->{quotas}{ $b[0] } ? ($self->{quotas}{ $b[0] }) : ()) if $sql =~ /SELECT quota_mb FROM mail\.quotas/;
+        die "unexpected query: $sql";
+    }
+    sub do ($self, $sql, $attr = undef, @b) { if ($sql =~ /^DELETE FROM mail\.quotas/) { delete $self->{quotas}{ $b[0] } } elsif ($sql =~ /^INSERT INTO mail\.quotas/) { $self->{quotas}{ $b[0] } = $b[1] } else { die "unexpected do: $sql" } return 1 }
+}
+my $fdbh = FakeSuiteDBH->new;
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
+    return (0, $doveadm{ $cmd[-1] } // '', '') if "@cmd" =~ /^doveadm quota get -u /;
     my $j = "@cmd";
     if ($cmd[0] eq 'postconf') {
         if ($cmd[1] eq '-h') { return exists $pc{ $cmd[2] } ? (0, "$pc{$cmd[2]}\n", '') : (1, '', "postconf: warning: $cmd[2]: unknown parameter") }
@@ -62,7 +76,7 @@ my $fakedb = FakeDBModule->new;
 my %banner;
 require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
-sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, db => $fakedb, probe => sub ($port) { $banner{$port} }) }
+sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, probe => sub ($port) { $banner{$port} }) }
 
 # ---- config views + checks
 my $m = mail();
@@ -94,7 +108,7 @@ is $byk{'home.test MX'}{content}, '10 mail.home.test', 'dns: MX from the mail mo
 my $dc = mail()->dovecot_conf('pw-123');
 like $dc, qr/^sql_driver = pgsql$/m, 'dovecot: pgsql'; like $dc, qr/^pgsql 127\.0\.0\.1 \{\n  parameters \{\n    port = 5432\n    dbname = hearth\n    user = mail\n    password = pw-123\n/m, 'dovecot: connection block';
 like $dc, qr/default_password_scheme = SHA512-CRYPT/, 'dovecot: our hash scheme'; like $dc, qr/FROM identity\.accounts a JOIN identity\.credentials c ON c\.account_id = a\.account_id AND c\.kind = 'password' WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'dovecot: passdb query against identity';
-like $dc, qr{'\Q$d\E/vhosts/' \|\| split_part\(lower\(email\), '\@', 2\)}, 'dovecot: userdb home under the mailbox root'; like $dc, qr{unix_listener \Q$d\E/spool/private/dovecot-lmtp \{}, 'dovecot: lmtp on the postfix socket';
+like $dc, qr{'\Q$d\E/vhosts/' \|\| split_part\(lower\(a\.email\), '\@', 2\)}, 'dovecot: userdb home under the mailbox root'; like $dc, qr{unix_listener \Q$d\E/spool/private/dovecot-lmtp \{}, 'dovecot: lmtp on the postfix socket';
 like $dc, qr{ssl_server_cert_file = \Q$d\E/tls/mail\.crt}, 'dovecot: our certificate';
 like $dc, qr/^protocol lmtp \{\n  auth_username_format = %\{user \| lower\}\n\}/m, 'dovecot: LMTP keeps the domain in the lookup (Debian strips it)';
 # Dovecot 2.3 (Debian 12, Ubuntu 24.04): the older configuration language, SQL in its own file
@@ -273,6 +287,43 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     is_deeply [ $mm->account_purge('zed@home.test') ], [ "removed the mailbox $d/vhosts/home.test/zed (2 MB)" ], 'purge removes it and says so';
     ok !-e "$d/vhosts/home.test/zed", 'gone'; ok -d "$d/vhosts/home.test", 'the domain directory stays';
     is_deeply [ $mm->account_purge('zed@home.test') ], [], 'nothing to do twice';
+}
+
+# ---- quotas: the default from the config, a per-account row, the Dovecot bits for both versions, the verb
+{
+    is mail()->quota_mb, 2048, 'default quota 2G'; is mail(quota => '500M')->quota_mb, 500, '500M'; is mail(quota => '3g')->quota_mb, 3072, '3g';
+    is mail(quota => '0')->quota_mb, 0, '0 = unlimited'; is mail(quota => 'unlimited')->quota_mb, 0, 'unlimited';
+    like join("\n", @{ mail(quota => 'lots')->check->{problems} }), qr/quota must be like 500M, 2G or 0/, 'bad quota';
+    # without the mail schema: a plain userdb query; the quota plugin and the default are still rendered
+    $fdbh->{quota_table} = 0;
+    my $dc = mail()->dovecot_conf('pw');
+    like $dc, qr/^mail_plugins \{\n  quota = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 2048M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
+    unlike $dc, qr/LEFT JOIN mail\.quotas/, 'no join before the schema exists';
+    like mail(quota => 0)->dovecot_conf('pw'), qr/^quota_storage_size = 0$/m, 'unlimited is 0';
+    # with the schema: the join and the per-user field
+    $fdbh->{quota_table} = 1;
+    $dc = mail()->dovecot_conf('pw');
+    like $dc, qr/query = SELECT 'vmail' AS uid, 'vmail' AS gid, '\Q$d\E\/vhosts\/' \|\| split_part\(lower\(a\.email\), '\@', 2\) \|\| '\/' \|\| split_part\(lower\(a\.email\), '\@', 1\) AS home, coalesce\(q\.quota_mb::text \|\| 'M', '2048M'\) AS quota_storage_size FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'userdb joins the quota (2.4)' or diag $dc;
+    my $ext = mail()->dovecot_sql_ext('pw');
+    like $ext, qr/user_query = SELECT .* '\*:storage=' \|\| coalesce\(q\.quota_mb::text, '2048'\) \|\| 'M' AS quota_rule FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%u'\)/, 'userdb quota_rule (2.3)' or diag $ext;
+    like mail()->dovecot_conf_23, qr/^mail_plugins = \$mail_plugins quota\nprotocol imap \{\n  mail_plugins = \$mail_plugins imap_quota\n\}\nplugin \{\n  quota = maildir:User quota\n  quota_rule = \*:storage=2048M\n\}\n/m, 'dovecot 2.3: quota plugin and the default';
+    # prepare: the migration is applied and the mail role may read the table
+    { my $pm = mail(); $pm->{migrate} = sub { ({ version => 1, name => 'quotas' }) }; $fakedb->{sql} = []; my @ch = $pm->prepare;
+      like "@ch", qr/mail schema migrated to 001/, 'migration reported'; ok((grep { $_->[1] =~ /GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail\.quotas TO mail;/ } @{ $fakedb->{sql} }), 'grants on the quota table') }
+    # the verb
+    sub qv ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
+    %doveadm = ('ann@home.test' => "Quota name Type    Value   Limit                        %\nUser quota STORAGE  3072 2097152                        0\nUser quota MESSAGE    12       -                        0\n");
+    my ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
+    is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 2 GB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '500M');
+    like $out, qr/ann\@home\.test: quota 500 MB\nann\@home\.test: limit 500 MB \(set for this account\)/, 'set'; is $fdbh->{quotas}{1}, 500, 'row written';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '3G'); is $fdbh->{quotas}{1}, 3072, '3G = 3072 MB'; like $out, qr/limit 3 GB/, 'in GB';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '0'); like $out, qr/quota unlimited/, 'unlimited';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); like $out, qr/back to the default quota \(2 GB\)/, 'default again'; ok !exists $fdbh->{quotas}{1}, 'row gone';
+    ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test', 'lots'); like $x, qr/size must be like/, 'bad size';
+    ($rc, $out, $err, $x) = qv(mail(), 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
+    ($rc, $out, $err, $x) = qv(mail(), 'quota'); like $x, qr/^usage: hearth mail quota/, 'usage';
+    $fdbh->{quota_table} = 0; ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test'); like $x, qr/mail schema is not in place yet/, 'needs the schema'; $fdbh->{quota_table} = 1;
 }
 
 done_testing;

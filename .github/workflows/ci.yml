@@ -94,6 +94,10 @@ jobs:
           sudo hearth enable mail
           sudo hearth mail status
           sudo hearth mail test mailbox@example.com
+          sudo hearth mail quota mailbox@example.com | grep "limit 2 GB (the default)" >/dev/null
+          sudo hearth mail quota mailbox@example.com 100M | grep "limit 100 MB (set for this account)" >/dev/null
+          sudo doveadm quota get -u mailbox@example.com | grep "STORAGE" | grep " 102400 " >/dev/null
+          sudo hearth mail quota mailbox@example.com default >/dev/null
           sudo hearth dns records | grep " MX " >/dev/null
           hearth status
           # backups for real: borg repository on the runner, a run, the archive listed

@@ -59,3 +59,16 @@ Quotas, spam filtering, the real certificate, DKIM key rotation. Aliases: `heart
 (delivers to the account) or `--forward-to someone@elsewhere.example`; Postfix looks them up in
 `identity.aliases`. The
 fleet's current mail stack has all of these; they come to Hearth one at a time.
+
+## Quotas
+Every mailbox has a limit: `features.mail.quota` (default `2G`; `0` = unlimited) for everyone, and
+`hearth mail quota <email> <size>` for one account (`500M`, `3G`, `0`; `default` goes back to the common
+limit). Per-account limits live in `mail.quotas` (the mail schema, migrated by `hearth apply`; owned by the
+account, so deprovision takes them along); Dovecot reads them through its userdb query, so a change applies
+to the next IMAP login or delivery. Over the limit, LMTP refuses the message and Postfix bounces it.
+
+```
+sudo hearth mail quota ann@example.com          ann@example.com: limit 2 GB (the default), used 312 MB
+sudo hearth mail quota ann@example.com 5G       raise one account
+sudo hearth mail quota ann@example.com default  back to features.mail.quota
+```
