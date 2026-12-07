@@ -95,7 +95,7 @@ sub status_text ($self) {
 sub prepare ($self) {
     my @changed;
     my $dir = $self->systemd_etc . '/hearth-monitor.timer.d';
-    my $path = "$dir/hearth.conf";
+    my $path = "$dir/interval.conf";       # not hearth.conf: that drop-in is hearth's tie (PartOf), written by apply
     my $text = "# Managed by hearth (monitor feature): features.monitor.interval\n[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=" . $self->interval . "\n";
     if (!-f $path || slurp($path) ne $text) {
         unless ($self->dry_run) { make_path($dir); spew_atomic($path, $text, 0644); $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }

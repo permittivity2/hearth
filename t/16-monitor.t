@@ -54,7 +54,7 @@ is $m->status_text, 'no check yet', 'status before';
 @cmds = ();
 my @ch = mon(fcfg => { interval => '5min' })->prepare;
 like "@ch", qr/set the check interval to 5min/, 'interval set';
-is slurp("$d/etc/hearth-monitor.timer.d/hearth.conf"), "# Managed by hearth (monitor feature): features.monitor.interval\n[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=5min\n", 'drop-in';
+is slurp("$d/etc/hearth-monitor.timer.d/interval.conf"), "# Managed by hearth (monitor feature): features.monitor.interval\n[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=5min\n", 'drop-in (its own file: hearth.conf is the tie apply writes)';
 ok((grep { "@{ $_->{argv} }" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'daemon-reload');
 is_deeply [ mon(fcfg => { interval => '5min' })->prepare ], [], 'second prepare: nothing';
 

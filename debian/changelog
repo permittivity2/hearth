@@ -1,3 +1,12 @@
+hearthd (0.19.2) unstable; urgency=medium
+
+  [monitor]
+  * The interval drop-in has its own file (interval.conf): it shared the name
+    of the tie drop-in apply writes (hearth.conf), so every apply rewrote
+    both and reported "set the check interval ... tied ..." each time.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 05:35:00 -0600
+
 hearthd (0.19.1) unstable; urgency=medium
 
   [core]
