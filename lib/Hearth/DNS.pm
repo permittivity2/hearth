@@ -274,10 +274,11 @@ sub reconcile ($self) {
             ($id) = $dbh->selectrow_array("INSERT INTO domains (name, type) VALUES (?, 'NATIVE') RETURNING id", undef, $zone) unless $self->dry_run;
             push @changed, "added zone $zone";
         }
-        my $cur = $dbh->selectall_arrayref('SELECT name, type, content, ttl FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [];
+        my $cur = $dbh->selectall_arrayref('SELECT name, type, content, ttl, prio FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [];
         my ($old_serial) = map { (split ' ', $_->{content})[2] } grep { $_->{type} eq 'SOA' } @$cur;
-        my $key = sub ($r) { join '|', $r->{name}, $r->{type}, ($r->{type} eq 'SOA' ? _soa_noserial($r->{content}) : $r->{content}), $r->{ttl} };
-        my %have = map { $key->($_) => 1 } @$cur;
+        # compare in the stored form: MX/SRV priority apart, no trailing dots
+        my $key = sub ($r) { my ($prio, $content) = _store_form($r); join '|', $r->{name}, $r->{type}, $prio, ($r->{type} eq 'SOA' ? _soa_noserial($content) : $content), $r->{ttl} };
+        my %have = map { $key->({ %$_, content => _display_form($_) }) => 1 } @$cur;
         my %need = map { $key->($_) => 1 } @{ $want->{$zone} };
         next if join("\n", sort keys %have) eq join("\n", sort keys %need);
         my $serial = _next_serial($old_serial);
@@ -286,9 +287,10 @@ sub reconcile ($self) {
             eval {
                 $dbh->do('DELETE FROM records WHERE domain_id = ?', undef, $id);
                 for my $r (@{ $want->{$zone} }) {
-                    my $content = $r->{type} eq 'SOA' ? _soa_with_serial($r->{content}, $serial) : $r->{content};
-                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, 0, false, true)',
-                        undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl});
+                    my ($prio, $content) = _store_form($r);
+                    $content = _soa_with_serial($content, $serial) if $r->{type} eq 'SOA';
+                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
+                        undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl}, $prio);
                 }
                 $dbh->commit;
                 1;
@@ -302,6 +304,19 @@ sub reconcile ($self) {
     }
     return @changed;
 }
+
+# The generic SQL backend wants an MX/SRV priority in its own column and no
+# trailing dots on names: ("10 mail.example.com." -> prio 10, "mail.example.com").
+sub _store_form ($r) {
+    my ($type, $content) = ($r->{type}, $r->{content} // '');
+    $content =~ s/^\s+|\s+$//g;
+    my $prio = 0;
+    if ($type =~ /^(MX|SRV)$/ && $content =~ /^(\d+)\s+(.+)$/) { ($prio, $content) = ($1 + 0, $2) }
+    $content =~ s/\.$// if $type =~ /^(MX|SRV|NS|CNAME|PTR|SOA)$/;
+    return ($prio, $content);
+}
+# ...and back: what a human (and the config) calls the record's content
+sub _display_form ($row) { return $row->{type} =~ /^(MX|SRV)$/ ? ($row->{prio} // 0) . " $row->{content}" : $row->{content} }
 
 sub _soa_noserial ($c) { my @f = split ' ', $c; $f[2] = '0' if @f > 2; return join ' ', @f }
 sub _soa_with_serial ($c, $serial) { my @f = split ' ', $c; $f[2] = $serial; return join ' ', @f }
@@ -343,7 +358,9 @@ sub cmd_records ($self, @args) {
     my $zone = lc(shift @args // $self->base_domain);
     die "usage: hearth dns records [<zone>] [--json]\n" if @args;
     my $dbh = $self->connect;
-    my $rows = $dbh->selectall_arrayref('SELECT r.name, r.type, r.ttl, r.content FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = ? ORDER BY r.name, r.type, r.content', { Slice => {} }, $zone);
+    my $rows = $dbh->selectall_arrayref('SELECT r.name, r.type, r.ttl, r.content, r.prio FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = ? ORDER BY r.name, r.type, r.prio, r.content', { Slice => {} }, $zone);
+    $_->{content} = _display_form($_) for @$rows;
+    delete $_->{prio} for @$rows;
     if ($self->opt('json')) { $self->json($rows); return 0 }
     $self->say(@$rows ? table([ 'NAME', 'TYPE', 'TTL', 'CONTENT' ], map { [ $_->{name}, $_->{type}, $_->{ttl}, $_->{content} ] } @$rows) : "no records for $zone");
     return 0;

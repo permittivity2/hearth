@@ -61,7 +61,7 @@ my $runner = sub (@cmd) {
     sub do ($self, $sql, $attr = undef, @b) {
         if ($sql =~ /^SET /) { return 1 }
         if ($sql =~ /^DELETE FROM records WHERE domain_id/) { $self->{records} = [ grep { $_->{domain_id} != $b[0] } @{ $self->{records} } ]; return 1 }
-        if ($sql =~ /^INSERT INTO records/) { push @{ $self->{records} }, { id => $self->{next}++, domain_id => $b[0], name => $b[1], type => $b[2], content => $b[3], ttl => $b[4] }; return 1 }
+        if ($sql =~ /^INSERT INTO records/) { push @{ $self->{records} }, { id => $self->{next}++, domain_id => $b[0], name => $b[1], type => $b[2], content => $b[3], ttl => $b[4], prio => $b[5] }; return 1 }
         die "unexpected do: $sql";
     }
     sub selectrow_array ($self, $sql, $attr, @b) {
@@ -74,7 +74,7 @@ my $runner = sub (@cmd) {
         if ($sql =~ /FROM domains d LEFT JOIN records/) { return [ map { my $z = $_; my @r = grep { $_->{domain_id} == $z->{id} } @{ $self->{records} }; my ($soa) = grep { $_->{type} eq 'SOA' } @r;
                                                                    { name => $z->{name}, type => $z->{type}, records => scalar @r, serial => $soa ? (split ' ', $soa->{content})[2] : undef } } sort { $a->{name} cmp $b->{name} } values %{ $self->{domains} } ] }
         if ($sql =~ /FROM records r JOIN domains d/) { my ($z) = grep { $_->{name} eq $b[0] } values %{ $self->{domains} }; return [] unless $z;
-                                                       return [ sort { "$a->{name}$a->{type}$a->{content}" cmp "$b->{name}$b->{type}$b->{content}" } map { { name => $_->{name}, type => $_->{type}, ttl => $_->{ttl}, content => $_->{content} } } grep { $_->{domain_id} == $z->{id} } @{ $self->{records} } ] }
+                                                       return [ sort { "$a->{name}$a->{type}$a->{content}" cmp "$b->{name}$b->{type}$b->{content}" } map { { name => $_->{name}, type => $_->{type}, ttl => $_->{ttl}, content => $_->{content}, prio => $_->{prio} } } grep { $_->{domain_id} == $z->{id} } @{ $self->{records} } ] }
         die "unexpected selectall_arrayref: $sql";
     }
     sub begin_work ($self) { $self->{tx}++ } sub commit ($self) { $self->{tx}-- } sub rollback ($self) { $self->{tx}-- }
@@ -163,10 +163,19 @@ like "@ch", qr/updated zone home\.test/, 'a changed zone is rewritten'; unlike "
 ($soa) = grep { $_->{type} eq 'SOA' && $_->{name} eq 'home.test' } @{ $dbh->{records} };
 cmp_ok((split ' ', $soa->{content})[2], '>=', $serial1 + 1, 'serial bumped');
 ok((grep { $_->{name} eq 'mail.home.test' && $_->{content} eq '203.0.113.6' } @{ $dbh->{records} }), 'new record present');
+my ($mx) = grep { $_->{type} eq 'MX' } @{ $dbh->{records} };
+ok !$mx, 'no MX in this run yet';
+my $rmx = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example'], records => [ { name => 'mail', type => 'A', content => '203.0.113.6' }, { name => '@', type => 'MX', content => '10 mail.home.test.' }, { name => '_sip._tcp', type => 'SRV', content => '10 60 5060 sip.home.test.' } ]);
+@ch = $rmx->reconcile;
+($mx) = grep { $_->{type} eq 'MX' } @{ $dbh->{records} };
+is_deeply [ $mx->{prio}, $mx->{content} ], [ 10, 'mail.home.test' ], 'MX stored as prio + target without the trailing dot (the SQL backend\x27s form)';
+my ($srv) = grep { $_->{type} eq 'SRV' } @{ $dbh->{records} };
+is_deeply [ $srv->{prio}, $srv->{content} ], [ 10, '60 5060 sip.home.test' ], 'SRV: priority apart, the rest as content';
+is_deeply [ $rmx->reconcile ], [], 'stored and desired forms compare equal: no rewrite';
 is scalar(grep { $_->{type} eq 'SOA' && $_->{name} eq 'home.test' } @{ $dbh->{records} }), 1, 'one SOA';
 # config change + pdns active -> restart
 $dbm{active} = 1; @cmds = ();
-my $rm3 = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5', '10.0.0.5'], zones => ['other.example'], records => [ { name => 'mail', type => 'A', content => '203.0.113.6' } ]);
+my $rm3 = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5', '10.0.0.5'], zones => ['other.example'], records => [ { name => 'mail', type => 'A', content => '203.0.113.6' }, { name => '@', type => 'MX', content => '10 mail.home.test.' } ]);
 $rm3->prepare; @ch = $rm3->reconcile;
 like "@ch", qr/restarted pdns \(new configuration\)/, 'pdns restarted after a config change';
 ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password restart -- pdns\.service/ } @cmds), 'restart command');
@@ -188,6 +197,7 @@ my ($rc, $out, $err) = run('dns', 'zones');
 is $rc, 0, 'zones ok' or diag $err; like $out, qr/^home\.test\s+NATIVE\s+\d+\s+\d+\s+hearth$/m, 'zone row'; like $out, qr/^other\.example\s+NATIVE/m, 'other zone row';
 ($rc, $out, $err) = run('dns', 'records');
 like $out, qr/^home\.test\s+SOA\s+300\s+ns1\.home\.test hostmaster\.home\.test \d+ 10800/m, 'SOA row'; like $out, qr/^mail\.home\.test\s+A\s+300\s+203\.0\.113\.6$/m, 'record row';
+like $out, qr/^home\.test\s+MX\s+300\s+10 mail\.home\.test$/m, 'MX shown with its priority again';
 ($rc, $out, $err) = run('dns', 'test');
 is $rc, 0, 'test ok'; like $out, qr/^home\.test SOA \@10\.50\.0\.5: NOERROR \(authoritative\)\n  home\.test 300 SOA ns1\.home\.test/, 'test output';
 $probe{res} = { rcode => 'NXDOMAIN', aa => 1, answers => [] };
