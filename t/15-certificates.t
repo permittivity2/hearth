@@ -144,6 +144,7 @@ like $out, qr/^-----BEGIN CERTIFICATE-----\n.*-----END CERTIFICATE-----\n$/s, 'c
 is $rc, 0, 'renew ok'; like $out, qr/the certificate is current \(Hearth CA, 5 names/, 'renew: nothing due'; is_deeply \@told, [], 'nobody told';
 ($rc, $out) = run_verb($c, 'renew', '--force');
 like $out, qr/issued a certificate for 5 names \(asked to/, 'renew --force reissues'; is_deeply \@told, [ 'mailish', 'shop' ], 'consumers told';
+{ local $c->{cli}{opt}{force} = 1; @told = (); ($rc, $out) = run_verb($c, 'renew'); like $out, qr/asked to/, 'the global --force (eaten by the option parser) reaches renew'; }
 ($rc, $out) = run_verb($c, 'issue');
 like $out, qr/issued a certificate for 5 names \(asked to/, 'issue always issues';
 ($rc, $out, $err, $x) = run_verb($c, 'deploy');
