@@ -1,3 +1,30 @@
+hearthd (0.17.0) unstable; urgency=medium
+
+  [antispam]
+  * New feature: rspamd (with Redis) as a milter in front of the mail
+    feature's Postfix. Clear junk rejected at SMTP time (reject_score 15),
+    likely spam marked (spam_score 6) and filed into Junk by Dovecot on
+    delivery (a Sieve rule run before the user's, Junk auto-subscribed),
+    Bayes on Redis with autolearn, optional greylisting. Localhost only, no
+    password to keep; opendkim keeps signing. Verbs status, test (GTUBE),
+    learn spam|ham.
+
+  [mail]
+  * Other features add to mail: postfix_milters() joins the milter list for
+    SMTP arrivals (locally submitted mail keeps opendkim only) and
+    dovecot_conf_extra() appends Dovecot config in the installed version's
+    syntax; mail re-renders at once when such a feature is enabled.
+
+  [cli]
+  * hearth fleet key: a root-only ssh key (/etc/hearth/fleet/id_ed25519) and
+    hearth's own known_hosts for reaching the nodes, so the monitor's timer
+    (root) can run hearth fleet doctor; fleet.user names the account on the
+    nodes (passwordless sudo). Whoever cannot read the key uses their own
+    ssh setup, as before.
+  * CI: the monitor's first check may be the timer's.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 02:05:00 -0600
+
 hearthd (0.16.0) unstable; urgency=medium
 
   [monitor]

@@ -21,8 +21,10 @@ features:
   enabled feature's units and module checks (mail queue, backup age, certificate expiry, ...), RAM
   against the declared footprints, disk.
 - **The fleet**, when `fleet.nodes` is set in the config: `hearth fleet doctor` asks every node over ssh
-  (this one included) and an unreachable node is a problem too. Run the monitor on one node per fleet
-  (two would mail twice).
+  (this one included) and an unreachable node is a problem too. The timer runs as root, so root needs a
+  way in: `sudo hearth fleet key` makes `/etc/hearth/fleet/id_ed25519` and prints the public half to put
+  in `fleet.user`'s `~/.ssh/authorized_keys` on every node (a user with passwordless sudo). Run the
+  monitor on one node per fleet (two would mail twice).
 
 ## How the mail goes out
 Through the local `/usr/sbin/sendmail` -- the mail feature's Postfix when it is enabled here, or any

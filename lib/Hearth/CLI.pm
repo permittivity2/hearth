@@ -261,9 +261,19 @@ sub cmd_logs ($self, $name = undef, @rest) {
 
 # every node's status or doctor, over ssh, in one table (fleet.nodes, or nodes on the command line)
 sub cmd_fleet ($self, $what = 'status', @nodes) {
-    die "usage: hearth fleet [status|doctor] [<node>...]   (fleet.nodes in the config)\n" unless $what =~ /^(status|doctor)$/;
+    die "usage: hearth fleet [status|doctor] [<node>...] | hearth fleet key   (fleet.nodes, fleet.user in the config)\n" unless $what =~ /^(status|doctor|key)$/;
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
+    if ($what eq 'key') {
+        die "usage: hearth fleet key\n" if @nodes;
+        $self->need_root('fleet key');
+        my $pub = $fleet->ensure_key;
+        my $u = $fleet->user // '<user>';
+        $self->say("the fleet key is " . $fleet->key_file . ' (root only); its public half:', '', "  $pub", '',
+                   "Append that line to ~$u/.ssh/authorized_keys on every node in fleet.nodes -- a user with passwordless sudo (fleet.user: $u), or root.",
+                   'Then: sudo hearth fleet status. The first contact with a node pins its host key in ' . $fleet->known_hosts . '.');
+        return 0;
+    }
     my @a = $what eq 'status' ? $fleet->status(@nodes) : $fleet->doctor(@nodes);
     my $bad = grep { $_->{error} || ($what eq 'status' ? !$_->{ok} : !$_->{healthy}) } @a;
     if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@a); return $bad ? 1 : 0 }
@@ -375,6 +385,7 @@ usage: hearth <command> [options]
   logs [<feature>] [-f] [-n N] [--since=<when>]   journal of the feature's units (or all of Hearth)
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
+  fleet key              make the root-only key hearth uses to reach the nodes; prints the half to authorize
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help)
   version | help

@@ -1,0 +1,12 @@
+name: antispam
+summary: rspamd in front of the mail feature -- spam marked and filed into Junk, outright junk rejected, Bayes and greylisting on Redis
+module: Hearth::Antispam
+requires: [mail]
+packages: [rspamd, redis-server, dovecot-sieve]
+units: [redis-server.service, rspamd.service]
+ports: [11332, 11333, 11334]
+footprint:
+  ram_mb: 192
+  disk_mb: 80
+certified:
+  rspamd: ['3']

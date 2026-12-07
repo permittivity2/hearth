@@ -197,7 +197,7 @@ sub dovecot_conf_23 ($self) {
     my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
     my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
-    return <<"EOT";
+    return <<"EOT" . $self->dovecot_extras(0);
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
 # Accounts are the mailboxes: passwords and users come from the identity schema (Dovecot 2.3 syntax).
 passdb {
@@ -252,7 +252,7 @@ sub dovecot_conf ($self, $pw) {
     my $tls = $self->tls_dir;
     my ($crt, $key) = $self->tls_files;
     my $queue = $self->postfix_queue;
-    return <<"EOT";
+    return <<"EOT" . $self->dovecot_extras(1);
 # Managed by hearth (mail feature) -- do not edit; change features.mail and run `hearth apply`.
 # Accounts are the mailboxes: passwords and users come from the identity schema.
 sql_driver = pgsql
@@ -337,14 +337,42 @@ sub postfix_settings ($self) {
         smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
-    if ($self->dkim) {
-        $s{smtpd_milters} = 'inet:127.0.0.1:8891';
-        $s{non_smtpd_milters} = '$smtpd_milters';
+    # milters: opendkim signs (inbound and locally submitted mail); other features
+    # add theirs for mail arriving over SMTP (antispam: rspamd)
+    my @dkim = $self->dkim ? ('inet:127.0.0.1:8891') : ();
+    my @milters = (@dkim, map { $_->postfix_milters } $self->helper_modules('postfix_milters'));
+    if (@milters) {
+        $s{smtpd_milters} = join(' ', @milters);
+        $s{non_smtpd_milters} = join(' ', @dkim);
         $s{milter_default_action} = 'accept';
         $s{milter_protocol} = '6';
     }
     else { $s{smtpd_milters} = ''; $s{non_smtpd_milters} = '' }
     return \%s;
+}
+
+# the enabled feature modules (other than mail) that have a given hook:
+# postfix_milters() adds milters, dovecot_conf_extra($is24) adds Dovecot config
+sub helper_modules ($self, $hook) {
+    my $cli = $self->cli or return ();
+    my @m;
+    for my $n (grep { $_ ne $self->name } $cli->features->names) {
+        my $m = eval { $cli->features->get($n) } or next;
+        next unless $m->{module} && $cli->config->is_enabled($n);
+        my $mod = eval { $cli->module($n) } or next;
+        push @m, $mod if $mod->can($hook);
+    }
+    return @m;
+}
+sub dovecot_extras ($self, $is24) {
+    return join '', map { "# -- from the " . $_->name . " feature\n" . $_->dovecot_conf_extra($is24) } $self->helper_modules('dovecot_conf_extra');
+}
+
+# another feature changed what mail must render (a milter, Dovecot config): re-render and reload what changed
+sub rerender ($self) {
+    my @c = $self->prepare;
+    push @c, $self->reconcile;
+    return @c;
 }
 
 # master.cf: the submission service, as postconf -M/-P see it

@@ -12,8 +12,9 @@ mkdir "$d/$_" for qw(config.d features etc state);
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, ops\@10.0.0.6, root\@10.0.0.7]\n");
 spew_atomic("$d/features/web.yml", "name: web\nsummary: w\nunits: [nginx.service]\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
-$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_FLEET_DIR} = "$d/fleet";
 
+{ package FakeNode; sub hostname { 'ct' } }
 my @cmds;
 my %answer = (
     '10.0.0.5'     => [ 0, '{"hearth":"0.14.0","hostname":"node5","ok":true,"features":[{"name":"web","enabled":true,"problem":false},{"name":"db","enabled":true,"problem":false}],"warnings":[]}' ],
@@ -58,5 +59,41 @@ is $rc, 2, 'usage error';
 spew_atomic("$d/hearth.conf", "base_domain: home.test\n");
 ($rc, $out, $err) = run('fleet');
 is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
+
+# ---- fleet.user and the fleet key: root-only, hearth's own known_hosts, used by whoever can read it
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, root\@10.0.0.7]\n  user: ops\n");
+    my $cfgu = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfgu, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), runner => $runner);
+    is $fu->target('10.0.0.5'), 'ops@10.0.0.5', 'fleet.user prefixes a bare node'; is $fu->target('root@10.0.0.7'), 'root@10.0.0.7', 'an explicit user wins';
+    ok !-e $fu->key_file, 'no key yet'; like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8$/, 'without a key: plain ssh options';
+    @cmds = (); %answer = ('ops@10.0.0.5' => [ 0, '{"hostname":"node5","ok":true,"features":[]}' ], 'root@10.0.0.7' => [ 0, '{"hostname":"node7","ok":true,"features":[]}' ]);
+    my @a = $fu->status;
+    like "@{ $cmds[0] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 ops\@10\.0\.0\.5 sudo -n hearth --json status$/, 'ssh as fleet.user with sudo -n';
+    like "@{ $cmds[1] }", qr/root\@10\.0\.0\.7 hearth --json status$/, 'root: no sudo';
+    # the key
+    my $keygen = 0;
+    my $saved = $runner;
+    $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; if ($cmd[0] eq 'ssh-keygen') { $keygen++; my ($f) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-f' } 0 .. $#cmd; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake hearth-fleet\@ct\n"); push @cmds, [@cmd]; return (0, '', '') } return $saved->(@cmd) };
+    $fu->{runner} = $runner;
+    is $fu->ensure_key, 'ssh-ed25519 AAAAfake hearth-fleet@ct', 'key made, public half returned';
+    is $keygen, 1, 'ssh-keygen ran once'; is((stat "$d/fleet")[2] & 0777, 0700, 'fleet dir is root-only'); is((stat $fu->key_file)[2] & 0777, 0600, 'key is 0600');
+    like "@{ $cmds[-1] }", qr/^ssh-keygen -q -t ed25519 -N  -C hearth-fleet\@ct -f \Q$d\E\/fleet\/id_ed25519$/, 'the ssh-keygen command' or diag "@{ $cmds[-1] }";
+    is $fu->ensure_key, 'ssh-ed25519 AAAAfake hearth-fleet@ct', 'second call: reuses it'; is $keygen, 1, 'no second ssh-keygen';
+    like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8 -i \Q$d\E\/fleet\/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=\Q$d\E\/fleet\/known_hosts -o StrictHostKeyChecking=accept-new$/, 'with a readable key: it and hearth\x27s known_hosts are used';
+    @cmds = (); $fu->status;
+    like "@{ $cmds[0] }", qr/-i \Q$d\E\/fleet\/id_ed25519 .* ops\@10\.0\.0\.5 sudo -n hearth --json status$/, 'the key on the ssh command line';
+    # the verb
+    {
+        no warnings 'redefine';
+        my $orig = \&Hearth::Fleet::new;
+        *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, runner => $runner) };
+        my ($rc, $out, $err) = run('fleet', 'key');
+        is $rc, 0, 'fleet key ok' or diag $err; like $out, qr/the fleet key is \Q$d\E\/fleet\/id_ed25519 \(root only\); its public half:\n\n  ssh-ed25519 AAAAfake hearth-fleet\@ct\n\nAppend that line to ~ops\/\.ssh\/authorized_keys on every node in fleet\.nodes/, 'fleet key output' or diag $out;
+        ($rc, $out, $err) = run('fleet', 'key', 'extra');
+        is $rc, 2, 'fleet key takes no arguments';
+    }
+    $runner = $saved;
+}
 
 done_testing;

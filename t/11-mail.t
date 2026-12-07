@@ -190,7 +190,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
                                                         { zone => 'other.example', name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=none; rua=mailto:postmaster@other.example"' } ], 'DMARC per domain';
     ok !(grep { $_->{name} =~ /_domainkey/ } @dr), 'no DKIM record before the key exists';
     my $set = $k->postfix_settings;
-    is $set->{smtpd_milters}, 'inet:127.0.0.1:8891', 'postfix talks to the milter'; is $set->{non_smtpd_milters}, '$smtpd_milters', 'sendmail path signed too'; is $set->{milter_default_action}, 'accept', 'milter down = still deliver';
+    is $set->{smtpd_milters}, 'inet:127.0.0.1:8891', 'postfix talks to the milter'; is $set->{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'sendmail path signed too (opendkim only: rspamd scans SMTP arrivals)'; is $set->{milter_default_action}, 'accept', 'milter down = still deliver';
     is mail(dkim => 0)->postfix_settings->{smtpd_milters}, '', 'no milter when dkim is off';
     my $conf = $k->opendkim_conf;
     like $conf, qr/^Socket\s+inet:8891\@127\.0\.0\.1$/m, 'opendkim on loopback 8891 (postfix is chrooted)'; like $conf, qr{^KeyTable\s+\Q$d\E/dkim/KeyTable$}m, 'key table'; like $conf, qr{^SigningTable\s+refile:\Q$d\E/dkim/SigningTable$}m, 'signing table';
@@ -237,6 +237,27 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     @cmds = (); @tc = mail()->tls_changed;
     like "@tc", qr/reloaded dovecot/, 'unchanged config: a reload, not a restart'; ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password reload -- dovecot\.service/ } @cmds), 'the dovecot reload command');
     unlink "$d/config.d/certificates.yml", "$d/tls/node-fullchain.crt", "$d/tls/node.key";
+}
+
+# ---- other features add to mail: a milter (postfix_milters) and Dovecot config (dovecot_conf_extra)
+{
+    spew_atomic("$d/features/helper.yml", "name: helper\nsummary: h\nmodule: Hearth::Module::Helper\n");
+    spew_atomic("$d/config.d/helper.yml", "features:\n  helper:\n    enabled: true\n");
+    {
+        package Hearth::Module::Helper;
+        use parent 'Hearth::Module';
+        sub postfix_milters ($self) { return 'inet:127.0.0.1:11332' }
+        sub dovecot_conf_extra ($self, $is24) { return $is24 ? "plugin_for_24 = yes\n" : "plugin_for_23 = yes\n" }
+    }
+    $INC{'Hearth/Module/Helper.pm'} = 1;
+    my $hm = mail();
+    is $hm->postfix_settings->{smtpd_milters}, 'inet:127.0.0.1:8891 inet:127.0.0.1:11332', 'the helper milter after opendkim for SMTP arrivals';
+    is $hm->postfix_settings->{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'locally submitted mail: opendkim only';
+    like $hm->dovecot_conf('pw'), qr/\n# -- from the helper feature\nplugin_for_24 = yes\n$/, 'dovecot 2.4 config carries the helper block at the end';
+    like $hm->dovecot_conf_23, qr/\n# -- from the helper feature\nplugin_for_23 = yes\n$/, 'dovecot 2.3 config too';
+    is mail(dkim => 0)->postfix_settings->{smtpd_milters}, 'inet:127.0.0.1:11332', 'without DKIM the helper milter stands alone';
+    unlink "$d/config.d/helper.yml", "$d/features/helper.yml";
+    unlike mail()->dovecot_conf('pw'), qr/helper/, 'gone when the feature is off';
 }
 
 done_testing;

@@ -117,11 +117,20 @@ jobs:
           sudo hearth doctor
           # monitor: doctor on a timer; the first run records, a test mail goes through postfix to the local account
           sudo hearth enable monitor
-          sudo hearth monitor run | grep "first run: recorded" >/dev/null
+          sudo hearth monitor run | grep -E "first run: recorded|unchanged" >/dev/null   # the timer may have run first
           sudo hearth monitor run | grep "unchanged" >/dev/null
           echo "mon-password" | sudo hearth account add hostmaster@example.com --name Hostmaster >/dev/null
           sudo hearth monitor test | grep "sent a test mail" >/dev/null
           sudo hearth monitor status
+          hearth status
+          # antispam: rspamd + redis as a milter in front of postfix; GTUBE over SMTP must be rejected
+          sudo hearth enable antispam
+          sudo hearth antispam status
+          sudo hearth antispam test
+          sudo postconf -h smtpd_milters | grep 11332 >/dev/null
+          printf 'From: t@example.invalid\nTo: mailbox@example.com\nSubject: gtube\n\nXJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X\n' > /tmp/gtube.eml
+          if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt mailbox@example.com -T /tmp/gtube.eml; then echo "GTUBE was accepted"; exit 1; fi
+          sudo hearth mail test mailbox@example.com
           hearth status
       - uses: actions/upload-artifact@v4
         with:

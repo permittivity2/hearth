@@ -24,7 +24,8 @@ hearth features             # what this version knows, with RAM/disk footprints
 sudo hearth enable web      # installs nginx, ties it to hearth.target, starts it
 hearth status               # what's enabled here and whether it's running (exit 1 if not)
 hearth doctor               # every check in one place; hearth logs mail -f follows a feature's journal
-hearth fleet status         # every node in fleet.nodes, over ssh, in one table (hearth fleet doctor too)
+hearth fleet status         # every node in fleet.nodes, over ssh, in one table (hearth fleet doctor too;
+                            #  sudo hearth fleet key makes the root-only key the nodes must authorize)
 sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
 ```
 
@@ -78,6 +79,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   mailboxes to a local or SSH repository, with a keep policy and a status check (`docs/backup.md`).
 - **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix,
   provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
+- **Antispam:** `hearth enable antispam` puts rspamd (with Redis) in front of Postfix: clear junk rejected at SMTP
+  time, likely spam marked and filed into Junk by Dovecot, Bayes that learns (`docs/antispam.md`).
 - **Monitor:** `hearth enable monitor` runs `hearth doctor` (or `hearth fleet doctor`) every 15 minutes and mails
   you once when the problems change -- broke, changed, or all clear again (`docs/monitor.md`).
 - **Certificates:** `hearth enable certificates` issues one certificate for every name the node serves -- from a

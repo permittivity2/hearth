@@ -103,8 +103,17 @@ wrong; B<--json> for machines.
 =item B<fleet> [B<status>|B<doctor>] [I<node>...]
 
 The same for every node in C<fleet.nodes> (ssh targets; this one may be among
-them), over ssh with C<sudo -n> on the node, in one table. Exit 1 if any node is
-not ok or unreachable; B<--json> returns every node's answer.
+them), over ssh as C<fleet.user> with C<sudo -n> on the node, in one table.
+Exit 1 if any node is not ok or unreachable; B<--json> returns every node's
+answer.
+
+=item B<fleet key>
+
+Makes the fleet key, F</etc/hearth/fleet/id_ed25519> (root only), and prints
+its public half to append to C<fleet.user>'s F<~/.ssh/authorized_keys> on
+every node. Root (the monitor's timer, C<sudo hearth fleet>) then reaches the
+nodes with it and hearth's own F</etc/hearth/fleet/known_hosts> (the first
+contact pins a node's host key); anyone else uses their own ssh setup.
 
 =item B<E<lt>featureE<gt>> I<verb> [I<args>]
 
@@ -304,6 +313,20 @@ fleet.
   hearth monitor test
 
 Full reference: F</usr/share/doc/hearthd/monitor.md>.
+
+=head2 antispam
+
+rspamd (with Redis) in front of the mail feature's Postfix: clear junk is
+rejected at SMTP time, likely spam is marked and Dovecot files it into Junk on
+delivery (a Sieve rule), Bayes learns on its own. Everything on localhost;
+opendkim keeps signing. Options: spam_score, reject_score, greylist, autolearn.
+Needs mail.
+
+  hearth antispam status [--json]
+  hearth antispam test
+  hearth antispam learn spam|ham < message
+
+Full reference: F</usr/share/doc/hearthd/antispam.md>.
 
 =head1 FILES
 
