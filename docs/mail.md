@@ -37,7 +37,8 @@ What runs:
   runs chrooted, so no socket). `milter_default_action = accept`: a stopped milter never blocks mail.
 - **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
   (`v=spf1 mx -all`), the DKIM public key at `<selector>._domainkey` and a DMARC record (`p=` from
-  `dmarc_policy`, reports to `postmaster@<domain>`); `mail.<base_domain>` gets an A record at `public_ip`.
+  `dmarc_policy`, reports to `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the
+  certificate) get A records at `public_ip`.
   Start with `dmarc_policy: none`, tighten to `quarantine` and `reject` once the reports look right.
 
 Hearth owns `/etc/dovecot/conf.d/90-hearth.conf`, `/etc/postfix/hearth-mailbox.cf`, the main.cf

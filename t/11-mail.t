@@ -90,7 +90,7 @@ like join("\n", @{ mail(hostname => 'bad host', domains => ['-x'], mailbox_root 
 my @dr = mail(domains => ['other.example'])->dns_records;
 is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ { zone => 'home.test', name => '@', type => 'MX', content => '10 mail.home.test' }, { zone => 'other.example', name => '@', type => 'MX', content => '10 mail.home.test' } ], 'MX for every mail domain';
 is_deeply [ map { $_->{content} } grep { $_->{type} eq 'TXT' && $_->{content} =~ /spf1/ } @dr ], [ '"v=spf1 mx -all"', '"v=spf1 mx -all"' ], 'SPF for every mail domain';
-is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ { zone => 'home.test', name => 'mail.home.test', type => 'A', content => undef } ], 'the mail host\'s A, at public_ip (undef)';
+is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ map { { zone => 'home.test', name => "$_.home.test", type => 'A', content => undef } } qw(mail imap smtp) ], 'A records for the mail, imap and smtp names, at public_ip (undef)';
 # ...and the dns feature picks them up
 spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
 {

@@ -137,7 +137,10 @@ sub dns_records ($self) {
         push @r, { zone => $zone, name => '@', type => 'MX', content => "10 $mx" };
         push @r, { zone => $zone, name => '@', type => 'TXT', content => '"v=spf1 mx -all"' };
     }
-    push @r, { zone => $self->base_domain, name => $mx, type => 'A', content => undef } if _under($mx, $self->base_domain);   # content undef = public_ip
+    my %seen;
+    for my $h (grep { !$seen{$_}++ } $self->tls_names) {                  # mail., imap., smtp. -- the names the certificate carries
+        push @r, { zone => $self->base_domain, name => $h, type => 'A', content => undef } if _under($h, $self->base_domain);   # content undef = public_ip
+    }
     for my $zone ($self->domains) {
         push @r, { zone => $zone, name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=' . $self->dmarc_policy . "; rua=mailto:postmaster\@$zone\"" };
         if ($self->dkim && (my $p = $self->dkim_public_key($zone))) {
