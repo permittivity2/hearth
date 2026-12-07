@@ -50,7 +50,7 @@ sub config   ($self) { $self->{config}   //= Hearth::Config->new }
 sub features ($self) { $self->{features} //= Hearth::Features->new }
 sub node     ($self) { $self->{node}     //= Hearth::Node->new(dry_run => $self->{opt}{'dry-run'}, log => $self->logger) }
 sub state    ($self) { $self->{state}    //= Hearth::State->new(dry_run => $self->{opt}{'dry-run'}) }
-sub systemd  ($self) { $self->{systemd}  //= Hearth::Systemd->new(dry_run => $self->{opt}{'dry-run'}, log => $self->logger) }
+sub systemd  ($self) { $self->{systemd}  //= Hearth::Systemd->new(dry_run => $self->{opt}{'dry-run'}, no_block => ($self->{opt}{boot} ? 1 : 0), log => $self->logger) }
 sub logger   ($self) { return sub ($msg) { $self->say_err(($self->{opt}{'dry-run'} ? 'would: ' : '  ') . $msg) if $self->{opt}{verbose} || $self->{opt}{'dry-run'} } }
 
 sub say     ($self, @l) { print {$self->{out}} map { "$_\n" } @l unless $self->{opt}{quiet} && !$self->{opt}{json} }
@@ -228,7 +228,8 @@ usage: hearth <command> [options]
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing
-         --no-install / --boot  apply without installing packages
+         --no-install  apply without installing packages
+         --boot        what hearth-apply.service runs: no installs, unit starts are queued
          --json  machine-readable status/features/config    --verbose (-v)   --quiet (-q)
 
 config: /etc/hearth/hearth.conf + /etc/hearth/config.d/*.yml (drop-ins override)

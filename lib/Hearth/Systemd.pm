@@ -20,12 +20,14 @@ sub new ($class, %opt) {
         runner  => $opt{runner}  // \&run_cmd,
         etc_dir => $opt{etc_dir} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system',
         dry_run => $opt{dry_run} // 0,
+        no_block => $opt{no_block} // 0,   # queue start/stop jobs instead of waiting (boot)
         log     => $opt{log}     // sub { },
         reload_needed => 0,
     }, $class;
 }
 
-sub etc_dir ($self) { $self->{etc_dir} }
+sub etc_dir  ($self) { $self->{etc_dir} }
+sub no_block ($self) { $self->{no_block} }
 
 sub systemctl ($self, @args) {
     return $self->{runner}->('systemctl', '--no-ask-password', @args);
@@ -54,9 +56,15 @@ sub _change ($self, $what, @args) {
     return 1;
 }
 
-sub start   ($self, @u) { $self->_change('start',   'start',   '--', @u) }
-sub stop    ($self, @u) { $self->_change('stop',    'stop',    '--', @u) }
-sub restart ($self, @u) { $self->_change('restart', 'restart', '--', @u) }
+# start/stop/restart queue a job. Inside hearth-apply.service (no_block, i.e.
+# `hearth apply --boot`) they must not wait for it: every managed unit is
+# ordered After=hearth-apply.service, so waiting for the job would wait for
+# ourselves to exit -- a deadlock that hangs the boot. The job runs as soon
+# as the apply step exits.
+sub _job    ($self, $verb, @u) { $self->_change($verb, $verb, ($self->{no_block} ? '--no-block' : ()), '--', @u) }
+sub start   ($self, @u) { $self->_job('start',   @u) }
+sub stop    ($self, @u) { $self->_job('stop',    @u) }
+sub restart ($self, @u) { $self->_job('restart', @u) }
 sub mask    ($self, @u) { $self->_change('mask',    'mask',    '--', @u) }
 sub unmask  ($self, @u) { $self->_change('unmask',  'unmask',  '--', @u) }
 sub reset_failed ($self, @u) { $self->{dry_run} or $self->systemctl('reset-failed', '--', @u); 1 }

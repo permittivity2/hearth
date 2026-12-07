@@ -40,6 +40,7 @@ my $runner = sub (@cmd) {
             my $s = $unit{$u} // { LoadState => 'not-found', ActiveState => 'inactive' };
             return (0, join('', map { "$_=" . ($s->{$_} // '') . "\n" } qw(LoadState ActiveState SubState UnitFileState FragmentPath)), '');
         }
+        shift @cmd while @cmd && $cmd[0] =~ /^--/ && $cmd[0] ne '--';   # --no-block, --quiet
         shift @cmd if @cmd && $cmd[0] eq '--';
         for my $u (@cmd) {
             if    ($verb eq 'mask')   { $unit{$u} = { %{ $unit{$u} // {} }, LoadState => 'masked', ActiveState => 'inactive' } }
@@ -67,12 +68,13 @@ my $runner = sub (@cmd) {
 };
 
 sub world {
+    my %o = @_;
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
-    my $sd  = Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc");
+    my $sd  = Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc", no_block => delete($o{no_block}) // 0);
     return ($cfg, $sd, Hearth::Apply->new(
         config => $cfg, features => Hearth::Features->new(dir => "$d/features"), systemd => $sd,
         node => Hearth::Node->new(runner => $runner, proc => "$d/noproc"),
-        state => Hearth::State->new(path => "$d/state/state.yml"), @_,
+        state => Hearth::State->new(path => "$d/state/state.yml"), %o,
     ));
 }
 
@@ -94,6 +96,7 @@ my ($install_i) = grep { $cmds[$_] =~ /^apt-get .*install/ } 0 .. $#cmds;
 ok(defined $mask_i && defined $install_i && $mask_i < $install_i, 'masked before apt install') or diag "mask=$mask_i install=$install_i";
 is $unit{'nginx.service'}{ActiveState}, 'active', 'nginx running';
 is $unit{'nginx.service'}{LoadState}, 'loaded', 'nginx unmasked';
+ok !(grep { /--no-block/ } @cmds), 'an interactive apply waits for its starts';
 ok -l "$d/etc/hearth.target.wants/nginx.service", 'wants symlink written';
 like slurp("$d/etc/nginx.service.d/hearth.conf"), qr/PartOf=hearth\.target/, 'PartOf drop-in written';
 ok((grep { /daemon-reload/ } @sc), 'daemon-reload after writing ties');
@@ -123,6 +126,18 @@ $r = $apply->run;
 is_deeply $r->{errors}, [], 'no error at boot for a missing package';
 like "@{$r->{warnings}}", qr/db: packages not installed \(postgresql\)/, 'boot warns about the missing package';
 ok !$pkg{postgresql}, 'nothing installed at boot';
+
+# 5b. --boot (inside hearth-apply.service) with web enabled and nginx stopped:
+#     the start is queued with --no-block, never awaited (the unit is ordered
+#     After=hearth-apply.service -- waiting would deadlock the boot)
+$unit{'nginx.service'}{ActiveState} = 'inactive';
+@cmds = ();
+($cfg, $sd, $apply) = world(install => 0, no_block => 1);
+$r = $apply->run;
+is_deeply $r->{errors}, [], 'no errors at boot' or diag explain $r;
+like "@{$r->{changed}}", qr/web: queued start of nginx\.service/, 'boot reports the start as queued' or diag explain $r;
+ok((grep { $_ eq 'systemctl --no-ask-password start --no-block -- nginx.service' } @cmds), 'boot start uses --no-block') or diag explain \@cmds;
+is $unit{'nginx.service'}{ActiveState}, 'active', 'nginx started';
 
 # 6. disable web: stop, mask, untie; state stays managed
 $cfg->set_feature('web', enabled => 0);

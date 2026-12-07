@@ -1,3 +1,25 @@
+hearthd (0.1.3) unstable; urgency=high
+
+  [core]
+  * Fix a boot deadlock. hearth-apply.service runs `hearth apply --boot`,
+    which waited for `systemctl start <unit>` -- but every managed unit is
+    ordered After=hearth-apply.service, so the start waited for the apply to
+    finish and the boot hung: hearth.target, the unit and multi-user.target
+    all pending (seen on the first real box with `web` enabled). With --boot,
+    unit starts and stops are now queued (systemctl --no-block) and run as
+    soon as the apply step exits; the output says "queued start of <unit>".
+
+  [packaging]
+  * hearth-apply.service: TimeoutStartSec=10min so a hung apply can never
+    hold the boot (a oneshot has no start timeout by default).
+
+  [tests]
+  * t/00-generic.t scans systemd/ too (the unit files moved there in 0.1.0).
+  * t/03-apply.t covers --boot queuing starts and an interactive apply
+    waiting for them.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 21:42:51 -0600
+
 hearthd (0.1.2) unstable; urgency=medium
 
   [packaging]

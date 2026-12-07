@@ -6,7 +6,7 @@ use FindBin ();
 use File::Find ();
 
 my $root = "$FindBin::Bin/..";
-my @dirs = grep { -e } map { "$root/$_" } qw(lib bin features etc debian/hearthd.hearth.target debian/hearthd.hearth-apply.service debian/postinst debian/postrm);
+my @dirs = grep { -e } map { "$root/$_" } qw(lib bin features etc systemd debian/hearthd.hearth.target debian/hearthd.hearth-apply.service debian/postinst debian/postrm);
 my $banned = qr/mailmasker|silverlinings|thedude|forge\.name|homelab|prod-homelab|10\.(?:20|45|50)\.\d+\.\d+|23\.116\.91\./i;
 
 my @hits;

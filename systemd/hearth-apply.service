@@ -9,3 +9,7 @@ ConditionPathExists=/etc/hearth/hearth.conf
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/hearth apply --boot
+# Reconciling at boot takes seconds (no installs; starts are queued, not awaited).
+# A oneshot has no start timeout by default -- bound it so a hang can never hold
+# the boot. hearth.target still comes up: it only Wants= this unit.
+TimeoutStartSec=10min

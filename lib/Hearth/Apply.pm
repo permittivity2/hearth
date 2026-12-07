@@ -113,7 +113,7 @@ sub _ensure_on ($self, $name, $m, $units, $mask, $manager, $r) {
         if ($st->{ActiveState} ne 'active') {
             $sd->reset_failed($u) if $st->{ActiveState} eq 'failed';
             $sd->start($u);
-            push @changed, "started $u";
+            push @changed, $sd->no_block ? "queued start of $u" : "started $u";
         }
     }
     push @changed, "manager: $manager" if $manager && !@$units && !@changed;
@@ -127,7 +127,7 @@ sub _ensure_off ($self, $name, $units, $mask, $r) {
         my $st = $sd->show($u);
         if ($st->{ActiveState} =~ /^(active|activating|reloading)$/) {
             $sd->stop($u);
-            push @changed, "stopped $u";
+            push @changed, $sd->no_block ? "queued stop of $u" : "stopped $u";
         }
         if ($st->{LoadState} ne 'masked' && $st->{LoadState} ne 'not-found') {
             $sd->mask($u);
