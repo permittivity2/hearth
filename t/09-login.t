@@ -32,6 +32,13 @@ require Hearth::Login;
     sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; 1 }
+    sub list ($self, %o) { return [ map { { %$_ } } sort { $a->{email} cmp $b->{email} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub known_roles ($self) { return ({ role => 'admin', description => 'may administer' }, { role => 'user', description => 'ordinary' }) }
+    sub create ($self, %a) { die "duplicate key value violates unique constraint\n" if $self->find($a{email}); my $id = 1 + (sort { $b <=> $a } keys %{ $self->{accounts} })[0];
+                             $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', roles => join(',', sort @{ $a{roles} // [] }), hash => $a{secret_hash}, created_at => '2026-12-07 00:00:00+00' }; push @{ $self->{audit} }, "account.created:$a{email}"; return $id }
+    sub set_status ($self, $id, $status) { $self->{accounts}{$id}{status} = $status; delete $self->{sessions}{$_} for grep { $self->{sessions}{$_}{account_id} == $id } keys %{ $self->{sessions} }; push @{ $self->{audit} }, "account.$status:$id"; 1 }
+    sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); 1 }
+    sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); 1 }
     sub sessions_of ($self, $id) { return map { { %$_ } } sort { $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
     sub delete_other_sessions ($self, $id, $keep) { my @gone = grep { $self->{sessions}{$_}{account_id} == $id && $_ ne $keep } keys %{ $self->{sessions} }; delete $self->{sessions}{$_} for @gone; return scalar @gone }
     sub aliases_of ($self, $id) { return map { { %$_ } } sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} // {} } }
@@ -138,6 +145,44 @@ $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
 my $t5 = Test::Mojo->new('Hearth::Login::App'); $t5->app->hearth($t->app->hearth); $t5->app->store($store); $t5->ua->max_redirects(0);
 $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Faccount');
 $t5->post_ok('/account/aliases' => \%origin => form => { address => 'x' })->status_is(302);
+
+# ---- the admin page: ann has the admin role
+$t->get_ok('/account')->content_like(qr/<a href="\/admin">Accounts \(admin\)<\/a>/, 'the account page links to it for admins');
+$t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Accounts/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]');
+$t5->get_ok('/admin')->status_is(302)->header_is(Location => '/login?next=%2Fadmin');
+# add an account
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'Bob@Home.test', name => 'Bob', password => 'bobs password 1' })->status_is(302)->header_is(Location => '/admin');
+my ($bob) = grep { $_->{email} eq 'bob@home.test' } values %{ $store->{accounts} };
+ok $bob, 'bob created, lowercased'; is $bob->{roles}, 'user', 'a plain user'; ok Hearth::Identity::Password::verify('bobs password 1', $bob->{hash}), 'password hashed';
+$t->get_ok('/admin')->content_like(qr/bob\@home\.test added\./)->content_like(qr/bob\@home\.test/);
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'bob@home.test', password => 'another pass 12' })->status_is(400)->text_like('.error' => qr/exists already/);
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'nope', password => 'another pass 12' })->status_is(400)->text_like('.error' => qr/not an email address/);
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'c@home.test', password => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'carol@home.test', password => 'carols password', admin => 1 })->status_is(302);
+my ($carol) = grep { $_->{email} eq 'carol@home.test' } values %{ $store->{accounts} }; is $carol->{roles}, 'admin,user', 'admin role on request';
+# a plain user cannot see it
+my $tb = Test::Mojo->new('Hearth::Login::App'); $tb->app->hearth($t->app->hearth); $tb->app->store($store); $tb->ua->max_redirects(0);
+$tb->post_ok('/login' => form => { email => 'bob@home.test', password => 'bobs password 1' })->status_is(302);
+$tb->get_ok('/admin')->status_is(403)->content_like(qr/for accounts with the admin role/);
+$tb->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(403);
+$tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link for a plain user');
+# disable / enable bob (his session goes), set his password, roles
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'disabled' })->status_is(302);
+is $bob->{status}, 'disabled', 'disabled'; $tb->get_ok('/whoami')->status_is(401);
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'active' })->status_is(302); is $bob->{status}, 'active', 'enabled again';
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(400)->text_like('.error' => qr/cannot disable your own account/);
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'deleted' })->status_is(400)->text_like('.error' => qr/status must be active or disabled/);
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'nobody@home.test', status => 'disabled' })->status_is(400)->text_like('.error' => qr/No such account/);
+$store->create_session(session_id => 'b' x 48, account_id => $bob->{account_id}, days => 7, client => 'x');
+$t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@home.test', password => 'reset by admin 1' })->status_is(302);
+ok Hearth::Identity::Password::verify('reset by admin 1', $bob->{hash}), 'password reset'; ok !$store->{sessions}{'b' x 48}, 'his sessions signed out';
+$t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@home.test', password => 'short' })->status_is(400);
+$t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'grant' })->status_is(302); is $bob->{roles}, 'admin,user', 'admin granted';
+$t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'admin', action => 'revoke' })->status_is(302); is $bob->{roles}, 'user', 'admin revoked';
+$t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'bob@home.test', role => 'root', action => 'grant' })->status_is(400)->text_like('.error' => qr/Unknown role/);
+$t->post_ok('/admin/accounts/role' => \%origin => form => { email => 'ann@home.test', role => 'admin', action => 'revoke' })->status_is(400)->text_like('.error' => qr/cannot take the admin role from your own account/);
+$t->post_ok('/admin/accounts' => form => { email => 'd@home.test', password => 'dddddddddddd' })->status_is(403);   # no Origin: not from a page of ours
+delete $store->{accounts}{ $_->{account_id} } for grep { $_->{email} =~ /^(bob|carol)@/ } values %{ $store->{accounts} };
 # logout
 $t->post_ok('/logout')->status_is(302)->header_is(Location => '/login');
 ok !exists $store->{sessions}{$sid}, 'session deleted'; is $store->{audit}[-1], 'logout', 'logout audited';

@@ -79,6 +79,14 @@ sub startup ($self) {
     $act->post('/aliases')->to('main#alias_add');
     $act->post('/aliases/remove')->to('main#alias_remove');
     $act->post('/sessions/clear')->to('main#sessions_clear');
+    # the admin page: accounts, roles, password resets -- for the admin role
+    my $adm = $r->under('/admin')->to('main#admin_only');
+    $adm->get('/')->to('main#admin');
+    my $aact = $adm->under('/')->to('main#same_origin');
+    $aact->post('/accounts')->to('main#admin_add');
+    $aact->post('/accounts/status')->to('main#admin_status');
+    $aact->post('/accounts/password')->to('main#admin_password');
+    $aact->post('/accounts/role')->to('main#admin_role');
 }
 
 sub _random ($n) {
@@ -187,6 +195,85 @@ sub sessions_clear ($c) {
     return $c->redirect_to('/account');
 }
 
+# ---- the admin page ---------------------------------------------------------------------
+
+sub is_admin ($s) { return $s && grep { $_ eq 'admin' } split /,/, ($s->{roles} // '') }
+
+# under('/admin'): signed in with the admin role, else off to the form (or 403)
+sub admin_only ($c) {
+    my $s = $c->current;
+    if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
+    return 1 if is_admin($s);
+    $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403);
+    return undef;
+}
+
+sub admin ($c, %o) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my @accounts = eval { @{ $store->list(all => 1) } };
+    my @roles = eval { $store->known_roles };
+    $c->stash(s => $s, accounts => \@accounts, roles => [ map { $_->{role} } @roles ], notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
+    return $c->render('admin', status => ($o{error} ? 400 : 200));
+}
+
+# the account an admin action names: active or disabled, never yourself for status and role
+sub _admin_target ($c, $email) {
+    my $a = ($email // '') =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $c->app->store->find($email) } : undef;
+    return $a && $a->{status} ne 'deleted' ? $a : undef;
+}
+
+sub admin_add ($c) {
+    my $store = $c->app->store;
+    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
+    my $name  = $c->param('name') // ''; $name =~ s/^\s+|\s+$//g;
+    my $pw    = $c->param('password') // '';
+    my $admin = $c->param('admin') ? 1 : 0;
+    return $c->admin(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return $c->admin(error => 'The password must be at least 10 characters.') if length($pw) < 10;
+    return $c->admin(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    return $c->admin(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
+    $c->flash(notice => "$email added" . ($admin ? ' with the admin role.' : '.'));
+    return $c->redirect_to('/admin');
+}
+
+sub admin_status ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $to = $c->param('status') // '';
+    return $c->admin(error => 'status must be active or disabled.') unless $to =~ /^(active|disabled)$/;
+    return $c->admin(error => 'You cannot disable your own account from here.') if $a->{account_id} == $s->{account_id} && $to eq 'disabled';
+    $store->set_status($a->{account_id}, $to);
+    $c->flash(notice => "$a->{email} is now $to.");
+    return $c->redirect_to('/admin');
+}
+
+sub admin_password ($c) {
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $pw = $c->param('password') // '';
+    return $c->admin(error => 'The new password must be at least 10 characters.') if length($pw) < 10;
+    $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
+    $store->delete_other_sessions($a->{account_id}, '');
+    $c->flash(notice => "Password set for $a->{email}; their sessions were signed out.");
+    return $c->redirect_to('/admin');
+}
+
+sub admin_role ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my ($role, $what) = ($c->param('role') // '', $c->param('action') // '');
+    return $c->admin(error => "Unknown role '$role'.") unless grep { $_->{role} eq $role } $store->known_roles;
+    return $c->admin(error => 'action must be grant or revoke.') unless $what =~ /^(grant|revoke)$/;
+    return $c->admin(error => 'You cannot take the admin role from your own account from here.') if $what eq 'revoke' && $role eq 'admin' && $a->{account_id} == $s->{account_id};
+    $what eq 'grant' ? $store->grant($a->{account_id}, $role) : $store->revoke($a->{account_id}, $role);
+    $c->flash(notice => "$a->{email}: $role " . ($what eq 'grant' ? 'granted.' : 'revoked.'));
+    return $c->redirect_to('/admin');
+}
+
 sub form ($c) {
     $c->stash(error => undef, email => '', next => $c->param('next') // '');
     $c->render('form');
@@ -280,6 +367,8 @@ button{font:inherit;margin-top:1em;padding:.6em 1.2em;border:0;border-radius:4px
 .notice{background:#e6f4ea;border:1px solid #a8d5b5;padding:.6em .8em;border-radius:4px}h2{font-size:1.1em;margin-top:2em}
 table.aliases{width:100%;border-collapse:collapse}table.aliases td{padding:.3em .2em;border-bottom:1px solid #eee;vertical-align:middle}
 table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;background:#888}
+table.accounts td:last-child{text-align:right;white-space:nowrap}table.accounts form.inline input{width:9em;display:inline;padding:.2em .4em;margin-right:.2em}
+tr.disabled td{color:#888}input.check{width:auto;display:inline;margin-right:.4em}
 </style></head><body>
 <%= content %>
 <p><small><%= app->base_domain %> · signed in with Hearth</small></p>
@@ -312,6 +401,9 @@ table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;backgr
 <p><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= $s->{expires_at} %></small></p>
 <form method="post" action="/logout"><button type="submit">Sign out</button></form>
+% if (Hearth::Login::App::Controller::Main::is_admin($s)) {
+<p><a href="/admin">Accounts (admin)</a></p>
+% }
 
 <h2>Password</h2>
 <form method="post" action="/account/password">
@@ -351,3 +443,42 @@ table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;backgr
 % if (@$sessions > 1) {
 <form method="post" action="/account/sessions/clear"><button type="submit">Sign out everywhere else</button></form>
 % }
+
+@@ admin.html.ep
+% layout 'hearth', title => 'Accounts';
+<h1>Accounts</h1>
+<p><small><a href="/account">Your account</a> · signed in as <%= $s->{email} %></small></p>
+% if ($error) {
+<p class="error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="notice"><%= $notice %></p>
+% }
+<table class="aliases accounts">
+% for my $a (@$accounts) {
+  <tr class="<%= $a->{status} %>"><td><%= $a->{email} %><br><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></td>
+      <td>
+% if ($a->{status} ne 'deleted') {
+%   if ($a->{account_id} != $s->{account_id}) {
+        <form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="<%= $a->{status} eq 'active' ? 'disabled' : 'active' %>"><button type="submit" class="small"><%= $a->{status} eq 'active' ? 'disable' : 'enable' %></button></form>
+%     my $has_admin = grep { $_ eq 'admin' } split /,/, ($a->{roles} // '');
+        <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="<%= $has_admin ? 'revoke' : 'grant' %>"><button type="submit" class="small"><%= $has_admin ? 'revoke admin' : 'make admin' %></button></form>
+%   }
+        <form method="post" action="/admin/accounts/password" class="inline"><input type="hidden" name="email" value="<%= $a->{email} %>"><input name="password" type="password" placeholder="new password" minlength="10" required autocomplete="new-password"><button type="submit" class="small">set</button></form>
+% }
+      </td></tr>
+% }
+</table>
+
+<h2>Add an account</h2>
+<form method="post" action="/admin/accounts">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" required>
+  <label for="name">Name <small>(optional)</small></label>
+  <input id="name" name="name" type="text">
+  <label for="password">Password <small>(10 characters or more; they can change it on their account page)</small></label>
+  <input id="password" name="password" type="password" minlength="10" required autocomplete="new-password">
+  <label><input type="checkbox" name="admin" value="1" class="check"> admin role</label>
+  <button type="submit">Add account</button>
+</form>
+<p><small>Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</small></p>

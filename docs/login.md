@@ -77,3 +77,11 @@ refuses further attempts for that address or client with `429 Too Many Requests`
 right password or not, until the failures age out. Every refusal is an `identity.audit` event
 (`login.throttled`). `features.login.max_failures` sets the number. The count comes from the audit log,
 so it holds across restarts and nodes sharing a database.
+
+## The admin page: `login.<base_domain>/admin`
+For accounts with the `admin` role (the account page links to it). Every account with status, roles and
+creation date; add an account (email, name, password, admin role); disable or enable one (its sessions
+end); set someone's password (their sessions end); grant or revoke the admin role. You cannot disable
+your own account or take your own admin role from there, and removing an account for good stays a
+command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
+page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
