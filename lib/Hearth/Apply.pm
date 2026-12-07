@@ -36,6 +36,18 @@ sub run ($self) {
         eval { $self->_feature($name, $cfg, \%r); 1 }
             or push @{ $r{errors} }, "$name: " . ($@ =~ s/\s+$//r);
     }
+    # a partial apply (hearth enable X) still lets the modules that collect from
+    # others (the web feature and its sites) catch up
+    if ($self->{only} && $self->{install} && $self->{modules}) {
+        my %done = map { $_ => 1 } @names;
+        for my $name (grep { !$done{$_} } $self->{features}->names) {
+            my $m = eval { $self->{features}->get($name) } or next;
+            next unless $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled});
+            my $mod = eval { $self->{modules}->($name) } or next;
+            next unless $mod->can('reconcile_after_others');
+            $self->_reconcile_module($name, $m, \%r);
+        }
+    }
     eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
     $self->{state}->save;
     return \%r;
@@ -52,6 +64,8 @@ sub _feature ($self, $name, $cfg, $r) {
     if ($enabled) {
         my @pkgs = $self->{features}->packages_for($name, $fcfg // {});
         my $errs = @{ $r->{errors} };
+        $self->_prepare_module($name, $m, $r) if $self->{install};
+        return if @{ $r->{errors} } > $errs;
         $self->_ensure_on($name, $m, \@pkgs, $units, $mask, $manager, $r);
         $self->{state}->manage($name);
         $self->_reconcile_module($name, $m, $r) if $self->{install} && @{ $r->{errors} } == $errs;
@@ -67,6 +81,19 @@ sub _feature ($self, $name, $cfg, $r) {
                 if $self->{systemd}->is_active($u);
         }
     }
+}
+
+# Before a feature's units start, its module may prepare the ground (a service
+# account, file permissions): prepare(), interactive applies only.
+sub _prepare_module ($self, $name, $m, $r) {
+    return unless $m->{module} && $self->{modules};
+    my $mod = eval { $self->{modules}->($name) }
+        or do { push @{ $r->{errors} }, "$name: module failed to load: " . errmsg($@); return };
+    return unless $mod->can('prepare');
+    my @changed = eval { $mod->prepare };
+    if ($@) { push @{ $r->{errors} }, "$name: " . errmsg($@); return }
+    push @{ $r->{changed} }, "$name: " . join(', ', @changed) if @changed;
+    return;
 }
 
 # A feature module may finish its own setup once its units run (create the

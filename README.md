@@ -63,6 +63,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Web sites from `base_domain`:** the `web` feature writes nginx sites from the config (static roots or
   reverse proxies, `wiki` meaning `wiki.<base_domain>`), a landing page, and the sites other features bring;
   changes are `nginx -t`-checked and rolled back if rejected (`docs/web.md`).
+- **Login:** `hearth enable login` runs Hearth's own login service behind nginx at `login.<base_domain>`; one
+  session cookie for every site under `base_domain`, `/whoami` for other services, every event audited
+  (`docs/login.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

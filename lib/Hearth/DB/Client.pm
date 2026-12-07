@@ -44,7 +44,7 @@ sub validate ($db) {
         my @st = stat $f;
         if (!@st) { push @p, "database.password_file $f does not exist" if $!{ENOENT} || $!{ENOTDIR} }   # EACCES: cannot tell
         elsif (!-f _) { push @p, "database.password_file $f is not a regular file" }
-        elsif ($st[2] & 0077) { push @p, "database.password_file $f is readable by others (chmod 0600)" }
+        elsif ($st[2] & 0027) { push @p, "database.password_file $f is readable by others or group-writable (chmod 0600, or 0640 for the hearth group)" }
     }
     return @p;
 }

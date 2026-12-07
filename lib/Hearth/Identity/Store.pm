@@ -81,6 +81,33 @@ sub set_status ($self, $id, $status) {
 sub grant  ($self, $id, $role) { $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role); $self->_audit($id, 'role.granted', { role => $role }); 1 }
 sub revoke ($self, $id, $role) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
 
+# ---- sessions (the login service) ----
+sub create_session ($self, %s) {
+    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client) VALUES (?, ?, now() + make_interval(days => ?), ?)',
+        undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client});
+    $self->_audit($s{account_id}, 'login.ok', { client => $s{client} });
+    return 1;
+}
+# the live session with its account, or undef (expired, unknown, or the account is not active)
+sub session ($self, $id) {
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $id);
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status,
+       coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
+  FROM identity.sessions s JOIN identity.accounts a USING (account_id)
+ WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
+SQL
+}
+sub touch_session ($self, $id) { $self->{dbh}->do('UPDATE identity.sessions SET last_seen_at = now() WHERE session_id = ? AND last_seen_at < now() - interval \'5 minutes\'', undef, $id); 1 }
+sub delete_session ($self, $id) {
+    my $s = $self->{dbh}->selectrow_hashref('SELECT account_id FROM identity.sessions WHERE session_id = ?', undef, $id);
+    return 0 unless $s;
+    $self->{dbh}->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $id);
+    $self->_audit($s->{account_id}, 'logout', {});
+    return 1;
+}
+sub login_failed ($self, $email, $client) { $self->_audit(undef, 'login.failed', { email => $email, client => $client }); 1 }
+sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }
+
 sub purge_sessions ($self) {
     return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
 }

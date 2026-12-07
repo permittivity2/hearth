@@ -2,6 +2,7 @@ name: identity
 summary: Accounts, roles and sessions -- the suite's identity schema and the `hearth account` verbs
 module: Hearth::Identity
 command: account
+units: [hearth-identity-purge.timer]
 footprint:
   ram_mb: 0
   disk_mb: 5

@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth identity -- delete expired sessions
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth account sessions purge

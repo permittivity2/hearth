@@ -21,6 +21,7 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #   default_manager: systemd
 #   module: Hearth::Registrar       # optional: Perl class behind `hearth <name> <verb>`
 #   command: account                # optional: the word on the command line, if not the name
+#   requires: [identity, web]       # optional: features that must be enabled too
 
 sub new ($class, %opt) {
     return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {} }, $class;
@@ -111,6 +112,9 @@ sub _validate ($m, $name) {
     croak "feature manifest for $name: command must be a lower-case word\n"
         if defined $m->{command} && $m->{command} !~ /^[a-z][a-z0-9-]*$/;
     $m->{command} //= $name if $m->{module};
+    $m->{requires} //= [];
+    croak "feature manifest for $name: requires must be a list of feature names\n"
+        unless ref $m->{requires} eq 'ARRAY' && !grep { !/^[a-z][a-z0-9-]*$/ || $_ eq $name } @{ $m->{requires} };
     for my $k (qw(packages units ports)) {
         croak "feature manifest for $name: $k must be a list\n" unless ref $m->{$k} eq 'ARRAY';
     }

@@ -54,7 +54,7 @@ sub validate_cfg ($class, $name, $cfg) {
             elsif (!$!{EACCES})          { push @p, "provider '$name': api_key_file $f: $!" }
         }
         elsif (!-f _)          { push @p, "provider '$name': api_key_file $f is not a regular file" }
-        elsif ($st[2] & 0077) { push @p, "provider '$name': api_key_file $f is readable by others (chmod 0600)" }
+        elsif ($st[2] & 0027) { push @p, "provider '$name': api_key_file $f is readable by others or group-writable (chmod 0600, or 0640 for the hearth group)" }
     }
     push @p, "provider '$name': endpoint must be an https URL"
         if defined $cfg->{endpoint} && $cfg->{endpoint} !~ m{^https?://};

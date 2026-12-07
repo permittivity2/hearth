@@ -11,7 +11,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl
       - name: Syntax
         run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
       - name: Tests
@@ -67,6 +67,15 @@ jobs:
           hearth web sites
           sudo hearth web test
           test -L /etc/nginx/sites-enabled/hearth-app.conf
+          # the login service: a daemon of our own behind nginx, a real sign-in
+          echo "ci-password" | sudo hearth account add ann@example.test --role admin
+          sudo hearth enable login
+          sudo hearth login status
+          hearth web sites | grep -q "^login "
+          curl -fsS -H "Host: login.example.com" http://127.0.0.1/login | grep -q "Sign in to example.com"
+          curl -fsS -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=ann@example.test&password=ci-password" http://127.0.0.1/login | grep -q 302
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/whoami | grep -q '"email":"ann.test"'
+          systemctl is-active hearth-identity-purge.timer
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb

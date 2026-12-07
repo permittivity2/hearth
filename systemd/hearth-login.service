@@ -1,0 +1,23 @@
+[Unit]
+Description=Hearth login service (sign in with a suite account)
+Documentation=man:hearth(8)
+After=network.target postgresql.service
+
+# No [Install] section: hearth ties this unit to hearth.target when the login
+# feature is enabled (hearth enable login) and masks it when it is not.
+[Service]
+Type=simple
+User=hearth-login
+Group=hearth
+ExecStart=/usr/bin/hearth-login daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_REVERSE_PROXY=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

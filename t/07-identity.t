@@ -163,7 +163,7 @@ $store->{offenders} = [ { schema => 'drive', table => 'files', on_delete => unde
 is $rc, 1, 'offender fails the check'; like $out, qr/drive\.files \(no foreign key\)/, 'offender named';
 
 ($rc, $out, $err) = run('status');
-like $out, qr/^identity\s+enabled\s+1 account \(1 active\)/m, 'status text counts accounts' or diag $out;
+like $out, qr/^identity\s+enabled\s+.*1 account \(1 active\)/m, 'status text counts accounts (after the timer unit)' or diag $out;
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 done_testing;

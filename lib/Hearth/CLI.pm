@@ -125,6 +125,9 @@ sub cmd_enable ($self, $name = undef, @rest) {
     $self->need_root("enable $name");
     my $lock = $self->lock;
 
+    if (my @off = grep { !$self->config->is_enabled($_) } @{ $self->features->get($name)->{requires} }) {
+        die "$name needs " . join(' and ', @off) . " enabled first (sudo hearth enable " . join(' ; sudo hearth enable ', @off) . ")\n";
+    }
     my $fp = $self->footprint_check($name);
     if ($fp->{over_ram}) {
         my $msg = "$name needs $fp->{need_ram} MB RAM with what is already enabled; this machine has $fp->{total_ram} MB";
@@ -330,6 +333,12 @@ sub feature_row ($self, $name, $cfg = undef) {
         push @u, { unit => $unit, status => $status, tied => ($sd->has_want($unit) ? JSON::PP::true : JSON::PP::false) };
     }
     push @u, { unit => "(managed by $manager)", status => '' } if $manager && !@$units;
+    if ($enabled) {
+        for my $req (grep { !($cfg->{features}{$_} && bool($cfg->{features}{$_}{enabled})) } @{ $m->{requires} }) {
+            push @warn, "$name needs $req enabled (sudo hearth enable $req)";
+            $problem = 1;
+        }
+    }
     my $module_text;
     if ($m->{module} && $enabled) {                       # the module's view of its config
         my $mod = eval { $self->module($name) };

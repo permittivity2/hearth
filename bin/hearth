@@ -185,6 +185,19 @@ rejected. Plain HTTP for now.
 
 Full reference: F</usr/share/doc/hearthd/web.md>.
 
+=head2 login
+
+The login service (B<hearth-login.service>, a daemon of Hearth's own, user
+hearth-login) at C<login.E<lt>base_domainE<gt>> through the web feature. Sign in
+with a C<hearth account>; the session cookie is shared by every site under
+base_domain; C</whoami> tells other services who is signed in; C</healthz>
+reports the version. Needs identity and web.
+
+  hearth login status
+  hearth login url
+
+Full reference: F</usr/share/doc/hearthd/login.md>.
+
 =head1 FILES
 
 F</etc/hearth/hearth.conf>, F</etc/hearth/config.d/*.yml> configuration.

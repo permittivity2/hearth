@@ -77,7 +77,7 @@ my $w = web(sites => { wiki => { root => '/srv/wiki' }, app => { proxy => 'http:
 ($sites) = $w->sites;
 my %by = map { $_->{name} => $_ } @$sites;
 my $t = $w->render($by{landing});
-like $t, qr/^# Managed by hearth \(web feature, hearthd \d/m, 'managed header';
+like $t, qr/^# Managed by hearth \(web feature\)/m, 'managed header (no version: an upgrade must not rewrite every site)';
 like $t, qr/listen 80 default_server;\n\s+listen \[::\]:80 default_server;\n\s+server_name home\.test www\.home\.test;/, 'landing server block';
 like $t, qr{root \Q$d\E/www/landing;}, 'landing root';
 $t = $w->render($by{app});

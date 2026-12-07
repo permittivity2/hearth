@@ -1,0 +1,10 @@
+name: login
+summary: The login service -- sign in with a suite account at login.<base_domain>; one session cookie for every site
+module: Hearth::Login
+requires: [identity, web]
+packages: [libmojolicious-perl]
+units: [hearth-login.service]
+ports: [8081]
+footprint:
+  ram_mb: 48
+  disk_mb: 10

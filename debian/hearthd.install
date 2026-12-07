@@ -3,3 +3,6 @@ features/*.yml usr/share/hearth/features
 schema usr/share/hearth
 systemd/hearth.target usr/lib/systemd/system
 systemd/hearth-apply.service usr/lib/systemd/system
+systemd/hearth-login.service usr/lib/systemd/system
+systemd/hearth-identity-purge.service usr/lib/systemd/system
+systemd/hearth-identity-purge.timer usr/lib/systemd/system

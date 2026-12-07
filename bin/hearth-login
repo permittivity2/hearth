@@ -1,0 +1,52 @@
+#!/usr/bin/perl
+# hearth-login -- the Hearth login service (a Mojolicious application).
+# `hearth-login daemon` listens where features.login.listen says
+# (default http://127.0.0.1:8081); hearth-login.service runs it as hearth-login.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{login} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081');
+}
+Mojolicious::Commands->start_app('Hearth::Login::App');
+
+__END__
+
+=head1 NAME
+
+hearth-login - the Hearth login service
+
+=head1 SYNOPSIS
+
+  hearth-login daemon [-l http://127.0.0.1:8081]
+  hearth-login routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: sign in with a Hearth account
+(C<hearth account add>) and receive one session cookie that every site under
+B<base_domain> can see. It is normally run by B<hearth-login.service> as the
+user B<hearth-login>, listening where C<features.login.listen> says, and
+fronted by the web feature at C<login.E<lt>base_domainE<gt>>. Enable it with
+C<hearth enable login>.
+
+Routes: C</login> (form; C<?next=> only goes to a relative path or a host under
+base_domain), C</whoami> (the signed-in account as JSON, from the cookie or
+C<Authorization: Bearer>; 401 otherwise), C</logout>, C</healthz> (JSON with
+the hearthd version and the database state).
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain>,
+the C<database:> block and C<features.login>; F</etc/hearth/secrets/db.password>
+(readable by the hearth group).
+
+=head1 SEE ALSO
+
+hearth(8), F</usr/share/doc/hearthd/login.md>
+
+=cut

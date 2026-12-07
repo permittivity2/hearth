@@ -27,6 +27,8 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 # returning { name, host, root|proxy } entries (a login service, a web app).
 # Plain HTTP on :80 for now; TLS arrives with the certificates feature.
 
+sub reconcile_after_others { 1 }     # re-collect sites when another feature was enabled or disabled
+
 sub nginx_dir ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '/etc/nginx' }
 sub www_dir   ($self) { return $self->{www_dir}   // $ENV{HEARTH_WWW_DIR}   // '/var/www/hearth' }
 sub runner    ($self) { return $self->{runner} // \&run_cmd }
@@ -120,7 +122,7 @@ EOT
     }
 EOT
     return <<"EOT";
-# Managed by hearth (web feature, hearthd $Hearth::VERSION) -- do not edit. Change features.web.sites.$name
+# Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name
 # in /etc/hearth/config.d/ and run \`hearth apply\`; \`hearth web render $name\` shows the result.
 server {
     listen 80$default;

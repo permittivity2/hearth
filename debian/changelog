@@ -1,3 +1,49 @@
+hearthd (0.6.0) unstable; urgency=medium
+
+  [login]
+  * New feature `login` (hearth enable login; needs identity and web): Hearth's
+    first daemon of its own. hearth-login.service runs /usr/bin/hearth-login
+    (Hearth::Login::App, Mojolicious) as user hearth-login on 127.0.0.1:8081,
+    fronted by the web feature at login.<base_domain>. Sign in with a
+    `hearth account`: one hearth_session cookie (HttpOnly, SameSite=Lax,
+    Domain=base_domain, Secure behind TLS) for every site under base_domain,
+    sessions in identity.sessions, /whoami for other services (cookie or
+    Bearer), /healthz with the version, /logout; next= only goes home. Every
+    sign-in, failure and sign-out is an audit event. Verbs: login status, url.
+  * Secrets for daemons: a `hearth` system group; /etc/hearth/secrets 0750
+    root:hearth and db.password 0640 root:hearth, done before the unit starts.
+    The key-file checks accept group-readable (not world or group-writable).
+
+  [identity]
+  * hearth-identity-purge.timer (daily, with the identity feature) runs
+    `hearth account sessions purge`.
+  * Store: create/lookup/touch/delete sessions, login_failed, count_sessions.
+
+  [core]
+  * Manifests: `requires: [features]`; enable refuses until they are on and
+    status flags a missing requirement.
+  * Apply: a module's prepare() runs before its units start (service accounts,
+    permissions); after a partial apply (hearth enable X) modules that collect
+    from others (web: sites) reconcile too (reconcile_after_others).
+  * web: the site header no longer carries the hearthd version, so an upgrade
+    does not rewrite every site and reload nginx.
+
+  [packaging]
+  * hearth-login.service, hearth-identity-purge.{service,timer} shipped (no
+    [Install]: hearth gates them); /usr/bin/hearth-login; Build-Depends
+    libmojolicious-perl for the tests; Suggests it (installed on enable).
+  * CI: enables login, signs in through nginx, reads /whoami.
+
+  [docs]
+  * docs/login.md, hearth(8) login section, README.
+
+  [tests]
+  * t/09-login.t: the app under Test::Mojo with a fake store (form, wrong
+    password, disabled account, cookie flags and domain, bearer, next=, logout,
+    healthz 503) and the CLI module (prepare, restart of an old daemon).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 06 Dec 2026 23:12:27 -0600
+
 hearthd (0.5.1) unstable; urgency=medium
 
   [web]
