@@ -1,3 +1,16 @@
+hearthd (0.18.1) unstable; urgency=medium
+
+  [login]
+  * The daemon re-makes its database connection when the handle is dead
+    (postgres restarted under it: hearth apply changing listen addresses, an
+    upgrade). Seen live: a 0.12.0 daemon answering 503 for hours, never
+    restarted because hearth only restarted daemons that were healthy.
+  * hearth apply restarts a daemon that answers 503 with its database down,
+    and one of an older hearthd whatever its health; a 503 is a problem in
+    hearth doctor.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Mon, 07 Dec 2026 03:45:00 -0600
+
 hearthd (0.18.0) unstable; urgency=medium
 
   [login]

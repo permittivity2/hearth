@@ -36,9 +36,11 @@ sub http_sites ($self) { return ({ name => 'login', host => 'login', proxy => $s
 sub health ($self) {
     my $url = $self->listen =~ s{/+$}{}r . '/healthz';
     my $res = $self->{http} ? $self->{http}->($url) : HTTP::Tiny->new(timeout => 3)->get($url);
-    return { up => 0, error => "HTTP $res->{status} $res->{reason}" . ($res->{status} == 599 ? ": $res->{content}" : '') } unless $res->{success};
-    my $j = eval { JSON::PP->new->decode($res->{content}) } // {};
-    return { up => 1, hearthd => $j->{hearthd}, db => $j->{db} };
+    my $j = ($res->{content} // '') =~ /^\s*\{/ ? (eval { JSON::PP->new->decode($res->{content}) } // {}) : {};
+    my $answers = ($res->{status} // 599) != 599 ? 1 : 0;     # something spoke HTTP: 200 healthy, 503 with its database down
+    return { up => 0, answers => $answers, hearthd => $j->{hearthd}, db => $j->{db},
+             error => "HTTP $res->{status} $res->{reason}" . ($res->{status} == 599 ? ": $res->{content}" : defined $j->{db} ? " (db $j->{db})" : '') } unless $res->{success};
+    return { up => 1, answers => 1, hearthd => $j->{hearthd}, db => $j->{db} };
 }
 
 # Before the unit starts: the service account and its access to the secrets.
@@ -79,11 +81,14 @@ sub prepare ($self) {
 sub reconcile ($self) {
     my @changed;
     my $h = $self->wait_up;
-    return () unless $h->{up};
-    if (defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION) {
+    return () unless $h->{answers};
+    # an older hearthd's daemon, or one that lost its database: restart it
+    my $why = (defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION) ? "ran $h->{hearthd}, now $Hearth::VERSION"
+            : (!$h->{up} && ($h->{db} // '') ne 'ok') ? "its database connection was down ($h->{db})" : undef;
+    if ($why) {
         $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'hearth-login.service') unless $self->dry_run;
         my $h2 = $self->dry_run ? $h : $self->wait_up;
-        push @changed, "restarted hearth-login (ran $h->{hearthd}, now $Hearth::VERSION" . ($h2->{up} ? ')' : '; not answering yet)');
+        push @changed, "restarted hearth-login ($why" . ($h2->{up} ? ')' : '; not answering yet)');
     }
     return @changed;
 }
@@ -93,7 +98,7 @@ sub wait_up ($self) {
     my $h;
     for my $i (1 .. ($self->{wait_tries} // 50)) {
         $h = $self->health;
-        last if $h->{up};
+        last if $h->{up} || $h->{answers};     # a 503 is an answer too: its database is down, waiting will not help
         select(undef, undef, undef, 0.2);
     }
     return $h;
@@ -105,6 +110,8 @@ sub check ($self) {
     push @notes, 'login needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @problems, "listen must be http://host:port (got '" . $self->listen . "')" unless $self->listen =~ m{^http://[A-Za-z0-9.\[\]:_-]+:\d+/?$};
     push @problems, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
+    my $h = $self->health;
+    push @problems, 'the login daemon answers but its database is ' . ($h->{db} // 'unknown') . ' (hearth apply restarts it)' if $h->{answers} && !$h->{up};
     return { problems => \@problems, notes => \@notes };
 }
 

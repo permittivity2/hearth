@@ -26,8 +26,19 @@ use Hearth::Identity::Password;
 # under base_domain, on top of the SameSite=Lax cookie.
 
 has hearth       => sub ($self) { Hearth::Config->new->load };
-has store        => sub ($self) { Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth)) };
 has base_domain  => sub ($self) { $self->hearth->{base_domain} };
+# the identity store on a database handle that is checked before use: a restart of
+# postgres (hearth apply changing its listen addresses, an upgrade) must not leave the
+# daemon answering 503 until someone restarts it
+sub store ($self, @set) {
+    if (@set) { $self->{store} = $set[0]; return $self }
+    if (my $s = $self->{store}) {
+        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');
+        return $s if eval { $s->dbh->ping };
+        delete $self->{store};
+    }
+    return $self->{store} = Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth));
+}
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
 has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_aliases} : undef) // 50 };
 has cookie_name  => 'hearth_session';

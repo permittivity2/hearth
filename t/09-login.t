@@ -173,5 +173,33 @@ like "@cmds", qr/systemctl --no-ask-password restart -- hearth-login\.service/, 
 $health{res}{content} = qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"});
 is_deeply [ $mod->reconcile ], [], 'current daemon left alone';
 is $mod->status_text, 'answering on 127.0.0.1:8081', 'status text when up';
+is_deeply $mod->check->{problems}, [], 'healthy: no problem';
+# the daemon answers 503: it lost its database -> a problem, and reconcile restarts it
+$health{res} = { success => 0, status => 503, reason => 'Service Unavailable', content => qq({"ok":false,"hearthd":"$Hearth::VERSION","db":"error"}) };
+my $h503 = $mod->health;
+ok $h503->{answers} && !$h503->{up} && $h503->{db} eq 'error', 'a 503 answers but is not up'; like $h503->{error}, qr/HTTP 503 Service Unavailable \(db error\)/, 'error text';
+like join("\n", @{ $mod->check->{problems} }), qr/answers but its database is error/, 'a problem for doctor';
+@cmds = ();
+like join(' ', $mod->reconcile), qr/^restarted hearth-login \(its database connection was down \(error\)/, 'reconcile restarts it';
+like "@cmds", qr/systemctl --no-ask-password restart -- hearth-login\.service/, 'the restart command';
+$health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };
+# the app re-makes its store when the database handle is dead
+{
+    package DeadDbh; sub new { bless { alive => 1 }, shift } sub ping ($self) { $self->{alive} }
+    package StoreWithDbh; sub new ($class, $dbh) { bless { dbh => $dbh }, $class } sub dbh ($self) { $self->{dbh} }
+}
+{
+    my $app = Hearth::Login::App->new;
+    my $dbh = DeadDbh->new; my $s1 = StoreWithDbh->new($dbh);
+    $app->store($s1);
+    is $app->store, $s1, 'a live handle: the same store';
+    $dbh->{alive} = 0;
+    no warnings 'redefine';
+    my $made = 0;
+    local *Hearth::DB::Client::connect = sub { $made++; DeadDbh->new };
+    $app->hearth({ base_domain => 'home.test', database => {} });
+    my $s2 = $app->store;
+    isnt $s2, $s1, 'a dead handle: a new store'; is $made, 1, 'reconnected once'; is $app->store, $s2, 'and kept while it pings';
+}
 
 done_testing;
