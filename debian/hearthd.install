@@ -12,5 +12,8 @@ completions/hearth usr/share/bash-completion/completions
 systemd/hearth-certificates.service usr/lib/systemd/system
 systemd/hearth-certificates.timer usr/lib/systemd/system
 bin/hearth-certbot-hook usr/libexec/hearth
+bin/hearth-wait-online usr/libexec/hearth
+systemd/systemd-networkd-wait-online.service.d/hearth-container.conf usr/lib/systemd/system/systemd-networkd-wait-online.service.d
+systemd/netplan-configure.service.d/hearth-container.conf usr/lib/systemd/system/netplan-configure.service.d
 systemd/hearth-monitor.service usr/lib/systemd/system
 systemd/hearth-monitor.timer usr/lib/systemd/system

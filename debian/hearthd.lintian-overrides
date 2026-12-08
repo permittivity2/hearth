@@ -1,0 +1,4 @@
+# postinst clears the failed state of the two units hearthd ships drop-ins for
+# (netplan-configure, systemd-networkd-wait-online) when a container upgraded
+# after booting without them; no deb-systemd-* helper does reset-failed.
+hearthd: maintainer-script-calls-systemctl [postinst:*]

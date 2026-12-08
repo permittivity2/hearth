@@ -48,7 +48,7 @@ hearth registrar info <domain>                    registration details and names
 hearth registrar ns <domain>                      the nameservers the registry hands out
 hearth registrar ns <domain> set <ns1> <ns2> [..] use these nameservers (at least two)
 hearth registrar ns <domain> default              back to the registrar's own DNS
-hearth registrar glue <domain> <host>             a glue record (nameserver host under the domain)
+hearth registrar glue <domain> <host>             a glue record (nameserver host under the domain; ns1 = ns1.<domain>)
 hearth registrar glue <domain> <host> set <ipv4>  create or update it
 hearth registrar glue <domain> <host> delete
 hearth registrar contacts <domain> [--yaml]       registrant, admin, tech and billing contacts

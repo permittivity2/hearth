@@ -224,6 +224,8 @@ is $rc, 2, 'ns set needs two';
 
 ($rc, $out, $err) = run('registrar', 'glue', 'alpha.test', 'ns1.alpha.test');
 like $out, qr/^ns1\.alpha\.test -> 192\.0\.2\.1  \(OK, Linked\)/m, 'glue text';
+($rc, $out, $err) = run('registrar', 'glue', 'alpha.test', 'NS1');
+like $out, qr/^ns1\.alpha\.test -> 192\.0\.2\.1  \(OK, Linked\)/m, 'a bare host is under the domain'; is $requests[-1]{form}{Nameserver}, 'ns1.alpha.test', 'sent as the FQDN';
 ($rc, $out, $err) = run('registrar', 'glue', 'alpha.test', 'ns1.alpha.test', 'set', '192.0.2.7');
 like $out, qr/glue updated 192\.0\.2\.1 -> 192\.0\.2\.7/, 'glue set text';
 ($rc, $out, $err) = run('registrar', 'glue', 'alpha.test', 'ns1.alpha.test', 'delete');

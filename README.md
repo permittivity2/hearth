@@ -69,6 +69,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **systemd-native:** `hearth.target` is the boot handle; `hearth-apply.service` reconciles the config before
   it; each enabled daemon stays its own unit, `PartOf=hearth.target`.
 - **Generic:** set `base_domain` and it's yours — no hardcoded brand or domain (a test enforces it).
+- **Boots clean in a container:** on LXC (Proxmox) the package makes `network-online.target` wait for one
+  routable link instead of every one (NICs attached disconnected never come up: two minutes lost at every
+  boot otherwise) and skips netplan's unit, which has nothing to do there and failed every boot.
 - **Lean:** the install is small; a feature installs its packages only when you `enable` it, and `enable`
   checks the machine's RAM against the enabled features' declared footprints first.
 - **Certify, don't pin:** security updates to the underlying daemons always flow; `hearth status` warns when a

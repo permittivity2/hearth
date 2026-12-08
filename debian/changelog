@@ -1,3 +1,37 @@
+hearthd (0.29.0) unstable; urgency=medium
+
+  [monitor]
+  * The timer never fired again after a reboot in an LXC container: OnBootSec
+    counts on the monotonic clock, which is the host's inside a container, so
+    "5 minutes after boot" had passed before the container was up and systemd
+    dropped the trigger; with only OnUnitActiveSec left the timer sat active
+    with no next run (two test nodes ran a day with a silent monitor on
+    2026-12-07). The timer uses OnActiveSec now.
+  * doctor reports a monitor whose last check is older than twice the interval
+    (+5 min) and a timer that is active with no next run; apply restarts such
+    a timer (so the upgrade heals the nodes that have it).
+
+  [packaging]
+  * Container boots: hearthd ships drop-ins for systemd-networkd-wait-online
+    (runs through /usr/libexec/hearth/hearth-wait-online, which adds --any
+    inside a container: NICs attached disconnected never get carrier, so the
+    stock wait lost two minutes at every boot) and for netplan-configure
+    (skipped in containers, where it has nothing to do and failed every boot).
+    postinst clears the two units' failed state in a container.
+
+  [registrar]
+  * glue accepts a bare host: `glue example.org ns1` means ns1.example.org.
+  * info no longer prints "(0 yr)": Namecheap says 0 years for most domains.
+
+  [docs]
+  * README: the container boot behaviour; monitor.md: the self-check and why
+    OnActiveSec; registrar.md: the bare glue host.
+
+  [tests]
+  * t/21-wait-online.t; monitor: stuck and stale timer, interval_seconds.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 17:53:59 -0600
+
 hearthd (0.28.4) unstable; urgency=medium
 
   [apply]

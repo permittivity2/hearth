@@ -1,10 +1,17 @@
 # monitor -- doctor on a timer, a mail when something changes
 
-`hearth enable monitor` runs **`hearth doctor` every 15 minutes** (`hearth-monitor.timer`) and
+`hearth enable monitor` runs **`hearth doctor` every 15 minutes** (`hearth-monitor.timer`: the first run
+5 minutes after the timer starts, then every `interval`) and
 sends **one mail when the set of problems changes**: something broke, something more broke, or
 everything recovered ("all clear"). No change, no mail -- and the first run after enabling only records
 what it sees. Every run is a line in the journal (`hearth logs monitor`) and the current picture is in
 `/var/lib/hearth/monitor.yml`.
+
+The monitor watches itself too: `hearth doctor` reports a problem when the last check is older than twice the
+interval, or when the timer is active but has no next run (a timer in that state never fires again; `hearth
+apply` restarts it). The timer uses `OnActiveSec`, not `OnBootSec`: in an LXC container the monotonic clock
+is the host's, so "5 minutes after boot" has usually passed before the container is up, and systemd drops
+the trigger instead of firing it -- which is how two test nodes ran a day with a silent monitor.
 
 ```yaml
 features:

@@ -4,7 +4,11 @@ Documentation=man:hearth(8)
 
 # No [Install] section: hearth ties the timer to hearth.target with the monitor feature.
 # features.monitor.interval writes a drop-in that overrides OnUnitActiveSec.
+# OnActiveSec, not OnBootSec: in an LXC container CLOCK_MONOTONIC is the host's, so
+# "5 minutes after boot" has usually passed before the container finished booting and
+# systemd drops the trigger instead of firing it; with only OnUnitActiveSec left the
+# timer never fires at all (seen 2026-12-07 on two nodes after a host reboot).
 [Timer]
-OnBootSec=5min
+OnActiveSec=5min
 OnUnitActiveSec=15min
 AccuracySec=1min

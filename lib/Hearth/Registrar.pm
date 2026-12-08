@@ -45,7 +45,7 @@ sub verbs ($self) {
         { name => 'ns', args => '<domain>', summary => 'the nameservers the registry hands out', code => 'cmd_ns', root => 1 },
         { name => 'ns', args => '<domain> set <ns1> <ns2> [<ns3>...]', summary => 'use these nameservers', code => 'cmd_ns', root => 1 },
         { name => 'ns', args => '<domain> default', summary => "back to the registrar's own DNS", code => 'cmd_ns', root => 1 },
-        { name => 'glue', args => '<domain> <host>', summary => 'a glue record: a nameserver host under the domain and its IP', code => 'cmd_glue', root => 1 },
+        { name => 'glue', args => '<domain> <host>', summary => 'a glue record: a nameserver host under the domain (ns1 = ns1.<domain>) and its IP', code => 'cmd_glue', root => 1 },
         { name => 'glue', args => '<domain> <host> set <ipv4>', summary => 'create or update it (Namecheap takes IPv4 only)', code => 'cmd_glue', root => 1 },
         { name => 'glue', args => '<domain> <host> delete', summary => 'remove it', code => 'cmd_glue', root => 1 },
         { name => 'contacts', args => '<domain> [--yaml]', summary => 'registrant, admin, tech and billing contacts', code => 'cmd_contacts', root => 1 },
@@ -267,7 +267,7 @@ sub cmd_info ($self, @args) {
     if ($self->opt('json')) { $self->json($i); return 0 }
     $self->say("$i->{name} at $i->{provider}",
         sprintf('  status: %s · created %s · expires %s%s', $i->{status} // '?', $i->{created} // '?', $i->{expires} // '?',
-                defined $i->{years} ? " ($i->{years} yr)" : ''),
+                (defined $i->{years} && $i->{years} =~ /^\d+$/ && $i->{years} > 0) ? " ($i->{years} yr)" : ''),   # Namecheap says 0 for most
         sprintf('  dns: %s%s', $i->{dns}{provider_type} // '?', @{ $i->{dns}{nameservers} } ? ' -- ' . join(' ', @{ $i->{dns}{nameservers} }) : ''),
         sprintf('  whois privacy: %s · modifiable: %s', _yn($i->{whois_guard}), _yn($i->{can_modify})));
     return 0;
@@ -307,6 +307,7 @@ sub cmd_glue ($self, @args) {
     my ($domain, $host, $action, @rest) = @args;
     my $usage = "usage: hearth registrar glue <domain> <host> [set <ipv4> | delete] [--provider <name>]\n";
     die $usage unless defined $domain && defined $host;
+    $host = lc $host; $host .= ".$domain" if $host !~ /\./;       # ns1 means ns1.<domain>
     my $p = $self->provider_for($domain, $o->{provider});
     if (!defined $action) {
         my $g = $p->glue($domain, $host);

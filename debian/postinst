@@ -16,6 +16,14 @@ case "$1" in
         fi
         if [ -d /run/systemd/system ]; then
             systemctl --system daemon-reload >/dev/null 2>&1 || true
+            # In a container, the two units hearthd carries drop-ins for
+            # (/usr/lib/systemd/system/*.d/hearth-container.conf: wait-online
+            # with --any, netplan-configure skipped) may sit "failed" from this
+            # boot. Clear that, so the box is not "degraded" until the next
+            # reboot; the drop-ins themselves take effect at that reboot.
+            if systemd-detect-virt -cq >/dev/null 2>&1; then
+                systemctl reset-failed netplan-configure.service systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+            fi
             if [ -n "$2" ]; then
                 # Upgrade: render what the new code renders differently (configs,
                 # schema migrations) and restart the daemons that need it -- without

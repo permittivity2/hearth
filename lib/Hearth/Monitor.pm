@@ -45,6 +45,11 @@ sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub mail_to   ($self) { return $self->fcfg->{mail_to} // ('hostmaster@' . $self->base_domain) }
 sub mail_from ($self) { return $self->fcfg->{mail_from} // ('hearth@' . $self->base_domain) }
 sub interval  ($self) { return $self->fcfg->{interval} // '15min' }
+sub interval_seconds ($self) {
+    return undef unless $self->interval =~ /^(\d+)\s*(s|sec|m|min|h|hr|d)?$/;
+    my %u = (s => 1, sec => 1, m => 60, min => 60, h => 3600, hr => 3600, d => 86400);
+    return $1 * ($2 ? $u{$2} : 1);
+}
 sub watch_fleet ($self) { return bool($self->fcfg->{fleet} // 1) }
 sub fleet_nodes ($self) {
     my $f = $self->config->load->{fleet};
@@ -61,9 +66,28 @@ sub check ($self) {
     push @notes, 'no sendmail at ' . $self->sendmail . ': alerts only reach the journal (enable mail, or install a sendmail)' unless -x $self->sendmail;
     my $st = $self->state;
     if (!$st->{last_run}) { push @notes, 'no check has run yet (hearth monitor run, or wait for the timer)' }
-    elsif (@{ $st->{problems} // [] }) { push @notes, scalar(@{ $st->{problems} }) . ' problem' . (@{ $st->{problems} } == 1 ? '' : 's') . " open since $st->{since}" }
+    else {
+        my ($secs, $age) = ($self->interval_seconds, $self->now - ($st->{epoch} // 0));
+        push @problems, 'the last check was ' . _ago($age) . ' -- hearth-monitor.timer is not running it (systemctl restart hearth-monitor.timer)'
+            if defined $secs && $age > 2 * $secs + 300;
+        push @notes, scalar(@{ $st->{problems} }) . ' problem' . (@{ $st->{problems} } == 1 ? '' : 's') . " open since $st->{since}" if @{ $st->{problems} // [] };
+    }
+    push @problems, 'hearth-monitor.timer is active but has no next run: it will never fire (systemctl restart hearth-monitor.timer)' if $self->timer_stuck;
     return { problems => \@problems, notes => \@notes };
 }
+
+# The timer as systemd sees it: is it active, and does it have a next run? A timer that is
+# active with no next elapse never fires again. That is what OnBootSec= did to it in an LXC
+# container (the monotonic clock is the host's; see hearth-monitor.timer), hence OnActiveSec=
+# now -- and this probe, so a stuck timer is a doctor problem and apply restarts it.
+sub timer_state ($self) {
+    my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '-p', 'ActiveState,NextElapseUSecMonotonic,NextElapseUSecRealtime', '--', 'hearth-monitor.timer');
+    my %p = map { /^([A-Za-z]+)=(.*)$/ ? ($1 => $2) : () } split /\n/, $out // '';
+    return undef unless ($rc // 1) == 0 && defined $p{ActiveState};
+    my $next = grep { defined && length && $_ ne 'infinity' } $p{NextElapseUSecMonotonic}, $p{NextElapseUSecRealtime};
+    return { active => $p{ActiveState} eq 'active' ? 1 : 0, next => $next ? 1 : 0 };
+}
+sub timer_stuck ($self) { my $t = $self->timer_state; return ($t && $t->{active} && !$t->{next}) ? 1 : 0 }
 
 # ---- state ------------------------------------------------------------------------------
 
@@ -84,11 +108,11 @@ sub _stamp ($self) { return strftime('%Y-%m-%d %H:%M:%S', localtime $self->now) 
 sub status_text ($self) {
     my $st = $self->state;
     return 'no check yet' unless $st->{last_run};
-    my $age = $self->now - ($st->{epoch} // 0);
-    my $when = $age < 120 ? 'just now' : $age < 3600 ? int($age / 60) . ' min ago' : $age < 86400 ? int($age / 3600) . ' h ago' : int($age / 86400) . ' d ago';
+    my $when = _ago($self->now - ($st->{epoch} // 0));
     my $n = scalar @{ $st->{problems} // [] };
     return $n ? "$n problem" . ($n == 1 ? '' : 's') . " since $st->{since} (checked $when)" : "all ok (checked $when)";
 }
+sub _ago ($age) { return $age < 120 ? 'just now' : $age < 3600 ? int($age / 60) . ' min ago' : $age < 86400 ? int($age / 3600) . ' h ago' : int($age / 86400) . ' d ago' }
 
 # ---- prepare: the timer's interval --------------------------------------------------------
 
@@ -100,6 +124,10 @@ sub prepare ($self) {
     if (!-f $path || slurp($path) ne $text) {
         unless ($self->dry_run) { make_path($dir); spew_atomic($path, $text, 0644); $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
         push @changed, 'set the check interval to ' . $self->interval;
+    }
+    if ($self->timer_stuck) {              # active, no next run: it would never fire again (see timer_state)
+        $self->runner->('systemctl', '--no-ask-password', 'restart', 'hearth-monitor.timer') unless $self->dry_run;
+        push @changed, 'restarted hearth-monitor.timer (it was active with no next run)';
     }
     return @changed;
 }

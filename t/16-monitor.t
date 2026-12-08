@@ -20,12 +20,13 @@ $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_MONITOR_STATE} = "$d/state/monitor.yml";
 
-my (@cmds, @mails, $sendmail_rc);
-$sendmail_rc = 0;
+my (@cmds, @mails, $sendmail_rc, $timer_show);
+$sendmail_rc = 0; $timer_show = '';
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     if ($cmd[0] =~ /sendmail$/) { push @mails, $opt->{stdin}; return ($sendmail_rc, '', $sendmail_rc ? 'sendmail: fatal: no transport' : '') }
+    return (0, $timer_show, '') if "@cmd" =~ /show .* hearth-monitor\.timer$/;
     return (0, '', '');
 };
 spew_atomic("$d/sendmail", "#!/bin/sh\nexit 0\n", 0755);
@@ -49,6 +50,8 @@ like join("\n", @{ mon(fcfg => { mail_to => 'nope', mail_from => 'x@y', interval
 like join("\n", @{ mon(sendmail => "$d/none")->check->{notes} }), qr/no sendmail at .*journal only|no sendmail at .*alerts only reach the journal/, 'no sendmail is noted';
 like join("\n", @{ $m->check->{notes} }), qr/no check has run yet/, 'note before the first run';
 is $m->status_text, 'no check yet', 'status before';
+is mon(fcfg => { interval => '5min' })->interval_seconds, 300, 'interval in seconds'; is mon(fcfg => { interval => '2h' })->interval_seconds, 7200, 'hours';
+is mon(fcfg => { interval => '90' })->interval_seconds, 90, 'bare seconds'; ok !defined mon(fcfg => { interval => 'often' })->interval_seconds, 'nonsense -> undef';
 
 # ---- prepare: the interval drop-in
 @cmds = ();
@@ -92,6 +95,27 @@ $r = $m->run_check;
 ok $r->{mailed}, 'recovery mailed'; like $mails[0], qr/Subject: \[hearth\] all clear on ct\n.*Everything hearth watches is fine again/s, 'all clear mail';
 ok !defined $m->state->{since}, 'since cleared'; like $m->status_text, qr/^all ok \(checked just now\)$/, 'status all ok';
 $r = $m->run_check; ok !$r->{changed}, 'stays quiet';
+
+# ---- a stuck timer (active, no next run: what OnBootSec did in a container) is a problem; prepare restarts it
+$timer_show = "ActiveState=active\nNextElapseUSecMonotonic=infinity\nNextElapseUSecRealtime=\n";
+like join("\n", @{ $m->check->{problems} }), qr/^hearth-monitor\.timer is active but has no next run: it will never fire \(systemctl restart hearth-monitor\.timer\)$/m, 'stuck timer is a problem';
+@cmds = (); @ch = mon(fcfg => { interval => '5min' })->prepare;
+is_deeply \@ch, ['restarted hearth-monitor.timer (it was active with no next run)'], 'prepare restarts it (the interval drop-in was already right)';
+ok((grep { "@{ $_->{argv} }" eq 'systemctl --no-ask-password restart hearth-monitor.timer' } @cmds), 'restart issued');
+{ my $dm = mon(fcfg => { interval => '5min' }); $dm->{cli}{opt}{'dry-run'} = 1; @cmds = (); is_deeply [ $dm->prepare ], ['restarted hearth-monitor.timer (it was active with no next run)'], 'dry run says';
+  ok(!(grep { "@{ $_->{argv} }" =~ /restart/ } @cmds), 'dry run does not restart') }
+$timer_show = "ActiveState=active\nNextElapseUSecMonotonic=123456789\nNextElapseUSecRealtime=\n";
+is_deeply $m->check->{problems}, [], 'a timer with a next run is fine'; is_deeply [ mon(fcfg => { interval => '5min' })->prepare ], [], 'and nothing to restart';
+$timer_show = "ActiveState=inactive\nNextElapseUSecMonotonic=\nNextElapseUSecRealtime=\n";
+is_deeply $m->check->{problems}, [], 'an inactive timer is the unit check\'s business, not a stuck one';
+$timer_show = '';
+
+# ---- a last check older than twice the interval (+5 min) is a problem
+$NOW += 3 * 3600;
+like join("\n", @{ $m->check->{problems} }), qr/^the last check was 3 h ago -- hearth-monitor\.timer is not running it \(systemctl restart hearth-monitor\.timer\)$/m, 'stale check is a problem';
+is_deeply mon(fcfg => { interval => '2h' })->check->{problems}, [], 'not stale for a 2h interval (3 h < 2*2h+5min)';
+$NOW -= 3 * 3600;
+is_deeply $m->check->{problems}, [], 'fresh again';
 
 # ---- sendmail failing / missing: recorded as not sent, run still succeeds
 @doctor_problems = ('x: broken'); $sendmail_rc = 1;

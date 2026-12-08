@@ -1,0 +1,23 @@
+#!/usr/bin/perl
+# hearth-wait-online -- systemd-networkd-wait-online, with --any inside a container.
+# Run by the hearthd drop-in
+# /usr/lib/systemd/system/systemd-networkd-wait-online.service.d/hearth-container.conf
+# in place of the stock command.
+#
+# In an LXC container (Proxmox) the NICs a node does not use are attached
+# disconnected (link_down=1); they never get carrier, so the stock "wait for
+# every link to be routable" waits its full two minutes at every boot, fails,
+# and everything ordered after network-online.target (nginx, PowerDNS,
+# OpenDKIM, ...) starts two minutes late. With --any the target is reached as
+# soon as one link is routable. Outside a container (a VM, bare metal: every
+# link is real) the stock command runs unchanged; own arguments pass through
+# either way.
+#
+# HEARTH_WAIT_ONLINE_BIN overrides the binary (tests).
+use v5.36;
+
+my $bin  = $ENV{HEARTH_WAIT_ONLINE_BIN} || '/usr/lib/systemd/systemd-networkd-wait-online';
+my @args = @ARGV;
+my $in_container = system('systemd-detect-virt', '-cq') == 0;   # list form: no shell
+push @args, '--any' if $in_container && !grep { $_ eq '--any' } @args;
+exec $bin, @args or die "hearth-wait-online: cannot exec $bin: $!\n";
