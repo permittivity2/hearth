@@ -160,18 +160,27 @@ sub cmd_export ($self, @args) {
     unless ($self->dry_run) {
         make_path($dir, "$dir/trash", { mode => 0700 });
         spew_atomic("$dir/notes.json", JSON::PP->new->canonical->pretty->encode([ map { Hearth::Notes::Store::as_json($_) } @all ]), 0600);
+        # notes.jsonl: what `hearth notes import` takes, one note per line (the trash left out)
+        my $jl = JSON::PP->new->canonical->utf8;
+        spew_atomic("$dir/notes.jsonl", join('', map { $jl->encode({ title => $_->{title}, body => $_->{body}, notebook => Hearth::Notes::Store::_nb($_->{notebook}), pinned => ($_->{pinned} ? JSON::PP::true : JSON::PP::false),
+                                                                    created_at => "$_->{created_at}", updated_at => "$_->{updated_at}" }) . "\n" } grep { !$_->{deleted_at} } @all), 0600);
     }
+    my %nb;
     for my $note (@all) {
-        my $sub = $note->{deleted_at} ? 'trash/' : '';
+        # a folder per notebook (its name made safe), the trash under trash/
+        my $nbdir = $note->{deleted_at} ? 'trash' : defined $note->{notebook} && length $note->{notebook} ? ($note->{notebook} =~ s{[/\\]}{_}gr =~ s/^\.+//r) : '';
+        $nb{$nbdir}++ if length $nbdir && $nbdir ne 'trash';
         $note->{deleted_at} ? $t++ : $n++;
         next if $self->dry_run;
+        make_path("$dir/$nbdir", { mode => 0700 }) if length $nbdir;
         my $slug = lc($note->{title}) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
         $slug = substr($slug, 0, 60);
         my $body = (length $note->{title} ? "$note->{title}\n\n" : '') . $note->{body};
         $body .= "\n" unless $body =~ /\n\z/;
-        spew_atomic("$dir/$sub$note->{note_id}" . (length $slug ? "-$slug" : '') . '.txt', $body, 0600);
+        spew_atomic("$dir/" . (length $nbdir ? "$nbdir/" : '') . "$note->{note_id}" . (length $slug ? "-$slug" : '') . '.txt', $body, 0600);
     }
-    $self->say(sprintf('%s %d note%s (%d in the trash) of %s to %s', $self->dry_run ? 'would export' : 'exported', $n + $t, $n + $t == 1 ? '' : 's', $t, $email, $dir));
+    $self->say(sprintf('%s %d note%s (%d in the trash%s) of %s to %s', $self->dry_run ? 'would export' : 'exported', $n + $t, $n + $t == 1 ? '' : 's', $t,
+                       (%nb ? ', ' . scalar(keys %nb) . ' notebook' . (keys %nb == 1 ? '' : 's') . ' as folders' : ''), $email, $dir));
     return 0;
 }
 

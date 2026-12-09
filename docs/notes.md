@@ -130,7 +130,7 @@ GET    /api/notebooks                    {"notebooks":[{"name":"Work","notes":3}
 ```
 hearth notes status | url                  is the daemon answering (version, database), where it is served
 hearth notes accounts [--json]             who has notes: how many, how many in the trash, how many notebooks, the last change -- never the content
-hearth notes export <email> --to <dir>     every note of the account as text files (trash/ for the trashed) plus notes.json (with notebooks)
+hearth notes export <email> --to <dir>     every note as a text file (a folder per notebook, trash/ for the trashed), notes.json, and notes.jsonl in the shape `hearth notes import` takes
 hearth notes purge                         drop what has sat in the trash longer than trash_days (what the timer runs)
 hearth notes shares [<email>] [--json]     the share links: token, whose, which note, created, expires, live|expired|trashed -- never the content
 hearth notes unshare <token>               the link stops working now

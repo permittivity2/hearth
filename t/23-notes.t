@@ -392,9 +392,13 @@ $pub->get_ok("/s/$tok1")->status_is(404, 'and the public page is gone with it');
 # export: text files and notes.json
 $notes->trash(1, $id);
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test', '--to', "$d/out"); is $rc, 0, 'export ok' or diag $x;
-is $out, "exported 7 notes (1 in the trash) of ann\@home.test to $d/out\n", 'export summary';
-ok -f "$d/out/1-shopping-list.txt", 'a text file per note'; is slurp("$d/out/1-shopping-list.txt"), "Shopping list\n\nmilk\nbutter\n";
+is $out, "exported 7 notes (1 in the trash, 1 notebook as folders) of ann\@home.test to $d/out\n", 'export summary';
+ok -f "$d/out/1-shopping-list.txt", 'a text file per note (no notebook: the top)'; is slurp("$d/out/1-shopping-list.txt"), "Shopping list\n\nmilk\nbutter\n";
+ok -f "$d/out/Work/$plan-plan.txt", 'a notebook is a folder';
 ok -f "$d/out/trash/$id-ideas.txt", 'trashed notes under trash/'; ok -f "$d/out/notes.json", 'and notes.json';
+my @jl = grep { length } split /\n/, slurp("$d/out/notes.jsonl");
+is scalar(@jl), 6, 'notes.jsonl: one line per live note (the trash left out)';
+is_deeply [ sort keys %{ JSON::PP->new->decode($jl[0]) } ], [qw(body created_at notebook pinned title updated_at)], 'in the shape hearth notes import takes';
 like slurp("$d/out/notes.json"), qr/"title" : "Ideas"/, 'json has them all'; like slurp("$d/out/notes.json"), qr/"notebook" : "Work"/, 'and the notebook';
 ($rc, $out, $x) = run_verb($m, 'export', 'nobody@home.test', '--to', "$d/out2"); like $x, qr/no account nobody\@home\.test/, 'unknown account';
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test'); like $x, qr/^usage: hearth notes export/, '--to is required';
