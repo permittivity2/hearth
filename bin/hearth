@@ -403,9 +403,31 @@ database, F</etc/hearth> and the mailboxes go to C<features.backup.repository>
 enable in F</etc/hearth/secrets/backup.passphrase>: keep a copy elsewhere.
 Status flags a failed or stale (two days) backup.
 
-  hearth backup run | list | check | info
+  hearth backup run | list | check | info | extract | drill | key
 
-Full reference: F</usr/share/doc/hearthd/backup.md>.
+C<hearth backup extract> and C<drill> restore into a directory, never over the
+live system. C<hearth backup key> prints root's ssh public key (made if missing)
+for a backup server to take. Full reference: F</usr/share/doc/hearthd/backup.md>.
+
+=head2 backupserver
+
+The machine the fleet's backups go to: one borg repository per node under
+C<features.backupserver.root> (default F</srv/hearth/backups>), a system account
+(C<hearth-backups>) the nodes ssh in as, and an F<authorized_keys> hearth writes
+whole from its record of the nodes (F</etc/hearth/backupserver/nodes.yml>). Each
+line is C<command="borg serve --restrict-to-repository E<lt>rootE<gt>/E<lt>nodeE<gt>",restrict>,
+so a node's key reaches its own repository and nothing else. sshd is the
+system's. Status and doctor flag free space under C<keep_free_mb>, a drifted
+F<authorized_keys>, sshd settings that would keep the nodes out, and a node that
+has not pushed for two days.
+
+  hearth backupserver status [--json]           nodes, sizes, last backup, free space
+  hearth backupserver nodes [--json]
+  hearth backupserver add <node>                the node's public key on stdin (hearth backup key there); prints the repository URL
+  hearth backupserver remove <node> [--data]    the key goes; the repository stays unless --data
+  hearth backupserver check                     borg check --repository-only on every repository
+
+Full reference: F</usr/share/doc/hearthd/backupserver.md>.
 
 =head2 webmail
 
