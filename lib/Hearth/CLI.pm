@@ -411,7 +411,8 @@ sub doctor_data ($self) {
     for my $n ($self->features->names) {
         my $row = $self->feature_row($n, $cfg);
         next unless $row->{enabled} || $row->{state} eq 'off';
-        if ($row->{problem}) { push @bad, join('; ', (map { "$n: $_->{unit} $_->{status}" } grep { $_->{status} ne 'active' && $_->{unit} !~ /^\(/ } @{ $row->{units} }), @{ $row->{warnings} }) }
+        # an enabled feature's problem is a unit that is not running; a disabled one's is a unit that is
+        if ($row->{problem}) { push @bad, join('; ', (map { "$n: $_->{unit} $_->{status}" . ($row->{enabled} ? '' : ' (the feature is off: hearth apply stops it)') } grep { ($row->{enabled} ? $_->{status} ne 'active' : $_->{status} eq 'active') && $_->{unit} !~ /^\(/ } @{ $row->{units} }), @{ $row->{warnings} }) || "$n: not as it should be" }
         else { push @ok, "$n: " . ($row->{enabled} ? 'enabled and running' : 'off and stopped') }
         push @note, @{ $row->{warnings} } unless $row->{problem};
     }
