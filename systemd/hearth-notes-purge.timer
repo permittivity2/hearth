@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth notes -- empty old trash, daily
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the notes feature.
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true

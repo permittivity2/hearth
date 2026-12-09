@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth;
 use Hearth::Util qw(spew_atomic);
 use Hearth::Identity::Password;
+use JSON::PP ();
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;   # as hearth-login.service runs it: the client address comes from nginx's X-Forwarded-For
@@ -88,6 +89,13 @@ $t->header_is('X-Hearth-Email' => 'ann@home.test')->header_is('X-Hearth-Account'
 ok $store->{touched}{$sid}, 'session touched';
 $t->get_ok('/')->status_is(302)->header_is(Location => '/account');
 $t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/No aliases yet/)->content_like(qr/Sessions <small>\(1\)/);
+$t->get_ok('/account')->element_exists_not('a[href="http://notes.home.test/"]', 'no app links: notes is not enabled');
+{
+    local $t->app->hearth->{features}{notes} = { enabled => JSON::PP::true };
+    delete $t->app->{apps};   # drop the cached list
+    $t->get_ok('/account')->status_is(200)->text_is('a[href="http://notes.home.test/"]' => 'Notes', 'the account page links to notes when it is enabled');
+    delete $t->app->{apps};   # drop the cached list
+}
 # bearer token, no cookie
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
 $t2->get_ok('/whoami' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/email' => 'ann@home.test');
@@ -277,7 +285,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $app->store($s1);
     is $app->store, $s1, 'a live handle: the same store';
     $dbh->{alive} = 0;
-    no warnings 'redefine';
+    no warnings qw(redefine once);
     my $made = 0;
     local *Hearth::DB::Client::connect = sub { $made++; DeadDbh->new };
     $app->hearth({ base_domain => 'home.test', database => {} });

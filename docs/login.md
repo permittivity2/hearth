@@ -32,6 +32,7 @@ Where `/` lands once signed in. Self-service for the account:
   `identity.aliases` that `hearth account alias` manages and that Postfix resolves live, so a new alias
   receives mail at once.
 - **Sessions** -- where you are signed in, and "sign out everywhere else".
+- **Apps** -- links to the suite's apps enabled on this node (Notes at `notes.<base_domain>`).
 
 ```
 GET  /account                  the page (sends you to /login?next=/account when signed out)

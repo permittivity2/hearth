@@ -1,0 +1,55 @@
+#!/usr/bin/perl
+# hearth-notes -- Hearth's notes app (a Mojolicious application).
+# `hearth-notes daemon` listens where features.notes.listen says
+# (default http://127.0.0.1:8082); hearth-notes.service runs it as hearth-notes.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{notes} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8082');
+}
+Mojolicious::Commands->start_app('Hearth::Notes::App');
+
+__END__
+
+=head1 NAME
+
+hearth-notes - Hearth's notes app
+
+=head1 SYNOPSIS
+
+  hearth-notes daemon [-l http://127.0.0.1:8082]
+  hearth-notes routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: one person's notes, behind the login service.
+A note is a title and a plain-text body; notes can be pinned, searched (full
+text) and moved to the trash, which is emptied after
+C<features.notes.trash_days> (30) by B<hearth-notes-purge.timer>. It is
+normally run by B<hearth-notes.service> as the user B<hearth-notes>, listening
+where C<features.notes.listen> says, and fronted by the web feature at
+C<notes.E<lt>base_domainE<gt>>, where nginx first asks the login service who
+the visitor is. Enable it with C<hearth enable notes>.
+
+Routes: C</> (the list; C<?q=> searches), C</new>, C</n/E<lt>idE<gt>> (the
+editor; a save that carries an older revision is refused, not merged),
+C</n/E<lt>idE<gt>/text> (the note as text/plain), C</trash>, C</export> (every
+note as JSON), C</healthz>, and the same under C</api/notes> as JSON for a
+cookie or C<Authorization: Bearer E<lt>session idE<gt>>.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain>,
+the C<database:> block and C<features.notes>; F</etc/hearth/secrets/db.password>
+(readable by the hearth group).
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/notes.md>
+
+=cut

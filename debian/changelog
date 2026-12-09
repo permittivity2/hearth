@@ -1,3 +1,31 @@
+hearthd (0.36.0) unstable; urgency=medium
+
+  [notes]
+  * New feature `notes`, the first of the suite's apps: one person's notes at
+    notes.<base_domain>, behind the login (a web site with auth, and the app
+    reads the session cookie itself). A note is a title and a plain-text body;
+    pinned notes sort first; full-text search over title and body; a trash
+    that hearth-notes-purge.timer empties after features.notes.trash_days
+    (30); every note as plain text, every note as one JSON export. Saves are
+    conflict-safe: a save that carries an older revision is refused and both
+    texts are shown, nothing merged, nothing lost. The same as a JSON API under
+    /api/notes for the cookie or a bearer token. Schema `notes` on the suite's
+    database (migration 001), owned by the account (ON DELETE CASCADE).
+  * `hearth notes status | url | accounts [--json] | export <email> --to <dir>
+    | purge` -- the operator's verbs never show a note's content.
+  * hearth-notes.service (user hearth-notes, group hearth, hardened like the
+    login's), hearth-notes-purge.timer, /usr/bin/hearth-notes, hearth-notes(8).
+
+  [login]
+  * The account page links to the suite's apps enabled on the node (Notes).
+
+  [modules]
+  * Hearth::Daemon: the shared half of a daemon feature (service account,
+    health, restart after an upgrade, the site, status/url) -- the login
+    module is a subclass now, notes is the second; docs/modules.md "Daemons".
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 00:46:38 -0600
+
 hearthd (0.35.1) unstable; urgency=medium
 
   [config]

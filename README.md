@@ -119,6 +119,9 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   logs dropped with nftables and shared between nodes through one list -- and drives it: role, never-block list from
   the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs
   (`docs/badips.md`).
+- **Notes:** `hearth enable notes` runs the first of the suite's apps, one person's notes at `notes.<base_domain>`
+  behind the login: pinned, searchable, a trash that empties itself, conflict-safe saves, plain-text and JSON
+  export, a JSON API; a second node on the same database serves the same notes (`docs/notes.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

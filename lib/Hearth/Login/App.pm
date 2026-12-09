@@ -6,6 +6,7 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
 use Hearth::Mailer;
+use Hearth::Util ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -57,6 +58,15 @@ has cookie_name  => 'hearth_session';
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
+# the suite's apps that are enabled here, for the account page: { name, host }
+has apps => sub ($self) {
+    my @a;
+    for my $app ([ notes => 'Notes' ]) {
+        my $f = $self->hearth->{features}{ $app->[0] };
+        push @a, { name => $app->[1], host => $app->[0] } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
+    }
+    return \@a;
+};
 # the domains an alias may live in: base_domain and the mail feature's extra domains
 has alias_domains => sub ($self) {
     my $m = $self->hearth->{features}{mail};
@@ -618,6 +628,9 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
 <form method="post" action="/logout"><button type="submit">Sign out</button></form>
 % if (Hearth::Login::App::Controller::Main::is_admin($s)) {
 <p><a href="/admin">Accounts (admin)</a></p>
+% }
+% if (@{ app->apps }) {
+<p>Apps: <% for my $a (@{ app->apps }) { %><a href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %>/"><%= $a->{name} %></a> <% } %></p>
 % }
 
 <h2>Password</h2>

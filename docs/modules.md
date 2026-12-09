@@ -99,6 +99,19 @@ A secret (API key, password) lives in its **own file** under `/etc/hearth/secret
 argument: a verb that needs one reads it from **stdin** (`hearth registrar provider add` does) and writes
 the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 
+## Daemons
+
+A feature that is a daemon of Hearth's own (the login service, notes) is a Mojolicious application
+(`Hearth::<Name>::App`, templates in its `__DATA__`) behind `/usr/bin/hearth-<name>` and
+`systemd/hearth-<name>.service` (user `hearth-<name>`, group `hearth`, hardened, no `[Install]`:
+hearth ties it to `hearth.target`). Its CLI module subclasses **`Hearth::Daemon`**, which brings the
+shared half: `prepare()` makes the group and the user and opens the database password to the group,
+`health()` reads `/healthz`, `reconcile()` restarts a daemon that still runs an older hearthd or lost
+its database, `check()` validates `listen` and turns a 503 into a problem for doctor, `http_sites()`
+brings `<name>.<base_domain>` as a reverse proxy (`site_auth` 1 puts it behind the login), and the two
+verbs every daemon has, `status` and `url`. A subclass sets `default_port` and adds its own
+(`lib/Hearth/Notes.pm` is the example: schema migrations in `prepare`/`reconcile`, three more verbs).
+
 ## Testing a module
 
 Everything injectable: `Hearth::Module->new(cli => ..., config => ..., fcfg => ...)` plus whatever your

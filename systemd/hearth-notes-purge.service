@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth notes -- drop notes that have sat in the trash long enough
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth notes purge

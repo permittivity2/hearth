@@ -17,3 +17,6 @@ systemd/systemd-networkd-wait-online.service.d/hearth-container.conf usr/lib/sys
 systemd/netplan-configure.service.d/hearth-container.conf usr/lib/systemd/system/netplan-configure.service.d
 systemd/hearth-monitor.service usr/lib/systemd/system
 systemd/hearth-monitor.timer usr/lib/systemd/system
+systemd/hearth-notes.service usr/lib/systemd/system
+systemd/hearth-notes-purge.service usr/lib/systemd/system
+systemd/hearth-notes-purge.timer usr/lib/systemd/system

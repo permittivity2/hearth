@@ -1,0 +1,23 @@
+[Unit]
+Description=Hearth notes (one person's notes behind the login)
+Documentation=man:hearth(8)
+After=network.target postgresql.service
+
+# No [Install] section: hearth ties this unit to hearth.target when the notes
+# feature is enabled (hearth enable notes) and masks it when it is not.
+[Service]
+Type=simple
+User=hearth-notes
+Group=hearth
+ExecStart=/usr/bin/hearth-notes daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_REVERSE_PROXY=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

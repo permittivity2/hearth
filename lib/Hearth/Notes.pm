@@ -1,0 +1,127 @@
+package Hearth::Notes;
+use v5.36;
+use parent 'Hearth::Daemon';
+use JSON::PP ();
+use File::Path qw(make_path);
+use Hearth::DB::Client;
+use Hearth::DB::Schema;
+use Hearth::Identity::Store;
+use Hearth::Notes::Store;
+use Hearth::Util qw(spew_atomic table);
+
+# Feature module `notes` (CLI side; the daemon is Hearth::Notes::App behind
+# /usr/bin/hearth-notes and hearth-notes.service). The daemon's half -- the
+# service account, the health check, the restart after an upgrade, the site at
+# notes.<base_domain> (behind the login: nginx asks the login service first) --
+# is Hearth::Daemon's. This adds the schema (schema/notes/*.sql, applied before
+# the daemon starts and again on every apply), the trash timer's purge, and a
+# few verbs for the operator that never show a note's content.
+#
+#   features:
+#     notes:
+#       enabled: true
+#       listen: http://127.0.0.1:8082   # where the daemon listens (loopback; nginx proxies to it)
+#       trash_days: 30                  # a note in the trash is dropped after this many days
+#       max_note_kb: 1024               # a note's body may be this big
+#
+#   hearth notes status | url
+#   hearth notes accounts [--json]       who has notes: how many, how many in the trash, the last change
+#   hearth notes export <email> --to <dir>   every note of the account as text files + notes.json
+#   hearth notes purge                   drop what has sat in the trash longer than trash_days (the timer)
+
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
+sub default_port ($self) { return 8082 }
+sub site_auth    ($self) { return 1 }
+sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
+
+sub verbs ($self) {
+    return (
+        $self->SUPER::verbs,
+        { name => 'accounts', args => '[--json]', summary => 'who has notes: how many, how many in the trash, the last change (never the content)', code => 'cmd_accounts', root => 1 },
+        { name => 'export', args => '<email> --to <dir>', summary => 'write every note of the account as text files, plus notes.json', code => 'cmd_export', root => 1 },
+        { name => 'purge', summary => 'drop the notes that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
+    );
+}
+
+sub dbh ($self) {
+    return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
+}
+sub store    ($self) { return $self->{store}    //= Hearth::Notes::Store->new(dbh => $self->dbh) }
+sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
+
+# the schema: before the daemon first starts (prepare), and again on every apply
+# (reconcile) for the migrations a newer hearthd brings
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    if ($self->dry_run) {
+        my @p = $schema->pending('notes');
+        return @p ? ('would migrate notes to ' . sprintf('%03d', $p[-1]{version})) : ();
+    }
+    $schema->ensure;
+    my @d = $schema->apply('notes');
+    return @d ? ('migrated notes to ' . sprintf('%03d', $d[-1]{version})) : ();
+}
+sub prepare ($self) {
+    my @changed = $self->SUPER::prepare;
+    my @m = eval { $self->migrate };       # no database yet: reconcile says so, after the units
+    push @changed, @m;
+    return @changed;
+}
+sub reconcile ($self) { return ($self->migrate, $self->SUPER::reconcile) }
+
+sub check ($self) {
+    my $r = $self->SUPER::check;
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(trash_days max_note_kb);
+    return $r;
+}
+
+# forget: nothing on disk; the notes are the database's
+sub data ($self) { return ({ what => 'the notes (schema notes)', db => 1 }) }
+
+sub cmd_accounts ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth notes accounts [--json]\n" if @args;
+    my @rows = $self->store->accounts;
+    if ($self->opt('json')) { $self->json([ map { { %$_, account_id => $_->{account_id} + 0, notes => $_->{notes} + 0, trash => $_->{trash} + 0, last_change => "$_->{last_change}" } } @rows ]); return 0 }
+    return $self->say('nobody has notes yet') // 0 unless @rows;
+    $self->say(table([ 'ACCOUNT', 'NOTES', 'TRASH', 'LAST CHANGE' ], map { [ $_->{email}, $_->{notes}, $_->{trash}, substr("$_->{last_change}", 0, 16) ] } @rows));
+    return 0;
+}
+
+sub cmd_export ($self, @args) {
+    my $o = $self->getopts(\@args, 'to=s');
+    my $email = shift @args;
+    die "usage: hearth notes export <email> --to <dir>\n" if !defined $email || @args || !defined $o->{to};
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    my @all = $self->store->all_of($a->{account_id});
+    my $dir = $o->{to};
+    my ($n, $t) = (0, 0);
+    unless ($self->dry_run) {
+        make_path($dir, "$dir/trash", { mode => 0700 });
+        spew_atomic("$dir/notes.json", JSON::PP->new->canonical->pretty->encode([ map { Hearth::Notes::Store::as_json($_) } @all ]), 0600);
+    }
+    for my $note (@all) {
+        my $sub = $note->{deleted_at} ? 'trash/' : '';
+        $note->{deleted_at} ? $t++ : $n++;
+        next if $self->dry_run;
+        my $slug = lc($note->{title}) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+        $slug = substr($slug, 0, 60);
+        my $body = (length $note->{title} ? "$note->{title}\n\n" : '') . $note->{body};
+        $body .= "\n" unless $body =~ /\n\z/;
+        spew_atomic("$dir/$sub$note->{note_id}" . (length $slug ? "-$slug" : '') . '.txt', $body, 0600);
+    }
+    $self->say(sprintf('%s %d note%s (%d in the trash) of %s to %s', $self->dry_run ? 'would export' : 'exported', $n + $t, $n + $t == 1 ? '' : 's', $t, $email, $dir));
+    return 0;
+}
+
+sub cmd_purge ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth notes purge\n" if @args;
+    my $days = $self->trash_days;
+    my $n = $self->dry_run ? $self->store->purgeable($days) : $self->store->purge($days);
+    $self->say(sprintf('%s %d note%s from the trash (older than %d day%s)', $self->dry_run ? 'would drop' : 'dropped', $n, $n == 1 ? '' : 's', $days, $days == 1 ? '' : 's'));
+    return 0;
+}
+
+1;

@@ -8,10 +8,11 @@ override_dh_auto_build:
 	dh_auto_build
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth debian/hearth.8
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-login debian/hearth-login.8
+	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-notes debian/hearth-notes.8
 
 override_dh_auto_clean:
 	dh_auto_clean
-	rm -f debian/hearth.8 debian/hearth-login.8
+	rm -f debian/hearth.8 debian/hearth-login.8 debian/hearth-notes.8
 
 # hearth.target's lifecycle is in postinst/postrm by hand (see there): debhelper's
 # snippets would stop the target on `apt remove`, and every enabled daemon is
