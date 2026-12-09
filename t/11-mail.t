@@ -361,9 +361,9 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
 #      (signs at once), the old key retired when its days are up or by hand
 our ($NOW, %vis) = (time, ());
 my @dns_calls;
-{ package FakeDNSMod; sub new { bless {}, shift } sub reconcile ($self) { push @dns_calls, 'reconcile'; return ('updated zone home.test') } }
+{ package FakeDNSMod; sub new { bless {}, shift } sub reconcile ($self) { push @dns_calls, 'reconcile'; return ('updated zone home.test') } sub answer_here ($self, $name, $type) { return $main::dns_probe->('here', $name, $type) } }
 sub pubkey ($zone, $sel) { my $pem = slurp("$d/dkim/$zone/$sel.public"); $pem =~ s/-----(BEGIN|END) PUBLIC KEY-----//g; $pem =~ s/\s+//g; return $pem }
-my $dns_probe = sub ($server, $name, $type) {
+our $dns_probe = sub ($server, $name, $type) {
     my ($sel, $zone) = $name =~ /^([^.]+)\._domainkey\.(.*)$/;
     return { rcode => 'NOERROR', answers => [ $vis{"$zone/$sel"} ? { name => $name, type => 'TXT', ttl => 300, data => Hearth::Mail::_txt_chunks('v=DKIM1; k=rsa; p=' . pubkey($zone, $sel)) } : () ] };
 };
@@ -421,7 +421,15 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     like $out, qr/^mail: signing with DKIM key spring now \(home\.test, other\.example\)\n  hearth2 stays published until \d{4}-\d\d-\d\d for mail still in transit, then goes \(hearth mail dkim retire drops it sooner\)\n$/, 'local dns: switched at once' or diag $out;
     is_deeply \@dns_calls, ['reconcile'], 'the dns feature re-derived its zones';
     my $m5 = mk(dns => FakeDNSMod->new); is $m5->dkim_selector, 'spring', 'spring signs'; is $m5->dkim_retiring->{selector}, 'hearth2', 'hearth2 retiring';
-    ($rc, $out) = run_verb(mk(dns => FakeDNSMod->new), 'dkim'); like $out, qr/^mail: DKIM signs with selector spring \(the dns feature here publishes the records\)/, 'status: local dns';
+    $vis{'home.test/spring'} = 1; delete $vis{"$_/hearth2"} for qw(home.test other.example);
+    ($rc, $out) = run_verb(mk(dns => FakeDNSMod->new), 'dkim'); like $out, qr/^mail: DKIM signs with selector spring \(the dns feature here publishes the records\)\n  spring\._domainkey\.home\.test\s+signing\s+key \d+ d old, served here\n  hearth2\._domainkey\.home\.test\s+retiring\s+key \d+ d old, NOT served here yet \(sudo hearth apply\)\n/, 'status: local dns asks this node\'s pdns' or diag $out;
+    { spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n    domains: [other.example]\n    dkim_selector: spring\n    dkim_next: summer\n");
+      my $w = mk(dns => FakeDNSMod->new); $w->prepare;
+      ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'activate'); like $x, qr/^mail: summer\._domainkey\.home\.test is not served here yet -- sudo hearth apply publishes it, or --force/, 'local dns: activate names this node\'s pdns';
+      $vis{"$_/summer"} = 1 for qw(home.test other.example);
+      ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'activate'); is $rc, 0, 'activate once served' or diag $x;
+      spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n    domains: [other.example]\n    dkim_selector: spring\n    dkim_retiring: { selector: hearth2, since: $NOW }\n");
+      unlink "$d/dkim/$_/summer.private", "$d/dkim/$_/summer.public" for qw(home.test other.example); }
     ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'hearth2'); like $x, qr/^mail: hearth2 is the key being retired; pick another name/, 'the retiring name is refused';
     ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'spring'); like $x, qr/^mail: spring is the selector signing now/, 'the signing name is refused';
     ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'Bad Name'); like $x, qr/^usage: hearth mail dkim rotate: the selector 'bad name' must be/, 'bad selector';

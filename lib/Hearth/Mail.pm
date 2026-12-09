@@ -835,18 +835,33 @@ sub resolver ($self) {
     my ($ns) = (eval { slurp($self->resolv_conf) } // '') =~ /^\s*nameserver\s+(\S+)/m;
     return $ns;
 }
-# 1: the resolver answers the selector's record with this key; 0: not (yet); undef: could not ask
+# Is the selector's record out there with this key? With the dns feature here, this node's own pdns
+# is asked (what it serves is what the world gets); otherwise the node's resolver. Returns
+# ($seen, $where): $seen 1 or 0, undef when nobody could be asked; $where 'here' or 'resolver'.
 sub dkim_visible ($self, $zone, $sel) {
-    my $p = $self->dkim_public_key($zone, $sel) or return undef;
-    my $server = $self->resolver or return undef;
+    my $p = $self->dkim_public_key($zone, $sel) or return (undef, undef);
     my $name = "$sel._domainkey.$zone";
-    my $r = eval { $self->{dns_probe} ? $self->{dns_probe}->($server, $name, 'TXT') : do { require Hearth::DNS::Probe; Hearth::DNS::Probe::query($server, $name, 'TXT') } } or return undef;
+    my ($r, $where);
+    if (my $dns = $self->dns_module) {
+        $r = $dns->can('answer_here') ? $dns->answer_here($name, 'TXT') : undef;
+        $where = 'here';
+    }
+    else {
+        my $server = $self->resolver or return (undef, 'resolver');
+        $r = eval { $self->{dns_probe} ? $self->{dns_probe}->($server, $name, 'TXT') : do { require Hearth::DNS::Probe; Hearth::DNS::Probe::query($server, $name, 'TXT') } };
+        $where = 'resolver';
+    }
+    return (undef, $where) unless $r;
     for my $a (@{ $r->{answers} // [] }) {
         next unless ($a->{type} // '') eq 'TXT';
         my $txt = join '', ($a->{data} // '') =~ /"([^"]*)"/g;
-        return 1 if index($txt, "p=$p") >= 0;
+        return (1, $where) if index($txt, "p=$p") >= 0;
     }
-    return 0;
+    return (0, $where);
+}
+sub _visible_text ($seen, $where) {
+    return '' unless defined $seen;
+    return $where eq 'here' ? ($seen ? ', served here' : ', NOT served here yet (sudo hearth apply)') : ($seen ? ', visible in DNS' : ', NOT visible in DNS');
 }
 sub _date ($t) { my @l = localtime $t; return sprintf '%04d-%02d-%02d', $l[5] + 1900, $l[4] + 1, $l[3] }
 sub _switch_dkim ($self, $new) {
@@ -882,8 +897,7 @@ sub cmd_dkim ($self, @args) {
             my $what = $sel eq $cur ? 'signing' : (defined $next && $sel eq $next) ? 'next, not signing yet' : 'retiring';
             my $priv = $self->dkim_dir . "/$zone/$sel.private";
             my $key  = -f $priv ? sprintf('key %d d old', int(($self->now - (stat $priv)[9]) / 86400)) : 'no key';
-            my $vis  = $self->dkim_visible($zone, $sel);
-            $self->say(sprintf('  %-40s %-22s %s%s', "$sel._domainkey.$zone", $what, $key, defined $vis ? ($vis ? ', visible in DNS' : ', NOT visible in DNS') : ''));
+            $self->say(sprintf('  %-40s %-22s %s%s', "$sel._domainkey.$zone", $what, $key, _visible_text($self->dkim_visible($zone, $sel))));
         }
     }
     $self->say("  $ret->{selector} retires on " . _date($ret->{since} + $self->dkim_retire_days * 86400) . ' (hearth mail dkim retire drops it sooner)') if $ret;
@@ -930,9 +944,10 @@ sub dkim_activate ($self, @args) {
     my $new = $self->dkim_next // die "mail: no new DKIM key is waiting (hearth mail dkim rotate makes one)\n";
     unless ($o->{force}) {
         for my $zone ($self->domains) {
-            my $v = $self->dkim_visible($zone, $new);
+            my ($v, $where) = $self->dkim_visible($zone, $new);
             next if $v;
-            die "mail: $new._domainkey.$zone is not visible in DNS yet" . (defined $v ? '' : ' (could not ask the resolver)') . " -- publish it (hearth mail dkim shows the record), give it time, or --force\n";
+            die "mail: $new._domainkey.$zone is not " . (($where // '') eq 'here' ? 'served here' : 'visible in DNS') . ' yet' . (defined $v ? '' : ' (could not ask ' . (($where // '') eq 'here' ? 'this node\'s pdns' : 'the resolver') . ')')
+              . ' -- ' . (($where // '') eq 'here' ? 'sudo hearth apply publishes it' : 'publish it (hearth mail dkim shows the record), give it time') . ", or --force\n";
         }
     }
     if ($self->dry_run) { $self->say("mail: would sign with DKIM key $new and retire " . $self->dkim_selector . ' in ' . $self->dkim_retire_days . ' days'); return 0 }

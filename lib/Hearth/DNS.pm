@@ -416,6 +416,12 @@ sub status_text ($self) {
 sub probe ($self, $server, $name, $type) {
     return $self->{probe} ? $self->{probe}->($server, $name, $type) : Hearth::DNS::Probe::query($server, $name, $type);
 }
+# what this node's pdns answers (for another feature checking its own record), or undef when it cannot be asked
+sub answer_here ($self, $name, $type) {
+    my ($addr) = $self->listen_addrs;
+    return undef unless $addr;
+    return eval { $self->probe($addr, $name, $type) };
+}
 
 # ---- verbs --------------------------------------------------------------------------------------
 

@@ -43,8 +43,8 @@ What runs:
   DNS elsewhere, `rotate` makes the key and prints the records to publish, `hearth mail dkim activate`
   switches once they are visible from this node's resolver (`--force` to skip the look), and `hearth mail
   dkim` keeps showing the retiring record until it is time to remove it there. `hearth mail dkim` shows every
-  selector per domain (signing / next / retiring, key age, visible in DNS or not); `retire` drops the old key
-  early. Several mail nodes for one domain must share the keys (`/etc/hearth/dkim`): copy them.
+  selector per domain (signing / next / retiring, key age, and whether the record is served by this node's pdns
+  or visible from its resolver); `retire` drops the old key early. Several mail nodes for one domain must share the keys (`/etc/hearth/dkim`): copy them.
 - **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
   (`v=spf1 mx -all`), the DKIM public key at `<selector>._domainkey` and a DMARC record (`p=` from
   `dmarc_policy`, reports to `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the
