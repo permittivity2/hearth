@@ -74,6 +74,9 @@ require Hearth::CLI;
         defined $_->{deleted_at} ? $r->{trash}++ : $r->{notes}++; $r->{nb}{ $_->{notebook} }++ if defined $_->{notebook} && !defined $_->{deleted_at}; $r->{last_change} = $_->{updated_at} if $_->{updated_at} gt $r->{last_change} }
         return map { $by{$_}{notebooks} = keys %{ delete $by{$_}{nb} }; $by{$_} } sort keys %by }
     sub all_of ($self, $acct) { return map { _row($_) } sort { $a->{note_id} <=> $b->{note_id} } grep { $_->{account_id} == $acct } values %{ $self->{notes} } }
+    sub create_at ($self, $acct, %f) { my $n = $self->create($acct, %f); my $r = $self->{notes}{ $n->{note_id} };
+        $r->{created_at} = $f{created_at} if defined $f{created_at}; $r->{updated_at} = $f{updated_at} // $f{created_at} // $r->{updated_at}; return _row($r) }
+    sub find_same ($self, $acct, $title, $body) { my ($n) = sort { $a->{note_id} <=> $b->{note_id} } grep { $_->{account_id} == $acct && $_->{title} eq ($title // '') && $_->{body} eq ($body // '') } values %{ $self->{notes} }; return $n ? $n->{note_id} : undef }
 }
 
 my $ids = FakeIdentity->new;
@@ -401,6 +404,34 @@ $m->{cli}{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'purge'); is $out,
 ok $notes->{notes}{$id}, 'still there';
 ($rc, $out, $x) = run_verb(mod(fcfg => { trash_days => 14 }), 'purge'); is $out, "dropped 1 note from the trash (older than 14 days)\n", 'purged';
 ok !$notes->{notes}{$id}, 'gone';
+# import: notes from another system, one JSON object per line on stdin; stamps kept, the same note not twice, faults reported
+our $jsonl = join '', map { "$_\n" } (
+    '{"title":"Shopping list","body":"milk\nbutter\n"}',
+    '{"title":"Old plan","body":"from 2024\r\nline two","notebook":"Archive","pinned":true,"created_at":"2024-05-06T07:08:09Z","updated_at":"2024-06-01T00:00:00Z"}',
+    '{"body":"No title here\nsecond line"}',
+    '', '{"title":"  ","body":" \n"}', 'not json', '{"title":"x","body":"y","created_at":"yesterday"}', '{"title":["a"],"body":"y"}', '{"title":"x","body":"y","pinned":"maybe"}',
+    '{"title":"Dated","body":"d","created_at":"2025-01-02 03:04:05+00","pinned":false,"notebook":null}',
+);
+my $before = scalar keys %{ $notes->{notes} };
+sub import_notes (@argv) { my $e = ''; open my $in, '<', \$jsonl; open my $eh, '>', \$e; local *STDIN = $in; local $cli->{err} = $eh; my @r = run_verb($m, 'import', @argv); close $eh; return (@r, $e) }
+my $err;
+$m->{cli}{opt}{'dry-run'} = 1; ($rc, $out, $x, $err) = import_notes('ann@home.test'); delete $m->{cli}{opt}{'dry-run'};
+is $rc, 1, 'dry run: exit 1, lines with faults' or diag $x;
+is $out, "line 1: exists (#1), left as it is\nline 2: would create (in a notebook, pinned, dated 2024-05-06 07:08)\nline 3: would create (dated now)\nline 10: would create (dated 2025-01-02 03:04)\nwould create 3 notes for ann\@home.test, 1 existed, 5 lines skipped\n", 'dry run: what would happen, no content' or diag $out;
+is $err, "line 5: the note is empty (no title, no body)\nline 6: not a JSON object\nline 7: created_at must be a date and time like 2025-01-02T03:04:05Z\nline 8: title must be a string\nline 9: pinned must be true or false\n", 'the faults, by line';
+is scalar keys %{ $notes->{notes} }, $before, 'nothing written';
+($rc, $out, $x, $err) = import_notes('ann@home.test'); is $rc, 1 or diag $x;
+like $out, qr/^line 1: exists \(#1\), left as it is\nline 2: created #(\d+) \(in a notebook, pinned, dated 2024-05-06 07:08\)\nline 3: created #\d+ \(dated now\)\nline 10: created #\d+ \(dated 2025-01-02 03:04\)\ncreated 3 notes for ann\@home\.test, 1 existed, 5 lines skipped\n$/, 'created' or diag $out;
+my ($old) = grep { $_->{title} eq 'Old plan' } values %{ $notes->{notes} };
+is_deeply [ @$old{qw(account_id body notebook pinned created_at updated_at)} ], [ 1, "from 2024\nline two", 'Archive', 1, '2024-05-06T07:08:09Z', '2024-06-01T00:00:00Z' ], 'the stamps and the rest kept, CRLF normalised';
+my ($untitled) = grep { $_->{body} eq "No title here\nsecond line" } values %{ $notes->{notes} }; is $untitled->{title}, '', 'no title: none stored (the first line stands in on the page)'; like $untitled->{created_at}, qr/^2026-12-09/, 'dated now';
+my ($dated) = grep { $_->{title} eq 'Dated' } values %{ $notes->{notes} }; is $dated->{updated_at}, '2025-01-02 03:04:05+00', 'no updated_at: the created_at'; is $dated->{pinned}, 0; is $dated->{notebook}, undef;
+($rc, $out, $x, $err) = import_notes('ann@home.test'); like $out, qr/created 0 notes for ann\@home\.test, 4 existed, 5 lines skipped\n$/, 'a second run adds nothing'; is scalar keys %{ $notes->{notes} }, $before + 3;
+($rc, $out, $x, $err) = import_notes('nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
+($rc, $out, $x, $err) = import_notes(); like $x, qr/^usage: hearth notes import <email>/, 'usage';
+{ local $jsonl = '{"title":"big","body":"' . ('x' x 2000) . '"}' . "\n"; ($rc, $out, $x, $err) = import_notes('ann@home.test'); }
+like $out, qr/^line 1: created/, 'a 2 KB body fits the default';
+{ my $small = mod(fcfg => { max_note_kb => 1 }); $small->{store} = $notes; local $jsonl = '{"title":"big2","body":"' . ('x' x 2000) . '"}' . "\n"; my $e = ''; open my $in, '<', \$jsonl; open my $eh, '>', \$e; local *STDIN = $in; local $cli->{err} = $eh; ($rc, $out, $x) = run_verb($small, 'import', 'ann@home.test'); like $e, qr/body is too big \(1 KB at most: features\.notes\.max_note_kb\)/, 'max_note_kb holds for the import' }
 # the app re-makes both stores when the database handle is dead
 {
     package DeadDbh; sub new { bless { alive => 1 }, shift } sub ping ($self) { $self->{alive} }
