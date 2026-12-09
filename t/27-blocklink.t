@@ -90,7 +90,7 @@ ok !Hearth::Mail::BlockLink::is_protected('multipart/alternative; boundary=x'), 
 ok !Hearth::Mail::BlockLink::is_protected(undef), 'no content type is not';
 
 SKIP: {
-    skip 'Email::MIME is not installed (apt install libemail-mime-perl)', 17 unless eval { require Email::MIME; 1 };
+    skip 'Email::MIME is not installed (apt install libemail-mime-perl)', 18 unless eval { require Email::MIME; 1 };
     my $inj = \&Hearth::Mail::BlockLink::inject_footer;
     # plain text, CRLF as Postfix hands it over
     my $out = $inj->("Content-Type: text/plain; charset=utf-8\r\n", "Hello there,\r\n\r\nthe body.\r\n", $LINK);
@@ -104,12 +104,13 @@ SKIP: {
     my $body = "--bb\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhello caf=C3=A9\r\nline two\r\n--bb\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>hi</p></body></html>\r\n--bb--\r\n";
     $out = $inj->($hdr, $body, $LINK);
     ok defined $out, 'multipart/alternative touched';
-    like $out, qr/\r\n--bb\r\nContent-Type: text\/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhello caf=C3=A9\r\nline two\r\n\r\n--=20\r\nThis message was sent to one of your addresses\. To block that address:\r\n/, 'the text part: footer re-encoded as quoted-printable, boundary kept' or diag $out;
+    like $out, qr/^--bb\r\nContent-Type: text\/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhello caf=C3=A9\r\nline two\r\n\r\n--=20\r\nThis message was sent to one of your addresses\. To block that address:\r\n/, 'the text part: footer re-encoded as quoted-printable, boundary kept' or diag $out;
     { require MIME::QuotedPrint; my ($qp) = $out =~ /quoted-printable\r\n\r\n(.*?)\r\n--bb\r\n/s; like MIME::QuotedPrint::decode_qp($qp =~ s/\r\n/\n/gr), qr/\n\Q$LINK\E\n$/, 'the link survives the soft line breaks' }
     like $out, qr{<p>hi</p><div style="[^"]+">This message was sent to one of your addresses\. <a href="\Q$LINK\E">To block that address</a></div></body></html>}, 'the html part: footer before </body>' or diag $out;
     unlike $out, qr/=0D/, 'no CR encoded into the quoted-printable part';
     like $out, qr/--bb--\r\n$/, 'closing boundary last';
     unlike $out, qr/^MIME-Version/m, 'the top headers are not in the body';
+    unlike $out, qr/\A\r\n/, 'and no blank line opens it';
     # html without </body>, base64-encoded
     require MIME::Base64;
     $out = $inj->("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n", MIME::Base64::encode_base64("<p>no body tag</p>\r\n", "\r\n"), $LINK);
@@ -299,9 +300,10 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     like join("\n", map { "@$_" } @cmds), qr/useradd --system --gid hearth --home-dir \/nonexistent --no-create-home --shell \/usr\/sbin\/nologin --comment Hearth mail block-link milter hearth-mail/, 'useradd as the daemons do' unless getpwnam('hearth-mail');
     is((stat "$d/secrets")[2] & 07777, 0750, 'secrets dir opened to the group') if getgrnam('hearth');
     is_deeply [ grep { /the mail schema/ } map { $_->{what} } mail()->data ], [ 'the mail schema (quotas, block links) and the mail role' ], 'data names the links';
-    # the alias query Postfix runs: an account's own address and a paused alias map to themselves
-    like Hearth::Mail::alias_query(), qr/CASE WHEN l\.enabled THEN coalesce\(l\.forward_to, a\.email\) ELSE l\.address END/, 'a paused alias maps to itself (no mailbox: 550, even with a catch-all)';
+    # what Postfix asks: an account's own address maps to itself (the catch-all does not take it), a paused alias is refused at RCPT
     like Hearth::Mail::alias_query(), qr/UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'/, 'an account address maps to itself (the catch-all does not take it)';
+    like Hearth::Mail::blocked_query(), qr/^SELECT 'REJECT 5\.1\.1 This address is not accepting mail' FROM identity\.aliases WHERE lower\(address\) = lower\('%s'\) AND NOT enabled$/, 'a paused alias: REJECT from check_recipient_access, catch-all or not';
+    like mail()->postfix_settings->{smtpd_recipient_restrictions}, qr{^check_recipient_access proxy:pgsql:\Q$d\E/postfix/hearth-blocked\.cf, permit_mynetworks}, 'checked before the permits';
 }
 
 # ---- the login service's page

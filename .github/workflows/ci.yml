@@ -11,7 +11,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl
       - name: Syntax
         run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
       - name: Tests
@@ -175,6 +175,29 @@ jobs:
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt mailbox@example.com -T /tmp/gtube.eml; then echo "GTUBE was accepted"; exit 1; fi
           sudo hearth mail test mailbox@example.com
           hearth status
+          # block link: a click-to-block link into inbound mail to an alias (a milter after rspamd's); the header and the footer
+          # in both parts of the delivered message, GET without a session only redirects, the signed-in owner blocks, a
+          # second mail to the paused alias is refused at RCPT
+          printf "features:\n  mail:\n    enabled: true\n    block_link: both\n" | sudo tee /etc/hearth/config.d/mail.yml >/dev/null
+          sudo hearth apply
+          systemctl is-active hearth-mail-blocklink.service hearth-mail-blocklink-purge.timer
+          sudo postconf -h smtpd_milters | grep "inet:127.0.0.1:11332 inet:127.0.0.1:8893$" >/dev/null     # last, after rspamd's
+          sudo hearth mail status | grep "block link:     both (milter on 127.0.0.1:8893 answering)" >/dev/null
+          sudo hearth account alias add bl-shop@example.com mailbox@example.com
+          printf 'From: t@example.invalid\nTo: bl-shop@example.com\nSubject: block link\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary="b"\n\n--b\nContent-Type: text/plain\n\nhello\n--b\nContent-Type: text/html\n\n<html><body><p>hello</p></body></html>\n--b--\n' > /tmp/bl.eml
+          curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt bl-shop@example.com -T /tmp/bl.eml
+          msg=""; for i in $(seq 1 20); do msg=$(sudo sh -c 'grep -l "^Subject: block link" /var/mail/vhosts/example.com/mailbox/new/*' 2>/dev/null | head -1); test -n "$msg" && break; sleep 1; done; test -n "$msg"
+          sudo grep -c "^List-Unsubscribe: <https://login.example.com/block/" "$msg" | grep -x 1 >/dev/null
+          sudo grep -c "To block that address" "$msg" | grep -x 2 >/dev/null                                 # the text part and the html part
+          token=$(sudo grep -o "block/[0-9a-f]*" "$msg" | head -1 | cut -d/ -f2)
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 "https://login.example.com/block/$token" | grep "^302 https://login.example.com/login?next=" >/dev/null
+          curl -fsS -c /tmp/jar3 -o /dev/null --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=mailbox@example.com&password=ci-password" https://login.example.com/login
+          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 "https://login.example.com/block/$token" | grep 'name="address" value="bl-shop@example.com"' >/dev/null
+          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 -H "Origin: https://login.example.com" --data "address=bl-shop@example.com" "https://login.example.com/block/$token" | grep "<h1>Blocked</h1>" >/dev/null
+          sudo hearth account alias list | grep "bl-shop@example.com" | grep paused >/dev/null
+          if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt bl-shop@example.com -T /tmp/bl.eml; then echo "mail to a paused alias was accepted"; exit 1; fi
+          sudo hearth mail blocklink purge
+          sudo hearth doctor
           # the apps: notes, calendar (radicale), drive (nginx webdav) and search, all behind the login; ann's jar is still good
           sudo hearth enable notes calendar drive search
           hearth status | grep -E "^(notes|calendar|drive|search) " | grep -c "enabled" | grep 4 >/dev/null

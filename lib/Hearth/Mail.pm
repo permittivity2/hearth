@@ -246,14 +246,17 @@ sub pgsql_cf ($self, $pw, $query) {
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
 # An alias delivers to its account's address, or forwards outside. Postfix looks the full address up
-# first and the domain's catch-all (@domain) only when that finds nothing, so two more answers for the
-# full address keep a catch-all from swallowing what it must not: an account's own address maps to
-# itself (else the catch-all would take its mail), and a PAUSED alias maps to itself too -- no mailbox
-# has that address, so Postfix answers 550 instead of letting the catch-all deliver it after all.
+# first and the domain's catch-all (@domain) only when that finds nothing, so an account's own address
+# maps to itself here: without that row a catch-all would take the account's mail.
 sub alias_query {
-    "SELECT CASE WHEN l.enabled THEN coalesce(l.forward_to, a.email) ELSE l.address END FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND a.status = 'active'"
+    "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'"
   . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
 }
+# A paused alias is refused at RCPT time, whatever else would take the address: a check_recipient_access
+# map in front of the permits. (An alias absent from the alias map is merely unknown -- 550 by itself, but
+# with a catch-all at the domain the catch-all would deliver it; and an alias that maps to itself is a
+# listed recipient Postfix accepts and bounces afterwards: backscatter.)
+sub blocked_query { "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled" }
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
@@ -464,7 +467,7 @@ sub postfix_settings ($self) {
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
         smtpd_client_auth_rate_limit => '30',        # AUTH attempts per client per minute (anvil; mynetworks exempt): brute force gets slow
         smtpd_relay_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
-        smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
+        smtpd_recipient_restrictions => 'check_recipient_access proxy:pgsql:' . $self->postfix_dir . '/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
     # milters: opendkim signs (inbound and locally submitted mail); other features
@@ -617,6 +620,8 @@ sub prepare ($self) {
     if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
     my $acf = $self->postfix_dir . '/hearth-alias.cf';
     if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, alias_query()), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
+    my $bcf = $self->postfix_dir . '/hearth-blocked.cf';
+    if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, blocked_query()), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
     my $set = $self->postfix_settings;
     my @diff;
     for my $k (sort keys %$set) {
@@ -740,7 +745,7 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
 sub forget ($self) {
     my @changed;
     my $dkim = $self->dkim_dir;
-    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf',
+    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf', $self->postfix_dir . '/hearth-blocked.cf',
                $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
                (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file) {
         next unless -e $f;

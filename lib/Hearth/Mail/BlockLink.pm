@@ -144,6 +144,7 @@ sub inject_footer ($headers, $body, $link) {
     return undef unless $touched;
     my $out = $msg->as_string;
     $out =~ s/\A.*?\r?\n\r?\n//s;          # the message keeps its own top headers
+    $out =~ s/\A(?:\r?\n)+// unless $body =~ /\A\r?\n/;   # Email::MIME opens a rebuilt multipart with a blank line the original did not have
     $out =~ s/\r?\n/\r\n/g;
     return $out;
 }
