@@ -73,9 +73,8 @@ max_content_length = 100000000
 timeout = 30
 
 [auth]
-# nginx checks the visitor with the login service and passes the account in X-Remote-User
+# nginx checks the visitor with the login service and passes the account in X-Remote-User (lowercased by the login)
 type = http_x_remote_user
-lc_username = True
 
 [rights]
 type = owner_only
@@ -126,7 +125,10 @@ sub reconcile ($self) {
         $self->_run('systemctl', '--no-ask-password', 'restart', '--', $self->unit) unless $self->dry_run;
         push @changed, 'restarted radicale (its config changed)';
     }
-    $self->wait_up unless $self->dry_run;
+    unless ($self->dry_run) {
+        my $h = $self->wait_up;
+        die 'radicale is not answering on ' . $self->host_port . " ($h->{error}; journalctl -u radicale)\n" unless $h->{up};
+    }
     return @changed;
 }
 

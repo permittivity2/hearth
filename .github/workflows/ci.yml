@@ -178,7 +178,8 @@ jobs:
           # the apps: notes, calendar (radicale), drive (nginx webdav) and search, all behind the login; ann's jar is still good
           sudo hearth enable notes calendar drive search
           hearth status | grep -E "^(notes|calendar|drive|search) " | grep -c "enabled" | grep 4 >/dev/null
-          sudo hearth notes status; sudo hearth calendar status; sudo hearth drive status; sudo hearth search status
+          sudo hearth notes status; sudo hearth drive status; sudo hearth search status
+          sudo hearth calendar status || { sudo journalctl -u radicale --no-pager -n 40; exit 1; }
           sudo hearth account check-schema | grep "notes.notes (CASCADE)" >/dev/null
           curl -fsS -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" http://127.0.0.1/ | grep 302 >/dev/null                      # a stranger is sent to sign in
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "No notes yet" >/dev/null

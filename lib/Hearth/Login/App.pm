@@ -528,7 +528,7 @@ sub auth ($c) {
     $h->header('X-Hearth-Account' => $s->{account_id});
     $h->header('X-Hearth-Email' => $s->{email});
     $h->header('X-Hearth-Roles' => $s->{roles} // '');
-    $h->header('X-Remote-User' => $s->{email});
+    $h->header('X-Remote-User' => lc $s->{email});      # one spelling for the stock apps behind it (Radicale's folder is named by it)
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
                          roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : 'session') });
 }

@@ -36,7 +36,7 @@ is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/collections"], 'the collections are backed up';
 is_deeply [ $m->data ], [ { what => 'the calendars and address books', path => "$d/collections" } ], 'forget keeps them unless --data';
 like $m->render_config, qr/^\[server\]\nhosts = 127\.0\.0\.1:5232\n/m, 'config: listen';
-like $m->render_config, qr/\[auth\]\n.*\ntype = http_x_remote_user\nlc_username = True\n/, 'config: the account comes from nginx';
+like $m->render_config, qr/\[auth\]\n.*\ntype = http_x_remote_user\n\n/, 'config: the account comes from nginx (no lc_username: Radicale 3.1 does not know it)';
 like $m->render_config, qr/\[rights\]\ntype = owner_only/, 'config: owner only'; like $m->render_config, qr/filesystem_folder = \Q$d\E\/collections/, 'config: storage';
 like cal(fcfg => { listen => 'http://127.0.0.1:6000' })->render_config, qr/hosts = 127\.0\.0\.1:6000/, 'listen from config';
 
@@ -46,8 +46,10 @@ my @ch = $m->prepare;
 like "@ch", qr/wrote \Q$d\E\/radicale\.conf/, 'config written'; ok -f "$d/radicale.conf", 'on disk'; is slurp("$d/radicale.conf"), $m->render_config, 'as rendered';
 ok !$m->{restart}, 'not running: no restart needed';
 is_deeply [ $m->prepare ], [], 'second prepare: nothing to do (no radicale user here, so no chown)' unless getpwnam('radicale');
+eval { $m->reconcile }; like $@, qr/^radicale is not answering on 127\.0\.0\.1:5232 \(HTTP 599 .*journalctl -u radicale\)/, 'a Radicale that never answers fails the apply';
+$health = { success => 1, status => 200, reason => 'OK', content => '<html>' };
 is_deeply [ $m->reconcile ], [], 'nothing to restart';
-$active = 1;
+$active = 1; $health = { success => 1, status => 200, reason => 'OK', content => '<html>' };
 my $m2 = cal(fcfg => { listen => 'http://127.0.0.1:6000' });
 like join(' ', $m2->prepare), qr/updated \Q$d\E\/radicale\.conf/, 'a changed listen rewrites the config';
 ok $m2->{restart}, 'running on the old config: restart flagged';
@@ -61,9 +63,11 @@ is_deeply [ $m2->reconcile ], [], 'and only once';
     my $m3 = cal(fcfg => { listen => 'http://127.0.0.1:7000' });
     like join(' ', $m3->prepare), qr/updated/, 'dry run reports'; like slurp("$d/radicale.conf"), qr/hosts = 127\.0\.0\.1:6000/, 'but does not write';
     @cmds = (); like join(' ', $m3->reconcile), qr/restarted radicale/, 'dry run reports the restart'; unlike "@cmds", qr/restart/, 'and does not run it';
+    $health = undef;
 }
 
 # health and check
+$health = undef;
 is $m->status_text, 'not answering', 'down';
 $active = 1;
 like join("\n", @{ $m->check->{problems} }), qr/radicale\.service is running but Radicale does not answer: HTTP 599/, 'running but silent is a problem';

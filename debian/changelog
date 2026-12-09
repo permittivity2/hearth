@@ -1,3 +1,15 @@
+hearthd (0.40.3) unstable; urgency=medium
+
+  [calendar]
+  * Radicale 3.1 (Ubuntu 24.04) does not know the lc_username option the
+    config set, so it refused to start there (CI caught it on a fresh box).
+    The option is gone: the login service lowercases X-Remote-User instead,
+    so an account's folder has one spelling either way. Certified 3.1 and 3.6.
+  * A Radicale that never answers after `hearth enable calendar` fails the
+    apply with the journalctl hint, like Hearth's own daemons do.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 02:12:41 -0600
+
 hearthd (0.40.2) unstable; urgency=medium
 
   Fixes from a review of the new apps.

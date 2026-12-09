@@ -11,7 +11,7 @@ reaches Radicale -- the site is `auth: basic` (`docs/web.md`): the session cooki
 **email + password the HTTP way** (Basic authentication), which is what a phone sends. The login
 service checks the password against the account (`/auth`; the sign-in throttle applies, a checked
 password is remembered for 10 minutes, a disabled account is refused at once) and nginx hands Radicale
-the account in `X-Remote-User`. Radicale never sees a password and has no users of its own.
+the account in `X-Remote-User` (lowercased, so the folder's name is one spelling). Radicale never sees a password and has no users of its own.
 
 ## Setting up a phone or a program
 
@@ -59,7 +59,7 @@ removes hearth's): Radicale on `listen`, `auth type = http_x_remote_user`, `righ
 Radicale on the next `hearth apply`. The directories `/var/lib/radicale/collections` and
 `/var/cache/radicale` are made Radicale's own (the package leaves them root's, and the unit's
 `ProtectSystem=strict` only lets it write there). The nginx site adds the two well-known redirects and a
-50 MB body limit (address books with photos). Certified: Radicale 3.6 (`features/calendar.yml`).
+50 MB body limit (address books with photos). Certified: Radicale 3.1 (Ubuntu 24.04) and 3.6 (26.04) (`features/calendar.yml`).
 
 ## Not yet
 
