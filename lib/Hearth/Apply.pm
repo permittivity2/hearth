@@ -150,17 +150,35 @@ sub _feature ($self, $name, $cfg, $r) {
         $self->_reconcile_module($name, $m, $r) if $self->{reconcile} && @{ $r->{errors} } == $errs;
     }
     elsif ($configured || $managed) {
-        $self->_ensure_off($name, $units, $mask, $r);
+        my $claimed = $self->_claimed_units($cfg);
+        $self->_ensure_off($name, [ grep { !$claimed->{$_} } @$units ], [ grep { !$claimed->{$_} } @$mask ], $r);
         $self->{state}->manage($name) if $configured;
         $self->_disabled_module($name, $m, $r) if $self->{reconcile};
     }
     else {
-        for my $u (@$units) {
+        my $claimed = $self->_claimed_units($cfg);
+        for my $u (grep { !$claimed->{$_} } @$units) {
             push @{ $r->{warnings} }, "$name: $u is running but the feature is not enabled in hearth"
                 . " (not touched; `hearth enable $name` adopts it, `hearth disable $name` asserts it off)"
                 if $self->{systemd}->is_active($u);
         }
     }
+}
+
+# units an enabled feature runs: two features may share one (web and edge both run nginx), and
+# the one that is off must neither stop it nor complain that it runs
+sub _claimed_units ($self, $cfg) {
+    return $self->{claimed} //= do {
+        my %c;
+        for my $n ($self->{features}->names) {
+            my $fcfg = $cfg->{features}{$n};
+            next unless $fcfg && bool($fcfg->{enabled});
+            my $m = eval { $self->{features}->get($n) } or next;
+            my ($units) = eval { $self->{features}->units_for($n, $fcfg, $self->_module($n, $m)) };
+            $c{$_} = $n for @{ $units // [] };
+        }
+        \%c;
+    };
 }
 
 # Before a feature's units start, its module may prepare the ground (a service

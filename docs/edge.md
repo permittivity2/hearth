@@ -29,6 +29,8 @@ features:
     enabled: true
     nodes: [198.51.100.11, 198.51.100.12]  # default: fleet.nodes
     discover: true                         # ask them at every apply (default); false = config only
+    listen: [203.0.113.2]                  # the addresses to answer on (default: every global IPv4 of the machine;
+                                           # never the wildcard: systemd-resolved and a local MTA sit on the loopback)
     routes:
       sites:
         drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here

@@ -24,6 +24,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_hostname v
 #       enabled: true
 #       nodes: [198.51.100.11, 198.51.100.12]     # the nodes to ask (default: fleet.nodes)
 #       discover: true                      # ask them at every apply (default true)
+#       listen: [203.0.113.2]               # the addresses to answer on (default: every global IPv4 here)
 #       routes:                             # by hand, on top of what the nodes said
 #         sites:
 #           drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here
@@ -46,7 +47,24 @@ sub http_file   ($self) { return $self->nginx_dir . '/conf.d/hearth-edge.conf' }
 sub runner     ($self) { return $self->{runner} // \&run_cmd }
 sub log_dir    ($self) { return $self->{log_dir} // '/var/log/nginx' }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir node_ips) }
+
+# where to listen: features.edge.listen, else every global IPv4 address of this machine -- never the
+# wildcard, which would collide with systemd-resolved's stub on 127.0.0.53:53 and a local MTA on 127.0.0.1:25
+sub node_ips ($self) {
+    return @{ $self->{node_ips} } if $self->{node_ips};
+    my ($rc, $out) = $self->runner->('ip', '-4', '-o', 'addr', 'show', 'scope', 'global');
+    return () if $rc != 0;
+    return map { m{inet (\d+\.\d+\.\d+\.\d+)/} ? $1 : () } split /\n/, $out;
+}
+sub listen_addrs ($self) {
+    my @l = _list($self->fcfg->{listen});
+    return @l ? @l : $self->node_ips;
+}
+sub _listen ($self, $port, $udp = 0) {
+    my $u = $udp ? ' udp' : '';
+    return join '', map { "        listen $_:$port$u;\n" } $self->listen_addrs;
+}
 
 sub verbs ($self) {
     return (
@@ -86,6 +104,9 @@ sub check ($self) {
         push @problems, "routes: unknown key '$_'" for grep { !/^(sites|mail|dns)$/ } sort keys %$r;
     }
     push @problems, "edge.nodes: '$_' is not an address or host" for grep { !valid_hostname($_ =~ s/^[^@]+@//r) } _list($self->fcfg->{nodes});
+    push @problems, "listen address '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } _list($self->fcfg->{listen});
+    push @problems, "listen: the loopback ($_) is systemd-resolved's and a local MTA's" for grep { /^127\./ } $self->listen_addrs;
+    push @problems, 'no address to listen on: set features.edge.listen' unless $self->listen_addrs;
     push @problems, 'the web feature is enabled on this machine too: both want :443 (an edge is its own machine)'
         if $self->config->is_enabled('web');
     my $routes = $self->routes;
@@ -220,21 +241,21 @@ sub render_stream ($self, $r = undef) {
         $t .= "    map \$ssl_preread_server_name \$hearth_edge_tls {\n        hostnames;\n        default 127.0.0.1:1;\n";
         my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
         $t .= sprintf("        %-*s %s:%d;\n", $w, $_, $r->{sites}{$_}, _tls_port($r, $r->{sites}{$_})) for sort keys %{ $r->{sites} };
-        $t .= "    }\n    server {\n        listen 443;\n        listen [::]:443;\n        ssl_preread on;\n        proxy_pass \$hearth_edge_tls;\n"
+        $t .= "    }\n    server {\n" . $self->_listen(443) . "        ssl_preread on;\n        proxy_pass \$hearth_edge_tls;\n"
             . ($r->{proxy_protocol} ? "        proxy_protocol on;    # the client's address rides in front of the bytes; the nodes listen for it on their edge port\n" : '') . "    }\n";
     }
     if (@{ $r->{mail} }) {
         $t .= "\n    # mail: " . join(', ', @{ $r->{mail} }) . (@{ $r->{mail} } > 1 ? ' (the first that answers)' : '') . "\n";
         for my $p (@MAIL_PORTS) {
             $t .= "    upstream hearth_edge_mail_$p {\n" . join('', map { "        server $_:$p" . ($_ eq $r->{mail}[0] ? '' : ' backup') . ";\n" } @{ $r->{mail} }) . "    }\n";
-            $t .= "    server {\n        listen $p;\n        listen [::]:$p;\n        proxy_pass hearth_edge_mail_$p;\n        proxy_timeout 10m;\n    }\n";
+            $t .= "    server {\n" . $self->_listen($p) . "        proxy_pass hearth_edge_mail_$p;\n        proxy_timeout 10m;\n    }\n";
         }
     }
     if (@{ $r->{dns} }) {
         $t .= "\n    # dns: " . join(', ', @{ $r->{dns} }) . "\n";
         $t .= "    upstream hearth_edge_dns {\n" . join('', map { "        server $_:53;\n" } @{ $r->{dns} }) . "    }\n";
-        $t .= "    server {\n        listen 53;\n        listen [::]:53;\n        proxy_pass hearth_edge_dns;\n        proxy_timeout 10s;\n    }\n";
-        $t .= "    server {\n        listen 53 udp;\n        listen [::]:53 udp;\n        proxy_pass hearth_edge_dns;\n        proxy_responses 1;\n        proxy_timeout 5s;\n    }\n";
+        $t .= "    server {\n" . $self->_listen(53) . "        proxy_pass hearth_edge_dns;\n        proxy_timeout 10s;\n    }\n";
+        $t .= "    server {\n" . $self->_listen(53, 1) . "        proxy_pass hearth_edge_dns;\n        proxy_responses 1;\n        proxy_timeout 5s;\n    }\n";
     }
     $t .= "}\n";
     return $t;
@@ -250,9 +271,7 @@ sub render_http ($self, $r = undef) {
     my $log = $self->log_dir;
     $t .= <<"EOT";
 server {
-    listen 80 default_server;
-    listen [::]:80 default_server;
-    server_name _;
+${\ join('', map { "    listen $_:80 default_server;\n" } $self->listen_addrs) }    server_name _;
     access_log $log/hearth-edge-http.log;
     location / {
         if (\$hearth_edge_http = "") { return 444; }

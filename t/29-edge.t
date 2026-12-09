@@ -58,7 +58,7 @@ sub edge (%o) {
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
     return Hearth::Edge->new(cli => cli($cfg), name => 'edge', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner,
                              nginx_dir => "$d/nginx", state_file => "$d/state/routes.json", fleet => FakeFleet->new, log_dir => "$d/log",
-                             connect => sub ($hp) { $up{$hp} // 1 }, %o);
+                             connect => sub ($hp) { $up{$hp} // 1 }, node_ips => ['203.0.113.2', '10.0.0.2'], %o);
 }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 
@@ -75,7 +75,12 @@ my $s = $e->render_stream;
 like $s, qr/^# Managed by hearth \(edge feature\)/, 'stream header';
 like $s, qr/^stream \{\n.*\n\}\n\z/ms, 'a stream block';
 unlike $s, qr/listen/, 'no listeners without routes';
-like $e->render_http, qr/listen 80 default_server;.*if \(\$hearth_edge_http = ""\) \{ return 444; \}/s, ':80 answers nothing for unknown hosts';
+like $e->render_http, qr/listen 203\.0\.113\.2:80 default_server;\n\s+listen 10\.0\.0\.2:80 default_server;.*if \(\$hearth_edge_http = ""\) \{ return 444; \}/s, ':80 on every global address, answers nothing for unknown hosts';
+is_deeply [ $e->listen_addrs ], ['203.0.113.2', '10.0.0.2'], 'listens on the global addresses by default';
+is_deeply [ edge(fcfg => { listen => ['203.0.113.2'] })->listen_addrs ], ['203.0.113.2'], 'or on what the config says';
+like "@{ edge(fcfg => { listen => ['127.0.0.1'] })->check->{problems} }", qr/listen: the loopback \(127\.0\.0\.1\) is systemd-resolved's/, 'never the loopback';
+like "@{ edge(fcfg => { listen => ['x'] })->check->{problems} }", qr/listen address 'x' is not an IPv4 address/, 'listen checked';
+like "@{ edge(node_ips => [])->check->{problems} }", qr/no address to listen on/, 'no address at all';
 
 # ---- the nodes answer
 %answers = ('10.50.2.11' => node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1),
@@ -97,11 +102,11 @@ ok !$r->{proxy_protocol}, 'so no PROXY protocol';
 $s = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
 like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+10\.50\.2\.12:443;\n/, 'SNI map';
 like $s, qr/login\.home\.test\s+10\.50\.2\.11:443;/, 'another site';
-like $s, qr/listen 443;\n\s+listen \[::\]:443;\n\s+ssl_preread on;\n\s+proxy_pass \$hearth_edge_tls;/, '443 listener passes by name';
+like $s, qr/listen 203\.0\.113\.2:443;\n\s+listen 10\.0\.0\.2:443;\n\s+ssl_preread on;\n\s+proxy_pass \$hearth_edge_tls;/, '443 listener on the addresses, passes by name';
 like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25;\n\s+\}/, 'mail upstream';
-like $s, qr/listen 993;\n\s+listen \[::\]:993;\n\s+proxy_pass hearth_edge_mail_993;\n\s+proxy_timeout 10m;/, 'imaps listener';
+like $s, qr/listen 203\.0\.113\.2:993;\n\s+listen 10\.0\.0\.2:993;\n\s+proxy_pass hearth_edge_mail_993;\n\s+proxy_timeout 10m;/, 'imaps listener';
 like $s, qr/upstream hearth_edge_dns \{\n\s+server 10\.50\.2\.11:53;\n\s+server 10\.50\.2\.12:53;\n\s+\}/, 'dns upstream over both';
-like $s, qr/listen 53 udp;\n\s+listen \[::\]:53 udp;\n\s+proxy_pass hearth_edge_dns;\n\s+proxy_responses 1;/, 'dns over udp';
+like $s, qr/listen 203\.0\.113\.2:53 udp;\n\s+listen 10\.0\.0\.2:53 udp;\n\s+proxy_pass hearth_edge_dns;\n\s+proxy_responses 1;/, 'dns over udp';
 like $s, qr/access_log \Q$d\E\/log\/hearth-edge\.log hearth_edge;/, 'its own log';
 my $h = slurp("$d/nginx/conf.d/hearth-edge.conf");
 like $h, qr/map \$host \$hearth_edge_http \{\n\s+hostnames;\n\s+default "";\n\s+drive\.home\.test\s+10\.50\.2\.12;\n/, 'Host map';
@@ -230,7 +235,7 @@ spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
 $e = edge();
 is_deeply $e->routes->{mail}, [], 'mail not passed on'; is_deeply $e->routes->{dns}, [], 'dns not passed on';
 like join("\n", @{ $e->routes->{notes} }), qr/mail is enabled on this machine: its ports are not passed on\ndns is enabled on this machine: port 53 is not passed on/, 'both noted';
-unlike $e->render_stream, qr/listen (25|53)/, 'no mail or dns listeners';
+unlike $e->render_stream, qr/:(25|53)/, 'no mail or dns listeners';
 is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp)], 'firewall: web ports only';
 unlink "$d/config.d/mail.yml", "$d/config.d/dns.yml";
 

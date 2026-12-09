@@ -199,6 +199,22 @@ $r = $apply->run;
 is_deeply $r->{changed}, [], 'unmanaged running daemon untouched';
 like "@{$r->{warnings}}", qr/web: nginx\.service is running but the feature is not enabled/, 'and reported';
 
+# 8b. two features share a unit (web and edge both run nginx): the one that is off neither
+# complains that it runs nor stops it
+spew_atomic("$d/features/edge.yml", "name: edge\nsummary: e\npackages: [nginx]\nunits: [nginx.service]\nports: [80]\n");
+$cfg->set_feature('web', enabled => 1);
+($cfg, $sd, $apply) = world(only => ['edge']);
+$r = $apply->run;
+is_deeply [ grep { /edge/ } @{ $r->{warnings} } ], [], 'edge off, web on: no complaint about nginx';
+$cfg->set_feature('edge', enabled => 0);
+@cmds = ();
+($cfg, $sd, $apply) = world(only => ['edge']);
+$r = $apply->run;
+ok !(grep { /systemctl .*(stop|mask) .*nginx\.service/ } @cmds), 'edge disabled: nginx (web\'s too) left running' or diag explain \@cmds;
+is_deeply [ grep { /edge: .*nginx/ } @{ $r->{changed} } ], [], 'and nothing claimed';
+unlink "$d/config.d/edge.yml", "$d/features/edge.yml";
+$cfg->set_feature('web', enabled => 0); unlink "$d/config.d/web.yml";
+
 # 9. dry-run changes nothing
 $cfg->set_feature('web', enabled => 0);
 @cmds = ();
