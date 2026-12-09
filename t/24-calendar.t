@@ -4,7 +4,7 @@
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
-use File::Path qw(make_path);
+use File::Path qw(make_path remove_tree);
 use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth::Util qw(spew_atomic slurp);
@@ -100,6 +100,74 @@ is_deeply [ $m->account_objects('nobody@home.test') ], [], 'nothing for an accou
 is_deeply [ $m->account_purge('ann@home.test') ], [ "removed the calendars and address books $root/ann\@home.test" ], 'account_purge';
 ok !-d "$root/ann\@home.test", 'gone'; ok -d "$root/bob\@home.test", "bob's untouched";
 is_deeply [ $m->account_purge('ann@home.test') ], [], 'purge again: nothing';
+
+# ---- import: an .ics becomes a calendar collection, a .vcf an address book, laid out as Radicale keeps them
+{ package FakeIdentity; sub new { bless {}, shift }
+  sub find ($self, $email) { return { 'ann@home.test' => { account_id => 1, email => 'ann@home.test', status => 'active' }, 'bob@home.test' => { account_id => 2, email => 'bob@home.test', status => 'disabled' }, 'old@home.test' => { account_id => 3, email => 'old@home.test', status => 'deleted' } }->{ lc $email } } }
+$m->{identity} = FakeIdentity->new;
+my $long = 'Dentist with a long description that goes on and on past the seventy-five character fold';
+my @tz_paris = ('BEGIN:VTIMEZONE', 'TZID:Europe/Paris', 'BEGIN:STANDARD', 'DTSTART:19701025T030000', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0100', 'END:STANDARD', 'END:VTIMEZONE');
+my @tz_chicago = ('BEGIN:VTIMEZONE', 'TZID:America/Chicago', 'BEGIN:STANDARD', 'DTSTART:19701101T020000', 'TZOFFSETFROM:-0500', 'TZOFFSETTO:-0600', 'END:STANDARD', 'END:VTIMEZONE');
+my @ev1 = ('BEGIN:VEVENT', 'UID:ev-1@old', 'DTSTAMP:20250101T000000Z', 'DTSTART;TZID=Europe/Paris:20250102T100000', "SUMMARY:$long", ' ing point so the line is folded', 'BEGIN:VALARM', 'TRIGGER:-PT10M', 'ACTION:DISPLAY', 'END:VALARM', 'END:VEVENT');
+my @ev2 = ('BEGIN:VEVENT', 'DTSTAMP:20250101T000000Z', 'DTSTART:20250103T100000Z', 'SUMMARY:No uid here', 'END:VEVENT');
+my @todo = ('BEGIN:VTODO', 'UID:todo-1', 'SUMMARY:Buy milk', 'END:VTODO');
+my $ics = join "\r\n", 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Old System//EN', 'X-WR-CALNAME:Family', @tz_paris, @tz_chicago, @ev1, @ev2, @todo, 'END:VCALENDAR', '';
+spew_atomic("$d/family.ics", $ics);
+my $p = Hearth::Calendar::parse_vobject($ics);
+is_deeply [ $p->{props}{PRODID}, $p->{props}{'X-WR-CALNAME'}, scalar @{ $p->{timezones} }, [ map { $_->{tzid} } @{ $p->{timezones} } ], [ map { [ $_->{tag}, $_->{uid} ] } @{ $p->{items} } ], $p->{other}, $p->{bad} ],
+    [ '-//Old System//EN', 'Family', 2, [ 'Europe/Paris', 'America/Chicago' ], [ [ 'VEVENT', 'ev-1@old' ], [ 'VEVENT', undef ], [ 'VTODO', 'todo-1' ] ], 0, 0 ], 'parsed: the calendar\'s properties, the time zones, the items with their UIDs';
+is_deeply $p->{items}[0]{lines}, [ 'BEGIN:VEVENT', 'UID:ev-1@old', 'DTSTAMP:20250101T000000Z', 'DTSTART;TZID=Europe/Paris:20250102T100000', "SUMMARY:${long}ing point so the line is folded", 'BEGIN:VALARM', 'TRIGGER:-PT10M', 'ACTION:DISPLAY', 'END:VALARM', 'END:VEVENT' ], 'unfolded; the alarm stays with its event';
+is_deeply [ Hearth::Calendar::parse_vobject("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\nEND:VTODO\nBEGIN:VEVENT\nUID:b\nEND:VEVENT\nBEGIN:VFREEBUSY\nUID:c\nEND:VFREEBUSY\nBEGIN:VEVENT\nUID:d\n")->@{qw(other bad)} ], [ 1, 2 ], 'LF only; an END out of step and a BEGIN left open are counted, a VFREEBUSY is other';
+my $ann = "$root/ann\@home.test";
+$cli->{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/family.ics"); delete $cli->{opt}{'dry-run'};
+is $rc, 0, 'dry run ok' or diag $x;
+is $out, "ann\@home.test: calendar \"Family\" at collection-root/ann\@home.test/family (would be created)\n  would add 3 items (2 events, 1 to-do), 0 already there; 1 had no UID and got one\n", 'dry run says' or diag $out;
+ok !-d $ann, 'and writes nothing';
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/family.ics"); is $rc, 0, 'imported' or diag $x;
+is $out, "ann\@home.test: calendar \"Family\" at collection-root/ann\@home.test/family (new)\n  added 3 items (2 events, 1 to-do), 0 already there; 1 had no UID and got one\n", 'the report' or diag $out;
+is_deeply JSON::PP->new->decode(slurp("$ann/family/.Radicale.props")), { tag => 'VCALENDAR', 'D:displayname' => 'Family', 'C:supported-calendar-component-set' => 'VEVENT,VTODO,VJOURNAL' }, 'the props Radicale reads';
+opendir my $fh, "$ann/family"; my @files = sort grep { !/^\./ } readdir $fh; closedir $fh;
+is scalar @files, 3, 'one file per item'; like "@files", qr/^ev-1\@old\.ics hearth-[0-9a-f]{32}\.ics todo-1\.ics$/, 'named by UID (a made one for the event without)';
+is((stat "$ann/family")[2] & 07777, 0700, 'dir 0700'); is((stat "$ann/family/todo-1.ics")[2] & 0777, 0600, 'files 0600'); is((stat $ann)[2] & 07777, 0700, "the account's dir too");
+my $ev = slurp("$ann/family/ev-1\@old.ics");
+like $ev, qr/^BEGIN:VCALENDAR\r\nVERSION:2\.0\r\nPRODID:-\/\/Old System\/\/EN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe\/Paris\r\n/, 'each item a VCALENDAR of its own, the source PRODID, the time zone it uses';
+unlike $ev, qr/Chicago/, 'not the one it does not'; like $ev, qr/BEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n$/, 'the alarm inside, CRLF throughout';
+like $ev, qr/\r\n /, 'long lines folded'; (my $unf = $ev) =~ s/\r\n //g; like $unf, qr/\r\nSUMMARY:\Q$long\Eing point so the line is folded\r\n/, 'and whole once unfolded';
+unlike slurp("$ann/family/todo-1.ics"), qr/VTIMEZONE/, 'an item without TZID carries no time zone';
+my ($made) = grep { /^hearth-/ } @files; my $made_uid = $made =~ s/\.ics$//r; like slurp("$ann/family/$made"), qr/^BEGIN:VEVENT\r\nUID:\Q$made_uid\E\r\nDTSTAMP/m, 'the made UID is in the file as well as its name';
+# again: everything is there (by UID, whatever the files are called); Radicale's lock is taken when it exists
+rename "$ann/family/todo-1.ics", "$ann/family/renamed-by-a-client.ics"; spew_atomic("$d/collections/.Radicale.lock", '');
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/family.ics"); is $rc, 0;
+is $out, "ann\@home.test: calendar \"Family\" at collection-root/ann\@home.test/family (exists)\n  added 0 items, 3 already there\n", 'a second run adds nothing' or diag $out;
+# the same file under another name is another calendar; a messy file still gets its items in, and exit 1
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/family.ics", '--name', 'Work'); like $out, qr/^ann\@home\.test: calendar "Work" at collection-root\/ann\@home\.test\/work \(new\)\n  added 3 items/, '--name';
+spew_atomic("$d/messy.ics", join("\r\n", 'BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:lost', 'SUMMARY:x', 'END:VTODO', 'BEGIN:VFREEBUSY', 'UID:fb', 'END:VFREEBUSY', @todo, 'BEGIN:VEVENT', 'UID:open', 'END:VCALENDAR', ''));
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/messy.ics"); is $rc, 1, 'exit 1: something was not taken' or diag $x;
+is $out, "ann\@home.test: calendar \"messy\" at collection-root/ann\@home.test/messy (new)\n  added 1 item (1 to-do), 0 already there; 1 other component skipped (VFREEBUSY and such); 2 BEGIN/END out of step: what was in between is lost\n", 'the file\'s name when it has none, the faults counted' or diag $out;
+ok -f "$ann/messy/todo-1.ics" && !-e "$ann/messy/lost.ics" && !-e "$ann/messy/open.ics", 'the event closed by the wrong END and the one left open are lost, the to-do between them taken';
+# an address book: one .vcf per card, as they are; non-ASCII kept
+my $vcf = join "\r\n", 'BEGIN:VCARD', 'VERSION:3.0', 'UID:card-1', 'FN:Ann Example', 'N:Example;Ann;;;', 'EMAIL:ann@home.test', 'END:VCARD', 'BEGIN:VCARD', 'VERSION:3.0', "FN:Zo\x{eb} \x{c9}xample", 'N:Example;Zoe;;;', 'END:VCARD', '';
+utf8::encode($vcf); spew_atomic("$d/contacts.vcf", $vcf);
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/contacts.vcf"); is $rc, 0, 'vcf imported' or diag $x;
+is $out, "ann\@home.test: address book \"contacts\" at collection-root/ann\@home.test/contacts (new)\n  added 2 items (2 cards), 0 already there; 1 had no UID and got one\n", 'the report' or diag $out;
+is_deeply JSON::PP->new->decode(slurp("$ann/contacts/.Radicale.props")), { tag => 'VADDRESSBOOK', 'D:displayname' => 'contacts' }, 'address book props';
+is slurp("$ann/contacts/card-1.vcf"), "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:card-1\r\nFN:Ann Example\r\nN:Example;Ann;;;\r\nEMAIL:ann\@home.test\r\nEND:VCARD\r\n", 'a card as it was, no wrapper';
+opendir $fh, "$ann/contacts"; my ($zoe) = grep { /^hearth-/ } readdir $fh; closedir $fh; ok $zoe, 'the card without a UID got one';
+my $zc = slurp("$ann/contacts/$zoe"); like $zc, qr/^BEGIN:VCARD\r\nUID:hearth-[0-9a-f]{32}\r\nVERSION:3\.0\r\nFN:Zo\xc3\xab \xc3\x89xample\r\n/, 'UTF-8 as it came, the UID added after BEGIN';
+is_deeply [ map { { %$_, bytes => 0 } } grep { $_->{email} eq 'ann@home.test' } $m->users ], [ { email => 'ann@home.test', calendars => 3, address_books => 1, items => 9, bytes => 0 } ], 'accounts sees them';
+# an existing collection is found by its display name, whatever its directory is called; a disabled account takes an import too
+make_path("$root/bob\@home.test/abc"); spew_atomic("$root/bob\@home.test/abc/.Radicale.props", '{"tag":"VCALENDAR","D:displayname":"family"}'); spew_atomic("$root/bob\@home.test/abc/x.ics", "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-1\@old\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', "$d/family.ics"); is $rc, 0 or diag $x;
+is $out, "bob\@home.test: calendar \"Family\" at collection-root/bob\@home.test/abc (exists)\n  added 2 items (1 event, 1 to-do), 1 already there; 1 had no UID and got one\n", 'into the collection of that name (case apart), the item there by UID left alone' or diag $out;
+ok -f "$root/bob\@home.test/abc/todo-1.ics" && !-e "$root/bob\@home.test/abc/ev-1\@old.ics", 'as on disk';
+# faults
+($rc, $out, $x) = run_verb($m, 'import', 'nobody@home.test', "$d/family.ics"); like $x, qr/no account nobody/, 'unknown account';
+($rc, $out, $x) = run_verb($m, 'import', 'old@home.test', "$d/family.ics"); like $x, qr/old\@home\.test is deleted/, 'a deleted account takes nothing';
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/nope.ics"); like $x, qr/is not a file/, 'a file that is not there';
+spew_atomic("$d/empty.ics", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"); ($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/empty.ics"); like $x, qr/nothing to import in .*: no VEVENT, VTODO or VJOURNAL component/, 'nothing in it';
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/contacts.vcf", '--name', ' '); like $x, qr/^usage: hearth calendar import: --name must be/, 'a blank name';
+($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test'); like $x, qr/^usage: hearth calendar import <email> <file/, 'usage';
+remove_tree($ann, "$root/bob\@home.test/abc"); unlink "$d/collections/.Radicale.lock";
 # forget removes hearth's config, not someone else's
 is_deeply [ $m->forget ], [ "removed $d/radicale.conf (hearth's rendering; a reinstall of radicale brings the package's back)" ], 'forget removes the config';
 ok !-f "$d/radicale.conf", 'gone';

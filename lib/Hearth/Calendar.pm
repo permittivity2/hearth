@@ -4,6 +4,10 @@ use parent 'Hearth::Module';
 use HTTP::Tiny;
 use JSON::PP ();
 use File::Path qw(remove_tree make_path);
+use Fcntl qw(:flock);
+use Digest::SHA qw(sha1_hex);
+use Hearth::DB::Client;
+use Hearth::Identity::Store;
 use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 
 # Feature module `calendar`: calendars and contacts that phones and desktops
@@ -25,8 +29,11 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #
 #   hearth calendar status | url
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
+#   hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system
 
-sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http} }
+sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http}; $self->{connect} = $o{connect} }
+sub dbh ($self) { return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
+sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
 sub config_path     { return $ENV{HEARTH_RADICALE_CONF}  // '/etc/radicale/config' }
 sub collections_dir { return $ENV{HEARTH_RADICALE_DIR}   // '/var/lib/radicale/collections' }
@@ -39,6 +46,7 @@ sub verbs ($self) {
         { name => 'status', summary => 'is Radicale answering, where the calendars are served', code => 'cmd_status', root => 1 },
         { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url' },
         { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1 },
+        { name => 'import', args => '<email> <file.ics|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
     );
 }
 
@@ -200,6 +208,164 @@ sub cmd_accounts ($self, @args) {
     return $self->say('nobody has calendars or address books yet') // 0 unless @u;
     $self->say(table([ 'ACCOUNT', 'CALENDARS', 'ADDRESS BOOKS', 'ITEMS', 'SIZE' ], map { [ $_->{email}, $_->{calendars}, $_->{address_books}, $_->{items}, sprintf('%.1f MB', $_->{bytes} / 1048576) ] } @u));
     return 0;
+}
+
+# ---- import: a calendar or an address book from another system ----------------------------------
+# Radicale's multifilesystem storage is plain files, so an import writes what Radicale would have:
+# collection-root/<email>/<collection>/ with a .Radicale.props (JSON: the tag and the display name)
+# and one file per item -- <uid>.ics, each a VCALENDAR of its own around one VEVENT/VTODO/VJOURNAL
+# (with the VTIMEZONE blocks it refers to), or <uid>.vcf for a card. An item without a UID gets one
+# made from its content, so a second run of the same file finds it there. The parser is deliberately
+# simple: CRLF or LF, continuation lines unfolded, components by BEGIN/END, nested ones (VALARM) kept
+# with their parent. Radicale's own lock is taken while writing, when Radicale has made one.
+my %ITEM = (VEVENT => [ 'event', 'events' ], VTODO => [ 'to-do', 'to-dos' ], VJOURNAL => [ 'journal entry', 'journal entries' ], VCARD => [ 'card', 'cards' ]);
+
+# the text of an .ics or .vcf -> { props => { PRODID => ..., 'X-WR-CALNAME' => ... } (the VCALENDAR's own),
+# timezones => [ { tzid, lines } ], items => [ { tag, uid, lines } ], other => n (components not taken),
+# bad => n (END without its BEGIN, or a BEGIN left open) }
+sub parse_vobject ($raw) {
+    $raw =~ s/\r\n?/\n/g;
+    $raw =~ s/\n[ \t]//g;                                          # unfold
+    my (%props, @tz, @items, @stack, %n);
+    for my $l (grep { /\S/ } split /\n/, $raw) {
+        if ($l =~ /^BEGIN:([A-Za-z0-9-]+)\s*$/i) { push @stack, [ uc $1, [ 'BEGIN:' . uc $1 ] ]; next }
+        if ($l =~ /^END:([A-Za-z0-9-]+)\s*$/i) {
+            my $name = uc $1;
+            unless (@stack && $stack[-1][0] eq $name) { $n{bad}++; @stack = (); next }   # out of step: start afresh at the next BEGIN
+            my $blk = pop @stack;
+            push @{ $blk->[1] }, "END:$name";
+            if (@stack && $stack[-1][0] ne 'VCALENDAR') { push @{ $stack[-1][1] }, @{ $blk->[1] }; next }   # VALARM and such stay with their parent
+            if ($name eq 'VTIMEZONE') { push @tz, { tzid => _vprop($blk->[1], 'TZID'), lines => $blk->[1] } }
+            elsif ($ITEM{$name}) { push @items, { tag => $name, uid => _vprop($blk->[1], 'UID'), lines => $blk->[1] } }
+            elsif ($name ne 'VCALENDAR') { $n{other}++ }
+            next;
+        }
+        next unless @stack;
+        if (@stack == 1 && $stack[0][0] eq 'VCALENDAR') { my ($k, $v) = $l =~ /^([A-Za-z0-9-]+)(?:;[^:]*)?:(.*)$/ or next; $props{uc $k} //= $v }
+        else { push @{ $stack[-1][1] }, $l }
+    }
+    $n{bad} += @stack;
+    return { props => \%props, timezones => \@tz, items => \@items, other => $n{other} // 0, bad => $n{bad} // 0 };
+}
+# the value of a component's own property (not one of a nested component's)
+sub _vprop ($lines, $name) {
+    my $depth = 0;
+    for my $l (@$lines[1 .. $#$lines - 1]) {
+        if ($l =~ /^BEGIN:/i) { $depth++; next }
+        if ($l =~ /^END:/i) { $depth--; next }
+        next if $depth;
+        return $1 =~ s/^"(.*)"$/$1/r if $l =~ /^\Q$name\E(?:;[^:]*)?:(.*)$/i;
+    }
+    return undef;
+}
+# a UID as a file name: Radicale wants one path component, not hidden, not ending in ~
+sub _item_file ($uid, $ext) {
+    my $n = $uid =~ s/[^A-Za-z0-9._@+-]/_/gr =~ s/^\.+//r =~ s/~+$//r;
+    $n = substr($n, 0, 200);
+    $n .= '-' . substr(sha1_hex($uid), 0, 8) if $n ne $uid;      # changed: keep two UIDs that differ only in what was replaced apart
+    return (length $n ? $n : 'item-' . substr(sha1_hex($uid), 0, 16)) . $ext;
+}
+sub _fold ($line) { return join "\r\n ", $line =~ /(.{1,75})/gs }   # iCalendar's 75-character lines (characters, not octets: every reader takes either)
+# the UIDs of the items a collection already holds, from the files themselves (a client may have named them as it liked)
+sub _uids_in ($dir) {
+    opendir my $dh, $dir or return {};
+    my %u;
+    for my $f (grep { !/^\./ && /\.(ics|vcf)$/ && -f "$dir/$_" } readdir $dh) {
+        my $t = eval { slurp("$dir/$f") } // next;
+        $t =~ s/\r\n?/\n/g; $t =~ s/\n[ \t]//g;
+        $u{ $1 =~ s/^"(.*)"$/$1/r } = $f while $t =~ /^UID(?:;[^:\n]*)?:(.*)$/mg;
+    }
+    return \%u;
+}
+
+sub cmd_import ($self, @args) {
+    my $o = $self->getopts(\@args, 'name=s');
+    my ($email, $file) = @args;
+    die "usage: hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "usage: hearth calendar import: --name must be 1 to 100 characters\n" if defined $o->{name} && ($o->{name} !~ /\S/ || length $o->{name} > 100);
+    die "$file is not a file\n" unless -f $file;
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    die "$email is deleted; only an active or disabled account takes calendars\n" if $a->{status} eq 'deleted';
+    my $raw = slurp($file);
+    utf8::decode($raw);                                            # as characters (an invalid file stays bytes: Latin-1, re-encoded)
+    my $v = parse_vobject($raw);
+    my $kind = $file =~ /\.vcf$/i ? 'VADDRESSBOOK' : $file =~ /\.ics$/i ? 'VCALENDAR' : (grep { $_->{tag} eq 'VCARD' } @{ $v->{items} }) ? 'VADDRESSBOOK' : 'VCALENDAR';
+    my @items = grep { ($_->{tag} eq 'VCARD') == ($kind eq 'VADDRESSBOOK') } @{ $v->{items} };
+    my $wrong = @{ $v->{items} } - @items;
+    die "nothing to import in $file: no " . ($kind eq 'VADDRESSBOOK' ? 'VCARD' : 'VEVENT, VTODO or VJOURNAL') . " component\n" unless @items;
+    for (@items) {
+        next if defined $_->{uid} && length $_->{uid};
+        $_->{uid} = 'hearth-' . substr(sha1_hex(join "\n", @{ $_->{lines} }), 0, 32);     # from the content: the same file imported twice is found
+        splice @{ $_->{lines} }, 1, 0, "UID:$_->{uid}";
+        $_->{made_uid} = 1;
+    }
+    my $ext = $kind eq 'VADDRESSBOOK' ? '.vcf' : '.ics';
+    my $name = $o->{name} // ($kind eq 'VCALENDAR' ? $v->{props}{'X-WR-CALNAME'} : undef) // ($file =~ s{.*/}{}r =~ s/\.(ics|vcf)$//ir);
+    $name =~ s/^\s+|\s+$//g;
+    # the collection: one of the account's with that display name (and kind), else a new directory named after it
+    my $udir = $self->user_dir($email);
+    my ($cdir, $new);
+    if (-d $udir) {
+        opendir my $dh, $udir or die "cannot read $udir: $!\n";
+        for my $c (sort grep { !/^\./ && -d "$udir/$_" } readdir $dh) {
+            my $p = eval { JSON::PP->new->decode(slurp("$udir/$c/.Radicale.props")) } // next;
+            next unless ($p->{tag} // '') eq $kind && lc($p->{'D:displayname'} // '') eq lc $name;
+            $cdir = "$udir/$c"; last;
+        }
+    }
+    unless ($cdir) {
+        my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+        $slug = substr($slug, 0, 60) || ($kind eq 'VCALENDAR' ? 'calendar' : 'contacts');
+        my $try = $slug; my $i = 1;
+        $try = $slug . '-' . ++$i while -e "$udir/$try";
+        ($cdir, $new) = ("$udir/$try", 1);
+    }
+    my $have = $new ? {} : _uids_in($cdir);
+    my (@add, %kinds);
+    for (@items) { if ($have->{ $_->{uid} }) { $_->{there} = 1 } else { push @add, $_; $kinds{ $_->{tag} }++ } }
+    my $dry = $self->dry_run;
+    my $prodid = $v->{props}{PRODID} // '-//Hearth//import//EN';
+    my $base = collections_dir();
+    my $rel = $cdir =~ s{^\Q$base\E/}{}r;
+    $self->say(sprintf('%s: %s "%s" at %s (%s)', $email, $kind eq 'VCALENDAR' ? 'calendar' : 'address book', $name, $rel, $new ? ($dry ? 'would be created' : 'new') : 'exists'));
+    unless ($dry) {
+        my @pw = getpwnam($self->service_user);
+        my $own = sub ($p) { chown $pw[2], $pw[3], $p if @pw };
+        my $lockf = collections_dir() . '/.Radicale.lock';
+        my $lock;
+        if (-f $lockf) { open $lock, '+<', $lockf or die "cannot open $lockf: $!\n"; flock($lock, LOCK_EX) or die "cannot lock $lockf: $!\n" }
+        for my $d (collections_dir() . '/collection-root', $udir, $cdir) {
+            next if -d $d;
+            mkdir $d, 0700 or die "cannot create $d: $!\n";
+            $own->($d);
+        }
+        if ($new) {
+            my %props = (tag => $kind, 'D:displayname' => $name, ($kind eq 'VCALENDAR' ? ('C:supported-calendar-component-set' => 'VEVENT,VTODO,VJOURNAL') : ()));
+            spew_atomic("$cdir/.Radicale.props", JSON::PP->new->canonical->utf8->encode(\%props), 0600);
+            $own->("$cdir/.Radicale.props");
+        }
+        for my $it (@add) {
+            my @lines = @{ $it->{lines} };
+            if ($kind eq 'VCALENDAR') {
+                my %want = map { $_ => 1 } map { s/^"(.*)"$/$1/r } map { /;TZID=([^;:]+)/g } @lines;
+                @lines = ('BEGIN:VCALENDAR', 'VERSION:2.0', "PRODID:$prodid", (map { @{ $_->{lines} } } grep { defined $_->{tzid} && $want{ $_->{tzid} } } @{ $v->{timezones} }), @lines, 'END:VCALENDAR');
+            }
+            my $text = join('', map { _fold($_) . "\r\n" } @lines);
+            utf8::encode($text);
+            my $path = "$cdir/" . _item_file($it->{uid}, $ext);
+            spew_atomic($path, $text, 0600);
+            $own->($path);
+        }
+        close $lock if $lock;
+    }
+    my $made = grep { $_->{made_uid} } @add;
+    $self->say(sprintf('  %s %d item%s%s, %d already there%s%s%s%s', $dry ? 'would add' : 'added', scalar @add, @add == 1 ? '' : 's',
+                       @add ? ' (' . join(', ', map { "$kinds{$_} " . $ITEM{$_}[ $kinds{$_} == 1 ? 0 : 1 ] } sort keys %kinds) . ')' : '',
+                       scalar(grep { $_->{there} } @items), $made ? "; $made had no UID and got one" : '',
+                       $wrong ? "; $wrong skipped (not " . ($kind eq 'VADDRESSBOOK' ? 'a card' : 'an event, to-do or journal entry') . ')' : '',
+                       $v->{other} ? "; $v->{other} other component" . ($v->{other} == 1 ? '' : 's') . ' skipped (VFREEBUSY and such)' : '',
+                       $v->{bad} ? "; $v->{bad} BEGIN/END out of step: what was in between is lost" : ''));
+    return ($wrong || $v->{other} || $v->{bad}) ? 1 : 0;
 }
 
 # hearth account deprovision: the account's directory

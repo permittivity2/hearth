@@ -49,6 +49,35 @@ in the suite's database: run `calendar` on one node (unlike `notes`, a second no
 hearth calendar status [--json]    is Radicale answering; how many accounts have something stored
 hearth calendar url                the address to give a phone
 hearth calendar accounts [--json]  per account: calendars, address books, items, size -- never the content
+hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system (below)
+```
+
+## Importing
+
+`sudo hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]` brings a
+calendar or an address book from another system: an `.ics` with any number of `VEVENT`, `VTODO` and
+`VJOURNAL` components becomes one calendar collection of the account, a `.vcf` with any number of
+`VCARD`s one address book. Radicale's storage is plain files, so the import writes what Radicale would
+have written: `collection-root/<email>/<name>/.Radicale.props` (the tag and the display name) and one
+file per item -- `<uid>.ics`, each a `VCALENDAR` of its own around the one component, with the source's
+`PRODID` and the `VTIMEZONE` blocks the component refers to, alarms kept with their event; or
+`<uid>.vcf`, the card as it was. Owner `radicale`, directories `0700`, files `0600`; Radicale's own lock
+is taken while writing. The display name is `--name`, else the file's `X-WR-CALNAME`, else its base
+name. A collection of the account with that name already (whatever its directory is called) takes the
+items that are not there yet, **by UID**, and the rest are left alone, so the import can be run again; a
+component without a UID gets one made from its content, so a second run finds it too. The account must
+exist (active or disabled). Reported: the collection, how many items were added (events, to-dos, journal
+entries, cards), how many were there already, and what was not taken (a `VFREEBUSY`, a `BEGIN`/`END` out
+of step -- exit 1 then). The parser is small and tolerant -- CRLF or LF, folded lines, nested components
+-- and does not validate the items: what the old system wrote is what the phone gets.
+
+```
+sudo hearth calendar import ann@example.com family.ics
+ann@example.com: calendar "Family" at collection-root/ann@example.com/family (new)
+  added 212 items (208 events, 4 to-dos), 0 already there; 3 had no UID and got one
+sudo hearth calendar import ann@example.com contacts.vcf --name Contacts
+ann@example.com: address book "Contacts" at collection-root/ann@example.com/contacts (new)
+  added 57 items (57 cards), 0 already there
 ```
 
 ## What hearth writes
