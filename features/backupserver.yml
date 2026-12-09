@@ -1,0 +1,10 @@
+name: backupserver
+summary: Receives the fleet's backups -- one borg repository per node over ssh, each key confined to its own
+module: Hearth::BackupServer
+packages: [borgbackup]
+units: []
+footprint:
+  ram_mb: 16
+  disk_mb: 40
+certified:
+  borgbackup: ['1.2', '1.4']

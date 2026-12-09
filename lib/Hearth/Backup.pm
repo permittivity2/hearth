@@ -19,11 +19,15 @@ use Hearth::DB::Client;
 #   features:
 #     backup:
 #       enabled: true
-#       repository: /var/backups/hearth/borg       # or ssh://backup@host:22/./hearth (root's ssh key must be known there)
+#       repository: /var/backups/hearth/borg       # or ssh://hearth-backups@host/./<node>: a backupserver node (hearth backup key here, hearth backupserver add there)
 #       keep: { daily: 14, weekly: 8, monthly: 12 }
 #       paths: [/srv/wiki]                         # extra paths; /etc/hearth and the mailboxes are always in
 #       schedule: "*-*-* 03:00:00"                 # systemd OnCalendar
 #       compression: zstd
+#
+# A remote repository is reached as root with root's key (/root/.ssh/id_ed25519,
+# made by `hearth backup key`) and hearth's own known_hosts under /etc/hearth/backup:
+# the first contact pins the server's host key, a changed one is refused.
 
 sub secrets_dir     { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub passphrase_file { return secrets_dir() . '/backup.passphrase' }
@@ -31,9 +35,12 @@ sub state_file      ($self) { return $self->{state_file} // $ENV{HEARTH_BACKUP_S
 sub stage_dir       ($self) { return $self->{stage_dir} // $ENV{HEARTH_BACKUP_STAGE} // '/var/backups/hearth/stage' }
 sub systemd_etc     ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
 sub etc_hearth      ($self) { return $self->{etc_hearth} // $ENV{HEARTH_ETC} // '/etc/hearth' }
+sub ssh_dir         ($self) { return $self->{ssh_dir} // $ENV{HEARTH_ROOT_SSH} // '/root/.ssh' }   # root's: hearth backup runs as root
+sub key_file        ($self) { return $self->ssh_dir . '/id_ed25519' }
+sub known_hosts     ($self) { return $self->etc_hearth . '/backup/known_hosts' }
 sub runner          ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db state_file stage_dir systemd_etc etc_hearth now) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db state_file stage_dir systemd_etc etc_hearth ssh_dir now) }
 
 sub verbs ($self) {
     return (
@@ -43,6 +50,7 @@ sub verbs ($self) {
         { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1 },
         { name => 'extract', args => '<archive>|latest --to <dir>', summary => 'restore an archive\'s files into a directory (nothing is put back in place)', code => 'cmd_extract', root => 1 },
         { name => 'drill', summary => 'restore drill: extract the latest archive to a scratch directory, read the database dump back, report', code => 'cmd_drill', root => 1 },
+        { name => 'key',   summary => 'root\'s ssh public key for a backup server (made if missing): hearth backupserver add <this node> there takes it on stdin', code => 'cmd_key', root => 1 },
     );
 }
 
@@ -88,6 +96,7 @@ sub check ($self) {
         push @problems, sprintf('the last successful backup is %.0f days old (%s)', $age / 86400, $st->{last_run}) if $st->{status} eq 'ok' && $age > 2 * 86400;
     }
     push @notes, 'keep a copy of ' . passphrase_file() . ' somewhere else: without it the repository cannot be read' if -f passphrase_file() && !$st->{last_run};
+    push @notes, 'root has no ssh key for the remote repository yet: sudo hearth backup key makes one and prints it for the backup server' if $self->is_remote && !-f $self->key_file;
     push @notes, 'no restore drill yet: hearth backup drill extracts the latest archive and reads the dump back' if $st->{last_run} && !$st->{last_drill};
     push @problems, "the last restore drill failed ($st->{last_drill}): $st->{drill_error}" if ($st->{drill_status} // 'ok') eq 'failed';
     return { problems => \@problems, notes => \@notes };
@@ -116,9 +125,17 @@ sub status_text ($self) {
 
 # ---- borg, with the passphrase in the environment (never on a command line) ---------
 
+# ssh for borg: no prompts, root's key only, the server pinned in hearth's own known_hosts on first contact
+sub borg_rsh ($self) {
+    my @o = ('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' . $self->known_hosts);
+    push @o, '-i', $self->key_file, '-o', 'IdentitiesOnly=yes' if -f $self->key_file;
+    return join ' ', @o;
+}
+
 sub borg ($self, @args) {
     local $ENV{BORG_PASSPHRASE} = read_secret(passphrase_file());
-    local $ENV{BORG_RSH} = 'ssh -o BatchMode=yes';
+    local $ENV{BORG_RSH} = $self->borg_rsh;
+    if ($self->is_remote && !$self->dry_run) { my $d = $self->known_hosts =~ s{/[^/]+$}{}r; unless (-d $d) { make_path($d); chmod 0700, $d } }   # ssh cannot pin a host into a file whose directory is missing
     local $ENV{BORG_RELOCATED_REPO_ACCESS_IS_OK} = 'yes';
     return $self->runner->('borg', @args);
 }
@@ -140,6 +157,8 @@ sub prepare ($self) {
     my $repo = $self->repository;
     if (!$self->is_remote && !-d $repo) { make_path($repo) unless $self->dry_run }
     my $exists = $self->is_remote ? do { my ($rc) = $self->borg('info', '--json', $repo); $rc == 0 } : -f "$repo/config";
+    die "the repository $repo is remote and root has no ssh key yet: sudo hearth backup key makes one and prints it for the backup server (hearth backupserver add <this node> there), then sudo hearth apply\n"
+        if !$exists && $self->is_remote && !-f $self->key_file && !$self->dry_run;
     unless ($exists || $self->dry_run) {
         $self->borg_ok('init', '--encryption=repokey-blake2', $repo);
         push @changed, "initialised the borg repository $repo";
@@ -169,12 +188,39 @@ sub forget ($self) {
         unless ($self->dry_run) { unlink $drop; rmdir $self->systemd_etc . '/hearth-backup.timer.d'; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
         push @changed, "removed $drop";
     }
-    for my $p ($self->state_file, $self->stage_dir) {
+    for my $p ($self->state_file, $self->stage_dir, $self->etc_hearth . '/backup') {
         next unless -e $p;
         unless ($self->dry_run) { if (-d $p) { remove_tree($p) } else { unlink $p } }
         push @changed, "removed $p";
     }
     return @changed;
+}
+
+# ---- the key a backup server takes -----------------------------------------------------------------
+
+sub ensure_key ($self) {
+    my $key = $self->key_file;
+    unless (-f $key) {
+        my $dir = $self->ssh_dir;
+        unless (-d $dir) { make_path($dir); chmod 0700, $dir }
+        my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
+        my ($rc, $out, $err) = $self->runner->('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', "root\@$host (hearth backup)", '-f', $key);
+        die 'ssh-keygen failed: ' . errmsg($err || $out) . "\n" if $rc != 0;
+        chmod 0600, $key;
+    }
+    return slurp("$key.pub") =~ s/\s+$//r;
+}
+
+# the key on stdout alone, so it pipes straight into `hearth backupserver add`; the directions on stderr
+sub cmd_key ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth backup key\n" if @args;
+    my $pub = $self->ensure_key;
+    my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
+    $self->say($pub);
+    $self->say_err("On the backup server, with that line on stdin:  sudo hearth backupserver add $host   -- it prints the repository URL;",
+                   'then here: features.backup.repository: <that URL> in /etc/hearth/config.d/backup.yml, sudo hearth apply, sudo hearth backup run.');
+    return 0;
 }
 
 sub data ($self) {

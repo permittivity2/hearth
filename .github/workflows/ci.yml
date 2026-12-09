@@ -111,6 +111,23 @@ jobs:
           sudo hearth backup check
           sudo hearth backup drill
           hearth status
+          # backup server: the receiving half on the same box; the node's key reaches its own repository over ssh and nothing else
+          dpkg -s openssh-server >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends openssh-server
+          sudo systemctl start ssh
+          printf "features:\n  backupserver:\n    enabled: true\n    host: 127.0.0.1\n" | sudo tee /etc/hearth/config.d/backupserver.yml >/dev/null
+          sudo hearth enable backupserver
+          sudo hearth backup key | sudo hearth backupserver add ci-node | tee /tmp/bs-add.txt
+          url=$(grep -o "ssh://[^ ]*" /tmp/bs-add.txt | head -1); test -n "$url"
+          printf "features:\n  backup:\n    enabled: true\n    repository: $url\n" | sudo tee /etc/hearth/config.d/backup.yml >/dev/null
+          sudo hearth apply
+          sudo hearth backup run
+          sudo hearth backup list
+          sudo hearth backup check
+          sudo hearth backupserver status | grep "^ci-node " | grep "just now" >/dev/null
+          sudo hearth backupserver check | grep "^ci-node: ok" >/dev/null
+          if sudo env BORG_RSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new" borg list ssh://hearth-backups@127.0.0.1/./other 2>/tmp/bs-other.txt; then echo "another node's repository was reachable"; exit 1; fi
+          grep -i "not allowed" /tmp/bs-other.txt >/dev/null
+          hearth status
           # webmail for real: roundcube behind nginx on the identity-backed dovecot
           sudo hearth enable webmail
           sudo hearth webmail status

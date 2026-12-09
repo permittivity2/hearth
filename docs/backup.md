@@ -20,9 +20,14 @@ features:
     compression: zstd
 ```
 
-For an `ssh://` repository, root's SSH key must be accepted by the target (`BORG_RSH='ssh -o
-BatchMode=yes'`); the target needs borg installed. A local path on the same disk protects against mistakes,
-not against losing the machine: put the repository on another host or a mounted volume.
+**A remote repository is where backups belong:** a local path on the same disk protects against mistakes, not
+against losing the machine. Another Hearth node with the **backupserver** feature receives them with no hand
+work (`docs/backupserver.md`): `sudo hearth backup key` here prints root's ssh public key (made if missing);
+`sudo hearth backupserver add <this node>` there, with that line on stdin, prints the URL for `repository:`;
+then `sudo hearth apply` initialises it and `sudo hearth backup run` fills it. borg goes over ssh as root
+with that key and hearth's own `/etc/hearth/backup/known_hosts` (`BORG_RSH` carries `-o BatchMode=yes -o
+StrictHostKeyChecking=accept-new`): the first contact pins the server's host key, a changed key is refused.
+Any other ssh target works too: it needs borg installed and root's key in the account's `authorized_keys`.
 
 The passphrase reaches borg through its environment, never a command line. The database is dumped with
 `pg_dump -Fc` as the postgres superuser on a local cluster, or over the network with the suite's
@@ -35,6 +40,7 @@ sudo hearth backup run      back up now
 sudo hearth backup list     the archives
 sudo hearth backup check    last run recent and successful? plus `borg check --repository-only`
 sudo hearth backup info     repository size, paths, keep policy, schedule, last run
+sudo hearth backup key      root's ssh public key for a backup server (hearth backupserver add <this node> there takes it on stdin)
 ```
 
 `hearth status` shows the last backup ("last backup 5 h ago (host-2026-12-07T03-04)") and flags a failed

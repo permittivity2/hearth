@@ -24,7 +24,8 @@ $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_BACKUP_STATE} = "$d/state/b
 my (@cmds, %repo);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
-    push @cmds, { argv => [@cmd], env => { BORG_PASSPHRASE => $ENV{BORG_PASSPHRASE}, PGPASSWORD => $ENV{PGPASSWORD} } };
+    push @cmds, { argv => [@cmd], env => { BORG_PASSPHRASE => $ENV{BORG_PASSPHRASE}, PGPASSWORD => $ENV{PGPASSWORD}, BORG_RSH => $ENV{BORG_RSH} } };
+    if ($cmd[0] eq 'ssh-keygen') { my $f = $cmd[-1]; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n"); return (0, '', '') }
     if ($cmd[0] eq 'borg') {
         return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
         if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
@@ -165,6 +166,32 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     { my $dry = bk(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = bv($dry, 'drill'); like $out, qr/^would extract .* and read the database dump back/, 'dry run' }
 }
 
+# ---- a backup server: root's key for it, and the ssh options that pin the server
+{
+    local $ENV{HEARTH_ROOT_SSH} = "$d/root_ssh";
+    my $rb = bk(repository => 'ssh://hearth-backups@203.0.113.9/./ct');
+    is $rb->key_file, "$d/root_ssh/id_ed25519", 'root\'s key'; is $rb->known_hosts, "$d/etc_hearth/backup/known_hosts", 'hearth\'s own known_hosts, inside the config backup';
+    is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts", 'BORG_RSH: no prompts, the server pinned on first contact, a changed key refused';
+    like join("\n", @{ $rb->check->{notes} }), qr/root has no ssh key for the remote repository yet: sudo hearth backup key makes one/, 'no key yet: noted';
+    $repo{exists} = 0;
+    eval { $rb->prepare }; like $@, qr/^the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct is remote and root has no ssh key yet: sudo hearth backup key makes one and prints it for the backup server \(hearth backupserver add <this node> there\), then sudo hearth apply$/, 'prepare stops with the directions, not a borg error';
+    ok !grep({ $_->{argv}[1] eq 'init' } @cmds), 'no init attempted';
+    $repo{exists} = 1;
+    @cmds = ();
+    my ($rc, $out, $err, $x) = bv($rb, 'key');
+    is $rc, 0, 'key' or diag $x; is $out, "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n", 'the public key alone on stdout (it pipes into hearth backupserver add)';
+    like $err, qr/^On the backup server, with that line on stdin:  sudo hearth backupserver add ct   -- it prints the repository URL;\nthen here: features\.backup\.repository: <that URL> in \/etc\/hearth\/config\.d\/backup\.yml, sudo hearth apply, sudo hearth backup run\.\n$/, 'the directions on stderr, naming this host';
+    is_deeply [ map { $_->{argv} } grep { $_->{argv}[0] eq 'ssh-keygen' } @cmds ], [[ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'root@ct (hearth backup)', '-f', "$d/root_ssh/id_ed25519" ]], 'ssh-keygen: ed25519, no passphrase, root\'s path';
+    is((stat "$d/root_ssh")[2] & 0777, 0700, '.ssh made 0700'); is((stat "$d/root_ssh/id_ed25519")[2] & 0777, 0600, 'key 0600');
+    @cmds = ();
+    ($rc, $out) = bv($rb, 'key'); is $out, "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n", 'second time: the same key'; ok !grep({ $_->{argv}[0] eq 'ssh-keygen' } @cmds), 'not made again';
+    is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts -i $d/root_ssh/id_ed25519 -o IdentitiesOnly=yes", 'with the key: that key only';
+    unlike join("\n", @{ $rb->check->{notes} }), qr/root has no ssh key/, 'note gone';
+    @cmds = (); $rb->borg('info', '--json', $rb->repository);
+    is $cmds[0]{env}{BORG_RSH}, $rb->borg_rsh, 'borg gets it in BORG_RSH'; ok -d "$d/etc_hearth/backup", 'the known_hosts directory exists for ssh to write into'; is((stat "$d/etc_hearth/backup")[2] & 0777, 0700, 'root-only');
+    is_deeply [ bk()->prepare ], [], 'a local repository: prepare unchanged';
+}
+
 # ---- forget: the schedule, the stage and the state go; the repository and its passphrase are data
 {
     bk(schedule => '*-*-* 02:30:00')->prepare;
@@ -173,6 +200,7 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     my @c = bk()->forget;
     like "@c", qr/removed \Q$d\E\/sysd\/hearth-backup\.timer\.d\/hearth-schedule\.conf removed \Q$d\E\/state\/backup\.yml removed \Q$d\E\/stage/, 'all three' or diag explain \@c;
     ok !-e "$d/sysd/hearth-backup.timer.d" && !-e "$d/state/backup.yml" && !-e "$d/stage", 'gone';
+    like "@c", qr/removed \Q$d\E\/etc_hearth\/backup$/, 'hearth\'s known_hosts directory too'; ok !-e "$d/etc_hearth/backup", 'gone';
     ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'systemd told about the drop-in');
     my @data = bk()->data;
     is_deeply [ map { $_->{path} } @data ], [ "$d/repo", "$d/secrets/backup.passphrase" ], 'repository, then the passphrase';

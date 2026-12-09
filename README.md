@@ -104,6 +104,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   click-to-block link in mail to an alias, usable from any mail client (`docs/mail.md`).
 - **Backups:** `hearth enable backup` runs nightly borg backups of the database dump, `/etc/hearth` and the
   mailboxes to a local or SSH repository, with a keep policy and a status check (`docs/backup.md`).
+- **Backup server:** `hearth enable backupserver` makes a machine receive the fleet's backups: one borg repository
+  per node over ssh, each node's key confined by `authorized_keys` to its own repository (`command="borg serve
+  --restrict-to-repository ...",restrict`), so a taken node cannot touch another's; `hearth backup key` on the node
+  and `hearth backupserver add <node>` here replace the hand work (`docs/backupserver.md`).
 - **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix,
   provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
 - **Antispam:** `hearth enable antispam` puts rspamd (with Redis) in front of Postfix: clear junk rejected at SMTP
