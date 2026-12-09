@@ -78,17 +78,17 @@ sub check ($self) {
     return { problems => \@problems, notes => \@notes };
 }
 
-# The timer as systemd sees it: is it active, and does it have a next run? A timer that is
-# active with no next elapse never fires again (what the 0.28 interval drop-in did to it, see
-# prepare); a stuck timer is a doctor problem, and apply restarts it.
+# The timer as systemd sees it. SubState: `waiting` = has a next run, `running` = the check is
+# going right now (systemd computes the next run when it ends, so there is none to read yet),
+# `elapsed` = active with nothing left to fire: it never fires again (what the 0.28 interval
+# drop-in did to it, see prepare). A stuck timer is a doctor problem, and apply restarts it.
 sub timer_state ($self) {
-    my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '-p', 'ActiveState,NextElapseUSecMonotonic,NextElapseUSecRealtime', '--', 'hearth-monitor.timer');
+    my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '-p', 'ActiveState,SubState', '--', 'hearth-monitor.timer');
     my %p = map { /^([A-Za-z]+)=(.*)$/ ? ($1 => $2) : () } split /\n/, $out // '';
     return undef unless ($rc // 1) == 0 && defined $p{ActiveState};
-    my $next = grep { defined && length && $_ ne 'infinity' } $p{NextElapseUSecMonotonic}, $p{NextElapseUSecRealtime};
-    return { active => $p{ActiveState} eq 'active' ? 1 : 0, next => $next ? 1 : 0 };
+    return { active => $p{ActiveState} eq 'active' ? 1 : 0, sub => $p{SubState} // '' };
 }
-sub timer_stuck ($self) { my $t = $self->timer_state; return ($t && $t->{active} && !$t->{next}) ? 1 : 0 }
+sub timer_stuck ($self) { my $t = $self->timer_state; return ($t && $t->{active} && $t->{sub} eq 'elapsed') ? 1 : 0 }
 
 # ---- state ------------------------------------------------------------------------------
 
@@ -141,6 +141,7 @@ sub prepare ($self) {
 # the problems right now: [ "host: problem", ... ] -- every node's when fleet.nodes is set
 sub collect ($self) {
     my @nodes = $self->fleet_nodes;
+    my ($p, $n);
     if ($self->watch_fleet && @nodes) {
         my @answers = $self->{fleet_doctor} ? $self->{fleet_doctor}->(@nodes) : do { require Hearth::Fleet; Hearth::Fleet->new(cli => $self->cli)->doctor(@nodes) };
         my @p;
@@ -149,10 +150,16 @@ sub collect ($self) {
             if ($a->{error}) { push @p, "$name: unreachable: $a->{error}"; next }
             push @p, map { "$name: $_" } @{ $a->{problems} // [] };
         }
-        return (\@p, scalar @answers);
+        ($p, $n) = (\@p, scalar @answers);
     }
-    my $d = $self->{doctor} ? $self->{doctor}->() : $self->cli->doctor_data;
-    return ([ map { $self->hostname . ": $_" } @{ $d->{problems} // [] } ], 1);
+    else {
+        my $d = $self->{doctor} ? $self->{doctor}->() : $self->cli->doctor_data;
+        ($p, $n) = ([ map { $self->hostname . ": $_" } @{ $d->{problems} // [] } ], 1);
+    }
+    # This run is the check: doctor's "the last check was N ago" about this very node is answered by
+    # it running, not a problem to record (it would be mailed as broke-then-recovered after every gap).
+    my $me = $self->hostname;
+    return ([ grep { !/^\Q$me\E: monitor: the last check was / } @$p ], $n);
 }
 
 sub run_check ($self) {

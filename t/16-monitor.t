@@ -101,18 +101,30 @@ ok !defined $m->state->{since}, 'since cleared'; like $m->status_text, qr/^all o
 $r = $m->run_check; ok !$r->{changed}, 'stays quiet';
 
 # ---- a stuck timer (active, no next run: what OnBootSec did in a container) is a problem; prepare restarts it
-$timer_show = "ActiveState=active\nNextElapseUSecMonotonic=infinity\nNextElapseUSecRealtime=\n";
+$timer_show = "ActiveState=active\nSubState=elapsed\n";
 like join("\n", @{ $m->check->{problems} }), qr/^hearth-monitor\.timer is active but has no next run: it will never fire \(systemctl restart hearth-monitor\.timer\)$/m, 'stuck timer is a problem';
 @cmds = (); @ch = mon(fcfg => { interval => '5min' })->prepare;
 is_deeply \@ch, ['restarted hearth-monitor.timer (it was active with no next run)'], 'prepare restarts it (the interval drop-in was already right)';
 ok((grep { "@{ $_->{argv} }" eq 'systemctl --no-ask-password restart hearth-monitor.timer' } @cmds), 'restart issued');
 { my $dm = mon(fcfg => { interval => '5min' }); $dm->{cli}{opt}{'dry-run'} = 1; @cmds = (); is_deeply [ $dm->prepare ], ['restarted hearth-monitor.timer (it was active with no next run)'], 'dry run says';
   ok(!(grep { "@{ $_->{argv} }" =~ /restart/ } @cmds), 'dry run does not restart') }
-$timer_show = "ActiveState=active\nNextElapseUSecMonotonic=123456789\nNextElapseUSecRealtime=\n";
+$timer_show = "ActiveState=active\nSubState=waiting\n";
 is_deeply $m->check->{problems}, [], 'a timer with a next run is fine'; is_deeply [ mon(fcfg => { interval => '5min' })->prepare ], [], 'and nothing to restart';
-$timer_show = "ActiveState=inactive\nNextElapseUSecMonotonic=\nNextElapseUSecRealtime=\n";
+$timer_show = "ActiveState=active\nSubState=running\n";
+is_deeply $m->check->{problems}, [], 'the check running from the timer right now: not stuck (systemd computes the next run when it ends)';
+$timer_show = "ActiveState=inactive\nSubState=dead\n";
 is_deeply $m->check->{problems}, [], 'an inactive timer is the unit check\'s business, not a stuck one';
 $timer_show = '';
+
+# ---- the monitor's own staleness is not a problem for its own run (the run is the check)
+@doctor_problems = ('monitor: the last check was 3 h ago -- hearth-monitor.timer is not running it (systemctl restart hearth-monitor.timer)');
+is_deeply [ $m->collect ]->[0], [], 'own stale-check dropped from the run';
+@doctor_problems = ('monitor: the last check was 3 h ago -- x', 'mail: down'); is_deeply [ $m->collect ]->[0], ['ct: mail: down'], 'other problems kept';
+@doctor_problems = ();
+{ spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5]\n");
+  my $fm2 = mon(fleet_doctor => sub (@n) { ({ node => '10.0.0.5', hostname => 'ct', problems => ['monitor: the last check was 2 h ago -- x'] }, { node => '10.0.0.6', hostname => 'other', problems => ['monitor: the last check was 2 h ago -- x'] }) });
+  is_deeply [ $fm2->collect ]->[0], ['other: monitor: the last check was 2 h ago -- x'], 'fleet mode: only this node\'s own staleness is dropped; another node\'s is real';
+  unlink "$d/config.d/fleet.yml" }
 
 # ---- a last check older than twice the interval (+5 min) is a problem
 $NOW += 3 * 3600;

@@ -1,3 +1,16 @@
+hearthd (0.29.2) unstable; urgency=medium
+
+  [monitor]
+  * A check run by the timer saw its own timer as "active but has no next
+    run" and recorded (then mailed) that: systemd computes a timer's next run
+    when the triggered service ends, so there is none to read while it runs.
+    The probe reads the timer's state instead: `elapsed` is stuck, `running`
+    is the check itself, `waiting` is fine.
+  * The run drops doctor's "the last check was N ago" about this very node:
+    the run is the check. Another node's staleness stays a finding.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 18:25:58 -0600
+
 hearthd (0.29.1) unstable; urgency=medium
 
   [monitor]
