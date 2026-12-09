@@ -71,19 +71,27 @@ hearth\-notes \- Hearth's notes app
 .SH DESCRIPTION
 .IX Header "DESCRIPTION"
 A small Mojolicious application: one person's notes, behind the login service.
-A note is a title and a plain-text body; notes can be pinned, searched (full
-text) and moved to the trash, which is emptied after
-\&\f(CW\*(C`features.notes.trash_days\*(C'\fR (30) by \fBhearth\-notes\-purge.timer\fR. It is
+A note is a title and a Markdown body (rendered by Hearth's own renderer, which
+escapes every character of the source and keeps only http, https and mailto
+links), in at most one notebook; notes can be pinned, searched (full text),
+shared by a public read-only link and moved to the trash, which is emptied
+after \f(CW\*(C`features.notes.trash_days\*(C'\fR (30) by \fBhearth\-notes\-purge.timer\fR. It is
 normally run by \fBhearth\-notes.service\fR as the user \fBhearth-notes\fR, listening
 where \f(CW\*(C`features.notes.listen\*(C'\fR says, and fronted by the web feature at
 \&\f(CW\*(C`notes.<base_domain>\*(C'\fR, where nginx first asks the login service who
-the visitor is. Enable it with \f(CW\*(C`hearth enable notes\*(C'\fR.
+the visitor is \-\- except under \f(CW\*(C`/s/\*(C'\fR, the share links, which nginx passes
+through without a session and with the identity headers blanked. Enable it
+with \f(CW\*(C`hearth enable notes\*(C'\fR.
 .PP
-Routes: \f(CW\*(C`/\*(C'\fR (the list; \f(CW\*(C`?q=\*(C'\fR searches), \f(CW\*(C`/new\*(C'\fR, \f(CW\*(C`/n/<id>\*(C'\fR (the
-editor; a save that carries an older revision is refused, not merged),
-\&\f(CW\*(C`/n/<id>/text\*(C'\fR (the note as text/plain), \f(CW\*(C`/trash\*(C'\fR, \f(CW\*(C`/export\*(C'\fR (every
-note as JSON), \f(CW\*(C`/healthz\*(C'\fR, and the same under \f(CW\*(C`/api/notes\*(C'\fR as JSON for a
-cookie or \f(CW\*(C`Authorization: Bearer <session id>\*(C'\fR.
+Routes: \f(CW\*(C`/\*(C'\fR (the list; \f(CW\*(C`?q=\*(C'\fR searches, \f(CW\*(C`?notebook=\*(C'\fR one notebook,
+\&\f(CW\*(C`?pinned=1\*(C'\fR), \f(CW\*(C`/new\*(C'\fR, \f(CW\*(C`/n/<id>\*(C'\fR (the note, rendered),
+\&\f(CW\*(C`/n/<id>/edit\*(C'\fR (the editor; a save that carries an older revision is
+refused, not merged), \f(CW\*(C`/n/<id>/text\*(C'\fR (the note as text/plain),
+\&\f(CW\*(C`/n/<id>/share\*(C'\fR and \f(CW\*(C`/unshare\*(C'\fR, \f(CW\*(C`/notebooks/rename\*(C'\fR, \f(CW\*(C`/trash\*(C'\fR,
+\&\f(CW\*(C`/export\*(C'\fR (every note as JSON), \f(CW\*(C`/s/<token>\*(C'\fR (public: a shared
+note; 404 once unshared, expired or trashed), \f(CW\*(C`/healthz\*(C'\fR, and the same under
+\&\f(CW\*(C`/api/notes\*(C'\fR and \f(CW\*(C`/api/notebooks\*(C'\fR as JSON for a cookie or
+\&\f(CW\*(C`Authorization: Bearer <session id>\*(C'\fR.
 .SH FILES
 .IX Header "FILES"
 \&\fI/etc/hearth/hearth.conf\fR and \fI/etc/hearth/config.d/\fR for \fBbase_domain\fR,

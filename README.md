@@ -120,8 +120,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs
   (`docs/badips.md`).
 - **Notes:** `hearth enable notes` runs the first of the suite's apps, one person's notes at `notes.<base_domain>`
-  behind the login: pinned, searchable, a trash that empties itself, conflict-safe saves, plain-text and JSON
-  export, a JSON API; a second node on the same database serves the same notes (`docs/notes.md`).
+  behind the login: Markdown (rendered by Hearth's own strictly escaping renderer -- no HTML ever gets through),
+  notebooks, pinned, searchable, a trash that empties itself, conflict-safe saves, public read-only share links
+  that expire or are revoked, plain-text and JSON export, a JSON API; a second node on the same database serves
+  the same notes (`docs/notes.md`).
 - **Calendar and contacts:** `hearth enable calendar` runs Radicale (CalDAV + CardDAV) behind the login at
   `calendar.<base_domain>`; a phone signs in with the account's email and password, the login service checks it,
   Radicale never sees a password; backed up with the mailboxes, removed with the account (`docs/calendar.md`).

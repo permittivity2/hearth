@@ -285,10 +285,14 @@ F</usr/share/doc/hearthd/login.md>.
 =head2 notes
 
 One person's notes (B<hearth-notes.service>, user hearth-notes) at
-C<notes.E<lt>base_domainE<gt>> behind the login: a title and a plain-text body,
-pinned, searched, trashed (emptied after C<features.notes.trash_days>, 30, by
-B<hearth-notes-purge.timer>); a save with an older revision is refused, not
-merged. Plain text and JSON export, and the same as a JSON API under C</api/notes>.
+C<notes.E<lt>base_domainE<gt>> behind the login: a title and a Markdown body
+(rendered by Hearth's own renderer, which escapes everything and keeps only
+http, https and mailto links), a notebook, pinned, searched, trashed (emptied
+after C<features.notes.trash_days>, 30, by B<hearth-notes-purge.timer>); a
+save with an older revision is refused, not merged. A note can be shared by a
+public read-only link (C</s/E<lt>tokenE<gt>>, past nginx without a session)
+that expires after 1, 7 or 30 days or never, until the owner stops sharing.
+Plain text and JSON export, and the same as a JSON API under C</api/notes>.
 Schema C<notes> on the suite's database, owned by the account. Needs identity,
 login and web.
 
@@ -296,6 +300,8 @@ login and web.
   hearth notes accounts [--json]            who has notes -- counts, never the content
   hearth notes export <email> --to <dir>    text files + notes.json
   hearth notes purge                        what the timer runs
+  hearth notes shares [<email>] [--json]    the share links: whose, which note, expiry, state
+  hearth notes unshare <token>              a share link stops working now
 
 Full reference: F</usr/share/doc/hearthd/notes.md>.
 

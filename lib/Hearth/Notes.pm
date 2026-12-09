@@ -25,13 +25,44 @@ use Hearth::Util qw(spew_atomic table);
 #       max_note_kb: 1024               # a note's body may be this big
 #
 #   hearth notes status | url
-#   hearth notes accounts [--json]       who has notes: how many, how many in the trash, the last change
+#   hearth notes accounts [--json]       who has notes: how many, how many in the trash, notebooks, the last change
 #   hearth notes export <email> --to <dir>   every note of the account as text files + notes.json
 #   hearth notes purge                   drop what has sat in the trash longer than trash_days (the timer)
+#   hearth notes shares [<email>]        the public share links (whose, which note, expiry, state) -- never the content
+#   hearth notes unshare <token>         a link stops working now
+#
+# The site is behind the login, except /s/ (the public share links): the module's
+# nginx lines open that one path without a session and clear the identity headers
+# nginx would otherwise set from the login's answer, so a visitor cannot forge them.
 
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port ($self) { return 8082 }
 sub site_auth    ($self) { return 1 }
+
+# the site: behind the login, except /s/ -- a share link is for anyone who has it. The
+# location carries the same proxy headers the site's `/` gets (Hearth::Web::render), minus
+# the identity ones, which it blanks: nginx drops a header set to "" instead of passing
+# whatever the client sent.
+sub http_sites ($self) {
+    my $listen = $self->listen =~ s{/+$}{}r;
+    my $extra = <<"EOT";
+    location /s/ {
+        auth_request off;
+        proxy_pass $listen;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Hearth-Account "";
+        proxy_set_header X-Hearth-Email "";
+        proxy_set_header X-Hearth-Roles "";
+        proxy_set_header X-Remote-User "";
+    }
+EOT
+    return ({ name => 'notes', host => 'notes', proxy => $self->listen, auth => 1, extra => $extra });
+}
 sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
 
 sub verbs ($self) {
@@ -40,6 +71,8 @@ sub verbs ($self) {
         { name => 'accounts', args => '[--json]', summary => 'who has notes: how many, how many in the trash, the last change (never the content)', code => 'cmd_accounts', root => 1 },
         { name => 'export', args => '<email> --to <dir>', summary => 'write every note of the account as text files, plus notes.json', code => 'cmd_export', root => 1 },
         { name => 'purge', summary => 'drop the notes that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
+        { name => 'shares', args => '[<email>] [--json]', summary => 'the public share links: whose, which note, when they expire (never the content)', code => 'cmd_shares', root => 1 },
+        { name => 'unshare', args => '<token>', summary => 'a share link stops working now', code => 'cmd_unshare', root => 1 },
     );
 }
 
@@ -84,9 +117,33 @@ sub cmd_accounts ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth notes accounts [--json]\n" if @args;
     my @rows = $self->store->accounts;
-    if ($self->opt('json')) { $self->json([ map { { %$_, account_id => $_->{account_id} + 0, notes => $_->{notes} + 0, trash => $_->{trash} + 0, last_change => "$_->{last_change}" } } @rows ]); return 0 }
+    if ($self->opt('json')) { $self->json([ map { { %$_, account_id => $_->{account_id} + 0, notes => $_->{notes} + 0, trash => $_->{trash} + 0, notebooks => ($_->{notebooks} // 0) + 0, last_change => "$_->{last_change}" } } @rows ]); return 0 }
     return $self->say('nobody has notes yet') // 0 unless @rows;
-    $self->say(table([ 'ACCOUNT', 'NOTES', 'TRASH', 'LAST CHANGE' ], map { [ $_->{email}, $_->{notes}, $_->{trash}, substr("$_->{last_change}", 0, 16) ] } @rows));
+    $self->say(table([ 'ACCOUNT', 'NOTES', 'TRASH', 'NOTEBOOKS', 'LAST CHANGE' ], map { [ $_->{email}, $_->{notes}, $_->{trash}, $_->{notebooks} // 0, substr("$_->{last_change}", 0, 16) ] } @rows));
+    return 0;
+}
+
+sub cmd_shares ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth notes shares [<email>] [--json]\n" if @args;
+    my %by;
+    if (defined $email) { my $a = $self->identity->find($email) or die "no account $email\n"; %by = (account_id => $a->{account_id}) }
+    my @rows = $self->store->shares(%by);
+    if ($self->opt('json')) { $self->json([ map { { %$_, account_id => $_->{account_id} + 0, note_id => $_->{note_id} + 0, created_at => "$_->{created_at}", expires_at => (defined $_->{expires_at} ? "$_->{expires_at}" : undef) } } @rows ]); return 0 }
+    return $self->say(defined $email ? "$email shares no note" : 'no note is shared') // 0 unless @rows;
+    $self->say(table([ 'TOKEN', 'ACCOUNT', 'NOTE', 'CREATED', 'EXPIRES', 'STATE' ],
+                     map { [ $_->{token}, $_->{email}, $_->{note_id}, substr("$_->{created_at}", 0, 16), (defined $_->{expires_at} ? substr("$_->{expires_at}", 0, 16) : 'never'), $_->{state} ] } @rows));
+    return 0;
+}
+
+sub cmd_unshare ($self, @args) {
+    $self->getopts(\@args);
+    my $token = shift @args;
+    die "usage: hearth notes unshare <token>\n" if !defined $token || @args || $token !~ /^[A-Za-z0-9_-]{16,128}$/;
+    my $n = $self->dry_run ? 0 : $self->store->unshare($token);
+    die "no share link $token\n" unless $n || $self->dry_run;
+    $self->say($self->dry_run ? "would stop sharing (link $token)" : "stopped sharing: the link $token no longer works");
     return 0;
 }
 
