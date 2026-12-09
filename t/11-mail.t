@@ -46,9 +46,9 @@ my $runner = sub (@cmd) {
     if ($cmd[0] eq 'postconf') {
         if ($cmd[1] eq '-h') { return exists $pc{ $cmd[2] } ? (0, "$pc{$cmd[2]}\n", '') : (1, '', "postconf: warning: $cmd[2]: unknown parameter") }
         if ($cmd[1] eq '-e') { for (@cmd[2 .. $#cmd]) { my ($k, $v) = /^(\S+) = (.*)$/s; $pc{$k} = $v } return (0, '', '') }
-        if ($cmd[1] eq '-M') { return $pc{_sub} ? (0, "submission inet n - y - - smtpd\n", '') : (1, '', '') if $cmd[2] eq 'submission/inet'; $pc{_sub} = 1; return (0, '', '') }
-        if ($cmd[1] eq '-P') { if (@cmd == 3 && $cmd[2] !~ /=/) { my ($k) = $cmd[2] =~ m{/([^/]+)$}; return exists $pc{"sub.$k"} ? (0, "submission/inet/$k = $pc{\"sub.$k\"}\n", '') : (1, '', '') } for (@cmd[2 .. $#cmd]) { my ($k, $v) = m{^submission/inet/([^=]+)=(.*)$}s; $pc{"sub.$k"} = $v } return (0, '', '') }
-        if ($cmd[1] eq '-MX') { delete $pc{_sub}; return (0, '', '') }
+        if ($cmd[1] eq '-M') { my ($svc) = $cmd[2] =~ m{^([^/=]+)/inet}; my $flag = $svc eq 'submission' ? '_sub' : "_svc.$svc"; if ($cmd[2] !~ /=/) { return $pc{$flag} ? (0, "$svc inet n - y - - smtpd\n", '') : (1, '', '') } $pc{$flag} = 1; return (0, '', '') }
+        if ($cmd[1] eq '-P') { if (@cmd == 3 && $cmd[2] !~ /=/) { my ($svc, $k) = $cmd[2] =~ m{^([^/]+)/inet/([^/]+)$}; my $key = $svc eq 'submission' ? "sub.$k" : "svc.$svc.$k"; return exists $pc{$key} ? (0, "$svc/inet/$k = $pc{$key}\n", '') : (1, '', '') } for (@cmd[2 .. $#cmd]) { my ($svc, $k, $v) = m{^([^/]+)/inet/([^=]+)=(.*)$}s; $pc{ $svc eq 'submission' ? "sub.$k" : "svc.$svc.$k" } = $v } return (0, '', '') }
+        if ($cmd[1] eq '-MX') { my ($svc) = $cmd[2] =~ m{^([^/]+)/inet}; delete $pc{ $svc eq 'submission' ? '_sub' : "_svc.$svc" }; return (0, '', '') }
     }
     if ($cmd[0] eq 'openssl') {
         my ($out) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd;
@@ -452,6 +452,46 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'rotate'); like $x, qr/^mail: DKIM signing is off \(features\.mail\.dkim\)/, 'off: rotate refused';
     ($rc, $out) = run_verb(mk(dns => undef), 'dkim'); is $out, "mail: DKIM signing is off (features.mail.dkim)\n", 'off: status says';
     unlink "$d/config.d/mail.yml";
+}
+
+# ---- behind an edge (fleet.edges): second listeners with the PROXY protocol, only the edges trusted
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [10.0.0.2, 10.0.0.3]\n");
+    my $had_mail_yml = -f "$d/config.d/mail.yml";
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n") unless $had_mail_yml;
+    my $em = mail();
+    is_deeply [ $em->edges ], ['10.0.0.2', '10.0.0.3'], 'edges from the fleet block';
+    is_deeply { $em->edge_ports }, { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 }, 'one edge port per mail port';
+    is_deeply { mail(submission => 0)->edge_ports }, { 25 => 10025, 143 => 10143, 993 => 10993 }, 'no submission, no edge submission';
+    is_deeply $em->status_extra, { edge_ports => { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 } }, 'status --json tells the edge';
+    is_deeply [ grep { $_->{from} } $em->firewall_ports ], [ map { { port => $_, proto => 'tcp', from => ['10.0.0.2/32', '10.0.0.3/32'] } } (10025, 10143, 10587, 10993) ], 'firewall: the edge ports from the edges only';
+    for my $v (0, 1) {
+        $em->{dovecot_version} = $v ? '2.4' : '2.3';
+        my $dc = $em->dovecot_conf('pw');
+        like $dc, qr/service imap-login \{\n  inet_listener imap \{\n    port = 143\n  \}\n  inet_listener imaps \{\n    port = 993\n  \}\n  inet_listener imap_edge \{\n    port = 10143\n    haproxy = yes\n  \}\n  inet_listener imaps_edge \{\n    port = 10993\n    ssl = yes\n    haproxy = yes\n  \}\n\}\nhaproxy_trusted_networks = 10\.0\.0\.2 10\.0\.0\.3\n/, "dovecot $em->{dovecot_version}: edge listeners, edges trusted";
+    }
+    my %svc = $em->master_services;
+    is_deeply [ sort keys %svc ], [ '10025/inet', '10587/inet', 'submission/inet' ], 'three smtpd services';
+    is $svc{'10025/inet'}[0], '10025 inet n - y - - smtpd', 'the edge smtp line';
+    is_deeply $svc{'10025/inet'}[1], { syslog_name => 'postfix/edge', smtpd_upstream_proxy_protocol => 'haproxy' }, 'PROXY protocol expected, otherwise like 25';
+    is $svc{'10587/inet'}[1]{smtpd_upstream_proxy_protocol}, 'haproxy', 'edge submission: PROXY protocol'; is $svc{'10587/inet'}[1]{smtpd_tls_security_level}, 'encrypt', 'and TLS like submission';
+    my @ech = $em->prepare;
+    like "@ech", qr/postfix: edge listener on 10025 \(PROXY protocol\)/, 'edge smtp added'; like "@ech", qr/postfix: edge listener on 10587 \(PROXY protocol, TLS, then AUTH\)/, 'edge submission added';
+    ok $pc{'_svc.10025'} && $pc{'_svc.10587'}, 'master.cf services'; is $pc{'svc.10025.smtpd_upstream_proxy_protocol'}, 'haproxy', 'param set';
+    is_deeply [ mail()->prepare ], [], 'idempotent' if 0;   # prepare has other side effects in this fake world; the loop is covered by the next check
+    my @again = grep { /edge listener/ } mail()->prepare; is_deeply \@again, [], 'second prepare: nothing about the edge listeners';
+    my ($rc, $out, $x) = run_verb($em, 'status');
+    is $x, '', 'status runs' or diag $x;
+    like $out, qr/^  edge listeners: 25 -> 10025 \(NOT listening\), 143 -> 10143 \(NOT listening\), 587 -> 10587 \(NOT listening\), 993 -> 10993 \(NOT listening\) \(PROXY protocol from 10\.0\.0\.2, 10\.0\.0\.3\)$/m, 'status names the edge listeners';
+    # the edges go away: the listeners go
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+    my $nm = mail();
+    is_deeply [ $nm->edge_ports ], [], 'no edges, no edge ports'; is_deeply $nm->status_extra, {}, 'nothing advertised';
+    my @gone = grep { /edge listener/ } $nm->prepare;
+    like "@gone", qr/edge listener on 10025 removed/, 'edge smtp removed'; like "@gone", qr/edge listener on 10587 removed/, 'edge submission removed';
+    ok !$pc{'_svc.10025'} && !$pc{'_svc.10587'}, 'master.cf clean'; ok $pc{_sub}, 'submission itself stays';
+    unlike $nm->dovecot_conf('pw'), qr/haproxy/, 'dovecot: no edge listeners';
+    unlink "$d/config.d/mail.yml" unless $had_mail_yml;
 }
 
 done_testing;

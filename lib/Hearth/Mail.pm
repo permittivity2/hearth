@@ -92,8 +92,24 @@ sub tls_files ($self) {
 }
 # the names the certificate must cover (for the certificates feature)
 sub tls_names ($self) { return ($self->mail_host, 'imap.' . $self->base_domain, 'smtp.' . $self->base_domain) }
-# the firewall feature: smtp in, submission when on, imap and imaps
-sub firewall_ports ($self) { return map { { port => $_, proto => 'tcp' } } (25, ($self->submission ? (587) : ()), 143, 993) }
+# the firewall feature: smtp in, submission when on, imap and imaps; the edge listeners only from the edges
+sub firewall_ports ($self) {
+    my %e = $self->edge_ports;
+    return ((map { { port => $_, proto => 'tcp' } } (25, ($self->submission ? (587) : ()), 143, 993)),
+            (map { { port => $e{$_}, proto => 'tcp', from => [ map { /\// ? $_ : "$_/32" } $self->edges ] } } sort { $a <=> $b } keys %e));
+}
+
+# Behind an edge (fleet.edges): a second listener per port that speaks the PROXY protocol -- the client's
+# address rides in front of the bytes, so Postfix's and Dovecot's logs, rspamd and the sign-in checks see
+# the client, not the edge. Only the edges may claim an address that way (haproxy_trusted_networks, and
+# the firewall opens these ports to the edges alone). `hearth status --json` tells the edge the ports.
+my %EDGE_PORT = (25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993);
+sub edges ($self) { return $self->config->edges }
+sub edge_ports ($self) {
+    return () unless $self->edges;
+    return map { $_ => $EDGE_PORT{$_} } (25, ($self->submission ? (587) : ()), 143, 993);
+}
+sub status_extra ($self) { my %e = $self->edge_ports; return { (%e ? (edge_ports => \%e) : ()) } }
 # the certificates feature (re)issued the node certificate: point at it and reload
 sub tls_changed ($self) {
     my @c = $self->prepare;                               # re-render (nothing changes when the paths are the same)
@@ -349,18 +365,29 @@ service auth {
     group = postfix
   }
 }
-service imap-login {
-  inet_listener imap {
-    port = 143
-  }
-  inet_listener imaps {
-    port = 993
-  }
-}
+${\ $self->imap_login_block }
 protocol lmtp {
   auth_username_format = %Lu
 }
 EOT
+}
+
+# imap and imaps, plus the edge's listeners when the fleet has edges (Dovecot 2.3 and 2.4 spell these the same)
+sub imap_login_block ($self) {
+    my %e = $self->edge_ports;
+    my $edge = !%e ? '' : <<"EOT";
+  inet_listener imap_edge {
+    port = $e{143}
+    haproxy = yes
+  }
+  inet_listener imaps_edge {
+    port = $e{993}
+    ssl = yes
+    haproxy = yes
+  }
+EOT
+    my $trusted = %e ? "haproxy_trusted_networks = " . join(' ', $self->edges) . "\n" : '';
+    return "service imap-login {\n  inet_listener imap {\n    port = 143\n  }\n  inet_listener imaps {\n    port = 993\n  }\n$edge}\n$trusted";
 }
 
 sub dovecot_conf ($self, $pw) {
@@ -435,14 +462,7 @@ service auth {
     group = postfix
   }
 }
-service imap-login {
-  inet_listener imap {
-    port = 143
-  }
-  inet_listener imaps {
-    port = 993
-  }
-}
+${\ $self->imap_login_block }
 EOT
 }
 
@@ -518,6 +538,17 @@ sub submission_params {
         smtpd_relay_restrictions => 'permit_sasl_authenticated,reject', smtpd_recipient_restrictions => 'permit_sasl_authenticated,reject',
     );
 }
+# every smtpd service hearth adds to master.cf: name => [ the -M line, { -P params } ]; the ones not
+# wanted any more (submission off, edges gone) are removed
+sub master_services ($self) {
+    my %s;
+    $s{'submission/inet'} = [ 'submission inet n - y - - smtpd', { submission_params() } ] if $self->submission;
+    my %e = $self->edge_ports;
+    $s{"$e{25}/inet"} = [ "$e{25} inet n - y - - smtpd", { syslog_name => 'postfix/edge', smtpd_upstream_proxy_protocol => 'haproxy' } ] if $e{25};
+    $s{"$e{587}/inet"} = [ "$e{587} inet n - y - - smtpd", { submission_params(), syslog_name => 'postfix/edge-submission', smtpd_upstream_proxy_protocol => 'haproxy' } ] if $e{587};
+    return %s;
+}
+sub _known_services { return ('submission/inet', map { "$_/inet" } sort values %EDGE_PORT) }
 
 # ---- prepare: users, role, TLS, files -----------------------------------------------
 
@@ -635,29 +666,33 @@ sub prepare ($self) {
         $self->{postfix_changed} = 1;
         $self->{postfix_restart} = 1 if grep { /^inet_(interfaces|protocols)$/ } @diff;   # a reload ignores these
     }
-    my ($mrc, $mout) = $self->runner->('postconf', '-M', 'submission/inet');
-    my $have_sub = $mrc == 0 && $mout =~ /^submission\s/m;
-    if ($self->submission) {
-        my %p = submission_params();
-        my @need;
-        push @need, 'service' unless $have_sub;
-        for my $k (sort keys %p) {
-            my ($prc, $pout) = $have_sub ? $self->runner->('postconf', '-P', "submission/inet/$k") : (1, '');
-            push @need, $k if $prc != 0 || ($pout =~ /=\s*(.*)$/ ? $1 ne $p{$k} : 1);
-        }
-        if (@need) {
-            unless ($self->dry_run) {
-                $self->_run('postconf', '-M', 'submission/inet=submission inet n - y - - smtpd') unless $have_sub;
-                $self->_run('postconf', '-P', map { "submission/inet/$_=$p{$_}" } sort keys %p);
+    my %want = $self->master_services;
+    for my $name (_known_services()) {
+        my ($svc) = $name =~ m{^([^/]+)/};
+        my ($mrc, $mout) = $self->runner->('postconf', '-M', $name);
+        my $have = $mrc == 0 && $mout =~ /^\Q$svc\E\s/m;
+        my $what = $name eq 'submission/inet' ? 'submission service on 587 (TLS, then AUTH)' : "edge listener on $svc (PROXY protocol" . ($svc eq ($EDGE_PORT{587} // '') ? ', TLS, then AUTH' : '') . ')';
+        if (my $w = $want{$name}) {
+            my ($line, $p) = @$w;
+            my @need;
+            push @need, 'service' unless $have;
+            for my $k (sort keys %$p) {
+                my ($prc, $pout) = $have ? $self->runner->('postconf', '-P', "$name/$k") : (1, '');
+                push @need, $k if $prc != 0 || ($pout =~ /=\s*(.*)$/ ? $1 ne $p->{$k} : 1);
             }
-            push @changed, 'postfix: submission service on 587 (TLS, then AUTH)';
+            next unless @need;
+            unless ($self->dry_run) {
+                $self->_run('postconf', '-M', "$name=$line") unless $have;
+                $self->_run('postconf', '-P', map { "$name/$_=$p->{$_}" } sort keys %$p);
+            }
+            push @changed, "postfix: $what";
             $self->{postfix_changed} = 1;
         }
-    }
-    elsif ($have_sub) {
-        $self->_run('postconf', '-MX', 'submission/inet') unless $self->dry_run;
-        push @changed, 'postfix: submission service removed';
-        $self->{postfix_changed} = 1;
+        elsif ($have) {
+            $self->_run('postconf', '-MX', $name) unless $self->dry_run;
+            push @changed, $name eq 'submission/inet' ? 'postfix: submission service removed' : "postfix: edge listener on $svc removed";
+            $self->{postfix_changed} = 1;
+        }
     }
     return @changed;
 }
@@ -1081,7 +1116,8 @@ sub cmd_status ($self, @args) {
     my ($qrc, $qout) = $self->runner->('postqueue', '-p');
     my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
     my $bl = $self->block_link_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
-    my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued,
+    my %e = $self->edge_ports;
+    my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued, (%e ? (edge_ports => \%e) : ()),
                  smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef),
                  block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef) };
     if ($self->opt('json')) { $self->json($data); return 0 }
@@ -1090,7 +1126,8 @@ sub cmd_status ($self, @args) {
         '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
         "  mailboxes:      " . ($self->mailbox_count // '?') . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
         '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'),
-        '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'));
+        '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'),
+        (%e ? ('  edge listeners: ' . join(', ', map { "$_ -> $e{$_}" . ($self->port_open($e{$_}) ? '' : ' (NOT listening)') } sort { $a <=> $b } keys %e) . ' (PROXY protocol from ' . join(', ', $self->edges) . ')') : ()));
     return (defined $b{25} && defined $b{143} && ($bl // 1)) ? 0 : 1;
 }
 

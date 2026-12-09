@@ -46,7 +46,7 @@ package FakeFleet { sub new ($c, %o) { bless {%o}, $c } sub ask ($self, $node, $
 sub node_answer (%o) {
     return { hearth => '0.41.0', hostname => $o{hostname}, ok => JSON::PP::true, features => [
         { name => 'web',  enabled => ($o{hosts} ? JSON::PP::true : JSON::PP::false), hosts => $o{hosts} // [] },
-        { name => 'mail', enabled => ($o{mail} ? JSON::PP::true : JSON::PP::false) },
+        { name => 'mail', enabled => ($o{mail} ? JSON::PP::true : JSON::PP::false), ($o{mail_edge} ? (edge_ports => { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 }) : ()) },
         { name => 'dns',  enabled => ($o{dns}  ? JSON::PP::true : JSON::PP::false) },
     ] };
 }
@@ -97,7 +97,7 @@ is_deeply [ grep { "@$_" eq 'nginx -t' } @cmds ], [['nginx', '-t']], 'nginx -t o
 $r = $e->routes;
 is_deeply $r->{sites}, { 'home.test' => '10.50.2.11', 'www.home.test' => '10.50.2.11', 'login.home.test' => '10.50.2.11', 'drive.home.test' => '10.50.2.12', 'notes.home.test' => '10.50.2.12' }, 'sites by node';
 is_deeply $r->{mail}, ['10.50.2.11'], 'mail node'; is_deeply $r->{dns}, ['10.50.2.11', '10.50.2.12'], 'both dns nodes';
-is_deeply $r->{notes}, ['client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)'], 'the nodes have no edge listener: noted';
+is_deeply $r->{notes}, ['client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)', 'client addresses are not passed on for mail (fleet.edges on the nodes gives them edge listeners)'], 'the nodes have no edge listener: noted for https and mail';
 ok !$r->{proxy_protocol}, 'so no PROXY protocol';
 $s = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
 like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+10\.50\.2\.12:443;\n/, 'SNI map';
@@ -185,7 +185,7 @@ $answers{'10.50.2.12'}{features}[0]{edge_port} = 8443;
 $e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'a changed answer from both';
 $r = $e->routes;
 ok $r->{proxy_protocol}, 'PROXY protocol on: every node takes it';
-is_deeply $r->{notes}, [grep { /is served by/ } @{ $r->{notes} }], 'no address note';
+is_deeply [ grep { /for https/ } @{ $r->{notes} } ], [], 'no https address note';
 $s = $e->render_stream;
 like $s, qr/drive\.home\.test\s+10\.50\.2\.12:8443;/, 'the map points at the edge port';
 like $s, qr/proxy_pass \$hearth_edge_tls;\n\s+proxy_protocol on;/, 'and the listener sends the client address';
@@ -200,6 +200,25 @@ like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for htt
 like $e->render_stream, qr/drive\.home\.test\s+10\.50\.2\.12:443;.*login\.home\.test\s+10\.50\.2\.11:443;/s, 'all on 443';
 unlike $e->render_stream, qr/proxy_protocol on/, 'no PROXY protocol';
 $answers{'10.50.2.11'}{features}[0]{edge_port} = undef; $e = edge(); $e->ask_nodes;
+
+# ---- the mail node listens for the edge: its ports go with the client address
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, mail_edge => 1, dns => 1);
+$e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11'], 'a changed answer';
+$r = $e->routes;
+is_deeply $r->{mail_pp}, { 25 => 1, 587 => 1, 143 => 1, 993 => 1 }, 'PROXY protocol on every mail port';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:10025;\n\s+\}\n\s+server \{\n(?:\s+listen [\d.]+:25;\n)+\s+proxy_pass hearth_edge_mail_25;\n\s+proxy_timeout 10m;\n\s+proxy_protocol on;/, 'smtp to the edge port with the client address';
+like $s, qr/server 10\.50\.2\.11:10993;/, 'imaps too';
+is_deeply [ grep { /:(25|10025|993|10993)$/ } $e->backends ], [qw(10.50.2.11:10025 10.50.2.11:10993)], 'backends probed on the edge ports';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^mail\s+:25\s+10\.50\.2\.11:10025 \+client address\s+node-a$/m, 'routes says so';
+ok !(grep { /for mail/ } @{ $r->{notes} }), 'no mail note';
+# the mail node stops listening for the edge
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+is_deeply [ values %{ $r->{mail_pp} } ], [0, 0, 0, 0], 'plain again';
+like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for mail \(fleet\.edges on the nodes gives them edge listeners\)/, 'noted';
+like $e->render_stream, qr/server 10\.50\.2\.11:25;/, 'back on 25';
 
 # ---- the config's own routes win
 $e = edge(fcfg => { routes => { sites => { 'login.home.test' => '10.50.2.20', 'Extra.Home.Test' => '10.50.2.21' }, mail => ['10.50.2.30', '10.50.2.31'], dns => '10.50.2.40' } });

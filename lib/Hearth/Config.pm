@@ -69,6 +69,13 @@ sub feature ($self, $name) { return $self->load->{features}{$name} // { enabled 
 
 sub is_enabled ($self, $name) { return bool($self->feature($name)->{enabled}) }
 
+# fleet.edges: the edge nodes in front of the fleet (their fleet addresses); web and mail listen for them
+sub edges ($self) {
+    my $f = $self->load->{fleet};
+    my $e = ref $f eq 'HASH' ? $f->{edges} : undef;
+    return ref $e eq 'ARRAY' ? @$e : defined $e && length $e ? ($e) : ();
+}
+
 sub enabled_features ($self) {
     my $f = $self->load->{features};
     return sort grep { bool($f->{$_}{enabled}) } keys %$f;

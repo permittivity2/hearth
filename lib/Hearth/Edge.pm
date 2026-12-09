@@ -156,6 +156,8 @@ sub ask_nodes ($self) {
             hosts    => [ sort { $a cmp $b } @{ ($web && $web->{enabled} ? $web->{hosts} : undef) // [] } ],
             edge_port => ($web && $web->{enabled} && ($web->{edge_port} // '') =~ /^\d+$/) ? $web->{edge_port} + 0 : undef,
             mail     => ($seen{mail} && $seen{mail}{enabled}) ? 1 : 0,
+            mail_edge_ports => ($seen{mail} && $seen{mail}{enabled} && ref $seen{mail}{edge_ports} eq 'HASH')
+                ? { map { $_ => $seen{mail}{edge_ports}{$_} + 0 } grep { ($seen{mail}{edge_ports}{$_} // '') =~ /^\d+$/ } keys %{ $seen{mail}{edge_ports} } } : undef,
             dns      => ($seen{dns}  && $seen{dns}{enabled})  ? 1 : 0,
             asked_at => time,
         };
@@ -169,16 +171,17 @@ sub ask_nodes ($self) {
     return @changed;
 }
 
-sub _sig ($n) { return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port} }) }
+sub _sig ($n) { return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port}, mail_edge_ports => $n->{mail_edge_ports} }) }
 
 # the routes in force: what the nodes said, then the config's own on top
 sub routes ($self) {
     return $self->{routes} //= do {
-        my (%sites, @mail, @dns, @notes, %src, %edge_port);
+        my (%sites, @mail, @dns, @notes, %src, %edge_port, %mail_edge);
         my $st = $self->state;
         for my $node (sort keys %{ $st->{nodes} }) {
             my $n = $st->{nodes}{$node};
             $edge_port{$node} = $n->{edge_port} if $n->{edge_port};
+            $mail_edge{$node} = $n->{mail_edge_ports} if ref $n->{mail_edge_ports} eq 'HASH' && %{ $n->{mail_edge_ports} };
             push @notes, "$node did not answer (" . ($n->{error} =~ s/\s+/ /gr) . '); using what it said before' if $n->{error} && $n->{asked_at};
             push @notes, "$node has never answered (" . ($n->{error} =~ s/\s+/ /gr) . ')' if $n->{error} && !$n->{asked_at};
             for my $h (@{ $n->{hosts} // [] }) {
@@ -203,7 +206,15 @@ sub routes ($self) {
         my $pp = %targets && !@plain ? 1 : 0;
         push @notes, 'client addresses are not passed on for https: ' . join(', ', @plain) . (@plain == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if %targets && @plain && grep { $edge_port{$_} } keys %targets;
         push @notes, 'client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)' if %targets && @plain && !grep { $edge_port{$_} } keys %targets;
-        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp };
+        # the same per mail port: every mail node must take the PROXY protocol on that port
+        my %mail_pp;
+        for my $p (@MAIL_PORTS) { $mail_pp{$p} = (@mail && !grep { !($mail_edge{$_} && $mail_edge{$_}{$p}) } @mail) ? 1 : 0 }
+        if (@mail) {
+            my @plain_mail = sort grep { !$mail_edge{$_} } @mail;
+            push @notes, 'client addresses are not passed on for mail: ' . join(', ', @plain_mail) . (@plain_mail == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if @plain_mail && grep { $mail_edge{$_} } @mail;
+            push @notes, 'client addresses are not passed on for mail (fleet.edges on the nodes gives them edge listeners)' if @plain_mail && !grep { $mail_edge{$_} } @mail;
+        }
+        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp, mail_edge => \%mail_edge, mail_pp => \%mail_pp };
     };
 }
 
@@ -212,7 +223,7 @@ sub backends ($self, $r = undef) {
     $r //= $self->routes;
     my %b;
     for my $node (values %{ $r->{sites} }) { $b{"$node:" . _tls_port($r, $node)} = 1; $b{"$node:80"} = 1 }
-    for my $node (@{ $r->{mail} }) { $b{"$node:$_"} = 1 for @MAIL_PORTS }
+    for my $node (@{ $r->{mail} }) { $b{"$node:" . _mail_port($r, $node, $_)} = 1 for @MAIL_PORTS }
     for my $node (@{ $r->{dns} })  { $b{"$node:53"} = 1 }
     return sort keys %b;
 }
@@ -225,6 +236,7 @@ sub _connect ($self, $hostport) {
 }
 sub down_backends ($self, $r = undef) { return grep { !$self->_connect($_) } $self->backends($r) }
 sub _tls_port ($r, $node) { return $r->{proxy_protocol} && $r->{edge_port}{$node} ? $r->{edge_port}{$node} : 443 }
+sub _mail_port ($r, $node, $p) { return $r->{mail_pp}{$p} ? $r->{mail_edge}{$node}{$p} : $p }
 
 # ---- rendering -----------------------------------------------------------------------------
 
@@ -247,8 +259,9 @@ sub render_stream ($self, $r = undef) {
     if (@{ $r->{mail} }) {
         $t .= "\n    # mail: " . join(', ', @{ $r->{mail} }) . (@{ $r->{mail} } > 1 ? ' (the first that answers)' : '') . "\n";
         for my $p (@MAIL_PORTS) {
-            $t .= "    upstream hearth_edge_mail_$p {\n" . join('', map { "        server $_:$p" . ($_ eq $r->{mail}[0] ? '' : ' backup') . ";\n" } @{ $r->{mail} }) . "    }\n";
-            $t .= "    server {\n" . $self->_listen($p) . "        proxy_pass hearth_edge_mail_$p;\n        proxy_timeout 10m;\n    }\n";
+            $t .= "    upstream hearth_edge_mail_$p {\n" . join('', map { "        server $_:" . _mail_port($r, $_, $p) . ($_ eq $r->{mail}[0] ? '' : ' backup') . ";\n" } @{ $r->{mail} }) . "    }\n";
+            $t .= "    server {\n" . $self->_listen($p) . "        proxy_pass hearth_edge_mail_$p;\n        proxy_timeout 10m;\n"
+                . ($r->{mail_pp}{$p} ? "        proxy_protocol on;\n" : '') . "    }\n";
         }
     }
     if (@{ $r->{dns} }) {
@@ -404,7 +417,7 @@ sub route_rows ($self) {
     my $r = $self->routes;
     my @rows;
     push @rows, [ 'https', $_, "$r->{sites}{$_}:" . _tls_port($r, $r->{sites}{$_}) . ($r->{proxy_protocol} ? ' +client address' : ''), $r->{source}{"site:$_"} ], [ 'http', $_, "$r->{sites}{$_}:80", $r->{source}{"site:$_"} ] for sort keys %{ $r->{sites} };
-    for my $node (@{ $r->{mail} }) { push @rows, map { [ 'mail', ":$_", "$node:$_", $r->{source}{"mail:$node"} ] } @MAIL_PORTS }
+    for my $node (@{ $r->{mail} }) { push @rows, map { [ 'mail', ":$_", "$node:" . _mail_port($r, $node, $_) . ($r->{mail_pp}{$_} ? ' +client address' : ''), $r->{source}{"mail:$node"} ] } @MAIL_PORTS }
     for my $node (@{ $r->{dns} })  { push @rows, [ 'dns', ':53 tcp+udp', "$node:53", $r->{source}{"dns:$node"} ] }
     return @rows;
 }

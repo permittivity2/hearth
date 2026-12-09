@@ -59,6 +59,18 @@ settings it lists (applied with `postconf -e`, only the ones that differ) and th
 in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
 so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
 
+## Behind an edge
+
+When `fleet.edges` names the edge nodes in front of the fleet (the `edge` feature, `docs/edge.md`), the
+mail node also listens on a second port per service with the PROXY protocol: 25 -> 10025, 587 -> 10587
+(Postfix `smtpd_upstream_proxy_protocol = haproxy`, otherwise the same settings as the port it mirrors),
+143 -> 10143, 993 -> 10993 (Dovecot `haproxy = yes`, `haproxy_trusted_networks` = the edges). The edge
+passes the client's address in front of the bytes, so Postfix's and Dovecot's logs, rspamd's reputation
+and greylisting and the sign-in checks see the client, not the edge. Only the edges may claim an address
+that way, and the firewall feature opens these ports to the edges alone; 25/587/143/993 stay as they are
+for direct connections. `hearth status --json` reports `edge_ports` so the edge knows to use them;
+`hearth mail status` lists them. Remove `fleet.edges` and the listeners go on the next apply.
+
 ## Verbs
 
 ```

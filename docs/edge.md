@@ -66,9 +66,11 @@ the edge exactly the ports that have a route.
   address`), so the nodes' logs, the login's sign-in throttle and bad-ips see the real client. One
   443 listener serves every site, so this happens only when every node the sites point at listens
   for the edge; otherwise everything stays on :443 and `hearth edge status` names the node that
-  does not. The firewall on a node opens :8443 only to the edges. (Mail ports: the same step for
-  Postfix and Dovecot is next; until then the mail node sees the edge's address.) The fleet's planes
-  are trusted by the firewall and bad-ips, so an edge is never banned by a node.
+  does not. The firewall on a node opens :8443 only to the edges. The mail node does the same per
+  port (25 -> 10025, 587 -> 10587, 143 -> 10143, 993 -> 10993, Postfix and Dovecot speaking the PROXY
+  protocol, `docs/mail.md`), and the edge uses those ports, with the client's address, for every
+  mail port the mail nodes all take it on. The fleet's planes are trusted by the firewall and bad-ips,
+  so an edge is never banned by a node.
 
 ## Verbs
 

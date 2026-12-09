@@ -131,11 +131,7 @@ sub login_listen ($self) {
 # fleet.edges: the edge nodes in front of this one (their fleet addresses). The TLS sites then also
 # listen on :8443 with the PROXY protocol, so the edge passes the client's address along and the
 # logs, the login's throttle and bad-ips see the client, not the edge.
-sub edges ($self) {
-    my $f = $self->config->load->{fleet};
-    my $e = ref $f eq 'HASH' ? $f->{edges} : undef;
-    return ref $e eq 'ARRAY' ? @$e : defined $e && length $e ? ($e) : ();
-}
+sub edges ($self) { return $self->config->edges }
 sub edge_port { 8443 }
 
 sub login_url ($self) { return ($self->tls ? 'https' : 'http') . '://login.' . $self->base_domain . '/login' }
