@@ -143,6 +143,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Search:** `hearth enable search` puts one box at `search.<base_domain>` over notes, files, calendar and contacts,
   each asked live on the signed-in account's own behalf -- nothing indexed, nothing copied (`docs/search.md`).
 
+- **Moving in from another system:** accounts with their password hashes, aliases, DKIM keys, files, notes and
+  calendars come in through plain formats, one `import` verb per kind, so an older system only needs an exporter
+  (`docs/migration.md`; `contrib/homelab-export.pl` is the one for the fleet Hearth replaces).
+
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 
 ## Developing
