@@ -13,7 +13,7 @@ use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.t
 # problems -- this node's, or every node's through `hearth fleet doctor` when
 # fleet.nodes is set -- compares them with the last run's and, when the set
 # changed (something broke, something more broke, everything recovered), sends
-# one mail to mail_to through the local sendmail (the mail feature's Postfix, or
+# one mail to mail_to through the suite's mailer (the mail feature's Postfix, or
 # any other). No change, no mail; the state is /var/lib/hearth/monitor.yml and
 # every run is a line in the journal.
 #
@@ -27,11 +27,14 @@ use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.t
 
 sub state_file  ($self) { return $self->{state_file} // $ENV{HEARTH_MONITOR_STATE} // '/var/lib/hearth/monitor.yml' }
 sub systemd_etc ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
-sub sendmail    ($self) { return $self->{sendmail} // $ENV{HEARTH_SENDMAIL} // '/usr/sbin/sendmail' }
+# the suite's mailer: SMTP to the local Postfix on a mail node, else to the mail host (features.login.smtp
+# overrides) -- never sendmail(1), which on a node without the mail feature queues into nothing
+sub mailer ($self) { return $self->{mailer} //= do { require Hearth::Mailer; Hearth::Mailer->for_suite($self->config->load, from => $self->mail_from) } }
+sub mails_locally ($self) { return $self->config->is_enabled('mail') ? 1 : 0 }
 sub runner      ($self) { return $self->{runner} // \&run_cmd }
 sub now         ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner state_file systemd_etc sendmail now doctor fleet_doctor) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner state_file systemd_etc mailer now doctor fleet_doctor) }
 
 sub verbs ($self) {
     return (
@@ -65,7 +68,7 @@ sub check ($self) {
     push @problems, "mail_to '" . $self->mail_to . "' is not an address" unless $self->mail_to =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     push @problems, "mail_from '" . $self->mail_from . "' is not an address" unless $self->mail_from =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     push @problems, "interval '" . $self->interval . "' is not a time span like 15min, 1h or 300s" unless $self->interval =~ /^\d+\s*(s|sec|m|min|h|hr|d)?$/;
-    push @notes, 'no sendmail at ' . $self->sendmail . ': alerts only reach the journal (enable mail, or install a sendmail)' unless -x $self->sendmail;
+    push @notes, 'mail is not enabled here: alerts go to the mail server at ' . $self->mailer->where . ' (features.login.smtp names another)' unless $self->mails_locally;
     my $st = $self->state;
     if (!$st->{last_run}) { push @notes, 'no check has run yet (hearth monitor run, or wait for the timer)' }
     else {
@@ -200,14 +203,10 @@ sub run_check ($self) {
     return { problems => $problems, nodes => $nodes, changed => $changed, mailed => $mailed, first => !$st->{last_run} };
 }
 
-# one mail through the local sendmail; 1 when it was accepted, 0 when there is no mailer (the journal still has it)
+# one mail through the suite's mailer; 1 when the mail server took it, 0 when not (the journal still has the alert)
 sub send_mail ($self, $subject, $body) {
-    my $sm = $self->sendmail;
-    unless (-x $sm) { $self->say_err("monitor: no sendmail at $sm -- not mailed: $subject"); return 0 }
-    my $msg = 'From: hearth monitor <' . $self->mail_from . ">\nTo: " . $self->mail_to . "\nSubject: $subject\nDate: " . strftime('%a, %d %b %Y %H:%M:%S %z', localtime $self->now)
-            . "\nX-Hearth-Monitor: " . $self->hostname . "\nContent-Type: text/plain; charset=utf-8\n\n$body";
-    my ($rc, $out, $err) = $self->runner->($sm, '-t', '-i', '-f', $self->mail_from, { stdin => $msg });
-    if ($rc != 0) { $self->say_err("monitor: sendmail failed: " . errmsg($err || $out)); return 0 }
+    my $ok = eval { $self->mailer->send(to => $self->mail_to, subject => $subject, body => $body, now => $self->now); 1 };
+    unless ($ok) { $self->say_err("monitor: mail failed: " . errmsg($@) . " -- not mailed: $subject"); return 0 }
     return 1;
 }
 
@@ -227,9 +226,9 @@ sub cmd_status ($self, @args) {
     die "usage: hearth monitor status [--json]\n" if grep { $_ ne '--json' } @args;
     my $st = $self->state;
     my $data = { mail_to => $self->mail_to, interval => $self->interval, watching => ($self->watch_fleet && $self->fleet_nodes ? [ $self->fleet_nodes ] : [ $self->hostname ]),
-                 sendmail => (-x $self->sendmail ? $self->sendmail : undef), %$st };
+                 mail_via => $self->mailer->where, %$st };
     if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
-    $self->say('monitor: every ' . $self->interval . ', alerts to ' . $self->mail_to . (-x $self->sendmail ? '' : ' (NO sendmail here: journal only)'),
+    $self->say('monitor: every ' . $self->interval . ', alerts to ' . $self->mail_to . ' through ' . $self->mailer->where,
                '  watching:   ' . join(' ', @{ $data->{watching} }), '  last check: ' . ($st->{last_run} // 'never'));
     $self->say('  problems:   ' . (@{ $st->{problems} // [] } ? scalar(@{ $st->{problems} }) . " since $st->{since}" : 'none'));
     $self->say(map { "    - $_" } @{ $st->{problems} // [] });

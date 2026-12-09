@@ -1,6 +1,6 @@
 # The monitor feature: doctor on a timer; the first run records, later runs mail
 # when the problem set changes (broke, changed, recovered), through a fake
-# sendmail; fleet mode watches every node; state, status, verbs.
+# the suite's mailer; fleet mode watches every node; state, status, verbs.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -20,16 +20,20 @@ $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_MONITOR_STATE} = "$d/state/monitor.yml";
 
-my (@cmds, @mails, $sendmail_rc, $timer_show);
-$sendmail_rc = 0; $timer_show = '';
+my (@cmds, @mails, $mail_fail, $timer_show);
+$mail_fail = 0; $timer_show = '';
+{
+    package FakeMailer;
+    sub new { bless {}, shift }
+    sub where ($s) { 'mail.home.test:25' }
+    sub send ($s, %m) { die "cannot reach the mail server at mail.home.test:25\n" if $mail_fail; push @mails, "From: hearth\@home.test\nTo: $m{to}\nSubject: $m{subject}\n\n$m{body}"; 1 }
+}
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
-    if ($cmd[0] =~ /sendmail$/) { push @mails, $opt->{stdin}; return ($sendmail_rc, '', $sendmail_rc ? 'sendmail: fatal: no transport' : '') }
     return (0, $timer_show, '') if "@cmd" =~ /show .* hearth-monitor\.timer$/;
     return (0, '', '');
 };
-spew_atomic("$d/sendmail", "#!/bin/sh\nexit 0\n", 0755);
 require Hearth::CLI;
 our $NOW = 1_796_600_000;
 our @doctor_problems;
@@ -38,7 +42,7 @@ sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, con
 sub mon (%o) {
     my %fcfg = %{ delete $o{fcfg} // {} };
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
-    return Hearth::Monitor->new(cli => cli($cfg), name => 'monitor', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, sendmail => "$d/sendmail", now => sub { $NOW },
+    return Hearth::Monitor->new(cli => cli($cfg), name => 'monitor', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, mailer => FakeMailer->new, now => sub { $NOW },
                                 doctor => sub { { problems => [@doctor_problems], ok => [], notes => [] } }, %o);
 }
 
@@ -47,7 +51,7 @@ my $m = mon();
 is $m->mail_to, 'hostmaster@home.test', 'default mail_to'; is $m->mail_from, 'hearth@home.test', 'default from'; is $m->interval, '15min', 'default interval'; ok $m->watch_fleet, 'fleet on by default';
 is_deeply $m->check->{problems}, [], 'good config';
 like join("\n", @{ mon(fcfg => { mail_to => 'nope', mail_from => 'x@y', interval => 'often' })->check->{problems} }), qr/mail_to 'nope'.*mail_from 'x\@y'.*interval 'often'/s, 'config problems';
-like join("\n", @{ mon(sendmail => "$d/none")->check->{notes} }), qr/no sendmail at .*journal only|no sendmail at .*alerts only reach the journal/, 'no sendmail is noted';
+like join("\n", @{ mon()->check->{notes} }), qr/mail is not enabled here: alerts go to the mail server at mail\.home\.test:25/, 'where alerts go is noted when mail is elsewhere';
 like join("\n", @{ $m->check->{notes} }), qr/no check has run yet/, 'note before the first run';
 is $m->status_text, 'no check yet', 'status before';
 is mon(fcfg => { interval => '5min' })->interval_seconds, 300, 'interval in seconds'; is mon(fcfg => { interval => '2h' })->interval_seconds, 7200, 'hours';
@@ -88,9 +92,9 @@ push @doctor_problems, 'disk: 512 MB free on /';
 $r = $m->run_check;
 ok $r->{changed} && $r->{mailed}, 'changed -> mailed';
 is scalar @mails, 1, 'one mail';
-like $mails[0], qr/^From: hearth monitor <hearth\@home\.test>\nTo: hostmaster\@home\.test\nSubject: \[hearth\] 2 problems on ct\nDate: .*\nX-Hearth-Monitor: ct\n/, 'headers' or diag $mails[0];
+like $mails[0], qr/^From: hearth\@home\.test\nTo: hostmaster\@home\.test\nSubject: \[hearth\] 2 problems on ct\n/, 'headers' or diag $mails[0];
 like $mails[0], qr/Problems at .*:\n\n  - ct: mail: postfix\.service inactive\n  - ct: disk: 512 MB free on \/\n\nBefore:\n  - ct: mail: postfix\.service inactive\n/, 'body with before/after';
-my ($sm) = grep { $_->{argv}[0] =~ /sendmail$/ } @cmds; like "@{ $sm->{argv} }", qr/sendmail -t -i -f hearth\@home\.test$/, 'sendmail -t with the envelope sender';
+like $mails[0], qr/^From: hearth\@home\.test\nTo: hostmaster\@home\.test\n/, 'through the suite mailer, from mail_from';
 is $m->state->{since}, $st->{since}, 'since is from the first problem'; is $m->state->{last_alert_subject}, '[hearth] 2 problems on ct', 'alert recorded'; ok $m->state->{last_alert_sent}, 'marked sent';
 
 # ---- recovered: all clear
@@ -133,20 +137,14 @@ is_deeply mon(fcfg => { interval => '2h' })->check->{problems}, [], 'not stale f
 $NOW -= 3 * 3600;
 is_deeply $m->check->{problems}, [], 'fresh again';
 
-# ---- sendmail failing / missing: recorded as not sent, run still succeeds
-@doctor_problems = ('x: broken'); $sendmail_rc = 1;
+# ---- the mail server unreachable: recorded as not sent, the alert in the journal, run still succeeds
+@doctor_problems = ('x: broken'); $mail_fail = 1;
 {
     my ($out, $err) = ('', ''); open my $e, '>', \$err; $m->{cli}{err} = $e;
     $r = $m->run_check; close $e; $m->{cli}{err} = \*STDERR;
-    ok $r->{changed} && !$r->{mailed}, 'changed but not mailed'; like $err, qr/monitor: sendmail failed: sendmail: fatal: no transport/, 'failure said'; ok !$m->state->{last_alert_sent}, 'marked not sent';
+    ok $r->{changed} && !$r->{mailed}, 'changed but not mailed'; like $err, qr/monitor: mail failed: cannot reach the mail server at mail\.home\.test:25 -- not mailed: \[hearth\] 1 problem on ct/, 'failure said, alert in the journal'; ok !$m->state->{last_alert_sent}, 'marked not sent';
 }
-$sendmail_rc = 0;
-{
-    my $nm = mon(sendmail => "$d/none"); @doctor_problems = ('x: broken', 'y: worse');
-    my ($out, $err) = ('', ''); open my $e, '>', \$err; $nm->{cli}{err} = $e;
-    $r = $nm->run_check; close $e; $nm->{cli}{err} = \*STDERR;
-    ok !$r->{mailed}, 'no sendmail: not mailed'; like $err, qr/monitor: no sendmail at .*not mailed: \[hearth\] 2 problems on ct/, 'the alert is in the journal instead';
-}
+$mail_fail = 0;
 
 # ---- fleet mode: every node, unreachable ones included
 spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n");
@@ -158,6 +156,7 @@ is_deeply $r->{problems}, ['node6: mail: postfix.service inactive', 'node6: disk
 $NOW += 900; @fleet_answers = ({ node => '10.0.0.5', hostname => 'node5', healthy => 1, problems => [] });
 $r = $fm->run_check;
 like $mails[0], qr/Subject: \[hearth\] all clear across 1 nodes|Subject: \[hearth\] all clear on ct/, 'recovery subject (fleet)' or diag $mails[0];
+@doctor_problems = ('x: broken', 'y: worse');
 is_deeply [ mon(fcfg => { fleet => 0 })->collect ]->[0], [ 'ct: x: broken', 'ct: y: worse' ], 'fleet: false -> this node only';
 unlink "$d/config.d/fleet.yml";
 
@@ -169,7 +168,7 @@ is $rc, 1, 'run exits 1 with problems'; like $out, qr/^1 problem \(first run: re
 ($rc, $out) = run_verb($m, 'run'); like $out, qr/^1 problem -- unchanged\n/, 'run output (unchanged)';
 @doctor_problems = (); ($rc, $out) = run_verb($m, 'run'); is $rc, 0, 'ok exit'; like $out, qr/^all ok -- changed, mailed hostmaster\@home\.test\n$/, 'run output (recovered, mailed)';
 ($rc, $out) = run_verb($m, 'status');
-like $out, qr/^monitor: every 15min, alerts to hostmaster\@home\.test\n  watching:   ct\n  last check: .*\n  problems:   none\n  last alert: .*  \[hearth\] all clear on ct\n$/, 'status text' or diag $out;
+like $out, qr/^monitor: every 15min, alerts to hostmaster\@home\.test through mail\.home\.test:25\n  watching:   ct\n  last check: .*\n  problems:   none\n  last alert: .*  \[hearth\] all clear on ct\n$/, 'status text' or diag $out;
 ($rc, $out) = run_verb($m, 'status', '--json'); like $out, qr/"last_alert_subject" : "\[hearth\] all clear on ct"/, 'status json';
 @mails = (); ($rc, $out) = run_verb($m, 'test');
 is $rc, 0, 'test ok'; like $out, qr/sent a test mail to hostmaster\@home\.test/, 'test says'; like $mails[0], qr/Subject: \[hearth\] test from ct/, 'test mail';

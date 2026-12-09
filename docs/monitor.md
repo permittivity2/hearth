@@ -35,8 +35,10 @@ features:
   monitor on one node per fleet (two would mail twice).
 
 ## How the mail goes out
-Through the local `/usr/sbin/sendmail` -- the mail feature's Postfix when it is enabled here, or any
-other sendmail you install. Without one the alert still goes to the journal and
+Through the suite's mailer: SMTP to the local Postfix when the mail feature is enabled here, else to the
+mail host (`mail.<base_domain>:25`, or what `features.login.smtp` names -- an edge or any node without mail
+sets that to the mail node's fleet address). Never `sendmail(1)`: on a node without the mail feature it would
+queue into a stopped Postfix. When the mail server cannot be reached the alert still goes to the journal and
 `hearth monitor status` says so. `hearth monitor test` sends a test mail. The envelope sender is
 `mail_from`; the Subject is `[hearth] N problems on <host>` (or `across N nodes`) and `[hearth] all clear`.
 
