@@ -8,6 +8,8 @@ use Fcntl qw(:flock);
 use Digest::SHA qw(sha1_hex);
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
+use Hearth::Calendar::Web;
+use Hearth::Calendar::ICal qw(parse_vobject vprop fold system_timezone valid_timezone);
 use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 
 # Feature module `calendar`: calendars and contacts that phones and desktops
@@ -22,10 +24,20 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 # holds their calendars and address books (plain .ics/.vcf files): the backup
 # feature archives it, `hearth account deprovision --purge` removes it.
 #
+# The web view -- a month, a week, a day, a form for an event -- is Hearth's own
+# daemon (hearth-calendar-web.service, Hearth::Calendar::App behind
+# /usr/bin/hearth-calendar-web, user hearth-calendar) served under /app/ of the same
+# site; it speaks CalDAV to Radicale as the signed-in account and never reads the
+# files. Its daemon half (the service user, /healthz, the restart after an upgrade)
+# is Hearth::Calendar::Web, a Hearth::Daemon driven from here.
+#
 #   features:
 #     calendar:
 #       enabled: true
-#       listen: http://127.0.0.1:5232   # where Radicale listens (loopback; nginx proxies to it)
+#       listen: http://127.0.0.1:5232       # where Radicale listens (loopback; nginx proxies to it)
+#       web_listen: http://127.0.0.1:8085   # where the web view's daemon listens (nginx proxies /app/ to it)
+#       timezone: Europe/Paris              # the zone the web view shows and types times in (default: the machine's)
+#       week_start: monday                  # or sunday
 #
 #   hearth calendar status | url
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
@@ -40,10 +52,19 @@ sub collections_dir { return $ENV{HEARTH_RADICALE_DIR}   // '/var/lib/radicale/c
 sub cache_dir       { return $ENV{HEARTH_RADICALE_CACHE} // '/var/cache/radicale' }
 sub unit ($self) { return 'radicale.service' }
 sub service_user ($self) { return 'radicale' }
+# the web view's daemon half, built on the same config (a test's fake runner and http reach it too)
+sub web ($self) {
+    return $self->{web} //= do {
+        my $w = Hearth::Calendar::Web->new(cli => $self->cli, name => 'calendar', config => $self->config, fcfg => $self->fcfg, runner => $self->{runner}, http => $self->{http});
+        $w->{wait_tries} = $self->{wait_tries} if defined $self->{wait_tries};
+        $w;
+    };
+}
+sub timezone ($self) { my $tz = $self->fcfg->{timezone}; return valid_timezone($tz) ? $tz : system_timezone() }
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is Radicale answering, where the calendars are served', code => 'cmd_status', root => 1 },
+        { name => 'status', summary => 'is Radicale answering, is the web view\'s daemon, where the calendars are served', code => 'cmd_status', root => 1 },
         { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url' },
         { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1 },
         { name => 'import', args => '<email> <file.ics|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
@@ -62,10 +83,42 @@ sub url ($self) {
     return (($web && $web->can('tls') && eval { $web->tls }) ? 'https' : 'http') . "://$host";
 }
 # the site: behind the login, email + password the HTTP way; the well-known paths a
-# client probes go to the root, where Radicale answers the discovery
+# client probes go to the root, where Radicale answers the discovery. Under /app/ the
+# web view: the same auth_request (the login's /auth takes the cookie as well as a
+# password), but a stranger is sent to sign in instead of being asked for a password --
+# a browser visitor has no business with a Basic prompt -- and the answer is proxied
+# to the daemon with the headers Hearth::Web::render gives a proxied site.
 sub http_sites ($self) {
-    return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, auth => 'basic',
-              extra => "    location = /.well-known/caldav { return 301 /; }\n    location = /.well-known/carddav { return 301 /; }\n    client_max_body_size 50m;" });
+    my $web = $self->web->listen =~ s{/+$}{}r;
+    my $bd = $self->config->load->{base_domain} // 'localhost';
+    my $extra = <<"EOT";
+    location = /.well-known/caldav { return 301 /; }
+    location = /.well-known/carddav { return 301 /; }
+    client_max_body_size 50m;
+    location = /app { return 301 /app/; }
+    location /app/ {
+        auth_request /_hearth/auth;
+        auth_request_set \$hearth_account \$upstream_http_x_hearth_account;
+        auth_request_set \$hearth_email \$upstream_http_x_hearth_email;
+        auth_request_set \$hearth_roles \$upstream_http_x_hearth_roles;
+        error_page 401 = \@hearth_signin_app;
+        proxy_pass $web;
+        proxy_set_header X-Hearth-Account \$hearth_account;
+        proxy_set_header X-Hearth-Email \$hearth_email;
+        proxy_set_header X-Hearth-Roles \$hearth_roles;
+        proxy_set_header X-Remote-User \$hearth_email;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+    }
+    location \@hearth_signin_app {
+        return 302 \$scheme://login.$bd/login?next=\$scheme://\$host\$request_uri;
+    }
+EOT
+    return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, auth => 'basic', extra => $extra });
 }
 sub firewall_ports ($self) { return () }      # loopback; nginx fronts it
 
@@ -99,10 +152,10 @@ level = warning
 EOT
 }
 
-# Before the unit starts (and on every apply): Radicale's config, and its directories
-# owned by its user (the package leaves them root's).
+# Before the units start (and on every apply): Radicale's config, its directories
+# owned by its user (the package leaves them root's), and the web view's service user.
 sub prepare ($self) {
-    my @changed;
+    my @changed = $self->web->prepare;
     my $path = config_path();
     my $want = $self->render_config;
     my $have = -f $path ? slurp($path) : '';
@@ -137,7 +190,7 @@ sub reconcile ($self) {
         my $h = $self->wait_up;
         die 'radicale is not answering on ' . $self->host_port . " ($h->{error}; journalctl -u radicale)\n" unless $h->{up};
     }
-    return @changed;
+    return (@changed, $self->web->reconcile);
 }
 
 # Radicale's own web page answers without a user; the DAV paths want one
@@ -158,20 +211,29 @@ sub check ($self) {
     push @problems, "listen must be http://host:port (got '" . $self->listen . "')" unless $self->listen =~ m{^http://[A-Za-z0-9.\[\]:_-]+:\d+/?$};
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $self->unit);
     if ($arc == 0) { my $h = $self->health; push @problems, $self->unit . " is running but Radicale does not answer: $h->{error}" unless $h->{up} }
+    push @problems, "timezone '" . $self->fcfg->{timezone} . "' is not a zone this machine knows (" . Hearth::Calendar::ICal::zoneinfo_dir() . ")" if defined $self->fcfg->{timezone} && !valid_timezone($self->fcfg->{timezone});
+    push @problems, "week_start must be monday or sunday (got '" . $self->fcfg->{week_start} . "')" if defined $self->fcfg->{week_start} && lc $self->fcfg->{week_start} !~ /^(monday|sunday)$/;
+    my $w = $self->web->check;
+    push @problems, @{ $w->{problems} };
+    push @notes, @{ $w->{notes} };
     return { problems => \@problems, notes => \@notes };
 }
-sub status_text ($self) { return $self->health->{up} ? 'answering on ' . $self->host_port : 'not answering' }
+sub status_text ($self) {
+    return ($self->health->{up} ? 'answering on ' . $self->host_port : 'not answering') . '; web view ' . ($self->web->health->{up} ? 'answering on ' . ($self->web->listen =~ s{^https?://}{}r) : 'not answering');
+}
 
 sub cmd_status ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth calendar status [--json]\n" if @args;
     my $h = $self->health;
+    my $w = $self->web->health;
     my @u = $self->users;
-    if ($self->opt('json')) { $self->json({ %$h, url => $self->url, accounts => scalar @u }); return $h->{up} ? 0 : 1 }
+    if ($self->opt('json')) { $self->json({ %$h, url => $self->url, accounts => scalar @u, timezone => $self->timezone, web => { %$w, url => $self->url . '/app/' } }); return $h->{up} && $w->{up} ? 0 : 1 }
     $self->say($h->{up} ? 'calendar: Radicale answering on ' . $self->host_port : 'calendar: Radicale not answering on ' . $self->host_port . " ($h->{error})");
     $self->say('  ' . (@u ? sprintf('%d account%s with calendars or address books', scalar @u, @u == 1 ? '' : 's') : 'nothing stored yet'));
     $self->say('  phones and calendar programs: ' . $self->url . '/ with the account email and password');
-    return $h->{up} ? 0 : 1;
+    $self->say('  web view: ' . ($w->{up} ? 'hearth-calendar-web answering on ' . ($self->web->listen =~ s{^https?://}{}r) . (defined $w->{hearthd} ? " (hearthd $w->{hearthd})" : '') : 'hearth-calendar-web not answering on ' . ($self->web->listen =~ s{^https?://}{}r) . " ($w->{error})") . ' at ' . $self->url . '/app/, times in ' . $self->timezone);
+    return $h->{up} && $w->{up} ? 0 : 1;
 }
 sub cmd_url ($self, @args) {
     $self->getopts(\@args);
@@ -220,44 +282,7 @@ sub cmd_accounts ($self, @args) {
 # with their parent. Radicale's own lock is taken while writing, when Radicale has made one.
 my %ITEM = (VEVENT => [ 'event', 'events' ], VTODO => [ 'to-do', 'to-dos' ], VJOURNAL => [ 'journal entry', 'journal entries' ], VCARD => [ 'card', 'cards' ]);
 
-# the text of an .ics or .vcf -> { props => { PRODID => ..., 'X-WR-CALNAME' => ... } (the VCALENDAR's own),
-# timezones => [ { tzid, lines } ], items => [ { tag, uid, lines } ], other => n (components not taken),
-# bad => n (END without its BEGIN, or a BEGIN left open) }
-sub parse_vobject ($raw) {
-    $raw =~ s/\r\n?/\n/g;
-    $raw =~ s/\n[ \t]//g;                                          # unfold
-    my (%props, @tz, @items, @stack, %n);
-    for my $l (grep { /\S/ } split /\n/, $raw) {
-        if ($l =~ /^BEGIN:([A-Za-z0-9-]+)\s*$/i) { push @stack, [ uc $1, [ 'BEGIN:' . uc $1 ] ]; next }
-        if ($l =~ /^END:([A-Za-z0-9-]+)\s*$/i) {
-            my $name = uc $1;
-            unless (@stack && $stack[-1][0] eq $name) { $n{bad}++; @stack = (); next }   # out of step: start afresh at the next BEGIN
-            my $blk = pop @stack;
-            push @{ $blk->[1] }, "END:$name";
-            if (@stack && $stack[-1][0] ne 'VCALENDAR') { push @{ $stack[-1][1] }, @{ $blk->[1] }; next }   # VALARM and such stay with their parent
-            if ($name eq 'VTIMEZONE') { push @tz, { tzid => _vprop($blk->[1], 'TZID'), lines => $blk->[1] } }
-            elsif ($ITEM{$name}) { push @items, { tag => $name, uid => _vprop($blk->[1], 'UID'), lines => $blk->[1] } }
-            elsif ($name ne 'VCALENDAR') { $n{other}++ }
-            next;
-        }
-        next unless @stack;
-        if (@stack == 1 && $stack[0][0] eq 'VCALENDAR') { my ($k, $v) = $l =~ /^([A-Za-z0-9-]+)(?:;[^:]*)?:(.*)$/ or next; $props{uc $k} //= $v }
-        else { push @{ $stack[-1][1] }, $l }
-    }
-    $n{bad} += @stack;
-    return { props => \%props, timezones => \@tz, items => \@items, other => $n{other} // 0, bad => $n{bad} // 0 };
-}
-# the value of a component's own property (not one of a nested component's)
-sub _vprop ($lines, $name) {
-    my $depth = 0;
-    for my $l (@$lines[1 .. $#$lines - 1]) {
-        if ($l =~ /^BEGIN:/i) { $depth++; next }
-        if ($l =~ /^END:/i) { $depth--; next }
-        next if $depth;
-        return $1 =~ s/^"(.*)"$/$1/r if $l =~ /^\Q$name\E(?:;[^:]*)?:(.*)$/i;
-    }
-    return undef;
-}
+# parse_vobject (the component splitter), vprop and fold live in Hearth::Calendar::ICal, shared with the web view.
 # a UID as a file name: Radicale wants one path component, not hidden, not ending in ~
 sub _item_file ($uid, $ext) {
     my $n = $uid =~ s/[^A-Za-z0-9._@+-]/_/gr =~ s/^\.+//r =~ s/~+$//r;
@@ -265,7 +290,6 @@ sub _item_file ($uid, $ext) {
     $n .= '-' . substr(sha1_hex($uid), 0, 8) if $n ne $uid;      # changed: keep two UIDs that differ only in what was replaced apart
     return (length $n ? $n : 'item-' . substr(sha1_hex($uid), 0, 16)) . $ext;
 }
-sub _fold ($line) { return join "\r\n ", $line =~ /(.{1,75})/gs }   # iCalendar's 75-character lines (characters, not octets: every reader takes either)
 # the UIDs of the items a collection already holds, from the files themselves (a client may have named them as it liked)
 sub _uids_in ($dir) {
     opendir my $dh, $dir or return {};
@@ -350,7 +374,7 @@ sub cmd_import ($self, @args) {
                 my %want = map { $_ => 1 } map { s/^"(.*)"$/$1/r } map { /;TZID=([^;:]+)/g } @lines;
                 @lines = ('BEGIN:VCALENDAR', 'VERSION:2.0', "PRODID:$prodid", (map { @{ $_->{lines} } } grep { defined $_->{tzid} && $want{ $_->{tzid} } } @{ $v->{timezones} }), @lines, 'END:VCALENDAR');
             }
-            my $text = join('', map { _fold($_) . "\r\n" } @lines);
+            my $text = join('', map { fold($_) . "\r\n" } @lines);
             utf8::encode($text);
             my $path = "$cdir/" . _item_file($it->{uid}, $ext);
             spew_atomic($path, $text, 0600);
