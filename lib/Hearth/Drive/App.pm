@@ -4,10 +4,14 @@ use Mojo::File ();
 use Mojo::Util ();
 use Cwd ();
 use File::Path qw(remove_tree);
+use Mojo::UserAgent;
+use File::Find ();
 use Hearth;
 use Hearth::Config;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
+use Hearth::Drive::Store;
+use Hearth::Util qw(parse_size size_text);
 
 # The drive page: the account's files, behind the login. Runs as hearth-drive
 # behind nginx (drive.<base_domain>, a web site with auth); reads the session
@@ -20,7 +24,12 @@ use Hearth::Identity::Store;
 #   POST /upload              dir + file(s)            POST /mkdir    dir + name
 #   POST /rename              path + name              POST /delete   path (a file, or a folder and everything in it)
 #   GET  /sync                how to mount the folder as WebDAV
+#   GET  /dav-auth            for nginx's auth_request on /dav/: asks the login service who this is (the
+#                             request's Authorization or cookie, passed on), answers 200 with X-Hearth-* and
+#                             X-Remote-User, 401 with the login's WWW-Authenticate, or 403 when a PUT would
+#                             take the folder over its quota (nginx turns that into 507)
 # POSTs must come from a page of ours (Origin or Referer under base_domain).
+# The quota: features.drive.quota for everyone (0: unlimited), drive.quotas per account.
 # Paths are relative to the folder: no empty, '.', '..' or control-character
 # components, and the real path must stay under the folder (a symlink cannot
 # lead out).
@@ -31,16 +40,50 @@ sub base_domain ($self) { return $self->hearth->{base_domain} }
 sub fcfg ($self) { my $f = $self->hearth->{features}{drive}; return ref $f eq 'HASH' ? $f : {} }
 sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // '/srv/hearth/drive' }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
+sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
+sub login_listen ($self) { my $f = $self->hearth->{features}{login}; return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
+# who is this, for /dav-auth: the login service's /auth with the request's credentials, as
+# { status, headers => { 'X-Hearth-Account' => ..., 'WWW-Authenticate' => ... } } (a fake in tests)
+has auth_check => sub ($self) {
+    my $ua = Mojo::UserAgent->new(connect_timeout => 3, request_timeout => 5);
+    return sub ($authorization, $cookie) {
+        my %h = (defined $authorization ? (Authorization => $authorization) : (), defined $cookie ? (Cookie => $cookie) : ());
+        my $res = $ua->get($self->login_listen . '/auth' => \%h)->result;
+        return { status => $res->code, headers => { map { $_ => $res->headers->header($_) } grep { defined $res->headers->header($_) } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User WWW-Authenticate) } };
+    };
+};
 
-sub identity ($self, @set) {
-    if (@set) { $self->{identity} = $set[0]; return $self }
-    if (my $s = $self->{identity}) {
-        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');
+sub identity ($self, @set) { return $self->_store('identity', 'Hearth::Identity::Store', @set) }
+sub store    ($self, @set) { return $self->_store('store', 'Hearth::Drive::Store', @set) }
+sub _store ($self, $key, $class, @set) {
+    if (@set) { $self->{$key} = $set[0]; return $self }
+    if (my $s = $self->{$key}) {
+        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');     # a fake store in tests
         return $s if eval { $s->dbh->ping };
-        delete $self->{identity};
+        delete $self->{store}; delete $self->{identity};                        # one handle under both: remake both
     }
-    return $self->{identity} = Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth));
+    my $other = $self->{ $key eq 'store' ? 'identity' : 'store' };
+    my $dbh = ($other && $other->can('dbh') && $other->dbh) ? $other->dbh : Hearth::DB::Client->connect($self->hearth);
+    return $self->{$key} = $class->new(dbh => $dbh);
 }
+
+# the account's limit in bytes (0: none), and what it uses -- a walk of its folder, remembered
+# for a minute and bumped by what we write ourselves or let WebDAV write
+sub limit_bytes ($self, $id) {
+    my $mb = eval { $self->store->table_ok ? $self->store->quota_for($id) : undef } // $self->quota_mb;
+    return $mb * 1048576;
+}
+sub usage ($self, $id) {
+    my $u = $self->{usage}{$id};
+    return $u->{bytes} if $u && $u->{at} > time - 60;
+    my $bytes = 0;
+    my $dir = $self->root . "/$id";
+    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; $bytes += -s _ }, no_chdir => 1 }, $dir) if -d $dir;
+    $self->{usage}{$id} = { bytes => $bytes, at => time };
+    return $bytes;
+}
+sub bump_usage ($self, $id, $delta) { $self->{usage}{$id}{bytes} += $delta if $self->{usage}{$id}; return }
+sub forget_usage ($self, $id) { delete $self->{usage}{$id}; return }
 
 sub startup ($self) {
     $self->secrets([ _random(32) ]);
@@ -57,6 +100,7 @@ sub startup ($self) {
     });
     $self->helper(login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
     $self->helper(human_size => sub ($c, $n) { return _human($n) });
+    $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
     $self->helper(stamp => sub ($c, $t) { my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
@@ -65,6 +109,7 @@ sub startup ($self) {
     $me->get('/f/*rel')->to('main#browse');
     $me->get('/d/*rel')->to('main#download');
     $me->get('/sync')->to('main#sync');
+    $r->get('/dav-auth')->to('main#dav_auth');
     my $act = $me->under('/')->to('main#same_origin');
     $act->post('/upload')->to('main#upload');
     $act->post('/mkdir')->to('main#mkdir');
@@ -93,6 +138,7 @@ use Mojo::File ();
 use Cwd ();
 use File::Path qw(remove_tree);
 use Hearth;
+use Hearth::Util qw(size_text);
 
 sub healthz ($c) {
     my $db = eval { $c->app->identity->count_sessions; 'ok' } // 'error';
@@ -158,7 +204,9 @@ sub browse ($c) {
     my @crumbs;
     my $acc = '';
     for my $p (split m{/}, $rel) { $acc = length $acc ? "$acc/$p" : $p; push @crumbs, { name => $p, rel => $acc } }
-    $c->stash(rel => $rel, crumbs => \@crumbs, dirs => \@dirs, files => \@files, notice => $c->flash('notice'), error => $c->flash('error'));
+    my $id = $c->current->{account_id};
+    $c->stash(rel => $rel, crumbs => \@crumbs, dirs => \@dirs, files => \@files, notice => $c->flash('notice'), error => $c->flash('error'),
+              used => $c->app->usage($id), limit => $c->app->limit_bytes($id));
     return $c->render('browse');
 }
 
@@ -183,14 +231,20 @@ sub upload ($c) {
     my @ups = @{ $c->req->every_upload('file') };
     return $c->bad('Nothing was uploaded.') unless @ups;
     my $max = $c->app->max_file_mb * 1048576;
+    my $id = $c->current->{account_id};
+    my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
     my ($n, @skipped) = (0);
     for my $u (@ups) {
         my $name = $u->filename // '';
         $name =~ s{.*[/\\]}{};
         if (!_name_ok($name)) { push @skipped, ($name || 'a file') . ' (not a usable name)'; next }
         if ($u->size > $max) { push @skipped, "$name (bigger than " . $c->app->max_file_mb . ' MB)'; next }
+        my $was = -f "$dir/$name" ? -s _ : 0;
+        if ($limit && $used - $was + $u->size > $limit) { push @skipped, "$name (over your quota of " . size_text($limit / 1048576) . ')'; next }
         $u->move_to("$dir/$name");
         chmod 0660, "$dir/$name";
+        $used += $u->size - $was;
+        $c->app->bump_usage($id, $u->size - $was);
         $n++;
     }
     $c->flash(notice => ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '')) if $n || @skipped;
@@ -232,7 +286,33 @@ sub delete ($c) {
     my $name = $rel =~ s{.*/}{}r;
     if (-d $path && !-l $path) { remove_tree($path); return $c->render(text => "Cannot remove the folder.\n", status => 500) if -d $path; $c->flash(notice => "Folder $name and everything in it deleted.") }
     else { unlink $path or return $c->render(text => "Cannot delete: $!\n", status => 500); $c->flash(notice => "$name deleted.") }
+    $c->app->forget_usage($c->current->{account_id});
     return $c->_back($parent);
+}
+
+# nginx's auth_request for /dav/ (internal). The login service decides who this is; we
+# add the quota: a PUT (or COPY) whose bytes would not fit is a 403, which nginx turns
+# into 507 Insufficient Storage. Everything else of the login's answer is passed on.
+sub dav_auth ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $h = $c->req->headers;
+    my $r = eval { $c->app->auth_check->($h->authorization, $h->cookie) } // { status => 503, headers => {} };
+    if ($r->{status} != 200) {
+        $c->res->headers->www_authenticate($r->{headers}{'WWW-Authenticate'}) if $r->{headers}{'WWW-Authenticate'};
+        return $c->render(json => { error => ($r->{status} == 401 ? 'not signed in' : 'the login service did not answer') }, status => ($r->{status} == 401 ? 401 : 503));
+    }
+    my $id = $r->{headers}{'X-Hearth-Account'};
+    return $c->render(json => { error => 'no account in the answer' }, status => 503) unless defined $id && $id =~ /^\d+$/;
+    my $method = uc($h->header('X-Original-Method') // 'GET');
+    if ($method =~ /^(PUT|COPY)$/ && (my $limit = $c->app->limit_bytes($id))) {
+        my $len = ($h->header('X-Original-Content-Length') // 0) =~ /^(\d+)$/ ? $1 : 0;
+        my $used = $c->app->usage($id);
+        return $c->render(json => { error => 'over quota', used => $used, limit => $limit }, status => 403) if $used + $len > $limit;
+        $c->app->bump_usage($id, $len) if $method eq 'PUT';
+    }
+    $c->app->forget_usage($id) if $method eq 'DELETE' || $method eq 'MOVE';
+    $c->res->headers->header($_ => $r->{headers}{$_}) for grep { defined $r->{headers}{$_} } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User);
+    return $c->render(json => { ok => \1, account_id => $id + 0 });
 }
 
 sub sync ($c) {
@@ -303,7 +383,7 @@ pre{background:#f6f6f6;padding:.8em;border-radius:4px;white-space:pre-wrap}
 % } else {
 <p>This folder is empty. Upload something, or <a href="/sync">sync it to a device</a> and drop files there.</p>
 % }
-<p><small>Files up to <%= app->max_file_mb %> MB each.</small></p>
+<p><small>Using <%= human_size($used) %><%= $limit ? ' of ' . size_text($limit / 1048576) : '' %> · files up to <%= app->max_file_mb %> MB each.</small></p>
 
 @@ sync.html.ep
 % layout 'drive', title => 'Sync to a device';

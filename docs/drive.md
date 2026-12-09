@@ -25,6 +25,25 @@ features:
     listen: http://127.0.0.1:8083   # where the page's daemon listens (loopback; nginx proxies to it)
     root: /srv/hearth/drive          # where the files live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
+    quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
+```
+
+## Quotas
+
+`features.drive.quota` is everyone's limit; `hearth drive quota <email> <size>` sets one account's
+(`10G`, `500M`, `0` for unlimited; `default` goes back to the common one), stored in `drive.quotas`
+(schema `drive`, migration 001, owned by the account). It holds for **both doors**: the page refuses
+an upload that would take the folder over (and says so; the others in the same batch still go), and
+every WebDAV request is checked by the daemon first -- nginx's `auth_request` goes to the daemon's
+`/dav-auth`, which asks the login service who it is and, for a `PUT`, whether the bytes fit; over the
+limit the client gets **507 Insufficient Storage**. What a folder uses is a walk of it, remembered for
+a minute and bumped by what is written meanwhile, so the check is cheap. The page shows "Using 1.2 GB
+of 10 GB".
+
+```
+sudo hearth drive quota ann@example.com          ann@example.com: limit 10 GB (the default), used 1.2 GB in 312 files
+sudo hearth drive quota ann@example.com 50G      raise one account
+sudo hearth drive quota ann@example.com default  back to the common limit
 ```
 
 A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/hearth-root.conf`,
@@ -37,7 +56,8 @@ files alone unless `--data`. Like the calendar, the files are on this node: run 
 
 ```
 hearth drive status | url          is the page's daemon answering; where it is served
-hearth drive accounts [--json]     who has files: how many, how much, per account -- never a name
+hearth drive accounts [--json]     who has files: how many, how much, the limit, per account -- never a name
+hearth drive quota <email> [<size>|default]   one account's limit and use
 ```
 
 ## What hearth writes
@@ -51,6 +71,5 @@ MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/
 
 ## Not yet
 
-Quotas (nothing stops a folder from filling the volume but `max_file_mb` per file), a trash, sharing a
-file or folder by link, previews, a search across the files (REWRITE-PLAN §H: `search` is rebuilt on
+A trash, sharing a file or folder by link, previews, a search across the files (REWRITE-PLAN §H: `search` is rebuilt on
 the new side). The old `homelab-drive` metadata is `copy-at-cutover`; its files live on NFS.

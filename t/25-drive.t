@@ -33,12 +33,23 @@ umask 0007;                                                                     
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 2 }
+
+    package FakeQuotas;    # drive.quotas in memory
+    sub new { bless { q => {}, ok => 1 }, shift }
+    sub table_ok ($self) { return $self->{ok} }
+    sub quota_for ($self, $id) { return $self->{q}{$id} }
+    sub set_quota ($self, $id, $mb) { $self->{q}{$id} = $mb; 1 }
+    sub clear_quota ($self, $id) { return delete $self->{q}{$id} ? 1 : 0 }
+    sub quotas ($self) { return { %{ $self->{q} } } }
 }
+my $quotas = FakeQuotas->new;
+my %login_answer;   # what the fake login service says to /dav-auth: by the Authorization header
 my $ids = FakeIdentity->new;
 sub fresh (%o) {
     my $t = Test::Mojo->new('Hearth::Drive::App');
     $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, %{ $o{fcfg} // {} } }, login => {} } });
-    $t->app->identity($ids);
+    $t->app->identity($ids); $t->app->store($quotas);
+    $t->app->auth_check(sub ($authorization, $cookie) { return $login_answer{ $authorization // $cookie // '' } // { status => 401, headers => { 'WWW-Authenticate' => 'Basic realm="home.test"' } } });
     $t->ua->max_redirects(0);
     $t->ua->on(start => sub ($ua, $tx) {
         $tx->req->headers->cookie(join '; ', grep { length } ($tx->req->headers->cookie // ''), 'hearth_session=' . $o{as}) if $o{as};
@@ -57,7 +68,7 @@ $t->post_ok('/mkdir' => form => { dir => '', name => 'x' })->status_is(302, 'a s
 
 # ---- Ann: an empty folder, made on first visit
 my $ann = fresh(as => 'a' x 48);
-$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Drive - Drive$/)->content_like(qr/This folder is empty/)->content_like(qr/Files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
+$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Drive - Drive$/)->content_like(qr/This folder is empty/)->content_like(qr/Using 0 B .* files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
 ok -d "$d/root/1", 'the folder is made on first use'; is((stat "$d/root/1")[2] & 07777, 02770, 'setgid, group-writable');
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
 # upload needs our Origin; then files
@@ -102,6 +113,30 @@ $ann->post_ok('/delete' => \%origin => form => { path => 'Pictures' })->status_i
 ok -d "$d/root", 'the symlink inside did not take the root with it';
 $ann->post_ok('/delete' => \%origin => form => { path => 'hn' })->status_is(400, 'a symlink out of the folder cannot even be deleted from the page'); ok -e '/etc/hostname', 'its target is untouched'; unlink "$d/root/1/hn";
 $ann->post_ok('/delete' => \%origin => form => { path => '' })->status_is(400); $ann->post_ok('/delete' => \%origin => form => { path => 'nope' })->status_is(404);
+# the quota: the page refuses what would not fit; the footer shows the use
+$ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'q' x 4000, filename => 'q1.txt' } })->status_is(302);
+$quotas->set_quota(1, 1);   # 1 MB for ann
+$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown');
+$ann->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => 'z' x (1048576 - 1000), filename => 'nearly.bin' }, { content => 'w' x 10, filename => 'small.txt' } ] })->status_is(302);
+ok !-e "$d/root/1/nearly.bin", 'the file that would go over is refused'; ok -f "$d/root/1/small.txt", 'the one that fits is taken';
+$ann->get_ok('/')->content_like(qr/1 file uploaded\. Skipped: nearly\.bin \(over your quota of 1 MB\)/);
+$ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'Q' x 4000, filename => 'q1.txt' } })->status_is(302); ok -f "$d/root/1/q1.txt", 'replacing a file counts its old size';
+my $dav = fresh();
+$dav->get_ok('/dav-auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"')->json_is('/error' => 'not signed in');
+%login_answer = ('Basic YW5u' => { status => 200, headers => { 'X-Hearth-Account' => 1, 'X-Hearth-Email' => 'ann@home.test', 'X-Hearth-Roles' => 'user', 'X-Remote-User' => 'ann@home.test' } });
+my %basic = (Authorization => 'Basic YW5u');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PROPFIND' })->status_is(200)->header_is('X-Hearth-Account' => 1)->header_is('X-Remote-User' => 'ann@home.test')->json_is('/account_id' => 1);
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 2000 })->status_is(200, 'a PUT that fits');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 })->status_is(403)->json_is('/error' => 'over quota', 'a PUT that would not fit: 403 (nginx says 507)');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'GET' })->status_is(200, 'reads are never over quota');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'DELETE' })->status_is(200);
+$quotas->clear_quota(1);
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 * 50 })->status_is(200, 'no quota: anything goes');
+$dav->get_ok('/dav-auth' => { Authorization => 'Basic bm9wZQ==', 'X-Original-Method' => 'PUT' })->status_is(401, 'a stranger');
+%login_answer = ('Basic YW5u' => { status => 500, headers => {} });
+$dav->get_ok('/dav-auth' => \%basic)->status_is(503)->json_like('/error' => qr/login service did not answer/);
+%login_answer = ();
+unlink "$d/root/1/q1.txt", "$d/root/1/small.txt";
 # the sync page
 $ann->get_ok('/sync' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr{Address:   https://drive\.home\.test/dav/\nUsername:  ann\@home\.test})->content_like(qr{davs://drive\.home\.test/dav/});
 # Bob has his own folder
@@ -119,30 +154,34 @@ require Hearth::Config;
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true } }\n");
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
-sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http); $m->{wait_tries} = 1; $m->{identity} = $ids; return $m }
+my @migrated;
+sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 1; $m->{identity} = $ids; $m->{store} = $quotas; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
-like $site->{extra}, qr/location = \/_hearth\/auth_basic \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8081\/auth;/, 'a second auth door: email + password';
-like $site->{extra}, qr/location \/dav\/ \{\n\s+auth_request \/_hearth\/auth_basic;\n\s+auth_request_set \$hearth_account \$upstream_http_x_hearth_account;\n\s+alias \Q$d\E\/root\/\$hearth_account\/;\n\s+dav_methods PUT DELETE MKCOL COPY MOVE;\n\s+dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;\n\s+dav_ext_lock zone=hearth_drive;\n\s+dav_access user:rw group:rw;\n\s+create_full_put_path on;/, 'WebDAV on the account\'s folder (by id)';
+like $site->{extra}, qr/location = \/_hearth\/drive_auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8083\/dav-auth;\n.*?proxy_set_header X-Original-Method \$request_method;\n\s+proxy_set_header X-Original-Content-Length \$content_length;/s, 'WebDAV asks the daemon: who, and does it fit';
+like $site->{extra}, qr/location \@hearth_quota \{\n\s+default_type text\/plain;\n\s+return 507 "Insufficient Storage: this folder is at its quota\.\\n";/, 'over quota: 507';
+like $site->{extra}, qr/location \/dav\/ \{\n\s+auth_request \/_hearth\/drive_auth;\n\s+auth_request_set \$hearth_account \$upstream_http_x_hearth_account;\n\s+error_page 403 = \@hearth_quota;\n\s+alias \Q$d\E\/root\/\$hearth_account\/;\n\s+dav_methods PUT DELETE MKCOL COPY MOVE;\n\s+dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;\n\s+dav_ext_lock zone=hearth_drive;\n\s+dav_access user:rw group:rw;\n\s+create_full_put_path on;/, 'WebDAV on the account\'s folder (by id)';
 like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_body_size 100m;/, 'max_file_mb from config');
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/root"], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => "$d/root" } ], 'forget --data';
-is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots' })->check->{problems} }), qr/max_file_mb must be a whole number/;
+is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\nquota must be like 10G, 500M or 0/;
+is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 0, 'unlimited by default';
 { local $ENV{HEARTH_DRIVE_ROOT}; like join("\n", @{ mod(fcfg => { root => 'relative' })->check->{problems} }), qr/root must be an absolute path/; is mod()->root, '/srv/hearth/drive', 'default root' }
 # prepare: the snippet (and the drop-in only for a non-default root)
-@cmds = ();
-my @ch = $m->prepare;
+@cmds = (); @migrated = ();
+my $mp = mod(pending => ['migrated drive to 001']); my @ch = $mp->prepare;
+like "@ch", qr/migrated drive to 001/, 'prepare applies the schema'; ok @migrated;
 like "@ch", qr/wrote \Q$d\E\/nginx-drive\.conf/, 'the lock zone snippet'; is slurp("$d/nginx-drive.conf"), "# Written by hearth (the drive feature): the lock table for WebDAV clients.\ndav_ext_lock_zone zone=hearth_drive:10m;\n";
-ok $m->{nginx_changed}, 'nginx has to reload';
+ok $mp->{nginx_changed}, 'nginx has to reload';
 like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.conf/, 'a drop-in: the root is not the default here'; like slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), qr/^\[Service\]\nReadWritePaths=\Q$d\E\/root$/m; like "@cmds", qr/systemctl daemon-reload/;
 @cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote/, 'second prepare: nothing to write'; ok !$m2->{nginx_changed};
 # reconcile: reload nginx when it runs and the snippet changed; make every active account's folder
 $nginx_active = 1; @cmds = (); rmdir "$d/root/2";
-my @rc = $m->reconcile;
+my @rc = $mp->reconcile;
 like "@rc", qr/reloaded nginx \(the WebDAV lock table\)/, 'reloaded'; like "@cmds", qr/nginx -t.*systemctl --no-ask-password reload -- nginx\.service/s, 'tested first';
 like "@rc", qr/created the folder of 1 account/, "bob's folder (ann has hers; the deleted account gets none)"; ok -d "$d/root/2" && !-d "$d/root/3";
 is((stat "$d/root/2")[2] & 07777, 02770, 'setgid, group-writable');
@@ -150,7 +189,16 @@ is((stat "$d/root/2")[2] & 07777, 02770, 'setgid, group-writable');
 # accounts, deprovision hooks
 spew_atomic("$d/root/2/a.txt", 'x' x 1000); spew_atomic("$d/root/2/b.txt", 'y' x 1000);
 my ($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
-like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+STATUS\nann\@home\.test\s+1\s+0\.0 MB\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+STATUS\nann\@home\.test\s+1\s+0\.0 MB\s+unlimited\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+# the quota verb
+($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '5G'); is $rc, 0, 'quota set' or diag $x; is $out, "bob\@home.test: quota 5 GB\nbob\@home.test: limit 5 GB (set for this account), used 0.0 MB in 2 files\n", 'set and shown';
+is $quotas->quota_for(2), 5120, 'stored in MB';
+($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+5 GB\s+active/, 'accounts shows it';
+($rc, $out) = run_verb(mod(fcfg => { quota => '500M' }), 'quota', 'ann@home.test'); is $out, "ann\@home.test: limit 500 MB (the default), used 0.0 MB in 1 file\n", 'the default when none is set';
+($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(unlimited\)\nbob\@home\.test: limit unlimited \(the default\)/, 'back to the default'; ok !defined $quotas->quota_for(2);
+($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', 'lots'); like $x, qr/size must be like 10G, 500M or 0/, 'a bad size';
+($rc, $out, $x) = run_verb($m, 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
+$quotas->{ok} = 0; ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '1G'); like $x, qr/drive schema is not in place yet/, 'before the migration'; $quotas->{ok} = 1;
 $cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/"files" : 2/, 'json'; delete $cli->{opt}{json};
 is_deeply [ $m->account_objects('Bob@home.test') ], [ { what => 'files', path => "$d/root/2", detail => "$d/root/2 (2 files, 0.0 MB)" } ], 'account_objects';
 is_deeply [ $m->account_objects('nobody@home.test') ], [], 'unknown account: nothing';

@@ -121,8 +121,8 @@ sub quota_mb ($self) {
     return 0 if $q =~ /^(0|unlimited|none)$/i;
     return _parse_size($q) // 2048;
 }
-sub _parse_size ($s) { return defined $s && $s =~ /^(\d+)\s*([MmGg])?$/ ? ($2 && lc $2 eq 'g' ? $1 * 1024 : $1 + 0) : undef }
-sub _size_text ($mb) { return $mb ? ($mb % 1024 == 0 ? ($mb / 1024) . ' GB' : "$mb MB") : 'unlimited' }
+sub _parse_size ($s) { return Hearth::Util::parse_size($s) }
+sub _size_text ($mb) { return Hearth::Util::size_text($mb) }
 
 sub check ($self) {
     my (@problems, @notes);

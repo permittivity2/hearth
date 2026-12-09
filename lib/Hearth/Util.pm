@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
@@ -80,6 +80,10 @@ sub lock_file ($path) {
 # ---- added with the module layer (0.2.0) -------------------------------------
 
 # Column-aligned text table: table(\@header, \@row, \@row, ...) -> lines.
+# a size as people write it ('500M', '2G', '0') -> MB, or undef; and back to words
+sub parse_size ($s) { return defined $s && $s =~ /^(\d+)\s*([MmGg])?$/ ? ($2 && lc $2 eq 'g' ? $1 * 1024 : $1 + 0) : undef }
+sub size_text ($mb) { return $mb ? ($mb % 1024 == 0 ? ($mb / 1024) . ' GB' : "$mb MB") : 'unlimited' }
+
 sub table ($head, @rows) {
     my @w = map { length } @$head;
     for my $r (@rows) { for my $i (0 .. $#$r) { my $l = length($r->[$i] // ''); $w[$i] = $l if $l > $w[$i] } }

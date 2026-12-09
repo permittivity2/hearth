@@ -1,3 +1,20 @@
+hearthd (0.39.0) unstable; urgency=medium
+
+  [drive]
+  * Quotas: features.drive.quota for everyone (0, the default, is unlimited)
+    and `hearth drive quota <email> [<size>|default]` per account
+    (drive.quotas, schema drive, migration 001, owned by the account). Both
+    doors obey: the page refuses an upload that would go over and says so;
+    WebDAV is checked by the daemon first -- nginx's auth_request now goes to
+    the daemon's /dav-auth, which asks the login service who it is and, for a
+    PUT, whether the bytes fit (over: 507 Insufficient Storage). The page
+    shows what the folder uses; `hearth drive accounts` shows the limit.
+
+  [util]
+  * parse_size / size_text (500M, 2G, 0) shared by mail and drive.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:30:41 -0600
+
 hearthd (0.38.1) unstable; urgency=medium
 
   [drive]
