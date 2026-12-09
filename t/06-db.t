@@ -73,6 +73,12 @@ ok $schema->ensure, 'ensure runs';
 like $dbh->{sql}[0], qr/CREATE TABLE IF NOT EXISTS schema_migrations/, 'bookkeeping table';
 is_deeply [ map { $_->{version} } $schema->available('demo') ], [ 1, 2 ], 'migrations found in order';
 is_deeply [ $schema->modules ], ['demo'], 'modules with migrations';
+{
+    my $sd = $schema->dir;
+    mkdir "$sd/$_" for qw(aaa identity zzz);
+    is_deeply [ $schema->modules ], [qw(identity aaa demo zzz)], 'identity first (everyone references identity.accounts), then the rest in order';
+    rmdir "$sd/$_" for qw(aaa identity zzz);
+}
 my @done = $schema->apply('demo');
 is scalar @done, 2, 'both applied';
 is_deeply [ map { $_->{version} } $schema->applied('demo') ], [ 1, 2 ], 'recorded';

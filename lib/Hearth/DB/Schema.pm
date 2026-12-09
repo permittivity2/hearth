@@ -34,11 +34,13 @@ SQL
 }
 
 # Modules that ship migrations (directories under the schema dir).
+# identity first: every other schema references identity.accounts (REWRITE-PLAN §K),
+# so on a fresh database it must exist before drive, mail, notes ... are applied.
 sub modules ($self) {
     opendir my $dh, $self->{dir} or return ();
     my @m = sort grep { /^[a-z][a-z0-9_-]*$/ && -d "$self->{dir}/$_" } readdir $dh;
     closedir $dh;
-    return @m;
+    return ((grep { $_ eq 'identity' } @m), (grep { $_ ne 'identity' } @m));
 }
 
 # [ { version => 1, name => 'init', file => '/.../001_init.sql' }, ... ] in order

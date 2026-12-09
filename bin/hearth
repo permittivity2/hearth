@@ -330,6 +330,20 @@ identity, login and web.
 
 Full reference: F</usr/share/doc/hearthd/drive.md>.
 
+=head2 search
+
+One box for everything of yours at C<search.E<lt>base_domainE<gt>>
+(B<hearth-search.service>, user hearth-search), behind the login: notes (full
+text), the names of files in the drive folder, calendar events and contacts
+(Radicale reports) -- each asked live on the signed-in account's own behalf,
+nothing indexed or copied. Mail is searched in webmail or an IMAP client.
+Needs identity, login and web.
+
+  hearth search status | url
+  hearth search probe <email> <words>    counts per source, never the answers
+
+Full reference: F</usr/share/doc/hearthd/search.md>.
+
 =head2 dns
 
 PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the

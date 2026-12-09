@@ -1,0 +1,45 @@
+#!/usr/bin/perl
+# hearth-search -- Hearth's search page (a Mojolicious application).
+# `hearth-search daemon` listens where features.search.listen says
+# (default http://127.0.0.1:8084); hearth-search.service runs it as hearth-search.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{search} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8084');
+}
+Mojolicious::Commands->start_app('Hearth::Search::App');
+
+__END__
+
+=head1 NAME
+
+hearth-search - Hearth's search page
+
+=head1 SYNOPSIS
+
+  hearth-search daemon [-l http://127.0.0.1:8084]
+  hearth-search routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: one box for everything of the signed-in
+account -- notes, files, calendar, contacts -- each asked live, on the person's
+own behalf, when they search; nothing is indexed or copied. It is normally run
+by B<hearth-search.service> as the user B<hearth-search> (group hearth, in
+www-data to read the drive's folders), listening where C<features.search.listen>
+says, fronted by the web feature at C<search.E<lt>base_domainE<gt>>. Enable it
+with C<hearth enable search>.
+
+Routes: C</?q=words[&in=notes&in=files...]> (the page), C</api/search?q=> (the
+same as JSON, for a cookie or C<Authorization: Bearer>), C</healthz>.
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/search.md>
+
+=cut

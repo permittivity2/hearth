@@ -21,3 +21,4 @@ systemd/hearth-notes.service usr/lib/systemd/system
 systemd/hearth-notes-purge.service usr/lib/systemd/system
 systemd/hearth-notes-purge.timer usr/lib/systemd/system
 systemd/hearth-drive.service usr/lib/systemd/system
+systemd/hearth-search.service usr/lib/systemd/system

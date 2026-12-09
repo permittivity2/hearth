@@ -1,3 +1,33 @@
+hearthd (0.40.1) unstable; urgency=medium
+
+  [db]
+  * On a fresh database `hearth enable db` applied every module's migrations
+    in alphabetical order, so drive's quotas table (0.39.0) came before the
+    identity schema it references and failed (CI caught it; a node that had
+    identity already never saw it). identity is applied first now, then the
+    rest in order.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:45:42 -0600
+
+hearthd (0.40.0) unstable; urgency=medium
+
+  [search]
+  * New feature `search`: one box at search.<base_domain>, behind the login,
+    over notes (the notes app's full text), the names of files and folders in
+    the account's drive folder, calendar events (summary, description,
+    location) and contacts (name, email, organisation, phone) -- each asked
+    live on the signed-in account's own behalf, nothing indexed or copied;
+    a failing source costs the page that section only. Up to 20 hits per
+    source, newest first, each linking into its app. /api/search gives the
+    same as JSON. `hearth search status | url | probe <email> <words>` (the
+    probe reports counts and errors, never the answers). Mail is searched
+    where it lives, in webmail or an IMAP client.
+
+  [login]
+  * The account page links to the search too.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:43:36 -0600
+
 hearthd (0.39.0) unstable; urgency=medium
 
   [drive]

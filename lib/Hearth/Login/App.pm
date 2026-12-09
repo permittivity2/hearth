@@ -64,7 +64,7 @@ has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 # the suite's apps that are enabled here, for the account page: { name, host }
 has apps => sub ($self) {
     my @a;
-    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar' ], [ drive => 'Drive' ]) {
+    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar' ], [ drive => 'Drive' ], [ search => 'Search' ]) {
         my $f = $self->hearth->{features}{ $app->[0] };
         push @a, { name => $app->[1], host => $app->[0] } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
     }

@@ -1,0 +1,10 @@
+name: search
+summary: One box for everything of yours -- notes, files, calendar, contacts -- at search.<base_domain>, asked live
+module: Hearth::Search
+requires: [identity, login, web]
+packages: [libmojolicious-perl, libxml-libxml-perl]
+units: [hearth-search.service]
+ports: [8084]
+footprint:
+  ram_mb: 48
+  disk_mb: 10
