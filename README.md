@@ -27,6 +27,8 @@ hearth doctor               # every check in one place; hearth logs mail -f foll
 hearth fleet status         # every node in fleet.nodes, over ssh, in one table (hearth fleet doctor too;
                             #  sudo hearth fleet key makes the root-only key the nodes must authorize)
 sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
+sudo hearth forget web      # takes a disabled feature off the machine: its packages (and what only they
+                            #  pulled in), the config hearth wrote for it; its data stays unless --data
 ```
 
 Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in

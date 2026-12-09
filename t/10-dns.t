@@ -263,4 +263,19 @@ is Hearth::DNS::_qualify('WWW', 'home.test'), 'www.home.test', 'lower-cased';
 my $dk = dns(public_ip => '203.0.113.5', records => [ { name => 'sel._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=x"' } ])->desired;
 ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ $dk->{'home.test'} }), 'a dotted config record name lands inside the zone');
 
+# ---- forget: the pdns file and pending challenges go; zones and the role are the database's
+{
+    local $ENV{HEARTH_DNS_CHALLENGES} = "$d/state/dns-challenges.yml";
+    spew_atomic("$d/pdns/pdns.d/hearth.conf", "launch=gpgsql\n") unless -f "$d/pdns/pdns.d/hearth.conf";
+    spew_atomic("$d/state/dns-challenges.yml", "a: 1\n");
+    spew_atomic("$d/secrets/dns.password", "pw\n", 0600);
+    my @c = dns()->forget;
+    like "@c", qr/removed \Q$d\E\/pdns\/pdns\.d\/hearth\.conf removed \Q$d\E\/state\/dns-challenges\.yml/, 'both removed' or diag explain \@c;
+    ok !-e "$d/pdns/pdns.d/hearth.conf" && !-e "$d/state/dns-challenges.yml", 'gone';
+    my @data = dns()->data;
+    is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/dns.password", 'db' ], 'the password is data, the zones are the database\'s';
+    like $data[1]{what}, qr/schema pdns/, 'named';
+    is_deeply [ dns()->forget ], [], 'idempotent';
+}
+
 done_testing;

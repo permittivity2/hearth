@@ -303,6 +303,31 @@ sub reconcile ($self) {
 # reload nginx when it runs. A reload is asynchronous: the master re-reads the
 # config and swaps its workers; wait for the old workers to go, so the new sites
 # answer the moment this returns (and `hearth apply && curl` means something).
+# ---- forget: hearth's sites go, nginx's stock default site comes back -------------------------
+
+sub forget ($self) {
+    my @changed;
+    my $dir = $self->nginx_dir;
+    my ($avail, $enabled) = ("$dir/sites-available", "$dir/sites-enabled");
+    for my $d ($enabled, $avail) {
+        opendir my $dh, $d or next;
+        my @f = sort grep { /^hearth-[a-z][a-z0-9-]*\.conf$/ } readdir $dh;
+        closedir $dh;
+        for my $f (@f) {
+            unlink "$d/$f" unless $self->dry_run;
+            push @changed, 'removed site ' . ($f =~ s/^hearth-(.*)\.conf$/$1/r) . " ($d/$f)" if $d eq $avail;
+        }
+    }
+    if (-f "$avail/default" && !-e "$enabled/default" && !-l "$enabled/default") {
+        symlink "$avail/default", "$enabled/default" unless $self->dry_run;
+        push @changed, "put nginx's stock default site back";
+    }
+    return @changed;
+}
+
+# the landing page is the admin's once written (edits are kept), so it is data
+sub data ($self) { return -d $self->www_dir ? ({ what => 'the landing site files', path => $self->www_dir }) : () }
+
 sub _reload_nginx ($self) {
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
     return () unless $arc == 0;

@@ -156,6 +156,31 @@ sub prepare ($self) {
     return @changed;
 }
 
+# ---- forget: the schedule, the stage and the state go; the repository and the passphrase stay ------
+
+sub forget ($self) {
+    my @changed;
+    my $drop = $self->systemd_etc . '/hearth-backup.timer.d/hearth-schedule.conf';
+    if (-f $drop) {
+        unless ($self->dry_run) { unlink $drop; rmdir $self->systemd_etc . '/hearth-backup.timer.d'; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
+        push @changed, "removed $drop";
+    }
+    for my $p ($self->state_file, $self->stage_dir) {
+        next unless -e $p;
+        unless ($self->dry_run) { if (-d $p) { remove_tree($p) } else { unlink $p } }
+        push @changed, "removed $p";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    my @d;
+    if ($self->is_remote) { push @d, { what => 'the remote repository ' . $self->repository . ' (not on this machine: not touched)' } }
+    elsif (-d $self->repository) { push @d, { what => 'the borg repository', path => $self->repository } }
+    push @d, { what => 'the repository passphrase (without it the repository cannot be read)', path => passphrase_file() } if -f passphrase_file();
+    return @d;
+}
+
 sub reconcile ($self) {
     return () unless $self->{reload} && !$self->dry_run;
     $self->runner->('systemctl', '--no-ask-password', 'daemon-reload');

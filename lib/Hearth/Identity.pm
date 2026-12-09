@@ -50,6 +50,9 @@ sub reconcile ($self) {
     return @d ? ('migrated identity to ' . sprintf('%03d', $d[-1]{version})) : ();
 }
 
+# forget: nothing on disk; the accounts are the database's
+sub data ($self) { return ({ what => 'the accounts, roles and sessions (schema identity)', db => 1 }) }
+
 sub check ($self) {
     my (@problems, @notes);
     my $cfg = eval { $self->config->load };

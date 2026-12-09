@@ -252,4 +252,15 @@ eval { $nodns->prepare }; like $@, qr/letsencrypt needs the dns feature/, 'prepa
     ($rc, $out, $err, $x) = run_verb($b, 'ca', 'nonsense'); like $x, qr/^usage: hearth cert ca \[export\|import\]/, 'usage';
 }
 
+# ---- forget: nothing of its own to undo; the CA, the certificates and certbot's files are data
+{
+    my $cm = certs();
+    ok !$cm->can('forget') || !($cm->forget), 'nothing to undo';
+    my @data = $cm->data;
+    is_deeply [ map { $_->{path} } @data ], [ "$d/ca", "$d/tls", "$d/le" ], 'CA, certificates, certbot';
+    like $data[0]{what}, qr/the fleet trusts it/, 'the CA is explained';
+    like "@{[ $cm->forget_data ]}", qr/removed the Hearth CA.*removed the certificates.*removed certbot's account/, '--data removes all three';
+    ok !-d "$d/ca" && !-d "$d/tls" && !-d "$d/le", 'gone';
+}
+
 done_testing;

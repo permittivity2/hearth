@@ -327,6 +327,23 @@ sub connect ($self) {
     };
 }
 
+# ---- forget: hearth's pdns file and the pending challenges go; the zones are in the database -------
+
+sub forget ($self) {
+    my @changed;
+    for my $f ($self->pdns_dir . '/pdns.d/hearth.conf', $self->challenges_file) {
+        next unless -e $f;
+        unlink $f unless $self->dry_run;
+        push @changed, "removed $f";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    return ((-f password_file() ? { what => "the pdns role's password", path => password_file() } : ()),
+            { what => 'the zones and their records (schema pdns) and the pdns role', db => 1 });
+}
+
 sub reconcile ($self) {
     my @changed;
     my $dbh = $self->connect;

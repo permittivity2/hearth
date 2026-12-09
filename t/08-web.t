@@ -268,4 +268,20 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     unlink "$d/config.d/certificates.yml";
 }
 
+# ---- forget: hearth's sites go, the stock default site comes back; the landing files are data
+{
+    my $w = web(); $w->reconcile;
+    ok -f "$d/nginx/sites-available/hearth-landing.conf", 'a site to forget';
+    ok !-e "$d/nginx/sites-enabled/default", 'the stock default site is off while hearth serves';
+    my @c = $w->forget;
+    like "@c", qr/removed site landing \(\Q$d\E\/nginx\/sites-available\/hearth-landing\.conf\).*put nginx's stock default site back/, 'forget says' or diag explain \@c;
+    ok !-e "$d/nginx/sites-available/hearth-landing.conf" && !-e "$d/nginx/sites-enabled/hearth-landing.conf", 'site files gone';
+    ok -l "$d/nginx/sites-enabled/default", 'default site back';
+    ok -f "$d/nginx/sites-available/mine.conf", "the admin's own file untouched";
+    is_deeply [ map { $_->{path} } $w->data ], ["$d/www"], 'the landing files are data';
+    is_deeply [ $w->forget ], [], 'idempotent';
+    like "@{[ $w->forget_data ]}", qr/removed the landing site files \(\Q$d\E\/www\)/, '--data removes them'; ok !-d "$d/www", 'www gone';
+    is_deeply [ $w->data ], [], 'nothing left to keep';
+}
+
 done_testing;

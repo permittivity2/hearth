@@ -1,3 +1,41 @@
+hearthd (0.30.0) unstable; urgency=medium
+
+  [cli]
+  * `hearth forget <feature>`: a disabled feature is taken off the machine.
+    Its packages go -- except any another enabled feature names -- together
+    with the auto-installed packages in their dependency tree that nothing
+    staying behind depends on or recommends. apt's own autoremove is not
+    asked: it keeps a server package its metapackage pulled in
+    (postgresql-common lists them in APT::NeverAutoRemove) and would sweep up
+    unrelated leftovers. The config the feature's module wrote on the host
+    goes; hearth's masks come off its units; the state forgets it and
+    features.<name> leaves the drop-in (the file goes when nothing else is in
+    it; a hearth.conf that also sets it is named, never touched). Its data
+    stays and is listed -- mailboxes, the backup repository and passphrase,
+    keys and certificates, the CA, the database cluster -- unless --data,
+    which removes it. Data in the suite's database belongs to the db feature:
+    only `hearth forget db --data` on the node that hosts the cluster drops it
+    (pg_dropcluster). --dry-run previews everything, apt included (apt-get
+    -s). An enabled feature is refused; after an error nothing is forgotten,
+    so the command can simply be run again.
+  * --data is a global option (meaningful with forget).
+
+  [modules]
+  * Three lifecycle hooks, documented in docs/modules.md: forget(), data(),
+    forget_data() (the default removes every path entry of data()). web,
+    mail, dns, antispam, webmail, backup, certificates, monitor, badips, db,
+    identity and registrar implement what applies to them.
+
+  [tests]
+  * The fake apt learns remove/purge, auto marks and a dependency tree; the
+    forget flow end to end (dry run, shared packages, --data, a module's
+    hooks); forget_feature/where_set; the CLI command; every module's hooks.
+
+  [docs]
+  * README, hearth(8), docs/modules.md, bash completion.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 19:53:30 -0600
+
 hearthd (0.29.2) unstable; urgency=medium
 
   [monitor]

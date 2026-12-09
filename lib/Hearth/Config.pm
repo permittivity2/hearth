@@ -117,6 +117,37 @@ sub update_dropin ($self, $basename, $edit, $note = '') {
     return $path;
 }
 
+# `hearth forget`: features.<name> leaves the feature's own drop-in, and the file goes
+# when nothing else is in it. Returns what went (the path, or "features.<name> from
+# <path>"), or undef when there was nothing. Other files that set features.<name> --
+# hearth.conf, a drop-in of the admin's -- are theirs: where_set names them, nothing
+# touches them.
+sub forget_feature ($self, $name) {
+    croak "bad feature name '$name'\n" unless $name =~ /^[a-z][a-z0-9-]*$/;
+    my $path = $self->conf_d . "/$name.yml";
+    return undef unless -f $path;
+    my $doc = _load_yaml($path);
+    return undef unless ref $doc->{features} eq 'HASH' && exists $doc->{features}{$name};
+    delete $doc->{features}{$name};
+    delete $doc->{features} unless %{ $doc->{features} };
+    if (%$doc) {
+        spew_atomic($path, "# $path -- written by hearth on " . _today() . ".\n# Comments in this file are not preserved.\n" . _dump_yaml($doc));
+        return "features.$name from $path";
+    }
+    unlink $path or croak "cannot remove $path: $!\n";
+    return $path;
+}
+
+# the config files that set features.<name>, in load order
+sub where_set ($self, $name) {
+    my @files;
+    for my $file ($self->sources) {
+        my $doc = eval { _load_yaml($file) } or next;
+        push @files, $file if ref $doc->{features} eq 'HASH' && exists $doc->{features}{$name};
+    }
+    return @files;
+}
+
 # ---- internals -------------------------------------------------------------
 
 sub _today { my @t = localtime; return sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3] }

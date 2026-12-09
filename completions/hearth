@@ -3,10 +3,10 @@
 _hearth() {
     local cur prev words cword
     _init_completion 2>/dev/null || { COMPREPLY=(); cur=${COMP_WORDS[COMP_CWORD]}; prev=${COMP_WORDS[COMP_CWORD-1]}; words=("${COMP_WORDS[@]}"); cword=$COMP_CWORD; }
-    local commands="status features enable disable start stop restart apply config logs doctor fleet export import version help"
+    local commands="status features enable disable forget start stop restart apply config logs doctor fleet export import version help"
     local features
     features=$(ls /usr/share/hearth/features/ 2>/dev/null | sed -n 's/\.yml$//p' | tr '\n' ' ')
-    local options="--force --no-install --boot --dry-run --json --verbose --quiet --help --version"
+    local options="--force --no-install --boot --dry-run --data --json --verbose --quiet --help --version"
     if [[ $cur == -* ]]; then
         COMPREPLY=($(compgen -W "$options" -- "$cur")); return
     fi
@@ -25,7 +25,7 @@ _hearth() {
         COMPREPLY=($(compgen -W "$commands $with_verbs $aliases" -- "$cur")); return
     fi
     case $first in
-        enable|disable|start|stop|restart|status|logs)
+        enable|disable|forget|start|stop|restart|status|logs)
             COMPREPLY=($(compgen -W "$features" -- "$cur")); return ;;
         fleet) COMPREPLY=($(compgen -W "status doctor upgrade apply key" -- "$cur")); return ;;
         features|apply|config|doctor|export|import|version|help) return ;;

@@ -104,4 +104,18 @@ $http{res} = { success => 1, status => 200, reason => 'OK', content => '<html><t
 is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
 { no warnings 'redefine'; local *Hearth::Webmail::tls = sub { 1 }; is wm()->status_text, 'answering at https://webmail.home.test/ (php 8.5)', 'https once the web feature serves TLS'; }
 
+# ---- forget: hearth's config.inc.php goes; the secrets are data, the database is the database's
+{
+    wm()->prepare unless -f "$d/rc/config.inc.php";
+    my @c = wm()->forget;
+    is_deeply \@c, ["removed $d/rc/config.inc.php"], 'the config went' or diag explain \@c;
+    ok !-e "$d/rc/config.inc.php", 'gone';
+    spew_atomic("$d/rc/config.inc.php", "<?php\n// the admin's\n");
+    is_deeply [ wm()->forget ], [], "a config.inc.php that is not hearth's is left alone"; unlink "$d/rc/config.inc.php";
+    my @data = wm()->data;
+    is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/webmail.password", "$d/secrets/webmail.des_key", 'db' ], 'password, session key, the database';
+    like "@{[ wm()->forget_data ]}", qr/removed the roundcube role's password.*removed Roundcube's session key/, '--data removes the secrets';
+    ok !-e "$d/secrets/webmail.password" && !-e "$d/secrets/webmail.des_key", 'gone';
+}
+
 done_testing;

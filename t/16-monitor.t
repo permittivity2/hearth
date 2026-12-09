@@ -175,4 +175,17 @@ like $out, qr/^monitor: every 15min, alerts to hostmaster\@home\.test\n  watchin
 is $rc, 0, 'test ok'; like $out, qr/sent a test mail to hostmaster\@home\.test/, 'test says'; like $mails[0], qr/Subject: \[hearth\] test from ct/, 'test mail';
 ($rc, $out, $err, $x) = run_verb($m, 'run', '--x'); like $x, qr/^usage: hearth monitor run/, 'usage';
 
+# ---- forget: the interval drop-in and the state go
+{
+    mon(fcfg => { interval => '5min' })->prepare unless -f "$d/etc/hearth-monitor.timer.d/interval.conf";
+    ok -f "$d/etc/hearth-monitor.timer.d/interval.conf" && -f "$d/state/monitor.yml", 'things to forget';
+    @cmds = ();
+    my @c = mon()->forget;
+    is_deeply \@c, [ "removed $d/etc/hearth-monitor.timer.d/interval.conf", "removed $d/state/monitor.yml" ], 'both' or diag explain \@c;
+    ok !-e "$d/etc/hearth-monitor.timer.d" && !-e "$d/state/monitor.yml", 'gone';
+    ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'systemd told');
+    is_deeply [ mon()->forget ], [], 'idempotent';
+    is_deeply [ mon()->data ], [], 'no data of its own';
+}
+
 done_testing;

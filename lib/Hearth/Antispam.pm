@@ -24,9 +24,11 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg bool);
 
 sub rspamd_dir  ($self) { return $self->{rspamd_dir} // $ENV{HEARTH_RSPAMD_DIR} // '/etc/rspamd' }
 sub sieve_dir   ($self) { return $self->{sieve_dir} // $ENV{HEARTH_SIEVE_DIR} // '/etc/dovecot/sieve' }
+sub redis_dir   ($self) { return $self->{redis_dir} // $ENV{HEARTH_REDIS_DIR} // '/var/lib/redis' }
+sub rspamd_var  ($self) { return $self->{rspamd_var} // $ENV{HEARTH_RSPAMD_VAR} // '/var/lib/rspamd' }
 sub runner      ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner rspamd_dir sieve_dir mail) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner rspamd_dir sieve_dir redis_dir rspamd_var mail) }
 
 sub verbs ($self) {
     return (
@@ -161,6 +163,31 @@ sub prepare ($self) {
         push @changed, $@ ? 'mail: ' . errmsg($@) : (map { "mail: $_" } @c);
     }
     return @changed;
+}
+
+# ---- forget: hearth's local.d files and the Sieve rule go; what rspamd learned is data -----------
+
+sub forget ($self) {
+    my @changed;
+    my $dir = $self->rspamd_dir . '/local.d';
+    for my $name (sort keys %{ $self->rspamd_files }) {
+        my $p = "$dir/$name";
+        next unless -f $p && slurp($p) =~ /^# Managed by hearth \(antispam feature\)/m;
+        unlink $p unless $self->dry_run;
+        push @changed, "removed $p";
+    }
+    my $script = $self->sieve_script;
+    for my $f ($script, $script =~ s/\.sieve$/.svbin/r) {
+        next unless -e $f;
+        unlink $f unless $self->dry_run;
+        push @changed, "removed $f";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    return ((-d $self->redis_dir ? { what => "what rspamd learned (Bayes, greylist) in Redis", path => $self->redis_dir } : ()),
+            (-d $self->rspamd_var ? { what => "rspamd's own state", path => $self->rspamd_var } : ()));
 }
 
 sub mail_module ($self) {

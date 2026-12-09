@@ -136,6 +136,22 @@ sub prepare ($self) {
     return @changed;
 }
 
+# ---- forget: the interval drop-in and the state go --------------------------------------------
+
+sub forget ($self) {
+    my @changed;
+    my $dir = $self->systemd_etc . '/hearth-monitor.timer.d';
+    if (-f "$dir/interval.conf") {
+        unless ($self->dry_run) { unlink "$dir/interval.conf"; rmdir $dir; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
+        push @changed, "removed $dir/interval.conf";
+    }
+    if (-f $self->state_file) {
+        unlink $self->state_file unless $self->dry_run;
+        push @changed, 'removed ' . $self->state_file;
+    }
+    return @changed;
+}
+
 # ---- the check --------------------------------------------------------------------------
 
 # the problems right now: [ "host: problem", ... ] -- every node's when fleet.nodes is set

@@ -3,6 +3,7 @@ use v5.36;
 use Carp qw(croak);
 use Getopt::Long qw(GetOptionsFromArray);
 use JSON::PP ();
+use File::Path qw(remove_tree);
 
 # A feature module is the Perl code behind `hearth <feature> <verb> ...`. The
 # feature's manifest names the class (module: Hearth::Registrar); the CLI loads
@@ -15,6 +16,19 @@ use JSON::PP ();
 #               (a problem makes status exit 1; a note is just printed)
 #   status_text() -> one short string shown in the UNITS column when the feature
 #               has no units of its own (optional)
+# and, all optional, idempotent and dry-run aware, the lifecycle hooks the apply
+# step calls (each returns the list of things it changed):
+#   pre_install(@missing) before the packages go on (debconf seeds, a role file)
+#   prepare()     packages present, units not yet started: accounts, config files
+#   reconcile()   units running: roles, schemas, reloads (never at --boot)
+#   disabled()    the feature is off: undo what only the module knows (a table, a file)
+#   forget()      `hearth forget`: the config the module wrote on the host goes; the
+#                 packages are still installed at this point, the units stopped
+#   data()        what forget keeps unless --data: { what => 'the mailboxes', path => '/var/mail/vhosts' },
+#                 or { what => 'the mail schema', db => 1 } for things in the suite's database
+#   forget_data() `hearth forget --data`: the default below removes every path entry of
+#                 data() (a file, or a whole directory). db entries are the database's:
+#                 `hearth forget db --data` drops it, a node sharing the database never does.
 # and the verb methods, which get the remaining command-line words. Options a
 # verb takes are parsed with $self->getopts(\@args, spec...). Output goes through
 # $self->say / $self->json; errors are plain `die "...\n"` (exit 1), or
@@ -47,6 +61,21 @@ sub json    ($self, $data) { print { $self->{cli}{out} } JSON::PP->new->canonica
 sub verbs ($self) { return () }
 sub check ($self) { return { problems => [], notes => [] } }
 sub status_text ($self) { return undef }
+sub forget ($self) { return () }
+sub data ($self) { return () }
+sub forget_data ($self) {
+    my @changed;
+    for my $e (grep { defined $_->{path} } $self->data) {
+        my $p = $e->{path};
+        next unless -e $p || -l $p;
+        unless ($self->dry_run) {
+            if (-d $p && !-l $p) { remove_tree($p); die "cannot remove $p\n" if -d $p }
+            else { unlink $p or die "cannot remove $p: $!\n" }
+        }
+        push @changed, "removed $e->{what} ($p)";
+    }
+    return @changed;
+}
 
 sub usage_text ($self) {
     my $n = $self->command;

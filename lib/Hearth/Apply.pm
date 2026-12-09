@@ -65,6 +65,69 @@ sub run ($self) {
     return \%r;
 }
 
+# `hearth forget <feature>`: a feature that is off is taken off the machine. Its
+# packages go (and what only they pulled in), with its module's config files; hearth's
+# masks and ties come off; the state forgets it (the CLI then takes features.<name>
+# out of the drop-in). Its data -- mailboxes, a repository, keys, the database --
+# stays unless data => 1. Returns { changed, warnings, errors, kept }; after an error
+# nothing is forgotten, so the command can simply be run again.
+sub forget ($self, $name, %o) {
+    my $cfg  = $self->{config}->load;
+    my %r    = (changed => [], warnings => [], errors => [], kept => []);
+    my $m    = $self->{features}->get($name);
+    my $fcfg = $cfg->{features}{$name};
+    die "$name is enabled; `sudo hearth disable $name` first\n" if $fcfg && bool($fcfg->{enabled});
+    my @enabled = grep { $_ ne $name && $self->{features}->exists($_) && bool($cfg->{features}{$_}{enabled}) } sort keys %{ $cfg->{features} };
+    if (my @need = grep { grep { $_ eq $name } @{ $self->{features}->get($_)->{requires} } } @enabled) {
+        push @{ $r{warnings} }, "$name: " . join(' and ', @need) . " still require" . (@need == 1 ? 's' : '') . " $name and " . (@need == 1 ? 'is' : 'are') . ' enabled';
+    }
+    my $mod = $self->_module($name, $m);
+    my ($units, $mask) = $self->{features}->units_for($name, $fcfg // {}, $mod);
+
+    # 1. off, asserted (disable did this; a unit started by hand since is stopped again)
+    $self->_ensure_off($name, $units, $mask, \%r);
+
+    # 2. the module: what it undoes when off, then its files, then (--data) its data
+    if ($mod) {
+        for my $hook ('disabled', 'forget', ($o{data} ? 'forget_data' : ())) {
+            next unless $mod->can($hook);
+            my @c = eval { $mod->$hook };
+            if ($@) { push @{ $r{errors} }, "$name: " . errmsg($@); return \%r }
+            push @{ $r{changed} }, "$name: " . join(', ', @c) if @c;
+        }
+        push @{ $r{kept} }, grep { !$o{data} || $_->{db} } $mod->data;   # with --data only the database's things are left
+    }
+
+    # 3. packages: the feature's, minus any another enabled feature names, plus what only they pulled in
+    my %keep   = map { $_ => 1 } map { $self->{features}->packages_for($_, $cfg->{features}{$_}) } @enabled;
+    my @all    = $self->{features}->packages_for($name, $fcfg // {});
+    my @shared = grep { $keep{$_} } @all;
+    push @{ $r{warnings} }, "$name: kept " . join(', ', @shared) . ' (another enabled feature uses ' . (@shared == 1 ? 'it' : 'them') . ')' if @shared;
+    if (my @pkgs = grep { !$keep{$_} && $self->{node}->pkg_installed($_) } @all) {
+        my @with = $self->{node}->dependents_to_drop(@pkgs);
+        my @gone = eval { $self->{node}->apt_remove(packages => [ @pkgs, @with ], purge => $o{data}) };
+        if ($@) { push @{ $r{errors} }, "$name: " . errmsg($@); return \%r }
+        push @{ $r{changed} }, "$name: " . ($o{data} ? 'purged' : 'removed') . " @gone";
+        $self->{systemd}->daemon_reload;                   # their unit files are gone
+    }
+
+    # 4. hearth's masks come off: a mask outlives its unit file, and the admin may run the daemon themselves one day
+    my %ours = map { $_ => 1 } $self->{state}->masked_units;
+    for my $u (@$units, @$mask) {
+        my $kind = $self->{systemd}->mask_kind($u) or next;
+        if    ($kind eq 'runtime') { $self->{systemd}->unmask_runtime($u) }
+        elsif ($ours{$u})          { $self->{systemd}->unmask($u); $self->{state}->note_unmasked($u) }
+        else                       { next }                # masked by someone else: theirs
+        push @{ $r{changed} }, "$name: unmasked $u";
+    }
+
+    # 5. hearth forgets it
+    $self->{state}->forget($name);
+    eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
+    $self->{state}->save;
+    return \%r;
+}
+
 # the feature's module object when it has one and the CLI gave us a loader
 sub _module ($self, $name, $m) {
     return undef unless $m->{module} && $self->{modules};

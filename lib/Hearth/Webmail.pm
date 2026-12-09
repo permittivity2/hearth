@@ -134,6 +134,26 @@ sub roundcube_conf ($self, $pw, $des) {
 EOT
 }
 
+# ---- forget: hearth's config.inc.php goes; the roundcube database and the secrets stay -----------
+
+sub forget ($self) {
+    my @changed;
+    my $conf = $self->roundcube_dir . '/config.inc.php';
+    if (-f $conf && slurp($conf) =~ m{^// Managed by hearth \(webmail feature\)}m) {
+        unlink $conf unless $self->dry_run;
+        push @changed, "removed $conf";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    my @d;
+    push @d, { what => "the roundcube role's password", path => $self->password_file } if -f $self->password_file;
+    push @d, { what => "Roundcube's session key", path => $self->des_key_file } if -f $self->des_key_file;
+    push @d, { what => 'the roundcube database (address books, settings) and the roundcube role', db => 1 };
+    return @d;
+}
+
 sub prepare ($self) {
     my @changed;
     my $cfg = $self->config->load;

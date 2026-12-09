@@ -92,6 +92,84 @@ sub apt_install ($self, @pkgs) {
     return 1;
 }
 
+# ---- removing a feature's packages (hearth forget) ----------------------------
+
+# Packages apt marked auto-installed: pulled in as dependencies, never asked for.
+sub auto_packages ($self) {
+    my ($rc, $out) = $self->{runner}->('apt-mark', 'showauto');
+    return {} unless $rc == 0;
+    return { map { $_ => 1 } grep { length } split /\s+/, $out };
+}
+
+# The installed packages in the Depends/Pre-Depends tree under @pkgs (not @pkgs themselves).
+sub depends_closure ($self, @pkgs) {
+    my ($rc, $out) = $self->{runner}->('apt-cache', 'depends', '--installed', '--recurse', '--no-recommends', '--no-suggests',
+                                        '--no-conflicts', '--no-breaks', '--no-replaces', '--no-enhances', '--', @pkgs);
+    return {} unless $rc == 0;
+    my %in = map { $_ => 1 } @pkgs;
+    my %c;
+    for my $line (split /\n/, $out) {
+        next unless $line =~ /^\s*\|?(?:Pre)?Depends:\s+(\S+)/;
+        my $p = $1 =~ s/:[a-z0-9-]+$//r;                  # :amd64
+        next if $p =~ /^</ || $in{$p};                     # a virtual package: its provider is listed under its own name
+        $c{$p} = 1;
+    }
+    return \%c;
+}
+
+# Installed packages that Depend on, Pre-Depend on or Recommend each of @pkgs: { pkg => [...] }.
+sub reverse_depends ($self, @pkgs) {
+    my ($rc, $out) = $self->{runner}->('apt-cache', 'rdepends', '--installed', '--no-suggests', '--no-conflicts', '--no-breaks',
+                                        '--no-replaces', '--no-enhances', '--', @pkgs);
+    my (%r, $cur);
+    for my $line (split /\n/, $out) {
+        if ($line =~ /^(\S+)$/) { $cur = $1; $r{$cur} //= []; next }      # a package header
+        next if $line =~ /^Reverse Depends:/ || !defined $cur;
+        push @{ $r{$cur} }, $1 =~ s/:[a-z0-9-]+$//r if $line =~ /^\s+\|?(\S+)/;
+    }
+    return \%r;
+}
+
+# What goes with a feature's packages: the auto-installed packages in their dependency
+# tree that nothing staying behind depends on or recommends, found step by step (a
+# library only the server used goes once the server is going). apt's own autoremove
+# is not asked: it keeps a server package its metapackage pulled in (postgresql-common
+# lists them in APT::NeverAutoRemove) and would also sweep up unrelated leftovers.
+sub dependents_to_drop ($self, @pkgs) {
+    return () unless @pkgs;
+    my %orig  = map { $_ => 1 } @pkgs;
+    my %going = %orig;
+    my $auto  = $self->auto_packages;
+    my @cand  = sort grep { $auto->{$_} } keys %{ $self->depends_closure(@pkgs) };
+    while (my @left = grep { !$going{$_} } @cand) {
+        my $rd = $self->reverse_depends(@left);
+        my $n = 0;
+        for my $p (@left) {
+            next if grep { !$going{$_} } @{ $rd->{$p} // [] };   # something that stays still needs it
+            $going{$p} = 1; $n++;
+        }
+        last unless $n;
+    }
+    return sort grep { !$orig{$_} } keys %going;
+}
+
+# apt-get remove (purge with purge => 1) of the given packages; apt takes their
+# dependents with them. Returns the names apt removed, parsed from its output -- in a
+# dry run those it says it would (apt-get -s).
+sub apt_remove ($self, %o) {
+    my @pkgs = @{ $o{packages} // [] };
+    return () unless @pkgs;
+    my $verb = $o{purge} ? 'purge' : 'remove';
+    $self->{log}->("apt-get $verb @pkgs");
+    local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', ($self->{dry_run} ? ('-s') : ()), $verb, '--', @pkgs);
+    croak "apt-get $verb @pkgs failed (exit $rc):\n" . _tail($err || $out) unless $rc == 0;
+    my %seen;
+    my @gone = grep { !$seen{$_}++ } map { s/:[a-z0-9-]+$//r }
+        ($self->{dry_run} ? ($out =~ /^(?:Remv|Purg) (\S+)/mg) : ($out =~ /^(?:Removing|Purging configuration files for) (\S+)/mg));
+    return @gone ? @gone : @pkgs;
+}
+
 sub _tail ($s, $n = 15) { my @l = split /\n/, $s; return join "\n", @l[ (@l > $n ? -$n : 0) .. -1 ] }
 
 1;

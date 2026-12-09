@@ -222,4 +222,11 @@ is $rc, 1, 'offender fails the check'; like $out, qr/drive\.files \(no foreign k
 like $out, qr/^identity\s+enabled\s+.*1 account \(1 active\)/m, 'status text counts accounts (after the timer unit)' or diag $out;
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+# forget: nothing on disk; the accounts are the database's
+{
+    my ($dd) = Hearth::Identity->new(name => 'identity', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => {})->data;
+    ok $dd->{db}, 'a database entry'; like $dd->{what}, qr/schema identity/, 'named';
+    is_deeply [ Hearth::Identity->new(name => 'identity', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => {})->forget_data ], [], 'nothing to remove locally';
+}
+
 done_testing;

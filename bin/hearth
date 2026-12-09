@@ -20,6 +20,7 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth features
   hearth enable <feature>
   hearth disable <feature>
+  hearth forget <feature> [--data]
   hearth start|stop|restart [<feature>]
   hearth apply [--no-install|--boot]
   hearth <feature> <verb> [args]      (hearth <feature> help)
@@ -72,6 +73,20 @@ them. Idempotent.
 
 Writes C<enabled: false> to the drop-in, stops and masks the units, and
 removes hearth's ties to them.
+
+=item B<forget> I<feature> [B<--data>]
+
+Takes a feature that is disabled off the machine, so hearth no longer manages
+it: its packages go (except any another enabled feature names), together with
+the auto-installed packages in their dependency tree that nothing else needs;
+the configuration hearth wrote for it goes; hearth's masks come off its units;
+the state forgets it and C<features.E<lt>featureE<gt>> leaves the drop-in. Its
+data stays -- mailboxes, a backup repository, keys and certificates, the
+database -- and is listed, unless B<--data> is given, which removes it. Data
+in the suite's database (accounts, zones, the ban list) belongs to the C<db>
+feature: only C<hearth forget db --data> on the node that hosts the cluster
+drops it. B<--dry-run> shows what would go. A feature that is still enabled is
+refused: disable it first.
 
 =item B<start>, B<stop>, B<restart> [I<feature>]
 
@@ -158,7 +173,8 @@ C<--dry-run>) work everywhere. See L</FEATURE MODULES>.
 =head1 OPTIONS
 
 B<--force>/B<-f> enable past the RAM check. B<--dry-run>/B<-n> print what
-would change and change nothing. B<--json> machine-readable output for
+would change and change nothing. B<--data> with B<forget>: remove the
+feature's data as well. B<--json> machine-readable output for
 status, features and config. B<--verbose>/B<-v>, B<--quiet>/B<-q>.
 
 =head1 FEATURE MODULES

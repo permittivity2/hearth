@@ -277,4 +277,15 @@ is $rc, 1, 'config problems fail status'; like $out, qr/none\.key does not exist
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 
+# ---- forget: the key files hearth wrote are data; a --key-file of the admin's is never touched
+{
+    spew_atomic("$d/secrets/registrar-main.key", "k\n", 0600);
+    my $cfgr = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $rm = Hearth::Registrar->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfgr }, 'Hearth::CLI'), name => 'registrar', config => $cfgr,
+        fcfg => { enabled => 0, providers => { main => { type => 'namecheap', api_key_file => "$d/secrets/registrar-main.key" }, own => { type => 'namecheap', api_key_file => "$d/secrets/main.key" } } });
+    is_deeply [ map { $_->{path} } $rm->data ], ["$d/secrets/registrar-main.key"], 'only the key hearth wrote';
+    like "@{[ $rm->forget_data ]}", qr/removed the API key of account main/, '--data removes it';
+    ok !-e "$d/secrets/registrar-main.key" && -f "$d/secrets/main.key", "the admin's key file stays";
+}
+
 done_testing;

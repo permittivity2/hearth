@@ -148,6 +148,57 @@ sub apply_cluster_access ($self, $online) {
     return $changed;
 }
 
+# ---- forget: hearth's lines leave the cluster's config; the cluster itself is the data ----------
+
+sub forget ($self) {
+    return () if $self->manager ne 'systemd';
+    my @changed;
+    my $clusters = eval { $self->clusters } // [];               # pg_lsclusters may already be gone
+    for my $c (@$clusters) {
+        my $dir  = $self->pg_conf_dir($c);
+        my $conf = "$dir/conf.d/hearth.conf";
+        if (-f $conf) { unlink $conf unless $self->dry_run; push @changed, "removed $conf" }
+        my $hba = "$dir/pg_hba.conf";
+        if (-f $hba && (my $t = slurp($hba)) =~ /# BEGIN hearth /) {
+            spew_atomic($hba, $t =~ s/# BEGIN hearth .*?# END hearth\n//sr, 0640) unless $self->dry_run;
+            push @changed, "removed hearth's lines from $hba";
+        }
+    }
+    my $db = $self->db_cfg;
+    push @changed, "config.d/database.yml still points at $db->{host} -- edit it if the suite's database lives elsewhere now"
+        if ref $db eq 'HASH' && ($db->{host} // '') =~ /^(127\.0\.0\.1|localhost)$/;
+    return @changed;
+}
+
+# the cluster holds the suite's whole database: every feature's schema
+sub data ($self) {
+    my @d;
+    if ($self->manager eq 'systemd') {
+        my $clusters = eval { $self->clusters } // [];
+        push @d, { what => "the PostgreSQL cluster $_->{version}/$_->{cluster}: the suite's whole database, every feature's schema", path => $_->{data_dir}, cluster => $_ } for @$clusters;
+    }
+    push @d, { what => "the hearth role's password", path => password_file() } if -f password_file();
+    return @d;
+}
+
+sub forget_data ($self) {
+    my @changed;
+    for my $e ($self->data) {
+        if (my $c = $e->{cluster}) {
+            unless ($self->dry_run) {
+                my ($rc, $out, $err) = $self->runner->('pg_dropcluster', '--stop', $c->{version}, $c->{cluster});
+                die "pg_dropcluster $c->{version} $c->{cluster} failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+            }
+            push @changed, "dropped cluster $c->{version}/$c->{cluster} ($c->{data_dir})";
+        }
+        elsif (defined $e->{path} && -e $e->{path}) {
+            unlink $e->{path} unless $self->dry_run;
+            push @changed, "removed $e->{what} ($e->{path})";
+        }
+    }
+    return @changed;
+}
+
 # ---- reconcile: provision once the cluster runs ------------------------------------
 
 sub reconcile ($self) {

@@ -64,4 +64,20 @@ spew_atomic("$d/bad3.conf", "features:\n  'Web Server': true\n");
 eval { Hearth::Config->new(conf_path => "$d/bad3.conf")->load };
 like $@, qr/bad feature name/, 'bad feature name rejected';
 
+# forget_feature: features.<name> leaves the drop-in; the file goes when nothing else is in it
+$c = Hearth::Config->new(conf_path => "$d/hearth.conf");
+is $c->forget_feature('mail'), "$d/config.d/mail.yml", 'a drop-in with nothing else in it goes';
+ok !-e "$d/config.d/mail.yml", 'file gone';
+spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: false\nextra: 1\n");
+is $c->forget_feature('dns'), "features.dns from $d/config.d/dns.yml", 'with other keys the file stays';
+unlike slurp("$d/config.d/dns.yml"), qr/features|enabled/, 'features.dns gone'; like slurp("$d/config.d/dns.yml"), qr/extra: 1/, 'other keys kept';
+is $c->forget_feature('dns'), undef, 'nothing to forget twice';
+is $c->forget_feature('nothing'), undef, 'no drop-in: undef';
+unlink "$d/config.d/dns.yml";
+is_deeply [ $c->where_set('web') ], [ "$d/hearth.conf", "$d/config.d/10-a.yml" ], 'where_set names every file that sets the feature';
+is_deeply [ $c->where_set('mail') ], [], 'none left for mail';
+like exception(sub { $c->forget_feature('Bad Name') }), qr/bad feature name/, 'name checked';
+
+sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+
 done_testing;

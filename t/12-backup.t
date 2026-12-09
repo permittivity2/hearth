@@ -157,4 +157,23 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     { my $dry = bk(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = bv($dry, 'drill'); like $out, qr/^would extract .* and read the database dump back/, 'dry run' }
 }
 
+# ---- forget: the schedule, the stage and the state go; the repository and its passphrase are data
+{
+    bk(schedule => '*-*-* 02:30:00')->prepare;
+    ok -f "$d/sysd/hearth-backup.timer.d/hearth-schedule.conf" && -f "$d/state/backup.yml" && -d "$d/stage", 'things to forget';
+    @cmds = ();
+    my @c = bk()->forget;
+    like "@c", qr/removed \Q$d\E\/sysd\/hearth-backup\.timer\.d\/hearth-schedule\.conf removed \Q$d\E\/state\/backup\.yml removed \Q$d\E\/stage/, 'all three' or diag explain \@c;
+    ok !-e "$d/sysd/hearth-backup.timer.d" && !-e "$d/state/backup.yml" && !-e "$d/stage", 'gone';
+    ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'systemd told about the drop-in');
+    my @data = bk()->data;
+    is_deeply [ map { $_->{path} } @data ], [ "$d/repo", "$d/secrets/backup.passphrase" ], 'repository, then the passphrase';
+    like $data[1]{what}, qr/without it the repository cannot be read/, 'the passphrase is explained';
+    my ($remote) = bk(repository => 'ssh://b@h:22/./x')->data;
+    like $remote->{what}, qr/^the remote repository ssh:\/\/b\@h:22\/\.\/x \(not on this machine: not touched\)/, 'a remote repository is only mentioned'; ok !defined $remote->{path}, 'and never removed';
+    is_deeply [ bk()->forget ], [], 'idempotent';
+    like "@{[ bk()->forget_data ]}", qr/removed the borg repository \(\Q$d\E\/repo\).*removed the repository passphrase/, '--data: repository, then passphrase';
+    ok !-d "$d/repo" && !-e "$d/secrets/backup.passphrase", 'gone';
+}
+
 done_testing;

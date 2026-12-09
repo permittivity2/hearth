@@ -8,7 +8,7 @@ use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth::Features;
 use Hearth::CLI;
-use Hearth::Util qw(spew_atomic);
+use Hearth::Util qw(spew_atomic slurp);
 
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/$_" for qw(config.d features etc state);
@@ -178,5 +178,34 @@ like exception(sub { Hearth::Features->new(dir => "$d/features")->get('badcmd') 
 unlink "$d/features/badcmd.yml";
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+
+# ---- forget through the CLI: refusals, dry run, the drop-in and the state, another file naming it
+($rc, $out, $err) = run('forget');
+is $rc, 2, 'forget needs a feature'; like $err, qr/usage: hearth forget <feature>/, 'usage';
+($rc, $out, $err) = run('forget', 'demo', 'extra');
+is $rc, 2, 'leftover rejected';
+($rc, $out, $err) = run('enable', 'demo');
+is $rc, 0, 'demo enabled' or diag $err;
+($rc, $out, $err) = run('forget', 'demo');
+is $rc, 1, 'an enabled feature is refused'; like $err, qr/demo is enabled; `sudo hearth disable demo` first/, 'told to disable first';
+ok -f "$d/config.d/demo.yml", 'drop-in untouched';
+($rc, $out, $err) = run('disable', 'demo');
+is $rc, 0, 'demo disabled' or diag $err;
+($rc, $out, $err) = run('forget', 'demo', '--dry-run');
+is $rc, 0, 'dry run ok' or diag $err; like $out, qr/^demo: would forget$/m, 'dry run says so'; ok -f "$d/config.d/demo.yml", 'dry run keeps the drop-in';
+($rc, $out, $err) = run('forget', '--data', 'demo', '-n');
+like $out, qr/^demo: would forget \(with its data\)$/m, '--data shows in the headline';
+($rc, $out, $err) = run('forget', 'demo');
+is $rc, 0, 'forgotten' or diag $err;
+like $out, qr/^demo: forgotten\n  demo: removed \Q$d\E\/config\.d\/demo\.yml$/m, 'the drop-in went' or diag $out;
+ok !-e "$d/config.d/demo.yml", 'file gone';
+unlike slurp("$d/state/state.yml"), qr/^\s+demo:/m, 'the state forgot it';
+($rc, $out, $err) = run('forget', 'demo');
+is $rc, 0, 'again: fine'; like $out, qr/^demo: forgotten$/m, 'nothing more to say';
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfeatures:\n  demo: false\n");
+($rc, $out, $err) = run('forget', 'demo');
+like $err, qr/warning: demo: features\.demo is also set in \Q$d\E\/hearth\.conf -- hearth keeps asserting it off/, 'another file setting it is named, not touched';
+like slurp("$d/hearth.conf"), qr/demo: false/, 'hearth.conf untouched';
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 
 done_testing;

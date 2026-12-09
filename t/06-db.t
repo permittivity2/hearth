@@ -98,7 +98,7 @@ my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
-    return (0, '', '') if $cmd[0] eq 'systemctl';
+    return (0, '', '') if $cmd[0] eq 'systemctl' || $cmd[0] eq 'pg_dropcluster';
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
         return (0, "$have{role}|$have{db}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
@@ -239,6 +239,29 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ grep { /connect/ } @{ $um->check->{problems} } ], [], 'no connection check without a readable secret';
     ok !Hearth::DB::Client::secret_readable($cfgu->load), 'secret not readable';
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+}
+
+# ---- forget: hearth's lines leave the cluster's files; the cluster is the data, dropped only with --data
+{
+    local $pg{lsclusters} = "18  main    5432 down postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
+    mkdir "$d/pgetc/18/main/conf.d"; spew_atomic("$d/pgetc/18/main/conf.d/hearth.conf", "listen_addresses = 'localhost, 203.0.113.9'\n");
+    spew_atomic("$d/pgetc/18/main/pg_hba.conf", "local all all peer\n# BEGIN hearth (features.db.allow) -- do not edit between the markers\nhost all all 203.0.113.0/24 scram-sha-256\n# END hearth\n");
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+    my $cfg2 = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $fm = Hearth::DB->new(cli => cli_stub($cfg2), name => 'db', config => $cfg2, fcfg => { enabled => 0 }, runner => $runner);
+    my @c = $fm->forget;
+    like "@c", qr/removed \Q$d\E\/pgetc\/18\/main\/conf\.d\/hearth\.conf removed hearth's lines from \Q$d\E\/pgetc\/18\/main\/pg_hba\.conf config\.d\/database\.yml still points at 127\.0\.0\.1/, 'file, hba block, a word about database.yml' or diag explain \@c;
+    ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'file gone'; is slurp("$d/pgetc/18/main/pg_hba.conf"), "local all all peer\n", 'only hearth\'s lines left the hba';
+    my @data = $fm->data;
+    is_deeply [ map { $_->{path} } @data ], [ '/var/lib/postgresql/18/main', "$d/secrets/db.password" ], 'the cluster, then the password';
+    like $data[0]{what}, qr/the suite's whole database, every feature's schema/, 'the cluster is explained';
+    @cmds = ();
+    my @fd = $fm->forget_data;
+    like "@fd", qr/dropped cluster 18\/main \(\/var\/lib\/postgresql\/18\/main\) removed the hearth role's password/, '--data drops the cluster and the password' or diag explain \@fd;
+    ok((grep { "@{$_->{argv}}" eq 'pg_dropcluster --stop 18 main' } @cmds), 'pg_dropcluster --stop');
+    ok !-e "$d/secrets/db.password", 'password gone';
+    is_deeply [ Hearth::DB->new(cli => cli_stub($cfg2), name => 'db', config => $cfg2, fcfg => { enabled => 0, manager => 'patroni' }, runner => $runner)->data ], [], 'under patroni the cluster is not hearth\'s';
+    spew_atomic("$d/secrets/db.password", "pw\n", 0600);
 }
 
 done_testing;

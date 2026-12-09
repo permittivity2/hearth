@@ -187,4 +187,19 @@ like $out, qr/^badips: role block\n  daemon:      running\n  config:      accept
 ($rc, $out, $x) = run_verb(bi(), 'why'); like $x, qr/^usage: hearth badips why <address>/, 'usage';
 ($rc, $out, $x) = run_verb(bi(), 'ban'); like $x, qr/^usage: hearth badips ban/, 'ban usage';
 
+# ---- forget: hearth's files go (not a stranger's); the password is this node's copy, the list is the fleet's
+{
+    bi()->prepare; bi()->reconcile;
+    ok -f "$d/badips.d/94-role.conf" && -f "$d/badips.d/95-hearth-never-block.conf", 'files to forget';
+    spew_atomic("$d/badips.d/50-mine.conf", "role = block\n");
+    my @c = bi()->forget;
+    like "@c", qr/removed \Q$d\E\/badips\.d\/94-role\.conf.*removed \Q$d\E\/badips\.d\/95-hearth-never-block\.conf/, "hearth's files removed" or diag explain \@c;
+    ok !-e "$d/badips.d/94-role.conf" && !-e "$d/badips.d/97-hearth-rules.conf", 'gone'; ok -f "$d/badips.d/50-mine.conf", "the admin's file stays";
+    my @data = bi()->data;
+    is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/badips.password", 'db' ], 'password, then the shared list';
+    like $data[1]{what}, qr/shared ban list .* every node that runs badips uses them/, 'the list is explained as shared';
+    is_deeply [ bi()->forget ], [], 'idempotent';
+    unlink "$d/badips.d/50-mine.conf";
+}
+
 done_testing;

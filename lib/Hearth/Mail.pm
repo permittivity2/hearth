@@ -625,6 +625,36 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
     return 1;
 }
 
+# ---- forget: hearth's files go; the mailboxes, the DKIM keys, the role's password stay ----------
+# (opendkim.conf and postfix's main.cf are the packages' conffiles: purging the packages takes them)
+
+sub forget ($self) {
+    my @changed;
+    my $dkim = $self->dkim_dir;
+    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf',
+               $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
+               (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file) {
+        next unless -e $f;
+        unlink $f unless $self->dry_run;
+        push @changed, "removed $f";
+    }
+    my $auth = $self->dovecot_dir . '/conf.d/10-auth.conf';
+    if (-f $auth && (my $t = slurp($auth)) =~ /^#!include auth-system\.conf\.ext   # hearth: /m) {
+        unless ($self->dry_run) { $t =~ s/^#(!include auth-system\.conf\.ext)   # hearth: [^\n]*/$1/m; spew_atomic($auth, $t) }
+        push @changed, "dovecot's system-user login back on ($auth)";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    my @d;
+    push @d, { what => 'the mailboxes', path => $self->mailbox_root } if -d $self->mailbox_root;
+    push @d, { what => 'the DKIM keys (the public halves are in DNS)', path => $self->dkim_dir } if -d $self->dkim_dir;
+    push @d, { what => "the mail role's password", path => password_file() } if -f password_file();
+    push @d, { what => 'the mail schema (quotas) and the mail role', db => 1 };
+    return @d;
+}
+
 # ---- reconcile: reload what changed, then make sure both answer -----------------------------
 
 sub reconcile ($self) {

@@ -275,6 +275,23 @@ sub reconcile ($self) {
 }
 
 # the feature off: the daemon is stopped by apply; the role file says so and the login goes
+# forget: hearth's files go (the package's own are the package's); the ban list is the fleet's
+sub forget ($self) {
+    my @changed;
+    for my $p ($self->role_file, $self->never_file, $self->db_file, $self->rules_file) {
+        next unless -f $p && _ours(slurp($p));
+        if ($self->dry_run) { push @changed, "would remove $p"; next }
+        unlink $p or die "cannot remove $p: $!\n";
+        push @changed, "removed $p";
+    }
+    return @changed;
+}
+
+sub data ($self) {
+    return ((-f password_file() ? { what => "the badips role's password (this node's copy)", path => password_file() } : ()),
+            { what => 'the shared ban list (schema badips) and the badips role -- every node that runs badips uses them', db => 1 });
+}
+
 sub disabled ($self) {
     my @changed;
     my $rf = $self->role_file;

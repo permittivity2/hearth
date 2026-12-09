@@ -254,6 +254,16 @@ sub prepare ($self) {
     return @changed;
 }
 
+# ---- forget: nothing to undo (the timer is hearth's own); the CA, the certificates, certbot's data stay
+
+sub data ($self) {
+    my @d;
+    push @d, { what => 'the Hearth CA -- the fleet trusts it (hearth cert ca export keeps a copy)', path => $self->ca_dir } if -d $self->ca_dir;
+    push @d, { what => 'the certificates', path => $self->tls_dir } if -d $self->tls_dir;
+    push @d, { what => "certbot's account and certificates", path => $self->le_dir } if -d $self->le_dir;
+    return @d;
+}
+
 # ---- status -----------------------------------------------------------------------------
 
 sub check ($self) {

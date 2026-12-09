@@ -338,4 +338,23 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     is_deeply mail()->check->{problems}, [], 'not running: left to the unit check';
 }
 
+# ---- forget: hearth's files go, the 10-auth edit is reverted; mailboxes, keys, password, schema are data
+{
+    mail()->prepare unless -f "$d/postfix/hearth-mailbox.cf";
+    ok -f "$d/postfix/hearth-mailbox.cf" && -f "$d/dovecot/conf.d/90-hearth.conf", 'files to forget';
+    like slurp("$d/dovecot/conf.d/10-auth.conf"), qr/^#!include auth-system\.conf\.ext   # hearth:/m, 'system login commented out by hearth';
+    my @c = mail()->forget;
+    like "@c", qr/removed \Q$d\E\/postfix\/hearth-mailbox\.cf.*removed \Q$d\E\/postfix\/hearth-alias\.cf.*removed \Q$d\E\/dovecot\/conf\.d\/90-hearth\.conf/, "hearth's files removed" or diag explain \@c;
+    like "@c", qr/dovecot's system-user login back on/, 'the 10-auth edit reverted';
+    like slurp("$d/dovecot/conf.d/10-auth.conf"), qr/^!include auth-system\.conf\.ext$/m, 'as it was';
+    ok !-e "$d/postfix/hearth-mailbox.cf" && !-e "$d/dovecot/conf.d/90-hearth.conf" && !-e "$d/dkim/KeyTable", 'gone, the DKIM tables too';
+    ok -f "$d/opendkim.conf", "the package's conffile is left to the package";
+    ok -d "$d/dkim/home.test", 'the DKIM keys stay';
+    my @data = mail()->data;
+    like join("\n", map { $_->{what} } @data), qr/the mailboxes\n.*DKIM keys.*\n.*mail role's password\n.*mail schema/s, 'data: mailboxes, keys, password, schema' or diag explain \@data;
+    is_deeply [ map { $_->{path} } grep { !$_->{db} } @data ], [ "$d/vhosts", "$d/dkim", "$d/secrets/mail.password" ], 'their paths';
+    ok((grep { $_->{db} && $_->{what} =~ /mail schema/ } @data), "the schema is the database's");
+    is_deeply [ mail()->forget ], [], 'idempotent';
+}
+
 done_testing;

@@ -117,4 +117,21 @@ $rsp{symbols} = "Action: no action\nScore: 0.10 / 15.00\n"; ($rc, $out) = run_ve
 ($rc, $out, $err, $x) = run_verb($a, 'learn', 'maybe'); like $x, qr/^usage: hearth antispam learn spam\|ham/, 'learn usage';
 ($rc, $out, $err, $x) = run_verb($a, 'test', 'x'); like $x, qr/^usage: hearth antispam test/, 'test usage';
 
+# ---- forget: hearth's local.d files and the Sieve rule go; what rspamd learned is data
+{
+    as()->prepare unless -f "$d/rspamd/local.d/actions.conf";
+    spew_atomic("$d/rspamd/local.d/mine.conf", "# the admin's\n");
+    spew_atomic("$d/sieve/hearth-before.svbin", "compiled");
+    mkdir "$d/redis"; spew_atomic("$d/redis/dump.rdb", "REDIS");
+    my $m = as(); $m->{redis_dir} = "$d/redis"; $m->{rspamd_var} = "$d/nowhere";
+    my @c = $m->forget;
+    like "@c", qr/removed \Q$d\E\/rspamd\/local\.d\/actions\.conf.*removed \Q$d\E\/sieve\/hearth-before\.sieve removed \Q$d\E\/sieve\/hearth-before\.svbin/, 'the files and the compiled rule' or diag explain \@c;
+    ok !-e "$d/rspamd/local.d/actions.conf" && !-e "$d/rspamd/local.d/redis.conf", 'gone';
+    ok -f "$d/rspamd/local.d/mine.conf", "a file without hearth's header is left alone";
+    is_deeply [ map { $_->{path} } $m->data ], ["$d/redis"], "Redis' data is data (an absent directory is not listed)";
+    is_deeply [ $m->forget ], [], 'idempotent';
+    like "@{[ $m->forget_data ]}", qr/removed what rspamd learned/, '--data removes it'; ok !-d "$d/redis", 'gone';
+    unlink "$d/rspamd/local.d/mine.conf";
+}
+
 done_testing;

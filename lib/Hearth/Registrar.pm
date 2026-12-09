@@ -147,6 +147,13 @@ sub cmd_provider ($self, $action = '', @args) {
     die "usage: hearth registrar provider add|remove|check ...  (hearth registrar help)\n";
 }
 
+# forget: the API keys hearth wrote are data (a --key-file of the admin's is theirs, never touched)
+sub data ($self) {
+    my $p = $self->providers_cfg;
+    return map { { what => "the API key of account $_", path => $p->{$_}{api_key_file} } }
+        grep { ref $p->{$_} eq 'HASH' && ($p->{$_}{api_key_file} // '') eq secrets_dir() . "/registrar-$_.key" && -f $p->{$_}{api_key_file} } sort keys %$p;
+}
+
 sub provider_add ($self, @args) {
     my $o = $self->getopts(\@args, 'type=s', 'user=s', 'client-ip=s', 'sandbox', 'key-file=s', 'username=s');
     my $name = shift @args;

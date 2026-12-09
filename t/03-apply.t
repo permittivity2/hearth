@@ -28,7 +28,7 @@ default_manager: systemd
 EOT
 
 # ---- the fake world ----
-my (%unit, %pkg, @cmds);
+my (%unit, %pkg, @cmds, %auto, %deps, @removed);
 my $runner = sub (@cmd) {
     push @cmds, join ' ', @cmd;
     my $prog = shift @cmd;
@@ -57,9 +57,35 @@ my $runner = sub (@cmd) {
         return (0, '', '');
     }
     if ($prog eq 'dpkg-query') { my $p = $cmd[-1]; return $pkg{$p} ? (0, "installed $pkg{$p}", '') : (1, '', 'no packages found') }
+    if ($prog eq 'apt-mark') { return (0, join('', map { "$_\n" } sort grep { $pkg{$_} && $auto{$_} } keys %pkg), '') }
+    if ($prog eq 'apt-cache') {   # a dependency tree we control, installed packages only
+        my @p = @cmd[ (grep { $cmd[$_] eq '--' } 0 .. $#cmd)[0] + 1 .. $#cmd ];
+        if ($cmd[0] eq 'depends') {
+            my (%seen, @out); my @q = @p;
+            while (defined(my $x = shift @q)) { next if $seen{$x}++; push @out, $x; for my $dd (@{ $deps{$x} // [] }) { next unless $pkg{$dd}; push @out, "  Depends: $dd"; push @q, $dd } }
+            return (0, join("\n", @out) . "\n", '');
+        }
+        if ($cmd[0] eq 'rdepends') {
+            my @out;
+            for my $x (@p) { push @out, $x, 'Reverse Depends:', map { "  $_" } sort grep { $pkg{$_} && grep { $_ eq $x } @{ $deps{$_} // [] } } keys %pkg }
+            return (0, join("\n", @out) . "\n", '');
+        }
+    }
     if ($prog eq 'apt-get') {
         return (0, '', '') if $cmd[-1] eq 'update';
         my @i = @cmd[ (grep { $cmd[$_] eq '--' } 0 .. $#cmd)[0] + 1 .. $#cmd ];
+        if (my ($verb) = grep { /^(?:remove|purge)$/ } @cmd) {
+            my $sim = grep { $_ eq '-s' } @cmd;
+            my %going = map { $_ => 1 } grep { $pkg{$_} } @i;
+            my $more = 1;   # apt takes the dependents of what goes
+            while ($more) { $more = 0; for my $x (grep { $pkg{$_} && !$going{$_} } keys %pkg) { if (grep { $going{$_} } @{ $deps{$x} // [] }) { $going{$x} = 1; $more = 1 } } }
+            my @g = sort keys %going;
+            unless ($sim) {
+                for my $x (@g) { delete $pkg{$x}; for my $u (grep { ($unit{$_}{pkg} // '') eq $x } keys %unit) { $unit{$u}{LoadState} = 'not-found' unless $unit{$u}{LoadState} eq 'masked'; $unit{$u}{ActiveState} = 'inactive' } }
+                push @removed, @g;
+            }
+            return (0, join('', map { $sim ? ($verb eq 'purge' ? 'Purg' : 'Remv') . " $_ [1.0]\n" : "Removing $_ (1.0) ...\n" . ($verb eq 'purge' ? "Purging configuration files for $_ (1.0) ...\n" : '') } @g), '');
+        }
         for my $p (@i) {   # "postinst": the unit appears, and starts unless masked
             $pkg{$p} = '1.26.0-1';
             my $u = $p eq 'nginx' ? 'nginx.service' : 'postgresql.service';
@@ -215,5 +241,95 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
     is_deeply \@Hearth::Module::Hooky::calls, ['prepare', 'reconcile'], 'a full apply: both';
     $cfg->set_feature('hooky', enabled => 0);
 }
+
+# 10. forget: a disabled feature's packages go (with what only they pulled in), hearth's mask
+#     comes off, the state forgets it; data stays unless asked; the module's hooks run
+{
+    %deps = (nginx => ['nginx-common', 'libssl'], postgresql => ['postgresql-18'], 'postgresql-18' => ['postgresql-common', 'libssl', 'libpq5'], 'postgresql-common' => ['perl-base']);
+    $pkg{$_} = '1.0' for qw(nginx nginx-common libssl postgresql postgresql-18 postgresql-common libpq5 perl-base);
+    %auto = map { $_ => 1 } qw(nginx-common libssl postgresql-18 postgresql-common libpq5);   # perl-base: asked for by the admin
+    $unit{'nginx.service'}      = { LoadState => 'masked', ActiveState => 'inactive', UnitFileState => 'masked', pkg => 'nginx' };
+    $unit{'postgresql.service'} = { LoadState => 'loaded', ActiveState => 'active', pkg => 'postgresql' };
+    $cfg->set_feature('web', enabled => 0); $cfg->set_feature('db', enabled => 1, manager => 'systemd');
+    my $st = Hearth::State->new(path => "$d/state/state.yml"); $st->manage('web'); $st->note_masked('nginx.service'); $st->save;
+
+    ($cfg, $sd, $apply) = world(only => ['db']);
+    like exception(sub { $apply->forget('db') }), qr/^db is enabled; `sudo hearth disable db` first/, 'an enabled feature is not forgotten';
+
+    # dry run: apt is asked to simulate, nothing changes
+    @cmds = (); @removed = ();
+    $r = Hearth::Apply->new(config => $cfg, features => Hearth::Features->new(dir => "$d/features"), systemd => Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc", dry_run => 1),
+        node => Hearth::Node->new(runner => $runner, dry_run => 1), state => Hearth::State->new(path => "$d/state/state.yml", dry_run => 1))->forget('web');
+    is_deeply $r->{errors}, [], 'dry run: no errors' or diag explain $r;
+    like "@{$r->{changed}}", qr/web: removed nginx nginx-common.*unmasked nginx\.service/, 'dry run says what would go' or diag explain $r;
+    ok((grep { $_ eq 'apt-get -q -y -s remove -- nginx nginx-common' } @cmds), 'apt-get -s') or diag explain \@cmds;
+    ok $pkg{nginx} && !@removed, 'nothing removed'; is $unit{'nginx.service'}{LoadState}, 'masked', 'still masked';
+    like slurp("$d/state/state.yml"), qr/^\s+web:/m, 'state still lists web';
+
+    # the real thing
+    @cmds = (); @removed = ();
+    ($cfg, $sd, $apply) = world(only => ['web']);
+    $r = $apply->forget('web');
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    like "@{$r->{changed}}", qr/web: removed nginx nginx-common/, 'the package and what only it pulled in' or diag explain $r;
+    is_deeply \@removed, [qw(nginx nginx-common)], 'exactly those';
+    ok $pkg{libssl}, 'a library something else needs stays';
+    ok((grep { $_ eq 'apt-get -q -y remove -- nginx nginx-common' } @cmds), 'apt-get remove, by name, no purge, no autoremove') or diag explain \@cmds;
+    like "@{$r->{changed}}", qr/unmasked nginx\.service/, "hearth's mask comes off";
+    is $unit{'nginx.service'}{LoadState}, 'not-found', 'the unit went with the package';
+    unlike slurp("$d/state/state.yml"), qr/^\s+web:/m, 'state no longer lists web as managed';
+    unlike slurp("$d/state/masked-units"), qr/nginx/, 'mask note gone';
+    is_deeply $r->{kept}, [], 'nothing kept for a feature without a module';
+    @cmds = (); ($cfg, $sd, $apply) = world(only => ['web']); $r = $apply->forget('web');
+    is_deeply [ @{ $r->{changed} }, @{ $r->{errors} } ], [], 'forgetting again changes nothing' or diag explain $r;
+
+    # a package another enabled feature names stays
+    spew_atomic("$d/features/static.yml", "name: static\nsummary: s\npackages: [nginx]\nunits: []\n");
+    $pkg{nginx} = '1.0'; $cfg->set_feature('web', enabled => 1); $cfg->set_feature('static', enabled => 0);
+    @cmds = (); ($cfg, $sd, $apply) = world(only => ['static']); $r = $apply->forget('static');
+    like "@{$r->{warnings}}", qr/static: kept nginx \(another enabled feature uses it\)/, 'a package another enabled feature uses stays';
+    ok $pkg{nginx}, 'nginx still installed'; ok !(grep { /^apt-get .*remove/ } @cmds), 'no apt-get remove';
+    unlink "$d/features/static.yml"; $cfg->set_feature('web', enabled => 0);
+
+    # --data purges; a feature still requiring it is named; a masked stock unit is unmasked
+    spew_atomic("$d/features/needy.yml", "name: needy\nsummary: n\nrequires: [db]\nunits: []\n");
+    $cfg->set_feature('needy', enabled => 1); $cfg->set_feature('db', enabled => 0, manager => 'systemd');
+    $unit{'postgresql.service'} = { LoadState => 'masked', ActiveState => 'inactive', UnitFileState => 'masked', pkg => 'postgresql' };
+    $st = Hearth::State->new(path => "$d/state/state.yml"); $st->manage('db'); $st->note_masked('postgresql.service'); $st->save;
+    @cmds = (); @removed = ();
+    ($cfg, $sd, $apply) = world(only => ['db']); $r = $apply->forget('db', data => 1);
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    like "@{$r->{warnings}}", qr/db: needy still requires db and is enabled/, 'a dependent still enabled is named';
+    is_deeply \@removed, [qw(libpq5 postgresql postgresql-18 postgresql-common)], 'the metapackage, the server and their private dependencies; perl-base (asked for) and libssl (nginx still needs it) stay';
+    ok((grep { $_ eq 'apt-get -q -y purge -- postgresql libpq5 postgresql-18 postgresql-common' } @cmds), '--data purges') or diag explain \@cmds;
+    like "@{$r->{changed}}", qr/db: purged libpq5 postgresql postgresql-18 postgresql-common/, 'reported as purged';
+    ok $pkg{libssl} && $pkg{'perl-base'}, 'libssl and perl-base still installed';
+    is $unit{'postgresql.service'}{LoadState}, 'not-found', 'stock unit unmasked and gone';
+    unlink "$d/features/needy.yml"; unlink "$d/config.d/needy.yml";
+
+    # a module's hooks: disabled, forget, data (kept), forget_data (--data); a db entry is never a file
+    spew_atomic("$d/features/keeper.yml", "name: keeper\nsummary: k\nmodule: Hearth::Module::Keeper\nunits: []\n");
+    { package Hearth::Module::Keeper; use parent 'Hearth::Module'; our @calls; our $box;
+      sub disabled ($self) { push @calls, 'disabled'; return ('table dropped') }
+      sub forget ($self)   { push @calls, 'forget'; return ('its file removed') }
+      sub data ($self)     { return ({ what => 'the box', path => $box }, { what => 'the keeper schema', db => 1 }) } }
+    $INC{'Hearth/Module/Keeper.pm'} = 1;
+    mkdir "$d/box"; spew_atomic("$d/box/thing", "x\n"); $Hearth::Module::Keeper::box = "$d/box";
+    my $keeper = Hearth::Module::Keeper->new(name => 'keeper', config => $cfg, fcfg => { enabled => 0 });
+    $cfg->set_feature('keeper', enabled => 0);
+    @Hearth::Module::Keeper::calls = ();
+    ($cfg, $sd, $apply) = world(only => ['keeper'], modules => sub ($n) { $keeper }); $r = $apply->forget('keeper');
+    is_deeply \@Hearth::Module::Keeper::calls, ['disabled', 'forget'], 'disabled, then forget';
+    like "@{$r->{changed}}", qr/keeper: table dropped keeper: its file removed/, 'their changes reported';
+    is_deeply [ map { $_->{what} } @{ $r->{kept} } ], ['the box', 'the keeper schema'], 'data kept, both kinds named';
+    ok -f "$d/box/thing", 'the data is still there';
+    ($cfg, $sd, $apply) = world(only => ['keeper'], modules => sub ($n) { $keeper }); $r = $apply->forget('keeper', data => 1);
+    like "@{$r->{changed}}", qr/keeper: removed the box \(\Q$d\E\/box\)/, '--data: the default forget_data removes every path entry';
+    ok !-e "$d/box", 'gone';
+    is_deeply [ map { $_->{what} } @{ $r->{kept} } ], ['the keeper schema'], 'only the database entry is left to mention';
+    unlink "$d/features/keeper.yml"; unlink "$d/config.d/keeper.yml";
+}
+
+sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 
 done_testing;

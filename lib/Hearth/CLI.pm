@@ -15,7 +15,7 @@ use Hearth::Util qw(bool lock_file table errmsg);
 use constant LOCK => '/run/lock/hearth.lock';
 
 my %COMMANDS = (
-    enable   => \&cmd_enable,   disable  => \&cmd_disable,
+    enable   => \&cmd_enable,   disable  => \&cmd_disable,  forget => \&cmd_forget,
     start    => \&cmd_start,    stop     => \&cmd_stop,    restart => \&cmd_restart,
     status   => \&cmd_status,   apply    => \&cmd_apply,
     features => \&cmd_features, config   => \&cmd_config,
@@ -34,7 +34,7 @@ sub run ($class, @argv) {
     my $self = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, $class;
     my $opt = $self->{opt};
     GetOptionsFromArray(\@argv, $opt,
-        'force|f', 'no-install', 'boot', 'dry-run|n', 'json', 'verbose|v', 'quiet|q',
+        'force|f', 'no-install', 'boot', 'dry-run|n', 'json', 'verbose|v', 'quiet|q', 'data',
         'help|h' => sub { $self->cmd_help; exit 0 },
         'version|V' => sub { $self->cmd_version; exit 0 },
     ) or return $self->usage(2);
@@ -166,6 +166,33 @@ sub cmd_disable ($self, $name = undef, @rest) {
     delete $self->{config};
     my $rc = $self->report($self->apply_obj(only => [$name])->run);
     $self->say($self->feature_line($name));
+    return $rc;
+}
+
+sub cmd_forget ($self, $name = undef, @rest) {
+    $name = $self->feature_arg('forget', $name);
+    die "usage: hearth forget <feature> [--data]\n" if @rest;
+    $self->need_root("forget $name");
+    my $lock = $self->lock;
+    my $dry  = $self->{opt}{'dry-run'};
+    my $data = $self->{opt}{data};
+    my $r = $self->apply_obj(only => [$name])->forget($name, data => $data);
+    if (!$dry && !@{ $r->{errors} }) {
+        if (my $gone = $self->config->forget_feature($name)) { push @{ $r->{changed} }, "$name: removed $gone" }
+        delete $self->{config};
+        push @{ $r->{warnings} }, "$name: features.$name is also set in $_ -- hearth keeps asserting it off until that goes" for $self->config->where_set($name);
+    }
+    $self->say(@{ $r->{errors} } ? "$name: not forgotten" : $dry ? "$name: would forget" . ($data ? ' (with its data)' : '') : "$name: forgotten" . ($data ? ' (with its data)' : ''));
+    my $rc = $self->report($r);
+    my @paths = grep { defined $_->{path} } @{ $r->{kept} };
+    my @other = grep { !defined $_->{path} } @{ $r->{kept} };
+    if (@paths) {
+        $self->say("  kept: $_->{what} ($_->{path})") for @paths;
+        $self->say("  (sudo hearth forget $name --data removes " . (@paths == 1 ? 'it' : 'them') . ')');
+    }
+    for my $k (@other) {
+        $self->say($k->{db} ? "  left in the database: $k->{what} -- the database is the db feature's; `hearth forget db --data` drops the whole of it" : "  kept: $k->{what}");
+    }
     return $rc;
 }
 
@@ -416,6 +443,9 @@ usage: hearth <command> [options]
   enable <feature>       turn a feature on: install its packages, tie its units to
                          hearth.target, start it      (writes /etc/hearth/config.d/<feature>.yml)
   disable <feature>      turn it off: stop + mask its units ("off" is asserted)
+  forget <feature>       take a disabled feature off the machine: its packages (and what only they
+                         pulled in), the config hearth wrote for it, hearth's masks; its data stays
+                         (mailboxes, repository, keys, the database) unless --data
   start|stop|restart [<feature>]   the feature's units, or all of Hearth (hearth.target)
   apply                  make the machine match the config (what enable/disable run;
                          hearth-apply.service runs `apply --boot` before hearth.target)
@@ -433,6 +463,7 @@ usage: hearth <command> [options]
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing
+         --data        with forget: remove the feature's data as well
          --no-install  apply without installing packages (configs, migrations, restarts still happen; an upgrade runs this)
          --boot        what hearth-apply.service runs: no installs, no module work, unit starts are queued
          --json  machine-readable status/features/config    --verbose (-v)   --quiet (-q)
@@ -445,7 +476,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|start|stop|restart|apply|config|logs|doctor|fleet|export|import|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|forget|start|stop|restart|apply|config|logs|doctor|fleet|export|import|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 
