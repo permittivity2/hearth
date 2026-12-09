@@ -148,14 +148,17 @@ contact pins a node's host key); anyone else uses their own ssh setup.
 
 The suite's identity as a YAML bundle on stdout: base_domain, how to reach
 the database (this node's listen address, never 127.0.0.1), the suite's role
-passwords, the Hearth CA, the fleet list. It contains secrets: pipe it to the
-other node's B<import>, never keep it.
+passwords, the Hearth CA, the DKIM keys and which selector signs (every mail
+node of a domain signs with the same keys), the fleet list. It contains
+secrets: pipe it to the other node's B<import>, never keep it.
 
 =item B<import>
 
 Reads such a bundle on stdin and makes this node part of that suite: config
-drop-ins (base_domain, database), secrets, the CA (the node certificate is
-reissued when the certificates feature is on), the fleet list. Idempotent.
+drop-ins (base_domain, database, the mail feature's DKIM selector), secrets,
+the DKIM keys, the CA (the node certificate is reissued when the certificates
+feature is on), the fleet list. Idempotent; a DKIM rotation done on one node
+reaches the others through another export | import.
 
   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
   sudo hearth enable identity login web     # on node-b: the same accounts, the same CA

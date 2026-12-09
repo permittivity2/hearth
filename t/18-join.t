@@ -20,13 +20,16 @@ require Hearth::CLI;
 
 # ---- node a: the suite's database node, with the CA
 my $a = tempdir(CLEANUP => 1);
-mkdir "$a/$_" for qw(config.d features secrets ca tls);
+mkdir "$a/$_" for qw(config.d features secrets ca tls dkim dkim/home.test);
+spew_atomic("$a/dkim/home.test/hearth1.private", "-----BEGIN PRIVATE KEY-----\nk1\n-----END PRIVATE KEY-----\n", 0640); spew_atomic("$a/dkim/home.test/hearth1.public", "-----BEGIN PUBLIC KEY-----\np1\n-----END PUBLIC KEY-----\n");
+spew_atomic("$a/dkim/home.test/stray.txt", "not a key\n");
 chmod 0700, "$a/secrets";
 spew_atomic("$a/hearth.conf", "base_domain: home.test\ninclude: $a/config.d/\n");
 spew_atomic("$a/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db);
 spew_atomic("$a/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n  password_file: $a/secrets/db.password\n");
 spew_atomic("$a/config.d/db.yml", "features:\n  db:\n    enabled: true\n");
 spew_atomic("$a/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n");
+spew_atomic("$a/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    dkim_selector: hearth1\n");
 spew_atomic("$a/secrets/db.password", "db-secret-1\n", 0600); spew_atomic("$a/secrets/mail.password", "mail-secret-1\n", 0600); spew_atomic("$a/secrets/backup.passphrase", "never-exported\n", 0600);
 run_cmd('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '30', '-subj', '/O=Hearth/CN=Hearth CA home.test',
         '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', "$a/ca/ca.key", '-out', "$a/ca/ca.crt");
@@ -34,7 +37,7 @@ run_cmd('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_cur
 sub cli_for ($conf, $features) { my $cfg = Hearth::Config->new(conf_path => $conf); return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, features => Hearth::Features->new(dir => $features), node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
 sub with_env ($dir, $code) {
     local $ENV{HEARTH_CONF} = "$dir/hearth.conf"; local $ENV{HEARTH_FEATURES_DIR} = "$dir/features"; local $ENV{HEARTH_SECRETS_DIR} = "$dir/secrets";
-    local $ENV{HEARTH_CA_DIR} = "$dir/ca"; local $ENV{HEARTH_TLS_DIR} = "$dir/tls"; local $ENV{HEARTH_STATE} = "$dir/state.yml"; local $ENV{HEARTH_SYSTEMD_ETC} = "$dir/etc"; local $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+    local $ENV{HEARTH_CA_DIR} = "$dir/ca"; local $ENV{HEARTH_TLS_DIR} = "$dir/tls"; local $ENV{HEARTH_DKIM_DIR} = "$dir/dkim"; local $ENV{HEARTH_STATE} = "$dir/state.yml"; local $ENV{HEARTH_SYSTEMD_ETC} = "$dir/etc"; local $ENV{HEARTH_NO_ROOT_CHECK} = 1;
     return $code->();
 }
 
@@ -49,6 +52,8 @@ is $b->{hearth_export}, 1, 'marker'; is $b->{base_domain}, 'home.test', 'base_do
 is_deeply $b->{database}, { host => '203.0.113.9', port => 5432, name => 'hearth', user => 'hearth' }, 'the database with the listen address, never 127.0.0.1';
 is_deeply $b->{secrets}, { 'db.password' => 'db-secret-1', 'mail.password' => 'mail-secret-1' }, 'the suite role passwords; never the backup passphrase';
 like $b->{ca}{key}, qr/^-----BEGIN (EC )?PRIVATE KEY-----/, 'CA key'; like $b->{ca}{cert}, qr/^-----BEGIN CERTIFICATE-----/, 'CA cert'; ok !exists $b->{fleet}, 'no fleet block when none';
+is_deeply $b->{dkim}, { 'home.test' => { hearth1 => { private => "-----BEGIN PRIVATE KEY-----\nk1\n-----END PRIVATE KEY-----\n", public => "-----BEGIN PUBLIC KEY-----\np1\n-----END PUBLIC KEY-----\n" } } }, 'the DKIM key pairs, only real ones';
+is_deeply $b->{mail}, { dkim_selector => 'hearth1' }, 'and which selector signs';
 # a node that itself points at a remote database exports that address
 {
     spew_atomic("$a/config.d/database.yml", "database:\n  host: 203.0.113.10\n  port: 6432\n  name: hearth\n  user: hearth\n  password_file: $a/secrets/db.password\n");
@@ -69,14 +74,26 @@ like "@ch", qr/base_domain home\.test/, 'base_domain set'; like "@ch", qr/databa
 like "@ch", qr/wrote \Q$n\E\/secrets\/db\.password/, 'db password written'; like "@ch", qr/wrote \Q$n\E\/secrets\/mail\.password/, 'mail password written';
 like "@ch", qr/imported the CA O ?= ?Hearth, CN ?= ?Hearth CA home\.test \(sha256 /, 'CA imported (OpenSSL 3.0 spaces its subject, 3.5 does not)'; unlike "@ch", qr/issued a certificate/, 'no certificate issued while the feature is off';
 like "@ch", qr/fleet: 203\.0\.113\.9 203\.0\.113\.11/, 'fleet set';
+like "@ch", qr/wrote DKIM key hearth1 for home\.test.*mail signs with DKIM selector hearth1/s, 'DKIM key and selector carried';
+is slurp("$n/dkim/home.test/hearth1.private"), slurp("$a/dkim/home.test/hearth1.private"), 'same private key'; is((stat "$n/dkim/home.test/hearth1.private")[2] & 0777, 0640, 'private key 0640'); ok -f "$n/dkim/home.test/hearth1.public", 'public half too';
 my $ncfg = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load });
 is $ncfg->{base_domain}, 'home.test', 'the drop-in overrides base_domain';
 is_deeply $ncfg->{database}, { host => '203.0.113.10', port => 6432, name => 'hearth', user => 'hearth', password_file => "$n/secrets/db.password" }, 'database block';
+is $ncfg->{features}{mail}{dkim_selector}, 'hearth1', 'mail selector set on b'; ok !$ncfg->{features}{mail}{enabled}, 'without enabling mail there';
 is read_secret("$n/secrets/db.password"), 'db-secret-1', 'secret content'; is((stat "$n/secrets/db.password")[2] & 0777, 0600, 'secret mode');
 is slurp("$n/ca/ca.crt"), slurp("$a/ca/ca.crt"), 'same CA certificate'; is((stat "$n/ca/ca.key")[2] & 0777, 0600, 'CA key mode');
 ok !-e "$n/secrets/backup.passphrase", 'the backup passphrase stayed home';
 # again: nothing
 is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) }) ], [], 'second import: nothing to change';
+# a rotation on a travels: the new key, the selector, the retiring one
+spew_atomic("$a/dkim/home.test/hearth2.private", "-----BEGIN PRIVATE KEY-----\nk2\n-----END PRIVATE KEY-----\n", 0640); spew_atomic("$a/dkim/home.test/hearth2.public", "-----BEGIN PUBLIC KEY-----\np2\n-----END PUBLIC KEY-----\n");
+spew_atomic("$a/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    dkim_selector: hearth2\n    dkim_retiring: { selector: hearth1, since: 1796600000 }\n");
+$bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+my @rot = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) });
+is_deeply \@rot, [ 'wrote DKIM key hearth2 for home.test', 'mail signs with DKIM selector hearth2 once enabled here (features.mail is written, mail stays off)' ], 'the rotation reaches b (mail is not on there yet)' or diag explain \@rot;
+my $nm = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load })->{features}{mail};
+is $nm->{dkim_selector}, 'hearth2', 'b signs with hearth2'; is_deeply $nm->{dkim_retiring}, { selector => 'hearth1', since => 1796600000 }, 'and retires hearth1 with a';
+is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) }) ], [], 'again: nothing';
 # a changed password on a: replaced on b
 spew_atomic("$a/secrets/mail.password", "mail-secret-2\n", 0600);
 $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });

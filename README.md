@@ -49,7 +49,7 @@ A second machine joins the suite with one pipe (the database node must `features
 address the others reach):
 
 ```sh
-ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'   # base_domain, database, secrets, the CA, the fleet list
+ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'   # base_domain, database, secrets, the CA, the DKIM keys, the fleet list
 ssh node-b 'sudo hearth enable identity login web'                   # the same accounts, the same CA, on node-b
 ```
 

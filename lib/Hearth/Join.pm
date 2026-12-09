@@ -3,7 +3,8 @@ use v5.36;
 use POSIX qw(strftime);
 use YAML::XS ();
 use Hearth;
-use Hearth::Util qw(read_secret write_secret slurp errmsg);
+use File::Path qw(make_path);
+use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg);
 
 # Joining a node to the suite:
 #
@@ -11,11 +12,13 @@ use Hearth::Util qw(read_secret write_secret slurp errmsg);
 #
 # `hearth export` on a node that has the suite's identity prints a YAML bundle:
 # base_domain, how to reach the database (the exporter's own listen address, never
-# 127.0.0.1), the suite's role passwords, the Hearth CA, the fleet list. `hearth
-# import` on another node reads it on stdin and writes the config drop-ins and
-# secrets, imports the CA (reissuing its certificate when the certificates feature
-# is on) -- after which `hearth enable identity login mail ...` there joins the same
-# accounts, mail and CA. Idempotent: a second import changes nothing.
+# 127.0.0.1), the suite's role passwords, the Hearth CA, the DKIM keys (every mail
+# node of a domain must sign with the same ones) and which selector signs, the fleet
+# list. `hearth import` on another node reads it on stdin and writes the config
+# drop-ins, secrets and keys, imports the CA (reissuing its certificate when the
+# certificates feature is on) -- after which `hearth enable identity login mail ...`
+# there joins the same accounts, mail and CA. Idempotent: a second import changes
+# nothing.
 #
 # The bundle carries secrets: pipe it, never keep it.
 
@@ -24,6 +27,26 @@ use constant SECRETS => [qw(db.password mail.password dns.password webmail.passw
 sub new ($class, %o) { return bless { cli => $o{cli} }, $class }
 sub cli ($self) { $self->{cli} }
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
+sub dkim_dir    { return $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
+use constant DKIM_KEYS => [qw(dkim_selector dkim_next dkim_retiring)];   # the mail feature's rotation state travels with the keys
+
+# every key pair on disk: { zone => { selector => { private, public } } }
+sub dkim_keys {
+    my $dir = dkim_dir();
+    my %k;
+    opendir my $dh, $dir or return \%k;
+    for my $zone (sort grep { !/^\./ && -d "$dir/$_" } readdir $dh) {
+        opendir my $zh, "$dir/$zone" or next;
+        for my $f (sort grep { /^[a-z0-9][a-z0-9-]*\.private$/ } readdir $zh) {
+            my $sel = $f =~ s/\.private$//r;
+            next unless -f "$dir/$zone/$sel.public";
+            $k{$zone}{$sel} = { private => slurp("$dir/$zone/$f"), public => slurp("$dir/$zone/$sel.public") };
+        }
+        closedir $zh;
+    }
+    closedir $dh;
+    return \%k;
+}
 
 sub bundle ($self) {
     my $cli = $self->cli;
@@ -46,6 +69,13 @@ sub bundle ($self) {
     my $ca = eval { $cli->module('certificates') };
     $out{ca} = { key => slurp($ca->ca_key), cert => slurp($ca->ca_cert) } if $ca && $ca->manager eq 'internal' && -f $ca->ca_key && -f $ca->ca_cert;
     $out{fleet} = $cfg->{fleet} if ref $cfg->{fleet} eq 'HASH' && %{ $cfg->{fleet} };
+    my $dkim = dkim_keys();
+    if (%$dkim) {
+        $out{dkim} = $dkim;
+        my $m = ref $cfg->{features}{mail} eq 'HASH' ? $cfg->{features}{mail} : {};
+        my %mail = map { $_ => $m->{$_} } grep { defined $m->{$_} } @{ +DKIM_KEYS };
+        $out{mail} = \%mail if %mail;
+    }
     my $host_name = eval { $cli->node->hostname } // 'this node';
     local $YAML::XS::Boolean = 'JSON::PP';
     return "# hearth export -- the suite's identity for another node; `sudo hearth import` reads it on stdin.\n"
@@ -84,6 +114,34 @@ sub import_bundle ($self, $text) {
     if (ref $b->{ca} eq 'HASH' && $b->{ca}{key} && $b->{ca}{cert}) {
         my $ca = $cli->module('certificates');
         push @changed, $ca->import_ca($b->{ca}{key}, $b->{ca}{cert});
+    }
+    if (ref $b->{dkim} eq 'HASH') {                      # the mail nodes of a domain sign with the same keys
+        my $dir = dkim_dir();
+        my $gid = (getgrnam('opendkim'))[2];
+        for my $zone (sort keys %{ $b->{dkim} }) {
+            next unless $zone =~ /^[a-z0-9.-]+$/ && ref $b->{dkim}{$zone} eq 'HASH';
+            for my $sel (sort keys %{ $b->{dkim}{$zone} }) {
+                my $k = $b->{dkim}{$zone}{$sel};
+                next unless $sel =~ /^[a-z0-9][a-z0-9-]*$/ && ref $k eq 'HASH' && $k->{private} && $k->{public};
+                my $priv = "$dir/$zone/$sel.private";
+                next if -f $priv && slurp($priv) eq $k->{private} && -f "$dir/$zone/$sel.public" && slurp("$dir/$zone/$sel.public") eq $k->{public};
+                my $had = -f $priv;
+                make_path("$dir/$zone");
+                spew_atomic($priv, $k->{private}, 0640);
+                spew_atomic("$dir/$zone/$sel.public", $k->{public}, 0644);
+                chown 0, $gid, $priv if defined $gid && $> == 0;
+                push @changed, ($had ? 'replaced' : 'wrote') . " DKIM key $sel for $zone";
+            }
+        }
+        if (ref $b->{mail} eq 'HASH') {                   # and the same one signs
+            my $m = ref $cfg->{features}{mail} eq 'HASH' ? $cfg->{features}{mail} : {};
+            my @diff = grep { defined $b->{mail}{$_} ? !defined $m->{$_} || YAML::XS::Dump($m->{$_}) ne YAML::XS::Dump($b->{mail}{$_}) : defined $m->{$_} } @{ +DKIM_KEYS };
+            if (@diff) {
+                $cli->config->update_feature('mail', sub ($f) { for (@{ +DKIM_KEYS }) { if (defined $b->{mail}{$_}) { $f->{$_} = $b->{mail}{$_} } else { delete $f->{$_} } } });
+                push @changed, 'mail signs with DKIM selector ' . ($b->{mail}{dkim_selector} // 'hearth1') . (defined $b->{mail}{dkim_next} ? " (next: $b->{mail}{dkim_next})" : '')
+                             . ($m->{enabled} ? '' : ' once enabled here (features.mail is written, mail stays off)');
+            }
+        }
     }
     if (ref $b->{fleet} eq 'HASH' && %{ $b->{fleet} } && !(ref $cfg->{fleet} eq 'HASH' && %{ $cfg->{fleet} })) {
         $cli->config->update_dropin('fleet', sub ($doc) { $doc->{fleet} = $b->{fleet} }, "# The fleet (hearth import): hearth fleet status|doctor, the monitor.\n");
