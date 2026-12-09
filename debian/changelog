@@ -1,3 +1,56 @@
+hearthd (0.42.0) unstable; urgency=medium
+
+  The first migration tools (accounts and DKIM keys move with their secrets
+  intact), the backup server, and mail behind the edge.
+
+  [identity]
+  * `hearth account import`: accounts from another system, one JSON object per
+    line on stdin (email, name, roles, status, password_hash, aliases), with
+    the password hashes kept as they are: sha512-crypt, sha256-crypt, bcrypt
+    and yescrypt through crypt(3), argon2 through Crypt::Argon2 (the login
+    feature installs it; Dovecot is handed its ARGON2 scheme prefix). Nobody
+    resets a password when a domain moves here. Aliases come along, paused
+    ones paused, catch-alls and forwards as they were; an account that exists
+    is left alone, so an import can be repeated.
+
+  [mail]
+  * `hearth mail dkim import <domain> <selector>`: the private key another
+    system signed with (PEM on stdin), so a moving domain keeps matching the
+    record DNS already publishes; waits as the next key, or signs at once
+    with --sign (the previous key retires as after a rotation).
+  * Behind an edge (fleet.edges), Postfix and Dovecot also listen on
+    10025/10587 and 10143/10993 with the PROXY protocol: the edge passes the
+    client's address and the mail node's logs, rspamd and the sign-in checks
+    see it; the firewall opens those ports to the edges only; `hearth status
+    --json` advertises them and the edge uses them per port when every mail
+    node takes it. The master.cf services hearth adds are managed by name.
+
+  [backupserver]
+  * New feature: `hearth enable backupserver` makes a machine receive the
+    fleet's backups -- one borg repository per node under /srv/hearth/backups,
+    each node's ssh key confined to its own repository (borg serve
+    --restrict-to-repository, restrict), so a node that is taken cannot read
+    or delete another's backups. `hearth backupserver add <node>` takes the
+    node's key on stdin and prints the repository URL; status, nodes, remove,
+    check. Doctor: free space, a node that has not pushed for two days,
+    authorized_keys drift, an sshd that would keep the account out.
+
+  [backup]
+  * `hearth backup key` makes and prints root's ssh key for the server to
+    take; borg goes through hearth's own known_hosts (first contact pins the
+    server, a changed key is refused); a remote repository without a key is
+    noted instead of failing with borg's words.
+
+  [dns]
+  * pdns's caches are purged after a zone change, so a record checked a moment
+    before it was published is visible at once.
+
+  [cli]
+  * doctor names the unit that runs when a disabled feature is the problem,
+    not the units that are absent.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 10:01:07 -0600
+
 hearthd (0.41.0) unstable; urgency=medium
 
   The fleet's front door, the click-to-block mail link, and a round of polish
