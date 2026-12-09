@@ -297,7 +297,7 @@ sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config =
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare purge)], 'the verbs';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare purge import)], 'the verbs';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
@@ -389,6 +389,40 @@ is_deeply [ $m->account_objects('nobody@home.test') ], [], 'unknown account: not
 is_deeply [ $m->account_purge('bob@home.test') ], [ "removed the files $d/root/2 (2 files, 0.0 MB)" ], 'account_purge'; ok !-d "$d/root/2"; ok !$store->{u}{2}, 'and the usage row';
 is_deeply [ $m->account_purge('bob@home.test') ], [], 'again: nothing';
 ($rc, $out, $x) = run_verb($m, 'url'); is $out, "http://drive.home.test/\n", 'url verb';
+
+# ---- import: a directory tree from another system into an account's folder (bob's was purged above)
+my $src = "$d/src"; make_path("$src/Photos/2025", "$src/.Trash", "$src/Docs");
+spew_atomic("$src/readme.txt", "hello\n"); spew_atomic("$src/Photos/2025/one.jpg", 'x' x 3000); spew_atomic("$src/Docs/a.txt", 'a'); spew_atomic("$src/.Trash/old.txt", 'old'); spew_atomic("$src/.hidden", 'h');
+utime 1_600_000_000, 1_600_000_000, "$src/readme.txt";
+symlink '/etc/hostname', "$src/Docs/hn"; symlink "$d/root", "$src/out";
+$store->set_quota(2, 1);
+$cli->{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', 'Old files'); delete $cli->{opt}{'dry-run'};
+is $rc, 1, 'dry run: exit 1, something would be skipped' or diag $x;
+is $out, "skipped out (a symlink: not followed)\nskipped .Trash (the page's trash)\nskipped Docs/hn (a symlink: not followed)\nwould copy 4 files (0.0 MB) and 5 folders from $src into bob\@home.test's folder (Old files), 3 skipped\n", 'dry run says what would happen' or diag $out;
+ok !-d "$d/root/2", 'and writes nothing';
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', 'Old files'); is $rc, 1, 'imported, exit 1 for the skipped ones' or diag $x;
+like $out, qr/\ncopied 4 files \(0\.0 MB\) and 5 folders from \Q$src\E into bob\@home\.test's folder \(Old files\), 3 skipped\nbob\@home\.test: now using 0\.0 MB of 1 MB in 4 files\n$/, 'the report and the usage against the quota' or diag $out;
+is slurp("$d/root/2/Old files/readme.txt"), "hello\n", 'copied'; is slurp("$d/root/2/Old files/Photos/2025/one.jpg"), 'x' x 3000, 'with its path'; ok -f "$d/root/2/Old files/.hidden", 'a dot file is a file like any other';
+is((stat "$d/root/2/Old files/readme.txt")[9], 1_600_000_000, 'mtime kept'); is((stat "$d/root/2/Old files/readme.txt")[2] & 0777, 0660, 'file mode 0660');
+is((stat "$d/root/2")[2] & 07777, 02770, "bob's folder made, setgid"); is((stat "$d/root/2/Old files/Photos/2025")[2] & 07777, 02770, 'folders 2770');
+ok !-e "$d/root/2/Old files/Docs/hn" && !-e "$d/root/2/Old files/out", 'symlinks not copied'; ok !-e "$d/root/2/Old files/.Trash", 'the trash not copied'; ok -e '/etc/hostname', 'the target untouched';
+is_deeply [ @{ $store->{u}{2} }{qw(bytes files stale)} ], [ 3008, 4, 0 ], 'the usage total counted afresh';
+spew_atomic("$src/readme.txt", "changed\n");
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', 'Old files'); is $rc, 1;
+like $out, qr/^left alone readme\.txt \(there already; --replace overwrites\)\n/m, 'a second run leaves what is there'; like $out, qr/copied 0 files \(0\.0 MB\) and 0 folders from .*, 4 left alone, 3 skipped\n/, 'and says so'; is slurp("$d/root/2/Old files/readme.txt"), "hello\n", 'untouched';
+$cli->{opt}{verbose} = 1; ($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', 'Old files', '--replace'); delete $cli->{opt}{verbose};
+like $out, qr/^copied readme\.txt$/m, 'verbose lists the files'; like $out, qr/copied 4 files .*, 3 skipped\n/, '--replace copies over'; is slurp("$d/root/2/Old files/readme.txt"), "changed\n", 'replaced'; is((stat "$d/root/2/Old files/readme.txt")[2] & 0777, 0660);
+unlink "$src/Docs/hn", "$src/out"; File::Path::remove_tree("$src/.Trash");
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src); is $rc, 0, 'nothing skipped: exit 0' or diag $x; like $out, qr/^copied 4 files .* into bob\@home\.test's folder\nbob\@home\.test: now using 0\.0 MB of 1 MB in 8 files\n$/, 'into the top of the folder'; ok -f "$d/root/2/readme.txt";
+$store->set_quota(2, 0); spew_atomic("$src/big.bin", 'b' x 1100000); $store->set_quota(2, 1);
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', 'More'); like $out, qr/now using 1\.1 MB of 1 MB in 13 files -- OVER THE QUOTA/, 'over the quota: said, not refused'; unlink "$src/big.bin"; $store->clear_quota(2);
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', '../x'); like $x, qr/^usage: hearth drive import: --into must name a folder/, 'no climbing out with --into';
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', $src, '--into', '.Trash/x'); like $x, qr/^usage: hearth drive import: --into/, 'nor into the trash';
+($rc, $out, $x) = run_verb($m, 'import', 'nobody@home.test', $src); like $x, qr/no account nobody/, 'unknown account';
+($rc, $out, $x) = run_verb($m, 'import', 'old@home.test', $src); like $x, qr/old\@home\.test is deleted/, 'a deleted account takes nothing';
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test', "$d/nope"); like $x, qr/is not a directory/, 'the source must be a directory';
+($rc, $out, $x) = run_verb($m, 'import', 'bob@home.test'); like $x, qr/^usage: hearth drive import <email> <dir>/, 'usage';
+File::Path::remove_tree("$d/root/2"); $store->forget_usage(2);
 # forget removes what hearth wrote
 is_deeply [ sort $m->forget ], [ sort ("removed $d/nginx-drive.conf", "removed $d/systemd/hearth-drive.service.d/hearth-root.conf") ], 'forget';
 ok !-f "$d/nginx-drive.conf" && !-f "$d/systemd/hearth-drive.service.d/hearth-root.conf";

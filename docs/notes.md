@@ -134,7 +134,28 @@ hearth notes export <email> --to <dir>     every note of the account as text fil
 hearth notes purge                         drop what has sat in the trash longer than trash_days (what the timer runs)
 hearth notes shares [<email>] [--json]     the share links: token, whose, which note, created, expires, live|expired|trashed -- never the content
 hearth notes unshare <token>               the link stops working now
+hearth notes import <email> < notes.jsonl  notes from another system, one JSON object per line, stamps kept (below)
 ```
+
+## Importing
+
+`sudo hearth notes import <email> [--dry-run] < notes.jsonl` takes the notes another system kept: one JSON
+object per line on standard input.
+
+```
+{"title":"Shopping","body":"milk\nbutter\n","notebook":"Home","pinned":false,
+ "created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-03T10:00:00Z"}
+```
+
+Everything is optional but one of `title` and `body`. The stamps are kept when given (`updated_at`
+defaults to `created_at`, both to now; any form Postgres reads, `2025-01-02 03:04:05+00` too -- the app's
+own notes take the schema's `now()`); `notebook` missing or null is none; a missing title stays empty, and
+the first line of the body stands in for it on the page as for any note. The app's limits hold (title 200
+characters, notebook 100, body `features.notes.max_note_kb`). A note with the same title and body already
+there (the trash included) is left alone, so the import can be run again. Each line is reported by its
+number and never by its content -- `line 2: created #41 (in a notebook, pinned, dated 2025-01-02 03:04)`;
+a faulty line goes to stderr and is skipped, and the summary is followed by exit 1 if any was. Writing the
+exporter for the old system is that system's job; this is the format it writes.
 
 ## Where the notes are
 

@@ -43,6 +43,22 @@ sub create ($self, $acct, %f) {
 }
 sub _nb ($n) { return defined $n && length $n ? $n : undef }     # no notebook is NULL, never ''
 
+# an import: a note with the stamps it had on the system it comes from (undef: now; no
+# updated_at: created_at). The app's own notes take the schema's defaults through create().
+sub create_at ($self, $acct, %f) {
+    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $acct, $f{title} // '', $f{body} // '', _nb($f{notebook}), $f{pinned} ? 1 : 0, $f{created_at}, $f{updated_at}, $f{created_at});
+INSERT INTO notes.notes (account_id, title, body, notebook, pinned, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, coalesce(?::timestamptz, now()), coalesce(?::timestamptz, ?::timestamptz, now()))
+RETURNING $COLS
+SQL
+}
+# the id of a note of the account with this very title and body (the trash included), or
+# undef -- what an import checks before adding, so running it twice adds nothing
+sub find_same ($self, $acct, $title, $body) {
+    my ($id) = $self->{dbh}->selectrow_array('SELECT note_id FROM notes.notes WHERE account_id = ? AND title = ? AND body = ? ORDER BY note_id LIMIT 1', undef, $acct, $title // '', $body // '');
+    return $id;
+}
+
 # save title, body and notebook when the caller's revision is still the current one;
 # undef when the note is gone, in the trash, or was saved by someone else first
 sub save ($self, $acct, $id, %f) {

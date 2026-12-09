@@ -7,7 +7,7 @@ use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Notes::Store;
-use Hearth::Util qw(spew_atomic table);
+use Hearth::Util qw(spew_atomic table errmsg);
 
 # Feature module `notes` (CLI side; the daemon is Hearth::Notes::App behind
 # /usr/bin/hearth-notes and hearth-notes.service). The daemon's half -- the
@@ -30,6 +30,7 @@ use Hearth::Util qw(spew_atomic table);
 #   hearth notes purge                   drop what has sat in the trash longer than trash_days (the timer)
 #   hearth notes shares [<email>]        the public share links (whose, which note, expiry, state) -- never the content
 #   hearth notes unshare <token>         a link stops working now
+#   hearth notes import <email> < notes.jsonl   notes from another system, stamps kept (one JSON object per line)
 #
 # The site is behind the login, except /s/ (the public share links): the module's
 # nginx lines open that one path without a session and clear the identity headers
@@ -73,6 +74,7 @@ sub verbs ($self) {
         { name => 'purge', summary => 'drop the notes that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'shares', args => '[<email>] [--json]', summary => 'the public share links: whose, which note, when they expire (never the content)', code => 'cmd_shares', root => 1 },
         { name => 'unshare', args => '<token>', summary => 'a share link stops working now', code => 'cmd_unshare', root => 1 },
+        { name => 'import', args => '<email> [--dry-run] < notes.jsonl', summary => 'notes from another system, one JSON object per line on stdin (title, body, notebook, pinned, created_at, updated_at); a note already there is left alone', code => 'cmd_import', root => 1 },
     );
 }
 
@@ -171,6 +173,61 @@ sub cmd_export ($self, @args) {
     }
     $self->say(sprintf('%s %d note%s (%d in the trash) of %s to %s', $self->dry_run ? 'would export' : 'exported', $n + $t, $n + $t == 1 ? '' : 's', $t, $email, $dir));
     return 0;
+}
+
+# ---- import: notes another system kept ---------------------------------------------------------
+# One JSON object per line on stdin: {"title":"...","body":"...","notebook":"Work"|null,"pinned":false,
+# "created_at":"2025-01-02T03:04:05Z","updated_at":"..."}. Everything but one of title/body is
+# optional; the stamps are kept when given (the app's notes take now()). A note with the same title
+# and body already there (the trash included) is left alone, so the import can be run again. A
+# line with a fault is reported and skipped; exit 1 at the end if any was. Nothing of a note's
+# content is printed -- the operator has the file.
+my $STAMP = qr/^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?\s*(?:Z|[+-]\d\d(?::?\d\d)?)?)?$/;
+sub cmd_import ($self, @args) {
+    $self->getopts(\@args);
+    my $email = shift @args;
+    die "usage: hearth notes import <email> [--dry-run] < notes.jsonl\n" if !defined $email || @args || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    die "$email is deleted; only an active or disabled account takes notes\n" if $a->{status} eq 'deleted';
+    my ($dry, $store, $max_kb) = ($self->dry_run, $self->store, $self->fcfg->{max_note_kb} // 1024);
+    my %n = (created => 0, existed => 0, bad => 0);
+    my $line = 0;
+    while (my $raw = <STDIN>) {
+        $line++;
+        next unless $raw =~ /\S/;
+        my $r = eval { JSON::PP->new->decode($raw) };
+        my @bad;
+        push @bad, 'not a JSON object' unless ref $r eq 'HASH';
+        my (%f, $stamp);
+        if (ref $r eq 'HASH') {
+            for my $k (qw(title body notebook created_at updated_at)) { push @bad, "$k must be a string" if defined $r->{$k} && ref $r->{$k} }
+            unless (@bad) {
+                $f{title} = ($r->{title} // '') =~ s/\s+/ /gr =~ s/^ | $//gr;
+                $f{body}  = ($r->{body} // '') =~ s/\r\n?/\n/gr;
+                $f{notebook} = defined $r->{notebook} ? ($r->{notebook} =~ s/^\s+|\s+$//gr) : undef;
+                push @bad, 'the note is empty (no title, no body)' unless $f{title} =~ /\S/ || $f{body} =~ /\S/;
+                push @bad, 'the title is too long (200 characters at most)' if length $f{title} > 200;
+                push @bad, "the body is too big ($max_kb KB at most: features.notes.max_note_kb)" if length $f{body} > $max_kb * 1024;
+                push @bad, 'the notebook name is too long (100 characters at most)' if defined $f{notebook} && length $f{notebook} > 100;
+                push @bad, 'pinned must be true or false' if defined $r->{pinned} && !(ref $r->{pinned} ? ref $r->{pinned} eq 'JSON::PP::Boolean' : $r->{pinned} =~ /^(?:0|1|true|false)$/i);
+                $f{pinned} = defined $r->{pinned} && (ref $r->{pinned} ? !!$r->{pinned} : $r->{pinned} =~ /^(?:1|true)$/i) ? 1 : 0;
+                for my $k (qw(created_at updated_at)) { push @bad, "$k must be a date and time like 2025-01-02T03:04:05Z" if defined $r->{$k} && $r->{$k} !~ $STAMP; $f{$k} = $r->{$k} }
+                $stamp = defined $f{created_at} ? substr($f{created_at} =~ s/T/ /r, 0, 16) : undef;
+            }
+        }
+        if (@bad) { $n{bad}++; $self->say_err("line $line: " . join('; ', @bad)); next }
+        my $what = join(', ', (defined $f{notebook} && length $f{notebook} ? 'in a notebook' : ()), ($f{pinned} ? 'pinned' : ()), (defined $stamp ? "dated $stamp" : 'dated now'));
+        if (my $id = $store->find_same($a->{account_id}, $f{title}, $f{body})) { $n{existed}++; $self->say("line $line: exists (#$id), left as it is") }
+        elsif ($dry) { $n{created}++; $self->say("line $line: would create ($what)") }
+        else {
+            my $note = eval { $store->create_at($a->{account_id}, %f) };
+            if (!$note) { $n{bad}++; $self->say_err("line $line: " . errmsg($@)); next }
+            $n{created}++;
+            $self->say("line $line: created #$note->{note_id} ($what)");
+        }
+    }
+    $self->say(($dry ? 'would create ' : 'created ') . "$n{created} note" . ($n{created} == 1 ? '' : 's') . " for $email, $n{existed} existed" . ($n{bad} ? ", $n{bad} line" . ($n{bad} == 1 ? '' : 's') . ' skipped' : ''));
+    return $n{bad} ? 1 : 0;
 }
 
 sub cmd_purge ($self, @args) {

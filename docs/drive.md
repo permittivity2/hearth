@@ -119,6 +119,27 @@ A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/
 the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. Like the
 calendar, the files are on this node: run `drive` on one node.
 
+## Importing
+
+`sudo hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]` copies a directory
+tree that is already on this node (rsync it over first) into the account's folder -- its top, or
+`--into "Old files"`, made if missing -- keeping relative paths and modification times, and making owner
+and modes what the daemon would have made (`hearth-drive:www-data`, folders `2770`, files `0660`), so
+both doors read and write what came over. Symlinks are neither followed nor copied (a link may lead
+anywhere), names starting with `.Trash` are the page's and are skipped, and a file that is there already
+is left alone unless `--replace`, so an import can be run again after a partial one. Every skipped or
+left-alone item is reported (`--verbose` lists the copied ones too), then a summary line, then the
+account's usage counted afresh against its quota -- an import is not refused for going over, but it says
+so (uploads are, until room is made or the quota raised). Exit 1 when something was skipped. The account
+must exist (active or disabled).
+
+```
+sudo hearth drive import ann@example.com /mnt/old/ann --into "Old files"
+skipped Photos/link (a symlink: not followed)
+copied 312 files (248.3 MB) and 18 folders from /mnt/old/ann into ann@example.com's folder (Old files), 1 skipped
+ann@example.com: now using 248.3 MB of 10 GB in 312 files
+```
+
 ## The verbs
 
 ```
@@ -129,6 +150,7 @@ hearth drive recount [<email>]                count the folders again
 hearth drive shares [<email>] [--json]        every public link
 hearth drive unshare <token>                  take a public link back
 hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
+hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
 ```
 
 ## What hearth writes

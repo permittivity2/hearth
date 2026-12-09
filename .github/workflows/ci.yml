@@ -267,6 +267,24 @@ jobs:
           printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:ci\r\nBEGIN:VEVENT\r\nUID:ci-1\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261210T150000Z\r\nDTEND:20261210T160000Z\r\nSUMMARY:Dentist appointment\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' > /tmp/ev.ics
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/ev.ics -H "Content-Type: text/calendar" -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/home/ci-1.ics | grep 201 >/dev/null
           sudo hearth calendar accounts | grep "ann@example.test" >/dev/null
+          # importers: a directory tree into the drive folder (seen through the page and WebDAV, the daemon's owner and modes), notes from JSON lines, a two-event .ics as a calendar over CalDAV
+          mkdir -p /tmp/old-drive/Letters; echo "from the old system" > /tmp/old-drive/Letters/hello.txt; ln -s /etc/hostname /tmp/old-drive/leak
+          if sudo hearth drive import ann@example.test /tmp/old-drive --into Imported > /tmp/drive-import.txt; then echo "exit 0 though a symlink was skipped"; exit 1; fi; cat /tmp/drive-import.txt
+          grep "skipped leak (a symlink: not followed)" /tmp/drive-import.txt >/dev/null; grep "copied 1 file (0.0 MB) and 2 folders" /tmp/drive-import.txt >/dev/null; grep "ann@example.test: now using" /tmp/drive-import.txt >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Imported/Letters | grep "hello.txt" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -H "Host: drive.example.com" http://127.0.0.1/dav/Imported/Letters/hello.txt | grep "from the old system" >/dev/null
+          sudo sh -c 'stat -c "%U:%G %a" /srv/hearth/drive/*/Imported/Letters/hello.txt /srv/hearth/drive/*/Imported/Letters' | grep -x -e "hearth-drive:www-data 660" -e "hearth-drive:www-data 2770" | grep -c . | grep -x 2 >/dev/null
+          printf '{"title":"Imported one","body":"from the old system","notebook":"Old","pinned":true,"created_at":"2024-01-02T03:04:05Z"}\n{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 2 notes for ann@example.test, 0 existed" >/dev/null
+          printf '{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 0 notes for ann@example.test, 1 existed" >/dev/null
+          sudo hearth notes accounts | grep -E "^ann@example.test\s+4\s" >/dev/null                                                              # Groceries, Readme and the two imported
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=Imported" | grep '"title":"Imported one"' | grep '"created_at":"2024-01-02 03:04:05+00"' >/dev/null
+          printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:old\r\nX-WR-CALNAME:Imported\r\nBEGIN:VEVENT\r\nUID:imp-1\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261211T150000Z\r\nDTEND:20261211T160000Z\r\nSUMMARY:Imported lunch\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261212T150000Z\r\nDTEND:20261212T160000Z\r\nSUMMARY:Imported dinner\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' > /tmp/imported.ics
+          sudo hearth calendar import ann@example.test /tmp/imported.ics | grep "added 2 items (2 events), 0 already there; 1 had no UID and got one" >/dev/null
+          sudo hearth calendar import ann@example.test /tmp/imported.ics | grep "added 0 items, 2 already there" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/imported/ > /tmp/imported.xml
+          grep "<displayname>Imported</displayname>" /tmp/imported.xml >/dev/null; grep -o "<href>[^<]*</href>" /tmp/imported.xml | grep -c "\.ics</href>" | grep -x 2 >/dev/null
+          curl -fsS -u ann@example.test:ci-password -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/imported/imp-1.ics | grep "SUMMARY:Imported lunch" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -X REPORT -H "Depth: 1" -H "Host: calendar.example.com" -H "Content-Type: application/xml" --data '<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>' http://127.0.0.1/ann@example.test/imported/ | grep -c "SUMMARY:Imported" | grep -x 2 >/dev/null
           # search: the note, the file and the event found from one box, as ann
           curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/?q=zucchini" | grep "Groceries" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/api/search?q=dav" | grep '"title":"dav.txt"' >/dev/null
