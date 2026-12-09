@@ -11,6 +11,7 @@ features:
     enabled: true
     host: webmail          # under base_domain
     title: Mail            # shown in the browser
+    password: true         # Settings > Password changes the account's password (through identity)
 ```
 
 How it is set up:
@@ -25,6 +26,14 @@ How it is set up:
 - The nginx site is a PHP site of the web feature: static files from `/var/lib/roundcube/public_html`,
   `.php` through the php-fpm socket, Roundcube's internal directories denied.
 - Until the certificates feature, Roundcube accepts the mail feature's self-signed certificate.
+- **Settings > Password** changes the account's password where it lives, in the identity schema -- the same
+  credential the login service, IMAP and submission check. Roundcube's `password` plugin (package
+  `roundcube-plugins`) hashes the new password the way hearth does (SHA-512 crypt, 100000 rounds) and calls
+  `identity.set_password(email, hash)`, a function the identity feature ships: it runs as the schema's owner,
+  writes the credential and the audit row, and refuses anything but an active account and a real hash. The
+  `roundcube` role may execute that function and nothing else in identity (hearth grants it on the node that
+  runs the database). The current password is required; at least 10 characters, like the account page.
+  `/etc/roundcube/plugins/password/config.inc.php` is hearth's. `password: false` turns it off.
 
 ## Verbs
 

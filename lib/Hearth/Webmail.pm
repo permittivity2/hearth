@@ -47,7 +47,7 @@ sub temp_dir ($self) { return $self->var_dir . '/lib/roundcube/temp' }
 sub schema_sql ($self) { return $self->{schema_sql} // $ENV{HEARTH_ROUNDCUBE_SCHEMA} // '/usr/share/dbconfig-common/data/roundcube/install/pgsql' }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version plugins_dir) }
 
 sub verbs ($self) {
     return (
@@ -57,6 +57,13 @@ sub verbs ($self) {
 }
 
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
+# Settings > Password in Roundcube changes the account's password in identity (on unless features.webmail.password is false)
+sub password_plugin    ($self) { return !exists $self->fcfg->{password} || bool($self->fcfg->{password}) }
+sub password_conf_path ($self) { return $self->roundcube_dir . '/plugins/password/config.inc.php' }
+sub plugins_dir        ($self) { return $self->{plugins_dir} // $ENV{HEARTH_ROUNDCUBE_PLUGINS} // '/usr/share/roundcube/plugins' }
+# the plugin's files come with roundcube-plugins; an upgrade applies without installing packages, so the
+# config names the plugin only once it is there (Roundcube refuses to start with a plugin it cannot find)
+sub password_plugin_ready ($self) { return $self->password_plugin && -d $self->plugins_dir . '/password' ? 1 : 0 }
 sub host ($self) { my $h = lc($self->fcfg->{host} // 'webmail'); return $h =~ /\./ ? $h : "$h." . $self->base_domain }
 sub title ($self) { return $self->fcfg->{title} // 'Mail' }
 
@@ -123,7 +130,7 @@ sub roundcube_conf ($self, $pw, $des) {
 \$config['mail_domain'] = '$bd';
 \$config['product_name'] = '$title';
 \$config['des_key'] = '$des';
-\$config['plugins'] = ['archive', 'zipdownload'];
+\$config['plugins'] = [@{[ join ', ', map { "'$_'" } 'archive', 'zipdownload', ($self->password_plugin_ready ? 'password' : ()) ]}];
 \$config['skin'] = 'elastic';
 \$config['log_dir'] = '@{[ $self->log_dir ]}/';
 \$config['temp_dir'] = '@{[ $self->temp_dir ]}/';
@@ -134,12 +141,32 @@ sub roundcube_conf ($self, $pw, $des) {
 EOT
 }
 
+# Roundcube's password plugin, pointed at identity: the hash is made the way hearth makes it (SHA-512
+# crypt, 100000 rounds) and written through identity.set_password(), which also writes the audit row.
+sub password_plugin_conf ($self, $pw) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    return <<"EOT";
+<?php
+// Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
+// Settings > Password changes the account's password in the suite's identity schema through
+// identity.set_password(); the hash is made here the way hearth makes it (SHA-512 crypt, 100000 rounds).
+\$config['password_driver'] = 'sql';
+\$config['password_confirm_current'] = true;
+\$config['password_minimum_length'] = 10;
+\$config['password_algorithm'] = 'sha512-crypt';
+\$config['password_crypt_rounds'] = 100000;
+\$config['password_algorithm_prefix'] = '';
+\$config['password_db_dsn'] = 'pgsql://roundcube:$pw\@$s->{host}:$s->{port}/$s->{name}';
+\$config['password_query'] = 'SELECT identity.set_password(%u, %P)';
+EOT
+}
+
 # ---- forget: hearth's config.inc.php goes; the roundcube database and the secrets stay -----------
 
 sub forget ($self) {
     my @changed;
-    my $conf = $self->roundcube_dir . '/config.inc.php';
-    if (-f $conf && slurp($conf) =~ m{^// Managed by hearth \(webmail feature\)}m) {
+    for my $conf ($self->roundcube_dir . '/config.inc.php', $self->password_conf_path) {
+        next unless -f $conf && slurp($conf) =~ m{^// Managed by hearth \(webmail feature\)}m;
         unlink $conf unless $self->dry_run;
         push @changed, "removed $conf";
     }
@@ -191,6 +218,38 @@ sub prepare ($self) {
             chown 0, $gid, $conf if defined $gid && $> == 0;
         }
         push @changed, "wrote $conf";
+    }
+    # Settings > Password: through identity.set_password(), which the identity feature's migration brings;
+    # the roundcube role may call it and nothing else
+    my $pconf = $self->password_conf_path;
+    if ($self->password_plugin && !$self->password_plugin_ready) {
+        push @changed, 'roundcube-plugins is not installed yet (sudo hearth apply installs it): until then passwords change on the account page, not in Roundcube';
+    }
+    elsif ($self->password_plugin) {
+        if (defined $db->local_port) {
+            my $s = Hearth::DB::Client::settings($cfg);
+            my $has = ($db->superuser_value("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'identity' AND p.proname = 'set_password'", $s->{name}) // 0) + 0;
+            if (!$has) { push @changed, 'identity.set_password() is not in the database yet (the identity feature migrates it on apply): Roundcube cannot change passwords until then' }
+            elsif (!(($db->superuser_value("SELECT has_function_privilege('roundcube', 'identity.set_password(text, text)', 'EXECUTE')", $s->{name}) // '') =~ /^(t|1|true)$/)) {
+                $db->superuser_sql("GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.set_password(text, text) TO roundcube;\n", $s->{name}) unless $self->dry_run;
+                push @changed, 'let the roundcube role call identity.set_password()';
+            }
+        }
+        else { push @changed, 'remote database: the roundcube role must be allowed to EXECUTE identity.set_password(text, text) there (hearth grants it on the node that runs the database)' }
+        my $ptext = $self->password_plugin_conf($pw);
+        if (!-f $pconf || slurp($pconf) ne $ptext) {
+            unless ($self->dry_run) {
+                make_path($self->roundcube_dir . '/plugins/password');
+                spew_atomic($pconf, $ptext, 0640);
+                my $gid = (getgrnam('www-data'))[2];
+                chown 0, $gid, $pconf if defined $gid && $> == 0;
+            }
+            push @changed, "wrote $pconf (Settings > Password changes the account password in identity)";
+        }
+    }
+    elsif (-f $pconf && slurp($pconf) =~ m{^// Managed by hearth \(webmail feature\)}m) {
+        unlink $pconf unless $self->dry_run;
+        push @changed, "removed $pconf (features.webmail.password is off)";
     }
     push @changed, $self->php85_workaround;
     for my $d ($self->log_dir, $self->temp_dir) {

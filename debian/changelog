@@ -1,3 +1,31 @@
+hearthd (0.33.0) unstable; urgency=medium
+
+  [webmail]
+  * Settings > Password in Roundcube changes the account's password where it
+    lives, in the identity schema -- the credential the login service, IMAP
+    and submission check. Roundcube's password plugin (roundcube-plugins,
+    now one of the feature's packages) hashes the new password the way
+    hearth does (SHA-512 crypt, 100000 rounds, no scheme prefix) and calls
+    identity.set_password(email, hash). The current password is required, 10
+    characters at least, like the account page. Hearth owns
+    /etc/roundcube/plugins/password/config.inc.php; features.webmail.password:
+    false turns it off. The plugin is named in Roundcube's config only once
+    its package is there: an upgrade applies without installing packages,
+    and Roundcube refuses to start over a plugin it cannot find -- until
+    `hearth apply` installs it, apply says so.
+
+  [identity]
+  * Migration 005: identity.set_password(email, hash), SECURITY DEFINER: it
+    writes the credential and the audit row as the schema's owner, refuses
+    anything but an active account and a real hash, and nobody may call it
+    but who is granted EXECUTE -- the roundcube role, on the node that runs
+    the database (webmail grants it; a remote database is told to).
+
+  [docs]
+  * docs/webmail.md, hearth(8).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 20:31:25 -0600
+
 hearthd (0.32.1) unstable; urgency=medium
 
   [mail]

@@ -320,8 +320,10 @@ Full reference: F</usr/share/doc/hearthd/backup.md>.
 Roundcube at C<webmail.E<lt>base_domainE<gt>> behind the web feature, on this
 machine's Dovecot and Postfix. Hearth answers Roundcube's debconf questions
 with "no" and provisions the roundcube role, database and schema itself, writes
-F</etc/roundcube/config.inc.php>, and gates the versioned php-fpm unit. Needs
-mail and web.
+F</etc/roundcube/config.inc.php>, and gates the versioned php-fpm unit.
+Settings E<gt> Password changes the account's password in identity through
+C<identity.set_password()> (the password plugin, hashed the way hearth hashes;
+C<features.webmail.password: false> turns it off). Needs mail and web.
 
   hearth webmail status
   hearth webmail url

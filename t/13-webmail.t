@@ -13,7 +13,7 @@ use Hearth::Web;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
-mkdir "$d/$_" for qw(config.d features etc state secrets rc);
+mkdir "$d/$_" for qw(config.d features etc state secrets rc plugins plugins/password);
 chmod 0700, "$d/secrets";
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(webmail mail web db);
@@ -21,7 +21,7 @@ spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5
 spew_atomic("$d/schema.pgsql", "CREATE TABLE users (user_id serial);\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
-$ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_ROUNDCUBE_DIR} = "$d/rc"; $ENV{HEARTH_ROUNDCUBE_SCHEMA} = "$d/schema.pgsql"; $ENV{HEARTH_ROUNDCUBE_VAR} = "$d/var";
+$ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_ROUNDCUBE_DIR} = "$d/rc"; $ENV{HEARTH_ROUNDCUBE_SCHEMA} = "$d/schema.pgsql"; $ENV{HEARTH_ROUNDCUBE_VAR} = "$d/var"; $ENV{HEARTH_ROUNDCUBE_PLUGINS} = "$d/plugins";
 
 my @cmds;
 my $runner = sub (@cmd) {
@@ -35,8 +35,8 @@ my $runner = sub (@cmd) {
     sub new { bless { roles => {}, dbs => {}, sql => [], port => 5432 }, shift }
     sub local_port ($self) { $self->{port} }
     sub role_exists ($self, $r) { $self->{roles}{$r} ? 1 : 0 }
-    sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{roundcube} = 1 if $sql =~ /CREATE ROLE roundcube/; $self->{dbs}{roundcube} = 1 if $sql =~ /CREATE DATABASE roundcube/; $self->{schema} = 1 if $sql =~ /CREATE TABLE users/; '' }
-    sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /pg_database WHERE datname = 'roundcube'/ ? ($self->{dbs}{roundcube} ? 1 : 0) : $q =~ /table_name = 'users'/ ? ($self->{schema} ? 1 : 0) : '' }
+    sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{roundcube} = 1 if $sql =~ /CREATE ROLE roundcube/; $self->{dbs}{roundcube} = 1 if $sql =~ /CREATE DATABASE roundcube/; $self->{schema} = 1 if $sql =~ /CREATE TABLE users/; $self->{granted} = 1 if $sql =~ /GRANT EXECUTE ON FUNCTION identity\.set_password/; '' }
+    sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /pg_database WHERE datname = 'roundcube'/ ? ($self->{dbs}{roundcube} ? 1 : 0) : $q =~ /table_name = 'users'/ ? ($self->{schema} ? 1 : 0) : $q =~ /pg_proc/ ? ($self->{no_fn} ? 0 : 1) : $q =~ /has_function_privilege/ ? ($self->{granted} ? 't' : 'f') : '' }
 }
 my $fakedb = FakeDBModule->new;
 my %http;
@@ -76,6 +76,34 @@ like $conf, qr/allow_self_signed' => true/, 'accepts our self-signed certificate
 is((stat "$d/rc/config.inc.php")[2] & 0777, 0640, 'config 0640');
 is_deeply [ wm()->prepare ], [], 'second prepare: nothing' or diag explain [ wm()->prepare ];
 
+# Settings > Password through identity: the plugin on, its config, the one grant
+like $conf, qr/^\$config\['plugins'\] = \['archive', 'zipdownload', 'password'\];$/m, 'the password plugin is on';
+like "@ch", qr/let the roundcube role call identity\.set_password\(\).*wrote \Q$d\E\/rc\/plugins\/password\/config\.inc\.php \(Settings > Password changes the account password in identity\)/s, 'grant, then the plugin config' or diag explain \@ch;
+my ($grant) = grep { $_->[1] =~ /set_password/ } @{ $fakedb->{sql} };
+is $grant->[0], 'hearth', 'granted in the suite database'; is $grant->[1], "GRANT USAGE ON SCHEMA identity TO roundcube;\nGRANT EXECUTE ON FUNCTION identity.set_password(text, text) TO roundcube;\n", 'EXECUTE on the function and nothing else';
+my $pconf = slurp("$d/rc/plugins/password/config.inc.php");
+like $pconf, qr/^\$config\['password_driver'\] = 'sql';$/m, 'sql driver'; like $pconf, qr/^\$config\['password_query'\] = 'SELECT identity\.set_password\(%u, %P\)';$/m, 'through the function';
+like $pconf, qr/^\$config\['password_db_dsn'\] = 'pgsql:\/\/roundcube:\Q$pw\E\@127\.0\.0\.1:5432\/hearth';$/m, 'the suite database, as roundcube';
+like $pconf, qr/password_algorithm'\] = 'sha512-crypt'.*password_crypt_rounds'\] = 100000.*password_algorithm_prefix'\] = ''/s, 'hashed like hearth hashes, no scheme prefix';
+like $pconf, qr/password_minimum_length'\] = 10/, 'ten characters, like the account page'; like $pconf, qr/password_confirm_current'\] = true/, 'the current password is asked';
+is((stat "$d/rc/plugins/password/config.inc.php")[2] & 0777, 0640, 'plugin config 0640');
+my $fn = slurp("$root/schema/identity/005_set_password.sql");
+like $fn, qr/CREATE OR REPLACE FUNCTION identity\.set_password\(p_email text, p_hash text\) RETURNS boolean\nLANGUAGE plpgsql SECURITY DEFINER/, 'the function runs as the owner';
+like $fn, qr/RAISE EXCEPTION 'set_password: not a password hash'.*RAISE EXCEPTION 'set_password: % is not an active account'.*INSERT INTO identity\.audit/s, 'refuses bad input, writes the audit row';
+like $fn, qr/REVOKE ALL ON FUNCTION identity\.set_password\(text, text\) FROM PUBLIC;/, 'nobody else may call it';
+{ local $fakedb->{no_fn} = 1; my @nf = wm()->prepare; like "@nf", qr/identity\.set_password\(\) is not in the database yet/, 'before identity migrates: said, not fatal'; }
+is_deeply [ wm()->prepare ], [], 'second prepare: still nothing' or diag explain [ wm()->prepare ];
+my @off = wm(password => 0)->prepare;
+like "@off", qr/wrote \Q$d\E\/rc\/config\.inc\.php.*removed \Q$d\E\/rc\/plugins\/password\/config\.inc\.php \(features\.webmail\.password is off\)/s, 'password: false removes the plugin config' or diag explain \@off;
+unlike slurp("$d/rc/config.inc.php"), qr/'password'/, 'plugin off in the config'; ok !-e "$d/rc/plugins/password/config.inc.php", 'file gone';
+@ch = wm()->prepare; like "@ch", qr/wrote \Q$d\E\/rc\/plugins\/password/, 'back on'; $conf = slurp("$d/rc/config.inc.php");
+{   # the plugin package not there yet (an upgrade applies without installing): the config must not name it
+    my $np = wm(); $np->{plugins_dir} = "$d/noplugins";
+    my @nf = $np->prepare;
+    like "@nf", qr/roundcube-plugins is not installed yet \(sudo hearth apply installs it\)/, 'said'; unlike slurp("$d/rc/config.inc.php"), qr/'password'/, 'plugin left out of the config until then';
+    wm()->prepare; like slurp("$d/rc/config.inc.php"), qr/'password'/, 'and back once it is there';
+}
+
 # the PHP site through the web feature
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $web = Hearth::Web->new(cli => cli($cfg), name => 'web', config => $cfg, fcfg => { enabled => 1 }, runner => $runner);
@@ -108,8 +136,8 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
 {
     wm()->prepare unless -f "$d/rc/config.inc.php";
     my @c = wm()->forget;
-    is_deeply \@c, ["removed $d/rc/config.inc.php"], 'the config went' or diag explain \@c;
-    ok !-e "$d/rc/config.inc.php", 'gone';
+    is_deeply \@c, ["removed $d/rc/config.inc.php", "removed $d/rc/plugins/password/config.inc.php"], 'both configs went' or diag explain \@c;
+    ok !-e "$d/rc/config.inc.php" && !-e "$d/rc/plugins/password/config.inc.php", 'gone';
     spew_atomic("$d/rc/config.inc.php", "<?php\n// the admin's\n");
     is_deeply [ wm()->forget ], [], "a config.inc.php that is not hearth's is left alone"; unlink "$d/rc/config.inc.php";
     my @data = wm()->data;
