@@ -1,3 +1,59 @@
+hearthd (0.43.0) unstable; urgency=medium
+
+  The rest of the migration toolkit, the block link per account, and a review
+  round.
+
+  [drive]
+  * `hearth drive import <email> <dir> [--into <folder>] [--replace]`: a
+    directory tree copied into the account's folder with the daemon's owner
+    and modes, mtimes kept, symlinks and .Trash names skipped and reported,
+    then a recount against the quota.
+
+  [notes]
+  * `hearth notes import <email> < notes.jsonl`: title, body, notebook,
+    pinned, created_at and updated_at per line; a note already there (same
+    title and body) is left alone, so an import can be repeated.
+
+  [calendar]
+  * `hearth calendar import <email> <file.ics|.vcf> [--name]`: an iCalendar
+    file becomes one calendar collection in Radicale (one file per event or
+    to-do, the time zones it uses, alarms kept), a vCard file one address
+    book; a component without a UID gets a stable one; a collection of that
+    name takes only what it does not have yet.
+
+  [mail]
+  * The click-to-block link can be turned off per account on the account
+    page; an opted-out account's aliases earn no link and never show on a
+    block page (mail.block_link_optout).
+  * `hearth mail dkim import` refuses while another key is already waiting
+    as the next one (activate would have taken the wrong key).
+  * With fleet.edges set and the firewall feature off, `hearth status`
+    reports a problem: Postfix has no trusted-network setting for the PROXY
+    protocol, so the edge listeners would take a client address from anyone.
+  * The block-link milter now fails open in its data and end-of-headers
+    callbacks too (a connection whose envelope step failed carried an empty
+    state that could make them die).
+
+  [identity]
+  * `hearth account import` reads its input as UTF-8 (names and addresses
+    with letters outside ASCII came out mangled).
+
+  [edge]
+  * `hearth status`, `hearth doctor` and `hearth apply` no longer probe every
+    backend (a node that is down cost seconds per port each time);
+    `hearth edge status` still does and exits 1 when one does not answer.
+
+  [contrib]
+  * homelab-export.pl: UTF-8 output, hard links leave the old store's mtimes
+    alone (a copy gets the record's time), one query per account instead of
+    one per file. docs/migration.md describes the formats.
+
+  [internals]
+  * One random_token (no modulo bias) for every token the suite mints; one
+    service-user preparer for Hearth's daemons and the mail milter.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 10:33:16 -0600
+
 hearthd (0.42.0) unstable; urgency=medium
 
   The first migration tools (accounts and DKIM keys move with their secrets
