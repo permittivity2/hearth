@@ -66,9 +66,9 @@ under its original name), **Delete for good**, and **Empty the trash**. What has
 `trash_days` (30) is dropped by `hearth-drive-purge.timer`, daily (`hearth drive purge`, with `--dry-run`
 to see what would go). Where an item came from and when is kept beside it in `.Trash/.meta.json`; an item
 with no record (a client moved it there itself) goes back to the top folder and is dated by its ctime.
-What is in the trash is **still on disk and still counts** towards the quota (the record file is a file
-like any other); it is hidden from the page's listings, from its paths (`/f/.Trash` is refused) and from
-the search feature's walk of the folder (dot entries are skipped).
+What is in the trash is **still on disk and still counts** towards the quota (the record file itself does
+not); it is hidden from the page's listings, from its paths (`/f/.Trash` is refused) and from the search
+feature's walk of the folder (dot entries are skipped).
 
 **The trash is the page's.** WebDAV clients see `.Trash` as a folder like any other (though nginx's
 PROPFIND hides dot entries, so a mounted drive does not show it) and a WebDAV `DELETE` is for good, at

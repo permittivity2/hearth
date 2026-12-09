@@ -34,13 +34,15 @@ sub quotas ($self) {
 # ---- usage: the running total ------------------------------------------------------------
 use constant USAGE_MAX_AGE => 6 * 3600;    # a row older than this is recounted on its next use
 
-# files and bytes under a path: a file counts itself, a folder is walked, a symlink is nothing
+# files and bytes under a path: a file counts itself, a folder is walked, a symlink is nothing.
+# The trash's record (.Trash/.meta.json) is the page's own bookkeeping, written and removed
+# without a delta, so it is left out here too -- else every purge would drift the total by one
 sub count_folder ($path) {
     return (0, 0) if -l $path;
     return (1, -s $path) if -f $path;
     return (0, 0) unless -d $path;
     my ($files, $bytes) = (0, 0);
-    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);
+    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; return if m{/\.Trash/\.meta\.json$}; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);
     return ($files, $bytes);
 }
 # the row: { bytes, files, age (seconds since the count), stale } or undef

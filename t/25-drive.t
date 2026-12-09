@@ -149,6 +149,7 @@ $ann->post_ok('/delete' => \%origin => form => { path => '' })->status_is(400); 
 spew_atomic("$d/root/1/.dot", 'x'); $ann->post_ok('/delete' => \%origin => form => { path => '.dot' })->status_is(400, 'a dot file is not the page\'s to delete'); unlink "$d/root/1/.dot";
 is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'the trash still counts: nothing came off the total';
 # the trash page: what, from where, since when; restore puts it back where it came from, else at the top
+$store->mark_stale(1); $ann->get_ok('/')->status_is(200); is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'a recount with a full trash: the items count, the record file does not'; is $store->{counts}, 3;
 $ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash - Drive$/)->content_like(qr{<span class="file">photo\.jpg</span><br><small>from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</small></td><td class="s">2 KB</td>})
     ->content_like(qr{<span class="dir">Pictures</span>})->content_like(qr/Empty the trash/)->content_like(qr/deleted for good after 30 days/);
 my $meta = Mojo::JSON::decode_json(slurp("$d/root/1/.Trash/.meta.json"));
@@ -168,19 +169,19 @@ $ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->stat
 # for good: one item (the symlink inside goes with it, its target does not), a missing one, a bad name, then everything
 $ann->post_ok('/trash/destroy' => \%origin => form => { name => 'Pictures' })->status_is(302)->header_is(Location => '/trash'); ok !-e "$d/root/1/.Trash/Pictures", 'gone for good';
 ok -d "$d/root" && -f "$d/root/1/notes.txt", 'the symlink inside did not take the root with it'; $ann->get_ok('/trash')->content_like(qr/Pictures deleted for good\./);
-is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009 + 3 + 1 - 3, 3 + 1 + 1 - 1 ], 'what went for good came off the total (the new photo.jpg and a.txt went on)'; is $store->{counts}, 2, 'still no recount';
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009 + 3 + 1 - 3, 3 + 1 + 1 - 1 ], 'what went for good came off the total (the new photo.jpg and a.txt went on)'; is $store->{counts}, 3, 'still no recount';
 $ann->post_ok('/trash/destroy' => \%origin => form => { name => 'Pictures' })->status_is(404); $ann->post_ok('/trash/destroy' => \%origin => form => { name => '../notes.txt' })->status_is(400);
 $ann->post_ok('/trash/restore' => \%origin => form => { name => '.meta.json' })->status_is(400); $ann->post_ok('/trash/restore' => \%origin => form => { name => 'nope' })->status_is(404); ok -f "$d/root/1/notes.txt";
 $ann->post_ok('/trash/empty' => \%origin)->status_is(302); is_deeply [ trash_names() ], [], 'emptied'; ok !-e "$d/root/1/.Trash/.meta.json", 'an empty trash leaves no record behind (it would count as a file)';
 $ann->get_ok('/trash')->content_like(qr/The trash is empty\./);
-is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 7, 2 ], 'notes.txt and a.txt: the total followed every step'; is $store->{counts}, 2;
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 7, 2 ], 'notes.txt and a.txt: the total followed every step'; is $store->{counts}, 3;
 $ann->post_ok('/trash/empty' => \%origin)->status_is(302); $ann->get_ok('/trash')->content_like(qr/The trash was empty already\./);
 unlink "$d/root/1/a.txt"; $store->mark_stale(1);
 
 # ---- the quota: the page refuses what would not fit; the footer shows the use
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'q' x 4000, filename => 'q1.txt' } })->status_is(302);
 $store->set_quota(1, 1);   # 1 MB for ann
-$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown'); is $store->{counts}, 3, 'the stale row was recounted once';
+$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown'); is $store->{counts}, 4, 'the stale row was recounted once';
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => 'z' x (1048576 - 1000), filename => 'nearly.bin' }, { content => 'w' x 10, filename => 'small.txt' } ] })->status_is(302);
 ok !-e "$d/root/1/nearly.bin", 'the file that would go over is refused'; ok -f "$d/root/1/small.txt", 'the one that fits is taken';
 $ann->get_ok('/')->content_like(qr/1 file uploaded\. Skipped: nearly\.bin \(over your quota of 1 MB\)/);
@@ -199,7 +200,7 @@ is $store->{u}{1}{bytes}, 6016, 'a refused PUT adds nothing';
 # replacing a file: its old size comes off first
 spew_atomic("$d/root/1/big.bin", 'b' x 900000); $store->mark_stale(1);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/big.bin' })->status_is(200, 'a PUT over the 900 KB file with 900 KB fits (the old one goes)');
-is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 904016, 4, 0 ], 'recounted once (stale), then the replacement changed nothing'; is $store->{counts}, 4;
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 904016, 4, 0 ], 'recounted once (stale), then the replacement changed nothing'; is $store->{counts}, 5;
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/other.bin' })->status_is(403, 'the same bytes as a new file do not');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/../../2/x' })->status_is(403, 'a traversal in the URI is not looked at');
 # no size given (chunked): allowed while the folder has room, refused once it is full
@@ -212,18 +213,18 @@ unlink "$d/root/1/big.bin", "$d/root/1/fill.bin";
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'GET' })->status_is(200, 'reads are never over quota'); is $store->{u}{1}{stale}, 0, 'a read changes nothing';
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'DELETE', 'X-Original-URI' => '/dav/big.bin' })->status_is(200); is $store->{u}{1}{stale}, 1, 'a DELETE marks the total stale: the next check recounts once';
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 500000, 'X-Original-URI' => '/dav/after.bin' })->status_is(200, 'room made over WebDAV is seen at once, no minute to wait');
-is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016, 4, 0 ]; is $store->{counts}, 6;
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016, 4, 0 ]; is $store->{counts}, 7;
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'MOVE', 'X-Original-URI' => '/dav/after.bin' })->status_is(200); is $store->{u}{1}{stale}, 1, 'a MOVE too (it may replace something)';
 $store->clear_quota(1);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 * 50, 'X-Original-URI' => '/dav/huge.iso' })->status_is(200, 'no quota: anything goes');
-is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016 + 1048576 * 50, 5, 1 ], 'added to the total all the same (still stale: no quota, so nothing read it; the next look recounts)'; is $store->{counts}, 6;
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016 + 1048576 * 50, 5, 1 ], 'added to the total all the same (still stale: no quota, so nothing read it; the next look recounts)'; is $store->{counts}, 7;
 $dav->get_ok('/dav-auth' => { Authorization => 'Basic bm9wZQ==', 'X-Original-Method' => 'PUT' })->status_is(401, 'a stranger');
 %login_answer = ('Basic YW5u' => { status => 500, headers => {} });
 $dav->get_ok('/dav-auth' => \%basic)->status_is(503)->json_like('/error' => qr/login service did not answer/);
 %login_answer = ();
 unlink "$d/root/1/q1.txt", "$d/root/1/small.txt"; $store->mark_stale(1);
 # without the schema yet (an old daemon, a database not migrated): a count each time, no row written
-{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->get_ok('/')->status_is(200)->content_like(qr/Using 6 B/); is $store->{counts}, 6, 'no row written without the table' }
+{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->get_ok('/')->status_is(200)->content_like(qr/Using 6 B/); is $store->{counts}, 7, 'no row written without the table' }
 # the sync page
 $ann->get_ok('/sync' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr{Address:   https://drive\.home\.test/dav/\nUsername:  ann\@home\.test})->content_like(qr{davs://drive\.home\.test/dav/});
 # Bob has his own folder
@@ -348,9 +349,9 @@ $cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'recount', 'bob@home.test'); l
 # accounts: from the table (never a name)
 ($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
 like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+COUNTED\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
-is $store->{counts}, 12, 'accounts did not count: the rows were fresh';
-$store->{u}{2}{at} -= 7 * 3600; ($rc, $out) = run_verb($m, 'accounts'); is $store->{counts}, 13, 'a row older than six hours is counted again'; like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now/;
-$store->{u}{2}{at} -= 3 * 3600; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+3 h ago/, 'the age shown'; is $store->{counts}, 13;
+is $store->{counts}, 13, 'accounts did not count: the rows were fresh';
+$store->{u}{2}{at} -= 7 * 3600; ($rc, $out) = run_verb($m, 'accounts'); is $store->{counts}, 14, 'a row older than six hours is counted again'; like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now/;
+$store->{u}{2}{at} -= 3 * 3600; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+3 h ago/, 'the age shown'; is $store->{counts}, 14;
 is Hearth::Drive::Store::USAGE_MAX_AGE(), 21600, 'six hours';
 # the quota verb
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '5G'); is $rc, 0, 'quota set' or diag $x; is $out, "bob\@home.test: quota 5 GB\nbob\@home.test: limit 5 GB (set for this account), used 0.0 MB in 2 files\n", 'set and shown';
