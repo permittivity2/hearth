@@ -72,6 +72,13 @@ the edge exactly the ports that have a route.
   mail port the mail nodes all take it on. The fleet's planes are trusted by the firewall and bad-ips,
   so an edge is never banned by a node.
 
+## Watching the fleet from the edge
+
+An edge is a good place for the `monitor` feature (it holds the fleet key, it is the machine the world
+reaches, and it has no mail of its own): set `features.login.smtp` to the mail node's fleet address and port
+(`198.51.100.11:25`) so alerts go there, and `bad-ips` bans attackers at the front door with the fleet's shared
+list once the edge has joined the suite (`hearth export | hearth import` for the database).
+
 ## Verbs
 
 ```
