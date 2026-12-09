@@ -1,3 +1,22 @@
+hearthd (0.30.1) unstable; urgency=medium
+
+  [cli]
+  * forget left the PHP runtime behind on the live test (webmail forgotten:
+    roundcube and its libraries went, php8.5-fpm and the whole php tree
+    stayed). Two causes, both in the dependency walk. `apt-cache rdepends`
+    lists a package that depends on a *provided* name at a deeper indent and
+    --installed does not filter those: an uninstalled uwsgi-plugin-php
+    "needed" php and anchored the tree -- such entries are now checked for
+    being installed. And php, php8.5 and php8.5-fpm need only each other: the
+    walk now marks what must stay (needed by something outside the set, or by
+    a kept candidate) to a fixed point and drops the rest, so a ring nothing
+    else needs goes.
+
+  [tests]
+  * The fake apt lists dependents through a Provides; the ring case.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 20:00:04 -0600
+
 hearthd (0.30.0) unstable; urgency=medium
 
   [cli]

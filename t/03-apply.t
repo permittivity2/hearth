@@ -28,7 +28,7 @@ default_manager: systemd
 EOT
 
 # ---- the fake world ----
-my (%unit, %pkg, @cmds, %auto, %deps, @removed);
+my (%unit, %pkg, @cmds, %auto, %deps, %via, @removed);
 my $runner = sub (@cmd) {
     push @cmds, join ' ', @cmd;
     my $prog = shift @cmd;
@@ -67,7 +67,7 @@ my $runner = sub (@cmd) {
         }
         if ($cmd[0] eq 'rdepends') {
             my @out;
-            for my $x (@p) { push @out, $x, 'Reverse Depends:', map { "  $_" } sort grep { $pkg{$_} && grep { $_ eq $x } @{ $deps{$_} // [] } } keys %pkg }
+            for my $x (@p) { push @out, $x, 'Reverse Depends:', (map { "  $_" } sort grep { $pkg{$_} && grep { $_ eq $x } @{ $deps{$_} // [] } } keys %pkg), (map { "    $_" } @{ $via{$x} // [] }) }   # 4 spaces: through a Provides, installed or not
             return (0, join("\n", @out) . "\n", '');
         }
     }
@@ -306,6 +306,22 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
     ok $pkg{libssl} && $pkg{'perl-base'}, 'libssl and perl-base still installed';
     is $unit{'postgresql.service'}{LoadState}, 'not-found', 'stock unit unmasked and gone';
     unlink "$d/features/needy.yml"; unlink "$d/config.d/needy.yml";
+
+    # a ring of packages that only need each other goes (php -> php8.5 -> php8.5-fpm, and php8.5
+    # "depends" on php through a name it provides); a package depending on it through a Provides
+    # that is not installed does not anchor it (apt-cache lists those unfiltered)
+    spew_atomic("$d/features/wm.yml", "name: wm\nsummary: w\npackages: [roundcube]\nunits: []\n");
+    %deps = (%deps, roundcube => ['php', 'libjs-x'], php => ['php8.5'], 'php8.5' => ['php8.5-fpm'], 'php8.5-fpm' => ['php8.5-common'], 'php8.5-common' => ['php-common']);
+    $pkg{$_} = '1.0' for qw(roundcube php libjs-x php8.5 php8.5-fpm php8.5-common php-common);
+    $auto{$_} = 1 for qw(php libjs-x php8.5 php8.5-fpm php8.5-common php-common);
+    %via = (php => ['uwsgi-plugin-php', 'php8.5']);
+    $cfg->set_feature('wm', enabled => 0);
+    @cmds = (); @removed = ();
+    ($cfg, $sd, $apply) = world(only => ['wm']); $r = $apply->forget('wm');
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    is_deeply \@removed, [qw(libjs-x php php-common php8.5 php8.5-common php8.5-fpm roundcube)], 'the whole ring goes; the uninstalled dependent through a Provides does not anchor it' or diag explain \@removed;
+    ok((grep { /^dpkg-query .* -- uwsgi-plugin-php$/ } @cmds), 'a dependent through a Provides is checked for being installed');
+    unlink "$d/features/wm.yml"; unlink "$d/config.d/wm.yml"; %via = ();
 
     # a module's hooks: disabled, forget, data (kept), forget_data (--data); a db entry is never a file
     spew_atomic("$d/features/keeper.yml", "name: keeper\nsummary: k\nmodule: Hearth::Module::Keeper\nunits: []\n");

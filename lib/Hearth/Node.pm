@@ -118,6 +118,8 @@ sub depends_closure ($self, @pkgs) {
 }
 
 # Installed packages that Depend on, Pre-Depend on or Recommend each of @pkgs: { pkg => [...] }.
+# apt-cache indents a package that depends on it by name two spaces, and one that depends
+# on a name it Provides four; --installed filters only the former, so the latter are checked.
 sub reverse_depends ($self, @pkgs) {
     my ($rc, $out) = $self->{runner}->('apt-cache', 'rdepends', '--installed', '--no-suggests', '--no-conflicts', '--no-breaks',
                                         '--no-replaces', '--no-enhances', '--', @pkgs);
@@ -125,32 +127,35 @@ sub reverse_depends ($self, @pkgs) {
     for my $line (split /\n/, $out) {
         if ($line =~ /^(\S+)$/) { $cur = $1; $r{$cur} //= []; next }      # a package header
         next if $line =~ /^Reverse Depends:/ || !defined $cur;
-        push @{ $r{$cur} }, $1 =~ s/:[a-z0-9-]+$//r if $line =~ /^\s+\|?(\S+)/;
+        if    ($line =~ /^  \|?(\S+)$/)   { push @{ $r{$cur} }, $1 =~ s/:[a-z0-9-]+$//r }
+        elsif ($line =~ /^    \|?(\S+)$/) { my $p = $1 =~ s/:[a-z0-9-]+$//r; push @{ $r{$cur} }, $p if $self->pkg_installed($p) }
     }
     return \%r;
 }
 
 # What goes with a feature's packages: the auto-installed packages in their dependency
-# tree that nothing staying behind depends on or recommends, found step by step (a
-# library only the server used goes once the server is going). apt's own autoremove
-# is not asked: it keeps a server package its metapackage pulled in (postgresql-common
-# lists them in APT::NeverAutoRemove) and would also sweep up unrelated leftovers.
+# tree that nothing staying behind depends on or recommends. A candidate stays when a
+# package outside the set needs it, or a candidate already found to stay does -- to a
+# fixed point, so a ring of packages that only need each other (php -> php8.5 ->
+# php8.5-fpm -> ...) goes. apt's own autoremove is not asked: it keeps a server package
+# its metapackage pulled in (postgresql-common lists them in APT::NeverAutoRemove) and
+# would also sweep up unrelated leftovers.
 sub dependents_to_drop ($self, @pkgs) {
     return () unless @pkgs;
-    my %orig  = map { $_ => 1 } @pkgs;
-    my %going = %orig;
+    my %going = map { $_ => 1 } @pkgs;
     my $auto  = $self->auto_packages;
-    my @cand  = sort grep { $auto->{$_} } keys %{ $self->depends_closure(@pkgs) };
-    while (my @left = grep { !$going{$_} } @cand) {
-        my $rd = $self->reverse_depends(@left);
-        my $n = 0;
-        for my $p (@left) {
-            next if grep { !$going{$_} } @{ $rd->{$p} // [] };   # something that stays still needs it
-            $going{$p} = 1; $n++;
+    my %cand  = map { $_ => 1 } grep { $auto->{$_} } keys %{ $self->depends_closure(@pkgs) };
+    return () unless %cand;
+    my $rd = $self->reverse_depends(sort keys %cand);
+    my (%keep, $changed);
+    do {
+        $changed = 0;
+        for my $p (grep { !$keep{$_} } sort keys %cand) {
+            next unless grep { !$going{$_} && (!$cand{$_} || $keep{$_}) } @{ $rd->{$p} // [] };
+            $keep{$p} = 1; $changed = 1;
         }
-        last unless $n;
-    }
-    return sort grep { !$orig{$_} } keys %going;
+    } while $changed;
+    return sort grep { !$keep{$_} } keys %cand;
 }
 
 # apt-get remove (purge with purge => 1) of the given packages; apt takes their
