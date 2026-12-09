@@ -45,7 +45,8 @@ $active = 0;
 my @ch = $m->prepare;
 like "@ch", qr/wrote \Q$d\E\/radicale\.conf/, 'config written'; ok -f "$d/radicale.conf", 'on disk'; is slurp("$d/radicale.conf"), $m->render_config, 'as rendered';
 ok !$m->{restart}, 'not running: no restart needed';
-is_deeply [ $m->prepare ], [], 'second prepare: nothing to do (no radicale user here, so no chown)' unless getpwnam('radicale');
+is_deeply [ grep { !/group hearth|user hearth-calendar|hearth group/ } $m->prepare ], [], 'second prepare: nothing to do (no radicale user here, so no chown; the web daemon\'s user is made by the fake runner every time)' unless getpwnam('radicale');
+like join(' ', $m->prepare), qr/created user hearth-calendar/, 'prepare makes the web view\'s service user' unless getpwnam('hearth-calendar');
 eval { $m->reconcile }; like $@, qr/^radicale is not answering on 127\.0\.0\.1:5232 \(HTTP 599 .*journalctl -u radicale\)/, 'a Radicale that never answers fails the apply';
 $health = { success => 1, status => 200, reason => 'OK', content => '<html>' };
 is_deeply [ $m->reconcile ], [], 'nothing to restart';
@@ -68,12 +69,12 @@ is_deeply [ $m2->reconcile ], [], 'and only once';
 
 # health and check
 $health = undef;
-is $m->status_text, 'not answering', 'down';
+is $m->status_text, 'not answering; web view not answering', 'down';
 $active = 1;
 like join("\n", @{ $m->check->{problems} }), qr/radicale\.service is running but Radicale does not answer: HTTP 599/, 'running but silent is a problem';
 $active = 0; is_deeply $m->check->{problems}, [], 'not running: the unit check reports that, not us';
 $health = { success => 1, status => 200, reason => 'OK', content => '<html>' };
-is $m->status_text, 'answering on 127.0.0.1:5232', 'up'; $active = 1; is_deeply $m->check->{problems}, [], 'healthy';
+is $m->status_text, 'answering on 127.0.0.1:5232; web view answering on 127.0.0.1:8085', 'up'; $active = 1; is_deeply $m->check->{problems}, [], 'healthy';
 $health = { success => 0, status => 302, reason => 'Found', content => '' }; ok $m->health->{up}, 'a redirect from the web page counts as answering';
 $health = { success => 1, status => 200, reason => 'OK', content => '' };
 like join("\n", @{ cal(fcfg => { listen => 'localhost' })->check->{problems} }), qr/listen must be http:\/\/host:port/, 'listen checked';

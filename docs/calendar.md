@@ -1,10 +1,13 @@
-# calendar -- calendars and contacts that phones sync
+# calendar -- calendars and contacts that phones sync, and a page to look at them
 
 `hearth enable calendar` (needs `identity`, `login` and `web` enabled) installs **Radicale**, a small
 CalDAV and CardDAV server, and runs it on the loopback (`radicale.service`, user `radicale`,
 `127.0.0.1:5232`) behind the web feature at `calendar.<base_domain>`. Every suite account gets
 calendars and address books there, and any phone or desktop program that speaks CalDAV/CardDAV syncs
 them: iOS and macOS (Calendar, Contacts), Android with DAVx5, Thunderbird, GNOME, KDE, Evolution.
+The same site carries **the web view** at `https://calendar.<base_domain>/app/` -- a month, a week, a
+day, a form for an event -- served by a daemon of Hearth's own that talks CalDAV to Radicale as the
+signed-in account (below).
 
 **Signing in is the suite account.** nginx asks the login service who the visitor is before anything
 reaches Radicale -- the site is `auth: basic` (`docs/web.md`): the session cookie counts, and so does
@@ -31,8 +34,63 @@ browser asks, and again on the page). Someone else's calendar is never visible: 
 features:
   calendar:
     enabled: true
-    listen: http://127.0.0.1:5232   # where Radicale listens (loopback; nginx proxies to it)
+    listen: http://127.0.0.1:5232       # where Radicale listens (loopback; nginx proxies to it)
+    web_listen: http://127.0.0.1:8085   # where the web view's daemon listens (nginx proxies /app/ to it)
+    timezone: Europe/Paris              # the zone the web view shows and types times in (default: the machine's)
+    week_start: monday                  # the month grid's first column: monday (default) or sunday
 ```
+
+## The web view
+
+`https://calendar.<base_domain>/app/` is the account's calendars on a page: **the month** (`?m=2026-01`;
+previous, next, today), **a week** (`/app/week/2026-01-12`) and **a day** as a list (`/app/day/2026-01-15`).
+Every calendar has a colour -- the one a phone or desktop set on it (`calendar-color`), else one of a
+fixed palette -- and a checkbox to hide it for a while. Whole-day events sit at the top of their day,
+timed ones follow with their start time; an event over several days is on each of them; a recurring
+one is on every day its rule says, marked with a repeat sign (see below). Clicking an event opens
+**its form**: calendar, title, all day or a start and an end, location, notes, how it repeats (never,
+every day/week/month/year, or the rule it has), and a Delete button; **New event** from the header
+(or from an empty day) is the same form. Times are shown and typed in `features.calendar.timezone`,
+the machine's zone when unset (`/etc/timezone`, else `/etc/localtime`, else UTC); the footer says which.
+An account without a calendar yet is offered one (a name, one button) -- or a phone can make it.
+
+**Nothing is stored on the page's side.** The daemon, `hearth-calendar-web.service` (user `hearth-calendar`,
+`bin/hearth-calendar-web`, `Hearth::Calendar::App` on `web_listen`), speaks CalDAV to Radicale on the
+loopback *as the account* -- the `X-Remote-User` header Radicale's `http_x_remote_user` auth trusts from
+this machine -- and never reads Radicale's files: `PROPFIND` for the calendars, a `calendar-query`
+`REPORT` with a `time-range` for the days in view (Radicale expands recurrences for the filter), `PUT` of
+a one-event `VCALENDAR` to add or change, `DELETE` to remove, `MKCALENDAR` for the first calendar. So
+the page and a phone always agree, rights are Radicale's (`owner_only`), and the backup is still the
+one directory. A new event is written with the account zone as `TZID` (whole days as `VALUE=DATE`, the
+end exclusive), a random hex UID as the file's name, `DTSTAMP`/`CREATED`/`LAST-MODIFIED`, and `If-None-Match: *`
+so nothing is ever replaced by accident. An edit rewrites only the properties the form knows
+(`SUMMARY`, `DTSTART`/`DTEND`, `LOCATION`, `DESCRIPTION`, the `RRULE` when the repeat was changed, the stamps,
+`SEQUENCE` + 1) and keeps the rest -- alarms, attendees, categories, the zone the event had (a UTC event
+stays UTC, a `TZID` event stays in its zone, converted from what was typed) -- and goes with `If-Match:
+<the ETag the form carried>`: changed on a phone meanwhile, Radicale answers 412 and the page refuses
+with the saved version shown next to what was typed, nothing overwritten (like notes' stale revision).
+**Editing a recurring event edits the whole series** (the form says so); occurrences a phone moved or
+changed one by one (`RECURRENCE-ID`) stay as they are. Delete removes the file, the whole series for a
+recurring one; a stale delete is refused the same way.
+
+Who the visitor is comes from nginx: the site is `auth: basic` for the phones' sake, and under `/app/` the
+same `auth_request` to the login's `/auth` runs (a cookie counts, so does a password), but a stranger is
+sent to sign in (`error_page 401 = @hearth_signin_app`, a 302 to `login.<base_domain>/login?next=...`)
+instead of getting a browser's password prompt; the daemon trusts `X-Hearth-Email` alone, which nginx sets
+from the login's answer and overwrites whatever the client sent. POSTs must come from a page under
+`base_domain` (Origin/Referer). The daemon has no database and no files of its own; `hearth calendar
+status` reports it next to Radicale, `hearth doctor` flags one that answers but is not healthy, an upgrade
+restarts it (`hearth apply`).
+
+**Recurrence.** The expander (`Hearth::Calendar::RRule`) does the rules phones and desktops write:
+`FREQ=DAILY|WEEKLY|MONTHLY|YEARLY` with `INTERVAL`, `COUNT`, `UNTIL`, `WKST`; `BYDAY` for weekly (`MO,WE`),
+for monthly and yearly with an ordinal (`2TU` the second Tuesday, `-1FR` the last Friday) or without (every
+Tuesday of the month), for daily as a filter (weekdays only); `BYMONTHDAY` (`15`, `-1` the last day);
+`BYMONTH` for yearly; `EXDATE`. Everything is wall clock -- a weekly 09:00 is 09:00 whatever the clocks
+did, a whole-day event never gains an hour -- and `DTSTART` is always the first occurrence. **Not expanded:**
+`BYSETPOS`, `BYWEEKNO`, `BYYEARDAY`, `BYHOUR` and finer, `HOURLY` and finer, a yearly `BYDAY` without a month,
+`RDATE`: such an event is shown on its first day only, marked `↻?` (hover says why); the phone that wrote
+the rule still shows every occurrence, and the event can still be edited here.
 
 ## Where the data is
 
@@ -46,8 +104,8 @@ in the suite's database: run `calendar` on one node (unlike `notes`, a second no
 ## The verbs
 
 ```
-hearth calendar status [--json]    is Radicale answering; how many accounts have something stored
-hearth calendar url                the address to give a phone
+hearth calendar status [--json]    is Radicale answering, is the web view's daemon; how many accounts have something stored
+hearth calendar url                the address to give a phone (the web view is <that>/app/)
 hearth calendar accounts [--json]  per account: calendars, address books, items, size -- never the content
 hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system (below)
 ```
@@ -87,11 +145,14 @@ removes hearth's): Radicale on `listen`, `auth type = http_x_remote_user`, `righ
 `multifilesystem` storage, the internal web page, logging at warning. A changed `listen` restarts
 Radicale on the next `hearth apply`. The directories `/var/lib/radicale/collections` and
 `/var/cache/radicale` are made Radicale's own (the package leaves them root's, and the unit's
-`ProtectSystem=strict` only lets it write there). The nginx site adds the two well-known redirects and a
-50 MB body limit (address books with photos). Certified: Radicale 3.1 (Ubuntu 24.04) and 3.6 (26.04) (`features/calendar.yml`).
+`ProtectSystem=strict` only lets it write there). The nginx site adds the two well-known redirects, a
+50 MB body limit (address books with photos), and the `/app/` location for the web view (above). The web
+view's service user `hearth-calendar` (group `hearth`) is made like the other daemons'. Certified: Radicale
+3.1 (Ubuntu 24.04) and 3.6 (26.04) (`features/calendar.yml`).
 
 ## Not yet
 
-A calendar page of Hearth's own (Radicale's web page manages collections, it does not show a month);
+Contacts on the page (the web view shows calendars; address books are the phone's and Roundcube's);
 sharing a calendar with another account (Radicale's `rights` file could, hearth does not write one yet);
-invitations by mail (iMIP).
+invitations by mail (iMIP); editing one occurrence of a series on the page (a phone can, and the page
+honours what it did); the rules listed above as not expanded.

@@ -81,12 +81,13 @@ has cookie_name  => 'hearth_session';
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
-# the suite's apps that are enabled here, for the account page: { name, host }
+# the suite's apps that are enabled here, for the account page: { name, host, path } (the calendar's page is
+# under /app/ of its site; the root is Radicale's, for phones)
 has apps => sub ($self) {
     my @a;
-    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar' ], [ drive => 'Drive' ], [ search => 'Search' ]) {
+    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar', '/app/' ], [ drive => 'Drive' ], [ search => 'Search' ]) {
         my $f = $self->hearth->{features}{ $app->[0] };
-        push @a, { name => $app->[1], host => $app->[0] } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
+        push @a, { name => $app->[1], host => $app->[0], path => ($app->[2] // '/') } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
     }
     return \@a;
 };
@@ -829,7 +830,7 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
 <p><a href="/admin">Accounts (admin)</a></p>
 % }
 % if (@{ app->apps }) {
-<p>Apps: <% for my $a (@{ app->apps }) { %><a href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %>/"><%= $a->{name} %></a> <% } %></p>
+<p>Apps: <% for my $a (@{ app->apps }) { %><a href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %><%= $a->{path} %>"><%= $a->{name} %></a> <% } %></p>
 % }
 
 <h2>Password</h2>

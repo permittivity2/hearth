@@ -1,0 +1,64 @@
+#!/usr/bin/perl
+# hearth-calendar-web -- the calendar feature's web view (a Mojolicious application).
+# `hearth-calendar-web daemon` listens where features.calendar.web_listen says
+# (default http://127.0.0.1:8085); hearth-calendar-web.service runs it as hearth-calendar.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{calendar} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{web_listen} : undef) // 'http://127.0.0.1:8085');
+}
+Mojolicious::Commands->start_app('Hearth::Calendar::App');
+
+__END__
+
+=head1 NAME
+
+hearth-calendar-web - the calendar feature's web view
+
+=head1 SYNOPSIS
+
+  hearth-calendar-web daemon [-l http://127.0.0.1:8085]
+  hearth-calendar-web routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: a month, a week or a day of the signed-in
+account's calendars, each calendar in a colour, and a form to add, change or
+delete an event. Everything it shows and writes goes over CalDAV to Radicale on
+the loopback as that account (C<X-Remote-User>): it never reads Radicale's
+files, so the page and a phone always agree. It is normally run by
+B<hearth-calendar-web.service> as the user B<hearth-calendar> (group hearth),
+listening where C<features.calendar.web_listen> says, and served by the web
+feature under C</app/> of C<calendar.E<lt>base_domainE<gt>>, where nginx first
+asks the login service who the visitor is and sends a stranger to sign in. Who
+the account is comes from nginx's C<X-Hearth-Email> header alone. Enabled with
+the calendar feature (C<hearth enable calendar>).
+
+Times are shown and typed in C<features.calendar.timezone> (default: the
+machine's zone); a new event is written with that TZID, an edited one keeps the
+zone it had. A recurring event is shown on each of its days for the common
+rules (daily, weekly, monthly, yearly with COUNT, UNTIL, INTERVAL, BYDAY,
+BYMONTHDAY, BYMONTH); editing one edits the whole series. A save whose ETag no
+longer matches (the event changed on a phone meanwhile) is refused and nothing
+is overwritten.
+
+Routes: C</app/> (the month; C<?m=2026-01>), C</app/week/E<lt>dateE<gt>>,
+C</app/day/E<lt>dateE<gt>>, C</app/new>, C</app/e/E<lt>calendarE<gt>/E<lt>fileE<gt>>
+(the event's form; POST saves, POST C</delete> removes), C</app/calendars/new>
+(the first calendar, MKCALENDAR), C</healthz>.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain> and
+C<features.calendar> (C<listen>, C<web_listen>, C<timezone>, C<week_start>).
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/calendar.md>
+
+=cut

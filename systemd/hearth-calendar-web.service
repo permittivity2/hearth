@@ -1,0 +1,23 @@
+[Unit]
+Description=Hearth calendar web view (a month of the account's calendars, over CalDAV to Radicale)
+Documentation=man:hearth(8)
+After=network.target radicale.service
+
+# No [Install] section: hearth ties this unit to hearth.target when the calendar
+# feature is enabled (hearth enable calendar) and masks it when it is not.
+[Service]
+Type=simple
+User=hearth-calendar
+Group=hearth
+ExecStart=/usr/bin/hearth-calendar-web daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_REVERSE_PROXY=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

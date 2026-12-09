@@ -1,12 +1,12 @@
 name: calendar
-summary: Calendars and contacts that phones sync (CalDAV + CardDAV, Radicale) at calendar.<base_domain>, sign in with the account
+summary: Calendars and contacts that phones sync (CalDAV + CardDAV, Radicale) at calendar.<base_domain>, sign in with the account; a web view under /app/
 module: Hearth::Calendar
 requires: [identity, login, web]
-packages: [radicale]
-units: [radicale.service]
-ports: []
+packages: [radicale, libmojolicious-perl]
+units: [radicale.service, hearth-calendar-web.service]
+ports: [8085]
 footprint:
-  ram_mb: 32
-  disk_mb: 20
+  ram_mb: 80
+  disk_mb: 30
 certified:
   radicale: ['3.1', '3.6']

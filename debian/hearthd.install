@@ -24,6 +24,7 @@ systemd/hearth-drive.service usr/lib/systemd/system
 systemd/hearth-drive-purge.service usr/lib/systemd/system
 systemd/hearth-drive-purge.timer usr/lib/systemd/system
 systemd/hearth-search.service usr/lib/systemd/system
+systemd/hearth-calendar-web.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.timer usr/lib/systemd/system

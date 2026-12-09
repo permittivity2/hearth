@@ -316,9 +316,15 @@ C<calendar.E<lt>base_domainE<gt>>, a site with C<auth: basic> -- a phone signs
 in with the account's email and password, the login service checks it, nginx
 hands Radicale the account in X-Remote-User. One directory per account under
 F</var/lib/radicale/collections>, archived by the backup feature and removed by
-C<hearth account deprovision --purge>. Needs identity, login and web.
+C<hearth account deprovision --purge>. The web view at
+C<calendar.E<lt>base_domainE<gt>/app/> -- a month, a week, a day, a form to
+add, change or delete an event -- is Hearth's own daemon
+B<hearth-calendar-web.service> (user hearth-calendar, C<features.calendar.web_listen>,
+default port 8085), speaking CalDAV to Radicale as the signed-in account;
+times in C<features.calendar.timezone> (default: the machine's zone). Needs
+identity, login and web.
 
-  hearth calendar status | url
+  hearth calendar status | url         Radicale and the web view's daemon; the address for a phone
   hearth calendar accounts [--json]    who has calendars and address books -- counts, never the content
   hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]
                                        a calendar or an address book from another system, as a collection

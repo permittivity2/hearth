@@ -267,6 +267,14 @@ jobs:
           printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:ci\r\nBEGIN:VEVENT\r\nUID:ci-1\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261210T150000Z\r\nDTEND:20261210T160000Z\r\nSUMMARY:Dentist appointment\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' > /tmp/ev.ics
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/ev.ics -H "Content-Type: text/calendar" -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/home/ci-1.ics | grep 201 >/dev/null
           sudo hearth calendar accounts | grep "ann@example.test" >/dev/null
+          # calendar web: the page under /app/ sends a stranger to sign in (no Basic prompt), shows the month with the cookie, writes an event Radicale serves
+          systemctl is-active hearth-calendar-web.service
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: calendar.example.com" http://127.0.0.1/app/ | grep "^302 http://login.example.com/login?next=" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: calendar.example.com" "http://127.0.0.1/app/?m=2026-12" | grep "Dentist appointment" >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: calendar.example.com" -H "Origin: http://calendar.example.com" --data "cal=home&title=From+the+page&start_date=2026-12-11&start_time=09:00&end_date=2026-12-11&end_time=09:30" http://127.0.0.1/app/new | grep 302 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: calendar.example.com" "http://127.0.0.1/app/day/2026-12-11" | grep "From the page" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -X REPORT -H "Depth: 1" -H "Host: calendar.example.com" -H "Content-Type: application/xml" --data '<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>' http://127.0.0.1/ann@example.test/home/ | grep "SUMMARY:From the page" >/dev/null
+          sudo hearth calendar status | grep "web view: hearth-calendar-web answering" >/dev/null
           # importers: a directory tree into the drive folder (seen through the page and WebDAV, the daemon's owner and modes), notes from JSON lines, a two-event .ics as a calendar over CalDAV
           mkdir -p /tmp/old-drive/Letters; echo "from the old system" > /tmp/old-drive/Letters/hello.txt; ln -s /etc/hostname /tmp/old-drive/leak
           if sudo hearth drive import ann@example.test /tmp/old-drive --into Imported > /tmp/drive-import.txt; then echo "exit 0 though a symlink was skipped"; exit 1; fi; cat /tmp/drive-import.txt
