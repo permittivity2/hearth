@@ -357,4 +357,90 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     is_deeply [ mail()->forget ], [], 'idempotent';
 }
 
+# ---- DKIM key rotation: external DNS (rotate waits, activate once visible), the dns feature here
+#      (signs at once), the old key retired when its days are up or by hand
+our ($NOW, %vis) = (time, ());
+my @dns_calls;
+{ package FakeDNSMod; sub new { bless {}, shift } sub reconcile ($self) { push @dns_calls, 'reconcile'; return ('updated zone home.test') } }
+sub pubkey ($zone, $sel) { my $pem = slurp("$d/dkim/$zone/$sel.public"); $pem =~ s/-----(BEGIN|END) PUBLIC KEY-----//g; $pem =~ s/\s+//g; return $pem }
+my $dns_probe = sub ($server, $name, $type) {
+    my ($sel, $zone) = $name =~ /^([^.]+)\._domainkey\.(.*)$/;
+    return { rcode => 'NOERROR', answers => [ $vis{"$zone/$sel"} ? { name => $name, type => 'TXT', ttl => 300, data => Hearth::Mail::_txt_chunks('v=DKIM1; k=rsa; p=' . pubkey($zone, $sel)) } : () ] };
+};
+sub mk (%o) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => $cfg->feature('mail'), runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, probe => sub ($port) { $banner{$port} }, now => sub { $NOW }, dns_probe => $dns_probe, resolver => '192.0.2.53', %o) }
+sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $x, $err) }
+{
+    require File::Path; File::Path::remove_tree("$d/dkim"); unlink "$d/opendkim.conf";
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n    domains: [other.example]\n");
+    is Hearth::Mail::next_selector('hearth1'), 'hearth2', 'next selector counts up'; is Hearth::Mail::next_selector('k9'), 'k10', 'past 9'; is Hearth::Mail::next_selector('mail'), 'mail2', 'no number: 2';
+    %active = ('opendkim.service' => 1, 'postfix.service' => 1, 'dovecot.service' => 1);
+    my $m = mk(dns => undef); $m->prepare;
+    ok -f "$d/dkim/home.test/hearth1.private", 'the signing key exists';
+    is_deeply [ $m->dkim_selectors ], ['hearth1'], 'one selector';
+    # external DNS: rotate makes the key and waits
+    my ($rc, $out, $x, $err) = run_verb(mk(dns => undef), 'dkim', 'rotate');
+    is $rc, 0, 'rotate ok' or diag $x;
+    like $out, qr/^mail: DKIM key hearth2 made; it is not signing yet\. Publish at your DNS provider:\n  hearth2\._domainkey\.home\.test  TXT  "v=DKIM1; k=rsa; p=.*\n  hearth2\._domainkey\.other\.example  TXT  "v=DKIM1.*\n  then: sudo hearth mail dkim activate\n$/s, 'rotate prints the records to publish' or diag $out;
+    like $err, qr/made a DKIM key for home\.test \(selector hearth2\).*made a DKIM key for other\.example \(selector hearth2\)/s, 'keys made per domain';
+    my $m2 = mk(dns => undef);
+    is $m2->dkim_next, 'hearth2', 'next recorded'; is $m2->dkim_selector, 'hearth1', 'still signing with hearth1'; is_deeply [ $m2->dkim_selectors ], ['hearth1', 'hearth2'], 'both selectors';
+    ok -f "$d/dkim/home.test/hearth2.private" && -f "$d/dkim/other.example/hearth2.public", 'new key files';
+    my ($kt, $st) = $m2->dkim_tables;
+    like $kt, qr/^hearth1\._domainkey\.home\.test .*\nhearth2\._domainkey\.home\.test home\.test:hearth2:/m, 'KeyTable knows both keys'; like $st, qr/^\*\@home\.test hearth1\._domainkey\.home\.test$/m, 'SigningTable: hearth1 still signs';
+    is scalar(grep { $_->{name} =~ /_domainkey$/ } $m2->dns_records), 4, 'records for both selectors and both domains';
+    like join("\n", @{ $m2->check->{notes} }), qr/a new DKIM key \(hearth2\) is waiting: publish its record .*, then hearth mail dkim activate/, 'doctor notes the waiting key';
+    ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'rotate'); like $x, qr/^mail: a new DKIM key \(hearth2\) is already waiting: hearth mail dkim activate/, 'a second rotate is refused';
+    ($rc, $out) = run_verb(mk(dns => undef), 'dkim');
+    like $out, qr/^mail: DKIM signs with selector hearth1 \(the records live at your DNS provider\)\n  hearth1\._domainkey\.home\.test\s+signing\s+key 0 d old, NOT visible in DNS\n  hearth2\._domainkey\.home\.test\s+next, not signing yet\s+key 0 d old, NOT visible in DNS\n  hearth1\._domainkey\.other\.example .*\n  hearth2\._domainkey\.other\.example .*\n  publish, if not yet:\n  hearth2\._domainkey\.home\.test  TXT  "v=DKIM1.*\n.*\n  then: sudo hearth mail dkim activate\n$/s, 'status: every selector per domain, what to publish' or diag $out;
+    # activate: every domain's record must be visible first
+    ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'activate'); like $x, qr/^mail: hearth2\._domainkey\.home\.test is not visible in DNS yet -- publish it \(hearth mail dkim shows the record\), give it time, or --force/, 'not visible: refused';
+    $vis{'home.test/hearth2'} = 1;
+    ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'activate'); like $x, qr/^mail: hearth2\._domainkey\.other\.example is not visible/, 'every domain must be visible';
+    $vis{'other.example/hearth2'} = 1;
+    @cmds = ();
+    ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'activate');
+    is $rc, 0, 'activate ok' or diag $x;
+    like $out, qr/^mail: signing with DKIM key hearth2 now \(home\.test, other\.example\)\n  keep hearth1\._domainkey published until \d{4}-\d\d-\d\d for mail still in transit; hearth drops the key then \(hearth mail dkim says so\), remove the record at your provider after that\n$/, 'activate says' or diag $out;
+    my $m3 = mk(dns => undef);
+    is $m3->dkim_selector, 'hearth2', 'hearth2 signs'; ok !defined $m3->dkim_next, 'nothing waiting'; is_deeply $m3->dkim_retiring, { selector => 'hearth1', since => $NOW }, 'hearth1 retiring since now';
+    ($kt, $st) = $m3->dkim_tables; like $st, qr/^\*\@home\.test hearth2\._domainkey\.home\.test$/m, 'SigningTable: hearth2'; like $kt, qr/^hearth1\._domainkey\.home\.test /m, 'the old key stays known';
+    ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password restart -- opendkim.service' } @cmds), 'opendkim restarted');
+    is scalar(grep { $_->{name} =~ /_domainkey$/ } $m3->dns_records), 4, 'both records still published';
+    ($rc, $out) = run_verb(mk(dns => undef), 'dkim'); like $out, qr/^  hearth1 retires on \d{4}-\d\d-\d\d \(hearth mail dkim retire drops it sooner\)$/m, 'status: the retirement date';
+    like $out, qr/hearth1\._domainkey\.home\.test\s+retiring\s+key 0 d old, NOT visible/, 'status: retiring (the fake resolver never saw hearth1)';
+    # the retiring key goes when its days are up, from prepare
+    $NOW += 6 * 86400; is_deeply [ grep { /retired/ } mk(dns => undef)->prepare ], [], 'day 6: kept';
+    $NOW += 2 * 86400; my @ch = mk(dns => undef)->prepare;
+    like "@ch", qr/retired DKIM key hearth1 \(its 7 days are up\): its record leaves DNS.*wrote \Q$d\E\/dkim\/KeyTable/s, 'day 8: retired, KeyTable rewritten' or diag explain \@ch;
+    ok !-e "$d/dkim/home.test/hearth1.private" && !-e "$d/dkim/other.example/hearth1.public", 'old keys gone';
+    my $m4 = mk(dns => undef); ok !defined $m4->dkim_retiring, 'config forgot it'; is scalar(grep { $_->{name} =~ /_domainkey$/ } $m4->dns_records), 2, 'only hearth2 published';
+    # the dns feature here: rotate signs at once and publishes through it
+    @dns_calls = (); @cmds = ();
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'spring');
+    is $rc, 0, 'local rotate ok' or diag $x;
+    like $out, qr/^mail: signing with DKIM key spring now \(home\.test, other\.example\)\n  hearth2 stays published until \d{4}-\d\d-\d\d for mail still in transit, then goes \(hearth mail dkim retire drops it sooner\)\n$/, 'local dns: switched at once' or diag $out;
+    is_deeply \@dns_calls, ['reconcile'], 'the dns feature re-derived its zones';
+    my $m5 = mk(dns => FakeDNSMod->new); is $m5->dkim_selector, 'spring', 'spring signs'; is $m5->dkim_retiring->{selector}, 'hearth2', 'hearth2 retiring';
+    ($rc, $out) = run_verb(mk(dns => FakeDNSMod->new), 'dkim'); like $out, qr/^mail: DKIM signs with selector spring \(the dns feature here publishes the records\)/, 'status: local dns';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'hearth2'); like $x, qr/^mail: hearth2 is the key being retired; pick another name/, 'the retiring name is refused';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'spring'); like $x, qr/^mail: spring is the selector signing now/, 'the signing name is refused';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'rotate', '--selector', 'Bad Name'); like $x, qr/^usage: hearth mail dkim rotate: the selector 'bad name' must be/, 'bad selector';
+    # retire by hand
+    @dns_calls = ();
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'retire');
+    is $rc, 0, 'retire ok' or diag $x; is $out, "mail: DKIM key hearth2 dropped; its record left DNS\n", 'retire says';
+    ok !-e "$d/dkim/home.test/hearth2.private", 'gone'; is_deeply \@dns_calls, ['reconcile'], 'dns updated';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'retire'); like $x, qr/^mail: no DKIM key is retiring/, 'nothing to retire';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'activate'); like $x, qr/^mail: no new DKIM key is waiting \(hearth mail dkim rotate makes one\)/, 'nothing to activate';
+    ($rc, $out, $x) = run_verb(mk(dns => FakeDNSMod->new), 'dkim', 'frob'); like $x, qr/^usage: hearth mail dkim \[rotate/, 'an unknown word is a usage error';
+    { my $dry = mk(dns => FakeDNSMod->new); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($dry, 'dkim', 'rotate');
+      is $out, "mail: would make DKIM key spring2 for home.test, other.example, sign with it now and retire spring in 7 days\n", 'dry run says'; ok !-e "$d/dkim/home.test/spring2.private", 'and makes nothing' }
+    like join("\n", @{ mk(dns => undef, fcfg => { enabled => 1, dkim_next => 'Bad Sel', dkim_retiring => { selector => 'x y' }, dkim_retire_days => 'soon' })->check->{problems} }), qr/dkim_next 'bad sel' must be.*dkim_retiring\.selector 'x y' must be.*dkim_retire_days must be a whole number/s, 'rotation keys checked';
+    # dkim off
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n    dkim: false\n");
+    ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'rotate'); like $x, qr/^mail: DKIM signing is off \(features\.mail\.dkim\)/, 'off: rotate refused';
+    ($rc, $out) = run_verb(mk(dns => undef), 'dkim'); is $out, "mail: DKIM signing is off (features.mail.dkim)\n", 'off: status says';
+    unlink "$d/config.d/mail.yml";
+}
+
 done_testing;

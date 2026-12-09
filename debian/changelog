@@ -1,3 +1,28 @@
+hearthd (0.32.0) unstable; urgency=medium
+
+  [mail]
+  * DKIM key rotation: `hearth mail dkim rotate [--selector NAME]` makes a
+    new key per mail domain under the next selector (hearth1 -> hearth2).
+    With the dns feature on this node the record is live the moment hearth
+    writes it (no verifier ever asked for the new name, so nothing is
+    cached), so the new key signs at once; the old one stays published for
+    dkim_retire_days (7) for mail still in transit, then hearth drops it on
+    the next apply. With DNS elsewhere, rotate prints the records to publish
+    and `hearth mail dkim activate` switches once this node's resolver sees
+    them (--force to skip the look). `hearth mail dkim` shows every selector
+    per domain (signing / next / retiring, key age, visible in DNS or not)
+    and what to do next; `hearth mail dkim retire` drops the old key early.
+    opendkim's KeyTable knows every key on disk, the SigningTable the one
+    that signs; doctor notes a key waiting to be activated.
+  * Config: features.mail.dkim_next and dkim_retiring are hearth's (the
+    verbs write them); dkim_retire_days is yours.
+
+  [docs]
+  * docs/mail.md: rotation; hearth(8). The mail doc's "not yet" list loses
+    quotas, spam filtering, the certificate and rotation: all shipped.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 20:20:47 -0600
+
 hearthd (0.31.0) unstable; urgency=medium
 
   [badips]

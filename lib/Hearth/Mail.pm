@@ -41,7 +41,7 @@ sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX
 sub grants_state_file ($self) { return $self->{grants_state} // $ENV{HEARTH_MAIL_GRANTS_STATE} // '/var/lib/hearth/mail-grants.sql' }
 sub runner        ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate dns now dns_probe resolver resolv_conf) }
 
 sub verbs ($self) {
     return (
@@ -49,6 +49,10 @@ sub verbs ($self) {
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
         { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
+        { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1 },
+        { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
+        { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
+        { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
     );
 }
 
@@ -101,6 +105,13 @@ sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhos
 sub submission ($self) { return !exists $self->fcfg->{submission} || bool($self->fcfg->{submission}) }
 sub dkim ($self) { return !exists $self->fcfg->{dkim} || bool($self->fcfg->{dkim}) }
 sub dkim_selector ($self) { return lc($self->fcfg->{dkim_selector} // 'hearth1') }
+# a rotation under way: the key that will sign once its record is visible (external DNS only),
+# and the key that signed before, published a while longer for mail still in transit
+sub dkim_next     ($self) { my $n = $self->fcfg->{dkim_next}; return defined $n && length $n ? lc $n : undef }
+sub dkim_retiring ($self) { my $r = $self->fcfg->{dkim_retiring}; return ref $r eq 'HASH' && defined $r->{selector} && length $r->{selector} ? { selector => lc $r->{selector}, since => ($r->{since} // 0) + 0 } : undef }
+sub dkim_retire_days ($self) { return $self->fcfg->{dkim_retire_days} // 7 }
+sub dkim_selectors ($self) { my %s; return grep { !$s{$_}++ } grep { defined } $self->dkim_selector, $self->dkim_next, ($self->dkim_retiring // {})->{selector} }
+sub now ($self) { return $self->{now} ? $self->{now}->() : time }
 sub dkim_dir ($self) { return $self->{dkim_dir} // $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
 sub opendkim_conf_path ($self) { return $self->{opendkim_conf} // $ENV{HEARTH_OPENDKIM_CONF} // '/etc/opendkim.conf' }
 sub dmarc_policy ($self) { return lc($self->fcfg->{dmarc_policy} // 'none') }
@@ -121,6 +132,10 @@ sub check ($self) {
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
     push @problems, "dkim_selector '" . $self->dkim_selector . "' must be letters, digits and dashes" unless $self->dkim_selector =~ /^[a-z0-9][a-z0-9-]*$/;
+    push @problems, "dkim_next '" . $self->dkim_next . "' must be letters, digits and dashes" if defined $self->dkim_next && $self->dkim_next !~ /^[a-z0-9][a-z0-9-]*$/;
+    push @problems, "dkim_retiring.selector '" . $self->dkim_retiring->{selector} . "' must be letters, digits and dashes" if $self->dkim_retiring && $self->dkim_retiring->{selector} !~ /^[a-z0-9][a-z0-9-]*$/;
+    push @problems, "dkim_retire_days must be a whole number of days (got '" . $self->dkim_retire_days . "')" unless $self->dkim_retire_days =~ /^\d+$/;
+    push @notes, 'a new DKIM key (' . $self->dkim_next . ') is waiting: publish its record (hearth mail dkim shows it), then hearth mail dkim activate' if $self->dkim && defined $self->dkim_next;
     push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
@@ -145,8 +160,11 @@ sub dns_records ($self) {
     }
     for my $zone ($self->domains) {
         push @r, { zone => $zone, name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=' . $self->dmarc_policy . "; rua=mailto:postmaster\@$zone\"" };
-        if ($self->dkim && (my $p = $self->dkim_public_key($zone))) {
-            push @r, { zone => $zone, name => $self->dkim_selector . '._domainkey', type => 'TXT', content => _txt_chunks("v=DKIM1; k=rsa; p=$p") };
+        if ($self->dkim) {                                                     # the signing key, and any rotating in or out
+            for my $sel ($self->dkim_selectors) {
+                my $p = $self->dkim_public_key($zone, $sel) or next;
+                push @r, { zone => $zone, name => "$sel._domainkey", type => 'TXT', content => _txt_chunks("v=DKIM1; k=rsa; p=$p") };
+            }
         }
     }
     return @r;
@@ -154,9 +172,9 @@ sub dns_records ($self) {
 # a TXT record longer than 255 bytes is several quoted strings
 sub _txt_chunks ($s) { return join ' ', map { "\"$_\"" } ($s =~ /(.{1,255})/g) }
 
-# the base64 body of the domain's DKIM public key, or undef before the key exists
-sub dkim_public_key ($self, $zone) {
-    my $f = $self->dkim_dir . "/$zone/" . $self->dkim_selector . '.public';
+# the base64 body of the domain's DKIM public key (the signing selector's unless given), or undef before the key exists
+sub dkim_public_key ($self, $zone, $sel = undef) {
+    my $f = $self->dkim_dir . "/$zone/" . ($sel // $self->dkim_selector) . '.public';
     return undef unless -f $f;
     my $pem = slurp($f);
     $pem =~ s/-----(BEGIN|END) PUBLIC KEY-----//g;
@@ -189,7 +207,10 @@ sub dkim_tables ($self) {
     my ($dir, $sel) = ($self->dkim_dir, $self->dkim_selector);
     my (@key, @sign);
     for my $zone ($self->domains) {
-        push @key, "$sel._domainkey.$zone $zone:$sel:$dir/$zone/$sel.private";
+        for my $s ($self->dkim_selectors) {                                       # every key on disk is known to opendkim (a verifier may ask), one signs
+            next if $s ne $sel && !-f "$dir/$zone/$s.private";
+            push @key, "$s._domainkey.$zone $zone:$s:$dir/$zone/$s.private";
+        }
         push @sign, "*\@$zone $sel._domainkey.$zone";
     }
     return (join("\n", @key) . "\n", join("\n", @sign) . "\n", "127.0.0.1\n::1\nlocalhost\n");
@@ -528,23 +549,14 @@ sub prepare ($self) {
         }
         push @changed, "made a self-signed certificate for " . $self->mail_host . " ($tls/mail.crt)";
     }
-    # DKIM: a key per mail domain, signed on the way in by the opendkim milter
+    # DKIM: a key per mail domain, signed on the way in by the opendkim milter -- for the signing
+    # selector and one rotating in; the one rotating out goes once its days are up
     if ($self->dkim) {
-        my ($dir, $sel) = ($self->dkim_dir, $self->dkim_selector);
-        for my $zone ($self->domains) {
-            my $priv = "$dir/$zone/$sel.private";
-            next if -f $priv && -f "$dir/$zone/$sel.public";
-            unless ($self->dry_run) {
-                make_path("$dir/$zone");
-                $self->_run('openssl', 'genrsa', '-out', $priv, '2048');
-                $self->_run('openssl', 'rsa', '-in', $priv, '-pubout', '-out', "$dir/$zone/$sel.public");
-                my $gid = (getgrnam('opendkim'))[2];
-                chown 0, $gid, $priv if defined $gid && $> == 0;
-                chmod 0640, $priv; chmod 0644, "$dir/$zone/$sel.public";
-            }
-            push @changed, "made a DKIM key for $zone (selector $sel)";
-            $self->{dns_changed} = 1;
+        my $dir = $self->dkim_dir;
+        for my $sel (grep { defined } $self->dkim_selector, $self->dkim_next) {
+            push @changed, map { $self->_make_dkim_key($_, $sel) } $self->domains;
         }
+        push @changed, $self->_retire_dkim_if_due;
         my ($kt, $st, $th) = $self->dkim_tables;
         for my $f ([ 'KeyTable', $kt ], [ 'SigningTable', $st ], [ 'TrustedHosts', $th ]) {
             if ($self->_write_if_changed("$dir/$f->[0]", $f->[1], 0644, 'opendkim')) { push @changed, "wrote $dir/$f->[0]"; $self->{opendkim_changed} = 1 }
@@ -612,6 +624,41 @@ sub prepare ($self) {
         $self->{postfix_changed} = 1;
     }
     return @changed;
+}
+
+sub _make_dkim_key ($self, $zone, $sel) {
+    my $dir  = $self->dkim_dir;
+    my $priv = "$dir/$zone/$sel.private";
+    return () if -f $priv && -f "$dir/$zone/$sel.public";
+    unless ($self->dry_run) {
+        make_path("$dir/$zone");
+        $self->_run('openssl', 'genrsa', '-out', $priv, '2048');
+        $self->_run('openssl', 'rsa', '-in', $priv, '-pubout', '-out', "$dir/$zone/$sel.public");
+        my $gid = (getgrnam('opendkim'))[2];
+        chown 0, $gid, $priv if defined $gid && $> == 0;
+        chmod 0640, $priv; chmod 0644, "$dir/$zone/$sel.public";
+    }
+    $self->{dns_changed} = 1;
+    return ("made a DKIM key for $zone (selector $sel)");
+}
+
+# the key rotating out goes when its dkim_retire_days are up (mail signed with it has long been delivered)
+sub _retire_dkim_if_due ($self) {
+    my $r = $self->dkim_retiring or return ();
+    return () if $self->now - $r->{since} < $self->dkim_retire_days * 86400;
+    return $self->retire_dkim($r->{selector}, 'its ' . $self->dkim_retire_days . ' days are up');
+}
+
+sub retire_dkim ($self, $sel, $why) {
+    die "mail: $sel is the signing key; it cannot be retired\n" if $sel eq $self->dkim_selector;
+    unless ($self->dry_run) {
+        my $dir = $self->dkim_dir;
+        for my $zone ($self->domains) { unlink "$dir/$zone/$sel.private", "$dir/$zone/$sel.public" }
+        $self->config->update_feature('mail', sub ($f) { delete $f->{dkim_retiring} });
+        $self->{fcfg} = $self->config->feature('mail');
+    }
+    $self->{dns_changed} = 1;
+    return ("retired DKIM key $sel ($why): its record leaves DNS");
 }
 
 sub _write_if_changed ($self, $path, $text, $mode, $group) {
@@ -766,6 +813,148 @@ sub status_text ($self) {
 }
 
 # ---- verbs ---------------------------------------------------------------------------
+
+# ---- DKIM rotation ---------------------------------------------------------------------------------
+# A new key under a new selector. The old record must stay published for a while (mail signed with
+# it may still be in transit) and the new one must be visible before it signs. When the dns feature
+# runs here the records are live the moment hearth writes them (a verifier never asked for the new
+# name before, so nothing is cached), so the new key signs at once; with DNS elsewhere, rotate makes
+# the key and prints the records, activate switches once they are visible. The retiring key goes
+# dkim_retire_days later, from the next apply.
+
+sub next_selector ($cur) { return $cur =~ /^(.*?)(\d+)$/ ? $1 . ($2 + 1) : "${cur}2" }
+sub dns_local ($self) {
+    return ($self->{dns} ? 1 : 0) if exists $self->{dns};
+    my $cli = $self->cli or return 0;
+    return (eval { $cli->config->is_enabled('dns') && $cli->features->exists('dns') }) ? 1 : 0;
+}
+sub dns_module ($self) { return $self->{dns} if exists $self->{dns}; return $self->dns_local ? eval { $self->cli->module('dns') } : undef }
+sub resolv_conf ($self) { return $self->{resolv_conf} // $ENV{HEARTH_RESOLV_CONF} // '/etc/resolv.conf' }
+sub resolver ($self) {
+    return $self->{resolver} if exists $self->{resolver};
+    my ($ns) = (eval { slurp($self->resolv_conf) } // '') =~ /^\s*nameserver\s+(\S+)/m;
+    return $ns;
+}
+# 1: the resolver answers the selector's record with this key; 0: not (yet); undef: could not ask
+sub dkim_visible ($self, $zone, $sel) {
+    my $p = $self->dkim_public_key($zone, $sel) or return undef;
+    my $server = $self->resolver or return undef;
+    my $name = "$sel._domainkey.$zone";
+    my $r = eval { $self->{dns_probe} ? $self->{dns_probe}->($server, $name, 'TXT') : do { require Hearth::DNS::Probe; Hearth::DNS::Probe::query($server, $name, 'TXT') } } or return undef;
+    for my $a (@{ $r->{answers} // [] }) {
+        next unless ($a->{type} // '') eq 'TXT';
+        my $txt = join '', ($a->{data} // '') =~ /"([^"]*)"/g;
+        return 1 if index($txt, "p=$p") >= 0;
+    }
+    return 0;
+}
+sub _date ($t) { my @l = localtime $t; return sprintf '%04d-%02d-%02d', $l[5] + 1900, $l[4] + 1, $l[3] }
+sub _switch_dkim ($self, $new) {
+    my $cur = $self->dkim_selector;
+    my $now = $self->now;
+    $self->config->update_feature('mail', sub ($f) { $f->{dkim_selector} = $new; $f->{dkim_retiring} = { selector => $cur, since => $now }; delete $f->{dkim_next} });
+    $self->{fcfg} = $self->config->feature('mail');
+    $self->{dns_changed} = 1;
+    return $cur;
+}
+sub _publish_dns ($self) {
+    my $dns = $self->dns_module or return ();
+    my @c = eval { $dns->reconcile };
+    return $@ ? ('dns: ' . errmsg($@)) : map { "dns: $_" } @c;
+}
+sub _dkim_record_lines ($self, $sel) {
+    return map { my $p = $self->dkim_public_key($_, $sel); "  $sel._domainkey.$_  TXT  " . ($p ? _txt_chunks("v=DKIM1; k=rsa; p=$p") : '(no key yet)') } $self->domains;
+}
+
+sub cmd_dkim ($self, @args) {
+    my $sub = (@args && $args[0] =~ /^(rotate|activate|retire)$/) ? shift @args : 'status';
+    die "mail: DKIM signing is off (features.mail.dkim)\n" if $sub ne 'status' && !$self->dkim;
+    return $self->dkim_rotate(@args)   if $sub eq 'rotate';
+    return $self->dkim_activate(@args) if $sub eq 'activate';
+    return $self->dkim_retire(@args)   if $sub eq 'retire';
+    $self->getopts(\@args);
+    die "usage: hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire]\n" if @args;
+    unless ($self->dkim) { $self->say('mail: DKIM signing is off (features.mail.dkim)'); return 0 }
+    my ($cur, $next, $ret, $local) = ($self->dkim_selector, $self->dkim_next, $self->dkim_retiring, $self->dns_local);
+    $self->say("mail: DKIM signs with selector $cur" . ($local ? ' (the dns feature here publishes the records)' : ' (the records live at your DNS provider)'));
+    for my $zone ($self->domains) {
+        for my $sel ($self->dkim_selectors) {
+            my $what = $sel eq $cur ? 'signing' : (defined $next && $sel eq $next) ? 'next, not signing yet' : 'retiring';
+            my $priv = $self->dkim_dir . "/$zone/$sel.private";
+            my $key  = -f $priv ? sprintf('key %d d old', int(($self->now - (stat $priv)[9]) / 86400)) : 'no key';
+            my $vis  = $self->dkim_visible($zone, $sel);
+            $self->say(sprintf('  %-40s %-22s %s%s', "$sel._domainkey.$zone", $what, $key, defined $vis ? ($vis ? ', visible in DNS' : ', NOT visible in DNS') : ''));
+        }
+    }
+    $self->say("  $ret->{selector} retires on " . _date($ret->{since} + $self->dkim_retire_days * 86400) . ' (hearth mail dkim retire drops it sooner)') if $ret;
+    if (defined $next) {
+        $self->say($local ? "  next: sudo hearth mail dkim activate" : ('  publish, if not yet:', $self->_dkim_record_lines($next), '  then: sudo hearth mail dkim activate'));
+    }
+    return 0;
+}
+
+sub dkim_rotate ($self, @args) {
+    my $o = $self->getopts(\@args, 'selector=s');
+    die "usage: hearth mail dkim rotate [--selector NAME]\n" if @args;
+    my $cur = $self->dkim_selector;
+    die "mail: a new DKIM key (" . $self->dkim_next . ") is already waiting: hearth mail dkim activate\n" if defined $self->dkim_next;
+    my $new = lc($o->{selector} // next_selector($cur));
+    die "usage: hearth mail dkim rotate: the selector '$new' must be letters, digits and dashes\n" unless $new =~ /^[a-z0-9][a-z0-9-]*$/;
+    die "mail: $new is the selector signing now; pick another name\n" if $new eq $cur;
+    die "mail: $new is the key being retired; pick another name\n" if $self->dkim_retiring && $self->dkim_retiring->{selector} eq $new;
+    my $local = $self->dns_local;
+    if ($self->dry_run) {
+        $self->say("mail: would make DKIM key $new for " . join(', ', $self->domains) . ($local ? ", sign with it now and retire $cur in " . $self->dkim_retire_days . ' days' : ' and wait for its records to be published'));
+        return 0;
+    }
+    my @changed = map { $self->_make_dkim_key($_, $new) } $self->domains;
+    if ($local) {
+        $self->_switch_dkim($new);
+        push @changed, $self->rerender, $self->_publish_dns;
+        $self->say("mail: signing with DKIM key $new now (" . join(', ', $self->domains) . ')',
+                   "  $cur stays published until " . _date($self->now + $self->dkim_retire_days * 86400) . ' for mail still in transit, then goes (hearth mail dkim retire drops it sooner)');
+    }
+    else {
+        $self->config->update_feature('mail', sub ($f) { $f->{dkim_next} = $new });
+        $self->{fcfg} = $self->config->feature('mail');
+        push @changed, $self->rerender;
+        $self->say("mail: DKIM key $new made; it is not signing yet. Publish at your DNS provider:", $self->_dkim_record_lines($new), '  then: sudo hearth mail dkim activate');
+    }
+    $self->say_err("  $_") for @changed;
+    return 0;
+}
+
+sub dkim_activate ($self, @args) {
+    my $o = $self->getopts(\@args, 'force');
+    die "usage: hearth mail dkim activate [--force]\n" if @args;
+    my $new = $self->dkim_next // die "mail: no new DKIM key is waiting (hearth mail dkim rotate makes one)\n";
+    unless ($o->{force}) {
+        for my $zone ($self->domains) {
+            my $v = $self->dkim_visible($zone, $new);
+            next if $v;
+            die "mail: $new._domainkey.$zone is not visible in DNS yet" . (defined $v ? '' : ' (could not ask the resolver)') . " -- publish it (hearth mail dkim shows the record), give it time, or --force\n";
+        }
+    }
+    if ($self->dry_run) { $self->say("mail: would sign with DKIM key $new and retire " . $self->dkim_selector . ' in ' . $self->dkim_retire_days . ' days'); return 0 }
+    my $cur = $self->_switch_dkim($new);
+    my @changed = ($self->rerender, $self->_publish_dns);
+    $self->say("mail: signing with DKIM key $new now (" . join(', ', $self->domains) . ')',
+               "  keep $cur._domainkey published until " . _date($self->now + $self->dkim_retire_days * 86400) . ' for mail still in transit; hearth drops the key then (hearth mail dkim says so)'
+               . ($self->dns_local ? '' : ', remove the record at your provider after that'));
+    $self->say_err("  $_") for @changed;
+    return 0;
+}
+
+sub dkim_retire ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth mail dkim retire\n" if @args;
+    my $r = $self->dkim_retiring // die "mail: no DKIM key is retiring\n";
+    if ($self->dry_run) { $self->say("mail: would drop DKIM key $r->{selector} now"); return 0 }
+    my @changed = ($self->retire_dkim($r->{selector}, 'retired by hand'), $self->rerender, $self->_publish_dns);
+    $self->say("mail: DKIM key $r->{selector} dropped" . ($self->dns_local ? '; its record left DNS' : "; remove $r->{selector}._domainkey at your DNS provider"));
+    $self->say_err("  $_") for @changed;
+    return 0;
+}
 
 sub cmd_status ($self, @args) {
     $self->getopts(\@args);

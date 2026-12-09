@@ -298,6 +298,7 @@ identity.
 
   hearth mail status
   hearth mail test <email>
+  hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire]
   hearth mail queue
 
 Full reference: F</usr/share/doc/hearthd/mail.md>.

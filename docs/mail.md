@@ -14,7 +14,8 @@ features:
     mailbox_root: /var/mail/vhosts
     submission: true               # port 587: TLS required, then AUTH with the account password
     dkim: true                     # sign outgoing mail (opendkim); a key per domain, selector below
-    dkim_selector: hearth1
+    dkim_selector: hearth1         # the key that signs; `hearth mail dkim rotate` moves it on
+    dkim_retire_days: 7            # how long the old key stays published after a rotation
     dmarc_policy: none             # the published DMARC policy: none | quarantine | reject
 ```
 
@@ -35,6 +36,15 @@ What runs:
   2048-bit key per mail domain (`/etc/hearth/dkim/<domain>/<selector>.private`, made on enable). Hearth owns
   `/etc/opendkim.conf` and the Key/Signing/TrustedHosts tables; the milter listens on 127.0.0.1:8891 (Postfix
   runs chrooted, so no socket). `milter_default_action = accept`: a stopped milter never blocks mail.
+  **Rotation** (`hearth mail dkim rotate`): a new key under the next selector (`hearth1` -> `hearth2`, or
+  `--selector`). With the dns feature on this node the new record is live the moment it is written (no
+  verifier ever asked for that name, so nothing is cached) and the new key signs at once; the old one stays
+  published for `dkim_retire_days` for mail still in transit, then hearth drops it on the next apply. With
+  DNS elsewhere, `rotate` makes the key and prints the records to publish, `hearth mail dkim activate`
+  switches once they are visible from this node's resolver (`--force` to skip the look), and `hearth mail
+  dkim` keeps showing the retiring record until it is time to remove it there. `hearth mail dkim` shows every
+  selector per domain (signing / next / retiring, key age, visible in DNS or not); `retire` drops the old key
+  early. Several mail nodes for one domain must share the keys (`/etc/hearth/dkim`): copy them.
 - **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
   (`v=spf1 mx -all`), the DKIM public key at `<selector>._domainkey` and a DMARC record (`p=` from
   `dmarc_policy`, reports to `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the
@@ -52,11 +62,15 @@ so only accounts can sign in. `doveconf -n` must accept the result before Doveco
 sudo hearth mail status          are smtp/submission/imap/imaps answering, mailboxes, queue, tls
 sudo hearth mail test <email>    send a message to an account here and watch it land in the mailbox
 sudo hearth mail queue           postqueue -p
+sudo hearth mail dkim            the keys: which selector signs, what is published and visible, a rotation under way
+sudo hearth mail dkim rotate [--selector NAME]   a new key (signs at once with the dns feature here)
+sudo hearth mail dkim activate [--force]         sign with the new key once its record is visible
+sudo hearth mail dkim retire                     drop the old key now
 ```
 
 ## Not yet
 
-Quotas, spam filtering, the real certificate, DKIM key rotation. Aliases: `hearth account alias add sales@example.com ann@example.com`
+Aliases: `hearth account alias add sales@example.com ann@example.com`
 (delivers to the account) or `--forward-to someone@elsewhere.example`; Postfix looks them up in
 `identity.aliases`. The
 fleet's current mail stack has all of these; they come to Hearth one at a time.
