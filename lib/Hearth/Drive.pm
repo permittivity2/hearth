@@ -69,6 +69,7 @@ sub verbs ($self) {
         { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1 },
         { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
+        { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s folder: paths and mtimes kept, owner and modes made the daemon\'s; what is there already is left alone', code => 'cmd_import', root => 1 },
     );
 }
 
@@ -347,6 +348,78 @@ sub cmd_purge ($self, @args) {
     $self->say(sprintf('%s %d item%s (%.1f MB) from the trash of %d account%s (older than %d day%s), and %d expired link%s', $self->dry_run ? 'would drop' : 'dropped',
                        $items, $items == 1 ? '' : 's', $bytes / 1048576, $folders, $folders == 1 ? '' : 's', $days, $days == 1 ? '' : 's', $links, $links == 1 ? '' : 's'));
     return 0;
+}
+
+# ---- import: a directory tree from another system into the account's folder -------------------
+# Relative paths and mtimes are kept; owner and modes become what the daemon would have made
+# (hearth-drive:www-data, folders 2770, files 0660), so both doors read and write what came over.
+# A symlink is neither followed nor copied (it may lead anywhere), a name starting with .Trash is
+# the page's and is skipped, and a file that is there already stays unless --replace -- so an
+# import can be run again after a partial one. Then the account's usage total is counted afresh.
+sub cmd_import ($self, @args) {
+    my $o = $self->getopts(\@args, 'into=s', 'replace');
+    my ($email, $src) = @args;
+    die "usage: hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "$src is not a directory\n" unless -d $src && !-l $src;
+    my @into = grep { length } split m{/+}, $o->{into} // '';
+    die "usage: hearth drive import: --into must name a folder inside the account's folder (no '..', no dot names)\n" if grep { !Hearth::Drive::Trash::ok_name($_) } @into;
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    die "$email is deleted; only an active or disabled account takes files\n" if $a->{status} eq 'deleted';
+    my $dry = $self->dry_run;
+    my ($uid, $gid) = ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]);
+    my $mkdir = sub ($dir) {           # a folder as the daemon makes one: setgid, group-writable, the daemon's
+        return 0 if -d $dir;
+        return 1 if $dry;
+        mkdir $dir, 0770 or die "cannot create $dir: $!\n";
+        chown $uid, $gid, $dir if defined $uid && defined $gid;
+        chmod 02770, $dir;
+        return 1;
+    };
+    my $dest = $self->folder($a->{account_id});
+    my %n = (files => 0, bytes => 0, dirs => 0, existed => 0, skipped => 0);
+    $n{dirs} += $mkdir->($dest);
+    for (@into) { $dest .= "/$_"; $n{dirs} += $mkdir->($dest) }
+    $src =~ s{/+$}{};
+    require File::Find;
+    require File::Copy;
+    my $skip = sub ($rel, $why) { $n{skipped}++; $self->say("skipped $rel ($why)") };
+    File::Find::find({ no_chdir => 1, preprocess => sub { sort @_ }, wanted => sub {
+        my $p = $File::Find::name;
+        return if $p eq $src;
+        my $rel = substr($p, length($src) + 1);
+        my $name = $rel =~ s{.*/}{}r;
+        if ($name =~ /^\.Trash/) { $File::Find::prune = 1; return $skip->($rel, "the page's trash") }
+        if (-l $p) { return $skip->($rel, 'a symlink: not followed') }
+        my @st = stat $p or return $skip->($rel, "cannot read: $!");
+        my $to = "$dest/$rel";
+        if (-d _) { $n{dirs} += $mkdir->($to); return }
+        return $skip->($rel, 'not a file') unless -f _;
+        if (-e $to && !$o->{replace}) { $n{existed}++; $self->say("left alone $rel (there already; --replace overwrites)"); return }
+        unless ($dry) {
+            my $tmp = "$dest/" . ($rel =~ s{[^/]+$}{}r) . ".hearth-import.$$";
+            my $ok = eval {
+                File::Copy::copy($p, $tmp) or die "$!\n";
+                chmod 0660, $tmp;
+                chown $uid, $gid, $tmp if defined $uid && defined $gid;
+                utime $st[8], $st[9], $tmp;                      # the file's own dates, not today's
+                rename $tmp, $to or die "rename: $!\n";
+                1;
+            };
+            unless ($ok) { my $e = errmsg($@); unlink $tmp; return $skip->($rel, "copy failed: $e") }
+        }
+        $n{files}++; $n{bytes} += $st[7];
+        $self->say(($dry ? 'would copy ' : 'copied ') . $rel) if $self->opt('verbose');
+    } }, $src);
+    my $where = $email . "'s folder" . (@into ? ' (' . join('/', @into) . ')' : '');
+    $self->say(sprintf('%s %d file%s (%.1f MB) and %d folder%s from %s into %s%s%s', $dry ? 'would copy' : 'copied', $n{files}, $n{files} == 1 ? '' : 's', $n{bytes} / 1048576, $n{dirs}, $n{dirs} == 1 ? '' : 's', $src, $where,
+                       $n{existed} ? ", $n{existed} left alone" : '', $n{skipped} ? ", $n{skipped} skipped" : ''));
+    unless ($dry) {
+        my $u = $self->usage($a->{account_id}, force => 1);
+        my $limit = (eval { $self->store->quota_for($a->{account_id}) }) // $self->quota_mb;
+        $self->say(sprintf('%s: now using %.1f MB%s in %d file%s%s', $email, $u->{bytes} / 1048576, $limit ? ' of ' . size_text($limit) : '', $u->{files}, $u->{files} == 1 ? '' : 's',
+                           $limit && $u->{bytes} > $limit * 1048576 ? ' -- OVER THE QUOTA: uploads are refused until room is made or the quota raised' : ''));
+    }
+    return $n{skipped} ? 1 : 0;
 }
 
 # hearth account deprovision: the account's folder (the quota, links and usage rows go by cascade)
