@@ -175,6 +175,44 @@ jobs:
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt mailbox@example.com -T /tmp/gtube.eml; then echo "GTUBE was accepted"; exit 1; fi
           sudo hearth mail test mailbox@example.com
           hearth status
+          # the apps: notes, calendar (radicale), drive (nginx webdav) and search, all behind the login; ann's jar is still good
+          sudo hearth enable notes calendar drive search
+          hearth status | grep -E "^(notes|calendar|drive|search) " | grep -c "enabled" | grep 4 >/dev/null
+          sudo hearth notes status; sudo hearth calendar status; sudo hearth drive status; sudo hearth search status
+          sudo hearth account check-schema | grep "notes.notes (CASCADE)" >/dev/null
+          curl -fsS -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" http://127.0.0.1/ | grep 302 >/dev/null                      # a stranger is sent to sign in
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "No notes yet" >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" -H "Origin: http://notes.example.com" --data "title=Groceries&body=milk+and+zucchini" http://127.0.0.1/new | grep 302 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "Groceries" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=zucchini" | grep '"title":"Groceries"' >/dev/null
+          sudo hearth notes accounts | grep "ann@example.test" >/dev/null
+          # drive: the page and the WebDAV door on one folder, the quota for both
+          echo "hello from the page" > /tmp/page.txt
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -F dir= -F file=@/tmp/page.txt http://127.0.0.1/upload | grep 302 >/dev/null
+          curl -fsS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep 401 >/dev/null                 # no password, no folder
+          curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/page.txt -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Docs | grep "dav.txt" >/dev/null
+          sudo hearth drive quota ann@example.test 1M | grep "limit 1 MB (set for this account)" >/dev/null
+          head -c 2000000 /dev/zero > /tmp/two.bin
+          curl -sS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 507 >/dev/null
+          sudo hearth drive quota ann@example.test default >/dev/null
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 201 >/dev/null
+          sudo hearth drive accounts | grep "ann@example.test" >/dev/null
+          # calendar: radicale behind the login's basic auth, an event made over caldav
+          curl -fsS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: calendar.example.com" http://127.0.0.1/ | grep 401 >/dev/null
+          curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 0" -H "Host: calendar.example.com" http://127.0.0.1/ | grep "ann%40example.test" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -X MKCALENDAR -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/home/ | grep 201 >/dev/null
+          printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:ci\r\nBEGIN:VEVENT\r\nUID:ci-1\r\nDTSTAMP:20261209T070000Z\r\nDTSTART:20261210T150000Z\r\nDTEND:20261210T160000Z\r\nSUMMARY:Dentist appointment\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' > /tmp/ev.ics
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/ev.ics -H "Content-Type: text/calendar" -H "Host: calendar.example.com" http://127.0.0.1/ann@example.test/home/ci-1.ics | grep 201 >/dev/null
+          sudo hearth calendar accounts | grep "ann@example.test" >/dev/null
+          # search: the note, the file and the event found from one box, as ann
+          curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/?q=zucchini" | grep "Groceries" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/api/search?q=dav" | grep '"title":"dav.txt"' >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/api/search?q=dentist" | grep '"title":"Dentist appointment"' >/dev/null
+          sudo hearth search probe ann@example.test dentist | grep -E "^calendar\s+1" >/dev/null
+          sudo hearth account deprovision ann@example.test --dry-run | grep -E "drive: files|calendar: calendars" >/dev/null
+          hearth status
           # firewall off: the table goes, the kept file comes back
           sudo hearth disable firewall | grep "deleted table inet hearth" >/dev/null
           if sudo nft list table inet hearth 2>/dev/null; then echo "table inet hearth still there"; exit 1; fi
