@@ -369,7 +369,9 @@ driven by hearth: installed, configured in role mode (block, watch, report,
 off) from the suite's config and the enabled features, a login and schema on
 the suite database so every node shares one list, its daemon gated like any
 other feature. The firewall feature's networks, the fleet and the database
-host are never banned.
+host are never banned. On the block role the country / network-owner data
+timer (B<bad_ips-geo.timer>) is gated with the daemon; exemptions ("never ban
+this, whoever reports it, until ...") are managed with B<exempt>.
 
   hearth badips status [--json]
   hearth badips test
@@ -377,6 +379,9 @@ host are never banned.
   hearth badips ban <address> [...]
   hearth badips unban <address> [--hours N] [--reason TEXT]
   hearth badips why <address>
+  hearth badips exempt [--json]
+  hearth badips exempt add <address|network> [--hours N|--days N] [--reason TEXT]
+  hearth badips exempt remove <address|network>
 
 Full reference: F</usr/share/doc/hearthd/badips.md>.
 

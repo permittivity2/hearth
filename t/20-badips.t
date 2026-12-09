@@ -14,7 +14,8 @@ use Hearth::BadIPs;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
-mkdir "$d/$_" for qw(config.d features secrets badips.d share);
+mkdir "$d/$_" for qw(config.d features secrets badips.d share geo);
+spew_atomic("$d/geo/UPDATED", "2026-12-05 04:31:07\nIP geolocation by DB-IP (https://db-ip.com), CC BY 4.0\n");
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(badips firewall web db);
 spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n");
@@ -22,10 +23,10 @@ spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.50.0.5\n  port: 5
 spew_atomic("$d/share/schema.sql", "CREATE TABLE IF NOT EXISTS jailed_ips (id bigserial PRIMARY KEY);\n");
 spew_atomic("$d/bad_ips", "#!/bin/sh\nexit 0\n", 0755);
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
-$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
+$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_BADIPS_GEO_DIR} = "$d/geo";
 
 my (@cmds, %st);
-%st = (test_rc => 0, test_out => "role: block\ndatabase: hearth on 10.50.0.5:5432 as badips, schema badips\n  reachable; 0 rows\n", active => 0, table => 0);
+%st = (test_rc => 0, test_out => "role: block\ndatabase: hearth on 10.50.0.5:5432 as badips, schema badips\n  reachable; 0 rows\n", active => 0, table => 0, geo_active => 0);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, [@cmd];
@@ -33,6 +34,7 @@ my $runner = sub (@cmd) {
     if ($line =~ /bad_ips --test-config$/)             { return ($st{test_rc}, $st{test_out}, $st{test_rc} ? "rule x: broken\n" : '') }
     if ($line =~ /bad_ips (list|ban|unban|why)\b(.*)$/) { return (0, "$1:$2\n", '') }
     if ($line eq 'systemctl --no-ask-password is-active -- bad_ips.service') { return ($st{active} ? 0 : 3, '', '') }
+    if ($line eq 'systemctl --no-ask-password is-active -- bad_ips-geo.timer') { return ($st{geo_active} ? 0 : 3, '', '') }
     if ($line eq 'nft list table inet badips')          { return ($st{table} ? 0 : 1, '', '') }
     return (0, '', '');
 };
@@ -178,7 +180,7 @@ is bi(is_root => 0)->status_text, 'block', 'unprivileged: the role, no list (the
 # ---- verbs
 my ($rc, $out, $x) = run_verb(bi(counts => sub { [ 2, 1 ] }), 'status');
 is $rc, 0, 'status ok';
-like $out, qr/^badips: role block\n  daemon:      running\n  config:      accepted by bad_ips --test-config\n  table:       inet badips loaded\n  shared list: 2 active bans, 1 reported from here\n  never block: 127\.0\.0\.0\/8, .*\n  never \(v6\):  ::1\/128, .*\n$/, 'status text' or diag $out;
+like $out, qr/^badips: role block\n  daemon:      running\n  config:      accepted by bad_ips --test-config\n  table:       inet badips loaded\n  shared list: 2 active bans, 1 reported from here\n  country data: fetched 2026-12-05 04:31:07 \(DB-IP Lite, CC BY 4\.0\)\n  never block: 127\.0\.0\.0\/8, .*\n  never \(v6\):  ::1\/128, .*\n$/, 'status text' or diag $out;
 ($rc, $out) = run_verb(bi(counts => sub { [ 2, 1 ] }), 'status', '--json'); like $out, qr/"from_here" : 1/, 'json'; like $out, qr/"role" : "block"/, 'json role';
 ($rc, $out) = run_verb(bi(), 'test'); is $out, "role: block\n", 'test prints --test-config'; is $rc, 0, 'ok';
 @cmds = (); ($rc, $out) = run_verb(bi(), 'list', '--all'); is $out, "list: --all\n", 'list passes through';
@@ -200,6 +202,79 @@ like $out, qr/^badips: role block\n  daemon:      running\n  config:      accept
     like $data[1]{what}, qr/shared ban list .* every node that runs badips uses them/, 'the list is explained as shared';
     is_deeply [ bi()->forget ], [], 'idempotent';
     unlink "$d/badips.d/50-mine.conf";
+}
+
+# ---- the geo timer: gated with the daemon on the block role only; country data in check and status
+is_deeply [ bi()->units ], ['bad_ips-geo.timer'], 'block: the geo timer is one of the feature\'s units';
+is_deeply [ bi(fcfg => { role => $_ })->units ], [], "$_: not a unit of ours" for qw(watch report off);
+{
+    $st{geo_active} = 1; @cmds = ();
+    my $rep = bi(fcfg => { role => 'report' });
+    like "@{[ $rep->reconcile ]}", qr/stopped bad_ips-geo\.timer \(only the block role looks addresses up\)/, 'another role stops a running geo timer';
+    ok((grep { "@$_" eq 'systemctl --no-ask-password disable --now -- bad_ips-geo.timer' } @cmds), 'disable --now');
+    @cmds = (); $st{active} = 1;
+    is_deeply [ bi()->reconcile ], [], 'block: left to the unit gating'; ok !(grep { /bad_ips-geo/ } map { "@$_" } @cmds), 'not touched';
+    $st{geo_active} = 0;
+    is_deeply [ bi(fcfg => { role => 'report' })->reconcile ], [], 'not running: nothing to say';
+    { my $dry = bi(fcfg => { role => 'report' }); $st{geo_active} = 1; $dry->{cli}{opt}{'dry-run'} = 1; @cmds = (); like "@{[ $dry->reconcile ]}", qr/stopped bad_ips-geo/, 'dry run says'; ok !(grep { /disable/ } map { "@$_" } @cmds), 'and does nothing'; $st{geo_active} = 0 }
+    is_deeply bi()->geo_state, { updated => '2026-12-05 04:31:07' }, 'the data\'s date from UPDATED';
+    my $g2 = bi(geo_dir => "$d/nogeo");
+    ok !defined $g2->geo_state, 'no UPDATED: no data';
+    $st{table} = 1;
+    like join("\n", @{ $g2->check->{notes} }), qr/no country data yet \(bad_ips-geo\.timer fetches it; bans carry no country until then\)/, 'check notes the missing data';
+    is_deeply bi(fcfg => { role => 'report' }, geo_dir => "$d/nogeo", counts => sub { [ 0, 0 ] })->check->{notes}, [], 'report: no country data expected';
+    my ($rc, $out) = run_verb(bi(geo_dir => "$d/nogeo", counts => sub { [ 0, 0 ] }), 'status');
+    like $out, qr/^  country data: not fetched yet \(bad_ips-geo\.timer\)$/m, 'status says so';
+    ($rc, $out) = run_verb(bi(fcfg => { role => 'report' }, counts => sub { [ 0, 0 ] }), 'status');
+    unlike $out, qr/country data/, 'report: no country line';
+}
+
+# ---- exemptions: list, add, remove against a fake handle (the SQL and the binds are what matter)
+{
+    package FakeDBI;
+    sub new { bless { rows => [], sql => [], n => 1 }, shift }
+    sub selectall_arrayref ($self, $sql, $attr, @b) { push @{ $self->{sql} }, [ $sql, @b ]; return [ map { { %$_ } } @{ $self->{rows} } ] }
+    sub do ($self, $sql, $attr, @b) { push @{ $self->{sql} }, [ $sql, @b ]; return $self->{n} == 0 ? '0E0' : $self->{n} }
+}
+{
+    my $NOW = 1_796_600_000;
+    my $dbh = FakeDBI->new;
+    my $ex = sub (%o) { bi(connect => sub { $dbh }, now => sub { $NOW }, %o) };
+    my ($rc, $out, $x) = run_verb($ex->(), 'exempt');
+    is $rc, 0, 'list ok' or diag $x; is $out, "no exemptions running\n", 'none';
+    like $dbh->{sql}[-1][0], qr/^SELECT ip::text AS ip, until_at, reason, created_by, created_at FROM badips\.exemptions WHERE until_at > \? ORDER BY until_at, ip$/, 'the query'; is $dbh->{sql}[-1][1], $NOW, 'now bound';
+    $dbh->{rows} = [ { ip => '203.0.113.9', until_at => $NOW + 7200, reason => 'moving house', created_by => 'ann', created_at => $NOW - 60 },
+                     { ip => '2001:db8::/32', until_at => $NOW + 3 * 86400, reason => undef, created_by => undef, created_at => $NOW } ];
+    ($rc, $out) = run_verb($ex->(), 'exempt');
+    like $out, qr/^ADDRESS\s+UNTIL\s+LEFT\s+BY\s+REASON\n203\.0\.113\.9\s+\d{4}-\d\d-\d\d \d\d:\d\d\s+2 h\s+ann\s+moving house\n2001:db8::\/32\s+\d{4}-\d\d-\d\d \d\d:\d\d\s+3 d\s+\?\s*\n2 exemptions running\n$/, 'the table' or diag $out;
+    ($rc, $out) = run_verb($ex->(), 'exempt', '--json');
+    like $out, qr/"address" : "203\.0\.113\.9"/, 'json'; like $out, qr/"until" : @{[ $NOW + 7200 ]}/, 'json until as a number';
+    # add
+    @{ $dbh->{sql} } = ();
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'add', '203.0.113.0/24', '--days', '2', '--reason', 'our office');
+    is $rc, 0, 'add ok' or diag $x;
+    like $out, qr/^203\.0\.113\.0\/24: exempt until \d{4}-\d\d-\d\d \d\d:\d\d -- every node stops banning it within a minute; a ban already in force: hearth badips unban <address>$/, 'add says' or diag $out;
+    is_deeply [ @{ $dbh->{sql}[-1] }[0 .. 3, 5] ], [ 'INSERT INTO badips.exemptions (ip, until_at, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?)', '203.0.113.0/24', $NOW + 2 * 86400, 'our office', $NOW ], 'the insert: network, until, reason, now';
+    ok length $dbh->{sql}[-1][4], 'created_by recorded (who ran it)';
+    ($rc, $out) = run_verb($ex->(), 'exempt', 'add', '203.0.113.9');
+    is $dbh->{sql}[-1][2], $NOW + 86400, '24 h by default'; is $dbh->{sql}[-1][3], 'hearth badips exempt', 'default reason'; like $out, qr/hearth badips unban 203\.0\.113\.9$/, 'a single address: unban names it';
+    ($rc, $out) = run_verb($ex->(), 'exempt', 'add', '203.0.113.9', '--hours', '6'); is $dbh->{sql}[-1][2], $NOW + 6 * 3600, '--hours';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'add', 'nope'); like $x, qr/^usage: hearth badips exempt add: 'nope' is not an address or a network/, 'bad address';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'add', '203.0.113.9', '--hours', '1', '--days', '1'); like $x, qr/not both/, 'hours and days together refused';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'add', '203.0.113.9', '--hours', '0'); like $x, qr/at least 1/, 'zero refused';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'add'); like $x, qr/^usage: hearth badips exempt/, 'add needs an address';
+    { my $n = @{ $dbh->{sql} }; my $dry = $ex->(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($dry, 'exempt', 'add', '203.0.113.9'); like $out, qr/^badips: would exempt 203\.0\.113\.9 until /, 'dry run says'; is scalar @{ $dbh->{sql} }, $n, 'and writes nothing' }
+    # remove
+    $dbh->{n} = 2;
+    ($rc, $out) = run_verb($ex->(), 'exempt', 'remove', '203.0.113.9');
+    is $out, "203.0.113.9: ended 2 exemptions (kept for `why`; the nodes ban it again if it misbehaves)\n", 'remove says';
+    is_deeply $dbh->{sql}[-1], [ 'UPDATE badips.exemptions SET until_at = ? WHERE ip = ? AND until_at > ?', $NOW, '203.0.113.9', $NOW ], 'ended, not deleted (what bad_ips ban does too)';
+    $dbh->{n} = 0;
+    ($rc, $out) = run_verb($ex->(), 'exempt', 'remove', '203.0.113.9'); is $out, "203.0.113.9: no exemption was running\n", 'nothing to end';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'remove'); like $x, qr/^usage: hearth badips exempt/, 'remove needs an address';
+    ($rc, $out, $x) = run_verb($ex->(), 'exempt', 'frob'); like $x, qr/^usage: hearth badips exempt/, 'an unknown word is a usage error';
+    # the list is unreachable
+    ($rc, $out, $x) = run_verb(bi(connect => sub { die "connection refused\n" }), 'exempt'); like $x, qr/^badips: cannot reach the shared list: connection refused/, 'unreachable: a plain error';
 }
 
 done_testing;

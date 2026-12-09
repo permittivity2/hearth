@@ -1,3 +1,27 @@
+hearthd (0.31.0) unstable; urgency=medium
+
+  [badips]
+  * bad_ips-geo.timer (the monthly DB-IP Lite fetch the block role uses to
+    show a ban's country and network owner) is gated with the daemon on the
+    block role: one of the feature's units there (tied, started, masked by
+    disable), stopped on any other role. Until then it stayed disabled on a
+    hearth node (hearth masks the units before the package's postinst runs,
+    so its `enable --now` never took), and bans carried no country.
+  * `hearth badips status` says when the country data was fetched; doctor
+    notes when it has not been yet (bans carry no country until then).
+  * `hearth badips exempt [--json]`, `exempt add <address|network> [--hours
+    N|--days N] [--reason TEXT]`, `exempt remove <address|network>`: the
+    exemptions in the shared list on their own (bad_ips unban writes one
+    when it lifts a ban; a network can now be exempted before anything
+    happens to it). remove ends them (kept for `why`), as bad_ips ban does.
+  * The unprivileged `hearth status` line was already just the role (checked
+    on a node): nothing to change.
+
+  [docs]
+  * docs/badips.md: the geo timer, exemptions, forget; hearth(8).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 20:09:46 -0600
+
 hearthd (0.30.1) unstable; urgency=medium
 
   [cli]

@@ -2,7 +2,8 @@ package Hearth::BadIPs;
 use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path);
-use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool read_secret write_secret);
+use POSIX qw(strftime);
+use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool read_secret write_secret table);
 
 # Feature module `badips`: bad-ips -- the distributed ban list (attacks detected
 # in the logs, the addresses dropped with nftables and shared between nodes
@@ -54,8 +55,11 @@ sub password_file { return secrets_dir() . '/badips.password' }
 sub runner      ($self) { return $self->{runner} // \&run_cmd }
 sub is_root     ($self) { return $self->{is_root} // ($> == 0) }
 sub unit        { return 'bad_ips.service' }
+sub geo_unit    { return 'bad_ips-geo.timer' }
+sub geo_dir     ($self) { return $self->{geo_dir} // $ENV{HEARTH_BADIPS_GEO_DIR} // '/var/lib/bad_ips/geo' }
+sub now         ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_dir conf_main bin schema_file db is_root counts hostname) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_dir conf_main bin schema_file db is_root counts hostname geo_dir connect now) }
 
 sub verbs ($self) {
     return (
@@ -65,7 +69,22 @@ sub verbs ($self) {
         { name => 'ban',    args => '<address> [...]', summary => 'ban an address fleet-wide (bad_ips ban)', code => 'cmd_ban', root => 1 },
         { name => 'unban',  args => '<address> [--hours N] [--reason TEXT]', summary => 'lift a ban fleet-wide and exempt the address for a while (bad_ips unban)', code => 'cmd_unban', root => 1 },
         { name => 'why',    args => '<address>', summary => 'why an address is banned (bad_ips why)', code => 'cmd_why', root => 1 },
+        { name => 'exempt', args => '[--json]', summary => 'the exemptions still running: addresses and networks no node bans, whoever reports them', code => 'cmd_exempt', root => 1 },
+        { name => 'exempt', args => 'add <address|network> [--hours N|--days N] [--reason TEXT]', summary => 'exempt an address or a whole network for a while (24 h unless said); a ban already in force: unban', code => 'cmd_exempt', root => 1 },
+        { name => 'exempt', args => 'remove <address|network>', summary => 'end its exemptions now', code => 'cmd_exempt', root => 1 },
     );
+}
+
+# the block role looks every banned address up (country, network owner) in DB-IP Lite data that
+# bad_ips-geo.timer fetches monthly: the timer is gated with the daemon on that role only
+sub units ($self) { return $self->role eq 'block' ? (geo_unit()) : () }
+
+# when the data was last fetched (the UPDATED file's first line), or undef
+sub geo_state ($self) {
+    my $f = $self->geo_dir . '/UPDATED';
+    return undef unless -f $f;
+    my ($line) = split /\n/, slurp($f);
+    return { updated => $line // '?' };
 }
 
 # ---- config -----------------------------------------------------------------------------
@@ -271,6 +290,12 @@ sub reconcile ($self) {
         $self->runner->('systemctl', '--no-ask-password', 'restart', '--', unit()) unless $self->dry_run;
         push @changed, 'restarted bad_ips';
     }
+    # the geo timer is gated with the feature on the block role (units); on any other role it is
+    # not hearth's unit any more, so one the package's postinst (or an earlier block role) left running stops
+    if ($self->role ne 'block' && $self->_unit_active(geo_unit())) {
+        $self->runner->('systemctl', '--no-ask-password', 'disable', '--now', '--', geo_unit()) unless $self->dry_run;
+        push @changed, 'stopped ' . geo_unit() . ' (only the block role looks addresses up)';
+    }
     return @changed;
 }
 
@@ -303,7 +328,8 @@ sub disabled ($self) {
 
 # ---- state --------------------------------------------------------------------------------
 
-sub _active ($self) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', unit()); return $rc == 0 ? 1 : 0 }
+sub _active ($self) { return $self->_unit_active(unit()) }
+sub _unit_active ($self, $u) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $u); return $rc == 0 ? 1 : 0 }
 sub table_loaded ($self) { my ($rc) = $self->runner->('nft', 'list', 'table', 'inet', 'badips'); return $rc == 0 ? 1 : 0 }
 sub test_config ($self) {
     return (1, '', 'bad_ips is not installed') unless -x $self->bin;
@@ -338,6 +364,7 @@ sub check ($self) {
     if (!@problems && ($self->role eq 'block' || $self->role eq 'watch') && $self->_active && !$self->table_loaded) {
         push @notes, 'no table inet badips yet (the daemon builds it once it has the list)';
     }
+    push @notes, 'no country data yet (' . geo_unit() . ' fetches it; bans carry no country until then)' if !@problems && $self->role eq 'block' && !$self->geo_state;
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -371,9 +398,76 @@ sub cmd_status ($self, @args) {
     $self->say('  config:      ' . (defined $rc ? ($rc == 0 ? 'accepted by bad_ips --test-config' : 'REFUSED (hearth badips test)') : 'needs root to tell'));
     $self->say('  table:       ' . ($table ? 'inet badips loaded' : 'not loaded')) if $root && $self->role ne 'off' && $self->role ne 'report';
     $self->say('  shared list: ' . (ref $c ? "$c->[0] active ban" . ($c->[0] == 1 ? '' : 's') . ", $c->[1] reported from here" : ($root ? 'not reachable' : 'needs root to read'))) if $self->uses_list;
+    if ($self->role eq 'block') {
+        my $g = $self->geo_state;
+        $self->say('  country data: ' . ($g ? "fetched $g->{updated} (DB-IP Lite, CC BY 4.0)" : 'not fetched yet (' . geo_unit() . ')'));
+    }
     $self->say('  never block: ' . join(', ', $self->never_block_v4));
     $self->say('  never (v6):  ' . join(', ', $self->never_block_v6));
     return (defined $rc && $rc != 0) ? 1 : 0;
+}
+
+# ---- exemptions: "do not ban this, whoever reports it, until ..." in the shared list -----------------
+# bad_ips unban writes one when it lifts a ban; these verbs manage them on their own (a network
+# can be exempted before anything happens to it). Every node's daemon re-reads them each minute.
+
+sub exempt_dbh ($self) {
+    return $self->{connect}->() if $self->{connect};
+    my $pwf = password_file();
+    die "the shared list needs $pwf (root reads it)\n" unless -r $pwf;
+    require Hearth::DB::Client; require DBI;
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    return DBI->connect(Hearth::DB::Client::dsn($s), 'badips', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+}
+sub _by { return $ENV{SUDO_USER} || (getpwuid($<))[0] || "uid $<" }     # what bad_ips itself records
+sub _when ($t) { return strftime('%Y-%m-%d %H:%M', localtime $t) }
+sub _left ($secs) {
+    return 'ended' if $secs <= 0;
+    return int($secs / 86400) . ' d' if $secs >= 86400;
+    return int($secs / 3600) . ' h' if $secs >= 3600;
+    return int($secs / 60) . ' min';
+}
+
+sub cmd_exempt ($self, @args) {
+    my $sub = (@args && $args[0] =~ /^(add|remove)$/) ? shift @args : 'list';
+    my $usage = "usage: hearth badips exempt [--json] | exempt add <address|network> [--hours N|--days N] [--reason TEXT] | exempt remove <address|network>\n";
+    my $now = $self->now;
+    if ($sub eq 'list') {
+        my $o = $self->getopts(\@args, 'json');
+        die $usage if @args;
+        my $dbh = eval { $self->exempt_dbh } or die 'badips: cannot reach the shared list: ' . errmsg($@) . "\n";
+        my $rows = $dbh->selectall_arrayref('SELECT ip::text AS ip, until_at, reason, created_by, created_at FROM badips.exemptions WHERE until_at > ? ORDER BY until_at, ip', { Slice => {} }, $now);
+        if ($self->opt('json') || $o->{json}) { $self->json([ map { { address => $_->{ip}, until => $_->{until_at} + 0, since => $_->{created_at} + 0, by => $_->{created_by}, reason => $_->{reason} } } @$rows ]); return 0 }
+        unless (@$rows) { $self->say('no exemptions running'); return 0 }
+        $self->say(table([ 'ADDRESS', 'UNTIL', 'LEFT', 'BY', 'REASON' ], map { [ $_->{ip}, _when($_->{until_at}), _left($_->{until_at} - $now), $_->{created_by} // '?', $_->{reason} // '' ] } @$rows));
+        $self->say(scalar(@$rows) . ' exemption' . (@$rows == 1 ? '' : 's') . ' running');
+        return 0;
+    }
+    if ($sub eq 'add') {
+        my $o = $self->getopts(\@args, 'hours=i', 'days=i', 'reason=s');
+        my $addr = shift @args;
+        die $usage unless defined $addr && !@args;
+        die "usage: hearth badips exempt add: '$addr' is not an address or a network (203.0.113.9, 203.0.113.0/24, 2001:db8::/32)\n" unless _valid_net($addr);
+        die "usage: hearth badips exempt add: give --hours or --days, not both\n" if $o->{hours} && $o->{days};
+        my $secs = $o->{days} ? $o->{days} * 86400 : ($o->{hours} // 24) * 3600;
+        die "usage: hearth badips exempt add: --hours/--days must be at least 1\n" if $secs < 3600;
+        my $until = $now + $secs;
+        if ($self->dry_run) { $self->say("badips: would exempt $addr until " . _when($until)); return 0 }
+        my $dbh = eval { $self->exempt_dbh } or die 'badips: cannot reach the shared list: ' . errmsg($@) . "\n";
+        $dbh->do('INSERT INTO badips.exemptions (ip, until_at, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?)', undef, $addr, $until, $o->{reason} // 'hearth badips exempt', _by(), $now);
+        $self->say("$addr: exempt until " . _when($until) . ' -- every node stops banning it within a minute; a ban already in force: hearth badips unban ' . ($addr =~ m{/} ? '<address>' : $addr));
+        return 0;
+    }
+    $self->getopts(\@args);
+    my $addr = shift @args;
+    die $usage unless defined $addr && !@args;
+    die "usage: hearth badips exempt remove: '$addr' is not an address or a network\n" unless _valid_net($addr);
+    if ($self->dry_run) { $self->say("badips: would end the exemptions of $addr"); return 0 }
+    my $dbh = eval { $self->exempt_dbh } or die 'badips: cannot reach the shared list: ' . errmsg($@) . "\n";
+    my $n = $dbh->do('UPDATE badips.exemptions SET until_at = ? WHERE ip = ? AND until_at > ?', undef, $now, $addr, $now);
+    $n = 0 if !defined $n || $n eq '0E0';
+    $self->say($n ? "$addr: ended $n exemption" . ($n == 1 ? '' : 's') . ' (kept for `why`; the nodes ban it again if it misbehaves)' : "$addr: no exemption was running");
+    return 0;
 }
 
 sub cmd_test ($self, @args) {

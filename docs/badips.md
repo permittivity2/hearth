@@ -47,13 +47,40 @@ bad-ips keeps its own table (`inet badips`) and the firewall feature its own (`i
 neither reload touches the other; the firewall's `/etc/nftables.conf` includes `/etc/nftables.d/`,
 where bad-ips keeps its persistent rules. The firewall's networks are never banned.
 
+## Where a ban comes from (the block role)
+The block role records each banned address's country and network owner in the shared list (table
+`ip_geo`, shown by the view `offenders`) from DB-IP Lite data that `bad_ips-geo.timer` fetches
+monthly into `/var/lib/bad_ips/geo`. Hearth gates that timer with the daemon on the block role only
+(it is one of the feature's units there: tied to hearth.target, started with it, masked by `hearth
+disable badips`); on any other role a running one is stopped. `hearth badips status` shows when the
+data was fetched; until the first fetch `hearth doctor` notes it and bans simply carry no country.
+DB-IP Lite is CC BY 4.0: credit <https://db-ip.com> wherever the results are shown.
+
+## Exemptions
+An exemption says "do not ban this address or network, whoever reports it, until ...". Every node's
+daemon re-reads them each minute. `bad_ips unban` writes one when it lifts a ban (24 h); `hearth
+badips exempt` manages them on their own, so a network can be exempted before anything happens to
+it:
+```
+sudo hearth badips exempt                                  # the exemptions still running
+sudo hearth badips exempt add 203.0.113.0/24 --days 30 --reason 'the office'
+sudo hearth badips exempt add 2001:db8::9 --hours 6
+sudo hearth badips exempt remove 203.0.113.0/24            # end them now (kept for `why`)
+```
+Adding an exemption does not lift a ban already in force: `hearth badips unban <address>` does both.
+
 ## Verbs
 ```
-hearth badips status [--json]   role, the daemon, the table, the shared list's counts
+hearth badips status [--json]   role, the daemon, the table, the shared list's counts, the country data
 hearth badips test              bad_ips --test-config
 hearth badips list [...]        the bans
 hearth badips ban <address>     ban fleet-wide
 hearth badips unban <address> [--hours N] [--reason TEXT]   lift a ban fleet-wide, exempt for a while
 hearth badips why <address>     why it is banned
+hearth badips exempt [--json]   the exemptions running
+hearth badips exempt add <address|network> [--hours N|--days N] [--reason TEXT]
+hearth badips exempt remove <address|network>
 ```
-`hearth disable badips` stops the daemon, sets `role = off` and removes the database file.
+`hearth disable badips` stops the daemon (and the geo timer), sets `role = off` and removes the
+database file. `hearth forget badips` removes the package and hearth's files; the shared list stays
+(it is every node's) and so does this node's copy of the badips password unless `--data`.
