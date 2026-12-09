@@ -57,6 +57,7 @@ sub verbs ($self) {
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
+        { name => 'dkim', args => 'import <domain> <selector> [--sign] [--force]', summary => 'a key another system signed with (PEM on stdin), so mail keeps matching the record DNS already publishes; --sign uses it at once', code => 'cmd_dkim', root => 1 },
         { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
     );
 }
@@ -1009,6 +1010,47 @@ sub _switch_dkim ($self, $new) {
     $self->{dns_changed} = 1;
     return $cur;
 }
+# `hearth mail dkim import <domain> <selector>`: a key another system signed with, PEM on stdin, so that
+# mail keeps matching the record DNS already publishes the day it moves here. With --sign it becomes the
+# signing key at once (the previous one retires as after a rotation); without, it waits as dkim_next.
+sub dkim_import ($self, @args) {
+    my $o = $self->getopts(\@args, 'sign', 'force');
+    my ($zone, $sel) = @args;
+    die "usage: hearth mail dkim import <domain> <selector> [--sign] [--force] < key.pem\n" if @args != 2 || !defined $zone || !defined $sel;
+    $zone = lc $zone; $sel = lc $sel;
+    die "usage: hearth mail dkim import: the selector '$sel' must be letters, digits and dashes\n" unless $sel =~ /^[a-z0-9][a-z0-9-]*$/;
+    die "mail: $zone is not a mail domain here (features.mail.domains: " . join(', ', $self->domains) . ")\n" unless grep { $_ eq $zone } $self->domains;
+    my $pem = do { local $/; <STDIN> } // '';
+    die "mail: no key on stdin (pipe the PEM private key in)\n" unless $pem =~ /-----BEGIN (?:RSA )?PRIVATE KEY-----/;
+    my $dir  = $self->dkim_dir;
+    my $priv = "$dir/$zone/$sel.private";
+    die "mail: $priv exists (--force replaces it)\n" if -f $priv && !$o->{force};
+    die "mail: $sel is the key signing now; import under another selector, or --force to replace it in place\n" if $sel eq $self->dkim_selector && !$o->{force};
+    if ($self->dry_run) { $self->say("mail: would import the key as $priv" . ($o->{sign} ? " and sign with $sel now" : '')); return 0 }
+    make_path("$dir/$zone");
+    spew_atomic($priv, $pem =~ s/\r//gr =~ s/\n?\z/\n/r, 0640);
+    my $gid = (getgrnam('opendkim'))[2];
+    chown 0, $gid, $priv if defined $gid && $> == 0;
+    my ($rc, $out, $err) = $self->runner->('openssl', 'rsa', '-in', $priv, '-pubout', '-out', "$dir/$zone/$sel.public");
+    if ($rc != 0) { unlink $priv, "$dir/$zone/$sel.public"; die "mail: that is not an RSA private key openssl can read: " . errmsg($err || $out) . "\n" }
+    chmod 0644, "$dir/$zone/$sel.public";
+    $self->{dns_changed} = 1;
+    my @changed = ("imported a DKIM key for $zone (selector $sel)");
+    if ($o->{sign}) {
+        if ($sel ne $self->dkim_selector) { $self->_switch_dkim($sel) }
+        push @changed, $self->rerender, $self->_publish_dns;
+        $self->say("mail: signing $zone with the imported key $sel now", $self->_dkim_record_lines($sel));
+    }
+    else {
+        $self->config->update_feature('mail', sub ($f) { $f->{dkim_next} = $sel }) unless defined $self->dkim_next && $self->dkim_next ne $sel;
+        $self->{fcfg} = $self->config->feature('mail');
+        push @changed, $self->rerender;
+        $self->say("mail: imported the key $sel for $zone; not signing yet (hearth mail dkim activate, or --sign). DNS must carry:", $self->_dkim_record_lines($sel));
+    }
+    $self->say_err("  $_") for @changed;
+    return 0;
+}
+
 sub _publish_dns ($self) {
     my $dns = $self->dns_module or return ();
     my @c = eval { $dns->reconcile };
@@ -1019,13 +1061,14 @@ sub _dkim_record_lines ($self, $sel) {
 }
 
 sub cmd_dkim ($self, @args) {
-    my $sub = (@args && $args[0] =~ /^(rotate|activate|retire)$/) ? shift @args : 'status';
+    my $sub = (@args && $args[0] =~ /^(rotate|activate|retire|import)$/) ? shift @args : 'status';
     die "mail: DKIM signing is off (features.mail.dkim)\n" if $sub ne 'status' && !$self->dkim;
     return $self->dkim_rotate(@args)   if $sub eq 'rotate';
     return $self->dkim_activate(@args) if $sub eq 'activate';
     return $self->dkim_retire(@args)   if $sub eq 'retire';
+    return $self->dkim_import(@args)   if $sub eq 'import';
     $self->getopts(\@args);
-    die "usage: hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire]\n" if @args;
+    die "usage: hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire|import <domain> <selector> [--sign] [--force]]\n" if @args;
     unless ($self->dkim) { $self->say('mail: DKIM signing is off (features.mail.dkim)'); return 0 }
     my ($cur, $next, $ret, $local) = ($self->dkim_selector, $self->dkim_next, $self->dkim_retiring, $self->dns_local);
     $self->say("mail: DKIM signs with selector $cur" . ($local ? ' (the dns feature here publishes the records)' : ' (the records live at your DNS provider)'));

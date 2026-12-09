@@ -59,6 +59,14 @@ settings it lists (applied with `postconf -e`, only the ones that differ) and th
 in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
 so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
 
+## Bringing a DKIM key along
+
+`hearth mail dkim import <domain> <selector> < key.pem` takes the private key another system signed with
+(PEM on stdin), so the day a domain's mail moves here it keeps matching the record DNS already publishes.
+Without `--sign` the key waits as the next one (`hearth mail dkim activate` when its record is visible);
+with `--sign` it signs at once and the previous key retires as after a rotation. The verb prints the TXT
+record DNS must carry. An existing key under that selector is not overwritten unless `--force`.
+
 ## Behind an edge
 
 When `fleet.edges` names the edge nodes in front of the fleet (the `edge` feature, `docs/edge.md`), the

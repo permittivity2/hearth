@@ -389,7 +389,7 @@ Needs identity.
 
   hearth mail status
   hearth mail test <email>
-  hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire]
+  hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire|import <domain> <selector> [--sign] [--force] < key.pem]
   hearth mail queue
   hearth mail blocklink purge
 

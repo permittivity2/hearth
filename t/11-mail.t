@@ -454,6 +454,38 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     unlink "$d/config.d/mail.yml";
 }
 
+# ---- dkim import: a key another system signed with, PEM on stdin
+{
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n    domains: [other.example]\n");
+    %active = ('opendkim.service' => 1, 'postfix.service' => 1, 'dovecot.service' => 1);
+    my $pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n";
+    my $im = mk(dns => undef);
+    my ($rc, $out, $x, $err);
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x, $err) = run_verb($im, 'dkim', 'import', 'home.test', 'old-k1') }
+    is $rc, 0, 'import ok' or diag $x;
+    like $out, qr/^mail: imported the key old-k1 for home\.test; not signing yet \(hearth mail dkim activate, or --sign\)\. DNS must carry:\n  old-k1\._domainkey\.home\.test  TXT  "v=DKIM1; k=rsa; p=/, 'says what DNS must carry';
+    like $err, qr/imported a DKIM key for home\.test \(selector old-k1\)/, 'reported';
+    is slurp("$d/dkim/home.test/old-k1.private"), $pem, 'the key as given'; is((stat "$d/dkim/home.test/old-k1.private")[2] & 0777, 0640, 'private key 0640');
+    ok -f "$d/dkim/home.test/old-k1.public", 'public half derived';
+    is mk(dns => undef)->dkim_next, 'old-k1', 'waiting as the next key';
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'old-k1') }
+    like $x, qr/old-k1\.private exists \(--force replaces it\)/, 'no silent overwrite';
+    { open my $in, '<', \"junk\n"; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'k2') }
+    like $x, qr/no key on stdin/, 'not a PEM';
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'nope.example', 'k2') }
+    like $x, qr/nope\.example is not a mail domain here/, 'domain checked';
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'Bad Name') }
+    like $x, qr/usage: .*selector 'bad name' must be/, 'selector checked';
+    # --sign on the other domain: signs at once, the previous key retires
+    my $before = mk(dns => undef)->dkim_selector;
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x, $err) = run_verb(mk(dns => undef), 'dkim', 'import', 'other.example', 'old-k2', '--sign') }
+    is $rc, 0, 'import --sign ok' or diag $x;
+    like $out, qr/^mail: signing other\.example with the imported key old-k2 now/, 'signing now';
+    my $after = mk(dns => undef);
+    is $after->dkim_selector, 'old-k2', 'the selector moved'; is $after->dkim_retiring->{selector}, $before, 'the previous key retires';
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
+}
+
 # ---- Dovecot checks imported argon2 hashes with the scheme prefix (crypt(3) kinds need none)
 for my $v ('2.3', '2.4') {
     my $cm = mail(); $cm->{dovecot_version} = $v;
