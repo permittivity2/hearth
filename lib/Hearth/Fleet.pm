@@ -10,6 +10,8 @@ use Hearth::Util qw(run_cmd table slurp errmsg);
 #   fleet:
 #     nodes: [203.0.113.9, 203.0.113.10]   # ssh targets (host or user@host); this one may be among them
 #     ssh: [-o, BatchMode=yes]              # extra ssh options (optional)
+#     edges: [203.0.113.2]                  # the edge nodes in front of the fleet (their fleet addresses):
+#                                           # web and mail then also listen for them with the PROXY protocol
 #
 # Each node runs `hearth status --json` (or `hearth doctor --json`) as root
 # (sudo -n when the ssh user is not root). This is the fleet-wide half of

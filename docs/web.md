@@ -21,6 +21,15 @@ features:
         proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
 ```
 
+## Behind an edge
+
+When `fleet.edges` names the edge nodes in front of this one (the `edge` feature, `docs/edge.md`), every
+TLS site also listens on :8443 with the PROXY protocol, `set_real_ip_from` each edge and
+`real_ip_header proxy_protocol`: a connection the edge passes on arrives with the client's address, and
+only an edge may claim one. `hearth status --json` reports `edge_port: 8443` so the edge knows to use it;
+the firewall feature opens :8443 to the edges only. Without TLS there is no edge listener (noted by
+`hearth status`).
+
 ## Sites behind the login
 
 Add `auth: true` to a site (the notes feature's site has it) and nginx asks the login service who the visitor is before serving anything

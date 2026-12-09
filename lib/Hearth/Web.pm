@@ -128,6 +128,16 @@ sub login_listen ($self) {
     my $f = $self->config->load->{features}{login};
     return (ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081';
 }
+# fleet.edges: the edge nodes in front of this one (their fleet addresses). The TLS sites then also
+# listen on :8443 with the PROXY protocol, so the edge passes the client's address along and the
+# logs, the login's throttle and bad-ips see the client, not the edge.
+sub edges ($self) {
+    my $f = $self->config->load->{fleet};
+    my $e = ref $f eq 'HASH' ? $f->{edges} : undef;
+    return ref $e eq 'ARRAY' ? @$e : defined $e && length $e ? ($e) : ();
+}
+sub edge_port { 8443 }
+
 sub login_url ($self) { return ($self->tls ? 'https' : 'http') . '://login.' . $self->base_domain . '/login' }
 
 # the node certificate, when the certificates feature is enabled and has one
@@ -233,7 +243,13 @@ EOT
     my $headers = "    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n";
     $headers .= "    add_header Strict-Transport-Security \"max-age=15552000\" always;\n" if $tls && $site->{https_redirect};
     if ($tls) {
-        $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
+        my @edges = $self->edges;
+        my $port = $self->edge_port;
+        # behind an edge: a second TLS listener the edge talks to with the PROXY protocol (the client's
+        # address rides in front of the bytes); only the edges may claim a client address that way
+        my $edge = !@edges ? '' : "    listen $port ssl proxy_protocol$default;\n    listen [::]:$port ssl proxy_protocol$default;\n"
+                 . join('', map { "    set_real_ip_from $_;\n" } @edges) . "    real_ip_header proxy_protocol;\n";
+        $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n$edge    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
              . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
         if ($site->{https_redirect}) {     # plain HTTP only says "go to https"
             $redirect = "server {\n$listen    server_name $server_name;\n    return 301 https://\$host\$request_uri;\n}\n";
@@ -359,7 +375,13 @@ sub forget ($self) {
 sub status_extra ($self) {
     my ($sites) = eval { $self->sites };
     my %h; $h{$_} = 1 for map { @{ $_->{hosts} // [] } } @{ $sites // [] };
-    return { hosts => [ sort keys %h ] };
+    return { hosts => [ sort keys %h ], ($self->tls && $self->edges ? (edge_port => $self->edge_port) : ()) };
+}
+# the firewall feature: 80 and 443 to the world, the edge listener only from the edges
+sub firewall_ports ($self) {
+    my @edges = $self->edges;
+    return ({ port => 80, proto => 'tcp' }, { port => 443, proto => 'tcp' },
+            (@edges && $self->tls ? ({ port => $self->edge_port, proto => 'tcp', from => [ map { /\// ? $_ : "$_/32" } @edges ] }) : ()));
 }
 
 # the landing page is the admin's once written (edits are kept), so it is data
@@ -401,6 +423,8 @@ sub check ($self) {
     my ($sites, $problems) = eval { $self->sites };
     return { problems => [ errmsg($@) ], notes => [] } if $@;
     my @notes;
+    push @$problems, "fleet.edges: '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->edges;
+    push @notes, 'fleet.edges is set but this node has no TLS yet (hearth enable certificates): the edge listener needs it' if $self->edges && !$self->tls;
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
         push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
     }

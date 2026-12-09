@@ -92,7 +92,8 @@ is_deeply [ grep { "@$_" eq 'nginx -t' } @cmds ], [['nginx', '-t']], 'nginx -t o
 $r = $e->routes;
 is_deeply $r->{sites}, { 'home.test' => '10.50.2.11', 'www.home.test' => '10.50.2.11', 'login.home.test' => '10.50.2.11', 'drive.home.test' => '10.50.2.12', 'notes.home.test' => '10.50.2.12' }, 'sites by node';
 is_deeply $r->{mail}, ['10.50.2.11'], 'mail node'; is_deeply $r->{dns}, ['10.50.2.11', '10.50.2.12'], 'both dns nodes';
-is_deeply $r->{notes}, [], 'no notes';
+is_deeply $r->{notes}, ['client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)'], 'the nodes have no edge listener: noted';
+ok !$r->{proxy_protocol}, 'so no PROXY protocol';
 $s = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
 like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+10\.50\.2\.12:443;\n/, 'SNI map';
 like $s, qr/login\.home\.test\s+10\.50\.2\.11:443;/, 'another site';
@@ -108,7 +109,7 @@ like $h, qr/proxy_pass http:\/\/\$hearth_edge_http;\n\s+proxy_set_header Host \$
 is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp 25/tcp 587/tcp 143/tcp 993/tcp 53/tcp 53/udp)], 'firewall: everything routed';
 is_deeply [ $e->backends ], [qw(10.50.2.11:143 10.50.2.11:25 10.50.2.11:443 10.50.2.11:53 10.50.2.11:587 10.50.2.11:80 10.50.2.11:993 10.50.2.12:443 10.50.2.12:53 10.50.2.12:80)], 'backends';
 like $e->status_text, qr/^5 sites by name, mail -> 10\.50\.2\.11, dns -> 10\.50\.2\.11\/10\.50\.2\.12; nodes asked \d+ s ago$/, 'status text';
-is_deeply $e->check, { problems => [], notes => [] }, 'check clean';
+is_deeply $e->check->{problems}, [], 'check clean';
 
 # reconcile reloads a running nginx once the files changed
 $nginx{active} = 1;
@@ -172,6 +173,28 @@ $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home
 $e = edge(); $e->ask_nodes;
 is $e->routes->{sites}{'login.home.test'}, '10.50.2.11', 'first node keeps the host';
 like join("\n", @{ $e->routes->{notes} }), qr/login\.home\.test is served by 10\.50\.2\.11 and 10\.50\.2\.12; passing it to 10\.50\.2\.11/, 'noted';
+
+# ---- the nodes listen for the edge (fleet.edges on their side): the client's address rides along
+$answers{'10.50.2.11'}{features}[0]{edge_port} = 8443;
+$answers{'10.50.2.12'}{features}[0]{edge_port} = 8443;
+$e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'a changed answer from both';
+$r = $e->routes;
+ok $r->{proxy_protocol}, 'PROXY protocol on: every node takes it';
+is_deeply $r->{notes}, [grep { /is served by/ } @{ $r->{notes} }], 'no address note';
+$s = $e->render_stream;
+like $s, qr/drive\.home\.test\s+10\.50\.2\.12:8443;/, 'the map points at the edge port';
+like $s, qr/proxy_pass \$hearth_edge_tls;\n\s+proxy_protocol on;/, 'and the listener sends the client address';
+is_deeply [ grep { /:(443|8443)$/ } $e->backends ], [qw(10.50.2.11:8443 10.50.2.12:8443)], 'backends probed on the edge port';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:8443 \+client address\s+node-b$/m, 'routes says so';
+# one node without: everything stays on 443, named
+delete $answers{'10.50.2.12'}{features}[0]{edge_port};
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+ok !$r->{proxy_protocol}, 'one plain node: no PROXY protocol for anyone';
+like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for https: 10\.50\.2\.12 does not listen for the edge/, 'the plain node named';
+like $e->render_stream, qr/drive\.home\.test\s+10\.50\.2\.12:443;.*login\.home\.test\s+10\.50\.2\.11:443;/s, 'all on 443';
+unlike $e->render_stream, qr/proxy_protocol on/, 'no PROXY protocol';
+$answers{'10.50.2.11'}{features}[0]{edge_port} = undef; $e = edge(); $e->ask_nodes;
 
 # ---- the config's own routes win
 $e = edge(fcfg => { routes => { sites => { 'login.home.test' => '10.50.2.20', 'Extra.Home.Test' => '10.50.2.21' }, mail => ['10.50.2.30', '10.50.2.31'], dns => '10.50.2.40' } });

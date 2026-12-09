@@ -34,6 +34,9 @@ features:
         drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here
       mail: 198.51.100.11                  # or a list: the first that answers, the rest backups
       dns: [198.51.100.11, 198.51.100.12]
+fleet:
+  nodes: [198.51.100.11, 198.51.100.12]  # whom to ask, and the fleet's own tools
+  edges: [198.51.100.1]                  # this edge's fleet address: the nodes then listen for it (see below)
 ```
 
 The same host name from two nodes goes to the first (sorted by address), noted in `hearth edge
@@ -52,11 +55,18 @@ the edge exactly the ports that have a route.
   edge is on (it would be a second `default_server` on :80) and re-enabled by `hearth disable edge`.
 - **Logs:** `/var/log/nginx/hearth-edge.log` (one line per passed connection: client, port, name,
   node, bytes) and `hearth-edge-http.log`.
-- **What the nodes see:** connections arrive from the edge's own address, not the client's. The
-  node's own logs, rspamd's reputation, bad-ips and the login's sign-in throttle therefore see the
-  edge; the fleet's planes are trusted by the firewall and bad-ips, so an edge is never banned.
-  Passing the client address through (the PROXY protocol, which Postfix, Dovecot and nginx all
-  speak) is the next step for this feature.
+- **What the nodes see -- the client's address, when they listen for the edge.** Passed through
+  as plain TCP, a connection arrives at the node from the edge's address. Set `fleet.edges` (the
+  edges' fleet addresses) in the shared config (`hearth export | hearth import` carries it) and every
+  node's web feature also listens on :8443 with the PROXY protocol -- the client's address rides in
+  front of the bytes, trusted only from those edges -- and says so in its status (`edge_port`). The
+  edge then sends https there with the client's address (`hearth edge routes` shows `+client
+  address`), so the nodes' logs, the login's sign-in throttle and bad-ips see the real client. One
+  443 listener serves every site, so this happens only when every node the sites point at listens
+  for the edge; otherwise everything stays on :443 and `hearth edge status` names the node that
+  does not. The firewall on a node opens :8443 only to the edges. (Mail ports: the same step for
+  Postfix and Dovecot is next; until then the mail node sees the edge's address.) The fleet's planes
+  are trusted by the firewall and bad-ips, so an edge is never banned by a node.
 
 ## Verbs
 

@@ -276,7 +276,27 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     $r = $wh->render($b{app});
     like $r, qr/add_header Strict-Transport-Security "max-age=15552000" always;/, 'TLS with the redirect: HSTS';
     like $r, qr/return 301 https:.*\n\}\nserver \{\n(?:.*\n)*?    add_header Strict-Transport-Security/s, 'HSTS in the https server block';
+    # behind edges (fleet.edges): a second TLS listener with the PROXY protocol, only the edges trusted for the client address
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [10.0.0.2, 10.0.0.3]\n");
+    my $we = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
+    is_deeply [ $we->edges ], ['10.0.0.2', '10.0.0.3'], 'edges from the fleet block';
+    ($s) = $we->sites; %b = map { $_->{name} => $_ } @$s;
+    $r = $we->render($b{app});
+    like $r, qr/listen 443 ssl;\n\s+listen \[::\]:443 ssl;\n\s+listen 8443 ssl proxy_protocol;\n\s+listen \[::\]:8443 ssl proxy_protocol;\n\s+set_real_ip_from 10\.0\.0\.2;\n\s+set_real_ip_from 10\.0\.0\.3;\n\s+real_ip_header proxy_protocol;\n\s+ssl_certificate /, 'the edge listener, client addresses only from the edges' or diag $r;
+    like $we->render($b{landing}), qr/listen 8443 ssl proxy_protocol default_server;/, 'the default server too';
+    is_deeply $we->status_extra, { hosts => [ 'app.home.test', 'home.test', 'shop.home.test', 'www.home.test' ], edge_port => 8443 }, 'status --json tells the edge the port';
+    is_deeply [ $we->firewall_ports ], [ { port => 80, proto => 'tcp' }, { port => 443, proto => 'tcp' }, { port => 8443, proto => 'tcp', from => ['10.0.0.2/32', '10.0.0.3/32'] } ], 'firewall: 8443 from the edges only';
+    is_deeply $we->check->{problems}, [], 'edges valid';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [nope]\n");
+    like "@{ web()->check->{problems} }", qr/fleet\.edges: 'nope' is not an IPv4 address/, 'a bad edge address';
     unlink "$d/config.d/certificates.yml";
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [10.0.0.2]\n");
+    my $wn = web();
+    unlike $wn->render(($wn->sites)[0][0]), qr/8443/, 'no TLS: no edge listener';
+    like "@{ $wn->check->{notes} }", qr/fleet\.edges is set but this node has no TLS yet/, 'noted';
+    is_deeply [ $wn->firewall_ports ], [ { port => 80, proto => 'tcp' }, { port => 443, proto => 'tcp' } ], 'firewall: nothing extra without TLS';
+    ok !exists $wn->status_extra->{edge_port}, 'no edge port advertised without TLS';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 }
 
 # ---- forget: hearth's sites go, the stock default site comes back; the landing files are data

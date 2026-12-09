@@ -133,6 +133,7 @@ sub ask_nodes ($self) {
             hearth   => $ans->{hearth},
             hostname => $ans->{hostname},
             hosts    => [ sort { $a cmp $b } @{ ($web && $web->{enabled} ? $web->{hosts} : undef) // [] } ],
+            edge_port => ($web && $web->{enabled} && ($web->{edge_port} // '') =~ /^\d+$/) ? $web->{edge_port} + 0 : undef,
             mail     => ($seen{mail} && $seen{mail}{enabled}) ? 1 : 0,
             dns      => ($seen{dns}  && $seen{dns}{enabled})  ? 1 : 0,
             asked_at => time,
@@ -147,15 +148,16 @@ sub ask_nodes ($self) {
     return @changed;
 }
 
-sub _sig ($n) { return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0 }) }
+sub _sig ($n) { return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port} }) }
 
 # the routes in force: what the nodes said, then the config's own on top
 sub routes ($self) {
     return $self->{routes} //= do {
-        my (%sites, @mail, @dns, @notes, %src);
+        my (%sites, @mail, @dns, @notes, %src, %edge_port);
         my $st = $self->state;
         for my $node (sort keys %{ $st->{nodes} }) {
             my $n = $st->{nodes}{$node};
+            $edge_port{$node} = $n->{edge_port} if $n->{edge_port};
             push @notes, "$node did not answer (" . ($n->{error} =~ s/\s+/ /gr) . '); using what it said before' if $n->{error} && $n->{asked_at};
             push @notes, "$node has never answered (" . ($n->{error} =~ s/\s+/ /gr) . ')' if $n->{error} && !$n->{asked_at};
             for my $h (@{ $n->{hosts} // [] }) {
@@ -173,7 +175,14 @@ sub routes ($self) {
         if (my @d = grep { _addr_ok($_) } _list($hand->{dns}))  { @dns  = @d; $src{"dns:$_"}  = 'config' for @d }
         if (@mail && $self->config->is_enabled('mail')) { push @notes, 'mail is enabled on this machine: its ports are not passed on'; @mail = () }
         if (@dns  && $self->config->is_enabled('dns'))  { push @notes, 'dns is enabled on this machine: port 53 is not passed on';     @dns  = () }
-        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src };
+        # one 443 listener for every site: the client's address can ride along (PROXY protocol, to the
+        # nodes' edge listener) only when every node the sites point at takes it
+        my %targets = map { $_ => 1 } values %sites;
+        my @plain = sort grep { !$edge_port{$_} } keys %targets;
+        my $pp = %targets && !@plain ? 1 : 0;
+        push @notes, 'client addresses are not passed on for https: ' . join(', ', @plain) . (@plain == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if %targets && @plain && grep { $edge_port{$_} } keys %targets;
+        push @notes, 'client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)' if %targets && @plain && !grep { $edge_port{$_} } keys %targets;
+        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp };
     };
 }
 
@@ -181,7 +190,7 @@ sub routes ($self) {
 sub backends ($self, $r = undef) {
     $r //= $self->routes;
     my %b;
-    for my $node (values %{ $r->{sites} }) { $b{"$node:443"} = 1; $b{"$node:80"} = 1 }
+    for my $node (values %{ $r->{sites} }) { $b{"$node:" . _tls_port($r, $node)} = 1; $b{"$node:80"} = 1 }
     for my $node (@{ $r->{mail} }) { $b{"$node:$_"} = 1 for @MAIL_PORTS }
     for my $node (@{ $r->{dns} })  { $b{"$node:53"} = 1 }
     return sort keys %b;
@@ -194,6 +203,7 @@ sub _connect ($self, $hostport) {
     return 1;
 }
 sub down_backends ($self, $r = undef) { return grep { !$self->_connect($_) } $self->backends($r) }
+sub _tls_port ($r, $node) { return $r->{proxy_protocol} && $r->{edge_port}{$node} ? $r->{edge_port}{$node} : 443 }
 
 # ---- rendering -----------------------------------------------------------------------------
 
@@ -209,8 +219,9 @@ sub render_stream ($self, $r = undef) {
         $t .= "\n    # https: the name the client asks for decides the node; no name, or an unknown one: nothing answers\n";
         $t .= "    map \$ssl_preread_server_name \$hearth_edge_tls {\n        hostnames;\n        default 127.0.0.1:1;\n";
         my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
-        $t .= sprintf("        %-*s %s:443;\n", $w, $_, $r->{sites}{$_}) for sort keys %{ $r->{sites} };
-        $t .= "    }\n    server {\n        listen 443;\n        listen [::]:443;\n        ssl_preread on;\n        proxy_pass \$hearth_edge_tls;\n    }\n";
+        $t .= sprintf("        %-*s %s:%d;\n", $w, $_, $r->{sites}{$_}, _tls_port($r, $r->{sites}{$_})) for sort keys %{ $r->{sites} };
+        $t .= "    }\n    server {\n        listen 443;\n        listen [::]:443;\n        ssl_preread on;\n        proxy_pass \$hearth_edge_tls;\n"
+            . ($r->{proxy_protocol} ? "        proxy_protocol on;    # the client's address rides in front of the bytes; the nodes listen for it on their edge port\n" : '') . "    }\n";
     }
     if (@{ $r->{mail} }) {
         $t .= "\n    # mail: " . join(', ', @{ $r->{mail} }) . (@{ $r->{mail} } > 1 ? ' (the first that answers)' : '') . "\n";
@@ -373,7 +384,7 @@ sub status_text ($self) {
 sub route_rows ($self) {
     my $r = $self->routes;
     my @rows;
-    push @rows, [ 'https', $_, "$r->{sites}{$_}:443", $r->{source}{"site:$_"} ], [ 'http', $_, "$r->{sites}{$_}:80", $r->{source}{"site:$_"} ] for sort keys %{ $r->{sites} };
+    push @rows, [ 'https', $_, "$r->{sites}{$_}:" . _tls_port($r, $r->{sites}{$_}) . ($r->{proxy_protocol} ? ' +client address' : ''), $r->{source}{"site:$_"} ], [ 'http', $_, "$r->{sites}{$_}:80", $r->{source}{"site:$_"} ] for sort keys %{ $r->{sites} };
     for my $node (@{ $r->{mail} }) { push @rows, map { [ 'mail', ":$_", "$node:$_", $r->{source}{"mail:$node"} ] } @MAIL_PORTS }
     for my $node (@{ $r->{dns} })  { push @rows, [ 'dns', ':53 tcp+udp', "$node:53", $r->{source}{"dns:$node"} ] }
     return @rows;
