@@ -1,17 +1,19 @@
 # drive -- files, one folder per account
 
 `hearth enable drive` (needs `identity`, `login` and `web` enabled) gives every account a folder at
-`drive.<base_domain>`, with two doors to the same files:
+`drive.<base_domain>`, with two doors to the same files, and a third for people without an account:
 
 - **The page** -- `https://drive.<base_domain>/`, behind the login: browse, upload (several files at
-  once), download, folders, rename, delete. A small Mojolicious daemon of Hearth's own
-  (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
+  once), download, folders, rename, delete (to a trash), share by link. A small Mojolicious daemon of
+  Hearth's own (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
 - **WebDAV** -- `https://drive.<base_domain>/dav/`, served by **nginx itself** (its `dav` module plus
   `dav-ext` for PROPFIND and locks), with **email + password the HTTP way**: Windows Explorer ("Map
   network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
   iOS file managers mount it. nginx asks the login service (`/auth`, `docs/web.md` `auth: basic`) and
   serves `<root>/<account id>/` as the share; nothing but nginx and the login service sees the password.
   The page's "Sync to a device" shows the address.
+- **A link** -- `https://drive.<base_domain>/s/<token>`: a file or a folder its owner shared, read-only,
+  for anyone who has the link (below).
 
 The folder is `<root>/<account id>/` (`/srv/hearth/drive/42/`) -- the id, never the address: it is
 stable and safe in a path. The daemon runs in group `www-data`, the root is setgid and group-writable
@@ -26,7 +28,51 @@ features:
     root: /srv/hearth/drive          # where the files live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
+    trash_days: 30                   # what the page deleted is dropped from the trash after this many days
 ```
+
+## Sharing by link
+
+On a file or a folder the page offers **share**, with an expiry (1 day, 7 days, 30 days, or never). That
+makes a link `https://drive.<base_domain>/s/<token>` -- 24 characters of randomness, the whole credential:
+whoever has it needs no account. A file link streams the file (as a download, with its type and size); a
+folder link shows a plain listing of the folder and what is under it, every file a download, and nothing
+outside the shared folder is reachable from it (paths are confined the way the page's are: no `..`, and
+the real path must stay inside the folder, so a symlink cannot lead out). **Shared links** (`/shares`)
+lists the owner's links with the address to copy, when each expires, how often it was fetched, and a
+**Revoke** for each; the file's row says *shared*. An expired, revoked or unknown link, or one whose
+owner's account is not active, is a plain 404 page ("This link is not here"). A shared file that is
+moved to the trash is not served until it is restored; renaming or moving it leaves the link pointing at
+the old name.
+
+The links are `drive.shares` (migration 002, owned by the account: `ON DELETE CASCADE`, so
+`hearth account deprovision --purge` takes them with the account row -- nothing to do). On the site,
+`/s/` is the one location without `auth_request`: nginx proxies it with the same headers as the rest
+and **empties the identity headers** (`X-Hearth-Account`, `X-Hearth-Email`, `X-Hearth-Roles`,
+`X-Remote-User`), so a visitor cannot forge one -- and the public handlers never look at them, nor at the
+session, anyway. Public answers carry `X-Robots-Tag: noindex, nofollow`.
+
+```
+sudo hearth drive shares [<email>] [--json]    every link: whose, what path, made, expires, fetched, token
+sudo hearth drive unshare <token>              take one back (it stops working at once)
+```
+
+## The trash
+
+**Delete** on the page moves the file or folder into the account's `.Trash/` folder (a name already
+there gets a ` (2)`), and **Trash** (`/trash`) shows what is in it, where it came from and when it was
+deleted, with **Restore** (back into the folder it came from if that still exists, else the top folder,
+under its original name), **Delete for good**, and **Empty the trash**. What has sat there longer than
+`trash_days` (30) is dropped by `hearth-drive-purge.timer`, daily (`hearth drive purge`, with `--dry-run`
+to see what would go). Where an item came from and when is kept beside it in `.Trash/.meta.json`; an item
+with no record (a client moved it there itself) goes back to the top folder and is dated by its ctime.
+What is in the trash is **still on disk and still counts** towards the quota (the record file itself does
+not); it is hidden from the page's listings, from its paths (`/f/.Trash` is refused) and from the search
+feature's walk of the folder (dot entries are skipped).
+
+**The trash is the page's.** WebDAV clients see `.Trash` as a folder like any other (though nginx's
+PROPFIND hides dot entries, so a mounted drive does not show it) and a WebDAV `DELETE` is for good, at
+once -- a file deleted from a synced device is gone, as it would be on any network drive.
 
 ## Quotas
 
@@ -39,9 +85,7 @@ every WebDAV request is checked by the daemon first -- nginx's `auth_request` go
 limit the client gets **507 Insufficient Storage** (only that: any other 403 under `/dav/` stays a 403).
 Replacing a file counts its old size first. A client that streams an upload without saying its size
 (chunked) is let in while the folder has room and refused once it is full, so one such upload can
-overshoot the quota by its own size. What a folder uses is a walk of it, remembered for a minute and
-bumped by what is written meanwhile, so the check is cheap; a folder with hundreds of thousands of
-files makes that walk, and the page, slow. The page shows "Using 1.2 GB of 10 GB".
+overshoot the quota by its own size. The page shows "Using 1.2 GB of 10 GB".
 
 ```
 sudo hearth drive quota ann@example.com          ann@example.com: limit 10 GB (the default), used 1.2 GB in 312 files
@@ -49,18 +93,42 @@ sudo hearth drive quota ann@example.com 50G      raise one account
 sudo hearth drive quota ann@example.com default  back to the common limit
 ```
 
+## What a folder uses: a running total
+
+What each folder holds is **`drive.usage`** (migration 003: bytes, files, when it was counted, owned by the
+account), a running total rather than a walk of the folder on every request -- a folder with hundreds of
+thousands of files would make every WebDAV `PUT` slow. The daemon **adds and subtracts what it knows**: the
+page's uploads, what the trash drops for good, a WebDAV `PUT` with a `Content-Length` (less the size of
+the file it replaces). What it cannot know -- a WebDAV `DELETE`, `MOVE` or `COPY`, a `PUT` of unknown
+size -- **marks the row stale**, and the next request that needs the total (a `PUT` under a quota, the
+page) recounts the folder **once**, writes the row, and the deltas resume. A row older than six hours is
+recounted the same way. So someone who deletes files over WebDAV to make room is not blocked: the next
+upload sees the room after one walk. A `PUT` the daemon let through that never landed (the client gave up)
+leaves the total high until the next stale mark or six hours pass; `hearth drive recount` sets it right
+now. The table is shared across nodes like the rest of the database; the files are on this node.
+
+```
+sudo hearth drive accounts            ACCOUNT  FILES  SIZE  QUOTA  TRASH  COUNTED  STATUS -- from the table, never a name
+sudo hearth drive recount [<email>]   count the folders again (one account, or everyone with a folder)
+```
+
 A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/hearth-root.conf`,
 `ReadWritePaths=`), because the unit is `ProtectSystem=strict`. Put the root on the volume with the room
 (the mailboxes' volume, say); the backup feature archives it (`backup_paths`), and
-`hearth account deprovision --purge` removes the account's folder. `hearth forget drive` leaves the
-files alone unless `--data`. Like the calendar, the files are on this node: run `drive` on one node.
+`hearth account deprovision --purge` removes the account's folder (its quota, links and usage rows go with
+the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. Like the
+calendar, the files are on this node: run `drive` on one node.
 
 ## The verbs
 
 ```
-hearth drive status | url          is the page's daemon answering; where it is served
-hearth drive accounts [--json]     who has files: how many, how much, the limit, per account -- never a name
+hearth drive status | url                     is the page's daemon answering; where it is served
+hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash, when counted -- never a name
 hearth drive quota <email> [<size>|default]   one account's limit and use
+hearth drive recount [<email>]                count the folders again
+hearth drive shares [<email>] [--json]        every public link
+hearth drive unshare <token>                  take a public link back
+hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
 ```
 
 ## What hearth writes
@@ -68,11 +136,14 @@ hearth drive quota <email> [<size>|default]   one account's limit and use
 `/etc/nginx/conf.d/hearth-drive.conf` (the WebDAV lock table, `dav_ext_lock_zone`; nginx is reloaded
 when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav_methods PUT DELETE
 MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
-`create_full_put_path`, `autoindex` for a browser's look), and every active account's folder on apply
-(so a client finds something to mount before the first visit to the page). Packages:
-`libnginx-mod-http-dav-ext`, `libmojolicious-perl`.
+`create_full_put_path`, `autoindex` for a browser's look) and the public `/s/` location (`auth_request
+off`, the identity headers emptied), every active account's folder on apply (so a client finds something
+to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage). Units:
+`hearth-drive.service`, `hearth-drive-purge.timer`. Packages: `libnginx-mod-http-dav-ext`,
+`libmojolicious-perl`.
 
 ## Not yet
 
-A trash, sharing a file or folder by link, previews, a search across the files (REWRITE-PLAN §H: `search` is rebuilt on
-the new side). The old `homelab-drive` metadata is `copy-at-cutover`; its files live on NFS.
+Previews; a password on a link; an upload link (write access for a visitor). The old `homelab-drive`
+metadata is `copy-at-cutover`; its files live on NFS. The search across the files is the `search`
+feature's (`docs/search.md`).

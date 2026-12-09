@@ -325,15 +325,21 @@ Full reference: F</usr/share/doc/hearthd/calendar.md>.
 
 Files, one folder per account, at C<drive.E<lt>base_domainE<gt>>: a page behind
 the login (B<hearth-drive.service>, user hearth-drive: browse, upload, download,
-folders, rename, delete) and the same folder as WebDAV under C</dav/>, served by
+folders, rename, delete to a trash, share a file or folder by public link under
+C</s/E<lt>tokenE<gt>>) and the same folder as WebDAV under C</dav/>, served by
 nginx's own dav module with the account's email and password -- Explorer,
 Finder, GNOME Files and phone file managers mount it. The folder is
 C<E<lt>rootE<gt>/E<lt>account idE<gt>/> (F</srv/hearth/drive>), archived by the
-backup feature, removed by C<hearth account deprovision --purge>. Needs
-identity, login and web.
+backup feature, removed by C<hearth account deprovision --purge>. What a folder
+uses is a running total (C<drive.usage>); B<hearth-drive-purge.timer> empties
+old trash and expired links daily. Needs identity, login and web.
 
   hearth drive status | url
-  hearth drive accounts [--json]    who has files -- counts and sizes, never a name
+  hearth drive accounts [--json]          who has files -- counts, sizes, trash, never a name
+  hearth drive quota <email> [<size>|default]   one folder's limit and use
+  hearth drive recount [<email>]          count the folders again
+  hearth drive shares [<email>] [--json]  the public links; unshare <token> takes one back
+  hearth drive purge                      drop old trash and expired links (the timer)
 
 Full reference: F</usr/share/doc/hearthd/drive.md>.
 

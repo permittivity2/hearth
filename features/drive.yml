@@ -3,7 +3,7 @@ summary: Files at drive.<base_domain> -- one folder per account, a page behind t
 module: Hearth::Drive
 requires: [identity, login, web]
 packages: [libmojolicious-perl, libnginx-mod-http-dav-ext]
-units: [hearth-drive.service]
+units: [hearth-drive.service, hearth-drive-purge.timer]
 ports: [8083]
 footprint:
   ram_mb: 48

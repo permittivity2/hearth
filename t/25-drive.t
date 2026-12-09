@@ -1,7 +1,9 @@
 # The drive: the page (Hearth::Drive::App under Test::Mojo, a temp root, a fake
-# identity store) and its CLI module (the site with the WebDAV location, prepare:
-# user + root + nginx snippet + drop-in, reconcile: reload + folders, accounts,
-# deprovision hooks, forget).
+# identity store, the drive schema in memory) -- browse, upload, download, folders,
+# the trash, sharing by link (public, confined), the usage total and the quota at
+# both doors -- and its CLI module (the site with the WebDAV and /s/ locations,
+# prepare: user + root + nginx snippet + drop-in, reconcile: reload + folders,
+# accounts, quota, recount, shares, unshare, purge, deprovision hooks, forget).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -16,12 +18,14 @@ $ENV{MOJO_REVERSE_PROXY} = 1;
 $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 require Hearth::Drive::App;
 require Hearth::Drive;
+require Hearth::Drive::Trash;
 require Hearth::CLI;
 require Mojo::JSON;
 
 my $d = tempdir(CLEANUP => 1);
 $ENV{HEARTH_DRIVE_ROOT} = "$d/root"; make_path("$d/root"); chmod 02770, "$d/root";   # as hearth makes the root: setgid, group-writable
 umask 0007;                                                                           # as hearth-drive.service runs the daemon
+my $ids;
 {
     package FakeIdentity;
     sub new { bless { accounts => { 1 => { account_id => 1, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'user' },
@@ -34,21 +38,39 @@ umask 0007;                                                                     
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 2 }
 
-    package FakeQuotas;    # drive.quotas in memory
-    sub new { bless { q => {}, ok => 1 }, shift }
+    # the drive schema in memory: Hearth::Drive::Store's SQL methods replaced, its policy
+    # (fresh_usage, count_folder) kept, so what the daemon does with the rows is what is tested
+    package FakeStore;
+    our @ISA = ('Hearth::Drive::Store');
+    sub new { bless { q => {}, u => {}, s => {}, ok => 1, counts => 0 }, shift }
+    sub dbh { undef }
     sub table_ok ($self) { return $self->{ok} }
     sub quota_for ($self, $id) { return $self->{q}{$id} }
     sub set_quota ($self, $id, $mb) { $self->{q}{$id} = $mb; 1 }
     sub clear_quota ($self, $id) { return delete $self->{q}{$id} ? 1 : 0 }
     sub quotas ($self) { return { %{ $self->{q} } } }
+    sub usage_for ($self, $id) { my $u = $self->{u}{$id} or return undef; return { bytes => $u->{bytes}, files => $u->{files}, stale => $u->{stale}, age => time - $u->{at} } }
+    sub set_usage ($self, $id, $b, $f) { $self->{u}{$id} = { bytes => $b, files => $f, stale => 0, at => time }; $self->{counts}++; 1 }
+    sub add_usage ($self, $id, $b, $f = 0) { my $u = $self->{u}{$id} or return 0; $u->{bytes} = $u->{bytes} + $b < 0 ? 0 : $u->{bytes} + $b; $u->{files} = $u->{files} + $f < 0 ? 0 : $u->{files} + $f; 1 }
+    sub mark_stale ($self, $id) { my $u = $self->{u}{$id} or return 0; $u->{stale} = 1; 1 }
+    sub forget_usage ($self, $id) { return delete $self->{u}{$id} ? 1 : 0 }
+    sub usages ($self) { return { map { $_ => $self->usage_for($_) } keys %{ $self->{u} } } }
+    sub _expired ($s) { return defined $s->{expires_at} && $s->{expires_at} <= time ? 1 : 0 }   # expires_at as an epoch here (the SQL has timestamptz)
+    sub create_share ($self, $id, $rel, $kind, $days = 0) { my $t = Hearth::Drive::Store::_token(); $self->{s}{$t} = { token => $t, seq => ++$self->{seq}, account_id => $id, rel => $rel, kind => $kind, created_at => '2026-12-09 10:00:00+00', expires_at => ($days ? time + $days * 86400 : undef), downloads => 0 }; return $t }
+    sub share ($self, $t) { my $s = $self->{s}{$t} or return undef; return undef if _expired($s) || ($ids->{accounts}{ $s->{account_id} }{status} // '') ne 'active'; return { %$s } }
+    sub count_download ($self, $t) { return $self->{s}{$t} ? ++$self->{s}{$t}{downloads} && 1 : 0 }
+    sub shares_of ($self, $id) { return [ map { { %$_, expired => _expired($_) } } sort { $b->{seq} <=> $a->{seq} } grep { $_->{account_id} == $id } values %{ $self->{s} } ] }
+    sub all_shares ($self, $id = undef) { return [ map { { %$_, expired => _expired($_), email => $ids->{accounts}{ $_->{account_id} }{email} } } sort { $a->{account_id} <=> $b->{account_id} || $b->{seq} <=> $a->{seq} } grep { !defined $id || $_->{account_id} == $id } values %{ $self->{s} } ] }
+    sub revoke_share ($self, $t, $id = undef) { my $s = $self->{s}{$t} or return 0; return 0 if defined $id && $s->{account_id} != $id; delete $self->{s}{$t}; 1 }
+    sub drop_expired_shares ($self) { my @e = grep { _expired($_) } values %{ $self->{s} }; delete $self->{s}{ $_->{token} } for @e; return scalar @e }
 }
-my $quotas = FakeQuotas->new;
+my $store = FakeStore->new;
 my %login_answer;   # what the fake login service says to /dav-auth: by the Authorization header
-my $ids = FakeIdentity->new;
+$ids = FakeIdentity->new;
 sub fresh (%o) {
     my $t = Test::Mojo->new('Hearth::Drive::App');
     $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, %{ $o{fcfg} // {} } }, login => {} } });
-    $t->app->identity($ids); $t->app->store($quotas);
+    $t->app->identity($ids); $t->app->store($store);
     $t->app->auth_check(sub ($authorization, $cookie) { return $login_answer{ $authorization // $cookie // '' } // { status => 401, headers => { 'WWW-Authenticate' => 'Basic realm="home.test"' } } });
     $t->ua->max_redirects(0);
     $t->ua->on(start => sub ($ua, $tx) {
@@ -57,6 +79,7 @@ sub fresh (%o) {
     return $t;
 }
 my %origin = (Origin => 'https://drive.home.test');
+sub trash_names () { opendir my $dh, "$d/root/1/.Trash" or return (); return sort grep { !/^\./ } readdir $dh }
 
 # ---- strangers and health
 my $t = fresh();
@@ -65,19 +88,24 @@ $ids->{dead} = 1; $t->get_ok('/healthz')->status_is(503)->json_is('/db' => 'erro
 $t->get_ok('/')->status_is(302)->header_like(Location => qr{^http://login\.home\.test/login\?next=http%3A%2F%2Fdrive\.home\.test%2F$});
 $t->get_ok('/f/x' => { 'X-Forwarded-Proto' => 'https' })->status_is(302)->header_like(Location => qr{^https://login\.home\.test/login\?next=https%3A%2F%2Fdrive\.home\.test%2Ff%2Fx$});
 $t->post_ok('/mkdir' => form => { dir => '', name => 'x' })->status_is(302, 'a stranger\'s POST goes to the login too');
+$t->get_ok('/trash')->status_is(302); $t->get_ok('/shares')->status_is(302); $t->post_ok('/share' => form => { path => 'x' })->status_is(302, 'sharing needs a session');
 
 # ---- Ann: an empty folder, made on first visit
 my $ann = fresh(as => 'a' x 48);
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Drive - Drive$/)->content_like(qr/This folder is empty/)->content_like(qr/Using 0 B .* files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
 ok -d "$d/root/1", 'the folder is made on first use'; is((stat "$d/root/1")[2] & 07777, 02770, 'setgid, group-writable');
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
+is_deeply $store->{u}{1}, { bytes => 0, files => 0, stale => 0, at => $store->{u}{1}{at} }, 'the first look counted the (empty) folder into drive.usage'; is $store->{counts}, 1;
 # upload needs our Origin; then files
 $ann->post_ok('/upload' => form => { dir => '', file => { content => 'hi', filename => 'a.txt' } })->status_is(403)->content_like(qr/did not come from a page of home\.test/);
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => "hello\n", filename => 'notes.txt' }, { content => 'x' x 2000, filename => 'C:\\Users\\ann\\photo.jpg' }, { content => 'big', filename => '../evil' }, { content => 'h', filename => '.hidden' } ] })->status_is(302)->header_is(Location => '/');
 ok -f "$d/root/1/notes.txt", 'uploaded'; ok -f "$d/root/1/photo.jpg", 'a Windows path is reduced to its name'; ok !-e "$d/root/evil" && -f "$d/root/1/evil", 'a traversal name is reduced to its last part, inside the folder';
-ok !-e "$d/root/1/.hidden", 'a dot file is skipped'; unlink "$d/root/1/evil";
+ok !-e "$d/root/1/.hidden", 'a dot file is skipped';
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'the uploads were added to the total, no recount'; is $store->{counts}, 1;
+unlink "$d/root/1/evil"; $store->mark_stale(1);     # removed behind the daemon's back (as a WebDAV DELETE is): the row is marked stale
 is((stat "$d/root/1/notes.txt")[2] & 0777, 0660, "group-writable file (nginx's door can change it)");
 $ann->get_ok('/')->status_is(200)->content_like(qr/3 files uploaded\. Skipped: \.hidden \(not a usable name\)/)->text_is('table.files tr:nth-child(1) td.n a' => 'notes.txt')->text_is('table.files tr:nth-child(1) td.s' => '6 B')->text_is('table.files tr:nth-child(2) td.n a' => 'photo.jpg')->text_is('table.files tr:nth-child(2) td.s' => '2 KB');
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 2006, 2, 0 ], 'a stale row was recounted once, on the next look'; is $store->{counts}, 2;
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'y' x (1048576 + 1), filename => 'huge.bin' } })->status_is(302);
 ok !-e "$d/root/1/huge.bin", 'too big: skipped'; $ann->get_ok('/')->content_like(qr/Skipped: huge\.bin \(bigger than 1 MB\)/);
 $ann->post_ok('/upload' => \%origin => form => { dir => '' })->status_is(400)->content_like(qr/Nothing was uploaded/);
@@ -91,7 +119,6 @@ $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => ' Photos ' })
 ok -d "$d/root/1/Photos", 'folder made (trimmed)'; is((stat "$d/root/1/Photos")[2] & 07777, 02770, 'setgid too');
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Photos' })->status_is(302); $ann->get_ok('/')->content_like(qr/already something called Photos/);
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => '.hidden' })->status_is(400); $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'a/b' })->status_is(400);
-$ann->post_ok('/mkdir' => \%origin => form => { dir => 'nope', name => 'x' })->status_is(400, 'into a folder that is not there: 400 (the path does not resolve to a directory, mkdir dies)') if 0;
 $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Photos', name => '2026' })->status_is(302)->header_is(Location => '/f/Photos');
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Photos/2026', file => { content => 'img', filename => 'one.png' } })->status_is(302)->header_is(Location => '/f/Photos/2026');
 $ann->get_ok('/f/Photos/2026')->status_is(200)->text_like('title' => qr/^2026 - Drive/)->content_like(qr{<a href="/">Drive</a> / <a href="/f/Photos">Photos</a> / <a href="/f/Photos/2026">2026</a>})->text_is('table.files td.n a' => 'one.png');
@@ -102,58 +129,158 @@ symlink "$d/root", "$d/root/1/Photos/out"; symlink '/etc/hostname', "$d/root/1/h
 $ann->get_ok('/f/Photos')->status_is(200)->content_unlike(qr/>out</); $ann->get_ok('/')->content_unlike(qr/>hn</);
 $ann->get_ok('/f/Photos/out')->status_is(400, 'a symlink out of the folder is refused'); $ann->get_ok('/d/hn')->status_is(400, 'a file symlinked from outside is not served');
 $ann->get_ok('/f/Photos/out/2')->status_is(400);
-# rename, delete
+# rename
 $ann->post_ok('/rename' => \%origin => form => { path => 'Photos/2026/one.png', name => 'first.png' })->status_is(302)->header_is(Location => '/f/Photos/2026');
 ok -f "$d/root/1/Photos/2026/first.png" && !-e "$d/root/1/Photos/2026/one.png", 'renamed';
 $ann->post_ok('/rename' => \%origin => form => { path => 'Photos/2026/first.png', name => '../x' })->status_is(400);
 $ann->post_ok('/rename' => \%origin => form => { path => 'notes.txt', name => 'photo.jpg' })->status_is(302); $ann->get_ok('/')->content_like(qr/already something called photo\.jpg/);
 $ann->post_ok('/rename' => \%origin => form => { path => 'Photos', name => 'Pictures' })->status_is(302)->header_is(Location => '/'); ok -d "$d/root/1/Pictures", 'folder renamed';
-$ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302)->header_is(Location => '/'); ok !-e "$d/root/1/photo.jpg", 'deleted';
-$ann->post_ok('/delete' => \%origin => form => { path => 'Pictures' })->status_is(302); ok !-e "$d/root/1/Pictures", 'a folder and everything in it';
-ok -d "$d/root", 'the symlink inside did not take the root with it';
+
+# ---- delete goes to the trash (<folder>/.Trash/), which the page neither lists nor browses
+$ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302)->header_is(Location => '/');
+ok !-e "$d/root/1/photo.jpg" && -f "$d/root/1/.Trash/photo.jpg", 'moved to the trash'; is((stat "$d/root/1/.Trash")[2] & 07777, 02770, 'the trash folder is like the others (setgid, group-writable)');
+$ann->get_ok('/')->status_is(200)->content_like(qr/photo\.jpg moved to the trash\./)->content_like(qr{<a href="/trash">1 item in the trash</a>})->content_unlike(qr/\.Trash/, 'the trash folder is not listed');
+$ann->post_ok('/delete' => \%origin => form => { path => 'Pictures' })->status_is(302); ok !-e "$d/root/1/Pictures" && -f "$d/root/1/.Trash/Pictures/2026/first.png", 'a folder and everything in it';
+$ann->get_ok('/')->content_like(qr/Folder Pictures moved to the trash\./)->content_like(qr/2 items in the trash/);
+$ann->get_ok('/f/.Trash')->status_is(400, 'the trash is no folder of the page'); $ann->get_ok('/d/.Trash/photo.jpg')->status_is(400); $ann->post_ok('/rename' => \%origin => form => { path => '.Trash/photo.jpg', name => 'x' })->status_is(400);
+$ann->post_ok('/upload' => \%origin => form => { dir => '.Trash', file => { content => 'x', filename => 'x' } })->status_is(400);
 $ann->post_ok('/delete' => \%origin => form => { path => 'hn' })->status_is(400, 'a symlink out of the folder cannot even be deleted from the page'); ok -e '/etc/hostname', 'its target is untouched'; unlink "$d/root/1/hn";
 $ann->post_ok('/delete' => \%origin => form => { path => '' })->status_is(400); $ann->post_ok('/delete' => \%origin => form => { path => 'nope' })->status_is(404);
-# the quota: the page refuses what would not fit; the footer shows the use
+spew_atomic("$d/root/1/.dot", 'x'); $ann->post_ok('/delete' => \%origin => form => { path => '.dot' })->status_is(400, 'a dot file is not the page\'s to delete'); unlink "$d/root/1/.dot";
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'the trash still counts: nothing came off the total';
+# the trash page: what, from where, since when; restore puts it back where it came from, else at the top
+$store->mark_stale(1); $ann->get_ok('/')->status_is(200); is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'a recount with a full trash: the items count, the record file does not'; is $store->{counts}, 3;
+$ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash - Drive$/)->content_like(qr{<span class="file">photo\.jpg</span><br><small>from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</small></td><td class="s">2 KB</td>})
+    ->content_like(qr{<span class="dir">Pictures</span>})->content_like(qr/Empty the trash/)->content_like(qr/deleted for good after 30 days/);
+my $meta = Mojo::JSON::decode_json(slurp("$d/root/1/.Trash/.meta.json"));
+is_deeply $meta->{'photo.jpg'}, { name => 'photo.jpg', from => '', at => $meta->{'photo.jpg'}{at} }, 'the record: name, where from, when'; ok $meta->{'photo.jpg'}{at} > time - 60; is((stat "$d/root/1/.Trash/.meta.json")[2] & 0777, 0660);
+$ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'new', filename => 'photo.jpg' } })->status_is(302);     # a new photo.jpg stands where the old one was
+$ann->post_ok('/trash/restore' => \%origin => form => { name => 'photo.jpg' })->status_is(302)->header_is(Location => '/trash');
+ok -f "$d/root/1/photo (2).jpg" && !-e "$d/root/1/.Trash/photo.jpg", 'restored beside the new one as "photo (2).jpg"'; is slurp("$d/root/1/photo (2).jpg"), 'x' x 2000; is slurp("$d/root/1/photo.jpg"), 'new';
+$ann->get_ok('/trash')->content_like(qr/photo\.jpg restored to the top folder\./);
+$ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Docs' })->status_is(302); $ann->post_ok('/upload' => \%origin => form => { dir => 'Docs', file => { content => 'a', filename => 'a.txt' } })->status_is(302);
+$ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302)->header_is(Location => '/f/Docs');
+$ann->post_ok('/delete' => \%origin => form => { path => 'photo (2).jpg' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302);
+is_deeply [ trash_names() ], [ 'Pictures', 'a.txt', 'photo (2).jpg', 'photo.jpg' ], 'two of a name, kept apart';
+$ann->get_ok('/trash')->content_like(qr{a\.txt</span><br><small>from Docs,});
+$ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/Docs/a.txt", 'back into Docs'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to Docs\./);
+$ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'Docs' })->status_is(302);
+$ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/a.txt", 'Docs is in the trash too: a.txt comes back at the top'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to the top folder\./);
+# for good: one item (the symlink inside goes with it, its target does not), a missing one, a bad name, then everything
+$ann->post_ok('/trash/destroy' => \%origin => form => { name => 'Pictures' })->status_is(302)->header_is(Location => '/trash'); ok !-e "$d/root/1/.Trash/Pictures", 'gone for good';
+ok -d "$d/root" && -f "$d/root/1/notes.txt", 'the symlink inside did not take the root with it'; $ann->get_ok('/trash')->content_like(qr/Pictures deleted for good\./);
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009 + 3 + 1 - 3, 3 + 1 + 1 - 1 ], 'what went for good came off the total (the new photo.jpg and a.txt went on)'; is $store->{counts}, 3, 'still no recount';
+$ann->post_ok('/trash/destroy' => \%origin => form => { name => 'Pictures' })->status_is(404); $ann->post_ok('/trash/destroy' => \%origin => form => { name => '../notes.txt' })->status_is(400);
+$ann->post_ok('/trash/restore' => \%origin => form => { name => '.meta.json' })->status_is(400); $ann->post_ok('/trash/restore' => \%origin => form => { name => 'nope' })->status_is(404); ok -f "$d/root/1/notes.txt";
+$ann->post_ok('/trash/empty' => \%origin)->status_is(302); is_deeply [ trash_names() ], [], 'emptied'; ok !-e "$d/root/1/.Trash/.meta.json", 'an empty trash leaves no record behind (it would count as a file)';
+$ann->get_ok('/trash')->content_like(qr/The trash is empty\./);
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 7, 2 ], 'notes.txt and a.txt: the total followed every step'; is $store->{counts}, 3;
+$ann->post_ok('/trash/empty' => \%origin)->status_is(302); $ann->get_ok('/trash')->content_like(qr/The trash was empty already\./);
+unlink "$d/root/1/a.txt"; $store->mark_stale(1);
+
+# ---- the quota: the page refuses what would not fit; the footer shows the use
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'q' x 4000, filename => 'q1.txt' } })->status_is(302);
-$quotas->set_quota(1, 1);   # 1 MB for ann
-$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown');
+$store->set_quota(1, 1);   # 1 MB for ann
+$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown'); is $store->{counts}, 4, 'the stale row was recounted once';
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => 'z' x (1048576 - 1000), filename => 'nearly.bin' }, { content => 'w' x 10, filename => 'small.txt' } ] })->status_is(302);
 ok !-e "$d/root/1/nearly.bin", 'the file that would go over is refused'; ok -f "$d/root/1/small.txt", 'the one that fits is taken';
 $ann->get_ok('/')->content_like(qr/1 file uploaded\. Skipped: nearly\.bin \(over your quota of 1 MB\)/);
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'Q' x 4000, filename => 'q1.txt' } })->status_is(302); ok -f "$d/root/1/q1.txt", 'replacing a file counts its old size';
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 4016, 3 ], 'replaced: the same total';
+# WebDAV's door: /dav-auth answers for nginx, and keeps the total as well as it can
 my $dav = fresh();
 $dav->get_ok('/dav-auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"')->json_is('/error' => 'not signed in');
 %login_answer = ('Basic YW5u' => { status => 200, headers => { 'X-Hearth-Account' => 1, 'X-Hearth-Email' => 'ann@home.test', 'X-Hearth-Roles' => 'user', 'X-Remote-User' => 'ann@home.test' } });
 my %basic = (Authorization => 'Basic YW5u');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PROPFIND' })->status_is(200)->header_is('X-Hearth-Account' => 1)->header_is('X-Remote-User' => 'ann@home.test')->json_is('/account_id' => 1);
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 2000 })->status_is(200, 'a PUT that fits');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 2000, 'X-Original-URI' => '/dav/new.bin' })->status_is(200, 'a PUT that fits');
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 6016, 4 ], 'a PUT of known size is added to the total as it is let through';
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 })->status_is(403)->json_is('/error' => 'over quota', 'a PUT that would not fit: 403 (nginx says 507)')->header_is('X-Hearth-Quota' => 'over');
+is $store->{u}{1}{bytes}, 6016, 'a refused PUT adds nothing';
 # replacing a file: its old size comes off first
-spew_atomic("$d/root/1/big.bin", 'b' x 900000); $dav->app->forget_usage(1);
+spew_atomic("$d/root/1/big.bin", 'b' x 900000); $store->mark_stale(1);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/big.bin' })->status_is(200, 'a PUT over the 900 KB file with 900 KB fits (the old one goes)');
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 904016, 4, 0 ], 'recounted once (stale), then the replacement changed nothing'; is $store->{counts}, 5;
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/other.bin' })->status_is(403, 'the same bytes as a new file do not');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/../../2/x' })->status_is(403, 'a traversal in the URI is not looked at');
 # no size given (chunked): allowed while the folder has room, refused once it is full
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-URI' => '/dav/stream.bin' })->status_is(200, 'an upload of unknown size is let in while there is room');
-spew_atomic("$d/root/1/fill.bin", 'f' x 200000); $dav->app->forget_usage(1);
+is $store->{u}{1}{stale}, 1, 'and the total is marked stale (what will it write?)';
+spew_atomic("$d/root/1/fill.bin", 'f' x 200000);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-URI' => '/dav/stream.bin' })->status_is(403, 'and refused once the folder is at its quota');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'COPY', 'X-Original-URI' => '/dav/big.bin' })->status_is(403, 'a copy likewise');
-unlink "$d/root/1/big.bin", "$d/root/1/fill.bin"; $dav->app->forget_usage(1);
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'GET' })->status_is(200, 'reads are never over quota');
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'DELETE' })->status_is(200);
-$quotas->clear_quota(1);
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 * 50 })->status_is(200, 'no quota: anything goes');
+unlink "$d/root/1/big.bin", "$d/root/1/fill.bin";
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'GET' })->status_is(200, 'reads are never over quota'); is $store->{u}{1}{stale}, 0, 'a read changes nothing';
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'DELETE', 'X-Original-URI' => '/dav/big.bin' })->status_is(200); is $store->{u}{1}{stale}, 1, 'a DELETE marks the total stale: the next check recounts once';
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 500000, 'X-Original-URI' => '/dav/after.bin' })->status_is(200, 'room made over WebDAV is seen at once, no minute to wait');
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016, 4, 0 ]; is $store->{counts}, 7;
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'MOVE', 'X-Original-URI' => '/dav/after.bin' })->status_is(200); is $store->{u}{1}{stale}, 1, 'a MOVE too (it may replace something)';
+$store->clear_quota(1);
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 * 50, 'X-Original-URI' => '/dav/huge.iso' })->status_is(200, 'no quota: anything goes');
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 504016 + 1048576 * 50, 5, 1 ], 'added to the total all the same (still stale: no quota, so nothing read it; the next look recounts)'; is $store->{counts}, 7;
 $dav->get_ok('/dav-auth' => { Authorization => 'Basic bm9wZQ==', 'X-Original-Method' => 'PUT' })->status_is(401, 'a stranger');
 %login_answer = ('Basic YW5u' => { status => 500, headers => {} });
 $dav->get_ok('/dav-auth' => \%basic)->status_is(503)->json_like('/error' => qr/login service did not answer/);
 %login_answer = ();
-unlink "$d/root/1/q1.txt", "$d/root/1/small.txt";
+unlink "$d/root/1/q1.txt", "$d/root/1/small.txt"; $store->mark_stale(1);
+# without the schema yet (an old daemon, a database not migrated): a count each time, no row written
+{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->get_ok('/')->status_is(200)->content_like(qr/Using 6 B/); is $store->{counts}, 7, 'no row written without the table' }
 # the sync page
 $ann->get_ok('/sync' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr{Address:   https://drive\.home\.test/dav/\nUsername:  ann\@home\.test})->content_like(qr{davs://drive\.home\.test/dav/});
 # Bob has his own folder
 my $bob = fresh(as => 'b' x 48);
 $bob->get_ok('/')->status_is(200)->content_like(qr/This folder is empty/); ok -d "$d/root/2";
 $bob->get_ok('/d/notes.txt')->status_is(404, "bob cannot see ann's file");
+
+# ---- sharing by link: a public URL for a file or a folder; the visitor needs no account
+$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Shared links - Drive$/)->content_like(qr/No links yet/);
+$ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Pub' })->status_is(302); $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Pub', name => 'Sub' })->status_is(302);
+$ann->post_ok('/upload' => \%origin => form => { dir => 'Pub', file => { content => "public\n", filename => 'readme.txt' } })->status_is(302);
+$ann->post_ok('/upload' => \%origin => form => { dir => 'Pub/Sub', file => { content => "deep\n", filename => 'deep.txt' } })->status_is(302);
+symlink "$d/root/1/notes.txt", "$d/root/1/Pub/leak"; symlink "$d/root", "$d/root/1/Pub/esc";                  # out of the share, out of the folder
+$ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 7 })->status_is(302)->header_is(Location => '/shares');
+my ($fs) = grep { $_->{rel} eq 'notes.txt' } values %{ $store->{s} }; my $ft = $fs->{token};
+like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file'; ok $fs->{expires_at} > time + 6 * 86400, 'seven days';
+$ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="file" href="/d/notes\.txt">notes\.txt</a>})
+    ->content_like(qr{<input class="url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
+$ann->get_ok('/')->content_like(qr{notes\.txt</a><a class="tag" href="/shares" title="This file has a public link">shared</a>}, 'the row says so')->content_unlike(qr{Pub</a><a class="tag"});
+$ann->post_ok('/share' => \%origin => form => { path => 'Pub', expires => 0 })->status_is(302);
+my ($ds) = grep { $_->{rel} eq 'Pub' } values %{ $store->{s} }; my $dt = $ds->{token}; is $ds->{kind}, 'folder'; ok !defined $ds->{expires_at}, 'never expires';
+$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{Pub</a><a class="tag"});
+$ann->post_ok('/share' => \%origin => form => { path => 'nope', expires => 7 })->status_is(404); $ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 3 })->status_is(400);
+$ann->post_ok('/share' => \%origin => form => { path => '.Trash', expires => 7 })->status_is(400); $ann->post_ok('/share' => \%origin => form => { path => 'Pub/leak', expires => 7 })->status_is(404, 'a symlink is not shared');
+$ann->post_ok('/share' => form => { path => 'notes.txt', expires => 7 })->status_is(403, 'needs our Origin');
+# the public side: no cookie, no account, and identity headers (which nginx strips anyway) count for nothing
+my $pub = fresh();
+my %forged = ('X-Hearth-Account' => 2, 'X-Hearth-Email' => 'bob@home.test', 'X-Hearth-Roles' => 'admin', 'X-Remote-User' => 'bob@home.test', Authorization => 'Bearer ' . ('b' x 48));
+$pub->get_ok("/s/$ft")->status_is(200)->content_is("hello\n")->header_is('Content-Length' => 6)->header_is('Content-Disposition' => q{attachment; filename="notes.txt"; filename*=UTF-8''notes.txt})->content_type_like(qr{^text/plain})->header_is('X-Robots-Tag' => 'noindex, nofollow');
+is $store->{s}{$ft}{downloads}, 1, 'the download was counted';
+$pub->get_ok("/s/$ft" => \%forged)->status_is(200)->content_is("hello\n", 'forged headers and a bearer token change nothing: the token is the whole credential');
+$pub->get_ok("/s/$ft/anything")->status_is(404, 'a file share has nothing under it');
+$pub->get_ok("/s/$dt")->status_is(200)->text_like('title' => qr/^Pub - Drive$/)->content_like(qr{<h1>Shared with you</h1>})->content_like(qr{<a class="dir" href="/s/\Q$dt\E/Sub">Sub</a>})->content_like(qr{<a class="file" href="/s/\Q$dt\E/readme\.txt">readme\.txt</a></td><td class="s">7 B</td>})
+    ->content_unlike(qr/leak|esc/, 'symlinks are not listed')->content_unlike(qr/Sign out|Account|Trash|Upload/, 'no account, no actions on a public page')->content_like(qr{<meta name="robots" content="noindex, nofollow">});
+$pub->get_ok("/s/$dt/readme.txt")->status_is(200)->content_is("public\n")->header_like('Content-Disposition' => qr/^attachment; filename="readme\.txt"/);
+$pub->get_ok("/s/$dt/Sub")->status_is(200)->content_like(qr{<a class="file" href="/s/\Q$dt\E/Sub/deep\.txt">deep\.txt</a>})->content_like(qr{<a href="/s/\Q$dt\E">Pub</a> / <a href="/s/\Q$dt\E/Sub">Sub</a>}, 'crumbs inside the share only');
+$pub->get_ok("/s/$dt/Sub/deep.txt")->status_is(200)->content_is("deep\n"); $pub->get_ok("/s/$dt/Sub/")->status_is(200);
+is $store->{s}{$dt}{downloads}, 2, 'files count, listings do not';
+$pub->get_ok("/s/$dt/../notes.txt")->status_is(404, 'no climbing out of the share'); $pub->get_ok("/s/$dt/..%2Fnotes.txt")->status_is(404); $pub->get_ok("/s/$dt/Sub/../../notes.txt")->status_is(404);
+$pub->get_ok("/s/$dt/leak")->status_is(404, 'a symlink to a file outside the share'); $pub->get_ok("/s/$dt/esc")->status_is(404, 'a symlink out of the folder'); $pub->get_ok("/s/$dt/esc/2")->status_is(404);
+$pub->get_ok("/s/$dt/nope")->status_is(404); $pub->get_ok("/s/$dt/.meta")->status_is(404);
+$pub->get_ok('/s/' . ('x' x 24))->status_is(404, 'unknown')->content_like(qr/This link is not here\./)->header_is('X-Robots-Tag' => 'noindex, nofollow'); $pub->get_ok('/s/short')->status_is(404); $pub->get_ok('/s/')->status_is(404);
+$pub->post_ok("/s/$ft")->status_is(404, 'nothing to POST to');
+$ids->{accounts}{1}{status} = 'disabled'; $pub->get_ok("/s/$ft")->status_is(404, "the owner's account is not active: the link is dead"); $ids->{accounts}{1}{status} = 'active';
+$store->{s}{$ft}{expires_at} = time - 1; $pub->get_ok("/s/$ft")->status_is(404, 'expired: 404');
+$ann->get_ok('/shares')->content_like(qr/expired \d{4}-/)->content_like(qr/>Remove</, 'the owner sees it expired'); $ann->get_ok('/')->content_unlike(qr{notes\.txt</a><a class="tag"}, 'and the row no longer says shared');
+$store->{s}{$ft}{expires_at} = time + 86400;
+# revoke: the owner's own only
+$bob->post_ok('/shares/revoke' => \%origin => form => { token => $ft })->status_is(302); ok $store->{s}{$ft}, "bob cannot revoke ann's link"; $bob->get_ok('/shares')->content_like(qr/not yours or was gone already/);
+$ann->post_ok('/shares/revoke' => \%origin => form => { token => $ft })->status_is(302)->header_is(Location => '/shares'); ok !$store->{s}{$ft}, 'revoked'; $pub->get_ok("/s/$ft")->status_is(404, 'and dead at once');
+$ann->get_ok('/shares')->content_like(qr/The link is gone; it will not work any more\./); $ann->post_ok('/shares/revoke' => \%origin => form => { token => 'bad' })->status_is(400);
+# a shared file in the trash is not served; restored, it is again
+$ann->post_ok('/share' => \%origin => form => { path => 'Pub/readme.txt', expires => 1 })->status_is(302); my ($rs) = grep { $_->{rel} eq 'Pub/readme.txt' } values %{ $store->{s} };
+$ann->post_ok('/delete' => \%origin => form => { path => 'Pub/readme.txt' })->status_is(302); $pub->get_ok("/s/$rs->{token}")->status_is(404, 'in the trash: not served');
+$ann->post_ok('/trash/restore' => \%origin => form => { name => 'readme.txt' })->status_is(302); $pub->get_ok("/s/$rs->{token}")->status_is(200, 'restored: served again');
+unlink "$d/root/1/Pub/leak", "$d/root/1/Pub/esc";
 
 # ---- the CLI-side module
 $ENV{HEARTH_NGINX_CONFD} = "$d/nginx-drive.conf"; $ENV{HEARTH_SYSTEMD_DIR} = "$d/systemd"; make_path("$d/systemd");
@@ -166,26 +293,39 @@ spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my @migrated;
-sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 1; $m->{identity} = $ids; $m->{store} = $quotas; return $m }
+sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 1; $m->{identity} = $ids; $m->{store} = $store; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare purge)], 'the verbs';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
 like $site->{extra}, qr/location = \/_hearth\/drive_auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8083\/dav-auth;\n.*?proxy_set_header X-Original-Method \$request_method;\n\s+proxy_set_header X-Original-Content-Length \$content_length;/s, 'WebDAV asks the daemon: who, and does it fit';
 like $site->{extra}, qr/location \@hearth_quota \{\n\s+default_type text\/plain;\n\s+if \(\$hearth_quota = over\) \{ return 507 "Insufficient Storage: this folder is at its quota\.\\n"; \}\n\s+return 403;/, 'over quota: 507, any other 403 stays a 403';
 like $site->{extra}, qr/location \/dav\/ \{\n\s+auth_request \/_hearth\/drive_auth;\n\s+auth_request_set \$hearth_account \$upstream_http_x_hearth_account;\n\s+auth_request_set \$hearth_quota \$upstream_http_x_hearth_quota;\n\s+error_page 403 = \@hearth_quota;\n\s+alias \Q$d\E\/root\/\$hearth_account\/;\n\s+dav_methods PUT DELETE MKCOL COPY MOVE;\n\s+dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;\n\s+dav_ext_lock zone=hearth_drive;\n\s+dav_access user:rw group:rw;\n\s+create_full_put_path on;/, 'WebDAV on the account\'s folder (by id)';
+# /s/ is public: no auth_request, proxied with the headers the site's / gets, the identity headers emptied
+my ($s_block) = $site->{extra} =~ /(    location \/s\/ \{\n.*?\n    \})/s;
+like $s_block, qr/^\s+auth_request off;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8083;\n\s+proxy_http_version 1\.1;/m, '/s/ needs no session; the URI goes through as is';
+like $s_block, qr/proxy_set_header X-Hearth-Account "";\n\s+proxy_set_header X-Hearth-Email "";\n\s+proxy_set_header X-Hearth-Roles "";\n\s+proxy_set_header X-Remote-User "";/, 'a visitor cannot forge who they are';
+{
+    require Hearth::Web;
+    my $conf = Hearth::Web->new(cli => $cli, name => 'web', config => $cfg, fcfg => { enabled => 1 })->render({ name => 'drive', hosts => ['drive.home.test'], kind => 'proxy', proxy => $site->{proxy}, auth => 1, login_listen => 'http://127.0.0.1:8081', login_url => 'http://login.home.test/login', extra => $site->{extra} });
+    my ($root_block) = $conf =~ /(    location \/ \{\n.*?\n    \})/s;
+    my @want = grep { !/X-Hearth-|X-Remote-User/ } $root_block =~ /^\s+(proxy_set_header .*;)$/mg;
+    ok @want >= 5, 'the / location sets the proxy headers'; like $s_block, qr/\Q$_\E/, "/s/ sets '$_' too" for @want;
+    like $conf, qr/location \/ \{\n\s+auth_request \/_hearth\/auth;/, 'the rest of the site is behind the login';
+}
 like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_body_size 100m;/, 'max_file_mb from config');
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/root"], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => "$d/root" } ], 'forget --data';
-is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\nquota must be like 10G, 500M or 0/;
-is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 0, 'unlimited by default';
+is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M or 0/;
+is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 0, 'unlimited by default'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
 { local $ENV{HEARTH_DRIVE_ROOT}; like join("\n", @{ mod(fcfg => { root => 'relative' })->check->{problems} }), qr/root must be an absolute path/; is mod()->root, '/srv/hearth/drive', 'default root' }
 # prepare: the snippet (and the drop-in only for a non-default root)
 @cmds = (); @migrated = ();
-my $mp = mod(pending => ['migrated drive to 001']); my @ch = $mp->prepare;
-like "@ch", qr/migrated drive to 001/, 'prepare applies the schema'; ok @migrated;
+my $mp = mod(pending => ['migrated drive to 003']); my @ch = $mp->prepare;
+like "@ch", qr/migrated drive to 003/, 'prepare applies the schema'; ok @migrated;
 like "@ch", qr/wrote \Q$d\E\/nginx-drive\.conf/, 'the lock zone snippet'; is slurp("$d/nginx-drive.conf"), "# Written by hearth (the drive feature): the lock table for WebDAV clients.\ndav_ext_lock_zone zone=hearth_drive:10m;\n";
 ok $mp->{nginx_changed}, 'nginx has to reload';
 like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.conf/, 'a drop-in: the root is not the default here'; like slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), qr/^\[Service\]\nReadWritePaths=\Q$d\E\/root$/m; like "@cmds", qr/systemctl daemon-reload/;
@@ -198,27 +338,74 @@ like "@rc", qr/reloaded nginx \(the WebDAV lock table\)/, 'reloaded'; like "@cmd
 like "@rc", qr/created the folder of 1 account/, "bob's folder (ann has hers; the deleted account gets none)"; ok -d "$d/root/2" && !-d "$d/root/3";
 is((stat "$d/root/2")[2] & 07777, 02770, 'setgid, group-writable');
 @cmds = (); is_deeply [ $m->reconcile ], [], 'then nothing'; unlike "@cmds", qr/reload/, 'no reload without a change';
-# accounts, deprovision hooks
+# recount: the total is whatever the deltas made it; the walk sets it right
 spew_atomic("$d/root/2/a.txt", 'x' x 1000); spew_atomic("$d/root/2/b.txt", 'y' x 1000);
-my ($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
-like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+STATUS\nann\@home\.test\s+1\s+0\.0 MB\s+unlimited\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+$store->{u}{1}{bytes} += 5 * 1048576;     # a drift (a PUT let through that never landed, say)
+my ($rc, $out, $x) = run_verb($m, 'recount', 'ann@home.test'); is $rc, 0, 'recount ok' or diag $x;
+is $out, "ann\@home.test: 3 files, 0.0 MB (the total said 3 files, 5.0 MB)\n", 'a drifted total is set right'; is_deeply [ @{ $store->{u}{1} }{qw(bytes files stale)} ], [ 18, 3, 0 ];
+($rc, $out) = run_verb($m, 'recount'); is $out, "ann\@home.test: 3 files, 0.0 MB (as recorded)\nbob\@home.test: 2 files, 0.0 MB (the total said 0 files, 0.0 MB)\n", 'everyone with a folder (bob\'s row dates from his first visit, before the files were put there)';
+$cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'recount', 'bob@home.test'); like $out, qr/"was_files" : 2/, 'json'; delete $cli->{opt}{json};
+($rc, $out, $x) = run_verb($m, 'recount', 'nobody@home.test'); like $x, qr/no account nobody/;
+# accounts: from the table (never a name)
+($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
+like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+COUNTED\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+is $store->{counts}, 13, 'accounts did not count: the rows were fresh';
+$store->{u}{2}{at} -= 7 * 3600; ($rc, $out) = run_verb($m, 'accounts'); is $store->{counts}, 14, 'a row older than six hours is counted again'; like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now/;
+$store->{u}{2}{at} -= 3 * 3600; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+3 h ago/, 'the age shown'; is $store->{counts}, 14;
+is Hearth::Drive::Store::USAGE_MAX_AGE(), 21600, 'six hours';
 # the quota verb
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '5G'); is $rc, 0, 'quota set' or diag $x; is $out, "bob\@home.test: quota 5 GB\nbob\@home.test: limit 5 GB (set for this account), used 0.0 MB in 2 files\n", 'set and shown';
-is $quotas->quota_for(2), 5120, 'stored in MB';
-($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+5 GB\s+active/, 'accounts shows it';
-($rc, $out) = run_verb(mod(fcfg => { quota => '500M' }), 'quota', 'ann@home.test'); is $out, "ann\@home.test: limit 500 MB (the default), used 0.0 MB in 1 file\n", 'the default when none is set';
-($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(unlimited\)\nbob\@home\.test: limit unlimited \(the default\)/, 'back to the default'; ok !defined $quotas->quota_for(2);
+is $store->quota_for(2), 5120, 'stored in MB';
+($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+5 GB\s+0\s+/, 'accounts shows it';
+($rc, $out) = run_verb(mod(fcfg => { quota => '500M' }), 'quota', 'ann@home.test'); is $out, "ann\@home.test: limit 500 MB (the default), used 0.0 MB in 3 files\n", 'the default when none is set';
+($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(unlimited\)\nbob\@home\.test: limit unlimited \(the default\)/, 'back to the default'; ok !defined $store->quota_for(2);
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', 'lots'); like $x, qr/size must be like 10G, 500M or 0/, 'a bad size';
 ($rc, $out, $x) = run_verb($m, 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
-$quotas->{ok} = 0; ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '1G'); like $x, qr/drive schema is not in place yet/, 'before the migration'; $quotas->{ok} = 1;
-$cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/"files" : 2/, 'json'; delete $cli->{opt}{json};
+$store->{ok} = 0; ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '1G'); like $x, qr/drive schema is not in place yet/, 'before the migration'; ($rc, $out, $x) = run_verb($m, 'recount'); like $x, qr/drive schema is not in place yet/; $store->{ok} = 1;
+$cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/"files" : 2/, 'json'; like $out, qr/"counted" : "/; delete $cli->{opt}{json};
+# shares and unshare, for the operator
+my $tok = $store->create_share(2, 'x.txt', 'file', 1);
+($rc, $out, $x) = run_verb($m, 'shares'); is $rc, 0, 'shares ok' or diag $x;
+like $out, qr/^ACCOUNT\s+PATH\s+KIND\s+MADE\s+EXPIRES\s+FETCHED\s+TOKEN\nann\@home\.test\s+Pub\/readme\.txt\s+file\s+2026-12-09 10:00\s+\d{4}-\d\d-\d\d \d\d:\d\d\s+1\s+\Q$rs->{token}\E\nann\@home\.test\s+Pub\s+folder\s+2026-12-09 10:00\s+never\s+2\s+\Q$dt\E\nbob\@home\.test\s+x\.txt\s+file\s+2026-12-09 10:00\s+\d{4}-\d\d-\d\d \d\d:\d\d\s+0\s+\Q$tok\E\n$/, 'every link' or diag $out;
+($rc, $out) = run_verb($m, 'shares', 'bob@home.test'); unlike $out, qr/ann/, "one account's";
+$cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'shares', 'ann@home.test'); like $out, qr/"url" : "http:\/\/drive\.home\.test\/s\/\Q$dt\E"/, 'json, with the URL'; like $out, qr/"expired" : false/; delete $cli->{opt}{json};
+($rc, $out, $x) = run_verb($m, 'unshare', $tok); is $out, "took back the link $tok\n"; ok !$store->{s}{$tok}, 'gone';
+($rc, $out, $x) = run_verb($m, 'unshare', $tok); like $x, qr/no such link/; ($rc, $out, $x) = run_verb($m, 'unshare', 'short'); like $x, qr/^usage: hearth drive unshare <token>/;
+($rc, $out) = run_verb($m, 'shares', 'bob@home.test'); is $out, "bob\@home.test has no public links\n";
+# purge: what sat in the trash longer than trash_days, and expired links (the timer's work)
+$ann->post_ok('/delete' => \%origin => form => { path => 'Pub/Sub' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'Pub/readme.txt' })->status_is(302);
+my $tr = Hearth::Drive::Trash->new(home => "$d/root/1"); my $mt = $tr->meta; $mt->{Sub}{at} = time - 31 * 86400; $tr->save_meta($mt);
+$store->{s}{ $rs->{token} }{expires_at} = time - 10;
+is_deeply [ map { $_->{name} } @{ $tr->list } ], [ 'readme.txt', 'Sub' ], 'newest first';
+$cli->{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'purge'); is $out, "would drop 1 item (0.0 MB) from the trash of 1 account (older than 30 days), and 1 expired link\n", 'dry run' or diag $x; ok -d "$d/root/1/.Trash/Sub"; delete $cli->{opt}{'dry-run'};
+($rc, $out, $x) = run_verb($m, 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 30 days), and 1 expired link\n", 'purged' or diag $x;
+ok !-e "$d/root/1/.Trash/Sub" && -f "$d/root/1/.Trash/readme.txt", 'the old one went, the fresh one stays'; ok !$store->{s}{ $rs->{token} }, 'the expired link is gone'; ok $store->{s}{$dt}, 'the live one stays';
+is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 13, 2 ], 'deep.txt came off the total'; ok !exists $tr->meta->{Sub}, 'and off the record';
+($rc, $out) = run_verb(mod(fcfg => { trash_days => 0 }), 'purge'); is $out, "dropped 1 item (0.0 MB) from the trash of 1 account (older than 0 days), and 0 expired links\n", 'trash_days 0: everything';
+is_deeply [ trash_names() ], [], 'empty'; is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 6, 1 ];
+# deprovision hooks
 is_deeply [ $m->account_objects('Bob@home.test') ], [ { what => 'files', path => "$d/root/2", detail => "$d/root/2 (2 files, 0.0 MB)" } ], 'account_objects';
 is_deeply [ $m->account_objects('nobody@home.test') ], [], 'unknown account: nothing';
-is_deeply [ $m->account_purge('bob@home.test') ], [ "removed the files $d/root/2 (2 files, 0.0 MB)" ], 'account_purge'; ok !-d "$d/root/2";
+is_deeply [ $m->account_purge('bob@home.test') ], [ "removed the files $d/root/2 (2 files, 0.0 MB)" ], 'account_purge'; ok !-d "$d/root/2"; ok !$store->{u}{2}, 'and the usage row';
 is_deeply [ $m->account_purge('bob@home.test') ], [], 'again: nothing';
 ($rc, $out, $x) = run_verb($m, 'url'); is $out, "http://drive.home.test/\n", 'url verb';
 # forget removes what hearth wrote
 is_deeply [ sort $m->forget ], [ sort ("removed $d/nginx-drive.conf", "removed $d/systemd/hearth-drive.service.d/hearth-root.conf") ], 'forget';
 ok !-f "$d/nginx-drive.conf" && !-f "$d/systemd/hearth-drive.service.d/hearth-root.conf";
+
+# ---- the trash is a dot folder: the search walk never lists what is in it
+{
+    require Hearth::Search::Sources;
+    spew_atomic("$d/root/1/.Trash/holiday-gone.txt", 'x');
+    my $r = Hearth::Search::Sources->new(drive_root => "$d/root")->files({ account_id => 1 }, 'holiday');
+    is_deeply $r->{hits}, [], 'nothing from the trash'; unlink "$d/root/1/.Trash/holiday-gone.txt";
+}
+
+# ---- the shipped units
+my $root = "$FindBin::Bin/..";
+like slurp("$root/systemd/hearth-drive-purge.service"), qr/^ExecStart=\/usr\/bin\/hearth drive purge$/m, 'the purge service runs the verb';
+like slurp("$root/systemd/hearth-drive-purge.timer"), qr/^OnCalendar=daily$/m, 'daily'; unlike slurp("$root/systemd/hearth-drive-purge.timer"), qr/^\[Install\]/m, 'no [Install]: hearth ties it to hearth.target';
+like slurp("$root/features/drive.yml"), qr/^units: \[hearth-drive\.service, hearth-drive-purge\.timer\]$/m, 'the manifest gates the timer with the feature';
+like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-drive-purge\.service usr\/lib\/systemd\/system\nsystemd\/hearth-drive-purge\.timer usr\/lib\/systemd\/system$/m, 'shipped';
 
 done_testing;

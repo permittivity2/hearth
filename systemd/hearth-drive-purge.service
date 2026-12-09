@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth drive -- drop what has sat in the trash long enough, and expired links
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth drive purge
