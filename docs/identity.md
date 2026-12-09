@@ -32,7 +32,7 @@ hash it came with (see Importing), and whatever prefix a stored hash has decides
 
 ## Importing accounts from another system
 
-`hearth account import` reads one JSON object per line on standard input and creates the accounts that do
+`hearth account import` reads one JSON object per line on standard input (UTF-8) and creates the accounts that do
 not exist yet, **with their password hashes as they are**, so nobody has to reset a password:
 
 ```

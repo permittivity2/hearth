@@ -69,7 +69,9 @@ block page (`mail.block_link_optout`, a row per opted-out account). The aliases 
 (PEM on stdin), so the day a domain's mail moves here it keeps matching the record DNS already publishes.
 Without `--sign` the key waits as the next one (`hearth mail dkim activate` when its record is visible);
 with `--sign` it signs at once and the previous key retires as after a rotation. The verb prints the TXT
-record DNS must carry. An existing key under that selector is not overwritten unless `--force`.
+record DNS must carry. An existing key under that selector is not overwritten unless `--force`, and while
+another key is already waiting as the next one the import is refused (activate or retire that one first, or
+import with `--sign`).
 
 ## Behind an edge
 
@@ -79,7 +81,9 @@ mail node also listens on a second port per service with the PROXY protocol: 25 
 143 -> 10143, 993 -> 10993 (Dovecot `haproxy = yes`, `haproxy_trusted_networks` = the edges). The edge
 passes the client's address in front of the bytes, so Postfix's and Dovecot's logs, rspamd's reputation
 and greylisting and the sign-in checks see the client, not the edge. Only the edges may claim an address
-that way, and the firewall feature opens these ports to the edges alone; 25/587/143/993 stay as they are
+that way, and the firewall feature opens these ports to the edges alone -- Postfix has no trusted-network
+setting for the PROXY protocol, so with `fleet.edges` set and the firewall feature off, `hearth status` reports
+a problem; 25/587/143/993 stay as they are
 for direct connections. `hearth status --json` reports `edge_ports` so the edge knows to use them;
 `hearth mail status` lists them. Remove `fleet.edges` and the listeners go on the next apply.
 

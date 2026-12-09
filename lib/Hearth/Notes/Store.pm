@@ -1,6 +1,7 @@
 package Hearth::Notes::Store;
 use v5.36;
 use JSON::PP ();
+use Hearth::Util ();
 
 # The SQL behind the notes app and `hearth notes`. One object per database
 # handle; every method is one statement, scoped to one account (a note is only
@@ -120,12 +121,7 @@ sub rename_notebook ($self, $acct, $from, $to) {
 # ---- share links ------------------------------------------------------------------------------
 
 my @ALPHABET = ('a' .. 'z', 'A' .. 'Z', 0 .. 9, '-', '_');     # 64: a byte maps to one character without bias
-sub new_token ($n = 24) {
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $ALPHABET[ ord($_) % 64 ] } split //, $bytes;
-}
+sub new_token ($n = 24) { return Hearth::Util::random_token($n, 'url') }
 
 my $SHARE_COLS = 'token, account_id, note_id, created_at, expires_at';
 my $SHARE = join ', ', map { "s.$_" } split /, /, $SHARE_COLS;

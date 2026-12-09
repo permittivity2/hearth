@@ -9,6 +9,7 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret val
 use Hearth;
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
+use Hearth::Daemon ();
 
 # Feature module `mail`: Postfix + Dovecot for base_domain, generated from the
 # config and the identity schema -- every active account is a mailbox, its
@@ -163,6 +164,10 @@ sub check ($self) {
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
+    if ((my %e = $self->edge_ports) && !$self->config->is_enabled('firewall')) {
+        push @problems, 'fleet.edges is set but the firewall feature is off: the edge listeners (' . join(', ', sort { $a <=> $b } values %e)
+            . ') would take the PROXY protocol, and so a client address, from anyone who reaches them -- hearth enable firewall opens them to the edges only';
+    }
     push @problems, "dkim_selector '" . $self->dkim_selector . "' must be letters, digits and dashes" unless $self->dkim_selector =~ /^[a-z0-9][a-z0-9-]*$/;
     push @problems, "dkim_next '" . $self->dkim_next . "' must be letters, digits and dashes" if defined $self->dkim_next && $self->dkim_next !~ /^[a-z0-9][a-z0-9-]*$/;
     push @problems, "dkim_retiring.selector '" . $self->dkim_retiring->{selector} . "' must be letters, digits and dashes" if $self->dkim_retiring && $self->dkim_retiring->{selector} !~ /^[a-z0-9][a-z0-9-]*$/;
@@ -702,31 +707,7 @@ sub prepare ($self) {
 # suite role, so the group must be able to read the password -- what Hearth::Daemon::prepare
 # does for the login and the apps, done here for a daemon that is the mail feature's own.
 sub _prepare_blocklink_user ($self) {
-    my @changed;
-    my $user = blocklink_user();
-    unless (getgrnam('hearth')) { $self->_run('groupadd', '--system', 'hearth') unless $self->dry_run; push @changed, 'created group hearth' }
-    unless (getpwnam($user)) {
-        $self->_run('useradd', '--system', '--gid', 'hearth', '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'Hearth mail block-link milter', $user) unless $self->dry_run;
-        push @changed, "created user $user";
-    }
-    my $gid = (getgrnam('hearth'))[2];
-    my $dir = secrets_dir();
-    if (defined $gid && -d $dir) {
-        my @st = stat $dir;
-        if (($st[2] & 07777) != 0750 || $st[5] != $gid) {
-            unless ($self->dry_run) { chown 0, $gid, $dir; chmod 0750, $dir }
-            push @changed, "secrets directory readable by the hearth group ($dir 0750 root:hearth)";
-        }
-        my $pw = "$dir/db.password";
-        if (-f $pw) {
-            my @ps = stat $pw;
-            if (($ps[2] & 07777) != 0640 || $ps[5] != $gid) {
-                unless ($self->dry_run) { chown 0, $gid, $pw; chmod 0640, $pw }
-                push @changed, 'database password readable by the hearth group (0640 root:hearth)';
-            }
-        }
-    }
-    return @changed;
+    return Hearth::Daemon::ensure_service_user($self, user => blocklink_user(), comment => 'Hearth mail block-link milter');
 }
 
 sub _make_dkim_key ($self, $zone, $sel) {
@@ -1026,6 +1007,8 @@ sub dkim_import ($self, @args) {
     my $priv = "$dir/$zone/$sel.private";
     die "mail: $priv exists (--force replaces it)\n" if -f $priv && !$o->{force};
     die "mail: $sel is the key signing now; import under another selector, or --force to replace it in place\n" if $sel eq $self->dkim_selector && !$o->{force};
+    die "mail: a new DKIM key (" . $self->dkim_next . ") is already waiting: hearth mail dkim activate or retire it first, or import with --sign\n"
+        if defined $self->dkim_next && $self->dkim_next ne $sel && !$o->{sign};
     if ($self->dry_run) { $self->say("mail: would import the key as $priv" . ($o->{sign} ? " and sign with $sel now" : '')); return 0 }
     make_path("$dir/$zone");
     spew_atomic($priv, $pem =~ s/\r//gr =~ s/\n?\z/\n/r, 0640);

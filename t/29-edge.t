@@ -142,7 +142,7 @@ $up{'10.50.2.12:443'} = 0;
 ($rc, $out) = run_verb(edge(), 'status');
 is $rc, 1, 'a backend down: status exits 1';
 like $out, qr/^  10\.50\.2\.12:443 is not answering$/m, 'and says which';
-like join("\n", @{ edge()->check->{notes} }), qr/10\.50\.2\.12:443 is not answering/, 'check notes it (not a problem: the node\'s own doctor has it)';
+unlike join("\n", @{ edge()->check->{notes} }), qr/not answering/, 'check does not probe (status does; a down node would cost seconds at every doctor)';
 %up = ();
 ($rc, $out) = run_verb(edge(), 'test');
 is $rc, 0, 'test ok'; like $out, qr/test is successful/, 'nginx -t output';

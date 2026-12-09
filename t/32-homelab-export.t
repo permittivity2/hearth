@@ -82,15 +82,19 @@ ok !(grep { length > 75 } split /\r\n/, $ics), 'lines folded under 75 octets';
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/store"; spew_atomic("$d/store/u1", "one"); spew_atomic("$d/store/u2", "two"); spew_atomic("$d/store/u3", "three");
 my $ddbh = FakeDBH->new('drive.folders' => [ { id => 1, name => 'Docs', parent_folder_id => undef }, { id => 2, name => 'Tax/2024', parent_folder_id => 1 } ],
-                        'drive.files' => [ { filename => 'a.txt', uuid => 'u1', size_bytes => 3, folder_id => undef, uploaded_at => '2024-01-01 00:00:00+00', content_created_at => undef },
-                                           { filename => 'a.txt', uuid => 'u2', size_bytes => 3, folder_id => 2, uploaded_at => '2024-01-01 00:00:00+00', content_created_at => undef },
-                                           { filename => 'a.txt', uuid => 'u3', size_bytes => 5, folder_id => 2, uploaded_at => '2024-01-01 00:00:00+00', content_created_at => undef },
-                                           { filename => 'gone.txt', uuid => 'nope', size_bytes => 1, folder_id => undef, uploaded_at => '2024-01-01 00:00:00+00', content_created_at => undef } ]);
-my ($r, $dn) = main::export_drive($ddbh, email => 'ann@home.test', out => "$d/out", storage => "$d/store");
+                        'drive.files' => [ { filename => 'a.txt', uuid => 'u1', size_bytes => 3, folder_id => undef, mtime => 1700000000 },
+                                           { filename => 'a.txt', uuid => 'u2', size_bytes => 3, folder_id => 2, mtime => 1700000000 },
+                                           { filename => 'a.txt', uuid => 'u3', size_bytes => 5, folder_id => 2, mtime => 1700000000 },
+                                           { filename => 'gone.txt', uuid => 'nope', size_bytes => 1, folder_id => undef, mtime => 1700000000 } ]);
+my ($r, $dn) = main::export_drive($ddbh, email => 'ann@home.test', out => "$d/out", storage => "$d/store", copy => 1);
 is $r->{files}, 3, 'three files placed'; is $r->{bytes}, 11, 'bytes summed';
 is slurp("$d/out/a.txt"), 'one', 'top-level file'; is slurp("$d/out/Docs/Tax_2024/a.txt"), 'two', 'nested folder, slash in a name made safe';
 is slurp("$d/out/Docs/Tax_2024/a (2).txt"), 'three', 'a same-named file gets (2)';
-is((stat "$d/out/a.txt")[9], 1700000000, 'mtime set from the record');
+is((stat "$d/out/a.txt")[9], 1700000000, 'a copy gets the record time');
+my $store_mtime = (stat "$d/store/u1")[9];
+main::export_drive($ddbh, email => 'ann@home.test', out => "$d/out2", storage => "$d/store");
+is((stat "$d/out2/a.txt")[1], (stat "$d/store/u1")[1], 'without --copy: a hard link to the store');
+is((stat "$d/store/u1")[9], $store_mtime, 'and the store mtime is left alone (nothing in the old storage changes)');
 like $dn->[0], qr/gone\.txt \(nope\): not in .*store; skipped/, 'a missing blob is noted';
 
 # dkim: the old vault format decrypts (when CryptX is here)

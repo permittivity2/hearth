@@ -1,6 +1,7 @@
 package Hearth::Mail::BlockLink::Store;
 use v5.36;
 use JSON::PP ();
+use Hearth::Util ();
 
 # The SQL behind the click-to-block link (mail.block_links, schema/mail/002). The
 # milter writes a row per message it links; the login service reads one back when
@@ -56,11 +57,6 @@ sub set_optout ($self, $id, $out) {
 }
 
 # 32 random bytes, as 64 hex characters: fits in a URL and a header, nothing to escape
-sub random_token () {
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, 32 or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return unpack 'H*', $bytes;
-}
+sub random_token () { return Hearth::Util::random_token(64, 'hex') }
 
 1;

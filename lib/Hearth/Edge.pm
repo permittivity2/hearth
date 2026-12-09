@@ -112,7 +112,8 @@ sub check ($self) {
     my $routes = $self->routes;
     push @notes, 'no routes yet: nothing to pass on (set fleet.nodes or features.edge.routes)' unless $routes->{sites} && %{ $routes->{sites} } || @{ $routes->{mail} } || @{ $routes->{dns} };
     push @notes, "$_" for @{ $routes->{notes} };
-    push @notes, map { "$_ is not answering" } $self->down_backends($routes) if $self->{probe_in_check} // 1;
+    # no TCP probes here: check runs at every status/doctor/apply, and a node that is down would cost
+    # seconds per port; `hearth edge status` probes, the node's own doctor reports it
     return { problems => \@problems, notes => \@notes };
 }
 sub _addr_ok ($a) { return defined $a && !ref $a && valid_ipv4($a) }

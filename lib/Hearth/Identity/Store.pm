@@ -2,6 +2,7 @@ package Hearth::Identity::Store;
 use v5.36;
 use Digest::SHA qw(sha256_hex);
 use JSON::PP ();
+use Hearth::Util ();
 
 # The SQL behind `hearth account`. One object per database handle; every method
 # is one small statement or transaction. Emails are matched case-insensitively.
@@ -233,13 +234,7 @@ sub recent_token_requests ($self, $client, $minutes = 15) {
 }
 sub mail_failed ($self, $id, $what, $error) { $self->_audit($id, 'mail.failed', { what => $what, error => "$error" =~ s/\s+$//r }); 1 }
 
-sub _random ($n) {
-    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
-}
+sub _random ($n) { return Hearth::Util::random_token($n, 'alnum') }
 
 # The deprovision walk: every table with a foreign key to identity.accounts,
 # with its ON DELETE rule and how many rows belong to this account.

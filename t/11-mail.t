@@ -483,6 +483,12 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     like $out, qr/^mail: signing other\.example with the imported key old-k2 now/, 'signing now';
     my $after = mk(dns => undef);
     is $after->dkim_selector, 'old-k2', 'the selector moved'; is $after->dkim_retiring->{selector}, $before, 'the previous key retires';
+    # another key already waiting as dkim_next: import without --sign refuses (activate would take the wrong key)
+    mk(dns => undef)->config->update_feature('mail', sub ($f) { $f->{dkim_next} = 'waiting9' });
+    { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'late') }
+    like $x, qr/a new DKIM key \(waiting9\) is already waiting: hearth mail dkim activate or retire it first, or import with --sign/, 'refused while another key waits';
+    ok !-f "$d/dkim/home.test/late.private", 'nothing written';
+    mk(dns => undef)->config->update_feature('mail', sub ($f) { delete $f->{dkim_next} });
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
 }
 
@@ -499,6 +505,10 @@ for my $v ('2.3', '2.4') {
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n") unless $had_mail_yml;
     my $em = mail();
     is_deeply [ $em->edges ], ['10.0.0.2', '10.0.0.3'], 'edges from the fleet block';
+    like "@{ $em->check->{problems} }", qr/fleet\.edges is set but the firewall feature is off: the edge listeners \(10025, 10143, 10587, 10993\) would take the PROXY protocol/, 'without the firewall the edge listeners are a problem';
+    spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: true\n");
+    unlike "@{ mail()->check->{problems} }", qr/fleet\.edges/, 'with the firewall on: fine';
+    unlink "$d/config.d/firewall.yml";
     is_deeply { $em->edge_ports }, { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 }, 'one edge port per mail port';
     is_deeply { mail(submission => 0)->edge_ports }, { 25 => 10025, 143 => 10143, 993 => 10993 }, 'no submission, no edge submission';
     is_deeply $em->status_extra, { edge_ports => { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 } }, 'status --json tells the edge';

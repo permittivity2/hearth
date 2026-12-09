@@ -293,6 +293,7 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
         '{"email":"ann@example.test","name":"Ann again","password_hash":"$6$rounds=5000$salt$hash"}',
         '{"email":"off@example.test","status":"disabled","password_hash":"$2y$10$abcdefghijklmnopqrstuu"}',
         '{"email":"nohash@example.test"}',
+        qq({"email":"zoe\@example.test","name":"Zo\xc3\xab Jos\xc3\xa9","password_hash":"\$6\$rounds=5000\$salt\$hash"}),
         '{"email":"bad","password_hash":"nope","roles":["king"],"status":"gone","aliases":[{"address":"x"}]}',
         'this is not json',
     );
@@ -303,21 +304,22 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     like $out, qr/^ann\@example\.test: exists, left as it is$/m, 'existing account skipped';
     like $out, qr/^off\@example\.test: would create \(roles user\), password kept \(bcrypt\), disabled$/m, 'disabled account (role user by default)';
     like $out, qr/^nohash\@example\.test: would create \(roles user\), no password$/m, 'no hash is fine (invite later)';
-    like $err, qr/^line 5: email 'bad' is not an email address; password_hash is not a hash this suite can check.*; status 'gone' is not active or disabled; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
-    like $err, qr/^line 6: not a JSON object$/m, 'junk named';
-    like $out, qr/^would create 3 accounts, 1 existed, 3 aliases to add, 2 lines skipped$/m, 'dry-run summary';
+    like $err, qr/^line 6: email 'bad' is not an email address; password_hash is not a hash this suite can check.*; status 'gone' is not active or disabled; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
+    like $err, qr/^line 7: not a JSON object$/m, 'junk named';
+    like $out, qr/^would create 4 accounts, 1 existed, 3 aliases to add, 2 lines skipped$/m, 'dry-run summary';
     ok !$store->find('imp@example.test'), 'dry run created nothing';
     { open my $in, '<', \$jsonl; local *STDIN = $in; ($rc, $out, $err) = run('account', 'import') }
     is $rc, 1, 'exit 1 for the bad lines';
     like $out, qr/^imp\@example\.test: created \(#\d+, roles user, password kept \(argon2id\)\)$/m, 'created';
-    like $out, qr/^created 3 accounts, 1 existed, 3 aliases added, 2 lines skipped$/m, 'summary';
+    like $out, qr/^created 4 accounts, 1 existed, 3 aliases added, 2 lines skipped$/m, 'summary';
+    is $store->find('zoe@example.test')->{display_name}, "Zo\x{eb} Jos\x{e9}", 'UTF-8 bytes on stdin became characters';
     my $imp = $store->find('imp@example.test');
     ok $imp, 'account exists'; is $store->password_hash($imp->{account_id}), '$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA', 'hash stored as given';
     is $store->find('off@example.test')->{status}, 'disabled', 'disabled applied';
     my %al = map { $_->{address} => $_ } $store->aliases_of($imp->{account_id});
     ok $al{'shop@example.test'} && !$al{'shop@example.test'}{enabled}, 'paused alias'; ok $al{'@example.test'}, 'catch-all'; is $al{'old@example.test'}{forward_to}, 'imp@elsewhere.example', 'forward';
     { open my $in, '<', \$jsonl; local *STDIN = $in; ($rc, $out, $err) = run('account', 'import') }
-    like $out, qr/^created 0 accounts, 4 existed, 0 aliases added, 2 lines skipped$/m, 'a second import changes nothing';
+    like $out, qr/^created 0 accounts, 5 existed, 0 aliases added, 2 lines skipped$/m, 'a second import changes nothing';
     { open my $in, '<', \"\n"; local *STDIN = $in; ($rc, $out, $err) = run('account', 'import', 'extra') }
     is $rc, 2, 'usage'; like $err, qr/usage: hearth account import/, 'usage text';
 }

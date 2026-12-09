@@ -195,7 +195,7 @@ sub cmd_import ($self, @args) {
     while (my $raw = <STDIN>) {
         $line++;
         next unless $raw =~ /\S/;
-        my $r = eval { JSON::PP->new->decode($raw) };
+        my $r = eval { JSON::PP->new->utf8->decode($raw) };     # stdin is bytes
         my @bad;
         push @bad, 'not a JSON object' unless ref $r eq 'HASH';
         my (%f, $stamp);

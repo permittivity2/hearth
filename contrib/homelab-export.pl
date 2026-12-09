@@ -26,7 +26,7 @@ use File::Path qw(make_path);
 use File::Copy qw(copy);
 use File::Basename qw(dirname);
 
-my $J = JSON::PP->new->canonical;
+my $J = JSON::PP->new->canonical->utf8;      # the database hands back characters; the files and stdout are bytes
 
 sub usage () {
     die "usage: homelab-export.pl accounts --domain D [--forward-owner EMAIL] | notes --email E | calendar --email E --out DIR\n"
@@ -162,7 +162,7 @@ sub export_drive ($dbh, %o) {
     my $out = $o{out} or die "drive: --out is required\n";
     my $storage = $o{storage} // '/var/lib/homelab/drive-storage';
     my $folders = $dbh->selectall_arrayref('SELECT id, name, parent_folder_id FROM drive.folders WHERE lower(user_email) = ? AND deleted_at IS NULL', { Slice => {} }, $email);
-    my $files = $dbh->selectall_arrayref('SELECT filename, uuid, size_bytes, folder_id, uploaded_at, content_created_at FROM drive.files WHERE lower(user_email) = ? AND deleted_at IS NULL ORDER BY uploaded_at', { Slice => {} }, $email);
+    my $files = $dbh->selectall_arrayref('SELECT filename, uuid, size_bytes, folder_id, extract(epoch FROM coalesce(content_created_at, uploaded_at))::bigint AS mtime FROM drive.files WHERE lower(user_email) = ? AND deleted_at IS NULL ORDER BY uploaded_at', { Slice => {} }, $email);
     my %f = map { $_->{id} => $_ } @$folders;
     my %path;
     my $path_of; $path_of = sub ($id, $depth = 0) {
@@ -182,13 +182,14 @@ sub export_drive ($dbh, %o) {
         my $dest = "$dir/$name";
         for (my $i = 2; -e $dest; $i++) { $dest = "$dir/" . ($name =~ /^(.*?)(\.[^.]+)?$/ ? "$1 ($i)" . ($2 // '') : "$name ($i)") }
         make_path($dir);
-        if ($o{copy} || !link($src, $dest)) { copy($src, $dest) or die "copy $src -> $dest: $!\n" }
-        if (my $t = $fl->{content_created_at} // $fl->{uploaded_at}) { my $ts = _epoch($dbh, $t); utime $ts, $ts, $dest if $ts }
+        # a hard link shares the store's inode: its mtime is left alone (nothing in the old storage changes);
+        # a copy (--copy, or another filesystem) gets the record's time
+        my $linked = !$o{copy} && link($src, $dest);
+        unless ($linked) { copy($src, $dest) or die "copy $src -> $dest: $!\n"; utime $fl->{mtime}, $fl->{mtime}, $dest if $fl->{mtime} }
         $n++; $bytes += $fl->{size_bytes} // 0;
     }
     return ({ files => $n // 0, bytes => $bytes // 0, out => $out }, \@notes);
 }
-sub _epoch ($dbh, $ts) { my ($e) = eval { $dbh->selectrow_array('SELECT extract(epoch FROM ?::timestamptz)::bigint', undef, $ts) }; return $e }
 
 # ---- dkim: the active selector's private key, decrypted with the signer's key-encryption key -----------
 
@@ -251,7 +252,7 @@ sub main (@argv) {
         my $out = $o{out} or die "calendar: --out DIR is required\n";
         ($result, $notes) = export_calendar($dbh, %o);
         make_path($out);
-        for my $name (sort keys %$result) { open my $fh, '>', "$out/$name" or die "$out/$name: $!\n"; print {$fh} $result->{$name}; close $fh; print STDERR "wrote $out/$name\n" }
+        for my $name (sort keys %$result) { open my $fh, '>:encoding(UTF-8)', "$out/$name" or die "$out/$name: $!\n"; print {$fh} $result->{$name}; close $fh; print STDERR "wrote $out/$name\n" }
         print STDERR "no calendars\n" unless %$result;
     }
     elsif ($what eq 'drive') { ($result, $notes) = export_drive($dbh, %o); print STDERR "$result->{files} files, $result->{bytes} bytes under $result->{out}\n" }

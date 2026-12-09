@@ -6,12 +6,28 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
 # A trailing hashref holds options: { stdin => "text fed to the command" } --
 # the way to hand a command a secret without putting it on its command line.
+# $n random characters from /dev/urandom: 'url' (A-Za-z0-9_-, 64), 'alnum' (62) or 'hex' (16). No modulo
+# bias: a byte is used only when the alphabet divides the range it falls in (rejection for 62).
+my %ALPHABET = (url => [ 'A' .. 'Z', 'a' .. 'z', 0 .. 9, '_', '-' ], alnum => [ 'a' .. 'z', 'A' .. 'Z', 0 .. 9 ], hex => [ 0 .. 9, 'a' .. 'f' ]);
+sub random_token ($n, $kind = 'url') {
+    my $c = $ALPHABET{$kind} or die "random_token: unknown alphabet '$kind'\n";
+    my $limit = 256 - 256 % @$c;                 # 256 for 64 and 16, 248 for 62
+    my $out = '';
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    while (length $out < $n) {
+        read $fh, my $bytes, $n - length $out or die "cannot read /dev/urandom: $!\n";
+        $out .= join '', map { $c->[ $_ % @$c ] } grep { $_ < $limit } map { ord } split //, $bytes;
+    }
+    close $fh;
+    return substr $out, 0, $n;
+}
+
 sub run_cmd (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     my ($efh, undef) = tempfile(UNLINK => 1);

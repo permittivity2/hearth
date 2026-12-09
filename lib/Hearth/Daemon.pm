@@ -83,21 +83,29 @@ sub health ($self) {
 
 # Before the unit starts: the service account and its access to the secrets.
 sub prepare ($self) {
+    return ensure_service_user($self, user => $self->service_user, comment => 'Hearth ' . $self->daemon . ' service', groups => [ $self->service_groups ]);
+}
+
+# The service account for a daemon of Hearth's own (also the mail feature's milter): group hearth,
+# a system user in it (and in `groups` when they exist), the secrets directory 0750 root:hearth and
+# db.password 0640, so the daemon reads the database password and nothing else. $mod gives _run
+# and dry_run (a Hearth::Module).
+sub ensure_service_user ($mod, %o) {
     my @changed;
-    my $user = $self->service_user;
+    my $user = $o{user};
     unless (getgrnam('hearth')) {
-        $self->_run('groupadd', '--system', 'hearth') unless $self->dry_run;
+        $mod->_run('groupadd', '--system', 'hearth') unless $mod->dry_run;
         push @changed, 'created group hearth';
     }
-    my @groups = grep { getgrnam($_) } $self->service_groups;
+    my @groups = grep { getgrnam($_) } @{ $o{groups} // [] };
     unless (getpwnam($user)) {
-        $self->_run('useradd', '--system', '--gid', 'hearth', (@groups ? ('--groups', join(',', @groups)) : ()), '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin',
-                    '--comment', 'Hearth ' . $self->daemon . ' service', $user)
-            unless $self->dry_run;
+        $mod->_run('useradd', '--system', '--gid', 'hearth', (@groups ? ('--groups', join(',', @groups)) : ()), '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin',
+                   '--comment', $o{comment} // "Hearth $user", $user)
+            unless $mod->dry_run;
         push @changed, "created user $user" . (@groups ? ' (in ' . join(', ', @groups) . ')' : '');
     }
     elsif (my @missing = grep { my $g = $_; !grep { $_ eq $user } split ' ', (getgrnam($g))[3] // '' } @groups) {
-        $self->_run('usermod', '--append', '--groups', join(',', @missing), $user) unless $self->dry_run;
+        $mod->_run('usermod', '--append', '--groups', join(',', @missing), $user) unless $mod->dry_run;
         push @changed, "added $user to " . join(', ', @missing);
     }
     my $gid = (getgrnam('hearth'))[2];
@@ -105,14 +113,14 @@ sub prepare ($self) {
     if (defined $gid && -d $dir) {
         my @st = stat $dir;
         if (($st[2] & 07777) != 0750 || $st[5] != $gid) {
-            unless ($self->dry_run) { chown 0, $gid, $dir; chmod 0750, $dir }
+            unless ($mod->dry_run) { chown 0, $gid, $dir; chmod 0750, $dir }
             push @changed, "secrets directory readable by the hearth group ($dir 0750 root:hearth)";
         }
         my $pw = "$dir/db.password";
         if (-f $pw) {
             my @ps = stat $pw;
             if (($ps[2] & 07777) != 0640 || $ps[5] != $gid) {
-                unless ($self->dry_run) { chown 0, $gid, $pw; chmod 0640, $pw }
+                unless ($mod->dry_run) { chown 0, $gid, $pw; chmod 0640, $pw }
                 push @changed, 'database password readable by the hearth group (0640 root:hearth)';
             }
         }

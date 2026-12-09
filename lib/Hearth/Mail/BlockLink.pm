@@ -89,7 +89,7 @@ sub _unless_opted_out ($self, $r) { return $self->store->opted_out($r->{account_
 
 # does this set of recipients earn a link? (an alias or a catch-all among them; a message
 # to primary addresses only has nothing to block)
-sub wants_link ($recipients) { return (grep { $_->{kind} ne 'primary' } @$recipients) ? 1 : 0 }
+sub wants_link ($recipients) { return (grep { $_->{kind} ne 'primary' } @{ $recipients // [] }) ? 1 : 0 }
 
 # ---- what goes into the message -----------------------------------------------------
 
@@ -195,8 +195,9 @@ sub callbacks ($self) {
             $cont->();
         },
         # every RCPT is in: a message to primary addresses only gets nothing, and its headers and body need not be kept
-        data => sub ($ctx) { my $priv = $ctx->getpriv; $decide->($priv) if $priv; $cont->() },
-        eoh  => sub ($ctx) { my $priv = $ctx->getpriv; $decide->($priv) if $priv; $cont->() },
+        # (guarded like the rest: a connection whose envfrom failed carries an empty priv)
+        data => sub ($ctx) { my $priv = $ctx->getpriv or return $cont->(); return $cont->() if $priv->{skip}; $guard->('data', sub { $decide->($priv) }) },
+        eoh  => sub ($ctx) { my $priv = $ctx->getpriv or return $cont->(); return $cont->() if $priv->{skip}; $guard->('eoh',  sub { $decide->($priv) }) },
         body => sub ($ctx, $chunk, $len = undef) {
             my $priv = $ctx->getpriv or return $cont->();
             return $cont->() if $priv->{skip} || $priv->{mode} eq 'header';

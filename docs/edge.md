@@ -81,6 +81,7 @@ sudo hearth edge refresh             ask the nodes now, rewrite and reload if an
 sudo hearth edge test                nginx -t
 ```
 
-`hearth doctor` notes a backend that does not answer (a note, not a failure: that node's own
-doctor reports the failure). `hearth disable edge` removes the two files and reloads nginx;
+`hearth edge status` probes every backend and exits 1 when one does not answer; `hearth doctor` does not
+probe (a node that is down would cost seconds at every run; that node's own doctor reports the failure).
+`hearth disable edge` removes the two files and reloads nginx;
 `hearth forget edge` also drops the kept answers.

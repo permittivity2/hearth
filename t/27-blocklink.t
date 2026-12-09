@@ -153,6 +153,16 @@ SKIP: {
     sub replacebody ($s, $data) { push @{ $s->{body} }, $data; 1 }
 }
 my $MSG_HDR = [ [ 'From', 'Someone <s@elsewhere.test>' ], [ 'To', 'shop@home.test' ], [ 'Subject', 'offer' ], [ 'Content-Type', 'text/plain; charset=utf-8' ] ];
+{
+    # envfrom failed (settings unreadable): priv stays the empty hash from connect; every later callback must still continue
+    my $cb = bl()->callbacks;
+    my $ctx = FakeCtx->new;
+    $cb->{connect}->($ctx, 'client.test', undef);
+    my @rc = map { $cb->{$_}->($ctx) } qw(data eoh);
+    push @rc, $cb->{envrcpt}->($ctx, '<shop@home.test>'), $cb->{header}->($ctx, 'Subject', 'x'), $cb->{body}->($ctx, 'hi', 2), $cb->{eom}->($ctx);
+    ok !(grep { !defined $_ || $_ != 100 } @rc), 'an empty priv (envfrom failed) continues everywhere, nothing dies';
+    is scalar(@{ $ctx->{headers} }), 0, 'and adds nothing';
+}
 sub feed ($b, %m) {
     my $cb = $b->callbacks;
     my $ctx = FakeCtx->new($m{sym});

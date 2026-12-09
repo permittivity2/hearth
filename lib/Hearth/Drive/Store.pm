@@ -33,6 +33,7 @@ sub quotas ($self) {
 
 # ---- usage: the running total ------------------------------------------------------------
 use constant USAGE_MAX_AGE => 6 * 3600;    # a row older than this is recounted on its next use
+use Hearth::Util ();
 
 # files and bytes under a path: a file counts itself, a folder is walked, a symlink is nothing.
 # The trash's record (.Trash/.meta.json) is the page's own bookkeeping, written and removed
@@ -76,13 +77,7 @@ sub fresh_usage ($self, $id, $dir, %o) {
 }
 
 # ---- share links -----------------------------------------------------------------------------
-sub _token () {
-    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, 24 or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;     # 24 of 62: ~143 bits
-}
+sub _token () { return Hearth::Util::random_token(24, 'alnum') }     # 24 of 62: ~143 bits
 # a new link for <rel> of the account, good for <days> days (0: for ever); returns the token
 sub create_share ($self, $id, $rel, $kind, $days = 0) {
     my $token = _token();
