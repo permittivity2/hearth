@@ -35,6 +35,7 @@ sub verbs ($self) {
         { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1 },
+        { name => 'import', args => '[--dry-run]', summary => 'accounts from another system, one JSON object per line on stdin (email, name, roles, status, password_hash, aliases); passwords stay', code => 'cmd_import', root => 1 },
         { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1 },
     );
 }
@@ -374,5 +375,72 @@ sub _find ($self, $email) {
     return $self->store->find($email) // die "identity: no account with the email $email\n";
 }
 sub _email_ok ($e) { return defined $e && $e =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? 1 : 0 }
+
+# ---- import: accounts another system made, passwords and all -------------------------------------
+#
+# One JSON object per line on stdin:
+#   {"email":"ann@example.com","name":"Ann","roles":["user"],"status":"active",
+#    "password_hash":"$argon2id$v=19$...","aliases":[{"address":"shop@example.com","enabled":false},
+#    {"address":"@example.com"},{"address":"old@example.com","forward_to":"ann@elsewhere.example"}]}
+# The hash is stored as it is (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2*): the login and
+# Dovecot check whatever kind it is, so nobody resets a password. An account that exists is left as it
+# is (its missing aliases are still added); a bad line is reported and skipped; exit 1 if any was.
+sub cmd_import ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth account import [--dry-run] < accounts.jsonl\n" if @args;
+    my $dry = $self->dry_run;
+    my $store = $self->store;
+    my %known = map { $_->{role} => 1 } $store->known_roles;
+    my %n = (created => 0, existed => 0, aliases => 0, bad => 0);
+    my $line = 0;
+    while (my $raw = <STDIN>) {
+        $line++;
+        next unless $raw =~ /\S/;
+        my $r = eval { JSON::PP->new->decode($raw) };
+        my @bad;
+        push @bad, 'not a JSON object' unless ref $r eq 'HASH';
+        if (ref $r eq 'HASH') {
+            push @bad, "email '" . ($r->{email} // '') . "' is not an email address" unless _email_ok($r->{email});
+            push @bad, 'password_hash is not a hash this suite can check (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2)' if defined $r->{password_hash} && !Hearth::Identity::Password::kind_of($r->{password_hash});
+            push @bad, "status '$r->{status}' is not active or disabled" if defined $r->{status} && $r->{status} !~ /^(active|disabled)$/;
+            push @bad, 'roles must be a list' if defined $r->{roles} && ref $r->{roles} ne 'ARRAY';
+            push @bad, "unknown role '$_' (hearth account roles)" for grep { !$known{$_} } @{ ref $r->{roles} eq 'ARRAY' ? $r->{roles} : [] };
+            push @bad, 'aliases must be a list of { address, enabled, forward_to }' if defined $r->{aliases} && ref $r->{aliases} ne 'ARRAY';
+            for my $a (@{ ref $r->{aliases} eq 'ARRAY' ? $r->{aliases} : [] }) {
+                push @bad, 'an alias is not an object' and next unless ref $a eq 'HASH';
+                push @bad, "alias address '" . ($a->{address} // '') . "' is not an address or \@domain" unless defined $a->{address} && ($a->{address} =~ /^\@[^\s@]+\.[^\s@]+$/ || _email_ok($a->{address}));
+                push @bad, "forward_to '$a->{forward_to}' is not an email address" if defined $a->{forward_to} && !_email_ok($a->{forward_to});
+            }
+        }
+        if (@bad) { $n{bad}++; $self->say_err("line $line: " . join('; ', @bad)); next }
+        my $email = lc $r->{email};
+        my $have = $store->find($email);
+        my $roles = ref $r->{roles} eq 'ARRAY' ? $r->{roles} : ['user'];
+        my $status = $r->{status} // 'active';
+        if ($have) { $n{existed}++; $self->say("$email: exists, left as it is") }
+        elsif ($dry) { $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '')) }
+        else {
+            my $id = eval { $store->create(email => $email, display_name => (defined $r->{name} && length $r->{name} ? $r->{name} : undef), secret_hash => $r->{password_hash}, roles => $roles) };
+            if (!defined $id) { $n{bad}++; $self->say_err("line $line: $email: " . errmsg($@)); next }
+            $store->set_status($id, 'disabled') if $status eq 'disabled';
+            $n{created}++;
+            $self->say("$email: created (#$id" . (@$roles ? ", roles @$roles" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '') . ')');
+            $have = { account_id => $id, email => $email };
+        }
+        for my $a (@{ ref $r->{aliases} eq 'ARRAY' ? $r->{aliases} : [] }) {
+            my $addr = lc $a->{address};
+            if ($store->find_alias($addr)) { next }
+            if (!$dry && $have) {
+                my $ok = eval { $store->add_alias($have->{account_id}, $addr, $a->{forward_to}); 1 };
+                if (!$ok) { $n{bad}++; $self->say_err("line $line: alias $addr: " . errmsg($@)); next }
+                $store->set_alias_enabled($addr, 0) if defined $a->{enabled} && !$a->{enabled};
+            }
+            $n{aliases}++;
+            $self->say("  alias $addr" . (defined $a->{forward_to} ? " -> $a->{forward_to}" : '') . ((defined $a->{enabled} && !$a->{enabled}) ? ' (paused)' : '') . ($dry ? ' would be added' : ''));
+        }
+    }
+    $self->say(($dry ? 'would create ' : 'created ') . "$n{created} account" . ($n{created} == 1 ? '' : 's') . ", $n{existed} existed, $n{aliases} alias" . ($n{aliases} == 1 ? '' : 'es') . ($dry ? ' to add' : ' added') . ($n{bad} ? ", $n{bad} line" . ($n{bad} == 1 ? '' : 's') . ' skipped' : ''));
+    return $n{bad} ? 1 : 0;
+}
 
 1;

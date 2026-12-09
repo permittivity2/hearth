@@ -311,7 +311,7 @@ sub dovecot_sql_ext ($self, $pw) {
 driver = pgsql
 connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$pw
 default_pass_scheme = SHA512-CRYPT
-password_query = SELECT lower(a.email) AS user, c.secret_hash AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
+password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
 user_query = $userdb
 EOT
 }
@@ -413,7 +413,7 @@ pgsql $s->{host} {
 }
 passdb sql {
   default_password_scheme = SHA512-CRYPT
-  query = SELECT lower(a.email) AS user, c.secret_hash AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'
+  query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'
   result_success = return-ok
   result_failure = return-fail
 }

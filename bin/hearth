@@ -231,6 +231,7 @@ input, never from the command line.
 
   hearth account list [--all]
   hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
+  hearth account import [--dry-run] < accounts.jsonl   accounts from another system, passwords kept
   hearth account show <email>
   hearth account passwd <email>
   hearth account invite <email> [--name <n>] [--role <r>]... [--mail]

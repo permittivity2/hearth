@@ -22,11 +22,36 @@ sudo hearth account alias add <address> <email> [--forward-to <outside>]   an ex
 sudo hearth account alias remove <address> | list [<email>]
 sudo hearth account alias disable|enable <address>          pause an alias (mail to it is refused) or resume it
 sudo hearth account alias add @<domain> <email>                 a catch-all: everything else at the domain reaches that account
+sudo hearth account import [--dry-run] < accounts.jsonl  accounts from another system, passwords and aliases kept (below)
 sudo hearth account check-schema                         the deletability rule, live
 ```
 
 Passwords are read from standard input (a hidden prompt on a terminal, or piped), never taken as
-arguments. They are stored as SHA-512 crypt(3) hashes with 100000 rounds.
+arguments. They are stored as SHA-512 crypt(3) hashes with 100000 rounds; an imported account keeps the
+hash it came with (see Importing), and whatever prefix a stored hash has decides how it is checked.
+
+## Importing accounts from another system
+
+`hearth account import` reads one JSON object per line on standard input and creates the accounts that do
+not exist yet, **with their password hashes as they are**, so nobody has to reset a password:
+
+```
+{"email":"ann@example.com","name":"Ann","roles":["user"],"status":"active",
+ "password_hash":"$argon2id$v=19$m=65536,t=3,p=1$...","aliases":[
+   {"address":"shop@example.com","enabled":false},
+   {"address":"@example.com"},
+   {"address":"old@example.com","forward_to":"ann@elsewhere.example"}]}
+```
+
+Hash kinds taken: sha512-crypt (`$6$`), sha256-crypt (`$5$`), bcrypt (`$2y$`), yescrypt (`$y$`) -- all
+checked through crypt(3) -- and argon2 (`$argon2id$`, `$argon2i$`, `$argon2d$`, checked with
+Crypt::Argon2, which the login feature installs; Dovecot has its own ARGON2 schemes and the mail feature
+hands it the right prefix). `roles` defaults to `[user]`, `status` to `active` (`disabled` locks the
+account), `aliases` are added when missing (`enabled: false` = paused, `@domain` = catch-all,
+`forward_to` = delivered elsewhere). Without `password_hash` the account has no password (send an
+invitation). An account that exists is left alone, its missing aliases still added, so an import can be
+repeated. A line with a fault is reported and skipped (exit 1 at the end); `--dry-run` tells what would
+happen. Writing the exporter for the old system is that system's job; this is the format it writes.
 
 ## Deprovisioning
 

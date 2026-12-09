@@ -120,7 +120,7 @@ like $dc, qr/^protocol lmtp \{\n  auth_username_format = %\{user \| lower\}\n\}/
     unlike $c23, qr/sql_driver|passdb sql|pgsql 127/, '2.3 config has none of the 2.4 syntax';
     like $c23, qr/^passdb \{\n  driver = sql\n  args = \Q$d\E\/dovecot\/hearth-sql\.conf\.ext\n\}/m, '2.3 passdb block'; like $c23, qr{^mail_location = maildir:\Q$d\E/vhosts/%d/%n$}m, '2.3 mail_location'; like $c23, qr{^ssl_cert = <\Q$d\E/tls/mail\.crt$}m, '2.3 ssl_cert with the < prefix';
     my $ext = $m23->dovecot_sql_ext('pw-123');
-    like $ext, qr/^driver = pgsql\nconnect = host=127\.0\.0\.1 port=5432 dbname=hearth user=mail password=pw-123\ndefault_pass_scheme = SHA512-CRYPT\npassword_query = SELECT lower\(a\.email\) AS user, c\.secret_hash AS password FROM identity\.accounts a JOIN/m, '2.3 sql ext file';
+    like $ext, qr/^driver = pgsql\nconnect = host=127\.0\.0\.1 port=5432 dbname=hearth user=mail password=pw-123\ndefault_pass_scheme = SHA512-CRYPT\npassword_query = SELECT lower\(a\.email\) AS user, CASE WHEN .* END AS password FROM identity\.accounts a JOIN/m, '2.3 sql ext file';
     like $ext, qr/user_query = SELECT .vmail. AS uid, .vmail. AS gid, .\Q$d\E\/vhosts\/. \|\| split_part/, '2.3 user_query';
 }
 is mail()->dovecot_version, '2.4', 'back on 2.4';
@@ -452,6 +452,12 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'rotate'); like $x, qr/^mail: DKIM signing is off \(features\.mail\.dkim\)/, 'off: rotate refused';
     ($rc, $out) = run_verb(mk(dns => undef), 'dkim'); is $out, "mail: DKIM signing is off (features.mail.dkim)\n", 'off: status says';
     unlink "$d/config.d/mail.yml";
+}
+
+# ---- Dovecot checks imported argon2 hashes with the scheme prefix (crypt(3) kinds need none)
+for my $v ('2.3', '2.4') {
+    my $cm = mail(); $cm->{dovecot_version} = $v;
+    like(($v eq '2.3' ? $cm->dovecot_sql_ext('pw') : $cm->dovecot_conf('pw')), qr/CASE WHEN c\.secret_hash LIKE '_argon2%%' THEN '\{' \|\| upper\(split_part\(c\.secret_hash, chr\(36\), 2\)\) \|\| '\}' \|\| c\.secret_hash ELSE c\.secret_hash END AS password/, "dovecot $v: argon2 hashes get {ARGON2ID}, nothing in the config to expand");
 }
 
 # ---- behind an edge (fleet.edges): second listeners with the PROXY protocol, only the edges trusted

@@ -2,9 +2,10 @@ package Hearth::Identity::Password;
 use v5.36;
 
 # Password hashing for stored credentials: libc crypt(3) with SHA-512 and
-# 100000 rounds ($6$). Verified with the stored string as the salt, so a
-# later scheme (argon2 via libcrypt-argon2-perl) can coexist: whatever prefix a
-# stored hash has decides how it is checked.
+# 100000 rounds ($6$). Verified with the stored string as the salt, so other
+# schemes coexist: whatever prefix a stored hash has decides how it is checked
+# (bcrypt and yescrypt through crypt(3), argon2 through Crypt::Argon2) -- accounts
+# imported from another system keep their passwords.
 
 use constant ROUNDS => 100_000;
 
@@ -18,8 +19,26 @@ sub hash ($pw) {
 
 sub verify ($pw, $hash) {
     return 0 unless defined $pw && defined $hash && length $hash;
+    if ($hash =~ /^\$argon2(id|i|d)\$/) {
+        # imported from a system that hashed with argon2 (libcrypt-argon2-perl; the login feature installs it)
+        return 0 unless eval { require Crypt::Argon2; 1 };
+        my $v = $1 eq 'id' ? \&Crypt::Argon2::argon2id_verify : $1 eq 'i' ? \&Crypt::Argon2::argon2i_verify : \&Crypt::Argon2::argon2d_verify;
+        return eval { $v->($hash, $pw) } ? 1 : 0;
+    }
     my $h = crypt($pw, $hash);
     return (defined $h && length $h == length $hash && $h eq $hash) ? 1 : 0;
+}
+
+# a stored hash another system made, as `hearth account import` takes it: the kinds crypt(3) or
+# Crypt::Argon2 can check (and Dovecot, with the scheme prefix the mail feature adds for argon2)
+sub kind_of ($hash) {
+    return undef unless defined $hash && $hash =~ /^\S+$/;
+    return 'sha512-crypt' if $hash =~ /^\$6\$/;
+    return 'sha256-crypt' if $hash =~ /^\$5\$/;
+    return 'bcrypt'       if $hash =~ /^\$2[abyx]\$/;
+    return 'yescrypt'     if $hash =~ /^\$(y|7)\$/;
+    return "argon2$1"     if $hash =~ /^\$argon2(id|i|d)\$/;
+    return undef;
 }
 
 sub _salt ($n) {
