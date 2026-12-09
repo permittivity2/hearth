@@ -1,3 +1,23 @@
+hearthd (0.29.1) unstable; urgency=medium
+
+  [monitor]
+  * The real reason the timer never fired after a reboot: the interval
+    drop-in begins with an empty `OnUnitActiveSec=`, and in a systemd unit an
+    empty assignment clears EVERY trigger, so the first-run trigger (OnBootSec
+    then, OnActiveSec since 0.29.0) was gone and only "15 min after the last
+    run" remained -- and after a reboot there is no last run. The drop-in now
+    restates the first-run trigger; apply rewrites it and restarts a stuck
+    timer, so this upgrade heals every node. 0.29.0 blamed the container's
+    clock: wrong, the comments and docs are corrected. OnActiveSec stays ("5
+    minutes after the timer starts" is what is meant). CI caught the stuck
+    timer on its VM through the new doctor check.
+
+  [tests]
+  * The drop-in must restate the first run; the unit and the drop-in agree on
+    it; no OnBootSec.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 18:07:54 -0600
+
 hearthd (0.29.0) unstable; urgency=medium
 
   [monitor]

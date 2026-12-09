@@ -6,6 +6,8 @@ use POSIX qw(strftime);
 use YAML::XS ();
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool);
 
+use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.timer: the first check after the timer starts
+
 # Feature module `monitor`: `hearth doctor` on a timer, and a mail when the answer
 # changes. Every run (hearth-monitor.timer, every 15 minutes) collects the
 # problems -- this node's, or every node's through `hearth fleet doctor` when
@@ -77,9 +79,8 @@ sub check ($self) {
 }
 
 # The timer as systemd sees it: is it active, and does it have a next run? A timer that is
-# active with no next elapse never fires again. That is what OnBootSec= did to it in an LXC
-# container (the monotonic clock is the host's; see hearth-monitor.timer), hence OnActiveSec=
-# now -- and this probe, so a stuck timer is a doctor problem and apply restarts it.
+# active with no next elapse never fires again (what the 0.28 interval drop-in did to it, see
+# prepare); a stuck timer is a doctor problem, and apply restarts it.
 sub timer_state ($self) {
     my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '-p', 'ActiveState,NextElapseUSecMonotonic,NextElapseUSecRealtime', '--', 'hearth-monitor.timer');
     my %p = map { /^([A-Za-z]+)=(.*)$/ ? ($1 => $2) : () } split /\n/, $out // '';
@@ -120,7 +121,10 @@ sub prepare ($self) {
     my @changed;
     my $dir = $self->systemd_etc . '/hearth-monitor.timer.d';
     my $path = "$dir/interval.conf";       # not hearth.conf: that drop-in is hearth's tie (PartOf), written by apply
-    my $text = "# Managed by hearth (monitor feature): features.monitor.interval\n[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=" . $self->interval . "\n";
+    # An empty assignment resets EVERY On*= trigger of the unit, not just this one, so the first-run
+    # trigger is restated here -- or the timer can only fire "interval after the last run", and after
+    # a reboot there is no last run (hearthd 0.28: the monitor never ran again after a reboot).
+    my $text = "# Managed by hearth (monitor feature): features.monitor.interval\n# (an empty OnUnitActiveSec= clears every trigger, so the first run is restated)\n[Timer]\nOnUnitActiveSec=\nOnActiveSec=" . FIRST_RUN . "\nOnUnitActiveSec=" . $self->interval . "\n";
     if (!-f $path || slurp($path) ne $text) {
         unless ($self->dry_run) { make_path($dir); spew_atomic($path, $text, 0644); $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
         push @changed, 'set the check interval to ' . $self->interval;

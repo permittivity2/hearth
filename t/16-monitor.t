@@ -57,7 +57,11 @@ is mon(fcfg => { interval => '90' })->interval_seconds, 90, 'bare seconds'; ok !
 @cmds = ();
 my @ch = mon(fcfg => { interval => '5min' })->prepare;
 like "@ch", qr/set the check interval to 5min/, 'interval set';
-is slurp("$d/etc/hearth-monitor.timer.d/interval.conf"), "# Managed by hearth (monitor feature): features.monitor.interval\n[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=5min\n", 'drop-in (its own file: hearth.conf is the tie apply writes)';
+is slurp("$d/etc/hearth-monitor.timer.d/interval.conf"), "# Managed by hearth (monitor feature): features.monitor.interval\n# (an empty OnUnitActiveSec= clears every trigger, so the first run is restated)\n[Timer]\nOnUnitActiveSec=\nOnActiveSec=5min\nOnUnitActiveSec=5min\n", 'drop-in (its own file: hearth.conf is the tie apply writes)';
+# regression: an empty OnUnitActiveSec= resets every trigger of the unit, so the drop-in must restate the first run
+like slurp("$d/etc/hearth-monitor.timer.d/interval.conf"), qr/^OnUnitActiveSec=\nOnActiveSec=\Q${\ Hearth::Monitor::FIRST_RUN}\E\nOnUnitActiveSec=5min$/m, 'first run restated after the reset';
+like slurp("$root/systemd/hearth-monitor.timer"), qr/^OnActiveSec=\Q${\ Hearth::Monitor::FIRST_RUN}\E$/m, 'the unit and the drop-in agree on the first run';
+unlike slurp("$root/systemd/hearth-monitor.timer"), qr/^OnBootSec=/m, 'no OnBootSec (OnActiveSec: 5 min after the timer starts, whenever that is)';
 ok((grep { "@{ $_->{argv} }" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'daemon-reload');
 is_deeply [ mon(fcfg => { interval => '5min' })->prepare ], [], 'second prepare: nothing';
 

@@ -9,9 +9,10 @@ what it sees. Every run is a line in the journal (`hearth logs monitor`) and the
 
 The monitor watches itself too: `hearth doctor` reports a problem when the last check is older than twice the
 interval, or when the timer is active but has no next run (a timer in that state never fires again; `hearth
-apply` restarts it). The timer uses `OnActiveSec`, not `OnBootSec`: in an LXC container the monotonic clock
-is the host's, so "5 minutes after boot" has usually passed before the container is up, and systemd drops
-the trigger instead of firing it -- which is how two test nodes ran a day with a silent monitor.
+apply` restarts it). How that can happen: the first check comes from `OnActiveSec=5min` in the unit, every
+later one from `OnUnitActiveSec`, and the interval drop-in has to restate the first trigger, because in a
+systemd unit an empty `OnUnitActiveSec=` clears every trigger, not just that one. hearthd 0.28 got that
+wrong: after a reboot its monitor never ran again, and two test nodes sat a day with a silent monitor.
 
 ```yaml
 features:
