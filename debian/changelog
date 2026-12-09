@@ -1,3 +1,89 @@
+hearthd (0.41.0) unstable; urgency=medium
+
+  The fleet's front door, the click-to-block mail link, and a round of polish
+  for notes and drive.
+
+  [edge]
+  * New feature: `hearth enable edge` makes a machine the fleet's front door.
+    nginx's stream module passes 443 on by the name the client asks for (TLS
+    stays on the node that serves the site), 80 by Host, 25/587/143/993 and
+    53 (tcp and udp) by port, to the nodes that serve them. No certificate,
+    no login, no data on an edge; several edges are fine.
+  * Where things are comes from the nodes: every node in fleet.nodes (or
+    features.edge.nodes) is asked `hearth status --json` over the fleet key
+    at each apply; the answers are kept, so a node that is down keeps its
+    routes; features.edge.routes (sites, mail, dns) adds or overrides by hand.
+    An edge does not share a machine with the web feature (both want :443);
+    mail or dns on the edge itself are served there and not passed on.
+  * Listeners bind the machine's global addresses, never the wildcard
+    (systemd-resolved's stub and a local MTA sit on the loopback).
+  * fleet.edges (the edges' fleet addresses, in the shared config): every
+    node's web feature then also listens on :8443 with the PROXY protocol,
+    client addresses accepted only from the edges, and the edge sends https
+    there with the client's address when every node the sites point at takes
+    it. The nodes' logs, the login's sign-in throttle and bad-ips then see
+    the client, not the edge. `hearth edge status|routes|refresh|test`.
+
+  [mail]
+  * The click-to-block link: features.mail.block_link (off | header | body |
+    both; default off) runs a milter of Hearth's own after rspamd's that puts
+    one link into inbound mail to an alias or a catch-all address: a
+    List-Unsubscribe header, a short footer in every text and html part (not
+    into signed or encrypted mail), one link per message even with several
+    recipients. The link leads to the login's /block page, which shows the
+    visitor only their own addresses and pauses the chosen ones on POST;
+    GET never changes anything (mail-security scanners fetch every link) and
+    a stranger holding a forwarded link is sent to sign in before the link is
+    even looked up. features.mail.block_link_url for a login on another node;
+    links expire after 90 days (hearth-mail-blocklink-purge.timer).
+  * Two alias fixes found while testing it: an account's own address is now
+    an explicit row for Postfix, so a catch-all for the domain no longer takes
+    mail addressed to the accounts themselves; and a paused alias is refused
+    at RCPT (check_recipient_access), catch-all or not -- before, with a
+    catch-all present, a paused alias was simply delivered through it.
+
+  [login]
+  * GET/POST /block/<token> (see mail). `alias.blocked` audit event.
+
+  [notes]
+  * Markdown: a note's view renders a strict CommonMark subset (headings,
+    emphasis, code, lists, quotes, links to http/https/mailto only); nothing
+    from the note ever reaches the page as HTML. Edit shows the editor as
+    before, with the conflict-safe save.
+  * Notebooks: a note belongs to at most one; sidebar with counts, filter,
+    rename; export and the API carry it.
+  * Public read-only share links with expiry: `/s/<token>`, open in nginx
+    with the identity headers blanked; `hearth notes shares|unshare`.
+
+  [drive]
+  * Share links for a file or a folder (read-only, no account needed, expiry
+    1/7/30 days or never): `/s/<token>`, a /shares page, `hearth drive
+    shares|unshare`.
+  * A trash for the page: Delete moves into .Trash, /trash restores or
+    deletes for good, hearth-drive-purge.timer drops what is older than
+    features.drive.trash_days (30). WebDAV DELETE stays immediate.
+  * What a folder uses is a running total in the database (drive.usage),
+    adjusted by the uploads and deletions the daemon sees and recounted when
+    stale or old, instead of a walk of the folder on the request path;
+    `hearth drive recount`; `accounts` shows TRASH and when it was counted.
+
+  [dns]
+  * public_ip may be a list: several edges in front of the fleet get an A
+    record each (a nameserver name gets one of them, like its glue).
+
+  [web]
+  * `hearth status --json` names the hosts a node serves (the edge asks).
+
+  [cli]
+  * `hearth enable a b c` takes the names in the order their requirements
+    dictate; `disable` the other way round.
+  * apt waits up to ten minutes for the dpkg lock (unattended-upgrades holds
+    it on a fresh machine) and a failed install shows apt's words.
+  * A unit two features share (nginx: web and edge) is neither stopped nor
+    complained about by the one that is off.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 09:31:28 -0600
+
 hearthd (0.40.3) unstable; urgency=medium
 
   [calendar]

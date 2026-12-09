@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Jeff Gardner <mailmasker-api01@forge.name>
 Build-Depends: debhelper-compat (= 13), perl (>= 5.36), libyaml-libyaml-perl,
  libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl,
- libmojolicious-perl <!nocheck>
+ libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>
 Standards-Version: 4.7.0
 Homepage: https://github.com/permittivity2/hearth
 Vcs-Git: https://github.com/permittivity2/hearth.git
