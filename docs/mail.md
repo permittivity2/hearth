@@ -59,6 +59,10 @@ settings it lists (applied with `postconf -e`, only the ones that differ) and th
 in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
 so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
 
+**Opting out:** an account can turn the link off for its own mail on the account page (`login.<base_domain>/account`,
+"The block link in your mail"); its aliases and catch-all hits then earn no link and never show on anyone's
+block page (`mail.block_link_optout`, a row per opted-out account). The aliases can still be paused on the account page.
+
 ## Bringing a DKIM key along
 
 `hearth mail dkim import <domain> <selector> < key.pem` takes the private key another system signed with

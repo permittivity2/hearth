@@ -40,6 +40,21 @@ sub purge ($self) {
     return $n eq '0E0' ? 0 : $n + 0;
 }
 
+# ---- the per-account opt-out (mail.block_link_optout, schema/mail/003): a row = no link for me ----
+sub optout_table_ok ($self) {
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('mail.block_link_optout') IS NOT NULL") };
+    return $ok ? 1 : 0;
+}
+sub opted_out ($self, $id) {
+    my ($x) = eval { $self->{dbh}->selectrow_array('SELECT 1 FROM mail.block_link_optout WHERE account_id = ?', undef, $id) };
+    return $x ? 1 : 0;
+}
+sub set_optout ($self, $id, $out) {
+    if ($out) { $self->{dbh}->do('INSERT INTO mail.block_link_optout (account_id) VALUES (?) ON CONFLICT DO NOTHING', undef, $id) }
+    else      { $self->{dbh}->do('DELETE FROM mail.block_link_optout WHERE account_id = ?', undef, $id) }
+    return 1;
+}
+
 # 32 random bytes, as 64 hex characters: fits in a URL and a header, nothing to escape
 sub random_token () {
     open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";

@@ -37,6 +37,8 @@ $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.con
     sub selectrow_array ($self, $sql, $attr = undef, @b) {
         die "database is down\n" if $self->{fail};
         return ($self->{table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.block_links'\)/;
+        return ($self->{table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.block_link_optout'\)/;
+        return ($self->{optout}{ $b[0] } ? (1) : ()) if $sql =~ /SELECT 1 FROM mail\.block_link_optout WHERE account_id = \?/;
         if ($sql =~ /FROM identity\.aliases l JOIN identity\.accounts a USING \(account_id\) WHERE lower\(l\.address\) = \? AND l\.enabled/) {
             my $l = $self->{aliases}{ $b[0] } or return ();
             return $l->{enabled} && $self->_active($l->{id}) ? ($l->{id}) : ();
@@ -52,6 +54,8 @@ $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.con
     sub do ($self, $sql, $attr = undef, @b) {
         if ($sql =~ /^INSERT INTO mail\.block_links/) { $self->{links}{ $b[0] } = { recipients => $b[1] }; return 1 }
         if ($sql =~ /^DELETE FROM mail\.block_links/) { my @old = grep { $self->{links}{$_}{old} } keys %{ $self->{links} }; delete $self->{links}{$_} for @old; return @old ? scalar @old : '0E0' }
+        if ($sql =~ /^INSERT INTO mail\.block_link_optout/) { $self->{optout}{ $b[0] } = 1; return 1 }
+        if ($sql =~ /^DELETE FROM mail\.block_link_optout/) { delete $self->{optout}{ $b[0] }; return 1 }
         die "unexpected do: $sql";
     }
 }
@@ -68,6 +72,17 @@ sub bl (%o) { return Hearth::Mail::BlockLink->new(config => { base_domain => 'ho
     is $b->resolve('x@elsewhere.test'), undef, 'another domain: nothing';
     is_deeply $b->resolve('off@home.test'), { address => 'off@home.test', account_id => 2, kind => 'catchall' }, 'a disabled account is no mailbox: the catch-all takes its address, as Postfix does';
     is_deeply $b->resolve('gone@home.test'), { address => 'gone@home.test', account_id => 2, kind => 'catchall' }, 'an alias of a disabled account falls to the catch-all, as Postfix does';
+    # an account that asked for no link: its alias and catch-all hits are left out; its own address stays primary
+    $dbh->{optout}{1} = 1;
+    is $b->resolve('shop@home.test'), undef, 'opted out: the alias earns no link';
+    is $b->resolve('ann@home.test')->{kind}, 'primary', 'the primary address is still resolved (never a link anyway)';
+    $dbh->{optout}{2} = 1;
+    is $b->resolve('anything@home.test'), undef, 'opted out: the catch-all hit earns no link';
+    delete $dbh->{optout}{1}; delete $dbh->{optout}{2};
+    is $b->resolve('shop@home.test')->{kind}, 'alias', 'back in: resolved again';
+    my $st = Hearth::Mail::BlockLink::Store->new(dbh => $dbh);
+    ok $st->optout_table_ok, 'opt-out table seen'; ok !$st->opted_out(1), 'not opted out';
+    $st->set_optout(1, 1); ok $st->opted_out(1), 'opted out'; $st->set_optout(1, 0); ok !$st->opted_out(1), 'back';
     is_deeply $b->resolve('paused@home.test'), { address => 'paused@home.test', account_id => 2, kind => 'catchall' }, 'a paused alias is not an alias (Postfix refuses it before we hear of it; the catch-all is what the query says)';
     is $b->resolve('garbage'), undef, 'not an address';
     ok Hearth::Mail::BlockLink::wants_link([ { kind => 'primary' }, { kind => 'alias' } ]), 'an alias among the recipients earns a link';
@@ -344,8 +359,11 @@ SKIP: {
     }
     {
         package FakeLinks;
-        sub new { bless { links => {}, looked => [] }, shift }
+        sub new { bless { links => {}, looked => [], optout => {}, table => 1 }, shift }
         sub find ($self, $t) { push @{ $self->{looked} }, $t; return $self->{links}{$t} }
+        sub optout_table_ok ($self) { $self->{table} }
+        sub opted_out ($self, $id) { $self->{optout}{$id} ? 1 : 0 }
+        sub set_optout ($self, $id, $out) { if ($out) { $self->{optout}{$id} = 1 } else { delete $self->{optout}{$id} } 1 }
     }
     my $store = FakeStore->new;
     my $links = FakeLinks->new;
@@ -394,6 +412,17 @@ SKIP: {
     $links->{links}{$T2} = { token => $T2, recipients => [ { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ] };
     $t->get_ok("/block/$T2")->status_is(200)->content_like(qr/was not sent to any address of ann\@home\.test/, 'another account\'s link: nothing shown, nothing offered');
     $t->post_ok("/block/$T2" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(403);
+    # the account page: the block link can be turned off for one account
+    $t->get_ok('/account')->status_is(200)->content_like(qr/The block link in your mail/)->content_like(qr/Stop adding the link to my mail/, 'on by default');
+    $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(302);
+    ok $links->{optout}{1}, 'opted out';
+    $t->get_ok('/account')->content_like(qr/Your incoming mail carries no block link/)->content_like(qr/Add the link to my mail again/, 'the page says so');
+    $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 1 })->status_is(302);
+    ok !$links->{optout}{1}, 'back on';
+    $links->{table} = 0;
+    $t->get_ok('/account')->content_unlike(qr/The block link in your mail/, 'no table (mail never enabled in the suite): no section');
+    $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(400)->content_like(qr/not set up in this suite/);
+    $links->{table} = 1;
 }
 
 done_testing;

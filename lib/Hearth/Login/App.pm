@@ -130,6 +130,7 @@ sub startup ($self) {
     $act->post('/aliases')->to('main#alias_add');
     $act->post('/aliases/remove')->to('main#alias_remove');
     $act->post('/aliases/toggle')->to('main#alias_toggle');
+    $act->post('/blocklink')->to('main#blocklink_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
@@ -196,7 +197,10 @@ sub account ($c, %o) {
     my $store = $c->app->store;
     my @aliases  = eval { $store->aliases_of($s->{account_id}) };
     my @sessions = eval { $store->sessions_of($s->{account_id}) };
-    $c->stash(s => $s, aliases => \@aliases, sessions => \@sessions, domains => $c->app->alias_domains, max_aliases => $c->app->max_aliases,
+    # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
+    my $bl = eval { $c->app->blocklinks };
+    my $blocklink = ($bl && eval { $bl->optout_table_ok }) ? { on => ($bl->opted_out($s->{account_id}) ? 0 : 1) } : undef;
+    $c->stash(s => $s, aliases => \@aliases, sessions => \@sessions, domains => $c->app->alias_domains, max_aliases => $c->app->max_aliases, blocklink => $blocklink,
               notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
@@ -270,6 +274,18 @@ sub alias_toggle ($c) {
     my $on = ($a->{enabled} // 1) ? 0 : 1;
     $store->set_alias_enabled($address, $on);
     $c->flash(notice => $on ? "$address resumed: mail to it reaches you again." : "$address paused: mail to it is refused until you resume it.");
+    return $c->redirect_to('/account');
+}
+
+# the click-to-block link in your incoming mail: on (the default) or off for your account
+sub blocklink_toggle ($c) {
+    my $s = $c->current;
+    my $bl = eval { $c->app->blocklinks };
+    return $c->account(error => 'The block link is not set up in this suite.') unless $bl && eval { $bl->optout_table_ok };
+    my $want = ($c->param('on') // '') eq '1' ? 1 : 0;
+    $bl->set_optout($s->{account_id}, $want ? 0 : 1);
+    eval { $c->app->store->_audit($s->{account_id}, $want ? 'blocklink.on' : 'blocklink.off', {}) };
+    $c->flash(notice => $want ? 'Block links are back in your incoming mail.' : 'Your incoming mail carries no block link now; the aliases above can still be paused here.');
     return $c->redirect_to('/account');
 }
 
@@ -852,6 +868,16 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
   <input id="forward_to" name="forward_to" type="email" placeholder="you@elsewhere.example">
   <button type="submit">Add alias</button>
 </form>
+% if ($blocklink) {
+<h3>The block link in your mail</h3>
+% if ($blocklink->{on}) {
+<p>Mail sent to one of your aliases carries a link that pauses that alias in one step, from any mail client.</p>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit">Stop adding the link to my mail</button></form>
+% } else {
+<p>Your incoming mail carries no block link. Aliases can still be paused here.</p>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit">Add the link to my mail again</button></form>
+% }
+% }
 
 <h2>Sessions <small>(<%= scalar @$sessions %>)</small></h2>
 % for my $x (@$sessions) {

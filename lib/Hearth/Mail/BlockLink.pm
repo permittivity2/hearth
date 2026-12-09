@@ -76,13 +76,16 @@ sub resolve ($self, $address) {
     my $domain = $1;
     my $dbh = $self->dbh;
     my ($id) = $dbh->selectrow_array('SELECT l.account_id FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = ? AND l.enabled AND a.status = \'active\'', undef, $addr);
-    return { address => $addr, account_id => $id + 0, kind => 'alias' } if defined $id;
+    return $self->_unless_opted_out({ address => $addr, account_id => $id + 0, kind => 'alias' }) if defined $id;
     ($id) = $dbh->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = ? AND status = \'active\'', undef, $addr);
     return { address => $addr, account_id => $id + 0, kind => 'primary' } if defined $id;
     ($id) = $dbh->selectrow_array('SELECT l.account_id FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = ? AND l.enabled AND a.status = \'active\'', undef, "\@$domain");
-    return { address => $addr, account_id => $id + 0, kind => 'catchall' } if defined $id;
+    return $self->_unless_opted_out({ address => $addr, account_id => $id + 0, kind => 'catchall' }) if defined $id;
     return undef;
 }
+# an account that asked for no link (the account page) is left out of the message's recipients,
+# so its address never shows on the page either; the table missing (an older schema) means nobody did
+sub _unless_opted_out ($self, $r) { return $self->store->opted_out($r->{account_id}) ? undef : $r }
 
 # does this set of recipients earn a link? (an alias or a catch-all among them; a message
 # to primary addresses only has nothing to block)

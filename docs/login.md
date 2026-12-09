@@ -139,3 +139,9 @@ password (their sessions end) or mail them a reset link; grant or revoke the adm
 your own account or take your own admin role from there, and removing an account for good stays a
 command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
 page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
+
+## The block link, per account
+
+When the mail feature's click-to-block link is on anywhere in the suite, the account page offers "The block link
+in your mail": one button turns the link off for that account's incoming mail (audit `blocklink.off`), another turns
+it back on (`blocklink.on`). Without the mail feature's table in the database the section does not appear.
