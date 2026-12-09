@@ -64,6 +64,10 @@ spew_atomic("$d/bad3.conf", "features:\n  'Web Server': true\n");
 eval { Hearth::Config->new(conf_path => "$d/bad3.conf")->load };
 like $@, qr/bad feature name/, 'bad feature name rejected';
 
+# update_feature on a feature with no drop-in yet writes a real boolean, not 0/1
+$c->update_feature('backup', sub ($f) { $f->{repository} = '/srv/borg' });
+like slurp("$d/config.d/backup.yml"), qr/^    enabled: false$/m, 'a fresh drop-in says enabled: false'; unlink "$d/config.d/backup.yml";
+
 # forget_feature: features.<name> leaves the drop-in; the file goes when nothing else is in it
 $c = Hearth::Config->new(conf_path => "$d/hearth.conf");
 is $c->forget_feature('mail'), "$d/config.d/mail.yml", 'a drop-in with nothing else in it goes';

@@ -95,7 +95,7 @@ sub update_feature ($self, $name, $edit) {
     return $self->update_dropin($name, sub ($doc) {
         $doc->{features} = {} unless ref $doc->{features} eq 'HASH';
         my $f = $doc->{features}{$name};
-        $f = { enabled => bool($f) } unless ref $f eq 'HASH';
+        $f = { enabled => (bool($f) ? JSON::PP::true : JSON::PP::false) } unless ref $f eq 'HASH';   # a real boolean: the file says true/false, not 1/0
         $edit->($f);
         $doc->{features}{$name} = $f;
     }, "# Hearth manages features.$name.enabled here (and what `hearth $name ...` verbs\n"
