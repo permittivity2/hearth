@@ -41,6 +41,7 @@ sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub daemon       ($self) { return $self->name }
 sub unit         ($self) { return 'hearth-' . $self->daemon . '.service' }
 sub service_user ($self) { return 'hearth-' . $self->daemon }
+sub service_groups ($self) { return () }                # extra groups the user needs (drive: www-data, to share files with nginx)
 sub site_host    ($self) { return $self->daemon }
 sub site_auth    ($self) { return 0 }                   # 1: nginx asks the login service who the visitor is first
 sub default_port ($self) { return 8080 }
@@ -88,11 +89,16 @@ sub prepare ($self) {
         $self->_run('groupadd', '--system', 'hearth') unless $self->dry_run;
         push @changed, 'created group hearth';
     }
+    my @groups = grep { getgrnam($_) } $self->service_groups;
     unless (getpwnam($user)) {
-        $self->_run('useradd', '--system', '--gid', 'hearth', '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin',
+        $self->_run('useradd', '--system', '--gid', 'hearth', (@groups ? ('--groups', join(',', @groups)) : ()), '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin',
                     '--comment', 'Hearth ' . $self->daemon . ' service', $user)
             unless $self->dry_run;
-        push @changed, "created user $user";
+        push @changed, "created user $user" . (@groups ? ' (in ' . join(', ', @groups) . ')' : '');
+    }
+    elsif (my @missing = grep { my $g = $_; !grep { $_ eq $user } split ' ', (getgrnam($g))[3] // '' } @groups) {
+        $self->_run('usermod', '--append', '--groups', join(',', @missing), $user) unless $self->dry_run;
+        push @changed, "added $user to " . join(', ', @missing);
     }
     my $gid = (getgrnam('hearth'))[2];
     my $dir = secrets_dir();

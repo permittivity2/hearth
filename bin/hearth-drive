@@ -1,0 +1,48 @@
+#!/usr/bin/perl
+# hearth-drive -- Hearth's drive page (a Mojolicious application).
+# `hearth-drive daemon` listens where features.drive.listen says
+# (default http://127.0.0.1:8083); hearth-drive.service runs it as hearth-drive.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{drive} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8083');
+}
+Mojolicious::Commands->start_app('Hearth::Drive::App');
+
+__END__
+
+=head1 NAME
+
+hearth-drive - Hearth's drive page
+
+=head1 SYNOPSIS
+
+  hearth-drive daemon [-l http://127.0.0.1:8083]
+  hearth-drive routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: the account's files -- browse, upload,
+download, folders, rename, delete -- behind the login service. The same folder
+is served by nginx as WebDAV at C</dav/> (email + password), so phones and
+desktops mount it. It is normally run by B<hearth-drive.service> as the user
+B<hearth-drive> (group hearth, in www-data to share the files with nginx),
+listening where C<features.drive.listen> says, fronted by the web feature at
+C<drive.E<lt>base_domainE<gt>>. Enable it with C<hearth enable drive>.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain>,
+the C<database:> block and C<features.drive>; the files under
+C<features.drive.root> (F</srv/hearth/drive>), one folder per account id.
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/drive.md>
+
+=cut

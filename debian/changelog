@@ -1,3 +1,39 @@
+hearthd (0.38.1) unstable; urgency=medium
+
+  [drive]
+  * "New folder" on the page answered 500 (Operation not permitted): the
+    daemon asked for the setgid bit on the new directory, which the unit's
+    RestrictSUIDSGID forbids. A new directory inherits the bit and the group
+    from its parent anyway, so it is no longer asked for.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:20:56 -0600
+
+hearthd (0.38.0) unstable; urgency=medium
+
+  [drive]
+  * New feature `drive`: files, one folder per account, at drive.<base_domain>.
+    Two doors to the same folder: a page behind the login (Hearth::Drive::App,
+    hearth-drive.service, user hearth-drive: browse, upload several files,
+    download, folders, rename, delete; symlinks neither shown nor followed;
+    paths checked to stay in the folder) and WebDAV under /dav/ served by
+    nginx's own dav module with dav-ext (PROPFIND, OPTIONS, LOCK, UNLOCK), with
+    email + password the HTTP way through the login service's /auth -- Explorer,
+    Finder, GNOME Files and phone file managers mount it. The folder is
+    <root>/<account id>/ (/srv/hearth/drive), setgid and group www-data so both
+    doors share the files; a root other than the default gets a ReadWritePaths
+    drop-in. Every active account's folder is made on apply. Archived by the
+    backup feature, removed by deprovision --purge. `hearth drive status | url
+    | accounts [--json]`; max_file_mb (2048) caps a single upload either way.
+
+  [modules]
+  * Hearth::Daemon: service_groups() -- extra groups for the service user, at
+    creation or added later with usermod.
+
+  [login]
+  * The account page links to the drive too.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:17:36 -0600
+
 hearthd (0.37.1) unstable; urgency=medium
 
   [web]

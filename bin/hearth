@@ -314,6 +314,22 @@ C<hearth account deprovision --purge>. Needs identity, login and web.
 
 Full reference: F</usr/share/doc/hearthd/calendar.md>.
 
+=head2 drive
+
+Files, one folder per account, at C<drive.E<lt>base_domainE<gt>>: a page behind
+the login (B<hearth-drive.service>, user hearth-drive: browse, upload, download,
+folders, rename, delete) and the same folder as WebDAV under C</dav/>, served by
+nginx's own dav module with the account's email and password -- Explorer,
+Finder, GNOME Files and phone file managers mount it. The folder is
+C<E<lt>rootE<gt>/E<lt>account idE<gt>/> (F</srv/hearth/drive>), archived by the
+backup feature, removed by C<hearth account deprovision --purge>. Needs
+identity, login and web.
+
+  hearth drive status | url
+  hearth drive accounts [--json]    who has files -- counts and sizes, never a name
+
+Full reference: F</usr/share/doc/hearthd/drive.md>.
+
 =head2 dns
 
 PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the

@@ -121,7 +121,9 @@ shared half: `prepare()` makes the group and the user and opens the database pas
 its database, `check()` validates `listen` and turns a 503 into a problem for doctor, `http_sites()`
 brings `<name>.<base_domain>` as a reverse proxy (`site_auth` 1 puts it behind the login), and the two
 verbs every daemon has, `status` and `url`. A subclass sets `default_port` and adds its own
-(`lib/Hearth/Notes.pm` is the example: schema migrations in `prepare`/`reconcile`, three more verbs).
+(`lib/Hearth/Notes.pm` is the example: schema migrations in `prepare`/`reconcile`, three more verbs;
+`lib/Hearth/Drive.pm` adds `service_groups` -- extra groups for the service user -- and a site with
+`extra` nginx lines, the WebDAV location).
 
 ## Testing a module
 
