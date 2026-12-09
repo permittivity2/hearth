@@ -7,6 +7,7 @@ use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
+use Hearth::Mailer;
 
 # Feature module `identity`: the suite's accounts, roles and sessions. No daemon
 # yet -- the schema (schema/identity/*.sql, applied on enable) and the
@@ -14,7 +15,7 @@ use Hearth::Identity::Password;
 # identity.accounts, so deprovisioning is one delete and `check-schema` proves
 # the rule holds for every module's tables (REWRITE-PLAN §K).
 
-sub init ($self, %o) { $self->{connect} = $o{connect}; $self->{store} = $o{store} }   # tests inject
+sub init ($self, %o) { $self->{connect} = $o{connect}; $self->{store} = $o{store}; $self->{mailer} = $o{mailer}; $self->{link_base} = $o{link_base} }   # tests inject
 
 sub verbs ($self) {
     return (
@@ -22,12 +23,14 @@ sub verbs ($self) {
         { name => 'add', args => '<email> [--name <display name>] [--role <role>]... [--no-password]', summary => 'create an account; the password is read from stdin, never from the command line', code => 'cmd_add', root => 1 },
         { name => 'show', args => '<email>', summary => 'details, roles, and every table holding rows of this account', code => 'cmd_show', root => 1 },
         { name => 'passwd', args => '<email>', summary => 'set a new password (read from stdin)', code => 'cmd_passwd', root => 1 },
+        { name => 'invite', args => '<email> [--name <display name>] [--role <role>]... [--mail]', summary => 'an account without a password, and a one-time link (7 days) for them to set one: printed, or mailed to them with --mail', code => 'cmd_invite', root => 1 },
+        { name => 'reset-link', args => '<email> [--mail]', summary => 'a one-time link (2 hours) to set a new password: printed, or mailed to the account with --mail', code => 'cmd_reset_link', root => 1 },
         { name => 'disable', args => '<email>', summary => 'lock the account and end its sessions', code => 'cmd_disable', root => 1 },
         { name => 'enable', args => '<email>', summary => 'unlock it', code => 'cmd_enable', root => 1 },
         { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
-        { name => 'sessions', args => 'purge', summary => 'delete expired sessions', code => 'cmd_sessions', root => 1 },
+        { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
         { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1 },
         { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
@@ -99,6 +102,67 @@ sub cmd_add ($self, @args) {
     my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => $hash, roles => \@roles);
     $self->say("identity: account $email created (#$id)" . (@roles ? ", roles: @roles" : '') . ($o->{'no-password'} ? ', no password (hearth account passwd to set one)' : ''));
     return 0;
+}
+
+# ---- one-time links -------------------------------------------------------------------------------
+
+sub login_fcfg ($self) { my $f = $self->config->load->{features}{login}; return ref $f eq 'HASH' ? $f : {} }
+sub reset_hours ($self) { return $self->login_fcfg->{reset_hours} // 2 }
+sub invite_days ($self) { return $self->login_fcfg->{invite_days} // 7 }
+sub link_base ($self) {
+    return $self->{link_base} if defined $self->{link_base};
+    my $cli = $self->cli;
+    my $login = $cli && eval { $cli->features->exists('login') } ? eval { $cli->module('login') } : undef;
+    return $login && $login->can('url') ? $login->url : 'https://login.' . $self->config->load->{base_domain};
+}
+sub mailer ($self) { return $self->{mailer} //= Hearth::Mailer->for_suite($self->config->load) }
+
+sub _link_out ($self, $a, $kind, $raw, $mail) {
+    my $link = $self->link_base . "/reset/$raw";
+    my $life = $kind eq 'reset' ? $self->reset_hours . ' hours' : $self->invite_days . ' days';
+    my $bd = $self->config->load->{base_domain};
+    unless ($mail) {
+        $self->say("identity: " . ($kind eq 'reset' ? 'reset link' : 'invitation') . " for $a->{email}, once, for $life:", "  $link");
+        return 0;
+    }
+    my %m = $kind eq 'reset'
+        ? (subject => "Reset your password at $bd", body => "Hello,\n\nA new password for $a->{email} at $bd can be set here; the link works once, for $life:\n\n  $link\n")
+        : (subject => "Your account at $bd", body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for $life:\n\n  $link\n\nThen sign in at " . $self->link_base . "/login\n");
+    eval { $self->mailer->send(to => $a->{email}, %m); 1 } or do {
+        my $e = errmsg($@);
+        eval { $self->store->mail_failed($a->{account_id}, $kind, $e) };
+        die "identity: could not mail $a->{email} through " . $self->mailer->where . " ($e); hand the link over yourself, it works once, for $life:\n  $link\n";
+    };
+    $self->say("identity: " . ($kind eq 'reset' ? 'a reset link' : 'an invitation') . " was mailed to $a->{email} (once, for $life)");
+    return 0;
+}
+
+sub cmd_invite ($self, @args) {
+    my $o = $self->getopts(\@args, 'name=s', 'role=s@', 'mail');
+    my $email = shift @args;
+    die "usage: hearth account invite <email> [--name <display name>] [--role <role>]... [--mail]\n" if !defined $email || @args;
+    die "usage: hearth account invite: '$email' is not an email address\n" unless _email_ok($email);
+    my @roles = @{ $o->{role} // [] };
+    my %known = map { $_->{role} => 1 } $self->store->known_roles;
+    die "usage: hearth account invite: unknown role '$_' (hearth account roles)\n" for grep { !$known{$_} } @roles;
+    die "identity: an account with the email $email already exists (hearth account reset-link $email)\n" if $self->store->find($email);
+    if ($self->dry_run) { $self->say("identity: would create $email without a password and " . ($o->{mail} ? 'mail' : 'print') . ' an invitation link'); return 0 }
+    my $id = $self->store->create(email => $email, display_name => $o->{name}, secret_hash => undef, roles => \@roles);
+    $self->say("identity: account $email created (#$id)" . (@roles ? ", roles: @roles" : '') . ', no password yet');
+    my $raw = $self->store->create_token($id, 'invite', $self->invite_days * 24);
+    return $self->_link_out({ account_id => $id, email => $email, display_name => $o->{name} }, 'invite', $raw, $o->{mail});
+}
+
+sub cmd_reset_link ($self, @args) {
+    my $o = $self->getopts(\@args, 'mail');
+    my $email = shift @args;
+    die "usage: hearth account reset-link <email> [--mail]\n" if !defined $email || @args;
+    my $a = $self->_find($email);
+    die "identity: $email is $a->{status}; only an active account can set a password\n" unless $a->{status} eq 'active';
+    if ($self->dry_run) { $self->say("identity: would make a reset link for $email and " . ($o->{mail} ? 'mail it' : 'print it')); return 0 }
+    my $kind = $self->store->password_hash($a->{account_id}) ? 'reset' : 'invite';
+    my $raw = $self->store->create_token($a->{account_id}, $kind, $kind eq 'reset' ? $self->reset_hours : $self->invite_days * 24);
+    return $self->_link_out($a, $kind, $raw, $o->{mail});
 }
 
 sub cmd_show ($self, @args) {
@@ -283,9 +347,10 @@ sub cmd_audit ($self, @args) {
 sub cmd_sessions ($self, $action = '', @args) {
     $self->getopts(\@args);
     die "usage: hearth account sessions purge\n" unless $action eq 'purge' && !@args;
-    if ($self->dry_run) { $self->say('identity: would delete expired sessions'); return 0 }
+    if ($self->dry_run) { $self->say('identity: would delete expired sessions and spent or expired one-time links'); return 0 }
     my $n = $self->store->purge_sessions;
-    $self->say("identity: $n expired session" . ($n == 1 ? '' : 's') . ' deleted');
+    my $t = $self->store->can('purge_tokens') ? $self->store->purge_tokens : 0;
+    $self->say("identity: $n expired session" . ($n == 1 ? '' : 's') . " and $t spent or expired link" . ($t == 1 ? '' : 's') . ' deleted');
     return 0;
 }
 

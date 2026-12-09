@@ -11,11 +11,13 @@ sudo hearth account list [--all]                         accounts (--all include
 sudo hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
 sudo hearth account show <email>                         details, roles, every table holding its rows
 sudo hearth account passwd <email>                       new password (stdin)
+sudo hearth account invite <email> [--name <n>] [--role <r>]... [--mail]   an account without a password + a one-time link (7 days) to set one
+sudo hearth account reset-link <email> [--mail]          a one-time link (2 hours) to set a new password; printed, or mailed with --mail
 sudo hearth account disable|enable <email>               disable ends its sessions
 sudo hearth account role <email> grant|revoke <role>
 sudo hearth account roles
 sudo hearth account deprovision <email> [--purge] [--dry-run]
-sudo hearth account sessions purge                       delete expired sessions
+sudo hearth account sessions purge                       delete expired sessions and spent or expired one-time links
 sudo hearth account alias add <address> <email> [--forward-to <outside>]   an extra address for an account
 sudo hearth account alias remove <address> | list [<email>]
 sudo hearth account alias disable|enable <address>          pause an alias (mail to it is refused) or resume it

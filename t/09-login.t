@@ -47,6 +47,12 @@ require Hearth::Login;
     sub add_alias ($self, $id, $address, $forward_to = undef) { die "duplicate key value\n" if $self->{aliases}{ lc $address }; $self->{aliases}{ lc $address } = { alias_id => ++$self->{next_alias}, address => $address, account_id => $id, forward_to => $forward_to, created_at => 'now' }; push @{ $self->{audit} }, "alias.added:$address"; return $self->{next_alias} }
     sub remove_alias ($self, $address) { return 0 unless delete $self->{aliases}{ lc $address }; push @{ $self->{audit} }, "alias.removed:$address"; 1 }
     sub set_alias_enabled ($self, $address, $on) { my $a = $self->{aliases}{ lc $address } or return 0; $a->{enabled} = $on ? 1 : 0; push @{ $self->{audit} }, ($on ? 'alias.enabled' : 'alias.disabled') . ":$address"; 1 }
+    sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $_->{used} = 1 for grep { $_->{account_id} == $id && $_->{kind} eq $kind } values %{ $self->{tokens} // {} }; $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; push @{ $self->{audit} }, "token.$kind:$id"; return $raw }
+    sub token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return undef; return undef if $t->{used}; my $a = $self->{accounts}{ $t->{account_id} }; return { %$t, token_hash => 'h', expires_at => 'later', email => $a->{email}, display_name => $a->{display_name}, status => $a->{status} } }
+    sub spend_token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return 0; return 0 if $t->{used}; $t->{used} = 1; 1 }
+    sub reset_requested ($self, $email, $client) { push @{ $self->{audit} }, "reset.requested:$email"; push @{ $self->{resets} }, $client // ''; 1 }
+    sub recent_token_requests ($self, $client, $minutes = 15) { return scalar grep { $_ eq ($client // '') } @{ $self->{resets} // [] } }
+    sub mail_failed ($self, $id, $what, $error) { push @{ $self->{audit} }, "mail.failed:$what"; 1 }
 }
 
 my $store = FakeStore->new;
@@ -277,6 +283,82 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $app->hearth({ base_domain => 'home.test', database => {} });
     my $s2 = $app->store;
     isnt $s2, $s1, 'a dead handle: a new store'; is $made, 1, 'reconnected once'; is $app->store, $s2, 'and kept while it pings';
+}
+
+# ---- forgotten passwords and invitations: one-time links, mailed through a fake transport
+{
+    require Hearth::Mailer;
+    my @mails; my $refuse = 0;
+    my $tf = Test::Mojo->new('Hearth::Login::App'); $tf->app->hearth($t->app->hearth); $tf->app->store($store); $tf->ua->max_redirects(0);
+    $tf->app->mailer(Hearth::Mailer->new(from => 'noreply@home.test', transport => sub ($from, $to, $msg) { die "connection refused\n" if $refuse; push @mails, { from => $from, to => $to, msg => $msg }; 1 }));
+    $tf->get_ok('/login')->status_is(200)->element_exists('a[href=/forgot]', 'the sign-in form links to /forgot');
+    $tf->get_ok('/forgot')->status_is(200)->text_like('h1' => qr/Forgot your password/)->element_exists('input[name=email]');
+    my $before = scalar keys %{ $store->{tokens} // {} };
+    $tf->post_ok('/forgot' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'Ann@home.test' })->status_is(200)->text_like('.notice' => qr/If ann\@home\.test has an account here, a message with a link is on its way\. The link works for 2 hours\./);
+    is scalar(keys %{ $store->{tokens} }), $before + 1, 'a token made'; is scalar @mails, 1, 'one mail sent';
+    is $mails[0]{to}, 'ann@home.test', 'to the account'; is $mails[0]{from}, 'noreply@home.test', 'from noreply';
+    like $mails[0]{msg}, qr/^Subject: Reset your password at home\.test\r$/m, 'subject'; my ($link) = $mails[0]{msg} =~ m{(https://login\.home\.test/reset/tokreset\d+x+)}; ok $link, 'an https link to this host in the body' or diag $mails[0]{msg};
+    like $mails[0]{msg}, qr/works once, for 2 hours/, 'says how long';
+    is $store->{audit}[-1], 'token.reset:1', 'audited';
+    $tf->post_ok('/forgot' => form => { email => 'nobody@home.test' })->status_is(200)->text_like('.notice' => qr/If nobody\@home\.test has an account here/, 'an unknown address gets the same answer');
+    is scalar @mails, 1, 'and no mail'; is scalar(keys %{ $store->{tokens} }), $before + 1, 'and no token';
+    $tf->post_ok('/forgot' => form => { email => 'off@home.test' })->status_is(200); is scalar @mails, 1, 'a disabled account gets no mail either';
+    $tf->post_ok('/forgot' => form => { email => 'garbage' })->status_is(200)->text_like('.notice' => qr/on its way/, 'garbage: same answer');
+    $tf->post_ok('/forgot' => form => { email => 'fifth@home.test' })->status_is(200, 'the fifth ask still answers');
+    $tf->post_ok('/forgot' => form => { email => 'ann@home.test' })->status_is(429)->text_like('.error' => qr/Too many requests from here/, 'the sixth ask in 15 minutes from one client is refused')->header_is('Retry-After' => 900);
+    is scalar @mails, 1, 'and sends nothing';
+    # the reset page
+    my ($raw) = $link =~ m{/reset/(\S+)$};
+    $tf->get_ok("/reset/$raw")->status_is(200)->text_like('h1' => qr/Set a new password/)->text_like('p' => qr/For ann\@home\.test\. Every signed-in session ends/)->element_exists('input[name=password]')->element_exists('input[name=password2]');
+    $tf->get_ok('/reset/nonsense')->status_is(404)->text_like('h1' => qr/This link has expired/, 'a bad token: expired page');
+    $tf->get_ok('/reset/' . ('a' x 40))->status_is(404, 'an unknown token: expired page');
+    $tf->post_ok("/reset/$raw" => form => { password => 'short', password2 => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
+    $tf->post_ok("/reset/$raw" => form => { password => 'a new password', password2 => 'another one' })->status_is(400)->text_like('.error' => qr/two copies differ/);
+    ok Hearth::Identity::Password::verify('open sesame', $store->{accounts}{1}{hash}), 'password unchanged so far';
+    $store->{sessions}{keepme} = { session_id => 'keepme', account_id => 1, expires_at => '2027-01-01 00:00:00+00' };
+    $tf->post_ok("/reset/$raw" => form => { password => 'brand new one', password2 => 'brand new one' })->status_is(302)->header_is(Location => '/login');
+    ok Hearth::Identity::Password::verify('brand new one', $store->{accounts}{1}{hash}), 'password set'; ok $store->{tokens}{$raw}{used}, 'token spent';
+    ok !exists $store->{sessions}{keepme}, 'every session of the account ended';
+    $tf->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Password changed; every session was signed out\. Sign in with the new one\./, 'the sign-in form says so');
+    $tf->get_ok("/reset/$raw")->status_is(404, 'a spent link is gone');
+    $tf->post_ok("/reset/$raw" => form => { password => 'brand new one', password2 => 'brand new one' })->status_is(404, 'and cannot be spent twice');
+    $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
+    # a mail that cannot go out: the same answer, the failure audited
+    $store->{resets} = []; $refuse = 1;
+    $tf->post_ok('/forgot' => form => { email => 'ann@home.test' })->status_is(200)->text_like('.notice' => qr/on its way/, 'the answer does not tell');
+    is $store->{audit}[-1], 'mail.failed:reset', 'but the failure is audited'; $refuse = 0;
+    # the admin: a reset link shown or mailed; an invitation makes an account without a password
+    $tf->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
+    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'off@home.test', how => 'show' })->status_is(200)->text_like('.notice' => qr{Reset link for off\@home\.test, once, for 2 hours -- hand it over yourself: https://login\.home\.test/reset/tokreset\d+x+}, 'a link shown to hand over');
+    @mails = ();
+    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'off@home.test', how => 'mail' })->status_is(302)->header_is(Location => '/admin');
+    is scalar @mails, 1, 'mailed'; is $mails[0]{to}, 'off@home.test', 'to them';
+    $tf->get_ok('/admin')->status_is(200)->text_like('.notice' => qr/A reset link was mailed to off\@home\.test; it works once, for 2 hours\./);
+    my ($rawoff) = $mails[0]{msg} =~ m{/reset/(tokreset\d+x+)};
+    $tf->post_ok("/reset/$rawoff" => form => { password => 'something long', password2 => 'something long' })->status_is(410, 'a disabled account cannot set a password through its link');
+    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'zed@home.test', how => 'show' })->status_is(400)->text_like('.error' => qr/No such account/);
+    @mails = ();
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'New@home.test', name => 'Newcomer', admin => 1 })->status_is(302)->header_is(Location => '/admin');
+    my $new = $store->find('new@home.test'); ok $new, 'account made'; ok !defined $new->{hash}, 'without a password'; is $new->{roles}, 'admin,user', 'with the admin role';
+    is scalar @mails, 1, 'invitation mailed'; is $mails[0]{to}, 'new@home.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject'; like $mails[0]{msg}, qr/Hello Newcomer,/, 'by name'; like $mails[0]{msg}, qr/works once, for 7 days/, 'seven days';
+    my ($rawnew) = $mails[0]{msg} =~ m{/reset/(tokinvite\d+x+)}; ok $rawnew, 'an invite token';
+    is $store->{tokens}{$rawnew}{hours}, 168, 'for 7 days';
+    $tf->get_ok('/admin')->status_is(200)->text_like('.notice' => qr/new\@home\.test added with the admin role; an invitation was mailed, it works once, for 7 days\./);
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'new@home.test' })->status_is(400)->text_like('.error' => qr/exists already/);
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'nope' })->status_is(400)->text_like('.error' => qr/is not an email address/);
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'shown@home.test', how => 'show' })->status_is(200)->text_like('.notice' => qr{shown\@home\.test added\. Invitation link, once, for 7 days -- hand it over yourself: https://login\.home\.test/reset/tokinvite\d+x+});
+    $refuse = 1;
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'nomail@home.test' })->status_is(400)->text_like('.error' => qr{nomail\@home\.test added, but the invitation could not be mailed \(connection refused\)\. Hand the link over yourself; it works once, for 7 days: https://login\.home\.test/reset/tokinvite});
+    $refuse = 0;
+    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'shown@home.test', how => 'show' })->status_is(200)->text_like('.notice' => qr/Invitation link for shown\@home\.test, once, for 7 days/, 'an account without a password gets an invitation link, not a reset');
+    # the newcomer sets the password through the link and can sign in
+    my $tn = Test::Mojo->new('Hearth::Login::App'); $tn->app->hearth($t->app->hearth); $tn->app->store($store); $tn->ua->max_redirects(0);
+    $tn->get_ok("/reset/$rawnew")->status_is(200)->text_like('h1' => qr/Welcome, Newcomer/)->text_like('p' => qr/Set the password for new\@home\.test\./);
+    $tn->post_ok("/reset/$rawnew" => form => { password => 'welcome aboard!', password2 => 'welcome aboard!' })->status_is(302)->header_is(Location => '/login');
+    $tn->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Your password is set\. Sign in with it\./);
+    $tn->post_ok('/login' => form => { email => 'new@home.test', password => 'welcome aboard!' })->status_is(302, 'the newcomer signs in');
+    $tf->get_ok('/admin')->status_is(200)->element_exists('form[action=/admin/accounts/invite] input[name=email]', 'the invite form')->element_exists('form[action=/admin/accounts/link] input[value=mail]', 'the mail-a-link button');
 }
 
 done_testing;

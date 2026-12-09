@@ -232,6 +232,8 @@ input, never from the command line.
   hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
   hearth account show <email>
   hearth account passwd <email>
+  hearth account invite <email> [--name <n>] [--role <r>]... [--mail]
+  hearth account reset-link <email> [--mail]
   hearth account disable|enable <email>
   hearth account role <email> grant|revoke <role>
   hearth account roles
@@ -239,9 +241,13 @@ input, never from the command line.
   hearth account sessions purge
   hearth account check-schema
 
-Deprovisioning is a cascading delete by schema rule: every table that belongs
-to an account references identity.accounts ON DELETE CASCADE (an audit log may
-SET NULL). B<check-schema> verifies that live. Full reference:
+B<invite> makes an account without a password and prints (or, with
+B<--mail>, mails) a one-time link to set one, good for 7 days; B<reset-link>
+does the same for an existing account, good for 2 hours -- the links the login
+service's "Forgot your password?" page mails. Deprovisioning is a cascading
+delete by schema rule: every table that belongs to an account references
+identity.accounts ON DELETE CASCADE (an audit log may SET NULL).
+B<check-schema> verifies that live. Full reference:
 F</usr/share/doc/hearthd/identity.md>.
 
 =head2 web
@@ -271,7 +277,10 @@ reports the version. Needs identity and web.
   hearth login status
   hearth login url
 
-Full reference: F</usr/share/doc/hearthd/login.md>.
+"Forgot your password?" mails a one-time link (2 hours) to set a new one;
+invitations (7 days) make an account without a password. Mails go over SMTP
+to the suite's Postfix (C<features.login.smtp>). Full reference:
+F</usr/share/doc/hearthd/login.md>.
 
 =head2 dns
 

@@ -1,3 +1,36 @@
+hearthd (0.35.0) unstable; urgency=medium
+
+  [login]
+  * Forgotten passwords: the sign-in form links to /forgot, which mails a
+    one-time link (2 hours) to set a new password when the address is an
+    active account -- the answer is the same either way, and a client gets
+    five asks per 15 minutes. /reset/<token> sets the password, spends the
+    link and ends every session of the account. Only the SHA-256 of a token
+    is stored (identity.tokens, migration 006); spent and expired ones go
+    with `hearth account sessions purge`.
+  * Invitations: an account without a password and the same link with a
+    longer life (7 days), from the admin page ("Invite someone", mailed or
+    shown to hand over) or `hearth account invite <email> [--mail]`. The
+    admin page also mails or shows a reset link for any account; `hearth
+    account reset-link <email> [--mail]` does the same from the shell.
+  * Mail goes out over SMTP (Hearth::Mailer) to the suite's own Postfix:
+    127.0.0.1:25 where the mail feature runs, else the mail host's 25
+    (features.login.smtp, mail_from override). Not sendmail(1): the daemon
+    runs with NoNewPrivileges, where Postfix's setgid sendmail cannot queue.
+    A mail that cannot go out is audited (mail.failed); the admin page shows
+    the link instead.
+  * `hearth login url` and status say https once the web feature serves TLS.
+
+  [identity]
+  * Migration 006 (identity.tokens, cascading from accounts); the store's
+    create_token/token/spend_token/purge_tokens; audit events token.reset,
+    token.invite, reset.requested, mail.failed.
+
+  [docs]
+  * docs/login.md, docs/identity.md, hearth(8), README.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 08 Dec 2026 20:48:14 -0600
+
 hearthd (0.34.0) unstable; urgency=medium
 
   [join]

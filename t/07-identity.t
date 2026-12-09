@@ -10,6 +10,7 @@ use Hearth::Features;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Identity;
 use Hearth::Identity::Password;
+use Hearth::Mailer;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
@@ -77,6 +78,10 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub grant ($self, $id, $r) { push @{ $self->{accounts}{$id}{roles} }, $r; $self->_rec('grant', $id, $r); 1 }
     sub revoke ($self, $id, $r) { $self->{accounts}{$id}{roles} = [ grep { $_ ne $r } @{ $self->{accounts}{$id}{roles} } ]; $self->_rec('revoke', $id, $r); 1 }
     sub purge_sessions ($self) { $self->_rec('purge_sessions'); return $self->{sessions_purged} }
+    sub purge_tokens ($self) { $self->_rec('purge_tokens'); return 2 }
+    sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
+    sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; $self->_rec('create_token', $id, $kind, $hours); return $raw }
+    sub mail_failed ($self, $id, $what, $error) { $self->_rec('mail_failed', $id, $what); 1 }
     sub owned_rows ($self, $id) { return [ map { { %$_, rows => ($id ? 2 : 0) } } @{ $self->{walk} } ] }
     sub schema_offenders ($self) { return $self->{offenders} }
     sub purge ($self, $id) { delete $self->{accounts}{$id}; $self->_rec('purge', $id); 1 }
@@ -95,7 +100,7 @@ my $store = FakeStore->new;
 {
     no warnings 'redefine';
     my $orig = \&Hearth::CLI::module;
-    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); $m->{store} = $store if $m->isa('Hearth::Identity'); $m };
+    *Hearth::CLI::module = sub ($self, $name) { my $m = $orig->($self, $name); if ($m->isa('Hearth::Identity')) { $m->{store} = $store; $m->{mailer} = $main::mailer; $m->{link_base} = 'https://login.example.test' } $m };
 }
 sub run (@argv) {
     my ($out, $err) = ('', '');
@@ -208,7 +213,7 @@ like $out, qr/account\.created\s+bob/, 'one account'; unlike $out, qr/login/, 'o
 ($rc, $out, $err) = run('account', 'audit', 'nobody'); is $rc, 2, 'a non-address is a usage error';
 ($rc, $out, $err) = run('--json', 'account', 'audit', '--last', '2'); like $out, qr/"event" : "login\.failed"/, 'json';
 ($rc, $out, $err) = run('account', 'sessions', 'purge');
-like $out, qr/3 expired sessions deleted/, 'sessions purge';
+like $out, qr/3 expired sessions and 2 spent or expired links deleted/, 'sessions purge: sessions and one-time links';
 ($rc, $out, $err) = run('account', 'roles');
 like $out, qr/^admin\s+may administer/m, 'roles listed';
 
@@ -227,6 +232,40 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     my ($dd) = Hearth::Identity->new(name => 'identity', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => {})->data;
     ok $dd->{db}, 'a database entry'; like $dd->{what}, qr/schema identity/, 'named';
     is_deeply [ Hearth::Identity->new(name => 'identity', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => {})->forget_data ], [], 'nothing to remove locally';
+}
+
+# ---- invitations and reset links through the CLI (the link is printed, or mailed through a fake mailer)
+our @mails;
+our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => sub ($from, $to, $msg) { push @mails, { from => $from, to => $to, msg => $msg }; die "boom: refused\n" if $to =~ /^fail/; 1 });
+{
+    ($rc, $out, $err) = run('account', 'invite', 'cat@example.test', '--name', 'Cat', '--role', 'user');
+    is $rc, 0, 'invite ok' or diag $err;
+    like $out, qr/^identity: account cat\@example\.test created \(#\d+\), roles: user, no password yet\nidentity: invitation for cat\@example\.test, once, for 7 days:\n  https:\/\/login\.example\.test\/reset\/tokinvite\d+x+\n$/, 'created without a password, link printed' or diag $out;
+    my ($cat) = grep { $_->{email} eq 'cat@example.test' } values %{ $store->{accounts} };
+    ok $cat && !defined $cat->{hash}, 'no credential yet';
+    my ($tok) = grep { $_->[0] eq 'create_token' } reverse @{ $store->{calls} }; is_deeply $tok, [ 'create_token', $cat->{account_id}, 'invite', 168 ], 'an invite token for 7 days';
+    ($rc, $out, $err) = run('account', 'invite', 'cat@example.test'); is $rc, 1, 'twice: refused'; like $err, qr/already exists \(hearth account reset-link cat\@example\.test\)/, 'points at reset-link';
+    ($rc, $out, $err) = run('account', 'invite', 'dog@example.test', '--mail');
+    is $rc, 0, 'invite --mail ok' or diag $err; like $out, qr/an invitation was mailed to dog\@example\.test \(once, for 7 days\)/, 'says mailed';
+    is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'dog@example.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject (base_domain)'; like $mails[0]{msg}, qr{https://login\.example\.test/reset/tokinvite\d+x+}, 'the link in the body';
+    like $mails[0]{msg}, qr/^From: noreply\@example\.test\r$/m, 'from noreply'; like $mails[0]{msg}, qr/^Auto-Submitted: auto-generated\r$/m, 'auto-submitted';
+    ($rc, $out, $err) = run('account', 'invite', 'fail@example.test', '--mail');
+    is $rc, 1, 'a mail that fails: exit 1'; like $err, qr/could not mail fail\@example\.test through 127\.0\.0\.1:25 \(boom: refused\); hand the link over yourself, it works once, for 7 days:\n  https:\/\/login\.example\.test\/reset\//, 'the link is still given';
+    ok((grep { $_->[0] eq 'mail_failed' } @{ $store->{calls} }), 'the failure is audited');
+    ($rc, $out, $err) = run('account', 'invite', 'nope'); is $rc, 2, 'bad email: usage';
+    ($rc, $out, $err) = run('--dry-run', 'account', 'invite', 'eel@example.test'); like $out, qr/would create eel\@example\.test without a password and print an invitation link/, 'dry run';
+    # reset-link
+    ($rc, $out, $err) = run('account', 'reset-link', 'ann@example.test');
+    is $rc, 0, 'reset-link ok' or diag $err; like $out, qr/^identity: reset link for ann\@example\.test, once, for 2 hours:\n  https:\/\/login\.example\.test\/reset\/tokreset\d+x+\n$/, 'a reset link for an account with a password';
+    ($tok) = grep { $_->[0] eq 'create_token' } reverse @{ $store->{calls} }; is $tok->[3], 2, 'two hours';
+    ($rc, $out, $err) = run('account', 'reset-link', 'cat@example.test');
+    like $out, qr/^identity: invitation for cat\@example\.test, once, for 7 days:/, 'for an account without a password it is an invitation again';
+    @mails = (); ($rc, $out, $err) = run('account', 'reset-link', 'ann@example.test', '--mail');
+    is $rc, 0, 'reset-link --mail'; like $out, qr/a reset link was mailed to ann\@example\.test \(once, for 2 hours\)/, 'says mailed'; like $mails[0]{msg}, qr/^Subject: Reset your password at home\.test\r$/m, 'reset subject';
+    run('account', 'disable', 'cat@example.test');
+    ($rc, $out, $err) = run('account', 'reset-link', 'cat@example.test'); is $rc, 1, 'disabled: refused'; like $err, qr/cat\@example\.test is disabled; only an active account/, 'says why';
+    ($rc, $out, $err) = run('account', 'reset-link', 'zed@example.test'); is $rc, 1, 'unknown account';
+    ($rc, $out, $err) = run('account', 'reset-link'); is $rc, 2, 'needs an email';
 }
 
 done_testing;

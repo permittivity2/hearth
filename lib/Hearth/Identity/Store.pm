@@ -1,5 +1,6 @@
 package Hearth::Identity::Store;
 use v5.36;
+use Digest::SHA qw(sha256_hex);
 use JSON::PP ();
 
 # The SQL behind `hearth account`. One object per database handle; every method
@@ -172,6 +173,49 @@ sub audit_rows ($self, %o) {
 
 sub purge_sessions ($self) {
     return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
+}
+
+# ---- one-time links: a password reset asked for on the sign-in page, an invitation to a new account ----
+# Only the token's SHA-256 is stored; the token travels in the mail (or is handed over) and is
+# spent on first use. One live link of a kind per account: a new one ends the earlier ones.
+sub create_token ($self, $id, $kind, $hours) {
+    my $raw = _random(48);
+    $self->{dbh}->do('UPDATE identity.tokens SET used_at = now() WHERE account_id = ? AND kind = ? AND used_at IS NULL', undef, $id, $kind);
+    $self->{dbh}->do('INSERT INTO identity.tokens (token_hash, account_id, kind, expires_at) VALUES (?, ?, ?, now() + make_interval(hours => ?))', undef, sha256_hex($raw), $id, $kind, $hours + 0);
+    $self->_audit($id, "token.$kind", { hours => $hours + 0 });
+    return $raw;
+}
+# the live token with its account, or undef (unknown, spent, expired)
+sub token ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw));
+SELECT t.token_hash, t.account_id, t.kind, t.expires_at, a.email, a.display_name, a.status
+  FROM identity.tokens t JOIN identity.accounts a USING (account_id)
+ WHERE t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > now()
+SQL
+}
+sub spend_token ($self, $raw) {
+    my $n = $self->{dbh}->do('UPDATE identity.tokens SET used_at = now() WHERE token_hash = ? AND used_at IS NULL', undef, sha256_hex($raw // ''));
+    return ($n && $n ne '0E0') ? 1 : 0;
+}
+sub purge_tokens ($self) {
+    my $n = $self->{dbh}->do("DELETE FROM identity.tokens WHERE expires_at < now() - interval '7 days' OR used_at < now() - interval '7 days'");
+    return $n eq '0E0' ? 0 : $n + 0;
+}
+sub reset_requested ($self, $email, $client) { $self->_audit(undef, 'reset.requested', { email => lc $email, client => $client }); 1 }
+# reset links asked for from this client lately (the throttle on /forgot)
+sub recent_token_requests ($self, $client, $minutes = 15) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'reset.requested' AND at > now() - make_interval(mins => ?) AND details->>'client' = ?", undef, $minutes, $client // '');
+    return $n + 0;
+}
+sub mail_failed ($self, $id, $what, $error) { $self->_audit($id, 'mail.failed', { what => $what, error => "$error" =~ s/\s+$//r }); 1 }
+
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
 }
 
 # The deprovision walk: every table with a foreign key to identity.accounts,

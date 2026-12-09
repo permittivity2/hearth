@@ -5,6 +5,7 @@ use Hearth::Config;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
+use Hearth::Mailer;
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -24,6 +25,15 @@ use Hearth::Identity::Password;
 #   POST /account/sessions/clear    sign out everywhere else
 # These POSTs must come from a page of ours: the Origin (or Referer) header has to be
 # under base_domain, on top of the SameSite=Lax cookie.
+#
+# Forgotten passwords and invitations, by one-time link (identity.tokens):
+#   GET  /forgot            ask for a reset link by email
+#   POST /forgot            a link is mailed when the address is an active account (the answer is the
+#                           same either way; 5 asks per client in 15 minutes)
+#   GET  /reset/<token>     set a new password (a reset link, 2 hours; an invitation, 7 days)
+#   POST /reset/<token>     password + password2 -> set, link spent, every session ended, back to /login
+#   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
+#   POST /admin/accounts/invite  a new account without a password, and its invitation link
 
 has hearth       => sub ($self) { Hearth::Config->new->load };
 has base_domain  => sub ($self) { $self->hearth->{base_domain} };
@@ -44,6 +54,9 @@ has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 # the throttle: this many failed sign-ins for an address or from a client in 15 minutes, and sign-in is refused for a while
 has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_failures} : undef) // 10 };
 has cookie_name  => 'hearth_session';
+has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
+has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
+has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 # the domains an alias may live in: base_domain and the mail feature's extra domains
 has alias_domains => sub ($self) {
     my $m = $self->hearth->{features}{mail};
@@ -71,6 +84,10 @@ sub startup ($self) {
     $r->post('/login')->to('main#login');
     $r->any([qw(GET POST)] => '/logout')->to('main#logout');
     $r->get('/whoami')->to('main#whoami');
+    $r->get('/forgot')->to('main#forgot_form');
+    $r->post('/forgot')->to('main#forgot');
+    $r->get('/reset/:token')->to('main#reset_form');
+    $r->post('/reset/:token')->to('main#reset');
     # the account page and its actions: signed in, and the POSTs from a page of ours
     my $me = $r->under('/account')->to('main#signed_in');
     $me->get('/')->to('main#account');
@@ -88,6 +105,8 @@ sub startup ($self) {
     $aact->post('/accounts/status')->to('main#admin_status');
     $aact->post('/accounts/password')->to('main#admin_password');
     $aact->post('/accounts/role')->to('main#admin_role');
+    $aact->post('/accounts/link')->to('main#admin_link');
+    $aact->post('/accounts/invite')->to('main#admin_invite');
 }
 
 sub _random ($n) {
@@ -304,8 +323,130 @@ sub admin_role ($c) {
 }
 
 sub form ($c) {
-    $c->stash(error => undef, email => '', next => $c->param('next') // '');
+    $c->stash(error => undef, email => '', next => $c->param('next') // '', notice => $c->flash('notice'));
     $c->render('form');
+}
+
+# ---- forgotten passwords and invitations ----------------------------------------------------------
+
+# where our links start: the address this request came to (nginx hands the scheme over)
+sub link_base ($c) {
+    my $u = $c->req->url->to_abs;
+    my $scheme = $c->req->headers->header('X-Forwarded-Proto') // $u->scheme // 'http';
+    my $host = $u->host // ('login.' . $c->app->base_domain);
+    my $port = $u->port;
+    return "$scheme://$host" . (($port && $port != 80 && $port != 443) ? ":$port" : '');
+}
+
+sub reset_mail ($c, $a, $link) {
+    my $bd = $c->app->base_domain;
+    return (subject => "Reset your password at $bd",
+            body => "Hello,\n\nSomeone -- hopefully you -- asked to reset the password of $a->{email} at $bd.\nSet a new one here; the link works once, for " . $c->app->reset_hours . " hours:\n\n  $link\n\nIf that was not you, nothing happens: your password stays as it is.\n");
+}
+sub invite_mail ($c, $a, $link) {
+    my $bd = $c->app->base_domain;
+    return (subject => "Your account at $bd",
+            body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for " . $c->app->invite_days . " days:\n\n  $link\n\nThen sign in at " . $c->link_base . "/login\n");
+}
+
+sub forgot_form ($c) {
+    $c->stash(error => undef, notice => undef, email => '');
+    $c->render('forgot');
+}
+
+# the answer is the same whether or not the address has an account; the mail goes only when it does
+sub forgot ($c) {
+    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
+    my $store = $c->app->store;
+    my $client = $c->tx->remote_address;
+    my $asked = eval { $store->recent_token_requests($client, 15) } // 0;
+    if ($asked >= 5) {
+        $c->res->headers->header('Retry-After' => 900);
+        $c->stash(error => 'Too many requests from here. Wait 15 minutes and try again.', notice => undef, email => $email);
+        return $c->render('forgot', status => 429);
+    }
+    $store->reset_requested($email, $client);
+    my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
+    if ($a && $a->{status} eq 'active') {
+        my $raw  = $store->create_token($a->{account_id}, 'reset', $c->app->reset_hours);
+        my $link = $c->link_base . "/reset/$raw";
+        eval { $c->app->mailer->send(to => $a->{email}, $c->reset_mail($a, $link)); 1 } or do {
+            my $e = $@; $c->app->log->error("reset mail to $a->{email} failed: $e");
+            eval { $store->mail_failed($a->{account_id}, 'reset', $e) };
+        };
+    }
+    $c->stash(notice => "If $email has an account here, a message with a link is on its way. The link works for " . $c->app->reset_hours . ' hours.', error => undef, email => '');
+    return $c->render('forgot');
+}
+
+sub _token ($c) {
+    my $raw = $c->param('token') // '';
+    return undef unless $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    return eval { $c->app->store->token($raw) };
+}
+
+sub reset_form ($c) {
+    my $t = $c->_token or return $c->render('expired', status => 404);
+    $c->stash(t => $t, error => undef);
+    return $c->render('reset');
+}
+
+sub reset ($c) {
+    my $t = $c->_token or return $c->render('expired', status => 404);
+    my $store = $c->app->store;
+    my ($new, $again) = map { $c->param($_) // '' } qw(password password2);
+    $c->stash(t => $t);
+    return $c->render('reset', error => 'The password must be at least 10 characters.', status => 400) if length($new) < 10;
+    return $c->render('reset', error => 'The two copies differ.', status => 400) if $new ne $again;
+    return $c->render('expired', status => 410) unless $t->{status} eq 'active';
+    $store->set_password($t->{account_id}, Hearth::Identity::Password::hash($new));
+    $store->spend_token($c->param('token'));
+    $store->delete_other_sessions($t->{account_id}, '');
+    $c->flash(notice => $t->{kind} eq 'invite' ? 'Your password is set. Sign in with it.' : 'Password changed; every session was signed out. Sign in with the new one.');
+    return $c->redirect_to('/login');
+}
+
+# a one-time link for an account (a reset, or an invitation when it has no password yet):
+# mailed to the address, or shown for the admin to hand over any other way
+sub admin_link ($c) {
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $how  = ($c->param('how') // 'show') eq 'mail' ? 'mail' : 'show';
+    my $kind = $store->password_hash($a->{account_id}) ? 'reset' : 'invite';
+    my $raw  = $store->create_token($a->{account_id}, $kind, $kind eq 'reset' ? $c->app->reset_hours : $c->app->invite_days * 24);
+    my $link = $c->link_base . "/reset/$raw";
+    my $life = $kind eq 'reset' ? $c->app->reset_hours . ' hours' : $c->app->invite_days . ' days';
+    if ($how eq 'mail') {
+        eval { $c->app->mailer->send(to => $a->{email}, ($kind eq 'reset' ? $c->reset_mail($a, $link) : $c->invite_mail($a, $link))); 1 }
+            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($a->{account_id}, $kind, $e) }; return $c->admin(error => "Could not mail $a->{email} ($e). Hand the link over yourself; it works once, for $life: $link") };
+        $c->flash(notice => ($kind eq 'reset' ? 'A reset link' : 'An invitation') . " was mailed to $a->{email}; it works once, for $life.");
+        return $c->redirect_to('/admin');
+    }
+    return $c->admin(notice => ($kind eq 'reset' ? 'Reset link' : 'Invitation link') . " for $a->{email}, once, for $life -- hand it over yourself: $link");
+}
+
+# a new account without a password, and its invitation link (mailed, or shown)
+sub admin_invite ($c) {
+    my $store = $c->app->store;
+    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
+    my $name  = $c->param('name') // ''; $name =~ s/^\s+|\s+$//g;
+    my $admin = $c->param('admin') ? 1 : 0;
+    my $how   = ($c->param('how') // 'mail') eq 'show' ? 'show' : 'mail';
+    return $c->admin(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return $c->admin(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    return $c->admin(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
+    my $a = { account_id => $id, email => $email, display_name => (length $name ? $name : undef) };
+    my $raw  = $store->create_token($id, 'invite', $c->app->invite_days * 24);
+    my $link = $c->link_base . "/reset/$raw";
+    my $life = $c->app->invite_days . ' days';
+    if ($how eq 'mail') {
+        eval { $c->app->mailer->send(to => $email, $c->invite_mail($a, $link)); 1 }
+            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($id, 'invite', $e) }; return $c->admin(error => "$email added, but the invitation could not be mailed ($e). Hand the link over yourself; it works once, for $life: $link") };
+        $c->flash(notice => "$email added" . ($admin ? ' with the admin role' : '') . "; an invitation was mailed, it works once, for $life.");
+        return $c->redirect_to('/admin');
+    }
+    return $c->admin(notice => "$email added" . ($admin ? ' with the admin role' : '') . ". Invitation link, once, for $life -- hand it over yourself: $link");
 }
 
 sub login ($c) {
@@ -410,6 +551,9 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
 % if ($error) {
 <p class="error"><%= $error %></p>
 % }
+% if (stash('notice')) {
+<p class="notice"><%= stash('notice') %></p>
+% }
 <form method="post" action="/login">
   <input type="hidden" name="next" value="<%= $next %>">
   <label for="email">Email</label>
@@ -418,6 +562,47 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
+<p><small><a href="/forgot">Forgot your password?</a></small></p>
+
+@@ forgot.html.ep
+% layout 'hearth', title => 'Forgot your password';
+<h1>Forgot your password?</h1>
+% if ($error) {
+<p class="error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="notice"><%= $notice %></p>
+<p><small><a href="/login">Back to sign in</a></small></p>
+% } else {
+<p>Give the address of your account and a link to set a new password is mailed to it.</p>
+<form method="post" action="/forgot">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="username" required autofocus value="<%= $email %>">
+  <button type="submit">Send me a link</button>
+</form>
+<p><small><a href="/login">Back to sign in</a></small></p>
+% }
+
+@@ reset.html.ep
+% layout 'hearth', title => ($t->{kind} eq 'invite' ? 'Set your password' : 'New password');
+<h1><%= $t->{kind} eq 'invite' ? 'Welcome' . (defined $t->{display_name} && length $t->{display_name} ? ", $t->{display_name}" : '') : 'Set a new password' %></h1>
+<p><%= $t->{kind} eq 'invite' ? "Set the password for $t->{email}." : "For $t->{email}. Every signed-in session ends when it is set." %></p>
+% if ($error) {
+<p class="error"><%= $error %></p>
+% }
+<form method="post" action="/reset/<%= param('token') %>">
+  <label for="password">Password <small>(10 characters or more)</small></label>
+  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="10" autofocus>
+  <label for="password2">Password, again</label>
+  <input id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10">
+  <button type="submit">Set password</button>
+</form>
+
+@@ expired.html.ep
+% layout 'hearth', title => 'Link expired';
+<h1>This link has expired</h1>
+<p>It was used already, is too old, or never existed. <a href="/forgot">Ask for a new one</a>, or ask an administrator.</p>
+<p><small><a href="/login">Back to sign in</a></small></p>
 
 @@ account.html.ep
 % layout 'hearth', title => 'Your account';
@@ -501,6 +686,8 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
         <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="<%= $has_admin ? 'revoke' : 'grant' %>"><button type="submit" class="small"><%= $has_admin ? 'revoke admin' : 'make admin' %></button></form>
 %   }
         <form method="post" action="/admin/accounts/password" class="inline"><input type="hidden" name="email" value="<%= $a->{email} %>"><input name="password" type="password" placeholder="new password" minlength="10" required autocomplete="new-password"><button type="submit" class="small">set</button></form>
+        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="mail"><button type="submit" class="small">mail a reset link</button></form>
+        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="show"><button type="submit" class="small">show a reset link</button></form>
 % }
       </td></tr>
 % }
@@ -516,5 +703,17 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
   <input id="password" name="password" type="password" minlength="10" required autocomplete="new-password">
   <label><input type="checkbox" name="admin" value="1" class="check"> admin role</label>
   <button type="submit">Add account</button>
+</form>
+<h2>Invite someone</h2>
+<p><small>An account without a password; they set one through a link that works once, for <%= app->invite_days %> days.</small></p>
+<form method="post" action="/admin/accounts/invite">
+  <label for="iemail">Email</label>
+  <input id="iemail" name="email" type="email" required>
+  <label for="iname">Name <small>(optional)</small></label>
+  <input id="iname" name="name" type="text">
+  <label><input type="checkbox" name="admin" value="1" class="check"> admin role</label>
+  <label><input type="radio" name="how" value="mail" class="check" checked> mail the invitation to them</label>
+  <label><input type="radio" name="how" value="show" class="check"> show me the link to hand over</label>
+  <button type="submit">Invite</button>
 </form>
 <p><small>Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</small></p>

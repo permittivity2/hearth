@@ -18,6 +18,9 @@ use Hearth::Util qw(run_cmd errmsg);
 #       enabled: true
 #       listen: http://127.0.0.1:8081   # where the daemon listens (loopback; nginx proxies to it)
 #       session_days: 30
+#       smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: the mail feature
+#                                       #  here, else mail.<base_domain>:25); mail_from: noreply@<base_domain>
+#       reset_hours: 2                  # a reset link's life; invite_days: 7
 
 sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http} }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
@@ -31,6 +34,13 @@ sub verbs ($self) {
 }
 
 sub listen ($self) { return $self->fcfg->{listen} // 'http://127.0.0.1:8081' }
+# where people sign in: https once the web feature serves TLS
+sub url ($self) {
+    my $cli = $self->cli;
+    my $web = $cli && eval { $cli->config->is_enabled('web') && $cli->features->exists('web') } ? eval { $cli->module('web') } : undef;
+    return $web->login_url =~ s{/login$}{}r if $web && $web->can('login_url');
+    return 'http://login.' . $self->config->load->{base_domain};
+}
 sub http_sites ($self) { return ({ name => 'login', host => 'login', proxy => $self->listen }) }
 sub firewall_ports ($self) { return () }      # listens on the loopback; nginx fronts it
 
@@ -111,6 +121,8 @@ sub check ($self) {
     push @notes, 'login needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @problems, "listen must be http://host:port (got '" . $self->listen . "')" unless $self->listen =~ m{^http://[A-Za-z0-9.\[\]:_-]+:\d+/?$};
     push @problems, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
+    push @problems, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days);
+    push @problems, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
     my $h = $self->health;
     push @problems, 'the login daemon answers but its database is ' . ($h->{db} // 'unknown') . ' (hearth apply restarts it)' if $h->{answers} && !$h->{up};
     return { problems => \@problems, notes => \@notes };
@@ -128,14 +140,14 @@ sub cmd_status ($self, @args) {
     if ($self->opt('json')) { $self->json($h); return $h->{up} ? 0 : 1 }
     $self->say($h->{up} ? sprintf('login: answering on %s (hearthd %s, db %s)', $self->listen, $h->{hearthd} // '?', $h->{db} // '?')
                         : "login: not answering on " . $self->listen . " ($h->{error})");
-    $self->say('  sign in at http://login.' . $self->config->load->{base_domain} . '/');
+    $self->say('  sign in at ' . $self->url . '/');
     return $h->{up} ? 0 : 1;
 }
 
 sub cmd_url ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth login url\n" if @args;
-    $self->say('http://login.' . $self->config->load->{base_domain} . '/');
+    $self->say($self->url . '/');
     return 0;
 }
 

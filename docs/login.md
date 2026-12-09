@@ -44,6 +44,33 @@ POST /account/sessions/clear
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
 the SameSite=Lax cookie; anything else gets 403.
 
+## Forgot your password? Invitations.
+The sign-in form links to `/forgot`: give the address of the account and a one-time link to set a new
+password is mailed to it (the answer is the same whether or not the address has an account, and a client
+gets five asks per 15 minutes). The link, `login.<base_domain>/reset/<token>`, works once, for
+`reset_hours` (2); setting the password through it ends every session of the account. Only the SHA-256 of
+a token is stored (`identity.tokens`); expired and spent ones go with `hearth account sessions purge`.
+
+Invitations are the same link with a longer life (`invite_days`, 7): an account made without a password
+-- `hearth account invite <email>`, or the admin page's "Invite someone" -- gets a link to set one. Both
+the admin page and the CLI can also **mail** a reset link to an existing account, or **show** it for the
+admin to hand over by any other channel (`hearth account reset-link <email> [--mail]`).
+
+Mails go out over SMTP to the suite's own Postfix: `127.0.0.1:25` on a node that runs the mail feature,
+else `mail.<base_domain>:25` (the mail feature's `hostname`); `features.login.smtp` overrides, `mail_from`
+sets the sender (`noreply@<base_domain>`). Not sendmail(1): the daemon runs with NoNewPrivileges, where
+Postfix's setgid sendmail cannot queue. A mail that cannot go out is an `identity.audit` event
+(`mail.failed`); the page still answers the same, the admin page shows the link instead.
+
+```
+GET  /forgot                  the form
+POST /forgot                  email -> "if that address has an account, a link is on its way"
+GET  /reset/<token>           set a new password (404 for a spent, old or unknown link)
+POST /reset/<token>           password, password2 -> set, link spent, sessions ended, back to /login
+POST /admin/accounts/link     email, how=mail|show   a reset link (an invitation when the account has no password yet)
+POST /admin/accounts/invite   email, name, admin, how=mail|show
+```
+
 ## Config
 
 ```yaml
@@ -53,6 +80,10 @@ features:
     listen: http://127.0.0.1:8081   # where the daemon listens; nginx proxies login.<base_domain> to it
     session_days: 30
     max_aliases: 50                 # per account, on the account page
+    smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: see above)
+    mail_from: noreply@example.com
+    reset_hours: 2                  # a reset link's life; an invitation's is invite_days
+    invite_days: 7
 ```
 
 ## How it runs
@@ -83,8 +114,9 @@ so it holds across restarts and nodes sharing a database.
 
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it). Every account with status, roles and
-creation date; add an account (email, name, password, admin role); disable or enable one (its sessions
-end); set someone's password (their sessions end); grant or revoke the admin role. You cannot disable
+creation date; add an account (email, name, password, admin role) or invite someone (no password: they set
+one through a mailed link, or a link shown to you); disable or enable one (its sessions end); set someone's
+password (their sessions end) or mail them a reset link; grant or revoke the admin role. You cannot disable
 your own account or take your own admin role from there, and removing an account for good stays a
 command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
 page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
