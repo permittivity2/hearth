@@ -62,17 +62,18 @@ not fully running, so it doubles as a health check.
 The features this version of hearthd knows, with their declared RAM and disk
 footprints and the packages each installs.
 
-=item B<enable> I<feature>
+=item B<enable> I<feature>...
 
 Sums the RAM footprints of the enabled features plus this one against the
 machine's RAM and refuses when over (B<--force> overrides), writes the drop-in,
 installs missing packages, unmasks, ties the units to hearth.target and starts
-them. Idempotent.
+them. Idempotent. Several names are taken in the order their requirements
+dictate (C<hearth enable login web identity> brings up identity and web first).
 
-=item B<disable> I<feature>
+=item B<disable> I<feature>...
 
 Writes C<enabled: false> to the drop-in, stops and masks the units, and
-removes hearth's ties to them.
+removes hearth's ties to them. Several names come down dependents first.
 
 =item B<forget> I<feature> [B<--data>]
 

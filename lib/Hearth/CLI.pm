@@ -125,6 +125,8 @@ sub report ($self, $r) {
 # then one after the other in the order given, each with its own lock and report
 sub _each_feature ($self, $cmd, @names) {
     $self->feature_arg($cmd, $_) for @names;
+    @names = $self->features->in_dependency_order(@names);
+    @names = reverse @names if $cmd eq 'disable';
     my $rc = 0;
     my $m = "cmd_$cmd";
     for my $n (@names) { my $r = $self->$m($n) // 0; $rc = $r if $r > $rc }

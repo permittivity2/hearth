@@ -84,11 +84,13 @@ sub apt_install ($self, @pkgs) {
     $self->{log}->("apt-get install @pkgs");
     return 1 if $self->{dry_run};
     local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
-    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', 'update');
+    # a fresh machine runs unattended-upgrades at boot: wait for the dpkg lock instead of failing on it
+    my @lock = ('-o', 'DPkg::Lock::Timeout=600');
+    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', @lock, 'update');
     $self->{log}->("apt-get update failed (exit $rc); trying the install anyway") unless $rc == 0;
-    ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', '--no-install-recommends',
+    ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', '--no-install-recommends', @lock,
         '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', @pkgs);
-    croak "apt-get install @pkgs failed (exit $rc):\n" . _tail($err || $out) unless $rc == 0;
+    croak "apt-get install @pkgs failed (exit $rc):\n" . (_tail($err || $out) || "(apt-get printed nothing)\n") unless $rc == 0;
     return 1;
 }
 

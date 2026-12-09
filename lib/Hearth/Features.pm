@@ -29,6 +29,20 @@ sub new ($class, %opt) {
 
 sub dir ($self) { $self->{dir} }
 
+# Several names at once (hearth enable a b c): a feature after the ones it requires among
+# them, otherwise in the order given. Reverse it to take them down.
+sub in_dependency_order ($self, @names) {
+    my %want = map { $_ => 1 } @names;
+    my (@out, %seen);
+    my $visit; $visit = sub ($n) {
+        return if $seen{$n}++;
+        $visit->($_) for grep { $want{$_} } @{ $self->get($n)->{requires} };
+        push @out, $n;
+    };
+    $visit->($_) for @names;
+    return @out;
+}
+
 sub names ($self) {
     opendir my $dh, $self->{dir} or croak "cannot read feature manifests in $self->{dir}: $!\n";
     my @n = sort map { s/\.yml$//r } grep { /^[a-z][a-z0-9-]*\.yml$/ } readdir $dh;

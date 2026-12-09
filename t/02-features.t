@@ -17,6 +17,9 @@ for my $n (@names) {
     ok @{ $m->{units} } || $m->{managers} || $m->{module}, "$n names units, a manager set or a module";
 }
 is_deeply $shipped->footprint('web'), { ram_mb => 64, disk_mb => 60 }, 'web footprint';
+is_deeply [ $shipped->in_dependency_order(qw(login web identity)) ], [qw(identity web login)], 'several names: requirements first';
+is_deeply [ $shipped->in_dependency_order(qw(notes drive)) ], [qw(notes drive)], 'unrelated names keep their order';
+is_deeply [ $shipped->in_dependency_order(qw(notes login web db identity)) ], [qw(identity web login notes db)], 'the requirements of a requirement come first too';
 
 # managers
 my $d = tempdir(CLEANUP => 1);
