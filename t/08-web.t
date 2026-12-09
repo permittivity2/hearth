@@ -98,8 +98,19 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     like $ta, qr/location = \/_hearth\/auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099\/whoami;/, 'auth subrequest goes to the login service where it listens';
     like $ta, qr/location \@hearth_signin \{\n\s+if \(\$request_uri ~ \^\/api\/\) \{ return 401; \}\n\s+return 302 http:\/\/login\.home\.test\/login\?next=\$scheme:\/\/\$host\$request_uri;/, 'strangers are sent to sign in and come back; an API call gets a 401';
     like $ta, qr/location \/ \{\n\s+auth_request \/_hearth\/auth;\n.*?error_page 401 = \@hearth_signin;\n\s+try_files/s, 'static site protected';
+    # auth: basic -- email + password the HTTP way (a phone), 401 with the realm instead of a redirect
+    my ($sb, $pb) = web(sites => { dav => { proxy => 'http://127.0.0.1:5232', auth => 'basic' }, bad => { root => '/srv/x', auth => 'maybe' } })->sites;
+    like "@$pb", qr/site bad: auth must be true, false or basic \(got 'maybe'\)/, 'an unknown auth value is a problem';
+    my %byb = map { $_->{name} => $_ } @$sb;
+    is $byb{dav}{auth}, 'basic', 'auth basic kept as such';
+    my $tb = $wa->render({ %{ $byb{dav} }, login_listen => 'http://127.0.0.1:8099', login_url => 'http://login.home.test/login', extra => "    location = /.well-known/caldav { return 301 /; }" });
+    like $tb, qr/location = \/_hearth\/auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099\/auth;/, 'the subrequest goes to the login service\'s /auth';
+    unlike $tb, qr/error_page 401|hearth_signin/, 'a stranger gets the 401 straight from auth_request (with the login service\'s WWW-Authenticate), no redirect to the login page';
+    like $tb, qr/auth_request_set \$hearth_roles \$upstream_http_x_hearth_roles;\n\s+proxy_pass http:\/\/127\.0\.0\.1:5232;/, 'and the request goes through once it passes';
+    like $tb, qr/proxy_set_header X-Remote-User \$hearth_email;/, 'the app gets X-Remote-User';
+    like $tb, qr/\n    \}\n    location = \/\.well-known\/caldav \{ return 301 \/; \}\n/, 'the module\'s extra lines sit in the server block';
     my $tp = $wa->render($bya{app});
-    like $tp, qr/auth_request \/_hearth\/auth;.*?proxy_pass http:\/\/127\.0\.0\.1:3000;\n\s+proxy_set_header X-Hearth-Account \$hearth_account;\n\s+proxy_set_header X-Hearth-Email \$hearth_email;\n\s+proxy_set_header X-Hearth-Roles \$hearth_roles;/s, 'proxied app learns who it is from X-Hearth-* headers';
+    like $tp, qr/auth_request \/_hearth\/auth;.*?proxy_pass http:\/\/127\.0\.0\.1:3000;\n\s+proxy_set_header X-Hearth-Account \$hearth_account;\n\s+proxy_set_header X-Hearth-Email \$hearth_email;\n\s+proxy_set_header X-Hearth-Roles \$hearth_roles;\n\s+proxy_set_header X-Remote-User \$hearth_email;/s, 'proxied app learns who it is from X-Hearth-* headers (and X-Remote-User)';
     unlike $w->render($by{wiki}), qr/auth_request/, 'a plain site has none of it';
     unlink "$d/config.d/login.yml";
 }

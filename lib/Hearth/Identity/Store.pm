@@ -117,6 +117,7 @@ SQL
     return $n + 0;
 }
 sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
+sub basic_ok ($self, $id, $client) { $self->_audit($id, 'login.basic', { client => $client }); 1 }
 # an account's live sessions, newest first
 sub sessions_of ($self, $id) {
     return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };

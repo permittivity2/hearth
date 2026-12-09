@@ -54,6 +54,8 @@ require Hearth::Login;
     sub reset_requested ($self, $email, $client) { push @{ $self->{audit} }, "reset.requested:$email"; push @{ $self->{resets} }, $client // ''; 1 }
     sub recent_token_requests ($self, $client, $minutes = 15) { return scalar grep { $_ eq ($client // '') } @{ $self->{resets} // [] } }
     sub mail_failed ($self, $id, $what, $error) { push @{ $self->{audit} }, "mail.failed:$what"; 1 }
+    sub roles_of ($self, $id) { return grep { length } split /,/, $self->{accounts}{$id}{roles} // '' }
+    sub basic_ok ($self, $id, $client) { push @{ $self->{audit} }, "login.basic:$id"; 1 }
 }
 
 my $store = FakeStore->new;
@@ -100,6 +102,34 @@ $t->get_ok('/account')->element_exists_not('a[href="http://notes.home.test/"]', 
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
 $t2->get_ok('/whoami' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/email' => 'ann@home.test');
 $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
+# /auth: for nginx's auth_request on a site with auth: basic -- cookie, bearer or HTTP Basic
+{
+    my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0);
+    $ta->get_ok('/auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"')->json_is('/error' => 'not signed in');
+    $ta->get_ok('/auth' => { Cookie => "hearth_session=$sid" })->status_is(200)->header_is('X-Remote-User' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->json_is('/via' => 'session');
+    $ta->get_ok('/auth' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/via' => 'session');
+    my $basic = sub ($u, $p) { return { Authorization => 'Basic ' . Mojo::Util::b64_encode("$u:$p", '') } };
+    my $n = @{ $store->{audit} };
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(200)->header_is('X-Remote-User' => 'ann@home.test')->header_is('X-Hearth-Roles' => 'admin,user')->json_is('/via' => 'basic')->json_is('/roles' => [qw(admin user)]);
+    is $store->{audit}[-1], 'login.basic:1', 'a checked password is audited'; is @{ $store->{audit} }, $n + 1;
+    $ta->get_ok('/auth' => $basic->('Ann@home.test', 'open sesame'))->status_is(200)->json_is('/via' => 'basic');
+    is @{ $store->{audit} }, $n + 1, 'the second check within 10 minutes is remembered, not audited again';
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'wrong'))->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"');
+    is $store->{audit}[-1], 'login.failed:ann@home.test', 'a wrong password counts as a failed sign-in';
+    $ta->get_ok('/auth' => $basic->('off@home.test', 'open sesame'))->status_is(401, 'a disabled account cannot sign in');
+    $ta->get_ok('/auth' => $basic->('nobody@home.test', 'open sesame'))->status_is(401);
+    $ta->get_ok('/auth' => { Authorization => 'Basic not-base64!' })->status_is(401, 'garbage is a stranger');
+    $ta->get_ok('/auth' => { Authorization => 'Basic ' . Mojo::Util::b64_encode('nocolon', '') })->status_is(401, 'no password is a stranger');
+    # the throttle: enough failures and even the right password waits
+    push @{ $store->{failures} }, [ 'ann@home.test', '127.0.0.1' ] for 1 .. 10;
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(429)->header_is('Retry-After' => 900);
+    is $store->{audit}[-1], 'login.throttled:ann@home.test', 'throttled is audited';
+    $store->{failures} = [];
+    # a disabled account is refused at once, even with the password remembered
+    $store->{accounts}{1}{status} = 'disabled';
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(401, 'disabled: refused although the password check was cached');
+    $store->{accounts}{1}{status} = 'active';
+}
 # next: only home
 for my $case ([ 'https://evil.test/x' => '/' ], [ '//evil.test' => '/' ], [ 'http://wiki.home.test/page' => 'http://wiki.home.test/page' ], [ '' => '/' ]) {
     my $t3 = Test::Mojo->new('Hearth::Login::App'); $t3->app->hearth($t->app->hearth); $t3->app->store($store); $t3->ua->max_redirects(0);

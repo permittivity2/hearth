@@ -56,9 +56,13 @@ sub schedule ($self) { return $self->fcfg->{schedule} }
 sub paths ($self) {
     my @p = ($self->etc_hearth);
     if (my $cli = $self->cli) {
-        if ($cli->config->is_enabled('mail') && $cli->features->exists('mail')) {
-            my $mail = eval { $cli->module('mail') };
-            push @p, $mail->mailbox_root if $mail && -d $mail->mailbox_root;
+        # what the enabled features keep outside the database: the mailboxes, the calendars
+        for my $n (grep { $_ ne $self->name } $cli->features->names) {
+            my $m = eval { $cli->features->get($n) } or next;
+            next unless $m->{module} && $cli->config->is_enabled($n);
+            my $mod = eval { $cli->module($n) } or next;
+            next unless $mod->can('backup_paths');
+            push @p, grep { -d $_ } $mod->backup_paths;
         }
     }
     my $extra = $self->fcfg->{paths} // [];

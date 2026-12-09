@@ -80,7 +80,9 @@ sub sites ($self) {
         if ($kind eq 'root' && $c->{root} !~ m{^/}) { push @problems, "site $name: root must be an absolute path"; next }
         if ($kind eq 'proxy' && $c->{proxy} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: proxy must be a URL like http://127.0.0.1:3000"; next }
         for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|auth)$/ }
-        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => (bool($c->{auth}) ? 1 : 0) };
+        my $auth = _auth($c->{auth});
+        if (!defined $auth) { push @problems, "site $name: auth must be true, false or basic (got '$c->{auth}')"; next }
+        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => $auth };
     }
     # sites other enabled modules bring
     if (my $cli = $self->cli) {
@@ -92,8 +94,8 @@ sub sites ($self) {
             for my $hs ($mod->http_sites) {
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : 'root';
-                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => ($hs->{auth} ? 1 : 0),
-                           (defined $hs->{php} ? (php => $hs->{php}) : ()) };
+                push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()) };
             }
         }
     }
@@ -109,6 +111,16 @@ sub sites ($self) {
     my %host;
     for my $site (@s) { for (@{ $site->{hosts} }) { push @problems, "host $_ is claimed by both $host{$_} and $site->{name}" if $host{$_} && $host{$_} ne $site->{name}; $host{$_} //= $site->{name} } }
     return (\@s, \@problems);
+}
+
+# auth: true (1) -- the session cookie, strangers sent to the login page; basic -- the cookie
+# or HTTP Basic (email + password, checked by the login service), strangers get a 401 with
+# WWW-Authenticate, as a phone's calendar client expects; false (0) -- open. undef: not a value.
+sub _auth ($v) {
+    return 0 unless defined $v;
+    return 'basic' if !ref $v && lc($v) eq 'basic';
+    return bool($v) ? 1 : 0 if ref $v || $v =~ /^\s*(1|0|true|false|yes|no|on|off)\s*$/i;
+    return undef;
 }
 
 # where the login service listens / signs people in (for sites with auth: true)
@@ -140,8 +152,21 @@ sub render ($self, $site) {
     my $server_name = join ' ', @{ $site->{hosts} };
     my $default = $site->{default} ? ' default_server' : '';
     # behind the login: nginx asks the login service who this is (auth_request),
-    # passes the answer to the app in X-Hearth-* headers, and sends strangers to sign in
-    my $auth_pre = !$site->{auth} ? '' : <<"EOT";
+    # passes the answer to the app in X-Hearth-* headers (and X-Remote-User, what stock
+    # apps read), and sends strangers to sign in -- or, auth basic, asks them for email
+    # and password the HTTP way (a phone's calendar client has no cookie)
+    # (auth basic: the login service's 401 carries WWW-Authenticate, and nginx's auth_request
+    # passes that header on to the client by itself -- no error_page needed)
+    my $basic = ($site->{auth} // '') eq 'basic';
+    my $auth_pre = !$site->{auth} ? '' : $basic ? <<"EOT" : <<"EOT";
+    location = /_hearth/auth {
+        internal;
+        proxy_pass $site->{login_listen}/auth;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI \$request_uri;
+    }
+EOT
     location = /_hearth/auth {
         internal;
         proxy_pass $site->{login_listen}/whoami;
@@ -154,18 +179,21 @@ sub render ($self, $site) {
         return 302 $site->{login_url}?next=\$scheme://\$host\$request_uri;
     }
 EOT
-    my $auth_in = !$site->{auth} ? '' : <<"EOT";
+    my $on401 = $basic ? '' : "        error_page 401 = \@hearth_signin;\n";
+    my $auth_in = !$site->{auth} ? '' : <<"EOT" . $on401;
         auth_request /_hearth/auth;
         auth_request_set \$hearth_account \$upstream_http_x_hearth_account;
         auth_request_set \$hearth_email \$upstream_http_x_hearth_email;
         auth_request_set \$hearth_roles \$upstream_http_x_hearth_roles;
-        error_page 401 = \@hearth_signin;
 EOT
     my $auth_hdr = !$site->{auth} ? '' : <<"EOT";
         proxy_set_header X-Hearth-Account \$hearth_account;
         proxy_set_header X-Hearth-Email \$hearth_email;
         proxy_set_header X-Hearth-Roles \$hearth_roles;
+        proxy_set_header X-Remote-User \$hearth_email;
 EOT
+    # a module's own nginx lines for its site (a DAV server's .well-known redirects)
+    my $extra = defined $site->{extra} ? ($site->{extra} =~ s/\n?\z/\n/r) : '';
     # a PHP application: static files from the root, .php through php-fpm
     my $php = !$site->{php} ? '' : <<"EOT";
     location ~ \\.php\$ {
@@ -189,13 +217,14 @@ $auth_hdr
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-Host \$host;
     }
+$extra
 EOT
 $auth_pre    root $site->{root};
     index $index;
     location / {
 $auth_in        try_files $try;
     }
-$php
+$php$extra
 EOT
     my $tls = $site->{tls};
     my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";

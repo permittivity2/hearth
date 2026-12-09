@@ -25,7 +25,12 @@ features:
 
 Add `auth: true` to a site (the notes feature's site has it) and nginx asks the login service who the visitor is before serving anything
 (`auth_request` against `/whoami`); strangers are sent to `http://login.<base_domain>/login?next=...`
-(a stranger's request under `/api/` gets a plain 401 instead: scripts do not want a login page)
+(a stranger's request under `/api/` gets a plain 401 instead: scripts do not want a login page).
+`auth: basic` is for a site that phones and programs talk to (the calendar feature's Radicale): the cookie
+counts, and so does **email + password the HTTP way** (Basic authentication) -- nginx asks the login
+service's `/auth`, which checks the password against the account; a stranger gets a 401 with
+`WWW-Authenticate: Basic realm="<base_domain>"`, never a redirect. Either way the app receives
+`X-Hearth-Account`, `X-Hearth-Email`, `X-Hearth-Roles` and `X-Remote-User` (what stock apps read).
 and come back signed in. A proxied app receives `X-Hearth-Account`, `X-Hearth-Email` and
 `X-Hearth-Roles` headers set by nginx from the login service's answer, so it never handles passwords.
 Needs `hearth enable login`.

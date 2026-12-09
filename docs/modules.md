@@ -99,6 +99,17 @@ A secret (API key, password) lives in its **own file** under `/etc/hearth/secret
 argument: a verb that needs one reads it from **stdin** (`hearth registrar provider add` does) and writes
 the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 
+## Other hooks
+
+- `http_sites()` -- the sites the web feature should serve for this module (`{ name, host, root | proxy,
+  auth => 1 | 'basic', extra => '<nginx lines>' }`; `docs/web.md`).
+- `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`).
+- `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
+- `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
+  `hearth account deprovision` (`docs/identity.md`).
+- `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).
+- `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
+
 ## Daemons
 
 A feature that is a daemon of Hearth's own (the login service, notes) is a Mojolicious application

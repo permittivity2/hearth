@@ -59,6 +59,14 @@ my $b = bk();
 is $b->repository, "$d/repo", 'repository'; ok !$b->is_remote, 'local'; ok bk(repository => 'ssh://u@h:22/./x')->is_remote, 'ssh is remote';
 is_deeply $b->keep, { daily => 14, weekly => 8, monthly => 12 }, 'keep defaults'; is_deeply bk(keep => { daily => 3 })->keep, { daily => 3, weekly => 8, monthly => 12 }, 'keep merges';
 is_deeply [ $b->paths ], ["$d/etc_hearth"], '/etc/hearth always'; is_deeply [ bk(paths => ['/srv/x'])->paths ], [ "$d/etc_hearth", '/srv/x' ], 'extra paths';
+{
+    # what an enabled feature keeps outside the database comes along (the calendar's collections)
+    local $ENV{HEARTH_RADICALE_DIR} = "$d/collections"; mkdir "$d/collections";
+    spew_atomic("$d/features/calendar.yml", "name: calendar\nsummary: test\nmodule: Hearth::Calendar\nunits: [radicale.service]\n");
+    spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n");
+    is_deeply [ bk()->paths ], [ "$d/etc_hearth", "$d/collections" ], 'an enabled feature\'s backup_paths are archived';
+    unlink "$d/features/calendar.yml", "$d/config.d/calendar.yml";
+}
 is_deeply bk()->check->{problems}, [], 'good config';
 like join("\n", @{ bk(repository => 'relative', keep => { daily => 'x' }, compression => 'brotli', paths => ['rel'])->check->{problems} }), qr/repository must be.*keep\.daily must be.*compression must be.*paths must be a list of absolute/s, 'problems';
 like join("\n", @{ bk()->check->{notes} }), qr/no backup has run yet/, 'note before the first run';

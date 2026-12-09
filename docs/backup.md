@@ -3,8 +3,9 @@
 `hearth enable backup` installs borg, makes a passphrase (`/etc/hearth/secrets/backup.passphrase`),
 initialises the repository, and ties `hearth-backup.timer` to `hearth.target`: every night at 03:00
 (plus up to 30 minutes of jitter) `hearth backup run` dumps the suite's database, sends the dump,
-`/etc/hearth` (config, secrets, TLS and DKIM keys) and the mailboxes to the repository, prunes to the keep
-policy and compacts.
+`/etc/hearth` (config, secrets, TLS and DKIM keys) and what the enabled features keep outside the database
+(the mailboxes, the calendars and address books -- a feature's `backup_paths()`) to the repository, prunes
+to the keep policy and compacts.
 
 **Keep a copy of the passphrase somewhere else.** Without it the repository cannot be read.
 
@@ -14,7 +15,7 @@ features:
     enabled: true
     repository: /var/backups/hearth/borg      # a local path, or ssh://backup@host:22/./hearth
     keep: { daily: 14, weekly: 8, monthly: 12 }
-    paths: [/srv/wiki]                        # extra paths; /etc/hearth and the mailboxes are always included
+    paths: [/srv/wiki]                        # extra paths; /etc/hearth, the mailboxes and the calendars are always included
     schedule: "*-*-* 03:00:00"                # systemd OnCalendar (a drop-in on the shipped timer)
     compression: zstd
 ```

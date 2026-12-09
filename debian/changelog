@@ -1,3 +1,49 @@
+hearthd (0.37.1) unstable; urgency=medium
+
+  [web]
+  * auth basic: the 401 reached the client with WWW-Authenticate twice (the
+    login service's, passed on by auth_request, and one nginx added). nginx
+    adds nothing now; the login service's header is the one.
+
+  [calendar]
+  * Certified Radicale 3.6 (the prefix '3.' never matched: doctor called
+    3.6.0 untested); footprint 32 MB (measured 22 MB).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:06:00 -0600
+
+hearthd (0.37.0) unstable; urgency=medium
+
+  [calendar]
+  * New feature `calendar`: calendars and contacts that phones sync. Radicale
+    (CalDAV + CardDAV, a stock package, certified 3.x) on the loopback behind
+    the web feature at calendar.<base_domain>. Signing in is the suite
+    account: the site is `auth: basic`, nginx asks the login service, Radicale
+    gets the account in X-Remote-User and never sees a password. Rights
+    owner_only. One directory per account under /var/lib/radicale/collections,
+    archived by the backup feature, removed by `hearth account deprovision
+    --purge`. hearth writes /etc/radicale/config whole and gives Radicale its
+    directories (the package leaves them root's). `hearth calendar status |
+    url | accounts [--json]`.
+
+  [login]
+  * GET /auth: for nginx's auth_request on a site with auth: basic -- the
+    cookie, a bearer token, or HTTP Basic (email + password): the sign-in
+    throttle applies, a checked password is remembered for 10 minutes (the
+    account's status is read every time, so disabling works at once), a check
+    is audited as login.basic. The account page links to the calendar too.
+
+  [web]
+  * A site's `auth` may be `basic`: the login's /auth instead of /whoami, a
+    401 with WWW-Authenticate for strangers instead of the redirect. Every
+    site behind the login also hands the app X-Remote-User. A module's site
+    may carry its own nginx lines (`extra`: the well-known redirects).
+
+  [backup]
+  * What an enabled feature keeps outside the database is archived through a
+    backup_paths() hook (the mailboxes as before, now the calendars too).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 01:02:39 -0600
+
 hearthd (0.36.1) unstable; urgency=medium
 
   [web]

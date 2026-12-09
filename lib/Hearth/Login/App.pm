@@ -16,6 +16,9 @@ use Hearth::Util ();
 #   GET  /login     the form (?next=/where/to/go, same base_domain only)
 #   POST /login     email + password -> session cookie, 302 to next
 #   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer), 401 otherwise
+#   GET  /auth      the same for nginx's auth_request on a site with auth: basic -- the cookie, a
+#                   bearer token, or HTTP Basic (email + password, for a phone's calendar client);
+#                   401 with WWW-Authenticate otherwise. A checked password is remembered 10 minutes.
 #   GET  /logout    end the session
 #   GET  /          the account page when signed in, else the form
 #
@@ -61,7 +64,7 @@ has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 # the suite's apps that are enabled here, for the account page: { name, host }
 has apps => sub ($self) {
     my @a;
-    for my $app ([ notes => 'Notes' ]) {
+    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar' ]) {
         my $f = $self->hearth->{features}{ $app->[0] };
         push @a, { name => $app->[1], host => $app->[0] } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
     }
@@ -94,6 +97,7 @@ sub startup ($self) {
     $r->post('/login')->to('main#login');
     $r->any([qw(GET POST)] => '/logout')->to('main#logout');
     $r->get('/whoami')->to('main#whoami');
+    $r->get('/auth')->to('main#auth');
     $r->get('/forgot')->to('main#forgot_form');
     $r->post('/forgot')->to('main#forgot');
     $r->get('/reset/:token')->to('main#reset_form');
@@ -503,6 +507,59 @@ sub whoami ($c) {
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
                          roles => [ grep { length } split /,/, $s->{roles} // '' ], expires_at => "$s->{expires_at}" });
 }
+
+# nginx's auth_request for a site with auth: basic. Cookie or bearer first; else
+# HTTP Basic: email + password against the account, with the sign-in throttle, the
+# password check remembered for 10 minutes (a calendar client sends it with every
+# request; the account's status is read every time, so disabling it works at once).
+sub auth ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current;
+    if (!$s && (my ($cred) = ($c->req->headers->authorization // '') =~ /^Basic\s+([A-Za-z0-9+\/=]+)\s*$/)) {
+        my ($email, $pw) = split /:/, Mojo::Util::b64_decode($cred), 2;
+        $s = $c->basic_session($email, $pw) if defined $pw && length $email;
+        return if $c->res->code;                       # throttled: answered already
+    }
+    unless ($s) {
+        $c->res->headers->www_authenticate('Basic realm="' . $c->app->base_domain . '"');
+        return $c->render(json => { error => 'not signed in' }, status => 401);
+    }
+    my $h = $c->res->headers;
+    $h->header('X-Hearth-Account' => $s->{account_id});
+    $h->header('X-Hearth-Email' => $s->{email});
+    $h->header('X-Hearth-Roles' => $s->{roles} // '');
+    $h->header('X-Remote-User' => $s->{email});
+    $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
+                         roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : 'session') });
+}
+
+sub basic_session ($c, $email, $pw) {
+    my $store = $c->app->store;
+    my $client = $c->tx->remote_address;
+    my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
+    if ($fails >= $c->app->max_failures) {
+        eval { $store->login_throttled($email, $client) };
+        $c->res->headers->header('Retry-After' => 900);
+        $c->render(json => { error => 'too many failed sign-ins; wait 15 minutes' }, status => 429);
+        return undef;
+    }
+    my $a = $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $store->find($email) } : undef;
+    return $c->_basic_fail($email, $client) unless $a && $a->{status} eq 'active';
+    my $cache = $c->app->{basic_cache} //= {};
+    my $key = Mojo::Util::sha1_sum(lc($a->{email}) . "\0" . $pw);
+    my $now = time;
+    my $ok = ($cache->{$key} && $cache->{$key}{until} > $now && $cache->{$key}{account_id} == $a->{account_id}) ? 1
+           : Hearth::Identity::Password::verify($pw, $store->password_hash($a->{account_id}));
+    return $c->_basic_fail($email, $client) unless $ok;
+    unless ($cache->{$key} && $cache->{$key}{until} > $now) {
+        delete @$cache{ grep { $cache->{$_}{until} <= $now } keys %$cache } if keys %$cache > 500;
+        $cache->{$key} = { account_id => $a->{account_id}, until => $now + 600 };
+        eval { $store->basic_ok($a->{account_id}, $client) };
+    }
+    return { account_id => $a->{account_id}, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status},
+             roles => join(',', eval { $store->roles_of($a->{account_id}) }), basic => 1 };
+}
+sub _basic_fail ($c, $email, $client) { eval { $c->app->store->login_failed($email, $client) }; return undef }
 
 # One cookie for every site under base_domain (when the request came for one);
 # HttpOnly; Secure once we are behind TLS.

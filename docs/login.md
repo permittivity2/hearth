@@ -11,6 +11,11 @@ GET  /login            the form (?next=/where/to/go -- only relative paths or ho
 POST /login            email + password -> 302 with the session cookie; 401 and the form otherwise
 GET  /whoami           {"account_id":1,"email":"...","display_name":"...","roles":["admin"],"expires_at":"..."}
                        from the cookie or `Authorization: Bearer <session id>`; 401 when not signed in
+GET  /auth             for nginx's auth_request on a site with `auth: basic` (docs/web.md): the cookie, a
+                       bearer token, or HTTP Basic (email + password, what a phone's calendar client sends);
+                       200 with X-Hearth-* and X-Remote-User, else 401 with WWW-Authenticate. The sign-in
+                       throttle applies; a checked password is remembered 10 minutes (the account's status
+                       is read every time); a check is audited as `login.basic`, a wrong password as `login.failed`
 GET|POST /logout       ends the session
 GET  /healthz          {"ok":true,"hearthd":"0.6.0","db":"ok"}
 ```

@@ -775,6 +775,9 @@ sub _dir_size_mb ($dir) {
     return int($bytes / 1048576 + 0.5);
 }
 # for `hearth account deprovision`: the mailbox, when there is one
+# the backup feature archives the mailboxes
+sub backup_paths ($self) { return ($self->mailbox_root) }
+
 sub account_objects ($self, $email) {
     my $dir = $self->mailbox_dir($email) or return ();
     return () unless -d $dir;

@@ -299,6 +299,21 @@ login and web.
 
 Full reference: F</usr/share/doc/hearthd/notes.md>.
 
+=head2 calendar
+
+Calendars and contacts that phones sync: Radicale (CalDAV + CardDAV,
+B<radicale.service> on the loopback) behind the web feature at
+C<calendar.E<lt>base_domainE<gt>>, a site with C<auth: basic> -- a phone signs
+in with the account's email and password, the login service checks it, nginx
+hands Radicale the account in X-Remote-User. One directory per account under
+F</var/lib/radicale/collections>, archived by the backup feature and removed by
+C<hearth account deprovision --purge>. Needs identity, login and web.
+
+  hearth calendar status | url
+  hearth calendar accounts [--json]    who has calendars and address books -- counts, never the content
+
+Full reference: F</usr/share/doc/hearthd/calendar.md>.
+
 =head2 dns
 
 PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the
