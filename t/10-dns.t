@@ -165,7 +165,10 @@ my ($soa) = grep { $_->{type} eq 'SOA' && $_->{name} eq 'home.test' } @{ $dbh->{
 my $serial1 = (split ' ', $soa->{content})[2];
 cmp_ok $serial1, '>', 1700000000, 'serial is the epoch on first write';
 is $dbh->{tx}, 0, 'transactions balanced';
+ok((grep { "@{ $_->{argv} }" eq 'pdns_control purge' } @cmds), 'caches purged after the zones were written (a negative answer must not outlive the record)');
+@cmds = ();
 is_deeply [ dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example'])->reconcile ], [], 'nothing on the second run';
+ok(!(grep { "@{ $_->{argv} }" eq 'pdns_control purge' } @cmds), 'no purge when nothing changed');
 my $rm2 = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example'], records => [ { name => 'mail', type => 'A', content => '203.0.113.6' } ]);
 @ch = $rm2->reconcile;
 like "@ch", qr/updated zone home\.test/, 'a changed zone is rewritten'; unlike "@ch", qr/other\.example/, 'the unchanged zone is not';

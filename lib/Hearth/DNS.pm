@@ -355,6 +355,7 @@ sub data ($self) {
 
 sub reconcile ($self) {
     my @changed;
+    my $zones_changed = 0;
     my $dbh = $self->connect;
     my $want = $self->desired;
     for my $zone (sort keys %$want) {
@@ -386,7 +387,11 @@ sub reconcile ($self) {
             } or do { my $e = $@; eval { $dbh->rollback }; die "dns: writing zone $zone failed: " . errmsg($e) . "\n" };
         }
         push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar @{ $want->{$zone} }, $serial);
+        $zones_changed++;
     }
+    # pdns keeps a negative answer for a minute: a record just written must be visible now (a DKIM
+    # record checked a moment before it was published, a new site's name)
+    $self->runner->('pdns_control', 'purge') if $zones_changed && !$self->dry_run;
     if ($self->{config_changed} && !$self->dry_run) {
         my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
         if ($rc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'pdns.service'); push @changed, 'restarted pdns (new configuration)' }
