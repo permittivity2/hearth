@@ -50,6 +50,19 @@ POST /account/sessions/clear
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
 the SameSite=Lax cookie; anything else gets 403.
 
+## The click-to-block link: `login.<base_domain>/block/<token>`
+With `features.mail.block_link` on, the mail feature puts a link into every inbound message addressed to an
+alias or a catch-all of an account (`docs/mail.md`, "The click-to-block link"). The page behind it is the
+login's: `GET /block/<token>` sends a visitor who is not signed in to `/login` and back **before the token
+is looked up** (a stranger holding a forwarded link learns nothing); signed in, it shows the visitor's own
+addresses among the message's recipients -- an alias with a *Block* box, an address their catch-all took
+("Block this address": it gets an exact alias of its own, paused), their main address as one that cannot be
+blocked -- and nothing of another account's on the same link. `POST /block/<token>` (same origin, signed in,
+valid link, every chosen address the visitor's) pauses the aliases and points back to the account page,
+where a paused alias is resumed. A link that is unknown or older than 90 days gets "not valid any more"
+(404). The page reads `mail.block_links` straight through the login's database handle, so the mail feature
+may run on another node; where mail never ran anywhere, every link is simply not valid.
+
 ## Forgot your password? Invitations.
 The sign-in form links to `/forgot`: give the address of the account and a one-time link to set a new
 password is mailed to it (the answer is the same whether or not the address has an account, and a client

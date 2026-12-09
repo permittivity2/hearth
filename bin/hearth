@@ -368,13 +368,17 @@ account password (Dovecot's SQL passdb against identity.credentials), mail is
 looked up in identity.accounts and delivered over LMTP to maildirs under
 F</var/mail/vhosts>. Inbound on 25, submission on 587 (TLS, then AUTH), IMAP
 on 143/993, a self-signed certificate until the certificates feature. With
-the dns feature, MX, SPF and the mail host's A record are published. Needs
-identity.
+the dns feature, MX, SPF and the mail host's A record are published. With
+C<features.mail.block_link> (header, body or both) a milter puts a
+click-to-block link into inbound mail to an alias; the login service's
+C</block/E<lt>tokenE<gt>> page pauses the alias (hearth-mail-blocklink(8)).
+Needs identity.
 
   hearth mail status
   hearth mail test <email>
   hearth mail dkim [rotate [--selector NAME]|activate [--force]|retire]
   hearth mail queue
+  hearth mail blocklink purge
 
 Full reference: F</usr/share/doc/hearthd/mail.md>.
 

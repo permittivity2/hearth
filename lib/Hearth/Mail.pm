@@ -6,6 +6,7 @@ use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
+use Hearth;
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
 
@@ -22,6 +23,9 @@ use Hearth::DB::Schema;
 #       mailbox_root: /var/mail/vhosts
 #       submission: true               # port 587 (TLS required, then AUTH); default true
 #       quota: 2G                      # every mailbox's limit (0: unlimited); hearth mail quota <email> <size> overrides one
+#       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
+#                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
+#       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
 #
 # TLS: a self-signed certificate for mail.<base_domain> is made on enable so
 # STARTTLS/IMAPS work from day one; the certificates feature will replace it.
@@ -53,6 +57,7 @@ sub verbs ($self) {
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
+        { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
     );
 }
 
@@ -115,6 +120,16 @@ sub now ($self) { return $self->{now} ? $self->{now}->() : time }
 sub dkim_dir ($self) { return $self->{dkim_dir} // $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
 sub opendkim_conf_path ($self) { return $self->{opendkim_conf} // $ENV{HEARTH_OPENDKIM_CONF} // '/etc/opendkim.conf' }
 sub dmarc_policy ($self) { return lc($self->fcfg->{dmarc_policy} // 'none') }
+# the click-to-block link (Hearth::Mail::BlockLink): off (default) | header | body | both
+sub block_link     ($self) { return lc($self->fcfg->{block_link} // 'off') }
+sub block_link_on  ($self) { return $self->block_link =~ /^(header|body|both)$/ ? 1 : 0 }
+sub block_link_url ($self) { my $u = $self->fcfg->{block_link_url} // ('https://login.' . $self->base_domain); $u =~ s{/+$}{}; return $u }
+sub blocklink_unit  { return 'hearth-mail-blocklink.service' }
+sub blocklink_timer { return 'hearth-mail-blocklink-purge.timer' }
+sub blocklink_port  { return 8893 }
+sub blocklink_user  { return 'hearth-mail' }
+# the milter's unit and the purge timer run only while the link is on
+sub units ($self) { return $self->block_link_on ? (blocklink_unit(), blocklink_timer()) : () }
 # the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 0
 sub quota_mb ($self) {
     my $q = $self->fcfg->{quota} // '2G';
@@ -137,12 +152,18 @@ sub check ($self) {
     push @problems, "dkim_retire_days must be a whole number of days (got '" . $self->dkim_retire_days . "')" unless $self->dkim_retire_days =~ /^\d+$/;
     push @notes, 'a new DKIM key (' . $self->dkim_next . ') is waiting: publish its record (hearth mail dkim shows it), then hearth mail dkim activate' if $self->dkim && defined $self->dkim_next;
     push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
+    push @problems, "block_link must be off, header, body or both (got '" . $self->block_link . "')" unless $self->block_link =~ /^(off|header|body|both)$/;
+    push @problems, "block_link_url must be an http(s) URL (got '" . $self->block_link_url . "')" unless $self->block_link_url =~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$};
+    if ($self->block_link_on && !defined $self->fcfg->{block_link_url} && $self->cli && !eval { $self->cli->config->is_enabled('login') }) {
+        push @notes, 'block_link points at ' . $self->block_link_url . ' but the login feature is not enabled here: set block_link_url to the node that runs it';
+    }
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it (sudo hearth enable certificates)' if ($self->tls_files)[2] eq 'self-signed' && -f ($self->tls_files)[0];
     # daemons that run but do not answer are a problem a unit check misses
     if ($self->_active('postfix.service')) { my $b = $self->banner(25); push @problems, 'postfix is running but smtp (25) does not answer' unless defined $b && $b =~ /^220/ }
     if ($self->_active('dovecot.service')) { my $b = $self->banner(143); push @problems, 'dovecot is running but imap (143) does not answer' unless defined $b && $b =~ /^\* OK/ }
+    if ($self->block_link_on && $self->_active(blocklink_unit())) { push @problems, 'the block-link milter is running but does not answer on 127.0.0.1:' . blocklink_port() . ' (hearth logs mail)' unless $self->port_open(blocklink_port()) }
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -224,8 +245,18 @@ sub pgsql_cf ($self, $pw, $query) {
     return "# Managed by hearth (mail feature) -- do not edit.\nhosts = $s->{host}:$s->{port}\nuser = mail\npassword = $pw\ndbname = $s->{name}\nquery = $query\n";
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
-# an alias delivers to its account's address, or forwards outside
-sub alias_query { "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'" }
+# An alias delivers to its account's address, or forwards outside. Postfix looks the full address up
+# first and the domain's catch-all (@domain) only when that finds nothing, so an account's own address
+# maps to itself here: without that row a catch-all would take the account's mail.
+sub alias_query {
+    "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
+}
+# A paused alias is refused at RCPT time, whatever else would take the address: a check_recipient_access
+# map in front of the permits. (An alias absent from the alias map is merely unknown -- 550 by itself, but
+# with a catch-all at the domain the catch-all would deliver it; and an alias that maps to itself is a
+# listed recipient Postfix accepts and bounces afterwards: backscatter.)
+sub blocked_query { "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled" }
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
@@ -436,13 +467,15 @@ sub postfix_settings ($self) {
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
         smtpd_client_auth_rate_limit => '30',        # AUTH attempts per client per minute (anvil; mynetworks exempt): brute force gets slow
         smtpd_relay_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination',
-        smtpd_recipient_restrictions => 'permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
+        smtpd_recipient_restrictions => 'check_recipient_access proxy:pgsql:' . $self->postfix_dir . '/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname',
         message_size_limit => '52428800',
     );
     # milters: opendkim signs (inbound and locally submitted mail); other features
-    # add theirs for mail arriving over SMTP (antispam: rspamd)
+    # add theirs for mail arriving over SMTP (antispam: rspamd); the block-link milter
+    # comes last, so opendkim's and rspamd's verification of inbound mail see the body
+    # before it changes it (the milter itself skips authenticated submissions)
     my @dkim = $self->dkim ? ('inet:127.0.0.1:8891') : ();
-    my @milters = (@dkim, map { $_->postfix_milters } $self->helper_modules('postfix_milters'));
+    my @milters = (@dkim, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')), ($self->block_link_on ? ('inet:127.0.0.1:' . blocklink_port()) : ()));
     if (@milters) {
         $s{smtpd_milters} = join(' ', @milters);
         $s{non_smtpd_milters} = join(' ', @dkim);
@@ -536,6 +569,7 @@ sub prepare ($self) {
         push @changed, $self->ensure_schema unless $self->dry_run;
         push @changed, 'remote database: the mail role (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must exist already';
     }
+    push @changed, $self->_prepare_blocklink_user if $self->block_link_on;
     # a certificate from day one (self-signed until the certificates feature)
     my $tls = $self->tls_dir;
     if (!-f "$tls/mail.crt" || !-f "$tls/mail.key") {
@@ -586,6 +620,8 @@ sub prepare ($self) {
     if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
     my $acf = $self->postfix_dir . '/hearth-alias.cf';
     if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, alias_query()), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
+    my $bcf = $self->postfix_dir . '/hearth-blocked.cf';
+    if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, blocked_query()), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
     my $set = $self->postfix_settings;
     my @diff;
     for my $k (sort keys %$set) {
@@ -622,6 +658,37 @@ sub prepare ($self) {
         $self->_run('postconf', '-MX', 'submission/inet') unless $self->dry_run;
         push @changed, 'postfix: submission service removed';
         $self->{postfix_changed} = 1;
+    }
+    return @changed;
+}
+
+# The block-link milter runs as hearth-mail (group hearth) and connects to the database as the
+# suite role, so the group must be able to read the password -- what Hearth::Daemon::prepare
+# does for the login and the apps, done here for a daemon that is the mail feature's own.
+sub _prepare_blocklink_user ($self) {
+    my @changed;
+    my $user = blocklink_user();
+    unless (getgrnam('hearth')) { $self->_run('groupadd', '--system', 'hearth') unless $self->dry_run; push @changed, 'created group hearth' }
+    unless (getpwnam($user)) {
+        $self->_run('useradd', '--system', '--gid', 'hearth', '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'Hearth mail block-link milter', $user) unless $self->dry_run;
+        push @changed, "created user $user";
+    }
+    my $gid = (getgrnam('hearth'))[2];
+    my $dir = secrets_dir();
+    if (defined $gid && -d $dir) {
+        my @st = stat $dir;
+        if (($st[2] & 07777) != 0750 || $st[5] != $gid) {
+            unless ($self->dry_run) { chown 0, $gid, $dir; chmod 0750, $dir }
+            push @changed, "secrets directory readable by the hearth group ($dir 0750 root:hearth)";
+        }
+        my $pw = "$dir/db.password";
+        if (-f $pw) {
+            my @ps = stat $pw;
+            if (($ps[2] & 07777) != 0640 || $ps[5] != $gid) {
+                unless ($self->dry_run) { chown 0, $gid, $pw; chmod 0640, $pw }
+                push @changed, 'database password readable by the hearth group (0640 root:hearth)';
+            }
+        }
     }
     return @changed;
 }
@@ -678,7 +745,7 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
 sub forget ($self) {
     my @changed;
     my $dkim = $self->dkim_dir;
-    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf',
+    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf', $self->postfix_dir . '/hearth-blocked.cf',
                $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
                (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file) {
         next unless -e $f;
@@ -698,7 +765,7 @@ sub data ($self) {
     push @d, { what => 'the mailboxes', path => $self->mailbox_root } if -d $self->mailbox_root;
     push @d, { what => 'the DKIM keys (the public halves are in DNS)', path => $self->dkim_dir } if -d $self->dkim_dir;
     push @d, { what => "the mail role's password", path => password_file() } if -f password_file();
-    push @d, { what => 'the mail schema (quotas) and the mail role', db => 1 };
+    push @d, { what => 'the mail schema (quotas, block links) and the mail role', db => 1 };
     return @d;
 }
 
@@ -715,9 +782,34 @@ sub reconcile ($self) {
             $self->_run('systemctl', '--no-ask-password', $verb, '--', 'postfix.service');
             push @changed, $verb eq 'restart' ? 'restarted postfix (listening addresses changed)' : 'reloaded postfix';
         }
+        push @changed, $self->_reconcile_blocklink;
     }
     return @changed;
 }
+
+# the block-link milter: one from an older hearthd is restarted (it says which version it runs in
+# its runtime directory); turned off in the config, its unit and the purge timer are stopped --
+# they left units(), so the apply step no longer knows them
+sub _reconcile_blocklink ($self) {
+    my @changed;
+    if ($self->block_link_on) {
+        return () unless $self->_active(blocklink_unit());
+        my $vf = $self->blocklink_version_file;
+        my $v = -f $vf ? (slurp($vf) =~ s/\s+$//r) : undef;
+        if (defined $v && $v ne $Hearth::VERSION) {
+            $self->_run('systemctl', '--no-ask-password', 'restart', '--', blocklink_unit());
+            push @changed, 'restarted ' . blocklink_unit() . " (ran $v, now $Hearth::VERSION)";
+        }
+    }
+    else {
+        for my $u (grep { $self->_active($_) } blocklink_unit(), blocklink_timer()) {
+            $self->_run('systemctl', '--no-ask-password', 'disable', '--now', '--', $u);
+            push @changed, "stopped $u (block_link is off)";
+        }
+    }
+    return @changed;
+}
+sub blocklink_version_file ($self) { return $self->{blocklink_version_file} // $ENV{HEARTH_BLOCKLINK_RUN} // '/run/hearth-mail-blocklink/version' }
 
 sub _active ($self, $unit) { my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $unit); return $rc == 0 }
 
@@ -733,7 +825,14 @@ sub banner ($self, $port) {
     return $buf =~ s/\s+$//r;
 }
 
-# how many mailboxes exist under the root; undef when this user may not look (the root is vmail's, 0770)
+# does something accept a connection on the port? (a milter says nothing until the MTA speaks)
+sub port_open ($self, $port) {
+    return defined $self->{probe}->($port) ? 1 : 0 if $self->{probe};
+    my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 3) or return 0;
+    close $sock;
+    return 1;
+}
+
 # ---- quotas -------------------------------------------------------------------------------
 
 sub cmd_quota ($self, @args) {
@@ -981,15 +1080,31 @@ sub cmd_status ($self, @args) {
     my ($crt, undef, $kind) = $self->tls_files;
     my ($qrc, $qout) = $self->runner->('postqueue', '-p');
     my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
+    my $bl = $self->block_link_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
     my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued,
-                 smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef) };
+                 smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef),
+                 block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef) };
     if ($self->opt('json')) { $self->json($data); return 0 }
     $self->say("mail for " . join(', ', $self->domains) . " at " . $self->mail_host,
         '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
         '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
         "  mailboxes:      " . ($self->mailbox_count // '?') . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
-        '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'));
-    return (defined $b{25} && defined $b{143}) ? 0 : 1;
+        '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'),
+        '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'));
+    return (defined $b{25} && defined $b{143} && ($bl // 1)) ? 0 : 1;
+}
+
+# the purge timer's verb: links older than the store's 90 days go
+sub cmd_blocklink ($self, $action = '', @args) {
+    $self->getopts(\@args);
+    die "usage: hearth mail blocklink purge\n" unless $action eq 'purge' && !@args;
+    require Hearth::Mail::BlockLink::Store;
+    my $store = Hearth::Mail::BlockLink::Store->new(dbh => $self->dbh);
+    unless ($store->table_ok) { $self->say('mail: no block links table yet (sudo hearth apply migrates the mail schema)'); return 0 }
+    if ($self->dry_run) { $self->say('mail: would drop block links older than ' . $store->days . ' days'); return 0 }
+    my $n = $store->purge;
+    $self->say("mail: dropped $n block link" . ($n == 1 ? '' : 's') . ' older than ' . $store->days . ' days');
+    return 0;
 }
 
 sub cmd_queue ($self, @args) {

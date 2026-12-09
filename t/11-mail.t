@@ -130,7 +130,10 @@ my $set = mail(domains => ['other.example'])->postfix_settings;
 is $set->{virtual_mailbox_domains}, 'home.test, other.example', 'postfix: mail domains'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
 is $set->{smtpd_sasl_auth_enable}, 'no', 'postfix: no AUTH on 25'; like $set->{smtpd_relay_restrictions}, qr/reject_unauth_destination/, 'postfix: no open relay';
 is $set->{virtual_alias_maps}, "proxy:pgsql:$d/postfix/hearth-alias.cf", 'postfix: aliases from the identity schema';
-like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND l\.enabled AND a\.status = 'active'$/, 'alias query: deliver to the account or forward outside';
+like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND l\.enabled AND a\.status = 'active' UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/,
+    'alias query: deliver to the account or forward outside; an account address maps to itself, so a catch-all does not take it';
+is Hearth::Mail::blocked_query(), "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled", 'blocked query: a paused alias is refused at RCPT time';
+is $set->{smtpd_recipient_restrictions}, "check_recipient_access proxy:pgsql:$d/postfix/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname", 'the paused-alias check comes before the permits (local senders too)';
 
 # ---- prepare with fakes
 @cmds = (); %pc = (inet_interfaces => 'loopback-only', myhostname => 'ct', mydestination => '$myhostname, localhost');
@@ -143,7 +146,7 @@ like "@ch", qr/wrote .*mail\.password/, 'mail role password'; like "@ch", qr/cre
 my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';
 like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;\nGRANT SELECT \(alias_id, address, account_id, forward_to, enabled\) ON identity\.aliases TO mail;/, 'column-scoped grants (aliases too)';
-like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written';
+like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written'; like "@ch", qr/wrote .*hearth-blocked\.cf/, 'postfix blocked-alias map written';
 is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
 like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
 my ($ossl) = grep { $_->{argv}[0] eq 'openssl' } @cmds; like "@{ $ossl->{argv} }", qr/-subj \/CN=mail\.home\.test .*subjectAltName=DNS:mail\.home\.test,DNS:imap\.home\.test,DNS:smtp\.home\.test/, 'cert names';

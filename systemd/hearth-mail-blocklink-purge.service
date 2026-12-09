@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth mail -- drop click-to-block links older than 90 days
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth mail blocklink purge

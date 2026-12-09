@@ -1,0 +1,23 @@
+[Unit]
+Description=Hearth mail -- the click-to-block link milter (a link into inbound mail to an alias)
+Documentation=man:hearth(8) man:hearth-mail-blocklink(8)
+After=network.target postgresql.service
+
+# No [Install] section: hearth ties this unit to hearth.target while
+# features.mail.block_link is on (hearth apply) and stops it when it is off.
+[Service]
+Type=simple
+User=hearth-mail
+Group=hearth
+ExecStart=/usr/bin/hearth-mail-blocklink
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=hearth-mail-blocklink
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
