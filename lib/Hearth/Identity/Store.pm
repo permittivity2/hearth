@@ -152,6 +152,28 @@ sub add_alias ($self, $id, $address, $forward_to = undef) {
     $self->_audit($id, 'alias.added', { address => $address, forward_to => $forward_to });
     return $aid;
 }
+# The click-to-block link: pause the alias a message came to, or -- for an address only the
+# account's catch-all matched -- add it as an exact alias, paused (exact beats catch-all, so the
+# catch-all no longer takes it). One event, alias.blocked, says how it came about. Returns
+# 'paused' or 'added'; dies when the alias is somebody else's or the address is an account.
+sub block_alias ($self, $id, $address) {
+    my $addr = lc $address;
+    my $dbh = $self->{dbh};
+    my $a = $self->find_alias($addr);
+    die "$addr is not your alias\n" if $a && $a->{account_id} != $id;
+    die "$addr is an account's own address\n" if !$a && $self->find($addr);
+    $dbh->begin_work;
+    my $how = eval {
+        my $how;
+        if ($a) { $dbh->do('UPDATE identity.aliases SET enabled = false WHERE alias_id = ?', undef, $a->{alias_id}); $how = 'paused' }
+        else    { $dbh->do('INSERT INTO identity.aliases (address, account_id, enabled) VALUES (?, ?, false)', undef, $addr, $id); $how = 'added' }
+        $self->_audit($id, 'alias.blocked', { address => $addr, via => 'block_link', how => $how });
+        $dbh->commit;
+        $how;
+    };
+    if (!defined $how) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    return $how;
+}
 sub remove_alias ($self, $address) {
     my $a = $self->find_alias($address) or return 0;
     $self->{dbh}->do('DELETE FROM identity.aliases WHERE alias_id = ?', undef, $a->{alias_id});

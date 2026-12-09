@@ -1,0 +1,52 @@
+#!/usr/bin/perl
+# hearth-mail-blocklink -- the mail feature's click-to-block link milter.
+# Listens on inet:8893@127.0.0.1 for Postfix; hearth-mail-blocklink.service runs it as hearth-mail.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Mail::BlockLink;
+
+exit Hearth::Mail::BlockLink->new->run(@ARGV);
+
+__END__
+
+=head1 NAME
+
+hearth-mail-blocklink - the click-to-block link milter of Hearth's mail feature
+
+=head1 SYNOPSIS
+
+  hearth-mail-blocklink [--listen inet:8893@127.0.0.1]
+
+=head1 DESCRIPTION
+
+A milter (Sendmail::PMilter) that Postfix consults last for mail arriving over
+SMTP. When a message is addressed to an alias or a catch-all of a suite
+account, one link is put into it -- a C<List-Unsubscribe> header, a short
+footer in every text part, or both, as C<features.mail.block_link> says
+(C<header>, C<body>, C<both>; C<off> and this daemon does not run). The link
+opens the login service's C</block/E<lt>tokenE<gt>> page, where the signed-in
+recipient pauses the alias the message came to; the milter itself blocks
+nothing. Mail an authenticated client submits gets no link, a signed or
+encrypted message keeps its body, and every callback fails open: on any error
+the message goes through untouched. Recipients are recorded in
+C<mail.block_links>; C<hearth mail blocklink purge> drops them after 90 days.
+
+It is normally run by B<hearth-mail-blocklink.service> as the user
+B<hearth-mail> (group B<hearth>) and reads the suite's configuration and
+database password like the other Hearth daemons. C<hearth apply> starts and
+stops it with the setting.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain>,
+the C<database:> block and C<features.mail.block_link> /
+C<features.mail.block_link_url>; F</etc/hearth/secrets/db.password> (readable
+by the hearth group); F</run/hearth-mail-blocklink/version>, the hearthd
+version this process runs (C<hearth apply> restarts an older one).
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/mail.md>
+
+=cut

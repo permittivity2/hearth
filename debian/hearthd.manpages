@@ -3,3 +3,4 @@ debian/hearth-login.8
 debian/hearth-notes.8
 debian/hearth-drive.8
 debian/hearth-search.8
+debian/hearth-mail-blocklink.8

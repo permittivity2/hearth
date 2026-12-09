@@ -38,6 +38,17 @@ use Hearth::Util ();
 #   POST /reset/<token>     password + password2 -> set, link spent, every session ended, back to /login
 #   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
 #   POST /admin/accounts/invite  a new account without a password, and its invitation link
+#
+# The click-to-block link the mail feature's milter puts into inbound mail (mail.block_links,
+# features.mail.block_link; the table is read straight through the login's handle, mail may
+# run on another node):
+#   GET  /block/<token>     signed out: off to /login and back here BEFORE the token is looked up (a
+#                           stranger holding a forwarded link learns nothing, not even whether it is
+#                           valid); signed in: the visitor's own addresses among the link's recipients,
+#                           a Block box each -- an alias is paused, an address only a catch-all matched
+#                           gets an exact alias, paused; the account's own address cannot be blocked
+#   POST /block/<token>     same origin, signed in, valid link, every chosen address the visitor's ->
+#                           blocked (audit alias.blocked), with a link to the account page to resume
 
 has hearth       => sub ($self) { Hearth::Config->new->load };
 has base_domain  => sub ($self) { $self->hearth->{base_domain} };
@@ -52,6 +63,15 @@ sub store ($self, @set) {
         delete $self->{store};
     }
     return $self->{store} = Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth));
+}
+# the click-to-block links, read through the same handle (a fake in tests)
+sub blocklinks ($self, @set) {
+    if (@set) { $self->{blocklinks} = $set[0]; return $self }
+    return $self->{blocklinks} if $self->{blocklinks} && !$self->{blocklinks}->can('dbh');
+    my $dbh = $self->store->dbh;
+    return $self->{blocklinks} if $self->{blocklinks} && $self->{blocklinks}->dbh == $dbh;
+    require Hearth::Mail::BlockLink::Store;
+    return $self->{blocklinks} = Hearth::Mail::BlockLink::Store->new(dbh => $dbh);
 }
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
 has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_aliases} : undef) // 50 };
@@ -111,6 +131,9 @@ sub startup ($self) {
     $act->post('/aliases/remove')->to('main#alias_remove');
     $act->post('/aliases/toggle')->to('main#alias_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
+    # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
+    $r->get('/block/:token')->to('main#block_form');
+    $r->under('/block/:token')->to('main#same_origin')->post('/')->to('main#block');
     # the admin page: accounts, roles, password resets -- for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
     $adm->get('/')->to('main#admin');
@@ -339,6 +362,61 @@ sub admin_role ($c) {
 sub form ($c) {
     $c->stash(error => undef, email => '', next => $c->param('next') // '', notice => $c->flash('notice'));
     $c->render('form');
+}
+
+# ---- the click-to-block link -------------------------------------------------------------------
+
+# the link the token names, or undef (unknown, too old, malformed, or no mail.block_links anywhere in the suite)
+sub _block_link ($c) {
+    my $raw = $c->param('token') // '';
+    return undef unless $raw =~ /^[0-9a-f]{64}$/;
+    return eval { $c->app->blocklinks->find($raw) };
+}
+
+# the link's recipients that are the visitor's, each with what the page can do about it:
+#   block    an alias of theirs, still enabled; or an address their catch-all took (add + pause)
+#   blocked  an alias of theirs that is paused already
+#   primary  the account's own address: nothing to block
+sub _block_entries ($c, $link, $s) {
+    my $store = $c->app->store;
+    my @out;
+    for my $r (@{ $link->{recipients} // [] }) {
+        next unless ref $r eq 'HASH' && ($r->{account_id} // -1) == $s->{account_id} && defined $r->{address};
+        my $addr = lc $r->{address};
+        if (($r->{kind} // '') eq 'primary' || lc($s->{email}) eq $addr) { push @out, { address => $addr, state => 'primary' }; next }
+        my $a = eval { $store->find_alias($addr) };
+        if ($a && $a->{account_id} != $s->{account_id}) { next }                  # became somebody else's since: not ours to touch
+        push @out, { address => $addr, state => ($a && !($a->{enabled} // 1)) ? 'blocked' : 'block', catchall => (!$a && ($r->{kind} // '') eq 'catchall') ? 1 : 0 };
+    }
+    return @out;
+}
+
+sub block_form ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
+    my $link = $c->_block_link or return $c->render('block_invalid', status => 404);
+    $c->stash(s => $s, entries => [ $c->_block_entries($link, $s) ], error => undef);
+    return $c->render('block');
+}
+
+# same_origin ran already; then the sign-in, the link, and that every chosen address is the visitor's
+sub block ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
+    my $link = $c->_block_link or return $c->render('block_invalid', status => 404);
+    my @entries = $c->_block_entries($link, $s);
+    my %can = map { $_->{address} => $_ } grep { $_->{state} eq 'block' } @entries;
+    my @chosen = grep { length } map { lc } @{ $c->every_param('address') };
+    $c->stash(s => $s, entries => \@entries);
+    return $c->render('block', error => 'Tick at least one address to block.', status => 400) unless @chosen;
+    if (my @bad = grep { !$can{$_} } @chosen) { return $c->render('block', error => "Not one of your addresses on this link: @bad", status => 403) }
+    my $store = $c->app->store;
+    my (@done, @failed);
+    for my $addr (@chosen) {
+        eval { $store->block_alias($s->{account_id}, $addr); push @done, $addr; 1 } or push @failed, "$addr (" . ($@ =~ s/\s+$//r) . ')';
+    }
+    $c->stash(done => \@done, failed => \@failed);
+    return $c->render('block_done', status => (@failed && !@done ? 400 : 200));
 }
 
 # ---- forgotten passwords and invitations ----------------------------------------------------------
@@ -670,6 +748,54 @@ tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{tex
 <h1>This link has expired</h1>
 <p>It was used already, is too old, or never existed. <a href="/forgot">Ask for a new one</a>, or ask an administrator.</p>
 <p><small><a href="/login">Back to sign in</a></small></p>
+
+@@ block.html.ep
+% layout 'hearth', title => 'Block an address';
+<h1>Block an address</h1>
+% if ($error) {
+<p class="error"><%= $error %></p>
+% }
+% my @block = grep { $_->{state} eq 'block' } @$entries;
+% if (!@$entries) {
+<p>This link belongs to a message that was not sent to any address of <%= $s->{email} %>. Nothing to do here.</p>
+% } else {
+<p><small>Signed in as <%= $s->{email} %>. A message was sent to the addresses below. Blocking one pauses it: mail to it is refused from now on, until you resume it on <a href="/account">your account page</a>.</small></p>
+<form method="post" action="/block/<%= param('token') %>">
+<table class="aliases">
+% for my $e (@$entries) {
+  <tr><td><%= $e->{address} %></td><td>
+%   if ($e->{state} eq 'block') {
+    <label><input type="checkbox" name="address" value="<%= $e->{address} %>" class="check" checked> <%= $e->{catchall} ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
+%   } elsif ($e->{state} eq 'blocked') {
+    <small>already blocked</small>
+%   } else {
+    <small>your main address: it cannot be blocked</small>
+%   }
+  </td></tr>
+% }
+</table>
+% if (@block) {
+  <button type="submit">Block</button>
+% }
+</form>
+% }
+<p><small><a href="/account">Your account</a></small></p>
+
+@@ block_done.html.ep
+% layout 'hearth', title => 'Blocked';
+<h1><%= @$done ? 'Blocked' : 'Nothing blocked' %></h1>
+% if (@$done) {
+<p class="notice">Mail to <%= join ', ', @$done %> is refused from now on.</p>
+% }
+% if (@$failed) {
+<p class="error">Could not block: <%= join '; ', @$failed %></p>
+% }
+<p>Changed your mind? <a href="/account">Your account page</a> lists your aliases; resume one there.</p>
+
+@@ block_invalid.html.ep
+% layout 'hearth', title => 'Link not valid';
+<h1>This link is not valid any more</h1>
+<p>It is too old, or never existed. Your aliases can still be paused on <a href="/account">your account page</a>.</p>
 
 @@ account.html.ep
 % layout 'hearth', title => 'Your account';

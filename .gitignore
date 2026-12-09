@@ -22,3 +22,4 @@ Makefile
 Makefile.old
 pm_to_blib
 debian/hearth-login.8
+debian/hearth-mail-blocklink.8

@@ -2,11 +2,11 @@ name: mail
 summary: Mail for base_domain -- Postfix receives and submits, Dovecot stores (IMAP) and delivers (LMTP); identity accounts are the mailboxes
 module: Hearth::Mail
 requires: [identity]
-packages: [postfix, postfix-pgsql, dovecot-core, dovecot-imapd, dovecot-lmtpd, dovecot-pgsql, opendkim, opendkim-tools]
+packages: [postfix, postfix-pgsql, dovecot-core, dovecot-imapd, dovecot-lmtpd, dovecot-pgsql, opendkim, opendkim-tools, libsendmail-pmilter-perl, libemail-mime-perl]
 units: [opendkim.service, postfix.service, dovecot.service]
 ports: [25, 587, 143, 993]
 footprint:
-  ram_mb: 96
+  ram_mb: 112
   disk_mb: 60
 certified:
   postfix: ['3.8', '3.9', '3.10']
