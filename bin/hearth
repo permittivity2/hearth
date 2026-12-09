@@ -304,6 +304,7 @@ login and web.
   hearth notes purge                        what the timer runs
   hearth notes shares [<email>] [--json]    the share links: whose, which note, expiry, state
   hearth notes unshare <token>              a share link stops working now
+  hearth notes import <email> < notes.jsonl notes from another system (one JSON object per line), stamps kept
 
 Full reference: F</usr/share/doc/hearthd/notes.md>.
 
@@ -319,6 +320,8 @@ C<hearth account deprovision --purge>. Needs identity, login and web.
 
   hearth calendar status | url
   hearth calendar accounts [--json]    who has calendars and address books -- counts, never the content
+  hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]
+                                       a calendar or an address book from another system, as a collection
 
 Full reference: F</usr/share/doc/hearthd/calendar.md>.
 
@@ -341,6 +344,8 @@ old trash and expired links daily. Needs identity, login and web.
   hearth drive recount [<email>]          count the folders again
   hearth drive shares [<email>] [--json]  the public links; unshare <token> takes one back
   hearth drive purge                      drop old trash and expired links (the timer)
+  hearth drive import <email> <dir> [--into <subfolder>] [--replace]
+                                          copy a directory tree into the folder: paths and mtimes kept, owner and modes fixed
 
 Full reference: F</usr/share/doc/hearthd/drive.md>.
 
