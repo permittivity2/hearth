@@ -76,7 +76,7 @@ SQL
 sub _first_line ($body) { my ($l) = grep { /\S/ } split /\n/, $body // ''; return _trim($l // 'Untitled', 80) }
 sub _cut ($hits, $limit) { my $total = @$hits; splice @$hits, $limit if @$hits > $limit; return { hits => $hits, total => $total, more => ($total > $limit ? 1 : 0), error => undef } }
 
-# ---- files: the names under the drive folder (never the content) ---------------------------
+# ---- files: the names under the drive folder (never the content); dot entries, the page's .Trash among them, are skipped ----
 sub files ($self, $acct, $q) {
     my @words = _words($q) or return { hits => [], total => 0, error => undef };
     my $root = "$self->{drive_root}/$acct->{account_id}";

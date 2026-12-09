@@ -2,25 +2,29 @@ package Hearth::Drive;
 use v5.36;
 use parent 'Hearth::Daemon';
 use File::Path qw(make_path remove_tree);
-use File::Find ();
+use JSON::PP ();
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Drive::Store;
+use Hearth::Drive::Trash;
 use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
 # Two doors to the same folder:
 #   the page      https://drive.<bd>/        Hearth::Drive::App (hearth-drive.service): browse, upload,
-#                                            download, folders, rename, delete -- behind the login (cookie)
+#                                            download, folders, rename, delete (to a trash), share by link
+#                                            -- behind the login (cookie)
 #   WebDAV        https://drive.<bd>/dav/    nginx's own dav module (+ dav-ext for PROPFIND and locks) with
 #                                            email + password the HTTP way: Finder, Explorer, GNOME Files,
 #                                            Android file managers mount it; the login service checks the
 #                                            password, nginx serves <root>/<account id>/ as the folder
+#   a link        https://drive.<bd>/s/<token>   PUBLIC: a file or folder its owner shared, no account needed
 # The folder is <root>/<account_id>/ (the id, never the address: stable, and safe in a path). Files
 # are owned by whoever wrote them (hearth-drive or www-data) in group www-data, group-writable, in
 # setgid directories, so both doors read and write everything. The backup feature archives the
-# root, `hearth account deprovision --purge` removes the account's folder.
+# root, `hearth account deprovision --purge` removes the account's folder (its quota, links and
+# usage row go with the account row, ON DELETE CASCADE).
 #
 #   features:
 #     drive:
@@ -29,15 +33,20 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #       root: /srv/hearth/drive          # where the files live (a drop-in lets the daemon write there)
 #       max_file_mb: 2048                # the biggest single upload, either door
 #       quota: 0                         # everyone's folder limit (10G, 500M; 0 = unlimited); drive.quotas overrides per account
+#       trash_days: 30                   # what the page deleted is dropped from <folder>/.Trash/ after this many days
 #
 #   hearth drive status | url
 #   hearth drive accounts [--json]     who has files: how many, how much, the limit -- never the names
 #   hearth drive quota <email> [<size>|default]   one account's limit and use
+#   hearth drive recount [<email>]     count the folders again (the usage table is a running total)
+#   hearth drive shares [<email>] [--json]   every public link;  hearth drive unshare <token>  take one back
+#   hearth drive purge                 drop what has sat in the trash longer than trash_days, and expired links (the timer)
 #
 # The quota holds for both doors: the page refuses an upload that would go over, and
 # every WebDAV request is checked by the daemon first (nginx's auth_request goes to
 # /dav-auth, which asks the login service who it is and, for a PUT, whether the bytes
-# fit; over the limit the client gets 507 Insufficient Storage).
+# fit; over the limit the client gets 507 Insufficient Storage). What a folder uses is
+# drive.usage, a running total the daemon keeps (Hearth::Drive::Store::fresh_usage).
 
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub default_port   ($self) { return 8083 }
@@ -46,6 +55,7 @@ sub service_groups ($self) { return ('www-data') }
 use constant DEFAULT_ROOT => '/srv/hearth/drive';
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
+sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
 sub quota_mb ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
 sub nginx_snippet { return $ENV{HEARTH_NGINX_CONFD} // '/etc/nginx/conf.d/hearth-drive.conf' }
 sub dropin_path   { return ($ENV{HEARTH_SYSTEMD_DIR} // '/etc/systemd/system') . '/hearth-drive.service.d/hearth-root.conf' }
@@ -55,6 +65,10 @@ sub verbs ($self) {
         $self->SUPER::verbs,
         { name => 'accounts', args => '[--json]', summary => 'who has files: how many, how much, the limit (never the names)', code => 'cmd_accounts', root => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a folder\'s limit and use; set one (10G, 500M, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
+        { name => 'recount', args => '[<email>]', summary => 'count the folders again (what they use is kept as a running total)', code => 'cmd_recount', root => 1 },
+        { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1 },
+        { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
+        { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
     );
 }
 
@@ -64,7 +78,7 @@ sub dbh ($self) {
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 sub store    ($self) { return $self->{store}    //= Hearth::Drive::Store->new(dbh => $self->dbh) }
 
-# the schema (drive.quotas): before the daemon first starts, and on every apply
+# the schema (drive.quotas, shares, usage): before the daemon first starts, and on every apply
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
     my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
@@ -74,13 +88,16 @@ sub migrate ($self) {
     return @d ? ('migrated drive to ' . sprintf('%03d', $d[-1]{version})) : ();
 }
 
-# the site: the page behind the login, and under /dav/ nginx's WebDAV with email + password
+# the site: the page behind the login, under /dav/ nginx's WebDAV with email + password,
+# and /s/ open to anyone with a link
 sub http_sites ($self) {
     my ($root, $max) = ($self->root, int $self->max_file_mb);
     my $listen = $self->listen =~ s{/+$}{}r;
     # WebDAV asks the drive daemon first (/dav-auth): who is this (the login service decides,
     # email + password the HTTP way) and, for a PUT, does it fit the quota (the daemon's 403
-    # carries X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage)
+    # carries X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage).
+    # /s/ is public: no auth_request, the same proxy headers as the rest of the site, and the
+    # identity headers emptied (nginx drops a header set to ""), so a visitor cannot forge one.
     my $extra = <<"EOT";
     client_max_body_size ${max}m;
     proxy_request_buffering off;
@@ -110,6 +127,20 @@ sub http_sites ($self) {
         dav_access user:rw group:rw;
         create_full_put_path on;
         autoindex on;
+    }
+    location /s/ {
+        auth_request off;
+        proxy_pass $listen;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Hearth-Account "";
+        proxy_set_header X-Hearth-Email "";
+        proxy_set_header X-Hearth-Roles "";
+        proxy_set_header X-Remote-User "";
     }
 EOT
     return ({ name => 'drive', host => 'drive', proxy => $self->listen, auth => 1, extra => $extra });
@@ -196,20 +227,22 @@ sub ensure_folders ($self) {
 sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "root must be an absolute path (got '" . $self->root . "')" unless $self->root =~ m{^/};
-    push @{ $r->{problems} }, 'max_file_mb must be a whole number' if defined $self->fcfg->{max_file_mb} && $self->fcfg->{max_file_mb} !~ /^\d+$/;
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb trash_days);
     my $q = $self->fcfg->{quota};
     push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
     return $r;
 }
 
-# how much each account keeps: files and bytes under its folder (never a name)
-sub usage ($self, $id) {
+# how much each account keeps: files and bytes under its folder (never a name) -- the running
+# total in drive.usage, recounted when missing, stale or old (force => 1: now); a count without the table
+sub usage ($self, $id, %o) {
     my $dir = $self->folder($id);
     return { files => 0, bytes => 0 } unless -d $dir;
-    my ($files, $bytes) = (0, 0);
-    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; $files++; $bytes += -s _ }, no_chdir => 1 }, $dir);
+    return $self->store->fresh_usage($id, $dir, %o) if eval { $self->store->table_ok };
+    my ($files, $bytes) = Hearth::Drive::Store::count_folder($dir);
     return { files => $files, bytes => $bytes };
 }
+sub _ago ($u) { return !defined $u->{age} ? 'now' : $u->{stale} ? 'stale' : $u->{age} < 90 ? 'just now' : $u->{age} < 5400 ? int($u->{age} / 60 + 0.5) . ' min ago' : $u->{age} < 90000 ? int($u->{age} / 3600 + 0.5) . ' h ago' : int($u->{age} / 86400 + 0.5) . ' d ago' }
 sub cmd_accounts ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth drive accounts [--json]\n" if @args;
@@ -219,11 +252,12 @@ sub cmd_accounts ($self, @args) {
         next unless -d $self->folder($a->{account_id});
         my $u = $self->usage($a->{account_id});
         next unless $u->{files} || $a->{status} eq 'active';
-        push @rows, { account_id => $a->{account_id} + 0, email => $a->{email}, status => $a->{status}, %$u, quota_mb => $own->{ $a->{account_id} } // $self->quota_mb };
+        push @rows, { account_id => $a->{account_id} + 0, email => $a->{email}, status => $a->{status}, files => $u->{files}, bytes => $u->{bytes}, counted => _ago($u),
+                      trash => Hearth::Drive::Trash->new(home => $self->folder($a->{account_id}))->count, quota_mb => $own->{ $a->{account_id} } // $self->quota_mb };
     }
     if ($self->opt('json')) { $self->json(\@rows); return 0 }
     return $self->say('nobody has a drive folder yet') // 0 unless @rows;
-    $self->say(table([ 'ACCOUNT', 'FILES', 'SIZE', 'QUOTA', 'STATUS' ], map { [ $_->{email}, $_->{files}, sprintf('%.1f MB', $_->{bytes} / 1048576), size_text($_->{quota_mb}), $_->{status} ] } @rows));
+    $self->say(table([ 'ACCOUNT', 'FILES', 'SIZE', 'QUOTA', 'TRASH', 'COUNTED', 'STATUS' ], map { [ $_->{email}, $_->{files}, sprintf('%.1f MB', $_->{bytes} / 1048576), size_text($_->{quota_mb}), $_->{trash}, $_->{counted}, $_->{status} ] } @rows));
     return 0;
 }
 
@@ -250,7 +284,72 @@ sub cmd_quota ($self, @args) {
     return 0;
 }
 
-# hearth account deprovision: the account's folder
+# the running total, counted again now: one account or everyone with a folder
+sub cmd_recount ($self, @args) {
+    $self->getopts(\@args);
+    my ($email) = @args;
+    die "usage: hearth drive recount [<email>]\n" if @args > 1 || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/);
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    my @accounts = defined $email ? ($self->identity->find($email) // die "no account $email\n") : grep { -d $self->folder($_->{account_id}) } @{ $self->identity->list(all => 1) };
+    my @rows;
+    for my $a (@accounts) {
+        my $before = $self->store->usage_for($a->{account_id});
+        my $u = $self->dry_run ? do { my ($f, $b) = Hearth::Drive::Store::count_folder($self->folder($a->{account_id})); { files => $f, bytes => $b } } : $self->usage($a->{account_id}, force => 1);
+        push @rows, { email => $a->{email}, account_id => $a->{account_id} + 0, files => $u->{files}, bytes => $u->{bytes}, was_bytes => $before ? $before->{bytes} : undef, was_files => $before ? $before->{files} : undef };
+    }
+    if ($self->opt('json')) { $self->json(\@rows); return 0 }
+    $self->say(sprintf('%s: %d file%s, %.1f MB%s', $_->{email}, $_->{files}, $_->{files} == 1 ? '' : 's', $_->{bytes} / 1048576,
+                       !defined $_->{was_bytes} ? ' (not counted before)' : $_->{was_bytes} == $_->{bytes} && $_->{was_files} == $_->{files} ? ' (as recorded)' : sprintf(' (the total said %d file%s, %.1f MB)', $_->{was_files}, $_->{was_files} == 1 ? '' : 's', $_->{was_bytes} / 1048576))) for @rows;
+    $self->say('nobody has a drive folder yet') unless @rows;
+    return 0;
+}
+
+sub _stamp ($t) { return '' unless defined $t; return substr("$t", 0, 16) unless $t =~ /^\d+$/; my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) }   # the database's text, or an epoch (tests)
+sub cmd_shares ($self, @args) {
+    $self->getopts(\@args);
+    my ($email) = @args;
+    die "usage: hearth drive shares [<email>] [--json]\n" if @args > 1 || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/);
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    my $a = defined $email ? ($self->identity->find($email) // die "no account $email\n") : undef;
+    my @rows = @{ $self->store->all_shares($a ? $a->{account_id} : undef) };
+    if ($self->opt('json')) { $self->json([ map { { %$_, account_id => $_->{account_id} + 0, downloads => $_->{downloads} + 0, expired => ($_->{expired} ? JSON::PP::true() : JSON::PP::false()), created_at => "$_->{created_at}", expires_at => (defined $_->{expires_at} ? "$_->{expires_at}" : undef), url => $self->url . "/s/$_->{token}" } } @rows ]); return 0 }
+    return $self->say(defined $email ? "$email has no public links" : 'no public links') // 0 unless @rows;
+    $self->say(table([ 'ACCOUNT', 'PATH', 'KIND', 'MADE', 'EXPIRES', 'FETCHED', 'TOKEN' ], map { [ $_->{email}, $_->{rel}, $_->{kind}, _stamp($_->{created_at}), ($_->{expired} ? 'expired ' : '') . (defined $_->{expires_at} ? _stamp($_->{expires_at}) : 'never'), $_->{downloads}, $_->{token} ] } @rows));
+    return 0;
+}
+sub cmd_unshare ($self, @args) {
+    my ($token) = @args;
+    die "usage: hearth drive unshare <token>\n" if @args != 1 || $token !~ /^[A-Za-z0-9_-]{22,128}$/;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    my $n = $self->dry_run ? 1 : $self->store->revoke_share($token);
+    die "no such link\n" unless $n;
+    $self->say(($self->dry_run ? 'would take back' : 'took back') . " the link $token");
+    return 0;
+}
+
+# the timer's work: every folder's trash loses what has sat there longer than trash_days
+# (the usage total loses it too), and expired links go from the table
+sub cmd_purge ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth drive purge\n" if @args;
+    my $days = $self->trash_days;
+    my ($items, $bytes, $folders) = (0, 0, 0);
+    my $table_ok = eval { $self->store->table_ok };
+    for my $a (@{ $self->identity->list(all => 1) }) {
+        my $dir = $self->folder($a->{account_id});
+        next unless -d "$dir/.Trash";
+        my ($i, $f, $b) = Hearth::Drive::Trash->new(home => $dir)->purge($days, dry_run => $self->dry_run);
+        next unless $i;
+        ($items, $bytes, $folders) = ($items + $i, $bytes + $b, $folders + 1);
+        $self->store->add_usage($a->{account_id}, -$b, -$f) if $table_ok && !$self->dry_run;
+    }
+    my $links = $table_ok ? ($self->dry_run ? scalar grep { $_->{expired} } @{ $self->store->all_shares } : $self->store->drop_expired_shares) : 0;
+    $self->say(sprintf('%s %d item%s (%.1f MB) from the trash of %d account%s (older than %d day%s), and %d expired link%s', $self->dry_run ? 'would drop' : 'dropped',
+                       $items, $items == 1 ? '' : 's', $bytes / 1048576, $folders, $folders == 1 ? '' : 's', $days, $days == 1 ? '' : 's', $links, $links == 1 ? '' : 's'));
+    return 0;
+}
+
+# hearth account deprovision: the account's folder (the quota, links and usage rows go by cascade)
 sub account_objects ($self, $email) {
     my $a = $self->identity->find($email) or return ();
     my $dir = $self->folder($a->{account_id});
@@ -265,6 +364,7 @@ sub account_purge ($self, $email) {
     my $u = $self->usage($a->{account_id});
     remove_tree($dir);
     die "could not remove $dir\n" if -d $dir;
+    eval { $self->store->forget_usage($a->{account_id}) };    # the row says 0 either way; the account row takes it along later
     return (sprintf('removed the files %s (%d file%s, %.1f MB)', $dir, $u->{files}, $u->{files} == 1 ? '' : 's', $u->{bytes} / 1048576));
 }
 
