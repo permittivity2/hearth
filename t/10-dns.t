@@ -110,6 +110,14 @@ is $by{'ns2.home.test A'}{content}, '203.0.113.5', 'nameserver A records at publ
 is $by{'home.test A'}{content}, '203.0.113.5', 'apex A'; is $by{'wiki.home.test A'}{content}, '203.0.113.5', 'site host A';
 is $by{'mail.home.test A'}{content}, '203.0.113.6', 'extra record'; is $by{'home.test MX'}{content}, '10 mail.home.test.', '@ means the apex, type upper-cased';
 is $by{'www.home.test A'}{content}, '203.0.113.9', 'a config record for a derived name wins';
+# several edges: an A record per address, a nameserver name gets one of them
+my $two = dns(public_ip => ['203.0.113.5', '203.0.113.6'], nameservers => [qw(ns1 ns2 ns3)])->desired->{'home.test'};
+is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'home.test' && $_->{type} eq 'A' } @$two ], ['203.0.113.5', '203.0.113.6'], 'apex: both addresses';
+is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'wiki.home.test' && $_->{type} eq 'A' } @$two ], ['203.0.113.5', '203.0.113.6'], 'a site: both';
+is_deeply [ map { $_->{content} } grep { $_->{name} =~ /^ns\d/ && $_->{type} eq 'A' } @$two ], ['203.0.113.5', '203.0.113.6', '203.0.113.5'], 'nameservers: one each, round robin';
+is dns(public_ip => ['203.0.113.5', '203.0.113.6'])->public_ip, '203.0.113.5', 'public_ip is the first';
+like "@{ dns(public_ip => ['203.0.113.5', 'x'])->check->{problems} }", qr/public_ip 'x' is not an IPv4 address/, 'each address checked';
+like "@{ dns(public_ip => [])->check->{problems} }", qr/public_ip: a list needs at least one address/, 'an empty list is refused';
 is scalar(grep { $_->{name} eq 'www.home.test' } @{ $want->{'home.test'} }), 1, 'and replaces it';
 ok !(grep { $_->{name} eq 'ext.other.example' } @{ $want->{'home.test'} }), 'a site under another zone is not in base_domain';
 is_deeply [ map { "$_->{type}" } @{ $want->{'other.example'} } ], [qw(SOA NS NS A)], 'the other zone: SOA, NS, the config record (no derived A for the apex)';

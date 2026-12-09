@@ -9,14 +9,16 @@ What the zone for `base_domain` contains:
 - `SOA` (primary `ns1.<base_domain>`, contact `hostmaster.<base_domain>`, serial bumped on change) and one
   `NS` per nameserver;
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
-  (`www`, `login`, your sites), all pointing at `public_ip`;
+  (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list);
 - the extra records from the config.
 
 ```yaml
 features:
   dns:
     enabled: true
-    public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4)
+    public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4);
+                                  # a list [203.0.113.5, 203.0.113.6] when several edges front the fleet: an A record each
+                                  # (a nameserver name gets one of them, the i-th, like its glue)
     listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 on this node; never the
                                   # loopback, so systemd-resolved's stub on 127.0.0.53 is left alone)
     nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1])

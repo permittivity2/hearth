@@ -17,7 +17,8 @@ use Hearth::DNS::Probe;
 #   features:
 #     dns:
 #       enabled: true
-#       public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4)
+#       public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4);
+#                                     # a list when several edges front the fleet: an A record each
 #       listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 here; never the loopback,
 #                                     # so systemd-resolved's stub on 127.0.0.53 is left alone)
 #       nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1]); point them at public_ip at
@@ -71,11 +72,15 @@ sub node_ips ($self) {
     return map { m{inet (\d+\.\d+\.\d+\.\d+)/} ? $1 : () } split /\n/, $out;
 }
 
-sub public_ip ($self) {
-    return $self->fcfg->{public_ip} if defined $self->fcfg->{public_ip};
+# public_ip: one address, or a list when several edges front the fleet (an A record each)
+sub public_ips ($self) {
+    my $p = $self->fcfg->{public_ip};
+    return @$p if ref $p eq 'ARRAY';
+    return ($p) if defined $p && length $p;
     my ($ip) = $self->node_ips;
-    return $ip;
+    return defined $ip ? ($ip) : ();
 }
+sub public_ip ($self) { my ($ip) = $self->public_ips; return $ip }
 
 sub listen_addrs ($self) {
     my $l = $self->fcfg->{listen};
@@ -127,7 +132,8 @@ sub save_challenges ($self, $c) {
 # { zone => [ { name, type, content, ttl } ... ] }  -- SOA serial is 0 here; the sync picks it
 sub desired ($self) {
     my $bd  = $self->base_domain;
-    my $ip  = $self->public_ip // die "dns: no public_ip and no global IPv4 address on this node\n";
+    my @ips = $self->public_ips or die "dns: no public_ip and no global IPv4 address on this node\n";
+    my $ip  = $ips[0];
     my $ttl = $self->ttl;
     my @ns  = $self->nameservers;
     my %z;
@@ -135,9 +141,11 @@ sub desired ($self) {
         my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl });
         push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl } } @ns;
         if ($zone eq $bd) {
-            push @r, { name => $bd, type => 'A', content => $ip, ttl => $ttl };
-            push @r, map { { name => $_, type => 'A', content => $ip, ttl => $ttl } } grep { $_ ne $bd && _under($_, $bd) } @ns;
-            push @r, map { { name => $_, type => 'A', content => $ip, ttl => $ttl } } grep { _under($_, $bd) } $self->site_hosts;
+            push @r, map { { name => $bd, type => 'A', content => $_, ttl => $ttl } } @ips;
+            # a nameserver name gets one address (its glue at the registrar is one address too): the i-th edge
+            my $i = 0;
+            push @r, map { { name => $_, type => 'A', content => $ips[ $i++ % @ips ], ttl => $ttl } } grep { $_ ne $bd && _under($_, $bd) } @ns;
+            for my $h (grep { _under($_, $bd) } $self->site_hosts) { push @r, map { { name => $h, type => 'A', content => $_, ttl => $ttl } } @ips }
         }
         $z{$zone} = \@r;
     }
@@ -154,7 +162,7 @@ sub desired ($self) {
                 next unless $z{$zone};
                 my $name = lc($e->{name} // '@');
                 $name = _qualify($name, $zone);
-                push @{ $z{$zone} }, { name => $name, type => uc $e->{type}, content => ($e->{content} // $ip), ttl => ($e->{ttl} // $ttl) };
+                push @{ $z{$zone} }, map { { name => $name, type => uc $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl) } } (defined $e->{content} ? ($e->{content}) : @ips);
             }
         }
     }
@@ -196,7 +204,8 @@ sub _qualify ($name, $zone) { $name = lc $name; return $name eq '@' ? $zone : $n
 sub check ($self) {
     my (@problems, @notes);
     my $f = $self->fcfg;
-    push @problems, "public_ip '$f->{public_ip}' is not an IPv4 address" if defined $f->{public_ip} && !valid_ipv4($f->{public_ip});
+    push @problems, "public_ip '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } (ref $f->{public_ip} eq 'ARRAY' ? @{ $f->{public_ip} } : defined $f->{public_ip} ? ($f->{public_ip}) : ());
+    push @problems, 'public_ip: a list needs at least one address' if ref $f->{public_ip} eq 'ARRAY' && !@{ $f->{public_ip} };
     push @problems, "listen address '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } $self->listen_addrs;
     push @problems, "listen: pdns must not take the loopback ($_), systemd-resolved lives there" for grep { /^127\./ } $self->listen_addrs;
     push @problems, "nameserver '$_' is not a host name" for grep { !valid_hostname($_) } $self->nameservers;
@@ -216,7 +225,7 @@ sub check ($self) {
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'dns needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
-    push @notes, 'no public_ip set and no global IPv4 address found' unless defined $self->public_ip;
+    push @notes, 'no public_ip set and no global IPv4 address found' unless $self->public_ips;
     # pdns running but not answering for the zone is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
     if ($arc == 0 && $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
@@ -404,8 +413,8 @@ sub _next_serial ($old) { my $t = time; return (defined $old && $old =~ /^\d+$/ 
 
 sub status_text ($self) {
     my ($addr) = $self->listen_addrs;
-    my $pub = $self->public_ip;
-    my $where = (defined $pub && $pub ne $addr) ? "$addr, public_ip $pub" : $addr;
+    my $pub = join '/', $self->public_ips;
+    my $where = (length $pub && $pub ne ($addr // '')) ? "$addr, public_ip $pub" : $addr;
     return 'no address to listen on' unless $addr;
     my $r = eval { $self->probe($addr, $self->base_domain, 'SOA') };
     return "not answering on $addr" unless $r;
@@ -461,8 +470,8 @@ sub cmd_test ($self, @args) {
     $name = lc($name // $self->base_domain);
     $type = uc($type // ($name eq $self->base_domain ? 'SOA' : 'A'));
     my ($addr) = $self->listen_addrs;
-    my $pub = $self->public_ip;
-    my $where = (defined $pub && $pub ne $addr) ? "$addr, public_ip $pub" : $addr;
+    my $pub = join '/', $self->public_ips;
+    my $where = (length $pub && $pub ne ($addr // '')) ? "$addr, public_ip $pub" : $addr;
     die "dns: no address to ask (features.dns.listen)\n" unless $addr;
     my $r = $self->probe($addr, $name, $type);
     if ($self->opt('json')) { $self->json({ server => $addr, name => $name, type => $type, %$r }); return $r->{rcode} eq 'NOERROR' ? 0 : 1 }
