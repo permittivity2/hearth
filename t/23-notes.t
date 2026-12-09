@@ -25,6 +25,7 @@ require Hearth::CLI;
     sub session ($self, $id) { my $acct = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{$acct}; return { session_id => $id, %$a, expires_at => '2027-01-01 00:00:00+00' } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
+    sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
 
     package FakeNotes;    # notes.notes in memory, the same shapes the SQL returns
     my $clock = 0;
@@ -74,9 +75,9 @@ my %origin = (Origin => 'https://notes.home.test');
 
 # ---- the daemon with nobody signed in
 my $t = fresh();
-$t->get_ok('/healthz')->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/hearthd' => $Hearth::VERSION)->json_is('/db' => 'ok');
+$t->get_ok('/healthz')->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/hearthd' => $Hearth::VERSION)->json_is('/db' => 'ok')->json_is('/notes' => 'ok');
 $notes->{dead} = 1;
-$t->get_ok('/healthz')->status_is(503)->json_is('/db' => 'error');
+$t->get_ok('/healthz')->status_is(503)->json_is('/notes' => 'error')->json_is('/db' => 'ok', 'identity is fine, the notes table is not');
 $notes->{dead} = 0;
 $t->get_ok('/')->status_is(302)->header_like(Location => qr{^http://login\.home\.test/login\?next=http%3A%2F%2Fnotes\.home\.test%2F$}, 'a stranger goes to the login and comes back here');
 $t->get_ok('/n/5' => { 'X-Forwarded-Proto' => 'https' })->status_is(302)->header_like(Location => qr{^https://login\.home\.test/login\?next=https%3A%2F%2Fnotes\.home\.test%2Fn%2F5$}, 'with the scheme nginx saw');

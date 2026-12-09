@@ -64,11 +64,12 @@ sub migrate ($self) {
 }
 sub prepare ($self) {
     my @changed = $self->SUPER::prepare;
-    my @m = eval { $self->migrate };       # no database yet: reconcile says so, after the units
+    my @m = eval { $self->migrate };       # no database yet: reconcile tries again, after the units
+    $self->{migrated} = 1 unless $@;
     push @changed, @m;
     return @changed;
 }
-sub reconcile ($self) { return ($self->migrate, $self->SUPER::reconcile) }
+sub reconcile ($self) { return ((delete $self->{migrated} ? () : $self->migrate), $self->SUPER::reconcile) }
 
 sub check ($self) {
     my $r = $self->SUPER::check;

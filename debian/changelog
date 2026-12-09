@@ -1,3 +1,44 @@
+hearthd (0.40.2) unstable; urgency=medium
+
+  Fixes from a review of the new apps.
+
+  [drive]
+  * The WebDAV quota check took nginx's $content_length, which is empty for a
+    chunked upload, so such an upload was never checked; it is now let in while
+    the folder has room and refused once it is full. A PUT over an existing
+    file counts the old size first (replacing a 900 MB file in a 1 GB folder
+    works again); a COPY is checked like an upload of unknown size.
+  * Only the daemon's over-quota answer (X-Hearth-Quota: over) becomes 507;
+    any other 403 under /dav/ stays a 403, instead of blaming the quota.
+  * The schema is applied once per apply (prepare), not again in reconcile.
+
+  [search]
+  * A note's body is HTML-escaped before the search marks the matches, so a
+    note holding HTML cannot put it on the search page.
+  * The sources are built per request: a reconnected database handle is used,
+    links carry the request's scheme, and `hearth enable drive|notes|calendar`
+    after the daemon started is seen within a minute (config re-read).
+  * The 50 000-entry cap on the file-name walk now ends the whole walk, and
+    the answer says `truncated`.
+
+  [notes]
+  * A note with a blank title showed its first line twice in the list
+    (an operator-precedence slip in the preview).
+
+  [daemons]
+  * A daemon that never answers within 10 s after `hearth enable` fails the
+    apply with the journalctl hint, instead of a clean report; the status text
+    copes with a health answer without a db field.
+  * Hearth::App: the shared half of the web apps (session, stores, guards,
+    helpers), so notes, drive and search no longer carry three copies.
+
+  [cli]
+  * `hearth enable identity login web` works as the README said: several
+    features on one line, every name checked first, then each in turn;
+    disable likewise.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 02:02:19 -0600
+
 hearthd (0.40.1) unstable; urgency=medium
 
   [db]

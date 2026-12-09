@@ -1,12 +1,7 @@
 package Hearth::Search::App;
-use Mojo::Base 'Mojolicious', -signatures;
-use Mojo::Util ();
+use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
-use Hearth::Config;
-use Hearth::DB::Client;
-use Hearth::Identity::Store;
 use Hearth::Search::Sources;
-use Hearth::Util qw(bool);
 
 # The search page: one box, every app the node runs, the signed-in account's
 # own things -- asked live (Hearth::Search::Sources), nothing indexed or copied.
@@ -23,23 +18,11 @@ use Hearth::Util qw(bool);
 # here. Mail is not searched here: webmail and IMAP clients do that with the
 # person's own sign-in.
 
-has hearth      => sub ($self) { Hearth::Config->new->load };
-has cookie_name => 'hearth_session';
-sub base_domain ($self) { return $self->hearth->{base_domain} }
-sub fcfg ($self) { my $f = $self->hearth->{features}{search}; return ref $f eq 'HASH' ? $f : {} }
-sub on ($self, $feature) { my $f = $self->hearth->{features}{$feature}; return ref $f eq 'HASH' && bool($f->{enabled}) ? $f : undef }
+has config_ttl => 60;      # which apps are here changes with `hearth enable`: look again every minute
+sub fcfg ($self) { return $self->feature('search') }
 
-sub identity ($self, @set) {
-    if (@set) { $self->{identity} = $set[0]; return $self }
-    if (my $s = $self->{identity}) {
-        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');
-        return $s if eval { $s->dbh->ping };
-        delete $self->{identity};
-    }
-    return $self->{identity} = Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->hearth));
-}
-
-# the sources for this request's scheme (links into the other apps carry it); a fake in tests
+# the sources for this request: built every time (the database handle is the checked one, the
+# links into the other apps carry the request's scheme, the set of apps follows the config); a fake in tests
 sub sources ($self, $scheme = 'https', @set) {
     if (@set) { $self->{sources} = $set[0]; return $self }
     return $self->{sources} if $self->{sources};
@@ -57,19 +40,7 @@ sub sources ($self, $scheme = 'https', @set) {
 }
 
 sub startup ($self) {
-    $self->secrets([ _random(32) ]);
-    $self->mode('production') unless $ENV{MOJO_MODE};
-    push @{ $self->renderer->classes }, __PACKAGE__;
-    $self->helper(current => sub ($c) {
-        return $c->stash->{current} if exists $c->stash->{current};
-        my $id = $c->cookie($self->cookie_name);
-        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
-        my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
-        eval { $self->identity->touch_session($id) } if $s;
-        return $c->stash->{current} = $s;
-    });
-    $self->helper(login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
-    $self->helper(human_size => sub ($c, $n) { return _human($n) });
+    $self->hearth_startup(__PACKAGE__);
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     my $me = $r->under('/')->to('main#signed_in');
@@ -77,41 +48,13 @@ sub startup ($self) {
     $me->get('/api/search')->to('main#api');
 }
 
-sub _human ($n) {
-    return '' unless defined $n;
-    return sprintf('%.1f GB', $n / 1073741824) if $n >= 1073741824;
-    return sprintf('%.1f MB', $n / 1048576) if $n >= 1048576;
-    return sprintf('%.0f KB', $n / 1024) if $n >= 1024;
-    return "$n B";
-}
-sub _random ($n) {
-    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
-}
-
 package Hearth::Search::App::Controller::Main;
-use Mojo::Base 'Mojolicious::Controller', -signatures;
-use Mojo::Util ();
+use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Hearth;
 
 my %LABEL = (notes => 'Notes', files => 'Files', calendar => 'Calendar', contacts => 'Contacts');
 
-sub healthz ($c) {
-    my $db = eval { $c->app->identity->count_sessions; 'ok' } // 'error';
-    $c->res->headers->cache_control('no-store');
-    my @k = eval { $c->app->sources('https')->kinds };
-    $c->render(json => { ok => ($db eq 'ok' ? \1 : \0), hearthd => $Hearth::VERSION, db => $db, sources => \@k }, status => ($db eq 'ok' ? 200 : 503));
-}
-sub signed_in ($c) {
-    $c->res->headers->cache_control('no-store');
-    return 1 if $c->current;
-    return $c->render(json => { error => 'not signed in' }, status => 401) && undef if $c->req->url->path->to_string =~ m{^/api/};
-    $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
-    return undef;
-}
+sub healthz ($c) { my @k = eval { $c->app->sources('https')->kinds }; return $c->health(1, sources => \@k) }
 
 # the question, the sources asked, the answers
 sub ask ($c) {

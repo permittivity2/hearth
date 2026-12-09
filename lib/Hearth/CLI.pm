@@ -121,6 +121,16 @@ sub report ($self, $r) {
     return @{ $r->{errors} } ? 1 : 0;
 }
 
+# several features on one line (`hearth enable identity login web`): every name checked first,
+# then one after the other in the order given, each with its own lock and report
+sub _each_feature ($self, $cmd, @names) {
+    $self->feature_arg($cmd, $_) for @names;
+    my $rc = 0;
+    my $m = "cmd_$cmd";
+    for my $n (@names) { my $r = $self->$m($n) // 0; $rc = $r if $r > $rc }
+    return $rc;
+}
+
 sub feature_arg ($self, $cmd, $name) {
     die "usage: hearth $cmd <feature>   (hearth features lists them)\n" unless defined $name;
     $self->features->get($name);   # dies with the unknown-feature message
@@ -130,8 +140,8 @@ sub feature_arg ($self, $cmd, $name) {
 # ---- commands --------------------------------------------------------------
 
 sub cmd_enable ($self, $name = undef, @rest) {
+    return $self->_each_feature('enable', $name, @rest) if @rest;
     $name = $self->feature_arg('enable', $name);
-    die "usage: hearth enable <feature>\n" if @rest;
     $self->need_root("enable $name");
     my $lock = $self->lock;
 
@@ -157,8 +167,8 @@ sub cmd_enable ($self, $name = undef, @rest) {
 }
 
 sub cmd_disable ($self, $name = undef, @rest) {
+    return $self->_each_feature('disable', $name, @rest) if @rest;
     $name = $self->feature_arg('disable', $name);
-    die "usage: hearth disable <feature>\n" if @rest;
     $self->need_root("disable $name");
     my $lock = $self->lock;
     my $path = $self->config->set_feature($name, enabled => 0) unless $self->{opt}{'dry-run'};
@@ -440,9 +450,9 @@ usage: hearth <command> [options]
 
   status [<feature>]     what is enabled here and whether it is running (exit 1 if not)
   features               the features this version knows, with their footprints
-  enable <feature>       turn a feature on: install its packages, tie its units to
+  enable <feature>...    turn a feature on: install its packages, tie its units to
                          hearth.target, start it      (writes /etc/hearth/config.d/<feature>.yml)
-  disable <feature>      turn it off: stop + mask its units ("off" is asserted)
+  disable <feature>...   turn it off: stop + mask its units ("off" is asserted)
   forget <feature>       take a disabled feature off the machine: its packages (and what only they
                          pulled in), the config hearth wrote for it, hearth's masks; its data stays
                          (mailboxes, repository, keys, the database) unless --data

@@ -127,7 +127,18 @@ $dav->get_ok('/dav-auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basi
 my %basic = (Authorization => 'Basic YW5u');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PROPFIND' })->status_is(200)->header_is('X-Hearth-Account' => 1)->header_is('X-Remote-User' => 'ann@home.test')->json_is('/account_id' => 1);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 2000 })->status_is(200, 'a PUT that fits');
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 })->status_is(403)->json_is('/error' => 'over quota', 'a PUT that would not fit: 403 (nginx says 507)');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 1048576 })->status_is(403)->json_is('/error' => 'over quota', 'a PUT that would not fit: 403 (nginx says 507)')->header_is('X-Hearth-Quota' => 'over');
+# replacing a file: its old size comes off first
+spew_atomic("$d/root/1/big.bin", 'b' x 900000); $dav->app->forget_usage(1);
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/big.bin' })->status_is(200, 'a PUT over the 900 KB file with 900 KB fits (the old one goes)');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/other.bin' })->status_is(403, 'the same bytes as a new file do not');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-Content-Length' => 900000, 'X-Original-URI' => '/dav/../../2/x' })->status_is(403, 'a traversal in the URI is not looked at');
+# no size given (chunked): allowed while the folder has room, refused once it is full
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-URI' => '/dav/stream.bin' })->status_is(200, 'an upload of unknown size is let in while there is room');
+spew_atomic("$d/root/1/fill.bin", 'f' x 200000); $dav->app->forget_usage(1);
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PUT', 'X-Original-URI' => '/dav/stream.bin' })->status_is(403, 'and refused once the folder is at its quota');
+$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'COPY', 'X-Original-URI' => '/dav/big.bin' })->status_is(403, 'a copy likewise');
+unlink "$d/root/1/big.bin", "$d/root/1/fill.bin"; $dav->app->forget_usage(1);
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'GET' })->status_is(200, 'reads are never over quota');
 $dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'DELETE' })->status_is(200);
 $quotas->clear_quota(1);
@@ -163,8 +174,8 @@ my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
 like $site->{extra}, qr/location = \/_hearth\/drive_auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8083\/dav-auth;\n.*?proxy_set_header X-Original-Method \$request_method;\n\s+proxy_set_header X-Original-Content-Length \$content_length;/s, 'WebDAV asks the daemon: who, and does it fit';
-like $site->{extra}, qr/location \@hearth_quota \{\n\s+default_type text\/plain;\n\s+return 507 "Insufficient Storage: this folder is at its quota\.\\n";/, 'over quota: 507';
-like $site->{extra}, qr/location \/dav\/ \{\n\s+auth_request \/_hearth\/drive_auth;\n\s+auth_request_set \$hearth_account \$upstream_http_x_hearth_account;\n\s+error_page 403 = \@hearth_quota;\n\s+alias \Q$d\E\/root\/\$hearth_account\/;\n\s+dav_methods PUT DELETE MKCOL COPY MOVE;\n\s+dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;\n\s+dav_ext_lock zone=hearth_drive;\n\s+dav_access user:rw group:rw;\n\s+create_full_put_path on;/, 'WebDAV on the account\'s folder (by id)';
+like $site->{extra}, qr/location \@hearth_quota \{\n\s+default_type text\/plain;\n\s+if \(\$hearth_quota = over\) \{ return 507 "Insufficient Storage: this folder is at its quota\.\\n"; \}\n\s+return 403;/, 'over quota: 507, any other 403 stays a 403';
+like $site->{extra}, qr/location \/dav\/ \{\n\s+auth_request \/_hearth\/drive_auth;\n\s+auth_request_set \$hearth_account \$upstream_http_x_hearth_account;\n\s+auth_request_set \$hearth_quota \$upstream_http_x_hearth_quota;\n\s+error_page 403 = \@hearth_quota;\n\s+alias \Q$d\E\/root\/\$hearth_account\/;\n\s+dav_methods PUT DELETE MKCOL COPY MOVE;\n\s+dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;\n\s+dav_ext_lock zone=hearth_drive;\n\s+dav_access user:rw group:rw;\n\s+create_full_put_path on;/, 'WebDAV on the account\'s folder (by id)';
 like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_body_size 100m;/, 'max_file_mb from config');
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/root"], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => "$d/root" } ], 'forget --data';
@@ -181,6 +192,7 @@ like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.con
 @cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote/, 'second prepare: nothing to write'; ok !$m2->{nginx_changed};
 # reconcile: reload nginx when it runs and the snippet changed; make every active account's folder
 $nginx_active = 1; @cmds = (); rmdir "$d/root/2";
+$health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };   # the daemon answers (a silent one fails the apply)
 my @rc = $mp->reconcile;
 like "@rc", qr/reloaded nginx \(the WebDAV lock table\)/, 'reloaded'; like "@cmds", qr/nginx -t.*systemctl --no-ask-password reload -- nginx\.service/s, 'tested first';
 like "@rc", qr/created the folder of 1 account/, "bob's folder (ann has hers; the deleted account gets none)"; ok -d "$d/root/2" && !-d "$d/root/3";

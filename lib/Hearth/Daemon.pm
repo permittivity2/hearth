@@ -126,8 +126,8 @@ sub prepare ($self) {
 sub reconcile ($self) {
     my @changed;
     my $h = $self->wait_up;
-    return () unless $h->{answers};
     my $name = 'hearth-' . $self->daemon;
+    die "$name is not answering on " . $self->listen . " ($h->{error}; journalctl -u " . $self->unit . ")\n" unless $h->{answers} || $self->dry_run;
     # an older hearthd's daemon, or one that lost its database: restart it
     my $why = (defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION) ? "ran $h->{hearthd}, now $Hearth::VERSION"
             : (!$h->{up} && ($h->{db} // '') ne 'ok') ? "its database connection was down ($h->{db})" : undef;
@@ -162,7 +162,7 @@ sub check ($self) {
 
 sub status_text ($self) {
     my $h = $self->health;
-    return $h->{up} ? "answering on " . ($self->listen =~ s{^https?://}{}r) . ($h->{db} eq 'ok' ? '' : ", db $h->{db}") : 'not answering';
+    return $h->{up} ? "answering on " . ($self->listen =~ s{^https?://}{}r) . (($h->{db} // 'ok') eq 'ok' ? '' : ", db $h->{db}") : 'not answering';
 }
 
 sub cmd_status ($self, @args) {

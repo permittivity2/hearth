@@ -1,0 +1,135 @@
+package Hearth::App;
+use Mojo::Base 'Mojolicious', -signatures;
+use Hearth;
+use Hearth::Config;
+use Hearth::DB::Client;
+use Hearth::Identity::Store;
+use Hearth::Util qw(bool size_text);
+
+# The shared half of Hearth's web apps (notes, drive, search): the hearth
+# config, the session (the login's cookie, looked up in identity.sessions),
+# stores on one database handle that is checked before use, the helpers the
+# templates share, and the controller base with the two guards every page has.
+#
+#   package Hearth::Notes::App;
+#   use Mojo::Base 'Hearth::App', -signatures;
+#   sub startup ($self) { $self->hearth_startup(__PACKAGE__); my $r = $self->routes; ... }
+#
+#   package Hearth::Notes::App::Controller::Main;
+#   use Mojo::Base 'Hearth::App::Controller', -signatures;
+#   ... $r->under('/')->to('main#signed_in'), ->to('main#same_origin')
+
+has cookie_name => 'hearth_session';
+has config_ttl  => 0;      # seconds a loaded config is kept; 0: for the life of the process (hearth apply restarts a daemon that must see a change)
+
+# the hearth config: loaded once (or every config_ttl seconds); a test pins one with ->hearth({...})
+sub hearth ($self, @set) {
+    if (@set) { $self->{hearth} = $set[0]; $self->{hearth_pinned} = 1; return $self }
+    return $self->{hearth} if $self->{hearth} && ($self->{hearth_pinned} || !$self->config_ttl || ($self->{hearth_at} // 0) > time - $self->config_ttl);
+    $self->{hearth} = Hearth::Config->new->load;
+    $self->{hearth_at} = time;
+    return $self->{hearth};
+}
+sub base_domain ($self) { return $self->hearth->{base_domain} }
+sub feature ($self, $name) { my $f = $self->hearth->{features}{$name}; return ref $f eq 'HASH' ? $f : {} }
+sub on ($self, $name) { my $f = $self->hearth->{features}{$name}; return ref $f eq 'HASH' && bool($f->{enabled}) ? $f : undef }
+
+# a store (Hearth::Identity::Store, Hearth::Notes::Store ...) on one database handle shared by
+# every store of the app and checked before use: a restart of postgres must not leave the daemon
+# answering 503 until someone restarts it. A test sets a fake with ->store_for('identity', $fake).
+sub identity ($self, @set) { return $self->store_for('identity', 'Hearth::Identity::Store', @set) }
+sub store_for ($self, $key, $class = undef, @set) {
+    my $stores = $self->{stores} //= {};
+    if (@set) { $stores->{$key} = $set[0]; return $self }
+    if (my $s = $stores->{$key}) {
+        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');     # a fake store in tests
+        return $s if eval { $s->dbh->ping };
+        %$stores = ();                                                           # one handle under all: remake them all
+    }
+    my ($other) = grep { $_->can('dbh') && $_->dbh } values %$stores;
+    my $dbh = $other ? $other->dbh : Hearth::DB::Client->connect($self->hearth);
+    return $stores->{$key} = $class->new(dbh => $dbh);
+}
+
+# what every app's startup does: secrets for Mojolicious' own flash cookie (sessions live in the
+# database), production mode, the templates of the subclass, the shared helpers
+sub hearth_startup ($self, $class) {
+    $self->secrets([ random_string(32) ]);
+    $self->mode('production') unless $ENV{MOJO_MODE};
+    push @{ $self->renderer->classes }, $class;
+    $self->helper(current => sub ($c) {
+        return $c->stash->{current} if exists $c->stash->{current};
+        my $id = $c->cookie($self->cookie_name);
+        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
+        my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
+        eval { $self->identity->touch_session($id) } if $s;
+        return $c->stash->{current} = $s;
+    });
+    # the login service's address, with the scheme this request came in on (behind nginx: X-Forwarded-Proto)
+    $self->helper(login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
+    $self->helper(stamp => sub ($c, $t) { return stamp($t) });
+    $self->helper(human_size => sub ($c, $n) { return human_size($n) });
+    $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
+    return $self;
+}
+
+# a timestamp for a page: an epoch, or the database's text cut to the minute
+sub stamp ($t) {
+    return '' unless defined $t;
+    return substr("$t", 0, 16) if $t =~ /^\d{4}-/;
+    my @t = localtime $t;
+    return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]);
+}
+sub human_size ($n) {
+    return '' unless defined $n;
+    return sprintf('%.1f GB', $n / 1073741824) if $n >= 1073741824;
+    return sprintf('%.1f MB', $n / 1048576) if $n >= 1048576;
+    return sprintf('%.0f KB', $n / 1024) if $n >= 1024;
+    return "$n B";
+}
+sub random_string ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+package Hearth::App::Controller;
+use Mojo::Base 'Mojolicious::Controller', -signatures;
+use Mojo::Util ();
+use Hearth;
+
+sub is_api ($c) { return $c->req->url->path->to_string =~ m{^/api(?:/|$)} ? 1 : 0 }
+
+# under('/'): a session, or off to the login (and back here afterwards); the API gets a 401
+sub signed_in ($c) {
+    $c->res->headers->cache_control('no-store');
+    return 1 if $c->current;
+    return $c->render(json => { error => 'not signed in' }, status => 401) && undef if $c->is_api;
+    $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
+    return undef;
+}
+
+# a POST must come from a page under base_domain (on top of the SameSite cookie) -- or
+# carry a bearer token (no browser, no CSRF)
+sub same_origin ($c) {
+    return 1 if ($c->req->headers->authorization // '') =~ /^Bearer\s/;
+    my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
+    my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
+    my $bd = $c->app->base_domain;
+    return 1 if length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/ || $host eq lc($c->req->url->to_abs->host // ''));
+    return $c->render(json => { error => "this request did not come from a page of $bd" }, status => 403) && undef if $c->is_api;
+    $c->render(text => "This request did not come from a page of $bd.\n", status => 403);
+    return undef;
+}
+
+# /healthz: the database (identity) and whatever else the app adds: ($ok, %fields)
+sub health ($c, $ok = 1, %more) {
+    my $db = eval { $c->app->identity->count_sessions; 'ok' } // 'error';
+    $ok &&= $db eq 'ok';
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { ok => ($ok ? \1 : \0), hearthd => $Hearth::VERSION, db => $db, %more }, status => ($ok ? 200 : 503));
+}
+
+1;

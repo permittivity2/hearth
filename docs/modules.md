@@ -110,6 +110,16 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
 
+## Web apps
+
+A daemon that serves pages (notes, drive, search) subclasses **`Hearth::App`** (a Mojolicious
+application) and its controller **`Hearth::App::Controller`**: the hearth config (pinned in tests,
+re-read every `config_ttl` seconds when set), the session from the login's cookie or a bearer token
+(`current`), stores on one checked database handle (`store_for`, `identity`), the shared helpers
+(`login_base`, `stamp`, `human_size`, `size_text`), and the two guards every page has: `signed_in`
+(a stranger is sent to the login and comes back; the API gets a 401) and `same_origin` (a POST must
+come from a page under base_domain, or carry a bearer token). `health($ok, %more)` is `/healthz`.
+
 ## Daemons
 
 A feature that is a daemon of Hearth's own (the login service, notes) is a Mojolicious application

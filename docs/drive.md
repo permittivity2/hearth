@@ -36,9 +36,12 @@ features:
 an upload that would take the folder over (and says so; the others in the same batch still go), and
 every WebDAV request is checked by the daemon first -- nginx's `auth_request` goes to the daemon's
 `/dav-auth`, which asks the login service who it is and, for a `PUT`, whether the bytes fit; over the
-limit the client gets **507 Insufficient Storage**. What a folder uses is a walk of it, remembered for
-a minute and bumped by what is written meanwhile, so the check is cheap. The page shows "Using 1.2 GB
-of 10 GB".
+limit the client gets **507 Insufficient Storage** (only that: any other 403 under `/dav/` stays a 403).
+Replacing a file counts its old size first. A client that streams an upload without saying its size
+(chunked) is let in while the folder has room and refused once it is full, so one such upload can
+overshoot the quota by its own size. What a folder uses is a walk of it, remembered for a minute and
+bumped by what is written meanwhile, so the check is cheap; a folder with hundreds of thousands of
+files makes that walk, and the page, slow. The page shows "Using 1.2 GB of 10 GB".
 
 ```
 sudo hearth drive quota ann@example.com          ann@example.com: limit 10 GB (the default), used 1.2 GB in 312 files

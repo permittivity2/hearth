@@ -9,7 +9,7 @@ sees another's things because every question is scoped to the one asking:
 | source | what is searched | how |
 |---|---|---|
 | **Notes** | title and body (full text, the notes app's own) | `notes.notes` on the suite's database, when the table is there |
-| **Files** | the names of files and folders in the account's drive folder | a walk of `<root>/<account id>/` (the daemon is in group `www-data`), when `drive` is enabled on this node |
+| **Files** | the names of files and folders in the account's drive folder | a walk of `<root>/<account id>/` (the daemon is in group `www-data`), when `drive` is enabled on this node; a folder with more than 50 000 entries is searched that far and the answer says `truncated` |
 | **Calendar** | summary, description, location of events | Radicale `calendar-query` reports with `text-match`, as the person (`X-Remote-User`), when `calendar` is enabled here |
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
 

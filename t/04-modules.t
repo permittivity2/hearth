@@ -191,6 +191,13 @@ is $rc, 1, 'an enabled feature is refused'; like $err, qr/demo is enabled; `sudo
 ok -f "$d/config.d/demo.yml", 'drop-in untouched';
 ($rc, $out, $err) = run('disable', 'demo');
 is $rc, 0, 'demo disabled' or diag $err;
+# several features on one line: every name checked first, then each in turn
+($rc, $out, $err) = run('enable', 'demo', 'nosuch');
+is $rc, 2, 'an unknown name refuses the whole line'; like $err, qr/unknown feature 'nosuch'/, 'and says which'; ok !Hearth::Config->new(conf_path => "$d/hearth.conf")->is_enabled('demo'), 'nothing was enabled';
+($rc, $out, $err) = run('enable', 'demo', 'demo');
+is $rc, 0, 'two names, in turn' or diag $err; like $out, qr/^demo: enabled .*\n(?:.*\n)*demo: already enabled; re-applying/m, 'each reported';
+($rc, $out, $err) = run('disable', 'demo', 'demo');
+is $rc, 0, 'disable likewise' or diag $err; ok !Hearth::Config->new(conf_path => "$d/hearth.conf")->is_enabled('demo'), 'off again';
 ($rc, $out, $err) = run('forget', 'demo', '--dry-run');
 is $rc, 0, 'dry run ok' or diag $err; like $out, qr/^demo: would forget$/m, 'dry run says so'; ok -f "$d/config.d/demo.yml", 'dry run keeps the drop-in';
 ($rc, $out, $err) = run('forget', '--data', 'demo', '-n');

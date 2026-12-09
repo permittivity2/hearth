@@ -1,9 +1,6 @@
 package Hearth::Notes::App;
-use Mojo::Base 'Mojolicious', -signatures;
+use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
-use Hearth::Config;
-use Hearth::DB::Client;
-use Hearth::Identity::Store;
 use Hearth::Notes::Store;
 
 # The notes app: one person's notes, behind the login. Runs as hearth-notes
@@ -29,47 +26,15 @@ use Hearth::Notes::Store;
 # POSTs must come from a page of ours (Origin or Referer under base_domain), or
 # carry a bearer token.
 
-has hearth      => sub ($self) { Hearth::Config->new->load };
-has base_domain => sub ($self) { $self->hearth->{base_domain} };
-has cookie_name => 'hearth_session';
-sub fcfg ($self) { my $f = $self->hearth->{features}{notes}; return ref $f eq 'HASH' ? $f : {} }
+sub fcfg ($self) { return $self->feature('notes') }
 has max_note_kb => sub ($self) { $self->fcfg->{max_note_kb} // 1024 };    # a body's size limit
 has trash_days  => sub ($self) { $self->fcfg->{trash_days} // 30 };
-
-# the two stores -- notes, and identity for the session -- on one database handle
-# that is checked before use: a restart of postgres must not leave us answering
-# 503 until someone restarts the daemon
-sub store    ($self, @set) { return $self->_store('store', 'Hearth::Notes::Store', @set) }
-sub identity ($self, @set) { return $self->_store('identity', 'Hearth::Identity::Store', @set) }
-sub _store ($self, $key, $class, @set) {
-    if (@set) { $self->{$key} = $set[0]; return $self }
-    if (my $s = $self->{$key}) {
-        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');     # a fake store in tests
-        return $s if eval { $s->dbh->ping };
-        delete $self->{store}; delete $self->{identity};                        # one handle under both: remake both
-    }
-    my $other = $self->{ $key eq 'store' ? 'identity' : 'store' };
-    my $dbh = ($other && $other->can('dbh') && $other->dbh) ? $other->dbh : Hearth::DB::Client->connect($self->hearth);
-    return $self->{$key} = $class->new(dbh => $dbh);
-}
+sub store ($self, @set) { return $self->store_for('store', 'Hearth::Notes::Store', @set) }
 
 sub startup ($self) {
-    $self->secrets([ _random(32) ]);          # only for Mojolicious' own flash cookie; sessions live in the database
-    $self->mode('production') unless $ENV{MOJO_MODE};
-    push @{ $self->renderer->classes }, __PACKAGE__;
-    $self->helper(current => sub ($c) {
-        return $c->stash->{current} if exists $c->stash->{current};
-        my $id = $c->cookie($self->cookie_name);
-        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
-        my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
-        eval { $self->identity->touch_session($id) } if $s;
-        return $c->stash->{current} = $s;
-    });
-    # the login service's addresses, with the scheme this request came in on
-    $self->helper(login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
+    $self->hearth_startup(__PACKAGE__);
     $self->helper(note_title => sub ($c, $n) { return _title_of($n) });
     $self->helper(preview => sub ($c, $n) { return _preview_of($n) });
-    $self->helper(stamp => sub ($c, $ts) { return defined $ts ? substr("$ts", 0, 16) : '' });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     my $me = $r->under('/')->to('main#signed_in');
@@ -114,54 +79,19 @@ sub _title_of ($n) {
 sub _preview_of ($n) {
     my $body = $n->{preview} // $n->{body} // '';
     my @lines = grep { /\S/ } split /\n/, $body;
-    shift @lines if @lines && !length($n->{title} // '' =~ s/^\s+|\s+$//gr);
+    shift @lines if @lines && !length(($n->{title} // '') =~ s/^\s+|\s+$//gr);
     my $p = join ' ', @lines;
     $p =~ s/\s+/ /g; $p =~ s/^\s+|\s+$//g;
     $p = substr($p, 0, 117) . '...' if length($p) > 120;
     return $p;
 }
 
-sub _random ($n) {
-    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
-}
-
 package Hearth::Notes::App::Controller::Main;
-use Mojo::Base 'Mojolicious::Controller', -signatures;
+use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Mojo::Util ();
 use Hearth;
 
-sub healthz ($c) {
-    my $db = eval { $c->app->store->count_all; 'ok' } // 'error';
-    $c->res->headers->cache_control('no-store');
-    $c->render(json => { ok => ($db eq 'ok' ? \1 : \0), hearthd => $Hearth::VERSION, db => $db }, status => ($db eq 'ok' ? 200 : 503));
-}
-
-sub is_api ($c) { return $c->req->url->path->to_string =~ m{^/api(?:/|$)} ? 1 : 0 }
-
-# under('/'): a session, or off to the login (and back here afterwards); the API gets a 401
-sub signed_in ($c) {
-    $c->res->headers->cache_control('no-store');
-    return 1 if $c->current;
-    return $c->render(json => { error => 'not signed in' }, status => 401) && undef if $c->is_api;
-    $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
-    return undef;
-}
-
-# a POST must come from a page under base_domain -- or carry a bearer token (no browser, no CSRF)
-sub same_origin ($c) {
-    return 1 if ($c->req->headers->authorization // '') =~ /^Bearer\s/;
-    my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
-    my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
-    my $bd = $c->app->base_domain;
-    return 1 if length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/ || $host eq lc($c->req->url->to_abs->host // ''));
-    return $c->render(json => { error => "this request did not come from a page of $bd" }, status => 403) && undef if $c->is_api;
-    $c->render(text => "This request did not come from a page of $bd.\n", status => 403);
-    return undef;
-}
+sub healthz ($c) { my $ok = eval { $c->app->store->count_all; 1 } ? 1 : 0; return $c->health($ok, notes => ($ok ? 'ok' : 'error')) }
 
 sub acct ($c) { return $c->current->{account_id} }
 

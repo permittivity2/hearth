@@ -53,7 +53,8 @@ A module ships `/usr/share/hearth/schema/<module>/NNN_<slug>.sql` (001, 002, ...
 applied once, in order, in its own transaction, and recorded in `schema_migrations (module,
 version, name, applied_at)`. Never edit an applied file -- add the next number. `hearth apply`
 and `hearth db migrate` apply what is pending; a failure stops at the last good version and names
-the file.
+the file. Modules are applied with `identity` first, then the rest in name order: every other schema
+may reference `identity.accounts` (the §K rule), so on a fresh database it has to be there already.
 
 ## Footprint
 

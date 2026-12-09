@@ -1,15 +1,8 @@
 package Hearth::Drive::App;
-use Mojo::Base 'Mojolicious', -signatures;
-use Mojo::File ();
-use Mojo::Util ();
-use Cwd ();
-use File::Path qw(remove_tree);
+use Mojo::Base 'Hearth::App', -signatures;
 use Mojo::UserAgent;
 use File::Find ();
 use Hearth;
-use Hearth::Config;
-use Hearth::DB::Client;
-use Hearth::Identity::Store;
 use Hearth::Drive::Store;
 use Hearth::Util qw(parse_size size_text);
 
@@ -34,14 +27,12 @@ use Hearth::Util qw(parse_size size_text);
 # components, and the real path must stay under the folder (a symlink cannot
 # lead out).
 
-has hearth      => sub ($self) { Hearth::Config->new->load };
-has cookie_name => 'hearth_session';
-sub base_domain ($self) { return $self->hearth->{base_domain} }
-sub fcfg ($self) { my $f = $self->hearth->{features}{drive}; return ref $f eq 'HASH' ? $f : {} }
+sub fcfg ($self) { return $self->feature('drive') }
 sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // '/srv/hearth/drive' }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
-sub login_listen ($self) { my $f = $self->hearth->{features}{login}; return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
+sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
+sub store ($self, @set) { return $self->store_for('store', 'Hearth::Drive::Store', @set) }
 # who is this, for /dav-auth: the login service's /auth with the request's credentials, as
 # { status, headers => { 'X-Hearth-Account' => ..., 'WWW-Authenticate' => ... } } (a fake in tests)
 has auth_check => sub ($self) {
@@ -52,20 +43,6 @@ has auth_check => sub ($self) {
         return { status => $res->code, headers => { map { $_ => $res->headers->header($_) } grep { defined $res->headers->header($_) } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User WWW-Authenticate) } };
     };
 };
-
-sub identity ($self, @set) { return $self->_store('identity', 'Hearth::Identity::Store', @set) }
-sub store    ($self, @set) { return $self->_store('store', 'Hearth::Drive::Store', @set) }
-sub _store ($self, $key, $class, @set) {
-    if (@set) { $self->{$key} = $set[0]; return $self }
-    if (my $s = $self->{$key}) {
-        return $s unless $s->can('dbh') && $s->dbh && $s->dbh->can('ping');     # a fake store in tests
-        return $s if eval { $s->dbh->ping };
-        delete $self->{store}; delete $self->{identity};                        # one handle under both: remake both
-    }
-    my $other = $self->{ $key eq 'store' ? 'identity' : 'store' };
-    my $dbh = ($other && $other->can('dbh') && $other->dbh) ? $other->dbh : Hearth::DB::Client->connect($self->hearth);
-    return $self->{$key} = $class->new(dbh => $dbh);
-}
 
 # the account's limit in bytes (0: none), and what it uses -- a walk of its folder, remembered
 # for a minute and bumped by what we write ourselves or let WebDAV write
@@ -86,22 +63,8 @@ sub bump_usage ($self, $id, $delta) { $self->{usage}{$id}{bytes} += $delta if $s
 sub forget_usage ($self, $id) { delete $self->{usage}{$id}; return }
 
 sub startup ($self) {
-    $self->secrets([ _random(32) ]);
-    $self->mode('production') unless $ENV{MOJO_MODE};
+    $self->hearth_startup(__PACKAGE__);
     $self->max_request_size(($self->max_file_mb + 1) * 1048576);
-    push @{ $self->renderer->classes }, __PACKAGE__;
-    $self->helper(current => sub ($c) {
-        return $c->stash->{current} if exists $c->stash->{current};
-        my $id = $c->cookie($self->cookie_name);
-        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
-        my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
-        eval { $self->identity->touch_session($id) } if $s;
-        return $c->stash->{current} = $s;
-    });
-    $self->helper(login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
-    $self->helper(human_size => sub ($c, $n) { return _human($n) });
-    $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
-    $self->helper(stamp => sub ($c, $t) { my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     my $me = $r->under('/')->to('main#signed_in');
@@ -117,50 +80,17 @@ sub startup ($self) {
     $act->post('/delete')->to('main#delete');
 }
 
-sub _human ($n) {
-    return sprintf('%.1f GB', $n / 1073741824) if $n >= 1073741824;
-    return sprintf('%.1f MB', $n / 1048576) if $n >= 1048576;
-    return sprintf('%.0f KB', $n / 1024) if $n >= 1024;
-    return "$n B";
-}
-sub _random ($n) {
-    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
-}
-
 package Hearth::Drive::App::Controller::Main;
-use Mojo::Base 'Mojolicious::Controller', -signatures;
+use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Mojo::Util ();
-use Mojo::File ();
 use Cwd ();
 use File::Path qw(remove_tree);
 use Hearth;
 use Hearth::Util qw(size_text);
 
 sub healthz ($c) {
-    my $db = eval { $c->app->identity->count_sessions; 'ok' } // 'error';
     my $root = -d $c->app->root && -w _ ? 'ok' : 'not writable';
-    my $ok = $db eq 'ok' && $root eq 'ok';
-    $c->res->headers->cache_control('no-store');
-    $c->render(json => { ok => ($ok ? \1 : \0), hearthd => $Hearth::VERSION, db => $db, root => $root }, status => ($ok ? 200 : 503));
-}
-
-sub signed_in ($c) {
-    $c->res->headers->cache_control('no-store');
-    return 1 if $c->current;
-    $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
-    return undef;
-}
-sub same_origin ($c) {
-    my $src = $c->req->headers->origin // $c->req->headers->referrer // '';
-    my ($host) = $src =~ m{^https?://([^/:]+)} ? lc $1 : ('');
-    my $bd = $c->app->base_domain;
-    return 1 if length $host && ($host eq $bd || $host =~ /\.\Q$bd\E$/ || $host eq lc($c->req->url->to_abs->host // ''));
-    $c->render(text => "This request did not come from a page of $bd.\n", status => 403);
-    return undef;
+    return $c->health($root eq 'ok', root => $root);
 }
 
 # the account's folder, made on first use. A new directory inherits the root's setgid bit
@@ -305,10 +235,18 @@ sub dav_auth ($c) {
     return $c->render(json => { error => 'no account in the answer' }, status => 503) unless defined $id && $id =~ /^\d+$/;
     my $method = uc($h->header('X-Original-Method') // 'GET');
     if ($method =~ /^(PUT|COPY)$/ && (my $limit = $c->app->limit_bytes($id))) {
-        my $len = ($h->header('X-Original-Content-Length') // 0) =~ /^(\d+)$/ ? $1 : 0;
+        my $len = ($h->header('X-Original-Content-Length') // '') =~ /^(\d+)$/ ? $1 : undef;    # undef: chunked, the size is not known yet
         my $used = $c->app->usage($id);
-        return $c->render(json => { error => 'over quota', used => $used, limit => $limit }, status => 403) if $used + $len > $limit;
-        $c->app->bump_usage($id, $len) if $method eq 'PUT';
+        # a PUT over an existing file replaces it: its size comes off first
+        my $was = 0;
+        if ($method eq 'PUT' && ($h->header('X-Original-URI') // '') =~ m{^/dav/(.+)$}) {
+            my $rel = Mojo::Util::url_unescape($1);
+            my $path = $c->app->root . "/$id/$rel";
+            $was = -f $path && !-l $path ? -s _ : 0 if $rel !~ m{(^|/)\.\.(/|$)};
+        }
+        my $over = defined $len ? ($used - $was + $len > $limit) : ($used >= $limit);
+        if ($over) { $c->res->headers->header('X-Hearth-Quota' => 'over'); return $c->render(json => { error => 'over quota', used => $used, limit => $limit }, status => 403) }
+        defined $len && $method eq 'PUT' ? $c->app->bump_usage($id, $len - $was) : $c->app->forget_usage($id);
     }
     $c->app->forget_usage($id) if $method eq 'DELETE' || $method eq 'MOVE';
     $c->res->headers->header($_ => $r->{headers}{$_}) for grep { defined $r->{headers}{$_} } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User);

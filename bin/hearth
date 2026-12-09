@@ -18,8 +18,8 @@ B<hearth> [I<options>] I<command> [I<feature>]
 
   hearth status [<feature>]
   hearth features
-  hearth enable <feature>
-  hearth disable <feature>
+  hearth enable <feature>...
+  hearth disable <feature>...
   hearth forget <feature> [--data]
   hearth start|stop|restart [<feature>]
   hearth apply [--no-install|--boot]

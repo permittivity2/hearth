@@ -79,8 +79,8 @@ sub http_sites ($self) {
     my ($root, $max) = ($self->root, int $self->max_file_mb);
     my $listen = $self->listen =~ s{/+$}{}r;
     # WebDAV asks the drive daemon first (/dav-auth): who is this (the login service decides,
-    # email + password the HTTP way) and, for a PUT, does it fit the quota (a 403 from the
-    # daemon means "over quota", and the client is told 507 Insufficient Storage)
+    # email + password the HTTP way) and, for a PUT, does it fit the quota (the daemon's 403
+    # carries X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage)
     my $extra = <<"EOT";
     client_max_body_size ${max}m;
     proxy_request_buffering off;
@@ -95,11 +95,13 @@ sub http_sites ($self) {
     }
     location \@hearth_quota {
         default_type text/plain;
-        return 507 "Insufficient Storage: this folder is at its quota.\\n";
+        if (\$hearth_quota = over) { return 507 "Insufficient Storage: this folder is at its quota.\\n"; }
+        return 403;
     }
     location /dav/ {
         auth_request /_hearth/drive_auth;
         auth_request_set \$hearth_account \$upstream_http_x_hearth_account;
+        auth_request_set \$hearth_quota \$upstream_http_x_hearth_quota;
         error_page 403 = \@hearth_quota;
         alias $root/\$hearth_account/;
         dav_methods PUT DELETE MKCOL COPY MOVE;
@@ -117,7 +119,9 @@ EOT
 # nginx's lock zone (an http-level snippet), a drop-in when the root is not the default
 sub prepare ($self) {
     my @changed = $self->SUPER::prepare;
-    push @changed, eval { $self->migrate };        # no database yet: reconcile says so, after the units
+    my @m = eval { $self->migrate };               # no database yet: reconcile tries again, after the units
+    $self->{migrated} = 1 unless $@;
+    push @changed, @m;
     my $root = $self->root;
     my ($uid, $gid) = ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]);
     if (!-d $root) {
@@ -155,7 +159,7 @@ sub prepare ($self) {
 }
 
 sub reconcile ($self) {
-    my @changed = $self->migrate;
+    my @changed = delete $self->{migrated} ? () : $self->migrate;
     # a changed snippet with nginx already running: the web feature reloads nginx for its own
     # changes only, so check and reload here
     if (delete $self->{nginx_changed}) {

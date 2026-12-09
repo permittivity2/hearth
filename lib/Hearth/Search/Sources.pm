@@ -56,9 +56,10 @@ sub _trim ($s, $n = 160) { $s //= ''; $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; ret
 # ---- notes -----------------------------------------------------------------------------
 sub notes ($self, $acct, $q) {
     my $like = '%' . ($q =~ s/([%_\\])/\\$1/gr) . '%';
+    # the body is HTML-escaped before ts_headline marks the matches, so the only tags in a snippet are its <b></b>
     my $rows = $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $q, $q, $acct->{account_id}, $q, $like, $q, $self->{limit} + 1);
 SELECT note_id, title, left(body, 400) AS body,
-       ts_headline('simple', left(body, 20000), websearch_to_tsquery('simple', ?), 'MaxFragments=1, MaxWords=24, MinWords=8, StartSel=<b>, StopSel=</b>') AS snippet,
+       ts_headline('simple', replace(replace(replace(left(body, 20000), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), websearch_to_tsquery('simple', ?), 'MaxFragments=1, MaxWords=24, MinWords=8, StartSel=<b>, StopSel=</b>') AS snippet,
        ts_rank(search, websearch_to_tsquery('simple', ?)) AS rank, updated_at
   FROM notes.notes
  WHERE account_id = ? AND deleted_at IS NULL AND (search @@ websearch_to_tsquery('simple', ?) OR title ILIKE ?)
@@ -82,14 +83,14 @@ sub files ($self, $acct, $q) {
     my @hits;
     return _cut(\@hits, $self->{limit}) unless -d $root;
     my @stack = ('');
-    my $seen = 0;
-    while (defined(my $rel = shift @stack)) {
+    my ($seen, $cut) = (0, 0);
+    WALK: while (defined(my $rel = shift @stack)) {
         opendir my $dh, (length $rel ? "$root/$rel" : $root) or next;
         for my $n (sort grep { !/^\./ } readdir $dh) {
             my $r = length $rel ? "$rel/$n" : $n;
             my @st = lstat "$root/$r";
             next if -l _;
-            last if ++$seen > 50000;                            # a folder that big is not searched by name
+            if (++$seen > 50000) { $cut = 1; last WALK }           # a folder that big is only searched this far
             my $is_dir = -d _;
             push @stack, $r if $is_dir;
             my $lc = lc $r;
@@ -100,7 +101,9 @@ sub files ($self, $acct, $q) {
         }
     }
     @hits = sort { $b->{when} cmp $a->{when} } @hits;
-    return _cut(\@hits, $self->{limit});
+    my $r = _cut(\@hits, $self->{limit});
+    $r->{truncated} = 1 if $cut;
+    return $r;
 }
 sub _stamp ($t) { my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) }
 

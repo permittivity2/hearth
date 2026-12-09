@@ -38,6 +38,7 @@ is $r->{total}, 2; ok !$r->{more}; ok !$r->{error};
 is_deeply $r->{hits}[0], { kind => 'note', title => 'Shopping', snippet => 'milk <b>butter</b>', snippet_html => 1, when => '2026-12-09 10:11', url => 'https://notes.home.test/n/7' }, 'a hit with a highlighted snippet';
 is $r->{hits}[1]{title}, 'Butter prices', 'the first line stands in for a missing title'; is $r->{hits}[1]{snippet_html}, 0, 'no highlight: the body start, plain';
 like $dbh->{sql}[0][0], qr/FROM notes\.notes\s+WHERE account_id = \? AND deleted_at IS NULL AND \(search @@ websearch_to_tsquery\('simple', \?\) OR title ILIKE \?\)/, 'scoped to the account, trash left out';
+like $dbh->{sql}[0][0], qr/ts_headline\('simple', replace\(replace\(replace\(left\(body, 20000\), '&', '&amp;'\), '<', '&lt;'\), '>', '&gt;'\)/, 'the body is escaped before the <b> markers go in: a note cannot put HTML on the search page';
 is $dbh->{sql}[0][3], 1, 'the account id is bound'; is $dbh->{sql}[0][5], '%butter%', 'the title pattern'; is $dbh->{sql}[0][7], 21, 'one more than the limit, to know there are more';
 $dbh->{rows} = [ map { { note_id => $_, title => "n$_", body => '', snippet => '', rank => 0, updated_at => '2026-12-09 00:00:00+00' } } 1 .. 25 ];
 $r = Hearth::Search::Sources->new(dbh => $dbh)->notes($ann, 'n');
@@ -59,6 +60,7 @@ is $r->{total}, 2, 'every word must appear somewhere in the path'; is_deeply [ s
 my ($f) = grep { $_->{kind} eq 'folder' } @{ $r->{hits} }; is $f->{url}, 'https://drive.home.test/f/Photos/2026', 'a folder link'; ok !defined $f->{size};
 is $src->files($ann, 'nothing-like-this')->{total}, 0; is $src->files($ann, '  ')->{total}, 0, 'no words, no hits';
 is $src->files({ account_id => 9 }, 'holiday')->{total}, 0, 'no folder yet: nothing';
+ok !$r->{truncated}, 'a small folder is searched to the end';
 
 # ---- calendar and contacts: canned Radicale answers
 my (@dav, %answer);

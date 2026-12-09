@@ -287,6 +287,7 @@ SKIP: {
     like "@ch", qr/created group hearth/, 'prepare creates the group'; like "@ch", qr/created user hearth-login/, 'and the user';
     like "@cmds", qr/groupadd --system hearth.*useradd --system --gid hearth .* hearth-login/, 'via groupadd/useradd';
 }
+eval { $mod->reconcile }; like $@, qr/^hearth-login is not answering on http:\/\/127\.0\.0\.1:8081 \(HTTP 599 Internal Exception: Connection refused; journalctl -u hearth-login\.service\)/, 'a daemon that never answers is an error of the apply, not silence';
 $health{res} = { success => 1, status => 200, reason => 'OK', content => '{"ok":true,"hearthd":"0.0.1","db":"ok"}' };
 @cmds = ();
 like join(' ', $mod->reconcile), qr/restarted hearth-login \(ran 0\.0\.1, now \Q$Hearth::VERSION\E\)/, 'an old daemon is restarted (and answers again)';
