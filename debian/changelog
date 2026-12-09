@@ -1,3 +1,13 @@
+hearthd (0.36.1) unstable; urgency=medium
+
+  [web]
+  * A site behind the login (auth: true) sent a stranger's request under
+    /api/ to the login page like any other; nginx answers it with a 401 now,
+    so a script with no session learns that instead of following a redirect
+    to a form. The notes API was the first to want it.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 09 Dec 2026 00:51:12 -0600
+
 hearthd (0.36.0) unstable; urgency=medium
 
   [notes]

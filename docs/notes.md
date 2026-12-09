@@ -51,7 +51,8 @@ account's note is "no such note".
 
 The same, for scripts and a future app, with the cookie or `Authorization: Bearer <session id>` (the
 session id from signing in; `login.<base_domain>/whoami` shows whose it is). A request with a bearer
-token needs no `Origin`.
+token needs no `Origin`. Without a session, `/api/...` answers 401 (from nginx too; the pages redirect
+to the login instead).
 
 ```
 GET    /api/notes[?q=words][&trash=1]    {"notes":[{note_id,title,preview,size,pinned,revision,created_at,updated_at}]}

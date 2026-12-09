@@ -96,7 +96,7 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     my %bya = map { $_->{name} => $_ } @$sa;
     my $ta = $wa->render($bya{docs});
     like $ta, qr/location = \/_hearth\/auth \{\n\s+internal;\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099\/whoami;/, 'auth subrequest goes to the login service where it listens';
-    like $ta, qr/location \@hearth_signin \{\n\s+return 302 http:\/\/login\.home\.test\/login\?next=\$scheme:\/\/\$host\$request_uri;/, 'strangers are sent to sign in and come back';
+    like $ta, qr/location \@hearth_signin \{\n\s+if \(\$request_uri ~ \^\/api\/\) \{ return 401; \}\n\s+return 302 http:\/\/login\.home\.test\/login\?next=\$scheme:\/\/\$host\$request_uri;/, 'strangers are sent to sign in and come back; an API call gets a 401';
     like $ta, qr/location \/ \{\n\s+auth_request \/_hearth\/auth;\n.*?error_page 401 = \@hearth_signin;\n\s+try_files/s, 'static site protected';
     my $tp = $wa->render($bya{app});
     like $tp, qr/auth_request \/_hearth\/auth;.*?proxy_pass http:\/\/127\.0\.0\.1:3000;\n\s+proxy_set_header X-Hearth-Account \$hearth_account;\n\s+proxy_set_header X-Hearth-Email \$hearth_email;\n\s+proxy_set_header X-Hearth-Roles \$hearth_roles;/s, 'proxied app learns who it is from X-Hearth-* headers';

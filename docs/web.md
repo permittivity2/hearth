@@ -25,6 +25,7 @@ features:
 
 Add `auth: true` to a site (the notes feature's site has it) and nginx asks the login service who the visitor is before serving anything
 (`auth_request` against `/whoami`); strangers are sent to `http://login.<base_domain>/login?next=...`
+(a stranger's request under `/api/` gets a plain 401 instead: scripts do not want a login page)
 and come back signed in. A proxied app receives `X-Hearth-Account`, `X-Hearth-Email` and
 `X-Hearth-Roles` headers set by nginx from the login service's answer, so it never handles passwords.
 Needs `hearth enable login`.

@@ -150,6 +150,7 @@ sub render ($self, $site) {
         proxy_set_header X-Original-URI \$request_uri;
     }
     location \@hearth_signin {
+        if (\$request_uri ~ ^/api/) { return 401; }
         return 302 $site->{login_url}?next=\$scheme://\$host\$request_uri;
     }
 EOT
