@@ -210,6 +210,16 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" http://127.0.0.1/ | grep "Groceries" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notes?q=zucchini" | grep '"title":"Groceries"' >/dev/null
           sudo hearth notes accounts | grep "ann@example.test" >/dev/null
+          # notes markdown + share: a heading renders, a script tag is text; a share link answers with no cookie, and dies with the share
+          NOTE=$(curl -fsS -b /tmp/jar -o /dev/null -w "%{redirect_url}" -H "Host: notes.example.com" -H "Origin: http://notes.example.com" --data-urlencode "title=Readme" --data-urlencode "notebook=Work" --data-urlencode $'body=# Heading\n\n<script>alert(1)</script>\n' http://127.0.0.1/new); NOTE=${NOTE##*/}
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/n/$NOTE" > /tmp/note.html
+          grep "<h1>Heading</h1>" /tmp/note.html >/dev/null; grep "&lt;script&gt;alert(1)&lt;/script&gt;" /tmp/note.html >/dev/null; ! grep "<script>alert" /tmp/note.html
+          curl -fsS -b /tmp/jar -H "Host: notes.example.com" "http://127.0.0.1/api/notebooks" | grep '"name":"Work"' >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" -H "Origin: http://notes.example.com" --data "days=7" "http://127.0.0.1/n/$NOTE/share" | grep 302 >/dev/null
+          TOKEN=$(sudo hearth notes shares --json | grep -o '"token" : "[^"]*"' | sed 's/.*: "//; s/"//')
+          curl -fsS -H "Host: notes.example.com" "http://127.0.0.1/s/$TOKEN" | grep "<h1>Heading</h1>" >/dev/null                                            # no cookie: the link is the key
+          sudo hearth notes unshare "$TOKEN" >/dev/null
+          curl -sS -o /dev/null -w "%{http_code}\n" -H "Host: notes.example.com" "http://127.0.0.1/s/$TOKEN" | grep 404 >/dev/null
           # drive: the page and the WebDAV door on one folder, the quota for both
           echo "hello from the page" > /tmp/page.txt
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -F dir= -F file=@/tmp/page.txt http://127.0.0.1/upload | grep 302 >/dev/null

@@ -28,19 +28,27 @@ hearth-notes - Hearth's notes app
 =head1 DESCRIPTION
 
 A small Mojolicious application: one person's notes, behind the login service.
-A note is a title and a plain-text body; notes can be pinned, searched (full
-text) and moved to the trash, which is emptied after
-C<features.notes.trash_days> (30) by B<hearth-notes-purge.timer>. It is
+A note is a title and a Markdown body (rendered by Hearth's own renderer, which
+escapes every character of the source and keeps only http, https and mailto
+links), in at most one notebook; notes can be pinned, searched (full text),
+shared by a public read-only link and moved to the trash, which is emptied
+after C<features.notes.trash_days> (30) by B<hearth-notes-purge.timer>. It is
 normally run by B<hearth-notes.service> as the user B<hearth-notes>, listening
 where C<features.notes.listen> says, and fronted by the web feature at
 C<notes.E<lt>base_domainE<gt>>, where nginx first asks the login service who
-the visitor is. Enable it with C<hearth enable notes>.
+the visitor is -- except under C</s/>, the share links, which nginx passes
+through without a session and with the identity headers blanked. Enable it
+with C<hearth enable notes>.
 
-Routes: C</> (the list; C<?q=> searches), C</new>, C</n/E<lt>idE<gt>> (the
-editor; a save that carries an older revision is refused, not merged),
-C</n/E<lt>idE<gt>/text> (the note as text/plain), C</trash>, C</export> (every
-note as JSON), C</healthz>, and the same under C</api/notes> as JSON for a
-cookie or C<Authorization: Bearer E<lt>session idE<gt>>.
+Routes: C</> (the list; C<?q=> searches, C<?notebook=> one notebook,
+C<?pinned=1>), C</new>, C</n/E<lt>idE<gt>> (the note, rendered),
+C</n/E<lt>idE<gt>/edit> (the editor; a save that carries an older revision is
+refused, not merged), C</n/E<lt>idE<gt>/text> (the note as text/plain),
+C</n/E<lt>idE<gt>/share> and C</unshare>, C</notebooks/rename>, C</trash>,
+C</export> (every note as JSON), C</s/E<lt>tokenE<gt>> (public: a shared
+note; 404 once unshared, expired or trashed), C</healthz>, and the same under
+C</api/notes> and C</api/notebooks> as JSON for a cookie or
+C<Authorization: Bearer E<lt>session idE<gt>>.
 
 =head1 FILES
 

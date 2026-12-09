@@ -30,21 +30,24 @@ require Hearth::CLI;
     package FakeNotes;    # notes.notes in memory, the same shapes the SQL returns
     my $clock = 0;
     sub _now { return sprintf('2026-12-09 10:%02d:%02d+00', int($clock / 60), $clock++ % 60) }
-    sub new { bless { notes => {}, next => 0 }, shift }
+    sub new { bless { notes => {}, next => 0, shares => {} }, shift }
     sub _row ($n) { return { %$n } }
+    sub _nb ($n) { return defined $n && length $n ? $n : undef }
     sub _list_row ($n) { my %r = %$n; $r{preview} = substr($n->{body}, 0, 200); $r{size} = length $n->{body}; delete $r{body}; return \%r }
     sub _mine ($self, $acct, $trash) { return grep { $_->{account_id} == $acct && (defined $_->{deleted_at} ? 1 : 0) == ($trash ? 1 : 0) } values %{ $self->{notes} } }
     sub list ($self, $acct, %o) {
         my @n = $self->_mine($acct, $o{trash});
         if (defined $o{q} && $o{q} =~ /\S/) { my $q = lc $o{q}; @n = grep { index(lc "$_->{title} $_->{body}", $q) >= 0 } @n }
+        if (defined $o{notebook} && length $o{notebook}) { @n = grep { defined $_->{notebook} && $_->{notebook} eq $o{notebook} } @n }
+        @n = grep { $_->{pinned} } @n if $o{pinned};
         @n = $o{trash} ? sort { $b->{deleted_at} cmp $a->{deleted_at} } @n : sort { $b->{pinned} <=> $a->{pinned} || $b->{updated_at} cmp $a->{updated_at} || $b->{note_id} <=> $a->{note_id} } @n;
         return map { _list_row($_) } @n;
     }
     sub get ($self, $acct, $id) { my $n = $self->{notes}{$id}; return $n && $n->{account_id} == $acct ? _row($n) : undef }
     sub create ($self, $acct, %f) { my $id = ++$self->{next}; my $t = _now();
-        $self->{notes}{$id} = { note_id => $id, account_id => $acct, title => $f{title} // '', body => $f{body} // '', pinned => ($f{pinned} ? 1 : 0), revision => 1, created_at => $t, updated_at => $t, deleted_at => undef }; return _row($self->{notes}{$id}) }
+        $self->{notes}{$id} = { note_id => $id, account_id => $acct, title => $f{title} // '', body => $f{body} // '', notebook => _nb($f{notebook}), pinned => ($f{pinned} ? 1 : 0), revision => 1, created_at => $t, updated_at => $t, deleted_at => undef }; return _row($self->{notes}{$id}) }
     sub save ($self, $acct, $id, %f) { my $n = $self->{notes}{$id}; return undef unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at} && $n->{revision} == ($f{revision} // -1);
-        @$n{qw(title body)} = ($f{title} // '', $f{body} // ''); $n->{revision}++; $n->{updated_at} = _now(); return _row($n) }
+        @$n{qw(title body notebook)} = ($f{title} // '', $f{body} // '', _nb($f{notebook})); $n->{revision}++; $n->{updated_at} = _now(); return _row($n) }
     sub set_pinned ($self, $acct, $id, $on) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at}; $n->{pinned} = $on ? 1 : 0; 1 }
     sub trash ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at}; $n->{deleted_at} = _now(); $n->{pinned} = 0; 1 }
     sub restore ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && defined $n->{deleted_at}; $n->{deleted_at} = undef; $n->{updated_at} = _now(); 1 }
@@ -52,10 +55,24 @@ require Hearth::CLI;
     sub empty_trash ($self, $acct) { my @t = $self->_mine($acct, 1); delete $self->{notes}{ $_->{note_id} } for @t; return scalar @t }
     sub purge ($self, $days) { my @old = grep { defined $_->{deleted_at} && $_->{old} } values %{ $self->{notes} }; delete $self->{notes}{ $_->{note_id} } for @old; return scalar @old }
     sub purgeable ($self, $days) { return scalar grep { defined $_->{deleted_at} && $_->{old} } values %{ $self->{notes} } }
-    sub count ($self, $acct) { return { notes => scalar($self->_mine($acct, 0)), trash => scalar($self->_mine($acct, 1)) } }
+    sub count ($self, $acct) { return { notes => scalar($self->_mine($acct, 0)), trash => scalar($self->_mine($acct, 1)), pinned => scalar(grep { $_->{pinned} } $self->_mine($acct, 0)) } }
+    sub notebooks ($self, $acct) { my %c; $c{ $_->{notebook} }++ for grep { defined $_->{notebook} } $self->_mine($acct, 0); return map { { notebook => $_, notes => $c{$_} } } sort { lc $a cmp lc $b } keys %c }
+    sub rename_notebook ($self, $acct, $from, $to) { my @n = grep { $_->{account_id} == $acct && defined $_->{notebook} && $_->{notebook} eq $from } values %{ $self->{notes} }; $_->{notebook} = _nb($to) for @n; return scalar @n }
+    # shares: token -> row; expired => 1 is how a test moves the clock past expires_at
+    sub share ($self, $acct, $id, $days = 0) { my $n = $self->{notes}{$id}; return undef unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at};
+        $self->unshare_note($acct, $id); my $t = Hearth::Notes::Store::new_token();
+        return _row($self->{shares}{$t} = { token => $t, account_id => $acct, note_id => $id, created_at => _now(), expires_at => ($days ? "2026-12-" . (9 + $days) . " 10:00:00+00" : undef), expired => 0 }) }
+    sub share_of ($self, $acct, $id) { my ($s) = grep { $_->{account_id} == $acct && $_->{note_id} == $id } values %{ $self->{shares} }; return $s ? _row($s) : undef }
+    sub unshare_note ($self, $acct, $id) { my @s = grep { $_->{account_id} == $acct && $_->{note_id} == $id } values %{ $self->{shares} }; delete $self->{shares}{ $_->{token} } for @s; return scalar @s }
+    sub shared ($self, $token) { my $s = $self->{shares}{$token} or return undef; return undef if $s->{expired}; my $n = $self->{notes}{ $s->{note_id} }; return undef if !$n || defined $n->{deleted_at};
+        return { note_id => $n->{note_id}, title => $n->{title}, body => $n->{body}, updated_at => $n->{updated_at}, expires_at => $s->{expires_at} } }
+    sub shares ($self, %o) { return map { my $n = $self->{notes}{ $_->{note_id} }; +{ %$_, email => "acct$_->{account_id}\@home.test", state => (defined $n->{deleted_at} ? 'trashed' : $_->{expired} ? 'expired' : 'live') } }
+        sort { $a->{created_at} cmp $b->{created_at} } grep { !defined $o{account_id} || $_->{account_id} == $o{account_id} } values %{ $self->{shares} } }
+    sub unshare ($self, $token) { return delete $self->{shares}{$token} ? 1 : 0 }
     sub count_all ($self) { die "db gone\n" if $self->{dead}; return scalar keys %{ $self->{notes} } }
-    sub accounts ($self) { my %by; for (values %{ $self->{notes} }) { my $r = $by{ $_->{account_id} } //= { account_id => $_->{account_id}, email => "acct$_->{account_id}\@home.test", notes => 0, trash => 0, last_change => '' };
-        defined $_->{deleted_at} ? $r->{trash}++ : $r->{notes}++; $r->{last_change} = $_->{updated_at} if $_->{updated_at} gt $r->{last_change} } return map { $by{$_} } sort keys %by }
+    sub accounts ($self) { my %by; for (values %{ $self->{notes} }) { my $r = $by{ $_->{account_id} } //= { account_id => $_->{account_id}, email => "acct$_->{account_id}\@home.test", notes => 0, trash => 0, notebooks => 0, nb => {}, last_change => '' };
+        defined $_->{deleted_at} ? $r->{trash}++ : $r->{notes}++; $r->{nb}{ $_->{notebook} }++ if defined $_->{notebook} && !defined $_->{deleted_at}; $r->{last_change} = $_->{updated_at} if $_->{updated_at} gt $r->{last_change} }
+        return map { $by{$_}{notebooks} = keys %{ delete $by{$_}{nb} }; $by{$_} } sort keys %by }
     sub all_of ($self, $acct) { return map { _row($_) } sort { $a->{note_id} <=> $b->{note_id} } grep { $_->{account_id} == $acct } values %{ $self->{notes} } }
 }
 
@@ -92,7 +109,9 @@ $ann->get_ok('/new')->status_is(200)->element_exists('form#note input[name=title
 $ann->post_ok('/new' => form => { title => 'Shopping', body => "milk\r\neggs" })->status_is(403)->content_like(qr/did not come from a page of home\.test/, 'a POST needs our Origin');
 $ann->post_ok('/new' => \%origin => form => { title => '  Shopping  list ', body => "milk\r\neggs\r\n" })->status_is(302)->header_is(Location => '/n/1');
 is $notes->{notes}{1}{title}, 'Shopping list', 'title trimmed and single-spaced'; is $notes->{notes}{1}{body}, "milk\neggs\n", 'CRLF normalised';
-$ann->get_ok('/n/1')->status_is(200)->text_like('title' => qr/^Shopping list - Notes$/)->element_exists('input[name=revision][value=1]')->text_is('textarea' => "milk\neggs\n")->content_like(qr/Saved\./, 'flash notice after the redirect');
+$ann->get_ok('/n/1')->status_is(200)->text_like('title' => qr/^Shopping list - Notes$/)->text_is('h2.note' => 'Shopping list')->text_is('.md p' => "milk\neggs")->content_like(qr/Saved\./, 'flash notice after the redirect')
+    ->element_exists('a.button[href="/n/1/edit"]', 'an Edit button')->element_exists_not('textarea')->element_exists('form[action="/n/1/share"] select[name=days]', 'share by link offered')->element_exists_not('form[action="/n/1/unshare"]');
+$ann->get_ok('/n/1/edit')->status_is(200)->element_exists('input[name=revision][value=1]')->text_is('textarea' => "milk\neggs\n")->element_exists('input[name=notebook][list=notebooks]')->element_exists('a.button[href="/n/1"]', 'the editor, with a way back');
 $ann->post_ok('/new' => \%origin => form => { title => '', body => "First line is the title\nmore here" })->status_is(302)->header_is(Location => '/n/2');
 $ann->post_ok('/new' => \%origin => form => { title => 'x' x 201, body => '' })->status_is(400)->text_like('.error' => qr/title is too long/);
 $ann->post_ok('/new' => \%origin => form => { title => 'big', body => 'x' x (1024 * 1024 + 1) })->status_is(400)->text_like('.error' => qr/too big \(1024 KB at most\)/);
@@ -104,6 +123,7 @@ $ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .t' => 'Fir
 # save with the revision we read; a stale one is refused and both texts shown
 $ann->post_ok('/n/1' => \%origin => form => { title => 'Shopping list', body => "milk\neggs\nbread\n", revision => 1 })->status_is(302)->header_is(Location => '/n/1');
 is $notes->{notes}{1}{revision}, 2, 'revision bumped';
+is $notes->{notes}{1}{notebook}, undef, 'the form without a notebook field: none';
 $ann->post_ok('/n/1' => \%origin => form => { title => 'Shopping list', body => "milk\nbutter\n", revision => 1 })->status_is(409)
     ->text_like('.error' => qr/saved somewhere else after you opened it/)->text_is('textarea' => "milk\nbutter\n")->element_exists('input[name=revision][value=2]')
     ->text_like('h2' => qr/The saved version \(revision 2/)->text_is('pre.body' => "milk\neggs\nbread\n");
@@ -114,7 +134,7 @@ $ann->get_ok('/n/9')->status_is(404)->content_like(qr/No such note/);
 $ann->post_ok('/n/9' => \%origin => form => { title => 'x', body => 'y', revision => 1 })->status_is(404);
 # pinned first
 $ann->post_ok('/n/1/pin' => \%origin => form => { on => 1 })->status_is(302)->header_is(Location => '/n/1');
-$ann->get_ok('/n/1')->status_is(200)->text_like('.bar button.small' => qr/Unpin/)->content_like(qr/Pinned\./);
+$ann->get_ok('/n/1')->status_is(200)->text_like('.bar button.small' => qr/Unpin/)->content_like(qr/Pinned\./)->element_exists('h2.note.pin');
 $ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .t' => 'Shopping list')->element_exists('ul.notes li:nth-child(1) .t.pin');
 $ann->post_ok('/n/1/pin' => \%origin => form => { on => 0 })->status_is(302);
 $ann->get_ok('/')->status_is(200)->element_exists_not('.pin')->text_is('ul.notes li:nth-child(1) .t' => 'Shopping list', 'unpinned: the last edited note first');
@@ -127,12 +147,14 @@ $ann->get_ok('/?q=nothing-here')->status_is(200)->content_like(qr/Nothing matche
 # plain text and export
 $ann->get_ok('/n/1/text')->status_is(200)->content_type_like(qr{^text/plain})->header_is('Content-Disposition' => 'inline; filename="shopping-list.txt"')->content_is("Shopping list\n\nmilk\nbutter\n");
 $ann->get_ok('/n/2/text')->status_is(200)->content_is("First line is the title\nmore here\n", 'no title line when there is no title');
-$ann->get_ok('/export')->status_is(200)->header_like('Content-Disposition' => qr/^attachment; filename="notes-\d{4}-\d\d-\d\d\.json"$/)->json_is('/0/note_id' => 1)->json_is('/0/body' => "milk\nbutter\n")->json_is('/0/pinned' => Mojo::JSON->false)->json_is('/1/title' => '');
+$ann->get_ok('/export')->status_is(200)->header_like('Content-Disposition' => qr/^attachment; filename="notes-\d{4}-\d\d-\d\d\.json"$/)->json_is('/0/note_id' => 1)->json_is('/0/body' => "milk\nbutter\n")->json_is('/0/pinned' => Mojo::JSON->false)->json_is('/1/title' => '')->json_is('/0/notebook' => undef, 'export carries notebook (null: none)');
 # the trash
 $ann->post_ok('/n/2/trash' => \%origin)->status_is(302)->header_is(Location => '/');
-$ann->get_ok('/')->status_is(200)->element_count_is('ul.notes li', 1)->content_like(qr/1 note in the trash/);
+$ann->get_ok('/')->status_is(200)->element_count_is('ul.notes li', 1); is $ann->tx->res->dom->at('nav.side a[href="/trash"]')->all_text, 'Trash 1', 'the sidebar counts the trash';
 $ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash/)->element_count_is('ul.notes li', 1)->content_like(qr/deleted for good after 14 days/, 'trash_days from config');
-$ann->get_ok('/n/2')->status_is(200)->content_like(qr/This note is in the trash since/)->element_exists_not('form#note')->element_exists('form[action="/n/2/restore"]');
+$ann->get_ok('/n/2')->status_is(200)->content_like(qr/This note is in the trash since/)->element_exists_not('form#note')->element_exists('form[action="/n/2/restore"]')->element_exists_not('a[href="/n/2/edit"]')->element_exists_not('.share');
+$ann->get_ok('/n/2/edit')->status_is(302)->header_is(Location => '/n/2', 'no editor for a trashed note');
+$ann->post_ok('/n/2/share' => \%origin => form => { days => 7 })->status_is(409)->content_like(qr/in the trash cannot be shared/);
 $ann->post_ok('/n/2' => \%origin => form => { title => 'x', body => 'y', revision => 1 })->status_is(409)->text_like('.error' => qr/in the trash; restore it first/);
 $ann->post_ok('/n/1/destroy' => \%origin)->status_is(404, 'delete for good only from the trash');
 $ann->post_ok('/n/2/restore' => \%origin)->status_is(302)->header_is(Location => '/n/2');
@@ -154,28 +176,146 @@ is $notes->{notes}{1}{title}, 'Shopping list', 'untouched';
 # the page links to the account and the sign-out, with the request's scheme
 $ann->get_ok('/' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->element_exists('footer a[href="https://login.home.test/account"]')->element_exists('footer a[href="https://login.home.test/logout"]');
 
+# ---- Markdown: the note page renders it, the editor and the text keep the source
+$ann->post_ok('/new' => \%origin => form => { title => 'Readme', body => "# Heading\n\nSome *em* and **strong** and `code`.\n\n- one\n- two\n\n```\nraw <b>\n```\n\nA [link](https://example.test/x) and <script>alert(1)</script> and [bad](javascript:alert(1)).\n" })->status_is(302);
+my $md_id = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->get_ok("/n/$md_id")->status_is(200)->text_is('.md h1' => 'Heading')->element_exists('.md em')->element_exists('.md strong')->element_exists('.md code')->element_count_is('.md ul li', 2)
+    ->text_is('.md pre code' => "raw <b>\n", 'code block: the <b> is text (escaped in the HTML)')->element_exists('.md a[href="https://example.test/x"]')->element_exists_not('.md a[href^="javascript"]')
+    ->content_like(qr/&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'a script tag shows as text')->content_unlike(qr/<script>alert/, 'and is never markup')->content_like(qr/\[bad\]\(javascript:alert\(1\)\)/, 'a javascript: link is text');
+$ann->get_ok("/n/$md_id/edit")->status_is(200)->text_like('textarea' => qr/^# Heading\n\nSome \*em\*/, 'the editor has the source');
+$ann->get_ok("/n/$md_id/text")->status_is(200)->content_like(qr/^Readme\n\n# Heading\n/, 'plain text is the source');
+$ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .t' => 'Readme')->text_like('ul.notes li:nth-child(1) .p' => qr/^# Heading Some \*em\*/, 'the list shows the source, escaped');
+$ann->post_ok('/new' => \%origin => form => { title => '', body => "## Only a heading\nbody" })->status_is(302);
+my $hid = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->get_ok("/n/$hid")->status_is(200)->text_is('h2.note' => 'Only a heading', 'a heading line stands in for the title without its marks');
+$ann->post_ok("/n/$hid/trash" => \%origin)->status_is(302); $ann->post_ok("/n/$hid/destroy" => \%origin)->status_is(302);
+# the editor still saves, and still refuses a stale revision
+$ann->post_ok("/n/$md_id" => \%origin => form => { title => 'Readme', body => "# Heading\n\nchanged\n", revision => 1 })->status_is(302)->header_is(Location => "/n/$md_id");
+$ann->get_ok("/n/$md_id")->status_is(200)->text_is('.md p' => 'changed');
+$ann->post_ok("/n/$md_id" => \%origin => form => { title => 'Readme', body => "stale\n", revision => 1 })->status_is(409)->text_like('.error' => qr/saved somewhere else/)->text_is('textarea' => "stale\n")->text_is('pre.body' => "# Heading\n\nchanged\n", 'the saved version is shown as source')
+    ->element_exists('input[name=revision][value=2]');
+is $notes->{notes}{$md_id}{body}, "# Heading\n\nchanged\n", 'nothing overwritten';
+
+# ---- notebooks: a name on the note; the sidebar, the filter, rename
+$ann->get_ok('/')->status_is(200)->element_exists('nav.side li.on a[href="/"]')->element_exists('nav.side a[href="/?pinned=1"]')->element_exists('nav.side a[href="/trash"]')
+    ->element_exists_not('nav.side ul.books', 'no notebooks yet: no notebook list');
+is $ann->tx->res->dom->at('nav.side li.on a')->all_text, 'All 2', 'All, with the count';
+$ann->get_ok('/new?notebook=Work')->status_is(200)->element_exists('input[name=notebook][value=Work]', 'a new note from a notebook starts in it');
+$ann->post_ok('/new' => \%origin => form => { title => 'Plan', body => 'q1', notebook => '  Work ' })->status_is(302);
+my $plan = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+is $notes->{notes}{$plan}{notebook}, 'Work', 'notebook trimmed';
+$ann->post_ok('/new' => \%origin => form => { title => 'Budget', body => 'numbers', notebook => 'Work' })->status_is(302);
+my $budget = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->post_ok('/new' => \%origin => form => { title => 'Cake', body => 'flour', notebook => 'home' })->status_is(302);
+my $cake = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->post_ok('/new' => \%origin => form => { title => 'Long', body => '', notebook => 'x' x 101 })->status_is(400)->text_like('.error' => qr/notebook name is too long/);
+$ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .m .nb' => 'home', 'the list names the notebook');
+is_deeply [ map { $_->all_text } $ann->tx->res->dom->find('nav.side ul.books li a')->each ], [ 'home 1', 'Work 2' ], 'notebooks by name, with counts';
+$ann->get_ok("/n/$plan")->status_is(200)->element_exists('.meta a[href="/?notebook=Work"]', 'the note links to its notebook');
+$ann->get_ok("/n/$plan/edit")->status_is(200)->element_exists('input[name=notebook][value=Work]')->element_exists('datalist#notebooks option[value=Work]')->element_exists('datalist#notebooks option[value=home]', 'the editor offers the names in use');
+$ann->get_ok('/?notebook=Work')->status_is(200)->text_like('title' => qr/^Work - Notes$/)->element_count_is('ul.notes li', 2)->element_exists('nav.side li.on a[href="/?notebook=Work"]')
+    ->element_exists('form[action="/notebooks/rename"] input[name=from][value=Work]')->element_exists('header a[href="/new?notebook=Work"]', 'New note keeps the notebook');
+$ann->get_ok('/?notebook=Work&q=numbers')->status_is(200)->element_count_is('ul.notes li', 1)->content_like(qr/1 note matching "numbers" in "Work"/, 'search within a notebook');
+$ann->get_ok('/?notebook=Nope')->status_is(200)->element_count_is('ul.notes li', 0)->content_like(qr/This notebook is empty/);
+$ann->get_ok('/?pinned=1')->status_is(200)->text_like('title' => qr/^Pinned/)->content_like(qr/No pinned notes/);
+# moving a note between notebooks, and out
+$ann->post_ok("/n/$cake" => \%origin => form => { title => 'Cake', body => 'flour', notebook => 'Food', revision => 1 })->status_is(302);
+is $notes->{notes}{$cake}{notebook}, 'Food', 'moved';
+$ann->post_ok("/n/$cake" => \%origin => form => { title => 'Cake', body => 'flour', notebook => '', revision => 2 })->status_is(302);
+is $notes->{notes}{$cake}{notebook}, undef, 'and out: an empty name is no notebook';
+$ann->post_ok("/n/$cake" => \%origin => form => { title => 'Cake', body => 'flour', notebook => 'home', revision => 3 })->status_is(302);
+# rename: every note of the name
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Work', to => ' Office ' })->status_is(302)->header_is(Location => '/?notebook=Office');
+is $notes->{notes}{$plan}{notebook}, 'Office', 'renamed'; is $notes->{notes}{$budget}{notebook}, 'Office', 'both'; is $notes->{notes}{$cake}{notebook}, 'home', 'the other notebook untouched';
+$ann->get_ok('/?notebook=Office')->status_is(200)->content_like(qr/Renamed the notebook &quot;Work&quot; to &quot;Office&quot; \(2 notes\)/)->element_count_is('ul.notes li', 2);
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'home', to => '' })->status_is(302)->header_is(Location => '/');
+is $notes->{notes}{$cake}{notebook}, undef, 'removing a notebook keeps the notes';
+$ann->get_ok('/')->status_is(200)->content_like(qr/Removed the notebook &quot;home&quot; \(1 note kept, no notebook\)/)->element_count_is('nav.side ul.books li', 1);
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => '', to => 'x' })->status_is(400);
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Office', to => 'x' x 101 })->status_is(400);
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Office', to => 'Work' })->status_is(302);
+$ann->get_ok('/export')->status_is(200); is((grep { $_->{note_id} == $plan } @{ $ann->tx->res->json })[0]{notebook}, 'Work', 'export carries the notebook');
+$bob->get_ok('/?notebook=Work')->status_is(200)->element_count_is('ul.notes li', 0)->element_exists_not('nav.side ul.books', "bob sees none of ann's notebooks");
+$bob->post_ok('/notebooks/rename' => \%origin => form => { from => 'Work', to => 'Mine' })->status_is(302);
+is $notes->{notes}{$plan}{notebook}, 'Work', "bob's rename touches nothing of ann's";
+
+# ---- share links: public, read-only, revocable
+my $pub = fresh();     # nobody signed in
+$pub->get_ok('/s/' . ('q' x 24))->status_is(404)->content_like(qr/This link does not work/)->header_is('Cache-Control' => 'no-store')->header_is('X-Robots-Tag' => 'noindex');
+$pub->get_ok('/s/short')->status_is(404, 'a token that is not a token');
+$ann->post_ok("/n/$md_id/share" => \%origin => form => { days => 'soon' })->status_is(400)->content_like(qr/days must be 0, 1, 7 or 30/);
+$ann->post_ok("/n/$md_id/share" => \%origin => form => { days => 0 })->status_is(302)->header_is(Location => "/n/$md_id");
+my ($share) = values %{ $notes->{shares} };
+is $share->{note_id}, $md_id, 'a share row'; like $share->{token}, qr/^[A-Za-z0-9_-]{24}$/, 'a URL-safe token'; is $share->{expires_at}, undef, 'never expires';
+$ann->get_ok("/n/$md_id" => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr/Shared by link\. Anyone with the link can read this note\./)
+    ->element_exists(qq{input.link[value="https://notes.home.test/s/$share->{token}"]}, 'the link shown, with the scheme and host of the request')->content_like(qr/it does not expire/)
+    ->element_exists("form[action=\"/n/$md_id/unshare\"]")->element_exists("form[action=\"/n/$md_id/share\"]", 'stop sharing, or replace the link');
+$pub->get_ok("/s/$share->{token}")->status_is(200)->text_is('h1.note' => 'Readme')->text_is('.md h1' => 'Heading')->text_is('.md p' => 'changed')->content_like(qr/last updated 2026-12-09 10:/)
+    ->header_is('Cache-Control' => 'no-store')->element_exists_not('footer a', 'no links to the app')->content_unlike(qr/ann\@home\.test|login\.home\.test/, 'nothing about the owner');
+my $touched = $ids->{touched}{ 'b' x 48 } // 0;
+$pub->get_ok("/s/$share->{token}" => { 'X-Hearth-Account' => 2, 'X-Hearth-Email' => 'bob@home.test', 'X-Remote-User' => 'bob@home.test', Cookie => 'hearth_session=' . ('b' x 48) })->status_is(200)->text_is('h1.note' => 'Readme');
+is $ids->{touched}{ 'b' x 48 } // 0, $touched, 'the public page reads no cookie: no session touched';
+# edits show up on the link; the trash takes it down; restore brings it back
+$ann->post_ok("/n/$md_id" => \%origin => form => { title => 'Readme', body => "edited <i>x</i>\n", revision => 2 })->status_is(302);
+$pub->get_ok("/s/$share->{token}")->status_is(200)->text_is('.md p' => 'edited <i>x</i>')->content_like(qr/&lt;i&gt;x&lt;\/i&gt;/, 'the public page escapes too');
+$ann->post_ok("/n/$md_id/trash" => \%origin)->status_is(302);
+$pub->get_ok("/s/$share->{token}")->status_is(404, 'a trashed note is not served');
+$ann->post_ok("/n/$md_id/restore" => \%origin)->status_is(302);
+$pub->get_ok("/s/$share->{token}")->status_is(200, 'restored: back');
+# a new link replaces the old one; expiry
+$ann->post_ok("/n/$md_id/share" => \%origin => form => { days => 7 })->status_is(302);
+$pub->get_ok("/s/$share->{token}")->status_is(404, 'the old link is dead');
+($share) = values %{ $notes->{shares} };
+is scalar(keys %{ $notes->{shares} }), 1, 'one link per note'; like $share->{expires_at}, qr/^2026-12-16/, 'seven days';
+$ann->get_ok("/n/$md_id")->status_is(200)->content_like(qr/can read this note for 7 days/)->content_like(qr/until 2026-12-16 10:00/);
+$pub->get_ok("/s/$share->{token}")->status_is(200);
+$notes->{shares}{ $share->{token} }{expired} = 1;
+$pub->get_ok("/s/$share->{token}")->status_is(404, 'expired: 404');
+$ann->get_ok("/n/$md_id")->status_is(200)->content_like(qr/Shared by link \(expired\)/)->content_like(qr/it expired 2026-12-16/);
+# stop sharing
+$ann->post_ok("/n/$md_id/unshare" => \%origin)->status_is(302)->header_is(Location => "/n/$md_id");
+is scalar(keys %{ $notes->{shares} }), 0, 'the row is gone';
+$pub->get_ok("/s/$share->{token}")->status_is(404, 'and so is the page');
+$ann->get_ok("/n/$md_id")->status_is(200)->content_like(qr/Not shared any more/)->element_exists("form[action=\"/n/$md_id/share\"] select[name=days]");
+$ann->post_ok("/n/$md_id/unshare" => \%origin)->status_is(302); $ann->get_ok("/n/$md_id")->content_like(qr/This note was not shared/);
+$bob->post_ok("/n/$md_id/share" => \%origin => form => { days => 0 })->status_is(404, "bob cannot share ann's note");
+$bob->post_ok("/n/$md_id/unshare" => \%origin)->status_is(404);
+$ann->post_ok("/n/999/share" => \%origin => form => { days => 0 })->status_is(404);
+# two live links for the CLI section below: note 1 forever, Ideas (made by the API below) for a week -- see the verbs
+$ann->post_ok('/n/1/share' => \%origin => form => { days => 0 })->status_is(302);
+
 # ---- the JSON API: cookie or bearer; writes need our Origin or a bearer token
 my $api = fresh();
 my %bearer = (Authorization => 'Bearer ' . ('a' x 48));
-$api->get_ok('/api/notes' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => 1)->json_is('/notes/0/preview' => "milk\nbutter\n")->json_is('/notes/0/size' => 12)->json_hasnt('/notes/0/body');
+$api->get_ok('/api/notes' => \%bearer)->status_is(200);
+{ my %by = map { $_->{note_id} => $_ } @{ $api->tx->res->json->{notes} }; is $by{1}{preview}, "milk\nbutter\n", 'a preview'; is $by{1}{size}, 12, 'and the size'; ok !exists $by{1}{body}, 'no body in the list'; is $by{1}{notebook}, undef, 'notebook null when none' }
 $api->get_ok('/api/notes/1' => \%bearer)->status_is(200)->json_is('/title' => 'Shopping list')->json_is('/body' => "milk\nbutter\n")->json_is('/revision' => 3);
 $api->get_ok('/api/notes/77' => \%bearer)->status_is(404)->json_is('/error' => 'no such note');
 $api->post_ok('/api/notes' => { Cookie => 'hearth_session=' . ('a' x 48) } => json => { title => 'from js', body => 'x' })->status_is(403)->json_like('/error' => qr/did not come from a page/, 'a cookie write needs our Origin');
-$api->post_ok('/api/notes' => \%bearer => json => { title => 'Ideas', body => "one\ntwo", pinned => 1 })->status_is(201)->json_is('/title' => 'Ideas')->json_is('/pinned' => Mojo::JSON->true)->json_is('/revision' => 1);
+$api->post_ok('/api/notes' => \%bearer => json => { title => 'Ideas', body => "one\ntwo", pinned => 1, notebook => 'Work' })->status_is(201)->json_is('/title' => 'Ideas')->json_is('/pinned' => Mojo::JSON->true)->json_is('/revision' => 1)->json_is('/notebook' => 'Work');
 my $id = $api->tx->res->json->{note_id};
+$api->get_ok('/api/notes?notebook=Work' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => $id, 'pinned first')->json_is('/notes/0/notebook' => 'Work')->json_hasnt('/notes/3');
+$api->get_ok('/api/notes?pinned=1' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => $id)->json_hasnt('/notes/1');
+$api->get_ok('/api/notebooks' => \%bearer)->status_is(200)->json_is('/notebooks/0/name' => 'Work')->json_is('/notebooks/0/notes' => 3)->json_hasnt('/notebooks/1');
+$api->get_ok('/api/notebooks' => { Authorization => 'Bearer ' . ('b' x 48) })->status_is(200)->json_is('/notebooks' => []);
+$api->get_ok('/api/notes/1' => \%bearer)->status_is(200)->json_is('/notebook' => undef, 'null when none');
 $api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree" })->status_is(400)->json_like('/error' => qr/revision is required/);
-$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree", revision => 1 })->status_is(200)->json_is('/revision' => 2)->json_is('/body' => "one\ntwo\nthree");
+$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree", revision => 1 })->status_is(200)->json_is('/revision' => 2)->json_is('/body' => "one\ntwo\nthree")->json_is('/notebook' => 'Work', 'a PUT without notebook keeps it');
 $api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => 'stale', revision => 1 })->status_is(409)->json_is('/error' => 'stale revision')->json_is('/current/revision' => 2)->json_is('/current/body' => "one\ntwo\nthree");
 $api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'x' x 201, body => '', revision => 2 })->status_is(400);
-$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree", revision => 2, pinned => 0 })->status_is(200)->json_is('/pinned' => Mojo::JSON->false)->json_is('/revision' => 3);
+$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree", revision => 2, pinned => 0, notebook => '' })->status_is(200)->json_is('/pinned' => Mojo::JSON->false)->json_is('/revision' => 3)->json_is('/notebook' => undef, 'an empty notebook takes it out');
+$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => "one\ntwo\nthree", revision => 3, notebook => 'Work' })->status_is(200)->json_is('/revision' => 4)->json_is('/notebook' => 'Work');
+$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => 'x', revision => 4, notebook => 'n' x 101 })->status_is(400)->json_like('/error' => qr/notebook name is too long/);
 $api->get_ok('/api/notes?q=three' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => $id)->json_hasnt('/notes/1');
 $api->delete_ok("/api/notes/$id" => \%bearer)->status_is(200)->json_is('/trashed' => $id);
-$api->get_ok('/api/notes' => \%bearer)->status_is(200)->json_hasnt('/notes/1'); $api->get_ok('/api/notes?trash=1' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => $id);
-$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => 'z', revision => 3 })->status_is(409)->json_is('/error' => 'the note is in the trash');
+$api->get_ok('/api/notes' => \%bearer)->status_is(200); ok !(grep { $_->{note_id} == $id } @{ $api->tx->res->json->{notes} }), 'trashed: out of the list'; $api->get_ok('/api/notes?trash=1' => \%bearer)->status_is(200)->json_is('/notes/0/note_id' => $id);
+$api->put_ok("/api/notes/$id" => \%bearer => json => { title => 'Ideas', body => 'z', revision => 4 })->status_is(409)->json_is('/error' => 'the note is in the trash');
 $api->post_ok("/api/notes/1/restore" => \%bearer)->status_is(409)->json_is('/error' => 'the note is not in the trash');
 $api->post_ok("/api/notes/$id/restore" => \%bearer)->status_is(200)->json_hasnt('/deleted_at');
 $api->post_ok('/api/notes' => { Cookie => 'hearth_session=' . ('a' x 48), Origin => 'https://notes.home.test' } => json => { title => 'from the page', body => '' })->status_is(201, 'a cookie write with our Origin');
 $api->get_ok('/api/notes' => { Authorization => 'Bearer ' . ('b' x 48) })->status_is(200)->json_hasnt('/notes/0', "bob's API sees nothing of ann's");
+$ann->post_ok("/n/$id/share" => \%origin => form => { days => 7 })->status_is(302);
+$_->{expired} = 1 for grep { $_->{note_id} == $id } values %{ $notes->{shares} };     # the week passes
 
 # ---- the CLI-side module
 my $d = tempdir(CLEANUP => 1);
@@ -192,7 +332,18 @@ sub mod (%o) { my $m = Hearth::Notes->new(cli => $cli, name => 'notes', config =
                                           migrate => sub { push @migrated, 1; return @{ $o{pending} // [] } }); $m->{wait_tries} = 2; $m->{store} = $notes; $m->{identity} = $ids; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
-is_deeply [ $m->http_sites ], [ { name => 'notes', host => 'notes', proxy => 'http://127.0.0.1:8082', auth => 1 } ], 'the notes site, behind the login';
+my ($site) = $m->http_sites;
+is_deeply { %$site, extra => undef }, { name => 'notes', host => 'notes', proxy => 'http://127.0.0.1:8082', auth => 1, extra => undef }, 'the notes site, behind the login';
+like $site->{extra}, qr/^    location \/s\/ \{\n        auth_request off;\n        proxy_pass http:\/\/127\.0\.0\.1:8082;\n        proxy_http_version 1\.1;\n        proxy_set_header Host \$host;/, 'the share links pass nginx without a session, proxied like the rest';
+like $site->{extra}, qr/X-Forwarded-Proto \$scheme;\n.*X-Forwarded-Host \$host;\n/, 'the same forwarding headers as /';
+like $site->{extra}, qr/proxy_set_header X-Hearth-Account "";\n\s+proxy_set_header X-Hearth-Email "";\n\s+proxy_set_header X-Hearth-Roles "";\n\s+proxy_set_header X-Remote-User "";\n    \}\n$/, 'and the identity headers blanked so a visitor cannot forge them';
+is [ mod(fcfg => { listen => 'http://127.0.0.1:9000/' })->http_sites ]->[0]{extra} =~ /proxy_pass (\S+);/ ? $1 : '', 'http://127.0.0.1:9000', 'a configured listen, without its trailing slash';
+{
+    require Hearth::Web;
+    my $web = Hearth::Web->new(name => 'web', config => $cfg, fcfg => {});
+    my $conf = $web->render({ %$site, kind => 'proxy', hosts => ['notes.home.test'], default => 0, login_listen => 'http://127.0.0.1:8081', login_url => 'http://login.home.test/login' });
+    like $conf, qr/location \/ \{\n\s+auth_request \/_hearth\/auth;.*?\n    \}\n    location \/s\/ \{\n        auth_request off;/s, 'rendered: / behind the login, /s/ open, in one server block';
+}
 is_deeply [ $m->firewall_ports ], [], 'nothing opened on the firewall: nginx fronts it';
 is $m->url, 'http://notes.home.test', 'url'; is $m->unit, 'hearth-notes.service'; is $m->service_user, 'hearth-notes';
 is $m->status_text, 'not answering', 'status text when down';
@@ -220,15 +371,28 @@ my ($rc, $out, $x) = run_verb($m, 'status'); is $rc, 0; like $out, qr/^notes: an
 is_deeply [ $m->data ], [ { what => 'the notes (schema notes)', db => 1 } ], 'forget keeps nothing on disk; the notes are the database\'s';
 # accounts: counts, never content
 ($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0;
-like $out, qr/^ACCOUNT\s+NOTES\s+TRASH\s+LAST CHANGE\nacct1\@home\.test\s+3\s+0\s+2026-12-09 10:\d\d\n$/, 'accounts table'; unlike $out, qr/Shopping|Ideas/, 'no titles';
-$m->{cli}{opt}{json} = 1; ($rc, $out, $x) = run_verb($m, 'accounts'); like $out, qr/"notes" : 3/, 'json'; delete $m->{cli}{opt}{json};
+like $out, qr/^ACCOUNT\s+NOTES\s+TRASH\s+NOTEBOOKS\s+LAST CHANGE\nacct1\@home\.test\s+7\s+0\s+1\s+2026-12-09 10:\d\d\n$/, 'accounts table, with the notebook count'; unlike $out, qr/Shopping|Ideas|Work/, 'no titles, no notebook names';
+$m->{cli}{opt}{json} = 1; ($rc, $out, $x) = run_verb($m, 'accounts'); like $out, qr/"notes" : 7/, 'json'; like $out, qr/"notebooks" : 1/, 'json notebooks'; delete $m->{cli}{opt}{json};
+# shares: whose, which note, never the content
+($rc, $out, $x) = run_verb($m, 'shares'); is $rc, 0, 'shares verb' or diag $x;
+like $out, qr/^TOKEN\s+ACCOUNT\s+NOTE\s+CREATED\s+EXPIRES\s+STATE\n[A-Za-z0-9_-]{24}\s+acct1\@home\.test\s+1\s+2026-12-09 10:\d\d\s+never\s+live\n[A-Za-z0-9_-]{24}\s+acct1\@home\.test\s+$id\s+2026-12-09 10:\d\d\s+2026-12-16 10:00\s+expired\n$/, 'shares table' or diag $out;
+unlike $out, qr/Shopping|Ideas|milk/, 'no content';
+($rc, $out, $x) = run_verb($m, 'shares', 'bob@home.test'); is $out, "bob\@home.test shares no note\n", 'one account, none';
+($rc, $out, $x) = run_verb($m, 'shares', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
+$m->{cli}{opt}{json} = 1; ($rc, $out, $x) = run_verb($m, 'shares', 'ann@home.test'); like $out, qr/"state" : "live"/, 'shares json'; like $out, qr/"note_id" : 1,/, 'ids as numbers'; delete $m->{cli}{opt}{json};
+my ($tok1) = grep { $notes->{shares}{$_}{note_id} == 1 } keys %{ $notes->{shares} };
+($rc, $out, $x) = run_verb($m, 'unshare', 'short'); like $x, qr/^usage: hearth notes unshare <token>/, 'a token looks like a token';
+($rc, $out, $x) = run_verb($m, 'unshare', 'x' x 24); like $x, qr/no share link xxxx/, 'unknown token';
+$m->{cli}{opt}{'dry-run'} = 1; ($rc, $out, $x) = run_verb($m, 'unshare', $tok1); like $out, qr/^would stop sharing/, 'dry run'; ok $notes->{shares}{$tok1}, 'still shared'; delete $m->{cli}{opt}{'dry-run'};
+($rc, $out, $x) = run_verb($m, 'unshare', $tok1); is $rc, 0; like $out, qr/^stopped sharing: the link \Q$tok1\E no longer works/, 'unshared'; ok !$notes->{shares}{$tok1}, 'gone';
+$pub->get_ok("/s/$tok1")->status_is(404, 'and the public page is gone with it');
 # export: text files and notes.json
 $notes->trash(1, $id);
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test', '--to', "$d/out"); is $rc, 0, 'export ok' or diag $x;
-is $out, "exported 3 notes (1 in the trash) of ann\@home.test to $d/out\n", 'export summary';
+is $out, "exported 7 notes (1 in the trash) of ann\@home.test to $d/out\n", 'export summary';
 ok -f "$d/out/1-shopping-list.txt", 'a text file per note'; is slurp("$d/out/1-shopping-list.txt"), "Shopping list\n\nmilk\nbutter\n";
 ok -f "$d/out/trash/$id-ideas.txt", 'trashed notes under trash/'; ok -f "$d/out/notes.json", 'and notes.json';
-like slurp("$d/out/notes.json"), qr/"title" : "Ideas"/, 'json has them all';
+like slurp("$d/out/notes.json"), qr/"title" : "Ideas"/, 'json has them all'; like slurp("$d/out/notes.json"), qr/"notebook" : "Work"/, 'and the notebook';
 ($rc, $out, $x) = run_verb($m, 'export', 'nobody@home.test', '--to', "$d/out2"); like $x, qr/no account nobody\@home\.test/, 'unknown account';
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test'); like $x, qr/^usage: hearth notes export/, '--to is required';
 # purge: the timer's verb
