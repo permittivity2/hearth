@@ -105,6 +105,7 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   auth => 1 | 'basic', extra => '<nginx lines>' }`; `docs/web.md`).
 - `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`).
 - `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
+- `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).

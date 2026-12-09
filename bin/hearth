@@ -424,6 +424,29 @@ and Dovecot are reloaded.
 
 Full reference: F</usr/share/doc/hearthd/certificates.md>.
 
+=head2 edge
+
+The fleet's front door: nginx's stream module passes 443 on by the name the
+client asks for (TLS is not opened here; the certificate stays on the node that
+serves the site), 80 by Host (the node answers with its redirect), the mail ports
+(25, 587, 143, 993) and DNS (53 tcp and udp) by port, to the nodes that serve
+them. Where things are comes from the nodes: every node in C<fleet.nodes> (or
+C<features.edge.nodes>) is asked C<hearth status --json> over the fleet key at
+each apply, and its last answer is kept, so a node that is down keeps its routes.
+C<features.edge.routes> (C<sites>, C<mail>, C<dns>) adds or overrides by hand. An
+edge does not run the web feature (both want :443); mail or dns on the edge
+itself are served there and not passed on. Files:
+F</etc/nginx/modules-enabled/70-hearth-edge.conf> (the stream half) and
+F</etc/nginx/conf.d/hearth-edge.conf> (:80); nginx's stock default site is
+disabled while the edge is on.
+
+  hearth edge status [--json]       the routes in force, the nodes' last answers, backends not answering
+  hearth edge routes [--json]       every route: what goes where, and who said so
+  hearth edge refresh               ask the nodes now and apply what they say
+  hearth edge test                  nginx -t
+
+Full reference: F</usr/share/doc/hearthd/edge.md>.
+
 =head2 firewall
 
 nftables for this node, derived from the enabled features: input closed except

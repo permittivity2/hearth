@@ -1,0 +1,260 @@
+# The edge feature: routes from the nodes' answers (kept when a node is down) with the
+# config's own on top, the two nginx files (stream half by name and port, :80 by Host),
+# nginx -t with rollback, the reload, the stock default site, the firewall ports, the
+# config checks, disable/forget, and the verbs.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use JSON::PP;
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Edge;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features nginx nginx/modules-enabled nginx/conf.d nginx/sites-available nginx/sites-enabled state);
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.50.2.11, 10.50.2.12]\n");
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(edge web mail dns firewall);
+spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n");
+spew_atomic("$d/nginx/sites-available/default", "server { listen 80 default_server; }\n");
+symlink "$d/nginx/sites-available/default", "$d/nginx/sites-enabled/default";
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+
+# the manifest
+require Hearth::Features;
+my $m = Hearth::Features->new(dir => "$d/features")->get('edge');
+is $m->{module}, 'Hearth::Edge', 'manifest names the module';
+is_deeply $m->{packages}, [qw(nginx libnginx-mod-stream)], 'nginx with its stream module';
+is_deeply $m->{units}, ['nginx.service'], 'nginx is the unit';
+
+# fakes: the nodes' answers, nginx -t, systemctl, TCP probes
+our %answers;
+my (@cmds, %nginx, %up);
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, [@cmd];
+    my $line = "@cmd";
+    return ($nginx{bad} ? (1, '', "nginx: [emerg] unknown directive \"junk\" in /etc/nginx/x.conf:3\nnginx: configuration file /etc/nginx/nginx.conf test failed\n") : (0, '', "nginx: configuration file /etc/nginx/nginx.conf test is successful\n")) if $line eq 'nginx -t';
+    return ($nginx{active} ? (0, "active\n", '') : (3, "inactive\n", '')) if $line =~ /is-active -- nginx\.service$/;
+    if ($line =~ /reload -- nginx\.service$/) { $nginx{reloads}++; return (0, '', '') }
+    return (0, '', '');
+};
+package FakeFleet { sub new ($c, %o) { bless {%o}, $c } sub ask ($self, $node, $what) { my $a = $main::answers{$node}; return { node => $node, error => "ssh: connect to host $node port 22: No route to host" } unless $a; return { node => $node, %$a } } }
+sub node_answer (%o) {
+    return { hearth => '0.41.0', hostname => $o{hostname}, ok => JSON::PP::true, features => [
+        { name => 'web',  enabled => ($o{hosts} ? JSON::PP::true : JSON::PP::false), hosts => $o{hosts} // [] },
+        { name => 'mail', enabled => ($o{mail} ? JSON::PP::true : JSON::PP::false) },
+        { name => 'dns',  enabled => ($o{dns}  ? JSON::PP::true : JSON::PP::false) },
+    ] };
+}
+require Hearth::CLI;
+my $err = '';
+sub cli ($cfg) { open my $e, '>', \$err; return bless { out => \*STDOUT, err => $e, opt => {}, config => $cfg }, 'Hearth::CLI' }
+sub edge (%o) {
+    my %fcfg = %{ delete $o{fcfg} // {} };
+    my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    return Hearth::Edge->new(cli => cli($cfg), name => 'edge', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner,
+                             nginx_dir => "$d/nginx", state_file => "$d/state/routes.json", fleet => FakeFleet->new, log_dir => "$d/log",
+                             connect => sub ($hp) { $up{$hp} // 1 }, %o);
+}
+sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
+
+# ---- nothing known yet
+my $e = edge();
+is_deeply [ $e->nodes ], [qw(10.50.2.11 10.50.2.12)], 'nodes default to fleet.nodes';
+ok $e->discover, 'discovery on by default';
+my $r = $e->routes;
+is_deeply $r->{sites}, {}, 'no sites'; is_deeply $r->{mail}, [], 'no mail'; is_deeply $r->{dns}, [], 'no dns';
+is $e->status_text, 'no routes; nodes asked never', 'status before asking';
+like join("\n", @{ $e->check->{notes} }), qr/no routes yet/, 'noted';
+is_deeply [ $e->firewall_ports ], [], 'nothing to open';
+my $s = $e->render_stream;
+like $s, qr/^# Managed by hearth \(edge feature\)/, 'stream header';
+like $s, qr/^stream \{\n.*\n\}\n\z/ms, 'a stream block';
+unlike $s, qr/listen/, 'no listeners without routes';
+like $e->render_http, qr/listen 80 default_server;.*if \(\$hearth_edge_http = ""\) \{ return 444; \}/s, ':80 answers nothing for unknown hosts';
+
+# ---- the nodes answer
+%answers = ('10.50.2.11' => node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1),
+            '10.50.2.12' => node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1));
+$e = edge();
+my @ch = $e->prepare;
+like join("\n", @ch), qr/asked 10\.50\.2\.11: new answers\nasked 10\.50\.2\.12: new answers/, 'both nodes asked';
+like join("\n", @ch), qr/wrote \Q$d\E\/nginx\/modules-enabled\/70-hearth-edge\.conf/, 'stream file written';
+like join("\n", @ch), qr/wrote \Q$d\E\/nginx\/conf\.d\/hearth-edge\.conf/, 'http file written';
+like join("\n", @ch), qr/disabled nginx's stock default site/, 'stock default site out of the way';
+ok !-e "$d/nginx/sites-enabled/default", 'the symlink is gone';
+ok -f "$d/state/routes.json", 'answers kept';
+is_deeply [ grep { "@$_" eq 'nginx -t' } @cmds ], [['nginx', '-t']], 'nginx -t once';
+$r = $e->routes;
+is_deeply $r->{sites}, { 'home.test' => '10.50.2.11', 'www.home.test' => '10.50.2.11', 'login.home.test' => '10.50.2.11', 'drive.home.test' => '10.50.2.12', 'notes.home.test' => '10.50.2.12' }, 'sites by node';
+is_deeply $r->{mail}, ['10.50.2.11'], 'mail node'; is_deeply $r->{dns}, ['10.50.2.11', '10.50.2.12'], 'both dns nodes';
+is_deeply $r->{notes}, [], 'no notes';
+$s = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
+like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+10\.50\.2\.12:443;\n/, 'SNI map';
+like $s, qr/login\.home\.test\s+10\.50\.2\.11:443;/, 'another site';
+like $s, qr/listen 443;\n\s+listen \[::\]:443;\n\s+ssl_preread on;\n\s+proxy_pass \$hearth_edge_tls;/, '443 listener passes by name';
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25;\n\s+\}/, 'mail upstream';
+like $s, qr/listen 993;\n\s+listen \[::\]:993;\n\s+proxy_pass hearth_edge_mail_993;\n\s+proxy_timeout 10m;/, 'imaps listener';
+like $s, qr/upstream hearth_edge_dns \{\n\s+server 10\.50\.2\.11:53;\n\s+server 10\.50\.2\.12:53;\n\s+\}/, 'dns upstream over both';
+like $s, qr/listen 53 udp;\n\s+listen \[::\]:53 udp;\n\s+proxy_pass hearth_edge_dns;\n\s+proxy_responses 1;/, 'dns over udp';
+like $s, qr/access_log \Q$d\E\/log\/hearth-edge\.log hearth_edge;/, 'its own log';
+my $h = slurp("$d/nginx/conf.d/hearth-edge.conf");
+like $h, qr/map \$host \$hearth_edge_http \{\n\s+hostnames;\n\s+default "";\n\s+drive\.home\.test\s+10\.50\.2\.12;\n/, 'Host map';
+like $h, qr/proxy_pass http:\/\/\$hearth_edge_http;\n\s+proxy_set_header Host \$host;/, ':80 passed with the Host';
+is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp 25/tcp 587/tcp 143/tcp 993/tcp 53/tcp 53/udp)], 'firewall: everything routed';
+is_deeply [ $e->backends ], [qw(10.50.2.11:143 10.50.2.11:25 10.50.2.11:443 10.50.2.11:53 10.50.2.11:587 10.50.2.11:80 10.50.2.11:993 10.50.2.12:443 10.50.2.12:53 10.50.2.12:80)], 'backends';
+like $e->status_text, qr/^5 sites by name, mail -> 10\.50\.2\.11, dns -> 10\.50\.2\.11\/10\.50\.2\.12; nodes asked \d+ s ago$/, 'status text';
+is_deeply $e->check, { problems => [], notes => [] }, 'check clean';
+
+# reconcile reloads a running nginx once the files changed
+$nginx{active} = 1;
+is_deeply [ $e->reconcile ], ['reloaded nginx'], 'reload';
+is $nginx{reloads}, 1, 'one reload';
+is_deeply [ edge()->prepare ], [], 'a second prepare changes nothing';
+is_deeply [ edge()->reconcile ], [], 'and reloads nothing';
+
+# ---- the verbs
+my ($rc, $out, $x) = run_verb(edge(), 'routes');
+is $rc, 0, 'routes exits 0';
+like $out, qr/^KIND\s+MATCH\s+TO\s+SAID BY\n/, 'routes table';
+like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:443\s+node-b$/m, 'a site route, said by its node';
+like $out, qr/^mail\s+:25\s+10\.50\.2\.11:25\s+node-a$/m, 'a mail route';
+like $out, qr/^dns\s+:53 tcp\+udp\s+10\.50\.2\.12:53\s+node-b$/m, 'a dns route';
+($rc, $out) = run_verb(edge(), 'routes', '--json');
+my $j = JSON::PP->new->decode($out);
+is scalar(grep { $_->{kind} eq 'https' } @$j), 5, 'json: five https routes';
+($rc, $out) = run_verb(edge(), 'status');
+is $rc, 0, 'status ok';
+like $out, qr/^edge: 5 sites by name/, 'status line';
+like $out, qr/^  10\.50\.2\.11 \(node-a\): home\.test, login\.home\.test, www\.home\.test, mail, dns$/m, 'what node-a serves';
+like $out, qr/files: .*70-hearth-edge\.conf, .*hearth-edge\.conf$/m, 'files named';
+$up{'10.50.2.12:443'} = 0;
+($rc, $out) = run_verb(edge(), 'status');
+is $rc, 1, 'a backend down: status exits 1';
+like $out, qr/^  10\.50\.2\.12:443 is not answering$/m, 'and says which';
+like join("\n", @{ edge()->check->{notes} }), qr/10\.50\.2\.12:443 is not answering/, 'check notes it (not a problem: the node\'s own doctor has it)';
+%up = ();
+($rc, $out) = run_verb(edge(), 'test');
+is $rc, 0, 'test ok'; like $out, qr/test is successful/, 'nginx -t output';
+
+# ---- a node goes quiet: its routes are kept, with a note
+delete $answers{'10.50.2.12'};
+$e = edge();
+is_deeply [ $e->ask_nodes ], [], 'no new answers (the quiet node keeps its old ones)';
+$r = $e->routes;
+is $r->{sites}{'drive.home.test'}, '10.50.2.12', 'route kept';
+like join("\n", @{ $r->{notes} }), qr/^10\.50\.2\.12 did not answer \(ssh: connect to host 10\.50\.2\.12 port 22: No route to host\); using what it said before$/m, 'noted';
+($rc, $out) = run_verb(edge(), 'status');
+like $out, qr/10\.50\.2\.12 \(node-b\): not answering: ssh: connect.*; routes kept from \d+ s ago/, 'status shows it';
+# it comes back with a site less
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test'], dns => 1);
+$e = edge();
+is_deeply [ $e->ask_nodes ], ['10.50.2.12'], 'a changed answer';
+ok !exists $e->routes->{sites}{'notes.home.test'}, 'the site is gone';
+@ch = $e->write_files;
+like "@ch", qr/rewrote .*70-hearth-edge\.conf/, 'rewritten';
+unlike slurp("$d/nginx/modules-enabled/70-hearth-edge.conf"), qr/notes\.home\.test/, 'and no longer passed';
+
+# a node that never answered
+$e = edge(fcfg => { nodes => ['10.50.2.99'] });
+$e->ask_nodes;
+like join("\n", @{ $e->routes->{notes} }), qr/^10\.50\.2\.99 has never answered \(ssh: connect/m, 'never answered';
+is_deeply $e->routes->{sites}, {}, 'and it brought no routes (edge.nodes replaces fleet.nodes)';
+$e = edge(); $e->ask_nodes;   # back to the fleet's nodes: the state follows the list
+ok !exists $e->state->{nodes}{'10.50.2.99'}, 'a node no longer listed is forgotten';
+
+# ---- the same host from two nodes: the first (sorted) wins, noted
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'login.home.test'], dns => 1);
+$e = edge(); $e->ask_nodes;
+is $e->routes->{sites}{'login.home.test'}, '10.50.2.11', 'first node keeps the host';
+like join("\n", @{ $e->routes->{notes} }), qr/login\.home\.test is served by 10\.50\.2\.11 and 10\.50\.2\.12; passing it to 10\.50\.2\.11/, 'noted';
+
+# ---- the config's own routes win
+$e = edge(fcfg => { routes => { sites => { 'login.home.test' => '10.50.2.20', 'Extra.Home.Test' => '10.50.2.21' }, mail => ['10.50.2.30', '10.50.2.31'], dns => '10.50.2.40' } });
+$r = $e->routes;
+is $r->{sites}{'login.home.test'}, '10.50.2.20', 'a site overridden';
+is $r->{sites}{'extra.home.test'}, '10.50.2.21', 'a site added (lower-cased)';
+is $r->{source}{'site:extra.home.test'}, 'config', 'said by the config';
+is_deeply $r->{mail}, ['10.50.2.30', '10.50.2.31'], 'mail replaced by the list';
+is_deeply $r->{dns}, ['10.50.2.40'], 'dns replaced';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_mail_587 \{\n\s+server 10\.50\.2\.30:587;\n\s+server 10\.50\.2\.31:587 backup;\n\s+\}/, 'second mail node is the backup';
+like $s, qr/# mail: 10\.50\.2\.30, 10\.50\.2\.31 \(the first that answers\)/, 'said so';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^https\s+extra\.home\.test\s+10\.50\.2\.21:443\s+config$/m, 'routes shows the config as the source';
+is_deeply $e->check->{problems}, [], 'valid routes';
+
+# ---- config checks
+my $c = edge(fcfg => { routes => { sites => { 'bad host' => '10.50.2.1', 'ok.home.test' => 'node-a' }, mail => 'x', dns => ['10.50.2.1', '300.1.1.1'], junk => 1 }, nodes => ['not a host'] })->check;
+like "@{ $c->{problems} }", qr/routes\.sites: 'bad host' is not a host name/, 'bad site name';
+like "@{ $c->{problems} }", qr/routes\.sites: ok\.home\.test -> 'node-a' is not an IPv4 address/, 'a node must be an address';
+like "@{ $c->{problems} }", qr/routes\.mail: 'x' is not an IPv4 address/, 'bad mail';
+like "@{ $c->{problems} }", qr/routes\.dns: '300\.1\.1\.1' is not an IPv4 address/, 'bad dns';
+like "@{ $c->{problems} }", qr/routes: unknown key 'junk'/, 'unknown key';
+like "@{ $c->{problems} }", qr/edge\.nodes: 'not a host' is not an address or host/, 'bad node';
+like "@{ edge(fcfg => { routes => [] })->check->{problems} }", qr/routes must be a mapping/, 'routes not a mapping';
+# web on the same machine
+spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
+like "@{ edge()->check->{problems} }", qr/the web feature is enabled on this machine too: both want :443/, 'web and edge do not share a machine';
+unlink "$d/config.d/web.yml";
+# mail or dns on the edge itself: served here, not passed on
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
+$e = edge();
+is_deeply $e->routes->{mail}, [], 'mail not passed on'; is_deeply $e->routes->{dns}, [], 'dns not passed on';
+like join("\n", @{ $e->routes->{notes} }), qr/mail is enabled on this machine: its ports are not passed on\ndns is enabled on this machine: port 53 is not passed on/, 'both noted';
+unlike $e->render_stream, qr/listen (25|53)/, 'no mail or dns listeners';
+is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp)], 'firewall: web ports only';
+unlink "$d/config.d/mail.yml", "$d/config.d/dns.yml";
+
+# ---- nginx -t rejects: the previous files come back, apply fails
+$e = edge(fcfg => { routes => { sites => { 'new.home.test' => '10.50.2.50' } } });
+my $before = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
+$nginx{bad} = 1;
+eval { $e->write_files };
+like $@, qr/^nginx -t rejects the edge's configuration, previous files put back: nginx: \[emerg\] unknown directive "junk"/, 'dies with nginx\'s words';
+is slurp("$d/nginx/modules-enabled/70-hearth-edge.conf"), $before, 'previous stream file back';
+unlike slurp("$d/nginx/conf.d/hearth-edge.conf"), qr/new\.home\.test/, 'previous http file back';
+$nginx{bad} = 0;
+($rc, $out) = run_verb(edge(), 'test');
+is $rc, 0, 'test fine again';
+
+# a foreign file in our place is never overwritten
+spew_atomic("$d/nginx/conf.d/hearth-edge.conf", "server { listen 8080; }\n");
+eval { edge(fcfg => { routes => { sites => { 'new.home.test' => '10.50.2.50' } } })->write_files };
+like $@, qr/hearth-edge\.conf exists and is not hearth's/, 'foreign file refused';
+spew_atomic("$d/nginx/conf.d/hearth-edge.conf", edge()->render_http);
+
+# ---- refresh
+%answers = ('10.50.2.11' => node_answer(hostname => 'node-a', hosts => ['home.test'], mail => 1), '10.50.2.12' => node_answer(hostname => 'node-b', hosts => ['drive.home.test']));
+$nginx{reloads} = 0;
+($rc, $out) = run_verb(edge(), 'refresh');
+is $rc, 0, 'refresh ok';
+like $out, qr/^new answers from 10\.50\.2\.11, 10\.50\.2\.12\n  rewrote .*conf\.d\/hearth-edge\.conf\n  rewrote .*70-hearth-edge\.conf\n  reloaded nginx\nedge: 2 sites by name, mail -> 10\.50\.2\.11; nodes asked \d+ s ago$/m, 'refresh asked, rewrote, reloaded';
+is $nginx{reloads}, 1, 'reloaded once';
+($rc, $out) = run_verb(edge(), 'refresh');
+like $out, qr/^the nodes say what they said before\nedge: /m, 'nothing new';
+
+# ---- disable puts nginx back; forget drops the kept answers too
+$e = edge();
+@ch = $e->disabled;
+like "@ch", qr/removed .*70-hearth-edge\.conf/, 'stream file removed';
+like "@ch", qr/removed .*conf\.d\/hearth-edge\.conf/, 'http file removed';
+like "@ch", qr/re-enabled nginx's stock default site/, 'default site back';
+ok -l "$d/nginx/sites-enabled/default", 'the symlink again';
+ok -f "$d/state/routes.json", 'answers kept across disable';
+is_deeply [ edge()->disabled ], [], 'disable twice: nothing';
+edge()->prepare;
+@ch = edge()->forget;
+like "@ch", qr/removed .*routes\.json/, 'forget drops the answers';
+ok !-f "$d/state/routes.json", 'gone';
+
+# usage errors
+($rc, $out, $x) = run_verb(edge(), 'routes', 'extra');
+like $x, qr/^usage: hearth edge routes/, 'usage';
+
+done_testing;

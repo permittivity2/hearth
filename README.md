@@ -115,6 +115,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Firewall:** `hearth enable firewall` closes input with nftables and opens only what the enabled features listen on
   (the db port only from its allow networks), ssh from `admin_nets`; its own table, so bad-ips and other tables under
   `/etc/nftables.d/` are untouched by a reload (`docs/firewall.md`).
+- **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
+  with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
+  Where things are, the edge asks the nodes (`hearth status --json` over the fleet key) at every apply and keeps
+  their last answers; routes written in the config win. No certificate, no login, no data on an edge. `docs/edge.md`.
 - **bad-ips:** `hearth enable badips` installs [bad-ips](https://projects.silverliningsllc.com/bad-ips/) -- attacks found in the
   logs dropped with nftables and shared between nodes through one list -- and drives it: role, never-block list from
   the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs

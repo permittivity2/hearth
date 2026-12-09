@@ -40,7 +40,8 @@ sub in_dependency_order ($self, @names) {
         push @out, $n;
     };
     $visit->($_) for @names;
-    return @out;
+    my %times; $times{$_}++ for @names;
+    return map { ($_) x $times{$_} } @out;      # a name given twice is taken twice, as before
 }
 
 sub names ($self) {

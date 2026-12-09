@@ -548,7 +548,7 @@ sub feature_row ($self, $name, $cfg = undef) {
             $problem = 1;
         }
     }
-    my $module_text;
+    my ($module_text, $extra);
     if ($m->{module} && $enabled) {                       # the module's view of its config
         my $mod = eval { $self->module($name) };
         if ($mod) {
@@ -556,6 +556,7 @@ sub feature_row ($self, $name, $cfg = undef) {
             push @warn, map { "$name: $_" } @{ $c->{problems} // [] }, @{ $c->{notes} // [] };
             $problem = 1 if @{ $c->{problems} // [] };
             $module_text = $mod->status_text;
+            $extra = $mod->status_extra if $mod->can('status_extra');
         }
         else { push @warn, "$name: module failed to load: " . errmsg($@); $problem = 1 }
     }
@@ -570,7 +571,7 @@ sub feature_row ($self, $name, $cfg = undef) {
         name => $name, state => $state, enabled => ($enabled ? JSON::PP::true : JSON::PP::false),
         units => \@u, listening => join(',', @on), ports => $m->{ports}, manager => $manager,
         footprint => $m->{footprint}, warnings => \@warn, problem => ($problem ? JSON::PP::true : JSON::PP::false),
-        module => $m->{module}, module_text => $module_text,
+        module => $m->{module}, module_text => $module_text, %{ $extra // {} },
     };
 }
 

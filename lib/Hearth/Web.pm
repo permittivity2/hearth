@@ -355,6 +355,13 @@ sub forget ($self) {
     return @changed;
 }
 
+# for `hearth status --json` (an edge node asks every node this): the host names served here
+sub status_extra ($self) {
+    my ($sites) = eval { $self->sites };
+    my %h; $h{$_} = 1 for map { @{ $_->{hosts} // [] } } @{ $sites // [] };
+    return { hosts => [ sort keys %h ] };
+}
+
 # the landing page is the admin's once written (edits are kept), so it is data
 sub data ($self) { return -d $self->www_dir ? ({ what => 'the landing site files', path => $self->www_dir }) : () }
 
