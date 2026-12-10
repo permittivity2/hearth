@@ -243,6 +243,7 @@ like "@{ $c->{problems} }", qr/routes\.mail: 'x' is not an IPv4 address/, 'bad m
 like "@{ $c->{problems} }", qr/routes\.dns: '300\.1\.1\.1' is not an IPv4 address/, 'bad dns';
 like "@{ $c->{problems} }", qr/routes: unknown key 'junk'/, 'unknown key';
 like "@{ $c->{problems} }", qr/edge\.nodes: 'not a host' is not an address or host/, 'bad node';
+is_deeply edge(fcfg => { nodes => ['10.50.2.11', 'root@10.50.2.12', 'node-c.home.test'] })->check->{problems}, [], 'addresses, user@address and names are all fine as nodes';
 like "@{ edge(fcfg => { routes => [] })->check->{problems} }", qr/routes must be a mapping/, 'routes not a mapping';
 # web on the same machine
 spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");

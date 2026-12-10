@@ -103,7 +103,7 @@ sub check ($self) {
         }
         push @problems, "routes: unknown key '$_'" for grep { !/^(sites|mail|dns)$/ } sort keys %$r;
     }
-    push @problems, "edge.nodes: '$_' is not an address or host" for grep { !valid_hostname($_ =~ s/^[^@]+@//r) } _list($self->fcfg->{nodes});
+    push @problems, "edge.nodes: '$_' is not an address or host" for grep { my $h = s/^[^@]+@//r; !(valid_ipv4($h) || valid_hostname($h)) } _list($self->fcfg->{nodes});
     push @problems, "listen address '$_' is not an IPv4 address" for grep { !valid_ipv4($_) } _list($self->fcfg->{listen});
     push @problems, "listen: the loopback ($_) is systemd-resolved's and a local MTA's" for grep { /^127\./ } $self->listen_addrs;
     push @problems, 'no address to listen on: set features.edge.listen' unless $self->listen_addrs;
