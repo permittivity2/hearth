@@ -63,6 +63,15 @@ so only accounts can sign in. `doveconf -n` must accept the result before Doveco
 "The block link in your mail"); its aliases and catch-all hits then earn no link and never show on anyone's
 block page (`mail.block_link_optout`, a row per opted-out account). The aliases can still be paused on the account page.
 
+## XOAUTH2: tokens from the login service
+
+When the login feature runs on this node (or `features.mail.oauth_url` names where it runs), Dovecot also
+takes the XOAUTH2 and OAUTHBEARER mechanisms: a client that holds an access token from the login service
+(Roundcube after its sign-in through the login) presents it instead of a password, and Dovecot asks
+`<login>/oauth/introspect` whether it is live (`passdb oauth2`; Dovecot 2.3 reads its settings from
+`/etc/dovecot/hearth-oauth2.conf.ext`). Passwords keep working for every other client. Submission goes
+through Dovecot's SASL, so the same holds for sending. `features.mail.oauth: false` turns it off.
+
 ## Bringing a DKIM key along
 
 `hearth mail dkim import <domain> <selector> < key.pem` takes the private key another system signed with

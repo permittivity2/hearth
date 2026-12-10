@@ -4,6 +4,8 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use Hearth::Util qw(run_cmd slurp spew_atomic read_secret write_secret errmsg bool);
 use Hearth::DB::Client;
+use Hearth::Identity::Store;
+use Digest::SHA qw(sha256_hex);
 
 # Feature module `webmail`: Roundcube behind nginx at webmail.<base_domain>,
 # talking to this machine's Dovecot and Postfix (the mail feature). Users sign
@@ -22,6 +24,23 @@ use Hearth::DB::Client;
 sub secrets_dir ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file ($self) { return $self->secrets_dir . '/webmail.password' }
 sub des_key_file ($self) { return $self->secrets_dir . '/webmail.des_key' }
+# Signing in: Roundcube is an OAuth client of the login service (one sign-in for the whole suite, and
+# XOAUTH2 to Dovecot, which asks the login about the token). The client secret lives here; the login
+# keeps its hash (identity.oauth_clients). features.webmail.oauth: false keeps Roundcube's own form.
+sub oauth_secret_file ($self) { return $self->secrets_dir . '/webmail.oauth_secret' }
+sub oauth_client_id    ($self) { return 'roundcube' }
+sub oauth_wanted       ($self) { return !exists $self->fcfg->{oauth} || bool($self->fcfg->{oauth}) }
+sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->config->load)) }
+# the login's address for the browser (https when the certificates feature is on) and for Roundcube itself
+# (the local daemon when the login runs here, else the same public address)
+sub web_tls ($self) { my $w = eval { $self->cli->module('web') }; return $w && $w->tls ? 1 : 0 }
+sub login_url ($self) { return ($self->web_tls ? 'https' : 'http') . '://login.' . $self->base_domain }
+sub login_internal ($self) {
+    return $self->login_url unless $self->config->is_enabled('login');
+    my $f = $self->config->load->{features}{login};
+    return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r;
+}
+sub oauth_redirect_uri ($self) { return ($self->web_tls ? 'https' : 'http') . '://' . $self->host . '/index.php/login/oauth' }
 sub roundcube_dir ($self) { return $self->{roundcube_dir} // $ENV{HEARTH_ROUNDCUBE_DIR} // '/etc/roundcube' }
 sub public_html { return '/var/lib/roundcube/public_html' }
 sub bootstrap_php ($self) { return $self->{bootstrap_php} // $ENV{HEARTH_ROUNDCUBE_BOOTSTRAP} // '/usr/share/roundcube/program/lib/Roundcube/bootstrap.php' }
@@ -87,6 +106,10 @@ sub check ($self) {
     my (@problems, @notes);
     push @problems, "host '" . $self->host . "' is not a host name" unless $self->host =~ /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
     push @notes, 'no php-fpm found yet (installed on enable)' unless $self->php_version;
+    if ($self->oauth_wanted) {
+        my $id = eval { $self->identity };
+        push @notes, 'Roundcube signs in with its own form: the identity schema has no OAuth tables yet (hearth apply where identity runs, then here)' unless $id && eval { $id->oauth_table_ok };
+    }
     my $cfg = eval { $self->config->load };
     push @notes, 'webmail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     # php-fpm running but Roundcube not answering is a problem a unit check misses
@@ -111,10 +134,17 @@ sub pre_install ($self, @packages) {
     return ("told debconf: no dbconfig, no web server for roundcube (hearth configures it)");
 }
 
-sub roundcube_conf ($self, $pw, $des) {
+sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $bd = $self->base_domain;
     my $title = $self->title =~ s/'/\\'/gr;
+    # the sign-in through the login service: the browser is sent to /oauth/authorize (at once, no form of
+    # Roundcube's own), Roundcube trades the code at the login's own address and reads the email back
+    my $oauth_conf = !defined $oauth ? '' : join('', map { "\$config['$_->[0]'] = $_->[1];\n" }
+        [ oauth_provider => "'generic'" ], [ oauth_provider_name => "'$title'" ], [ oauth_client_id => "'" . $self->oauth_client_id . "'" ],
+        [ oauth_client_secret => "'" . ($oauth =~ s/'/\\'/gr) . "'" ], [ oauth_auth_uri => "'" . $self->login_url . "/oauth/authorize'" ],
+        [ oauth_token_uri => "'" . $self->login_internal . "/oauth/token'" ], [ oauth_identity_uri => "'" . $self->login_internal . "/oauth/userinfo'" ],
+        [ oauth_scope => "'email'" ], [ oauth_identity_fields => "['email']" ], [ oauth_login_redirect => 'true' ], [ oauth_verify_peer => ($self->login_internal =~ /^https:/ ? 'true' : 'false') ]);
     return <<"EOT";
 <?php
 // Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
@@ -138,6 +168,7 @@ sub roundcube_conf ($self, $pw, $des) {
 \$config['support_url'] = '';
 \$config['session_lifetime'] = 60;
 \$config['language'] = 'en_US';
+$oauth_conf
 EOT
 }
 
@@ -165,6 +196,9 @@ EOT
 
 sub forget ($self) {
     my @changed;
+    if (my $id = eval { $self->identity }) {
+        if (eval { $id->oauth_table_ok } && $id->oauth_client($self->oauth_client_id)) { $id->remove_oauth_client($self->oauth_client_id) unless $self->dry_run; push @changed, 'removed the Roundcube OAuth client from the login service' }
+    }
     for my $conf ($self->roundcube_dir . '/config.inc.php', $self->password_conf_path) {
         next unless -f $conf && slurp($conf) =~ m{^// Managed by hearth \(webmail feature\)}m;
         unlink $conf unless $self->dry_run;
@@ -177,6 +211,7 @@ sub data ($self) {
     my @d;
     push @d, { what => "the roundcube role's password", path => $self->password_file } if -f $self->password_file;
     push @d, { what => "Roundcube's session key", path => $self->des_key_file } if -f $self->des_key_file;
+    push @d, { what => "Roundcube's OAuth client secret", path => $self->oauth_secret_file } if -f $self->oauth_secret_file;
     push @d, { what => 'the roundcube database (address books, settings) and the roundcube role', db => 1 };
     return @d;
 }
@@ -190,6 +225,24 @@ sub prepare ($self) {
     if (-f $pwf) { $pw = read_secret($pwf) } else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
     my $des;
     if (-f $desf) { $des = read_secret($desf) } else { $des = _random(24); write_secret($desf, $des) unless $self->dry_run; push @changed, "wrote $desf (session key)" }
+    # the OAuth client: a secret of its own, registered with the login service when the identity schema has the tables
+    my $oauth;
+    if ($self->oauth_wanted) {
+        my $sf = $self->oauth_secret_file;
+        my $secret;
+        if (-f $sf) { $secret = read_secret($sf) } else { $secret = _random(48); write_secret($sf, $secret) unless $self->dry_run; push @changed, "wrote $sf (the OAuth client secret)" }
+        my $id = eval { $self->identity };
+        if ($id && eval { $id->oauth_table_ok }) {
+            my $have = $id->oauth_client($self->oauth_client_id);
+            my $want = { name => $self->title, secret_hash => sha256_hex($secret), redirect_uri => $self->oauth_redirect_uri };
+            if (!$have || grep { ($have->{$_} // '') ne $want->{$_} } keys %$want) {
+                $id->set_oauth_client(client_id => $self->oauth_client_id, name => $want->{name}, secret => $secret, redirect_uri => $want->{redirect_uri}) unless $self->dry_run;
+                push @changed, ($have ? 'updated' : 'registered') . ' Roundcube as an OAuth client of the login service (sign in once for the suite)';
+            }
+            $oauth = $secret;
+        }
+        # else: no OAuth tables yet (an older identity schema) -- check() says so, Roundcube keeps its own form
+    }
     my $db = $self->{db} // $self->cli->module('db');
     if (defined $db->local_port) {
         if (!$db->role_exists('roundcube')) { $db->superuser_sql("CREATE ROLE roundcube LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'created database role roundcube' }
@@ -209,7 +262,7 @@ sub prepare ($self) {
     }
     else { push @changed, 'remote database: the roundcube role, database and schema must exist already' }
     my $conf = $self->roundcube_dir . '/config.inc.php';
-    my $text = $self->roundcube_conf($pw, $des);
+    my $text = $self->roundcube_conf($pw, $des, $oauth);
     if (!-f $conf || slurp($conf) ne $text) {
         unless ($self->dry_run) {
             make_path($self->roundcube_dir);
@@ -270,6 +323,8 @@ sub health ($self) {
     my $host = $self->host;
     # ask nginx on this machine for the webmail host
     my $res = $self->{http} ? $self->{http}->($host) : Hearth::Util::http_get(host => $host, path => '/', peer => '127.0.0.1', ($self->tls ? (port => 443, ssl => 1) : ()));
+    # signing in through the login service: Roundcube answers a stranger with a redirect to /oauth/authorize
+    return { up => 1, via_login => 1 } if ($res->{status} // 0) =~ /^30[1278]$/ && (($res->{headers} // {})->{location} // '') =~ m{/oauth/authorize};
     return { up => 0, error => "HTTP $res->{status} $res->{reason}" } unless $res->{success};
     return { up => 0, error => 'answers, but not Roundcube' } unless ($res->{content} // '') =~ /roundcube/i;
     my ($ver) = ($res->{content} // '') =~ /rcversion["']?\s*[:=]\s*["']?(\d[\d.]*)/;
@@ -278,7 +333,7 @@ sub health ($self) {
 
 sub status_text ($self) {
     my $h = $self->health;
-    return $h->{up} ? 'answering at ' . $self->url . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})";
+    return $h->{up} ? 'answering at ' . $self->url . ($h->{via_login} ? ', signs in through the login service' : '') . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})";
 }
 
 sub cmd_status ($self, @args) {

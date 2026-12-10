@@ -90,6 +90,23 @@ POST /admin/accounts/link     email, how=mail|show   a reset link (an invitation
 POST /admin/accounts/invite   email, name, admin, how=mail|show
 ```
 
+## OAuth2 for the suite's own apps: `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/introspect`
+
+An app that cannot ride the session cookie (Roundcube: it must sign in to IMAP itself) is an OAuth2
+client of the login service. The authorization-code flow and nothing more: a registered client
+(`identity.oauth_clients`: id, the SHA-256 of its secret, the one redirect URI it may use) sends the
+browser to `/oauth/authorize?response_type=code&client_id=...&redirect_uri=...&state=...`; a signed-in
+visitor gets a code at once (5 minutes, usable once), a stranger signs in first (the same session as every
+site) and then gets the code. `POST /oauth/token` (`grant_type=authorization_code` or `refresh_token`, the
+client's id and secret in the body or as HTTP Basic) answers an access token (`features.login.
+oauth_access_seconds`, default 3600) and a refresh token; `GET /oauth/userinfo` with the access token
+answers `sub`, `email`, `name`; `/oauth/introspect` (bearer, or `token=` as in RFC 7662) answers
+`{"active": true, "username": ..., "email": ...}` -- Dovecot asks this for XOAUTH2 sign-ins. Tokens are
+bound to the session that issued them and go with it: one logout, everywhere. Only hashes are stored.
+
+Clients are registered by the feature that needs one (webmail registers `roundcube` at apply); there is
+no verb for third parties yet.
+
 ## Config
 
 ```yaml

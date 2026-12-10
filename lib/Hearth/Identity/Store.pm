@@ -196,8 +196,58 @@ sub audit_rows ($self, %o) {
 }
 
 sub purge_sessions ($self) {
-    return $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
+    my $n = $self->{dbh}->do('DELETE FROM identity.sessions WHERE expires_at < now()') + 0;
+    eval { $self->{dbh}->do('DELETE FROM identity.oauth_codes WHERE expires_at < now()'); $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE expires_at < now()') };
+    return $n;
 }
+
+# ---- OAuth2: the login service is the provider, Roundcube the first client (schema 007) ----
+# Clients are registered by the feature that needs one (webmail at prepare); codes live minutes and are
+# taken once; tokens are bound to the session that issued them and die with it.
+sub oauth_table_ok ($self) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('identity.oauth_clients') IS NOT NULL") }; return $ok ? 1 : 0 }
+sub oauth_client ($self, $id) {
+    return $self->{dbh}->selectrow_hashref('SELECT client_id, name, secret_hash, redirect_uri, created_at FROM identity.oauth_clients WHERE client_id = ?', undef, $id);
+}
+sub oauth_clients ($self) {
+    return @{ $self->{dbh}->selectall_arrayref('SELECT client_id, name, redirect_uri, created_at FROM identity.oauth_clients ORDER BY client_id', { Slice => {} }) };
+}
+sub set_oauth_client ($self, %c) {
+    $self->{dbh}->do(<<'SQL', undef, $c{client_id}, $c{name}, sha256_hex($c{secret}), $c{redirect_uri});
+INSERT INTO identity.oauth_clients (client_id, name, secret_hash, redirect_uri) VALUES (?, ?, ?, ?)
+ON CONFLICT (client_id) DO UPDATE SET name = EXCLUDED.name, secret_hash = EXCLUDED.secret_hash, redirect_uri = EXCLUDED.redirect_uri
+SQL
+    return 1;
+}
+sub remove_oauth_client ($self, $id) { return $self->{dbh}->do('DELETE FROM identity.oauth_clients WHERE client_id = ?', undef, $id) + 0 }
+sub oauth_client_ok ($self, $id, $secret) {
+    my $c = $self->oauth_client($id) or return undef;
+    return (defined $secret && Hearth::Util::same_string(sha256_hex($secret), $c->{secret_hash})) ? $c : undef;
+}
+sub create_oauth_code ($self, %c) {
+    $self->{dbh}->do('INSERT INTO identity.oauth_codes (code_hash, client_id, session_id, account_id, redirect_uri, expires_at) VALUES (?, ?, ?, ?, ?, now() + make_interval(mins => ?))',
+        undef, sha256_hex($c{code}), $c{client_id}, $c{session_id}, $c{account_id}, $c{redirect_uri}, ($c{minutes} // 5) + 0);
+    return 1;
+}
+# the code is spent as it is read: a second exchange of the same code gets nothing
+sub take_oauth_code ($self, $raw) {
+    return undef unless defined $raw && length $raw;
+    return $self->{dbh}->selectrow_hashref('DELETE FROM identity.oauth_codes WHERE code_hash = ? AND expires_at > now() RETURNING client_id, session_id, account_id, redirect_uri', undef, sha256_hex($raw));
+}
+sub create_oauth_token ($self, %t) {
+    $self->{dbh}->do('INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, expires_at) VALUES (?, ?, ?, ?, ?, now() + make_interval(secs => ?))',
+        undef, sha256_hex($t{token}), $t{kind}, $t{client_id}, $t{session_id}, $t{account_id}, $t{seconds} + 0);
+    return 1;
+}
+# a live token of that kind with its account: the token, its session and the account must all be good
+sub oauth_token ($self, $raw, $kind) {
+    return undef unless defined $raw && length $raw;
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $kind);
+SELECT t.token_hash, t.kind, t.client_id, t.session_id, t.account_id, extract(epoch FROM t.expires_at)::bigint AS expires, a.email, a.display_name
+  FROM identity.oauth_tokens t JOIN identity.sessions s USING (session_id) JOIN identity.accounts a ON a.account_id = t.account_id
+ WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > now() AND s.expires_at > now() AND a.status = 'active'
+SQL
+}
+sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, sha256_hex($raw // '')) + 0 }
 
 # ---- one-time links: a password reset asked for on the sign-in page, an invitation to a new account ----
 # Only the token's SHA-256 is stored; the token travels in the mail (or is handed over) and is

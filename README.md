@@ -108,7 +108,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   per node over ssh, each node's key confined by `authorized_keys` to its own repository (`command="borg serve
   --restrict-to-repository ...",restrict`), so a taken node cannot touch another's; `hearth backup key` on the node
   and `hearth backupserver add <node>` here replace the hand work (`docs/backupserver.md`).
-- **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix,
+- **Webmail:** `hearth enable webmail` serves Roundcube at `webmail.<base_domain>` on the local Dovecot/Postfix, signed
+  in through the suite's login (Roundcube is an OAuth client of it, XOAUTH2 to Dovecot: one sign-in for everything),
   provisioned without debconf, PHP-FPM gated like everything else (`docs/webmail.md`).
 - **Antispam:** `hearth enable antispam` puts rspamd (with Redis) in front of Postfix: clear junk rejected at SMTP
   time, likely spam marked and filed into Junk by Dovecot, Bayes that learns (`docs/antispam.md`).

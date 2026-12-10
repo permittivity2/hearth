@@ -2,7 +2,7 @@ name: webmail
 summary: Webmail (Roundcube) at webmail.<base_domain> -- sign in with the account, mail from the local Dovecot
 module: Hearth::Webmail
 requires: [mail, web]
-packages: [roundcube, roundcube-core, roundcube-pgsql, roundcube-plugins, php-fpm]
+packages: [roundcube, roundcube-core, roundcube-pgsql, roundcube-plugins, php-fpm, php-zip]
 ports: []
 footprint:
   ram_mb: 96

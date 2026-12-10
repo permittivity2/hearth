@@ -131,15 +131,21 @@ jobs:
           # webmail for real: roundcube behind nginx on the identity-backed dovecot
           sudo hearth enable webmail
           sudo hearth webmail status
-          curl -fsS -H "Host: webmail.example.com" http://127.0.0.1/ | grep -i roundcube >/dev/null
+          # a stranger at webmail is sent to the login service's /oauth/authorize (Roundcube is an OAuth client of the login)
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: webmail.example.com" http://127.0.0.1/ | grep "302 .*login.example.com/oauth/authorize" >/dev/null
           hearth status
           # certificates: the internal CA signs one certificate for every name; nginx serves it on :443, mail too
           sudo hearth enable certificates
           sudo hearth cert status
           sudo hearth cert ca > /tmp/hearth-ca.crt
           curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ | grep "<h1>example.com</h1>" >/dev/null
-          curl -fsS --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 https://webmail.example.com/ | grep -i roundcube >/dev/null
+          sudo hearth apply   # webmail re-registers its OAuth callback as https now that the site is
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 https://webmail.example.com/ | grep "302 https://login.example.com/oauth/authorize" >/dev/null
           curl -fsS -c /tmp/jar2 -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=ann@example.test&password=ci-password" https://login.example.com/login
+          # one sign-in for the suite: with the login cookie, webmail runs the OAuth flow (code, token, XOAUTH2 to Dovecot) and lands in the inbox
+          curl -sSL -b /tmp/jar2 -c /tmp/jar2 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 --resolve login.example.com:443:127.0.0.1 https://webmail.example.com/ -o /tmp/rc.html -w "%{http_code} %{url_effective}\n" | grep "200 https://webmail.example.com/?_task=mail" >/dev/null
+          grep "Mail :: Inbox" /tmp/rc.html >/dev/null
+          sudo journalctl -u dovecot --no-pager | grep -E "Logged in: user=<ann@example.test>, method=XOAUTH2" >/dev/null
           echo QUIT | openssl s_client -connect 127.0.0.1:993 -servername mail.example.com -CAfile /tmp/hearth-ca.crt 2>/dev/null | grep "Verify return code: 0 (ok)" >/dev/null
           echo QUIT | openssl s_client -connect 127.0.0.1:587 -starttls smtp -servername mail.example.com -CAfile /tmp/hearth-ca.crt 2>/dev/null | grep "Verify return code: 0 (ok)" >/dev/null
           sudo hearth mail status | grep "node-fullchain.crt (certificates)" >/dev/null

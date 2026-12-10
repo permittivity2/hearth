@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string);
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.
@@ -26,6 +26,14 @@ sub random_token ($n, $kind = 'url') {
     }
     close $fh;
     return substr $out, 0, $n;
+}
+
+# equal strings, in time that does not depend on where they differ (secrets, token hashes)
+sub same_string ($a, $b) {
+    return 0 unless defined $a && defined $b && length $a == length $b;
+    my $x = 0;
+    $x |= ord(substr $a, $_, 1) ^ ord(substr $b, $_, 1) for 0 .. length($a) - 1;
+    return $x == 0 ? 1 : 0;
 }
 
 sub run_cmd (@cmd) {

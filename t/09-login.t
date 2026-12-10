@@ -28,7 +28,15 @@ require Hearth::Login;
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
                                return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
-    sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; push @{ $self->{audit} }, 'logout'; 1 }
+    sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; delete $self->{oauth_tokens}{$_} for grep { $self->{oauth_tokens}{$_}{session_id} eq $id } keys %{ $self->{oauth_tokens} // {} }; push @{ $self->{audit} }, 'logout'; 1 }
+    # OAuth2 (schema 007): clients by id, codes taken once, tokens bound to the session
+    sub oauth_client ($self, $id) { return $self->{oauth_clients}{$id} }
+    sub oauth_client_ok ($self, $id, $secret) { my $c = $self->{oauth_clients}{$id} or return undef; return (defined $secret && Digest::SHA::sha256_hex($secret) eq $c->{secret_hash}) ? $c : undef }
+    sub create_oauth_code ($self, %c) { $self->{oauth_codes}{ $c{code} } = { %c }; 1 }
+    sub take_oauth_code ($self, $raw) { return undef unless defined $raw; return delete $self->{oauth_codes}{$raw} }
+    sub create_oauth_token ($self, %t) { $self->{oauth_tokens}{ $t{token} } = { %t }; 1 }
+    sub oauth_token ($self, $raw, $kind) { my $t = $self->{oauth_tokens}{ $raw // '' } or return undef; return undef unless $t->{kind} eq $kind && $self->{sessions}{ $t->{session_id} }; my $a = $self->{accounts}{ $t->{account_id} }; return undef unless $a && $a->{status} eq 'active'; return { %$t, email => $a->{email}, display_name => $a->{display_name}, expires => time + 3600 } }
+    sub delete_oauth_token ($self, $raw) { return delete $self->{oauth_tokens}{ $raw // '' } ? 1 : 0 }
     sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; 1 }
     sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
     sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
@@ -398,6 +406,58 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tn->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Your password is set\. Sign in with it\./);
     $tn->post_ok('/login' => form => { email => 'new@home.test', password => 'welcome aboard!' })->status_is(302, 'the newcomer signs in');
     $tf->get_ok('/admin')->status_is(200)->element_exists('form[action=/admin/accounts/invite] input[name=email]', 'the invite form')->element_exists('form[action=/admin/accounts/link] input[value=mail]', 'the mail-a-link button');
+}
+
+# ---- OAuth2 provider: Roundcube's way in (a code for a signed-in visitor, tokens bound to the session)
+{
+    require Digest::SHA;
+    my $rc_secret = 'rc-s3cret';
+    $store->{oauth_clients}{roundcube} = { client_id => 'roundcube', name => 'Roundcube', secret_hash => Digest::SHA::sha256_hex($rc_secret), redirect_uri => 'https://webmail.home.test/index.php/login/oauth' };
+    my $tx = Test::Mojo->new('Hearth::Login::App');
+    $tx->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } });
+    $tx->app->store($store);
+    $tx->ua->max_redirects(0);
+    my $auth = '/oauth/authorize?response_type=code&client_id=roundcube&redirect_uri=https%3A%2F%2Fwebmail.home.test%2Findex.php%2Flogin%2Foauth&scope=email&state=xyz';
+    $tx->get_ok($auth)->status_is(302)->header_like(Location => qr{^/login\?next=%2Foauth%2Fauthorize%3F});
+    $tx->get_ok('/oauth/authorize?response_type=code&client_id=nope&redirect_uri=x')->status_is(400)->content_like(qr/Unknown OAuth client/);
+    $tx->get_ok('/oauth/authorize?response_type=code&client_id=roundcube&redirect_uri=https%3A%2F%2Fevil.example%2F')->status_is(400)->content_like(qr/not the one registered/);
+    # signed in: a code at once, back to the client with the state
+    $tx->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    my $osid = $tx->tx->res->cookie('hearth_session')->value;
+    $tx->ua->on(start => sub ($ua, $t) { $t->req->headers->cookie("hearth_session=$osid") });
+    $tx->get_ok($auth)->status_is(302);
+    my $loc = Mojo::URL->new($tx->tx->res->headers->location);
+    is $loc->host, 'webmail.home.test', 'back to the client'; is $loc->path, '/index.php/login/oauth', 'at its redirect URI';
+    is $loc->query->param('state'), 'xyz', 'state echoed'; my $code = $loc->query->param('code'); like $code, qr/^[A-Za-z0-9]{48}$/, 'a code';
+    $tx->get_ok('/oauth/authorize?response_type=token&client_id=roundcube&redirect_uri=https%3A%2F%2Fwebmail.home.test%2Findex.php%2Flogin%2Foauth')->status_is(302)->header_like(Location => qr/error=unsupported_response_type/);
+    # the exchange (client authenticates with its secret in the body, as Roundcube does)
+    my $tok = Test::Mojo->new('Hearth::Login::App'); $tok->app->hearth($tx->app->hearth); $tok->app->store($store); $tok->ua->max_redirects(0);
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'authorization_code', code => $code, redirect_uri => 'https://webmail.home.test/index.php/login/oauth', client_id => 'roundcube', client_secret => 'wrong' })->status_is(401)->json_is('/error' => 'invalid_client');
+    ok $store->{oauth_codes}{$code}, 'a bad client secret did not spend the code';
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'authorization_code', code => $code, redirect_uri => 'https://webmail.home.test/other', client_id => 'roundcube', client_secret => $rc_secret })->status_is(400)->json_is('/error' => 'invalid_grant', 'redirect must match the code');
+    ok !$store->{oauth_codes}{$code}, 'the code is spent on the attempt';
+    $tx->get_ok($auth); $code = Mojo::URL->new($tx->tx->res->headers->location)->query->param('code');
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'authorization_code', code => $code, redirect_uri => 'https://webmail.home.test/index.php/login/oauth', client_id => 'roundcube', client_secret => $rc_secret })->status_is(200)->json_is('/token_type' => 'Bearer')->json_is('/expires_in' => 3600)->json_is('/scope' => 'email');
+    my ($access, $refresh) = map { $tok->tx->res->json->{$_} } qw(access_token refresh_token);
+    like $access, qr/^[A-Za-z0-9]{48}$/, 'access token'; like $refresh, qr/^[A-Za-z0-9]{48}$/, 'refresh token';
+    is $store->{oauth_tokens}{$access}{session_id}, $osid, 'the token hangs off the session';
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'authorization_code', code => $code, redirect_uri => 'https://webmail.home.test/index.php/login/oauth', client_id => 'roundcube', client_secret => $rc_secret })->status_is(400)->json_is('/error' => 'invalid_grant', 'a code is good once');
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'password', client_id => 'roundcube', client_secret => $rc_secret })->status_is(400)->json_is('/error' => 'unsupported_grant_type');
+    # who is it (Roundcube) and is it live (Dovecot)
+    $tok->get_ok('/oauth/userinfo' => { Authorization => "Bearer $access" })->status_is(200)->json_is('/email' => 'ann@home.test')->json_is('/sub' => '1')->json_is('/name' => 'Ann')->header_is('Cache-Control' => 'no-store');
+    $tok->get_ok('/oauth/userinfo' => { Authorization => 'Bearer nope' })->status_is(401)->header_is('WWW-Authenticate' => 'Bearer');
+    $tok->get_ok('/oauth/userinfo' => { Authorization => "Bearer $refresh" })->status_is(401, 'a refresh token is not an access token');
+    $tok->get_ok('/oauth/introspect' => { Authorization => "Bearer $access" })->status_is(200)->json_is('/active' => Mojo::JSON->true)->json_is('/username' => 'ann@home.test')->json_is('/client_id' => 'roundcube');
+    $tok->post_ok('/oauth/introspect' => form => { token => $access })->status_is(200)->json_is('/active' => Mojo::JSON->true, 'RFC 7662 form too');
+    $tok->get_ok('/oauth/introspect' => { Authorization => 'Bearer nope' })->status_is(200)->json_is('/active' => Mojo::JSON->false, 'an unknown token is simply not active');
+    # refresh: a new pair, the old refresh token spent
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'refresh_token', refresh_token => $refresh, client_id => 'roundcube', client_secret => $rc_secret })->status_is(200);
+    my $access2 = $tok->tx->res->json->{access_token}; isnt $access2, $access, 'a new access token';
+    $tok->post_ok('/oauth/token' => form => { grant_type => 'refresh_token', refresh_token => $refresh, client_id => 'roundcube', client_secret => $rc_secret })->status_is(400)->json_is('/error' => 'invalid_grant', 'the old refresh token is spent');
+    # logout once, everywhere: the session goes and Dovecot's next question gets "not active"
+    $tx->get_ok('/logout')->status_is(302);
+    $tok->get_ok('/oauth/introspect' => { Authorization => "Bearer $access2" })->status_is(200)->json_is('/active' => Mojo::JSON->false, 'token dead with the session');
+    $tx->ua->unsubscribe('start');
 }
 
 done_testing;

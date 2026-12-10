@@ -78,6 +78,7 @@ has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 # the throttle: this many failed sign-ins for an address or from a client in 15 minutes, and sign-in is refused for a while
 has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_failures} : undef) // 10 };
 has cookie_name  => 'hearth_session';
+has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{oauth_access_seconds} : undef) // 3600 };
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
@@ -135,6 +136,11 @@ sub startup ($self) {
     $act->post('/sessions/clear')->to('main#sessions_clear');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
+    # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live
+    $r->get('/oauth/authorize')->to('main#oauth_authorize');
+    $r->post('/oauth/token')->to('main#oauth_token');
+    $r->get('/oauth/userinfo')->to('main#oauth_userinfo');
+    $r->any([qw(GET POST)] => '/oauth/introspect')->to('main#oauth_introspect');
     $r->under('/block/:token')->to('main#same_origin')->post('/')->to('main#block');
     # the admin page: accounts, roles, password resets -- for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
@@ -159,6 +165,7 @@ sub _random ($n) {
 package Hearth::Login::App::Controller::Main;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
 use Mojo::Util ();
+use Mojo::URL;
 use Hearth;
 use Hearth::Identity::Password;
 
@@ -601,6 +608,85 @@ sub whoami ($c) {
     $h->header('X-Hearth-Roles' => $s->{roles} // '');
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
                          roles => [ grep { length } split /,/, $s->{roles} // '' ], expires_at => "$s->{expires_at}" });
+}
+
+# ---- OAuth2 provider --------------------------------------------------------------------
+# The authorization-code flow with a userinfo endpoint, nothing more: a registered client (its id, secret
+# hash and the one redirect URI it may use are in identity.oauth_clients) sends the browser here; a signed-in
+# visitor gets a code at once, a stranger signs in first (the same session as every other site). The client
+# trades the code for tokens; the access token answers /oauth/userinfo (the client) and /oauth/introspect
+# (Dovecot, for XOAUTH2 mail sign-ins). Tokens die with the session: one logout, everywhere.
+
+sub _oauth_redirect ($c, $uri, %q) {
+    my $u = Mojo::URL->new($uri);
+    $u->query->merge(map { defined $q{$_} && length $q{$_} ? ($_ => $q{$_}) : () } sort keys %q);
+    $c->res->headers->cache_control('no-store');
+    return $c->redirect_to($u->to_string);
+}
+
+sub oauth_authorize ($c) {
+    $c->res->headers->cache_control('no-store');
+    my %p = map { $_ => ($c->param($_) // '') } qw(response_type client_id redirect_uri scope state);
+    my $client = length $p{client_id} ? eval { $c->app->store->oauth_client($p{client_id}) } : undef;
+    return $c->render(text => "Unknown OAuth client.\n", status => 400) unless $client;
+    return $c->render(text => "The redirect URI is not the one registered for this client.\n", status => 400) unless $p{redirect_uri} eq $client->{redirect_uri};
+    return $c->_oauth_redirect($p{redirect_uri}, error => 'unsupported_response_type', state => $p{state}) unless $p{response_type} eq 'code';
+    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
+    my $code = Hearth::Login::App::_random(48);
+    $c->app->store->create_oauth_code(code => $code, client_id => $client->{client_id}, session_id => $s->{session_id}, account_id => $s->{account_id}, redirect_uri => $p{redirect_uri}, minutes => 5);
+    return $c->_oauth_redirect($p{redirect_uri}, code => $code, state => $p{state});
+}
+
+sub _oauth_client_auth ($c) {
+    my ($id, $secret) = ($c->param('client_id'), $c->param('client_secret'));
+    if ((my $auth = $c->req->headers->authorization // '') =~ /^Basic\s+(\S+)/) { ($id, $secret) = split /:/, Mojo::Util::b64_decode($1), 2 }
+    return (defined $id && length $id) ? eval { $c->app->store->oauth_client_ok($id, $secret) } : undef;
+}
+
+sub oauth_token ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $store = $c->app->store;
+    my $client = $c->_oauth_client_auth or return $c->render(json => { error => 'invalid_client' }, status => 401);
+    my $grant = $c->param('grant_type') // '';
+    my ($session_id, $account_id);
+    if ($grant eq 'authorization_code') {
+        my $code = $store->take_oauth_code($c->param('code'));
+        return $c->render(json => { error => 'invalid_grant' }, status => 400)
+            unless $code && $code->{client_id} eq $client->{client_id} && ($c->param('redirect_uri') // '') eq $code->{redirect_uri};
+        ($session_id, $account_id) = @$code{qw(session_id account_id)};
+    }
+    elsif ($grant eq 'refresh_token') {
+        my $raw = $c->param('refresh_token');
+        my $t = $store->oauth_token($raw, 'refresh');
+        return $c->render(json => { error => 'invalid_grant' }, status => 400) unless $t && $t->{client_id} eq $client->{client_id};
+        $store->delete_oauth_token($raw);                      # one use: the new pair replaces it
+        ($session_id, $account_id) = @$t{qw(session_id account_id)};
+    }
+    else { return $c->render(json => { error => 'unsupported_grant_type' }, status => 400) }
+    my ($access, $refresh) = (Hearth::Login::App::_random(48), Hearth::Login::App::_random(48));
+    my $ttl = $c->app->oauth_access_seconds;
+    $store->create_oauth_token(token => $access,  kind => 'access',  client_id => $client->{client_id}, session_id => $session_id, account_id => $account_id, seconds => $ttl);
+    $store->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $client->{client_id}, session_id => $session_id, account_id => $account_id, seconds => $c->app->session_days * 86400);
+    return $c->render(json => { access_token => $access, token_type => 'Bearer', expires_in => $ttl, refresh_token => $refresh, scope => 'email' });
+}
+
+sub _oauth_bearer ($c) {
+    my ($raw) = ($c->req->headers->authorization // '') =~ /^Bearer\s+([A-Za-z0-9._~+\/=-]+)$/;
+    $raw //= $c->param('token');
+    return (defined $raw && length $raw) ? eval { $c->app->store->oauth_token($raw, 'access') } : undef;
+}
+
+sub oauth_userinfo ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $t = $c->_oauth_bearer or do { $c->res->headers->www_authenticate('Bearer'); return $c->render(json => { error => 'invalid_token' }, status => 401) };
+    return $c->render(json => { sub => "$t->{account_id}", email => $t->{email}, email_verified => \1, name => $t->{display_name} // $t->{email} });
+}
+
+# RFC 7662 shape; Dovecot's oauth2 passdb asks with the token as a bearer (introspection_mode = auth)
+sub oauth_introspect ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $t = $c->_oauth_bearer or return $c->render(json => { active => \0 });
+    return $c->render(json => { active => \1, username => $t->{email}, email => $t->{email}, sub => "$t->{account_id}", client_id => $t->{client_id}, exp => $t->{expires} + 0, token_type => 'Bearer' });
 }
 
 # nginx's auth_request for a site with auth: basic. Cookie or bearer first; else

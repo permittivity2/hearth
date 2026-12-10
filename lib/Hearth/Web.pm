@@ -201,10 +201,13 @@ EOT
     # a module's own nginx lines for its site (a DAV server's .well-known redirects)
     my $extra = defined $site->{extra} ? ($site->{extra} =~ s/\n?\z/\n/r) : '';
     # a PHP application: static files from the root, .php through php-fpm
+    # PHP learns the port the public sees: behind an edge the request arrives on the :8443 listener, and an
+    # application building its own URLs (Roundcube's OAuth callback) would otherwise name that port
     my $php = !$site->{php} ? '' : <<"EOT";
-    location ~ \\.php\$ {
+    location ~ \\.php(/|\$) {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:$site->{php};
+        fastcgi_param SERVER_PORT @{[ $site->{tls} ? 443 : 80 ]};
     }
     location ~ ^/(config|temp|logs|SQL|bin|installer)(/|\$) { deny all; }
     location ~ /\\. { deny all; }

@@ -492,6 +492,28 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
 }
 
+# ---- XOAUTH2: with the login here, Dovecot asks it about tokens (both Dovecot versions)
+{
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+    my $om = mail();
+    ok $om->oauth_on, 'login here: XOAUTH2 on'; is $om->oauth_url, 'http://127.0.0.1:8081', 'the login on the loopback';
+    $om->{dovecot_version} = '2.3';
+    my $c23 = $om->dovecot_conf('pw');
+    like $c23, qr/^auth_mechanisms = plain login xoauth2 oauthbearer$/m, '2.3: mechanisms';
+    like $c23, qr/passdb \{\n  driver = sql\n  args = .*\n  mechanisms = plain login\n\}\npassdb \{\n  driver = oauth2\n  mechanisms = xoauth2 oauthbearer\n  args = .*\/hearth-oauth2\.conf\.ext\n\}/, '2.3: the oauth2 passdb after the sql one, each for its mechanisms';
+    like $om->dovecot_oauth2_ext, qr/^introspection_mode = auth\nintrospection_url = http:\/\/127\.0\.0\.1:8081\/oauth\/introspect\nusername_attribute = username\nactive_attribute = active\nactive_value = true\n/m, '2.3: the settings file';
+    $om->{dovecot_version} = '2.4';
+    my $c24 = $om->dovecot_conf('pw');
+    like $c24, qr/^auth_mechanisms = plain login xoauth2 oauthbearer$/m, '2.4: mechanisms';
+    like $c24, qr/  mechanisms_filter = plain login\n\}\n# XOAUTH2.*\noauth2 \{\n  introspection_url = http:\/\/127\.0\.0\.1:8081\/oauth\/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n\}\npassdb oauth2 \{\n  mechanisms_filter = xoauth2 oauthbearer\n\}/, '2.4: the oauth2 block and passdb';
+    my $off = mail(oauth => 0);
+    ok !$off->oauth_on, 'oauth: false'; $off->{dovecot_version} = '2.3';
+    unlike $off->dovecot_conf('pw'), qr/oauth/, 'off: nothing of it';
+    is mail(oauth_url => 'https://login.elsewhere.example/')->oauth_url, 'https://login.elsewhere.example', 'oauth_url names a login elsewhere (trailing slash dropped)';
+    unlink "$d/config.d/login.yml";
+    ok !mail()->oauth_on, 'no login here, no oauth_url: off';
+}
+
 # ---- Dovecot checks imported argon2 hashes with the scheme prefix (crypt(3) kinds need none)
 for my $v ('2.3', '2.4') {
     my $cm = mail(); $cm->{dovecot_version} = $v;

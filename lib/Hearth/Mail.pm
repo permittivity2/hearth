@@ -112,6 +112,24 @@ sub edge_ports ($self) {
     return map { $_ => $EDGE_PORT{$_} } (25, ($self->submission ? (587) : ()), 143, 993);
 }
 sub status_extra ($self) { my %e = $self->edge_ports; return { (%e ? (edge_ports => \%e) : ()) } }
+
+# XOAUTH2: Roundcube (and any client the login service issued a token to) signs in to IMAP and
+# submission with the token; Dovecot asks the login service whether it is live (passdb oauth2,
+# introspection as a bearer). On when the login feature runs here or features.mail.oauth_url says
+# where it runs; features.mail.oauth: false turns it off.
+sub oauth_url ($self) {
+    my $u = $self->fcfg->{oauth_url};
+    return $u =~ s{/+$}{}r if defined $u && length $u;
+    return undef unless $self->config->is_enabled('login');
+    my $f = $self->config->load->{features}{login};
+    return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r;
+}
+sub oauth_on ($self) { return 0 if exists $self->fcfg->{oauth} && !bool($self->fcfg->{oauth}); return defined $self->oauth_url ? 1 : 0 }
+# the 2.3 settings file (passdb oauth2 reads its settings from a file of their own)
+sub dovecot_oauth2_ext ($self) {
+    return "# Managed by hearth (mail feature) -- do not edit. Dovecot 2.3 oauth2 passdb: is this token live? Ask the login service.\n"
+         . "introspection_mode = auth\nintrospection_url = " . $self->oauth_url . "/oauth/introspect\nusername_attribute = username\nactive_attribute = active\nactive_value = true\n";
+}
 # the certificates feature (re)issued the node certificate: point at it and reload
 sub tls_changed ($self) {
     my @c = $self->prepare;                               # re-render (nothing changes when the paths are the same)
@@ -335,7 +353,7 @@ sub dovecot_conf_23 ($self) {
 passdb {
   driver = sql
   args = $ext
-}
+@{[ $self->oauth_on ? "  mechanisms = plain login\n}\npassdb {\n  driver = oauth2\n  mechanisms = xoauth2 oauthbearer\n  args = " . $self->dovecot_dir . "/hearth-oauth2.conf.ext\n" : '' ]}}
 userdb {
   driver = sql
   args = $ext
@@ -356,7 +374,7 @@ plugin {
 ssl = yes
 ssl_cert = <$crt
 ssl_key = <$key
-auth_mechanisms = plain login
+auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
 service lmtp {
   unix_listener $queue/private/dovecot-lmtp {
     mode = 0600
@@ -422,7 +440,7 @@ passdb sql {
   query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%{user}') AND a.status = 'active'
   result_success = return-ok
   result_failure = return-fail
-}
+@{[ $self->oauth_on ? "  mechanisms_filter = plain login\n}\n# XOAUTH2: is the token live? Ask the login service\noauth2 {\n  introspection_url = " . $self->oauth_url . "/oauth/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n}\npassdb oauth2 {\n  mechanisms_filter = xoauth2 oauthbearer\n" : '' ]}}
 userdb sql {
   query = $userdb
 }
@@ -453,7 +471,7 @@ first_valid_uid = 100
 ssl = yes
 ssl_server_cert_file = $crt
 ssl_server_key_file = $key
-auth_mechanisms = plain login
+auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
 service lmtp {
   unix_listener $queue/private/dovecot-lmtp {
     mode = 0600
@@ -640,6 +658,9 @@ sub prepare ($self) {
     my $ext = $self->dovecot_dir . '/hearth-sql.conf.ext';
     if (!$self->dovecot_is_24) {
         if ($self->_write_if_changed($ext, $self->dovecot_sql_ext($pw), 0640, 'dovecot')) { push @changed, "wrote $ext"; $self->{dovecot_changed} = 1 }
+        my $oext = $self->dovecot_dir . '/hearth-oauth2.conf.ext';
+        if ($self->oauth_on) { if ($self->_write_if_changed($oext, $self->dovecot_oauth2_ext, 0640, 'dovecot')) { push @changed, "wrote $oext"; $self->{dovecot_changed} = 1 } }
+        elsif (-e $oext) { unlink $oext unless $self->dry_run; push @changed, "removed $oext (XOAUTH2 off)"; $self->{dovecot_changed} = 1 }
     }
     elsif (-e $ext) { unlink $ext unless $self->dry_run; push @changed, "removed $ext (2.3 leftover)"; $self->{dovecot_changed} = 1 }
     my $auth = $self->dovecot_dir . '/conf.d/10-auth.conf';

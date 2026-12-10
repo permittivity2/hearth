@@ -109,7 +109,7 @@ my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $web = Hearth::Web->new(cli => cli($cfg), name => 'web', config => $cfg, fcfg => { enabled => 1 }, runner => $runner);
 my $t = $web->render({ name => 'webmail', hosts => ['webmail.home.test'], kind => 'root', root => '/var/lib/roundcube/public_html', php => '/run/php/php8.5-fpm.sock', default => 0 });
 like $t, qr/index index\.php index\.html;\n\s+location \/ \{\n\s+try_files \$uri \$uri\/ \/index\.php\?\$query_string;/, 'php site routes to index.php';
-like $t, qr/location ~ \\\.php\$ \{\n\s+include snippets\/fastcgi-php\.conf;\n\s+fastcgi_pass unix:\/run\/php\/php8\.5-fpm\.sock;/, 'php through php-fpm'; like $t, qr/location ~ \^\/\(config\|temp\|logs\|SQL\|bin\|installer\)/, 'roundcube internals denied';
+like $t, qr/location ~ \\\.php\(\/\|\$\) \{\n\s+include snippets\/fastcgi-php\.conf;\n\s+fastcgi_pass unix:\/run\/php\/php8\.5-fpm\.sock;/, 'php through php-fpm'; like $t, qr/location ~ \^\/\(config\|temp\|logs\|SQL\|bin\|installer\)/, 'roundcube internals denied';
 
 # the PHP 8.5 workaround: guard Roundcube's array_first(), once
 spew_atomic("$d/bootstrap.php", "<?php\n/**\n * First element\n */\nfunction array_first(\$array)\n{\n    if (is_array(\$array)) {\n        reset(\$array);\n        foreach (\$array as \$element) {\n            return \$element;\n        }\n    }\n}\n\nfunction something_else()\n{\n    return 1;\n}\n");
@@ -141,9 +141,58 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     spew_atomic("$d/rc/config.inc.php", "<?php\n// the admin's\n");
     is_deeply [ wm()->forget ], [], "a config.inc.php that is not hearth's is left alone"; unlink "$d/rc/config.inc.php";
     my @data = wm()->data;
-    is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/webmail.password", "$d/secrets/webmail.des_key", 'db' ], 'password, session key, the database';
+    is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/webmail.password", "$d/secrets/webmail.des_key", "$d/secrets/webmail.oauth_secret", 'db' ], 'password, session key, the OAuth secret, the database';
     like "@{[ wm()->forget_data ]}", qr/removed the roundcube role's password.*removed Roundcube's session key/, '--data removes the secrets';
-    ok !-e "$d/secrets/webmail.password" && !-e "$d/secrets/webmail.des_key", 'gone';
+    ok !-e "$d/secrets/webmail.password" && !-e "$d/secrets/webmail.des_key" && !-e "$d/secrets/webmail.oauth_secret", 'gone';
+}
+
+# ---- the sign-in through the login service: Roundcube registered as an OAuth client, its config says so
+{
+    package FakeIdentity;
+    sub new { bless { clients => {}, table => 1 }, shift }
+    sub oauth_table_ok ($self) { $self->{table} }
+    sub oauth_client ($self, $id) { $self->{clients}{$id} }
+    sub set_oauth_client ($self, %c) { require Digest::SHA; $self->{clients}{ $c{client_id} } = { client_id => $c{client_id}, name => $c{name}, secret_hash => Digest::SHA::sha256_hex($c{secret}), redirect_uri => $c{redirect_uri} }; $self->{sets}++; 1 }
+    sub remove_oauth_client ($self, $id) { delete $self->{clients}{$id} ? 1 : 0 }
+}
+{
+    my $id = FakeIdentity->new;
+    my $m = wm(); $m->{identity} = $id;
+    my @ch = $m->prepare;
+    like "@ch", qr/wrote .*webmail\.oauth_secret \(the OAuth client secret\)/, 'a client secret of its own';
+    like "@ch", qr/registered Roundcube as an OAuth client of the login service/, 'registered';
+    my $c = $id->{clients}{roundcube};
+    is $c->{redirect_uri}, 'http://webmail.home.test/index.php/login/oauth', 'the redirect URI Roundcube builds (http: no certificates here)';
+    is $c->{name}, 'Mail', 'named after the title';
+    my $secret = slurp("$d/secrets/webmail.oauth_secret") =~ s/\s+$//r; like $secret, qr/^[A-Za-z0-9]{48}$/, 'secret kept';
+    my $conf = slurp("$d/rc/config.inc.php");
+    like $conf, qr/^\$config\['oauth_provider'\] = 'generic';$/m, 'oauth on';
+    like $conf, qr/^\$config\['oauth_client_secret'\] = '\Q$secret\E';$/m, 'the secret in the config';
+    like $conf, qr/^\$config\['oauth_auth_uri'\] = 'http:\/\/login\.home\.test\/oauth\/authorize';$/m, 'the browser goes to the public login';
+    like $conf, qr/^\$config\['oauth_token_uri'\] = 'http:\/\/login\.home\.test\/oauth\/token';$/m, 'login not here: Roundcube talks to the public address';
+    like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
+    like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
+    my $m2 = wm(); $m2->{identity} = $id;
+    is_deeply [ $m2->prepare ], [], 'second prepare: nothing' or diag explain [ $m2->prepare ];
+    is $id->{sets}, 1, 'registered once';
+    # the login runs here: Roundcube talks to it on the loopback
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+    my $m3 = wm(); $m3->{identity} = $id; $m3->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/oauth_token_uri'\] = 'http:\/\/127\.0\.0\.1:8081\/oauth\/token'.*oauth_identity_uri'\] = 'http:\/\/127\.0\.0\.1:8081\/oauth\/userinfo'/s, 'login here: the loopback';
+    unlink "$d/config.d/login.yml";
+    # the check notes the older schema; oauth: false keeps the form
+    $id->{table} = 0;
+    my $xn = wm(); $xn->{identity} = $id;
+    like join("\n", @{ $xn->check->{notes} }), qr/Roundcube signs in with its own form: the identity schema has no OAuth tables yet/, 'noted without the tables';
+    $id->{table} = 1;
+    my $m4 = wm(oauth => 0); $m4->{identity} = $id; $m4->prepare;
+    unlike slurp("$d/rc/config.inc.php"), qr/oauth_provider/, 'oauth: false -> no oauth keys';
+    my $xo = wm(oauth => 0); $xo->{identity} = $id;
+    is_deeply [ grep { /OAuth/ } @{ $xo->check->{notes} } ], [], 'and no note';
+    # forget drops the client
+    my $m5 = wm(); $m5->{identity} = $id; $m5->prepare;
+    my @f = $m5->forget;
+    like "@f", qr/removed the Roundcube OAuth client from the login service/, 'forget: client gone'; ok !$id->{clients}{roundcube}, 'really';
 }
 
 done_testing;
