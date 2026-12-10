@@ -107,8 +107,10 @@ sub check ($self) {
     push @problems, "host '" . $self->host . "' is not a host name" unless $self->host =~ /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/;
     push @notes, 'no php-fpm found yet (installed on enable)' unless $self->php_version;
     if ($self->oauth_wanted) {
+        # only when the database answers (an unprivileged `hearth status` cannot read the password): no tables = the form
         my $id = eval { $self->identity };
-        push @notes, 'Roundcube signs in with its own form: the identity schema has no OAuth tables yet (hearth apply where identity runs, then here)' unless $id && eval { $id->oauth_table_ok };
+        my $ok = $id ? eval { $id->oauth_table_ok } : undef;
+        push @notes, 'Roundcube signs in with its own form: the identity schema has no OAuth tables yet (hearth apply where identity runs, then here)' if defined $ok && !$ok;
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'webmail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
