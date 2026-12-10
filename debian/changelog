@@ -1,3 +1,40 @@
+hearthd (0.45.0) unstable; urgency=medium
+
+  One sign-in for the whole suite, webmail included.
+
+  [login]
+  * The login service is an OAuth2 provider for the suite's own apps that
+    cannot ride the session cookie: /oauth/authorize (a signed-in visitor
+    gets a code at once, a stranger signs in first), /oauth/token
+    (authorization_code and refresh_token grants), /oauth/userinfo and
+    /oauth/introspect (RFC 7662 shape; Dovecot asks it about XOAUTH2 tokens).
+    Codes and tokens hang off the session: one logout, everywhere. Only
+    hashes are stored (identity schema 007).
+
+  [webmail]
+  * Roundcube has no sign-in form of its own any more: a visitor is sent to
+    the login service and comes back signed in; someone signed in anywhere in
+    the suite lands straight in the inbox. Roundcube is registered as an
+    OAuth client at every apply (secret in
+    /etc/hearth/secrets/webmail.oauth_secret) and signs in to IMAP and
+    submission with XOAUTH2. features.webmail.oauth: false keeps the form.
+  * php-zip is installed (the zipdownload plugin needs it).
+  * The health check takes the redirect to the login as answering.
+
+  [mail]
+  * Dovecot takes XOAUTH2 and OAUTHBEARER when the login runs here (or
+    features.mail.oauth_url names it): passdb oauth2 asks the login whether
+    the token is live; passwords keep working for every other client.
+    features.mail.oauth: false turns it off.
+
+  [web]
+  * PHP sites get PATH_INFO (Roundcube's OAuth callback is
+    index.php/login/oauth) and SERVER_PORT set to the port the public sees:
+    behind an edge the request arrives on the :8443 listener and Roundcube
+    would otherwise build its callback with that port.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 10 Dec 2026 10:04:55 -0600
+
 hearthd (0.44.0) unstable; urgency=medium
 
   A web view for the calendar; the monitor mails through the suite.
