@@ -80,6 +80,13 @@ sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub password_plugin    ($self) { return !exists $self->fcfg->{password} || bool($self->fcfg->{password}) }
 sub password_conf_path ($self) { return $self->roundcube_dir . '/plugins/password/config.inc.php' }
 sub plugins_dir        ($self) { return $self->{plugins_dir} // $ENV{HEARTH_ROUNDCUBE_PLUGINS} // '/usr/share/roundcube/plugins' }
+# where Roundcube itself looks for plugins (Debian: a directory of links into plugins_dir)
+sub plugins_link_dir   ($self) { return $ENV{HEARTH_ROUNDCUBE_PLUGIN_LINKS} // '/var/lib/roundcube/plugins' }
+# hearth's own plugin: signing out of Roundcube signs the person out of the suite (Roundcube 1.6 ends
+# only its own session; its logout_after hook is where the browser is sent on to the login's /logout)
+sub sso_plugin_dir     ($self) { return $self->plugins_dir . '/hearth_sso' }
+sub sso_plugin_path    ($self) { return $self->sso_plugin_dir . '/hearth_sso.php' }
+sub sso_plugin_ready   ($self) { return -f $self->sso_plugin_path ? 1 : 0 }
 # the plugin's files come with roundcube-plugins; an upgrade applies without installing packages, so the
 # config names the plugin only once it is there (Roundcube refuses to start with a plugin it cannot find)
 sub password_plugin_ready ($self) { return $self->password_plugin && -d $self->plugins_dir . '/password' ? 1 : 0 }
@@ -158,7 +165,8 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ oauth_provider => "'generic'" ], [ oauth_provider_name => "'$title'" ], [ oauth_client_id => "'" . $self->oauth_client_id . "'" ],
         [ oauth_client_secret => "'" . ($oauth =~ s/'/\\'/gr) . "'" ], [ oauth_auth_uri => "'" . $self->login_url . "/oauth/authorize'" ],
         [ oauth_token_uri => "'" . $self->login_internal . "/oauth/token'" ], [ oauth_identity_uri => "'" . $self->login_internal . "/oauth/userinfo'" ],
-        [ oauth_scope => "'email'" ], [ oauth_identity_fields => "['email']" ], [ oauth_login_redirect => 'true' ], [ oauth_verify_peer => ($self->login_internal =~ /^https:/ ? 'true' : 'false') ]);
+        [ oauth_scope => "'email'" ], [ oauth_identity_fields => "['email']" ], [ oauth_login_redirect => 'true' ], [ oauth_verify_peer => ($self->login_internal =~ /^https:/ ? 'true' : 'false') ],
+        [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ]);
     return <<"EOT";
 <?php
 // Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
@@ -174,7 +182,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
 \$config['mail_domain'] = '$bd';
 \$config['product_name'] = '$title';
 \$config['des_key'] = '$des';
-\$config['plugins'] = [@{[ join ', ', map { "'$_'" } 'archive', 'zipdownload', ($self->password_plugin_ready ? 'password' : ()) ]}];
+\$config['plugins'] = [@{[ join ', ', map { "'$_'" } 'archive', 'zipdownload', ($self->password_plugin_ready ? 'password' : ()), (defined $oauth && $self->sso_plugin_ready ? 'hearth_sso' : ()) ]}];
 \$config['skin'] = 'elastic';
 \$config['log_dir'] = '@{[ $self->log_dir ]}/';
 \$config['temp_dir'] = '@{[ $self->temp_dir ]}/';
@@ -217,6 +225,53 @@ sub forget ($self) {
         next unless -f $conf && slurp($conf) =~ m{^// Managed by hearth \(webmail feature\)}m;
         unlink $conf unless $self->dry_run;
         push @changed, "removed $conf";
+    }
+    push @changed, $self->sso_plugin_apply(0);
+    return @changed;
+}
+
+# the plugin's one file, written (or removed) in place; Roundcube finds it through plugins_link_dir
+sub sso_plugin_php { return <<'EOT' }
+<?php
+// Managed by hearth (webmail feature) -- do not edit.
+// Roundcube signs in through the suite's login service (OAuth2). Signing out of Roundcube must sign the
+// person out of the suite too: once Roundcube has ended its own session (the logout_after hook), the
+// browser is sent to the login service's /logout, named by hearth_logout_uri in config.inc.php.
+class hearth_sso extends rcube_plugin
+{
+    public function init()
+    {
+        $this->add_hook('logout_after', [$this, 'logout_after']);
+    }
+
+    public function logout_after($args)
+    {
+        $url = rcmail::get_instance()->config->get('hearth_logout_uri');
+        if ($url) {
+            header('Location: ' . $url, true, 302);
+            exit;
+        }
+        return $args;
+    }
+}
+EOT
+sub sso_plugin_apply ($self, $on) {
+    my ($dir, $path, $link, @changed) = ($self->sso_plugin_dir, $self->sso_plugin_path, $self->plugins_link_dir . '/hearth_sso');
+    if ($on) {
+        return () unless -d $self->plugins_dir;   # Roundcube not installed yet: the next apply
+        my $text = sso_plugin_php();
+        if (!-f $path || slurp($path) ne $text) {
+            unless ($self->dry_run) { make_path($dir, { mode => 0755 }); spew_atomic($path, $text, 0644) }
+            push @changed, "wrote $path (signing out of Roundcube signs out of the suite)";
+        }
+        if (-d $self->plugins_link_dir && $self->plugins_link_dir ne $self->plugins_dir && !-e $link) {
+            symlink $dir, $link unless $self->dry_run;
+            push @changed, "linked $link";
+        }
+    }
+    elsif (-f $path) {
+        unless ($self->dry_run) { unlink $path; rmdir $dir; unlink $link if -l $link }
+        push @changed, "removed $path";
     }
     return @changed;
 }
@@ -275,6 +330,7 @@ sub prepare ($self) {
         }
     }
     else { push @changed, 'remote database: the roundcube role, database and schema must exist already' }
+    push @changed, $self->sso_plugin_apply(defined $oauth);
     my $conf = $self->roundcube_dir . '/config.inc.php';
     my $text = $self->roundcube_conf($pw, $des, $oauth);
     if (!-f $conf || slurp($conf) ne $text) {

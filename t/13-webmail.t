@@ -22,6 +22,7 @@ spew_atomic("$d/schema.pgsql", "CREATE TABLE users (user_id serial);\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_ROUNDCUBE_DIR} = "$d/rc"; $ENV{HEARTH_ROUNDCUBE_SCHEMA} = "$d/schema.pgsql"; $ENV{HEARTH_ROUNDCUBE_VAR} = "$d/var"; $ENV{HEARTH_ROUNDCUBE_PLUGINS} = "$d/plugins";
+mkdir "$d/plugin-links"; $ENV{HEARTH_ROUNDCUBE_PLUGIN_LINKS} = "$d/plugin-links";
 
 my @cmds;
 my $runner = sub (@cmd) {
@@ -180,6 +181,12 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['oauth_token_uri'\] = 'http:\/\/login\.home\.test\/oauth\/token';$/m, 'login not here: Roundcube talks to the public address';
     like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
     like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
+    # signing out of Roundcube signs out of the suite: hearth's plugin, linked where Roundcube looks
+    like "@ch", qr/wrote \Q$d\E\/plugins\/hearth_sso\/hearth_sso\.php \(signing out of Roundcube signs out of the suite\).*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
+    like slurp("$d/plugins/hearth_sso/hearth_sso.php"), qr/class hearth_sso extends rcube_plugin.*add_hook\('logout_after'.*config->get\('hearth_logout_uri'\)/s, 'the plugin: logout_after -> the login';
+    is readlink("$d/plugin-links/hearth_sso"), "$d/plugins/hearth_sso", 'the link';
+    like $conf, qr/^\$config\['plugins'\] = \['archive', 'zipdownload', 'password', 'hearth_sso'\];$/m, 'plugin on';
+    like $conf, qr/^\$config\['hearth_logout_uri'\] = 'http:\/\/login\.home\.test\/logout';$/m, 'where the browser goes after Roundcube\'s own logout';
     my $m2 = wm(); $m2->{identity} = $id;
     is_deeply [ $m2->prepare ], [], 'second prepare: nothing' or diag explain [ $m2->prepare ];
     is $id->{sets}, 1, 'registered once';
@@ -193,8 +200,9 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     my $xn = wm(); $xn->{identity} = $id;
     like join("\n", @{ $xn->check->{notes} }), qr/Roundcube signs in with its own form: the identity schema has no OAuth tables yet/, 'noted without the tables';
     $id->{table} = 1;
-    my $m4 = wm(oauth => 0); $m4->{identity} = $id; $m4->prepare;
-    unlike slurp("$d/rc/config.inc.php"), qr/oauth_provider/, 'oauth: false -> no oauth keys';
+    my $m4 = wm(oauth => 0); $m4->{identity} = $id; my @off = $m4->prepare;
+    unlike slurp("$d/rc/config.inc.php"), qr/oauth_provider|hearth_sso|hearth_logout_uri/, 'oauth: false -> no oauth keys, no plugin';
+    like "@off", qr/removed \Q$d\E\/plugins\/hearth_sso\/hearth_sso\.php/, 'plugin removed'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'its directory and link gone';
     my $xo = wm(oauth => 0); $xo->{identity} = $id;
     is_deeply [ grep { /OAuth/ } @{ $xo->check->{notes} } ], [], 'and no note';
     # forget drops the client

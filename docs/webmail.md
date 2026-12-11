@@ -44,7 +44,9 @@ in `features.web.sites` wins.
 
 ## Signing in: once, for the suite
 
-Roundcube has no sign-in form of its own here. A visitor to `webmail.<base_domain>` is sent to the login
+Roundcube has no sign-in form of its own here, and signing out of it signs you out of the suite: a plugin of
+hearth's (`hearth_sso`, written into Roundcube's plugin directory at every apply) sends the browser from
+Roundcube's logout on to the login service's `/logout`. A visitor to `webmail.<base_domain>` is sent to the login
 service (`login.<base_domain>/oauth/authorize`); someone already signed in anywhere in the suite comes
 straight back into the inbox, a stranger sees the suite's sign-in form once and is then signed in
 everywhere. Under the hood Roundcube is an OAuth2 client of the login service (`identity.oauth_clients`,
