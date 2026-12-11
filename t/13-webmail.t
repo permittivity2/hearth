@@ -48,6 +48,14 @@ my $m = wm();
 is $m->host, 'webmail.home.test', 'host under base_domain'; is wm(host => 'mail.other.example')->host, 'mail.other.example', 'dotted host as is';
 is $m->php_version, '8.5', 'PHP version from apt-cache before the package exists'; is_deeply [ $m->units ], ['php8.5-fpm.service'], 'the versioned php-fpm unit'; is $m->php_socket, '/run/php/php8.5-fpm.sock', 'socket path';
 is_deeply [ $m->http_sites ], [ { name => 'webmail', host => 'webmail.home.test', root => '/var/lib/roundcube/public_html', php => '/run/php/php8.5-fpm.sock', auth => 0 } ], 'brings a PHP site';
+# with the mail feature here, its host name in a browser goes to webmail
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+is_deeply [ wm()->http_sites ]->[1], { name => 'mail-to-webmail', host => 'mail.home.test', redirect => 'http://webmail.home.test/', yield => 1 }, 'mail.<base_domain> redirects to webmail';
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    hostname: mx.other.example\n");
+is [ wm()->http_sites ]->[1]{host}, 'mx.other.example', 'whatever name the mail feature uses';
+is scalar(my @one = wm(host => 'mx.other.example')->http_sites), 1, 'none when webmail lives on that name itself';
+unlink "$d/config.d/mail.yml";
+is scalar(my @again = wm()->http_sites), 1, 'none without the mail feature here';
 like join("\n", @{ $m->check->{problems} }), qr/php8\.5-fpm\.service is running but webmail does not answer: HTTP 502/, 'php-fpm up but Roundcube not answering is a problem';
 $http{res} = { success => 1, status => 200, reason => 'OK', content => 'Roundcube Webmail rcversion:10611' };
 is_deeply $m->check->{problems}, [], 'good config';

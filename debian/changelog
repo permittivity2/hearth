@@ -1,3 +1,23 @@
+hearthd (0.45.1) unstable; urgency=medium
+
+  [webmail]
+  * The mail host name typed into a browser (mail.<base_domain>) lands on
+    webmail: when the mail feature runs on the node under another name than
+    webmail's, that name answers with a 301 to webmail, the path kept, on
+    plain HTTP and TLS alike (the certificate covers the name already). The
+    browser used to get a dropped connection, there being no site. A site
+    of yours on that name in features.web.sites wins. hearth webmail url
+    says https when the site is.
+
+  [web]
+  * A site may be a redirect: redirect: https://host answers every request
+    with a 301 to the same path there. root, proxy and redirect are
+    alternatives; the target must be an http(s) URL.
+  * A site a feature brings may yield: it steps aside for a configured site
+    on the same name instead of reporting the conflict.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 11 Dec 2026 12:48:00 -0600
+
 hearthd (0.45.0) unstable; urgency=medium
 
   One sign-in for the whole suite, webmail included.

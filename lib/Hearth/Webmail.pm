@@ -98,8 +98,20 @@ sub php_version ($self) {
 sub units ($self) { my $v = $self->php_version; return $v ? ("php$v-fpm.service") : () }
 sub php_socket ($self) { my $v = $self->php_version // '?'; return "/run/php/php$v-fpm.sock" }
 
+# The mail feature's host name (mail.<base_domain>) typed into a browser means webmail: when the mail
+# feature runs here under another name than webmail's, that name redirects to webmail. The site yields
+# to one of yours on the same name (features.web.sites).
+sub mail_host ($self) {
+    return undef unless $self->config->is_enabled('mail');
+    my $f = $self->config->load->{features}{mail};
+    my $h = lc((ref $f eq 'HASH' ? $f->{hostname} : undef) // 'mail');
+    return $h =~ /\./ ? $h : "$h." . $self->base_domain;
+}
 sub http_sites ($self) {
-    return ({ name => 'webmail', host => $self->host, root => public_html(), php => $self->php_socket, auth => 0 });
+    my @s = ({ name => 'webmail', host => $self->host, root => public_html(), php => $self->php_socket, auth => 0 });
+    my $mh = $self->mail_host;
+    push @s, { name => 'mail-to-webmail', host => $mh, redirect => $self->url, yield => 1 } if $mh && $mh ne $self->host;
+    return @s;
 }
 
 sub check ($self) {
@@ -348,7 +360,7 @@ sub cmd_status ($self, @args) {
     return $h->{up} ? 0 : 1;
 }
 
-sub cmd_url ($self, @args) { $self->getopts(\@args); die "usage: hearth webmail url\n" if @args; $self->say('http://' . $self->host . '/'); return 0 }
+sub cmd_url ($self, @args) { $self->getopts(\@args); die "usage: hearth webmail url\n" if @args; $self->say($self->url); return 0 }
 
 sub _random ($n) {
     my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);

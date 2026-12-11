@@ -66,7 +66,7 @@ is_deeply [ map { @{ $_->{hosts} } } @$sites[1 .. 3] ], [ 'app.example.net', 'ba
 like "@$problems", qr/'Bad Name' must be lower-case/, 'bad name';
 like "@$problems", qr/'landing' is hearth's own/, 'landing reserved';
 like "@$problems", qr/site nothing needs root/, 'root or proxy required';
-like "@$problems", qr/site both: root and proxy are alternatives/, 'not both';
+like "@$problems", qr/site both: root, proxy and redirect are alternatives/, 'not both';
 like "@$problems", qr/site rel: root must be an absolute path/, 'absolute root';
 like "@$problems", qr/site badproxy: proxy must be a URL/, 'proxy url';
 like "@$problems", qr/site extra: unknown key 'colour'/, 'unknown key';
@@ -240,6 +240,38 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     unlink "$d/config.d/certificates.yml";
 }
 
+
+# ---- redirect sites, and module sites that yield to a configured one
+{
+    package Hearth::Module::Buy;
+    use parent 'Hearth::Module';
+    sub http_sites ($self) { return ({ name => 'buy', host => 'buy', redirect => 'https://shop.home.test/', yield => 1 }, { name => 'buy-wiki', host => 'wiki', redirect => 'https://shop.home.test', yield => 1 }) }
+}
+{
+    $INC{'Hearth/Module/Buy.pm'} = 1;
+    spew_atomic("$d/features/buy.yml", "name: buy\nsummary: b\nmodule: Hearth::Module::Buy\n");
+    spew_atomic("$d/config.d/buy.yml", "features:\n  buy:\n    enabled: true\n");
+    my $wr = web(sites => { wiki => { root => '/srv/wiki' }, go => { redirect => 'https://elsewhere.example' } });
+    my ($rs, $rp) = $wr->sites;
+    is_deeply $rp, [], 'no problems' or diag "@$rp";
+    my %r = map { $_->{name} => $_ } @$rs;
+    ok $r{buy}, 'a yielding module site on a free name stays'; ok !$r{'buy-wiki'}, 'one on a claimed name steps aside'; is $r{wiki}{source}, 'config', 'for the site that claimed it';
+    is $r{go}{kind}, 'redirect', 'a config site may redirect';
+    like $wr->render($r{go}), qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name go\.home\.test;\n.*    location \/ \{\n        return 301 https:\/\/elsewhere\.example\$request_uri;\n    \}\n\}\n\z/ms, 'renders as one answer' or diag $wr->render($r{go});
+    like $wr->render($r{buy}), qr/return 301 https:\/\/shop\.home\.test\$request_uri;/, 'a trailing slash is not doubled';
+    my (undef, $p1) = web(sites => { go => { redirect => 'ftp://x' } })->sites; like "@$p1", qr/redirect must be a URL/, 'the target is checked';
+    my (undef, $p2) = web(sites => { go => { redirect => 'https://x.example', root => '/srv/x' } })->sites; like "@$p2", qr/root, proxy and redirect are alternatives/, 'one of root, proxy, redirect';
+    # with TLS the redirect site answers on :443 too, without the plain-HTTP "go to https" hop
+    mkdir "$d/tls2"; local $ENV{HEARTH_TLS_DIR} = "$d/tls2";
+    spew_atomic("$d/tls2/node-fullchain.crt", "cert\n"); spew_atomic("$d/tls2/node.key", "key\n");
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    $wr = web(sites => { go => { redirect => 'https://elsewhere.example' } });
+    ($rs) = $wr->sites; %r = map { $_->{name} => $_ } @$rs;
+    my $rt = $wr->render($r{go});
+    like $rt, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    listen 443 ssl;\n/m, 'one server block on 80 and 443' or diag $rt;
+    is scalar(() = $rt =~ /return 301/g), 1, 'one redirect, to the target';
+    unlink "$d/config.d/certificates.yml", "$d/config.d/buy.yml", "$d/features/buy.yml";
+}
 
 # ---- liveness: a running daemon that does not answer is a problem (what the monitor must see)
 {

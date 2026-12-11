@@ -35,6 +35,13 @@ How it is set up:
   runs the database). The current password is required; at least 10 characters, like the account page.
   `/etc/roundcube/plugins/password/config.inc.php` is hearth's. `password: false` turns it off.
 
+## The mail host name in a browser
+
+People type the mail host out of habit. When the mail feature runs on this node under another name than
+webmail's (`mail.<base_domain>` as a rule), that name on 80 and 443 answers with a redirect to webmail, the
+path kept; the certificate covers it already (the mail feature serves it). A site of your own on that name
+in `features.web.sites` wins.
+
 ## Signing in: once, for the suite
 
 Roundcube has no sign-in form of its own here. A visitor to `webmail.<base_domain>` is sent to the login

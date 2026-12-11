@@ -54,7 +54,9 @@ sub host_for ($self, $h) {
     return $h =~ /\./ ? lc $h : lc($h) . '.' . $self->base_domain;
 }
 
-# [ { name, hosts => [...], kind => root|proxy, root|proxy, default => 0|1, source => config|landing|<module> } ]
+# [ { name, hosts => [...], kind => root|proxy|redirect, root|proxy|redirect, default => 0|1, source => config|landing|<module> } ]
+# A site with yield => 1 (a module's convenience name, like mail.<base_domain> for webmail) steps aside for
+# any other site that claims one of its hosts instead of reporting a conflict.
 sub sites ($self) {
     my $f = $self->fcfg;
     my (@s, @problems);
@@ -74,12 +76,14 @@ sub sites ($self) {
         if (ref $c ne 'HASH') { push @problems, "site $name must be a mapping { host, root | proxy }"; next }
         my @hosts = map { $self->host_for($_) } (ref $c->{host} eq 'ARRAY' ? @{ $c->{host} } : defined $c->{host} ? ($c->{host}) : ($name));
         push @problems, "site $name: '$_' is not a host name" for grep { !valid_hostname($_) } @hosts;
-        my $kind = defined $c->{proxy} ? 'proxy' : defined $c->{root} ? 'root' : undef;
-        if (!$kind) { push @problems, "site $name needs root: <directory> or proxy: http://host:port"; next }
-        if (defined $c->{proxy} && defined $c->{root}) { push @problems, "site $name: root and proxy are alternatives"; next }
+        my @kinds = grep { defined $c->{$_} } qw(root proxy redirect);
+        if (!@kinds) { push @problems, "site $name needs root: <directory>, proxy: http://host:port or redirect: https://host"; next }
+        if (@kinds > 1) { push @problems, "site $name: root, proxy and redirect are alternatives"; next }
+        my $kind = $kinds[0];
         if ($kind eq 'root' && $c->{root} !~ m{^/}) { push @problems, "site $name: root must be an absolute path"; next }
         if ($kind eq 'proxy' && $c->{proxy} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: proxy must be a URL like http://127.0.0.1:3000"; next }
-        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|auth)$/ }
+        if ($kind eq 'redirect' && $c->{redirect} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: redirect must be a URL like https://webmail.example.com"; next }
+        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|redirect|auth)$/ }
         my $auth = _auth($c->{auth});
         if (!defined $auth) { push @problems, "site $name: auth must be true, false or basic (got '$c->{auth}')"; next }
         push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => $auth };
@@ -93,9 +97,9 @@ sub sites ($self) {
             next unless $mod->can('http_sites');
             for my $hs ($mod->http_sites) {
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
-                my $kind = defined $hs->{proxy} ? 'proxy' : 'root';
+                my $kind = defined $hs->{proxy} ? 'proxy' : defined $hs->{redirect} ? 'redirect' : 'root';
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
-                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()) };
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), ($hs->{yield} ? (yield => 1) : ()) };
             }
         }
     }
@@ -109,8 +113,14 @@ sub sites ($self) {
     my %seen;
     for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
     my %host;
-    for my $site (@s) { for (@{ $site->{hosts} }) { push @problems, "host $_ is claimed by both $host{$_} and $site->{name}" if $host{$_} && $host{$_} ne $site->{name}; $host{$_} //= $site->{name} } }
-    return (\@s, \@problems);
+    for my $site (grep { !$_->{yield} } @s) { for (@{ $site->{hosts} }) { push @problems, "host $_ is claimed by both $host{$_} and $site->{name}" if $host{$_} && $host{$_} ne $site->{name}; $host{$_} //= $site->{name} } }
+    # a yielding site steps aside for whoever claimed one of its hosts
+    my @kept;
+    for my $site (@s) {
+        if ($site->{yield}) { next if grep { $host{$_} } @{ $site->{hosts} }; $host{$_} = $site->{name} for @{ $site->{hosts} } }
+        push @kept, $site;
+    }
+    return (\@kept, \@problems);
 }
 
 # auth: true (1) -- the session cookie, strangers sent to the login page; basic -- the cookie
@@ -215,7 +225,9 @@ EOT
 EOT
     my $try = $site->{php} ? '$uri $uri/ /index.php?$query_string' : '$uri $uri/ =404';
     my $index = $site->{php} ? 'index.php index.html' : 'index.html index.htm';
-    my $body = $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
+    # a redirect site: one answer, on plain HTTP and TLS alike
+    my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
+    my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $auth_pre    location / {
 $auth_in        proxy_pass $site->{proxy};
 $auth_hdr
@@ -250,7 +262,7 @@ EOT
                  . join('', map { "    set_real_ip_from $_;\n" } @edges) . "    real_ip_header proxy_protocol;\n";
         $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n$edge    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
              . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
-        if ($site->{https_redirect}) {     # plain HTTP only says "go to https"
+        if ($site->{https_redirect} && $site->{kind} ne 'redirect') {     # plain HTTP only says "go to https"
             $redirect = "server {\n$listen    server_name $server_name;\n    return 301 https://\$host\$request_uri;\n}\n";
             $listen = '';
         }
@@ -458,7 +470,7 @@ sub cmd_sites ($self, @args) {
     } } @$sites;
     if ($self->opt('json')) { $self->json({ sites => \@rows, problems => $problems }); return @$problems ? 1 : 0 }
     $self->say(table([ 'SITE', 'HOSTS', 'SERVES', 'FROM', 'STATE' ],
-        map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), $_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{root}, $_->{source},
+        map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), $_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{kind} eq 'redirect' ? "redirect $_->{redirect}" : $_->{root}, $_->{source},
                 $_->{written} && $_->{enabled} ? 'in place' : $_->{written} ? 'written, not enabled' : 'not written (hearth apply)' ] } @rows)) if @rows;
     $self->say('no sites') unless @rows;
     $self->say_err("problem: $_") for @$problems;

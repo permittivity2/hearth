@@ -19,7 +19,14 @@ features:
       app:
         host: app.example.net
         proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
+      mail:
+        host: mail
+        redirect: https://webmail.example.com   # ... or a redirect: every request answered with a 301
+                                                # to the same path there, on plain HTTP and TLS alike
 ```
+
+A feature may bring a site that *yields*: it steps aside without complaint for a site of yours on the same
+name (the webmail feature's `mail.<base_domain>` redirect is one).
 
 ## Behind an edge
 
