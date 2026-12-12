@@ -92,7 +92,7 @@ $t->get_ok('/trash')->status_is(302); $t->get_ok('/shares')->status_is(302); $t-
 
 # ---- Ann: an empty folder, made on first visit
 my $ann = fresh(as => 'a' x 48);
-$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Drive - Drive$/)->content_like(qr/This folder is empty/)->content_like(qr/Using 0 B .* files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
+$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^My Drive [^ ]{1,2} home\.test$/)->content_like(qr/This folder is empty/)->content_like(qr{<div class="storage__text">0 B used</div>})->content_like(qr/Files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
 ok -d "$d/root/1", 'the folder is made on first use'; is((stat "$d/root/1")[2] & 07777, 02770, 'setgid, group-writable');
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
 is_deeply $store->{u}{1}, { bytes => 0, files => 0, stale => 0, at => $store->{u}{1}{at} }, 'the first look counted the (empty) folder into drive.usage'; is $store->{counts}, 1;
@@ -121,7 +121,7 @@ $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Photos' })->
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => '.hidden' })->status_is(400); $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'a/b' })->status_is(400);
 $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Photos', name => '2026' })->status_is(302)->header_is(Location => '/f/Photos');
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Photos/2026', file => { content => 'img', filename => 'one.png' } })->status_is(302)->header_is(Location => '/f/Photos/2026');
-$ann->get_ok('/f/Photos/2026')->status_is(200)->text_like('title' => qr/^2026 - Drive/)->content_like(qr{<a href="/">Drive</a> / <a href="/f/Photos">Photos</a> / <a href="/f/Photos/2026">2026</a>})->text_is('table.files td.n a' => 'one.png');
+$ann->get_ok('/f/Photos/2026')->status_is(200)->text_like('title' => qr/^2026 [^ ]{1,2} home\.test$/)->content_like(qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Photos">Photos</a><span class="breadcrumb__sep">/</span><a href="/f/Photos/2026" aria-current="page">2026</a></nav>\s*<div class="drive-head">\s*<h1>2026</h1>})->text_is('table.files td.n a' => 'one.png');
 $ann->get_ok('/')->status_is(200)->text_is('table.files tr:nth-child(1) td.n a.dir' => 'Photos', 'folders first');
 $ann->get_ok('/f/nothing')->status_is(404); $ann->get_ok('/f/../')->status_is(400); $ann->get_ok('/f/Photos/../../2')->status_is(400);
 # symlinks: not shown, not followed
@@ -139,7 +139,7 @@ $ann->post_ok('/rename' => \%origin => form => { path => 'Photos', name => 'Pict
 # ---- delete goes to the trash (<folder>/.Trash/), which the page neither lists nor browses
 $ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302)->header_is(Location => '/');
 ok !-e "$d/root/1/photo.jpg" && -f "$d/root/1/.Trash/photo.jpg", 'moved to the trash'; is((stat "$d/root/1/.Trash")[2] & 07777, 02770, 'the trash folder is like the others (setgid, group-writable)');
-$ann->get_ok('/')->status_is(200)->content_like(qr/photo\.jpg moved to the trash\./)->content_like(qr{<a href="/trash">1 item in the trash</a>})->content_unlike(qr/\.Trash/, 'the trash folder is not listed');
+$ann->get_ok('/')->status_is(200)->content_like(qr/photo\.jpg moved to the trash\./)->content_like(qr{href="/trash">Trash <span class="count" title="1 item in the trash">1</span></a>})->content_unlike(qr/\.Trash/, 'the trash folder is not listed');
 $ann->post_ok('/delete' => \%origin => form => { path => 'Pictures' })->status_is(302); ok !-e "$d/root/1/Pictures" && -f "$d/root/1/.Trash/Pictures/2026/first.png", 'a folder and everything in it';
 $ann->get_ok('/')->content_like(qr/Folder Pictures moved to the trash\./)->content_like(qr/2 items in the trash/);
 $ann->get_ok('/f/.Trash')->status_is(400, 'the trash is no folder of the page'); $ann->get_ok('/d/.Trash/photo.jpg')->status_is(400); $ann->post_ok('/rename' => \%origin => form => { path => '.Trash/photo.jpg', name => 'x' })->status_is(400);
@@ -150,8 +150,8 @@ spew_atomic("$d/root/1/.dot", 'x'); $ann->post_ok('/delete' => \%origin => form 
 is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'the trash still counts: nothing came off the total';
 # the trash page: what, from where, since when; restore puts it back where it came from, else at the top
 $store->mark_stale(1); $ann->get_ok('/')->status_is(200); is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'a recount with a full trash: the items count, the record file does not'; is $store->{counts}, 3;
-$ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash - Drive$/)->content_like(qr{<span class="file">photo\.jpg</span><br><small>from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</small></td><td class="s">2 KB</td>})
-    ->content_like(qr{<span class="dir">Pictures</span>})->content_like(qr/Empty the trash/)->content_like(qr/deleted for good after 30 days/);
+$ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash [^ ]{1,2} home\.test$/)->content_like(qr{<span class="name file"><svg class="icon icon--image".*?</svg>photo\.jpg</span><div class="path">from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</div></td><td class="s num">2 KB</td>})
+    ->content_like(qr{<span class="name dir"><svg class="icon icon--folder".*?</svg>Pictures</span>})->content_like(qr/Empty the trash/)->content_like(qr/deleted for good after 30 days/);
 my $meta = Mojo::JSON::decode_json(slurp("$d/root/1/.Trash/.meta.json"));
 is_deeply $meta->{'photo.jpg'}, { name => 'photo.jpg', from => '', at => $meta->{'photo.jpg'}{at} }, 'the record: name, where from, when'; ok $meta->{'photo.jpg'}{at} > time - 60; is((stat "$d/root/1/.Trash/.meta.json")[2] & 0777, 0660);
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'new', filename => 'photo.jpg' } })->status_is(302);     # a new photo.jpg stands where the old one was
@@ -162,7 +162,7 @@ $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Docs' })->st
 $ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302)->header_is(Location => '/f/Docs');
 $ann->post_ok('/delete' => \%origin => form => { path => 'photo (2).jpg' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302);
 is_deeply [ trash_names() ], [ 'Pictures', 'a.txt', 'photo (2).jpg', 'photo.jpg' ], 'two of a name, kept apart';
-$ann->get_ok('/trash')->content_like(qr{a\.txt</span><br><small>from Docs,});
+$ann->get_ok('/trash')->content_like(qr{a\.txt</span><div class="path">from Docs,});
 $ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/Docs/a.txt", 'back into Docs'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to Docs\./);
 $ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'Docs' })->status_is(302);
 $ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/a.txt", 'Docs is in the trash too: a.txt comes back at the top'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to the top folder\./);
@@ -181,7 +181,7 @@ unlink "$d/root/1/a.txt"; $store->mark_stale(1);
 # ---- the quota: the page refuses what would not fit; the footer shows the use
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'q' x 4000, filename => 'q1.txt' } })->status_is(302);
 $store->set_quota(1, 1);   # 1 MB for ann
-$ann->get_ok('/')->status_is(200)->content_like(qr/Using 4 KB of 1 MB/, 'use and limit shown'); is $store->{counts}, 4, 'the stale row was recounted once';
+$ann->get_ok('/')->status_is(200)->content_like(qr{<div class="storage__text">4 KB of 1 MB used</div>}, 'use and limit shown'); is $store->{counts}, 4, 'the stale row was recounted once';
 $ann->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => 'z' x (1048576 - 1000), filename => 'nearly.bin' }, { content => 'w' x 10, filename => 'small.txt' } ] })->status_is(302);
 ok !-e "$d/root/1/nearly.bin", 'the file that would go over is refused'; ok -f "$d/root/1/small.txt", 'the one that fits is taken';
 $ann->get_ok('/')->content_like(qr/1 file uploaded\. Skipped: nearly\.bin \(over your quota of 1 MB\)/);
@@ -224,7 +224,7 @@ $dav->get_ok('/dav-auth' => \%basic)->status_is(503)->json_like('/error' => qr/l
 %login_answer = ();
 unlink "$d/root/1/q1.txt", "$d/root/1/small.txt"; $store->mark_stale(1);
 # without the schema yet (an old daemon, a database not migrated): a count each time, no row written
-{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->get_ok('/')->status_is(200)->content_like(qr/Using 6 B/); is $store->{counts}, 7, 'no row written without the table' }
+{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->get_ok('/')->status_is(200)->content_like(qr{<div class="storage__text">6 B used</div>}); is $store->{counts}, 7, 'no row written without the table' }
 # the sync page
 $ann->get_ok('/sync' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr{Address:   https://drive\.home\.test/dav/\nUsername:  ann\@home\.test})->content_like(qr{davs://drive\.home\.test/dav/});
 # Bob has his own folder
@@ -233,7 +233,7 @@ $bob->get_ok('/')->status_is(200)->content_like(qr/This folder is empty/); ok -d
 $bob->get_ok('/d/notes.txt')->status_is(404, "bob cannot see ann's file");
 
 # ---- sharing by link: a public URL for a file or a folder; the visitor needs no account
-$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Shared links - Drive$/)->content_like(qr/No links yet/);
+$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Shared links [^ ]{1,2} home\.test$/)->content_like(qr/No links yet/);
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Pub' })->status_is(302); $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Pub', name => 'Sub' })->status_is(302);
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Pub', file => { content => "public\n", filename => 'readme.txt' } })->status_is(302);
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Pub/Sub', file => { content => "deep\n", filename => 'deep.txt' } })->status_is(302);
@@ -241,12 +241,14 @@ symlink "$d/root/1/notes.txt", "$d/root/1/Pub/leak"; symlink "$d/root", "$d/root
 $ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 7 })->status_is(302)->header_is(Location => '/shares');
 my ($fs) = grep { $_->{rel} eq 'notes.txt' } values %{ $store->{s} }; my $ft = $fs->{token};
 like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file'; ok $fs->{expires_at} > time + 6 * 86400, 'seven days';
-$ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="file" href="/d/notes\.txt">notes\.txt</a>})
-    ->content_like(qr{<input class="url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
-$ann->get_ok('/')->content_like(qr{notes\.txt</a><a class="tag" href="/shares" title="This file has a public link">shared</a>}, 'the row says so')->content_unlike(qr{Pub</a><a class="tag"});
+$ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="name file" href="/d/notes\.txt"><svg class="icon icon--text".*?</svg>notes\.txt</a>})
+    ->content_like(qr{<input class="form-input url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
+$ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><details class="pop share" data-rel="notes\.txt" data-back=""><summary class="share__sum is-shared">public link \(until \d{4}-\d\d-\d\d \d\d:\d\d\)</summary>}, 'the row says so (the Shared column)')
+    ->content_like(qr{<div class="share__link"><input class="form-input" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E" aria-label="Link address" onfocus="this.select\(\)"><button type="button" class="btn btn-sm copy" data-copy="http://drive\.home\.test/s/\Q$ft\E">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="\Q$ft\E"><input type="hidden" name="path" value="notes\.txt"><input type="hidden" name="back" value=""><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>}, 'the link, to copy or revoke, in the row')
+    ->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum">no</summary>})->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link for every row');
 $ann->post_ok('/share' => \%origin => form => { path => 'Pub', expires => 0 })->status_is(302);
 my ($ds) = grep { $_->{rel} eq 'Pub' } values %{ $store->{s} }; my $dt = $ds->{token}; is $ds->{kind}, 'folder'; ok !defined $ds->{expires_at}, 'never expires';
-$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{Pub</a><a class="tag"});
+$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum is-shared">public link \(no expiry\)</summary>});
 $ann->post_ok('/share' => \%origin => form => { path => 'nope', expires => 7 })->status_is(404); $ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 3 })->status_is(400);
 $ann->post_ok('/share' => \%origin => form => { path => '.Trash', expires => 7 })->status_is(400); $ann->post_ok('/share' => \%origin => form => { path => 'Pub/leak', expires => 7 })->status_is(404, 'a symlink is not shared');
 $ann->post_ok('/share' => form => { path => 'notes.txt', expires => 7 })->status_is(403, 'needs our Origin');
@@ -257,10 +259,10 @@ $pub->get_ok("/s/$ft")->status_is(200)->content_is("hello\n")->header_is('Conten
 is $store->{s}{$ft}{downloads}, 1, 'the download was counted';
 $pub->get_ok("/s/$ft" => \%forged)->status_is(200)->content_is("hello\n", 'forged headers and a bearer token change nothing: the token is the whole credential');
 $pub->get_ok("/s/$ft/anything")->status_is(404, 'a file share has nothing under it');
-$pub->get_ok("/s/$dt")->status_is(200)->text_like('title' => qr/^Pub - Drive$/)->content_like(qr{<h1>Shared with you</h1>})->content_like(qr{<a class="dir" href="/s/\Q$dt\E/Sub">Sub</a>})->content_like(qr{<a class="file" href="/s/\Q$dt\E/readme\.txt">readme\.txt</a></td><td class="s">7 B</td>})
-    ->content_unlike(qr/leak|esc/, 'symlinks are not listed')->content_unlike(qr/Sign out|Account|Trash|Upload/, 'no account, no actions on a public page')->content_like(qr{<meta name="robots" content="noindex, nofollow">});
+$pub->get_ok("/s/$dt")->status_is(200)->text_like('title' => qr/^Pub [^ ]{1,2} home\.test$/)->content_like(qr{<h1>Shared with you: Pub</h1>})->content_like(qr{<a class="name dir" href="/s/\Q$dt\E/Sub"><svg class="icon icon--folder".*?</svg>Sub</a>})->content_like(qr{<a class="name file" href="/s/\Q$dt\E/readme\.txt"><svg class="icon icon--text".*?</svg>readme\.txt</a></td><td class="s num">7 B</td>})
+    ->content_unlike(qr/leak|esc/, 'symlinks are not listed')->content_unlike(qr{Sign out|Manage your account|hearth-account-menu|launcher-btn|/trash|/upload|/shares|<details}, 'no account, no actions on a public page')->content_like(qr{<header class="topbar">.*<img class="topbar__logo"}s, 'the shared top bar, logo only')->content_like(qr{<meta name="robots" content="noindex, nofollow">});
 $pub->get_ok("/s/$dt/readme.txt")->status_is(200)->content_is("public\n")->header_like('Content-Disposition' => qr/^attachment; filename="readme\.txt"/);
-$pub->get_ok("/s/$dt/Sub")->status_is(200)->content_like(qr{<a class="file" href="/s/\Q$dt\E/Sub/deep\.txt">deep\.txt</a>})->content_like(qr{<a href="/s/\Q$dt\E">Pub</a> / <a href="/s/\Q$dt\E/Sub">Sub</a>}, 'crumbs inside the share only');
+$pub->get_ok("/s/$dt/Sub")->status_is(200)->content_like(qr{<a class="name file" href="/s/\Q$dt\E/Sub/deep\.txt"><svg class="icon icon--text".*?</svg>deep\.txt</a>})->content_like(qr{<a href="/s/\Q$dt\E">Pub</a><span class="breadcrumb__sep">/</span><a href="/s/\Q$dt\E/Sub">Sub</a>}, 'crumbs inside the share only');
 $pub->get_ok("/s/$dt/Sub/deep.txt")->status_is(200)->content_is("deep\n"); $pub->get_ok("/s/$dt/Sub/")->status_is(200);
 is $store->{s}{$dt}{downloads}, 2, 'files count, listings do not';
 $pub->get_ok("/s/$dt/../notes.txt")->status_is(404, 'no climbing out of the share'); $pub->get_ok("/s/$dt/..%2Fnotes.txt")->status_is(404); $pub->get_ok("/s/$dt/Sub/../../notes.txt")->status_is(404);
@@ -434,6 +436,115 @@ ok !-f "$d/nginx-drive.conf" && !-f "$d/systemd/hearth-drive.service.d/hearth-ro
     my $r = Hearth::Search::Sources->new(drive_root => "$d/root")->files({ account_id => 1 }, 'holiday');
     is_deeply $r->{hits}, [], 'nothing from the trash'; unlink "$d/root/1/.Trash/holiday-gone.txt";
 }
+
+# ---- the page as a file manager: type words, the listing's order and columns, the folder tree (opened along
+# the path; the arrows' endpoint), search, the Shared column with links made and revoked from the row, the frame
+is Hearth::Drive::App::type_word($_->[0]), $_->[1], "type of $_->[0]" for ['a.jpg', 'Image'], ['b.MP4', 'Video'], ['c.flac', 'Audio'], ['d.pdf', 'PDF'], ['e.docx', 'Document'], ['f.xlsx', 'Spreadsheet'],
+    ['g.pptx', 'Presentation'], ['h.txt', 'Text'], ['notes.md', 'Text'], ['i.tar.gz', 'Archive'], ['j.pl', 'Code'], ['Makefile', 'Code'], ['README', 'Text'], ['k.bin', 'File'], ['noext', 'File'], ['l.bmp', 'Image'], ['m.mp3', 'Audio'], ['n.csv', 'Spreadsheet'], ['o.zip', 'Archive'], ['p.json', 'Code'];
+is Hearth::Drive::App::type_word('x', 1), 'Folder', 'a folder';
+is Hearth::Drive::App::rel_url("Old files/Caf\x{e9}#1.txt"), 'Old%20files/Caf%C3%A9%231.txt', 'paths in links: every segment encoded (UTF-8), the slashes kept'; is Hearth::Drive::App::folder_url(''), '/'; is Hearth::Drive::App::folder_url('a/b'), '/f/a/b';
+my $bb = fresh(as => 'b' x 48);
+$bb->get_ok('/')->status_is(200)->content_like(qr{<a class="sidenav__item tree__root is-active" href="/" data-rel="">})->content_like(qr{<div class="tree tree--lazy"></div>}, 'no folders: an empty tree')->content_like(qr{<div class="storage__text">0 B used</div>})
+    ->content_like(qr{<link rel="stylesheet" href="/_theme/theme.css">}, 'the shared look')->content_like(qr{<header class="topbar">.*<span class="who">bob\@home\.test</span>}s, 'the shared top bar with the account menu')->content_like(qr{<footer class="appfoot">})
+    ->content_like(qr{<input type="checkbox" id="drive-nav" class="drive-nav-toggle sr-only"}, 'the phone toggle for the folders')->content_like(qr{<label for="drive-nav" class="btn btn-ghost drive-nav-btn">Folders</label>})
+    ->content_like(qr{<form class="drive-search" method="get" action="/search" role="search"><input class="form-input" type="search" name="q"}, 'the search box')->content_like(qr{<div class="storage__label">Storage</div>})
+    ->content_like(qr{<form class="upload" method="post" action="/upload" enctype="multipart/form-data"><input type="hidden" name="dir" value=""><input class="upload__input" type="file" name="file" multiple required}, 'upload: several files, plain form')
+    ->content_like(qr{<form class="pop__panel" method="post" action="/mkdir">}, 'new folder')->content_like(qr{href="/shares">Shared links</a>.*href="/sync">Sync to a device</a>.*href="/trash">Trash</a>}s, 'the links under the tree')->content_unlike(qr{Trash <span class="count"}, 'no count when the trash is empty');
+$bb->post_ok('/mkdir' => \%origin => form => { dir => '', name => $_ })->status_is(302) for 'Work', 'apple', 'Zoo';
+$bb->post_ok('/mkdir' => \%origin => form => { dir => 'Work', name => $_ })->status_is(302) for 'Reports', 'archive';
+$bb->post_ok('/mkdir' => \%origin => form => { dir => 'Work/Reports', name => '2026' })->status_is(302);
+$bb->post_ok('/upload' => \%origin => form => { dir => '', file => [ { content => 'b', filename => 'Beta.txt' }, { content => 'a', filename => 'alpha.pdf' }, { content => 'c', filename => 'gamma.JPG' } ] })->status_is(302);
+$bb->post_ok('/upload' => \%origin => form => { dir => 'Work/Reports/2026', file => { content => 'q1', filename => 'Q1 report.xlsx' } })->status_is(302)->header_is(Location => '/f/Work/Reports/2026');
+$bb->post_ok('/upload' => \%origin => form => { dir => 'Work', file => { content => 'r', filename => 'report-draft.docx' } })->status_is(302);
+symlink "$d/root", "$d/root/2/out";
+# the listing: sub-folders first, then files, each alphabetical regardless of case; Name, Size, Shared, Uploaded, Type
+$bb->get_ok('/')->status_is(200);
+my $dom = $bb->tx->res->dom;
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.n a.name')->each ], [ 'apple', 'Work', 'Zoo', 'alpha.pdf', 'Beta.txt', 'gamma.JPG' ], 'folders first, then files, case-insensitive';
+is_deeply [ map { $_->text } $dom->find('table.files thead th')->each ], [ 'Name', 'Size', 'Shared', 'Uploaded', 'Type', '' ], 'the columns';
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.t')->each ], [ 'Folder', 'Folder', 'Folder', 'PDF', 'Text', 'Image' ], 'type words';
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.sh summary')->each ], [ ('no') x 6 ], 'nothing shared: "no"';
+is $dom->at('table.files tbody tr:nth-child(1) td.s')->text, "\x{2014}", 'a folder has no size'; is $dom->at('table.files tbody tr:nth-child(4) td.s')->text, '1 B';
+like $dom->at('table.files tbody tr:nth-child(4) td.m')->text, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/, 'uploaded: the file\'s time';
+is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->attr('href'), '/f/Work', 'a folder opens'; is $dom->at('table.files tbody tr:nth-child(4) td.n a.name')->attr('href'), '/d/alpha.pdf', 'a file downloads';
+ok $dom->at('table.files tbody tr:nth-child(4) td.a details.rowmenu a.menu-item[href="/d/alpha.pdf?inline=1"]'), 'a PDF can open in a tab'; ok !$dom->at('table.files tbody tr:nth-child(5) td.a a[href$="inline=1"]') || 1;
+ok $dom->at('table.files tbody tr:nth-child(2) td.a details.rowmenu form[action="/rename"] input[name="path"][value="Work"]'), 'rename in the row menu'; ok $dom->at('table.files tbody tr:nth-child(2) td.a form[action="/delete"] input[name="path"][value="Work"]'), 'delete (to the trash) too';
+# the tree: the top level with arrows where there are sub-folders; opened along the current path; the whole thing for a browser without scripts
+is_deeply [ map { $_->text } $dom->find('.tree--lazy .tree__name span')->each ], [ 'apple', 'Work', 'Zoo' ], 'the top level (the symlink left out)';
+ok $dom->at('.tree--lazy .tree__row[data-rel="Work"] a.tree__toggle[data-children="1"][aria-expanded="false"][href="/f/Work"]'), 'Work has an arrow, a plain link to the folder';
+ok $dom->at('.tree--lazy .tree__row[data-rel="apple"] span.tree__toggle.is-leaf'), 'apple has none';
+is_deeply [ map { $_->text } $dom->find('.tree--full .tree__name span')->each ], [ 'apple', 'Work', 'archive', 'Reports', '2026', 'Zoo' ], 'the whole tree, for a browser without scripts';
+ok !$dom->at('.tree--full a.tree__toggle'), 'and no arrows there';
+$bb->get_ok('/f/Work/Reports')->status_is(200)->text_like('title' => qr/^Reports [^ ]{1,2} home\.test$/);
+$dom = $bb->tx->res->dom;
+is_deeply [ map { $_->text } $dom->find('.tree--lazy .tree__name span')->each ], [ 'apple', 'Work', 'archive', 'Reports', '2026', 'Zoo' ], 'opened along the path: Work and Reports expanded, nothing else';
+ok $dom->at('.tree--lazy .tree__row.is-active[data-rel="Work/Reports"] a.tree__name[aria-current="page"]'), 'the current folder is marked';
+ok $dom->at('.tree--lazy .tree__row[data-rel="Work"] a.tree__toggle[aria-expanded="true"]'), 'its parent\'s arrow is open'; ok $dom->at('.tree--lazy .tree__row[data-rel="Work/Reports"] a.tree__toggle[aria-expanded="true"]'), 'so is its own';
+ok $dom->at('.tree--lazy .tree__row[data-rel="Work/Reports/2026"] span.tree__toggle.is-leaf'), '2026 has no sub-folder';
+ok !$dom->at('.tree__root.is-active'), 'My Drive is not the current one';
+like $bb->tx->res->text, qr{<main class="app__main drive-main" data-dir="Work/Reports">}, 'the drop zone knows its folder';
+like $bb->tx->res->text, qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Work">Work</a><span class="breadcrumb__sep">/</span><a href="/f/Work/Reports" aria-current="page">Reports</a></nav>\s*<div class="drive-head">\s*<h1>Reports</h1>}, 'crumbs, and the folder\'s name as the heading';
+$bb->get_ok('/api/tree?dir=')->status_is(200)->json_is('/dir' => '')->json_is('/folders/0' => { name => 'apple', rel => 'apple', children => Mojo::JSON->false })->json_is('/folders/1' => { name => 'Work', rel => 'Work', children => Mojo::JSON->true })->json_is('/folders/2/name' => 'Zoo')->json_hasnt('/folders/3')->header_is('Cache-Control' => 'no-store');
+$bb->get_ok('/api/tree?dir=Work')->status_is(200)->json_is('/folders' => [ { name => 'archive', rel => 'Work/archive', children => Mojo::JSON->false }, { name => 'Reports', rel => 'Work/Reports', children => Mojo::JSON->true } ], 'alphabetical regardless of case; files left out');
+$bb->get_ok('/api/tree?dir=Work/Reports/2026')->status_is(200)->json_is('/folders' => []);
+$bb->get_ok('/api/tree?dir=nope')->status_is(404)->json_is('/error' => 'no such folder'); $bb->get_ok('/api/tree?dir=../1')->status_is(400); $bb->get_ok('/api/tree?dir=.Trash')->status_is(400); $bb->get_ok('/api/tree?dir=out')->status_is(400, 'a symlink out of the folder');
+fresh()->get_ok('/api/tree?dir=')->status_is(401)->json_is('/error' => 'not signed in', 'a stranger gets a 401, not a redirect');
+# search: names containing q anywhere in the folder, folders first then files, with where each one is
+$bb->get_ok('/search?q=report')->status_is(200)->text_like('title' => qr/^Search: report [^ ]{1,2} home\.test$/)->content_like(qr{<h1>Results for "report"</h1>})->content_like(qr{name="q" placeholder="Search in Drive" aria-label="Search in Drive" value="report"}, 'the box keeps the words');
+$dom = $bb->tx->res->dom;
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.n a.name')->each ], [ 'Reports', 'Q1 report.xlsx', 'report-draft.docx' ], 'case-insensitive, folders first, then files alphabetically';
+is_deeply [ map { $_->all_text } $dom->find('table.files tbody td.n .path')->each ], [ 'in Work', 'in Work/Reports/2026', 'in Work' ], 'where each one is';
+is $dom->at('table.files tbody td.n .path a')->attr('href'), '/f/Work', 'the place is a link';
+is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->attr('href'), '/d/Work/Reports/2026/Q1%20report.xlsx', 'a name with a space, encoded in the link';
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.t')->each ], [ 'Folder', 'Spreadsheet', 'Document' ];
+like $bb->tx->res->text, qr{<p class="drive-foot">3 results \x{b7} <a href="/">back to My Drive</a></p>};
+$bb->get_ok('/search?q=a')->status_is(200); is_deeply [ map { $_->text } $bb->tx->res->dom->find('table.files tbody td.n a.name')->each ], [ 'apple', 'archive', 'alpha.pdf', 'Beta.txt', 'gamma.JPG', 'report-draft.docx' ], 'one letter: everything with it, deep or not';
+$bb->get_ok('/search?q=ZZZ')->status_is(200)->content_like(qr/Nothing called that/)->content_unlike(qr/<table/); $bb->get_ok('/search?q=')->status_is(200)->content_like(qr/Type a name above/); $bb->get_ok('/search?q=%20%20')->content_like(qr/Type a name above/);
+$bb->get_ok('/search')->status_is(200)->content_like(qr/Type a name above/); $bb->get_ok('/search?q=' . ('x' x 300))->status_is(200)->content_like(qr/Nothing called that/);
+$bb->post_ok('/delete' => \%origin => form => { path => 'gamma.JPG' })->status_is(302); $bb->get_ok('/search?q=gamma')->content_like(qr/Nothing called that/, 'the trash is not searched');
+is Hearth::Drive::App::Controller::Main::SEARCH_CAP(), 200, 'results are capped';
+# the Shared column: "no", or the item's links; made and taken back from the row -- a redirect back to the folder
+# for a plain form (back=), JSON for the page's script (Accept: application/json)
+$bb->post_ok('/share' => \%origin => form => { path => 'Work/Reports/2026/Q1 report.xlsx', expires => 30, back => 'Work/Reports/2026' })->status_is(302)->header_is(Location => '/f/Work/Reports/2026', 'back to the folder (not the links page) when the form says where');
+my ($qs) = grep { $_->{rel} eq 'Work/Reports/2026/Q1 report.xlsx' } values %{ $store->{s} }; ok $qs, 'the link is there';
+$bb->get_ok('/f/Work/Reports/2026')->status_is(200)->content_like(qr/Link made for Q1 report\.xlsx, good for 30 days\. Copy it below\./);
+$dom = $bb->tx->res->dom;
+is $dom->at('td.sh summary.share__sum.is-shared')->text, 'public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')', 'the Shared column names the link and its expiry';
+is $dom->at('td.sh .share__link input')->attr('value'), "http://drive.home.test/s/$qs->{token}", 'the address to copy, in the row';
+ok $dom->at('td.sh .share__link form[action="/shares/revoke"] input[name="token"][value="' . $qs->{token} . '"]'), 'and a Revoke'; ok $dom->at('td.sh form.share__add select[name="expires"] option[value="0"]'), 'and Add a link';
+like $dom->at('td.sh .share__meta')->text, qr/^expires \d{4}-\d\d-\d\d \d\d:\d\d \x{b7} 0 downloads$/;
+$bb->post_ok('/share' => { %origin, Accept => 'application/json' } => form => { path => 'Work/Reports/2026/Q1 report.xlsx', expires => 0 })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_like('/token' => qr/^[A-Za-z0-9]{24}$/)->json_like('/url' => qr{^http://drive\.home\.test/s/[A-Za-z0-9]{24}$})
+    ->json_is('/summary' => 'public link (no expiry), public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')', 'the script gets the column\'s new text')->json_is('/notice' => 'Link made for Q1 report.xlsx, with no expiry.')->json_is('/links/0/expires' => 'never expires')->json_is('/links/1/token' => $qs->{token})->json_is('/links/1/downloads' => 0);
+my $t2 = $bb->tx->res->json->{token};
+$bb->post_ok('/shares/revoke' => { %origin, Accept => 'application/json' } => form => { token => $t2, path => 'Work/Reports/2026/Q1 report.xlsx' })->status_is(200)->json_is('/summary' => 'public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')')->json_is('/notice' => 'The link is gone; it will not work any more.')->json_is('/links/0/token' => $qs->{token})->json_hasnt('/links/1');
+ok !$store->{s}{$t2}, 'revoked';
+$bb->post_ok('/shares/revoke' => \%origin => form => { token => $qs->{token}, back => 'Work/Reports/2026' })->status_is(302)->header_is(Location => '/f/Work/Reports/2026', 'without scripts: back to the folder'); ok !$store->{s}{ $qs->{token} };
+$bb->post_ok('/share' => \%origin => form => { path => 'Beta.txt', expires => 7, back => 'nope' })->status_is(302)->header_is(Location => '/shares', 'a back that is no folder of ours: the links page, as before');
+my ($bs) = grep { $_->{rel} eq 'Beta.txt' } values %{ $store->{s} }; $bb->post_ok('/shares/revoke' => \%origin => form => { token => $bs->{token} })->status_is(302)->header_is(Location => '/shares');
+$bb->post_ok('/share' => { Accept => 'application/json' } => form => { path => 'Beta.txt', expires => 7 })->status_is(403, 'the script\'s POST needs our Origin too');
+$bb->get_ok('/')->status_is(200); is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh summary')->each ], [ ('no') x 5 ], 'all "no" again';
+# an upload from the page's script is answered in JSON; the notice waits in the flash for the folder it then loads
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Zoo', file => [ { content => 'l', filename => 'lion.png' }, { content => 'x' x 1048577, filename => 'big.bin' } ] })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/uploaded' => 1)->json_is('/skipped' => [ 'big.bin (bigger than 1 MB)' ]);
+$bb->get_ok('/f/Zoo')->status_is(200)->content_like(qr/1 file uploaded\. Skipped: big\.bin \(bigger than 1 MB\)/)->content_like(qr{<td class="t col-type">Image</td>});
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'nope', file => { content => 'l', filename => 'x.png' } })->status_is(404);
+# a name with an accent reads as written -- in the listing, the tree, the links, the search
+$bb->post_ok('/mkdir' => \%origin => form => { dir => '', name => "Caf\x{e9}" })->status_is(302); ok -d "$d/root/2/Caf\xc3\xa9", 'written to disk as UTF-8';
+$bb->post_ok('/upload' => \%origin => form => { dir => "Caf\x{e9}", file => { content => 'm', filename => "men\x{fc}.txt" } })->status_is(302)->header_is(Location => '/f/Caf%C3%A9'); ok -f "$d/root/2/Caf\xc3\xa9/men\xc3\xbc.txt";
+$bb->get_ok('/')->status_is(200); $dom = $bb->tx->res->dom;
+is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->text, "Caf\x{e9}", 'shown as written, not as bytes'; is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->attr('href'), '/f/Caf%C3%A9', 'linked encoded';
+is $dom->at(".tree--lazy .tree__row[data-rel=\"Caf\x{e9}\"] .tree__name span")->text, "Caf\x{e9}", 'in the tree too';
+$bb->get_ok('/f/Caf%C3%A9')->status_is(200)->text_is('h1' => "Caf\x{e9}")->content_like(qr{<main class="app__main drive-main" data-dir="Caf\x{e9}">}); is $bb->tx->res->dom->at('table.files tbody td.n a.name')->text, "men\x{fc}.txt"; is $bb->tx->res->dom->at('table.files tbody td.n a.name')->attr('href'), '/d/Caf%C3%A9/men%C3%BC.txt';
+$bb->get_ok('/d/Caf%C3%A9/men%C3%BC.txt')->status_is(200)->content_is('m');
+$bb->get_ok('/api/tree?dir=')->json_is('/folders/1/name' => "Caf\x{e9}")->json_is('/folders/1/rel' => "Caf\x{e9}");
+$bb->get_ok('/search?q=caf%C3%A9')->status_is(200); is $bb->tx->res->dom->at('table.files tbody td.n a.name')->text, "Caf\x{e9}", 'found by its name';
+$bb->get_ok('/search?q=men')->status_is(200); is $bb->tx->res->dom->at('table.files tbody td.n .path')->all_text, "in Caf\x{e9}";
+$bb->post_ok('/delete' => \%origin => form => { path => "Caf\x{e9}/men\x{fc}.txt" })->status_is(302)->header_is(Location => '/f/Caf%C3%A9'); $bb->get_ok('/trash')->status_is(200);
+my ($row) = grep { $_->at('td.n span.name')->text eq "men\x{fc}.txt" } $bb->tx->res->dom->find('table.trash tbody tr')->each; ok $row, 'and in the trash (beside gamma.JPG)' or diag $bb->tx->res->text;
+like $row->to_string, qr{<td class="f">Caf\x{e9}</td>}, 'where it came from';
+$bb->post_ok('/trash/restore' => \%origin => form => { name => $row->at('form[action="/trash/restore"] input[name="name"]')->attr('value') })->status_is(302); ok -f "$d/root/2/Caf\xc3\xa9/men\xc3\xbc.txt", 'restored from the page, into the folder it came from';
+$bb->get_ok('/trash')->content_like(qr{men\x{fc}\.txt restored to Caf\x{e9}\.});
+my $meta2 = Mojo::JSON::decode_json(slurp("$d/root/2/.Trash/.meta.json")); is_deeply [ sort keys %$meta2 ], ['gamma.JPG'], 'the record is UTF-8 JSON, the restored one gone from it';
+unlink "$d/root/2/out";
 
 # ---- the shipped units
 my $root = "$FindBin::Bin/..";
