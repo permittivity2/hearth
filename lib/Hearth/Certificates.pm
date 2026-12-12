@@ -50,10 +50,10 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires', code => 'cmd_status' },
+        { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires', code => 'cmd_status', read => 1 },
         { name => 'issue',  summary => 'a new certificate now (hearth apply and the timer issue one when due)', code => 'cmd_issue', root => 1 },
         { name => 'renew',  args => '[--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily', code => 'cmd_renew', root => 1 },
-        { name => 'ca',     args => '[export|import]', summary => 'print the Hearth CA certificate (install it on your devices); export/import the CA to share one across the fleet', code => 'cmd_ca' },
+        { name => 'ca',     args => '[export|import]', summary => 'print the Hearth CA certificate (install it on your devices); export/import the CA to share one across the fleet', code => 'cmd_ca', read => 1 },
         { name => 'deploy', summary => "letsencrypt: copy certbot's current certificate into place and reload the services", code => 'cmd_deploy', root => 1 },
     );
 }

@@ -50,11 +50,11 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'are postfix and dovecot answering, how many mailboxes exist, what is queued', code => 'cmd_status', root => 1 },
+        { name => 'status', summary => 'are postfix and dovecot answering, how many mailboxes exist, what is queued', code => 'cmd_status', root => 1, read => 1 },
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
-        { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1 },
+        { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1, read => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
-        { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1 },
+        { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1, read => 1 },
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },

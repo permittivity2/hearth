@@ -154,6 +154,11 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Moving in from another system:** accounts with their password hashes, aliases, DKIM keys, files, notes and
   calendars come in through plain formats, one `import` verb per kind, so an older system only needs an exporter
   (`docs/migration.md`; `contrib/homelab-export.pl` is the one for the fleet Hearth replaces).
+- **Claude, or any MCP client:** `hearth mcp` speaks the Model Context Protocol on stdin/stdout and offers every
+  verb of the enabled features as a tool, generated from the same table `hearth <feature> help` prints -- so a
+  new verb is a new tool. `claude mcp add hearth-<node> -- ssh <node> sudo hearth mcp` and Claude Code operates
+  the node; read-only until the config opens writes, a few verbs never, every call in the journal
+  (`docs/mcp.md`).
 
 See **[DESIGN.md](DESIGN.md)** for the architecture.
 

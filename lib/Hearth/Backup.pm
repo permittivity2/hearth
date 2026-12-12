@@ -45,9 +45,9 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 sub verbs ($self) {
     return (
         { name => 'run',   summary => 'back up now: database dump, config, mailboxes -> repository, then prune', code => 'cmd_run', root => 1 },
-        { name => 'list',  summary => 'the archives in the repository', code => 'cmd_list', root => 1 },
-        { name => 'check', summary => 'is the last backup recent and did it succeed; borg check of the repository', code => 'cmd_check', root => 1 },
-        { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1 },
+        { name => 'list',  summary => 'the archives in the repository', code => 'cmd_list', root => 1, read => 1 },
+        { name => 'check', summary => 'is the last backup recent and did it succeed; borg check of the repository', code => 'cmd_check', root => 1, read => 1 },
+        { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1, read => 1 },
         { name => 'extract', args => '<archive>|latest --to <dir>', summary => 'restore an archive\'s files into a directory (nothing is put back in place)', code => 'cmd_extract', root => 1 },
         { name => 'drill', summary => 'restore drill: extract the latest archive to a scratch directory, read the database dump back, report', code => 'cmd_drill', root => 1 },
         { name => 'key',   summary => 'root\'s ssh public key for a backup server (made if missing): hearth backupserver add <this node> there takes it on stdin', code => 'cmd_key', root => 1 },

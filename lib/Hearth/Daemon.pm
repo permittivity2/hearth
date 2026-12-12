@@ -49,8 +49,8 @@ sub url_label    ($self) { return 'at' }                # cmd_status: "  at http
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is the daemon answering, which version, is its database there', code => 'cmd_status', root => 1 },
-        { name => 'url', summary => 'where it is served', code => 'cmd_url' },
+        { name => 'status', summary => 'is the daemon answering, which version, is its database there', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'url', summary => 'where it is served', code => 'cmd_url', read => 1 },
     );
 }
 

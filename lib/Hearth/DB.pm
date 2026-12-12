@@ -31,7 +31,7 @@ sub init ($self, %o) {
 
 sub verbs ($self) {
     return (
-        { name => 'status',  summary => 'the clusters on this machine and a live connection probe', code => 'cmd_status', root => 1 },
+        { name => 'status',  summary => 'the clusters on this machine and a live connection probe', code => 'cmd_status', root => 1, read => 1 },
         { name => 'psql',    args => '[--superuser] [psql args]', summary => "a psql session as the suite's role (or as postgres)", code => 'cmd_psql', root => 1 },
         { name => 'init',    summary => 'create the role, database and schema bookkeeping (what enable does)', code => 'cmd_init', root => 1 },
         { name => 'migrate', args => '[<module>]', summary => 'apply pending schema migrations', code => 'cmd_migrate', root => 1 },

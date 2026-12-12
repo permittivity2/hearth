@@ -34,23 +34,23 @@ my $ADD = 'add <name> --type namecheap --user <login> --client-ip <ipv4> [--sand
 
 sub verbs ($self) {
     return (
-        { name => 'providers', summary => 'the configured registrar accounts (reads config only)', code => 'cmd_providers' },
+        { name => 'providers', summary => 'the configured registrar accounts (reads config only)', code => 'cmd_providers', read => 1 },
         { name => 'provider', args => $ADD, summary => 'add an account; the API key is read from stdin, never from the command line', code => 'cmd_provider', root => 1 },
         { name => 'provider', args => 'remove <name>', summary => 'forget an account and its key file', code => 'cmd_provider', root => 1 },
-        { name => 'provider', args => 'check [<name>]', summary => 'prove the credentials with one cheap API call per account', code => 'cmd_provider', root => 1 },
-        { name => 'domains', args => '[--provider <name>]', summary => 'every domain at every account (live)', code => 'cmd_domains', root => 1 },
+        { name => 'provider', args => 'check [<name>]', summary => 'prove the credentials with one cheap API call per account', code => 'cmd_provider', root => 1, read => 1 },
+        { name => 'domains', args => '[--provider <name>]', summary => 'every domain at every account (live)', code => 'cmd_domains', root => 1, read => 1 },
         { name => 'domain', args => 'map <domain> <provider>', summary => 'pin a domain to an account (needed with several accounts)', code => 'cmd_domain', root => 1 },
         { name => 'domain', args => 'unmap <domain>', summary => 'remove the pin', code => 'cmd_domain', root => 1 },
-        { name => 'info', args => '<domain>', summary => 'registration details and nameservers', code => 'cmd_info', root => 1 },
-        { name => 'ns', args => '<domain>', summary => 'the nameservers the registry hands out', code => 'cmd_ns', root => 1 },
+        { name => 'info', args => '<domain>', summary => 'registration details and nameservers', code => 'cmd_info', root => 1, read => 1 },
+        { name => 'ns', args => '<domain>', summary => 'the nameservers the registry hands out', code => 'cmd_ns', root => 1, read => 1 },
         { name => 'ns', args => '<domain> set <ns1> <ns2> [<ns3>...]', summary => 'use these nameservers', code => 'cmd_ns', root => 1 },
         { name => 'ns', args => '<domain> default', summary => "back to the registrar's own DNS", code => 'cmd_ns', root => 1 },
-        { name => 'glue', args => '<domain> <host>', summary => 'a glue record: a nameserver host under the domain (ns1 = ns1.<domain>) and its IP', code => 'cmd_glue', root => 1 },
+        { name => 'glue', args => '<domain> <host>', summary => 'a glue record: a nameserver host under the domain (ns1 = ns1.<domain>) and its IP', code => 'cmd_glue', root => 1, read => 1 },
         { name => 'glue', args => '<domain> <host> set <ipv4>', summary => 'create or update it (Namecheap takes IPv4 only)', code => 'cmd_glue', root => 1 },
         { name => 'glue', args => '<domain> <host> delete', summary => 'remove it', code => 'cmd_glue', root => 1 },
-        { name => 'contacts', args => '<domain> [--yaml]', summary => 'registrant, admin, tech and billing contacts', code => 'cmd_contacts', root => 1 },
+        { name => 'contacts', args => '<domain> [--yaml]', summary => 'registrant, admin, tech and billing contacts', code => 'cmd_contacts', root => 1, read => 1 },
         { name => 'contacts', args => '<domain> set <file.yml>', summary => 'replace all four from a file (start from `contacts <domain> --yaml`)', code => 'cmd_contacts', root => 1 },
-        { name => 'search', args => '<name> [<name>...]', summary => 'availability check', code => 'cmd_search', root => 1 },
+        { name => 'search', args => '<name> [<name>...]', summary => 'availability check', code => 'cmd_search', root => 1, read => 1 },
         { name => 'buy', args => '<domain>', summary => 'not implemented yet', code => 'cmd_buy', root => 1 },
     );
 }

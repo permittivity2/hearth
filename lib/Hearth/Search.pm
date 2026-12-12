@@ -32,7 +32,7 @@ sub service_groups ($self) { return ('www-data') }
 sub verbs ($self) {
     return (
         $self->SUPER::verbs,
-        { name => 'probe', args => '<email> <words>', summary => 'ask every source as that account: how many answers, which source failed (never the answers)', code => 'cmd_probe', root => 1 },
+        { name => 'probe', args => '<email> <words>', summary => 'ask every source as that account: how many answers, which source failed (never the answers)', code => 'cmd_probe', root => 1, read => 1 },
     );
 }
 

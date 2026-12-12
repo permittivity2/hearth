@@ -21,8 +21,8 @@ sub default_port ($self) { return 8081 }
 sub url_label    ($self) { return 'sign in at' }
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is the daemon answering, which version, how many live sessions', code => 'cmd_status', root => 1 },
-        { name => 'url', summary => 'where to sign in', code => 'cmd_url' },
+        { name => 'status', summary => 'is the daemon answering, which version, how many live sessions', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'url', summary => 'where to sign in', code => 'cmd_url', read => 1 },
     );
 }
 

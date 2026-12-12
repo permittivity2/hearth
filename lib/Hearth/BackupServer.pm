@@ -54,11 +54,11 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', args => '[--json]', summary => 'the nodes, each repository\'s size and last backup, free space', code => 'cmd_status', root => 1 },
-        { name => 'nodes',  args => '[--json]', summary => 'the nodes allowed to push and their keys', code => 'cmd_nodes' },
+        { name => 'status', args => '[--json]', summary => 'the nodes, each repository\'s size and last backup, free space', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'nodes',  args => '[--json]', summary => 'the nodes allowed to push and their keys', code => 'cmd_nodes', read => 1 },
         { name => 'add',    args => '<node>', summary => 'allow a node: its public key on stdin (hearth backup key there); prints the repository URL for it', code => 'cmd_add', root => 1 },
         { name => 'remove', args => '<node> [--data]', summary => 'drop a node\'s key; its repository stays unless --data', code => 'cmd_remove', root => 1 },
-        { name => 'check',  summary => 'borg check --repository-only on every repository, as the backups user', code => 'cmd_check', root => 1 },
+        { name => 'check',  summary => 'borg check --repository-only on every repository, as the backups user', code => 'cmd_check', root => 1, read => 1 },
     );
 }
 

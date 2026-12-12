@@ -63,13 +63,13 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', args => '[--json]', summary => 'role, the daemon, the shared list', code => 'cmd_status' },
-        { name => 'test',   summary => 'bad_ips --test-config: what the daemon makes of its configuration', code => 'cmd_test', root => 1 },
-        { name => 'list',   args => '[...]', summary => 'the bans (bad_ips list)', code => 'cmd_list', root => 1 },
+        { name => 'status', args => '[--json]', summary => 'role, the daemon, the shared list', code => 'cmd_status', read => 1 },
+        { name => 'test',   summary => 'bad_ips --test-config: what the daemon makes of its configuration', code => 'cmd_test', root => 1, read => 1 },
+        { name => 'list',   args => '[...]', summary => 'the bans (bad_ips list)', code => 'cmd_list', root => 1, read => 1 },
         { name => 'ban',    args => '<address> [...]', summary => 'ban an address fleet-wide (bad_ips ban)', code => 'cmd_ban', root => 1 },
         { name => 'unban',  args => '<address> [--hours N] [--reason TEXT]', summary => 'lift a ban fleet-wide and exempt the address for a while (bad_ips unban)', code => 'cmd_unban', root => 1 },
-        { name => 'why',    args => '<address>', summary => 'why an address is banned (bad_ips why)', code => 'cmd_why', root => 1 },
-        { name => 'exempt', args => '[--json]', summary => 'the exemptions still running: addresses and networks no node bans, whoever reports them', code => 'cmd_exempt', root => 1 },
+        { name => 'why',    args => '<address>', summary => 'why an address is banned (bad_ips why)', code => 'cmd_why', root => 1, read => 1 },
+        { name => 'exempt', args => '[--json]', summary => 'the exemptions still running: addresses and networks no node bans, whoever reports them', code => 'cmd_exempt', root => 1, read => 1 },
         { name => 'exempt', args => 'add <address|network> [--hours N|--days N] [--reason TEXT]', summary => 'exempt an address or a whole network for a while (24 h unless said); a ban already in force: unban', code => 'cmd_exempt', root => 1 },
         { name => 'exempt', args => 'remove <address|network>', summary => 'end its exemptions now', code => 'cmd_exempt', root => 1 },
     );

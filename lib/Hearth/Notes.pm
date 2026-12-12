@@ -69,10 +69,10 @@ sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
 sub verbs ($self) {
     return (
         $self->SUPER::verbs,
-        { name => 'accounts', args => '[--json]', summary => 'who has notes: how many, how many in the trash, the last change (never the content)', code => 'cmd_accounts', root => 1 },
+        { name => 'accounts', args => '[--json]', summary => 'who has notes: how many, how many in the trash, the last change (never the content)', code => 'cmd_accounts', root => 1, read => 1 },
         { name => 'export', args => '<email> --to <dir>', summary => 'write every note of the account as text files, plus notes.json', code => 'cmd_export', root => 1 },
         { name => 'purge', summary => 'drop the notes that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
-        { name => 'shares', args => '[<email>] [--json]', summary => 'the public share links: whose, which note, when they expire (never the content)', code => 'cmd_shares', root => 1 },
+        { name => 'shares', args => '[<email>] [--json]', summary => 'the public share links: whose, which note, when they expire (never the content)', code => 'cmd_shares', root => 1, read => 1 },
         { name => 'unshare', args => '<token>', summary => 'a share link stops working now', code => 'cmd_unshare', root => 1 },
         { name => 'import', args => '<email> [--dry-run] < notes.jsonl', summary => 'notes from another system, one JSON object per line on stdin (title, body, notebook, pinned, created_at, updated_at); a note already there is left alone', code => 'cmd_import', root => 1 },
     );

@@ -42,10 +42,10 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', args => '[--json]', summary => 'what is loaded, and what the enabled features open', code => 'cmd_status' },
-        { name => 'rules',  summary => 'the ruleset hearth derives from the config and the enabled features', code => 'cmd_rules' },
-        { name => 'test',   summary => 'check that ruleset with nft -c', code => 'cmd_test', root => 1 },
-        { name => 'live',   summary => 'the table as the kernel has it (nft list table inet hearth)', code => 'cmd_live', root => 1 },
+        { name => 'status', args => '[--json]', summary => 'what is loaded, and what the enabled features open', code => 'cmd_status', read => 1 },
+        { name => 'rules',  summary => 'the ruleset hearth derives from the config and the enabled features', code => 'cmd_rules', read => 1 },
+        { name => 'test',   summary => 'check that ruleset with nft -c', code => 'cmd_test', root => 1, read => 1 },
+        { name => 'live',   summary => 'the table as the kernel has it (nft list table inet hearth)', code => 'cmd_live', root => 1, read => 1 },
     );
 }
 

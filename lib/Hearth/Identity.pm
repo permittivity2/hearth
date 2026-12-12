@@ -19,24 +19,24 @@ sub init ($self, %o) { $self->{connect} = $o{connect}; $self->{store} = $o{store
 
 sub verbs ($self) {
     return (
-        { name => 'list', args => '[--all]', summary => 'accounts (--all includes deprovisioned ones)', code => 'cmd_list', root => 1 },
+        { name => 'list', args => '[--all]', summary => 'accounts (--all includes deprovisioned ones)', code => 'cmd_list', root => 1, read => 1 },
         { name => 'add', args => '<email> [--name <display name>] [--role <role>]... [--no-password]', summary => 'create an account; the password is read from stdin, never from the command line', code => 'cmd_add', root => 1 },
-        { name => 'show', args => '<email>', summary => 'details, roles, and every table holding rows of this account', code => 'cmd_show', root => 1 },
+        { name => 'show', args => '<email>', summary => 'details, roles, and every table holding rows of this account', code => 'cmd_show', root => 1, read => 1 },
         { name => 'passwd', args => '<email>', summary => 'set a new password (read from stdin)', code => 'cmd_passwd', root => 1 },
         { name => 'invite', args => '<email> [--name <display name>] [--role <role>]... [--mail]', summary => 'an account without a password, and a one-time link (7 days) for them to set one: printed, or mailed to them with --mail', code => 'cmd_invite', root => 1 },
         { name => 'reset-link', args => '<email> [--mail]', summary => 'a one-time link (2 hours) to set a new password: printed, or mailed to the account with --mail', code => 'cmd_reset_link', root => 1 },
         { name => 'disable', args => '<email>', summary => 'lock the account and end its sessions', code => 'cmd_disable', root => 1 },
         { name => 'enable', args => '<email>', summary => 'unlock it', code => 'cmd_enable', root => 1 },
         { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
-        { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1 },
+        { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1, read => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
-        { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1 },
+        { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1, read => 1 },
         { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
-        { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1 },
+        { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1, read => 1 },
         { name => 'import', args => '[--dry-run]', summary => 'accounts from another system, one JSON object per line on stdin (email, name, roles, status, password_hash, aliases); passwords stay', code => 'cmd_import', root => 1 },
-        { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1 },
+        { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1, read => 1 },
     );
 }
 

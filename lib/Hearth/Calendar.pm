@@ -64,9 +64,9 @@ sub timezone ($self) { my $tz = $self->fcfg->{timezone}; return valid_timezone($
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is Radicale answering, is the web view\'s daemon, where the calendars are served', code => 'cmd_status', root => 1 },
-        { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url' },
-        { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1 },
+        { name => 'status', summary => 'is Radicale answering, is the web view\'s daemon, where the calendars are served', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url', read => 1 },
+        { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1, read => 1 },
         { name => 'import', args => '<email> <file.ics|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
     );
 }

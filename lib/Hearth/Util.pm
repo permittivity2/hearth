@@ -6,7 +6,20 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact);
+
+# A copy of a data structure (the effective config, a tool's arguments) with every value under a
+# secret-looking key replaced by '***': password, passwd, secret, token, passphrase, and key in its
+# api/private/access/auth forms or as the whole word -- except the *_file, *_path and *_dir keys,
+# which name the file a secret lives in, Hearth's way of keeping secrets out of the config at all.
+# Hashes and lists under such a key go as a whole; everything else is copied as it is.
+my $SECRET_KEY = qr/(?:password|passwd|secret|token|passphrase|(?:api|private|access|auth)[_-]?key|^key$|_key$)/i;
+sub redact ($data) {
+    return $data unless ref $data;
+    return [ map { redact($_) } @$data ] if ref $data eq 'ARRAY';
+    return $data unless ref $data eq 'HASH';
+    return { map { $_ => ($_ =~ $SECRET_KEY && $_ !~ /_(?:file|path|dir)$/i ? '***' : redact($data->{$_})) } keys %$data };
+}
 
 # Run a command (list form, never a shell), capture stdout and stderr
 # separately, return (exit_status, stdout, stderr). Exit 127 = could not exec.

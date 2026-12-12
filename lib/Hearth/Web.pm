@@ -41,10 +41,10 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_
 
 sub verbs ($self) {
     return (
-        { name => 'sites', summary => 'the sites hearth manages here and whether each is in place', code => 'cmd_sites' },
-        { name => 'render', args => '<name>', summary => 'print the nginx config hearth writes for a site', code => 'cmd_render' },
-        { name => 'test', summary => 'nginx -t', code => 'cmd_test', root => 1 },
-        { name => 'theme', summary => 'the skin in use and where each of its files comes from', code => 'cmd_theme' },
+        { name => 'sites', summary => 'the sites hearth manages here and whether each is in place', code => 'cmd_sites', read => 1 },
+        { name => 'render', args => '<name>', summary => 'print the nginx config hearth writes for a site', code => 'cmd_render', read => 1 },
+        { name => 'test', summary => 'nginx -t', code => 'cmd_test', root => 1, read => 1 },
+        { name => 'theme', summary => 'the skin in use and where each of its files comes from', code => 'cmd_theme', read => 1 },
     );
 }
 

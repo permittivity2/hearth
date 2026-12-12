@@ -76,8 +76,8 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is the webmail answering behind nginx, which PHP, which Roundcube', code => 'cmd_status', root => 1 },
-        { name => 'url', summary => 'where to open it', code => 'cmd_url' },
+        { name => 'status', summary => 'is the webmail answering behind nginx, which PHP, which Roundcube', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'url', summary => 'where to open it', code => 'cmd_url', read => 1 },
     );
 }
 

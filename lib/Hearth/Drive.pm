@@ -66,12 +66,12 @@ sub dropin_path   { return ($ENV{HEARTH_SYSTEMD_DIR} // '/etc/systemd/system') .
 sub verbs ($self) {
     return (
         $self->SUPER::verbs,
-        { name => 'accounts', args => '[--json]', summary => 'who has files: how many, how much, the limit (never the names)', code => 'cmd_accounts', root => 1 },
+        { name => 'accounts', args => '[--json]', summary => 'who has files: how many, how much, the limit (never the names)', code => 'cmd_accounts', root => 1, read => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a folder\'s limit and use; set one (10G, 500M, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
         { name => 'recount', args => '[<email>]', summary => 'count the folders again (what they use is kept as a running total)', code => 'cmd_recount', root => 1 },
-        { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1 },
+        { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1, read => 1 },
         { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
-        { name => 'grants', args => '[<email>] [--json]', summary => 'what is shared with whom: whose, what, with which address, since when', code => 'cmd_grants', root => 1 },
+        { name => 'grants', args => '[<email>] [--json]', summary => 'what is shared with whom: whose, what, with which address, since when', code => 'cmd_grants', root => 1, read => 1 },
         { name => 'ungrant', args => '<id>', summary => 'take back what was shared with a person', code => 'cmd_ungrant', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s folder: paths and mtimes kept, owner and modes made the daemon\'s; what is there already is left alone', code => 'cmd_import', root => 1 },

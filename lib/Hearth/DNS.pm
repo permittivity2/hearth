@@ -51,9 +51,9 @@ sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 5
 
 sub verbs ($self) {
     return (
-        { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1 },
-        { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1 },
-        { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test' },
+        { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1, read => 1 },
+        { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1, read => 1 },
+        { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test', read => 1 },
         { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls', code => 'cmd_challenge', root => 1 },
     );
 }

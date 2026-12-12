@@ -10,9 +10,10 @@ use Hearth::Systemd;
 use Hearth::Node;
 use Hearth::State;
 use Hearth::Apply;
-use Hearth::Util qw(bool lock_file table errmsg);
+use Hearth::Util qw(bool lock_file table errmsg redact);
 
 use constant LOCK => '/run/lock/hearth.lock';
+use constant MCP_IDENT => 'hearth-mcp';          # the syslog identifier of the MCP server's audit lines (Hearth::MCP)
 
 my %COMMANDS = (
     enable   => \&cmd_enable,   disable  => \&cmd_disable,  forget => \&cmd_forget,
@@ -20,7 +21,7 @@ my %COMMANDS = (
     status   => \&cmd_status,   apply    => \&cmd_apply,
     features => \&cmd_features, config   => \&cmd_config,
     logs     => \&cmd_logs,     doctor   => \&cmd_doctor,  fleet => \&cmd_fleet,
-    export   => \&cmd_export,   import   => \&cmd_import,
+    export   => \&cmd_export,   import   => \&cmd_import,  mcp => \&cmd_mcp,
     version  => \&cmd_version,  help     => \&cmd_help,
 );
 
@@ -31,7 +32,7 @@ my %COMMANDS = (
 # `module:`); unknown options pass through the global parser so a module can
 # take its own (--type, --provider, ...). Built-in commands reject leftovers.
 sub run ($class, @argv) {
-    my $self = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, $class;
+    my $self = $class->new;
     my $opt = $self->{opt};
     GetOptionsFromArray(\@argv, $opt,
         'force|f', 'no-install', 'boot', 'dry-run|n', 'json', 'verbose|v', 'quiet|q', 'data',
@@ -42,7 +43,7 @@ sub run ($class, @argv) {
     my $fn = $COMMANDS{$cmd};
     my $rc = eval {
         if ($fn) {
-            if ($cmd ne 'logs' && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since)
+            if ($cmd !~ /^(?:logs|mcp)$/ && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since); mcp takes --list
             return $self->$fn(@argv);
         }
         return $self->run_module($cmd, @argv);
@@ -50,10 +51,18 @@ sub run ($class, @argv) {
     if ($@) {
         my $e = errmsg($@);                            # no Carp location suffix for users
         if ($e =~ /^usage:/) { $self->say_err($e); return 2 }
+        if ($e =~ s/^root: //) { $self->say_err($e); return 3 }
         $self->say_err("hearth: $e");
         return $e =~ /^config error|^unknown feature|^feature .*: unknown manager|^unknown command/ ? 2 : 1;
     }
     return $rc // 0;
+}
+
+# The object behind one command line: where it prints (out, err), the global options, and (for
+# import) where it reads. The MCP server makes one per tool call, with the output pointed at a
+# capture and the options a verb takes already set.
+sub new ($class, %o) {
+    return bless { out => $o{out} // \*STDOUT, err => $o{err} // \*STDERR, in => $o{in}, opt => { %{ $o{opt} // {} } } }, $class;
 }
 
 # ---- wiring ----------------------------------------------------------------
@@ -98,10 +107,11 @@ sub ensure_enabled ($self, $name) {
     return 1;
 }
 
+# Not root: an exception run() turns into exit 3 -- a die rather than an exit so that a server
+# running verbs in-process (hearth mcp) answers the one request instead of going away.
 sub need_root ($self, $what) {
     return 1 if $> == 0 || $self->{opt}{'dry-run'} || $ENV{HEARTH_NO_ROOT_CHECK};
-    $self->say_err("hearth $what needs root: sudo hearth $what");
-    exit 3;
+    die "root: hearth $what needs root: sudo hearth $what\n";
 }
 
 sub apply_obj ($self, %o) {
@@ -277,27 +287,37 @@ sub cmd_status ($self, $name = undef, @rest) {
 
 # journalctl for a feature's units (and its module's units), or for all of Hearth
 sub cmd_logs ($self, $name = undef, @rest) {
+    my @cmd = $self->logs_argv($name, @rest);
+    $self->say_err('  ' . join(' ', @cmd)) if $self->{opt}{verbose};
+    exec { $cmd[0] } @cmd or die "cannot run journalctl: $!\n";
+}
+
+# The journalctl command line behind `hearth logs` (the MCP server runs it captured instead of exec).
+# With no feature the view is all of Hearth: every enabled feature's units, the apply oneshot, and
+# the MCP server's audit lines -- those come from an ssh session, not a unit, so they are found by
+# their syslog identifier, and journalctl only ORs a unit with another field as explicit match terms
+# (`-u` cannot be followed by `+`): each unit as _SYSTEMD_UNIT= plus PID 1's UNIT= lines, like -u
+# does. `hearth logs mcp` is that audit alone.
+sub logs_argv ($self, $name = undef, @rest) {
     my @jopt = _logs_options(@rest);
+    return ('journalctl', '--no-pager', 'SYSLOG_IDENTIFIER=' . MCP_IDENT, @jopt) if defined $name && $name eq 'mcp';
     my @units;
     if (defined $name) {
         $self->feature_arg('logs', $name);
         (my $u) = $self->features->units_for($name, $self->config->feature($name), $self->module_if_any($name));
         @units = @$u;
         push @units, Hearth::Systemd::APPLY if !@units;
+        die "$name has no units to show logs for\n" unless @units;
+        return ('journalctl', '--no-pager', (map { ('-u', $_) } @units), @jopt);
     }
-    else {
-        my $cfg = $self->config->load;
-        for my $n ($self->features->names) {
-            next unless $self->config->is_enabled($n);
-            (my $u) = $self->features->units_for($n, $cfg->{features}{$n} // {}, $self->module_if_any($n));
-            push @units, @$u;
-        }
-        push @units, Hearth::Systemd::APPLY;
+    my $cfg = $self->config->load;
+    for my $n ($self->features->names) {
+        next unless $self->config->is_enabled($n);
+        (my $u) = $self->features->units_for($n, $cfg->{features}{$n} // {}, $self->module_if_any($n));
+        push @units, @$u;
     }
-    die(($name // 'hearth') . " has no units to show logs for\n") unless @units;
-    my @cmd = ('journalctl', '--no-pager', (map { ('-u', $_) } @units), @jopt);
-    $self->say_err('  ' . join(' ', @cmd)) if $self->{opt}{verbose};
-    exec { $cmd[0] } @cmd or die "cannot run journalctl: $!\n";
+    push @units, Hearth::Systemd::APPLY;
+    return ('journalctl', '--no-pager', (map { ("_SYSTEMD_UNIT=$_", '+', "UNIT=$_", '_PID=1', '+') } @units), 'SYSLOG_IDENTIFIER=' . MCP_IDENT, @jopt);
 }
 
 # every node's status or doctor, over ssh, in one table (fleet.nodes, or nodes on the command line)
@@ -434,13 +454,33 @@ sub cmd_features ($self, @rest) {
     return 0;
 }
 
+# The effective config with every secret-looking value masked (Hearth::Util::redact): the config
+# is meant to hold paths to secret files, not secrets, but a password someone put inline must not
+# land in a terminal scrollback, a pasted bug report or an MCP client's context. The files
+# themselves are where the real values are read.
 sub cmd_config ($self, @rest) {
     die "usage: hearth config [--json]\n" if @rest;
-    my $cfg = $self->config->load;
+    my $cfg = redact($self->config->load);
     if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode($cfg); return 0 }
     $self->say("# effective config, merged from:", map { "#   $_" } $self->config->sources);
     { local $YAML::XS::Boolean = 'JSON::PP'; print {$self->{out}} YAML::XS::Dump($cfg) }
     return 0;
+}
+
+# `hearth mcp`: the Model Context Protocol server over stdin/stdout (docs/mcp.md), for an MCP client
+# such as Claude Code run as `ssh <node> sudo hearth mcp`. `--list` prints the tool table for people.
+sub cmd_mcp ($self, @rest) {
+    require Hearth::MCP;
+    my ($list, $all);
+    for (@rest) {
+        if    ($_ eq '--list') { $list = 1 }
+        elsif ($_ eq '--all')  { $all = 1 }
+        else { die "usage: hearth mcp [--list [--all]]   (the server speaks MCP on stdin/stdout; --list shows the tools it would offer)\n" }
+    }
+    die "usage: hearth mcp [--list [--all]]\n" if $all && !$list;
+    my $mcp = Hearth::MCP->new(cli => $self);
+    if ($list) { $self->say($mcp->list_text(all => $all)); return 0 }
+    return $mcp->serve;
 }
 
 sub cmd_version ($self, @) { $self->say("hearth $Hearth::VERSION"); return 0 }
@@ -471,6 +511,8 @@ usage: hearth <command> [options]
   fleet apply [<node>...]     hearth apply on every node
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
+  mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an
+                         MCP client (claude mcp add <name> -- ssh <node> sudo hearth mcp); --list shows the tools
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
                          hearth db status, hearth account list  (hearth <feature> help)
   version | help
@@ -489,7 +531,7 @@ EOT
 
 sub usage ($self, $rc, $msg = undef) {
     $self->say_err("hearth: $msg") if $msg;
-    $self->say_err("usage: hearth status|features|enable|disable|forget|start|stop|restart|apply|config|logs|doctor|fleet|export|import|<feature> <verb>|version|help  (hearth help for details)");
+    $self->say_err("usage: hearth status|features|enable|disable|forget|start|stop|restart|apply|config|logs|doctor|fleet|export|import|mcp|<feature> <verb>|version|help  (hearth help for details)");
     return $rc;
 }
 

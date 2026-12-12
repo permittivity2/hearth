@@ -29,6 +29,7 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth doctor
   hearth fleet status|doctor|upgrade|apply [<node>...] | fleet key
   hearth export | hearth import
+  hearth mcp [--list [--all]]
   hearth version | help
 
 =head1 DESCRIPTION
@@ -163,6 +164,27 @@ reaches the others through another export | import.
 
   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
   sudo hearth enable identity login web     # on node-b: the same accounts, the same CA
+
+=item B<mcp> [B<--list> [B<--all>]]
+
+A Model Context Protocol server on stdin and stdout, for an MCP client such as
+Claude Code to operate this node through tools rather than by scraping the
+command line: C<claude mcp add hearth-E<lt>nodeE<gt> -- ssh E<lt>nodeE<gt> sudo
+hearth mcp>. Every verb of every enabled feature is a tool,
+C<E<lt>featureE<gt>_E<lt>verbE<gt>> (C<drive_grants> runs C<hearth drive
+grants>), with the verb's arguments as the tool's parameters; the top-level
+reads are C<hearth_status>, C<hearth_doctor>, C<hearth_features>,
+C<hearth_config>, C<hearth_version>, C<hearth_logs> and, with C<fleet.nodes>
+set, C<hearth_fleet_status> and C<hearth_fleet_doctor>. Read-only by default:
+verbs that change the machine are offered only when the C<mcp:> block of
+F<hearth.conf> says C<writes: true>, or names them in C<allow:>; a few are
+never offered (the registrar's nameserver and glue changes, restores, disable,
+forget, the fleet upgrade, export and import, and every verb that reads stdin).
+The manuals, the effective config with secrets masked and the status text are
+resources. Every call is one line in the journal (C<hearth logs mcp>).
+B<--list> prints the tools it would offer; B<--all> adds the ones held back and
+why. Authorisation is being able to run it: root, through sudo. The full
+reference is F</usr/share/doc/hearthd/mcp.md>.
 
 =item B<E<lt>featureE<gt>> I<verb> [I<args>]
 

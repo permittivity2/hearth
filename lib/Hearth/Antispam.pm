@@ -32,8 +32,8 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
-        { name => 'status', args => '[--json]', summary => 'is rspamd answering; messages scanned, spam, ham, learned', code => 'cmd_status' },
-        { name => 'test',   summary => 'scan the GTUBE test string: it must come back as spam', code => 'cmd_test', root => 1 },
+        { name => 'status', args => '[--json]', summary => 'is rspamd answering; messages scanned, spam, ham, learned', code => 'cmd_status', read => 1 },
+        { name => 'test',   summary => 'scan the GTUBE test string: it must come back as spam', code => 'cmd_test', root => 1, read => 1 },
         { name => 'learn',  args => 'spam|ham < message', summary => 'teach Bayes from a message on standard input', code => 'cmd_learn', root => 1 },
     );
 }

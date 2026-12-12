@@ -39,7 +39,7 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 sub verbs ($self) {
     return (
         { name => 'run',    summary => 'check now and mail if the problems changed -- what hearth-monitor.timer runs', code => 'cmd_run', root => 1 },
-        { name => 'status', args => '[--json]', summary => 'the last check, the problems it found, the last alert', code => 'cmd_status' },
+        { name => 'status', args => '[--json]', summary => 'the last check, the problems it found, the last alert', code => 'cmd_status', read => 1 },
         { name => 'test',   summary => 'send a test mail to mail_to', code => 'cmd_test', root => 1 },
     );
 }

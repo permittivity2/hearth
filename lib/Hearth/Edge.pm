@@ -68,10 +68,10 @@ sub _listen ($self, $port, $udp = 0) {
 
 sub verbs ($self) {
     return (
-        { name => 'status',  args => '[--json]', summary => 'the routes in force and when the nodes were last asked', code => 'cmd_status' },
-        { name => 'routes',  args => '[--json]', summary => 'every route: what goes where, and who said so', code => 'cmd_routes' },
+        { name => 'status',  args => '[--json]', summary => 'the routes in force and when the nodes were last asked', code => 'cmd_status', read => 1 },
+        { name => 'routes',  args => '[--json]', summary => 'every route: what goes where, and who said so', code => 'cmd_routes', read => 1 },
         { name => 'refresh', summary => 'ask the nodes now and apply what they say', code => 'cmd_refresh', root => 1 },
-        { name => 'test',    summary => 'nginx -t', code => 'cmd_test', root => 1 },
+        { name => 'test',    summary => 'nginx -t', code => 'cmd_test', root => 1, read => 1 },
     );
 }
 
