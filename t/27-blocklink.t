@@ -398,8 +398,8 @@ SKIP: {
       ->element_exists('input[type=checkbox][name=address][value="shop@home.test"]', 'her alias: a Block box')
       ->element_exists('input[type=checkbox][name=address][value="random@home.test"]', 'the catch-all hit: a Block box')
       ->content_like(qr/random\@home\.test.*it reaches you through your catch-all/s, 'said to be the catch-all\'s')
-      ->content_like(qr/old\@home\.test<\/td><td>\s*<small>already blocked/s, 'her paused alias: already blocked')
-      ->content_like(qr/ann\@home\.test<\/td><td>\s*<small>your main address: it cannot be blocked/s, 'her own address: cannot be blocked')
+      ->content_like(qr/old\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'her paused alias: already blocked')
+      ->content_like(qr/ann\@home\.test<\/span><\/div><div class="acts">\s*<small>your main address: it cannot be blocked/s, 'her own address: cannot be blocked')
       ->content_unlike(qr/bobs\@home\.test/, 'bob\'s alias on the same link is not shown to ann')
       ->header_is('Cache-Control' => 'no-store');
     # POST guards: origin, then whose the addresses are
@@ -416,7 +416,7 @@ SKIP: {
     is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'the alias is paused';
     is_deeply $store->{aliases}{'random@home.test'}, { alias_id => 99, address => 'random@home.test', account_id => 1, enabled => 0 }, 'the catch-all address is now an exact alias, paused';
     is_deeply $store->{audit}, [ 'alias.blocked:shop@home.test:paused', 'alias.blocked:random@home.test:added' ], 'audited as alias.blocked';
-    $t->get_ok("/block/$T")->status_is(200)->content_like(qr/shop\@home\.test<\/td><td>\s*<small>already blocked/s, 'revisited: already blocked')->element_exists_not('button[type=submit]', 'nothing left to block: no button');
+    $t->get_ok("/block/$T")->status_is(200)->content_like(qr/shop\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'revisited: already blocked')->element_exists_not('form[action^="/block/"] button[type=submit]', 'nothing left to block: no button');
     # a link that is nobody's business of hers
     my $T2 = 'd' x 64;
     $links->{links}{$T2} = { token => $T2, recipients => [ { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ] };

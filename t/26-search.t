@@ -131,9 +131,9 @@ $ids->{dead} = 1; $t->get_ok('/healthz')->status_is(503); $ids->{dead} = 0;
 $t->get_ok('/?q=butter')->status_is(302)->header_like(Location => qr{^http://login\.home\.test/login\?next=http%3A%2F%2Fsearch\.home\.test%2F%3Fq%3Dbutter$}, 'a stranger goes to sign in and comes back with the question');
 $t->get_ok('/api/search?q=x')->status_is(401)->json_is('/error' => 'not signed in');
 my $a = fresh(as => 'a' x 48);
-$a->get_ok('/')->status_is(200)->text_like('title' => qr/^Search - Search$/)->content_like(qr/in one box: notes, files\./)->element_exists('input[name=q][autofocus]')->element_count_is('input[name=in]', 2)->element_count_is('input[name=in][checked]', 2);
+$a->get_ok('/')->status_is(200)->text_like('title' => qr/^Search .{1,2} home\.test$/)->content_like(qr/in one box: notes, files\./)->element_exists('input[name=q][autofocus]')->element_count_is('input[name=in]', 2)->element_count_is('input[name=in][checked]', 2);
 is_deeply $fake->{asked}, [], 'no question, nothing asked';
-$a->get_ok('/?q=+butter++now+')->status_is(200)->text_like('title' => qr/^butter now - Search$/)->content_like(qr/23 results for "butter now"/)
+$a->get_ok('/?q=+butter++now+')->status_is(200)->text_like('title' => qr/^butter now .{1,2} home\.test$/)->content_like(qr/23 results for "butter now"/)
     ->content_like(qr{<h2>Notes <small>1</small></h2>})->content_like(qr{<h2>Files <small>22, the newest 2 shown</small></h2>})
     ->element_exists('ul.hits li .t a[href="https://notes.home.test/n/7"]')->content_like(qr{<div class="s">milk <b>butter</b></div>}, 'a highlighted snippet is HTML')
     ->content_like(qr{<small>\(folder\)</small>})->content_like(qr{2026-12-01 09:00 .* 2 KB});

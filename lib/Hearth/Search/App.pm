@@ -88,29 +88,32 @@ __DATA__
 
 @@ layouts/search.html.ep
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title><%= title %> - Search</title>
+<html lang="en"><head><%= theme_head(title()) %>
 <style>
-body{font:17px/1.5 system-ui,sans-serif;max-width:48em;margin:0 auto;padding:0 1em 3em;color:#222}
-header{padding:1em 0 .4em}header h1{font-size:1.2em;font-weight:600;margin:0 0 .5em}header h1 a{color:inherit;text-decoration:none}
-form.q{display:flex;gap:.5em}form.q input[type=search]{flex:1;font:inherit;padding:.55em .8em;border:1px solid #bbb;border-radius:4px}
-button{font:inherit;padding:.5em 1.1em;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer}
-.in{margin:.5em 0 1em;color:#555;font-size:.9em}.in label{margin-right:.9em;white-space:nowrap}.in input{vertical-align:middle}
-h2{font-size:1.05em;margin:1.6em 0 .3em;border-bottom:1px solid #eee;padding-bottom:.2em}h2 small{color:#888;font-weight:400}
-ul.hits{list-style:none;padding:0;margin:0}ul.hits li{padding:.45em 0;border-bottom:1px solid #f2f2f2}
-ul.hits .t a{color:inherit;text-decoration:none;font-weight:500}ul.hits .t a:hover{text-decoration:underline}
-ul.hits .s{color:#555;font-size:.92em}ul.hits .s b{background:#fff3b0;font-weight:600}ul.hits .m{color:#999;font-size:.8em}
-p.none{color:#666}p.err{color:#a33;font-size:.9em}footer{margin-top:2.5em;color:#666;font-size:.85em}footer a{color:#666}
-</style></head><body>
-<header><h1><a href="/">Search</a></h1>
-<form class="q" method="get" action="/"><input type="search" name="q" placeholder="Notes, files, calendar, contacts" value="<%= $q %>" autofocus aria-label="Search"><button type="submit">Search</button>
-<div class="in" style="width:100%">
+.search-wrap{max-width:52rem}
+form.q{display:flex;gap:var(--space-2);flex-wrap:wrap}form.q .form-input{flex:1 1 14rem;min-width:0;font-size:var(--app-md);padding:var(--space-3) var(--space-4)}
+.in{display:flex;flex-wrap:wrap;gap:0 var(--space-4);width:100%;margin:var(--space-2) 0 var(--space-4);color:var(--text-secondary);font-size:var(--app-sm)}.in .check{min-height:40px}
+h2{margin:var(--space-6) 0 var(--space-2);padding-bottom:var(--space-1);border-bottom:1px solid var(--border)}h2 small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
+ul.hits{list-style:none}ul.hits li{padding:var(--space-3) 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}ul.hits li:last-child{border-bottom:none}
+ul.hits .t a{color:var(--text-primary);font-weight:var(--weight-medium)}ul.hits .t a:hover{color:var(--silver-bright);text-decoration:underline}ul.hits .t small{color:var(--text-muted)}
+ul.hits .s{color:var(--text-secondary);font-size:var(--app-sm)}ul.hits .s b{color:var(--silver-bright);background:var(--black-tertiary);font-weight:var(--weight-semibold);padding:0 2px;border-radius:var(--radius-sm)}
+ul.hits .m{color:var(--text-muted);font-size:var(--app-xs)}
+p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-sm)}
+.app__main .btn{min-height:40px}
+@media (max-width:480px){.topbar__app{display:none}}
+</style></head><body class="app">
+% my $me = current();
+<%= theme_header app => 'Search', email => ($me ? $me->{email} // '' : ''), home => '/' %>
+<div class="app__body"><main class="app__main"><div class="search-wrap">
+<form class="q" method="get" action="/" role="search"><input class="form-input" type="search" name="q" placeholder="Notes, files, calendar, contacts" value="<%= $q %>" autofocus aria-label="Search"><button type="submit" class="btn btn-primary">Search</button>
+<div class="in">
 % for my $k (@$avail) {
-<label><input type="checkbox" name="in" value="<%= $k %>"<%== (grep { $_ eq $k } @$kinds) ? ' checked' : '' %>> <%= $labels->{$k} %></label>
+<label class="check"><input type="checkbox" name="in" value="<%= $k %>"<%== (grep { $_ eq $k } @$kinds) ? ' checked' : '' %>> <%= $labels->{$k} %></label>
 % }
-</div></form></header>
+</div></form>
 <%= content %>
-<footer><%= app->base_domain %> · <a href="<%= login_base %>/account">Account</a> · <a href="<%= login_base %>/logout">Sign out</a></footer>
+</div></main></div>
+<%= theme_footer %>
 </body></html>
 
 @@ index.html.ep

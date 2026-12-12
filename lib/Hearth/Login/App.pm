@@ -777,255 +777,291 @@ __DATA__
 
 @@ layouts/hearth.html.ep
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title><%= title %> · <%= app->base_domain %></title>
+<html lang="en"><head><%= theme_head(title) %>
 <style>
-body{font:17px/1.5 system-ui,sans-serif;max-width:26em;margin:10vh auto;padding:0 1em;color:#222}
-h1{font-weight:600;font-size:1.4em}label{display:block;margin:.8em 0 .2em}
-input{font:inherit;width:100%;padding:.5em;border:1px solid #bbb;border-radius:4px;box-sizing:border-box}
-button{font:inherit;margin-top:1em;padding:.6em 1.2em;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer}
-.error{background:#fde8e8;border:1px solid #f5b5b5;padding:.6em .8em;border-radius:4px}small{color:#666}
-.notice{background:#e6f4ea;border:1px solid #a8d5b5;padding:.6em .8em;border-radius:4px}h2{font-size:1.1em;margin-top:2em}
-table.aliases{width:100%;border-collapse:collapse}table.aliases td{padding:.3em .2em;border-bottom:1px solid #eee;vertical-align:middle}
-table.aliases form{display:inline}button.small{margin:0;padding:.2em .6em;background:#888}
-table.accounts td:last-child{text-align:right;white-space:nowrap}table.accounts form.inline input{width:9em;display:inline;padding:.2em .4em;margin-right:.2em}
-tr.disabled td{color:#888}input.check{width:auto;display:inline;margin-right:.4em}
-tr.paused td{color:#888;text-decoration:line-through}tr.paused td:last-child{text-decoration:none}form.inline-form{margin:1em 0}
-</style></head><body>
-<%= content %>
-<p><small><%= app->base_domain %> · signed in with Hearth</small></p>
+.narrow{max-width:28rem;margin-inline:auto}.wide{max-width:64rem;margin-inline:auto}
+h1{margin-bottom:var(--space-4)}h1 small,.panel__title small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
+.lead{color:var(--text-secondary);margin-bottom:var(--space-6);overflow-wrap:anywhere}
+.banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}
+.panel+.panel{margin-top:var(--space-6)}.panel__body>p{color:var(--text-secondary);margin-bottom:var(--space-4)}.panel__body h3{margin:var(--space-6) 0 var(--space-2)}
+.form-label small{text-transform:none;letter-spacing:0}.form-row:last-child{margin-bottom:0}
+form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--space-4)}
+.rows{display:flex;flex-direction:column;margin-bottom:var(--space-4)}
+.item{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);padding:var(--space-3) 0;border-top:1px solid var(--border)}.item:first-child{border-top:none;padding-top:0}
+.item .who{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}.item .who small{display:block;color:var(--text-muted)}
+.item .acts{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin-left:auto}.item .acts form{display:contents}.item .acts form.pw{display:flex;gap:var(--space-2);flex:1 1 14rem}
+.item.paused .addr{color:var(--text-muted);text-decoration:line-through}.item.disabled .who{color:var(--text-muted)}
+.apps{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-bottom:var(--space-6)}
+.sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
+.app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
+@media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-input,.form-select,.form-textarea{font-size:var(--app-md)}.form-actions{flex-wrap:wrap}}
+@media (max-width:480px){.topbar__app{display:none}}
+</style></head><body class="app">
+<%= theme_header app => (stash('app_name') // 'Sign in'), email => (stash('menu_email') // ''), home => '/' %>
+<div class="app__body"><main class="app__main"><%= content %></main></div>
+<%= theme_footer %>
 </body></html>
 
 @@ form.html.ep
 % layout 'hearth', title => 'Sign in';
+<div class="narrow">
 <h1>Sign in to <%= app->base_domain %></h1>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % if (stash('notice')) {
-<p class="notice"><%= stash('notice') %></p>
+<p class="banner banner--ok notice"><%= stash('notice') %></p>
 % }
-<form method="post" action="/login">
+<form method="post" action="/login" class="panel"><div class="panel__body">
   <input type="hidden" name="next" value="<%= $next %>">
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" autocomplete="username" required autofocus value="<%= $email %>">
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required>
-  <button type="submit">Sign in</button>
-</form>
-<p><small><a href="/forgot">Forgot your password?</a></small></p>
+  <div class="form-row"><label class="form-label" for="email">Email</label>
+  <input class="form-input" id="email" name="email" type="email" autocomplete="username" required autofocus value="<%= $email %>"></div>
+  <div class="form-row"><label class="form-label" for="password">Password</label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="current-password" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Sign in</button><a class="btn btn-ghost" href="/forgot">Forgot your password?</a></div>
+</div></form>
+</div>
 
 @@ forgot.html.ep
 % layout 'hearth', title => 'Forgot your password';
+<div class="narrow">
 <h1>Forgot your password?</h1>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
-<p><small><a href="/login">Back to sign in</a></small></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
+<p><a class="btn btn-ghost" href="/login">Back to sign in</a></p>
 % } else {
-<p>Give the address of your account and a link to set a new password is mailed to it.</p>
-<form method="post" action="/forgot">
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" autocomplete="username" required autofocus value="<%= $email %>">
-  <button type="submit">Send me a link</button>
-</form>
-<p><small><a href="/login">Back to sign in</a></small></p>
+<p class="lead">Give the address of your account and a link to set a new password is mailed to it.</p>
+<form method="post" action="/forgot" class="panel"><div class="panel__body">
+  <div class="form-row"><label class="form-label" for="email">Email</label>
+  <input class="form-input" id="email" name="email" type="email" autocomplete="username" required autofocus value="<%= $email %>"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Send me a link</button><a class="btn btn-ghost" href="/login">Back to sign in</a></div>
+</div></form>
 % }
+</div>
 
 @@ reset.html.ep
 % layout 'hearth', title => ($t->{kind} eq 'invite' ? 'Set your password' : 'New password');
+<div class="narrow">
 <h1><%= $t->{kind} eq 'invite' ? 'Welcome' . (defined $t->{display_name} && length $t->{display_name} ? ", $t->{display_name}" : '') : 'Set a new password' %></h1>
-<p><%= $t->{kind} eq 'invite' ? "Set the password for $t->{email}." : "For $t->{email}. Every signed-in session ends when it is set." %></p>
+<p class="lead"><%= $t->{kind} eq 'invite' ? "Set the password for $t->{email}." : "For $t->{email}. Every signed-in session ends when it is set." %></p>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
-<form method="post" action="/reset/<%= param('token') %>">
-  <label for="password">Password <small>(10 characters or more)</small></label>
-  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="10" autofocus>
-  <label for="password2">Password, again</label>
-  <input id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10">
-  <button type="submit">Set password</button>
-</form>
+<form method="post" action="/reset/<%= param('token') %>" class="panel"><div class="panel__body">
+  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10" autofocus></div>
+  <div class="form-row"><label class="form-label" for="password2">Password, again</label>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Set password</button></div>
+</div></form>
+</div>
 
 @@ expired.html.ep
 % layout 'hearth', title => 'Link expired';
+<div class="narrow">
 <h1>This link has expired</h1>
-<p>It was used already, is too old, or never existed. <a href="/forgot">Ask for a new one</a>, or ask an administrator.</p>
-<p><small><a href="/login">Back to sign in</a></small></p>
+<p class="lead">It was used already, is too old, or never existed. <a href="/forgot">Ask for a new one</a>, or ask an administrator.</p>
+<p><a class="btn btn-ghost" href="/login">Back to sign in</a></p>
+</div>
 
 @@ block.html.ep
-% layout 'hearth', title => 'Block an address';
+% layout 'hearth', title => 'Block an address', app_name => 'Account', menu_email => $s->{email};
+<div class="narrow">
 <h1>Block an address</h1>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % my @block = grep { $_->{state} eq 'block' } @$entries;
 % if (!@$entries) {
-<p>This link belongs to a message that was not sent to any address of <%= $s->{email} %>. Nothing to do here.</p>
+<p class="lead">This link belongs to a message that was not sent to any address of <%= $s->{email} %>. Nothing to do here.</p>
 % } else {
-<p><small>Signed in as <%= $s->{email} %>. A message was sent to the addresses below. Blocking one pauses it: mail to it is refused from now on, until you resume it on <a href="/account">your account page</a>.</small></p>
-<form method="post" action="/block/<%= param('token') %>">
-<table class="aliases">
+<p class="lead">Signed in as <%= $s->{email} %>. A message was sent to the addresses below. Blocking one pauses it: mail to it is refused from now on, until you resume it on <a href="/account">your account page</a>.</p>
+<form method="post" action="/block/<%= param('token') %>" class="panel"><div class="panel__body">
+<div class="rows">
 % for my $e (@$entries) {
-  <tr><td><%= $e->{address} %></td><td>
+  <div class="item"><div class="who"><span class="addr"><%= $e->{address} %></span></div><div class="acts">
 %   if ($e->{state} eq 'block') {
-    <label><input type="checkbox" name="address" value="<%= $e->{address} %>" class="check" checked> <%= $e->{catchall} ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
+    <label class="check"><input type="checkbox" name="address" value="<%= $e->{address} %>" checked> <%= $e->{catchall} ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
 %   } elsif ($e->{state} eq 'blocked') {
     <small>already blocked</small>
 %   } else {
     <small>your main address: it cannot be blocked</small>
 %   }
-  </td></tr>
+  </div></div>
 % }
-</table>
+</div>
 % if (@block) {
-  <button type="submit">Block</button>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Block</button></div>
 % }
-</form>
+</div></form>
 % }
-<p><small><a href="/account">Your account</a></small></p>
+<p><a class="btn btn-ghost" href="/account">Your account</a></p>
+</div>
 
 @@ block_done.html.ep
-% layout 'hearth', title => 'Blocked';
+% layout 'hearth', title => 'Blocked', app_name => 'Account', menu_email => $s->{email};
+<div class="narrow">
 <h1><%= @$done ? 'Blocked' : 'Nothing blocked' %></h1>
 % if (@$done) {
-<p class="notice">Mail to <%= join ', ', @$done %> is refused from now on.</p>
+<p class="banner banner--ok notice">Mail to <%= join ', ', @$done %> is refused from now on.</p>
 % }
 % if (@$failed) {
-<p class="error">Could not block: <%= join '; ', @$failed %></p>
+<p class="banner banner--error error">Could not block: <%= join '; ', @$failed %></p>
 % }
-<p>Changed your mind? <a href="/account">Your account page</a> lists your aliases; resume one there.</p>
+<p class="lead">Changed your mind? <a href="/account">Your account page</a> lists your aliases; resume one there.</p>
+</div>
 
 @@ block_invalid.html.ep
-% layout 'hearth', title => 'Link not valid';
+% layout 'hearth', title => 'Link not valid', app_name => 'Account', menu_email => (current ? current->{email} : '');
+<div class="narrow">
 <h1>This link is not valid any more</h1>
-<p>It is too old, or never existed. Your aliases can still be paused on <a href="/account">your account page</a>.</p>
+<p class="lead">It is too old, or never existed. Your aliases can still be paused on <a href="/account">your account page</a>.</p>
+</div>
 
 @@ account.html.ep
-% layout 'hearth', title => 'Your account';
+% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email};
+<div class="wide">
 <h1>Your account</h1>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
 % }
-<p><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
-<small>roles: <%= $s->{roles} || 'none' %> · this session until <%= $s->{expires_at} %></small></p>
-<form method="post" action="/logout"><button type="submit">Sign out</button></form>
+<p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
+<small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
+% if (Hearth::Login::App::Controller::Main::is_admin($s) || @{ app->apps }) {
+<div class="apps">
 % if (Hearth::Login::App::Controller::Main::is_admin($s)) {
-<p><a href="/admin">Accounts (admin)</a></p>
+<a class="btn" href="/admin">Accounts (admin)</a>
 % }
-% if (@{ app->apps }) {
-<p>Apps: <% for my $a (@{ app->apps }) { %><a href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %><%= $a->{path} %>"><%= $a->{name} %></a> <% } %></p>
+% for my $a (@{ app->apps }) {
+<a class="btn btn-ghost" href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %><%= $a->{path} %>"><%= $a->{name} %></a>
+% }
+</div>
 % }
 
-<h2>Password</h2>
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Password</h2></div><div class="panel__body">
 <form method="post" action="/account/password">
-  <label for="current">Current password</label>
-  <input id="current" name="current" type="password" autocomplete="current-password" required>
-  <label for="password">New password <small>(10 characters or more)</small></label>
-  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="10">
-  <label for="password2">New password, again</label>
-  <input id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10">
-  <button type="submit">Change password</button>
+  <div class="form-row"><label class="form-label" for="current">Current password</label>
+  <input class="form-input" id="current" name="current" type="password" autocomplete="current-password" required></div>
+  <div class="form-row"><label class="form-label" for="password">New password <small>(10 characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-row"><label class="form-label" for="password2">New password, again</label>
+  <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Change password</button></div>
 </form>
+</div></section>
 
-<h2>Aliases <small>(<%= scalar @$aliases %> of <%= $max_aliases %>)</small></h2>
-<p><small>Extra addresses that reach you. Hand one out instead of your real address; pause it when it leaks (mail to a paused alias is refused). A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</small></p>
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Aliases <small>(<%= scalar @$aliases %> of <%= $max_aliases %>)</small></h2></div><div class="panel__body">
+<p>Extra addresses that reach you. Hand one out instead of your real address; pause it when it leaks (mail to a paused alias is refused). A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</p>
 % if (@$aliases) {
-<table class="aliases">
+<div class="rows">
 % for my $a (@$aliases) {
 %   my $on = $a->{enabled} // 1;
-  <tr class="<%= $on ? 'on' : 'paused' %>"><td><%= $a->{address} %></td><td><small><%= $on ? ($a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox') : 'paused' %></small></td>
-      <td><form method="post" action="/account/aliases/toggle"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small"><%= $on ? 'pause' : 'resume' %></button></form>
-          <form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="small">remove</button></form></td></tr>
+  <div class="item <%= $on ? 'on' : 'paused' %>"><div class="who"><span class="addr"><%= $a->{address} %></span><small><%= $on ? ($a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox') : 'paused' %></small></div>
+  <div class="acts"><form method="post" action="/account/aliases/toggle"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="btn btn-sm"><%= $on ? 'pause' : 'resume' %></button></form>
+  <form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="btn btn-sm btn-danger">remove</button></form></div></div>
 % }
-</table>
+</div>
 % } else {
 <p><small>No aliases yet.</small></p>
 % }
-<form method="post" action="/account/aliases" class="inline-form">
+<form method="post" action="/account/aliases" class="form-inline">
   <input type="hidden" name="random" value="1">
-  <button type="submit">Make a random alias</button> <small>(word-word-number@<%= $domains->[0] %>, to your mailbox)</small>
+  <button type="submit" class="btn">Make a random alias</button><span class="form-hint">(word-word-number@<%= $domains->[0] %>, to your mailbox)</span>
 </form>
 <form method="post" action="/account/aliases">
-  <label for="address">New alias</label>
-  <input id="address" name="address" type="text" placeholder="shop, or shop@<%= $domains->[0] %>" required>
-  <label for="forward_to">Forward to <small>(optional, an outside address)</small></label>
-  <input id="forward_to" name="forward_to" type="email" placeholder="you@elsewhere.example">
-  <button type="submit">Add alias</button>
+  <div class="form-row"><label class="form-label" for="address">New alias</label>
+  <input class="form-input" id="address" name="address" type="text" placeholder="shop, or shop@<%= $domains->[0] %>" required></div>
+  <div class="form-row"><label class="form-label" for="forward_to">Forward to <small>(optional, an outside address)</small></label>
+  <input class="form-input" id="forward_to" name="forward_to" type="email" placeholder="you@elsewhere.example"></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Add alias</button></div>
 </form>
 % if ($blocklink) {
 <h3>The block link in your mail</h3>
 % if ($blocklink->{on}) {
 <p>Mail sent to one of your aliases carries a link that pauses that alias in one step, from any mail client.</p>
-<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit">Stop adding the link to my mail</button></form>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit" class="btn">Stop adding the link to my mail</button></form>
 % } else {
 <p>Your incoming mail carries no block link. Aliases can still be paused here.</p>
-<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit">Add the link to my mail again</button></form>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit" class="btn">Add the link to my mail again</button></form>
 % }
 % }
+</div></section>
 
-<h2>Sessions <small>(<%= scalar @$sessions %>)</small></h2>
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Sessions <small>(<%= scalar @$sessions %>)</small></h2></div><div class="panel__body">
+<ul class="sessions">
 % for my $x (@$sessions) {
-<p><small><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %> · from <%= $x->{client} // '?' %> · last seen <%= $x->{last_seen_at} %> · until <%= $x->{expires_at} %></small></p>
+<li><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %> · from <%= $x->{client} // '?' %> · last seen <%= substr("$x->{last_seen_at}", 0, 16) %> · until <%= substr("$x->{expires_at}", 0, 16) %></li>
 % }
+</ul>
 % if (@$sessions > 1) {
-<form method="post" action="/account/sessions/clear"><button type="submit">Sign out everywhere else</button></form>
+<div class="form-actions"><form method="post" action="/account/sessions/clear"><button type="submit" class="btn">Sign out everywhere else</button></form></div>
 % }
+</div></section>
+</div>
 
 @@ admin.html.ep
-% layout 'hearth', title => 'Accounts';
+% layout 'hearth', title => 'Accounts', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
 <h1>Accounts</h1>
-<p><small><a href="/account">Your account</a> · signed in as <%= $s->{email} %></small></p>
+<p class="lead">Signed in as <%= $s->{email} %> · <a href="/account">Your account</a></p>
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
 % }
-<table class="aliases accounts">
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Every account <small>(<%= scalar @$accounts %>)</small></h2></div><div class="panel__body">
+<div class="rows">
 % for my $a (@$accounts) {
-  <tr class="<%= $a->{status} %>"><td><%= $a->{email} %><br><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></td>
-      <td>
+  <div class="item <%= $a->{status} %>"><div class="who"><span class="addr"><%= $a->{email} %></span><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></div>
 % if ($a->{status} ne 'deleted') {
+      <div class="acts">
 %   if ($a->{account_id} != $s->{account_id}) {
-        <form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="<%= $a->{status} eq 'active' ? 'disabled' : 'active' %>"><button type="submit" class="small"><%= $a->{status} eq 'active' ? 'disable' : 'enable' %></button></form>
+        <form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="<%= $a->{status} eq 'active' ? 'disabled' : 'active' %>"><button type="submit" class="btn btn-sm"><%= $a->{status} eq 'active' ? 'disable' : 'enable' %></button></form>
 %     my $has_admin = grep { $_ eq 'admin' } split /,/, ($a->{roles} // '');
-        <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="<%= $has_admin ? 'revoke' : 'grant' %>"><button type="submit" class="small"><%= $has_admin ? 'revoke admin' : 'make admin' %></button></form>
+        <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="<%= $has_admin ? 'revoke' : 'grant' %>"><button type="submit" class="btn btn-sm"><%= $has_admin ? 'revoke admin' : 'make admin' %></button></form>
 %   }
-        <form method="post" action="/admin/accounts/password" class="inline"><input type="hidden" name="email" value="<%= $a->{email} %>"><input name="password" type="password" placeholder="new password" minlength="10" required autocomplete="new-password"><button type="submit" class="small">set</button></form>
-        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="mail"><button type="submit" class="small">mail a reset link</button></form>
-        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="show"><button type="submit" class="small">show a reset link</button></form>
+        <form method="post" action="/admin/accounts/password" class="pw"><input type="hidden" name="email" value="<%= $a->{email} %>"><input class="form-input" name="password" type="password" placeholder="new password" minlength="10" required autocomplete="new-password" aria-label="New password for <%= $a->{email} %>"><button type="submit" class="btn btn-sm">set</button></form>
+        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="mail"><button type="submit" class="btn btn-sm">mail a reset link</button></form>
+        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="show"><button type="submit" class="btn btn-sm">show a reset link</button></form>
+      </div>
 % }
-      </td></tr>
+  </div>
 % }
-</table>
+</div>
+</div></section>
 
-<h2>Add an account</h2>
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Add an account</h2></div><div class="panel__body">
 <form method="post" action="/admin/accounts">
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" required>
-  <label for="name">Name <small>(optional)</small></label>
-  <input id="name" name="name" type="text">
-  <label for="password">Password <small>(10 characters or more; they can change it on their account page)</small></label>
-  <input id="password" name="password" type="password" minlength="10" required autocomplete="new-password">
-  <label><input type="checkbox" name="admin" value="1" class="check"> admin role</label>
-  <button type="submit">Add account</button>
+  <div class="form-row"><label class="form-label" for="email">Email</label>
+  <input class="form-input" id="email" name="email" type="email" required></div>
+  <div class="form-row"><label class="form-label" for="name">Name <small>(optional)</small></label>
+  <input class="form-input" id="name" name="name" type="text"></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more; they can change it on their account page)</small></label>
+  <input class="form-input" id="password" name="password" type="password" minlength="10" required autocomplete="new-password"></div>
+  <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
 </form>
-<h2>Invite someone</h2>
-<p><small>An account without a password; they set one through a link that works once, for <%= app->invite_days %> days.</small></p>
+</div></section>
+
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Invite someone</h2></div><div class="panel__body">
+<p>An account without a password; they set one through a link that works once, for <%= app->invite_days %> days.</p>
 <form method="post" action="/admin/accounts/invite">
-  <label for="iemail">Email</label>
-  <input id="iemail" name="email" type="email" required>
-  <label for="iname">Name <small>(optional)</small></label>
-  <input id="iname" name="name" type="text">
-  <label><input type="checkbox" name="admin" value="1" class="check"> admin role</label>
-  <label><input type="radio" name="how" value="mail" class="check" checked> mail the invitation to them</label>
-  <label><input type="radio" name="how" value="show" class="check"> show me the link to hand over</label>
-  <button type="submit">Invite</button>
+  <div class="form-row"><label class="form-label" for="iemail">Email</label>
+  <input class="form-input" id="iemail" name="email" type="email" required></div>
+  <div class="form-row"><label class="form-label" for="iname">Name <small>(optional)</small></label>
+  <input class="form-input" id="iname" name="name" type="text"></div>
+  <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label><br>
+  <label class="check"><input type="radio" name="how" value="mail" checked> mail the invitation to them</label>
+  <label class="check"><input type="radio" name="how" value="show"> show me the link to hand over</label>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Invite</button></div>
 </form>
-<p><small>Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</small></p>
+</div></section>
+<p class="form-hint">Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</p>
+</div>

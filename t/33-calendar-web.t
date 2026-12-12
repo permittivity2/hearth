@@ -105,7 +105,7 @@ $dav->{down} = 0;
 $t->get_ok('/app/')->status_is(302)->header_like(Location => qr{^http://login\.home\.test/login\?next=http%3A%2F%2Fcalendar\.home\.test%2Fapp%2F$}, 'no X-Hearth-Email: off to the login (nginx normally does this first)');
 $t->get_ok('/app/' => { 'X-Hearth-Email' => 'not an address' })->status_is(302, 'a header that is not an address is nobody');
 my $ann = fresh(as => 'Ann@home.test');
-$ann->get_ok('/app/')->status_is(200)->text_like('title' => qr/^Calendar - Calendar$/)->text_is('h2' => 'No calendar yet')->element_exists('form[action="/app/calendars/new"] input[name=name][value=Calendar]', 'an account without a calendar is offered one');
+$ann->get_ok('/app/')->status_is(200)->text_like('title' => qr/^Calendar .{1,2} home\.test$/)->text_is('h2' => 'No calendar yet')->element_exists('form[action="/app/calendars/new"] input[name=name][value=Calendar]', 'an account without a calendar is offered one');
 is $dav->{calls}[-1][1], 'ann@home.test', 'asked as the account, lowercased (Radicale\'s folder is named that way)';
 $ann->post_ok('/app/calendars/new' => form => { name => 'Home' })->status_is(403, 'a POST needs our Origin');
 $ann->post_ok('/app/calendars/new' => \%origin => form => { name => '' })->status_is(400);
@@ -134,7 +134,7 @@ $dav->add('ann@home.test', 'work', 'todo.ics', ics('BEGIN:VTODO', 'UID:todo', 'S
 $dav->add('ann@home.test', 'work', 'nodate.ics', ev('UID:nodate', 'SUMMARY:No start'));
 
 my $before = @{ $dav->{calls} };
-$ann->get_ok('/app/?m=2026-01')->status_is(200)->text_like('title' => qr/^January 2026 - Calendar$/)->text_is('nav.when h2' => 'January 2026')->header_is('Cache-Control' => 'no-store')
+$ann->get_ok('/app/?m=2026-01')->status_is(200)->text_like('title' => qr/^January 2026 .{1,2} home\.test$/)->text_is('nav.when h2' => 'January 2026')->header_is('Cache-Control' => 'no-store')
     ->element_exists('nav.when a[href="/app/?m=2025-12"]', 'previous month')->element_exists('nav.when a[href="/app/?m=2026-02"]', 'next month')->element_exists('nav.when a[href="/app/"]', 'today')
     ->element_count_is('.grid .hd', 7)->element_count_is('.cell', 35, 'five weeks: Mon 29 Dec to Sun 1 Feb')->text_is('.grid .hd:nth-child(1)' => 'Mon')->text_is('.grid .hd:nth-child(7)' => 'Sun')
     ->element_exists('.cell.other .n a[href^="/app/day/2025-12-29"]', 'the leading days of December, greyed')->element_exists('.cell:not(.other) .n a[href^="/app/day/2026-01-01"]');
@@ -155,7 +155,7 @@ is_deeply [ cell($ann, '2026-01-10') ], ['23:00Late show'], 'an event ending at 
 $ann->element_exists('a.ev[style="--c:#FF0000"][href^="/app/e/family/dentist.ics"]', 'the colour a client set, the link to the event')->element_exists('a.ev[style="--c:#2E8B57"][href^="/app/e/work/standup.ics"]', 'the palette for a calendar without one')
     ->element_exists('aside.cals input[name=show][value=family][checked]')->element_exists('aside.cals input[name=show][value=work][checked]')->element_exists('aside.cals .dot[style="--c:#FF0000"]')
     ->element_exists('a.ev.allday[href^="/app/e/family/bday.ics"]', 'whole-day events are solid')->element_exists('a.ev[title="Dentist - Main St, 3 (Family)"]', 'the location in the hover text, unescaped')
-    ->content_unlike(qr/Not an event|No start/, 'a to-do and an event without a start are left out')->element_exists('footer a[href="http://login.home.test/account"]')->content_like(qr/times in Europe\/Berlin/);
+    ->content_unlike(qr/Not an event|No start/, 'a to-do and an event without a start are left out')->element_exists('.menu a[href="http://login.home.test/account"]', 'the account menu')->content_like(qr/times in Europe\/Berlin/);
 # hide a calendar
 $before = @{ $dav->{calls} };
 $ann->get_ok('/app/?m=2026-01&f=1&show=family')->status_is(200)->element_exists_not('a.ev[href^="/app/e/work/"]', 'work hidden')->element_exists('a.ev[href^="/app/e/family/"]')
@@ -226,10 +226,10 @@ like $dav->{calls}[-1][3], qr/\r\nDTSTART:20260122T120000Z\r\nDTEND:20260122T130
 delete $dav->{acct}{'ann@home.test'}{work}{items}{$_} for grep { $dav->{acct}{'ann@home.test'}{work}{items}{$_}{ics} =~ /SUMMARY:(Z|Offsite)\r/ } keys %{ $dav->{acct}{'ann@home.test'}{work}{items} };
 
 # ---- edit: the form from the stored event, the PUT with If-Match, the stale one refused
-$ann->get_ok('/app/e/family/dentist.ics?back=/app/day/2026-01-20')->status_is(200)->text_like('title' => qr/^Dentist - Calendar/)->element_exists('form#event[action="/app/e/family/dentist.ics"]')
+$ann->get_ok('/app/e/family/dentist.ics?back=/app/day/2026-01-20')->status_is(200)->text_like('title' => qr/^Dentist .{1,2} home\.test/)->element_exists('form#event[action="/app/e/family/dentist.ics"]')
     ->element_exists(qq{input[name=etag][value='$dentist_etag']})->element_exists('input[name=title][value=Dentist]')->element_exists('input[name=start_date][value=2026-01-20]')->element_exists('input[name=start_time][value="16:00"]', 'UTC 15:00 shown as Berlin 16:00')
     ->element_exists('input[name=end_date][value=2026-01-20]')->element_exists('input[name=end_time][value="17:00"]')->element_exists('input[name=location][value="Main St, 3"]')->text_is('textarea[name=notes]' => "bring the card\nand smile")
-    ->element_exists('input[name=back][value="/app/day/2026-01-20"]')->element_exists_not('select[name=cal]')->content_like(qr/Family/)->element_exists('form[action="/app/e/family/dentist.ics/delete"] button.danger')->content_unlike(qr/This event repeats/);
+    ->element_exists('input[name=back][value="/app/day/2026-01-20"]')->element_exists_not('select[name=cal]')->content_like(qr/Family/)->element_exists('form[action="/app/e/family/dentist.ics/delete"] button.btn-danger')->content_unlike(qr/This event repeats/);
 $ann->get_ok('/app/e/family/nope.ics')->status_is(404)->content_like(qr/No such event/);
 $ann->get_ok('/app/e/nocal/x.ics')->status_is(404)->content_like(qr/No such calendar/);
 $ann->get_ok('/app/e/work/todo.ics')->status_is(404)->content_like(qr/not an event/);
@@ -263,7 +263,7 @@ $ann->get_ok('/app/e/family/call.ics')->status_is(200)->element_exists('input[na
 # a recurring event: the notice, the rule kept or replaced
 my $standup_etag = $dav->{acct}{'ann@home.test'}{work}{items}{'standup.ics'}{etag};
 $ann->get_ok('/app/e/work/standup.ics')->status_is(200)->content_like(qr/This event repeats\. A change here changes the whole series/)->element_exists('select[name=repeat] option[value=keep][selected]')->content_like(qr/as it does now \(FREQ=WEEKLY;BYDAY=MO,WE;COUNT=6\)/)
-    ->text_like('form .danger' => qr/Delete the series/);
+    ->text_like('form .btn-danger' => qr/Delete the series/);
 $ann->post_ok('/app/e/work/standup.ics' => \%origin => form => { title => 'Standup', start_date => '2026-01-05', start_time => '09:30', end_date => '2026-01-05', end_time => '09:45', repeat => 'keep', etag => $standup_etag })->status_is(302);
 like $dav->{calls}[-1][3], qr/\r\nDTSTART;TZID=Europe\/Berlin:20260105T093000\r\nDTEND;TZID=Europe\/Berlin:20260105T094500\r\nSUMMARY:Standup\r\nUID:standup\r\n.*RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=6\r\n/s, 'the rule kept as it was';
 $ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ cell($ann, '2026-01-07') ], ['09:30Standup↻'], 'the whole series moved';

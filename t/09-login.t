@@ -167,7 +167,7 @@ ok !$store->{aliases}{'fwd@home.test'}, 'alias removed';
 # pause and resume; a random alias
 $t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
 is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'paused'; is $store->{audit}[-1], 'alias.disabled:shop@home.test', 'audited';
-$t->get_ok('/account')->content_like(qr/shop\@home\.test paused: mail to it is refused/)->content_like(qr/<tr class="paused"><td>shop\@home\.test<\/td><td><small>paused<\/small>/)->content_like(qr/>resume</);
+$t->get_ok('/account')->content_like(qr/shop\@home\.test paused: mail to it is refused/)->content_like(qr/<div class="item paused"><div class="who"><span class="addr">shop\@home\.test<\/span><small>paused<\/small>/)->content_like(qr/>resume</);
 $t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
 is $store->{aliases}{'shop@home.test'}{enabled}, 1, 'resumed'; $t->get_ok('/account')->content_like(qr/shop\@home\.test resumed/);
 $t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/) if $store->{aliases}{'other@home.test'};
@@ -213,7 +213,7 @@ $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Fa
 $t5->post_ok('/account/aliases' => \%origin => form => { address => 'x' })->status_is(302);
 
 # ---- the admin page: ann has the admin role
-$t->get_ok('/account')->content_like(qr/<a href="\/admin">Accounts \(admin\)<\/a>/, 'the account page links to it for admins');
+$t->get_ok('/account')->text_is('a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins');
 $t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Accounts/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]');
 $t5->get_ok('/admin')->status_is(302)->header_is(Location => '/login?next=%2Fadmin');
 # add an account
