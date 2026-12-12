@@ -1,9 +1,10 @@
 # The drive: the page (Hearth::Drive::App under Test::Mojo, a temp root, a fake
 # identity store, the drive schema in memory) -- browse, upload, download, folders,
-# the trash, sharing by link (public, confined), the usage total and the quota at
-# both doors -- and its CLI module (the site with the WebDAV and /s/ locations,
-# prepare: user + root + nginx snippet + drop-in, reconcile: reload + folders,
-# accounts, quota, recount, shares, unshare, purge, deprovision hooks, forget).
+# the trash, sharing by link (public, confined) and with a person (Shared with me,
+# the grantee only, confined), the usage total and the quota at both doors -- and
+# its CLI module (the site with the WebDAV and /s/ locations, prepare: user + root
+# + nginx snippet + drop-in, reconcile: reload + folders, accounts, quota, recount,
+# shares, unshare, grants, ungrant, purge, deprovision hooks, forget).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -31,10 +32,12 @@ my $ids;
     sub new { bless { accounts => { 1 => { account_id => 1, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'user' },
                                     2 => { account_id => 2, email => 'bob@home.test', display_name => 'Bob', status => 'active', roles => '' },
                                     3 => { account_id => 3, email => 'old@home.test', display_name => 'Old', status => 'deleted', roles => '' } },
+                      aliases => { 'shop@home.test' => { account_id => 2, enabled => 1 }, 'paused@home.test' => { account_id => 2, enabled => 0 }, 'gone@home.test' => { account_id => 3, enabled => 1 } },
                       sessions => { ('a' x 48) => 1, ('b' x 48) => 2 }, touched => {} }, shift }
     sub session ($self, $id) { my $acct = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{$acct}; return { session_id => $id, %$a, expires_at => '2027-01-01 00:00:00+00' } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
+    sub find_alias ($self, $address) { my $l = $self->{aliases}{ lc $address } or return undef; return { %$l, address => lc $address, email => $self->{accounts}{ $l->{account_id} }{email} } }
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 2 }
 
@@ -42,7 +45,7 @@ my $ids;
     # (fresh_usage, count_folder) kept, so what the daemon does with the rows is what is tested
     package FakeStore;
     our @ISA = ('Hearth::Drive::Store');
-    sub new { bless { q => {}, u => {}, s => {}, ok => 1, counts => 0 }, shift }
+    sub new { bless { q => {}, u => {}, s => {}, g => {}, ok => 1, counts => 0 }, shift }
     sub dbh { undef }
     sub table_ok ($self) { return $self->{ok} }
     sub quota_for ($self, $id) { return $self->{q}{$id} }
@@ -63,6 +66,14 @@ my $ids;
     sub all_shares ($self, $id = undef) { return [ map { { %$_, expired => _expired($_), email => $ids->{accounts}{ $_->{account_id} }{email} } } sort { $a->{account_id} <=> $b->{account_id} || $b->{seq} <=> $a->{seq} } grep { !defined $id || $_->{account_id} == $id } values %{ $self->{s} } ] }
     sub revoke_share ($self, $t, $id = undef) { my $s = $self->{s}{$t} or return 0; return 0 if defined $id && $s->{account_id} != $id; delete $self->{s}{$t}; 1 }
     sub drop_expired_shares ($self) { my @e = grep { _expired($_) } values %{ $self->{s} }; delete $self->{s}{ $_->{token} } for @e; return scalar @e }
+    # grants: one row per (owner, path, address); the owner must be active for the other side to see anything
+    sub create_grant ($self, $id, $rel, $kind, $grantee, $address) { return undef if grep { $_->{account_id} == $id && $_->{rel} eq $rel && $_->{address} eq $address } values %{ $self->{g} }; my $gid = ++$self->{gseq}; $self->{g}{$gid} = { grant_id => $gid, account_id => $id, rel => $rel, kind => $kind, grantee_id => $grantee, address => $address, created_at => '2026-12-10 09:00:00+00' }; return $gid }
+    sub _newest { return sort { $b->{grant_id} <=> $a->{grant_id} } @_ }
+    sub grants_of ($self, $id) { return [ map { { %$_ } } _newest(grep { $_->{account_id} == $id } values %{ $self->{g} }) ] }
+    sub grants_for ($self, $grantee) { return [ map { { %$_, owner => $ids->{accounts}{ $_->{account_id} }{email} } } _newest(grep { $_->{grantee_id} == $grantee && ($ids->{accounts}{ $_->{account_id} }{status} // '') eq 'active' } values %{ $self->{g} }) ] }
+    sub grant ($self, $gid) { my $g = $self->{g}{$gid} or return undef; return undef unless ($ids->{accounts}{ $g->{account_id} }{status} // '') eq 'active'; return { %$g, owner => $ids->{accounts}{ $g->{account_id} }{email} } }
+    sub revoke_grant ($self, $gid, $id = undef) { my $g = $self->{g}{$gid} or return 0; return 0 if defined $id && $g->{account_id} != $id; delete $self->{g}{$gid}; 1 }
+    sub all_grants ($self, $id = undef) { return [ map { { %$_, email => $ids->{accounts}{ $_->{account_id} }{email}, grantee => $ids->{accounts}{ $_->{grantee_id} }{email} } } sort { $a->{account_id} <=> $b->{account_id} || $b->{grant_id} <=> $a->{grant_id} } grep { !defined $id || $_->{account_id} == $id } values %{ $self->{g} } ] }
 }
 my $store = FakeStore->new;
 my %login_answer;   # what the fake login service says to /dav-auth: by the Authorization header
@@ -233,7 +244,7 @@ $bob->get_ok('/')->status_is(200)->content_like(qr/This folder is empty/); ok -d
 $bob->get_ok('/d/notes.txt')->status_is(404, "bob cannot see ann's file");
 
 # ---- sharing by link: a public URL for a file or a folder; the visitor needs no account
-$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Shared links [^ ]{1,2} home\.test$/)->content_like(qr/No links yet/);
+$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Sharing [^ ]{1,2} home\.test$/)->content_like(qr/No links yet/)->content_like(qr/Nothing is shared with anyone yet/);
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Pub' })->status_is(302); $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Pub', name => 'Sub' })->status_is(302);
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Pub', file => { content => "public\n", filename => 'readme.txt' } })->status_is(302);
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Pub/Sub', file => { content => "deep\n", filename => 'deep.txt' } })->status_is(302);
@@ -243,12 +254,13 @@ my ($fs) = grep { $_->{rel} eq 'notes.txt' } values %{ $store->{s} }; my $ft = $
 like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file'; ok $fs->{expires_at} > time + 6 * 86400, 'seven days';
 $ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="name file" href="/d/notes\.txt"><svg class="icon icon--text".*?</svg>notes\.txt</a>})
     ->content_like(qr{<input class="form-input url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
-$ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><details class="pop share" data-rel="notes\.txt" data-back=""><summary class="share__sum is-shared">public link \(until \d{4}-\d\d-\d\d \d\d:\d\d\)</summary>}, 'the row says so (the Shared column)')
+$ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><details class="pop share" data-rel="notes\.txt" data-back=""><summary class="share__sum is-shared" title="1 link">1 link</summary>}, 'the row says so (the Shared column)')
     ->content_like(qr{<div class="share__link"><input class="form-input" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E" aria-label="Link address" onfocus="this.select\(\)"><button type="button" class="btn btn-sm copy" data-copy="http://drive\.home\.test/s/\Q$ft\E">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="\Q$ft\E"><input type="hidden" name="path" value="notes\.txt"><input type="hidden" name="back" value=""><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>}, 'the link, to copy or revoke, in the row')
-    ->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum">no</summary>})->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link for every row');
+    ->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum" title="no">no</summary>})->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link for every row')
+    ->content_like(qr{<form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><input class="form-input" type="email" name="email"}, 'and a box to share with a person');
 $ann->post_ok('/share' => \%origin => form => { path => 'Pub', expires => 0 })->status_is(302);
 my ($ds) = grep { $_->{rel} eq 'Pub' } values %{ $store->{s} }; my $dt = $ds->{token}; is $ds->{kind}, 'folder'; ok !defined $ds->{expires_at}, 'never expires';
-$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum is-shared">public link \(no expiry\)</summary>});
+$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum is-shared" title="1 link">1 link</summary>});
 $ann->post_ok('/share' => \%origin => form => { path => 'nope', expires => 7 })->status_is(404); $ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 3 })->status_is(400);
 $ann->post_ok('/share' => \%origin => form => { path => '.Trash', expires => 7 })->status_is(400); $ann->post_ok('/share' => \%origin => form => { path => 'Pub/leak', expires => 7 })->status_is(404, 'a symlink is not shared');
 $ann->post_ok('/share' => form => { path => 'notes.txt', expires => 7 })->status_is(403, 'needs our Origin');
@@ -284,6 +296,78 @@ $ann->post_ok('/delete' => \%origin => form => { path => 'Pub/readme.txt' })->st
 $ann->post_ok('/trash/restore' => \%origin => form => { name => 'readme.txt' })->status_is(302); $pub->get_ok("/s/$rs->{token}")->status_is(200, 'restored: served again');
 unlink "$d/root/1/Pub/leak", "$d/root/1/Pub/esc";
 
+# ---- sharing with a person: an address names an account (its own, or an alias of it); the other sees it under
+# Shared with me and nowhere else; the owner's row and panel say who; everything confined like a link's
+$bob->get_ok('/shared')->status_is(200)->text_like('title' => qr/^Shared with me [^ ]{1,2} home\.test$/)->content_like(qr/Nothing is shared with you yet/)->content_unlike(qr{Shared with me <span class="count"}, 'no count when nothing is shared')
+    ->content_like(qr{<a class="sidenav__item is-active" href="/shared">Shared with me</a>}, 'the sidenav item, marked');
+$ann->post_ok('/grant' => \%origin => form => { path => 'Pub', email => ' Bob@Home.test ' })->status_is(302)->header_is(Location => '/shares');
+my ($pg) = grep { $_->{rel} eq 'Pub' } values %{ $store->{g} }; ok $pg, 'the grant is there' or diag explain $store->{g}; is $pg->{grantee_id}, 2, 'to bob'; is $pg->{address}, 'bob@home.test', 'the address as named, trimmed and lower-cased'; is $pg->{kind}, 'folder'; is $pg->{account_id}, 1;
+$ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Sharing [^ ]{1,2} home\.test$/)->content_like(qr{<div class="banner banner--ok" role="status">Pub is now shared with bob\@home\.test\.</div>})->content_like(qr{<h2>People</h2>})
+    ->content_like(qr{<td class="w">bob\@home\.test</td>\s*<td class="t col-kind">Folder</td>})->content_like(qr{<form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="\Q$pg->{grant_id}\E"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form>}, 'the Sharing page lists the person, with Remove');
+$ann->get_ok('/')->status_is(200); my $pdom = $ann->tx->res->dom;
+is $pdom->at('details.share[data-rel="Pub"] summary')->text, 'bob@home.test, 1 link', 'the Shared column: the people, then the links as a count';
+is $pdom->at('details.share[data-rel="Pub"] .share__person .who')->text, 'bob@home.test'; like $pdom->at('details.share[data-rel="Pub"] .share__person .since')->text, qr/^since 2026-12-10 09:00$/;
+ok $pdom->at('details.share[data-rel="Pub"] .share__person form[action="/grants/revoke"] input[name="grant_id"][value="' . $pg->{grant_id} . '"]'), 'a Remove in the panel'; ok $pdom->at('details.share[data-rel="Pub"] form.share__grant input[name="email"][type="email"]'), 'and a box for the next person';
+is $pdom->at('details.share[data-rel="notes.txt"] summary')->text, 'no', 'the rest unchanged';
+# the file manager's JSON: the people with the links; an address that is nobody's gets one answer and nothing else
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'bob@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'Pub was shared with bob@home.test already.')->json_is('/summary' => 'bob@home.test, 1 link')->json_is('/people/0/address' => 'bob@home.test')->json_is('/people/0/grant_id' => $pg->{grant_id})->json_is('/people/0/since' => '2026-12-10 09:00')->json_hasnt('/people/1')->json_is('/links/0/token' => $dt);
+is scalar(keys %{ $store->{g} }), 1, 'once per address';
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'nobody@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.')->json_is('/summary' => 'bob@home.test, 1 link');
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'paused@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.', 'a paused alias: the same answer');
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'gone@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.', 'an alias of a deleted account: the same answer');
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'not an address' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.');
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'ann@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'That is your own address.');
+is scalar(keys %{ $store->{g} }), 1, 'none of those made a grant';
+$ann->post_ok('/grant' => \%origin => form => { path => 'Pub', email => 'nobody@home.test', back => '' })->status_is(302)->header_is(Location => '/'); $ann->get_ok('/')->content_like(qr{<div class="banner banner--error" role="alert">No account with that address\.</div>}, 'without scripts: an error banner back in the folder');
+$ann->post_ok('/grant' => \%origin => form => { path => 'nope', email => 'bob@home.test' })->status_is(404); $ann->post_ok('/grant' => \%origin => form => { path => '.Trash', email => 'bob@home.test' })->status_is(400); $ann->post_ok('/grant' => \%origin => form => { path => '', email => 'bob@home.test' })->status_is(400);
+$ann->post_ok('/grant' => form => { path => 'Pub', email => 'bob@home.test' })->status_is(403, 'needs our Origin');
+# an alias names its account: the grant goes to bob, the owner's page shows the alias (never whose it is), bob sees one more row
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'notes.txt', email => 'Shop@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/notice' => 'notes.txt is now shared with shop@home.test.')->json_is('/summary' => 'shop@home.test')->json_is('/people/0/address' => 'shop@home.test')->json_is('/links' => []);
+my ($ng) = grep { $_->{rel} eq 'notes.txt' } values %{ $store->{g} }; is $ng->{grantee_id}, 2, 'the alias found bob'; is $ng->{address}, 'shop@home.test';
+$ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'shop@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/summary' => 'bob@home.test, shop@home.test, 1 link', 'the same account under another address is another entry: the owner is not told it is the same person');
+my ($sg) = grep { $_->{rel} eq 'Pub' && $_->{address} eq 'shop@home.test' } values %{ $store->{g} };
+# bob's side: Shared with me lists them (newest first), the folder opens read-only, files download; nothing of the account around it is his
+$bob->get_ok('/')->status_is(200)->content_like(qr{href="/shared">Shared with me <span class="count" title="3 items shared with you">3</span></a>}, 'the count in the sidenav');
+$bob->get_ok('/shared')->status_is(200)->content_unlike(qr/Nothing is shared with you yet/);
+$pdom = $bob->tx->res->dom;
+is_deeply [ map { $_->text } $pdom->find('table.shared-list tbody td.n .name')->each ], [ 'Pub', 'notes.txt', 'Pub' ], 'what was shared with him, newest first';
+is $pdom->at('table.shared-list tbody tr:nth-child(1) td.n a.name')->attr('href'), "/shared/$sg->{grant_id}", 'a grant opens by its id'; is $pdom->at('table.shared-list tbody tr:nth-child(2) td.n a.name')->attr('href'), "/shared/$ng->{grant_id}";
+is_deeply [ map { $_->text } $pdom->find('table.shared-list tbody td.f')->each ], [ ('ann@home.test') x 3 ], 'shared by'; is_deeply [ map { $_->text } $pdom->find('table.shared-list tbody td.t')->each ], [ 'Folder', 'Text', 'Folder' ];
+is_deeply [ map { $_->text } $pdom->find('table.shared-list thead th')->each ], [ 'Name', 'Shared by', 'Kind', 'Since' ];
+$bob->get_ok("/shared/$pg->{grant_id}")->status_is(200)->text_like('title' => qr/^Pub [^ ]{1,2} home\.test$/)->content_like(qr{<h1>Pub</h1>\s*<p class="shared-by">Shared with you by ann\@home\.test on 2026-12-10 09:00 \x{b7} read-only</p>})
+    ->content_like(qr{<a class="sidenav__item is-active" href="/shared">Shared with me}, 'his own page around it (the tree is his)')->content_like(qr{<span class="who">bob\@home\.test</span>})
+    ->content_like(qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/shared">Shared with me</a><span class="breadcrumb__sep">/</span><a href="/shared/\Q$pg->{grant_id}\E" aria-current="page">Pub</a></nav>})
+    ->content_like(qr{<a class="name dir" href="/shared/\Q$pg->{grant_id}\E/Sub">})->content_like(qr{<a class="name file" href="/shared/\Q$pg->{grant_id}\E/readme\.txt">.*?readme\.txt</a></td><td class="s num">7 B</td>}s)
+    ->content_unlike(qr{action="/upload"|action="/mkdir"|action="/rename"|action="/delete"|action="/share"|action="/grant"|class="pop share"|class="pop pop--right rowmenu"}, 'read-only: no actions on what is not his')->content_like(qr{Only ann\@home\.test can change what is here\.});
+$bob->get_ok("/shared/$pg->{grant_id}/")->status_is(200); $bob->get_ok("/shared/$pg->{grant_id}/Sub")->status_is(200)->content_like(qr{<a href="/shared/\Q$pg->{grant_id}\E">Pub</a><span class="breadcrumb__sep">/</span><a href="/shared/\Q$pg->{grant_id}\E/Sub" aria-current="page">Sub</a>}, 'crumbs inside the share only')->content_like(qr{href="/shared/\Q$pg->{grant_id}\E/Sub/deep\.txt"});
+$bob->get_ok("/shared/$pg->{grant_id}/readme.txt")->status_is(200)->content_is("public\n")->header_like('Content-Disposition' => qr/^attachment; filename="readme\.txt"/, 'a file inside downloads'); $bob->get_ok("/shared/$pg->{grant_id}/Sub/deep.txt")->status_is(200)->content_is("deep\n");
+$bob->get_ok("/shared/$ng->{grant_id}")->status_is(200)->content_is("hello\n")->header_like('Content-Disposition' => qr/^attachment; filename="notes\.txt"/, 'a shared file is the download'); $bob->get_ok("/shared/$ng->{grant_id}/anything")->status_is(404, 'a file has nothing under it');
+is $store->{s}{$dt}{downloads}, 2, 'a grant\'s downloads are not a link\'s';
+# confined to the shared folder: no climbing out, no symlink out, not the trash
+symlink "$d/root/1/q1.txt", "$d/root/1/Pub/leak"; symlink "$d/root", "$d/root/1/Pub/esc"; spew_atomic("$d/root/1/q1.txt", 'secret');
+$bob->get_ok("/shared/$pg->{grant_id}/../notes.txt")->status_is(404, 'no climbing out of the share'); $bob->get_ok("/shared/$pg->{grant_id}/..%2Fnotes.txt")->status_is(404); $bob->get_ok("/shared/$pg->{grant_id}/Sub/../../q1.txt")->status_is(404);
+$bob->get_ok("/shared/$pg->{grant_id}/leak")->status_is(404, 'a symlink to a file outside the share'); $bob->get_ok("/shared/$pg->{grant_id}/esc")->status_is(404, 'a symlink out of the folder'); $bob->get_ok("/shared/$pg->{grant_id}/esc/2")->status_is(404); $bob->get_ok("/shared/$pg->{grant_id}/nope")->status_is(404);
+$bob->get_ok("/shared/$pg->{grant_id}")->content_unlike(qr/leak|esc/, 'symlinks are not listed'); unlink "$d/root/1/Pub/leak", "$d/root/1/Pub/esc", "$d/root/1/q1.txt";
+# only the grantee: the owner, a stranger to the grant and a stranger to the suite all get 404
+$ann->get_ok("/shared/$pg->{grant_id}")->status_is(404)->content_like(qr{<div class="empty__title">This is not shared with you\.</div>})->content_like(qr{<a class="sidenav__item is-active" href="/shared">}, 'the owner opening her own grant: not hers to see this way');
+$ann->get_ok("/shared/$pg->{grant_id}/readme.txt")->status_is(404); $bob->get_ok('/shared/999999')->status_is(404, 'no such grant'); $bob->get_ok('/shared/abc')->status_is(404);
+fresh()->get_ok("/shared/$pg->{grant_id}")->status_is(302, 'a stranger is sent to sign in'); fresh()->get_ok('/shared')->status_is(302);
+$ids->{accounts}{1}{status} = 'disabled'; $bob->get_ok("/shared/$pg->{grant_id}")->status_is(404, "the owner's account is not active: nothing is shared"); $bob->get_ok('/shared')->content_like(qr/Nothing is shared with you yet/); $ids->{accounts}{1}{status} = 'active';
+# renamed or trashed by the owner: the grant points at the old name and finds nothing, like a link; restored, it works again
+$ann->post_ok('/rename' => \%origin => form => { path => 'notes.txt', name => 'notes2.txt' })->status_is(302); $bob->get_ok("/shared/$ng->{grant_id}")->status_is(404, 'renamed: not there any more');
+$bob->get_ok('/shared')->status_is(200)->content_like(qr{<td class="n gone"><span class="name file">.*?notes\.txt</span><div class="path">not there any more: ann\@home\.test moved or removed it</div>}s, 'and the list says so instead of a dead link');
+$ann->post_ok('/rename' => \%origin => form => { path => 'notes2.txt', name => 'notes.txt' })->status_is(302); $bob->get_ok("/shared/$ng->{grant_id}")->status_is(200, 'back under its name: served again');
+$ann->post_ok('/delete' => \%origin => form => { path => 'Pub' })->status_is(302); $bob->get_ok("/shared/$pg->{grant_id}")->status_is(404, 'in the trash: not served'); $bob->get_ok("/shared/$pg->{grant_id}/readme.txt")->status_is(404);
+$ann->post_ok('/trash/restore' => \%origin => form => { name => 'Pub' })->status_is(302); $bob->get_ok("/shared/$pg->{grant_id}/readme.txt")->status_is(200, 'restored: served again');
+# taking it back: the owner's own only; JSON for the row, a redirect for a plain form
+$bob->post_ok('/grants/revoke' => \%origin => form => { grant_id => $pg->{grant_id} })->status_is(302); ok $store->{g}{ $pg->{grant_id} }, "bob cannot take back what ann shared with him"; $bob->get_ok('/shares')->content_like(qr{banner--error" role="alert">That was not yours or was gone already\.});
+$ann->post_ok('/grants/revoke' => { %origin, Accept => 'application/json' } => form => { grant_id => $sg->{grant_id}, path => 'Pub' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/notice' => 'shop@home.test no longer sees Pub.')->json_is('/summary' => 'bob@home.test, 1 link')->json_is('/people/0/address' => 'bob@home.test')->json_hasnt('/people/1');
+ok !$store->{g}{ $sg->{grant_id} }, 'gone'; $bob->get_ok("/shared/$sg->{grant_id}")->status_is(404, 'and dead at once'); $bob->get_ok("/shared/$pg->{grant_id}")->status_is(200, 'the other grant on the same folder stands');
+$ann->post_ok('/grants/revoke' => \%origin => form => { grant_id => $pg->{grant_id}, back => '' })->status_is(302)->header_is(Location => '/', 'without scripts: back to the folder'); ok !$store->{g}{ $pg->{grant_id} }; $ann->get_ok('/')->content_like(qr{banner--ok" role="status">bob\@home\.test no longer sees Pub\.});
+$ann->post_ok('/grants/revoke' => \%origin => form => { grant_id => $pg->{grant_id} })->status_is(302)->header_is(Location => '/shares'); $ann->get_ok('/shares')->content_like(qr/not yours or was gone already/); $ann->post_ok('/grants/revoke' => \%origin => form => { grant_id => 'x' })->status_is(400);
+$bob->get_ok('/')->content_like(qr{href="/shared">Shared with me <span class="count" title="1 item shared with you">1</span></a>}, 'one left (notes.txt by the alias)');
+{ local $store->{ok} = 0; my $t0 = fresh(as => 'a' x 48); $t0->post_ok('/grant' => \%origin => form => { path => 'Pub', email => 'bob@home.test' })->status_is(503, 'before the migration: sharing says so'); $t0->get_ok('/shared')->status_is(200)->content_like(qr/Nothing is shared with you yet/) }
+
 # ---- the CLI-side module
 $ENV{HEARTH_NGINX_CONFD} = "$d/nginx-drive.conf"; $ENV{HEARTH_SYSTEMD_DIR} = "$d/systemd"; make_path("$d/systemd");
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600); $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
@@ -299,7 +383,7 @@ sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config =
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare purge import)], 'the verbs';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare grants ungrant purge import)], 'the verbs';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
@@ -374,6 +458,17 @@ $cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'shares', 'ann@home.test'); li
 ($rc, $out, $x) = run_verb($m, 'unshare', $tok); is $out, "took back the link $tok\n"; ok !$store->{s}{$tok}, 'gone';
 ($rc, $out, $x) = run_verb($m, 'unshare', $tok); like $x, qr/no such link/; ($rc, $out, $x) = run_verb($m, 'unshare', 'short'); like $x, qr/^usage: hearth drive unshare <token>/;
 ($rc, $out) = run_verb($m, 'shares', 'bob@home.test'); is $out, "bob\@home.test has no public links\n";
+# grants and ungrant: what is shared with whom (the address as named; the JSON has the account behind it too)
+my $bg = $store->create_grant(2, 'x.txt', 'file', 1, 'ann@home.test');
+($rc, $out, $x) = run_verb($m, 'grants'); is $rc, 0, 'grants ok' or diag $x;
+like $out, qr/^ACCOUNT\s+PATH\s+KIND\s+WITH\s+SINCE\s+ID\nann\@home\.test\s+notes\.txt\s+file\s+shop\@home\.test\s+2026-12-10 09:00\s+\Q$ng->{grant_id}\E\nbob\@home\.test\s+x\.txt\s+file\s+ann\@home\.test\s+2026-12-10 09:00\s+$bg\n$/, 'every grant' or diag $out;
+($rc, $out) = run_verb($m, 'grants', 'bob@home.test'); unlike $out, qr/notes/, "one account's"; like $out, qr/x\.txt/;
+$cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'grants', 'ann@home.test'); like $out, qr/"address" : "shop\@home\.test"/, 'json: the address named'; like $out, qr/"grantee" : "bob\@home\.test"/, 'and the account behind it, for the operator'; like $out, qr/"grant_id" : \Q$ng->{grant_id}\E,/; delete $cli->{opt}{json};
+($rc, $out, $x) = run_verb($m, 'ungrant', $bg); is $out, "took back x.txt from ann\@home.test (bob\@home.test shared it)\n" or diag $x; ok !$store->{g}{$bg}, 'gone';
+($rc, $out, $x) = run_verb($m, 'ungrant', $bg); like $x, qr/no such grant/; ($rc, $out, $x) = run_verb($m, 'ungrant', 'abc'); like $x, qr/^usage: hearth drive ungrant <id>/;
+($rc, $out) = run_verb($m, 'grants', 'bob@home.test'); is $out, "bob\@home.test shares nothing with anyone\n";
+($rc, $out, $x) = run_verb($m, 'grants', 'nobody@home.test'); like $x, qr/no account nobody/;
+$store->{ok} = 0; ($rc, $out, $x) = run_verb($m, 'grants'); like $x, qr/drive schema is not in place yet/; $store->{ok} = 1;
 # purge: what sat in the trash longer than trash_days, and expired links (the timer's work)
 $ann->post_ok('/delete' => \%origin => form => { path => 'Pub/Sub' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'Pub/readme.txt' })->status_is(302);
 my $tr = Hearth::Drive::Trash->new(home => "$d/root/1"); my $mt = $tr->meta; $mt->{Sub}{at} = time - 31 * 86400; $tr->save_meta($mt);
@@ -449,7 +544,7 @@ $bb->get_ok('/')->status_is(200)->content_like(qr{<a class="sidenav__item tree__
     ->content_like(qr{<input type="checkbox" id="drive-nav" class="drive-nav-toggle sr-only"}, 'the phone toggle for the folders')->content_like(qr{<label for="drive-nav" class="btn btn-ghost drive-nav-btn">Folders</label>})
     ->content_like(qr{<form class="drive-search" method="get" action="/search" role="search"><input class="form-input" type="search" name="q"}, 'the search box')->content_like(qr{<div class="storage__label">Storage</div>})
     ->content_like(qr{<form class="upload" method="post" action="/upload" enctype="multipart/form-data"><input type="hidden" name="dir" value=""><input class="upload__input" type="file" name="file" multiple required}, 'upload: several files, plain form')
-    ->content_like(qr{<form class="pop__panel" method="post" action="/mkdir">}, 'new folder')->content_like(qr{href="/shares">Shared links</a>.*href="/sync">Sync to a device</a>.*href="/trash">Trash</a>}s, 'the links under the tree')->content_unlike(qr{Trash <span class="count"}, 'no count when the trash is empty');
+    ->content_like(qr{<form class="pop__panel" method="post" action="/mkdir">}, 'new folder')->content_like(qr{href="/shared">Shared with me.*?</a>.*href="/shares">Sharing</a>.*href="/sync">Sync to a device</a>.*href="/trash">Trash</a>}s, 'the links under the tree')->content_unlike(qr{Trash <span class="count"}, 'no count when the trash is empty');
 $bb->post_ok('/mkdir' => \%origin => form => { dir => '', name => $_ })->status_is(302) for 'Work', 'apple', 'Zoo';
 $bb->post_ok('/mkdir' => \%origin => form => { dir => 'Work', name => $_ })->status_is(302) for 'Reports', 'archive';
 $bb->post_ok('/mkdir' => \%origin => form => { dir => 'Work/Reports', name => '2026' })->status_is(302);
@@ -509,14 +604,15 @@ $bb->post_ok('/share' => \%origin => form => { path => 'Work/Reports/2026/Q1 rep
 my ($qs) = grep { $_->{rel} eq 'Work/Reports/2026/Q1 report.xlsx' } values %{ $store->{s} }; ok $qs, 'the link is there';
 $bb->get_ok('/f/Work/Reports/2026')->status_is(200)->content_like(qr/Link made for Q1 report\.xlsx, good for 30 days\. Copy it below\./);
 $dom = $bb->tx->res->dom;
-is $dom->at('td.sh summary.share__sum.is-shared')->text, 'public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')', 'the Shared column names the link and its expiry';
+is $dom->at('td.sh summary.share__sum.is-shared')->text, '1 link', 'the Shared column counts the links';
 is $dom->at('td.sh .share__link input')->attr('value'), "http://drive.home.test/s/$qs->{token}", 'the address to copy, in the row';
 ok $dom->at('td.sh .share__link form[action="/shares/revoke"] input[name="token"][value="' . $qs->{token} . '"]'), 'and a Revoke'; ok $dom->at('td.sh form.share__add select[name="expires"] option[value="0"]'), 'and Add a link';
-like $dom->at('td.sh .share__meta')->text, qr/^expires \d{4}-\d\d-\d\d \d\d:\d\d \x{b7} 0 downloads$/;
+like $dom->at('td.sh .share__links .share__meta')->text, qr/^expires \d{4}-\d\d-\d\d \d\d:\d\d \x{b7} 0 downloads$/;
 $bb->post_ok('/share' => { %origin, Accept => 'application/json' } => form => { path => 'Work/Reports/2026/Q1 report.xlsx', expires => 0 })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_like('/token' => qr/^[A-Za-z0-9]{24}$/)->json_like('/url' => qr{^http://drive\.home\.test/s/[A-Za-z0-9]{24}$})
-    ->json_is('/summary' => 'public link (no expiry), public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')', 'the script gets the column\'s new text')->json_is('/notice' => 'Link made for Q1 report.xlsx, with no expiry.')->json_is('/links/0/expires' => 'never expires')->json_is('/links/1/token' => $qs->{token})->json_is('/links/1/downloads' => 0);
+    ->json_is('/summary' => '2 links', 'the script gets the column\'s new text')->json_is('/notice' => 'Link made for Q1 report.xlsx, with no expiry.')->json_is('/links/0/expires' => 'never expires')->json_is('/links/1/token' => $qs->{token})->json_is('/links/1/downloads' => 0)->json_is('/people' => []);
 my $t2 = $bb->tx->res->json->{token};
-$bb->post_ok('/shares/revoke' => { %origin, Accept => 'application/json' } => form => { token => $t2, path => 'Work/Reports/2026/Q1 report.xlsx' })->status_is(200)->json_is('/summary' => 'public link (until ' . Hearth::App::stamp($qs->{expires_at}) . ')')->json_is('/notice' => 'The link is gone; it will not work any more.')->json_is('/links/0/token' => $qs->{token})->json_hasnt('/links/1');
+$bb->post_ok('/shares/revoke' => { %origin, Accept => 'application/json' } => form => { token => $t2, path => 'Work/Reports/2026/Q1 report.xlsx' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/summary' => '1 link')->json_is('/notice' => 'The link is gone; it will not work any more.')->json_is('/links/0/token' => $qs->{token})->json_hasnt('/links/1');
+$bb->post_ok('/shares/revoke' => { %origin, Accept => 'application/json' } => form => { token => $t2, path => 'Work/Reports/2026/Q1 report.xlsx' })->status_is(200)->json_is('/ok' => Mojo::JSON->false, 'nothing changed: ok is false (the script shows the notice as an error)')->json_is('/summary' => '1 link');
 ok !$store->{s}{$t2}, 'revoked';
 $bb->post_ok('/shares/revoke' => \%origin => form => { token => $qs->{token}, back => 'Work/Reports/2026' })->status_is(302)->header_is(Location => '/f/Work/Reports/2026', 'without scripts: back to the folder'); ok !$store->{s}{ $qs->{token} };
 $bb->post_ok('/share' => \%origin => form => { path => 'Beta.txt', expires => 7, back => 'nope' })->status_is(302)->header_is(Location => '/shares', 'a back that is no folder of ours: the links page, as before');

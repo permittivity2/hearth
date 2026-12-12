@@ -5,8 +5,9 @@
 
 - **The page** -- `https://drive.<base_domain>/`, behind the login: a file manager in the browser
   (below): browse, search, upload (several files at once, or dropped on the page), download, folders,
-  rename, delete (to a trash), share by link. A small Mojolicious daemon of Hearth's own
-  (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
+  rename, delete (to a trash), share by link or with another account (they see it under *Shared with
+  me*, read-only). A small Mojolicious daemon of Hearth's own (`hearth-drive.service`, user
+  `hearth-drive`, `127.0.0.1:8083`).
 - **WebDAV** -- `https://drive.<base_domain>/dav/`, served by **nginx itself** (its `dav` module plus
   `dav-ext` for PROPFIND and locks), with **email + password the HTTP way**: Windows Explorer ("Map
   network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
@@ -43,9 +44,10 @@ fills the window:
   arrow fetches that folder's sub-folders when it is first clicked (`GET /api/tree?dir=<path>`, a small
   JSON answer: `{ "dir": "Work", "folders": [ { "name": "Reports", "rel": "Work/Reports", "children": true } ] }`)
   and then shows and hides them. Without scripts the arrows are plain links to the folder and the whole
-  tree is drawn instead (the first 500 folders). Under the tree: **Shared links**, **Sync to a device**,
-  **Trash** (with how many items are in it) and **Storage** -- a bar and "1.2 GB of 10 GB used" (just
-  "1.2 GB used" when there is no quota).
+  tree is drawn instead (the first 500 folders). Under the tree: **Shared with me** (what others shared
+  with this account, with how many), **Sharing** (what this account shares, with whom and by link),
+  **Sync to a device**, **Trash** (with how many items are in it) and **Storage** -- a bar and "1.2 GB
+  of 10 GB used" (just "1.2 GB used" when there is no quota).
 - **On the right, the folder**: a search box at the top, the breadcrumbs (*Home / Work / Reports*), the
   folder's name as the heading, **Upload** and **New folder**, then the table of what is in it --
   sub-folders first, then files, each alphabetical regardless of case -- with the columns **Name**
@@ -53,12 +55,16 @@ fills the window:
   word from the name: Folder, Image, Video, Audio, PDF, Document, Spreadsheet, Presentation, Text,
   Archive, Code, or File) and a menu per row (Download, *Open in a new tab* for images, PDFs and text,
   Rename, Move to trash).
-- **Shared** says *no*, or names the item's public links -- *public link (until 2026-12-19 10:00)*,
-  *public link (no expiry)*, one per link. Open it and the links are there to copy or **Revoke**, with
-  **Add a link** (1, 7, 30 days or no expiry) under them; the page's script does both without a page
-  load (`POST /share` and `POST /shares/revoke` answer in JSON when asked with
-  `Accept: application/json`: the item's links and the column's new text). Without scripts the same
-  forms work and come back to the folder (`back=<folder>`).
+- **Shared** says *no*, or who the item is shared with, comma-separated: each person's address, then
+  the public links as a count -- *bob@example.com, shop@example.com, 2 links*. Click it and the row's
+  panel opens with two parts. **People**: each address with **Remove**, and a box to type the next
+  address and **Share** (the account's own address or one of its aliases; "No account with that
+  address" otherwise, and nothing more). **Links**: each to copy or **Revoke**, with **Add a link** (1,
+  7, 30 days or no expiry). The page's script does all four without a page load (`POST /grant`,
+  `POST /grants/revoke`, `POST /share` and `POST /shares/revoke` answer in JSON when asked with
+  `Accept: application/json`: `{ ok, people, links, summary, notice }` -- the item's people and links
+  and the column's new text; `ok` is false when nothing changed, and the notice says why). Without
+  scripts the same forms work and come back to the folder (`back=<folder>`).
 - **Search** (`GET /search?q=`) finds files and folders whose name contains the words, anywhere in the
   account's folder (case-insensitive), folders first, each with where it is (*in Work/Reports*). The walk
   stops at 200 results, breadth first, so the shallow ones come first and a big drive stays quick.
@@ -82,12 +88,12 @@ makes a link `https://drive.<base_domain>/s/<token>` -- 24 characters of randomn
 whoever has it needs no account. A file link streams the file (as a download, with its type and size); a
 folder link shows a plain listing of the folder and what is under it, every file a download, and nothing
 outside the shared folder is reachable from it (paths are confined the way the page's are: no `..`, and
-the real path must stay inside the folder, so a symlink cannot lead out). **Shared links** (`/shares`)
-lists the owner's links with the address to copy, when each expires, how often it was fetched, and a
-**Revoke** for each; the item's Shared column names the link (and revokes it too). An expired, revoked or unknown link, or one whose
-owner's account is not active, is a plain 404 page ("This link is not here"). A shared file that is
-moved to the trash is not served until it is restored; renaming or moving it leaves the link pointing at
-the old name.
+the real path must stay inside the folder, so a symlink cannot lead out). **Sharing** (`/shares`) lists
+the owner's links with the address to copy, when each expires, how often it was fetched, and a
+**Revoke** for each (and, above them, the people the owner shares with -- below); the item's Shared
+column counts the links (and revokes them too). An expired, revoked or unknown link, or one whose owner's
+account is not active, is a plain 404 page ("This link is not here"). A shared file that is moved to the
+trash is not served until it is restored; renaming or moving it leaves the link pointing at the old name.
 
 The links are `drive.shares` (migration 002, owned by the account: `ON DELETE CASCADE`, so
 `hearth account deprovision --purge` takes them with the account row -- nothing to do). On the site,
@@ -99,6 +105,38 @@ session, anyway. Public answers carry `X-Robots-Tag: noindex, nofollow`.
 ```
 sudo hearth drive shares [<email>] [--json]    every link: whose, what path, made, expires, fetched, token
 sudo hearth drive unshare <token>              take one back (it stops working at once)
+```
+
+## Sharing with people
+
+In the folder, an item's **Shared** column has a box for an address and **Share**: the file or folder is
+then shared, read-only, with the account that address belongs to -- its own address, or one of its
+aliases that is not paused (an alias names its account; nothing else is looked at). The account must be
+active and not the owner's own. Any other address gets one answer, *No account with that address*, so the
+page never says whether an address exists, is an alias, or whose. What the owner typed is what the
+column and the panel show, and the same account named by two of its addresses is two entries: the owner
+is never told that two addresses are one person.
+
+On the other side, **Shared with me** (`/shared`, under the folder tree, with a count) lists what others
+shared with this account -- name, who shared it, kind, since when -- newest first. A folder opens at
+`/shared/<grant_id>`, read-only (the listing, sub-folders, every file a download; no upload, rename or
+delete into someone else's folder), with the owner named above it; a shared file is the download itself.
+Paths under it (`/shared/<grant_id>/<path>`) are confined to the shared folder exactly as a link's are: no
+`..`, the real path must stay inside it, nothing in the owner's trash, no symlink leads out. **Only the
+account it was shared with gets anything there**: the owner, another account or a guessed id all get a
+404 page ("This is not shared with you"); a stranger is sent to sign in. What the owner has since renamed
+or moved to the trash is not there any more -- the list says so instead of linking it, and opening it is a
+404 -- and is back once restored under its name, like a link. An owner whose account is not active shares
+nothing.
+
+The grants are `drive.grants` (migration 004: the owner, the path, the kind, the account it is shared
+with, the address the owner named, since when; **both account columns cascade**, so deprovisioning either
+end takes the row). `hearth drive grants` lists them for the operator (the address as named; `--json`
+also carries the account behind it); `hearth drive ungrant <id>` takes one back.
+
+```
+sudo hearth drive grants [<email>] [--json]    what is shared with whom: ACCOUNT PATH KIND WITH SINCE ID
+sudo hearth drive ungrant <id>                 take one back (the other account sees it no more, at once)
 ```
 
 ## The trash
@@ -159,8 +197,8 @@ sudo hearth drive recount [<email>]   count the folders again (one account, or e
 A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/hearth-root.conf`,
 `ReadWritePaths=`), because the unit is `ProtectSystem=strict`. Put the root on the volume with the room
 (the mailboxes' volume, say); the backup feature archives it (`backup_paths`), and
-`hearth account deprovision --purge` removes the account's folder (its quota, links and usage rows go with
-the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. Like the
+`hearth account deprovision --purge` removes the account's folder (its quota, links, grants -- what it shared
+and what was shared with it -- and usage rows go with the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. Like the
 calendar, the files are on this node: run `drive` on one node.
 
 ## Importing
@@ -193,6 +231,8 @@ hearth drive quota <email> [<size>|default]   one account's limit and use
 hearth drive recount [<email>]                count the folders again
 hearth drive shares [<email>] [--json]        every public link
 hearth drive unshare <token>                  take a public link back
+hearth drive grants [<email>] [--json]        what is shared with whom
+hearth drive ungrant <id>                     take back what was shared with a person
 hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
 ```
@@ -204,12 +244,13 @@ when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav
 MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
 `create_full_put_path`, `autoindex` for a browser's look) and the public `/s/` location (`auth_request
 off`, the identity headers emptied), every active account's folder on apply (so a client finds something
-to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage). Units:
+to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants). Units:
 `hearth-drive.service`, `hearth-drive-purge.timer`. Packages: `libnginx-mod-http-dav-ext`,
 `libmojolicious-perl`.
 
 ## Not yet
 
-Previews; a password on a link; an upload link (write access for a visitor). The old `homelab-drive`
+Previews; a password on a link; an upload link (write access for a visitor); writing into a folder someone
+shared with you. The old `homelab-drive`
 metadata is `copy-at-cutover`; its files live on NFS. The search across the files is the `search`
 feature's (`docs/search.md`).

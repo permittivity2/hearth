@@ -276,6 +276,22 @@ jobs:
           curl -sS -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" http://127.0.0.1/s/$token | grep 404 >/dev/null              # in the trash: the link finds nothing
           sudo hearth drive recount ann@example.test | grep "ann@example.test: " >/dev/null
           sudo hearth drive purge | grep "dropped 0 items" >/dev/null
+          # drive sharing with a person: ann shares Docs with bob (a second account, signed in to his own jar); bob sees it under Shared with me, opens and downloads, and loses it when ann takes it back
+          echo "ci-password" | sudo hearth account add bob@example.test
+          curl -fsS -c /tmp/jar2 -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=bob@example.test&password=ci-password" http://127.0.0.1/login | grep 302 >/dev/null
+          curl -fsS -b /tmp/jar2 -H "Host: drive.example.com" http://127.0.0.1/shared | grep "Nothing is shared with you yet" >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" --data "path=Docs&email=bob@example.test" http://127.0.0.1/grant | grep 302 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/ | grep 'title="bob@example.test">bob@example.test</summary>' >/dev/null       # the Shared column says who
+          grant=$(sudo hearth drive grants ann@example.test --json | perl -MJSON::PP -0ne 'my $g = JSON::PP::decode_json($_)->[0]; die "wrong grant" unless $g->{rel} eq "Docs" && $g->{address} eq "bob\@example.test" && $g->{grantee} eq "bob\@example.test"; print $g->{grant_id}')
+          sudo hearth drive grants | grep "ann@example.test" | grep "Docs" | grep "bob@example.test" >/dev/null
+          curl -fsS -b /tmp/jar2 -H "Host: drive.example.com" http://127.0.0.1/shared | grep "href=\"/shared/$grant\"" >/dev/null
+          curl -fsS -b /tmp/jar2 -H "Host: drive.example.com" http://127.0.0.1/shared/$grant | grep "dav.txt" >/dev/null
+          curl -fsS -b /tmp/jar2 -H "Host: drive.example.com" http://127.0.0.1/shared/$grant/dav.txt | grep "hello from the page" >/dev/null
+          curl -sS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" http://127.0.0.1/shared/$grant | grep 404 >/dev/null                      # the owner is not the grantee
+          curl -sS --path-as-is -b /tmp/jar2 -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" http://127.0.0.1/shared/$grant/../page.txt | grep 404 >/dev/null                      # no climbing out of the share
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" --data "grant_id=$grant" http://127.0.0.1/grants/revoke | grep 302 >/dev/null
+          curl -sS -b /tmp/jar2 -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" http://127.0.0.1/shared/$grant | grep 404 >/dev/null                     # taken back: gone at once
+          sudo hearth drive grants ann@example.test | grep "shares nothing with anyone" >/dev/null
           # the shared look: every site serves the skin at /_theme/; a browser at the calendar root goes to the web view
           curl -fsS -o /dev/null -w "%{http_code} %{content_type}\n" -H "Host: notes.example.com" http://127.0.0.1/_theme/theme.css | grep "200 text/css" >/dev/null
           curl -fsS -H "Host: notes.example.com" http://127.0.0.1/_theme/logo.svg | grep "NEED LOGO" >/dev/null
