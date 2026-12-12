@@ -265,7 +265,7 @@ sub instructions ($self) {
     my $writes = $self->tools->writes;
     return join "\n",
         "Hearth $Hearth::VERSION on $host, base_domain $cfg->{base_domain}; enabled features: " . (join(', ', @enabled) || 'none') . '.',
-        'Every tool is a verb of the hearth command line: <feature>_<verb> runs `hearth <feature> <verb>` (identity\'s verbs are under `account`), hearth_<command> runs a top-level command (hearth_status, hearth_doctor, hearth_logs). The description of each gives the exact command.',
+        'Every tool is a verb of the hearth command line: <feature>_<verb> runs `hearth <feature> <verb>` (identity\'s verbs are under `account`, certificates\' under `cert`), hearth_<command> runs a top-level command (hearth_status, hearth_doctor, hearth_logs). The description of each gives the exact command.',
         ($writes ? "Writes are enabled (mcp.writes: true in hearth.conf): $c->{write} of the $c->{offered} tools change the machine; $c->{never} verbs are never offered over MCP."
                  : "This server is read-only: the $c->{offered} tools offered only read. " . ($c->{hidden} ? "$c->{hidden} verbs that change things are not offered until the operator sets mcp.writes: true, or lists them in mcp.allow, in /etc/hearth/hearth.conf" : 'nothing is held back') . "; $c->{never} verbs are never offered over MCP."),
         'Secrets are masked everywhere (***). Every tools/call is written to the journal (hearth logs mcp).',

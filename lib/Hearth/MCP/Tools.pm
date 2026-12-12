@@ -134,10 +134,11 @@ sub _tools_for ($self, $command, $v, %o) {
         my $name = join('_', $command, $v->{name}, @fixed) =~ s/[^A-Za-z0-9_-]/_/gr;
         my $never = $NEVER{$key} // ($p->{stdin} ? 'reads stdin, which is the protocol channel' : undef);
         my $read = $v->{read} ? 1 : 0;
-        my $usage = join(' ', 'hearth', $command, $v->{name}, grep { length } $variant) =~ s/\s+/ /gr;
+        my @cmd = ('hearth', ($o{top} ? () : $command), $v->{name});   # what a person types: the pseudo-feature hearth has no word of its own
+        my $usage = join(' ', @cmd, grep { length } $variant) =~ s/\s+/ /gr;
         my $allowed = $self->{allow}{ _norm($key) } || $self->{allow}{ _norm($name) };
         push @out, {
-            name => $name, key => $key, title => "hearth $command $v->{name}" . (@fixed ? ' ' . join(' ', @fixed) : ''), usage => $usage,
+            name => $name, key => $key, title => join(' ', @cmd, @fixed), usage => $usage,
             summary => $v->{summary} // '', read => $read, never => $never, json => $p->{json} ? 1 : 0, items => $p->{items},
             offered => (!$never && ($read || $self->{writes} || $allowed)) ? 1 : 0,
             top => $o{top} ? 1 : 0, feature => $o{feature}, command => $command, verb => $v->{name}, code => $v->{code} && ref $v->{code} eq 'CODE' ? $v->{code} : undef,
