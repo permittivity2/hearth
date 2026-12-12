@@ -150,7 +150,11 @@ sub sites ($self) {
     return [ sort { lc($a->{label}) cmp lc($b->{label}) } @l ];
 }
 
-# the tiles' icons: small line drawings in the text colour, inline; an unknown name gets the generic one
+# the icons: small line drawings in the text colour, inline (24x24 boxes stroked with currentColor). The
+# launcher's tiles (account calendar drive mail notes search; an unknown name gets the generic one) and
+# the file types a listing shows (folder file image video audio text document spreadsheet presentation
+# archive pdf code: one per type word, lower-cased)
+my $FILE = '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>';
 my %ICON = (
     account  => '<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/>',
     calendar => '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
@@ -159,10 +163,28 @@ my %ICON = (
     notes    => '<path d="M6 3h9l5 5v13H6z"/><path d="M14 3v6h6M9 13h6M9 17h6"/>',
     search   => '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
     generic  => '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
+    folder       => '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    file         => $FILE,
+    image        => '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M3 17l5-5 4 4 3-3 6 6"/>',
+    video        => '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
+    audio        => '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
+    text         => $FILE . '<path d="M9 13h6M9 16h6M9 19h3"/>',
+    document     => $FILE . '<path d="M9 12h6M9 15h6M9 18h4"/>',
+    spreadsheet  => '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 4v16"/>',
+    presentation => '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/>',
+    archive      => '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M12 3v4M12 9v2M12 13v2M10 17h4"/>',
+    pdf          => $FILE . '<path d="M9 13h6M9 17h3"/>',
+    code         => '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
 );
-sub icon_svg ($name = '') {
-    my $d = $ICON{ $name // '' } // $ICON{generic};
-    return qq{<svg class="launcher__icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">$d</svg>};
+sub icon_names { my @n = sort keys %ICON; return @n }
+# icon_svg('drive') is a launcher tile's icon (class launcher__icon, 28px); icon_svg('pdf', size => 18) is a
+# file icon for a listing (class "icon icon--pdf", which theme.css colours); class => '...' names the class outright
+sub icon_svg ($name = '', %o) {
+    $name = lc($name // '');
+    my $d = $ICON{$name} // $ICON{generic};
+    my $size = $o{size} // 28;
+    my $class = $o{class} // ($o{size} ? 'icon icon--' . ($ICON{$name} ? $name : 'generic') : 'launcher__icon');
+    return qq{<svg class="$class" viewBox="0 0 24 24" width="$size" height="$size" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">$d</svg>};
 }
 
 # ---- the Mojolicious side -------------------------------------------------------------------------
@@ -173,7 +195,7 @@ sub icon_svg ($name = '') {
 #   %= theme_header app => 'Drive', links => [{href,label}], settings => '/settings', home => '/'
 #   %= theme_footer
 #   theme_base                                   '/_theme'
-#   theme_icon('drive')                          a launcher icon
+#   theme_icon('drive')                          a launcher icon; theme_icon('pdf', size => 18) a file icon (class icon icon--pdf)
 # and the route GET /_theme/<file> serving the theme's files (nginx serves them in production; the
 # route is for a daemon reached directly, as in the tests).
 sub install ($app, %o) {
@@ -184,7 +206,7 @@ sub install ($app, %o) {
     my $email = $o{email} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
     $app->helper(theme => sub ($c) { $theme });
     $app->helper(theme_base => sub ($c) { web_path() });
-    $app->helper(theme_icon => sub ($c, $name = '') { Mojo::ByteStream->new(icon_svg($name)) });
+    $app->helper(theme_icon => sub ($c, $name = '', %o) { Mojo::ByteStream->new(icon_svg($name, %o)) });
     $app->helper(theme_head => sub ($c, $title = '') {
         my $t = length $title ? "$title · " . $theme->product : $theme->product;
         return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('head.html.ep'), theme_title => $t, theme_base => web_path(), theme_product => $theme->product));

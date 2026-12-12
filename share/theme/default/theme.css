@@ -85,7 +85,8 @@
 /* --- reset --------------------------------------------------------------- */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
-img, svg, video, canvas { display: block; max-width: 100%; }
+img, video, canvas { display: block; max-width: 100%; }
+svg { display: block; max-width: none; }   /* an icon keeps the size its attributes give it, even in a fixed-layout table cell */
 button, input, select, textarea { font: inherit; color: inherit; }
 
 /* color-scheme tells the browser to render native widgets (scrollbars, date
@@ -164,6 +165,45 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .sidenav__item:hover { background: var(--surface-hover); color: var(--text-primary); }
 .sidenav__item.is-active { background: var(--surface); color: var(--silver-bright); font-weight: var(--weight-medium); box-shadow: inset 2px 0 0 var(--silver-medium); }
 .sidenav__group { margin-top: var(--space-4); padding: 0 var(--space-3) var(--space-1); font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); }
+/* The tree variant: a nav that stays a column on narrow screens (a folder tree cannot be a row);
+   there it is hidden until the checkbox before .app__body is ticked by a label in the page:
+     <input type="checkbox" id="nav" class="sidenav-toggle sr-only" aria-label="Show the folders">
+     <div class="app__body"><nav class="sidenav sidenav--tree">...<div class="sidenav__foot">...</div></nav>
+     <main class="app__main"><label for="nav" class="btn btn-ghost sidenav-btn">Folders</label>... */
+.sidenav--tree { padding: var(--space-3) var(--space-2); gap: 0; }
+.sidenav--tree .sidenav__item { min-height: 40px; }
+.sidenav__foot { margin-top: auto; padding-top: var(--space-4); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--space-1); }
+.sidenav-btn { display: none; }   /* the label that shows the tree nav: narrow screens only */
+/* a count at the end of a nav item or a row: <a class="sidenav__item">Trash <span class="badge">3</span></a> */
+.badge { display: inline-block; margin-left: auto; min-width: 1.6em; padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--black-tertiary); color: var(--text-secondary); font-size: var(--app-xs); line-height: 1.7; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* --- tree ----------------------------------------------------------------
+   A folder tree in the side nav. Each row is a toggle (an arrow that opens the
+   children; a leaf has an empty one) and a name; the children are a nested
+   list, [hidden] until opened. A row of the folder shown is .is-active; one a
+   file is dragged over is .is-drop. The root of the tree is a .sidenav__item.
+     <a class="sidenav__item tree__root">icon My Drive</a>
+     <div class="tree"><ul class="tree__list"><li>
+       <div class="tree__row" data-rel="Work"><a class="tree__toggle" href="/f/Work" aria-expanded="false">chevron</a>
+         <a class="tree__name" href="/f/Work">icon<span>Work</span></a></div>
+       <ul class="tree__list" hidden>...</ul></li></ul></div> */
+.tree__root { font-weight: var(--weight-medium); }
+.tree__list { list-style: none; margin: 0; padding: 0; }
+.tree__list .tree__list { padding-left: var(--space-4); }
+.tree__list ul[hidden] { display: none; }
+.tree__row { display: flex; align-items: center; min-height: 36px; border-radius: var(--radius-md); color: var(--text-secondary); }
+.tree__row:hover { background: var(--surface-hover); }
+.tree__row.is-active { background: var(--surface); color: var(--silver-bright); box-shadow: inset 2px 0 0 var(--silver-medium); }
+.tree__row.is-drop, .tree__root.is-drop, .app__main.is-drop { background: var(--surface-hover); outline: 2px dashed var(--silver-medium); outline-offset: -2px; }
+.app__main.is-drop { outline-offset: -8px; }
+.tree__toggle { flex: 0 0 28px; width: 28px; height: 36px; display: grid; place-items: center; color: var(--text-muted); border-radius: var(--radius-md); }
+a.tree__toggle:hover { color: var(--silver-bright); background: var(--surface-hover); }
+.tree__toggle svg { transition: transform var(--transition-fast); }
+.tree__toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.tree__toggle[aria-busy="true"] { opacity: 0.5; }
+.tree__name { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2) var(--space-1) 0; color: inherit; }
+.tree__name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree__cut { font-size: var(--app-xs); color: var(--text-muted); padding: var(--space-2) var(--space-3); }
 
 /* --- account dropdown ----------------------------------------------------
    Class names deliberately match what accountmanage and drive INDEPENDENTLY
@@ -300,6 +340,11 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .table th[aria-sort="descending"]::after { border-top: 5px solid currentColor; }
 .table td.num, .table th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .table--compact th, .table--compact td { padding: var(--space-2) var(--space-3); }
+/* a table that is not in a .table-wrap scrolls with the page: its head sticks under the top bar */
+.table--sticky th { top: var(--topbar-height); }
+/* file-type icons (theme_icon with a size: folder file image video audio text document spreadsheet presentation archive pdf code) */
+.icon { flex: none; color: var(--text-muted); }
+.icon--folder { color: var(--silver-medium); }
 
 /* --- status chips -------------------------------------------------------- */
 .pill { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2); font-size: var(--app-xs); letter-spacing: var(--tracking-wide); border-radius: var(--radius-pill); border: 1px solid var(--border-strong); color: var(--text-secondary); }
@@ -328,6 +373,26 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .modal__head { padding: var(--space-4) var(--space-6); border-bottom: 1px solid var(--border); }
 .modal__body { padding: var(--space-6); }
 .modal__foot { padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+/* --- popover ---------------------------------------------------------------
+   A <details> whose summary is the button and whose panel drops below it:
+   works without a script; shell.js adds one-open-at-a-time, Escape and the
+   close button. --right hangs the panel from the right edge (a last column).
+   On narrow screens the panel is a sheet at the bottom and shows .pop__close.
+     <details class="pop pop--right"><summary class="btn">New folder</summary>
+       <div class="pop__panel"> ... <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details> */
+details.pop { position: relative; display: inline-block; }
+details.pop > summary { list-style: none; cursor: pointer; }
+details.pop > summary::-webkit-details-marker { display: none; }
+.pop__panel { position: absolute; top: calc(100% + var(--space-1)); left: 0; z-index: var(--z-dropdown); min-width: 300px; max-width: min(460px, calc(100vw - 2 * var(--space-4))); padding: var(--space-3); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: var(--space-2); text-align: left; white-space: normal; }
+.pop--right .pop__panel { left: auto; right: 0; }
+.pop__panel form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
+.pop__panel .form-input, .pop__panel .form-select { min-width: 0; flex: 1 1 10em; width: auto; }
+.pop__panel .menu-item { padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); }
+.pop__close { display: none; }
+/* a summary without the disclosure triangle (WebKit draws its own) */
+summary.no-marker { list-style: none; cursor: pointer; }
+summary.no-marker::-webkit-details-marker { display: none; }
 
 /* --- small recurring patterns -------------------------------------------- */
 .kv { display: grid; grid-template-columns: minmax(8rem, max-content) 1fr; gap: var(--space-2) var(--space-6); font-size: var(--app-base); }
@@ -366,6 +431,11 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .stack > * + * { margin-top: var(--space-4); }
 .row { display: flex; gap: var(--space-3); align-items: center; }
 .hide { display: none !important; }
+/* responsive helpers, for table columns mostly: .hide-md goes under 860px, .hide-sm under 480px; .only-md / .only-sm show only there */
+@media (max-width: 860px) { .hide-md { display: none !important; } }
+@media (max-width: 480px) { .hide-sm { display: none !important; } }
+@media (min-width: 861px) { .only-md { display: none !important; } }
+@media (min-width: 481px) { .only-sm { display: none !important; } }
 
 /* NOTE: there is deliberately NO .fade-in here. In the marketing sheet it sets
    opacity:0 and relies on an IntersectionObserver in main.js to clear it --
@@ -417,6 +487,17 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
   .launcher__tile { min-height: 88px; }
   /* the side nav as a row: items keep their own width, in one line */
   .sidenav__item { width: auto; flex: 0 0 auto; white-space: nowrap; }
+  /* the tree variant stays a column, shown by its label (.sidenav-btn) */
+  .sidenav--tree { display: none; flex-direction: column; overflow: visible; }
+  .sidenav-toggle:checked ~ .app__body .sidenav--tree { display: flex; }
+  .sidenav--tree .sidenav__item { width: 100%; white-space: normal; }
+  .sidenav-btn { display: inline-flex; min-height: 40px; }
+  .tree__row, details.pop > summary.btn { min-height: 40px; }
+  /* the popover becomes a sheet at the bottom of the screen, with its close button */
+  .pop__panel { position: fixed; top: auto; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); z-index: var(--z-modal); min-width: 0; max-width: none; max-height: 75vh; overflow: auto; box-shadow: var(--shadow-lg); }
+  .pop__close { display: inline-flex; align-self: flex-end; }
+  /* the launcher panel hangs from the screen edge, not the button: under the button it ran off the left edge of a phone */
+  .menu.launcher__panel { position: fixed; left: auto; right: var(--space-4); top: var(--topbar-height); }
   /* 16px inputs: iOS Safari zooms into anything smaller on focus */
   .form-input, .form-select, .form-textarea { font-size: var(--app-md); }
 }

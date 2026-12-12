@@ -33,6 +33,21 @@ is $t->footer_html, undef, 'no footer set: the skin\'s own line';
 is Hearth::Theme->new(config => { theme => { footer => 'Made by <Us> - https://us.example/x?y=1 and more' } })->footer_html,
    'Made by &lt;Us&gt; - <a href="https://us.example/x?y=1">https://us.example/x?y=1</a> and more', 'theme.footer: escaped, links made clickable';
 like Hearth::Theme::icon_svg('drive'), qr/^<svg class="launcher__icon"/, 'an icon'; is Hearth::Theme::icon_svg('nope'), Hearth::Theme::icon_svg('generic'), 'unknown: the generic one';
+# the file-type icons: sized for a listing, classed by type so theme.css colours them, the type word in any case
+is_deeply [ grep { !/^(account|calendar|drive|mail|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
+like Hearth::Theme::icon_svg('pdf', size => 18), qr/^<svg class="icon icon--pdf" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"/, 'a file icon: sized, classed by type';
+is Hearth::Theme::icon_svg('Folder', size => 18), Hearth::Theme::icon_svg('folder', size => 18), 'the type word in any case';
+like Hearth::Theme::icon_svg('nope', size => 18), qr/^<svg class="icon icon--generic"/, 'an unknown type: the generic drawing, classed as such';
+like Hearth::Theme::icon_svg('code', class => 'x'), qr/^<svg class="x" viewBox="0 0 24 24" width="28"/, 'the class named outright';
+my %drawn; $drawn{ Hearth::Theme::icon_svg($_, size => 18) }++ for Hearth::Theme::icon_names(); is scalar(keys %drawn), scalar(Hearth::Theme::icon_names()), 'every icon its own drawing';
+# the stylesheet carries the shared components of docs/theme.md, so no app has to
+my $css = slurp("$root/share/theme/default/theme.css");
+like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__foot', '.sidenav-btn', '.badge', '.tree__root', '.tree__list', '.tree__row', '.tree__toggle', '.tree__name', '.tree__cut', 'details.pop', '.pop__panel', '.pop--right .pop__panel', '.pop__close', 'summary.no-marker', '.table--sticky th', '.icon', '.icon--folder', '.launcher-btn';
+like $css, qr/\Q$_->[0]\E \{ display: none !important; \}/, "$_->[0] $_->[1]" for [ '.hide-md', 'under 860px' ], [ '.hide-sm', 'under 480px' ], [ '.only-md', 'above 860px' ], [ '.only-sm', 'above 480px' ];
+like $css, qr/^svg \{ display: block; max-width: none; \}/m, 'an svg keeps the size its attributes give it';
+like $css, qr/\.sidenav-toggle:checked ~ \.app__body \.sidenav--tree \{ display: flex; \}/, 'the tree nav opens from its checkbox on narrow screens';
+like $css, qr/\.menu\.launcher__panel \{ position: fixed; left: auto; right: var\(--space-4\)/, 'the launcher panel hangs from the screen edge on narrow screens';
+like slurp("$root/share/theme/default/shell.js"), qr/details\.pop\[open\]/, 'shell.js closes the other popovers';
 
 # ---- the build and the layers
 my @ch = $t->build;
@@ -58,10 +73,11 @@ is_deeply [ $t->build ], ["built the theme (skin default): 7 files in $d/built"]
 
 # ---- the parts through the helpers of an app
 SKIP: {
-    skip 'Mojolicious is not installed', 14 unless eval { require Test::Mojo; require Mojolicious; 1 };
+    skip 'Mojolicious is not installed', 23 unless eval { require Test::Mojo; require Mojolicious; 1 };
     package ThemeTestApp { use Mojo::Base 'Mojolicious', -signatures; sub startup ($self) {
         Hearth::Theme::install($self, config => sub { $main::cfg }, email => sub ($c) { $c->param('as') // '' });
         $self->routes->get('/')->to(cb => sub ($c) { $c->render(inline => "<!doctype html><html><head><%= theme_head 'Things' %></head><body><%= theme_header app => 'Things', links => [ { href => '/new', label => 'New thing' } ], settings => '/settings' %><main>hi</main><%= theme_footer %></body></html>") });
+        $self->routes->get('/icon')->to(cb => sub ($c) { $c->render(inline => "<%= theme_icon 'pdf', size => 18 %>") });
     } }
     our $cfg = $cfg;
     my $t = Test::Mojo->new(ThemeTestApp->new);
@@ -75,6 +91,7 @@ SKIP: {
     $t->get_ok('/_theme/theme.css')->status_is(200)->header_like('Content-Type', qr{text/css})->header_is('Cache-Control', 'public, max-age=300');
     $t->get_ok('/_theme/header.html.ep')->status_is(404, 'the templates are not served');
     $t->get_ok('/_theme/nope.css')->status_is(404);
+    $t->get_ok('/icon')->content_like(qr{^<svg class="icon icon--pdf" viewBox="0 0 24 24" width="18" height="18"}, 'theme_icon takes the size');
 }
 
 done_testing;

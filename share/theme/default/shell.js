@@ -130,5 +130,18 @@
     return el;
   }
 
+  /* --- popovers (details.pop, theme.css) ----------------------------------
+     The <details> opens and closes by itself; this adds what it cannot: one
+     open at a time, focus into the panel, Escape, and the .pop__close button. */
+  document.addEventListener('toggle', function (e) {
+    var d = e.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.open || !d.classList.contains('pop')) return;
+    document.querySelectorAll('details.pop[open]').forEach(function (o) { if (o !== d) o.open = false; });
+    var first = d.querySelector('.pop__panel input:not([type=hidden]), .pop__panel a, .pop__panel button');
+    if (first && first.focus) first.focus();
+  }, true);
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; }); });
+  document.addEventListener('click', function (e) { var b = e.target.closest('.pop__close'); if (b) { var d = b.closest('details'); if (d) d.open = false; } });
+
   window.HearthShell = { toast: toast, openModal: openModal, closeModal: closeModal, closeMenus: function () { closeAll(null); } };
 })();

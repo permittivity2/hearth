@@ -60,3 +60,30 @@ The header shows the launcher and the account menu when someone is signed in (`c
 logo and the app's name otherwise (the sign-in page). An app adds its own few rules in a `<style>` of its
 own, written against the variables of `theme.css` (`--surface`, `--border`, `--text-muted`, ...), so a
 skin's palette carries through.
+
+## The class vocabulary
+
+`theme.css` carries the parts the apps share, so an app's own `<style>` is only its layout. The names,
+by component (every colour and size is a variable, so a skin's palette carries through):
+
+| component | classes |
+|---|---|
+| the shell | `.app` on `<body>`, `.app__body` (the row of side nav and main), `.app__main`, `.container`, `.container--narrow` (a sign-in-style page) |
+| the top bar | `.topbar`, `.topbar__brand`, `.topbar__logo`, `.topbar__app`, `.topbar__spacer`, `.topbar__actions`; the launcher `.launcher`, `.launcher-btn`, `.launcher__panel`, `.launcher__grid`, `.launcher__tile`, `.launcher__icon`, `.launcher__label`; the account menu `.profile`, `.profile-btn`, `.avatar`, `.caret` |
+| menus | `.menu` (+ `.open`), `.menu--left`, `.menu-head`, `.menu-email`, `.menu-sub`, `.menu-item` (+ `.danger`), `.menu-sep`; a trigger carries `data-menu="<panel id>"` |
+| side nav | `.sidenav` (a column; a scrolling row under 860px), `.sidenav__item` (+ `.is-active`), `.sidenav__group`, `.sidenav__foot` (pinned to the bottom, above a line), `.badge` (a count at the end of an item) |
+| side nav, tree variant | `.sidenav--tree` stays a column on narrow screens, hidden until the checkbox `.sidenav-toggle` before `.app__body` is ticked by a `.sidenav-btn` label in the page (the markup is in `theme.css`) |
+| tree | `.tree`, `.tree__root`, `.tree__list` (nested lists indent; `[hidden]` ones are closed), `.tree__row` (+ `.is-active`, `.is-drop`), `.tree__toggle` (`aria-expanded` turns the arrow, `aria-busy` dims it, `.is-leaf` is the empty one), `.tree__name`, `.tree__cut` |
+| buttons | `.btn`, `.btn-primary`, `.btn-ghost`, `.btn-danger`, `.btn-sm`, `.btn-icon`, `.is-loading`, `[disabled]` |
+| forms | `.form-row`, `.form-label`, `.form-input`, `.form-select`, `.form-textarea`, `.form-hint`, `.form-error`, `.is-invalid`, `.form-actions`, `.form-inline`, `.check` (a label around a checkbox or radio) |
+| panels | `.panel`, `.panel__head`, `.panel__title`, `.panel__body`, `.panel__foot` |
+| tables | `.table-wrap` (scrolls sideways), `.table`, `.table--compact`, `.table--sticky` (a table outside a wrap: its head sticks under the top bar), `th.sortable` + `aria-sort`, `.num` (right-aligned, tabular figures) |
+| popover | `details.pop` (+ `.pop--right`: the panel hangs from the right edge), `.pop__panel`, `.pop__close` (shown on narrow screens, where the panel is a sheet at the bottom); `shell.js` keeps one open at a time and closes on Escape. `summary.no-marker` is a summary without the disclosure triangle |
+| icons | `theme_icon('drive')` draws a launcher icon (28px, `.launcher__icon`); `theme_icon('pdf', size => 18)` a file-type icon (`.icon .icon--pdf`; `.icon--folder` is the brighter one). Names: `account calendar drive mail notes search` and `folder file image video audio text document spreadsheet presentation archive pdf code`; an unknown name draws the generic one |
+| chips, banners, toasts | `.pill` (+ `--ok --warn --error --info`), `.banner` (+ the same), `.toasts` / `.toast` (made by `HearthShell.toast(text, kind)`) |
+| modal | `.backdrop`, `.modal`, `.modal__head`, `.modal__body`, `.modal__foot`; `data-modal-open="<id>"` and `data-modal-close` on buttons |
+| small patterns | `.kv` (a definition list in two columns), `.progress` / `.progress__bar`, `.stat` / `.stat-grid`, `.breadcrumb` / `.breadcrumb__sep`, `.empty` / `.empty__title`, `.spinner`, `.toolbar` / `.toolbar__spacer`, `.appfoot` |
+| utilities | `.sr-only`, `.text-muted`, `.text-center`, `.stack`, `.row`, `.mono`, `.tabular`, `.hide`; the responsive helpers `.hide-md` (gone under 860px), `.hide-sm` (under 480px), `.only-md` and `.only-sm` (shown only there) -- for table columns mostly |
+
+Breakpoints: 860px (the side nav becomes a row, the popover a sheet, inputs grow to 16px so iOS does not
+zoom) and 480px (the app's name leaves the top bar); `pointer: coarse` makes every control 40px tall.
