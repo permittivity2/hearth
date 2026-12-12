@@ -317,8 +317,8 @@ jobs:
           hearth status | grep -E "^contacts " | grep "enabled" >/dev/null
           sudo hearth contacts status | grep "contacts: answering on http://127.0.0.1:8086" >/dev/null
           # the first request through a site nginx was just told about: an old worker may still answer for a moment, so three tries, and the answer printed when it is not the sign-in redirect
-          for i in 1 2 3; do out=$(curl -sS -o /dev/null -w "%{http_code} %{redirect_url}" -H "Host: contacts.example.com" http://127.0.0.1/); case "$out" in "302 http://login.example.com/login?next="*) break;; esac; echo "try $i: $out"; sleep 1; done
-          echo "$out" | grep "^302 http://login.example.com/login?next=" >/dev/null
+          for i in 1 2 3; do out=$(curl -sS -o /dev/null -w "%{http_code} %{redirect_url}" -H "Host: contacts.example.com" http://127.0.0.1/); case "$out" in "302 https://login.example.com/login?next="*) break;; esac; echo "try $i: $out"; sleep 1; done
+          echo "$out" | grep "^302 https://login.example.com/login?next=" >/dev/null   # https: the certificates feature is on by now (the calendar's check above ran before it)
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ | grep "No contacts yet" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" --data "given=Aaron&family=Becker&email=aaron@example.org&email_type=home&tel=%2B1+816+204+5705&tel_type=cell&org=Acme&labels_new=Friends" http://127.0.0.1/new | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ > /tmp/contacts.html
