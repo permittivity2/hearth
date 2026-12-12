@@ -335,17 +335,14 @@ h2.note{font-size:var(--app-xl);margin:var(--space-2) 0 var(--space-1);overflow-
 .md a{color:var(--silver-bright);text-decoration:underline;text-decoration-color:var(--border-strong)}.md img{max-width:100%}
 .md table{border-collapse:collapse;display:block;overflow-x:auto}.md th,.md td{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}
 .app__main .btn{min-height:40px}
-@media (max-width:860px){.form-input,.form-select,.form-textarea{font-size:var(--app-md)}}
-@media (max-width:480px){.topbar__app{display:none}}
 
 @@ layouts/notes.html.ep
 <!doctype html>
 <html lang="en"><head><%= theme_head(title()) %>
 <style>
 %= include '_style'
-.sidenav__item .n{margin-left:auto;color:var(--text-muted);font-size:var(--app-sm)}
 .toolbar form.search{display:flex;gap:var(--space-2);flex:1 1 14rem}.toolbar form.search .form-input{flex:1 1 auto;min-width:0}
-.bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar form.inline{display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap}.bar .sp{flex:1 1 auto}.bar h2{margin-right:var(--space-2)}
+.bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar form.inline{display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap}.bar form.inline .form-input{flex:1 1 10rem;width:auto;min-width:0}.bar .sp{flex:1 1 auto}.bar h2{margin-right:var(--space-2)}
 .bar small,.toolbar small{color:var(--text-muted)}
 ul.notes{list-style:none}ul.notes li{border-bottom:1px solid var(--border)}ul.notes li:last-child{border-bottom:none}ul.notes li>a{display:block;padding:var(--space-3) 0;color:inherit}
 ul.notes li>a:hover .t{color:var(--silver-bright)}
@@ -358,7 +355,7 @@ form#note .nb{max-width:18rem}form#note label{color:var(--text-muted);font-size:
 form#note textarea{min-height:60vh;font-family:var(--font-mono);font-size:var(--app-base);line-height:1.5;margin-top:var(--space-3)}
 .share{margin-top:var(--space-6)}.share .bar{margin:var(--space-3) 0 0}.share input.link{font-family:var(--font-mono);font-size:var(--app-sm);flex:1 1 12rem;min-width:0}.share p{color:var(--text-secondary);font-size:var(--app-sm)}
 .form-select{width:auto}
-@media (max-width:860px){.sidenav__item{width:auto;flex:0 0 auto;white-space:nowrap}form#note textarea{min-height:50vh}}
+@media (max-width:860px){form#note textarea{min-height:50vh}}
 </style></head><body class="app">
 % my $me = current();
 <%= theme_header app => 'Notes', email => ($me ? $me->{email} // '' : ''), home => '/', links => [ { href => '/new' . (stash('nb') ? '?notebook=' . Mojo::Util::url_escape(stash('nb')) : ''), label => 'New note' } ] %>
@@ -372,16 +369,16 @@ form#note textarea{min-height:60vh;font-family:var(--font-mono);font-size:var(--
 % my $heading = defined $q && length $q ? "Search: $q" : $nb ? $nb : $pinned_only ? 'Pinned' : 'Notes';
 % layout 'notes', title => $heading;
 <nav class="sidenav" aria-label="Notebooks">
-  <a class="sidenav__item<%= !$nb && !$pinned_only ? ' is-active' : '' %>" href="/">All <span class="n"><%= $count->{notes} %></span></a>
-  <a class="sidenav__item<%= $pinned_only ? ' is-active' : '' %>" href="/?pinned=1">Pinned <span class="n"><%= $count->{pinned} %></span></a>
+  <a class="sidenav__item<%= !$nb && !$pinned_only ? ' is-active' : '' %>" href="/">All <span class="badge"><%= $count->{notes} %></span></a>
+  <a class="sidenav__item<%= $pinned_only ? ' is-active' : '' %>" href="/?pinned=1">Pinned <span class="badge"><%= $count->{pinned} %></span></a>
 % if (@$notebooks) {
   <div class="sidenav__group">Notebooks</div>
 % for my $b (@$notebooks) {
-  <a class="sidenav__item book<%= $nb && $nb eq $b->{notebook} ? ' is-active' : '' %>" href="/?notebook=<%= Mojo::Util::url_escape($b->{notebook}) %>"><%= $b->{notebook} %> <span class="n"><%= $b->{notes} %></span></a>
+  <a class="sidenav__item book<%= $nb && $nb eq $b->{notebook} ? ' is-active' : '' %>" href="/?notebook=<%= Mojo::Util::url_escape($b->{notebook}) %>"><%= $b->{notebook} %> <span class="badge"><%= $b->{notes} %></span></a>
 % }
 % }
   <div class="sidenav__group">More</div>
-  <a class="sidenav__item" href="/trash">Trash <span class="n"><%= $count->{trash} %></span></a>
+  <a class="sidenav__item" href="/trash">Trash <span class="badge"><%= $count->{trash} %></span></a>
   <a class="sidenav__item" href="/export">Export</a>
 </nav>
 <main class="app__main">

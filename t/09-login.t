@@ -99,12 +99,10 @@ $t->header_is('X-Hearth-Email' => 'ann@home.test')->header_is('X-Hearth-Account'
 ok $store->{touched}{$sid}, 'session touched';
 $t->get_ok('/')->status_is(302)->header_is(Location => '/account');
 $t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/No aliases yet/)->content_like(qr/Sessions <small>\(1\)/);
-$t->get_ok('/account')->element_exists_not('a[href="http://notes.home.test/"]', 'no app links: notes is not enabled');
+$t->get_ok('/account')->element_exists_not('a.launcher__tile[href="//notes.home.test/"]', 'no notes tile in the launcher: notes is not enabled')->element_exists_not('.apps', 'no row of app buttons on the page: the launcher in the header is the one list');
 {
     local $t->app->hearth->{features}{notes} = { enabled => JSON::PP::true };
-    delete $t->app->{apps};   # drop the cached list
-    $t->get_ok('/account')->status_is(200)->text_is('a[href="http://notes.home.test/"]' => 'Notes', 'the account page links to notes when it is enabled');
-    delete $t->app->{apps};   # drop the cached list
+    $t->get_ok('/account')->status_is(200)->text_is('a.launcher__tile[href="//notes.home.test/"] .launcher__label' => 'Notes', 'the header\'s launcher lists notes once it is enabled');
 }
 # bearer token, no cookie
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
@@ -213,7 +211,7 @@ $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Fa
 $t5->post_ok('/account/aliases' => \%origin => form => { address => 'x' })->status_is(302);
 
 # ---- the admin page: ann has the admin role
-$t->get_ok('/account')->text_is('a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins');
+$t->get_ok('/account')->text_is('.topbar a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins, in the top bar');
 $t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Accounts/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]');
 $t5->get_ok('/admin')->status_is(302)->header_is(Location => '/login?next=%2Fadmin');
 # add an account

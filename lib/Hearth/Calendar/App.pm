@@ -516,18 +516,17 @@ a.ev:hover{background:color-mix(in srgb,var(--c) 40%,var(--surface));color:var(-
 a.ev.allday{background:var(--c);color:var(--silver-bright)}a.ev.allday:hover{filter:brightness(1.15)}
 a.ev .t{color:var(--text-secondary);font-variant-numeric:tabular-nums;margin-right:.25em}a.ev.allday .t{color:inherit;opacity:.85}a.ev.cont{opacity:.75}a.ev .r{font-size:.85em;opacity:.7}
 ul.day{list-style:none}ul.day li{display:flex;gap:var(--space-3);align-items:baseline;padding:var(--space-3) 0;border-bottom:1px solid var(--border)}
-ul.day .t{flex:0 0 7.5em;color:var(--text-secondary);font-variant-numeric:tabular-nums;font-size:var(--app-sm)}ul.day .dot{position:relative;top:.05em}
+ul.day .t{flex:0 0 7.5em;color:var(--text-secondary);font-variant-numeric:tabular-nums;font-size:var(--app-sm)}ul.day .dot{position:relative;top:.05em}ul.day li>span:last-child{flex:1 1 0;min-width:0;overflow-wrap:anywhere}
 ul.day a{color:var(--text-primary);font-weight:var(--weight-medium)}ul.day a:hover{color:var(--silver-bright);text-decoration:underline}ul.day .where{color:var(--text-secondary);font-size:var(--app-sm)}ul.day .cn{color:var(--text-muted);font-size:var(--app-xs)}
-form.ev{max-width:36rem}form.ev .title{font-size:var(--app-md)}form.ev .row{display:flex;flex-wrap:wrap;gap:0 var(--space-4)}form.ev .row>div{flex:1 1 10rem}form.ev .row>div.tm{flex:0 1 8rem}
+form.ev{max-width:36rem}form.ev .title{font-size:var(--app-md)}form.ev .row{display:flex;flex-wrap:wrap;align-items:flex-start;gap:0 var(--space-4)}form.ev .row>div{flex:1 1 10rem}form.ev .row>div.tm{flex:0 1 8rem}
 form.ev .check{min-height:40px;margin-bottom:var(--space-3)}form.ev .form-textarea{min-height:7rem}form.ev .cal-name{display:flex;align-items:center;gap:var(--space-2);min-height:40px}
 .bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar .sp{flex:1 1 auto}.bar small{color:var(--text-muted)}
 .conflict{border-left:3px solid var(--error);max-width:36rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
 p.hint{color:var(--text-secondary)}code{font-size:var(--app-sm);overflow-wrap:anywhere}
-@media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}.form-input,.form-select,.form-textarea{font-size:var(--app-md)}}
+@media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}}
 @media (max-width:640px){.grid{display:block;border:0;background:none;border-radius:0}.grid .hd{display:none}.cell{min-height:0;border:0;border-bottom:1px solid var(--border);padding:var(--space-2) 0;overflow:visible}.cell.empty{display:none}.cell .n{text-align:left;font-weight:var(--weight-semibold)}.cell .n a{min-width:0;height:auto;padding:0 var(--space-1);border-radius:var(--radius-sm)}
 a.ev{white-space:normal;font-size:var(--app-sm);padding:var(--space-2) var(--space-3);min-height:40px;display:flex;align-items:center;gap:var(--space-1)}a.ev .t{margin-right:var(--space-2)}.week .cell{min-height:0}
 nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day li{flex-wrap:wrap}ul.day .t{flex:0 0 100%}}
-@media (max-width:480px){.topbar__app{display:none}}
 </style></head><body class="app">
 % my $me = current();
 % my $cals = stash('cals') // [];
@@ -630,7 +629,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <ul class="day">
 % for my $e (@$entries) {
 <li><span class="t"><%= $e->{allday} ? ($e->{days} > 1 ? "all day ($e->{nth} of $e->{days})" : 'all day') : $e->{cont} ? ($e->{last} ? "until $e->{end_time}" : 'all day') : $e->{last} ? ($e->{end_time} ne $e->{time} ? "$e->{time}-$e->{end_time}" : $e->{time}) : "from $e->{time}" %></span>
-<span class="dot" style="--c:<%= $e->{cal}{color} %>"></span><span><a href="<%= event_url($e) %>?back=<%= Mojo::Util::url_escape($back) %>"><%= $e->{title} %></a><%= $e->{recurring} ? ' &#8635;' : '' %>
+<span class="dot" style="--c:<%= $e->{cal}{color} %>"></span><span><a href="<%= event_url($e) %>?back=<%= Mojo::Util::url_escape($back) %>"><%= $e->{title} %></a><%= $e->{recurring} ? " \x{21bb}" : '' %>
 % if (length $e->{location}) {
  <span class="where">- <%= $e->{location} %></span>
 % }

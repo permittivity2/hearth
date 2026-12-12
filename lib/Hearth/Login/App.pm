@@ -83,16 +83,6 @@ has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{logi
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
-# the suite's apps that are enabled here, for the account page: { name, host, path } (the calendar's page is
-# under /app/ of its site; the root is Radicale's, for phones)
-has apps => sub ($self) {
-    my @a;
-    for my $app ([ notes => 'Notes' ], [ calendar => 'Calendar', '/app/' ], [ drive => 'Drive' ], [ search => 'Search' ]) {
-        my $f = $self->hearth->{features}{ $app->[0] };
-        push @a, { name => $app->[1], host => $app->[0], path => ($app->[2] // '/') } if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
-    }
-    return \@a;
-};
 # the domains an alias may live in: base_domain and the mail feature's extra domains
 has alias_domains => sub ($self) {
     my $m = $self->hearth->{features}{mail};
@@ -791,13 +781,11 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .item .who{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}.item .who small{display:block;color:var(--text-muted)}
 .item .acts{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin-left:auto}.item .acts form{display:contents}.item .acts form.pw{display:flex;gap:var(--space-2);flex:1 1 14rem}
 .item.paused .addr{color:var(--text-muted);text-decoration:line-through}.item.disabled .who{color:var(--text-muted)}
-.apps{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-bottom:var(--space-6)}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
-@media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-input,.form-select,.form-textarea{font-size:var(--app-md)}.form-actions{flex-wrap:wrap}}
-@media (max-width:480px){.topbar__app{display:none}}
+@media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-actions{flex-wrap:wrap}}
 </style></head><body class="app">
-<%= theme_header app => (stash('app_name') // 'Sign in'), email => (stash('menu_email') // ''), home => '/' %>
+<%= theme_header app => (stash('app_name') // 'Sign in'), email => (stash('menu_email') // ''), home => '/', links => (stash('links') // []) %>
 <div class="app__body"><main class="app__main"><%= content %></main></div>
 <%= theme_footer %>
 </body></html>
@@ -922,7 +910,7 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 </div>
 
 @@ account.html.ep
-% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email};
+% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Accounts (admin)' } ] : []);
 <div class="wide">
 <h1>Your account</h1>
 % if ($error) {
@@ -933,16 +921,6 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 % }
 <p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
-% if (Hearth::Login::App::Controller::Main::is_admin($s) || @{ app->apps }) {
-<div class="apps">
-% if (Hearth::Login::App::Controller::Main::is_admin($s)) {
-<a class="btn" href="/admin">Accounts (admin)</a>
-% }
-% for my $a (@{ app->apps }) {
-<a class="btn btn-ghost" href="<%= $c->req->url->to_abs->scheme // 'http' %>://<%= $a->{host} %>.<%= app->base_domain %><%= $a->{path} %>"><%= $a->{name} %></a>
-% }
-</div>
-% }
 
 <section class="panel"><div class="panel__head"><h2 class="panel__title">Password</h2></div><div class="panel__body">
 <form method="post" action="/account/password">

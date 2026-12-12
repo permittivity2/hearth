@@ -100,7 +100,6 @@ ul.hits .s{color:var(--text-secondary);font-size:var(--app-sm)}ul.hits .s b{colo
 ul.hits .m{color:var(--text-muted);font-size:var(--app-xs)}
 p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-sm)}
 .app__main .btn{min-height:40px}
-@media (max-width:480px){.topbar__app{display:none}}
 </style></head><body class="app">
 % my $me = current();
 <%= theme_header app => 'Search', email => ($me ? $me->{email} // '' : ''), home => '/' %>
