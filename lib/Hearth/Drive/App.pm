@@ -817,7 +817,7 @@ a.tree__toggle:hover { color: var(--silver-bright); background: var(--surface-ho
 details.pop { position: relative; display: inline-block; }
 details.pop > summary { list-style: none; cursor: pointer; }
 details.pop > summary::-webkit-details-marker { display: none; }
-.pop__panel { position: absolute; top: calc(100% + var(--space-1)); left: 0; z-index: var(--z-dropdown); min-width: 300px; max-width: min(460px, calc(100vw - 2 * var(--space-4))); padding: var(--space-3); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: var(--space-2); text-align: left; white-space: normal; }
+.pop__panel { position: absolute; top: calc(100% + var(--space-1)); left: 0; z-index: var(--z-dropdown); min-width: 340px; max-width: min(460px, calc(100vw - 2 * var(--space-4))); padding: var(--space-3); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: var(--space-2); text-align: left; white-space: normal; }
 .pop--right .pop__panel { left: auto; right: 0; }
 .pop__panel form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .pop__panel .form-input, .pop__panel .form-select { min-width: 0; flex: 1 1 10em; width: auto; }
@@ -828,9 +828,10 @@ details.pop > summary::-webkit-details-marker { display: none; }
 .share__label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); margin-top: var(--space-1); }
 .share__people, .share__links { display: flex; flex-direction: column; gap: var(--space-2); }
 .share__people:empty, .share__links:empty { display: none; }
-.share__person { display: flex; gap: var(--space-2); align-items: center; }
-.share__person .who { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
-.share__person .since { font-size: var(--app-xs); color: var(--text-muted); white-space: nowrap; }
+.share__person { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-2); align-items: center; }
+.share__person .who { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
+.share__person .since { grid-column: 1; font-size: var(--app-xs); color: var(--text-muted); }
+.share__person form { grid-column: 2; grid-row: 1 / span 2; }
 .share__link { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .share__link .form-input { font-family: var(--font-mono); font-size: var(--app-xs); }
 .share__meta { font-size: var(--app-xs); color: var(--text-muted); }
