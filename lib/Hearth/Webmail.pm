@@ -5,6 +5,7 @@ use File::Path qw(make_path);
 use Hearth::Util qw(run_cmd slurp spew_atomic read_secret write_secret errmsg bool);
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
+use Hearth::Theme;
 use Digest::SHA qw(sha256_hex);
 
 # Feature module `webmail`: Roundcube behind nginx at webmail.<base_domain>,
@@ -20,6 +21,11 @@ use Digest::SHA qw(sha256_hex);
 #       enabled: true
 #       host: webmail              # under base_domain
 #       title: Mail                # shown in the browser
+#       dark: true                 # Roundcube dark by default (false: the browser's preference decides)
+#
+# Roundcube wears the suite's look: the theme's logo and tab icon (skin_logo, a supported Roundcube
+# option), the logo opens the suite's account menu, dark by default -- the last two through hearth's
+# own plugin hearth_sso (sso_plugin_files), which also sends Roundcube's sign-out on to the suite's.
 
 sub secrets_dir ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file ($self) { return $self->secrets_dir . '/webmail.password' }
@@ -82,11 +88,15 @@ sub password_conf_path ($self) { return $self->roundcube_dir . '/plugins/passwor
 sub plugins_dir        ($self) { return $self->{plugins_dir} // $ENV{HEARTH_ROUNDCUBE_PLUGINS} // '/usr/share/roundcube/plugins' }
 # where Roundcube itself looks for plugins (Debian: a directory of links into plugins_dir)
 sub plugins_link_dir   ($self) { return $ENV{HEARTH_ROUNDCUBE_PLUGIN_LINKS} // '/var/lib/roundcube/plugins' }
-# hearth's own plugin: signing out of Roundcube signs the person out of the suite (Roundcube 1.6 ends
-# only its own session; its logout_after hook is where the browser is sent on to the login's /logout)
+# hearth's own plugin, hearth_sso: signing out of Roundcube signs the person out of the suite (Roundcube
+# 1.6 ends only its own session; its logout_after hook is where the browser is sent on to the login's
+# /logout), the suite's account menu behind the logo, dark by default. Four files (sso_plugin_files).
 sub sso_plugin_dir     ($self) { return $self->plugins_dir . '/hearth_sso' }
 sub sso_plugin_path    ($self) { return $self->sso_plugin_dir . '/hearth_sso.php' }
 sub sso_plugin_ready   ($self) { return -f $self->sso_plugin_path ? 1 : 0 }
+# dark by default (features.webmail.dark, on unless false): the plugin gives a browser without a colour
+# choice the skin's "dark" cookie; the skin's own Light/Dark mode button changes it afterwards
+sub dark_default       ($self) { return !exists $self->fcfg->{dark} || bool($self->fcfg->{dark}) }
 # the plugin's files come with roundcube-plugins; an upgrade applies without installing packages, so the
 # config names the plugin only once it is there (Roundcube refuses to start with a plugin it cannot find)
 sub password_plugin_ready ($self) { return $self->password_plugin && -d $self->plugins_dir . '/password' ? 1 : 0 }
@@ -166,7 +176,15 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ oauth_client_secret => "'" . ($oauth =~ s/'/\\'/gr) . "'" ], [ oauth_auth_uri => "'" . $self->login_url . "/oauth/authorize'" ],
         [ oauth_token_uri => "'" . $self->login_internal . "/oauth/token'" ], [ oauth_identity_uri => "'" . $self->login_internal . "/oauth/userinfo'" ],
         [ oauth_scope => "'email'" ], [ oauth_identity_fields => "['email']" ], [ oauth_login_redirect => 'true' ], [ oauth_verify_peer => ($self->login_internal =~ /^https:/ ? 'true' : 'false') ],
-        [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ]);
+        # for hearth_sso: where Roundcube's sign-out goes on to, the account menu's entries, the colour default
+        [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ],
+        [ hearth_account_url => _php_q($self->login_url . '/account') ],
+        [ hearth_sites => '[' . join(', ', map { "['href' => " . _php_q($_->{href}) . ", 'label' => " . _php_q($_->{label}) . ']' } @{ $self->menu_sites }) . ']' ],
+        [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ]);
+    # the suite's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
+    # on this site too). Full URLs on purpose: Roundcube rewrites a bare absolute path into its skin
+    # directory (rcmail_output_html::fix_paths); a URL with a scheme it leaves alone.
+    my $theme = $self->url . '_theme/';
     return <<"EOT";
 <?php
 // Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
@@ -184,6 +202,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
 \$config['des_key'] = '$des';
 \$config['plugins'] = [@{[ join ', ', map { "'$_'" } 'archive', 'zipdownload', ($self->password_plugin_ready ? 'password' : ()), (defined $oauth && $self->sso_plugin_ready ? 'hearth_sso' : ()) ]}];
 \$config['skin'] = 'elastic';
+\$config['skin_logo'] = ['*' => '${theme}logo.svg', '[favicon]' => '${theme}favicon.svg'];
 \$config['log_dir'] = '@{[ $self->log_dir ]}/';
 \$config['temp_dir'] = '@{[ $self->temp_dir ]}/';
 \$config['enable_installer'] = false;
@@ -230,48 +249,221 @@ sub forget ($self) {
     return @changed;
 }
 
-# the plugin's one file, written (or removed) in place; Roundcube finds it through plugins_link_dir
+# a PHP single-quoted string
+sub _php_q ($s) { $s //= ''; $s =~ s/\\/\\\\/g; $s =~ s/'/\\'/g; return "'$s'" }
+# the account menu's links to the suite's other apps: the theme's launcher list (docs/theme.md) less this
+# webmail and the account page, which the menu names itself
+sub menu_sites ($self) {
+    my $me = lc $self->host;
+    my $account = ($self->login_url . '/account') =~ s{^https?:}{}r;
+    my @s;
+    for my $t (@{ Hearth::Theme->new(config => $self->config->load)->sites }) {
+        my $href = $t->{href} // next;
+        my ($host) = $href =~ m{^(?:https?:)?//([^/:]+)};
+        next if defined $host && lc $host eq $me;
+        next if ($href =~ s{^https?:}{}r) =~ m{^\Q$account\E/?$};
+        # with a scheme (the launcher's are scheme-relative): Roundcube's path fixer would put a bare //host/ into
+        # its skin directory, like any href that starts with a slash (rcmail_output_html::fix_paths)
+        $href = ($self->tls ? 'https:' : 'http:') . $href if $href =~ m{^//};
+        push @s, { href => $href, label => $t->{label} // $host // $href };
+    }
+    return \@s;
+}
+
+# the plugin's files, written (or removed) in place; Roundcube finds the directory through plugins_link_dir
+sub sso_plugin_files { return { 'hearth_sso.php' => sso_plugin_php(), 'hearth_sso.js' => sso_plugin_js(), 'hearth_sso.css' => sso_plugin_css(), 'localization/en_US.inc' => sso_plugin_labels() } }
 sub sso_plugin_php { return <<'EOT' }
 <?php
 // Managed by hearth (webmail feature) -- do not edit.
-// Roundcube signs in through the suite's login service (OAuth2). Signing out of Roundcube must sign the
-// person out of the suite too: once Roundcube has ended its own session (the logout_after hook), the
-// browser is sent to the login service's /logout, named by hearth_logout_uri in config.inc.php.
+// Roundcube as a member of the suite, with no edit to a skin or a template (an upgrade of Roundcube
+// cannot undo any of it):
+//  - signing out of Roundcube signs the person out of the suite: once Roundcube has ended its own
+//    session (the logout_after hook) the browser goes on to the login service's /logout
+//    (hearth_logout_uri in config.inc.php);
+//  - the logo (the suite's, skin_logo in config.inc.php) opens the suite's account menu: the signed-in
+//    address, the account page (hearth_account_url), the suite's other apps (hearth_sites), and sign out
+//    through Roundcube's own logout command, which the first point sends on. The menu's markup goes into
+//    the page footer here; hearth_sso.js wraps the skin's #logo in a button that opens it;
+//  - dark by default (hearth_dark_default): the elastic skin reads its colorMode cookie (dark|light)
+//    before the browser's preference, so a browser without the cookie is given one saying dark. The
+//    skin's own Light/Dark mode button in the rail changes it from then on (and keeps that for a year).
 class hearth_sso extends rcube_plugin
 {
+    public $task = '';   // app-wide: on every task, not only mail
+
+    private $rc;
+
     public function init()
     {
+        $this->rc = rcmail::get_instance();
         $this->add_hook('logout_after', [$this, 'logout_after']);
+
+        // the rest is for a page in a browser, not for the JSON answers to the page's requests
+        if (!$this->rc->output || $this->rc->output->type != 'html') {
+            return;
+        }
+        $this->add_texts('localization', true);
+        $this->include_stylesheet('hearth_sso.css');
+        $this->include_script('hearth_sso.js');
+        $this->rc->output->set_env('hearth_email', $this->signed_in_as());
+        $this->rc->output->set_env('hearth_account_url', $this->account_url());
+        $this->add_hook('render_page', [$this, 'render_page']);
     }
 
     public function logout_after($args)
     {
-        $url = rcmail::get_instance()->config->get('hearth_logout_uri');
+        $url = $this->rc->config->get('hearth_logout_uri');
         if ($url) {
             header('Location: ' . $url, true, 302);
             exit;
         }
         return $args;
     }
+
+    public function render_page($args)
+    {
+        // dark by default: no colour choice in this browser yet -> the skin's cookie, saying dark (a
+        // session cookie, as the skin's own; readable by its script, so not HttpOnly)
+        if ($this->rc->config->get('hearth_dark_default', true) && empty($_COOKIE['colorMode'])) {
+            rcube_utils::setcookie('colorMode', 'dark', 0, false);
+        }
+
+        // the menu's markup once per page, in the top window only (the framed message preview would
+        // bring a second one)
+        if (!empty($this->rc->output->framed) || !empty($_REQUEST['_framed'])) {
+            return $args;
+        }
+        $items = html::tag('li', ['role' => 'presentation', 'class' => 'hearth-menu-card'],
+            html::span('hearth-menu-who', rcube::Q($this->gettext('signedinas')))
+            . html::span('hearth-menu-email', rcube::Q($this->signed_in_as())));
+        if (($url = $this->account_url()) !== '') {
+            $items .= $this->menu_link($url, $this->gettext('manageaccount'), 'hearth-menu-account');
+        }
+        foreach ((array) $this->rc->config->get('hearth_sites', []) as $site) {
+            if (is_array($site) && !empty($site['href']) && !empty($site['label'])) {
+                $items .= $this->menu_link($site['href'], $site['label'], 'hearth-menu-site');
+            }
+        }
+        // Roundcube's own logout command, what the rail's Logout button runs; logout_after takes it on
+        $items .= html::tag('li', ['role' => 'menuitem'],
+            html::a(['href' => '#', 'class' => 'hearth-menu-signout active', 'onclick' => "return rcmail.command('logout')"],
+                rcube::Q($this->gettext('signout'))));
+        $this->rc->output->add_footer(html::div(['id' => 'hearth-account-menu', 'class' => 'popupmenu', 'aria-hidden' => 'true'],
+            html::tag('h3', ['id' => 'aria-label-hearth-account-menu', 'class' => 'voice'], rcube::Q($this->gettext('title')))
+            . html::tag('ul', ['class' => 'menu listing', 'role' => 'menu', 'aria-labelledby' => 'aria-label-hearth-account-menu'], $items)));
+        return $args;
+    }
+
+    private function menu_link($href, $label, $class)
+    {
+        return html::tag('li', ['role' => 'menuitem'], html::a(['href' => $href, 'class' => $class . ' active'], rcube::Q($label)));
+    }
+
+    // the account signed in: with the suite's login that is the address (the OAuth identity)
+    private function signed_in_as()
+    {
+        if (!empty($_SESSION['username'])) {
+            return (string) $_SESSION['username'];
+        }
+        return (string) $this->rc->get_user_name();
+    }
+
+    private function account_url()
+    {
+        return (string) $this->rc->config->get('hearth_account_url', '');
+    }
 }
 EOT
+sub sso_plugin_js { return <<'EOT' }
+// Managed by hearth (webmail feature) -- do not edit.
+// The suite's account menu behind the logo. The logo is in the elastic skin's own template, out of the
+// plugin API's reach from PHP, so it is wrapped here, at start-up, in a button that opens the menu
+// hearth_sso.php put in the page footer -- through UI.popup_init(), the skin's public way of making an
+// element open a popup menu: the same popover, outside-click close, Esc and aria wiring as its own.
+rcmail.addEventListener('init', function () {
+    var logo = $('#logo'), menu = $('#hearth-account-menu');
+    if (!logo.length || !menu.length) {
+        return;
+    }
+    // A <button>, not an <a>: the skin hides anchors in the rail's header on anything wider than a phone
+    // (layout.less: ".popover-header a { display: none !important }"); as an anchor the logo would vanish.
+    var btn = $('<button type="button" class="hearth-logo-btn">').attr({
+        'data-popup': 'hearth-account-menu',
+        'aria-label': rcmail.gettext('hearth_sso.account'),
+        title: rcmail.env.hearth_email || ''
+    });
+    logo.wrap(btn);
+    btn = logo.parent();
+    var wired = false;
+    if (window.UI && typeof UI.popup_init === 'function') {
+        try {
+            UI.popup_init(btn.get(0));
+            wired = true;
+        } catch (e) {
+            wired = false;
+        }
+    }
+    // without the skin's popup machinery (another skin): the logo goes to the account page -- not a
+    // menu of our own, a half-placed one being worse than none
+    if (!wired && rcmail.env.hearth_account_url) {
+        btn.on('click', function () {
+            window.location.href = rcmail.env.hearth_account_url;
+        });
+    }
+});
+EOT
+sub sso_plugin_css { return <<'EOT' }
+/* Managed by hearth (webmail feature) -- do not edit. The suite's account menu, and the logo button that opens it. */
+#hearth-account-menu { min-width: 15rem; }
+#hearth-account-menu .hearth-menu-card { display: block; padding: .7rem 1rem; border-bottom: 1px solid rgba(128, 128, 128, .25); cursor: default; white-space: normal; }
+#hearth-account-menu .hearth-menu-who { display: block; font-size: .72rem; opacity: .7; margin-bottom: .1rem; }
+#hearth-account-menu .hearth-menu-email { display: block; font-weight: 600; word-break: break-all; line-height: 1.3; }
+#hearth-account-menu ul.menu.listing li a.hearth-menu-signout { border-top: 1px solid rgba(128, 128, 128, .25); }
+
+/* The logo is wrapped in a real button (hearth_sso.js says why not an anchor): no button chrome, the logo
+   itself is the control, filling the rail's header so the whole top-left corner is the target. Flex, not
+   block: the header centres with line-height, which a block button would not pass on. */
+#layout-menu .popover-header .hearth-logo-btn { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 0; margin: 0; border: 0; background: none; cursor: pointer; color: inherit; }
+#layout-menu .popover-header .hearth-logo-btn:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+/* the skin sizes the logo through ".popover-header img", which still reaches it inside the button */
+#layout-menu .popover-header .hearth-logo-btn img { display: block; }
+/* on a phone the header is a flex row of the logo and the close button: the logo takes its own width, as the bare image did */
+html.layout-phone #layout-menu .popover-header .hearth-logo-btn { width: auto; height: auto; flex: 0 1 auto; }
+EOT
+sub sso_plugin_labels { return <<'EOT' }
+<?php
+// Managed by hearth (webmail feature) -- do not edit.
+$labels = [];
+$labels['title'] = 'Account';
+$labels['account'] = 'Account';   // the logo button's accessible name
+$labels['signedinas'] = 'Signed in as';
+$labels['manageaccount'] = 'Manage your account';
+$labels['signout'] = 'Sign out';
+EOT
 sub sso_plugin_apply ($self, $on) {
-    my ($dir, $path, $link, @changed) = ($self->sso_plugin_dir, $self->sso_plugin_path, $self->plugins_link_dir . '/hearth_sso');
+    my ($dir, $link, $files, @changed) = ($self->sso_plugin_dir, $self->plugins_link_dir . '/hearth_sso', sso_plugin_files());
     if ($on) {
         return () unless -d $self->plugins_dir;   # Roundcube not installed yet: the next apply
-        my $text = sso_plugin_php();
-        if (!-f $path || slurp($path) ne $text) {
-            unless ($self->dry_run) { make_path($dir, { mode => 0755 }); spew_atomic($path, $text, 0644) }
-            push @changed, "wrote $path (signing out of Roundcube signs out of the suite)";
+        my @wrote;
+        for my $name (sort keys %$files) {
+            my $path = "$dir/$name";
+            next if -f $path && slurp($path) eq $files->{$name};
+            unless ($self->dry_run) { make_path($path =~ s{/[^/]+$}{}r, { mode => 0755 }); spew_atomic($path, $files->{$name}, 0644) }
+            push @wrote, $name;
         }
+        push @changed, "wrote the hearth_sso plugin in $dir (" . join(', ', @wrote) . '): sign-out through the suite, the account menu behind the logo, dark by default' if @wrote;
         if (-d $self->plugins_link_dir && $self->plugins_link_dir ne $self->plugins_dir && !-e $link) {
             symlink $dir, $link unless $self->dry_run;
             push @changed, "linked $link";
         }
     }
-    elsif (-f $path) {
-        unless ($self->dry_run) { unlink $path; rmdir $dir; unlink $link if -l $link }
-        push @changed, "removed $path";
+    elsif (grep { -f "$dir/$_" } keys %$files) {
+        unless ($self->dry_run) {
+            unlink "$dir/$_" for keys %$files;
+            rmdir "$dir/localization"; rmdir $dir;   # only when nothing else is in them
+            unlink $link if -l $link;
+        }
+        push @changed, "removed $dir (the hearth_sso plugin)";
     }
     return @changed;
 }
