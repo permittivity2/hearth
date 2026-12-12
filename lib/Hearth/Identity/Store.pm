@@ -297,7 +297,7 @@ SELECT n.nspname AS schema, c.relname AS table, a.attname AS column,
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = con.conkey[1]
  WHERE con.contype = 'f' AND con.confrelid = 'identity.accounts'::regclass AND array_length(con.conkey, 1) = 1
- ORDER BY 1, 2
+ ORDER BY 1, 2, 3
 SQL
     for my $fk (@$fks) {
         my ($n) = $self->{dbh}->selectrow_array(sprintf('SELECT count(*) FROM %s.%s WHERE %s = ?', _q($fk->{schema}), _q($fk->{table}), _q($fk->{column})), undef, $id);

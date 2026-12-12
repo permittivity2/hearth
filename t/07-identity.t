@@ -140,6 +140,10 @@ like $out, qr/^bob\@example\.test\s+active\s+-/m, 'bob row (no roles)';
 
 ($rc, $out, $err) = run('account', 'show', 'ann@example.test');
 is $rc, 0, 'show ok'; like $out, qr/name: Ann · status: active · roles: admin/, 'show line'; like $out, qr/identity\.sessions\s+CASCADE\s+2/, 'owned rows walk shown';
+push @{ $store->{walk} }, { schema => 'identity', table => 'sessions', column => 'grantee_id', on_delete => 'CASCADE' };
+($rc, $out, $err) = run('account', 'show', 'ann@example.test');
+like $out, qr/identity\.sessions \(account_id\)\s+CASCADE\s+2.*identity\.sessions \(grantee_id\)\s+CASCADE\s+2/s, 'a table pointing at accounts twice names the columns';
+pop @{ $store->{walk} };
 ($rc, $out, $err) = run('account', 'show', 'zed@example.test');
 is $rc, 1, 'unknown account'; like $err, qr/no account with the email zed/, 'says so';
 

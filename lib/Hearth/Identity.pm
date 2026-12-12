@@ -174,10 +174,12 @@ sub cmd_show ($self, @args) {
     my @roles = $self->store->roles_of($a->{account_id});
     my $owned = $self->store->owned_rows($a->{account_id});
     if ($self->opt('json')) { $self->json({ %$a, roles => \@roles, owned => $owned }); return 0 }
+    # a table may point at accounts twice (drive.grants: the owner and the person granted): name the column then
+    my %times; $times{"$_->{schema}.$_->{table}"}++ for @$owned;
     $self->say("$a->{email} (#$a->{account_id})",
         sprintf('  name: %s · status: %s · roles: %s', $a->{display_name} // '-', $a->{status}, @roles ? join(', ', @roles) : '-'),
         sprintf('  created %s%s%s', $a->{created_at} // '?', $a->{disabled_at} ? " · disabled $a->{disabled_at}" : '', $a->{deleted_at} ? " · deleted $a->{deleted_at}" : ''),
-        '  rows owned:', map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}", $_->{on_delete}, $_->{rows}) } @$owned);
+        '  rows owned:', map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}" . ($times{"$_->{schema}.$_->{table}"} > 1 ? " ($_->{column})" : ''), $_->{on_delete}, $_->{rows}) } @$owned);
     return 0;
 }
 
