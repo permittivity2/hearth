@@ -1,0 +1,917 @@
+package Hearth::Contacts::App;
+use Mojo::Base 'Hearth::App', -signatures;
+use Hearth;
+use Hearth::Contacts::DAV;
+
+# The contacts app: the signed-in account's address book on a page shaped like contacts.google.com --
+# Favorites first, then everyone alphabetically, a search box, labels down the side with counts,
+# Merge & fix, Import, Trash -- and a card per contact to look at, edit, star, label and delete.
+# Runs as hearth-contacts behind nginx at contacts.<base_domain> (a site behind the login); every
+# card it shows and writes goes over CardDAV to Radicale on the loopback *as the account*
+# (X-Remote-User, Hearth::Contacts::DAV): it never reads Radicale's files and keeps nothing of its
+# own, so a phone synced to the same account and this page always agree. Who the account is comes
+# from nginx: the login's answer in X-Hearth-Email (set by nginx from the auth_request; whatever the
+# client sent is overwritten) is the one source.
+#
+#   GET  /healthz              {"ok":true,"hearthd":"0.48.0","radicale":"ok"}
+#   GET  /                     the list: Favorites (the label Starred), then the rest, alphabetical by name
+#                              ?q=words searches name, nickname, emails, phones, company, title, notes (substring);
+#                              ?label=<name> one label
+#   GET  /new   POST /new      a new contact (the form; the PUT, If-None-Match: * -- never over another card)
+#   GET  /c/<uid>              the card, every field;  GET /c/<uid>.vcf  the card as a file
+#   GET  /c/<uid>/edit         the form;  POST /c/<uid>  saves it (PUT with If-Match: the ETag the form carried --
+#                              changed on a phone meanwhile: refused with the saved version shown, nothing overwritten)
+#   POST /c/<uid>/star         on=1|0 (the label Starred);  POST /c/<uid>/labels  label=... (several) + new=a, b
+#   POST /c/<uid>/delete       to the trash: the card moves to the address book "Trash" (made on demand), stamped
+#   GET  /trash                what is in the trash;  POST /trash/restore uid=;  /trash/destroy uid=;  /trash/empty
+#   GET  /labels  POST /labels action=new|rename|delete: a label is the CATEGORIES of the cards that carry it
+#   GET  /merge   POST /merge  Merge & fix: cards sharing an email, a phone or a name; keep=<uid>&drop=<uid> joins
+#                              the second into the first and moves it to the trash
+#   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped
+#   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
+# POSTs must come from a page under base_domain (Origin or Referer). The form knows FN, N, NICKNAME, EMAIL, TEL,
+# ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was.
+
+has config_ttl => 60;       # a changed listen or trash_days is seen within a minute
+sub fcfg ($self) { return $self->feature('contacts') }
+sub trash_days ($self) { return $self->fcfg->{trash_days} // 30 }
+sub radicale ($self) { return ($self->feature('calendar')->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r }
+sub dav ($self, @set) {
+    if (@set) { $self->{dav} = $set[0]; $self->{dav_pinned} = 1; return $self }
+    return $self->{dav} if $self->{dav} && ($self->{dav_pinned} || $self->{dav}->base eq $self->radicale);
+    return $self->{dav} = Hearth::Contacts::DAV->new(base => $self->radicale);
+}
+
+sub startup ($self) {
+    $self->hearth_startup(__PACKAGE__);
+    $self->types->type(vcf => "text/vcard; charset=utf-8");
+    # who: nginx asked the login service and set this header from the answer (the client's own copy is overwritten)
+    $self->helper(current => sub ($c) {
+        return $c->stash->{current} if exists $c->stash->{current};
+        my $h = $c->req->headers;
+        my $email = lc($h->header('X-Hearth-Email') // '');
+        return $c->stash->{current} = $email =~ /^[^\s\/@]+@[^\s\/@]+$/ ? { email => $email, account_id => $h->header('X-Hearth-Account'), roles => $h->header('X-Hearth-Roles') // '' } : undef;
+    });
+    $self->helper(card_url => sub ($c, $r, $tail = '') { return '/c/' . Mojo::Util::url_escape($r->{uid}) . $tail });
+    $self->helper(photo_url => sub ($c, $r) { return '/p/' . Mojo::Util::url_escape($r->{book}{slug}) . '/' . Mojo::Util::url_escape($r->{file}) });
+    $self->helper(type_word => sub ($c, $t) { return $t eq 'cell' ? 'Mobile' : $t eq 'other' || !length $t ? '' : ucfirst $t });
+    my $r = $self->routes;
+    $r->get('/healthz')->to('main#healthz');
+    my $me = $r->under('/')->to('main#signed_in');
+    $me->get('/')->to('main#index');
+    $me->get('/new')->to('main#new_form');
+    $me->get('/trash')->to('main#trash_list');
+    $me->get('/labels')->to('main#labels_page');
+    $me->get('/merge')->to('main#merge_page');
+    $me->get('/import')->to('main#import_form');
+    $me->get('/export')->to('main#export');
+    $me->get('/p/#book/#file')->to('main#photo');
+    $me->get('/c/#uid/edit')->to('main#edit');
+    $me->get('/c/#uid')->to('main#card');
+    my $act = $me->under('/')->to('main#same_origin');
+    $act->post('/new')->to('main#create');
+    $act->post('/c/#uid')->to('main#save');
+    $act->post('/c/#uid/star')->to('main#star');
+    $act->post('/c/#uid/labels')->to('main#card_labels');
+    $act->post('/c/#uid/delete')->to('main#remove');
+    $act->post('/trash/restore')->to('main#restore');
+    $act->post('/trash/destroy')->to('main#destroy');
+    $act->post('/trash/empty')->to('main#empty_trash');
+    $act->post('/labels')->to('main#labels_act');
+    $act->post('/merge')->to('main#merge');
+    $act->post("/import")->to("main#do_import");
+}
+
+package Hearth::Contacts::App::Controller::Main;
+use Mojo::Base 'Hearth::App::Controller', -signatures;
+use Mojo::Util ();
+use Digest::SHA ();
+use Hearth;
+use Hearth::Calendar::DAV ();
+use Hearth::Contacts::Book;
+use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone normal_email);
+use Hearth::Util qw(random_token);
+
+my @COLORS = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
+my @EMAIL_TYPES = ([ home => 'Home' ], [ work => 'Work' ], [ other => 'Other' ]);
+my @TEL_TYPES = ([ cell => 'Mobile' ], [ home => 'Home' ], [ work => 'Work' ], [ main => 'Main' ], [ fax => 'Fax' ], [ pager => 'Pager' ], [ other => 'Other' ]);
+
+sub healthz ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $ok = $c->app->dav->ping;
+    return $c->render(json => { ok => \1, hearthd => $Hearth::VERSION, radicale => ($ok ? 'ok' : 'error') });
+}
+sub me ($c) { return $c->current->{email} }
+sub _trim ($s) { $s //= ''; $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return $s }
+sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; return $e }
+sub _back ($c, $default = '/') { my $b = $c->param('back') // ''; return $b =~ m{^/[^\s]*$} && $b !~ m{^//} ? $b : $default }
+sub now_stamp () { my @t = gmtime; return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]) }
+
+# ---- what the account has --------------------------------------------------------------------------
+sub books ($c) { return $c->stash->{books} //= Hearth::Contacts::Book::books($c->app->dav, $c->me) }
+# every live card as a row for the page: the display fields next to the entry
+sub rows ($c) {
+    return $c->stash->{rows} if $c->stash->{rows};
+    my $entries = Hearth::Contacts::Book::entries($c->app->dav, $c->me, $c->books->{live});
+    return $c->stash->{rows} = [ sort { $a->{sort} cmp $b->{sort} || $a->{uid} cmp $b->{uid} } map { _row($_) } @$entries ];
+}
+sub trash_rows ($c) {
+    my $t = $c->books->{trash} or return [];
+    return [ sort { ($b->{card}->trashed // '') cmp ($a->{card}->trashed // '') || $a->{sort} cmp $b->{sort} } map { _row($_) } @{ Hearth::Contacts::Book::entries($c->app->dav, $c->me, [$t]) } ];
+}
+sub _row ($e) {
+    my $card = $e->{card};
+    my $name = $card->display_name;
+    my @em = $card->emails; my @tel = $card->tels;
+    my ($org, $title) = ($card->org, $card->title);
+    my $photo = $card->photo;
+    my $sum = 0; $sum += ord for split //, lc $name;
+    return { %$e, name => (length $name ? $name : '(no name)'), named => (length $name ? 1 : 0), sort => lc($name), initial => $card->initial, color => $COLORS[ $sum % @COLORS ],
+             photo => ($photo && $photo->{data} ? 1 : 0), emails => \@em, tels => \@tel, email => ($em[0] ? $em[0]{value} : ''), tel => ($tel[0] ? $tel[0]{value} : ''),
+             org => $org, title => $title, job => join(', ', grep { length } $title, $org), starred => $card->starred, labels => [ $card->labels ], nickname => $card->nickname };
+}
+sub _find ($c, $uid, $rows = undef) { my ($r) = grep { $_->{uid} eq $uid } @{ $rows // $c->rows }; return $r }
+# the labels in use, with counts, alphabetical; Starred is the Favorites group and not a label
+sub label_counts ($c) {
+    my %n; for my $r (@{ $c->rows }) { $n{$_}++ for @{ $r->{labels} } }
+    return [ map { { name => $_, count => $n{$_} } } sort { lc $a cmp lc $b } keys %n ];
+}
+# pairs of cards that look like one person: the same email, the same phone, the same name
+sub duplicates ($c) {
+    my (%by, %pair);
+    for my $r (@{ $c->rows }) {
+        push @{ $by{ 'email ' . normal_email($_->{value}) } }, $r for grep { length $_->{value} } @{ $r->{emails} };
+        push @{ $by{ 'phone ' . normal_phone($_->{value}) } }, $r for grep { length normal_phone($_->{value}) >= 7 } @{ $r->{tels} };
+        my $n = Hearth::Contacts::VCard::normal_name($r->{name});
+        push @{ $by{"name $n"} }, $r if $r->{named} && length $n >= 2;
+    }
+    for my $k (sort keys %by) {
+        my @g = @{ $by{$k} };
+        my %seen; @g = grep { !$seen{ $_->{uid} }++ } @g;
+        next if @g < 2;
+        for my $i (0 .. $#g) { for my $j ($i + 1 .. $#g) {
+            my ($keep, $drop) = sort { ($a->{card}->rev // "") cmp ($b->{card}->rev // "") || $a->{uid} cmp $b->{uid} } $g[$i], $g[$j];
+            my $p = $pair{"$keep->{uid}\0$drop->{uid}"} //= { keep => $keep, drop => $drop, why => [] };
+            push @{ $p->{why} }, $k =~ /^name / ? 'the same name' : $k =~ /^email (.*)/ ? "the email $1" : 'a phone number';
+        } }
+    }
+    return [ sort { $a->{keep}{sort} cmp $b->{keep}{sort} } values %pair ];
+}
+sub _common ($c) {
+    $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), count => scalar @{ $c->rows }, labels => $c->label_counts, dups => scalar @{ $c->duplicates }, label => undef, q => undef);
+}
+# every page starts with the address books: a Radicale that will not answer is an error page
+sub _page ($c, $code) {
+    my $ok = eval { $c->rows; 1 };
+    return $c->_fail($@) unless $ok;
+    $c->_common;
+    return $code->();
+}
+sub _fail ($c, $e) {
+    $c->stash(notice => undef, error => 'The contacts server did not answer: ' . _clean($e), count => 0, labels => [], dups => 0, label => undef, q => undef);
+    return $c->render('fail', status => 503);
+}
+# the address book new cards go into: the first one, made as "Contacts" when the account has none yet
+sub default_book ($c) {
+    my $books = $c->books;
+    return $books->{live}[0] if @{ $books->{live} };
+    my $b = Hearth::Contacts::Book::make_book($c->app->dav, $c->me, 'Contacts', $books);
+    push @{ $books->{live} }, $b;
+    return $b;
+}
+sub trash_book ($c) {
+    my $books = $c->books;
+    return $books->{trash} //= Hearth::Contacts::Book::make_book($c->app->dav, $c->me, Hearth::Contacts::Book::trash_name(), $books);
+}
+
+# ---- the list -----------------------------------------------------------------------------------------
+sub index ($c) {
+    return $c->_page(sub {
+        my $q = _trim($c->param('q'));
+        my $label = _trim($c->param('label'));
+        my @rows = @{ $c->rows };
+        @rows = grep { my $r = $_; grep { lc $_ eq lc $label } @{ $r->{labels} } } @rows if length $label;
+        if (length $q) {
+            my $lq = lc $q;
+            my $digits = $q =~ s/\D//gr;
+            @rows = grep { my $r = $_;
+                index(lc join("\n", $r->{name}, $r->{nickname}, $r->{org}, $r->{title}, (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), @{ $r->{labels} }, $r->{card}->note), $lq) >= 0
+                || (length $digits >= 3 && grep { index($_->{value} =~ s/\D//gr, $digits) >= 0 } @{ $r->{tels} }) } @rows;
+        }
+        my @fav = grep { $_->{starred} } @rows;
+        my @rest = grep { !$_->{starred} } @rows;
+        $c->stash(q => (length $q ? $q : undef), label => (length $label ? $label : undef), fav => \@fav, rest => \@rest, shown => scalar @rows,
+                  back => '/' . (length $q || length $label ? '?' . join('&', (length $q ? 'q=' . Mojo::Util::url_escape($q) : ()), (length $label ? 'label=' . Mojo::Util::url_escape($label) : ())) : ''));
+        return $c->render('index');
+    });
+}
+
+# ---- the card -----------------------------------------------------------------------------------------
+sub card ($c) {
+    my $uid = $c->param('uid');
+    my $vcf = $uid =~ s/\.vcf$//;
+    return $c->_page(sub {
+        my $r = $c->_find($uid);
+        my $trashed = 0;
+        if (!$r) { $r = $c->_find($uid, $c->trash_rows); $trashed = 1 if $r }
+        return $c->render(text => "No such contact.\n", status => 404) unless $r;
+        if ($vcf) {
+            my $name = lc($r->{name}) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+            $c->res->headers->content_disposition('attachment; filename="' . (substr($name, 0, 60) || 'contact') . '.vcf"');
+            return $c->render(data => do { my $t = $r->{card}->to_string; utf8::encode($t); $t }, format => 'vcf');
+        }
+        my $photo = $r->{card}->photo;
+        $c->stash(r => $r, trashed => $trashed, photo_src => ($photo && $photo->{data} ? 'data:' . $photo->{mime} . ';base64,' . Mojo::Util::b64_encode($photo->{data}, '') : undef), back => $c->_back('/'));
+        return $c->render('card');
+    });
+}
+# a card's photo for the list, by its place on the server: one GET
+sub photo ($c) {
+    my ($slug, $file) = ($c->param('book'), $c->param('file'));
+    return $c->render(text => "No such photo.\n", status => 404) if $slug =~ m{^\.|/} || $file =~ m{^\.|/};
+    my $href = Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($slug) . '/' . Hearth::Calendar::DAV::esc($file);
+    my $it = eval { $c->app->dav->get($c->me, $href) };
+    return $c->render(text => "The contacts server did not answer.\n", status => 503) if $@;
+    my $card = $it ? Hearth::Contacts::VCard->parse($it->{ics}) : undef;
+    my $p = $card ? $card->photo : undef;
+    return $c->render(text => "No such photo.\n", status => 404) unless $p && $p->{data};
+    $c->res->headers->content_type($p->{mime} =~ m{^image/[a-z0-9.+-]+$} ? $p->{mime} : 'application/octet-stream');
+    $c->res->headers->cache_control('private, max-age=300');
+    return $c->render(data => $p->{data});
+}
+
+# ---- the form -------------------------------------------------------------------------------------------
+# the fields from the form, cleaned; error => why not. Lists come as email[] / email_type[] and so on.
+sub fields ($c) {
+    my %f = map { $_ => _trim($c->param($_)) } qw(prefix given additional family suffix nickname org title bday note labels_new);
+    $f{note} = ($c->param('note') // '') =~ s/\r\n?/\n/gr =~ s/^\s+|\s+$//gr;
+    my $list = sub ($name, $types) {
+        my @v = @{ $c->every_param($name) };
+        my @t = @{ $c->every_param("${name}_type") };
+        my %ok = map { $_->[0] => 1 } @$types;
+        return [ map { { value => _trim($v[$_]), type => ($ok{ $t[$_] // '' } ? $t[$_] : 'other') } } grep { _trim($v[$_]) =~ /\S/ } 0 .. $#v ];
+    };
+    $f{emails} = $list->('email', \@EMAIL_TYPES);
+    $f{tels} = $list->('tel', \@TEL_TYPES);
+    $f{urls} = $list->('url', \@EMAIL_TYPES);
+    $_->{pref} = 0 for @{ $f{emails} }, @{ $f{tels} };
+    $f{emails}[0]{pref} = 1 if @{ $f{emails} };
+    $f{tels}[0]{pref} = 1 if @{ $f{tels} };
+    my @adr;
+    my %a = map { $_ => $c->every_param("adr_$_") } qw(street city region code country type);
+    for my $i (0 .. $#{ $a{street} }) {
+        my %one = map { $_ => _trim($a{$_}[$i]) } qw(street city region code country);
+        $one{street} = ($a{street}[$i] // "") =~ s/\r\n?/\n/gr =~ s/^\s+|\s+$//gr;
+        $one{type} = ($a{type}[$i] // '') =~ /^(home|work)$/ ? $1 : 'other';
+        push @adr, \%one if grep { length } @one{qw(street city region code country)};
+    }
+    $f{adrs} = \@adr;
+    $f{labels} = [ grep { length } map { _trim($_) } @{ $c->every_param('label') }, split /,/, $f{labels_new} ];
+    $f{fn} = join ' ', grep { length } @f{qw(prefix given additional family suffix)};
+    $f{photo_remove} = $c->param('photo_remove') ? 1 : 0;
+    my $up = $c->req->upload('photo');
+    if ($up && $up->size) {
+        my $bytes = $up->slurp;
+        my $mime = $bytes =~ /^\xFF\xD8\xFF/ ? 'image/jpeg' : $bytes =~ /^\x89PNG/ ? 'image/png' : $bytes =~ /^GIF8/ ? 'image/gif' : $bytes =~ /^RIFF.{4}WEBP/s ? 'image/webp' : undef;
+        $f{error} = !$mime ? 'The photo must be a JPEG, PNG, GIF or WebP image.' : $up->size > 2 * 1024 * 1024 ? 'The photo is too big (2 MB at most).' : undef;
+        $f{photo} = { mime => $mime, data => $bytes } if $mime && !$f{error};
+    }
+    $f{error} //= !length $f{fn} && !length $f{org} && !@{ $f{emails} } && !@{ $f{tels} } ? 'A name, a company, an email address or a phone number is needed.'
+               : (grep { length($_) > 200 } @f{qw(prefix given additional family suffix nickname org title)}, map { $_->{value} } @{ $f{emails} }, @{ $f{tels} }, @{ $f{urls} }) ? 'A field is too long (200 characters at most).'
+               : (grep { length($_) > 100 } @{ $f{labels} }) ? 'A label is too long (100 characters at most).'
+               : length $f{note} > 20000 ? 'The notes are too long (20000 characters at most).'
+               : length $f{bday} && $f{bday} !~ /^(\d{4}-\d\d-\d\d|--\d\d-\d\d)$/ ? 'The birthday is not a date (YYYY-MM-DD, or --MM-DD without the year).'
+               : (grep { $_->{value} !~ /^[^\s@]+@[^\s@]+$/ } @{ $f{emails} }) ? 'An email address does not look like one.' : undef;
+    return %f;
+}
+sub _editor ($c, %s) {
+    $c->stash(is_new => 1, r => undef, etag => undef, prefix => '', given => '', additional => '', family => '', suffix => '', nickname => '', org => '', title => '', bday => '', note => '',
+              emails => [], tels => [], urls => [], adrs => [], card_labels => [], photo_src => undef, error => undef, conflict => undef, back => '/', email_types => \@EMAIL_TYPES, tel_types => \@TEL_TYPES, %s);
+}
+sub new_form ($c) {
+    return $c->_page(sub {
+        my $label = _trim($c->param('label'));
+        $c->_editor(card_labels => (length $label ? [$label] : []), back => $c->_back("/"));
+        return $c->render('edit');
+    });
+}
+# the card from the form fields: a new one, or the stored one with the form's properties replaced
+sub _apply ($card, %f) {
+    $card->set_fn($f{fn});
+    $card->set_n(map { $_ => $f{$_} } qw(family given additional prefix suffix));
+    $card->set_nickname($f{nickname});
+    $card->set_org($f{org}, $card->org_units);
+    $card->set_title($f{title});
+    $card->set_bday($f{bday});
+    $card->set_note($f{note});
+    $card->set_emails($f{emails}); $card->set_tels($f{tels}); $card->set_adrs($f{adrs}); $card->set_urls($f{urls});
+    $card->set_categories([ @{ $f{labels} }, ($card->starred ? 'Starred' : ()) ]);
+    if ($f{photo}) { $card->set_photo($f{photo}{mime}, $f{photo}{data}) } elsif ($f{photo_remove}) { $card->set_photo(undef) }
+    $card->touch;
+    return $card;
+}
+sub _form_stash ($c, %f) {
+    return ((map { $_ => $f{$_} } qw(prefix given additional family suffix nickname org title bday note emails tels urls adrs)), card_labels => $f{labels}, back => $c->_back("/"));
+}
+sub create ($c) {
+    return $c->_page(sub {
+        my %f = $c->fields;
+        if ($f{error}) { $c->_editor($c->_form_stash(%f), error => $f{error}); return $c->render('edit', status => 400) }
+        my $uid = random_token(32, 'hex');
+        my $card = _apply(Hearth::Contacts::VCard->new(uid => $uid), %f);
+        my $book = eval { $c->default_book };
+        return $c->_fail($@) unless $book;
+        my $r = eval { $c->app->dav->put($c->me, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
+        if (!$r || $r->{stale}) { $c->_editor($c->_form_stash(%f), error => 'The contacts server refused the card: ' . ($r ? 'that name is taken; try again' : _clean($@))); return $c->render('edit', status => 503) }
+        $c->flash(notice => 'Added ' . ($card->display_name || 'the contact') . '.');
+        return $c->redirect_to('/c/' . Mojo::Util::url_escape($uid));
+    });
+}
+# the form filled from a stored card
+sub _fill ($c, $r) {
+    my $card = $r->{card};
+    my $n = $card->n;
+    my $photo = $card->photo;
+    return (is_new => 0, r => $r, etag => $r->{etag}, (map { $_ => $n->{$_} } qw(prefix given additional family suffix)), nickname => $card->nickname, org => $card->org, title => $card->title, bday => $card->bday, note => $card->note,
+            emails => [ $card->emails ], tels => [ $card->tels ], urls => [ $card->urls ], adrs => [ $card->adrs ], card_labels => [ $card->labels ],
+            photo_src => ($photo && $photo->{data} ? 'data:' . $photo->{mime} . ';base64,' . Mojo::Util::b64_encode($photo->{data}, '') : undef));
+}
+sub edit ($c) {
+    return $c->_page(sub {
+        my $r = $c->_find($c->param('uid')) or return $c->render(text => "No such contact.\n", status => 404);
+        $c->_editor($c->_fill($r), back => $c->_back($c->card_url($r)));
+        return $c->render('edit');
+    });
+}
+sub save ($c) {
+    return $c->_page(sub {
+        my $r = $c->_find($c->param('uid')) or return $c->render(text => "No such contact.\n", status => 404);
+        my %f = $c->fields;
+        my $etag = $c->param('etag') // '';
+        my %fill = $c->_fill($r);
+        my %keep = (is_new => 0, r => $r, etag => $etag, photo_src => ($f{photo_remove} ? undef : $fill{photo_src}));
+        if ($f{error}) { $c->_editor($c->_form_stash(%f), %keep, error => $f{error}); return $c->render('edit', status => 400) }
+        my $card = _apply($r->{card}, %f);
+        my $res = length $etag ? eval { $c->app->dav->put($c->me, $r->{href}, $card->to_string, etag => $etag) } : { stale => 1 };
+        if (!$res) { $c->_editor($c->_form_stash(%f), %keep, error => 'The contacts server refused the change: ' . _clean($@)); return $c->render('edit', status => 503) }
+        if ($res->{stale}) {
+            # changed on a phone or in another window since the form was opened: nothing is overwritten; what is saved now is shown
+            my $cur = $c->_find($r->{uid}, Hearth::Contacts::Book::entries($c->app->dav, $c->me, [ $r->{book} ]) ) ;
+            $cur = $cur ? _row($cur) : $r;
+            $c->_editor($c->_form_stash(%f), %keep, etag => $cur->{etag}, conflict => $cur, error => 'This contact was changed somewhere else after you opened it. Your entries are below, unsaved; the saved version is further down. Save again to keep yours.');
+            return $c->render('edit', status => 409);
+        }
+        $c->flash(notice => 'Saved ' . ($card->display_name || 'the contact') . '.');
+        return $c->redirect_to($c->card_url($r));
+    });
+}
+# one change to a stored card -- the star, the labels, a merge -- written with If-Match; stale: a banner, nothing overwritten
+sub _rewrite ($c, $r, $etag, $code, $what) {
+    $code->($r->{card});
+    $r->{card}->touch;
+    my $res = eval { $c->app->dav->put($c->me, $r->{href}, $r->{card}->to_string, (length $etag ? (etag => $etag) : ())) };
+    if (!$res) { $c->flash(error => 'The contacts server refused the change: ' . _clean($@)); return 0 }
+    if ($res->{stale}) { $c->flash(error => "$r->{name} was changed somewhere else after this page was opened; look at it again first."); return 0 }
+    $c->flash(notice => $what) if defined $what;
+    return 1;
+}
+sub star ($c) {
+    return $c->_page(sub {
+        my $r = $c->_find($c->param('uid')) or return $c->render(text => "No such contact.\n", status => 404);
+        my $on = $c->param('on') ? 1 : 0;
+        $c->_rewrite($r, $c->param('etag') // '', sub ($card) { $card->set_starred($on) }, ($on ? "$r->{name} is a favorite." : "$r->{name} is no longer a favorite."));
+        return $c->redirect_to($c->_back($c->card_url($r)));
+    });
+}
+sub card_labels ($c) {
+    return $c->_page(sub {
+        my $r = $c->_find($c->param('uid')) or return $c->render(text => "No such contact.\n", status => 404);
+        my @labels = grep { length($_) && length($_) <= 100 } map { _trim($_) } @{ $c->every_param('label') }, split /,/, ($c->param('new') // '');
+        $c->_rewrite($r, $c->param('etag') // '', sub ($card) { $card->set_categories([ @labels, ($card->starred ? 'Starred' : ()) ]) }, 'Labels saved.');
+        return $c->redirect_to($c->_back($c->card_url($r)));
+    });
+}
+# to the trash: the card goes into the Trash address book (stamped with when), then leaves its own
+sub _to_trash ($c, $r) {
+    my $trash = $c->trash_book;
+    $r->{card}->set_trashed(now_stamp());
+    my $file = $r->{file};
+    my $res = $c->app->dav->put($c->me, $trash->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
+    if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $c->app->dav->put($c->me, $trash->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
+    die "the trash would not take the card\n" if $res->{stale};
+    my $d = $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
+    die "$r->{name} was changed somewhere else meanwhile; it is in the trash and still in its address book -- look at it again\n" if $d->{stale};
+    return 1;
+}
+sub remove ($c) {
+    return $c->_page(sub {
+        my $r = $c->_find($c->param('uid')) or return $c->render(text => "No such contact.\n", status => 404);
+        my $ok = eval { $c->_to_trash($r) };
+        $c->flash($ok ? (notice => "$r->{name} is in the trash.") : (error => 'Could not move it to the trash: ' . _clean($@)));
+        return $c->redirect_to($ok ? $c->_back('/') : $c->card_url($r));
+    });
+}
+# ---- the trash --------------------------------------------------------------------------------------------
+sub trash_list ($c) {
+    return $c->_page(sub {
+        my $rows = eval { $c->trash_rows };
+        return $c->_fail($@) unless $rows;
+        $c->stash(rows => $rows, days => $c->app->trash_days);
+        return $c->render('trash');
+    });
+}
+sub _trash_card ($c) {
+    my $uid = $c->param('uid') // '';
+    my $r = $c->_find($uid, eval { $c->trash_rows } // []);
+    $c->render(text => "That contact is not in the trash.\n", status => 404) unless $r;
+    return $r;
+}
+sub restore ($c) {
+    return $c->_page(sub {
+        my $r = $c->_trash_card or return;
+        my $ok = eval {
+            my $book = $c->default_book;
+            $r->{card}->set_trashed(undef);
+            my $file = $r->{file};
+            my $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
+            if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
+            die "the address book would not take the card back\n" if $res->{stale};
+            $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
+            1;
+        };
+        $c->flash($ok ? (notice => "$r->{name} is back.") : (error => 'Could not restore it: ' . _clean($@)));
+        return $c->redirect_to($ok ? $c->card_url($r) : '/trash');
+    });
+}
+sub destroy ($c) {
+    return $c->_page(sub {
+        my $r = $c->_trash_card or return;
+        my $res = eval { $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag}) };
+        $c->flash($res && !$res->{stale} ? (notice => "$r->{name} is deleted for good.") : (error => 'Could not delete it: ' . ($res ? 'it changed meanwhile' : _clean($@))));
+        return $c->redirect_to('/trash');
+    });
+}
+sub empty_trash ($c) {
+    return $c->_page(sub {
+        my $rows = eval { $c->trash_rows } // [];
+        my $n = 0;
+        for my $r (@$rows) { my $res = eval { $c->app->dav->delete($c->me, $r->{href}) }; $n++ if $res && !$res->{stale} }
+        $c->flash(notice => $n == 1 ? '1 contact deleted for good.' : "$n contacts deleted for good.");
+        return $c->redirect_to('/trash');
+    });
+}
+# ---- labels -----------------------------------------------------------------------------------------------
+sub labels_page ($c) { return $c->_page(sub { return $c->render('labels') }) }
+sub labels_act ($c) {
+    return $c->_page(sub {
+        my $action = $c->param('action') // '';
+        my ($name, $to) = map { _trim($c->param($_)) } qw(name to);
+        $name =~ s/,/ /g; $to =~ s/,/ /g;
+        return $c->render(text => "A label name of 1 to 100 characters is needed.\n", status => 400) if !length $name || length $name > 100 || ($action eq 'rename' && (!length $to || length $to > 100));
+        return $c->render(text => "The label Starred is the Favorites group.\n", status => 400) if lc $name eq 'starred' || lc $to eq 'starred';
+        if ($action eq 'new') { $c->flash(notice => "The label \"$name\" shows in the list once a contact carries it: open a contact and add it under Labels."); return $c->redirect_to('/?label=' . Mojo::Util::url_escape($name)) }
+        return $c->render(text => "action must be new, rename or delete.\n", status => 400) unless $action =~ /^(rename|delete)$/;
+        my $n = 0;
+        for my $r (grep { my $r = $_; grep { lc $_ eq lc $name } @{ $r->{labels} } } @{ $c->rows }) {
+            my @l = map { lc $_ eq lc $name ? ($action eq 'rename' ? $to : ()) : $_ } @{ $r->{labels} };
+            $n++ if $c->_rewrite($r, $r->{etag}, sub ($card) { $card->set_categories([ @l, ($card->starred ? 'Starred' : ()) ]) }, undef);
+        }
+        my $what = $n == 1 ? '1 contact' : "$n contacts";
+        $c->flash(notice => $action eq 'rename' ? "Renamed the label \"$name\" to \"$to\" ($what)." : "Removed the label \"$name\" ($what kept, without it).");
+        return $c->redirect_to($action eq 'rename' ? '/?label=' . Mojo::Util::url_escape($to) : '/labels');
+    });
+}
+# ---- merge & fix --------------------------------------------------------------------------------------------
+sub merge_page ($c) { return $c->_page(sub { $c->stash(pairs => $c->duplicates); return $c->render('merge') }) }
+sub merge ($c) {
+    return $c->_page(sub {
+        my ($keep, $drop) = map { $c->_find($c->param($_) // '') } qw(keep drop);
+        return $c->render(text => "keep and drop must name two contacts.\n", status => 400) unless $keep && $drop && $keep->{uid} ne $drop->{uid};
+        my $ok = $c->_rewrite($keep, $keep->{etag}, sub ($card) { $card->absorb($drop->{card}) }, undef);
+        return $c->redirect_to('/merge') unless $ok;
+        my $t = eval { $c->_to_trash($drop) };
+        $c->flash($t ? (notice => "Merged $drop->{name} into $keep->{name}; $drop->{name} is in the trash.") : (error => "Merged, but $drop->{name} could not be moved to the trash: " . _clean($@)));
+        return $c->redirect_to('/merge');
+    });
+}
+# ---- import and export ---------------------------------------------------------------------------------------
+sub import_form ($c) { return $c->_page(sub { $c->stash(books => $c->books); return $c->render('import') }) }
+sub do_import ($c) {
+    return $c->_page(sub {
+        my $up = $c->req->upload('file');
+        if (!$up || !$up->size) { $c->flash(error => 'Choose a .vcf or .csv file first.'); return $c->redirect_to('/import') }
+        if ($up->size > 50 * 1024 * 1024) { $c->flash(error => 'The file is too big (50 MB at most).'); return $c->redirect_to('/import') }
+        my $raw = $up->slurp;
+        utf8::decode($raw);
+        my ($cards) = Hearth::Contacts::Book::parse_import($raw, $up->filename // "");
+        if (!@$cards) { $c->flash(error => 'Nothing to import: the file holds no vCard and is not a Google Contacts CSV export.'); return $c->redirect_to('/import') }
+        my $books = $c->books;
+        my ($book) = grep { $_->{slug} eq ($c->param('book') // '') } @{ $books->{live} };
+        $book //= eval { $c->default_book } or return $c->_fail($@);
+        my %have = map { $_->{uid} => 1 } grep { length $_->{uid} } @{ $c->rows }, @{ (eval { $c->trash_rows }) // [] };
+        my ($added, $existed, $failed) = (0, 0, 0);
+        for my $card (@$cards) {
+            my $uid = $card->uid;
+            unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(Digest::SHA::sha1_hex(do { my $t = $card->to_string; utf8::encode($t); $t }), 0, 32); $card->add('UID', $uid) }
+            if ($have{$uid}++) { $existed++; next }
+            my $res = eval { $c->app->dav->put($c->me, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
+            $res && !$res->{stale} ? $added++ : $failed++;
+        }
+        $c->flash(notice => sprintf('Imported %d contact%s into %s%s%s.', $added, $added == 1 ? '' : 's', $book->{name}, $existed ? " ($existed already there)" : '', $failed ? ", $failed refused by the server" : ''));
+        return $c->redirect_to('/');
+    });
+}
+sub export ($c) {
+    return $c->_page(sub {
+        my $text = join '', map { $_->{card}->to_string } @{ $c->rows };
+        utf8::encode($text);
+        my @d = (localtime)[5, 4, 3];
+        $c->res->headers->content_disposition(sprintf('attachment; filename="contacts-%04d-%02d-%02d.vcf"', $d[0] + 1900, $d[1] + 1, $d[2]));
+        return $c->render(data => $text, format => 'vcf');
+    });
+}
+
+1;
+
+package Hearth::Contacts::App;   # the templates below belong to the app class, not the controller
+
+__DATA__
+
+@@ layouts/contacts.html.ep
+<!doctype html>
+<html lang="en"><head><%= theme_head(title()) %>
+<style>
+.banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}
+.app__main .btn{min-height:40px}
+.sidenav-btn{display:none}
+.sidenav .create{margin:0 var(--space-2) var(--space-3);justify-content:flex-start;gap:var(--space-2);font-weight:var(--weight-medium)}
+.sidenav__group.lbl{display:flex;align-items:center;gap:var(--space-2)}.sidenav__group.lbl span{flex:1 1 auto}.sidenav__group.lbl summary{min-height:28px;min-width:28px;padding:0 var(--space-2);font-size:var(--app-md);line-height:1}
+.badge--hot{background:var(--error);color:#fff}
+.toolbar form.search{display:flex;gap:var(--space-2);flex:1 1 14rem}.toolbar form.search .form-input{flex:1 1 auto;min-width:0}
+h2.hd{display:flex;align-items:baseline;gap:var(--space-2);margin-bottom:var(--space-3)}h2.hd small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
+.meta{color:var(--text-muted);font-size:var(--app-sm)}.meta a{color:var(--text-secondary)}
+.av{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:50%;background:var(--c,var(--black-tertiary));color:#fff;font-weight:var(--weight-semibold);font-size:var(--app-sm);flex:none;overflow:hidden}
+img.av{display:inline-block;object-fit:cover;background:var(--black-tertiary)}.av--big{width:96px;height:96px;font-size:2.2rem}
+table.contacts td.nm a{display:flex;align-items:center;gap:var(--space-3);color:var(--text-primary);font-weight:var(--weight-medium);min-height:40px}table.contacts td.nm a:hover{color:var(--silver-bright)}
+table.contacts td{overflow-wrap:anywhere}table.contacts td.act{width:1%;white-space:nowrap;padding-left:0;padding-right:var(--space-2)}table.contacts td.act form{display:inline}
+table.contacts .star{font-size:var(--app-md);min-width:40px;padding:0;color:var(--text-muted)}table.contacts .star.on{color:var(--warning)}
+tr.grp td{background:var(--black-secondary);color:var(--text-muted);font-size:var(--app-xs);text-transform:uppercase;letter-spacing:var(--tracking-wider);padding:var(--space-2) var(--space-4)}
+table.contacts td.ph,table.contacts td.em{color:var(--text-secondary)}table.contacts td.ph{white-space:nowrap}
+.card__head{display:flex;gap:var(--space-4);align-items:center;flex-wrap:wrap;margin-bottom:var(--space-4)}.card__head h2{font-size:var(--app-xl);overflow-wrap:anywhere}.card__head .sub{color:var(--text-secondary)}
+.card__head .who{flex:1 1 16rem;min-width:0}
+.bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar .sp{flex:1 1 auto}
+.chips{display:flex;flex-wrap:wrap;gap:var(--space-1);margin-top:var(--space-2)}.chips a.pill{color:var(--text-secondary)}.chips a.pill:hover{color:var(--silver-bright)}
+.kv{margin:var(--space-4) 0;max-width:44rem}.kv dd{overflow-wrap:anywhere}.kv dd .t{color:var(--text-muted);font-size:var(--app-xs);margin-left:var(--space-2);text-transform:uppercase;letter-spacing:var(--tracking-wider)}.kv dd+dd{margin-top:var(--space-1)}
+.kv dd.note{white-space:pre-wrap}
+.pop__panel .check{min-height:32px;display:flex;align-items:center;gap:var(--space-2)}.pop__panel .form-input{width:100%}
+form.ct{max-width:44rem}form.ct .row{display:flex;flex-wrap:wrap;gap:0 var(--space-4)}form.ct .row>.form-row{flex:1 1 12rem}form.ct .row>.form-row.sm{flex:0 1 7rem}
+form.ct .rows>div{display:flex;gap:var(--space-2);align-items:center;margin-bottom:var(--space-2);flex-wrap:wrap}form.ct .rows .form-input{flex:1 1 12rem;min-width:0;width:auto}form.ct .rows .form-select{flex:0 1 8rem;width:auto}form.ct .rows .rm{flex:none}
+form.ct .rows>div.adr{flex-direction:column;align-items:stretch;border-left:2px solid var(--border);padding-left:var(--space-3)}form.ct .rows>div.adr .line{display:flex;gap:var(--space-2);flex-wrap:wrap}form.ct .rows>div.adr .form-textarea{min-height:3.2em}
+form.ct .form-textarea{min-height:6rem}form.ct .form-label{display:block;margin-bottom:var(--space-1)}form.ct .form-row{margin-bottom:var(--space-3)}form.ct .lbls{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-4)}form.ct .lbls .check{min-height:32px}
+form.ct details.more{margin-bottom:var(--space-3)}form.ct details.more summary{color:var(--text-secondary);cursor:pointer;min-height:32px;display:flex;align-items:center}
+form.ct .photo{display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap}
+.conflict{border-left:3px solid var(--error);max-width:44rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
+.pairs{list-style:none;max-width:60rem}.pairs>li{border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-3) var(--space-4);margin-bottom:var(--space-3)}
+.pairs .two{display:flex;gap:var(--space-4);flex-wrap:wrap}.pairs .two>div{flex:1 1 16rem;display:flex;gap:var(--space-3);align-items:flex-start;min-width:0}.pairs .two .d{color:var(--text-secondary);font-size:var(--app-sm);overflow-wrap:anywhere}.pairs .why{color:var(--text-muted);font-size:var(--app-sm);margin:var(--space-2) 0}
+p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
+.empty a{color:var(--silver-medium);text-decoration:underline}
+@media (max-width:860px){.sidenav-btn{display:inline-flex}.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
+</style></head><body class="app">
+% my $me = current();
+<%= theme_header app => 'Contacts', email => ($me ? $me->{email} // '' : ''), home => '/' %>
+<input type="checkbox" id="nav" class="sidenav-toggle sr-only" aria-label="Show the menu">
+<div class="app__body">
+% unless (stash('no_nav')) {
+%= include '_nav'
+% }
+<%= content %>
+</div>
+<%= theme_footer %>
+</body></html>
+
+@@ _nav.html.ep
+% my $where = stash('where') // '';
+<nav class="sidenav sidenav--tree" aria-label="Contacts">
+  <a class="btn btn-primary create" href="/new">+ Create contact</a>
+  <a class="sidenav__item<%= $where eq 'all' ? ' is-active' : '' %>" href="/">Contacts <span class="badge"><%= $count %></span></a>
+  <div class="sidenav__group">Fix &amp; manage</div>
+  <a class="sidenav__item<%= $where eq 'merge' ? ' is-active' : '' %>" href="/merge">Merge &amp; fix<% if ($dups) { %> <span class="badge badge--hot" title="<%= $dups == 1 ? '1 pair' : "$dups pairs" %> that may be one person"><%= $dups %></span><% } %></a>
+  <a class="sidenav__item<%= $where eq 'import' ? ' is-active' : '' %>" href="/import">Import</a>
+  <a class="sidenav__item" href="/export">Export</a>
+  <a class="sidenav__item<%= $where eq 'trash' ? ' is-active' : '' %>" href="/trash">Trash</a>
+  <div class="sidenav__group lbl"><span><a href="/labels">Labels</a></span><details class="pop"><summary class="btn btn-ghost btn-sm" aria-label="New label" title="New label">+</summary>
+    <form class="pop__panel" method="post" action="/labels"><input type="hidden" name="action" value="new"><input class="form-input" type="text" name="name" placeholder="Label name" aria-label="Label name" maxlength="100" required><button type="submit" class="btn btn-sm">Make the label</button><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></form></details></div>
+% for my $l (@$labels) {
+  <a class="sidenav__item<%= defined $label && lc $label eq lc $l->{name} ? ' is-active' : '' %>" href="/?label=<%= Mojo::Util::url_escape($l->{name}) %>"><%= $l->{name} %> <span class="badge"><%= $l->{count} %></span></a>
+% }
+</nav>
+
+@@ _avatar.html.ep
+% if ($r->{photo}) {
+<img class="av<%= stash('big') ? ' av--big' : '' %>" src="<%= stash('src') // photo_url($r) %>" alt=""<%== stash('big') ? '' : ' loading="lazy"' %>>
+% } else {
+<span class="av<%= stash('big') ? ' av--big' : '' %>" style="--c:<%= $r->{color} %>" aria-hidden="true"><%= $r->{initial} %></span>
+% }
+
+@@ _toolbar.html.ep
+<div class="toolbar"><label for="nav" class="btn btn-ghost sidenav-btn">Menu</label><form class="search" method="get" action="/" role="search">
+% if (defined $label) {
+<input type="hidden" name="label" value="<%= $label %>">
+% }
+<input class="form-input" type="search" name="q" placeholder="Search<%= defined $label ? " in $label" : ' contacts' %>" aria-label="Search" value="<%= $q // '' %>"><button type="submit" class="btn hide-sm">Search</button></form><a class="btn btn-primary only-md" href="/new" aria-label="Create contact">+</a></div>
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+
+@@ _rows.html.ep
+% for my $r (@$rows) {
+<tr><td class="nm"><a href="<%= card_url($r) %>?back=<%= Mojo::Util::url_escape($back) %>"><%= include '_avatar', r => $r %><span class="n"><%= $r->{name} %></span></a></td>
+<td class="em hide-sm"><%= $r->{email} %></td><td class="ph"><%= $r->{tel} %></td><td class="jb hide-md"><%= $r->{job} %></td>
+<td class="act"><form method="post" action="<%= card_url($r, '/star') %>"><input type="hidden" name="on" value="<%= $r->{starred} ? 0 : 1 %>"><input type="hidden" name="etag" value="<%= $r->{etag} %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-ghost btn-sm star<%= $r->{starred} ? ' on' : '' %>" title="<%= $r->{starred} ? 'Remove from favorites' : 'Add to favorites' %>" aria-label="<%= $r->{starred} ? 'Remove from favorites' : 'Add to favorites' %>"><%= $r->{starred} ? "\x{2605}" : "\x{2606}" %></button></form></td></tr>
+% }
+
+@@ index.html.ep
+% my $heading = defined $q ? "Search: $q" : defined $label ? $label : 'Contacts';
+% layout 'contacts', title => $heading, where => (defined $q || defined $label ? '' : 'all');
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd"><%= $heading %> <small>(<%= $shown %>)</small></h2>
+% if (defined $q) {
+<p class="meta"><%= $shown == 1 ? '1 contact' : "$shown contacts" %> matching "<%= $q %>"<% if (defined $label) { %> in "<%= $label %>"<% } %> · <a href="<%= defined $label ? '/?label=' . Mojo::Util::url_escape($label) : '/' %>">clear the search</a></p>
+% }
+% if (@$fav || @$rest) {
+<table class="table table--sticky contacts"><thead><tr><th>Name</th><th class="hide-sm">Email</th><th>Phone number</th><th class="hide-md">Job title &amp; company</th><th class="act"><span class="sr-only">Favorite</span></th></tr></thead><tbody>
+% if (@$fav) {
+<tr class="grp"><td colspan="5">&#9733; Favorites (<%= scalar @$fav %>)</td></tr>
+%= include '_rows', rows => $fav
+% }
+% if (@$rest) {
+<tr class="grp"><td colspan="5">Contacts (<%= scalar @$rest %>)</td></tr>
+%= include '_rows', rows => $rest
+% }
+</tbody></table>
+% } elsif (defined $q) {
+<div class="empty"><p class="empty__title">Nothing matches.</p><p>Searches look at names, email addresses, phone numbers, companies, labels and notes.</p></div>
+% } elsif (defined $label) {
+<div class="empty"><p class="empty__title">No contact carries the label "<%= $label %>".</p><p>Open a contact and add it under Labels, or <a href="/new?label=<%= Mojo::Util::url_escape($label) %>">create one with it</a>.</p></div>
+% } else {
+<div class="empty"><p class="empty__title">No contacts yet.</p><p><a href="/new">Create the first one</a>, <a href="/import">import a file</a> (a .vcf from a phone, or Google's CSV export), or set a phone up with <code>https://calendar.<%= app->base_domain %>/</code>, your email and your password: the contacts it keeps there show up here.</p></div>
+% }
+</main>
+
+@@ card.html.ep
+% layout 'contacts', title => $r->{name}, where => ($trashed ? 'trash' : '');
+% my $card = $r->{card};
+<main class="app__main">
+%= include '_toolbar'
+% if ($trashed) {
+<p class="banner banner--warn notice">This contact is in the trash<%= $card->trashed ? ' since ' . substr($card->trashed, 0, 10) : '' %>. It goes for good after <%= app->trash_days %> days.</p>
+% }
+<div class="card__head"><%= include '_avatar', r => $r, big => 1, src => $photo_src %>
+<div class="who"><h2><%= $r->{name} %><%= $r->{starred} ? " \x{2605}" : '' %></h2>
+% if (length $r->{nickname} || length $r->{job}) {
+<div class="sub"><%= join ' · ', grep { length } $r->{nickname}, $r->{job} %></div>
+% }
+% if (@{ $r->{labels} }) {
+<div class="chips">
+% for my $l (@{ $r->{labels} }) {
+<a class="pill" href="/?label=<%= Mojo::Util::url_escape($l) %>"><%= $l %></a>
+% }
+</div>
+% }
+</div></div>
+% if ($trashed) {
+<div class="bar"><form method="post" action="/trash/restore"><input type="hidden" name="uid" value="<%= $r->{uid} %>"><button type="submit" class="btn btn-primary">Restore</button></form>
+<form method="post" action="/trash/destroy" onsubmit="return confirm('Delete this contact for good?')"><input type="hidden" name="uid" value="<%= $r->{uid} %>"><button type="submit" class="btn btn-danger">Delete for good</button></form>
+<span class="sp"></span><a class="btn btn-ghost" href="/trash">Trash</a></div>
+% } else {
+<div class="bar"><a class="btn btn-primary" href="<%= card_url($r, '/edit') %>?back=<%= Mojo::Util::url_escape($back) %>">Edit</a>
+<form method="post" action="<%= card_url($r, '/star') %>"><input type="hidden" name="on" value="<%= $r->{starred} ? 0 : 1 %>"><input type="hidden" name="etag" value="<%= $r->{etag} %>"><input type="hidden" name="back" value="<%= card_url($r) %>"><button type="submit" class="btn"><%= $r->{starred} ? "\x{2606} Unstar" : "\x{2605} Star" %></button></form>
+<details class="pop"><summary class="btn">Labels</summary><form class="pop__panel" method="post" action="<%= card_url($r, '/labels') %>"><input type="hidden" name="etag" value="<%= $r->{etag} %>"><input type="hidden" name="back" value="<%= card_url($r) %>">
+% my %on = map { lc $_ => 1 } @{ $r->{labels} };
+% for my $l (@$labels) {
+<label class="check"><input type="checkbox" name="label" value="<%= $l->{name} %>"<%== $on{ lc $l->{name} } ? ' checked' : '' %>> <%= $l->{name} %></label>
+% }
+<input class="form-input" type="text" name="new" placeholder="New labels, comma-separated" aria-label="New labels" maxlength="500"><button type="submit" class="btn btn-sm">Save labels</button><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></form></details>
+<form method="post" action="<%= card_url($r, '/delete') %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-danger">Delete</button></form>
+<span class="sp"></span><a class="btn btn-ghost" href="<%= $back %>">Back</a></div>
+% }
+<dl class="kv">
+% for my $e (@{ $r->{emails} }) {
+<dt>Email</dt><dd><a href="mailto:<%= $e->{value} %>"><%= $e->{value} %></a><% if (length type_word($e->{type}) || length $e->{label}) { %><span class="t"><%= $e->{label} || type_word($e->{type}) %></span><% } %></dd>
+% }
+% for my $t (@{ $r->{tels} }) {
+<dt>Phone</dt><dd><a href="tel:<%= $t->{value} =~ s/[^+0-9#*]//gr %>"><%= $t->{value} %></a><% if (length type_word($t->{type}) || length $t->{label}) { %><span class="t"><%= $t->{label} || type_word($t->{type}) %></span><% } %></dd>
+% }
+% for my $a ($card->adrs) {
+<dt>Address</dt><dd class="note"><%= $a->{text} %><% if (length type_word($a->{type})) { %><span class="t"><%= type_word($a->{type}) %></span><% } %></dd>
+% }
+% if (length $r->{org}) {
+<dt>Company</dt><dd><%= join ', ', $r->{org}, $card->org_units %></dd>
+% }
+% if (length $r->{title}) {
+<dt>Job title</dt><dd><%= $r->{title} %></dd>
+% }
+% if (length $card->bday) {
+<dt>Birthday</dt><dd><%= $card->bday =~ s/^--//r %></dd>
+% }
+% for my $u ($card->urls) {
+<dt>Website</dt><dd><% if ($u->{value} =~ m{^https?://}i) { %><a href="<%= $u->{value} %>" rel="noopener"><%= $u->{value} %></a><% } else { %><%= $u->{value} %><% } %></dd>
+% }
+% if (length $card->note) {
+<dt>Notes</dt><dd class="note"><%= $card->note %></dd>
+% }
+</dl>
+<p class="meta"><a href="<%= card_url($r) %>.vcf">Download .vcf</a> · in <%= $r->{book}{name} %><%= $card->rev ? ' · updated ' . substr($card->rev =~ s/T/ /r, 0, 16) : '' %> · vCard <%= $card->version %></p>
+</main>
+
+@@ edit.html.ep
+% layout 'contacts', title => ($is_new ? 'New contact' : $r->{name});
+<main class="app__main">
+%= include '_toolbar'
+<form class="ct" method="post" action="<%= $is_new ? '/new' : card_url($r) %>" enctype="multipart/form-data" id="contact">
+<input type="hidden" name="back" value="<%= $back %>">
+% if (!$is_new) {
+<input type="hidden" name="etag" value="<%= $etag %>">
+% }
+<h2 class="hd"><%= $is_new ? 'New contact' : 'Edit ' . $r->{name} %></h2>
+<div class="form-row photo">
+% if ($photo_src) {
+<img class="av av--big" src="<%= $photo_src %>" alt="">
+% } else {
+<span class="av av--big" style="--c:<%= $r ? $r->{color} : '#7F8C8D' %>"><%= $r ? $r->{initial} : '+' %></span>
+% }
+<div><label class="form-label" for="photo">Photo</label><input class="form-input" type="file" id="photo" name="photo" accept="image/jpeg,image/png,image/gif,image/webp">
+% if ($photo_src) {
+<label class="check"><input type="checkbox" name="photo_remove" value="1"> Remove the photo</label>
+% }
+</div></div>
+<div class="row"><div class="form-row"><label class="form-label" for="given">First name</label><input class="form-input" id="given" name="given" value="<%= $given %>" maxlength="200" autocomplete="off"<%== $is_new ? ' autofocus' : '' %>></div>
+<div class="form-row"><label class="form-label" for="family">Last name</label><input class="form-input" id="family" name="family" value="<%= $family %>" maxlength="200" autocomplete="off"></div></div>
+<details class="more"<%== length $prefix || length $additional || length $suffix || length $nickname ? ' open' : '' %>><summary>More name fields</summary>
+<div class="row"><div class="form-row sm"><label class="form-label" for="prefix">Prefix</label><input class="form-input" id="prefix" name="prefix" value="<%= $prefix %>" maxlength="200"></div>
+<div class="form-row"><label class="form-label" for="additional">Middle name</label><input class="form-input" id="additional" name="additional" value="<%= $additional %>" maxlength="200"></div>
+<div class="form-row sm"><label class="form-label" for="suffix">Suffix</label><input class="form-input" id="suffix" name="suffix" value="<%= $suffix %>" maxlength="200"></div>
+<div class="form-row"><label class="form-label" for="nickname">Nickname</label><input class="form-input" id="nickname" name="nickname" value="<%= $nickname %>" maxlength="200"></div></div></details>
+<div class="row"><div class="form-row"><label class="form-label" for="org">Company</label><input class="form-input" id="org" name="org" value="<%= $org %>" maxlength="200"></div>
+<div class="form-row"><label class="form-label" for="title">Job title</label><input class="form-input" id="title" name="title" value="<%= $title %>" maxlength="200"></div></div>
+<div class="form-row"><span class="form-label">Email</span><div class="rows" id="emails">
+% for my $e (@$emails, { value => '', type => 'home' }) {
+<div><input class="form-input" type="email" name="email" value="<%= $e->{value} %>" placeholder="Email address" aria-label="Email address" maxlength="200"><select class="form-select" name="email_type" aria-label="Kind">
+% for my $t (@$email_types) {
+<option value="<%= $t->[0] %>"<%== ($e->{type} // '') eq $t->[0] ? ' selected' : '' %>><%= $t->[1] %></option>
+% }
+</select><button type="button" class="btn btn-ghost btn-sm rm" aria-label="Remove" hidden>&times;</button></div>
+% }
+</div><button type="button" class="btn btn-ghost btn-sm add" data-rows="emails" hidden>+ Add email</button></div>
+<div class="form-row"><span class="form-label">Phone</span><div class="rows" id="tels">
+% for my $t (@$tels, { value => '', type => 'cell' }) {
+<div><input class="form-input" type="tel" name="tel" value="<%= $t->{value} %>" placeholder="Phone number" aria-label="Phone number" maxlength="200"><select class="form-select" name="tel_type" aria-label="Kind">
+% for my $k (@$tel_types) {
+<option value="<%= $k->[0] %>"<%== ($t->{type} // '') eq $k->[0] ? ' selected' : '' %>><%= $k->[1] %></option>
+% }
+</select><button type="button" class="btn btn-ghost btn-sm rm" aria-label="Remove" hidden>&times;</button></div>
+% }
+</div><button type="button" class="btn btn-ghost btn-sm add" data-rows="tels" hidden>+ Add phone</button></div>
+<div class="form-row"><span class="form-label">Address</span><div class="rows" id="adrs">
+% for my $a (@$adrs, { type => 'home' }) {
+<div class="adr"><textarea class="form-textarea" name="adr_street" placeholder="Street" aria-label="Street" maxlength="500"><%= ($a->{street} // '') =~ s/\\n/\n/gr %></textarea>
+<div class="line"><input class="form-input" name="adr_city" value="<%= $a->{city} // '' %>" placeholder="City" aria-label="City" maxlength="200"><input class="form-input" name="adr_region" value="<%= $a->{region} // '' %>" placeholder="State or region" aria-label="State or region" maxlength="200"></div>
+<div class="line"><input class="form-input" name="adr_code" value="<%= $a->{code} // '' %>" placeholder="Postal code" aria-label="Postal code" maxlength="200"><input class="form-input" name="adr_country" value="<%= $a->{country} // '' %>" placeholder="Country" aria-label="Country" maxlength="200"><select class="form-select" name="adr_type" aria-label="Kind">
+% for my $t (@$email_types) {
+<option value="<%= $t->[0] %>"<%== ($a->{type} // '') eq $t->[0] ? ' selected' : '' %>><%= $t->[1] %></option>
+% }
+</select><button type="button" class="btn btn-ghost btn-sm rm" aria-label="Remove" hidden>&times;</button></div></div>
+% }
+</div><button type="button" class="btn btn-ghost btn-sm add" data-rows="adrs" hidden>+ Add address</button></div>
+<div class="row"><div class="form-row"><label class="form-label" for="bday">Birthday</label><input class="form-input" id="bday" name="bday" value="<%= $bday %>" placeholder="YYYY-MM-DD or --MM-DD" maxlength="10" autocomplete="off"><div class="form-hint">Leave the year out as --MM-DD.</div></div>
+<div class="form-row"><span class="form-label">Website</span><div class="rows" id="urls">
+% for my $u (@$urls, { value => '', type => 'other' }) {
+<div><input class="form-input" type="text" name="url" value="<%= $u->{value} %>" placeholder="https://" aria-label="Website" maxlength="200"><input type="hidden" name="url_type" value="<%= $u->{type} // 'other' %>"><button type="button" class="btn btn-ghost btn-sm rm" aria-label="Remove" hidden>&times;</button></div>
+% }
+</div><button type="button" class="btn btn-ghost btn-sm add" data-rows="urls" hidden>+ Add website</button></div></div>
+<div class="form-row"><label class="form-label" for="note">Notes</label><textarea class="form-textarea" id="note" name="note" maxlength="20000"><%= $note %></textarea></div>
+<div class="form-row"><span class="form-label">Labels</span>
+% my %on = map { lc $_ => 1 } @$card_labels;
+% my %known = map { lc $_->{name} => 1 } @$labels;
+<div class="lbls">
+% for my $l (@$labels, map { { name => $_ } } grep { !$known{ lc $_ } } @$card_labels) {
+<label class="check"><input type="checkbox" name="label" value="<%= $l->{name} %>"<%== $on{ lc $l->{name} } ? ' checked' : '' %>> <%= $l->{name} %></label>
+% }
+</div><input class="form-input" type="text" name="labels_new" placeholder="New labels, comma-separated" aria-label="New labels" maxlength="500" style="margin-top:var(--space-2)"></div>
+<div class="bar"><button type="submit" class="btn btn-primary"><%= $is_new ? 'Create' : 'Save' %></button><a class="btn btn-ghost" href="<%= $back %>">Cancel</a></div>
+</form>
+% if ($conflict) {
+<div class="conflict panel"><div class="panel__body"><h3>The saved version</h3>
+<p><strong><%= $conflict->{name} %></strong><% if (length $conflict->{job}) { %> · <%= $conflict->{job} %><% } %><br><%= join ' · ', grep { length } map { $_->{value} } @{ $conflict->{emails} }, @{ $conflict->{tels} } %></p>
+<p><a href="<%= card_url($conflict) %>">Look at it</a></p></div></div>
+% }
+<script>
+(function () {
+  var f = document.getElementById('contact'); if (!f) return;
+  // another row of the same shape, emptied; the remove buttons and add buttons show only with scripts
+  f.querySelectorAll('.rm, .add').forEach(function (b) { b.hidden = false; });
+  f.addEventListener('click', function (e) {
+    var add = e.target.closest('.add'), rm = e.target.closest('.rm');
+    if (add) { var rows = document.getElementById(add.dataset.rows), last = rows.lastElementChild, n = last.cloneNode(true);
+      n.querySelectorAll('input:not([type=hidden]), textarea').forEach(function (i) { i.value = ''; }); rows.appendChild(n); var first = n.querySelector('input, textarea'); if (first) first.focus(); }
+    if (rm) { var row = rm.closest('.rows > div'), all = row.parentNode; if (all.children.length > 1) row.remove(); else row.querySelectorAll('input:not([type=hidden]), textarea').forEach(function (i) { i.value = ''; }); }
+  });
+  var dirty = false;
+  f.addEventListener('input', function () { dirty = true; });
+  f.addEventListener('submit', function () { dirty = false; });
+  window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+})();
+</script>
+</main>
+
+@@ trash.html.ep
+% layout 'contacts', title => 'Trash', where => 'trash';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Trash <small>(<%= scalar @$rows %>)</small></h2>
+<p class="meta">A contact in the trash is deleted for good after <%= $days %> days, or when you say so here. Phones that sync every address book of your account see the trash as a list called "Trash"; leave it unticked there.</p>
+% if (@$rows) {
+<table class="table contacts"><thead><tr><th>Name</th><th class="hide-sm">Email</th><th>Phone number</th><th class="hide-md">Deleted</th><th class="act"></th></tr></thead><tbody>
+% for my $r (@$rows) {
+<tr><td class="nm"><a href="<%= card_url($r) %>?back=/trash"><%= include '_avatar', r => $r %><span class="n"><%= $r->{name} %></span></a></td><td class="em hide-sm"><%= $r->{email} %></td><td class="ph"><%= $r->{tel} %></td><td class="hide-md"><%= substr($r->{card}->trashed // '', 0, 10) %></td>
+<td class="act"><form method="post" action="/trash/restore"><input type="hidden" name="uid" value="<%= $r->{uid} %>"><button type="submit" class="btn btn-sm">Restore</button></form> <form method="post" action="/trash/destroy"><input type="hidden" name="uid" value="<%= $r->{uid} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></td></tr>
+% }
+</tbody></table>
+<div class="bar"><form method="post" action="/trash/empty" onsubmit="return confirm('Delete everything in the trash for good?')"><button type="submit" class="btn btn-danger">Empty the trash</button></form><span class="sp"></span><a class="btn btn-ghost" href="/">Back to the contacts</a></div>
+% } else {
+<div class="empty"><p class="empty__title">The trash is empty.</p><p><a href="/">Back to the contacts.</a></p></div>
+% }
+</main>
+
+@@ labels.html.ep
+% layout 'contacts', title => 'Labels';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Labels <small>(<%= scalar @$labels %>)</small></h2>
+<p class="meta">A label lives on the contacts that carry it (the vCard's categories, which a phone shows as groups). Renaming or removing one changes every contact that has it.</p>
+% if (@$labels) {
+<table class="table"><thead><tr><th>Label</th><th class="num">Contacts</th><th></th></tr></thead><tbody>
+% for my $l (@$labels) {
+<tr><td><a href="/?label=<%= Mojo::Util::url_escape($l->{name}) %>"><%= $l->{name} %></a></td><td class="num"><%= $l->{count} %></td><td class="act"><div class="bar" style="margin:0">
+<form method="post" action="/labels" class="inline"><input type="hidden" name="action" value="rename"><input type="hidden" name="name" value="<%= $l->{name} %>"><input class="form-input" name="to" value="<%= $l->{name} %>" maxlength="100" aria-label="New name" required style="width:12rem"><button type="submit" class="btn btn-sm">Rename</button></form>
+<form method="post" action="/labels" onsubmit="return confirm('Remove the label <%= $l->{name} =~ s/'/\\'/gr %> from every contact?')"><input type="hidden" name="action" value="delete"><input type="hidden" name="name" value="<%= $l->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div></td></tr>
+% }
+</tbody></table>
+% } else {
+<div class="empty"><p class="empty__title">No labels yet.</p><p>Open a contact and add one under Labels.</p></div>
+% }
+</main>
+
+@@ merge.html.ep
+% layout 'contacts', title => 'Merge & fix', where => 'merge';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Merge &amp; fix <small>(<%= scalar @$pairs %>)</small></h2>
+<p class="meta">Contacts that share an email address, a phone number or a name may be one person. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash.</p>
+% if (@$pairs) {
+<ul class="pairs">
+% for my $p (@$pairs) {
+<li><div class="two">
+% for my $r ($p->{keep}, $p->{drop}) {
+<div><%= include '_avatar', r => $r %><div><a href="<%= card_url($r) %>?back=/merge"><%= $r->{name} %></a><%= $r eq $p->{keep} ? ' (kept)' : '' %><div class="d"><%= join ' · ', grep { length } (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), $r->{job} %></div></div></div>
+% }
+</div>
+<p class="why">Shares: <%= join ', ', @{ $p->{why} } %>.</p>
+<form method="post" action="/merge"><input type="hidden" name="keep" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="drop" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-primary btn-sm">Merge into <%= $p->{keep}{name} %></button></form></li>
+% }
+</ul>
+% } else {
+<div class="empty"><p class="empty__title">Nothing to fix.</p><p>No two contacts share an email address, a phone number or a name.</p></div>
+% }
+</main>
+
+@@ import.html.ep
+% layout 'contacts', title => 'Import', where => 'import';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Import</h2>
+<p class="hint">A <strong>.vcf</strong> file (vCard 3.0 or 4.0: what a phone, Outlook, Thunderbird or Apple Contacts exports, any number of cards in one file) or <strong>Google's CSV</strong> (contacts.google.com: Export, "Google CSV"). A contact that is here already -- the same card imported before -- is left alone, so importing the same file twice adds nothing.</p>
+<form class="ct" method="post" action="/import" enctype="multipart/form-data">
+<div class="form-row"><label class="form-label" for="file">File</label><input class="form-input" type="file" id="file" name="file" accept=".vcf,.csv,text/vcard,text/csv" required></div>
+% if (@{ $books->{live} } > 1) {
+<div class="form-row"><label class="form-label" for="book">Into</label><select class="form-select" id="book" name="book">
+% for my $b (@{ $books->{live} }) {
+<option value="<%= $b->{slug} %>"><%= $b->{name} %></option>
+% }
+</select></div>
+% }
+<div class="bar"><button type="submit" class="btn btn-primary">Import</button><a class="btn btn-ghost" href="/">Cancel</a></div>
+</form>
+<p class="hint">The command line does the same for a file already on the server: <code>sudo hearth contacts import you@<%= app->base_domain %> contacts.csv</code>.</p>
+</main>
+
+@@ fail.html.ep
+% layout 'contacts', title => 'Contacts', no_nav => 1;
+<main class="app__main">
+<p class="banner banner--error error"><%= $error %></p>
+<p class="hint">The page asks the contacts server (Radicale, on this machine) for everything it shows; nothing is kept here. Try again in a moment; <code>hearth calendar status</code> on the server says what is wrong.</p>
+</main>

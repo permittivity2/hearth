@@ -5,3 +5,4 @@ debian/hearth-drive.8
 debian/hearth-search.8
 debian/hearth-mail-blocklink.8
 debian/hearth-calendar-web.8
+debian/hearth-contacts.8

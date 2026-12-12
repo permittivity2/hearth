@@ -144,6 +144,7 @@ sub sites ($self) {
         push @l, { href => "//drive.$bd/", label => 'Drive', icon => 'drive' } if $on->('drive');
         push @l, { href => "//notes.$bd/", label => 'Notes', icon => 'notes' } if $on->('notes');
         push @l, { href => "//calendar.$bd/app/", label => 'Calendar', icon => 'calendar' } if $on->('calendar');
+        push @l, { href => "//contacts.$bd/", label => 'Contacts', icon => 'contacts' } if $on->('contacts');
         push @l, { href => "//search.$bd/", label => 'Search', icon => 'search' } if $on->('search');
         push @l, { href => "//login.$bd/account", label => 'Account', icon => 'account' } if $on->('login');
     }
@@ -151,13 +152,14 @@ sub sites ($self) {
 }
 
 # the icons: small line drawings in the text colour, inline (24x24 boxes stroked with currentColor). The
-# launcher's tiles (account calendar drive mail notes search; an unknown name gets the generic one) and
+# launcher's tiles (account calendar contacts drive mail notes search; an unknown name gets the generic one) and
 # the file types a listing shows (folder file image video audio text document spreadsheet presentation
 # archive pdf code: one per type word, lower-cased)
 my $FILE = '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>';
 my %ICON = (
     account  => '<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/>',
     calendar => '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+    contacts => '<rect x="5" y="3" width="15" height="18" rx="2"/><path d="M3 8h2M3 12h2M3 16h2"/><circle cx="12.5" cy="10" r="2.5"/><path d="M8.5 17c0-2.2 1.8-3.5 4-3.5s4 1.3 4 3.5"/>',
     drive    => '<path d="M9 4h6l6 10-3 6H6l-3-6z"/><path d="M3 14h18M9 4l-3 10M15 4l3 10"/>',
     mail     => '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
     notes    => '<path d="M6 3h9l5 5v13H6z"/><path d="M14 3v6h6M9 13h6M9 17h6"/>',

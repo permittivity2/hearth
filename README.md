@@ -1,6 +1,6 @@
 # Hearth
 
-Self-hosted **email · DNS · drive · calendar · notes · SSO** and more — a full home-server suite that installs
+Self-hosted **email · DNS · drive · calendar · contacts · notes · SSO** and more — a full home-server suite that installs
 as **one package** and turns features on per machine from config. Everything is off until you enable it.
 
 > ⚠️ Early — `hearthd` 0.1 is the skeleton: the config, the CLI, the systemd gating and one proving feature
@@ -139,6 +139,11 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   Radicale never sees a password; a web view of Hearth's own at `calendar.<base_domain>/app/` (month, week, day,
   an event form) talks CalDAV to Radicale as the signed-in account; backed up with the mailboxes, removed with
   the account (`docs/calendar.md`).
+- **Contacts:** `hearth enable contacts` puts the account's address book on a page at `contacts.<base_domain>` shaped
+  like Google Contacts -- Favorites first, then everyone, search, labels with counts, a card per contact to edit, star,
+  label and delete, Merge & fix for cards that look like one person, import of a `.vcf` or Google's CSV export, export,
+  a trash that empties itself -- over CardDAV to the calendar feature's Radicale as the signed-in account, so the page
+  and a phone synced to the account always agree (`docs/contacts.md`).
 - **Drive:** `hearth enable drive` gives every account a folder at `drive.<base_domain>`: a page behind the login to
   browse, upload and download, with a trash, public share links for a file or a folder, and sharing with another
   account by its address (read-only, under *Shared with me*), and the same folder as WebDAV (`/dav/`, served by nginx

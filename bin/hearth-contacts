@@ -1,0 +1,59 @@
+#!/usr/bin/perl
+# hearth-contacts -- Hearth's contacts app (a Mojolicious application).
+# `hearth-contacts daemon` listens where features.contacts.listen says
+# (default http://127.0.0.1:8086); hearth-contacts.service runs it as hearth-contacts.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{contacts} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8086');
+}
+Mojolicious::Commands->start_app('Hearth::Contacts::App');
+
+__END__
+
+=head1 NAME
+
+hearth-contacts - Hearth's contacts app
+
+=head1 SYNOPSIS
+
+  hearth-contacts daemon [-l http://127.0.0.1:8086]
+  hearth-contacts routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: the signed-in account's address book on a
+page shaped like contacts.google.com -- Favorites first, then everyone
+alphabetically, a search box, labels with counts, Merge & fix, Import, a
+Trash that empties itself after C<features.contacts.trash_days> (30) by
+B<hearth-contacts-purge.timer> -- and a card per contact to look at, edit,
+star, label and delete. Everything it shows and writes goes over CardDAV to
+Radicale (the calendar feature) on the loopback as the account, so a phone
+synced to the account and the page always agree; it keeps nothing of its own.
+It is normally run by B<hearth-contacts.service> as the user
+B<hearth-contacts>, listening where C<features.contacts.listen> says, and
+fronted by the web feature at C<contacts.E<lt>base_domainE<gt>>, where nginx
+first asks the login service who the visitor is. Enable it with
+C<hearth enable contacts>.
+
+Routes: C</> (the list; C<?q=> searches, C<?label=> one label), C</new>,
+C</c/E<lt>uidE<gt>> (the card; C<.vcf> for the file), C</c/E<lt>uidE<gt>/edit>
+(the form; a save over a card changed meanwhile is refused, not merged),
+C</c/E<lt>uidE<gt>/star>, C</labels>, C</delete>, C</trash>, C</labels>,
+C</merge>, C</import>, C</export>, C</healthz>.
+
+=head1 FILES
+
+F</etc/hearth/hearth.conf> and F</etc/hearth/config.d/> for B<base_domain>,
+C<features.contacts> and C<features.calendar.listen> (where Radicale is).
+
+=head1 SEE ALSO
+
+hearth(8), hearth-calendar-web(8), F</usr/share/doc/hearthd/contacts.md>
+
+=cut

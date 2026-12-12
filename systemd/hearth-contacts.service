@@ -1,0 +1,23 @@
+[Unit]
+Description=Hearth contacts (the account's address book on a page, over CardDAV to Radicale)
+Documentation=man:hearth(8)
+After=network.target radicale.service
+
+# No [Install] section: hearth ties this unit to hearth.target when the contacts
+# feature is enabled (hearth enable contacts) and masks it when it is not.
+[Service]
+Type=simple
+User=hearth-contacts
+Group=hearth
+ExecStart=/usr/bin/hearth-contacts daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_REVERSE_PROXY=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

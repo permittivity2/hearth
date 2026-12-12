@@ -87,6 +87,12 @@ is scalar(grep { $_->{method} eq 'REPORT' } @dav), 3, 'summary, description, loc
 $r = $src->contacts($ann, 'mom');
 is $r->{total}, 1; is_deeply $r->{hits}[0], { kind => 'contact', title => 'Mom', snippet => 'mom@example.org - mom2@example.org - +1 555 0100 - Family', book => 'People', when => '', url => 'https://calendar.home.test/ann%40home.test/book/c1.vcf' }, 'the contact with every email and phone';
 is scalar(grep { $_->{method} eq 'REPORT' } @dav), 5, 'name, email, org, tel, nickname';
+# with the contacts app on, a card that has a UID is linked to its page there; one without (this card) stays the calendar site's
+my $with = Hearth::Search::Sources->new(radicale => 'http://radicale.test', http => $http, urls => { calendar => 'https://calendar.home.test', contacts => 'https://contacts.home.test' });
+is $with->contacts($ann, 'mom')->{hits}[0]{url}, 'https://calendar.home.test/ann%40home.test/book/c1.vcf', 'no UID: the card itself';
+$answer{'REPORT http://radicale.test/ann%40home.test/book/'} = $ms->("<D:response><D:href>/ann%40home.test/book/c1.vcf</D:href><D:propstat><D:prop><CR:address-data>" . ($card =~ s/FN:Mom/UID:c 1\r\nFN:Mom/r) . "</CR:address-data></D:prop></D:propstat></D:response>");
+is $with->contacts($ann, 'mom')->{hits}[0]{url}, 'https://contacts.home.test/c/c%201', 'with a UID: the contacts app\'s card, the UID escaped';
+is $src->contacts($ann, 'mom')->{hits}[0]{url}, 'https://calendar.home.test/ann%40home.test/book/c1.vcf', 'without the contacts app: as before';
 $answer{PROPFIND} = { status => 500, content => 'boom' };
 $r = $src->all($ann, 'x');
 like $r->{calendar}{error}, qr/calendar server answered 500/, 'a failing source reports, the rest goes on'; like $r->{contacts}{error}, qr/answered 500/;

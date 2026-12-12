@@ -157,7 +157,7 @@ view's service user `hearth-calendar` (group `hearth`) is made like the other da
 
 ## Not yet
 
-Contacts on the page (the web view shows calendars; address books are the phone's and Roundcube's);
+Contacts on the page are the `contacts` feature's (`docs/contacts.md`: the same address books, over CardDAV);
 sharing a calendar with another account (Radicale's `rights` file could, hearth does not write one yet);
 invitations by mail (iMIP); editing one occurrence of a series on the page (a phone can, and the page
 honours what it did); the rules listed above as not expanded.
