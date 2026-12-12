@@ -181,15 +181,56 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['oauth_token_uri'\] = 'http:\/\/login\.home\.test\/oauth\/token';$/m, 'login not here: Roundcube talks to the public address';
     like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
     like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
-    # signing out of Roundcube signs out of the suite: hearth's plugin, linked where Roundcube looks
-    like "@ch", qr/wrote \Q$d\E\/plugins\/hearth_sso\/hearth_sso\.php \(signing out of Roundcube signs out of the suite\).*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
-    like slurp("$d/plugins/hearth_sso/hearth_sso.php"), qr/class hearth_sso extends rcube_plugin.*add_hook\('logout_after'.*config->get\('hearth_logout_uri'\)/s, 'the plugin: logout_after -> the login';
+    # hearth's own plugin (sign-out through the suite, the account menu behind the logo, dark by default), linked where Roundcube looks
+    like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the suite, the account menu behind the logo, dark by default.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
+    my $php = slurp("$d/plugins/hearth_sso/hearth_sso.php");
+    like $php, qr/^<\?php\n\/\/ Managed by hearth \(webmail feature\)/, 'php, marked ours';
+    like $php, qr/class hearth_sso extends rcube_plugin.*add_hook\('logout_after'.*config->get\('hearth_logout_uri'\)/s, 'the plugin: logout_after -> the login';
+    like $php, qr/output->type != 'html'\) \{\n\s+return;.*add_texts\('localization', true\).*include_stylesheet\('hearth_sso\.css'\).*include_script\('hearth_sso\.js'\).*set_env\('hearth_email'.*set_env\('hearth_account_url'.*add_hook\('render_page'/s, 'a page in a browser: labels, stylesheet, script, env, the footer hook';
+    like $php, qr/get\('hearth_dark_default', true\) && empty\(\$_COOKIE\['colorMode'\]\)\) \{\n\s+rcube_utils::setcookie\('colorMode', 'dark', 0, false\);/, 'dark by default: the skin\'s colorMode cookie when the browser has none, readable by its script';
+    like $php, qr/output->framed\) \|\| !empty\(\$_REQUEST\['_framed'\]\)\) \{\n\s+return \$args;/, 'no menu markup in the framed preview';
+    like $php, qr/'hearth-menu-card'.*gettext\('signedinas'\).*signed_in_as\(\).*account_url\(\)\) !== ''\) \{\n.*gettext\('manageaccount'\).*config->get\('hearth_sites', \[\]\).*\$site\['href'\].*\$site\['label'\].*onclick' => "return rcmail\.command\('logout'\)".*gettext\('signout'\).*add_footer\(html::div\(\['id' => 'hearth-account-menu', 'class' => 'popupmenu'/s, 'the menu: who, the account page, the apps, sign out through Roundcube\'s own command';
+    like $php, qr/\$_SESSION\['username'\]/, 'the address from Roundcube\'s session';
+    my $js = slurp("$d/plugins/hearth_sso/hearth_sso.js");
+    like $js, qr/^\/\/ Managed by hearth \(webmail feature\)/, 'js, marked ours';
+    like $js, qr/rcmail\.addEventListener\('init'.*\$\('#logo'\).*\$\('#hearth-account-menu'\).*<button type="button" class="hearth-logo-btn">.*'data-popup': 'hearth-account-menu'.*rcmail\.gettext\('hearth_sso\.account'\).*rcmail\.env\.hearth_email.*logo\.wrap\(btn\).*UI\.popup_init\(btn\.get\(0\)\)/s, 'the logo wrapped in a button that opens the menu through the skin\'s popup_init';
+    like $js, qr/if \(!wired && rcmail\.env\.hearth_account_url\) \{.*window\.location\.href = rcmail\.env\.hearth_account_url;/s, 'fallback without the skin\'s popups: the logo goes to the account page';
+    unlike $js, qr/\$\('<a\b|'<a\s|<a href/, 'never an anchor (the skin hides them in the rail header)';
+    my $css = slurp("$d/plugins/hearth_sso/hearth_sso.css");
+    like $css, qr/^\/\* Managed by hearth \(webmail feature\)/, 'css, marked ours';
+    like $css, qr/^#hearth-account-menu \{ min-width/m, 'the menu styled';
+    like $css, qr/^#layout-menu \.popover-header \.hearth-logo-btn \{ display: flex;.*width: 100%; height: 100%;.*border: 0; background: none; cursor: pointer;/m, 'the button is the logo, no chrome';
+    like $css, qr/^html\.layout-phone #layout-menu \.popover-header \.hearth-logo-btn \{ width: auto; height: auto; flex: 0 1 auto; \}/m, 'phone layout: the logo keeps its own width next to the close button';
+    my $labels = slurp("$d/plugins/hearth_sso/localization/en_US.inc");
+    like $labels, qr/^<\?php\n\/\/ Managed by hearth/, 'labels, marked ours';
+    like $labels, qr/\$labels\['account'\] = 'Account';.*\$labels\['signedinas'\] = 'Signed in as';.*\$labels\['manageaccount'\] = 'Manage your account';.*\$labels\['signout'\] = 'Sign out';/s, 'the texts the plugin uses';
     is readlink("$d/plugin-links/hearth_sso"), "$d/plugins/hearth_sso", 'the link';
     like $conf, qr/^\$config\['plugins'\] = \['archive', 'zipdownload', 'password', 'hearth_sso'\];$/m, 'plugin on';
     like $conf, qr/^\$config\['hearth_logout_uri'\] = 'http:\/\/login\.home\.test\/logout';$/m, 'where the browser goes after Roundcube\'s own logout';
+    like $conf, qr/^\$config\['hearth_account_url'\] = 'http:\/\/login\.home\.test\/account';$/m, 'the account page for the menu';
+    like $conf, qr/^\$config\['hearth_sites'\] = \[\];$/m, 'no other apps in this config: an empty list';
+    like $conf, qr/^\$config\['hearth_dark_default'\] = true;$/m, 'dark by default';
+    # the suite's look is not tied to the sign-in: the logo and tab icon are the theme's, by full URL on this site
+    like $conf, qr/^\$config\['skin_logo'\] = \['\*' => 'http:\/\/webmail\.home\.test\/_theme\/logo\.svg', '\[favicon\]' => 'http:\/\/webmail\.home\.test\/_theme\/favicon\.svg'\];$/m, 'skin_logo: the theme\'s logo for every template, the theme\'s favicon for the tab';
     my $m2 = wm(); $m2->{identity} = $id;
     is_deeply [ $m2->prepare ], [], 'second prepare: nothing' or diag explain [ $m2->prepare ];
     is $id->{sets}, 1, 'registered once';
+    # the menu's app links: the theme's launcher list without this webmail and without the account page (the menu has it)
+    spew_atomic("$d/config.d/apps.yml", "features:\n  webmail:\n    enabled: true\n  drive:\n    enabled: true\n  notes:\n    enabled: true\n  login:\n    enabled: true\n");
+    my $ma = wm(); $ma->{identity} = $id; $ma->prepare;
+    like slurp("$d/rc/config.inc.php"), qr{^\$config\['hearth_sites'\] = \[\['href' => 'http://drive\.home\.test/', 'label' => 'Drive'\], \['href' => 'http://notes\.home\.test/', 'label' => 'Notes'\]\];$}m, 'drive and notes with a scheme (Roundcube would put a bare //host/ into its skin directory); not Email (this app), not Account (the menu\'s own entry)';
+    is_deeply $ma->menu_sites, [ { href => 'http://drive.home.test/', label => 'Drive' }, { href => 'http://notes.home.test/', label => 'Notes' } ], 'menu_sites';
+    unlink "$d/config.d/apps.yml";
+    # dark: false leaves the colour to the browser
+    my $md = wm(dark => 0); $md->{identity} = $id; $md->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['hearth_dark_default'\] = false;$/m, 'dark: false';
+    my $mb = wm(); $mb->{identity} = $id; $mb->prepare;
+    # a PHP string with a quote in it is still a PHP string
+    is Hearth::Webmail::_php_q("it's"), q{'it\'s'}, 'quoting'; is Hearth::Webmail::_php_q('a\\b'), q{'a\\\\b'}, 'backslashes too';
+    # a file of the plugin changed by hand (or a package): put back, the others untouched
+    spew_atomic("$d/plugins/hearth_sso/hearth_sso.js", "// edited\n");
+    my $mr = wm(); $mr->{identity} = $id; my @re = $mr->prepare;
+    like "@re", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_sso\.js\):/, 'only the changed file is rewritten'; is slurp("$d/plugins/hearth_sso/hearth_sso.js"), $js, 'and is ours again';
     # the login runs here: Roundcube talks to it on the loopback
     spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
     my $m3 = wm(); $m3->{identity} = $id; $m3->prepare;
@@ -201,14 +242,17 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like join("\n", @{ $xn->check->{notes} }), qr/Roundcube signs in with its own form: the identity schema has no OAuth tables yet/, 'noted without the tables';
     $id->{table} = 1;
     my $m4 = wm(oauth => 0); $m4->{identity} = $id; my @off = $m4->prepare;
-    unlike slurp("$d/rc/config.inc.php"), qr/oauth_provider|hearth_sso|hearth_logout_uri/, 'oauth: false -> no oauth keys, no plugin';
-    like "@off", qr/removed \Q$d\E\/plugins\/hearth_sso\/hearth_sso\.php/, 'plugin removed'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'its directory and link gone';
+    unlike slurp("$d/rc/config.inc.php"), qr/oauth_provider|hearth_sso|hearth_logout_uri|hearth_account_url|hearth_sites|hearth_dark_default/, 'oauth: false -> no oauth keys, no plugin, none of its keys';
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['skin_logo'\] = \['\*' => 'http:\/\/webmail\.home\.test\/_theme\/logo\.svg'/m, 'the logo stays the theme\'s';
+    like "@off", qr/removed \Q$d\E\/plugins\/hearth_sso \(the hearth_sso plugin\)/, 'plugin removed'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'its directory (all four files, localization/) and link gone';
+    is_deeply [ grep { /hearth_sso/ } wm(oauth => 0)->prepare ], [], 'nothing more to remove';
     my $xo = wm(oauth => 0); $xo->{identity} = $id;
     is_deeply [ grep { /OAuth/ } @{ $xo->check->{notes} } ], [], 'and no note';
     # forget drops the client
     my $m5 = wm(); $m5->{identity} = $id; $m5->prepare;
     my @f = $m5->forget;
     like "@f", qr/removed the Roundcube OAuth client from the login service/, 'forget: client gone'; ok !$id->{clients}{roundcube}, 'really';
+    like "@f", qr/removed \Q$d\E\/plugins\/hearth_sso \(the hearth_sso plugin\)/, 'forget: the plugin gone'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'really';
 }
 
 done_testing;

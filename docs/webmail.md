@@ -12,6 +12,7 @@ features:
     host: webmail          # under base_domain
     title: Mail            # shown in the browser
     password: true         # Settings > Password changes the account's password (through identity)
+    dark: true             # dark by default; false: the browser's preference decides
 ```
 
 How it is set up:
@@ -45,7 +46,8 @@ in `features.web.sites` wins.
 ## Signing in: once, for the suite
 
 Roundcube has no sign-in form of its own here, and signing out of it signs you out of the suite: a plugin of
-hearth's (`hearth_sso`, written into Roundcube's plugin directory at every apply) sends the browser from
+hearth's (`hearth_sso`, written into Roundcube's plugin directory at every apply; also the account menu and the
+dark default, "The suite's look" below) sends the browser from
 Roundcube's logout on to the login service's `/logout`. A visitor to `webmail.<base_domain>` is sent to the login
 service (`login.<base_domain>/oauth/authorize`); someone already signed in anywhere in the suite comes
 straight back into the inbox, a stranger sees the suite's sign-in form once and is then signed in
@@ -59,6 +61,40 @@ visitor back to the login. Signing out inside Roundcube ends Roundcube's own ses
 
 `features.webmail.oauth: false` keeps Roundcube's own form (email and password against Dovecot). While the
 identity schema is older than 007 (no OAuth tables yet), the form stays too and `hearth status` says so.
+
+## The suite's look
+
+Roundcube wears the same look as the other apps, through supported Roundcube options and a plugin of
+hearth's -- no skin or template of Roundcube's is edited, so a Roundcube upgrade changes nothing here.
+
+- **The logo and the tab icon are the theme's** (`docs/theme.md`): `skin_logo` in `config.inc.php` names
+  `/_theme/logo.svg` for every template and `/_theme/favicon.svg` for the tab, as full URLs on the
+  webmail host (`https://webmail.<base_domain>/_theme/logo.svg`; nginx serves the merged theme at
+  `/_theme/` on this site too). Full URLs on purpose: Roundcube rewrites a bare absolute path into its
+  skin directory. Put your logo in `/etc/hearth/theme/default/logo.svg` and run `hearth apply`;
+  Roundcube shows it at the next page load. The elastic skin sizes the rail's logo itself (at most
+  5.6rem wide on a desktop, 40px on a medium screen).
+- **The logo opens the suite's account menu**, as in every other app: the signed-in address, "Manage
+  your account" (the login's `/account` page), the suite's other apps (the theme's launcher list without
+  webmail itself and the account page), and "Sign out", which runs Roundcube's own logout command -- so
+  it ends the suite session too (above). The menu is the `hearth_sso` plugin's: its PHP puts the menu's
+  markup in the page footer, its script wraps the skin's logo in a button that opens it through the
+  skin's own `UI.popup_init()` (the same popover, outside-click close and keyboard handling as the
+  skin's menus). A button, not a link: the skin hides links in the rail's header on anything wider than
+  a phone. On a phone, where the rail is a slide-in menu, the logo keeps its place next to the close
+  button. Without the skin's popup machinery (another skin) the logo goes to the account page instead.
+- **Dark by default.** Roundcube's elastic skin has a light and a dark mode and reads a `colorMode`
+  cookie (`dark` or `light`) before the browser's preference; there is no server-side setting for it
+  in Roundcube 1.6. The plugin gives a browser without the cookie one saying `dark`. The skin's own
+  **Dark mode / Light mode** button at the bottom of the rail changes it from then on, and the skin
+  keeps that choice for a year. `features.webmail.dark: false` leaves the colour to the browser.
+
+The plugin is four files in `/usr/share/roundcube/plugins/hearth_sso/` (`hearth_sso.php`,
+`hearth_sso.js`, `hearth_sso.css`, `localization/en_US.inc`), written at every apply when they differ,
+linked from `/var/lib/roundcube/plugins/`, and removed with `oauth: false` and by `hearth forget
+webmail`. It reads four keys hearth writes into `config.inc.php`: `hearth_logout_uri`,
+`hearth_account_url`, `hearth_sites` (a list of `href`/`label` pairs, full URLs with the site's scheme) and
+`hearth_dark_default`.
 
 ## Verbs
 
