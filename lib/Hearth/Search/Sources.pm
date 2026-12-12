@@ -22,7 +22,7 @@ sub new ($class, %o) {
         drive_root => $o{drive_root},     # <root> of the drive feature, or undef
         radicale   => $o{radicale},       # http://127.0.0.1:5232, or undef
         http       => $o{http} // \&_http,# code: ($method, $url, \%headers, $body) -> { status, content }
-        urls       => $o{urls} // {},     # kind -> base URL of the app that shows a hit (notes, drive, webmail, calendar)
+        urls       => $o{urls} // {},     # kind -> base URL of the app that shows a hit (notes, drive, calendar, contacts)
         limit      => $o{limit} // 20,
     }, $class;
 }
@@ -161,8 +161,10 @@ XML
                 my $href = $xpc->findvalue('D:href', $resp);
                 next if $seen{$href}++;
                 my $p = _ical($xpc->findvalue('.//CR:address-data', $resp), 'VCARD');
+                # the contacts app's card when that feature is on (urls.contacts), else the card itself on the calendar site
+                my $url = $self->{urls}{contacts} && length($p->{UID} // '') ? $self->{urls}{contacts} . '/c/' . Mojo::Util::url_escape($p->{UID}) : $self->{urls}{calendar} ? $self->{urls}{calendar} . $href : undef;
                 push @hits, { kind => 'contact', title => ($p->{FN} // '(no name)'), snippet => _trim(join(' - ', grep { length } @{ $p->{_all}{EMAIL} // [] }, @{ $p->{_all}{TEL} // [] }, $p->{ORG}), 140),
-                              book => $c->{name}, when => '', url => ($self->{urls}{calendar} ? $self->{urls}{calendar} . $href : undef) };
+                              book => $c->{name}, when => '', url => $url };
             }
         }
     }

@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth contacts -- drop contacts that have sat in the trash long enough
+Documentation=man:hearth(8)
+After=radicale.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth contacts purge

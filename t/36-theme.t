@@ -34,7 +34,7 @@ is Hearth::Theme->new(config => { theme => { footer => 'Made by <Us> - https://u
    'Made by &lt;Us&gt; - <a href="https://us.example/x?y=1">https://us.example/x?y=1</a> and more', 'theme.footer: escaped, links made clickable';
 like Hearth::Theme::icon_svg('drive'), qr/^<svg class="launcher__icon"/, 'an icon'; is Hearth::Theme::icon_svg('nope'), Hearth::Theme::icon_svg('generic'), 'unknown: the generic one';
 # the file-type icons: sized for a listing, classed by type so theme.css colours them, the type word in any case
-is_deeply [ grep { !/^(account|calendar|drive|mail|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
+is_deeply [ grep { !/^(account|calendar|contacts|drive|mail|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
 like Hearth::Theme::icon_svg('pdf', size => 18), qr/^<svg class="icon icon--pdf" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"/, 'a file icon: sized, classed by type';
 is Hearth::Theme::icon_svg('Folder', size => 18), Hearth::Theme::icon_svg('folder', size => 18), 'the type word in any case';
 like Hearth::Theme::icon_svg('nope', size => 18), qr/^<svg class="icon icon--generic"/, 'an unknown type: the generic drawing, classed as such';

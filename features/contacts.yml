@@ -1,0 +1,10 @@
+name: contacts
+summary: An address book app at contacts.<base_domain> -- the account's CardDAV contacts (the calendar feature's Radicale) on a page like contacts.google.com, with labels, merge, import, export and a trash
+module: Hearth::Contacts
+requires: [calendar, login, web]
+packages: [libmojolicious-perl]
+units: [hearth-contacts.service, hearth-contacts-purge.timer]
+ports: [8086]
+footprint:
+  ram_mb: 48
+  disk_mb: 10

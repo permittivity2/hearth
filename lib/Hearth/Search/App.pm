@@ -27,7 +27,7 @@ sub sources ($self, $scheme = 'https', @set) {
     if (@set) { $self->{sources} = $set[0]; return $self }
     return $self->{sources} if $self->{sources};
     my $bd = $self->base_domain;
-    my %urls = map { $_->[0] => "$scheme://$_->[1].$bd" } grep { $self->on($_->[0]) } ([ notes => 'notes' ], [ drive => 'drive' ], [ calendar => 'calendar' ]);
+    my %urls = map { $_->[0] => "$scheme://$_->[1].$bd" } grep { $self->on($_->[0]) } ([ notes => 'notes' ], [ drive => 'drive' ], [ calendar => 'calendar' ], [ contacts => 'contacts' ]);
     my $dbh = eval { $self->identity->dbh };
     my $notes_ok = $dbh && eval { my ($ok) = $dbh->selectrow_array("SELECT to_regclass('notes.notes') IS NOT NULL"); $ok };
     my $drive = $self->on('drive');
