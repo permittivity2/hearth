@@ -256,6 +256,9 @@ EOT
     my $headers = "    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n";
     # the shared look (stylesheet, logo, shell script) on every site, open to all, from the merged theme
     $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off; }\n";
+    # a redirect to a path stays a path: behind an edge the request arrives on :8443, and an absolute
+    # Location built from that listener would send the browser to a port only the edge may reach
+    $headers .= "    absolute_redirect off;\n";
     $headers .= "    add_header Strict-Transport-Security \"max-age=15552000\" always;\n" if $tls && $site->{https_redirect};
     if ($tls) {
         my @edges = $self->edges;
