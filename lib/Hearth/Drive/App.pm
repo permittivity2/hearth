@@ -1267,11 +1267,11 @@ html:not(.js) .copy { display: none; }
 <h1>Shared with me</h1>
 % if (@$items) {
 <table class="table files shared-list">
-<thead><tr><th class="col-name">Name</th><th>Shared by</th><th class="col-kind">Kind</th><th class="col-when">Since</th></tr></thead>
+<thead><tr><th class="col-name">Name</th><th class="hide-sm">Shared by</th><th class="col-kind">Kind</th><th class="col-when">Since</th></tr></thead>
 <tbody>
 % for my $g (@$items) {
   <tr class="<%= $g->{kind} eq 'folder' ? 'is-folder' : 'is-file' %><%= $g->{gone} ? ' is-gone' : '' %>"><td class="n<%= $g->{gone} ? ' gone' : '' %>"><% if ($g->{gone}) { %><span class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></span><div class="path">not there any more: <%= $g->{owner} %> moved or removed it</div><% } else { %><a class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>" href="/shared/<%= $g->{grant_id} %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></a><% } %><div class="path only-sm">by <%= $g->{owner} %>, <%= stamp($g->{created_at}) %></div></td>
-  <td class="f"><%= $g->{owner} %></td><td class="t col-kind"><%= $g->{type} %></td><td class="m col-when"><%= stamp($g->{created_at}) %></td></tr>
+  <td class="f hide-sm"><%= $g->{owner} %></td><td class="t col-kind"><%= $g->{type} %></td><td class="m col-when"><%= stamp($g->{created_at}) %></td></tr>
 % }
 </tbody>
 </table>

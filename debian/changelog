@@ -1,3 +1,40 @@
+hearthd (0.47.0) unstable; urgency=medium
+
+  Drive shares with people, and the look checked in a browser.
+
+  [drive]
+  * A file or a folder can be shared with a person of the suite, named by
+    an address (the account's own or one of its aliases), read-only. The
+    Shared column of the page lists who: the addresses and the public
+    links, comma separated; clicking it opens the row's panel with
+    People (Remove, Share with an address) above Links. The other person
+    finds it under Shared with me on their own drive page: a folder opens
+    there read-only, a file downloads. The address is kept as typed, so
+    sharing with an alias never tells the owner whose alias it is. The
+    Shared links page is now Sharing: people and links. New verbs hearth
+    drive grants [<email>] [--json] and hearth drive ungrant <id>; the
+    table drive.grants (migration 004, both ends cascade with the
+    account). docs/drive.md.
+
+  [theme]
+  * The skin carries the components the apps had each written for
+    themselves: a tree side navigation with a foot (Storage, Trash), a
+    count badge, a details-based popover that needs no script (and a
+    bottom sheet on phones), a reset for summary markers, a sticky table
+    head, column helpers (hide-md, hide-sm, only-md, only-sm) and twelve
+    file-type icons from theme_icon. The app launcher no longer runs off
+    the left edge of a phone screen. docs/theme.md lists the classes.
+
+  [login] [notes] [calendar]
+  * Checked at 1280 and 390 pixels wide in a browser. The account page
+    no longer repeats the launcher as a row of app buttons; the admin
+    link sits in the top bar. Notes: counts as badges, the rename box
+    shares its line with the button. Calendar: the recurring mark in the
+    day view was printed as its entity text; long titles on a phone stay
+    beside their dot; the event form's paired labels line up.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 15:13:19 -0600
+
 hearthd (0.46.0) unstable; urgency=medium
 
   One look for the whole suite, dark by design, and a drive page that
