@@ -1,3 +1,69 @@
+hearthd (0.46.0) unstable; urgency=medium
+
+  One look for the whole suite, dark by design, and a drive page that
+  works like a file manager.
+
+  [theme]
+  * Every app's pages take their look from one skin: a directory of a
+    stylesheet, the menu script, logo.svg, favicon.svg and the head,
+    header and footer parts. The package ships the skin "default" (dark,
+    no web fonts, nothing fetched from outside the suite, a NEED LOGO
+    stock mark) in /usr/share/hearth/theme/default. A file of the same
+    name under /etc/hearth/theme/default/ replaces the stock one; a skin
+    of the installation's own is a directory named by theme.skin;
+    theme.product, theme.footer and theme.sites tune the pages. hearth
+    apply merges the layers into /var/lib/hearth/theme, every site
+    serves it at /_theme/, hearth web theme shows where each file comes
+    from. docs/theme.md.
+  * The header is the fleet's: the logo (to the app's home), the app's
+    name, the app launcher (one tile per app of the suite) and the
+    account menu (settings, the account page, sign out). The footer
+    names the maker. Both come from the skin, so an installation changes
+    them once for every app.
+
+  [login] [notes] [search] [calendar]
+  * The sign-in, account and admin pages, notes, search and the calendar
+    web view use the theme: dark, the shared header and footer, usable at
+    phone widths (side navigation as a row, 40 px targets, 16 px inputs).
+
+  [drive]
+  * The page is a file manager: the folder tree on the left (arrows open
+    sub-folders, lazily; plain links without scripts), Shared links, Sync,
+    Trash with a count and the storage bar at its foot; the current
+    folder's sub-folders first then its files, alphabetical; columns Name,
+    Size, Shared (no, or each public link with its expiry: revoke or add
+    in place), Uploaded, Type (Folder, Image, Video, Audio, PDF, Document,
+    Spreadsheet, Presentation, Text, Archive, Code); breadcrumbs; a search
+    box over the account's tree; the full width of the screen; upload by
+    the picker, by dropping files on the page or on a folder of the tree;
+    a row menu (download, open, rename, trash). /api/tree and /search are
+    new; every earlier action is kept. On a phone the tree sits behind a
+    Folders button and the table keeps Name, Size and Shared.
+  * Names with characters outside ASCII work end to end (a folder called
+    Cafe with an accent listed nothing); the trash record is UTF-8.
+
+  [webmail]
+  * Roundcube wears the suite's look: the logo and tab icon are the
+    theme's (skin_logo), the logo opens the account menu (the address,
+    the account page, the suite's apps, sign out) as the production
+    fleet has it, and the elastic skin starts dark (features.webmail.dark:
+    false keeps the browser's choice). hearth_sso is now php, js, css and
+    a localization file, written and removed as one.
+
+  [calendar]
+  * A browser at calendar.<base_domain>/ (or at Radicale's own page) is
+    sent to the web view at /app/; calendar clients still reach Radicale.
+
+  [web]
+  * Redirects to a path stay relative (absolute_redirect off): behind an
+    edge nginx built them from the :8443 listener.
+
+  [util]
+  * A url-alphabet token never begins with - or _ (hearth notes unshare
+    read one as an option).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 02:05:00 -0600
+
 hearthd (0.45.2) unstable; urgency=medium
 
   [webmail]
