@@ -1,0 +1,133 @@
+# contacts -- the address book on a page, like contacts.google.com
+
+`hearth enable contacts` (needs `calendar`, `login` and `web` enabled) runs Hearth's contacts app,
+`hearth-contacts.service`, a small Mojolicious daemon on `127.0.0.1:8086` (user `hearth-contacts`, group
+`hearth`) fronted by the web feature at `contacts.<base_domain>` as a site **behind the login**: nginx asks
+the login service who the visitor is before anything reaches the app, and hands it the account in
+`X-Hearth-Email`. A stranger is sent to `login.<base_domain>/login` and comes back to the page they asked for.
+
+**One source of truth.** The page has no database and no files of its own: everything it shows and writes
+goes over **CardDAV to Radicale** (the `calendar` feature, `docs/calendar.md`) on the loopback *as the
+signed-in account* -- the `X-Remote-User` header Radicale trusts from this machine -- so the address book on
+the page is the one a phone syncs with `https://calendar.<base_domain>/`, the account's email and password.
+A contact made on the page is on the phone at its next sync; one the phone made is on the page at once.
+Webmail's autocomplete is next (below).
+
+```
+features:
+  contacts:
+    enabled: true
+    listen: http://127.0.0.1:8086   # where the daemon listens (loopback; nginx proxies to it)
+    trash_days: 30                  # a contact in the trash is dropped after this many days
+```
+
+## The page
+
+Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
+
+- **Down the left:** a big **Create contact** button; **Contacts** with the count; under *Fix & manage*:
+  **Merge & fix** (with a red count when two cards may be one person), **Import**, **Export**, **Trash**;
+  under **Labels** (with a `+`), every label with how many contacts carry it. On a phone the column is behind
+  a **Menu** button and a `+` sits next to the search box.
+- **The list:** a search box across the top, then the table **Name** (a round avatar: the card's photo, or
+  the initial on a colour taken from the name) · **Email** · **Phone number** · **Job title & company**,
+  with a star at the end of every row. **Favorites** come first, then everyone else, alphabetical by name;
+  a card without a name is listed by its company, email or number. Email and job leave the table on narrow
+  screens. Every address book of the account is in the one list (a phone or an import may have made several).
+- **Search** (`?q=`) is a substring over names, nicknames, email addresses, phone numbers (digits alone
+  find a number however it was typed), companies, job titles, labels and notes; `?label=<name>` shows one
+  label, and the box then searches within it.
+- **The card** (`/c/<uid>`): the photo or initial, the name, nickname and job line, the labels as chips, then
+  every email (a `mailto:` link, with its kind: Home, Work, Mobile...), phone (`tel:`), address, company,
+  job title, birthday, website and the notes; **Edit**, **Star**, **Labels** (a popover: tick labels, type new
+  ones), **Delete** (to the trash), and **Download .vcf**.
+- **The form** (`/new`, `/c/<uid>/edit`): photo (JPEG, PNG, GIF or WebP up to 2 MB, carried in the card),
+  first and last name (prefix, middle name, suffix and nickname under *More name fields*), company and job
+  title, any number of emails, phones and addresses (each with a kind; **Add** buttons make more rows, the
+  `×` takes one away, and without scripts there is always one empty row), birthday (`YYYY-MM-DD`, or
+  `--MM-DD` without the year), websites, notes, and the labels as checkboxes plus a box for new ones. A name,
+  a company, an email or a phone is enough to save. The first email and phone are the preferred ones.
+- **Favorites** are the cards carrying the label **Starred** (Google's CSV writes `* starred` in *Group
+  Membership*; phones show it as a group like any other). Starred never appears among the labels.
+- **Labels** are the vCard's `CATEGORIES`, which phones show as groups. `/labels` lists them with counts;
+  **Rename** and **Remove** change every card that carries the label. The `+` in the sidebar makes a label by
+  name; it shows in the list once a contact carries it (there is nowhere to keep an empty one).
+- **Merge & fix** (`/merge`) lists pairs of cards that share an email address, a phone number (compared by
+  their last ten digits) or a name. **Merge** keeps the older card (the earlier `REV`; a card without one
+  counts as older) and adds the other's emails, phones, addresses, websites, labels and notes to it, filling
+  in a missing name, company, title, birthday or photo; the other card goes to the trash. A pair that is not
+  one person is simply left alone (there is no "not a duplicate" memory yet).
+- **Import** (`/import`): a `.vcf` (vCard 3.0 or 4.0, any number of cards: what a phone, Outlook, Thunderbird
+  or Apple Contacts exports) or **Google's CSV** (contacts.google.com: Export, "Google CSV"; both the old
+  shape with *Given Name* / *E-mail 1 - Type* and the 2023 one with *First Name* / *E-mail 1 - Label* are
+  mapped: name parts, nickname, company and title, birthday, notes, emails, phones and addresses with their
+  kinds, websites, and *Group Membership* / *Labels* as labels -- `myContacts` dropped, `starred` as Starred;
+  a photo URL is not fetched). A card whose UID is already in any of the account's address books is left
+  alone, so importing the same file twice adds nothing; a CSV row gets a UID made from the row for the same
+  reason. With several address books the form asks which.
+- **Export** (`/export`) hands over every contact (the trash left out) as one `contacts-YYYY-MM-DD.vcf`, each
+  card as it is stored.
+- **The trash:** **Delete** moves the card into a second address book of the account named **Trash** (made
+  the first time), stamped `X-HEARTH-TRASHED` with when; `/trash` lists what is there with **Restore** (back
+  into the first address book) and **Delete for good**, plus **Empty the trash**; what has sat there longer
+  than `trash_days` (30) is dropped by `hearth-contacts-purge.timer`, daily. A second address book rather
+  than a marker on the card because a deleted contact must leave the phone: a card left in place with a
+  marker would stay on every phone for thirty days. A phone that syncs every address book of the account
+  shows the trash as a list called "Trash"; leave it unticked there (DAVx5 does by default for new books).
+
+## How it writes
+
+A new contact is a vCard 3.0 (the version every phone and Google write) with a random hex UID as the file's
+name, `PRODID:-//Hearth//contacts//EN` and `REV`, written with `If-None-Match: *` so nothing is ever replaced by
+accident. An edit rewrites only the properties the form knows -- `FN`, `N`, `NICKNAME`, `EMAIL`, `TEL`, `ADR`,
+`ORG`, `TITLE`, `BDAY`, `URL`, `NOTE`, `CATEGORIES`, `PHOTO` when changed, `REV` -- each where the old one stood,
+and keeps everything else byte for byte: Apple's `item1.X-ABLabel` groups, `X-ANDROID-CUSTOM`, `KIND`, `GEO`,
+`KEY`, a photo the form did not touch, the card's own version (a 4.0 card stays 4.0, with `PREF=1` and `--MMDD`
+the way 4.0 writes them). The write goes with `If-Match: <the ETag the form carried>`: changed on a phone
+meanwhile, Radicale answers 412 and the page refuses with the saved version shown under what was typed,
+nothing overwritten (the calendar's and notes' rule). Star, labels and merge write the same way.
+
+POSTs must come from a page under `base_domain` (Origin or Referer). The daemon trusts `X-Hearth-Email` alone,
+which nginx sets from the login's answer and overwrites whatever the client sent; `hearth contacts status`
+reports it, `hearth doctor` flags a daemon that answers while Radicale does not, an upgrade restarts it.
+
+## The verbs
+
+```
+hearth contacts status [--json]        is the daemon answering, is Radicale; how many accounts have an address book
+hearth contacts url                    where it is served
+hearth contacts accounts [--json]      per account: address books, contacts, in the trash -- never a name
+hearth contacts import <email> <file.vcf|file.csv> [--book <name>] [--dry-run]   a file already on the server, over CardDAV as the account (above)
+hearth contacts export <email> [<file.vcf>]   every contact of the account as one .vcf (to stdout without a file)
+hearth contacts purge                  drop what has sat in the trash longer than trash_days (what the timer runs)
+```
+
+```
+sudo hearth contacts import ann@example.com google.csv
+ann@example.com: Google CSV into address book "Contacts" (new)
+  added 309 contacts, 0 already there
+sudo hearth contacts import ann@example.com google.csv
+ann@example.com: Google CSV into address book "Contacts" (exists)
+  added 0 contacts, 309 already there
+```
+
+`hearth calendar import <email> <file.vcf>` still works and writes Radicale's files directly (a collection of
+its own, named after the file); `hearth contacts import` goes through Radicale into the account's first address
+book, which is what the page and a phone show first.
+
+## Where the data is
+
+In Radicale's directory, with the calendars: `/var/lib/radicale/collections/collection-root/<email>/<book>/`,
+one `.vcf` per contact (`docs/calendar.md`). The **backup** feature archives it through the calendar feature,
+`hearth account deprovision --purge` removes it through the calendar feature, `hearth forget contacts` has
+nothing to take away, and the `search` feature's contact hits link to the card here once contacts is enabled.
+Like the calendar, run `contacts` on the node that runs `calendar`.
+
+## Not yet
+
+**Webmail autocomplete from this address book**: Roundcube's `carddav` plugin pointed at the suite's CardDAV
+(`https://calendar.<base_domain>/`, the account's email and password) would make the one address book the one
+webmail completes from -- the next cut. **Frequent** and **Other contacts** (addresses seen in mail but never
+saved) need the mail feature's data (Dovecot's or Postfix's view of who was written to) and a decision about
+keeping it; left out. A "not a duplicate" memory for Merge & fix; sharing an address book with another account
+(Radicale's rights file); a photo that is a URL (shown as the initial); a birthdays panel.
