@@ -279,7 +279,7 @@ jobs:
           # the shared look: every site serves the skin at /_theme/; a browser at the calendar root goes to the web view
           curl -fsS -o /dev/null -w "%{http_code} %{content_type}\n" -H "Host: notes.example.com" http://127.0.0.1/_theme/theme.css | grep "200 text/css" >/dev/null
           curl -fsS -H "Host: notes.example.com" http://127.0.0.1/_theme/logo.svg | grep "NEED LOGO" >/dev/null
-          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: calendar.example.com" http://127.0.0.1/ | grep "302 http://calendar.example.com/app/" >/dev/null
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: calendar.example.com" http://127.0.0.1/ | grep "302 http://127.0.0.1/app/" >/dev/null   # a relative Location (absolute_redirect off), resolved by curl against the request
           hearth web theme | grep "skin: default" >/dev/null
           # calendar: radicale behind the login's basic auth, an event made over caldav
           curl -fsS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: calendar.example.com" http://127.0.0.1/ | grep 401 >/dev/null
