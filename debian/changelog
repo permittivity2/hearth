@@ -1,3 +1,42 @@
+hearthd (0.48.0) unstable; urgency=medium
+
+  An address book, and every verb of hearthd as a tool for an AI client.
+
+  [contacts]
+  * New feature: contacts.<base_domain>, an address book laid out like the
+    big providers' -- Create contact, Contacts with a count, Favorites
+    first, a search box over names, addresses, numbers and companies,
+    labels with counts, Merge & fix for cards that share an address, a
+    number or a name, Import (vCard 3.0 and 4.0, and the CSV export of
+    the big provider), Export, Trash (a second address book, so a deleted
+    contact leaves the phone too; purged after trash_days, 30 by default).
+    Each contact is a card: photo or initial, every address, number and
+    postal address with its kind, company, job title, birthday, website,
+    notes. The cards are the CardDAV address book Radicale already serves
+    (the calendar feature), read and written as the account: what the
+    page edits is what a phone syncs. Unknown properties survive an edit.
+    Verbs: hearth contacts accounts|import|export|purge. The launcher
+    gains Contacts; search results for contacts link to their cards.
+    docs/contacts.md.
+
+  [mcp]
+  * hearth mcp: a Model Context Protocol server over stdio, so an AI
+    client such as Claude Code can run a node through its tools:
+    claude mcp add hearth-<node> -- ssh <node> sudo hearth mcp. One tool
+    per verb of every enabled feature plus status, doctor, features,
+    config, version and logs, generated from the verb tables (a new verb
+    is a new tool). Read-only unless mcp.writes: true or mcp.allow names
+    the verb; verbs that read stdin, print a secret or take a node apart
+    (fleet upgrade, registrar buy, forget, export) are never offered.
+    The docs, the config (secrets masked) and the status are resources.
+    Every call is one audit line in hearth logs (hearth logs mcp alone).
+    hearth config masks secret-looking values now. docs/mcp.md.
+
+  [cli]
+  * hearth logs with no feature also shows the MCP audit lines.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 16:06:12 -0600
+
 hearthd (0.47.0) unstable; urgency=medium
 
   Drive shares with people, and the look checked in a browser.
