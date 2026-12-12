@@ -25,7 +25,11 @@ sub random_token ($n, $kind = 'url') {
         $out .= join '', map { $c->[ $_ % @$c ] } grep { $_ < $limit } map { ord } split //, $bytes;
     }
     close $fh;
-    return substr $out, 0, $n;
+    $out = substr $out, 0, $n;
+    # a token that begins with - or _ reads as an option on a command line (hearth notes unshare <token>):
+    # the url alphabet's first character is always a letter or digit
+    substr($out, 0, 1) = random_token(1, 'alnum') if $kind eq 'url' && $n && $out =~ /^[-_]/;
+    return $out;
 }
 
 # equal strings, in time that does not depend on where they differ (secrets, token hashes)
