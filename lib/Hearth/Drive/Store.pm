@@ -3,17 +3,18 @@ use v5.36;
 use File::Find ();
 
 # The SQL behind the drive (schema drive): quotas (001: one row per account that
-# has its own limit; everyone else has features.drive.quota), share links (002)
-# and the running usage total (003). count_folder is the one walk both halves
-# (the daemon and the CLI) share, so it lives here too.
+# has its own limit; everyone else has features.drive.quota), share links (002),
+# the running usage total (003) and grants (004: a file or folder shared with a
+# named account). count_folder is the one walk both halves (the daemon and the
+# CLI) share, so it lives here too.
 
 sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
 sub dbh ($self) { $self->{dbh} }
 
 # is the drive schema in place? (the daemon may run before the first apply migrated it);
-# drive.usage is the newest table: when it is there, everything before it is too
+# drive.grants is the newest table: when it is there, everything before it is too
 sub table_ok ($self) {
-    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('drive.usage') IS NOT NULL") };
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('drive.grants') IS NOT NULL") };
     return $ok ? 1 : 0;
 }
 
@@ -107,5 +108,46 @@ sub revoke_share ($self, $token, $id = undef) {
     return $self->{dbh}->do('DELETE FROM drive.shares WHERE token = ?' . (defined $id ? ' AND account_id = ?' : ''), undef, $token, (defined $id ? ($id) : ())) + 0;
 }
 sub drop_expired_shares ($self) { return $self->{dbh}->do('DELETE FROM drive.shares WHERE expires_at IS NOT NULL AND expires_at <= now()') + 0 }
+
+# ---- grants: sharing with a person -------------------------------------------------------------
+# The owner (account_id) shares <rel> with another account (grantee_id), named by <address> --
+# the account's own or an alias, kept as typed so the owner's page never shows whose alias it
+# was. Returns the new grant_id, or undef when that path is shared with that address already (the same account under
+# another of its addresses is another row: telling the owner otherwise would say whose alias it is).
+sub create_grant ($self, $id, $rel, $kind, $grantee, $address) {
+    my ($gid) = $self->{dbh}->selectrow_array('INSERT INTO drive.grants (account_id, rel, kind, grantee_id, address) VALUES (?, ?, ?, ?, ?) ON CONFLICT (account_id, rel, address) DO NOTHING RETURNING grant_id', undef, $id, $rel, $kind, $grantee, $address);
+    return $gid;
+}
+# what the owner shared with people, newest first: { grant_id, rel, kind, grantee_id, address, created_at }
+sub grants_of ($self, $id) {
+    return $self->{dbh}->selectall_arrayref('SELECT grant_id, rel, kind, grantee_id, address, created_at FROM drive.grants WHERE account_id = ? ORDER BY created_at DESC, grant_id DESC', { Slice => {} }, $id);
+}
+# what others shared with this account, newest first, with the owner's address; an owner who is
+# not active shares nothing (as with links): { grant_id, account_id, owner, rel, kind, created_at }
+sub grants_for ($self, $grantee) {
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $grantee);
+SELECT g.grant_id, g.account_id, a.email AS owner, g.rel, g.kind, g.created_at
+  FROM drive.grants g JOIN identity.accounts a USING (account_id)
+ WHERE g.grantee_id = ? AND a.status = 'active'
+ ORDER BY g.created_at DESC, g.grant_id DESC
+SQL
+}
+# one grant that works now (the owner active), with both ends, or undef
+sub grant ($self, $gid) {
+    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $gid);
+SELECT g.grant_id, g.account_id, a.email AS owner, g.rel, g.kind, g.grantee_id, g.address, g.created_at
+  FROM drive.grants g JOIN identity.accounts a USING (account_id)
+ WHERE g.grant_id = ? AND a.status = 'active'
+SQL
+}
+# the owner takes a grant back (scoped to the account, so nobody revokes another's); the operator any
+sub revoke_grant ($self, $gid, $id = undef) {
+    return $self->{dbh}->do('DELETE FROM drive.grants WHERE grant_id = ?' . (defined $id ? ' AND account_id = ?' : ''), undef, $gid, (defined $id ? ($id) : ())) + 0;
+}
+# every grant (one account's with $id), with the owner's address and the other account's own, for the operator
+sub all_grants ($self, $id = undef) {
+    return $self->{dbh}->selectall_arrayref('SELECT g.grant_id, g.account_id, o.email, g.rel, g.kind, g.grantee_id, g.address, w.email AS grantee, g.created_at FROM drive.grants g JOIN identity.accounts o ON o.account_id = g.account_id JOIN identity.accounts w ON w.account_id = g.grantee_id'
+                                            . (defined $id ? ' WHERE g.account_id = ?' : '') . ' ORDER BY lower(o.email), g.created_at DESC, g.grant_id', { Slice => {} }, (defined $id ? ($id) : ()));
+}
 
 1;

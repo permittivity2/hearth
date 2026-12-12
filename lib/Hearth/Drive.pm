@@ -14,7 +14,8 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 # Two doors to the same folder:
 #   the page      https://drive.<bd>/        Hearth::Drive::App (hearth-drive.service): browse, upload,
 #                                            download, folders, rename, delete (to a trash), share by link
-#                                            -- behind the login (cookie)
+#                                            or with another account (it sees it under "Shared with me",
+#                                            read-only) -- behind the login (cookie)
 #   WebDAV        https://drive.<bd>/dav/    nginx's own dav module (+ dav-ext for PROPFIND and locks) with
 #                                            email + password the HTTP way: Finder, Explorer, GNOME Files,
 #                                            Android file managers mount it; the login service checks the
@@ -23,8 +24,9 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 # The folder is <root>/<account_id>/ (the id, never the address: stable, and safe in a path). Files
 # are owned by whoever wrote them (hearth-drive or www-data) in group www-data, group-writable, in
 # setgid directories, so both doors read and write everything. The backup feature archives the
-# root, `hearth account deprovision --purge` removes the account's folder (its quota, links and
-# usage row go with the account row, ON DELETE CASCADE).
+# root, `hearth account deprovision --purge` removes the account's folder (its quota, links, usage
+# row and grants -- what it shared and what was shared with it -- go with the account row, ON
+# DELETE CASCADE).
 #
 #   features:
 #     drive:
@@ -40,6 +42,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #   hearth drive quota <email> [<size>|default]   one account's limit and use
 #   hearth drive recount [<email>]     count the folders again (the usage table is a running total)
 #   hearth drive shares [<email>] [--json]   every public link;  hearth drive unshare <token>  take one back
+#   hearth drive grants [<email>] [--json]   what is shared with whom;  hearth drive ungrant <id>  take one back
 #   hearth drive purge                 drop what has sat in the trash longer than trash_days, and expired links (the timer)
 #
 # The quota holds for both doors: the page refuses an upload that would go over, and
@@ -68,6 +71,8 @@ sub verbs ($self) {
         { name => 'recount', args => '[<email>]', summary => 'count the folders again (what they use is kept as a running total)', code => 'cmd_recount', root => 1 },
         { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1 },
         { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
+        { name => 'grants', args => '[<email>] [--json]', summary => 'what is shared with whom: whose, what, with which address, since when', code => 'cmd_grants', root => 1 },
+        { name => 'ungrant', args => '<id>', summary => 'take back what was shared with a person', code => 'cmd_ungrant', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s folder: paths and mtimes kept, owner and modes made the daemon\'s; what is there already is left alone', code => 'cmd_import', root => 1 },
     );
@@ -327,6 +332,31 @@ sub cmd_unshare ($self, @args) {
     $self->say(($self->dry_run ? 'would take back' : 'took back') . " the link $token");
     return 0;
 }
+# what is shared with people: the owner, the path, the address the owner named (never whose alias
+# it is -- though the operator's JSON has the account behind it), since when; and taking one back
+sub cmd_grants ($self, @args) {
+    $self->getopts(\@args);
+    my ($email) = @args;
+    die "usage: hearth drive grants [<email>] [--json]\n" if @args > 1 || (defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/);
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    my $a = defined $email ? ($self->identity->find($email) // die "no account $email\n") : undef;
+    my @rows = @{ $self->store->all_grants($a ? $a->{account_id} : undef) };
+    if ($self->opt('json')) { $self->json([ map { { %$_, grant_id => $_->{grant_id} + 0, account_id => $_->{account_id} + 0, grantee_id => $_->{grantee_id} + 0, created_at => "$_->{created_at}" } } @rows ]); return 0 }
+    return $self->say(defined $email ? "$email shares nothing with anyone" : 'nothing is shared with anyone') // 0 unless @rows;
+    $self->say(table([ 'ACCOUNT', 'PATH', 'KIND', 'WITH', 'SINCE', 'ID' ], map { [ $_->{email}, $_->{rel}, $_->{kind}, $_->{address}, _stamp($_->{created_at}), $_->{grant_id} ] } @rows));
+    return 0;
+}
+sub cmd_ungrant ($self, @args) {
+    my ($id) = @args;
+    die "usage: hearth drive ungrant <id>   (the ID from hearth drive grants)\n" if @args != 1 || $id !~ /^\d{1,18}$/;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    my $g = $self->store->all_grants;
+    my ($row) = grep { $_->{grant_id} == $id } @$g;
+    die "no such grant\n" unless $row;
+    $self->store->revoke_grant($id) unless $self->dry_run;
+    $self->say(($self->dry_run ? 'would take back' : 'took back') . " $row->{rel} from $row->{address} ($row->{email} shared it)");
+    return 0;
+}
 
 # the timer's work: every folder's trash loses what has sat there longer than trash_days
 # (the usage total loses it too), and expired links go from the table
@@ -422,7 +452,7 @@ sub cmd_import ($self, @args) {
     return $n{skipped} ? 1 : 0;
 }
 
-# hearth account deprovision: the account's folder (the quota, links and usage rows go by cascade)
+# hearth account deprovision: the account's folder (the quota, links, grants and usage rows go by cascade)
 sub account_objects ($self, $email) {
     my $a = $self->identity->find($email) or return ();
     my $dir = $self->folder($a->{account_id});

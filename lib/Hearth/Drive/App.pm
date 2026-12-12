@@ -16,9 +16,10 @@ use Hearth::Util qw(parse_size size_text);
 #
 # The page is laid out like a desktop file manager, on the suite's shared look
 # (Hearth::Theme): the folder tree down the left (opened along the current path,
-# the rest fetched when an arrow is clicked), Storage and Trash under it, and the
-# current folder's sub-folders and files on the right -- Name, Size, Shared
-# (the item's public links, made and revoked from the row), Uploaded, Type.
+# the rest fetched when an arrow is clicked), Shared with me, Sharing, Trash and
+# Storage under it, and the current folder's sub-folders and files on the right --
+# Name, Size, Shared (who the item is shared with: people and public links, made
+# and taken back from the row), Uploaded, Type.
 #
 #   GET  /healthz             {"ok":true,"hearthd":"0.38.0","db":"ok","root":"ok"}
 #   GET  /                    the top folder;  GET /f/<path>  a folder
@@ -28,7 +29,12 @@ use Hearth::Util qw(parse_size size_text);
 #   POST /upload              dir + file(s)            POST /mkdir    dir + name
 #   POST /rename              path + name              POST /delete   path (to the trash: <folder>/.Trash/)
 #   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  name;  POST /trash/empty
-#   POST /share               path + expires (1|7|30|0 days) [+ back]: a public link;  GET /shares  the links;  POST /shares/revoke  token [+ path, back]
+#   POST /share               path + expires (1|7|30|0 days) [+ back]: a public link;  POST /shares/revoke  token [+ path, back]
+#   POST /grant               path + email [+ back]: share with the account that address belongs to (its own or an alias);
+#                             POST /grants/revoke  grant_id [+ path, back];  GET /shares  everything shared: people and links
+#   GET  /shared              what others shared with me;  GET /shared/<grant_id>  a shared folder's listing (a shared
+#                             file: the download);  GET /shared/<grant_id>/<path>  inside the folder (a file downloads).
+#                             Only the account it was shared with gets anything here; everyone else a 404. Read-only.
 #   GET  /s/<token>           PUBLIC, no account: the shared file (streamed), or a folder's listing;  GET /s/<token>/<path>  inside it
 #   GET  /sync                how to mount the folder as WebDAV
 #   GET  /dav-auth            for nginx's auth_request on /dav/: asks the login service who this is (the
@@ -37,7 +43,11 @@ use Hearth::Util qw(parse_size size_text);
 #                             take the folder over its quota (nginx turns that into 507)
 # POSTs must come from a page of ours (Origin or Referer under base_domain). A POST sent with
 # "Accept: application/json" (the page's own script) is answered in JSON instead of a redirect:
-# /upload { ok, uploaded, skipped }, /share and /shares/revoke { ok, links, summary, notice }.
+# /upload { ok, uploaded, skipped }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
+# people, summary, notice } (ok false when nothing changed: no account with that address, say).
+# Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner
+# typed; the shared path is served from the owner's folder, confined to it like a link's. A path
+# that was renamed or trashed is simply not there any more (404), for a link and a grant alike.
 # The quota: features.drive.quota for everyone (0: unlimited), drive.quotas per account.
 # What a folder uses is drive.usage, a running total (Hearth::Drive::Store::fresh_usage).
 # Paths are relative to the folder: no empty, '.', '..' or control-character
@@ -212,10 +222,11 @@ sub tree_html ($nodes, $current, %o) {
     return $h . '</ul>';
 }
 
-# what an item's Shared column says: "no", or one entry per live public link
-sub share_summary ($links) {
-    return 'no' unless @$links;
-    return join ', ', map { 'public link (' . ($_->{expires_at} ? 'until ' . Hearth::App::stamp($_->{expires_at}) : 'no expiry') . ')' } @$links;
+# what an item's Shared column says: "no", or who it is shared with -- each person's address, then
+# its live public links as a count ("ann@example.com, 2 links"); the panel has the detail
+sub share_summary ($links, $people = []) {
+    my @who = ((map { $_->{address} } @$people), (@$links ? (@$links == 1 ? '1 link' : @$links . ' links') : ()));
+    return @who ? join(', ', @who) : 'no';
 }
 sub link_expiry ($l) { return $l->{expires_at} ? 'expires ' . Hearth::App::stamp($l->{expires_at}) : 'never expires' }
 
@@ -226,7 +237,7 @@ sub startup ($self) {
     $self->helper(folder_url => sub ($c, $rel) { folder_url($rel) });
     $self->helper(type_word => sub ($c, $name, $is_dir = 0) { type_word($name, $is_dir) });
     $self->helper(drive_icon => sub ($c, $type) { Mojo::ByteStream->new(icon_svg($type)) });
-    $self->helper(share_summary => sub ($c, $links) { share_summary($links) });
+    $self->helper(share_summary => sub ($c, $links, $people = []) { share_summary($links, $people) });
     $self->helper(link_expiry => sub ($c, $l) { link_expiry($l) });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
@@ -244,6 +255,10 @@ sub startup ($self) {
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
     $me->get('/shares')->to('main#shares');
+    # what others shared with me: the grant's id names it, and only its grantee gets anything
+    $me->get('/shared')->to('main#shared_list');
+    $me->get('/shared/:gid' => [gid => qr/\d{1,18}/])->to('main#shared_item', rel => '');
+    $me->get('/shared/:gid/*rel' => [gid => qr/\d{1,18}/])->to('main#shared_item');
     my $act = $me->under('/')->to('main#same_origin');
     $act->post('/upload')->to('main#upload');
     $act->post('/mkdir')->to('main#mkdir');
@@ -254,6 +269,8 @@ sub startup ($self) {
     $act->post('/trash/empty')->to('main#trash_empty');
     $act->post('/share')->to('main#share');
     $act->post('/shares/revoke')->to('main#share_revoke');
+    $act->post('/grant')->to('main#grant');
+    $act->post('/grants/revoke')->to('main#grant_revoke');
 }
 
 package Hearth::Drive::App::Controller::Main;
@@ -305,15 +322,15 @@ sub missing ($c, $what = 'file or folder') { return $c->render(text => "No such 
 sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/json} ? 1 : 0 }
 
 # what every signed-in page carries: the folder tree opened along $rel (undef: no folder is
-# current), the whole tree for a browser without scripts, the trash's count, the use against the
-# quota, and the flash from the last action
+# current), the whole tree for a browser without scripts, the trash's count, how many things others
+# shared with me, the use against the quota, and the flash from the last action
 sub frame ($c, $rel = undef) {
     my $home = $c->home;
     my $id = $c->current->{account_id};
     my ($full, $cut) = Hearth::Drive::App::tree_full($home);
     $c->stash(tree => Hearth::Drive::App::tree_html(Hearth::Drive::App::tree_path($home, $rel), $rel),
               tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, rel => $rel,
-              used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $c->trash->count,
+              used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $c->trash->count, shared_count => scalar @{ $c->grants_for_me },
               notice => $c->flash('notice'), error => $c->flash('error'));
     return $c;
 }
@@ -324,6 +341,15 @@ sub links_by_rel ($c) {
     push @{ $by{ $_->{rel} } }, { %$_, url => $c->share_url($_->{token}) } for grep { !$_->{expired} } @$links;
     return \%by;
 }
+# the people the owner shared with, by path: { rel => [ { grant_id, address, grantee_id, created_at }, ... ] }
+sub people_by_rel ($c) {
+    my $grants = eval { $c->app->schema_ok ? $c->app->store->grants_of($c->current->{account_id}) : [] } // [];
+    my %by;
+    push @{ $by{ $_->{rel} } }, $_ for reverse @$grants;      # oldest first in a row: the list reads in the order they were added
+    return \%by;
+}
+# what others shared with me (the owners active), newest first; nothing before the schema is there
+sub grants_for_me ($c) { return eval { $c->app->schema_ok ? $c->app->store->grants_for($c->current->{account_id}) : [] } // [] }
 # what is in a folder, sub-folders first then files, each alphabetical (case-insensitive); dot
 # entries (the trash among them) and symlinks are not shown (nor followed)
 sub list_dir ($c, $path, $rel) {
@@ -351,7 +377,7 @@ sub browse ($c) {
     return $c->missing('folder') unless -d $path;
     my $items = $c->list_dir($path, $rel) // return $c->render(text => "Cannot read that folder.\n", status => 500);
     $c->frame($rel);
-    $c->stash(crumbs => crumbs($rel), items => $items, links => $c->links_by_rel, name => (length $rel ? $rel =~ s{.*/}{}r : 'My Drive'), back => $rel, q => '');
+    $c->stash(crumbs => crumbs($rel), items => $items, links => $c->links_by_rel, people => $c->people_by_rel, name => (length $rel ? $rel =~ s{.*/}{}r : 'My Drive'), back => $rel, q => '');
     return $c->render('browse');
 }
 
@@ -385,7 +411,7 @@ sub search ($c) {
     }
     my $by = sub { lc $a->{name} cmp lc $b->{name} || $a->{rel} cmp $b->{rel} };
     $c->frame(undef);
-    $c->stash(q => $q, items => [ (sort $by @dirs), (sort $by @files) ], more => ($more ? 1 : 0), links => $c->links_by_rel, name => 'Search');
+    $c->stash(q => $q, items => [ (sort $by @dirs), (sort $by @files) ], more => ($more ? 1 : 0), links => $c->links_by_rel, people => $c->people_by_rel, name => 'Search');
     return $c->render('search');
 }
 
@@ -516,13 +542,26 @@ sub trash_empty ($c) {
     return $c->redirect_to('/trash');
 }
 
-# ---- sharing by link ------------------------------------------------------------------------
+# ---- sharing: by link, and with a person --------------------------------------------------------
 sub share_url ($c, $token) { my $u = $c->req->url->to_abs; return ($u->scheme // 'https') . '://' . $u->host . "/s/$token" }
-# an item's live links, for the row's panel: { ok, links => [ { token, url, expires, downloads } ], summary, notice }
-sub links_payload ($c, $rel, $notice = undef) {
+# what an item is shared as, for the row's panel: { ok, people => [ { grant_id, address, since } ],
+# links => [ { token, url, expires, downloads } ], summary, notice }; ok => 0 when the action changed nothing
+sub share_payload ($c, $rel, $notice = undef, $ok = 1) {
     my $links = $c->links_by_rel->{$rel} // [];
-    return { ok => \1, summary => Hearth::Drive::App::share_summary($links), (defined $notice ? (notice => $notice) : ()),
+    my $people = $c->people_by_rel->{$rel} // [];
+    return { ok => ($ok ? \1 : \0), summary => Hearth::Drive::App::share_summary($links, $people), (defined $notice ? (notice => $notice) : ()),
+             people => [ map { { grant_id => $_->{grant_id} + 0, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @$people ],
              links => [ map { { token => $_->{token}, url => $_->{url}, expires => Hearth::Drive::App::link_expiry($_), downloads => $_->{downloads} + 0 } } @$links ] };
+}
+# an address as a person: the active account it belongs to (its own address, or an alias of its that is
+# not paused), with the address as given (trimmed, lower-cased) -- or undef, and nothing about why
+sub account_by_address ($c, $address) {
+    my $addr = lc(($address // '') =~ s/^\s+|\s+$//gr);
+    return undef unless $addr =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    my $ids = $c->app->identity;
+    my $a = eval { $ids->find($addr) };
+    if (!$a) { my $l = eval { $ids->find_alias($addr) }; $a = $l && $l->{enabled} ? eval { $ids->find($l->{email}) } : undef }
+    return $a && $a->{status} eq 'active' ? { %$a, address => $addr } : undef;
 }
 # where a share action returns to: the folder named by `back` when it is one of the account's, else the links page
 sub _back_to ($c) {
@@ -541,15 +580,17 @@ sub share ($c) {
     return $c->bad('That expiry will not do.') unless $days =~ /^(0|1|7|30)$/;
     my $token = $c->app->store->create_share($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $days);
     my $notice = 'Link made for ' . ($rel =~ s{.*/}{}r) . ($days ? ", good for $days day" . ($days == 1 ? '' : 's') : ', with no expiry') . '.';
-    return $c->render(json => { %{ $c->links_payload($rel, $notice) }, token => $token, url => $c->share_url($token) }) if $c->wants_json;
+    return $c->render(json => { %{ $c->share_payload($rel, $notice) }, token => $token, url => $c->share_url($token) }) if $c->wants_json;
     $c->flash(notice => "$notice Copy it below.", new => $token);
     return $c->_back_to;
 }
+# everything the account shares: with whom (people) and by link
 sub shares ($c) {
     my @links = $c->app->schema_ok ? @{ $c->app->store->shares_of($c->current->{account_id}) } : ();
     $_->{url} = $c->share_url($_->{token}) for @links;
+    my @people = $c->app->schema_ok ? @{ $c->app->store->grants_of($c->current->{account_id}) } : ();
     $c->frame(undef);
-    $c->stash(links => \@links, new => $c->flash('new'), name => 'Shared links');
+    $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');
     return $c->render('shares');
 }
 sub share_revoke ($c) {
@@ -557,9 +598,64 @@ sub share_revoke ($c) {
     return $c->bad('That link will not do.') unless $token =~ /^[A-Za-z0-9_-]{22,128}$/;
     my $n = $c->app->schema_ok ? $c->app->store->revoke_share($token, $c->current->{account_id}) : 0;
     my $notice = $n ? 'The link is gone; it will not work any more.' : 'That link was not yours or was gone already.';
-    if ($c->wants_json) { my ($rel) = $c->resolve($c->param('path')); return $c->render(json => $c->links_payload($rel // '', $notice)) }
-    $c->flash(notice => $notice);
+    if ($c->wants_json) { my ($rel) = $c->resolve($c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
+    $c->flash($n ? 'notice' : 'error', $notice);
     return $c->_back_to;
+}
+# share with a person: the address names an account (its own or an alias); an unknown address, a paused
+# alias or an account that is not active all get the same answer, so nothing about anyone is given away
+sub grant ($c) {
+    return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
+    my ($rel, $path) = $c->resolve($c->param('path'));
+    return $c->bad unless defined $rel && length $rel;
+    return $c->missing unless -e $path && !-l $path;
+    my $name = $rel =~ s{.*/}{}r;
+    my ($notice, $ok) = ('', 0);
+    if (my $who = $c->account_by_address($c->param('email'))) {
+        if ($who->{account_id} == $c->current->{account_id}) { $notice = 'That is your own address.' }
+        else {
+            my $gid = $c->app->store->create_grant($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $who->{account_id}, $who->{address});
+            ($notice, $ok) = $gid ? ("$name is now shared with $who->{address}.", 1) : ("$name was shared with $who->{address} already.", 0);
+        }
+    }
+    else { $notice = 'No account with that address.' }
+    return $c->render(json => $c->share_payload($rel, $notice, $ok)) if $c->wants_json;
+    $c->flash($ok ? 'notice' : 'error', $notice);
+    return $c->_back_to;
+}
+sub grant_revoke ($c) {
+    my $gid = $c->param('grant_id') // '';
+    return $c->bad('That grant will not do.') unless $gid =~ /^\d{1,18}$/;
+    my $g = $c->app->schema_ok ? $c->app->store->grant($gid) : undef;
+    my $n = $g && $g->{account_id} == $c->current->{account_id} ? $c->app->store->revoke_grant($gid, $c->current->{account_id}) : 0;
+    my $notice = $n ? "$g->{address} no longer sees " . ($g->{rel} =~ s{.*/}{}r) . '.' : 'That was not yours or was gone already.';
+    if ($c->wants_json) { my ($rel) = $c->resolve($c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
+    $c->flash($n ? 'notice' : 'error', $notice);
+    return $c->_back_to;
+}
+
+# what others shared with me: the list, and each one served read-only out of its owner's folder
+sub shared_list ($c) {
+    my $list = $c->grants_for_me;
+    for my $g (@$list) {                           # a path the owner renamed or trashed since is not there any more; say so instead of a dead link
+        my $home = $c->app->root . "/$g->{account_id}";
+        my ($rel, $path) = -d $home ? $c->resolve($g->{rel}, home => $home) : ();
+        $g->{gone} = defined $rel && -e $path && !-l $path ? 0 : 1;
+        $g->{name} = $g->{rel} =~ s{.*/}{}r;
+        $g->{type} = Hearth::Drive::App::type_word($g->{name}, $g->{kind} eq 'folder');
+    }
+    $c->frame(undef);
+    $c->stash(items => $list, name => 'Shared with me');
+    return $c->render('shared_list');
+}
+sub not_shared ($c) {
+    $c->frame(undef);
+    return $c->render('not_shared', status => 404, name => 'Shared with me');   # the sidenav keeps Shared with me marked
+}
+sub shared_item ($c) {
+    my $g = $c->app->schema_ok ? eval { $c->app->store->grant($c->stash('gid')) } : undef;
+    return $c->not_shared unless $g && $g->{grantee_id} == $c->current->{account_id};
+    return $c->_serve_shared($g, "/shared/$g->{grant_id}", gone => sub { $c->not_shared }, grant => $g);
 }
 
 # PUBLIC: what a link shows. Nothing here reads the session or the identity headers: the
@@ -574,29 +670,37 @@ sub shared ($c) {
     my $token = $c->stash('token');
     my $s = $c->app->schema_ok ? eval { $c->app->store->share($token) } : undef;
     return $c->gone unless $s;
+    return $c->_serve_shared($s, "/s/$token", gone => sub { $c->gone }, count => sub { $c->app->store->count_download($token) }, token => $token);
+}
+# a shared thing (a link's or a grant's row: account_id, rel, kind) under <base> in the URL: a file is
+# sent; a folder lists, and <rel> (the request's) goes inside it -- never outside, whatever the path says.
+# gone => what to answer when there is nothing to show; count => called for every file sent (links count)
+sub _serve_shared ($c, $s, $base, %o) {
+    my $gone = $o{gone};
     my $home = $c->app->root . "/$s->{account_id}";
-    return $c->gone unless -d $home;
+    return $gone->() unless -d $home;
     my ($srel, $spath) = $c->resolve($s->{rel}, home => $home);
-    return $c->gone unless defined $srel && length $srel && -e $spath && !-l $spath;
+    return $gone->() unless defined $srel && length $srel && -e $spath && !-l $spath;
     my $sub = $c->stash('rel') // '';
     if ($s->{kind} eq 'file') {
-        return $c->gone if length $sub || !-f $spath;
-        $c->app->store->count_download($token);
+        return $gone->() if length $sub || !-f $spath;
+        $o{count}->() if $o{count};
         return $c->_send($spath, $srel =~ s{.*/}{}r);
     }
-    return $c->gone unless -d $spath;
+    return $gone->() unless -d $spath;
     my ($rel, $path) = length $sub ? $c->resolve("$srel/$sub", home => $home) : ($srel, $spath);
-    return $c->gone unless defined $rel && (-e $path && !-l $path);
+    return $gone->() unless defined $rel && (-e $path && !-l $path);
     my ($real, $rshare) = (Cwd::realpath($path), Cwd::realpath($spath));
-    return $c->gone unless defined $real && defined $rshare && ($real eq $rshare || index($real, "$rshare/") == 0);
-    if (-f $path) { $c->app->store->count_download($token); return $c->_send($path, $rel =~ s{.*/}{}r) }
-    return $c->gone unless -d $path;
+    return $gone->() unless defined $real && defined $rshare && ($real eq $rshare || index($real, "$rshare/") == 0);
+    if (-f $path) { $o{count}->() if $o{count}; return $c->_send($path, $rel =~ s{.*/}{}r) }
+    return $gone->() unless -d $path;
     my $inside = substr($rel, length $srel) =~ s{^/}{}r;     # where we are inside the share
-    my $items = $c->list_dir($path, $inside) // return $c->gone;
-    $_->{href} = "/s/$token/" . Hearth::Drive::App::rel_url($_->{rel}) for @$items;
+    my $items = $c->list_dir($path, $inside) // return $gone->();
+    $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$items;
     my $crumbs = crumbs($inside);
-    $_->{href} = "/s/$token/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
-    $c->stash(share => $s, name => ($srel =~ s{.*/}{}r), inside => $inside, crumbs => $crumbs, items => $items, token => $token);
+    $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
+    $c->frame(undef) if $o{grant};                           # the grantee's own page around it (the public page has none)
+    $c->stash(share => $s, grant => $o{grant}, base => $base, name => ($srel =~ s{.*/}{}r), inside => $inside, crumbs => $crumbs, items => $items, token => ($o{token} // ''));
     return $c->render('shared');
 }
 
@@ -721,10 +825,18 @@ details.pop > summary::-webkit-details-marker { display: none; }
 .pop__panel form.inline { display: contents; }
 .share__sum { color: var(--text-secondary); }
 .share__sum.is-shared { color: var(--silver-medium); text-decoration: underline dotted; }
-.share__links { display: flex; flex-direction: column; gap: var(--space-2); }
+.share__label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); margin-top: var(--space-1); }
+.share__people, .share__links { display: flex; flex-direction: column; gap: var(--space-2); }
+.share__people:empty, .share__links:empty { display: none; }
+.share__person { display: flex; gap: var(--space-2); align-items: center; }
+.share__person .who { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
+.share__person .since { font-size: var(--app-xs); color: var(--text-muted); white-space: nowrap; }
 .share__link { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .share__link .form-input { font-family: var(--font-mono); font-size: var(--app-xs); }
 .share__meta { font-size: var(--app-xs); color: var(--text-muted); }
+.files td.sh summary.share__sum { display: inline-block; max-width: 26em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.shared-by { color: var(--text-muted); font-size: var(--app-sm); margin-top: calc(-1 * var(--space-2)); }
+.files td.gone { color: var(--text-muted); }
 html:not(.js) .copy { display: none; }
 .drive-foot { font-size: var(--app-sm); color: var(--text-muted); }
 .dav { background: var(--black-secondary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-4); white-space: pre-wrap; }
@@ -739,7 +851,8 @@ html:not(.js) .copy { display: none; }
   .files { table-layout: fixed; }
   .files th.col-name { width: 50%; } .files th.col-size { width: 19%; } .files th.col-shared { width: 19%; } .files th.col-act { width: 12%; }
   .files.trash th.col-name { width: 42%; } .files.trash th.col-size { width: 18%; } .files.trash th.col-act { width: 40%; }
-  .files .col-when, .files .col-type, .files .col-from { display: none; }
+  .files .col-when, .files .col-type, .files .col-from, .files .col-kind { display: none; }
+  .files td.sh summary.share__sum { max-width: 100%; }
   .only-sm { display: block; }
   .files th, .files td { padding: var(--space-2) var(--space-1); }
   .files td.n .name { overflow-wrap: anywhere; }
@@ -845,7 +958,7 @@ html:not(.js) .copy { display: none; }
     upload(e.dataTransfer.files, t === main ? main.dataset.dir : t.dataset.rel);
   });
 
-  /* --- the Shared column: make and revoke links in the row, no page load --- */
+  /* --- the Shared column: share with a person, make and revoke links, all in the row, no page load --- */
   function copyText(s, btn) {
     var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); };
     if (navigator.clipboard) navigator.clipboard.writeText(s).then(done, function () { toast('Could not copy; select the address and copy it.', 'error'); });
@@ -857,8 +970,18 @@ html:not(.js) .copy { display: none; }
   });
   function hidden(name, value) { var h = node('input'); h.type = 'hidden'; h.name = name; h.value = value; return h; }
   function renderShare(panel, d) {
-    var sum = panel.querySelector('.share__sum'), box = panel.querySelector('.share__links');
-    sum.textContent = d.summary; sum.classList.toggle('is-shared', d.links.length > 0);
+    var sum = panel.querySelector('.share__sum'), box = panel.querySelector('.share__links'), ppl = panel.querySelector('.share__people');
+    sum.textContent = d.summary; sum.classList.toggle('is-shared', d.links.length > 0 || d.people.length > 0);
+    ppl.textContent = '';
+    d.people.forEach(function (p) {
+      var row = node('div', 'share__person');
+      row.appendChild(node('span', 'who', p.address)); row.appendChild(node('span', 'since', 'since ' + p.since));
+      var f = node('form'); f.method = 'post'; f.action = '/grants/revoke';
+      f.appendChild(hidden('grant_id', p.grant_id)); f.appendChild(hidden('path', panel.dataset.rel)); f.appendChild(hidden('back', panel.dataset.back));
+      var rm = node('button', 'btn btn-sm btn-danger', 'Remove'); rm.type = 'submit'; f.appendChild(rm);
+      row.appendChild(f);
+      ppl.appendChild(row);
+    });
     box.textContent = '';
     d.links.forEach(function (l) {
       var row = node('div', 'share__link');
@@ -880,7 +1003,10 @@ html:not(.js) .copy { display: none; }
     if (btn) btn.classList.add('is-loading');
     fetch(f.action, { method: 'POST', body: new FormData(f), credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(function (d) { renderShare(panel, d); if (d.notice) toast(d.notice, 'ok'); if (btn) btn.classList.remove('is-loading'); })
+      .then(function (d) {
+        renderShare(panel, d); if (d.notice) toast(d.notice, d.ok ? 'ok' : 'error'); if (btn) btn.classList.remove('is-loading');
+        var who = f.querySelector('input[name=email]'); if (who && d.ok) who.value = '';
+      })
       .catch(function () { f.submit(); });
   });
 
@@ -910,7 +1036,8 @@ html:not(.js) .copy { display: none; }
   <div class="tree tree--lazy"><%== $tree %></div>
   <div class="tree tree--full"><%== $tree_full %><% if ($tree_cut) { %><p class="tree__cut">Only the first folders are shown here; open one to see what is under it.</p><% } %></div>
   <div class="sidenav__foot">
-    <a class="sidenav__item<%= (stash('name') // '') eq 'Shared links' ? ' is-active' : '' %>" href="/shares">Shared links</a>
+    <a class="sidenav__item<%= stash('grant') || (stash('name') // '') eq 'Shared with me' ? ' is-active' : '' %>" href="/shared">Shared with me<% if ($shared_count) { %> <span class="count" title="<%= $shared_count == 1 ? '1 item' : "$shared_count items" %> shared with you"><%= $shared_count %></span><% } %></a>
+    <a class="sidenav__item<%= (stash('name') // '') eq 'Sharing' ? ' is-active' : '' %>" href="/shares">Sharing</a>
     <a class="sidenav__item<%= (stash('name') // '') eq 'Sync to a device' ? ' is-active' : '' %>" href="/sync">Sync to a device</a>
     <a class="sidenav__item<%= (stash('name') // '') eq 'Trash' ? ' is-active' : '' %>" href="/trash">Trash<% if ($trashed) { %> <span class="count" title="<%= $trashed == 1 ? '1 item' : "$trashed items" %> in the trash"><%= $trashed %></span><% } %></a>
     <div class="storage">
@@ -951,17 +1078,26 @@ html:not(.js) .copy { display: none; }
 </body></html>
 
 @@ _rows.html.ep
-%# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
+%# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
 <table class="table files">
 <thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="col-when">Uploaded</th><th class="col-type">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
-% my $ls = $links->{ $it->{rel} } // [];
+% my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // [];
 <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>">
   <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= drive_icon($it->{type}) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
-  <td class="sh"><details class="pop share" data-rel="<%= $it->{rel} %>" data-back="<%= $back %>"><summary class="share__sum<%= @$ls ? ' is-shared' : '' %>"><%= share_summary($ls) %></summary>
+  <td class="sh"><details class="pop share" data-rel="<%= $it->{rel} %>" data-back="<%= $back %>"><summary class="share__sum<%= @$ls || @$ps ? ' is-shared' : '' %>" title="<%= share_summary($ls, $ps) %>"><%= share_summary($ls, $ps) %></summary>
     <div class="pop__panel">
+      <div class="share__label">People</div>
+      <div class="share__people">
+% for my $p (@$ps) {
+        <div class="share__person"><span class="who"><%= $p->{address} %></span><span class="since">since <%= stamp($p->{created_at}) %></span><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div>
+% }
+      </div>
+      <form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share with the account at this address" required maxlength="254"><button type="submit" class="btn btn-sm">Share</button></form>
+      <div class="share__meta">They see it under <em>Shared with me</em> on their drive, read-only.</div>
+      <div class="share__label">Links</div>
       <div class="share__links">
 % for my $l (@$ls) {
         <div class="share__link"><input class="form-input" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>
@@ -1005,7 +1141,7 @@ html:not(.js) .copy { display: none; }
 </div>
 <div class="upload__progress progress" hidden aria-hidden="true"><div class="progress__bar" style="width:0"></div></div>
 % if (@$items) {
-%= include '_rows', items => $items, links => $links, back => $rel
+%= include '_rows', items => $items, links => $links, people => $people, back => $rel
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div>Upload something, drop files here, or <a href="/sync">sync it to a device</a> and put files there.</div>
 % }
@@ -1022,7 +1158,7 @@ html:not(.js) .copy { display: none; }
 % if (!length $q) {
 <div class="empty"><div class="empty__title">Type a name above</div>Files and folders whose name contains what you type, anywhere in your drive.</div>
 % } elsif (@$items) {
-%= include '_rows', items => $items, links => $links, back => '', path => 1
+%= include '_rows', items => $items, links => $links, people => $people, back => '', path => 1
 <p class="drive-foot"><%= @$items == 1 ? '1 result' : scalar(@$items) . ' results' %><%= $more ? ' (the first ' . scalar(@$items) . '; try a longer name)' : '' %> · <a href="/">back to My Drive</a></p>
 % } else {
 <div class="empty"><div class="empty__title">Nothing called that</div>No file or folder has "<%= $q %>" in its name. <a href="/">Back to My Drive</a>.</div>
@@ -1054,10 +1190,29 @@ html:not(.js) .copy { display: none; }
 % }
 
 @@ shares.html.ep
-% layout 'drive', title => 'Shared links';
-<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Shared links</span></nav>
-<h1>Shared links</h1>
-<p class="drive-foot">Anyone with one of these links can download the file, or see and download what is in the folder, without an account. Revoke a link here (or in the folder's Shared column) and it stops working at once.</p>
+% layout 'drive', title => 'Sharing';
+<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Sharing</span></nav>
+<h1>Sharing</h1>
+<p class="drive-foot">What you share, with whom. Both are made from a file's or folder's <em>Shared</em> column; take one back here or there and it stops at once. What others share with you is under <a href="/shared">Shared with me</a>.</p>
+<h2>People</h2>
+% if (@$people) {
+<table class="table files people">
+<thead><tr><th>What</th><th>With</th><th class="col-kind">Kind</th><th class="col-when">Since</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+% for my $p (@$people) {
+  <tr><td class="n"><a class="name <%= $p->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $p->{kind} eq 'folder' ? folder_url($p->{rel}) : '/d/' . rel_url($p->{rel}) %>"><%= drive_icon($p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel})) %><%= $p->{rel} %></a></td>
+  <td class="w"><%= $p->{address} %></td>
+  <td class="t col-kind"><%= $p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}) %></td>
+  <td class="m col-when"><%= stamp($p->{created_at}) %></td>
+  <td class="a"><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></td></tr>
+% }
+</tbody>
+</table>
+% } else {
+<p class="drive-foot">Nothing is shared with anyone yet. In a folder, open an item's <em>Shared</em> column, type their address and choose <em>Share</em>; they see it read-only under <em>Shared with me</em>.</p>
+% }
+<h2>Links</h2>
+<p class="drive-foot">Anyone with one of these links can download the file, or see and download what is in the folder, without an account.</p>
 % if (@$links) {
 <table class="table files shares">
 <thead><tr><th>What</th><th>Link</th><th class="col-when">Made</th><th>Expires</th><th class="num">Fetched</th><th><span class="sr-only">Actions</span></th></tr></thead>
@@ -1073,13 +1228,20 @@ html:not(.js) .copy { display: none; }
 </tbody>
 </table>
 % } else {
-<div class="empty"><div class="empty__title">No links yet</div>In a folder, the Shared column of a file or folder says <em>no</em>: open it and choose <em>Add a link</em>.</div>
+<p class="drive-foot">No links yet. In a folder, open an item's <em>Shared</em> column and choose <em>Add a link</em>.</p>
 % }
 
 @@ shared.html.ep
-% layout 'public', title => $name;
-<nav class="breadcrumb" aria-label="Where you are"><a href="/s/<%= $token %>"><%= $name %></a><% for my $cr (@$crumbs) { %><span class="breadcrumb__sep">/</span><a href="<%= $cr->{href} %>"><%= $cr->{name} %></a><% } %></nav>
+%# a shared folder's listing: the public page of a link (no account around it), or -- with a grant -- the grantee's own drive page
+% layout $grant ? 'drive' : 'public', title => $name;
+% if ($grant) {
+<nav class="breadcrumb" aria-label="Where you are"><a href="/shared">Shared with me</a><span class="breadcrumb__sep">/</span><a href="<%= $base %>"<%== @$crumbs ? '' : ' aria-current="page"' %>><%= $name %></a><% for my $i (0 .. $#$crumbs) { my $cr = $crumbs->[$i]; %><span class="breadcrumb__sep">/</span><a href="<%= $cr->{href} %>"<%== $i == $#$crumbs ? ' aria-current="page"' : '' %>><%= $cr->{name} %></a><% } %></nav>
+<h1><%= length $inside ? $inside =~ s{.*/}{}r : $name %></h1>
+<p class="shared-by">Shared with you by <%= $grant->{owner} %> on <%= stamp($grant->{created_at}) %> · read-only</p>
+% } else {
+<nav class="breadcrumb" aria-label="Where you are"><a href="<%= $base %>"><%= $name %></a><% for my $cr (@$crumbs) { %><span class="breadcrumb__sep">/</span><a href="<%= $cr->{href} %>"><%= $cr->{name} %></a><% } %></nav>
 <h1>Shared with you: <%= length $inside ? $inside =~ s{.*/}{}r : $name %></h1>
+% }
 % if (@$items) {
 <table class="table files">
 <thead><tr><th>Name</th><th class="num">Size</th><th class="col-when">Uploaded</th><th class="col-type">Type</th></tr></thead>
@@ -1092,7 +1254,35 @@ html:not(.js) .copy { display: none; }
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div></div>
 % }
+% if ($grant) {
+<p class="drive-foot">Every file here is a download. Only <%= $grant->{owner} %> can change what is here.</p>
+% } else {
 <p class="drive-foot">Every file here is a download.<% if ($share->{expires_at}) { %> This link works until <%= stamp($share->{expires_at}) %>.<% } %></p>
+% }
+
+@@ shared_list.html.ep
+% layout 'drive', title => 'Shared with me';
+<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Shared with me</span></nav>
+<h1>Shared with me</h1>
+% if (@$items) {
+<table class="table files shared-list">
+<thead><tr><th class="col-name">Name</th><th>Shared by</th><th class="col-kind">Kind</th><th class="col-when">Since</th></tr></thead>
+<tbody>
+% for my $g (@$items) {
+  <tr class="<%= $g->{kind} eq 'folder' ? 'is-folder' : 'is-file' %><%= $g->{gone} ? ' is-gone' : '' %>"><td class="n<%= $g->{gone} ? ' gone' : '' %>"><% if ($g->{gone}) { %><span class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></span><div class="path">not there any more: <%= $g->{owner} %> moved or removed it</div><% } else { %><a class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>" href="/shared/<%= $g->{grant_id} %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></a><% } %><div class="path only-sm">by <%= $g->{owner} %>, <%= stamp($g->{created_at}) %></div></td>
+  <td class="f"><%= $g->{owner} %></td><td class="t col-kind"><%= $g->{type} %></td><td class="m col-when"><%= stamp($g->{created_at}) %></td></tr>
+% }
+</tbody>
+</table>
+<p class="drive-foot">A folder opens here, read-only; a file downloads. What you share with others is under <a href="/shares">Sharing</a>.</p>
+% } else {
+<div class="empty"><div class="empty__title">Nothing is shared with you yet</div>When someone shares a file or folder with your address, it appears here. What you share with others is under <a href="/shares">Sharing</a>.</div>
+% }
+
+@@ not_shared.html.ep
+% layout 'drive', title => 'Not shared with you';
+<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/shared">Shared with me</a></nav>
+<div class="empty"><div class="empty__title">This is not shared with you.</div>Whoever shared it may have taken it back, moved it, or deleted it. <a href="/shared">Back to Shared with me</a>.</div>
 
 @@ gone.html.ep
 % layout 'public', title => 'Not here';
