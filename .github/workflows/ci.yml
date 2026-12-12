@@ -385,3 +385,14 @@ jobs:
         with:
           name: hearthd-deb
           path: dist/
+
+      - name: What the box says when the smoke test fails
+        if: failure()
+        run: |
+          sudo hearth status || true
+          sudo hearth doctor || true
+          sudo nginx -t || true
+          systemctl --no-pager status nginx.service || true
+          sudo journalctl --no-pager -n 80 -u nginx.service || true
+          sudo journalctl --no-pager -n 120 -t hearth -u 'hearth-*' || true
+          ls -la /etc/nginx/sites-enabled/ || true

@@ -32,9 +32,11 @@ $INC{'Hearth/Module/Shop.pm'} = 1;
 
 my (@cmds, $nginx_rc, $active, $web_http);
 ($nginx_rc, $active) = (0, 1);
+my $on_reload;                                 # the settle test: what the fake nginx does when told to reload
 my $runner = sub (@cmd) {
     pop @cmd if ref $cmd[-1];
     push @cmds, join ' ', @cmd;
+    $on_reload->() if $on_reload && "@cmd" =~ /reload/;
     return ($nginx_rc, '', $nginx_rc ? 'nginx: [emerg] unexpected "}" in /etc/nginx/sites-enabled/hearth-bad.conf:3' : 'nginx: configuration file /etc/nginx/nginx.conf test is successful') if "@cmd" eq 'nginx -t';
     return ($active ? 0 : 3, $active ? "active\n" : "inactive\n", '') if "@cmd" =~ /is-active/;
     return (0, '', '');
@@ -127,21 +129,32 @@ ok !-e "$d/nginx/sites-enabled/default", 'default link gone'; ok -f "$d/nginx/si
 ok -f "$d/nginx/sites-available/mine.conf", 'the user\'s own file untouched';
 for (qw(landing app wiki)) { ok -f "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf written"; is readlink("$d/nginx/sites-enabled/hearth-$_.conf"), "$d/nginx/sites-available/hearth-$_.conf", "hearth-$_.conf enabled" }
 like "@ch", qr/reloaded nginx/, 'reloaded';
-# the reload settles: an "old worker" in a fake /proc that vanishes
-mkdir "$d/proc"; mkdir "$d/proc/4242"; spew_atomic("$d/proc/4242/cmdline", "nginx: worker process\0");
+# the reload settles: a fake /proc with nginx's workers, and a fake reload that swaps them (or not)
+mkdir "$d/proc";
+my $spawn = sub ($pid) { mkdir "$d/proc/$pid"; spew_atomic("$d/proc/$pid/cmdline", "nginx: worker process\0") };
+my $gone  = sub ($pid) { unlink "$d/proc/$pid/cmdline"; rmdir "$d/proc/$pid" };
+$spawn->(4242);
 {
     local $ENV{HEARTH_PROC} = "$d/proc";
     my @saved = @cmds;                         # the settle test adds commands; the assertion below counts the first run's
-    my $w5 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } });
+    my $w5 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5->{reload_wait} = 1;
     is_deeply [ $w5->_workers ], [4242], 'worker found in /proc';
     my $t0 = time;
     my @c5 = $w5->reconcile;
-    like "@c5", qr/reloaded nginx \(old workers still finishing requests\)/, 'waits up to 5 s for old workers, then says so';
-    cmp_ok time - $t0, '>=', 4, 'it did wait';
-    unlink "$d/proc/4242/cmdline"; rmdir "$d/proc/4242";
-    my $w6 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } });
+    like "@c5", qr/reloaded nginx \(its workers have not swapped yet: the new sites answer once they have\)/, 'no new worker within the wait: says so';
+    cmp_ok time - $t0, '>=', 1, 'it did wait';
+    $on_reload = sub { $spawn->(4343) };       # the master spawns a new worker; the old one lingers over a request
+    my $w6 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w6->{reload_wait} = 1;
     @c5 = $w6->reconcile;
-    like "@c5", qr/reloaded nginx$/, 'no old workers: reload reported settled';
+    like "@c5", qr/reloaded nginx \(old workers still finishing requests\)/, 'a new worker up, the old one still there: live, says what lingers';
+    $on_reload = sub { $gone->(4242); $gone->(4343); $spawn->(4444) };    # a clean swap
+    my $w7 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } });
+    $t0 = time; @c5 = $w7->reconcile;
+    like "@c5", qr/reloaded nginx$/, 'workers swapped: reload reported settled'; cmp_ok time - $t0, '<', 3, 'without waiting the wait out';
+    $on_reload = sub { $gone->(4444); $spawn->(4545) };
+    my $w8 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } });
+    like "@{[ $w8->reconcile ]}", qr/reloaded nginx$/, 'and again';
+    $on_reload = undef; $gone->(4545);
     @cmds = @saved;
 }
 is_deeply [ grep { /nginx -t|reload/ } @cmds ], [ 'nginx -t', 'systemctl --no-ask-password reload -- nginx.service' ], 'tested, then reloaded';

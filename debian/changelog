@@ -13,6 +13,13 @@ hearthd (0.48.1) unstable; urgency=medium
     after boot) and routes what changed; hearth edge refresh --quiet is
     what it runs: silent unless something changed.
 
+  [web]
+  * After reloading nginx, hearth waits for the new workers to exist (the
+    new sites and a new :443 are live from then), up to 15 s, before it
+    waits for the old ones to go; it said "reloaded" after 5 s whatever
+    had happened, and a request right after an enable could still meet
+    the old configuration on a slow machine.
+
  -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 16:12:52 -0600
 
 hearthd (0.48.0) unstable; urgency=medium

@@ -415,12 +415,25 @@ sub _reload_nginx ($self) {
     my %old = map { $_ => 1 } $self->_workers;
     my ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
     die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
-    my $settled = 0;
-    for (1 .. 50) {
-        if (!grep { $old{$_} } $self->_workers) { $settled = 1; last }
+    return 'reloaded nginx' unless %old;        # no worker in sight to watch (a /proc not ours): nothing to wait on
+    # The master, told to reload, parses the config, opens the new listen sockets, spawns new workers
+    # and then asks the old ones to quit once their requests are done. The new sites (and a new :443)
+    # are live the moment a new worker exists -- its sockets were opened before it -- so that is what
+    # is waited for, up to reload_wait seconds (a loaded machine takes its time: CI saw more than 5 s),
+    # and then for the old workers to go, so a request made the moment this returns is the new
+    # config's for sure. Either wait running out is said, not hidden.
+    my ($live, $settled) = (0, 0);
+    my $until = time + ($self->{reload_wait} // 15);
+    while (1) {
+        my @now = $self->_workers;
+        $live ||= grep { !$old{$_} } @now;
+        $settled = $live && !grep { $old{$_} } @now;
+        last if $settled || time >= $until;
         select(undef, undef, undef, 0.1);
     }
-    return ($settled ? 'reloaded nginx' : 'reloaded nginx (old workers still finishing requests)');
+    return 'reloaded nginx' if $settled;
+    return 'reloaded nginx (old workers still finishing requests)' if $live;
+    return 'reloaded nginx (its workers have not swapped yet: the new sites answer once they have)';
 }
 
 # the certificates feature (re)issued the node certificate: nginx must re-read it
