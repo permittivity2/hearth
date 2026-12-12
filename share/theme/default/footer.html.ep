@@ -1,0 +1,4 @@
+%# The shared footer of every Hearth app page, and the shell script (menus).
+%# Variables: theme_footer (HTML made from theme.footer in hearth.conf, undef when unset), theme_base.
+<footer class="appfoot"><%== defined $theme_footer ? $theme_footer : 'Product of Silver Linings, LLC - <a href="https://projects.silverliningsllc.com/">https://projects.silverliningsllc.com/</a>' %></footer>
+<script src="<%= $theme_base %>/shell.js" defer></script>

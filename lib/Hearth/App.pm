@@ -2,6 +2,7 @@ package Hearth::App;
 use Mojo::Base 'Mojolicious', -signatures;
 use Hearth;
 use Hearth::Config;
+use Hearth::Theme;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Util qw(bool size_text);
@@ -70,6 +71,8 @@ sub hearth_startup ($self, $class) {
     $self->helper(stamp => sub ($c, $t) { return stamp($t) });
     $self->helper(human_size => sub ($c, $n) { return human_size($n) });
     $self->helper(size_text => sub ($c, $mb) { return size_text($mb) });
+    # the shared look: theme_head / theme_header / theme_footer in the templates, /_theme/<file> served
+    Hearth::Theme::install($self, config => sub { $self->hearth });
     return $self;
 }
 

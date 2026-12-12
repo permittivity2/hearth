@@ -21,7 +21,7 @@ symlink "$d/nginx/sites-available/default", "$d/nginx/sites-enabled/default";
 spew_atomic("$d/nginx/sites-available/mine.conf", "server { listen 8080; }\n");   # the user's own file: never touched
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
-$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_THEME_DIR} = "$d/theme"; $ENV{HEARTH_THEME_ETC} = "$d/theme-etc";
 
 {
     package Hearth::Module::Shop;

@@ -1,0 +1,211 @@
+package Hearth::Theme;
+use v5.36;
+use File::Path qw(make_path remove_tree);
+use File::Basename qw(basename);
+use Hearth::Util qw(slurp spew_atomic bool);
+
+# The look every Hearth web app shares: one stylesheet, one shell script, the logo, the tab icon
+# and the three page parts (head, header with the app launcher and the account menu, footer).
+# They live in a SKIN, a directory of those files; the package ships the skin "default" in
+# /usr/share/hearth/theme/default/. An installation changes the look in one place, for every app:
+#
+#   /etc/hearth/theme/default/logo.svg       a file here replaces the stock one of the same name
+#   /etc/hearth/theme/<skin>/...             a skin of its own (theme.skin names it); anything it
+#                                            leaves out comes from "default"
+#   theme:                                   in /etc/hearth/hearth.conf
+#     skin: default                          # /etc/hearth/theme/<skin>/ over /usr/share/hearth/theme/<skin>/
+#     product: Hearth                        # the name the pages carry (default: base_domain)
+#     footer: "Product of ..."               # the footer line (links written out are made clickable)
+#     sites:                                 # the launcher's tiles instead of the derived ones
+#       - { href: "//drive.example.com/", label: Drive, icon: drive }
+#
+# `hearth apply` merges the layers into /var/lib/hearth/theme/ (the web feature does it, on every
+# node that serves pages), nginx serves that directory at /_theme/ on every site, and the daemons
+# read their page parts from it. Nothing is fetched from anywhere else: no web fonts, no CDN.
+
+# the stock skins: the package's /usr/share/hearth/theme; from a checkout, its share/theme
+sub stock_dir {
+    return $ENV{HEARTH_THEME_STOCK} if defined $ENV{HEARTH_THEME_STOCK};
+    my $here = __FILE__ =~ s{/Hearth/Theme\.pm$}{}r;
+    my $src = "$here/../share/theme";
+    return -d '/usr/share/hearth/theme' ? '/usr/share/hearth/theme' : -d $src ? $src : '/usr/share/hearth/theme';
+}
+sub etc_dir   { return $ENV{HEARTH_THEME_ETC}   // '/etc/hearth/theme' }
+sub built_dir { return $ENV{HEARTH_THEME_DIR}   // '/var/lib/hearth/theme' }
+sub web_path  { return '/_theme' }
+sub parts     { return qw(head.html.ep header.html.ep footer.html.ep) }
+sub assets    { return qw(theme.css shell.js logo.svg favicon.svg) }
+
+sub new ($class, %o) { return bless { cfg => $o{config} // {}, dir => $o{dir} }, $class }
+
+sub cfg      ($self) { return ref $self->{cfg} eq 'CODE' ? $self->{cfg}->() : $self->{cfg} }
+sub settings ($self) { my $t = $self->cfg->{theme}; return ref $t eq 'HASH' ? $t : {} }
+sub skin     ($self) { return lc($self->settings->{skin} // 'default') }
+sub product  ($self) { my $p = $self->settings->{product}; return defined $p && length $p ? $p : ($self->cfg->{base_domain} // 'Hearth') }
+
+sub check ($self) {
+    my @problems;
+    my $skin = $self->skin;
+    push @problems, "theme.skin '$skin' is not a name (lower-case letters, digits, dashes)" unless $skin =~ /^[a-z][a-z0-9-]*$/;
+    push @problems, "theme.skin '$skin': no such skin (" . etc_dir() . "/$skin or " . stock_dir() . "/$skin)" if $skin =~ /^[a-z][a-z0-9-]*$/ && $skin ne 'default' && !grep { -d } $self->skin_dirs($skin);
+    my $s = $self->settings;
+    push @problems, 'theme.sites must be a list of { href, label, icon }' if exists $s->{sites} && (ref $s->{sites} ne 'ARRAY' || grep { ref $_ ne 'HASH' || !defined $_->{href} || !defined $_->{label} } @{ $s->{sites} });
+    for my $k (sort keys %$s) { push @problems, "theme: unknown key '$k'" unless $k =~ /^(skin|product|footer|sites)$/ }
+    return @problems;
+}
+
+# where a skin's files may be, most specific first
+sub skin_dirs ($self, $skin) { return (etc_dir() . "/$skin", stock_dir() . "/$skin") }
+# the layers of this theme, highest precedence first: the chosen skin's two dirs, then default's
+sub layers ($self) {
+    my $skin = $self->skin;
+    my @l = $self->skin_dirs($skin);
+    push @l, $self->skin_dirs('default') if $skin ne 'default';
+    return @l;
+}
+# every file any layer has, with the path that wins: { name => path }
+sub resolved ($self) {
+    my %r;
+    for my $dir (reverse $self->layers) {
+        next unless -d $dir;
+        opendir(my $dh, $dir) or next;
+        for my $f (sort readdir $dh) { next if $f =~ /^\./ || !-f "$dir/$f"; $r{$f} = "$dir/$f" }
+    }
+    return \%r;
+}
+# which layer each file comes from, for `hearth web theme`: [ [name, path], ... ]
+sub origins ($self) { my $r = $self->resolved; return [ map { [ $_, $r->{$_} ] } sort keys %$r ] }
+
+# merge the layers into the served directory; returns the change made, if any
+sub build ($self, %o) {
+    my $dir = built_dir();
+    my $r = $self->resolved;
+    my @missing = grep { !$r->{$_} } ($self->parts, $self->assets);
+    die "theme: the skin has no $missing[0] and neither has the stock skin (" . stock_dir() . "/default)\n" if @missing;
+    my $same = -d $dir;
+    if ($same) {
+        opendir(my $dh, $dir) or die "$dir: $!\n";
+        my @have = grep { !/^\./ && -f "$dir/$_" } readdir $dh;
+        $same = @have == keys %$r && !grep { !$r->{$_} || slurp("$dir/$_") ne slurp($r->{$_}) } @have;
+    }
+    return () if $same;
+    return ("would build the theme (skin " . $self->skin . ") into $dir") if $o{dry_run};
+    my $new = "$dir.new";
+    remove_tree($new) if -d $new;
+    make_path($new, { mode => 0755 });
+    spew_atomic("$new/$_", slurp($r->{$_}), 0644) for sort keys %$r;
+    my $old = "$dir.old";
+    remove_tree($old) if -d $old;
+    rename $dir, $old if -d $dir;
+    rename $new, $dir or die "rename $new -> $dir: $!\n";
+    remove_tree($old) if -d $old;
+    return ("built the theme (skin " . $self->skin . "): " . scalar(keys %$r) . " files in $dir");
+}
+
+# ---- what the daemons use -----------------------------------------------------------------------
+
+# the directory a page's parts are read from: the built one; before the first apply, the stock skin
+sub dir  ($self) { return $self->{dir} // (-d built_dir() ? built_dir() : stock_dir() . '/default') }
+sub file ($self, $name) { return $self->dir . "/$name" }
+# a part's text, re-read when the file changes (an apply swaps the directory)
+sub text ($self, $name) {
+    my $p = $self->file($name);
+    my $m = (stat $p)[9] // return '';
+    my $c = $self->{text}{$name};
+    return $c->{text} if $c && $c->{mtime} == $m && $c->{path} eq $p;
+    my $t = slurp($p);
+    $self->{text}{$name} = { mtime => $m, path => $p, text => $t };
+    return $t;
+}
+
+# the footer line as HTML: theme.footer with its links made clickable, else the skin's own
+sub footer_html ($self) {
+    my $f = $self->settings->{footer};
+    return undef unless defined $f && length $f;
+    my $esc = sub ($t) { $t =~ s/&/&amp;/g; $t =~ s/</&lt;/g; $t =~ s/>/&gt;/g; $t =~ s/"/&quot;/g; $t };
+    return join '', map { m{^https?://} ? '<a href="' . $esc->($_) . '">' . $esc->($_) . '</a>' : $esc->($_) } split m{(https?://[^\s<>"]+)}, $f;
+}
+
+# the launcher's tiles: the suite's apps enabled in this config (scheme-relative, so http and https
+# alike), or theme.sites; alphabetical by label
+sub sites ($self) {
+    my $s = $self->settings->{sites};
+    my @l;
+    if (ref $s eq 'ARRAY') { @l = map { { href => $_->{href}, label => $_->{label}, icon => $_->{icon} // 'generic' } } grep { ref $_ eq 'HASH' } @$s }
+    else {
+        my $cfg = $self->cfg;
+        my $bd = $cfg->{base_domain} // 'localhost';
+        my $f = $cfg->{features};
+        $f = {} unless ref $f eq 'HASH';
+        my $on = sub ($n) { ref $f->{$n} eq 'HASH' && bool($f->{$n}{enabled}) };
+        my $host = sub ($n, $default) { my $h = ref $f->{$n} eq 'HASH' ? $f->{$n}{host} : undef; $h = $default unless defined $h && length $h; lc($h) =~ /\./ ? lc $h : lc($h) . ".$bd" };
+        push @l, { href => '//' . $host->('webmail', 'webmail') . '/', label => 'Email', icon => 'mail' } if $on->('webmail');
+        push @l, { href => "//drive.$bd/", label => 'Drive', icon => 'drive' } if $on->('drive');
+        push @l, { href => "//notes.$bd/", label => 'Notes', icon => 'notes' } if $on->('notes');
+        push @l, { href => "//calendar.$bd/app/", label => 'Calendar', icon => 'calendar' } if $on->('calendar');
+        push @l, { href => "//search.$bd/", label => 'Search', icon => 'search' } if $on->('search');
+        push @l, { href => "//login.$bd/account", label => 'Account', icon => 'account' } if $on->('login');
+    }
+    return [ sort { lc($a->{label}) cmp lc($b->{label}) } @l ];
+}
+
+# the tiles' icons: small line drawings in the text colour, inline; an unknown name gets the generic one
+my %ICON = (
+    account  => '<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/>',
+    calendar => '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+    drive    => '<path d="M9 4h6l6 10-3 6H6l-3-6z"/><path d="M3 14h18M9 4l-3 10M15 4l3 10"/>',
+    mail     => '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
+    notes    => '<path d="M6 3h9l5 5v13H6z"/><path d="M14 3v6h6M9 13h6M9 17h6"/>',
+    search   => '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+    generic  => '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
+);
+sub icon_svg ($name = '') {
+    my $d = $ICON{ $name // '' } // $ICON{generic};
+    return qq{<svg class="launcher__icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">$d</svg>};
+}
+
+# ---- the Mojolicious side -------------------------------------------------------------------------
+# install($app, config => sub { the loaded hearth config }, login_base => sub ($c) { 'https://login...' },
+#         email => sub ($c) { the signed-in address or '' })
+# gives the app the helpers its templates use:
+#   %= theme_head 'Title'                       the <head> parts (charset, viewport, title, icon, stylesheet)
+#   %= theme_header app => 'Drive', links => [{href,label}], settings => '/settings', home => '/'
+#   %= theme_footer
+#   theme_base                                   '/_theme'
+#   theme_icon('drive')                          a launcher icon
+# and the route GET /_theme/<file> serving the theme's files (nginx serves them in production; the
+# route is for a daemon reached directly, as in the tests).
+sub install ($app, %o) {
+    require Mojo::ByteStream;
+    my $theme = Hearth::Theme->new(config => $o{config});
+    my $login_base = $o{login_base} // sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . ($theme->cfg->{base_domain} // 'localhost') };
+    my $email = $o{email} // sub ($c) { my $s = $c->can('current') ? $c->current : undef; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
+    $app->helper(theme => sub ($c) { $theme });
+    $app->helper(theme_base => sub ($c) { web_path() });
+    $app->helper(theme_icon => sub ($c, $name = '') { Mojo::ByteStream->new(icon_svg($name)) });
+    $app->helper(theme_head => sub ($c, $title = '') {
+        my $t = length $title ? "$title · " . $theme->product : $theme->product;
+        return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('head.html.ep'), theme_title => $t, theme_base => web_path(), theme_product => $theme->product));
+    });
+    $app->helper(theme_header => sub ($c, %p) {
+        my $lb = $login_base->($c);
+        return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('header.html.ep'),
+            theme_base => web_path(), theme_home => $p{home} // '/', theme_app => $p{app} // '', theme_email => $p{email} // $email->($c),
+            theme_links => $p{links} // [], theme_sites => $theme->sites, theme_settings_url => $p{settings} // '',
+            theme_account_url => "$lb/account", theme_signout_url => "$lb/logout", theme_product => $theme->product));
+    });
+    $app->helper(theme_footer => sub ($c) {
+        my $html = $theme->footer_html;
+        return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('footer.html.ep'), theme_base => web_path(), theme_footer => $html, theme_product => $theme->product));
+    });
+    $app->routes->get(web_path() . '/:file' => [ file => qr/[A-Za-z0-9][A-Za-z0-9_.-]*/ ])->to(cb => sub ($c) {
+        my $f = $c->param('file');
+        my $p = $theme->file($f);
+        return $c->reply->not_found if $f =~ /\.ep$/ || !-f $p;
+        $c->res->headers->cache_control('public, max-age=300');
+        return $c->reply->file($p);
+    });
+    return $theme;
+}
+
+1;

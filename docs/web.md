@@ -28,6 +28,12 @@ features:
 A feature may bring a site that *yields*: it steps aside without complaint for a site of yours on the same
 name (the webmail feature's `mail.<base_domain>` redirect is one).
 
+## The shared look
+
+Every site hearth writes serves `/_theme/` (open, no sign-in): the stylesheet, logo, tab icon and shell
+script of the skin in use, merged by `hearth apply` into `/var/lib/hearth/theme/`. `hearth web theme`
+shows the skin and where each file comes from; `docs/theme.md` says how to change the look.
+
 ## Behind an edge
 
 When `fleet.edges` names the edge nodes in front of this one (the `edge` feature, `docs/edge.md`), every

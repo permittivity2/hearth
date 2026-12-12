@@ -95,6 +95,12 @@ sub http_sites ($self) {
     location = /.well-known/caldav { return 301 /; }
     location = /.well-known/carddav { return 301 /; }
     client_max_body_size 50m;
+    # a browser at the root (or at Radicale's own page) goes to the web view; calendar clients
+    # probe the root with PROPFIND/OPTIONS and go on to Radicale
+    set \$hearth_to_app 0;
+    if (\$request_method = GET) { set \$hearth_to_app 1; }
+    if (\$request_uri !~ "^/(\\.web(/.*)?)?(\\?.*)?\$") { set \$hearth_to_app 0; }
+    if (\$hearth_to_app) { return 302 /app/; }
     location = /app { return 301 /app/; }
     location /app/ {
         auth_request /_hearth/auth;

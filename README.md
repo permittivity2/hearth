@@ -146,6 +146,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Search:** `hearth enable search` puts one box at `search.<base_domain>` over notes, files, calendar and contacts,
   each asked live on the signed-in account's own behalf -- nothing indexed, nothing copied (`docs/search.md`).
 
+- **One look, yours to change:** every app's pages take their header (logo, the app launcher, the account
+  menu), footer and stylesheet from one skin; the stock one is dark and self-contained. Drop a logo or a
+  stylesheet under `/etc/hearth/theme/default/`, or name a skin of your own, and every site follows at the
+  next apply (`docs/theme.md`).
 - **Moving in from another system:** accounts with their password hashes, aliases, DKIM keys, files, notes and
   calendars come in through plain formats, one `import` verb per kind, so an older system only needs an exporter
   (`docs/migration.md`; `contrib/homelab-export.pl` is the one for the fleet Hearth replaces).

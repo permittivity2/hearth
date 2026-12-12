@@ -40,6 +40,11 @@ features:
     week_start: monday                  # the month grid's first column: monday (default) or sunday
 ```
 
+## The root
+
+A browser at `calendar.<base_domain>/` (or at Radicale's own page, `/.web/`) is sent to the web view at
+`/app/`; calendar clients probe the root with PROPFIND and OPTIONS and reach Radicale as before.
+
 ## The web view
 
 `https://calendar.<base_domain>/app/` is the account's calendars on a page: **the month** (`?m=2026-01`;

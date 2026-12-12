@@ -2,6 +2,7 @@ package Hearth::Login::App;
 use Mojo::Base 'Mojolicious', -signatures;
 use Hearth;
 use Hearth::Config;
+use Hearth::Theme;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
@@ -112,6 +113,8 @@ sub startup ($self) {
         $self->store->touch_session($id) if $s;
         return $c->stash->{current} = $s;
     });
+    # the shared look (header, footer, stylesheet): the same helpers every app has
+    Hearth::Theme::install($self, config => sub { $self->hearth }, login_base => sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . $self->base_domain });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     $r->get('/')->to('main#index');

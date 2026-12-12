@@ -1,0 +1,56 @@
+%# The shared top bar of every Hearth app: the logo (to the app's home), the app's
+%# name, the app launcher (one tile per app of the suite) and the account menu.
+%# Variables: theme_base, theme_home, theme_app, theme_email (empty: nobody signed
+%# in, no launcher, no menu), theme_links ([{href,label}] buttons of the page),
+%# theme_sites ([{href,label,icon}]), theme_settings_url, theme_account_url,
+%# theme_signout_url, theme_product. theme_icon(name) draws a tile's icon.
+<header class="topbar">
+  <div class="topbar__brand">
+    <a href="<%= $theme_home %>" aria-label="Home"><img class="topbar__logo" src="<%= $theme_base %>/logo.svg" alt="<%= $theme_product %>"></a>
+    % if (length $theme_app) {
+      <span class="topbar__app"><%= $theme_app %></span>
+    % }
+  </div>
+  <div class="topbar__spacer"></div>
+  <div class="topbar__actions">
+    % for my $l (@$theme_links) {
+      <a class="btn btn-ghost btn-sm" href="<%= $l->{href} %>"><%= $l->{label} %></a>
+    % }
+    % if (length $theme_email) {
+      <div class="launcher">
+        <button class="launcher-btn" type="button" data-menu="hearth-app-launcher" aria-expanded="false" aria-haspopup="true" aria-label="Apps" title="Apps">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="12" cy="19" r="2"/><circle cx="19" cy="19" r="2"/></svg>
+        </button>
+        <div class="menu launcher__panel" id="hearth-app-launcher" role="menu" aria-label="Apps">
+          <div class="launcher__grid">
+            % for my $s (@$theme_sites) {
+            <a class="launcher__tile" role="menuitem" href="<%= $s->{href} %>"><%= theme_icon($s->{icon}) %><span class="launcher__label"><%= $s->{label} %></span></a>
+            % }
+          </div>
+        </div>
+      </div>
+      <div class="profile">
+        <button class="profile-btn" type="button" data-menu="hearth-account-menu" aria-expanded="false" aria-haspopup="true" title="Account: <%= $theme_email %>">
+          <span class="avatar" aria-hidden="true"><%= uc substr($theme_email, 0, 1) %></span>
+          <span class="who"><%= $theme_email %></span>
+          <span class="caret" aria-hidden="true"></span>
+        </button>
+        <div class="menu" id="hearth-account-menu" role="menu">
+          <div class="menu-head">
+            <div class="menu-email"><%= $theme_email %></div>
+            <div class="menu-sub">Signed in</div>
+          </div>
+          % if (length $theme_settings_url) {
+            <a class="menu-item" role="menuitem" href="<%= $theme_settings_url %>">Settings</a>
+            <div class="menu-sep"></div>
+          % }
+          <a class="menu-item" role="menuitem" href="<%= $theme_account_url %>">Manage your account</a>
+          <div class="menu-sep"></div>
+          <form method="post" action="<%= $theme_signout_url %>">
+            <button type="submit" class="menu-item danger" role="menuitem">Sign out</button>
+          </form>
+        </div>
+      </div>
+    % }
+  </div>
+</header>

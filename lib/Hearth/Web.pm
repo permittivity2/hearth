@@ -4,6 +4,7 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use Hearth;
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
+use Hearth::Theme;
 
 # Feature module `web`: nginx, with its sites generated from the config and from
 # base_domain. Every file hearth writes is /etc/nginx/sites-available/hearth-<name>.conf
@@ -43,6 +44,7 @@ sub verbs ($self) {
         { name => 'sites', summary => 'the sites hearth manages here and whether each is in place', code => 'cmd_sites' },
         { name => 'render', args => '<name>', summary => 'print the nginx config hearth writes for a site', code => 'cmd_render' },
         { name => 'test', summary => 'nginx -t', code => 'cmd_test', root => 1 },
+        { name => 'theme', summary => 'the skin in use and where each of its files comes from', code => 'cmd_theme' },
     );
 }
 
@@ -252,6 +254,8 @@ EOT
     my ($ssl, $redirect) = ('', '');
     # the same few safety headers on every site (proxied answers included); HSTS once plain HTTP only redirects
     my $headers = "    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n";
+    # the shared look (stylesheet, logo, shell script) on every site, open to all, from the merged theme
+    $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off; }\n";
     $headers .= "    add_header Strict-Transport-Security \"max-age=15552000\" always;\n" if $tls && $site->{https_redirect};
     if ($tls) {
         my @edges = $self->edges;
@@ -296,14 +300,18 @@ EOT
 
 # ---- reconcile ----------------------------------------------------------------------
 
+sub theme ($self) { return Hearth::Theme->new(config => $self->config->load) }
+
 sub reconcile ($self) {
     my ($sites, $problems) = $self->sites;
+    push @$problems, $self->theme->check;
     die join('; ', @$problems) . "\n" if @$problems;
+    my @changed = $self->theme->build(dry_run => $self->dry_run);   # the merged skin the sites serve at /_theme/
     my $dir = $self->nginx_dir;
     my ($avail, $enabled) = ("$dir/sites-available", "$dir/sites-enabled");
     die "nginx is not installed here ($avail missing)\n" unless -d $avail;
     make_path($enabled) unless -d $enabled;
-    my (@changed, %backup, $touched);
+    my (%backup, $touched);
     # the landing site's files, once (your edits are kept)
     for my $s (grep { $_->{source} eq 'landing' } @$sites) {
         if (!-f "$s->{root}/index.html") {
@@ -434,6 +442,7 @@ sub check ($self) {
     my ($sites, $problems) = eval { $self->sites };
     return { problems => [ errmsg($@) ], notes => [] } if $@;
     my @notes;
+    push @$problems, $self->theme->check;
     push @$problems, "fleet.edges: '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->edges;
     push @notes, 'fleet.edges is set but this node has no TLS yet (hearth enable certificates): the edge listener needs it' if $self->edges && !$self->tls;
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
@@ -475,6 +484,21 @@ sub cmd_sites ($self, @args) {
     $self->say('no sites') unless @rows;
     $self->say_err("problem: $_") for @$problems;
     return @$problems ? 1 : 0;
+}
+
+sub cmd_theme ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth web theme [--json]\n" if @args;
+    my $t = $self->theme;
+    my @problems = $t->check;
+    my $rows = $t->origins;
+    my $built = Hearth::Theme::built_dir();
+    if ($self->opt('json')) { $self->json({ skin => $t->skin, product => $t->product, built => $built, files => [ map { { name => $_->[0], from => $_->[1] } } @$rows ], problems => \@problems }); return @problems ? 1 : 0 }
+    $self->say('skin: ' . $t->skin . '   product: ' . $t->product . '   served from ' . $built . (-d $built ? '' : ' (not built yet: hearth apply)'));
+    $self->say(table([ 'FILE', 'FROM' ], map { [ $_->[0], $_->[1] ] } @$rows));
+    $self->say('change the look: put a file of the same name in ' . Hearth::Theme::etc_dir() . '/' . $t->skin . '/ and run hearth apply (docs/theme.md)');
+    $self->say_err("problem: $_") for @problems;
+    return @problems ? 1 : 0;
 }
 
 sub cmd_render ($self, @args) {

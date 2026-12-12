@@ -1,0 +1,7 @@
+%# The shared <head> of every Hearth app page: the skin's stylesheet and tab icon.
+%# Variables: theme_title, theme_base (/_theme).
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= $theme_title %></title>
+<link rel="icon" type="image/svg+xml" href="<%= $theme_base %>/favicon.svg">
+<link rel="stylesheet" href="<%= $theme_base %>/theme.css">
