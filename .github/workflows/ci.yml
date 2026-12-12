@@ -329,7 +329,7 @@ jobs:
           sudo hearth contacts import ann@example.test /tmp/two.vcf | grep "added 0 contacts, 2 already there" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ | grep -c 'class="n"' | grep -x 3 >/dev/null
           sudo hearth contacts accounts | grep -E "^ann@example.test\s+1\s+3\s+0" >/dev/null
-          ETAG=$(curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/c/ci-c1 | grep -o 'name="etag" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//')
+          ETAG=$(curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/c/ci-c1 | grep -o 'name="etag" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//; s/&quot;/"/g')     # the ETag's quotes are HTML-escaped in the form
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" --data-urlencode "on=1" --data-urlencode "etag=$ETAG" http://127.0.0.1/c/ci-c1/star | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ | grep "Favorites (1)" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: contacts.example.com" -H "Origin: http://contacts.example.com" --data "back=/" http://127.0.0.1/c/ci-c1/delete | grep 302 >/dev/null
