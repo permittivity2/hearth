@@ -543,6 +543,7 @@ __DATA__
 <style>
 .banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}
 .app__main .btn{min-height:40px}
+.sidenav-btn{display:none}
 .sidenav .create{margin:0 var(--space-2) var(--space-3);justify-content:flex-start;gap:var(--space-2);font-weight:var(--weight-medium)}
 .sidenav__group.lbl{display:flex;align-items:center;gap:var(--space-2)}.sidenav__group.lbl span{flex:1 1 auto}.sidenav__group.lbl summary{min-height:28px;min-width:28px;padding:0 var(--space-2);font-size:var(--app-md);line-height:1}
 .badge--hot{background:var(--error);color:#fff}
@@ -550,12 +551,12 @@ __DATA__
 h2.hd{display:flex;align-items:baseline;gap:var(--space-2);margin-bottom:var(--space-3)}h2.hd small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
 .meta{color:var(--text-muted);font-size:var(--app-sm)}.meta a{color:var(--text-secondary)}
 .av{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:50%;background:var(--c,var(--black-tertiary));color:#fff;font-weight:var(--weight-semibold);font-size:var(--app-sm);flex:none;overflow:hidden}
-img.av{object-fit:cover;background:var(--black-tertiary)}.av--big{width:96px;height:96px;font-size:2.2rem}
+img.av{display:inline-block;object-fit:cover;background:var(--black-tertiary)}.av--big{width:96px;height:96px;font-size:2.2rem}
 table.contacts td.nm a{display:flex;align-items:center;gap:var(--space-3);color:var(--text-primary);font-weight:var(--weight-medium);min-height:40px}table.contacts td.nm a:hover{color:var(--silver-bright)}
 table.contacts td{overflow-wrap:anywhere}table.contacts td.act{width:1%;white-space:nowrap;padding-left:0;padding-right:var(--space-2)}table.contacts td.act form{display:inline}
 table.contacts .star{font-size:var(--app-md);min-width:40px;padding:0;color:var(--text-muted)}table.contacts .star.on{color:var(--warning)}
 tr.grp td{background:var(--black-secondary);color:var(--text-muted);font-size:var(--app-xs);text-transform:uppercase;letter-spacing:var(--tracking-wider);padding:var(--space-2) var(--space-4)}
-table.contacts td.ph,table.contacts td.em{color:var(--text-secondary)}
+table.contacts td.ph,table.contacts td.em{color:var(--text-secondary)}table.contacts td.ph{white-space:nowrap}
 .card__head{display:flex;gap:var(--space-4);align-items:center;flex-wrap:wrap;margin-bottom:var(--space-4)}.card__head h2{font-size:var(--app-xl);overflow-wrap:anywhere}.card__head .sub{color:var(--text-secondary)}
 .card__head .who{flex:1 1 16rem;min-width:0}
 .bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar .sp{flex:1 1 auto}
@@ -574,7 +575,7 @@ form.ct .photo{display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap
 .pairs .two{display:flex;gap:var(--space-4);flex-wrap:wrap}.pairs .two>div{flex:1 1 16rem;display:flex;gap:var(--space-3);align-items:flex-start;min-width:0}.pairs .two .d{color:var(--text-secondary);font-size:var(--app-sm);overflow-wrap:anywhere}.pairs .why{color:var(--text-muted);font-size:var(--app-sm);margin:var(--space-2) 0}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
-@media (max-width:860px){.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
+@media (max-width:860px){.sidenav-btn{display:inline-flex}.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
 </style></head><body class="app">
 % my $me = current();
 <%= theme_header app => 'Contacts', email => ($me ? $me->{email} // '' : ''), home => '/' %>
@@ -607,7 +608,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 
 @@ _avatar.html.ep
 % if ($r->{photo}) {
-<img class="av<%= stash('big') ? ' av--big' : '' %>" src="<%= stash('src') // photo_url($r) %>" alt="" loading="lazy">
+<img class="av<%= stash('big') ? ' av--big' : '' %>" src="<%= stash('src') // photo_url($r) %>" alt=""<%== stash('big') ? '' : ' loading="lazy"' %>>
 % } else {
 <span class="av<%= stash('big') ? ' av--big' : '' %>" style="--c:<%= $r->{color} %>" aria-hidden="true"><%= $r->{initial} %></span>
 % }
@@ -617,7 +618,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 % if (defined $label) {
 <input type="hidden" name="label" value="<%= $label %>">
 % }
-<input class="form-input" type="search" name="q" placeholder="Search<%= defined $label ? " in $label" : ' contacts' %>" aria-label="Search" value="<%= $q // '' %>"><button type="submit" class="btn">Search</button></form><a class="btn btn-primary only-md" href="/new" aria-label="Create contact">+</a></div>
+<input class="form-input" type="search" name="q" placeholder="Search<%= defined $label ? " in $label" : ' contacts' %>" aria-label="Search" value="<%= $q // '' %>"><button type="submit" class="btn hide-sm">Search</button></form><a class="btn btn-primary only-md" href="/new" aria-label="Create contact">+</a></div>
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
