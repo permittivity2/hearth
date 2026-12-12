@@ -370,7 +370,7 @@ my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg },
 sub mod (%o) { my $m = Hearth::Contacts->new(cli => $cli, name => 'contacts', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, dav => $dav); $m->{wait_tries} = 1; $m->{identity} = FakeIdentity->new; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; utf8::decode($out); return ($rc, $out, $x) }
 my $m = mod();
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts import export purge)], 'the verbs'; is_deeply [ map { $_->{name} } grep { $_->{read} } $m->verbs ], [qw(accounts export)], 'the read-only ones marked';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts import export purge)], 'the verbs'; is_deeply [ map { $_->{name} } grep { $_->{read} } $m->verbs ], [qw(status url accounts export)], 'the read-only ones marked (status and url from the base)';
 is $m->unit, 'hearth-contacts.service'; is $m->service_user, 'hearth-contacts'; is $m->listen, 'http://127.0.0.1:8086', 'the default port'; is $m->url, 'http://contacts.home.test'; is $m->radicale, 'http://127.0.0.1:5232', 'Radicale where the calendar feature put it'; is $m->trash_days, 30;
 is_deeply [ $m->http_sites ], [ { name => 'contacts', host => 'contacts', proxy => 'http://127.0.0.1:8086', auth => 1 } ], 'the site, behind the login';
 is_deeply [ $m->data ], [], 'no data of its own: the cards are the calendar feature\'s';
