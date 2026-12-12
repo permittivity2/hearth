@@ -2,7 +2,7 @@ name: edge
 summary: The fleet's front door -- passes 443 by name, 80 by host, mail and DNS by port to the nodes that serve them
 module: Hearth::Edge
 packages: [nginx, libnginx-mod-stream]
-units: [nginx.service]
+units: [nginx.service, hearth-edge-refresh.timer]
 ports: [80, 443]
 footprint:
   ram_mb: 48

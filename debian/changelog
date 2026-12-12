@@ -1,3 +1,20 @@
+hearthd (0.48.1) unstable; urgency=medium
+
+  A feature enabled later is reachable without a hand on it.
+
+  [certificates]
+  * hearth enable <feature> reconciles that feature and the modules that
+    go after the others; the certificates module is one of them now, so a
+    name the feature adds (contacts.<base_domain>) is issued in that same
+    apply instead of waiting for the daily timer.
+
+  [edge]
+  * hearth-edge-refresh.timer asks the nodes every 5 minutes (2 minutes
+    after boot) and routes what changed; hearth edge refresh --quiet is
+    what it runs: silent unless something changed.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 16:12:52 -0600
+
 hearthd (0.48.0) unstable; urgency=medium
 
   An address book, and every verb of hearthd as a tool for an AI client.

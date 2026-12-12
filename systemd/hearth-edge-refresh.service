@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth edge -- ask the nodes what they serve and route it
+Documentation=man:hearth(8)
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth edge refresh --quiet

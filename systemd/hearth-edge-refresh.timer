@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth edge -- ask the nodes every few minutes
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the edge feature.
+# A node that gained a site (a feature enabled there) is routed within this long.
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min

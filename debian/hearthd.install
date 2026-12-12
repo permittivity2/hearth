@@ -29,6 +29,8 @@ systemd/hearth-calendar-web.service usr/lib/systemd/system
 systemd/hearth-contacts.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.timer usr/lib/systemd/system
+systemd/hearth-edge-refresh.service usr/lib/systemd/system
+systemd/hearth-edge-refresh.timer usr/lib/systemd/system
 systemd/hearth-mail-blocklink.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.timer usr/lib/systemd/system

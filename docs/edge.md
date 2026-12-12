@@ -84,9 +84,13 @@ list once the edge has joined the suite (`hearth export | hearth import` for the
 ```
 sudo hearth edge status [--json]     the routes in force, each node's last answer, backends not answering (exit 1)
 sudo hearth edge routes [--json]     every route: kind, what it matches, where it goes, who said so (a node, or config)
-sudo hearth edge refresh             ask the nodes now, rewrite and reload if anything changed
+sudo hearth edge refresh [--quiet]   ask the nodes now, rewrite and reload if anything changed (--quiet: say so only then)
 sudo hearth edge test                nginx -t
 ```
+
+**`hearth-edge-refresh.timer`** runs `hearth edge refresh --quiet` every 5 minutes (and 2 minutes after boot), so a
+node that gained a site -- a feature enabled there -- is routed within that long without anyone's hand; a node that
+does not answer keeps its last answer.
 
 `hearth edge status` probes every backend and exits 1 when one does not answer; `hearth doctor` does not
 probe (a node that is down would cost seconds at every run; that node's own doctor reports the failure).

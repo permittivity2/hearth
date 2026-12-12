@@ -131,6 +131,19 @@ like "@ch", qr/made the Hearth CA.*issued a certificate for 5 names \(the CA cha
     pop @Hearth::Module::Shop::names;
 }
 
+# ---- reconcile: the names checked again after the other features (hearth enable <x> reconciles only x
+# plus the modules that go after the others), nothing twice after a prepare in the same run
+is_deeply [ $c->reconcile ], [], 'after prepare in this run: reconcile looks no further';
+{
+    my $later = certs();
+    push @Hearth::Module::Shop::names, 'later.home.test';
+    like "@{[ $later->reconcile ]}", qr/^issued a certificate for 6 names \(new name: later\.home\.test/, 'a name added by another feature is issued on reconcile';
+    is_deeply [ $later->reconcile ], [], 'and once is enough';
+    ok $later->can('reconcile_after_others'), 'it goes after the others';
+    pop @Hearth::Module::Shop::names;
+    $later->issue_if_needed(force => 1);     # back to the 5 names the sections below expect
+}
+
 # ---- verbs
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
 my ($rc, $out, $err, $x) = run_verb($c, 'status');

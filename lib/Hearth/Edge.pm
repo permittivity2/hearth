@@ -70,7 +70,7 @@ sub verbs ($self) {
     return (
         { name => 'status',  args => '[--json]', summary => 'the routes in force and when the nodes were last asked', code => 'cmd_status', read => 1 },
         { name => 'routes',  args => '[--json]', summary => 'every route: what goes where, and who said so', code => 'cmd_routes', read => 1 },
-        { name => 'refresh', summary => 'ask the nodes now and apply what they say', code => 'cmd_refresh', root => 1 },
+        { name => 'refresh', args => '[--quiet]', summary => 'ask the nodes now and apply what they say (--quiet: say nothing unless something changed; what the timer runs)', code => 'cmd_refresh', root => 1 },
         { name => 'test',    summary => 'nginx -t', code => 'cmd_test', root => 1, read => 1 },
     );
 }
@@ -457,13 +457,18 @@ sub cmd_routes ($self, @args) {
     return 0;
 }
 
+# --quiet is the timer's form (hearth-edge-refresh.timer, every few minutes): a node that gained or
+# lost a site is routed without anyone running this by hand, and the journal stays empty while
+# nothing changes
 sub cmd_refresh ($self, @args) {
-    die "usage: hearth edge refresh\n" if @args;
+    my $quiet = grep { $_ eq '--quiet' } @args;
+    die "usage: hearth edge refresh [--quiet]\n" if grep { $_ ne '--quiet' } @args;
     my @changed = $self->ask_nodes;
-    $self->say(@changed ? 'new answers from ' . join(', ', @changed) : 'the nodes say what they said before');
     my @w = $self->write_files;
     $self->{files_changed} = 1 if @w;
     push @w, $self->reconcile;
+    return 0 if $quiet && !@w;
+    $self->say(@changed ? 'new answers from ' . join(', ', @changed) : 'the nodes say what they said before');
     $self->say("  $_") for @w;
     $self->say('edge: ' . $self->status_text);
     return 0;

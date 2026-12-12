@@ -28,7 +28,7 @@ require Hearth::Features;
 my $m = Hearth::Features->new(dir => "$d/features")->get('edge');
 is $m->{module}, 'Hearth::Edge', 'manifest names the module';
 is_deeply $m->{packages}, [qw(nginx libnginx-mod-stream)], 'nginx with its stream module';
-is_deeply $m->{units}, ['nginx.service'], 'nginx is the unit';
+is_deeply $m->{units}, ['nginx.service', 'hearth-edge-refresh.timer'], 'nginx and the refresh timer are the units';
 
 # fakes: the nodes' answers, nginx -t, systemctl, TCP probes
 our %answers;
@@ -286,6 +286,9 @@ like $out, qr/^new answers from 10\.50\.2\.11, 10\.50\.2\.12\n  rewrote .*conf\.
 is $nginx{reloads}, 1, 'reloaded once';
 ($rc, $out) = run_verb(edge(), 'refresh');
 like $out, qr/^the nodes say what they said before\nedge: /m, 'nothing new';
+($rc, $out) = run_verb(edge(), 'refresh', '--quiet');
+is $rc, 0, 'quiet refresh ok'; is $out, '', 'quiet: nothing changed, nothing said';
+($rc, $out, my $err) = run_verb(edge(), 'refresh', '--loud'); like $err, qr/usage: hearth edge refresh \[--quiet\]/, 'an unknown option is refused';
 
 # ---- disable puts nginx back; forget drops the kept answers too
 $e = edge();

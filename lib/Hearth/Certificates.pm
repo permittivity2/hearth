@@ -251,7 +251,18 @@ sub prepare ($self) {
     my @changed;
     push @changed, $self->ensure_ca if $m eq 'internal';
     push @changed, $self->issue_if_needed;
+    $self->{prepared} = 1;
     return @changed;
+}
+
+# A feature enabled or disabled in the same apply may add or drop a TLS name (contacts.<bd> when
+# contacts comes on), and `hearth enable <feature>` reconciles only that feature plus the modules
+# that ask to go after the others -- so the names are checked again here, once the others are done.
+# After a full apply prepare() has just looked; nothing to do twice.
+sub reconcile_after_others { 1 }
+sub reconcile ($self) {
+    return () if $self->{prepared};
+    return $self->issue_if_needed;
 }
 
 # ---- forget: nothing to undo (the timer is hearth's own); the CA, the certificates, certbot's data stay
