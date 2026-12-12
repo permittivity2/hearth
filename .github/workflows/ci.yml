@@ -26,6 +26,7 @@ jobs:
         run: lintian --fail-on error,warning dist/hearthd_*.deb
       - name: Install and smoke-test
         run: |
+          set -x   # each command as it runs: a failing curl is then named by the line before the error
           sudo apt-get install -y ./dist/hearthd_*.deb
           hearth version
           hearth features
