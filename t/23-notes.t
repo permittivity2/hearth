@@ -106,15 +106,15 @@ $t->get_ok('/' => { Cookie => 'hearth_session=' . ('z' x 48) })->status_is(302, 
 
 # ---- Ann signs in (cookie), writes, edits, pins, searches, trashes
 my $ann = fresh(as => 'a' x 48);
-$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Notes - Notes$/)->content_like(qr/No notes yet/)->header_is('Cache-Control' => 'no-store');
+$ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Notes .{1,2} home\.test$/)->content_like(qr/No notes yet/)->header_is('Cache-Control' => 'no-store');
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
 $ann->get_ok('/new')->status_is(200)->element_exists('form#note input[name=title]')->element_exists('form#note textarea[name=body]')->element_exists_not('input[name=revision]');
 $ann->post_ok('/new' => form => { title => 'Shopping', body => "milk\r\neggs" })->status_is(403)->content_like(qr/did not come from a page of home\.test/, 'a POST needs our Origin');
 $ann->post_ok('/new' => \%origin => form => { title => '  Shopping  list ', body => "milk\r\neggs\r\n" })->status_is(302)->header_is(Location => '/n/1');
 is $notes->{notes}{1}{title}, 'Shopping list', 'title trimmed and single-spaced'; is $notes->{notes}{1}{body}, "milk\neggs\n", 'CRLF normalised';
-$ann->get_ok('/n/1')->status_is(200)->text_like('title' => qr/^Shopping list - Notes$/)->text_is('h2.note' => 'Shopping list')->text_is('.md p' => "milk\neggs")->content_like(qr/Saved\./, 'flash notice after the redirect')
-    ->element_exists('a.button[href="/n/1/edit"]', 'an Edit button')->element_exists_not('textarea')->element_exists('form[action="/n/1/share"] select[name=days]', 'share by link offered')->element_exists_not('form[action="/n/1/unshare"]');
-$ann->get_ok('/n/1/edit')->status_is(200)->element_exists('input[name=revision][value=1]')->text_is('textarea' => "milk\neggs\n")->element_exists('input[name=notebook][list=notebooks]')->element_exists('a.button[href="/n/1"]', 'the editor, with a way back');
+$ann->get_ok('/n/1')->status_is(200)->text_like('title' => qr/^Shopping list .{1,2} home\.test$/)->text_is('h2.note' => 'Shopping list')->text_is('.md p' => "milk\neggs")->content_like(qr/Saved\./, 'flash notice after the redirect')
+    ->element_exists('a.btn[href="/n/1/edit"]', 'an Edit button')->element_exists_not('textarea')->element_exists('form[action="/n/1/share"] select[name=days]', 'share by link offered')->element_exists_not('form[action="/n/1/unshare"]');
+$ann->get_ok('/n/1/edit')->status_is(200)->element_exists('input[name=revision][value=1]')->text_is('textarea' => "milk\neggs\n")->element_exists('input[name=notebook][list=notebooks]')->element_exists('a.btn[href="/n/1"]', 'the editor, with a way back');
 $ann->post_ok('/new' => \%origin => form => { title => '', body => "First line is the title\nmore here" })->status_is(302)->header_is(Location => '/n/2');
 $ann->post_ok('/new' => \%origin => form => { title => 'x' x 201, body => '' })->status_is(400)->text_like('.error' => qr/title is too long/);
 $ann->post_ok('/new' => \%origin => form => { title => 'big', body => 'x' x (1024 * 1024 + 1) })->status_is(400)->text_like('.error' => qr/too big \(1024 KB at most\)/);
@@ -137,7 +137,7 @@ $ann->get_ok('/n/9')->status_is(404)->content_like(qr/No such note/);
 $ann->post_ok('/n/9' => \%origin => form => { title => 'x', body => 'y', revision => 1 })->status_is(404);
 # pinned first
 $ann->post_ok('/n/1/pin' => \%origin => form => { on => 1 })->status_is(302)->header_is(Location => '/n/1');
-$ann->get_ok('/n/1')->status_is(200)->text_like('.bar button.small' => qr/Unpin/)->content_like(qr/Pinned\./)->element_exists('h2.note.pin');
+$ann->get_ok('/n/1')->status_is(200)->text_like('form[action="/n/1/pin"] button' => qr/Unpin/)->content_like(qr/Pinned\./)->element_exists('h2.note.pin');
 $ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .t' => 'Shopping list')->element_exists('ul.notes li:nth-child(1) .t.pin');
 $ann->post_ok('/n/1/pin' => \%origin => form => { on => 0 })->status_is(302);
 $ann->get_ok('/')->status_is(200)->element_exists_not('.pin')->text_is('ul.notes li:nth-child(1) .t' => 'Shopping list', 'unpinned: the last edited note first');
@@ -153,7 +153,7 @@ $ann->get_ok('/n/2/text')->status_is(200)->content_is("First line is the title\n
 $ann->get_ok('/export')->status_is(200)->header_like('Content-Disposition' => qr/^attachment; filename="notes-\d{4}-\d\d-\d\d\.json"$/)->json_is('/0/note_id' => 1)->json_is('/0/body' => "milk\nbutter\n")->json_is('/0/pinned' => Mojo::JSON->false)->json_is('/1/title' => '')->json_is('/0/notebook' => undef, 'export carries notebook (null: none)');
 # the trash
 $ann->post_ok('/n/2/trash' => \%origin)->status_is(302)->header_is(Location => '/');
-$ann->get_ok('/')->status_is(200)->element_count_is('ul.notes li', 1); is $ann->tx->res->dom->at('nav.side a[href="/trash"]')->all_text, 'Trash 1', 'the sidebar counts the trash';
+$ann->get_ok('/')->status_is(200)->element_count_is('ul.notes li', 1); is $ann->tx->res->dom->at('nav.sidenav a[href="/trash"]')->all_text, 'Trash 1', 'the sidebar counts the trash';
 $ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash/)->element_count_is('ul.notes li', 1)->content_like(qr/deleted for good after 14 days/, 'trash_days from config');
 $ann->get_ok('/n/2')->status_is(200)->content_like(qr/This note is in the trash since/)->element_exists_not('form#note')->element_exists('form[action="/n/2/restore"]')->element_exists_not('a[href="/n/2/edit"]')->element_exists_not('.share');
 $ann->get_ok('/n/2/edit')->status_is(302)->header_is(Location => '/n/2', 'no editor for a trashed note');
@@ -177,7 +177,7 @@ $bob->post_ok('/n/1' => \%origin => form => { title => 'mine now', body => '', r
 $bob->post_ok('/n/1/trash' => \%origin)->status_is(404);
 is $notes->{notes}{1}{title}, 'Shopping list', 'untouched';
 # the page links to the account and the sign-out, with the request's scheme
-$ann->get_ok('/' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->element_exists('footer a[href="https://login.home.test/account"]')->element_exists('footer a[href="https://login.home.test/logout"]');
+$ann->get_ok('/' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->element_exists('.menu a[href="https://login.home.test/account"]', 'the account menu, with the scheme nginx saw')->element_exists('.menu form[action="https://login.home.test/logout"]');
 
 # ---- Markdown: the note page renders it, the editor and the text keep the source
 $ann->post_ok('/new' => \%origin => form => { title => 'Readme', body => "# Heading\n\nSome *em* and **strong** and `code`.\n\n- one\n- two\n\n```\nraw <b>\n```\n\nA [link](https://example.test/x) and <script>alert(1)</script> and [bad](javascript:alert(1)).\n" })->status_is(302);
@@ -200,9 +200,9 @@ $ann->post_ok("/n/$md_id" => \%origin => form => { title => 'Readme', body => "s
 is $notes->{notes}{$md_id}{body}, "# Heading\n\nchanged\n", 'nothing overwritten';
 
 # ---- notebooks: a name on the note; the sidebar, the filter, rename
-$ann->get_ok('/')->status_is(200)->element_exists('nav.side li.on a[href="/"]')->element_exists('nav.side a[href="/?pinned=1"]')->element_exists('nav.side a[href="/trash"]')
-    ->element_exists_not('nav.side ul.books', 'no notebooks yet: no notebook list');
-is $ann->tx->res->dom->at('nav.side li.on a')->all_text, 'All 2', 'All, with the count';
+$ann->get_ok('/')->status_is(200)->element_exists('nav.sidenav a.is-active[href="/"]')->element_exists('nav.sidenav a[href="/?pinned=1"]')->element_exists('nav.sidenav a[href="/trash"]')
+    ->element_exists_not('nav.sidenav a.book', 'no notebooks yet: no notebook list');
+is $ann->tx->res->dom->at('nav.sidenav a.is-active')->all_text, 'All 2', 'All, with the count';
 $ann->get_ok('/new?notebook=Work')->status_is(200)->element_exists('input[name=notebook][value=Work]', 'a new note from a notebook starts in it');
 $ann->post_ok('/new' => \%origin => form => { title => 'Plan', body => 'q1', notebook => '  Work ' })->status_is(302);
 my $plan = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
@@ -213,10 +213,10 @@ $ann->post_ok('/new' => \%origin => form => { title => 'Cake', body => 'flour', 
 my $cake = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
 $ann->post_ok('/new' => \%origin => form => { title => 'Long', body => '', notebook => 'x' x 101 })->status_is(400)->text_like('.error' => qr/notebook name is too long/);
 $ann->get_ok('/')->status_is(200)->text_is('ul.notes li:nth-child(1) .m .nb' => 'home', 'the list names the notebook');
-is_deeply [ map { $_->all_text } $ann->tx->res->dom->find('nav.side ul.books li a')->each ], [ 'home 1', 'Work 2' ], 'notebooks by name, with counts';
+is_deeply [ map { $_->all_text } $ann->tx->res->dom->find('nav.sidenav a.book')->each ], [ 'home 1', 'Work 2' ], 'notebooks by name, with counts';
 $ann->get_ok("/n/$plan")->status_is(200)->element_exists('.meta a[href="/?notebook=Work"]', 'the note links to its notebook');
 $ann->get_ok("/n/$plan/edit")->status_is(200)->element_exists('input[name=notebook][value=Work]')->element_exists('datalist#notebooks option[value=Work]')->element_exists('datalist#notebooks option[value=home]', 'the editor offers the names in use');
-$ann->get_ok('/?notebook=Work')->status_is(200)->text_like('title' => qr/^Work - Notes$/)->element_count_is('ul.notes li', 2)->element_exists('nav.side li.on a[href="/?notebook=Work"]')
+$ann->get_ok('/?notebook=Work')->status_is(200)->text_like('title' => qr/^Work .{1,2} home\.test$/)->element_count_is('ul.notes li', 2)->element_exists('nav.sidenav a.is-active[href="/?notebook=Work"]')
     ->element_exists('form[action="/notebooks/rename"] input[name=from][value=Work]')->element_exists('header a[href="/new?notebook=Work"]', 'New note keeps the notebook');
 $ann->get_ok('/?notebook=Work&q=numbers')->status_is(200)->element_count_is('ul.notes li', 1)->content_like(qr/1 note matching "numbers" in "Work"/, 'search within a notebook');
 $ann->get_ok('/?notebook=Nope')->status_is(200)->element_count_is('ul.notes li', 0)->content_like(qr/This notebook is empty/);
@@ -233,12 +233,12 @@ is $notes->{notes}{$plan}{notebook}, 'Office', 'renamed'; is $notes->{notes}{$bu
 $ann->get_ok('/?notebook=Office')->status_is(200)->content_like(qr/Renamed the notebook &quot;Work&quot; to &quot;Office&quot; \(2 notes\)/)->element_count_is('ul.notes li', 2);
 $ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'home', to => '' })->status_is(302)->header_is(Location => '/');
 is $notes->{notes}{$cake}{notebook}, undef, 'removing a notebook keeps the notes';
-$ann->get_ok('/')->status_is(200)->content_like(qr/Removed the notebook &quot;home&quot; \(1 note kept, no notebook\)/)->element_count_is('nav.side ul.books li', 1);
+$ann->get_ok('/')->status_is(200)->content_like(qr/Removed the notebook &quot;home&quot; \(1 note kept, no notebook\)/)->element_count_is('nav.sidenav a.book', 1);
 $ann->post_ok('/notebooks/rename' => \%origin => form => { from => '', to => 'x' })->status_is(400);
 $ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Office', to => 'x' x 101 })->status_is(400);
 $ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Office', to => 'Work' })->status_is(302);
 $ann->get_ok('/export')->status_is(200); is((grep { $_->{note_id} == $plan } @{ $ann->tx->res->json })[0]{notebook}, 'Work', 'export carries the notebook');
-$bob->get_ok('/?notebook=Work')->status_is(200)->element_count_is('ul.notes li', 0)->element_exists_not('nav.side ul.books', "bob sees none of ann's notebooks");
+$bob->get_ok('/?notebook=Work')->status_is(200)->element_count_is('ul.notes li', 0)->element_exists_not('nav.sidenav a.book', "bob sees none of ann's notebooks");
 $bob->post_ok('/notebooks/rename' => \%origin => form => { from => 'Work', to => 'Mine' })->status_is(302);
 is $notes->{notes}{$plan}{notebook}, 'Work', "bob's rename touches nothing of ann's";
 
@@ -254,7 +254,7 @@ $ann->get_ok("/n/$md_id" => { 'X-Forwarded-Proto' => 'https' })->status_is(200)-
     ->element_exists(qq{input.link[value="https://notes.home.test/s/$share->{token}"]}, 'the link shown, with the scheme and host of the request')->content_like(qr/it does not expire/)
     ->element_exists("form[action=\"/n/$md_id/unshare\"]")->element_exists("form[action=\"/n/$md_id/share\"]", 'stop sharing, or replace the link');
 $pub->get_ok("/s/$share->{token}")->status_is(200)->text_is('h1.note' => 'Readme')->text_is('.md h1' => 'Heading')->text_is('.md p' => 'changed')->content_like(qr/last updated 2026-12-09 10:/)
-    ->header_is('Cache-Control' => 'no-store')->element_exists_not('footer a', 'no links to the app')->content_unlike(qr/ann\@home\.test|login\.home\.test/, 'nothing about the owner');
+    ->header_is('Cache-Control' => 'no-store')->element_exists_not('.profile, .launcher, a[href^="/n/"]', 'no account menu, no links into the app')->content_unlike(qr/ann\@home\.test|login\.home\.test/, 'nothing about the owner');
 my $touched = $ids->{touched}{ 'b' x 48 } // 0;
 $pub->get_ok("/s/$share->{token}" => { 'X-Hearth-Account' => 2, 'X-Hearth-Email' => 'bob@home.test', 'X-Remote-User' => 'bob@home.test', Cookie => 'hearth_session=' . ('b' x 48) })->status_is(200)->text_is('h1.note' => 'Readme');
 is $ids->{touched}{ 'b' x 48 } // 0, $touched, 'the public page reads no cookie: no session touched';
