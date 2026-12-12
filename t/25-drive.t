@@ -150,7 +150,7 @@ spew_atomic("$d/root/1/.dot", 'x'); $ann->post_ok('/delete' => \%origin => form 
 is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'the trash still counts: nothing came off the total';
 # the trash page: what, from where, since when; restore puts it back where it came from, else at the top
 $store->mark_stale(1); $ann->get_ok('/')->status_is(200); is_deeply [ @{ $store->{u}{1} }{qw(bytes files)} ], [ 2009, 3 ], 'a recount with a full trash: the items count, the record file does not'; is $store->{counts}, 3;
-$ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash [^ ]{1,2} home\.test$/)->content_like(qr{<span class="name file"><svg class="icon icon--image".*?</svg>photo\.jpg</span><div class="path">from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</div></td><td class="s num">2 KB</td>})
+$ann->get_ok('/trash')->status_is(200)->text_like('title' => qr/^Trash [^ ]{1,2} home\.test$/)->content_like(qr{<span class="name file"><svg class="icon icon--image".*?</svg>photo\.jpg</span><div class="path only-sm">from the top folder, deleted \d{4}-\d\d-\d\d \d\d:\d\d</div></td><td class="s num">2 KB</td>})
     ->content_like(qr{<span class="name dir"><svg class="icon icon--folder".*?</svg>Pictures</span>})->content_like(qr/Empty the trash/)->content_like(qr/deleted for good after 30 days/);
 my $meta = Mojo::JSON::decode_json(slurp("$d/root/1/.Trash/.meta.json"));
 is_deeply $meta->{'photo.jpg'}, { name => 'photo.jpg', from => '', at => $meta->{'photo.jpg'}{at} }, 'the record: name, where from, when'; ok $meta->{'photo.jpg'}{at} > time - 60; is((stat "$d/root/1/.Trash/.meta.json")[2] & 0777, 0660);
@@ -162,7 +162,7 @@ $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Docs' })->st
 $ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302)->header_is(Location => '/f/Docs');
 $ann->post_ok('/delete' => \%origin => form => { path => 'photo (2).jpg' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'photo.jpg' })->status_is(302);
 is_deeply [ trash_names() ], [ 'Pictures', 'a.txt', 'photo (2).jpg', 'photo.jpg' ], 'two of a name, kept apart';
-$ann->get_ok('/trash')->content_like(qr{a\.txt</span><div class="path">from Docs,});
+$ann->get_ok('/trash')->content_like(qr{a\.txt</span><div class="path only-sm">from Docs,});
 $ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/Docs/a.txt", 'back into Docs'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to Docs\./);
 $ann->post_ok('/delete' => \%origin => form => { path => 'Docs/a.txt' })->status_is(302); $ann->post_ok('/delete' => \%origin => form => { path => 'Docs' })->status_is(302);
 $ann->post_ok('/trash/restore' => \%origin => form => { name => 'a.txt' })->status_is(302); ok -f "$d/root/1/a.txt", 'Docs is in the trash too: a.txt comes back at the top'; $ann->get_ok('/trash')->content_like(qr/a\.txt restored to the top folder\./);
@@ -540,7 +540,7 @@ $bb->get_ok('/search?q=caf%C3%A9')->status_is(200); is $bb->tx->res->dom->at('ta
 $bb->get_ok('/search?q=men')->status_is(200); is $bb->tx->res->dom->at('table.files tbody td.n .path')->all_text, "in Caf\x{e9}";
 $bb->post_ok('/delete' => \%origin => form => { path => "Caf\x{e9}/men\x{fc}.txt" })->status_is(302)->header_is(Location => '/f/Caf%C3%A9'); $bb->get_ok('/trash')->status_is(200);
 my ($row) = grep { $_->at('td.n span.name')->text eq "men\x{fc}.txt" } $bb->tx->res->dom->find('table.trash tbody tr')->each; ok $row, 'and in the trash (beside gamma.JPG)' or diag $bb->tx->res->text;
-like $row->to_string, qr{<td class="f">Caf\x{e9}</td>}, 'where it came from';
+like $row->to_string, qr{<td class="f col-from">Caf\x{e9}</td>}, 'where it came from';
 $bb->post_ok('/trash/restore' => \%origin => form => { name => $row->at('form[action="/trash/restore"] input[name="name"]')->attr('value') })->status_is(302); ok -f "$d/root/2/Caf\xc3\xa9/men\xc3\xbc.txt", 'restored from the page, into the folder it came from';
 $bb->get_ok('/trash')->content_like(qr{men\x{fc}\.txt restored to Caf\x{e9}\.});
 my $meta2 = Mojo::JSON::decode_json(slurp("$d/root/2/.Trash/.meta.json")); is_deeply [ sort keys %$meta2 ], ['gamma.JPG'], 'the record is UTF-8 JSON, the restored one gone from it';

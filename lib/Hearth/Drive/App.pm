@@ -701,12 +701,15 @@ a.tree__toggle:hover { color: var(--silver-bright); background: var(--surface-ho
 .files { width: 100%; }
 .files th { top: var(--topbar-height); }
 .files td { vertical-align: middle; }
-.files td.n a.name { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 100%; color: var(--text-primary); overflow-wrap: anywhere; }
+.files td.n .name { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 100%; color: var(--text-primary); overflow-wrap: anywhere; }
 .files td.n a.name:hover { color: var(--silver-bright); }
+.files .icon, .files td.a svg { max-width: none; }
 .files .path { font-size: var(--app-xs); color: var(--text-muted); margin-top: 2px; padding-left: calc(18px + var(--space-2)); }
-.files td.s, .files td.m, .files td.t { white-space: nowrap; color: var(--text-secondary); }
-.files td.a { text-align: right; white-space: nowrap; width: 1%; }
+.files td.s, .files td.m, .files td.t, .files td.f { white-space: nowrap; color: var(--text-secondary); }
+.files td.a { text-align: right; white-space: nowrap; }
 .files td.sh { white-space: nowrap; }
+.only-sm { display: none; }
+.pop__close { display: none; }
 details.pop { position: relative; display: inline-block; }
 details.pop > summary { list-style: none; cursor: pointer; }
 details.pop > summary::-webkit-details-marker { display: none; }
@@ -727,17 +730,27 @@ html:not(.js) .copy { display: none; }
 .dav { background: var(--black-secondary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-4); white-space: pre-wrap; }
 .sync-list { padding-left: var(--space-6); display: flex; flex-direction: column; gap: var(--space-2); }
 .shares tr.new td { background: rgba(92,158,124,0.08); }
-.actions { display: flex; gap: var(--space-2); flex-wrap: wrap; justify-content: flex-end; }
+.actions { display: flex; gap: var(--space-2); flex-wrap: nowrap; justify-content: flex-end; }
 .actions form { display: inline; }
 @media (max-width: 860px) {
   .drive-nav { display: none; flex-direction: column; overflow: visible; }
   .drive-nav-toggle:checked ~ .app__body .drive-nav { display: flex; }
   .drive-nav-btn { display: inline-flex; min-height: 40px; }
-  .files .col-when, .files .col-type { display: none; }
-  .files th, .files td { padding: var(--space-2); }
-  .files td.sh, .files td.a { white-space: normal; }
+  .files { table-layout: fixed; }
+  .files th.col-name { width: 50%; } .files th.col-size { width: 19%; } .files th.col-shared { width: 19%; } .files th.col-act { width: 12%; }
+  .files.trash th.col-name { width: 42%; } .files.trash th.col-size { width: 18%; } .files.trash th.col-act { width: 40%; }
+  .files .col-when, .files .col-type, .files .col-from { display: none; }
+  .only-sm { display: block; }
+  .files th, .files td { padding: var(--space-2) var(--space-1); }
+  .files td.n .name { overflow-wrap: anywhere; }
+  .files td.sh { white-space: normal; }
+  .files td.sh > details { display: block; max-width: 100%; }
+  .files td.sh > details > summary { display: flex; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 40px; }
+  .files td.a { white-space: normal; }
+  .actions { flex-direction: column; align-items: stretch; }
   .btn, .tree__row, .sidenav__item, details.pop > summary.btn { min-height: 40px; }
-  .pop__panel { position: static; min-width: 0; max-width: none; margin-top: var(--space-2); }
+  .pop__panel { position: fixed; top: auto; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); z-index: var(--z-modal); min-width: 0; max-width: none; max-height: 75vh; overflow: auto; box-shadow: var(--shadow-lg); }
+  .pop__close { display: inline-flex; align-self: flex-end; }
 }
 </style>
 
@@ -880,6 +893,7 @@ html:not(.js) .copy { display: none; }
     if (first && first.focus) first.focus();
   }, true);
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; }); });
+  document.addEventListener('click', function (e) { var b = e.target.closest('.pop__close'); if (b) { var d = b.closest('details'); if (d) d.open = false; } });
 })();
 </script>
 
@@ -939,7 +953,7 @@ html:not(.js) .copy { display: none; }
 @@ _rows.html.ep
 %# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
 <table class="table files">
-<thead><tr><th>Name</th><th class="num">Size</th><th>Shared</th><th class="col-when">Uploaded</th><th class="col-type">Type</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="col-when">Uploaded</th><th class="col-type">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
 % my $ls = $links->{ $it->{rel} } // [];
@@ -956,6 +970,7 @@ html:not(.js) .copy { display: none; }
       </div>
       <form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><select class="form-select" name="expires" aria-label="How long the link works"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="0">no expiry</option></select><button type="submit" class="btn btn-sm">Add a link</button></form>
       <div class="share__meta">Anyone with the link can <%= $it->{is_dir} ? 'see and download what is in the folder' : 'download the file' %>, no account needed.</div>
+      <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
     </div></details></td>
   <td class="m col-when"><%= stamp($it->{mtime}) %></td>
   <td class="t col-type"><%= $it->{type} %></td>
@@ -971,6 +986,7 @@ html:not(.js) .copy { display: none; }
 % }
       <form method="post" action="/rename"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input class="form-input" type="text" name="name" value="<%= $it->{name} %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
       <form method="post" action="/delete"><input type="hidden" name="path" value="<%= $it->{rel} %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
+      <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
     </div></details></td>
 </tr>
 % }
@@ -1023,11 +1039,11 @@ html:not(.js) .copy { display: none; }
 <p class="drive-foot">What you delete on the page lands here and still counts towards your space. It is deleted for good after <%= app->trash_days %> days, or when you say so here. (A file deleted from a synced device is gone at once.)</p>
 % if (@$items) {
 <table class="table files trash">
-<thead><tr><th>Name</th><th class="num">Size</th><th>From</th><th class="col-when">Deleted</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-from">From</th><th class="col-when">Deleted</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $i (@$items) {
-  <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name})) %><%= $i->{name} %></span><div class="path">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
-  <td class="f"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m col-when"><%= stamp($i->{at}) %></td>
+  <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name})) %><%= $i->{name} %></span><div class="path only-sm">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
+  <td class="f col-from"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m col-when"><%= stamp($i->{at}) %></td>
   <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
   <form method="post" action="/trash/destroy"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
 % }
