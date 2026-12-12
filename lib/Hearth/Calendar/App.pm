@@ -489,79 +489,95 @@ __DATA__
 
 @@ layouts/calendar.html.ep
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title><%= title %> - Calendar</title>
+<html lang="en"><head><%= theme_head(title()) %>
 <style>
-body{font:16px/1.45 system-ui,sans-serif;max-width:76em;margin:0 auto;padding:0 1em 3em;color:#222}
-header{display:flex;flex-wrap:wrap;gap:.5em 1em;align-items:center;padding:.7em 0;border-bottom:1px solid #eee}
-header h1{font-size:1.15em;font-weight:600;margin:0}header h1 a{color:inherit;text-decoration:none}header .sp{flex:1}
-a.button,button{font:inherit;padding:.45em .9em;border:0;border-radius:4px;background:#333;color:#fff;cursor:pointer;text-decoration:none;display:inline-block;line-height:1.3}
-button.small,a.small{padding:.3em .7em;background:#777;font-size:.9em}button.danger{background:#a33}a.plain{background:#eee;color:#222}
-nav.when{display:flex;flex-wrap:wrap;gap:.4em;align-items:center;margin:.8em 0}nav.when h2{font-size:1.3em;margin:0 .4em;min-width:11em}nav.when .views a{color:#555;margin-left:.6em;font-size:.95em}nav.when .views a.on{font-weight:600;color:#222}
-.error{background:#fde8e8;border:1px solid #f5b5b5;padding:.6em .8em;border-radius:4px;margin:.8em 0}
-.notice{background:#e6f4ea;border:1px solid #a8d5b5;padding:.6em .8em;border-radius:4px;margin:.8em 0}
-.wrap{display:flex;gap:1.5em;align-items:flex-start}.wrap main{flex:1;min-width:0}
-aside.cals{flex:0 0 13em;font-size:.95em}aside.cals h3{font-size:.8em;text-transform:uppercase;letter-spacing:.05em;color:#888;margin:.4em 0 .3em}aside.cals label{display:flex;gap:.5em;align-items:center;padding:.2em 0;cursor:pointer}
-.dot{display:inline-block;width:.8em;height:.8em;border-radius:50%;background:var(--c);flex:none}aside.cals button{margin-top:.5em}aside.cals p{color:#666;font-size:.9em}
-.grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-left:1px solid #e3e3e3;border-top:1px solid #e3e3e3}
-.grid .hd{font-size:.8em;color:#666;text-align:center;padding:.3em 0;border-right:1px solid #e3e3e3;border-bottom:1px solid #e3e3e3;background:#fafafa}
-.cell{min-height:6.5em;border-right:1px solid #e3e3e3;border-bottom:1px solid #e3e3e3;padding:.2em .3em .4em;overflow:hidden}.cell.other{background:#fafafa;color:#999}
-.cell .n{font-size:.85em;text-align:right}.cell .n a{color:inherit;text-decoration:none;display:inline-block;min-width:1.6em;text-align:center;border-radius:50%;padding:.1em}.cell.today .n a{background:#2F6DB5;color:#fff;font-weight:600}
-.cell.other .n a{color:#aaa}.week .cell{min-height:14em}
-a.ev{display:block;font-size:.82em;line-height:1.3;color:inherit;text-decoration:none;padding:.12em .3em;margin:.12em 0;border-radius:3px;border-left:3px solid var(--c);background:#f3f3f3;background:color-mix(in srgb,var(--c) 10%,white);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-a.ev.allday{background:var(--c);color:#fff;border-left-color:var(--c)}a.ev .t{color:#555;font-variant-numeric:tabular-nums;margin-right:.25em}a.ev.allday .t{color:#eef}a.ev.cont{opacity:.75}a.ev:hover{filter:brightness(.92)}
-a.ev .r{font-size:.85em;opacity:.7}
-ul.day{list-style:none;padding:0;margin:0}ul.day li{display:flex;gap:.8em;align-items:baseline;padding:.55em 0;border-bottom:1px solid #eee}ul.day .t{flex:0 0 7.5em;color:#555;font-variant-numeric:tabular-nums}ul.day .dot{position:relative;top:.05em}
-ul.day a{color:inherit;text-decoration:none;font-weight:500}ul.day a:hover{text-decoration:underline}ul.day .where{color:#666;font-size:.9em}ul.day .cn{color:#888;font-size:.85em}
-form.ev{max-width:36em}form.ev label{display:block;margin:.8em 0 .15em;font-size:.9em;color:#555}form.ev input[type=text],form.ev input[type=date],form.ev input[type=time],form.ev select,form.ev textarea{font:inherit;padding:.45em .6em;border:1px solid #bbb;border-radius:4px;box-sizing:border-box}
-form.ev input.title{width:100%;font-size:1.15em}form.ev textarea{width:100%;min-height:7em}form.ev .row{display:flex;flex-wrap:wrap;gap:.6em 1.2em;align-items:flex-end}form.ev .row>div{flex:1 1 10em}form.ev .row label{margin-top:.6em}
-form.ev .check{display:inline-flex;gap:.4em;align-items:center;margin:.8em 0 0;color:#222;font-size:1em}.bar{display:flex;flex-wrap:wrap;gap:.6em;align-items:center;margin:1.2em 0}.bar form{margin:0}.bar .sp{flex:1}
-.conflict{border:1px solid #f5b5b5;background:#fff7f7;border-radius:4px;padding:.8em 1em;margin:1em 0;max-width:36em}.conflict h3{margin:0 0 .3em;font-size:1em}
-p.hint{color:#666;font-size:.9em}footer{margin-top:2.5em;color:#666;font-size:.85em}footer a{color:#666}small{color:#666}
-@media (max-width:48em){.wrap{display:block}aside.cals{display:flex;flex-wrap:wrap;gap:.2em 1em;align-items:center}aside.cals h3{width:100%}
-.grid{display:block;border:0}.grid .hd{display:none}.cell{min-height:0;border:0;border-bottom:1px solid #eee;padding:.4em 0}.cell.empty{display:none}.cell .n{text-align:left;font-weight:600}.cell.other .n{color:#888}a.ev{white-space:normal;font-size:.95em}.week .cell{min-height:0}
-nav.when h2{min-width:0}}
-</style></head><body>
-<header><h1><a href="/app/">Calendar</a></h1><span class="sp"></span>
-<a class="button small" href="/app/new<%= stash('this') && stash('view') && stash('view') eq 'month' ? '?m=' . stash('this') : stash('view') && stash('view') eq 'day' ? '?d=' . ymd(@{ stash('ymd') }) : '' %>">New event</a></header>
+.banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}
+nav.when{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin-bottom:var(--space-4)}
+nav.when h2{font-size:var(--app-lg);margin:0 var(--space-2);min-width:11em}
+nav.when .views{display:flex;gap:var(--space-1);margin-left:auto}
+nav.when .views a{display:inline-flex;align-items:center;min-height:40px;padding:0 var(--space-3);border-radius:var(--radius-md);color:var(--text-secondary);font-size:var(--app-sm)}
+nav.when .views a:hover{background:var(--surface-hover);color:var(--silver-bright)}nav.when .views a.on{background:var(--surface);color:var(--silver-bright);box-shadow:inset 0 -2px 0 var(--silver-medium)}
+.app__main .btn{min-height:40px;min-width:40px}
+aside.cals form{display:flex;flex-direction:column;gap:var(--space-1)}
+aside.cals .check{display:flex;align-items:center;gap:var(--space-2);min-height:40px;padding:0 var(--space-3);border-radius:var(--radius-md);color:var(--text-secondary)}aside.cals .check:hover{background:var(--surface-hover);color:var(--text-primary)}
+aside.cals .btn{margin:var(--space-2) var(--space-3) 0;align-self:flex-start}
+aside.cals .banner{margin:var(--space-3) var(--space-2) 0}aside.cals p.hint{margin:var(--space-4) var(--space-3) 0;font-size:var(--app-xs);color:var(--text-muted);overflow-wrap:anywhere}
+.dot{display:inline-block;width:.8em;height:.8em;border-radius:50%;background:var(--c);flex:none}
+.grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;background:var(--surface)}
+.grid .hd{font-size:var(--app-xs);color:var(--text-muted);text-transform:uppercase;letter-spacing:var(--tracking-wider);text-align:center;padding:var(--space-2) 0;border-right:1px solid var(--border);border-bottom:1px solid var(--border);background:var(--black-secondary)}
+.grid>:nth-child(7n){border-right:0}
+.cell{min-height:6.5em;border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:var(--space-1) var(--space-1) var(--space-2);overflow:hidden}
+.cell.other{background:var(--black-primary);color:var(--text-muted)}
+.cell .n{font-size:var(--app-sm);text-align:right}.cell .n a{color:inherit;display:inline-flex;align-items:center;justify-content:center;min-width:1.9em;height:1.9em;border-radius:50%}
+.cell .n a:hover{background:var(--surface-hover)}.cell.today .n a{background:var(--silver-bright);color:var(--black-primary);font-weight:var(--weight-semibold)}
+.cell.other .n a{color:var(--text-muted)}.week .cell{min-height:14em}
+a.ev{display:block;font-size:var(--app-xs);line-height:1.3;color:var(--text-primary);padding:2px var(--space-1);margin:2px 0;border-radius:var(--radius-sm);border-left:3px solid var(--c);background:color-mix(in srgb,var(--c) 22%,var(--surface));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+a.ev:hover{background:color-mix(in srgb,var(--c) 40%,var(--surface));color:var(--silver-bright)}
+a.ev.allday{background:var(--c);color:var(--silver-bright)}a.ev.allday:hover{filter:brightness(1.15)}
+a.ev .t{color:var(--text-secondary);font-variant-numeric:tabular-nums;margin-right:.25em}a.ev.allday .t{color:inherit;opacity:.85}a.ev.cont{opacity:.75}a.ev .r{font-size:.85em;opacity:.7}
+ul.day{list-style:none}ul.day li{display:flex;gap:var(--space-3);align-items:baseline;padding:var(--space-3) 0;border-bottom:1px solid var(--border)}
+ul.day .t{flex:0 0 7.5em;color:var(--text-secondary);font-variant-numeric:tabular-nums;font-size:var(--app-sm)}ul.day .dot{position:relative;top:.05em}
+ul.day a{color:var(--text-primary);font-weight:var(--weight-medium)}ul.day a:hover{color:var(--silver-bright);text-decoration:underline}ul.day .where{color:var(--text-secondary);font-size:var(--app-sm)}ul.day .cn{color:var(--text-muted);font-size:var(--app-xs)}
+form.ev{max-width:36rem}form.ev .title{font-size:var(--app-md)}form.ev .row{display:flex;flex-wrap:wrap;gap:0 var(--space-4)}form.ev .row>div{flex:1 1 10rem}form.ev .row>div.tm{flex:0 1 8rem}
+form.ev .check{min-height:40px;margin-bottom:var(--space-3)}form.ev .form-textarea{min-height:7rem}form.ev .cal-name{display:flex;align-items:center;gap:var(--space-2);min-height:40px}
+.bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar .sp{flex:1 1 auto}.bar small{color:var(--text-muted)}
+.conflict{border-left:3px solid var(--error);max-width:36rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
+p.hint{color:var(--text-secondary)}code{font-size:var(--app-sm);overflow-wrap:anywhere}
+@media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}.form-input,.form-select,.form-textarea{font-size:var(--app-md)}}
+@media (max-width:640px){.grid{display:block;border:0;background:none;border-radius:0}.grid .hd{display:none}.cell{min-height:0;border:0;border-bottom:1px solid var(--border);padding:var(--space-2) 0;overflow:visible}.cell.empty{display:none}.cell .n{text-align:left;font-weight:var(--weight-semibold)}.cell .n a{min-width:0;height:auto;padding:0 var(--space-1);border-radius:var(--radius-sm)}
+a.ev{white-space:normal;font-size:var(--app-sm);padding:var(--space-2) var(--space-3);min-height:40px;display:flex;align-items:center;gap:var(--space-1)}a.ev .t{margin-right:var(--space-2)}.week .cell{min-height:0}
+nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day li{flex-wrap:wrap}ul.day .t{flex:0 0 100%}}
+@media (max-width:480px){.topbar__app{display:none}}
+</style></head><body class="app">
+% my $me = current();
+% my $cals = stash('cals') // [];
+<%= theme_header app => 'Calendar', email => ($me ? $me->{email} // '' : ''), home => '/app/', links => (@$cals ? [ { href => '/app/new' . (stash('this') && stash('view') && stash('view') eq 'month' ? '?m=' . stash('this') : stash('view') && stash('view') eq 'day' ? '?d=' . ymd(@{ stash('ymd') }) : ''), label => 'New event' } ] : []) %>
+<div class="app__body">
 <%= content %>
-<footer><%= app->base_domain %> · times in <%= stash('tz') // app->tz %> · phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password · <a href="<%= login_base %>/account">Account</a> · <a href="<%= login_base %>/logout">Sign out</a></footer>
+</div>
+<%= theme_footer %>
 </body></html>
 
 @@ _cals.html.ep
-<aside class="cals">
-<h3>Calendars</h3>
+<aside class="sidenav cals" aria-label="Calendars">
+<div class="sidenav__group">Calendars</div>
 <form method="get" action="<%= stash('view') eq 'month' ? '/app/' : stash('view') eq 'week' ? '/app/week/' . stash('this') : '/app/day/' . ymd(@{ stash('ymd') }) %>">
 % if (stash('view') eq 'month') {
 <input type="hidden" name="m" value="<%= $this %>">
 % }
 <input type="hidden" name="f" value="1">
 % for my $cal (@$cals) {
-<label><input type="checkbox" name="show" value="<%= $cal->{slug} %>"<%== $hidden->{ $cal->{slug} } ? '' : ' checked' %>><span class="dot" style="--c:<%= $cal->{color} %>"></span><%= $cal->{name} %></label>
+<label class="check"><input type="checkbox" name="show" value="<%= $cal->{slug} %>"<%== $hidden->{ $cal->{slug} } ? '' : ' checked' %>><span class="dot" style="--c:<%= $cal->{color} %>"></span><%= $cal->{name} %></label>
 % }
-<button type="submit" class="small">Show</button>
+<button type="submit" class="btn btn-sm">Show</button>
 </form>
 % for my $e (@$errors) {
-<p class="error"><%= $e %></p>
+<p class="banner banner--error error"><%= $e %></p>
 % }
+<p class="hint">All times in <%= $tz %>. Phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password.</p>
 </aside>
 
 @@ _entry.html.ep
 <a class="ev<%= $e->{allday} ? ' allday' : '' %><%= $e->{cont} ? ' cont' : '' %>" style="--c:<%= $e->{cal}{color} %>" href="<%= event_url($e) %>?back=<%= Mojo::Util::url_escape($back) %>" title="<%= $e->{title} %><%= length $e->{location} ? " - $e->{location}" : '' %> (<%= $e->{cal}{name} %>)"><% if (!$e->{allday} && !$e->{cont}) { %><span class="t"><%= $e->{time} %></span><% } elsif ($e->{cont}) { %><span class="t">&rarr;</span><% } %><%= $e->{title} %><% if ($e->{recurring}) { %><span class="r" title="<%= $e->{partial} ? 'repeats by a rule this page does not expand: only the first day is shown' : 'repeats' %>"><%= $e->{partial} ? "\x{21bb}?" : "\x{21bb}" %></span><% } %></a>
 
-@@ month.html.ep
-% layout 'calendar', title => month_name($m) . " $y";
-<nav class="when"><a class="button plain small" href="/app/?m=<%= $prev %><%= $qs %>" aria-label="Previous month">&lsaquo;</a><a class="button plain small" href="/app/?m=<%= $next %><%= $qs %>" aria-label="Next month">&rsaquo;</a>
-<h2><%= month_name($m) %> <%= $y %></h2><a class="button plain small" href="/app/<%= $qs ? '?' . substr($qs, 1) : '' %>">Today</a>
-<span class="views"><a class="on" href="/app/?m=<%= $this %><%= $qs %>">Month</a><a href="/app/week/<%= ymd(@$today) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Week</a><a href="/app/day/<%= ymd(@$today) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Day</a></span></nav>
+@@ _when.html.ep
+%# the navigation above a view: back, forward, the heading, today, and the three views
+<nav class="when"><a class="btn btn-ghost" href="<%= $prev_url %>" aria-label="<%= $prev_label %>">&lsaquo;</a><a class="btn btn-ghost" href="<%= $next_url %>" aria-label="<%= $next_label %>">&rsaquo;</a>
+<h2><%= $heading %></h2><a class="btn btn-ghost" href="<%= $today_url %>"><%= $today_label %></a>
+<span class="views"><a<%== $view eq 'month' ? ' class="on"' : '' %> href="<%= $month_url %>">Month</a><a<%== $view eq 'week' ? ' class="on"' : '' %> href="<%= $week_url %>">Week</a><a<%== $view eq 'day' ? ' class="on"' : '' %> href="<%= $day_url %>">Day</a></span></nav>
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
 % }
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
-<div class="wrap">
-<main>
+
+@@ month.html.ep
+% layout 'calendar', title => month_name($m) . " $y";
+%= include '_cals'
+<main class="app__main">
+% my $q1 = $qs ? '?' . substr($qs, 1) : '';
+%= include '_when', heading => month_name($m) . " $y", prev_url => "/app/?m=$prev$qs", prev_label => 'Previous month', next_url => "/app/?m=$next$qs", next_label => 'Next month', today_url => "/app/$q1", today_label => 'Today', month_url => "/app/?m=$this$qs", week_url => '/app/week/' . ymd(@$today) . $q1, day_url => '/app/day/' . ymd(@$today) . $q1
 % my $back = "/app/?m=$this$qs";
 <div class="grid">
 % for my $n (@$day_names) {
@@ -569,7 +585,7 @@ nav.when h2{min-width:0}}
 % }
 % for my $row (@$grid) {
 %   for my $d (@$row) {
-<div class="cell<%= $d->{in_month} ? '' : ' other' %><%= $d->{today} ? ' today' : '' %><%= @{ $d->{entries} } ? '' : ' empty' %>"><div class="n"><a href="/app/day/<%= ymd(@{ $d->{ymd} }) %><%= $qs ? '?' . substr($qs, 1) : '' %>"><%= $d->{ymd}[2] %></a></div>
+<div class="cell<%= $d->{in_month} ? '' : ' other' %><%= $d->{today} ? ' today' : '' %><%= @{ $d->{entries} } ? '' : ' empty' %>"><div class="n"><a href="/app/day/<%= ymd(@{ $d->{ymd} }) %><%= $q1 %>"><%= $d->{ymd}[2] %></a></div>
 %     for my $e (@{ $d->{entries} }) {
 %= include '_entry', e => $e, back => $back
 %     }
@@ -581,29 +597,20 @@ nav.when h2{min-width:0}}
 <p class="hint">Nothing this month<%= %$hidden ? ' in the calendars shown' : '' %>. <a href="/app/new?m=<%= $this %>">Add an event.</a></p>
 % }
 </main>
-%= include '_cals'
-</div>
 
 @@ week.html.ep
 % layout 'calendar', title => 'Week of ' . $first->{ymd}[2] . ' ' . month_name($first->{ymd}[1]) . " $first->{ymd}[0]";
-<nav class="when"><a class="button plain small" href="/app/week/<%= $prev %><%= $qs ? '?' . substr($qs, 1) : '' %>" aria-label="Previous week">&lsaquo;</a><a class="button plain small" href="/app/week/<%= $next %><%= $qs ? '?' . substr($qs, 1) : '' %>" aria-label="Next week">&rsaquo;</a>
-<h2><%= $first->{ymd}[2] %><%= $first->{ymd}[1] == $last->{ymd}[1] ? '' : ' ' . month_name($first->{ymd}[1]) %> - <%= $last->{ymd}[2] %> <%= month_name($last->{ymd}[1]) %> <%= $last->{ymd}[0] %></h2><a class="button plain small" href="/app/week/<%= ymd(@$today) %><%= $qs ? '?' . substr($qs, 1) : '' %>">This week</a>
-<span class="views"><a href="/app/?m=<%= sprintf('%04d-%02d', $y, $m) %><%= $qs %>">Month</a><a class="on" href="/app/week/<%= $this %><%= $qs ? '?' . substr($qs, 1) : '' %>">Week</a><a href="/app/day/<%= ymd(@$today) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Day</a></span></nav>
-% if ($notice) {
-<p class="notice"><%= $notice %></p>
-% }
-% if ($error) {
-<p class="error"><%= $error %></p>
-% }
-<div class="wrap">
-<main>
-% my $back = "/app/week/$this" . ($qs ? '?' . substr($qs, 1) : '');
+%= include '_cals', ymd => $first->{ymd}
+<main class="app__main">
+% my $q1 = $qs ? '?' . substr($qs, 1) : '';
+%= include '_when', heading => $first->{ymd}[2] . ($first->{ymd}[1] == $last->{ymd}[1] ? '' : ' ' . month_name($first->{ymd}[1])) . " - $last->{ymd}[2] " . month_name($last->{ymd}[1]) . " $last->{ymd}[0]", prev_url => "/app/week/$prev$q1", prev_label => 'Previous week', next_url => "/app/week/$next$q1", next_label => 'Next week', today_url => '/app/week/' . ymd(@$today) . $q1, today_label => 'This week', month_url => '/app/?m=' . sprintf('%04d-%02d', $y, $m) . $qs, week_url => "/app/week/$this$q1", day_url => '/app/day/' . ymd(@$today) . $q1
+% my $back = "/app/week/$this$q1";
 <div class="grid week">
 % for my $d (@$days) {
 <div class="hd"><%= substr($d->{name}, 0, 3) %> <%= $d->{ymd}[2] %></div>
 % }
 % for my $d (@$days) {
-<div class="cell<%= $d->{today} ? ' today' : '' %><%= @{ $d->{entries} } ? '' : ' empty' %>"><div class="n"><a href="/app/day/<%= ymd(@{ $d->{ymd} }) %><%= $qs ? '?' . substr($qs, 1) : '' %>"><%= $d->{ymd}[2] %></a></div>
+<div class="cell<%= $d->{today} ? ' today' : '' %><%= @{ $d->{entries} } ? '' : ' empty' %>"><div class="n"><a href="/app/day/<%= ymd(@{ $d->{ymd} }) %><%= $q1 %>"><%= $d->{ymd}[2] %></a></div>
 %   for my $e (@{ $d->{entries} }) {
 %= include '_entry', e => $e, back => $back
 %   }
@@ -611,23 +618,14 @@ nav.when h2{min-width:0}}
 % }
 </div>
 </main>
-%= include '_cals', ymd => $first->{ymd}
-</div>
 
 @@ day.html.ep
 % layout 'calendar', title => "$ymd->[2] " . month_name($ymd->[1]) . " $ymd->[0]";
-<nav class="when"><a class="button plain small" href="/app/day/<%= $prev %><%= $qs ? '?' . substr($qs, 1) : '' %>" aria-label="Previous day">&lsaquo;</a><a class="button plain small" href="/app/day/<%= $next %><%= $qs ? '?' . substr($qs, 1) : '' %>" aria-label="Next day">&rsaquo;</a>
-<h2><%= $name %> <%= $ymd->[2] %> <%= month_name($ymd->[1]) %> <%= $ymd->[0] %><%= $is_today ? ' (today)' : '' %></h2><a class="button plain small" href="/app/day/<%= ymd(@$today) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Today</a>
-<span class="views"><a href="/app/?m=<%= sprintf('%04d-%02d', $y, $m) %><%= $qs %>">Month</a><a href="/app/week/<%= ymd(@$ymd) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Week</a><a class="on" href="/app/day/<%= ymd(@$ymd) %><%= $qs ? '?' . substr($qs, 1) : '' %>">Day</a></span></nav>
-% if ($notice) {
-<p class="notice"><%= $notice %></p>
-% }
-% if ($error) {
-<p class="error"><%= $error %></p>
-% }
-<div class="wrap">
-<main>
-% my $back = '/app/day/' . ymd(@$ymd) . ($qs ? '?' . substr($qs, 1) : '');
+%= include '_cals', this => ymd(@$ymd)
+<main class="app__main">
+% my $q1 = $qs ? '?' . substr($qs, 1) : '';
+%= include '_when', heading => "$name $ymd->[2] " . month_name($ymd->[1]) . " $ymd->[0]" . ($is_today ? ' (today)' : ''), prev_url => "/app/day/$prev$q1", prev_label => 'Previous day', next_url => "/app/day/$next$q1", next_label => 'Next day', today_url => '/app/day/' . ymd(@$today) . $q1, today_label => 'Today', month_url => '/app/?m=' . sprintf('%04d-%02d', $y, $m) . $qs, week_url => '/app/week/' . ymd(@$ymd) . $q1, day_url => '/app/day/' . ymd(@$ymd) . $q1
+% my $back = '/app/day/' . ymd(@$ymd) . $q1;
 % if (@$entries) {
 <ul class="day">
 % for my $e (@$entries) {
@@ -643,55 +641,54 @@ nav.when h2{min-width:0}}
 <p class="hint">Nothing on this day. <a href="/app/new?d=<%= ymd(@$ymd) %>">Add an event.</a></p>
 % }
 </main>
-%= include '_cals', this => ymd(@$ymd)
-</div>
 
 @@ edit.html.ep
 % layout 'calendar', title => ($is_new ? 'New event' : $title);
+<main class="app__main">
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
 % }
 % if (!$is_new && $recurring) {
-<p class="notice">This event repeats. A change here changes the whole series<%= $instance ? '; the occurrences moved or changed one by one on a phone stay as they are' : '' %>.</p>
+<p class="banner banner--info notice">This event repeats. A change here changes the whole series<%= $instance ? '; the occurrences moved or changed one by one on a phone stay as they are' : '' %>.</p>
 % }
 <form class="ev" method="post" action="<%= $is_new ? '/app/new' : '/app/e/' . Mojo::Util::url_escape($cal->{slug}) . '/' . Mojo::Util::url_escape($file) %>" id="event">
 <input type="hidden" name="back" value="<%= $back %>">
 % if (!$is_new) {
 <input type="hidden" name="etag" value="<%= $etag %>">
 % }
-<label for="title">Title</label><input class="title" id="title" name="title" value="<%= $title %>" maxlength="200" required autocomplete="off"<%== $is_new ? ' autofocus' : '' %>>
+<div class="form-row"><label class="form-label" for="title">Title</label><input class="form-input title" id="title" name="title" value="<%= $title %>" maxlength="200" required autocomplete="off"<%== $is_new ? ' autofocus' : '' %>></div>
 <label class="check"><input type="checkbox" name="allday" value="1"<%== $allday ? ' checked' : '' %> id="allday"> All day</label>
-<div class="row"><div><label for="sd">Starts</label><input type="date" id="sd" name="start_date" value="<%= $start_date %>" required></div><div class="tm"><label for="st">at</label><input type="time" id="st" name="start_time" value="<%= $start_time %>"></div></div>
-<div class="row"><div><label for="ed">Ends</label><input type="date" id="ed" name="end_date" value="<%= $end_date %>"></div><div class="tm"><label for="et">at</label><input type="time" id="et" name="end_time" value="<%= $end_time %>"></div></div>
-<div class="row"><div><label for="rp">Repeats</label><select id="rp" name="repeat">
+<div class="row"><div class="form-row"><label class="form-label" for="sd">Starts</label><input class="form-input" type="date" id="sd" name="start_date" value="<%= $start_date %>" required></div><div class="form-row tm"><label class="form-label" for="st">at</label><input class="form-input" type="time" id="st" name="start_time" value="<%= $start_time %>"></div></div>
+<div class="row"><div class="form-row"><label class="form-label" for="ed">Ends</label><input class="form-input" type="date" id="ed" name="end_date" value="<%= $end_date %>"></div><div class="form-row tm"><label class="form-label" for="et">at</label><input class="form-input" type="time" id="et" name="end_time" value="<%= $end_time %>"></div></div>
+<div class="row"><div class="form-row"><label class="form-label" for="rp">Repeats</label><select class="form-select" id="rp" name="repeat">
 % for my $o (($custom_rule ? [ keep => "as it does now ($custom_rule)" ] : ()), [ none => 'never' ], [ daily => 'every day' ], [ weekly => 'every week' ], [ monthly => 'every month' ], [ yearly => 'every year' ]) {
 <option value="<%= $o->[0] %>"<%== $repeat eq $o->[0] ? ' selected' : '' %>><%= $o->[1] %></option>
 % }
 </select></div>
-<div><label for="cal">Calendar</label>
+<div class="form-row"><label class="form-label" for="cal">Calendar</label>
 % if ($is_new) {
-<select id="cal" name="cal">
+<select class="form-select" id="cal" name="cal">
 %   for my $cc (@$cals) {
 <option value="<%= $cc->{slug} %>"<%== $cal && $cal->{slug} eq $cc->{slug} ? ' selected' : '' %>><%= $cc->{name} %></option>
 %   }
 </select>
 % } else {
-<div><span class="dot" style="--c:<%= $cal->{color} %>"></span> <%= $cal->{name} %></div>
+<div class="cal-name"><span class="dot" style="--c:<%= $cal->{color} %>"></span> <%= $cal->{name} %></div>
 % }
 </div></div>
-<label for="loc">Location</label><input type="text" id="loc" name="location" value="<%= $location %>" maxlength="200" autocomplete="off">
-<label for="notes">Notes</label><textarea id="notes" name="notes" maxlength="20000"><%= $notes %></textarea>
-<div class="bar"><button type="submit"><%= $is_new ? 'Add' : 'Save' %></button><a class="button plain small" href="<%= $back %>">Cancel</a><span class="sp"></span><small>times in <%= $tz %></small></div>
+<div class="form-row"><label class="form-label" for="loc">Location</label><input class="form-input" type="text" id="loc" name="location" value="<%= $location %>" maxlength="200" autocomplete="off"></div>
+<div class="form-row"><label class="form-label" for="notes">Notes</label><textarea class="form-textarea" id="notes" name="notes" maxlength="20000"><%= $notes %></textarea></div>
+<div class="bar"><button type="submit" class="btn btn-primary"><%= $is_new ? 'Add' : 'Save' %></button><a class="btn btn-ghost" href="<%= $back %>">Cancel</a><span class="sp"></span><small>times in <%= $tz %></small></div>
 </form>
 % if (!$is_new) {
-<div class="bar"><form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/delete" onsubmit="return confirm('Delete this event<%= $recurring ? ' and every occurrence of it' : '' %>?')"><input type="hidden" name="etag" value="<%= $etag %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="small danger">Delete<%= $recurring ? ' the series' : '' %></button></form></div>
+<div class="bar"><form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/delete" onsubmit="return confirm('Delete this event<%= $recurring ? ' and every occurrence of it' : '' %>?')"><input type="hidden" name="etag" value="<%= $etag %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-danger">Delete<%= $recurring ? ' the series' : '' %></button></form></div>
 % }
 % if ($conflict) {
-<div class="conflict"><h3>The saved version</h3>
-<p><strong><%= $conflict->{title} %></strong><br><%= $conflict->{start_date} %><%= $conflict->{allday} ? '' : " $conflict->{start_time}" %> - <%= $conflict->{end_date} %><%= $conflict->{allday} ? ' (all day)' : " $conflict->{end_time}" %><%= $conflict->{custom_rule} || $conflict->{repeat} ne 'none' ? ', repeats' : '' %><% if (length $conflict->{location}) { %><br><%= $conflict->{location} %><% } %><% if (length $conflict->{notes}) { %><br><small><%= $conflict->{notes} %></small><% } %></p></div>
+<div class="conflict panel"><div class="panel__body"><h3>The saved version</h3>
+<p><strong><%= $conflict->{title} %></strong><br><%= $conflict->{start_date} %><%= $conflict->{allday} ? '' : " $conflict->{start_time}" %> - <%= $conflict->{end_date} %><%= $conflict->{allday} ? ' (all day)' : " $conflict->{end_time}" %><%= $conflict->{custom_rule} || $conflict->{repeat} ne 'none' ? ', repeats' : '' %><% if (length $conflict->{location}) { %><br><%= $conflict->{location} %><% } %><% if (length $conflict->{notes}) { %><br><small><%= $conflict->{notes} %></small><% } %></p></div></div>
 % }
 <script>
 (function () {
@@ -703,21 +700,26 @@ nav.when h2{min-width:0}}
   sd.addEventListener('change', function () { if (!ed.value || ed.value < sd.value) ed.value = sd.value; });
 })();
 </script>
+</main>
 
 @@ nocal.html.ep
 % layout 'calendar', title => 'Calendar';
+<main class="app__main">
 % if ($notice) {
-<p class="notice"><%= $notice %></p>
+<p class="banner banner--ok notice"><%= $notice %></p>
 % }
 % if ($error) {
-<p class="error"><%= $error %></p>
+<p class="banner banner--error error"><%= $error %></p>
 % }
 <h2>No calendar yet</h2>
-<p>Your account has no calendar on this server yet. Make one here, or let your phone make it (set the phone up with <code>https://<%= $c->req->url->to_abs->host %>/</code>, your email and your password). Either way both see the same events.</p>
-<form class="ev" method="post" action="/app/calendars/new"><label for="name">Name</label><input type="text" id="name" name="name" value="<%= $suggest %>" maxlength="100" required class="title">
-<div class="bar"><button type="submit">Make the calendar</button></div></form>
+<p class="hint">Your account has no calendar on this server yet. Make one here, or let your phone make it (set the phone up with <code>https://<%= $c->req->url->to_abs->host %>/</code>, your email and your password). Either way both see the same events.</p>
+<form class="ev" method="post" action="/app/calendars/new"><div class="form-row"><label class="form-label" for="name">Name</label><input class="form-input title" type="text" id="name" name="name" value="<%= $suggest %>" maxlength="100" required></div>
+<div class="bar"><button type="submit" class="btn btn-primary">Make the calendar</button></div></form>
+</main>
 
 @@ fail.html.ep
 % layout 'calendar', title => 'Calendar';
-<p class="error"><%= $error %></p>
+<main class="app__main">
+<p class="banner banner--error error"><%= $error %></p>
 <p class="hint">The page asks the calendar server (Radicale, on this machine) for everything it shows; nothing is kept here. Try again in a moment; <code>hearth calendar status</code> on the server says what is wrong.</p>
+</main>
