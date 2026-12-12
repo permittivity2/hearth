@@ -65,7 +65,7 @@ SKIP: {
     } }
     our $cfg = $cfg;
     my $t = Test::Mojo->new(ThemeTestApp->new);
-    $t->get_ok('/')->status_is(200)->content_like(qr/<title>Things · home.test<\/title>/)->content_like(qr{<link rel="stylesheet" href="/_theme/theme.css">})
+    $t->get_ok('/')->status_is(200)->content_like(qr/<title>Things \x{b7} home.test<\/title>/)->content_like(qr{<link rel="stylesheet" href="/_theme/theme.css">})
       ->content_like(qr{<img class="topbar__logo" src="/_theme/logo.svg" alt="home.test">})->content_like(qr{<span class="topbar__app">Things</span>})
       ->content_like(qr{<a class="btn btn-ghost btn-sm" href="/new">New thing</a>})->content_unlike(qr/hearth-account-menu/, 'nobody signed in: no account menu')
       ->content_like(qr{<footer class="appfoot">Product of Silver Linings, LLC - <a href="https://projects.silverliningsllc.com/">https://projects.silverliningsllc.com/</a></footer>\n<script src="/_theme/shell.js" defer></script>});

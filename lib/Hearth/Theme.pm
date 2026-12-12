@@ -1,5 +1,6 @@
 package Hearth::Theme;
 use v5.36;
+use utf8;   # the title separator below is a character, not two bytes
 use File::Path qw(make_path remove_tree);
 use File::Basename qw(basename);
 use Hearth::Util qw(slurp spew_atomic bool);
@@ -179,7 +180,8 @@ sub install ($app, %o) {
     require Mojo::ByteStream;
     my $theme = Hearth::Theme->new(config => $o{config});
     my $login_base = $o{login_base} // sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . ($theme->cfg->{base_domain} // 'localhost') };
-    my $email = $o{email} // sub ($c) { my $s = $c->can('current') ? $c->current : undef; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
+    # the signed-in address: the app's `current` helper (helpers are not methods, so no can(): just ask)
+    my $email = $o{email} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
     $app->helper(theme => sub ($c) { $theme });
     $app->helper(theme_base => sub ($c) { web_path() });
     $app->helper(theme_icon => sub ($c, $name = '') { Mojo::ByteStream->new(icon_svg($name)) });

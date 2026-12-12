@@ -135,8 +135,8 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
 }
-.topbar__brand { display: flex; align-items: center; gap: var(--space-3); flex: 0 0 auto; }
-.topbar__logo { height: 26px; width: auto; }
+.topbar__brand { display: flex; align-items: center; gap: var(--space-3); flex: 0 1 auto; min-width: 0; }
+.topbar__logo { height: 26px; width: auto; max-width: 40vw; object-fit: contain; }
 .topbar__app { font-size: var(--app-sm); color: var(--text-muted); letter-spacing: var(--tracking-wide); text-transform: uppercase; }
 .topbar__spacer { flex: 1 1 auto; }
 .topbar__actions { display: flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
@@ -144,6 +144,7 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .app__body { flex: 1 1 auto; display: flex; min-height: 0; }
 .app__main { flex: 1 1 auto; min-width: 0; padding: var(--space-6); }
 .container { max-width: var(--container-max-width); margin-inline: auto; }
+.container--narrow { max-width: 28rem; margin-inline: auto; }   /* a sign-in-style page */
 
 /* --- side nav ------------------------------------------------------------ */
 .sidenav {
@@ -249,6 +250,7 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 
 /* --- forms (dense) ------------------------------------------------------- */
 .form-row { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-4); }
+.form-row:last-child { margin-bottom: 0; }
 .form-label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); }
 .form-input, .form-select, .form-textarea {
   width: 100%; padding: var(--space-2) var(--space-3);
@@ -307,7 +309,7 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .pill--info  { color: var(--info);    border-color: rgba(111,148,184,0.4); }
 
 /* --- banners + toasts ---------------------------------------------------- */
-.banner { display: flex; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--border-strong); border-left-width: 3px; border-radius: var(--radius-md); background: var(--surface); font-size: var(--app-base); }
+.banner { display: flex; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--border-strong); border-left-width: 3px; border-radius: var(--radius-md); background: var(--surface); font-size: var(--app-base); margin-bottom: var(--space-4); }
 .banner--ok    { border-left-color: var(--success); }
 .banner--warn  { border-left-color: var(--warning); }
 .banner--error { border-left-color: var(--error); }
@@ -413,6 +415,19 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
   .menu { min-width: 220px; }
   .launcher-btn { width: 40px; height: 40px; }   /* a thumb-sized target */
   .launcher__tile { min-height: 88px; }
+  /* the side nav as a row: items keep their own width, in one line */
+  .sidenav__item { width: auto; flex: 0 0 auto; white-space: nowrap; }
+  /* 16px inputs: iOS Safari zooms into anything smaller on focus */
+  .form-input, .form-select, .form-textarea { font-size: var(--app-md); }
+}
+@media (max-width: 480px) {
+  .topbar { gap: var(--space-2); }
+  .topbar__app { display: none; }   /* the logo alone names the suite; the page's heading names the app */
+}
+/* fingers, not pointers: every small control grows to a thumb-sized target */
+@media (pointer: coarse) {
+  .btn, .btn-sm, .menu-item, .sidenav__item, .check { min-height: 40px; }
+  .check input { width: 20px; height: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
