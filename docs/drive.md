@@ -3,9 +3,10 @@
 `hearth enable drive` (needs `identity`, `login` and `web` enabled) gives every account a folder at
 `drive.<base_domain>`, with two doors to the same files, and a third for people without an account:
 
-- **The page** -- `https://drive.<base_domain>/`, behind the login: browse, upload (several files at
-  once), download, folders, rename, delete (to a trash), share by link. A small Mojolicious daemon of
-  Hearth's own (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
+- **The page** -- `https://drive.<base_domain>/`, behind the login: a file manager in the browser
+  (below): browse, search, upload (several files at once, or dropped on the page), download, folders,
+  rename, delete (to a trash), share by link. A small Mojolicious daemon of Hearth's own
+  (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
 - **WebDAV** -- `https://drive.<base_domain>/dav/`, served by **nginx itself** (its `dav` module plus
   `dav-ext` for PROPFIND and locks), with **email + password the HTTP way**: Windows Explorer ("Map
   network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
@@ -31,16 +32,59 @@ features:
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
 ```
 
+## The page
+
+The page is laid out like a desktop file manager, on the suite's shared look (`docs/theme.md`: the top
+bar with the app launcher and the account menu, dark, nothing fetched from outside the suite), and it
+fills the window:
+
+- **Down the left, the folders** as a tree: *My Drive* and its folders, an arrow before every folder
+  that has folders of its own. The tree comes open along the path to the folder being looked at; an
+  arrow fetches that folder's sub-folders when it is first clicked (`GET /api/tree?dir=<path>`, a small
+  JSON answer: `{ "dir": "Work", "folders": [ { "name": "Reports", "rel": "Work/Reports", "children": true } ] }`)
+  and then shows and hides them. Without scripts the arrows are plain links to the folder and the whole
+  tree is drawn instead (the first 500 folders). Under the tree: **Shared links**, **Sync to a device**,
+  **Trash** (with how many items are in it) and **Storage** -- a bar and "1.2 GB of 10 GB used" (just
+  "1.2 GB used" when there is no quota).
+- **On the right, the folder**: a search box at the top, the breadcrumbs (*Home / Work / Reports*), the
+  folder's name as the heading, **Upload** and **New folder**, then the table of what is in it --
+  sub-folders first, then files, each alphabetical regardless of case -- with the columns **Name**
+  (a folder opens, a file downloads), **Size**, **Shared**, **Uploaded** (the file's time), **Type** (a
+  word from the name: Folder, Image, Video, Audio, PDF, Document, Spreadsheet, Presentation, Text,
+  Archive, Code, or File) and a menu per row (Download, *Open in a new tab* for images, PDFs and text,
+  Rename, Move to trash).
+- **Shared** says *no*, or names the item's public links -- *public link (until 2026-12-19 10:00)*,
+  *public link (no expiry)*, one per link. Open it and the links are there to copy or **Revoke**, with
+  **Add a link** (1, 7, 30 days or no expiry) under them; the page's script does both without a page
+  load (`POST /share` and `POST /shares/revoke` answer in JSON when asked with
+  `Accept: application/json`: the item's links and the column's new text). Without scripts the same
+  forms work and come back to the folder (`back=<folder>`).
+- **Search** (`GET /search?q=`) finds files and folders whose name contains the words, anywhere in the
+  account's folder (case-insensitive), folders first, each with where it is (*in Work/Reports*). The walk
+  stops at 200 results, breadth first, so the shallow ones come first and a big drive stays quick.
+- **Uploads**: the file picker sends at once (a progress bar while it goes); files dropped on the page
+  go into the folder being looked at, files dropped on a folder in the tree go into that one. Without
+  scripts the picker and its Upload button are a plain form. The notice afterwards ("3 files uploaded.
+  Skipped: ...") is the same either way.
+- **On a phone** the tree is behind a **Folders** button (no script needed: it is a checkbox), the
+  Uploaded and Type columns go, the row menus and share panels open in place, and everything to tap is
+  40 px tall.
+
+Names on disk are UTF-8 bytes; the page decodes them to show them and encodes them again in its links
+(`/f/Caf%C3%A9`), so a *Café* folder reads as such, and the trash's record (`.Trash/.meta.json`) is UTF-8
+JSON. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
+than a redirect.
+
 ## Sharing by link
 
-On a file or a folder the page offers **share**, with an expiry (1 day, 7 days, 30 days, or never). That
+In the folder, an item's **Shared** column offers **Add a link**, with an expiry (1 day, 7 days, 30 days, or never). That
 makes a link `https://drive.<base_domain>/s/<token>` -- 24 characters of randomness, the whole credential:
 whoever has it needs no account. A file link streams the file (as a download, with its type and size); a
 folder link shows a plain listing of the folder and what is under it, every file a download, and nothing
 outside the shared folder is reachable from it (paths are confined the way the page's are: no `..`, and
 the real path must stay inside the folder, so a symlink cannot lead out). **Shared links** (`/shares`)
 lists the owner's links with the address to copy, when each expires, how often it was fetched, and a
-**Revoke** for each; the file's row says *shared*. An expired, revoked or unknown link, or one whose
+**Revoke** for each; the item's Shared column names the link (and revokes it too). An expired, revoked or unknown link, or one whose
 owner's account is not active, is a plain 404 page ("This link is not here"). A shared file that is
 moved to the trash is not served until it is restored; renaming or moving it leaves the link pointing at
 the old name.
