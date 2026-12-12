@@ -83,7 +83,7 @@ offer it in the error message. A top-level block, like `theme:`, not a feature.
 | `hearth disable`, `hearth forget`, `hearth fleet upgrade`, `hearth fleet apply` | taking features off, changing every node |
 | `hearth export`, `hearth import` | the bundle carries the suite's secrets; import reads stdin |
 
-`certificates ca` is offered without its `export`/`import` words (the export prints the CA's private key).
+`cert ca` is offered without its `export`/`import` words (the export prints the CA's private key).
 
 ## Resources
 

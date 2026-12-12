@@ -56,7 +56,7 @@ my %NEVER = (
 # An args string the tool uses instead of the verb's own (the CLI keeps its own): the optional words
 # that would make a read verb print a secret or read stdin are left off.
 my %OVERRIDE = (
-    'certificates.ca' => '',   # `ca export` prints the CA with its private key and `ca import` reads stdin; the bare form prints the public certificate
+    'cert.ca' => '',   # the command word, as the keys are; `ca export` prints the CA with its private key and `ca import` reads stdin; the bare form prints the public certificate
 );
 
 # The global options a verb's args string may name; the CLI parses them before the verb sees its
