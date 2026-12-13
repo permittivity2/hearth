@@ -23,6 +23,14 @@ sub hostname ($self) {
     return $h || 'localhost';
 }
 
+# the global IPv4 addresses, in the order `ip` lists them (the fleet listener and the exporters pick
+# the one the fleet knows this node by: Hearth::Exporters::own_address)
+sub ipv4_addresses ($self) {
+    my ($rc, $out) = $self->{runner}->('ip', '-4', '-o', 'addr', 'show', 'scope', 'global');
+    return () if $rc != 0;
+    return map { m{inet (\d+\.\d+\.\d+\.\d+)/} ? $1 : () } split /\n/, $out // '';
+}
+
 sub mem_total_mb ($self) {
     my $mi = eval { slurp("$self->{proc}/meminfo") } // '';
     return $mi =~ /^MemTotal:\s+(\d+)\s*kB/m ? int($1 / 1024) : undef;

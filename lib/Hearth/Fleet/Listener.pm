@@ -1,0 +1,144 @@
+package Hearth::Fleet::Listener;
+use v5.36;
+use parent 'Hearth::Daemon';
+use File::Path qw(make_path);
+use JSON::PP ();
+use Hearth::Exporters ();
+use Hearth::Fleet::Sign ();
+use Hearth::Fleet::Client;
+use Hearth::Util qw(slurp valid_ipv4 node_label);
+
+# Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
+# Hearth::Fleet::App behind /usr/bin/hearth-fleet, answering the fleet's masters over
+# HTTPS on this node's fleet address, port 8470, with the node certificate the
+# certificates feature issues. The verbs a person runs (`hearth fleet key|allow|deny|
+# nodes|ask|run|forget`) are the top-level fleet command's (Hearth::Fleet); this module
+# is the listener's lifecycle: the directories, the certificate name, the firewall rule,
+# the restart on a new certificate, the health check.
+#
+# Unlike the other Hearth daemons it listens on the fleet address, not the loopback, has
+# no nginx site, and runs as root: it runs `hearth status --json` as root and starts
+# systemd jobs (hearth apply, the upgrade). Hearth::Daemon's reconcile is kept: wait
+# for the daemon, restart one left from an older hearthd.
+#
+#   features:
+#     fleet:
+#       enabled: true
+#       address: 203.0.113.9     # where to listen (default: the fleet address -- the fleet.nodes entry
+#                                #  that is this node's, else the address on the metrics node's network,
+#                                #  else the first global IPv4)
+#       port: 8470
+#   fleet:
+#     masters:                   # who may ask (hearth fleet allow writes this file: config.d/fleet-masters.yml)
+#       - key: hearth-key ed25519 <base64> node1
+#         from: [203.0.113.9]
+
+sub daemon       ($self) { return 'fleet' }
+sub default_port ($self) { return 8470 }
+sub verbs        ($self) { return () }        # the verbs are `hearth fleet ...`, the top-level command
+sub http_sites   ($self) { return () }        # no site: the masters speak to the listener itself
+
+sub fleet_dir { return $ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet' }
+sub state_dir { return $ENV{HEARTH_FLEET_STATE} // '/var/lib/hearth/fleet' }
+sub tls_dir   { return $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' }      # the certificates feature's files
+sub cert_file ($self) { return tls_dir() . '/node-fullchain.crt' }
+sub key_file  ($self) { return tls_dir() . '/node.key' }
+sub master_key_file ($self) { return fleet_dir() . '/master.key' }
+sub seen_file ($self) { return $ENV{HEARTH_FLEET_SEEN} // (state_dir() . '/seen.json') }
+
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{node_ips} = $o{node_ips}; $self->{probe} = $o{probe} }
+
+# ---- where it listens ----------------------------------------------------------------------
+
+sub node_ips ($self) { return @{ $self->{node_ips} } if $self->{node_ips}; my $cli = $self->cli or return (); return $cli->node->ipv4_addresses }
+sub address  ($self) { return $self->fcfg->{address} // Hearth::Exporters::own_address($self, $self->node_ips) // '127.0.0.1' }
+sub port     ($self) { return $self->fcfg->{port} // $self->default_port }
+sub listen   ($self) { return 'https://' . $self->address . ':' . $self->port }
+sub listen_url ($self) { return $self->listen . '?cert=' . $self->cert_file . '&key=' . $self->key_file }   # what hearth-fleet daemon binds
+sub url      ($self) { return $self->listen }
+
+# this node's name in the certificate: <first label of the hostname>.<base_domain>
+sub node_name ($self) {
+    my $cli = $self->cli;
+    return node_label($cli ? $cli->node->hostname : '') . '.' . lc($self->config->load->{base_domain});
+}
+sub tls_names ($self) { return ($self->node_name) }
+
+# a new certificate: the daemon reads its files at start, so it restarts
+sub tls_changed ($self) {
+    return ('would restart hearth-fleet (new certificate)') if $self->dry_run;
+    $self->_run('systemctl', '--no-ask-password', 'restart', '--', $self->unit);
+    return ('restarted hearth-fleet (new certificate)');
+}
+
+# ---- who may ask -----------------------------------------------------------------------------
+
+sub masters ($self) { return Hearth::Fleet::Sign::parse_masters($self->config->load->{fleet}) }   # (\@good, \@bad)
+sub seen ($self) {
+    my $f = $self->seen_file;
+    my $s = -f $f ? eval { JSON::PP->new->decode(slurp($f)) } : undef;
+    return ref $s eq 'HASH' ? $s : {};
+}
+
+# the firewall feature: 8470 only from the masters' addresses, never from everyone; no masters, no hole
+sub firewall_ports ($self) {
+    my ($good) = $self->masters;
+    my %seen;
+    my @from = grep { !$seen{$_}++ } map { m{/} ? $_ : "$_/32" } map { @{ $_->{from} } } @$good;
+    return @from ? ({ port => $self->port, proto => 'tcp', from => \@from }) : ();
+}
+
+# ---- lifecycle -------------------------------------------------------------------------------
+
+# root-only directories: the key's, the state's (pinned names, job logs, who asked)
+sub prepare ($self) {
+    my @changed;
+    for my $d (fleet_dir(), state_dir(), state_dir() . '/jobs') {
+        next if -d $d;
+        unless ($self->dry_run) { make_path($d, { mode => 0700 }); chmod 0700, $d }
+        push @changed, "made $d (root only)";
+    }
+    return @changed;
+}
+
+# the listener's health: an unsigned /healthz over TLS without verifying the chain (the probe asks whether
+# it answers; whether the certificate is right is check()'s question, answered from the names it saw)
+sub health ($self) {
+    return $self->{probe}->($self) if $self->{probe};
+    return Hearth::Fleet::Client->probe($self->address, port => $self->port, timeout => 3);
+}
+
+sub check ($self) {
+    my (@problems, @notes);
+    push @problems, "address must be an IPv4 address (got '" . $self->address . "')" unless valid_ipv4($self->address);
+    push @problems, "port must be a number (got '" . $self->port . "')" unless $self->port =~ /^\d+$/;
+    my $name = $self->node_name;
+    if (!-f $self->cert_file || !-f $self->key_file) { push @notes, 'no certificate yet (hearth apply issues one)' }
+    else {
+        my $h = $self->health;
+        if (!$h->{answers}) { push @problems, 'hearth-fleet is not answering on ' . $self->listen . " ($h->{error}; journalctl -u " . $self->unit . ')' }
+        elsif (ref $h->{names} eq 'ARRAY' && !grep { $_ eq $name } @{ $h->{names} }) { push @problems, "the certificate does not carry this node's name $name (hearth cert renew)" }
+    }
+    my ($good, $bad) = $self->masters;
+    push @problems, "fleet.masters: $_" for @$bad;
+    if (@$good) {
+        my $seen = $self->seen;
+        push @notes, "$_->{label} has never asked this node" for grep { !$seen->{ $_->{key} } } @$good;
+        push @notes, 'no master key on this node (hearth fleet key) -- only needed to ask other nodes' unless -f $self->master_key_file;
+    }
+    else { push @notes, 'no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow "<that line>" --from <its address>' }
+    return { problems => \@problems, notes => \@notes };
+}
+
+sub status_text ($self) {
+    my $h = $self->health;
+    my ($good) = $self->masters;
+    my $n = scalar @$good;
+    return $h->{answers} ? 'answering on ' . $self->address . ':' . $self->port . ", $n master" . ($n == 1 ? '' : 's') : 'not answering';
+}
+
+sub data ($self) {
+    return -d state_dir() ? ({ what => 'the pinned node names, the job logs and who asked', path => state_dir() }) : ();
+}
+
+1;

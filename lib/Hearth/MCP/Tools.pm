@@ -75,6 +75,9 @@ my @TOP = (
     { name => 'logs',     args => '[<feature>] [--lines N] [--since <when>]', summary => 'the journal of a feature\'s units, or of all of Hearth with this server\'s audit lines (100 lines unless --lines; feature mcp is the audit alone)', read => 1, code => \&_logs },
     { name => 'fleet',    args => 'status [<node>...] [--json]', summary => 'every node in fleet.nodes over ssh: version, enabled set, state', read => 1, fleet => 1 },
     { name => 'fleet',    args => 'doctor [<node>...] [--json]', summary => 'hearth doctor on every node in fleet.nodes, over ssh', read => 1, fleet => 1 },
+    { name => 'fleet',    args => 'nodes [--json]', summary => 'every node in fleet.nodes over its fleet listener: answering or not, its certificate name, hearthd version, last contact', read => 1, fleet => 1 },
+    { name => 'fleet',    args => 'ask <node> status|doctor|features', summary => 'a node\'s hearth --json <verb> through its fleet listener, signed with this node\'s master key; the node\'s JSON as it printed it', read => 1 },
+    { name => 'fleet',    args => 'allow [--json]', summary => 'the masters this node\'s fleet listener answers to, and when each last asked', read => 1 },
     { name => 'enable',   args => '<feature>...', summary => 'turn a feature on: write its drop-in, install its packages, tie its units to hearth.target, start it' },
     { name => 'apply',    summary => 'make the machine match the config (what enable and the boot oneshot run)' },
     { name => 'start',    args => '[<feature>]', summary => 'start the feature\'s units, or all of Hearth' },
@@ -84,6 +87,7 @@ my @TOP = (
     { name => 'forget',   args => '<feature> [--data]', summary => 'take a disabled feature off the machine' },
     { name => 'fleet',    args => 'upgrade [<node>...]', summary => 'apt-get install hearthd on every node, one after the other', fleet => 1 },
     { name => 'fleet',    args => 'apply [<node>...]', summary => 'hearth apply on every node', fleet => 1 },
+    { name => 'fleet',    args => 'run <node> apply|upgrade', summary => 'start hearth apply or the hearthd upgrade on a node through its fleet listener and follow the job to its end' },
     { name => 'export',   summary => 'the suite\'s identity as a bundle for another node\'s import' },
     { name => 'import',   summary => 'join the suite described by a bundle on stdin' },
 );

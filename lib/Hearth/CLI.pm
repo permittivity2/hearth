@@ -43,7 +43,7 @@ sub run ($class, @argv) {
     my $fn = $COMMANDS{$cmd};
     my $rc = eval {
         if ($fn) {
-            if ($cmd !~ /^(?:logs|mcp)$/ && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since); mcp takes --list
+            if ($cmd !~ /^(?:logs|mcp|fleet)$/ && (my ($bad) = grep { /^--?[^-]/ } @argv)) { die "usage: unknown option '$bad'\n" }   # logs takes journalctl's own (-f, --lines, --since); mcp takes --list; fleet's verbs parse their own
             return $self->$fn(@argv);
         }
         return $self->run_module($cmd, @argv);
@@ -330,11 +330,16 @@ sub logs_argv ($self, $name = undef, @rest) {
     return ('journalctl', '--no-pager', (map { ("_SYSTEMD_UNIT=$_", '+', "UNIT=$_", '_PID=1', '+') } @units), 'SYSLOG_IDENTIFIER=' . MCP_IDENT, @jopt);
 }
 
-# every node's status or doctor, over ssh, in one table (fleet.nodes, or nodes on the command line)
+# `hearth fleet ...` (docs/fleet.md): status|doctor|upgrade|apply ask every node over ssh, in one table
+# (fleet.nodes, or nodes on the command line); key|allow|deny are the master key and who may ask this
+# node; nodes|ask|run|job|forget go over the fleet listener. The verbs live in Hearth::Fleet.
 sub cmd_fleet ($self, $what = 'status', @nodes) {
-    die "usage: hearth fleet [status|doctor|upgrade|apply] [<node>...] | hearth fleet key   (fleet.nodes, fleet.user in the config)\n" unless $what =~ /^(status|doctor|key|upgrade|apply)$/;
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
+    if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
+    if ($what =~ /^(?:key|allow|deny|nodes|ask|run|job|forget)$/) { my $m = "cmd_$what"; return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | key | allow | deny | nodes | ask | run | job | forget   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
         my @rows = $what eq 'upgrade' ? $fleet->upgrade(@nodes) : $fleet->apply_all(@nodes);
@@ -352,16 +357,6 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
         my $n = scalar @rows;
         $self->say($bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok' . ($what eq 'upgrade' && $bad && @rows < (@nodes || $fleet->nodes) ? ' -- stopped there, the rest untouched' : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok');
         return $bad ? 1 : 0;
-    }
-    if ($what eq 'key') {
-        die "usage: hearth fleet key\n" if @nodes;
-        $self->need_root('fleet key');
-        my $pub = $fleet->ensure_key;
-        my $u = $fleet->user // '<user>';
-        $self->say("the fleet key is " . $fleet->key_file . ' (root only); its public half:', '', "  $pub", '',
-                   "Append that line to ~$u/.ssh/authorized_keys on every node in fleet.nodes -- a user with passwordless sudo (fleet.user: $u), or root.",
-                   'Then: sudo hearth fleet status. The first contact with a node pins its host key in ' . $fleet->known_hosts . '.');
-        return 0;
     }
     my @a = $what eq 'status' ? $fleet->status(@nodes) : $fleet->doctor(@nodes);
     my $bad = grep { $_->{error} || ($what eq 'status' ? !$_->{ok} : !$_->{healthy}) } @a;
@@ -516,9 +511,13 @@ usage: hearth <command> [options]
   logs [<feature>] [-f] [--lines N] [--since=<when>]   journal of the feature's units (or all of Hearth)
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, over ssh
-  fleet key              make the root-only key hearth uses to reach the nodes; prints the half to authorize
   fleet upgrade [<node>...]   apt-get install hearthd on every node, one after the other (stops at a failure)
   fleet apply [<node>...]     hearth apply on every node
+  fleet key              this node's master key (made once, root only); prints the line the nodes allow
+  fleet allow "<line>" --from <addr>   let that master ask this node (hearth fleet allow lists them; deny removes one)
+  fleet nodes            every node's fleet listener: answering, its certificate name, hearthd, last contact
+  fleet ask <node> status|doctor|features   a node's hearth --json <verb> over its listener (signed)
+  fleet run <node> apply|upgrade   start the job on the node over its listener and follow it (job <node> <id>; forget <node>)
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an

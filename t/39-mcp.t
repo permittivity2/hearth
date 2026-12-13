@@ -150,7 +150,7 @@ is scalar @batch, 1, 'a batch is answered as one line'; is_deeply [ map { $_->{i
 $r = ask($mcp, 'tools/list');
 my %tool = map { $_->{name} => $_ } @{ $r->{result}{tools} };
 my @names = map { $_->{name} } @{ $r->{result}{tools} };
-is_deeply [ grep { /^hearth_/ } @names ], [qw(hearth_status hearth_doctor hearth_features hearth_config hearth_version hearth_logs)], 'the top-level reads, in a stable order; no fleet tools without fleet.nodes' or diag explain \@names;
+is_deeply [ grep { /^hearth_/ } @names ], [qw(hearth_status hearth_doctor hearth_features hearth_config hearth_version hearth_logs hearth_fleet_ask hearth_fleet_allow)], 'the top-level reads, in a stable order; without fleet.nodes only the fleet reads that need no node list (ask a node, who may ask here)' or diag explain \@names;
 is_deeply [ grep { /^demo_/ } @names ], [qw(demo_hello demo_shares demo_nodes demo_ns demo_exempt demo_fail demo_leak)], 'the module\'s read verbs, as declared; writes and the stdin reader held back' or diag explain \@names;
 ok !grep({ /^offc_/ } @names), 'a feature that is not enabled has no tools';
 ok !exists $tool{demo_quota} && !exists $tool{hearth_enable}, 'writes are not offered by default';

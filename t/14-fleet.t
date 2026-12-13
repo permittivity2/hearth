@@ -71,29 +71,50 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     my @a = $fu->status;
     like "@{ $cmds[0] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 ops\@10\.0\.0\.5 sudo -n hearth --json status$/, 'ssh as fleet.user with sudo -n';
     like "@{ $cmds[1] }", qr/root\@10\.0\.0\.7 hearth --json status$/, 'root: no sudo';
-    # the key
-    my $keygen = 0;
-    my $saved = $runner;
-    $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; if ($cmd[0] eq 'ssh-keygen') { $keygen++; my ($f) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-f' } 0 .. $#cmd; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake hearth-fleet\@ct\n"); push @cmds, [@cmd]; return (0, '', '') } return $saved->(@cmd) };
-    $fu->{runner} = $runner;
-    is $fu->ensure_key, 'ssh-ed25519 AAAAfake hearth-fleet@ct', 'key made, public half returned';
-    is $keygen, 1, 'ssh-keygen ran once'; is((stat "$d/fleet")[2] & 0777, 0700, 'fleet dir is root-only'); is((stat $fu->key_file)[2] & 0777, 0600, 'key is 0600');
-    like "@{ $cmds[-1] }", qr/^ssh-keygen -q -t ed25519 -N  -C hearth-fleet\@ct -f \Q$d\E\/fleet\/id_ed25519$/, 'the ssh-keygen command' or diag "@{ $cmds[-1] }";
-    is $fu->ensure_key, 'ssh-ed25519 AAAAfake hearth-fleet@ct', 'second call: reuses it'; is $keygen, 1, 'no second ssh-keygen';
-    like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8 -i \Q$d\E\/fleet\/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=\Q$d\E\/fleet\/known_hosts -o StrictHostKeyChecking=accept-new$/, 'with a readable key: it and hearth\x27s known_hosts are used';
-    @cmds = (); $fu->status;
-    like "@{ $cmds[0] }", qr/-i \Q$d\E\/fleet\/id_ed25519 .* ops\@10\.0\.0\.5 sudo -n hearth --json status$/, 'the key on the ssh command line';
-    # the verb
-    {
-        no warnings 'redefine';
-        my $orig = \&Hearth::Fleet::new;
-        *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, runner => $runner) };
+    # `hearth fleet key`: the master key (Hearth::Fleet::Sign), not an ssh key any more; the ssh verbs go on without one
+    SKIP: {
+        skip 'CryptX is not installed', 9 unless eval { require Crypt::PK::Ed25519; 1 };
         my ($rc, $out, $err) = run('fleet', 'key');
-        is $rc, 0, 'fleet key ok' or diag $err; like $out, qr/the fleet key is \Q$d\E\/fleet\/id_ed25519 \(root only\); its public half:\n\n  ssh-ed25519 AAAAfake hearth-fleet\@ct\n\nAppend that line to ~ops\/\.ssh\/authorized_keys on every node in fleet\.nodes/, 'fleet key output' or diag $out;
+        is $rc, 0, 'fleet key ok' or diag $err;
+        like $out, qr/^made the master key \Q$d\E\/fleet\/master\.key \(root only\); its public line:\n\n  (hearth-key ed25519 [A-Za-z0-9+\/]{43}= localhost)\n\nOn every node this one is to ask \(fleet\.nodes\), as root:\n\n  hearth fleet allow "\1" --from \S+\n/, 'fleet key output: the line and the allow command' or diag $out;
+        ok -f "$d/fleet/master.key", 'the key file'; is((stat "$d/fleet/master.key")[2] & 0777, 0600, 'is 0600'); ok !-e "$d/fleet/id_ed25519", 'no ssh key made';
+        my ($line) = $out =~ /^  (hearth-key \S+ \S+ \S+)$/m;
+        ($rc, $out, $err) = run('fleet', 'key');
+        like $out, qr/^the master key is .*; its public line:\n\n  \Q$line\E\n/, 'second call: the same key' or diag $out;
         ($rc, $out, $err) = run('fleet', 'key', 'extra');
         is $rc, 2, 'fleet key takes no arguments';
+        like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8$/, 'the ssh verbs: still no ssh key, plain options';
+        # allow / deny: fleet.masters in config.d/fleet-masters.yml
+        ($rc, $out, $err) = run('fleet', 'allow', $line, '--from', '10.0.0.5,10.0.1.0/24');
+        is $rc, 0, 'fleet allow ok' or diag $err;
+        like $out, qr/^  allowed localhost from 10\.0\.0\.5 10\.0\.1\.0\/24 \(\Q$d\E\/config\.d\/fleet-masters\.yml\)$/m, 'says what it allowed, and where' or diag $out;
+        my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
+        is_deeply $cfg->{fleet}{masters}, [ { key => $line, from => ['10.0.0.5', '10.0.1.0/24'] } ], 'fleet.masters in the config' or diag explain $cfg->{fleet};
+        is_deeply [ @{ $cfg->{fleet}{nodes} } ], [ '10.0.0.5', 'root@10.0.0.7' ], 'fleet.nodes from hearth.conf untouched (the drop-in merges)';
+        ($rc, $out, $err) = run('fleet', 'allow', $line, '--from', '10.0.0.6');
+        $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
+        is_deeply $cfg->{fleet}{masters}, [ { key => $line, from => ['10.0.0.6'] } ], 'the same key again replaces its entry';
+        ($rc, $out, $err) = run('fleet', 'allow');
+        is $rc, 0, 'fleet allow lists' or diag $err; like $out, qr/^MASTER\s+FROM\s+LAST ASKED\s+KEY\nlocalhost\s+10\.0\.0\.6\s+never\s+[A-Za-z0-9+\/]{43}=$/m, 'the table' or diag $out;
+        ($rc, $out, $err) = run('--json', 'fleet', 'allow');
+        like $out, qr/"label" : "localhost"/, 'json list';
+        ($rc, $out, $err) = run('fleet', 'allow', 'ssh-ed25519 AAAA bob', '--from', '10.0.0.6');
+        is $rc, 1, 'not a fleet key line'; like $err, qr/not a fleet key line/, 'says so';
+        ($rc, $out, $err) = run('fleet', 'allow', $line, '--from', '10.0.0');
+        is $rc, 1, 'a bad address'; like $err, qr/--from: '10\.0\.0' is not an IPv4 address/, 'says which';
+        ($rc, $out, $err) = run('fleet', 'allow', $line);
+        is $rc, 2, 'a line without --from is a usage error';
+        ($rc, $out, $err) = run('fleet', 'deny', 'nobody');
+        is $rc, 1, 'deny an unknown master'; like $err, qr/no master named nobody/, 'says so';
+        ($rc, $out, $err) = run('fleet', 'deny', 'localhost');
+        is $rc, 0, 'deny by label' or diag $err; like $out, qr/^  denied localhost$/m, 'says so';
+        $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
+        is_deeply $cfg->{fleet}{masters}, [], 'gone from the config';
+        ($rc, $out, $err) = run('fleet', 'allow');
+        like $out, qr/^no master may ask this node yet/, 'the empty list says what to do';
+        ($rc, $out, $err) = run('fleet', 'help');
+        is $rc, 0, 'fleet help'; like $out, qr/^  ask <node> status\|doctor\|features/m, 'lists the verbs';
     }
-    $runner = $saved;
 }
 
 # ---- fleet upgrade: apt on each node, version before and after; stops at a failing node. fleet apply.

@@ -69,6 +69,28 @@ sub parse_line ($line) {
     return { key => $b64, label => (length $label ? $label : 'unnamed') };
 }
 
+# fleet.masters from the config (the `fleet` block), each entry { key: "<public line>", from: [addr, ...] }:
+# (\@trusted, \@bad) -- the good entries as verify() wants them, { key, label, from }, and one line of
+# words for each entry that is not one
+sub parse_masters ($fleet) {
+    my $m = ref $fleet eq 'HASH' ? $fleet->{masters} : undef;
+    my (@good, @bad);
+    my $i = 0;
+    for my $e (ref $m eq 'ARRAY' ? @$m : defined $m ? ($m) : ()) {
+        $i++;
+        if (ref $e ne 'HASH') { push @bad, "entry $i is not a mapping with key and from"; next }
+        my $p = parse_line($e->{key});
+        unless ($p) { push @bad, "entry $i: key is not a 'hearth-key ed25519 <base64> <label>' line"; next }
+        my $from = $e->{from};
+        my @from = ref $from eq 'ARRAY' ? @$from : defined $from && length $from ? ($from) : ();
+        my @badaddr = grep { !/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/ } @from;
+        if (@badaddr) { push @bad, "$p->{label}: from has an address that is not IPv4 (@badaddr)"; next }
+        unless (@from) { push @bad, "$p->{label}: no from address -- it may ask from nowhere"; next }
+        push @good, { %$p, from => \@from };
+    }
+    return (\@good, \@bad);
+}
+
 # ---- signing ------------------------------------------------------------------------------
 
 sub new_nonce () {

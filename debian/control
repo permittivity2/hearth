@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Jeff Gardner <mailmasker-api01@forge.name>
 Build-Depends: debhelper-compat (= 13), perl (>= 5.36), libyaml-libyaml-perl,
  libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl,
- libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>
+ libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>, libcryptx-perl <!nocheck>
 Standards-Version: 4.7.0
 Homepage: https://github.com/permittivity2/hearth
 Vcs-Git: https://github.com/permittivity2/hearth.git
@@ -14,7 +14,7 @@ Rules-Requires-Root: no
 Package: hearthd
 Architecture: all
 Depends: ${misc:Depends}, ${perl:Depends}, perl (>= 5.36), libyaml-libyaml-perl,
- libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl, systemd, apt
+ libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl, libcryptx-perl, systemd, apt
 Suggests: nginx, postgresql, libmojolicious-perl
 Description: self-hosted suite as one config-gated package
  Hearth ships a whole home-server suite (web, mail, DNS, drive, calendar,

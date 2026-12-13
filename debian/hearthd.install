@@ -37,3 +37,4 @@ systemd/hearth-metrics-refresh.timer usr/lib/systemd/system
 systemd/hearth-mail-blocklink.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.timer usr/lib/systemd/system
+systemd/hearth-fleet.service usr/lib/systemd/system

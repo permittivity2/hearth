@@ -27,7 +27,8 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth config
   hearth logs [<feature>] [-f] [--lines N] [--since=<when>]
   hearth doctor
-  hearth fleet status|doctor|upgrade|apply [<node>...] | fleet key
+  hearth fleet status|doctor|upgrade|apply [<node>...]
+  hearth fleet key | allow | deny | nodes | ask | run | job | forget
   hearth export | hearth import
   hearth mcp [--list [--all]]
   hearth version | help
@@ -140,11 +141,36 @@ across the fleet. B<fleet apply> runs C<hearth apply> on every node instead.
 
 =item B<fleet key>
 
-Makes the fleet key, F</etc/hearth/fleet/id_ed25519> (root only), and prints
-its public half to append to C<fleet.user>'s F<~/.ssh/authorized_keys> on
-every node. Root (the monitor's timer, C<sudo hearth fleet>) then reaches the
-nodes with it and hearth's own F</etc/hearth/fleet/known_hosts> (the first
-contact pins a node's host key); anyone else uses their own ssh setup.
+Makes this node's master key, F</etc/hearth/fleet/master.key> (root only, made
+once), and prints its public line -- C<hearth-key ed25519 E<lt>base64E<gt> E<lt>labelE<gt>>
+-- with the C<hearth fleet allow> command to run on every node this one is to
+ask. The ssh key hearth made until now is not made any more.
+
+=item B<fleet allow> "I<line>" B<--from> I<addr>[,I<addr>...]  |  B<fleet allow>  |  B<fleet deny> I<label>|I<key>
+
+Who may ask this node: a master's public line and the address(es) it asks
+from, written to F</etc/hearth/config.d/fleet-masters.yml> (C<fleet.masters>);
+the listener re-reads it at once and the firewall feature opens 8470 to those
+addresses alone. Without arguments, the masters this node answers to and when
+each last asked. B<deny> removes one.
+
+=item B<fleet nodes>
+
+Every node in C<fleet.nodes> over its fleet listener: answering or not, the
+certificate name pinned for it, its hearthd version, the last contact.
+
+=item B<fleet ask> I<node> B<status>|B<doctor>|B<features>
+
+The node's C<hearth --json E<lt>verbE<gt>> through its listener, signed with this
+node's master key, printed as the node printed it; the exit code is the node's.
+
+=item B<fleet run> I<node> B<apply>|B<upgrade> [B<--no-wait>]
+
+Starts C<hearth apply> or the hearthd upgrade on the node as a job (a transient
+systemd unit that outlives the listener) and follows its log to the end; the
+exit code is the job's. B<fleet job> I<node> I<id> shows a job again;
+B<fleet forget> I<node> clears the certificate name pinned for a node that was
+rebuilt.
 
 =item B<export>
 
@@ -518,6 +544,24 @@ disabled while the edge is on.
   hearth edge test                  nginx -t
 
 Full reference: F</usr/share/doc/hearthd/edge.md>.
+
+=head2 fleet
+
+The fleet listener: what a node answers to the fleet's masters, over HTTPS on
+its fleet address, port 8470, with the node certificate the certificates
+feature issues (it adds the node's own name, C<E<lt>hostnameE<gt>.E<lt>base_domainE<gt>>).
+Who may ask is C<fleet.masters> (C<hearth fleet allow>); every request is signed
+with the master's ed25519 key and refused -- with the reason, in the journal
+under B<hearth-fleet> -- when the key is unknown, the signature bad, the time
+more than 60 s off, the nonce seen before or the address not the master's. An
+allow-list of routes and nothing else: C</status>, C</doctor>, C</features>
+(C<hearth --json E<lt>verbE<gt>>), C</jobs/apply> and C</jobs/upgrade> (a transient
+systemd unit each, one at a time; C</jobs/E<lt>idE<gt>> gives state and log). The
+one Hearth daemon that runs as root. C<hearth enable fleet> on every node; the
+verbs are the top-level B<fleet> command's (above). The fleet verbs
+B<status>|B<doctor>|B<upgrade>|B<apply> still use ssh in this version.
+
+Full reference: F</usr/share/doc/hearthd/fleet.md>.
 
 =head2 metrics
 

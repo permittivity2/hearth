@@ -1,0 +1,311 @@
+package Hearth::Fleet::App;
+use Mojo::Base 'Mojolicious', -signatures;
+use JSON::PP ();
+use POSIX ();
+use Time::HiRes ();
+use File::Path qw(make_path);
+use Hearth;
+use Hearth::Config;
+use Hearth::Fleet::Sign ();
+use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
+
+# The fleet listener: what a Hearth node answers to the fleet's masters, over HTTPS on
+# its fleet address (hearth-fleet.service, the one Hearth daemon that runs as root --
+# it runs `hearth status --json` as root and starts systemd jobs). Who may ask is
+# fleet.masters in the config; how a request proves itself is Hearth::Fleet::Sign.
+# An allow-list of routes and nothing else -- no shell, a fixed argv for each:
+#
+#   GET  /healthz          unsigned: { ok, hearthd, node }
+#   GET  /status           signed: `hearth --json status`, the JSON as hearth printed it
+#   GET  /doctor           signed: `hearth --json doctor`
+#   GET  /features         signed: `hearth --json features`
+#                          (hearth's exit code rides in X-Hearth-Exit: 1 is still JSON)
+#   POST /jobs/apply       signed: start `hearth apply` as a transient systemd unit, answer { job } at once
+#   POST /jobs/upgrade     signed: the same for the apt upgrade of hearthd
+#   GET  /jobs/<id>        signed: { job, what, state: running|done|failed, rc, started, finished, log }
+#
+# A job is a unit of its own (systemd-run), not a child of this process: an upgrade of
+# hearthd restarts this listener, and the job must outlive it. One apply or upgrade runs
+# at a time (409 while one does). Job logs live under /var/lib/hearth/fleet/jobs and go
+# after a day. Every signed call and every refusal is one syslog line, identifier
+# hearth-fleet (`journalctl -t hearth-fleet`, `hearth logs fleet`): the master's label,
+# the peer address, the verb, the result, the milliseconds.
+#
+# Every response carries X-Hearth-Node, this node's name <hostname>.<base_domain> -- the
+# name the certificates feature puts into the node certificate for the listener; a
+# caller checks that name against the certificate it was shown and pins it.
+
+use constant IDENT     => 'hearth-fleet';
+use constant JOB_KEEP  => 86400;     # seconds a finished job's log is kept
+use constant LOG_MAX   => 262144;    # bytes of a job's log returned (the tail)
+
+has hearth_bin => sub { $ENV{HEARTH_BIN} // '/usr/bin/hearth' };
+has jobs_dir   => sub { $ENV{HEARTH_FLEET_JOBS} // '/var/lib/hearth/fleet/jobs' };
+has seen_file  => sub { $ENV{HEARTH_FLEET_SEEN} // '/var/lib/hearth/fleet/seen.json' };
+has runner     => sub { \&run_cmd };                       # every external command: hearth, systemd-run, systemctl
+has nonces     => sub { Hearth::Fleet::Sign::Nonces->new };
+has now        => sub { sub { time } };
+has 'audit_to';                                            # a code ref in tests; else syslog (or the HEARTH_FLEET_AUDIT file)
+has upgrade_command => sub { [ '/bin/sh', '-c', 'apt-get -q update >/dev/null && apt-get -q -y install hearthd' ] };
+
+# ---- the config: re-read when it changes on disk (hearth fleet allow writes it; no restart) ------------
+
+sub hearth ($self, @set) {
+    if (@set) { $self->{hearth} = $set[0]; $self->{hearth_pinned} = 1; return $self }
+    return $self->{hearth} if $self->{hearth_pinned};
+    my $stamp = $self->_config_stamp;
+    if (!$self->{hearth} || ($self->{hearth_stamp} // '') ne $stamp) {
+        my $cfg = eval { Hearth::Config->new->load };
+        if ($cfg) { $self->{hearth} = $cfg; $self->{hearth_stamp} = $stamp }
+        else { $self->log->error('config error: ' . errmsg($@)); $self->{hearth} //= { base_domain => 'example.com', features => {} } }
+    }
+    return $self->{hearth};
+}
+sub _config_stamp ($self) {
+    my $c = Hearth::Config->new;
+    my @f = ($c->conf_path, $c->conf_d, glob($c->conf_d . '/*.yml'));
+    return join ',', map { my @s = stat $_; @s ? "$_=$s[9]" : () } @f;
+}
+sub base_domain ($self) { return lc($self->hearth->{base_domain} // 'example.com') }
+
+# this node's name: the first label of the hostname under base_domain
+sub node_name ($self, @set) {
+    if (@set) { $self->{node_name} = $set[0]; return $self }
+    return $self->{node_name} //= Hearth::Util::node_label(eval { slurp(($ENV{HEARTH_PROC} // '/proc') . '/sys/kernel/hostname') } // '') . '.' . $self->base_domain;
+}
+
+# the trusted masters: fleet.masters, each { key: "<public line>", from: [addr, ...] }, parsed to
+# { key => <base64>, label, from => [...] }; entries that are not a line are left out (doctor says so)
+sub masters ($self) { my ($good) = Hearth::Fleet::Sign::parse_masters($self->hearth->{fleet}); return $good }
+
+# ---- startup ------------------------------------------------------------------------------------------
+
+sub startup ($self) {
+    $self->secrets([ random_token(32, 'alnum') ]);       # Mojolicious wants one; no cookie is ever set here
+    $self->mode('production') unless $ENV{MOJO_MODE};
+    $self->hook(before_dispatch => sub ($c) { $c->stash(t0 => [Time::HiRes::gettimeofday()]) });
+    $self->hook(after_dispatch => sub ($c) { $c->res->headers->header('X-Hearth-Node' => $self->node_name); $c->res->headers->cache_control('no-store') });
+    my $r = $self->routes;
+    $r->add_type(job => qr/[0-9]{8}-[0-9]{6}-[0-9a-f]{6}/);
+    $r->get('/healthz')->to('main#healthz');
+    my $signed = $r->under('/')->to('main#signed');
+    $signed->get('/status')->to('main#verb', verb => 'status');
+    $signed->get('/doctor')->to('main#verb', verb => 'doctor');
+    $signed->get('/features')->to('main#verb', verb => 'features');
+    $signed->post('/jobs/apply')->to('main#start_job', what => 'apply');
+    $signed->post('/jobs/upgrade')->to('main#start_job', what => 'upgrade');
+    $signed->get('/jobs/<id:job>')->to('main#job');
+    $signed->any('/*whatever' => { whatever => '' })->to('main#unknown');
+    eval { $self->prune_jobs; 1 } or $self->log->warn('cannot prune old jobs: ' . errmsg($@));
+}
+
+# ---- the audit line -----------------------------------------------------------------------------------
+
+sub audit ($self, $line) {
+    if (my $cb = $self->audit_to) { $cb->($line); return 1 }
+    if (defined $ENV{HEARTH_FLEET_AUDIT}) {
+        open my $fh, '>>', $ENV{HEARTH_FLEET_AUDIT} or return 0;
+        print {$fh} "$line\n";
+        close $fh;
+        return 1;
+    }
+    require Sys::Syslog;
+    unless ($self->{syslog}++) { Sys::Syslog::openlog(IDENT, 'ndelay,pid', 'daemon') }
+    Sys::Syslog::syslog('info', '%s', $line);
+    return 1;
+}
+
+# a master was heard from: remembered (at most once a minute per key) for `hearth fleet allow` and the doctor
+sub note_seen ($self, $entry, $peer) {
+    my $f = $self->seen_file;
+    my $seen = -f $f ? (eval { JSON::PP->new->decode(slurp($f)) } // {}) : {};
+    $seen = {} unless ref $seen eq 'HASH';
+    my $now = $self->now->();
+    my $s = $seen->{ $entry->{key} };
+    return if ref $s eq 'HASH' && ($s->{at} // 0) > $now - 60 && ($s->{from} // '') eq $peer;
+    $seen->{ $entry->{key} } = { label => $entry->{label}, from => $peer, at => $now };
+    my $dir = $f =~ s{/[^/]+$}{}r;
+    make_path($dir) unless -d $dir;
+    spew_atomic($f, JSON::PP->new->canonical->encode($seen), 0600);
+}
+
+# ---- running hearth -------------------------------------------------------------------------------------
+
+# `hearth --json <verb>`: ($rc, $json_text) or ($rc, undef, $error)
+sub run_hearth ($self, $verb) {
+    my ($rc, $out, $err) = $self->runner->($self->hearth_bin, '--json', $verb);
+    return ($rc, undef, "hearth $verb exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0 || $rc == 1;   # 1: something is wrong on the box, still JSON
+    return ($rc, undef, "no JSON from hearth $verb: " . errmsg($err || $out || 'no output')) unless ($out // '') =~ /^\s*[\{\[]/ && eval { JSON::PP->new->decode($out); 1 };
+    return ($rc, $out);
+}
+
+# ---- jobs ----------------------------------------------------------------------------------------------
+
+sub job_meta_file ($self, $id) { return $self->jobs_dir . "/$id.json" }
+sub job_log_file  ($self, $id) { return $self->jobs_dir . "/$id.log" }
+sub job_unit      ($self, $id) { return "hearth-job-$id.service" }
+sub read_meta ($self, $id) {
+    my $f = $self->job_meta_file($id);
+    return undef unless -f $f;
+    my $m = eval { JSON::PP->new->decode(slurp($f)) };
+    return ref $m eq 'HASH' ? $m : undef;
+}
+sub write_meta ($self, $m) { spew_atomic($self->job_meta_file($m->{job}), JSON::PP->new->canonical->pretty->encode($m), 0600) }
+
+# the job running now (apply or upgrade), or undef
+sub running_job ($self) {
+    for my $f (sort glob($self->jobs_dir . '/*.json')) {
+        my ($id) = $f =~ m{/([^/]+)\.json$};
+        my $st = $self->job_state($id) or next;
+        return $st if $st->{state} eq 'running';
+    }
+    return undef;
+}
+
+# start `hearth apply` or the upgrade as a transient unit; returns the job's record
+sub start_job ($self, $what) {
+    my $dir = $self->jobs_dir;
+    make_path($dir, { mode => 0700 }) unless -d $dir;
+    my $now = $self->now->();
+    my $id = POSIX::strftime('%Y%m%d-%H%M%S', gmtime $now) . '-' . random_token(6, 'hex');
+    my $log = $self->job_log_file($id);
+    spew_atomic($log, '', 0600);
+    my @cmd = $what eq 'apply' ? ($self->hearth_bin, 'apply') : @{ $self->upgrade_command };
+    my ($rc, $out, $err) = $self->runner->('systemd-run', '--quiet', '--unit', $self->job_unit($id) =~ s/\.service$//r, '--description', "Hearth fleet job: $what",
+        '--no-block', '--service-type', 'exec', '-p', 'RemainAfterExit=yes', '-p', "StandardOutput=append:$log", '-p', 'StandardError=inherit',
+        ($what eq 'upgrade' ? ('-p', 'Environment=DEBIAN_FRONTEND=noninteractive') : ()), '--', @cmd);
+    die 'systemd-run failed: ' . errmsg($err || $out || "exit $rc") . "\n" if $rc != 0;
+    my $m = { job => $id, what => $what, started => $now, unit => $self->job_unit($id), state => 'running' };
+    $self->write_meta($m);
+    return $m;
+}
+
+# where a job is: its record with state running|done|failed, rc once it ended, and the log's tail.
+# The unit is asked while the job runs; once it has ended the result is kept in the record and the
+# unit is let go (stopped or reset-failed), so a reboot later does not lose the outcome.
+sub job_state ($self, $id) {
+    my $m = $self->read_meta($id) or return undef;
+    unless ($m->{finished}) {
+        my $u = $m->{unit} // $self->job_unit($id);
+        my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '-p', 'LoadState,ActiveState,SubState,Result,ExecMainStatus', '--', $u);
+        my %p = map { /^([^=]+)=(.*)$/ ? ($1, $2) : () } split /\n/, $out // '';
+        my ($load, $active, $sub) = map { $p{$_} // '' } qw(LoadState ActiveState SubState);
+        my $now = $self->now->();
+        if ($load eq 'not-found' || $load eq '') {
+            # the unit is gone before we saw it end: the node rebooted, or someone cleaned it up
+            @$m{qw(state rc finished note)} = ('failed', undef, $now, 'the job\'s unit is gone before its end was seen (rebooted?)');
+        }
+        elsif ($active eq 'active' && $sub eq 'exited') {
+            @$m{qw(state rc finished)} = ('done', 0, $now);
+            $self->runner->('systemctl', '--no-ask-password', 'stop', '--', $u);
+        }
+        elsif ($active eq 'failed' || $active eq 'inactive') {
+            my $code = ($p{ExecMainStatus} // '') =~ /^\d+$/ ? $p{ExecMainStatus} + 0 : undef;
+            @$m{qw(state rc finished)} = ('failed', $code, $now);
+            $m->{note} = "systemd result: $p{Result}" if ($p{Result} // 'success') ne 'success' && ($p{Result} // '') ne 'exit-code';
+            $self->runner->('systemctl', '--no-ask-password', 'reset-failed', '--', $u) if $active eq 'failed';
+        }
+        else { $m->{state} = 'running' }   # activating, active/running, deactivating
+        $self->write_meta($m) if $m->{finished};
+    }
+    my $log = -f $self->job_log_file($id) ? slurp($self->job_log_file($id)) : '';
+    $log = substr($log, -LOG_MAX) if length $log > LOG_MAX;
+    return { %$m, log => $log };
+}
+
+# finished jobs older than a day go, log and record
+sub prune_jobs ($self) {
+    my $now = $self->now->();
+    my $n = 0;
+    for my $f (glob($self->jobs_dir . '/*.json')) {
+        my ($id) = $f =~ m{/([^/]+)\.json$};
+        my $m = $self->read_meta($id);
+        my $ended = $m ? $m->{finished} : (stat $f)[9];
+        next unless defined $ended && $now - $ended > JOB_KEEP;
+        unlink $f, $self->job_log_file($id);
+        $n++;
+    }
+    return $n;
+}
+
+# ---- the controller --------------------------------------------------------------------------------
+
+package Hearth::Fleet::App::Controller::Main;
+use Mojo::Base 'Mojolicious::Controller', -signatures;
+use Time::HiRes ();
+use Hearth;
+use Hearth::Fleet::Sign ();
+use Hearth::Util qw(errmsg);
+
+sub _ms ($c) { my $t0 = $c->stash('t0'); return $t0 ? int(Time::HiRes::tv_interval($t0) * 1000) : 0 }
+sub _peer ($c) { return $c->tx->remote_address // '?' }
+sub _what ($c) { return $c->req->method . ' ' . $c->req->url->path->to_string }
+
+sub healthz ($c) {
+    return $c->render(json => { ok => \1, hearthd => $Hearth::VERSION, node => $c->app->node_name });
+}
+
+# under('/'): the signature, or a 401 with the reason (and a log line either way)
+sub signed ($c) {
+    my $app = $c->app;
+    my $req = $c->req;
+    my %h = map { $_ => $req->headers->header($_) } grep { defined $req->headers->header($_) } qw(X-Hearth-Key X-Hearth-Time X-Hearth-Nonce X-Hearth-Signature);
+    my ($ok, $why) = Hearth::Fleet::Sign::verify($app->masters, \%h, $req->method, $req->url->path->to_string, $req->body, $c->_peer, $app->now->(), $app->nonces);
+    unless ($ok) {
+        $app->audit(sprintf 'from=%s %s refused "%s" %dms', $c->_peer, $c->_what, $why, $c->_ms);
+        $c->render(json => { error => "refused: $why" }, status => 401);
+        return undef;
+    }
+    $c->stash(master => $why);
+    eval { $app->note_seen($why, $c->_peer); 1 } or $app->log->warn('cannot record the master: ' . errmsg($@));
+    return 1;
+}
+
+sub _done ($c, $result, %more) {
+    $c->app->audit(sprintf 'key=%s from=%s %s %s %dms%s', $c->stash('master')->{label}, $c->_peer, $c->_what, $result, $c->_ms, join('', map { " $_=$more{$_}" } sort keys %more));
+}
+
+sub verb ($c) {
+    my ($rc, $json, $err) = $c->app->run_hearth($c->stash('verb'));
+    if (defined $err) {
+        $c->_done('error', status => 500);
+        return $c->render(json => { error => $err }, status => 500);
+    }
+    $c->res->headers->header('X-Hearth-Exit' => $rc);
+    $c->_done("ok exit=$rc");
+    return $c->render(data => $json, format => 'json');
+}
+
+sub start_job ($c) {
+    my $app = $c->app;
+    if (my $running = $app->running_job) {
+        $c->_done('busy', job => $running->{job});
+        return $c->render(json => { error => "a $running->{what} job is already running: $running->{job}", job => $running->{job} }, status => 409);
+    }
+    my $m = eval { $app->start_job($c->stash('what')) };
+    unless ($m) {
+        my $e = errmsg($@);
+        $c->_done('error', status => 500);
+        return $c->render(json => { error => "cannot start the job: $e" }, status => 500);
+    }
+    eval { $app->prune_jobs; 1 };
+    $c->_done('ok', job => $m->{job});
+    return $c->render(json => { job => $m->{job}, what => $m->{what}, unit => $m->{unit}, state => 'running' }, status => 202);
+}
+
+sub job ($c) {
+    my $st = $c->app->job_state($c->stash('id'));
+    unless ($st) {
+        $c->_done('no such job');
+        return $c->render(json => { error => 'no such job' }, status => 404);
+    }
+    $c->_done("ok state=$st->{state}");
+    return $c->render(json => { map { $_ => $st->{$_} } grep { defined $st->{$_} } qw(job what unit state rc started finished note log) });
+}
+
+sub unknown ($c) {
+    $c->_done('no such path');
+    return $c->render(json => { error => 'no such path' }, status => 404);
+}
+
+1;

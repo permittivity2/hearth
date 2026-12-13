@@ -1,0 +1,12 @@
+name: fleet
+summary: The fleet listener -- answers the fleet's masters over HTTPS on this node's fleet address (status, doctor, features; apply and upgrade as jobs), signed requests only, no ssh
+module: Hearth::Fleet::Listener
+requires: [certificates]
+packages: [libmojolicious-perl]
+units: [hearth-fleet.service]
+ports: [8470]
+footprint:
+  ram_mb: 40
+  disk_mb: 10
+# Who may ask is fleet.masters in the config (hearth fleet allow); the firewall feature opens 8470 to
+# those addresses alone. The verbs are the top-level fleet command's: hearth fleet key|allow|deny|nodes|ask|run.

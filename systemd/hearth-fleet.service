@@ -1,0 +1,29 @@
+[Unit]
+Description=Hearth fleet listener (answers the fleet's masters over HTTPS)
+Documentation=man:hearth(8)
+After=network-online.target
+Wants=network-online.target
+
+# No [Install] section: hearth ties this unit to hearth.target when the fleet
+# feature is enabled (hearth enable fleet) and masks it when it is not.
+#
+# The one Hearth daemon that runs as root: it runs `hearth status --json` as root and
+# starts systemd jobs (hearth apply, the upgrade) as transient units of their own, which
+# is why no User= is set. Hardened as far as that still works: /usr, /boot and /etc
+# read-only (hearth status and doctor only read; a job runs in its own unit), no home,
+# a private /tmp and /dev. No MOJO_REVERSE_PROXY: the peer address is the TCP peer's.
+[Service]
+Type=simple
+ExecStart=/usr/bin/hearth-fleet daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production
+SyslogIdentifier=hearth-fleet
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

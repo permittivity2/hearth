@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node own_domain);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node own_domain node_label);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -179,6 +179,13 @@ sub valid_hostname ($h) {
         && $h =~ /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/ ? 1 : 0;
 }
 sub valid_domain ($d) { return valid_hostname($d) }
+
+# A node's own label under base_domain: the first label of its hostname, lower-cased -- the fleet
+# listener's certificate name is <label>.<base_domain>. A hostname that is not a DNS label gives 'node'.
+sub node_label ($hostname) {
+    my ($l) = lc($hostname // '') =~ /^\s*([a-z0-9-]+)/;
+    return defined $l && $l =~ /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/ ? $l : 'node';
+}
 
 sub valid_ipv4 ($ip) {
     return 0 unless defined $ip && $ip =~ /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
