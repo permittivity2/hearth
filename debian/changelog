@@ -1,3 +1,30 @@
+hearthd (0.52.0) unstable; urgency=medium
+
+  Labels in webmail; several files at once in drive.
+
+  [webmail]
+  * The suite's contact labels are Roundcube groups on the "Contacts"
+    source: filter the list by a label, add a contact to one or take it
+    out, rename or delete a label (the cards are rewritten, never
+    removed), and mail a label as a group. Starred is not a group. A
+    label made in Roundcube with nobody in it yet is kept until a
+    contact gets it, and forgotten after a day unused.
+
+  [drive]
+  * Tick several rows (a select-all in the head), then Move, Share with
+    a person, Download or Trash them at once from a bar above the table.
+    Download of several is a zip streamed by the box, folders included
+    (features.drive.max_zip_mb caps it, 2048 by default). Move is new on
+    the row menu as well. Everything works without scripts too.
+
+  [identity]
+  * hearth account deprovision --purge runs the features' clean-up
+    before the account row goes; drive names an account's folder by the
+    id and looked the id up by email, so the folder outlived the
+    account.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 20:13:27 -0600
+
 hearthd (0.51.0) unstable; urgency=medium
 
   Roundcube edits the suite's contacts; one occurrence of a series on the
