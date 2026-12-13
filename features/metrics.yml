@@ -8,7 +8,7 @@ footprint:
   ram_mb: 30
   disk_mb: 40
 certified:
-  prometheus-node-exporter: ['1.8', '1.9', '1.10']
+  prometheus-node-exporter: ['1.7', '1.8', '1.9', '1.10']   # 1.7 is Ubuntu 24.04's
 # The server role (features.metrics.server: true) adds prometheus, prometheus-alertmanager,
 # prometheus-blackbox-exporter and grafana with their units: the module installs and lists them on
 # that node only, since a manifest cannot say "these too, but only there". That role needs about
