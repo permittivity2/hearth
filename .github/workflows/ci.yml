@@ -366,6 +366,23 @@ jobs:
           grep -F "deleted successfully" /tmp/rc-del.txt >/dev/null || { head -c 2000 /tmp/rc-del.txt; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/trash | grep "Carla Dawes-Ortiz" >/dev/null     # delete = the contacts app's trash
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/ | grep -c 'class="n"' | grep -x 3 >/dev/null
+          # groups in Roundcube are the contacts app's labels: Friends (Aaron's) is one, Starred is not; a group made in Roundcube waits for its first member, then is a label on CardDAV and on the contacts page; rename and remove rewrite the cards; delete takes the label off and keeps the contacts
+          WM="https://webmail.example.com/?_remote=1&_token=$RCTOKEN"; RCC="curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1"; gid() { printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '='; }
+          $RCC "$WM&_task=mail&_action=autocomplete&_search=fri" | grep -F "Friends (1)" >/dev/null || { sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
+          $RCC "$WM&_task=mail&_action=autocomplete&_search=star" | grep -c Starred | grep -x 0 >/dev/null
+          $RCC --data "_token=$RCTOKEN&_source=hearth_contacts&_name=Clients" "$WM&_task=addressbook&_action=group-create" > /tmp/rc-gc.txt
+          grep -F "Group created successfully" /tmp/rc-gc.txt >/dev/null && grep -F "$(gid Clients)" /tmp/rc-gc.txt >/dev/null || { head -c 1500 /tmp/rc-gc.txt; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
+          CID2=$(perl -ne 'if (/add_contact_row\(\\"([A-Za-z0-9_-]+)\\",\{\\"name\\":\\"Imported Two\\"/) { print $1; exit }' /tmp/rc-list2.txt); test -n "$CID2"
+          $RCC --data "_token=$RCTOKEN&_source=hearth_contacts&_gid=$(gid Clients)&_cid=$CID2" "$WM&_task=addressbook&_action=group-addmembers" | grep -F "Successfully added the contacts to this group" >/dev/null || { sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
+          $RCC "$WM&_task=addressbook&_action=list&_source=hearth_contacts&_gid=$(gid Clients)" > /tmp/rc-grp.txt; grep -F "Imported Two" /tmp/rc-grp.txt >/dev/null; grep -c "Aaron Becker" /tmp/rc-grp.txt | grep -x 0 >/dev/null     # the group filter
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/?label=Clients" | grep "Imported Two" >/dev/null     # the same label on the contacts page
+          $RCC --data "_token=$RCTOKEN&_source=hearth_contacts&_gid=$(gid Clients)&_name=Customers" "$WM&_task=addressbook&_action=group-rename" | grep -F "$(gid Customers)" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" "http://127.0.0.1/?label=Customers" | grep "Imported Two" >/dev/null     # renamed on the card
+          $RCC --data "_token=$RCTOKEN&_source=hearth_contacts&_gid=$(gid Customers)&_cid=$CID2" "$WM&_task=addressbook&_action=group-delmembers" | grep -F "Successfully removed contacts from this group" >/dev/null
+          $RCC --data "_token=$RCTOKEN&_source=hearth_contacts&_gid=$(gid Friends)" "$WM&_task=addressbook&_action=group-delete" | grep -F "Group deleted successfully" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -X REPORT -H "Depth: 1" -H "Content-Type: application/xml" -H "Host: calendar.example.com" --data '<CR:addressbook-query xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><CR:address-data/></D:prop><CR:filter test="allof"/></CR:addressbook-query>' http://127.0.0.1/ann@example.test/contacts/ > /tmp/cards2.xml
+          grep -c "BEGIN:VCARD" /tmp/cards2.xml | grep -x 3 >/dev/null; grep -cE "Friends|Customers" /tmp/cards2.xml | grep -x 0 >/dev/null; grep "CATEGORIES:Starred" /tmp/cards2.xml >/dev/null     # the labels gone, the three cards and the star kept
+          curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/labels | grep -c 'href="/?label=' | grep -x 0 >/dev/null
           sudo hearth doctor
           # importers: a directory tree into the drive folder (seen through the page and WebDAV, the daemon's owner and modes), notes from JSON lines, a two-event .ics as a calendar over CalDAV
           mkdir -p /tmp/old-drive/Letters; echo "from the old system" > /tmp/old-drive/Letters/hello.txt; ln -s /etc/hostname /tmp/old-drive/leak

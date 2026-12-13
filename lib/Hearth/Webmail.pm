@@ -318,7 +318,8 @@ sub sso_plugin_php { return <<'EOT' }
 //  - the suite's address book (hearth_contacts.php) as an address-book source, when hearth_carddav_url
 //    says where Radicale is: listed next to Roundcube's own, searched, and drawn on by the compose
 //    window's autocomplete (autocomplete_addressbooks in config.inc.php); its contact form makes, changes
-//    and deletes cards in it, the contacts app's way (hearth_contacts.php says how).
+//    and deletes cards in it, and its groups on it are the contacts app's labels, the contacts app's way
+//    (hearth_contacts.php says how).
 class hearth_sso extends rcube_plugin
 {
     public $task = '';   // app-wide: on every task, not only mail
@@ -407,7 +408,7 @@ class hearth_sso extends rcube_plugin
             'id'       => hearth_contacts::ID,
             'name'     => $this->contacts_name(),
             'readonly' => false,
-            'groups'   => false,
+            'groups'   => true,    // the contacts app's labels
         ];
         return $args;
     }
@@ -552,6 +553,18 @@ sub sso_plugin_contacts_php { return <<'EOT' }
 //    X-HEARTH-TRASHED with when, then takes it out of its own book with If-Match -- so it leaves the
 //    phone, and the contacts page's Trash can bring it back. No undo here (the trash is the undo).
 //
+// Groups are the contacts app's labels (docs/contacts.md): a label is the CATEGORIES of the cards that
+// carry it, with no table of labels anywhere, so a group here exists while a card carries its name.
+// "Starred" is the app's favorites, not a label: never a group here, kept by every rewrite. A group's ID
+// is its name, URL-safe base64 like a record's. Adding to, removing from, renaming and deleting a group
+// rewrite the CATEGORIES line of each card concerned (and nothing else on it; REV bumped) with If-Match
+// on the version just fetched: changed on a phone in that moment, the card is skipped and the error
+// says so. Deleting a group takes the label off its cards; the cards stay. A group with no members
+// cannot be stored (there is no card to write it on), so a group made in Roundcube -- "create group",
+// then drag contacts into it -- waits in the per-user cache as pending until the first card gets it,
+// when it is a label like any other; a pending group is forgotten with the cache (a day without the
+// address book being used) or when deleted here.
+//
 // Caching: the cards, without photos and vCard text, are kept in Roundcube's per-user cache (the
 // roundcube database's cache table) together with the books' ctags. For a minute after a fetch nothing
 // is asked of Radicale; after that one PROPFIND tells whether anything changed, and only a changed
@@ -569,6 +582,9 @@ class hearth_contacts extends rcube_addressbook
     const TIMEOUT = 5;                // seconds per request to Radicale; the loopback answers in milliseconds
     const BOOK_NAME = 'Contacts';     // the first address book, when the account has none yet (the contacts app's name for it)
     const TRASH_NAME = 'Trash';       // the contacts app's trash: an address book of its own (Hearth::Contacts::Book::trash_name)
+    const STARRED = 'Starred';        // the contacts app's favorites label (Hearth::Contacts::VCard::starred): not a group
+    const LABEL_MAX = 100;            // characters in a label name, the contacts app's limit
+    const CACHE_VERSION = 2;          // the cached records' shape; a cache written by an older hearth_contacts.php is fetched again
 
     const PROPFIND_BOOKS = '<D:propfind xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/"><D:prop><D:resourcetype/><D:displayname/><CS:getctag/><D:sync-token/></D:prop></D:propfind>';
     // every card: a filter that matches everything (test="allof" with no prop-filter is vacuously true), as the contacts app asks
@@ -585,7 +601,7 @@ class hearth_contacts extends rcube_addressbook
 
     public $primary_key = 'ID';
     public $readonly    = false;
-    public $groups      = false;
+    public $groups      = true;       // the contacts app's labels (below, "groups")
     public $undelete    = false;
     public $ready       = false;
     public $coltypes    = ['name', 'firstname', 'surname', 'middlename', 'prefix', 'suffix', 'nickname',
@@ -605,6 +621,7 @@ class hearth_contacts extends rcube_addressbook
     private $by_id;             // ID => index into $records
     private $checked = false;   // Radicale was asked for the ctags during this request
     private $all_books;         // every address book of the account as last asked of Radicale, the trash included
+    private $pending;           // groups made here that no card carries yet (the cache's); null until read
     private $filter;            // the search set (search())
     private $matched;           // the records the filter lets through, in order; null until wanted
     private $result;
@@ -723,6 +740,490 @@ class hearth_contacts extends rcube_addressbook
         $this->result->add($rec);
 
         return $assoc ? $rec : $this->result;
+    }
+
+    // ---- groups: the contacts app's labels ------------------------------------------------------------
+
+    // Roundcube narrows the listing, the search and the count to one group (0/null: none)
+    public function set_group($group_id)
+    {
+        $this->group_id = $group_id ? (string) $group_id : null;
+        $this->matched  = null;
+    }
+
+    // every label in use and every pending group, sorted; $search narrows by name the way rcube_contacts
+    // does (SEARCH_STRICT the whole name, SEARCH_PREFIX its start, else anywhere in it)
+    public function list_groups($search = null, $mode = 0)
+    {
+        $out = [];
+        foreach ($this->group_names() as $name) {
+            if ($search !== null && $search !== '' && !self::name_matches($name, (string) $search, (int) $mode)) {
+                continue;
+            }
+            $out[] = ['ID' => self::id_of($name), 'name' => $name];
+        }
+
+        return $out;
+    }
+
+    // the group as listed (its spelling on the cards), or null for one no card carries and nobody made
+    public function get_group($group_id)
+    {
+        $name = self::name_of($group_id);
+        if ($name === null) {
+            return null;
+        }
+        foreach ($this->group_names() as $known) {
+            if (mb_strtolower($known) === mb_strtolower($name)) {
+                return ['ID' => (string) $group_id, 'name' => $known];
+            }
+        }
+
+        return null;
+    }
+
+    // the "Groups" tab of a contact: its labels, by group ID
+    public function get_record_groups($id)
+    {
+        $out = [];
+        if ($rec = $this->find_or_fetch($id)) {
+            foreach (self::labels_of($rec) as $label) {
+                $out[self::id_of($label)] = $label;
+            }
+        }
+
+        return $out;
+    }
+
+    // a new group: a label of that name already in use is the group asked for; otherwise it waits as pending
+    // until a card gets it (there is no card to write an empty label on). False with the error set when the
+    // name is not a label name.
+    public function create_group($name)
+    {
+        $name = $this->clean_label($name);
+        if ($name === null) {
+            return false;
+        }
+        if (($have = $this->group_named($name)) !== null) {
+            return ['id' => self::id_of($have), 'name' => $have];
+        }
+        $this->set_pending(array_merge($this->pending(), [$name]));
+
+        return ['id' => self::id_of($name), 'name' => $name];
+    }
+
+    // the label renamed on every card carrying it (merged into the new name's cards when that is a label
+    // too), as the contacts app's labels page does; a pending group is just renamed. The new name, with the
+    // new ID in $newid; false when a card could not be rewritten (the rest were).
+    public function rename_group($group_id, $newname, &$newid)
+    {
+        $old = self::name_of($group_id);
+        $new = $this->clean_label($newname);
+        if ($old === null || $new === null) {
+            return false;
+        }
+        if ($old === $new) {
+            return $new;
+        }
+
+        $failed = 0;
+        foreach ($this->carrying($old) as $rec) {
+            $done = $this->relabel($rec, function ($labels) use ($old, $new) {
+                $out = [];
+                foreach ($labels as $l) {
+                    $out[] = mb_strtolower($l) === mb_strtolower($old) ? $new : $l;
+                }
+                return $out;
+            });
+            if ($done === false) {
+                $failed++;
+            }
+        }
+        $this->set_pending(array_map(function ($l) use ($old, $new) {
+            return mb_strtolower($l) === mb_strtolower($old) ? $new : $l;
+        }, $this->pending()));
+
+        if ($failed) {
+            return false;
+        }
+        $newid = self::id_of($new);
+
+        return $new;
+    }
+
+    // the label taken off every card carrying it -- the cards stay -- and off the pending groups; false when
+    // a card could not be rewritten
+    public function delete_group($group_id)
+    {
+        $name = self::name_of($group_id);
+        if ($name === null) {
+            return false;
+        }
+
+        $failed = 0;
+        foreach ($this->carrying($name) as $rec) {
+            if ($this->relabel($rec, function ($labels) use ($name) { return self::without($labels, $name); }) === false) {
+                $failed++;
+            }
+        }
+        $this->set_pending(self::without($this->pending(), $name));
+
+        return $failed === 0;
+    }
+
+    // the label written onto each card that does not carry it yet (how many were); a card gone or changed
+    // in that moment is skipped with the error set, as Roundcube expects
+    public function add_to_group($group_id, $ids)
+    {
+        $name = self::name_of($group_id);
+        if ($name === null) {
+            $this->set_error(self::ERROR_SAVING, 'No such group.');
+            return 0;
+        }
+
+        $added = 0;
+        foreach (self::ids($ids) as $id) {
+            $rec = $this->find_or_fetch($id);
+            if (!$rec) {
+                $this->set_error(self::ERROR_SAVING, 'This contact is no longer in the address book.');
+                continue;
+            }
+            if (self::carries($rec, $name)) {
+                continue;
+            }
+            if ($this->relabel($rec, function ($labels) use ($name) { return array_merge($labels, [$name]); })) {
+                $added++;
+            }
+        }
+
+        return $added;
+    }
+
+    // the label taken off each card carrying it (how many were)
+    public function remove_from_group($group_id, $ids)
+    {
+        $name = self::name_of($group_id);
+        if ($name === null) {
+            $this->set_error(self::ERROR_SAVING, 'No such group.');
+            return 0;
+        }
+
+        $removed = 0;
+        foreach (self::ids($ids) as $id) {
+            $rec = $this->find_or_fetch($id);
+            if (!$rec || !self::carries($rec, $name)) {
+                continue;
+            }
+            if ($this->relabel($rec, function ($labels) use ($name) { return self::without($labels, $name); })) {
+                $removed++;
+            }
+        }
+
+        return $removed;
+    }
+
+    // one card's labels changed and nothing else on it: the card as stored now is fetched, its CATEGORIES
+    // line replaced by what $change makes of the categories (Starred is among them and comes back out), REV
+    // bumped in place, PUT with If-Match on the ETag just fetched; the cache follows. True when written, null
+    // when there was nothing to change, false with the error set when the card is gone or changed in that moment.
+    private function relabel($rec, $change)
+    {
+        list($status, $body, $headers) = $this->request('GET', $rec['href']);
+        if ($status == 404) {
+            $this->remember($rec, true);
+            $this->set_error(self::ERROR_SAVING, 'This contact was deleted somewhere else; its labels were not changed.');
+            return false;
+        }
+        if ($status != 200 || empty($headers['etag'])) {
+            $this->fail("GET of $rec[href] answered $status", 'The address book server did not hand the contact over (answered ' . $status . ').');
+            return false;
+        }
+        $etag = $headers['etag'];
+
+        list($version, $lines) = self::card_lines($body);
+        $before = self::categories_of($lines);
+        $after  = self::distinct($change($before));
+        if ($after === $before) {
+            $this->learn($rec, $etag, $body);
+            return null;
+        }
+
+        if ($after) {
+            self::put_line($lines, 'CATEGORIES', self::categories_line($after));
+        }
+        else {
+            $lines = array_values(array_filter($lines, function ($l) { return self::prop_name($l) !== 'CATEGORIES'; }));
+        }
+        self::put_line($lines, 'REV', 'REV:' . (strpos($version, '4') === 0 ? gmdate('Ymd\THis\Z') : gmdate('Y-m-d\TH:i:s\Z')));
+        $vcf = self::card_text($version, $lines);
+
+        list($status, , $headers) = $this->request('PUT', $rec['href'], $vcf, null, ['If-Match: ' . $etag], 'text/vcard; charset=utf-8');
+        if ($status == 412) {
+            $this->forget_book($rec['book']);
+            $this->set_error(self::ERROR_SAVING, 'This contact was changed somewhere else in that moment; its labels were left as they are. Try again.');
+            return false;
+        }
+        if (!in_array($status, [200, 201, 204])) {
+            $this->fail("PUT of $rec[href] answered $status", 'The address book server refused the change (answered ' . $status . ').');
+            return false;
+        }
+        $this->learn($rec, $this->etag_after($rec['href'], $headers), $vcf);
+
+        return true;
+    }
+
+    // every label in use -- the distinct CATEGORIES across the live cards, Starred left out, one spelling per
+    // name (the first met) -- and the pending groups, in the contacts app's order
+    private function group_names()
+    {
+        $names = [];
+        foreach ($this->load() as $rec) {
+            foreach (self::labels_of($rec) as $label) {
+                $names[mb_strtolower($label)] = $names[mb_strtolower($label)] ?? $label;
+            }
+        }
+        foreach ($this->pending() as $label) {
+            $names[mb_strtolower($label)] = $names[mb_strtolower($label)] ?? $label;
+        }
+        uasort($names, function ($a, $b) { return strcmp(mb_strtolower($a), mb_strtolower($b)); });
+
+        return array_values($names);
+    }
+
+    // the spelling on the cards of a label named so (any case), or null
+    private function group_named($name)
+    {
+        foreach ($this->group_names() as $known) {
+            if (mb_strtolower($known) === mb_strtolower($name)) {
+                return $known;
+            }
+        }
+
+        return null;
+    }
+
+    // the cards carrying a label, asked of Radicale now (a bulk rewrite should not miss a card labelled on a
+    // phone a moment ago)
+    private function carrying($name)
+    {
+        $out = [];
+        foreach ($this->load(true) as $rec) {
+            if (self::carries($rec, $name)) {
+                $out[] = $rec;
+            }
+        }
+
+        return $out;
+    }
+
+    private function find_or_fetch($id)
+    {
+        $rec = $this->find($id);
+        if (!$rec && !$this->checked) {   // a card newer than the cache: ask Radicale once
+            $this->load(true);
+            $rec = $this->find($id);
+        }
+
+        return $rec;
+    }
+
+    // the groups made here that no card carries yet: the cache's list (none without a cache)
+    private function pending()
+    {
+        if ($this->pending === null) {
+            $cached = $this->cache_get();
+            $this->pending = $cached ? self::distinct(array_filter((array) ($cached['pending'] ?? []), 'is_string')) : [];
+        }
+
+        return $this->pending;
+    }
+
+    // the pending groups set: one a card carries by now is a label and leaves the list; the cache keeps the rest
+    private function set_pending($names)
+    {
+        $this->pending = self::still_pending($names, $this->load());
+        if ($cached = $this->cache_get()) {
+            $cached['pending'] = $this->pending;
+            $this->cache_set($cached);
+        }
+    }
+
+    private static function still_pending($names, $records)
+    {
+        $carried = [];
+        foreach ($records as $rec) {
+            foreach ((array) ($rec['categories'] ?? []) as $l) {
+                $carried[mb_strtolower($l)] = true;
+            }
+        }
+        $out = [];
+        foreach (self::distinct(array_filter((array) $names, 'is_string')) as $name) {
+            if (!isset($carried[mb_strtolower($name)])) {
+                $out[] = $name;
+            }
+        }
+
+        return $out;
+    }
+
+    // a label name as the contacts app takes one: whitespace run together, commas (the CATEGORIES separator)
+    // made spaces, 1 to 100 characters, never Starred; null with the error set when it is not one
+    private function clean_label($name)
+    {
+        $name = self::label($name);
+        if ($name === null) {
+            $this->set_error(self::ERROR_VALIDATE, 'A label name of 1 to ' . self::LABEL_MAX . ' characters is needed.');
+        }
+        else if (mb_strtolower($name) === mb_strtolower(self::STARRED)) {
+            $this->set_error(self::ERROR_VALIDATE, 'The label Starred is the favorites of the contacts page.');
+            $name = null;
+        }
+
+        return $name;
+    }
+
+    private static function label($name)
+    {
+        $name = (string) $name;
+        if (!preg_match('//u', $name)) {
+            return null;
+        }
+        $name = trim((string) preg_replace('/\s+/u', ' ', str_replace(',', ' ', $name)));
+
+        return $name === '' || mb_strlen($name) > self::LABEL_MAX ? null : $name;
+    }
+
+    // a group's name from its ID -- id_of() undone; null for an ID that is not a label's (Starred's among them)
+    private static function name_of($group_id)
+    {
+        $s = strtr((string) $group_id, '-_', '+/');
+        if ($s === '' || !preg_match('#^[A-Za-z0-9+/]+$#', $s)) {
+            return null;
+        }
+        $name = base64_decode($s . str_repeat('=', (4 - strlen($s) % 4) % 4), true);
+        if ($name === false || self::label($name) !== $name || mb_strtolower($name) === mb_strtolower(self::STARRED)) {
+            return null;
+        }
+
+        return $name;
+    }
+
+    private static function name_matches($name, $search, $mode)
+    {
+        $name   = mb_strtolower($name);
+        $search = mb_strtolower($search);
+        if ($mode & self::SEARCH_STRICT) {
+            return $name === $search;
+        }
+        if ($mode & self::SEARCH_PREFIX) {
+            return strpos($name, $search) === 0;
+        }
+
+        return strpos($name, $search) !== false;
+    }
+
+    // a record's labels: its categories but Starred
+    private static function labels_of($rec)
+    {
+        return self::without((array) ($rec['categories'] ?? []), self::STARRED);
+    }
+
+    private static function carries($rec, $name)
+    {
+        foreach ((array) ($rec['categories'] ?? []) as $l) {
+            if (mb_strtolower($l) === mb_strtolower($name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function without($labels, $name)
+    {
+        return array_values(array_filter($labels, function ($l) use ($name) { return mb_strtolower($l) !== mb_strtolower($name); }));
+    }
+
+    // one spelling per name (the first), empties out
+    private static function distinct($labels)
+    {
+        $seen = [];
+        $out  = [];
+        foreach ($labels as $l) {
+            if (!is_string($l) || $l === '' || isset($seen[mb_strtolower($l)])) {
+                continue;
+            }
+            $seen[mb_strtolower($l)] = true;
+            $out[] = $l;
+        }
+
+        return $out;
+    }
+
+    private static function ids($ids)
+    {
+        if (!is_array($ids)) {
+            $ids = explode(',', (string) $ids);
+        }
+
+        return array_values(array_filter(array_map('trim', array_map('strval', $ids)), 'strlen'));
+    }
+
+    // the CATEGORIES of a card's lines as the contacts app reads them: every value of every CATEGORIES line,
+    // split on unescaped commas, unescaped, whitespace run together, one spelling per name
+    private static function categories_of($lines)
+    {
+        $out = [];
+        foreach ($lines as $line) {
+            if (self::prop_name($line) !== 'CATEGORIES') {
+                continue;
+            }
+            foreach (self::split_unescaped(self::prop_value($line)) as $v) {
+                $v = trim((string) preg_replace('/\s+/u', ' ', self::vcard_unescape($v)));
+                if ($v !== '') {
+                    $out[] = $v;
+                }
+            }
+        }
+
+        return self::distinct($out);
+    }
+
+    private static function categories_line($labels)
+    {
+        return 'CATEGORIES:' . implode(',', array_map([self::class, 'vcard_escape'], $labels));
+    }
+
+    private static function split_unescaped($value)
+    {
+        $out = [];
+        $cur = '';
+        for ($i = 0, $n = strlen($value); $i < $n; $i++) {
+            $c = $value[$i];
+            if ($c === '\\' && $i + 1 < $n) {
+                $cur .= $c . $value[++$i];
+            }
+            else if ($c === ',') {
+                $out[] = $cur;
+                $cur   = '';
+            }
+            else {
+                $cur .= $c;
+            }
+        }
+        $out[] = $cur;
+
+        return $out;
+    }
+
+    private static function vcard_unescape($s)
+    {
+        return preg_replace_callback('/\\\\(.)/su', function ($m) { return $m[1] === 'n' || $m[1] === 'N' ? "\n" : $m[1]; }, (string) $s);
+    }
+
+    private static function vcard_escape($s)
+    {
+        return strtr((string) $s, ['\\' => '\\\\', ',' => '\\,', ';' => '\;', "\n" => '\\n']);
     }
 
     // ---- writing ----------------------------------------------------------------------------------
@@ -1240,7 +1741,8 @@ class hearth_contacts extends rcube_addressbook
             }
         }
 
-        $this->cache_set(['email' => $this->email, 'at' => time(), 'books' => $ctags, 'records' => $records]);
+        $this->pending = self::still_pending($this->pending(), $records);
+        $this->cache_set(['email' => $this->email, 'at' => time(), 'books' => $ctags, 'records' => $records, 'pending' => $this->pending]);
 
         return $this->set_records($records);
     }
@@ -1278,6 +1780,7 @@ class hearth_contacts extends rcube_addressbook
         $cached = $this->cache_get() ?: ['email' => $this->email, 'at' => time(), 'books' => []];
         $cached['records'] = $this->records;
         $cached['books'][$rec['book']] = '';
+        $cached['pending'] = $this->pending = self::still_pending($this->pending(), $this->records);
         $this->cache_set($cached);
     }
 
@@ -1305,6 +1808,10 @@ class hearth_contacts extends rcube_addressbook
         $rec['href'] = $href;
         $rec['etag'] = $etag;
         $rec['book'] = $book;
+        // the labels and the favorite as the contacts app reads them (rcube_vcard's own 'groups' reading of
+        // CATEGORIES is one string, not unescaped; the groups below work from this)
+        $rec['categories'] = self::categories_of(self::card_lines($vcf)[1]);
+        unset($rec['groups']);
         if ($full) {
             $rec['vcard'] = $vcf;
         }
@@ -1327,7 +1834,7 @@ class hearth_contacts extends rcube_addressbook
             return null;
         }
         $c = $this->cache->get('cards');
-        if (is_array($c) && ($c['email'] ?? null) === $this->email && isset($c['at'])
+        if (is_array($c) && ($c['email'] ?? null) === $this->email && isset($c['at']) && ($c['v'] ?? 0) === self::CACHE_VERSION
             && is_array($c['records'] ?? null) && is_array($c['books'] ?? null)) {
             return $c;
         }
@@ -1338,6 +1845,7 @@ class hearth_contacts extends rcube_addressbook
     private function cache_set($data)
     {
         if ($this->cache) {
+            $data['v'] = self::CACHE_VERSION;
             $this->cache->set('cards', $data);
         }
     }
@@ -1350,8 +1858,17 @@ class hearth_contacts extends rcube_addressbook
             return $this->matched;
         }
 
+        // the selected group (set_group): only the cards carrying that label; an ID that is not a label's, none
+        $group = null;
+        if ($this->group_id !== null && ($group = self::name_of($this->group_id)) === null) {
+            return $this->matched = [];
+        }
+
         $out = [];
         foreach ($this->load() as $rec) {
+            if ($group !== null && !self::carries($rec, $group)) {
+                continue;
+            }
             if ($this->filter === null || $this->matches($rec, $this->filter)) {
                 $out[] = $rec;
             }
