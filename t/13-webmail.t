@@ -182,7 +182,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $conf, qr/^\$config\['oauth_login_redirect'\] = true;$/m, 'no form of its own: straight to the login';
     like $conf, qr/^\$config\['oauth_identity_fields'\] = \['email'\];$/m, 'the email is the identity';
     # hearth's own plugin (sign-out through the suite, the account menu behind the logo, dark by default), linked where Roundcube looks
-    like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the suite, the account menu behind the logo, dark by default.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
+    like "@ch", qr/wrote the hearth_sso plugin in \Q$d\E\/plugins\/hearth_sso \(hearth_contacts\.php, hearth_sso\.css, hearth_sso\.js, hearth_sso\.php, localization\/en_US\.inc\): sign-out through the suite, the account menu behind the logo, dark by default, the suite's address book.*linked \Q$d\E\/plugin-links\/hearth_sso/s, 'the plugin written and linked' or diag explain \@ch;
     my $php = slurp("$d/plugins/hearth_sso/hearth_sso.php");
     like $php, qr/^<\?php\n\/\/ Managed by hearth \(webmail feature\)/, 'php, marked ours';
     like $php, qr/class hearth_sso extends rcube_plugin.*add_hook\('logout_after'.*config->get\('hearth_logout_uri'\)/s, 'the plugin: logout_after -> the login';
@@ -215,6 +215,63 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     my $m2 = wm(); $m2->{identity} = $id;
     is_deeply [ $m2->prepare ], [], 'second prepare: nothing' or diag explain [ $m2->prepare ];
     is $id->{sets}, 1, 'registered once';
+
+    # ---- the suite's address book as a Roundcube source: hearth_contacts.php, wired by hearth_sso.php when
+    # config.inc.php says where Radicale is -- which it does when the calendar feature runs here (or
+    # features.webmail.carddav says so), and not otherwise
+    my $cphp = slurp("$d/plugins/hearth_sso/hearth_contacts.php");
+    like $cphp, qr/^<\?php\n\/\/ Managed by hearth \(webmail feature\)/, 'hearth_contacts.php, marked ours';
+    like $cphp, qr/class hearth_contacts extends rcube_addressbook\n\{.*const ID = 'hearth_contacts';.*public \$readonly\s+= true;.*public \$groups\s+= false;/s, 'a read-only source without groups';
+    like $cphp, qr/public function $_\(/, "implements $_" for qw(get_name set_search_set get_search_set reset list_records search count get_result get_record);
+    like $cphp, qr/'X-Remote-User: ' \. \$this->email/, 'speaks to Radicale as the account, the way the contacts app does';
+    like $cphp, qr/stream_context_create\(\['http' => \[\n\s+'method'\s+=> \$method,.*'timeout'\s+=> self::TIMEOUT,.*'ignore_errors'\s+=> true,/s, 'plain PHP streams, a short timeout'; unlike $cphp, qr/curl_|GuzzleHttp/, 'no curl, no Guzzle';
+    like $cphp, qr/'PROPFIND', \$this->user_path\(\), self::PROPFIND_BOOKS, 1\)/, 'the books by a PROPFIND, depth 1'; like $cphp, qr/<D:resourcetype\/><D:displayname\/><CS:getctag\/><D:sync-token\/>/, 'asking for the ctag';
+    like $cphp, qr/'REPORT', \$href, self::REPORT_CARDS, 1\)/, 'the cards by a REPORT'; like $cphp, qr/<CR:filter test="allof"\/><\/CR:addressbook-query>/, 'the addressbook-query the contacts app sends (everything)';
+    like $cphp, qr/mb_strtolower\(\$name\) === 'trash' \|\| mb_strtolower\(\$slug\) === 'trash'\) \{\n\s+continue;/, 'the Trash book is not shown';
+    like $cphp, qr/rcube_vcard::import\(\$vcf\)/, 'cards parsed by Roundcube\'s own rcube_vcard'; like $cphp, qr/unset\(\$rec\['photo'\]\)/, 'the cached record carries no photo';
+    like $cphp, qr/const FRESH_SECONDS = 60;.*time\(\) - \$cached\['at'\] < self::FRESH_SECONDS.*\(\$cached\['books'\]\[\$href\] \?\? null\) === \$book\['ctag'\]\) \{/s, 'cached a minute without asking, then by the books\' ctags';
+    like $cphp, qr/base64_encode\(\$href\), '\+\/', '-_'\), '='\)/, 'a record ID that is the card\'s path, URL-safe';
+    like $cphp, qr/compare_search_value\(\$col, \$val, \$search, \$mode\)/, 'the mode bits compared as rcube_addressbook does'; like $cphp, qr/\$fields === 'ID' \|\| \$fields === \$this->primary_key/, 'the direct ID search';
+    like $cphp, qr/set_error\(self::ERROR_NO_CONNECTION.*rcube::raise_error\(\[/s, 'Radicale down: an error on the source and one line in the errors log';
+    like $php, qr/config->get\('hearth_carddav_url'\)\) \{\n\s+require_once __DIR__ \. '\/hearth_contacts\.php';\n\s+\$this->add_hook\('addressbooks_list'.*add_hook\('addressbook_get'.*output->type != 'html'\) \{\n\s+return;/s, 'the hooks registered on every request, before the page-only part, only with a URL';
+    like $php, qr/public function addressbooks_list\(\$args\).*\$args\['sources'\]\[hearth_contacts::ID\] = \[.*'readonly' => true,\n\s+'groups'\s+=> false,/s, 'listed read-only, without groups';
+    like $php, qr/new hearth_contacts\(\n\s+\(string\) \$this->rc->config->get\('hearth_carddav_url'\),\n\s+\$this->signed_in_as\(\),\n\s+\$this->contacts_name\(\),\n\s+\$this->rc->get_cache\('hearth_contacts', 'db', '1d'\)\)/, 'the instance: Radicale, the signed-in address, Roundcube\'s per-user cache';
+    unlike $conf, qr/hearth_carddav_url|hearth_contacts_name|autocomplete_addressbooks/, 'no calendar here: no address book keys, Roundcube completes from its own book alone';
+    spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n");
+    my $mc = wm(); $mc->{identity} = $id; my @cc = $mc->prepare;
+    like "@cc", qr/wrote \Q$d\E\/rc\/config\.inc\.php/, 'calendar here: the config changes';
+    my $c2 = slurp("$d/rc/config.inc.php");
+    like $c2, qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/127\.0\.0\.1:5232';$/m, 'Radicale where the calendar feature listens by default';
+    like $c2, qr/^\$config\['hearth_contacts_name'\] = 'Contacts';$/m, 'named after the contacts app';
+    like $c2, qr/^\$config\['autocomplete_addressbooks'\] = \['sql', 'hearth_contacts'\];$/m, 'autocomplete from Roundcube\'s own book and the suite\'s';
+    spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n    listen: http://127.0.0.1:5999/\n");
+    my $ml = wm(); $ml->{identity} = $id; $ml->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/127\.0\.0\.1:5999';$/m, 'the calendar\'s listen, without the trailing slash';
+    my $mo = wm(carddav => 'http://192.0.2.9:5232/'); $mo->{identity} = $id; $mo->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/192\.0\.2\.9:5232';$/m, 'features.webmail.carddav names another Radicale (a split fleet)';
+    my $mx = wm(carddav => 'false'); $mx->{identity} = $id; $mx->prepare;
+    unlike slurp("$d/rc/config.inc.php"), qr/hearth_carddav_url|autocomplete_addressbooks/, 'carddav: false turns it off though calendar is here';
+    # a partial apply that enabled calendar: webmail's reconcile renders the config again from what prepare left
+    unlink "$d/config.d/calendar.yml";
+    my $mp = wm(); $mp->{identity} = $id; $mp->prepare;
+    unlike slurp("$d/rc/config.inc.php"), qr/hearth_carddav_url/, 'back to no calendar';
+    spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n");
+    ok Hearth::Webmail->can('reconcile_after_others'), 'webmail reconciles after the others (what other features bring is in its config)';
+    my $mr1 = wm(); $mr1->{identity} = $id;
+    is_deeply [ $mr1->reconcile ], ["wrote $d/rc/config.inc.php"], 'reconcile: the config follows the calendar feature' or diag explain [ $mr1->reconcile ];
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['hearth_carddav_url'\] = 'http:\/\/127\.0\.0\.1:5232';$/m, 'with Radicale\'s address';
+    my $mr2 = wm(); $mr2->{identity} = $id; is_deeply [ $mr2->reconcile ], [], 'and then nothing';
+    { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; is_deeply [ wm()->reconcile ], [], 'never prepared here: reconcile leaves it to prepare' }
+    unlink "$d/config.d/calendar.yml";
+    my $mq = wm(); $mq->{identity} = $id; $mq->prepare;
+    # the generated PHP parses (php -l), when php is here; the CI box has it
+    if (grep { -x "$_/php" } split /:/, $ENV{PATH}) {
+        for my $f (sort grep { /\.(?:php|inc)$/ } keys %{ Hearth::Webmail::sso_plugin_files() }) {
+            my $out = qx{php -l "$d/plugins/hearth_sso/$f" 2>&1};
+            like $out, qr/No syntax errors/, "php -l $f";
+        }
+    }
+    else { note 'php is not on PATH: the generated PHP is not syntax-checked here (CI does it)' }
     # the menu's app links: the theme's launcher list without this webmail and without the account page (the menu has it)
     spew_atomic("$d/config.d/apps.yml", "features:\n  webmail:\n    enabled: true\n  drive:\n    enabled: true\n  notes:\n    enabled: true\n  login:\n    enabled: true\n");
     my $ma = wm(); $ma->{identity} = $id; $ma->prepare;

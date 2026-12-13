@@ -13,6 +13,8 @@ features:
     title: Mail            # shown in the browser
     password: true         # Settings > Password changes the account's password (through identity)
     dark: true             # dark by default; false: the browser's preference decides
+    carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube ("The suite's address
+                                     # book" below); default: the calendar feature's listen when it runs here
 ```
 
 How it is set up:
@@ -89,12 +91,45 @@ hearth's -- no skin or template of Roundcube's is edited, so a Roundcube upgrade
   **Dark mode / Light mode** button at the bottom of the rail changes it from then on, and the skin
   keeps that choice for a year. `features.webmail.dark: false` leaves the colour to the browser.
 
-The plugin is four files in `/usr/share/roundcube/plugins/hearth_sso/` (`hearth_sso.php`,
-`hearth_sso.js`, `hearth_sso.css`, `localization/en_US.inc`), written at every apply when they differ,
-linked from `/var/lib/roundcube/plugins/`, and removed with `oauth: false` and by `hearth forget
-webmail`. It reads four keys hearth writes into `config.inc.php`: `hearth_logout_uri`,
-`hearth_account_url`, `hearth_sites` (a list of `href`/`label` pairs, full URLs with the site's scheme) and
-`hearth_dark_default`.
+The plugin is five files in `/usr/share/roundcube/plugins/hearth_sso/` (`hearth_sso.php`,
+`hearth_contacts.php`, `hearth_sso.js`, `hearth_sso.css`, `localization/en_US.inc`), written at every apply
+when they differ, linked from `/var/lib/roundcube/plugins/`, and removed with `oauth: false` and by `hearth
+forget webmail`. It reads the keys hearth writes into `config.inc.php`: `hearth_logout_uri`,
+`hearth_account_url`, `hearth_sites` (a list of `href`/`label` pairs, full URLs with the site's scheme),
+`hearth_dark_default`, and `hearth_carddav_url` / `hearth_contacts_name` for the address book below.
+
+## The suite's address book
+
+With the calendar feature on the same node, Roundcube's **Contacts** tab shows a second source next to
+Roundcube's own *Personal Addresses*: **Contacts** -- the account's address book, the cards the contacts app
+(`docs/contacts.md`) and a phone keep in Radicale over CardDAV. Searching the tab searches it, opening a card
+shows it (photo included), and the compose window's autocomplete draws on it as well as on Roundcube's own
+book (`autocomplete_addressbooks = ['sql', 'hearth_contacts']`). Every live address book of the account is
+in the one source; the contacts app's **Trash** book is left out.
+
+**Read-only in Roundcube.** A contact is made, changed or deleted on the contacts page or on the phone, and
+Roundcube shows the change at its next look; Roundcube's own address book stays for what is saved from a
+message. (Writing from Roundcube is a later cut.)
+
+How it works: `hearth_contacts.php`, part of the `hearth_sso` plugin, is an `rcube_addressbook` of Hearth's
+own -- no third-party Roundcube plugin exists in a stock package. It asks Radicale on the loopback **as the
+signed-in account**: Radicale runs with `auth type = http_x_remote_user`, so a request carrying
+`X-Remote-User: <address>` is that account, with its rights and nobody else's -- exactly what the contacts app
+does. One `PROPFIND` finds the books and their ctags, one `addressbook-query` `REPORT` per book brings the
+cards; plain PHP streams, cards parsed by Roundcube's own `rcube_vcard`. The cards (without photos) are kept
+in Roundcube's per-user cache (the `cache` table of the `roundcube` database): for a minute nothing is asked
+of Radicale, then one `PROPFIND` says whether a book changed and only that book is fetched again. When
+Radicale is down the source is empty (or what the cache has), one line goes to `/var/log/roundcube/errors.log`,
+and the rest of Roundcube works as before.
+
+`hearth_carddav_url` in `config.inc.php` is the calendar feature's `listen` (`http://127.0.0.1:5232`) when
+calendar is enabled on this node; `hearth enable calendar` after webmail is enough -- webmail renders its
+config again after any feature is enabled (`reconcile`). On a fleet where webmail and calendar run on different
+nodes, `features.webmail.carddav: http://<calendar node>:5232` points at that Radicale, which must listen there
+(`features.calendar.listen`). **The header is the credential**: that URL must be the loopback or an address
+only the fleet reaches (the service plane, a firewall rule) -- never a public one, since anyone who can reach
+Radicale with a made-up `X-Remote-User` is that account. `carddav: false` turns the source off. The plugin is
+off with `oauth: false`, and with it this source.
 
 ## Verbs
 

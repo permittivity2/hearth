@@ -341,6 +341,16 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: contacts.example.com" http://127.0.0.1/export | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts export ann@example.test | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts purge | grep "dropped 0 contacts" >/dev/null
+          # webmail sees the suite's address book: config.inc.php learnt Radicale's address when calendar was enabled (webmail's reconcile, no apply by hand), the plugin's PHP parses, and Roundcube lists the three cards and completes an address from them as ann
+          sudo grep -F "\$config['hearth_carddav_url'] = 'http://127.0.0.1:5232';" /etc/roundcube/config.inc.php >/dev/null || { sudo grep -n "hearth_" /etc/roundcube/config.inc.php; exit 1; }
+          sudo grep -F "\$config['autocomplete_addressbooks'] = ['sql', 'hearth_contacts'];" /etc/roundcube/config.inc.php >/dev/null
+          for f in /usr/share/roundcube/plugins/hearth_sso/*.php /usr/share/roundcube/plugins/hearth_sso/localization/*.inc; do php -l "$f" >/dev/null; done
+          curl -sSL -b /tmp/jar -c /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 --resolve login.example.com:443:127.0.0.1 https://webmail.example.com/ -o /tmp/rc2.html -w "%{http_code} %{url_effective}\n" | grep "200 https://webmail.example.com/?_task=mail" >/dev/null
+          RCTOKEN=$(grep -o '"request_token":"[^"]*"' /tmp/rc2.html | head -1 | cut -d'"' -f4); test -n "$RCTOKEN"
+          curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 "https://webmail.example.com/?_task=addressbook&_action=list&_source=hearth_contacts&_remote=1&_token=$RCTOKEN" > /tmp/rc-list.txt
+          grep "Aaron Becker" /tmp/rc-list.txt >/dev/null && grep "Imported One" /tmp/rc-list.txt >/dev/null && grep "Imported Two" /tmp/rc-list.txt >/dev/null || { head -c 3000 /tmp/rc-list.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
+          curl -sS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 "https://webmail.example.com/?_task=mail&_action=autocomplete&_search=aar&_remote=1&_token=$RCTOKEN" > /tmp/rc-ac.txt
+          grep "aaron@example.org" /tmp/rc-ac.txt >/dev/null || { head -c 3000 /tmp/rc-ac.txt; echo; sudo tail -20 /var/log/roundcube/errors.log; exit 1; }
           sudo hearth doctor
           # importers: a directory tree into the drive folder (seen through the page and WebDAV, the daemon's owner and modes), notes from JSON lines, a two-event .ics as a calendar over CalDAV
           mkdir -p /tmp/old-drive/Letters; echo "from the old system" > /tmp/old-drive/Letters/hello.txt; ln -s /etc/hostname /tmp/old-drive/leak

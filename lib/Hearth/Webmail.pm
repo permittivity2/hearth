@@ -22,10 +22,14 @@ use Digest::SHA qw(sha256_hex);
 #       host: webmail              # under base_domain
 #       title: Mail                # shown in the browser
 #       dark: true                 # Roundcube dark by default (false: the browser's preference decides)
+#       carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube (default: the
+#                                        # calendar feature's listen when calendar runs here; false: off)
 #
 # Roundcube wears the suite's look: the theme's logo and tab icon (skin_logo, a supported Roundcube
 # option), the logo opens the suite's account menu, dark by default -- the last two through hearth's
-# own plugin hearth_sso (sso_plugin_files), which also sends Roundcube's sign-out on to the suite's.
+# own plugin hearth_sso (sso_plugin_files), which also sends Roundcube's sign-out on to the suite's,
+# and shows the suite's address book (the contacts app's cards in Radicale) as a Roundcube source
+# (carddav_url, hearth_contacts.php).
 
 sub secrets_dir ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file ($self) { return $self->secrets_dir . '/webmail.password' }
@@ -103,6 +107,25 @@ sub password_plugin_ready ($self) { return $self->password_plugin && -d $self->p
 sub host ($self) { my $h = lc($self->fcfg->{host} // 'webmail'); return $h =~ /\./ ? $h : "$h." . $self->base_domain }
 sub title ($self) { return $self->fcfg->{title} // 'Mail' }
 
+# The suite's address book in Roundcube (hearth_contacts.php, in the hearth_sso plugin) reads the account's
+# address books from Radicale as the account -- the X-Remote-User header Radicale trusts from this machine,
+# the contacts app's way -- so Roundcube lists, searches and completes addresses from the same cards the
+# contacts page and a phone show. Radicale's address is the calendar feature's `listen` when calendar runs
+# here; features.webmail.carddav: <url> names another for a split fleet, false turns it off. The header is
+# the credential: that URL must be the loopback or a network only the fleet reaches, never a public one.
+sub carddav_url ($self) {
+    my $f = $self->fcfg;
+    if (exists $f->{carddav}) {
+        my $u = $f->{carddav};
+        return undef if !defined $u || ref $u || $u =~ /^\s*(?:0|false|no|off)?\s*$/i;
+        return $u =~ s{/+$}{}r;
+    }
+    return undef unless $self->config->is_enabled('calendar');
+    my $cal = $self->config->load->{features}{calendar};
+    return ((ref $cal eq 'HASH' ? $cal->{listen} : undef) // 'http://127.0.0.1:5232') =~ s{/+$}{}r;
+}
+sub contacts_name ($self) { return 'Contacts' }   # the source's name in Roundcube's list: the contacts app's, as the launcher calls it
+
 # the PHP version the distribution's php-fpm metapackage means (known before it is installed)
 sub php_version ($self) {
     return $self->{php_version} //= do {
@@ -169,6 +192,11 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $bd = $self->base_domain;
     my $title = $self->title =~ s/'/\\'/gr;
+    # the suite's address book, with the plugin: where Radicale is (hearth_contacts.php reads the account's cards
+    # there), its name in the list, and Roundcube's autocomplete asked to draw on it next to its own address book
+    my $dav = $self->carddav_url;
+    my @dav_conf = defined $dav && $self->sso_plugin_ready
+        ? ([ hearth_carddav_url => _php_q($dav) ], [ hearth_contacts_name => _php_q($self->contacts_name) ], [ autocomplete_addressbooks => "['sql', 'hearth_contacts']" ]) : ();
     # the sign-in through the login service: the browser is sent to /oauth/authorize (at once, no form of
     # Roundcube's own), Roundcube trades the code at the login's own address and reads the email back
     my $oauth_conf = !defined $oauth ? '' : join('', map { "\$config['$_->[0]'] = $_->[1];\n" }
@@ -180,7 +208,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ],
         [ hearth_account_url => _php_q($self->login_url . '/account') ],
         [ hearth_sites => '[' . join(', ', map { "['href' => " . _php_q($_->{href}) . ", 'label' => " . _php_q($_->{label}) . ']' } @{ $self->menu_sites }) . ']' ],
-        [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ]);
+        [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ], @dav_conf);
     # the suite's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
     # on this site too). Full URLs on purpose: Roundcube rewrites a bare absolute path into its skin
     # directory (rcmail_output_html::fix_paths); a URL with a scheme it leaves alone.
@@ -271,7 +299,7 @@ sub menu_sites ($self) {
 }
 
 # the plugin's files, written (or removed) in place; Roundcube finds the directory through plugins_link_dir
-sub sso_plugin_files { return { 'hearth_sso.php' => sso_plugin_php(), 'hearth_sso.js' => sso_plugin_js(), 'hearth_sso.css' => sso_plugin_css(), 'localization/en_US.inc' => sso_plugin_labels() } }
+sub sso_plugin_files { return { 'hearth_sso.php' => sso_plugin_php(), 'hearth_contacts.php' => sso_plugin_contacts_php(), 'hearth_sso.js' => sso_plugin_js(), 'hearth_sso.css' => sso_plugin_css(), 'localization/en_US.inc' => sso_plugin_labels() } }
 sub sso_plugin_php { return <<'EOT' }
 <?php
 // Managed by hearth (webmail feature) -- do not edit.
@@ -286,17 +314,29 @@ sub sso_plugin_php { return <<'EOT' }
 //    the page footer here; hearth_sso.js wraps the skin's #logo in a button that opens it;
 //  - dark by default (hearth_dark_default): the elastic skin reads its colorMode cookie (dark|light)
 //    before the browser's preference, so a browser without the cookie is given one saying dark. The
-//    skin's own Light/Dark mode button in the rail changes it from then on (and keeps that for a year).
+//    skin's own Light/Dark mode button in the rail changes it from then on (and keeps that for a year);
+//  - the suite's address book (hearth_contacts.php) as an address-book source, when hearth_carddav_url
+//    says where Radicale is: listed next to Roundcube's own, searched, and drawn on by the compose
+//    window's autocomplete (autocomplete_addressbooks in config.inc.php). Read-only.
 class hearth_sso extends rcube_plugin
 {
     public $task = '';   // app-wide: on every task, not only mail
 
     private $rc;
+    private $contacts;   // the suite's address book, made once per request
 
     public function init()
     {
         $this->rc = rcmail::get_instance();
         $this->add_hook('logout_after', [$this, 'logout_after']);
+
+        // the suite's address book, for every kind of request: the compose autocomplete and the contacts
+        // list are JSON answers, not pages
+        if ($this->rc->config->get('hearth_carddav_url')) {
+            require_once __DIR__ . '/hearth_contacts.php';
+            $this->add_hook('addressbooks_list', [$this, 'addressbooks_list']);
+            $this->add_hook('addressbook_get', [$this, 'addressbook_get']);
+        }
 
         // the rest is for a page in a browser, not for the JSON answers to the page's requests
         if (!$this->rc->output || $this->rc->output->type != 'html') {
@@ -357,6 +397,45 @@ class hearth_sso extends rcube_plugin
     private function menu_link($href, $label, $class)
     {
         return html::tag('li', ['role' => 'menuitem'], html::a(['href' => $href, 'class' => $class . ' active'], rcube::Q($label)));
+    }
+
+    // the suite's address book in Roundcube's list of sources, after its own
+    public function addressbooks_list($args)
+    {
+        $args['sources'][hearth_contacts::ID] = [
+            'id'       => hearth_contacts::ID,
+            'name'     => $this->contacts_name(),
+            'readonly' => true,
+            'groups'   => false,
+        ];
+        return $args;
+    }
+
+    public function addressbook_get($args)
+    {
+        if (($args['id'] ?? null) === hearth_contacts::ID) {
+            $args['instance'] = $this->contacts_book();
+        }
+        return $args;
+    }
+
+    private function contacts_name()
+    {
+        return (string) $this->rc->config->get('hearth_contacts_name', 'Contacts');
+    }
+
+    // the cards as the signed-in account (the address is the credential Radicale trusts from this machine);
+    // Roundcube's per-user cache keeps them between requests (hearth_contacts.php says how)
+    private function contacts_book()
+    {
+        if (!$this->contacts) {
+            $this->contacts = new hearth_contacts(
+                (string) $this->rc->config->get('hearth_carddav_url'),
+                $this->signed_in_as(),
+                $this->contacts_name(),
+                $this->rc->get_cache('hearth_contacts', 'db', '1d'));
+        }
+        return $this->contacts;
     }
 
     // the account signed in: with the suite's login that is the address (the OAuth identity)
@@ -440,6 +519,578 @@ $labels['signedinas'] = 'Signed in as';
 $labels['manageaccount'] = 'Manage your account';
 $labels['signout'] = 'Sign out';
 EOT
+sub sso_plugin_contacts_php { return <<'EOT' }
+<?php
+// Managed by hearth (webmail feature) -- do not edit.
+// The suite's address book as a Roundcube address-book source: the cards the contacts app keeps in
+// Radicale (CardDAV, the calendar feature), read as the signed-in account. Roundcube lists it next to
+// its own "Personal Addresses", searches it, and the compose window's autocomplete draws on it
+// (autocomplete_addressbooks in config.inc.php). Read-only here: a contact is made and changed on the
+// contacts page or a phone, and is here at once.
+//
+// How it reads: Radicale runs on the loopback with `auth type = http_x_remote_user`, so a request
+// carrying X-Remote-User: <account> is that account, with its rights and nobody else's -- what the
+// contacts app does too. A PROPFIND (Depth 1) on /<account>/ finds the address books and their ctag
+// (a value Radicale changes whenever a card in the book changes); an addressbook-query REPORT per
+// book brings every card; the "Trash" book (the contacts app's: a deleted card waits there) is left
+// out. Plain PHP streams, no library: two methods, one trusted server. Cards are parsed with
+// Roundcube's own rcube_vcard, so a card shows here exactly as one of Roundcube's own would.
+//
+// Caching: the cards, without photos and vCard text, are kept in Roundcube's per-user cache (the
+// roundcube database's cache table) together with the books' ctags. For a minute after a fetch nothing
+// is asked of Radicale; after that one PROPFIND tells whether anything changed, and only a changed
+// book is fetched again. Opening a contact fetches that one card whole, photo included. A thousand
+// contacts stay a few hundred kilobytes, read only when the address book is used -- not on every
+// request, as they would be in the session.
+//
+// When Radicale does not answer, the source shows what the cache has (or nothing), says so once in
+// Roundcube's errors log, and the page goes on working with Roundcube's own address book.
+class hearth_contacts extends rcube_addressbook
+{
+    const ID = 'hearth_contacts';     // the source's id in Roundcube (autocomplete_addressbooks, _source=)
+    const FRESH_SECONDS = 60;         // how long a fetch is trusted before Radicale is asked for the ctags again
+    const TIMEOUT = 5;                // seconds per request to Radicale; the loopback answers in milliseconds
+
+    const PROPFIND_BOOKS = '<D:propfind xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/"><D:prop><D:resourcetype/><D:displayname/><CS:getctag/><D:sync-token/></D:prop></D:propfind>';
+    // every card: a filter that matches everything (test="allof" with no prop-filter is vacuously true), as the contacts app asks
+    const REPORT_CARDS = '<CR:addressbook-query xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><CR:address-data/></D:prop><CR:filter test="allof"/></CR:addressbook-query>';
+
+    public $primary_key = 'ID';
+    public $readonly    = true;
+    public $groups      = false;
+    public $undelete    = false;
+    public $ready       = false;
+    public $coltypes    = ['name', 'firstname', 'surname', 'middlename', 'prefix', 'suffix', 'nickname',
+        'jobtitle', 'organization', 'department', 'assistant', 'manager', 'gender', 'maidenname', 'spouse',
+        'email', 'phone', 'address', 'birthday', 'anniversary', 'website', 'im', 'notes', 'photo'];
+    public $date_cols   = ['birthday', 'anniversary'];
+
+    // what a search over "all fields" looks at: rcube_contacts' fulltext columns
+    private $fulltext_cols = ['name', 'firstname', 'surname', 'middlename', 'nickname', 'jobtitle', 'organization',
+        'department', 'maidenname', 'email', 'phone', 'address', 'website', 'im', 'notes'];
+
+    private $url;               // Radicale, e.g. http://127.0.0.1:5232
+    private $email;             // the account, lowercased
+    private $name;              // the source's name in the list
+    private $cache;             // rcube_cache, or null for none
+    private $records;           // every live card of the account, compact; null until loaded
+    private $by_id;             // ID => index into $records
+    private $checked = false;   // Radicale was asked for the ctags during this request
+    private $filter;            // the search set (search())
+    private $matched;           // the records the filter lets through, in order; null until wanted
+    private $result;
+    private $failed = false;    // logged once per request
+
+    public function __construct($url, $email, $name, $cache = null)
+    {
+        $this->url   = rtrim((string) $url, '/');
+        $this->email = mb_strtolower(trim(str_replace(["\r", "\n"], '', (string) $email)));
+        $this->name  = (string) $name;
+        $this->cache = $cache;
+        $this->ready = $this->url !== '' && $this->email !== '';
+    }
+
+    public function get_name()
+    {
+        return $this->name;
+    }
+
+    public function set_search_set($filter)
+    {
+        $this->filter  = $filter;
+        $this->matched = null;
+    }
+
+    public function get_search_set()
+    {
+        return $this->filter;
+    }
+
+    public function reset()
+    {
+        $this->result  = null;
+        $this->filter  = null;
+        $this->matched = null;
+    }
+
+    // one page of the records the search set lets through ($cols is not needed: a record is always whole)
+    public function list_records($cols = null, $subset = 0, $nocount = false)
+    {
+        $all    = $this->matched();
+        $first  = ($this->list_page - 1) * $this->page_size;
+        $start  = $subset < 0 ? $first + $this->page_size + $subset : $first;
+        $length = $subset != 0 ? abs($subset) : $this->page_size;
+
+        $this->result = new rcube_result_set(count($all), $first);
+        foreach (array_slice($all, max(0, $start), $length) as $rec) {
+            $this->result->add($rec);
+        }
+        if ($nocount) {
+            $this->result->count = count($this->result->records);
+        }
+
+        return $this->result;
+    }
+
+    // the search set is the question itself, not the answer, so a listing after a change in Radicale is
+    // right; the three shapes rcube_addressbook describes (IDs, the advanced form, one string)
+    public function search($fields, $value, $mode = 0, $select = true, $nocount = false, $required = [])
+    {
+        $required = array_values(array_filter((array) $required, 'is_string'));
+
+        if ($fields === 'ID' || $fields === $this->primary_key) {
+            $ids = is_array($value) ? $value : explode(',', (string) $value);
+            $this->set_search_set(['ids' => array_values(array_map('trim', $ids))]);
+        }
+        else {
+            $this->set_search_set(['fields' => $fields, 'value' => $value, 'mode' => (int) $mode, 'required' => $required]);
+        }
+
+        if ($select) {
+            return $this->list_records(null, 0, $nocount);
+        }
+
+        return $this->result = $this->count();
+    }
+
+    public function count()
+    {
+        return new rcube_result_set(count($this->matched()), ($this->list_page - 1) * $this->page_size);
+    }
+
+    public function get_result()
+    {
+        return $this->result;
+    }
+
+    // one contact, whole: the card is fetched now for the photo and the vCard text the cache leaves out
+    public function get_record($id, $assoc = false)
+    {
+        $rec = $this->find($id);
+        if (!$rec && !$this->checked) {   // a card newer than the cache: ask Radicale once
+            $this->load(true);
+            $rec = $this->find($id);
+        }
+
+        $this->result = null;
+        if (!$rec) {
+            return $assoc ? null : new rcube_result_set(0);
+        }
+
+        list($status, $body) = $this->request('GET', $rec['href']);
+        if ($status == 200 && ($full = $this->record($rec['book'], $rec['href'], $rec['etag'], $body, true))) {
+            $rec = $full;
+        }
+
+        $this->result = new rcube_result_set(1);
+        $this->result->add($rec);
+
+        return $assoc ? $rec : $this->result;
+    }
+
+    // ---- the records -------------------------------------------------------------------------------
+
+    private function find($id)
+    {
+        $this->load();
+        return isset($this->by_id[$id]) ? $this->records[$this->by_id[$id]] : null;
+    }
+
+    // every live card of the account, compact: the cache while it is fresh, else the books' ctags
+    // checked against it and only a changed book fetched again
+    private function load($force = false)
+    {
+        if ($this->records !== null && !$force) {
+            return $this->records;
+        }
+
+        $cached = $this->cache_get();
+        if ($cached && !$force && time() - $cached['at'] < self::FRESH_SECONDS) {
+            return $this->set_records($cached['records']);
+        }
+
+        $this->checked = true;
+        $books = $this->books();
+        if ($books === null) {   // Radicale did not answer: what the cache has, or nothing
+            return $this->set_records($cached ? $cached['records'] : []);
+        }
+
+        $records = [];
+        $ctags   = [];
+        foreach ($books as $href => $book) {
+            $ctags[$href] = $book['ctag'];
+            if ($cached && $book['ctag'] !== '' && ($cached['books'][$href] ?? null) === $book['ctag']) {
+                foreach ($cached['records'] as $rec) {
+                    if ($rec['book'] === $href) {
+                        $records[] = $rec;
+                    }
+                }
+                continue;
+            }
+            $cards = $this->cards($href);
+            if ($cards === null) {
+                return $this->set_records($cached ? $cached['records'] : []);
+            }
+            foreach ($cards as $card) {
+                if ($rec = $this->record($href, $card['href'], $card['etag'], $card['vcf'])) {
+                    $records[] = $rec;
+                }
+            }
+        }
+
+        $this->cache_set(['email' => $this->email, 'at' => time(), 'books' => $ctags, 'records' => $records]);
+
+        return $this->set_records($records);
+    }
+
+    private function set_records($records)
+    {
+        $this->records = array_values($records);
+        $this->by_id   = [];
+        foreach ($this->records as $i => $rec) {
+            $this->by_id[$rec['ID']] = $i;
+        }
+        $this->matched = null;
+
+        return $this->records;
+    }
+
+    // a Roundcube record from a card: rcube_vcard's fields, the ID, and where the card lives
+    private function record($book, $href, $etag, $vcf, $full = false)
+    {
+        $cards = rcube_vcard::import($vcf);
+        if (empty($cards)) {   // not a card, or one without a name or an address
+            return null;
+        }
+
+        $rec         = $cards[0]->get_assoc();
+        $rec['ID']   = self::id_of($href);
+        $rec['href'] = $href;
+        $rec['etag'] = $etag;
+        $rec['book'] = $book;
+        if ($full) {
+            $rec['vcard'] = $vcf;
+        }
+        else {
+            unset($rec['photo']);
+        }
+
+        return $rec;
+    }
+
+    // the record's ID: the card's path as URL-safe base64 -- stable, opaque, one path segment
+    private static function id_of($href)
+    {
+        return rtrim(strtr(base64_encode($href), '+/', '-_'), '=');
+    }
+
+    private function cache_get()
+    {
+        if (!$this->cache) {
+            return null;
+        }
+        $c = $this->cache->get('cards');
+        if (is_array($c) && ($c['email'] ?? null) === $this->email && isset($c['at'])
+            && is_array($c['records'] ?? null) && is_array($c['books'] ?? null)) {
+            return $c;
+        }
+
+        return null;
+    }
+
+    private function cache_set($data)
+    {
+        if ($this->cache) {
+            $this->cache->set('cards', $data);
+        }
+    }
+
+    // ---- matching and order --------------------------------------------------------------------------
+
+    private function matched()
+    {
+        if ($this->matched !== null) {
+            return $this->matched;
+        }
+
+        $out = [];
+        foreach ($this->load() as $rec) {
+            if ($this->filter === null || $this->matches($rec, $this->filter)) {
+                $out[] = $rec;
+            }
+        }
+        $this->sort($out);
+
+        return $this->matched = $out;
+    }
+
+    private function matches($rec, $f)
+    {
+        if (isset($f['ids'])) {
+            return in_array($rec['ID'], $f['ids'], true);
+        }
+
+        $mode   = (int) ($f['mode'] ?? 0);
+        $fields = $f['fields'] ?? '*';
+        $value  = $f['value'] ?? '';
+
+        foreach ((array) ($f['required'] ?? []) as $req) {
+            if (!$this->values($rec, $req)) {
+                return false;
+            }
+        }
+
+        // the advanced search form: every field must match its value
+        if (is_array($value)) {
+            foreach ((array) $fields as $i => $col) {
+                $val = isset($value[$i]) ? (string) $value[$i] : '';
+                if (!strlen($val)) {
+                    continue;
+                }
+                if (!$this->field_matches($rec, $col, mb_strtolower($val), $mode)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // one string: every word of it in one of the fields ('*' = any field a text search looks at)
+        $cols  = $fields === '*' ? $this->fulltext_cols : (array) $fields;
+        $words = ($mode & self::SEARCH_STRICT) ? [(string) $value] : rcube_utils::tokenize_string((string) $value, 1);
+        if (empty($words)) {
+            $words = [(string) $value];
+        }
+        foreach ($words as $word) {
+            $word = mb_strtolower($word);
+            $hit  = false;
+            foreach ($cols as $col) {
+                if ($this->field_matches($rec, $col, $word, $mode)) {
+                    $hit = true;
+                    break;
+                }
+            }
+            if (!$hit) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // the mode bits (SEARCH_STRICT, SEARCH_PREFIX, else a substring) as rcube_addressbook compares them
+    private function field_matches($rec, $col, $search, $mode)
+    {
+        foreach ($this->values($rec, $col) as $val) {
+            if ($this->compare_search_value($col, $val, $search, $mode)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // a record's values for a column, whatever the subtype (email, email:home, email:work ...)
+    private function values($rec, $col)
+    {
+        $out = [];
+        foreach ($rec as $k => $v) {
+            if ($k !== $col && strpos($k, $col . ':') !== 0) {
+                continue;
+            }
+            foreach ((array) $v as $x) {
+                if (is_array($x)) {   // an address: its parts
+                    $x = array_filter($x, function ($s) { return is_string($s) && $s !== ''; });
+                    if ($x) {
+                        $out[] = $x;
+                    }
+                }
+                else if (is_string($x) && $x !== '') {
+                    $out[] = $x;
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    // the configured order (addressbook_sort_col), keyed the way rcube_contacts orders its table: the
+    // sort column, the other name, the display name, then the addresses -- run together, so a card
+    // without a surname sorts by its name, not first
+    private function sort(&$recs)
+    {
+        $col  = $this->sort_col ?: 'name';
+        $cols = [$col];
+        if ($col == 'firstname') {
+            $cols[] = 'surname';
+        }
+        else if ($col == 'surname') {
+            $cols[] = 'firstname';
+        }
+        if ($col != 'name') {
+            $cols[] = 'name';
+        }
+
+        $keys = [];
+        foreach ($recs as $i => $rec) {
+            $k = '';
+            foreach ($cols as $c) {
+                $k .= isset($rec[$c]) && is_string($rec[$c]) ? $rec[$c] : '';
+            }
+            $k .= implode(',', rcube_addressbook::get_col_values('email', $rec, true));
+            $keys[$i] = mb_strtolower($k);
+        }
+
+        if ($keys) {
+            array_multisort($keys, $this->sort_order == 'DESC' ? SORT_DESC : SORT_ASC, SORT_STRING, $recs);
+        }
+    }
+
+    // ---- Radicale ------------------------------------------------------------------------------------
+
+    // the account's address books, href => ['name', 'ctag'], the trash left out; null when Radicale
+    // did not answer as it should
+    private function books()
+    {
+        list($status, $body) = $this->request('PROPFIND', $this->user_path(), self::PROPFIND_BOOKS, 1);
+        if ($status == 404) {   // no address book yet
+            return [];
+        }
+        $xp = $status == 207 ? $this->xpath($body) : null;
+        if (!$xp) {
+            $this->fail("PROPFIND of the address books answered $status");
+            return null;
+        }
+
+        $books = [];
+        foreach ($xp->query('//D:response') as $resp) {
+            if (!$xp->evaluate('count(.//D:resourcetype/CR:addressbook)', $resp)) {
+                continue;
+            }
+            $href = $xp->evaluate('string(D:href)', $resp);
+            if ($href === '') {
+                continue;
+            }
+            $href = rtrim($href, '/') . '/';
+            $slug = rawurldecode(basename($href));
+            $name = $xp->evaluate('string(.//D:displayname)', $resp);
+            if ($name === '') {
+                $name = $slug;
+            }
+            // the contacts app's trash is an address book named Trash (Hearth::Contacts::Book::is_trash)
+            if (mb_strtolower($name) === 'trash' || mb_strtolower($slug) === 'trash') {
+                continue;
+            }
+            $ctag = $xp->evaluate('string(.//CS:getctag)', $resp);
+            if ($ctag === '') {
+                $ctag = $xp->evaluate('string(.//D:sync-token)', $resp);
+            }
+            $books[$href] = ['name' => $name, 'ctag' => $ctag];
+        }
+
+        return $books;
+    }
+
+    // every card of an address book with its ETag; null when Radicale did not answer as it should
+    private function cards($href)
+    {
+        list($status, $body) = $this->request('REPORT', $href, self::REPORT_CARDS, 1);
+        $xp = $status == 207 ? $this->xpath($body) : null;
+        if (!$xp) {
+            $this->fail("REPORT of $href answered $status");
+            return null;
+        }
+
+        $cards = [];
+        foreach ($xp->query('//D:response') as $resp) {
+            $vcf = $xp->evaluate('string(.//CR:address-data)', $resp);
+            if ($vcf === '') {
+                continue;
+            }
+            $cards[] = [
+                'href' => $xp->evaluate('string(D:href)', $resp),
+                'etag' => $xp->evaluate('string(.//D:getetag)', $resp),
+                'vcf'  => $vcf,
+            ];
+        }
+
+        return $cards;
+    }
+
+    private function user_path()
+    {
+        return '/' . rawurlencode($this->email) . '/';
+    }
+
+    // one request to Radicale as the account: [status, body]; status 0 when it did not answer at all
+    private function request($method, $path, $body = null, $depth = null)
+    {
+        $headers = ['X-Remote-User: ' . $this->email];
+        if ($depth !== null) {
+            $headers[] = 'Depth: ' . (int) $depth;
+        }
+        if ($body !== null) {
+            $headers[] = 'Content-Type: application/xml; charset=utf-8';
+        }
+        $context = stream_context_create(['http' => [
+            'method'          => $method,
+            'header'          => implode("\r\n", $headers),
+            'content'         => (string) $body,
+            'timeout'         => self::TIMEOUT,
+            'ignore_errors'   => true,    // a 4xx/5xx answer is an answer, with its body
+            'follow_location' => 0,
+            'user_agent'      => 'hearth_contacts',
+        ]]);
+
+        $http_response_header = [];
+        $data   = @file_get_contents($this->url . $path, false, $context);
+        $status = 0;
+        if (!empty($http_response_header[0]) && preg_match('#^HTTP/\S+\s+(\d{3})#', $http_response_header[0], $m)) {
+            $status = (int) $m[1];
+        }
+
+        return [$status, $data === false ? '' : $data];
+    }
+
+    // a DAV answer as XPath, with the namespaces the answers use; nothing fetched from the network
+    private function xpath($xml)
+    {
+        if ($xml === '') {
+            return null;
+        }
+        $doc  = new DOMDocument();
+        $prev = libxml_use_internal_errors(true);
+        $ok   = $doc->loadXML($xml, LIBXML_NONET | LIBXML_NOWARNING | LIBXML_NOERROR);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+        if (!$ok) {
+            return null;
+        }
+
+        $xp = new DOMXPath($doc);
+        $xp->registerNamespace('D', 'DAV:');
+        $xp->registerNamespace('CR', 'urn:ietf:params:xml:ns:carddav');
+        $xp->registerNamespace('CS', 'http://calendarserver.org/ns/');
+
+        return $xp;
+    }
+
+    // Radicale did not answer as it should: the source says so, Roundcube's errors log hears it once
+    private function fail($why)
+    {
+        $this->set_error(self::ERROR_NO_CONNECTION, 'The address book server did not answer');
+        if ($this->failed) {
+            return;
+        }
+        $this->failed = true;
+        rcube::raise_error([
+            'code'    => 600,
+            'file'    => __FILE__,
+            'line'    => __LINE__,
+            'message' => 'hearth_contacts: ' . $why . ' (' . $this->url . ')',
+        ], true, false);
+    }
+}
+EOT
 sub sso_plugin_apply ($self, $on) {
     my ($dir, $link, $files, @changed) = ($self->sso_plugin_dir, $self->plugins_link_dir . '/hearth_sso', sso_plugin_files());
     if ($on) {
@@ -451,7 +1102,7 @@ sub sso_plugin_apply ($self, $on) {
             unless ($self->dry_run) { make_path($path =~ s{/[^/]+$}{}r, { mode => 0755 }); spew_atomic($path, $files->{$name}, 0644) }
             push @wrote, $name;
         }
-        push @changed, "wrote the hearth_sso plugin in $dir (" . join(', ', @wrote) . '): sign-out through the suite, the account menu behind the logo, dark by default' if @wrote;
+        push @changed, "wrote the hearth_sso plugin in $dir (" . join(', ', @wrote) . "): sign-out through the suite, the account menu behind the logo, dark by default, the suite's address book" if @wrote;
         if (-d $self->plugins_link_dir && $self->plugins_link_dir ne $self->plugins_dir && !-e $link) {
             symlink $dir, $link unless $self->dry_run;
             push @changed, "linked $link";
@@ -522,18 +1173,7 @@ sub prepare ($self) {
         }
     }
     else { push @changed, 'remote database: the roundcube role, database and schema must exist already' }
-    push @changed, $self->sso_plugin_apply(defined $oauth);
-    my $conf = $self->roundcube_dir . '/config.inc.php';
-    my $text = $self->roundcube_conf($pw, $des, $oauth);
-    if (!-f $conf || slurp($conf) ne $text) {
-        unless ($self->dry_run) {
-            make_path($self->roundcube_dir);
-            spew_atomic($conf, $text, 0640);
-            my $gid = (getgrnam('www-data'))[2];
-            chown 0, $gid, $conf if defined $gid && $> == 0;
-        }
-        push @changed, "wrote $conf";
-    }
+    push @changed, $self->sso_plugin_apply(defined $oauth), $self->write_conf($pw, $des, $oauth);
     # Settings > Password: through identity.set_password(), which the identity feature's migration brings;
     # the roundcube role may call it and nothing else
     my $pconf = $self->password_conf_path;
@@ -575,6 +1215,35 @@ sub prepare ($self) {
         push @changed, "created $d";
     }
     return @changed;
+}
+
+# config.inc.php, when it differs from what the config says now (readable by php-fpm's group, nobody else)
+sub write_conf ($self, $pw, $des, $oauth) {
+    my $conf = $self->roundcube_dir . '/config.inc.php';
+    my $text = $self->roundcube_conf($pw, $des, $oauth);
+    return () if -f $conf && slurp($conf) eq $text;
+    unless ($self->dry_run) {
+        make_path($self->roundcube_dir);
+        spew_atomic($conf, $text, 0640);
+        my $gid = (getgrnam('www-data'))[2];
+        chown 0, $gid, $conf if defined $gid && $> == 0;
+    }
+    return ("wrote $conf");
+}
+
+# config.inc.php names what other features bring -- the account menu's apps, Radicale's address for the
+# suite's address book -- so after a partial apply (hearth enable calendar) it is rendered again from what
+# prepare left on disk, and webmail follows without a hand on it. Nothing of the database here: prepare's.
+sub reconcile_after_others { 1 }
+sub reconcile ($self) {
+    my ($pwf, $desf, $sf) = ($self->password_file, $self->des_key_file, $self->oauth_secret_file);
+    return () unless -f $pwf && -f $desf;   # never prepared here: prepare's turn
+    my $oauth;
+    if ($self->oauth_wanted && -f $sf) {
+        my $id = eval { $self->identity };
+        $oauth = read_secret($sf) if $id && eval { $id->oauth_table_ok };
+    }
+    return ($self->sso_plugin_apply(defined $oauth), $self->write_conf(read_secret($pwf), read_secret($desf), $oauth));
 }
 
 # probe the site the way the web feature serves it: over TLS once the node has a certificate
