@@ -1,3 +1,46 @@
+hearthd (0.55.0) unstable; urgency=medium
+
+  The fleet listener: nodes ask each other over HTTPS with signed
+  requests. The first step away from ssh between nodes.
+
+  [fleet]
+  * A new feature, fleet: every node runs hearth-fleet.service on its
+    fleet address, port 8470, over HTTPS with the node certificate. It
+    answers status, doctor and features as JSON, and starts hearth apply
+    or the hearthd upgrade as a transient systemd unit that outlives the
+    listener, its state and log asked for afterwards. An allow-list of
+    routes with a fixed argv behind each; every call and every refusal
+    is one journal line under hearth-fleet.
+  * Who may ask: hearth fleet key makes this node's ed25519 master key
+    (root only) and prints its public line; hearth fleet allow "<line>"
+    --from <address> on a node lets that master ask it, deny takes it
+    back. Every request is signed (time, nonce, method, path, body); the
+    listener refuses an unknown key, a stale time (60 s), a replayed
+    nonce or a wrong address, and says which. It re-reads the masters
+    when the file changes, no restart.
+  * The asking side: hearth fleet ask <node> status|doctor|features,
+    hearth fleet run <node> apply|upgrade (follows the job to its end
+    and rides out the listener restarting mid-job), job, nodes (each
+    node's listener, certificate name, version, last contact), forget.
+    The node's certificate name is checked under base_domain and pinned
+    on first contact; a changed name is refused before anything is sent.
+  * hearth fleet status|doctor|upgrade|apply still go over ssh in this
+    version, as do the edge, the metrics server and the monitor; the
+    next version moves them to the listener and removes ssh. hearth
+    fleet key no longer makes an ssh key.
+  * docs/fleet.md; the MCP server gets fleet nodes|ask|allow (read) and
+    fleet run (write).
+
+  [certificates, firewall]
+  * The node certificate carries the node's own name,
+    <hostname>.<base_domain>, when the fleet feature is on; the firewall
+    opens 8470 to the masters' addresses alone.
+
+  [packaging]
+  * New dependency: libcryptx-perl (the ed25519 signatures).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 15:31:00 -0600
+
 hearthd (0.54.1) unstable; urgency=medium
 
   An edge exports on the fleet plane.

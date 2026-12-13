@@ -553,8 +553,8 @@ jobs:
           sudo journalctl -t hearth-fleet --no-pager | grep -c "GET /status ok exit=" | grep -vx 0 >/dev/null
           sudo journalctl -t hearth-fleet --no-pager | grep 'refused "unsigned request"' >/dev/null
           sudo hearth fleet deny "$(hostname -s | tr A-Z a-z)"
-          sudo hearth fleet ask "$ip" status 2>&1 | grep "refused: unknown key" >/dev/null && exit 1 || true          # denied: refused (the command exits 1)
-          sudo hearth fleet ask "$ip" status 2>&1 | grep -c "refused: unknown key" | grep -x 1 >/dev/null
+          denied=$(sudo hearth fleet ask "$ip" status 2>&1) && exit 1 || true                                              # denied: the command must fail (pipefail: no pipe here)...
+          echo "$denied" | grep "refused: unknown key" >/dev/null                                                         # ...with the listener's reason
           sudo hearth fleet allow "$line" --from "$ip" >/dev/null
           sudo hearth doctor
       - uses: actions/upload-artifact@v4
