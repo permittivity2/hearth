@@ -284,7 +284,7 @@ my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my $mod = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $http);
 $mod->{wait_tries} = 2;   # tests must not wait 10 s for a daemon that is not there
-is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081' } ], 'brings the login site';
+is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081' } ], 'brings the login site (and says where /metrics goes)';
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
 SKIP: {

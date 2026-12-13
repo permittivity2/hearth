@@ -68,7 +68,8 @@ sub web_module ($self) {
     my $cli = $self->cli or return undef;
     return eval { $cli->config->is_enabled('web') && $cli->features->exists('web') } ? eval { $cli->module('web') } : undef;
 }
-sub http_sites ($self) { return ({ name => $self->daemon, host => $self->site_host, proxy => $self->listen, ($self->site_auth ? (auth => 1) : ()) }) }
+# metrics: where nginx sends /metrics for the metrics node (the daemon's own counters, Hearth::App::Metrics)
+sub http_sites ($self) { return ({ name => $self->daemon, host => $self->site_host, proxy => $self->listen, metrics => $self->listen, ($self->site_auth ? (auth => 1) : ()) }) }
 sub firewall_ports ($self) { return () }      # listens on the loopback; nginx fronts it
 
 sub health ($self) {

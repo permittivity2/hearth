@@ -62,7 +62,7 @@ sub http_sites ($self) {
         proxy_set_header X-Remote-User "";
     }
 EOT
-    return ({ name => 'notes', host => 'notes', proxy => $self->listen, auth => 1, extra => $extra });
+    return ({ name => 'notes', host => 'notes', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra });
 }
 sub trash_days   ($self) { return $self->fcfg->{trash_days} // 30 }
 

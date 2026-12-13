@@ -172,3 +172,8 @@ the database (`hearth forget db --data` is what drops the database).
 
 Sharing with a named account (a share link is the only sharing), attachments, and Markdown beyond the subset
 above. The old `homelab-notes` data is `copy-at-cutover`.
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `notes.<base_domain>` to `fleet.metrics` alone, no login.

@@ -7,6 +7,7 @@ use YAML::XS ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
 use Hearth::DB::Client;
 use Hearth::DNS::Probe;
+use Hearth::Exporters ();
 
 # Feature module `dns`: PowerDNS, authoritative for base_domain (and any zones
 # you list), with the generic PostgreSQL backend on the suite's database. The
@@ -236,7 +237,7 @@ sub check ($self) {
         push @problems, "pdns is running but does not answer for $bd" . ($server ? " on $server" : '') . ($perr ? ': ' . errmsg($perr) : '')
             unless $r && ($r->{rcode} // '') eq 'NOERROR' && @{ $r->{answers} // [] };
     }
-    return { problems => \@problems, notes => \@notes };
+    return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes }, address => { pdns => $self->webserver_address // '127.0.0.1' });
 }
 
 # ---- prepare: user, database role + schema, pdns config ------------------------------------------
@@ -250,7 +251,7 @@ sub db_module ($self) {
 sub pdns_conf_text ($self, $pw) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $listen = join ',', $self->listen_addrs;
-    return <<"EOT";
+    return <<"EOT" . $self->pdns_metrics_text;
 # Managed by hearth (dns feature) -- do not edit; change features.dns and run `hearth apply`.
 launch=gpgsql
 gpgsql-host=$s->{host}
@@ -264,6 +265,20 @@ local-port=53
 disable-axfr=yes
 security-poll-suffix=
 EOT
+}
+
+# PowerDNS's built-in webserver answers /metrics (docs/metrics-exposed.md): on this node's fleet address
+# among the listen addresses (one address; never 0.0.0.0, the login service may hold 8081 on the loopback),
+# for the metrics node, the loopback (the doctor's probe) and the address itself. No API, no key: the
+# metrics path needs none. Only while metrics are wanted here.
+sub webserver_port { return 8081 }
+sub webserver_address ($self) { return Hearth::Exporters::own_address($self, $self->listen_addrs) }
+sub pdns_metrics_text ($self) {
+    return '' unless Hearth::Exporters::on($self);
+    my $addr = $self->webserver_address // return '';
+    my $node = Hearth::Exporters::node($self);
+    my %seen; my $allow = join ',', grep { !$seen{$_}++ } ('127.0.0.1', $addr, (defined $node ? ($node) : ()));
+    return "# metrics: /metrics on the webserver, for the metrics node\nwebserver=yes\nwebserver-address=$addr\nwebserver-port=" . webserver_port() . "\nwebserver-allow-from=$allow\nwebserver-loglevel=none\napi=no\n";
 }
 
 sub prepare ($self) {

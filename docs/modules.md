@@ -102,7 +102,8 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 ## Other hooks
 
 - `http_sites()` -- the sites the web feature should serve for this module (`{ name, host, root | proxy,
-  auth => 1 | 'basic', extra => '<nginx lines>' }`; `docs/web.md`).
+  auth => 1 | 'basic', extra => '<nginx lines>', metrics => '<the daemon>' }`; `docs/web.md`). `metrics` names
+  where nginx sends `/metrics` for the fleet's metrics node (a Hearth daemon's own counters).
 - `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`).
 - `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
@@ -110,6 +111,22 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   `hearth account deprovision` (`docs/identity.md`).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
+
+## Metrics
+
+A feature that exposes numbers to the fleet's metrics node declares them in its manifest (`docs/metrics-exposed.md`):
+
+```yaml
+metrics:
+  - { job: postfix, port: 9154, packages: [prometheus-postfix-exporter], units: [prometheus-postfix-exporter.service] }
+  - { job: hearth, via: web, host: notes }     # a daemon reached through nginx: the site's host
+```
+
+While metrics are wanted on the node (`Hearth::Config::metrics_on`) the entries' `packages` and `units` are the
+feature's own -- installed, tied and started with it, asserted off when metrics go -- and the firewall opens the
+ports to `fleet.metrics`. The module writes what its exporter needs through `Hearth::Exporters` (`dropin` for a
+stock exporter's unit, `stub_status` for nginx) and appends `Hearth::Exporters::merge_check($self, $r)` to its
+`check()`: an exporter that does not answer is a problem, an unnamed metrics node a note.
 
 ## Web apps
 

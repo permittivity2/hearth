@@ -1,5 +1,6 @@
 package Hearth::Login::App;
 use Mojo::Base 'Mojolicious', -signatures;
+use Hearth::App::Metrics ();
 use Hearth;
 use Hearth::Config;
 use Hearth::Theme;
@@ -93,6 +94,7 @@ has alias_domains => sub ($self) {
 
 sub startup ($self) {
     $self->secrets([ _random(32) ]);          # only for Mojolicious' own flash/CSRF cookie; sessions live in the database
+    Hearth::App::Metrics::install($self, app => 'login');   # /metrics for the metrics node (through nginx)
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, __PACKAGE__;
     $self->helper(current => sub ($c) {

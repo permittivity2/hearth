@@ -10,3 +10,6 @@ footprint:
   disk_mb: 30
 certified:
   pdns-server: ['4.8', '4.9', '5.0']
+# PowerDNS's own webserver answers /metrics (docs/metrics-exposed.md)
+metrics:
+  - { job: pdns, port: 8081 }

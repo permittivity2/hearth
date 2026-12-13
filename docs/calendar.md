@@ -196,3 +196,8 @@ view's service user `hearth-calendar` (group `hearth`) is made like the other da
 Contacts on the page are the `contacts` feature's (`docs/contacts.md`: the same address books, over CardDAV);
 sharing a calendar with another account (Radicale's `rights` file could, hearth does not write one yet);
 invitations by mail (iMIP); the rules listed above as not expanded.
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `calendar.<base_domain>` to `fleet.metrics` alone, no login (the calendar site sends it to the web view's daemon; Radicale has none).

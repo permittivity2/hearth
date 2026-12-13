@@ -58,3 +58,10 @@ hearth dns test [<name> [<type>]]     ask this node's pdns (default: SOA of base
 ```
 
 `hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".
+
+## Metrics it exposes
+The **`pdns`** job (`docs/metrics-exposed.md`): PowerDNS's built-in webserver answers `/metrics` on port 8081, bound
+to the listen address that is in `fleet.nodes` (else the first listen address; one address, never 0.0.0.0 -- the
+login service may hold 8081 on the loopback), allowed from `fleet.metrics`, the loopback (the doctor's probe) and
+itself. No API, no key: the metrics path needs none. Written into `pdns.d/hearth.conf` while metrics are wanted
+here; pdns restarts on the change.

@@ -91,3 +91,12 @@ Every site hearth writes sends `X-Content-Type-Options: nosniff`, `X-Frame-Optio
 `Referrer-Policy: strict-origin-when-cross-origin` (proxied answers included). With TLS and
 `https_redirect` on, `Strict-Transport-Security: max-age=15552000` too -- browsers then refuse plain HTTP
 for the names for 180 days, so turn the redirect on only once every site is meant to be https.
+
+## Metrics it exposes
+Two things for the fleet's metrics node (`docs/metrics-exposed.md`), while metrics are wanted here. The **`nginx`**
+job on `:9113`: `prometheus-nginx-exporter`, installed and gated with the feature, reading nginx's `stub_status`
+that hearth serves on `127.0.0.1:8099` (`conf.d/hearth-stub-status.conf`). And `/metrics` on every proxied site
+with a Hearth daemon behind it (the module's `http_sites` entry says `metrics => <the daemon>`): a
+`location = /metrics` first in the server, allowed to `fleet.metrics` and denied to everyone else, no login, not
+logged -- also on the plain-HTTP server that otherwise only redirects to https, since the metrics node scrapes
+over http. Without `fleet.metrics` it denies everyone. `hearth web render <site>` shows it.

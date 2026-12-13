@@ -191,3 +191,12 @@ sudo hearth mail quota ann@example.com default  back to features.mail.quota
 Postfix limits AUTH attempts to 30 per client per minute (`smtpd_client_auth_rate_limit`, clients in
 `mynetworks` exempt) and Dovecot delays failed logins (`auth_failure_delay`, its default 2 s); the account
 password is the mail password, so the login service's own throttle (`docs/login.md`) covers the web side.
+
+## Metrics it exposes
+Two jobs for the fleet's metrics node (`docs/metrics-exposed.md`), while metrics are wanted here: **`postfix`** on
+`:9154` -- `prometheus-postfix-exporter`, the stock package, installed and gated with the feature; it reads
+`/var/log/mail.log` where rsyslog writes one (a drop-in: its journal reader finds nothing, seen live) and the showq
+socket: the queue, connections, deliveries, rejects, SASL failures -- and **`dovecot`**
+on `:9166` -- Dovecot's own stats process, which hearth gives an `http` listener and four metric blocks in
+`90-hearth.conf`: sign-ins that worked and failed, IMAP commands by name, LMTP deliveries. The firewall opens both
+ports to `fleet.metrics` alone; `hearth doctor` reports either not answering.

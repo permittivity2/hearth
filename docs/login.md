@@ -162,3 +162,8 @@ page's. Plain users get 403; signed-out visitors go to the sign-in form and back
 When the mail feature's click-to-block link is on anywhere in the suite, the account page offers "The block link
 in your mail": one button turns the link off for that account's incoming mail (audit `blocklink.off`), another turns
 it back on (`blocklink.on`). Without the mail feature's table in the database the section does not appear.
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `login.<base_domain>` to `fleet.metrics` alone, no login.

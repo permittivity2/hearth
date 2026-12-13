@@ -5,6 +5,7 @@ use File::Path qw(make_path);
 use Hearth;
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 use Hearth::Theme;
+use Hearth::Exporters ();
 
 # Feature module `web`: nginx, with its sites generated from the config and from
 # base_domain. Every file hearth writes is /etc/nginx/sites-available/hearth-<name>.conf
@@ -100,8 +101,11 @@ sub sites ($self) {
             for my $hs ($mod->http_sites) {
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : defined $hs->{redirect} ? 'redirect' : 'root';
+                # metrics: the daemon behind the site answers /metrics there (a Hearth daemon's own counters), for the metrics node alone
+                push @problems, "site $hs->{name}: metrics must be an http://host:port URL" if defined $hs->{metrics} && $hs->{metrics} !~ m{^http://[A-Za-z0-9.\[\]:_-]+(?::\d+)?/?$};
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
-                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), ($hs->{yield} ? (yield => 1) : ()) };
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), ($hs->{yield} ? (yield => 1) : ()),
+                           (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()) };
             }
         }
     }
@@ -212,6 +216,10 @@ EOT
 EOT
     # a module's own nginx lines for its site (a DAV server's .well-known redirects)
     my $extra = defined $site->{extra} ? ($site->{extra} =~ s/\n?\z/\n/r) : '';
+    # /metrics for the metrics node alone (fleet.metrics; nobody at all until it is named): the daemon's
+    # own counters, no login, nothing logged -- first, so none of the site's guards is in its way, and in
+    # the plain-HTTP server too when that one only redirects (the metrics node scrapes over http)
+    my $metrics = $self->metrics_location($site);
     # a PHP application: static files from the root, .php through php-fpm
     # PHP learns the port the public sees: behind an edge the request arrives on the :8443 listener, and an
     # application building its own URLs (Roundcube's OAuth callback) would otherwise name that port
@@ -230,7 +238,7 @@ EOT
     # a redirect site: one answer, on plain HTTP and TLS alike
     my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
-$auth_pre    location / {
+$metrics$auth_pre    location / {
 $auth_in        proxy_pass $site->{proxy};
 $auth_hdr
         proxy_http_version 1.1;
@@ -270,7 +278,7 @@ EOT
         $ssl = "    listen 443 ssl$default;\n    listen [::]:443 ssl$default;\n$edge    ssl_certificate $tls->{crt};\n    ssl_certificate_key $tls->{key};\n"
              . "    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n    ssl_session_cache shared:hearth_ssl:10m;\n    ssl_session_timeout 1d;\n";
         if ($site->{https_redirect} && $site->{kind} ne 'redirect') {     # plain HTTP only says "go to https"
-            $redirect = "server {\n$listen    server_name $server_name;\n    return 301 https://\$host\$request_uri;\n}\n";
+            $redirect = "server {\n$listen    server_name $server_name;\n" . ($metrics ? "$metrics    location / {\n        return 301 https://\$host\$request_uri;\n    }\n" : "    return 301 https://\$host\$request_uri;\n") . "}\n";
             $listen = '';
         }
     }
@@ -283,6 +291,14 @@ $listen$ssl    server_name $server_name;
     error_log  /var/log/nginx/hearth-$name.error.log;
 $headers$body}
 EOT
+}
+
+# the /metrics location of a proxied site with a Hearth daemon behind it ('' for the others)
+sub metrics_location ($self, $site) {
+    return '' unless $site->{kind} eq 'proxy' && defined $site->{metrics};
+    my $node = $self->config->metrics_node;
+    my $allow = defined $node ? "        allow $node;\n" : "        # fleet.metrics is not set: nobody\n";
+    return "    location = /metrics {\n$allow        deny all;\n        access_log off;\n        proxy_pass $site->{metrics};\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n    }\n";
 }
 
 sub landing_html ($self) {
@@ -350,6 +366,9 @@ sub reconcile ($self) {
         }
         closedir $dh;
     }
+    # the nginx exporter's two needs, while metrics are wanted here (gone otherwise)
+    if (my @m = Hearth::Exporters::stub_status($self)) { push @changed, @m; $touched++ }
+    push @changed, Hearth::Exporters::nginx_exporter_dropin($self);
     if (my ($landing) = grep { $_->{default} } @$sites) {
         if (-e "$enabled/default") {
             unlink "$enabled/default" unless $self->dry_run;
@@ -390,6 +409,7 @@ sub forget ($self) {
         symlink "$avail/default", "$enabled/default" unless $self->dry_run;
         push @changed, "put nginx's stock default site back";
     }
+    push @changed, Hearth::Exporters::remove_nginx_bits($self);
     return @changed;
 }
 
@@ -470,7 +490,7 @@ sub check ($self) {
         my $res = $self->{http} ? $self->{http}->($self->base_domain) : Hearth::Util::http_get(host => $self->base_domain, path => '/', peer => '127.0.0.1', port => 80);
         push @$problems, q(nginx is running but ) . ($res->{status} == 599 ? q(not answering on 127.0.0.1:80) : "answers HTTP $res->{status} for " . $self->base_domain) if !$res->{success} && $res->{status} >= 500;
     }
-    return { problems => $problems, notes => \@notes };
+    return Hearth::Exporters::merge_check($self, { problems => $problems, notes => \@notes });
 }
 
 sub status_text ($self) {

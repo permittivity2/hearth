@@ -84,3 +84,10 @@ hearth badips exempt remove <address|network>
 `hearth disable badips` stops the daemon (and the geo timer), sets `role = off` and removes the
 database file. `hearth forget badips` removes the package and hearth's files; the shared list stays
 (it is every node's) and so does this node's copy of the badips password unless `--data`.
+
+## Metrics it exposes
+No job of its own: bad-ips writes **`badips.prom`** into node_exporter's textfile directory
+(`/var/lib/prometheus/node-exporter/`) itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`,
+5-3600), when hearth's role file names the directory -- which it does while metrics are wanted here
+(`docs/metrics-exposed.md`). The directory is made `root:badips 0775` so the daemon can write there. Detections,
+reports, drops by list and port group, the list's size, the database connection, the feeds' age.

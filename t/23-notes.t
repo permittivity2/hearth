@@ -336,7 +336,7 @@ sub mod (%o) { my $m = Hearth::Notes->new(cli => $cli, name => 'notes', config =
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 my ($site) = $m->http_sites;
-is_deeply { %$site, extra => undef }, { name => 'notes', host => 'notes', proxy => 'http://127.0.0.1:8082', auth => 1, extra => undef }, 'the notes site, behind the login';
+is_deeply { %$site, extra => undef }, { name => 'notes', host => 'notes', proxy => 'http://127.0.0.1:8082', metrics => 'http://127.0.0.1:8082', auth => 1, extra => undef }, 'the notes site, behind the login (and where /metrics goes)';
 like $site->{extra}, qr/^    location \/s\/ \{\n        auth_request off;\n        proxy_pass http:\/\/127\.0\.0\.1:8082;\n        proxy_http_version 1\.1;\n        proxy_set_header Host \$host;/, 'the share links pass nginx without a session, proxied like the rest';
 like $site->{extra}, qr/X-Forwarded-Proto \$scheme;\n.*X-Forwarded-Host \$host;\n/, 'the same forwarding headers as /';
 like $site->{extra}, qr/proxy_set_header X-Hearth-Account "";\n\s+proxy_set_header X-Hearth-Email "";\n\s+proxy_set_header X-Hearth-Roles "";\n\s+proxy_set_header X-Remote-User "";\n    \}\n$/, 'and the identity headers blanked so a visitor cannot forge them';

@@ -60,3 +60,11 @@ may reference `identity.accounts` (the §K rule), so on a fresh database it has 
 
 Declared 256 MB RAM / 300 MB disk. `hearth enable db` refuses on a machine that cannot fit the
 enabled features' total (override with `--force`).
+
+## Metrics it exposes
+The **`postgres`** job on `:9187` (`docs/metrics-exposed.md`): `prometheus-postgres-exporter`, installed and gated
+with the feature while metrics are wanted. It runs as the OS user `prometheus` and connects over the cluster's
+socket, where `pg_hba`'s `local all all peer` admits an OS user as the role of the same name -- so hearth makes a
+role `prometheus` with `pg_monitor` (read-only statistics) and there is no password anywhere; the connection
+string is in `/etc/hearth/metrics/postgres-exporter.env`, read by a drop-in on the exporter's unit. Only on the
+node that runs the cluster (manager `systemd`); on a Patroni node the doctor notes that the role is yours to make.

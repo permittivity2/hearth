@@ -52,3 +52,9 @@ hearth antispam learn spam|ham < message
 `hearth disable antispam` stops rspamd and Redis. Postfix keeps the milter line until the next
 `hearth apply` (with `milter_default_action = accept` mail flows meanwhile); Dovecot keeps the Sieve
 rule, which only acts on messages already marked.
+
+## Metrics it exposes
+The **`rspamd`** job (`docs/metrics-exposed.md`): rspamd's controller answers `/metrics` on 11334. While metrics
+are wanted here the controller binds every address (`*:11334`, one bind line -- the loopback and the wildcard on
+one port would collide) and trusts `fleet.metrics` as a `secure_ip` beside the loopback; the firewall keeps the
+port to that node. Scanned, actions by type, learned, connections.

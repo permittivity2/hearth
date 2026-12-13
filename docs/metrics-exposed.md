@@ -1,0 +1,113 @@
+# Metrics the nodes expose
+
+Every node of the fleet exposes numbers for one scraper, the fleet's **metrics node** (the `metrics` feature's
+server: Prometheus, Alertmanager, Grafana -- `docs/metrics.md`). This page is the exposing half: what each
+feature puts on the wire, where, and for whom. Each feature owns its exporter; its manifest declares the job
+under `metrics:`, its module writes what the exporter needs, its `check()` reports an exporter that does not
+answer. The server builds its scrape targets from these manifests, so there is one list and it is here.
+
+```yaml
+fleet:
+  metrics: 198.51.100.20     # the metrics node's fleet address: the one address every exporter is opened to
+```
+
+**When are the exporters on?** When the `metrics` feature is enabled on the node -- or, until that feature
+runs everywhere, when `fleet.metrics` names a metrics node: a node that knows who scrapes it exposes. The one
+switch is `Hearth::Config::metrics_on`; `hearth metrics` on the server sets `fleet.metrics` for the fleet.
+With the switch on, the exporter packages and units of every enabled feature are the feature's own (installed
+and started by `hearth enable <feature>` or `hearth apply`, tied to `hearth.target`, shown in `hearth status`),
+their configuration is written, and the firewall opens their ports to the metrics node. Switched off, the
+configuration goes and the exporter units hearth tied are stopped and masked. Nothing opens or answers
+anyone until `fleet.metrics` is set: an exporter nobody may reach is not opened, and `/metrics` on a site is
+denied to everyone. `hearth doctor` notes that state.
+
+## The jobs
+
+| job | feature | where (on the node) | exporter | carries |
+|---|---|---|---|---|
+| `node` | metrics | `:9100/metrics` | `prometheus-node-exporter` (the `metrics` feature installs it) | the machine: CPU, memory, disks, network -- plus the textfile collector below |
+| `postfix` | mail | `:9154/metrics` | `prometheus-postfix-exporter` (stock; reads `/var/log/mail.log` where rsyslog writes one -- the journal reader finds nothing -- and the showq socket) | the queue (`postfix_showq_message_size_bytes_count` by queue), `postfix_smtpd_connects_total`, deliveries (`postfix_smtp_delivery_delay_seconds_count`, `postfix_qmgr_messages_inserted_receipients`), rejects (`postfix_smtpd_messages_rejected_total`), SASL failures (`postfix_smtpd_sasl_authentication_failures_total`), `postfix_up` |
+| `dovecot` | mail | `:9166/metrics` | Dovecot's own stats process (OpenMetrics) | `dovecot_auth_success_total`, `dovecot_auth_failure_total` (sign-ins that worked and failed, IMAP and submission alike), `dovecot_imap_command_total{cmd_name=...}` with durations, `dovecot_mail_delivery_total` (LMTP deliveries) |
+| `postgres` | db | `:9187/metrics` | `prometheus-postgres-exporter` as a `pg_monitor` role named `prometheus`, peer authentication over the cluster's socket (no password anywhere); the suite's database | `pg_up`, connections, transactions, cache hits, locks, table and index statistics of the suite database, database size |
+| `nginx` | web, edge | `:9113/metrics` | `prometheus-nginx-exporter`, reading `stub_status` on `127.0.0.1:8099` (hearth adds it) | `nginx_up`, `nginx_connections_active|accepted|handled|reading|writing|waiting`, `nginx_http_requests_total`. The edge's stream half (443, mail, DNS passed through) has no `stub_status`: what nginx counts there is the :80 half |
+| `pdns` | dns | `<fleet address>:8081/metrics` | PowerDNS's built-in webserver (`webserver-allow-from` the metrics node, the loopback and itself; no API, no key) | `pdns_auth_udp_queries`, `pdns_auth_tcp_queries`, answers by rcode, latency, cache hits/misses, backend queries, `pdns_auth_uptime` |
+| `rspamd` | antispam | `:11334/metrics` | rspamd's controller (`secure_ip` the metrics node; the firewall keeps the port to it) | `rspamd_scanned_total`, `rspamd_actions_total{type=reject|add header|no action|...}`, `rspamd_learned_total`, `rspamd_spam_count`, `rspamd_ham_count`, connections, `rspamd_build_info` |
+| `hearth` | login, notes, drive, calendar, contacts, search | `/metrics` on the daemon's site, through nginx (`Host: login.<base_domain>` on `:80`) | the daemon itself (`Hearth::App::Metrics`) | `hearth_http_requests_total{app,method,status_class}`, `hearth_http_request_seconds` (a histogram: 5 ms to 5 s), `hearth_http_in_flight{app}`, `hearth_build_info{app,version}`, `process_start_time_seconds`, `process_resident_memory_bytes` |
+
+Webmail is PHP (Roundcube) and has no job; its traffic is in `nginx`. The edge is nginx too and has the
+`nginx` job; its routes are in `hearth edge routes`.
+
+### The Hearth daemons' `/metrics`
+Every Hearth daemon (the login service and every app built on `Hearth::App`) answers `/metrics` on its loopback
+port, counted by the dispatch hooks so every request is seen and the daemon's own code is untouched. The
+scrape itself is not counted. It is reached through nginx only: the web feature renders, on every proxied site
+with a Hearth daemon behind it (and on the plain-HTTP server that otherwise only redirects to https),
+
+```
+location = /metrics { allow <fleet.metrics>; deny all; access_log off; proxy_pass <the daemon>; }
+```
+
+first in the server, so none of the site's guards (the login's `auth_request`) is in its way -- the metrics
+node needs no cookie. Without `fleet.metrics` the location denies everyone. The server scrapes it over http on
+the node's fleet address with the site's host name (`Host: notes.<base_domain>`), and gets `hearth_build_info`
+for the version every daemon runs. The manifests say `via: web` with the site's `host` (a bare word is a name
+under `base_domain`); the calendar site sends `/metrics` to the web view's daemon (Radicale, the site's upstream,
+has none).
+
+### The textfile collector
+The node exporter's textfile collector reads `*.prom` from `/var/lib/prometheus/node-exporter/` (the stock
+package's directory). Two features write there, each file whole and renamed into place so a scrape never reads
+half:
+
+- **`hearth.prom`** -- the monitor, after every check (`hearth monitor run`, the timer): `hearth_doctor_problems`
+  (this node's problems at the last run), `hearth_doctor_last_run_seconds` (unix time), `hearth_backup_age_seconds`
+  (seconds since the last good backup; absent without the backup feature, or while none has succeeded -- the
+  doctor says so), `hearth_cert_days_left{name="node"}` (the node certificate; absent without the certificates
+  feature), `hearth_version_info{version="..."} 1`, `hearth_feature_enabled{feature="..."} 1` per enabled feature.
+  No label carries a host or domain name: the scrape adds the node. Written only when the directory exists
+  (the node exporter brought it); a node without it writes nothing and says nothing.
+- **`badips.prom`** -- bad-ips itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`),
+  when hearth's role file names the directory (`metrics_dir`): detections, reports pushed, drops by list and by
+  port group, the ban list's size, the database connection, the feeds' age. The directory is `root:badips 0775`
+  so the daemon can write there; hearth makes it so (and makes the directory if the node exporter's package
+  has not yet).
+
+### The firewall
+With the firewall feature on, every enabled feature's `metrics` ports (from the manifests: one source, no list
+in the firewall) plus the node exporter's 9100 are opened **to `fleet.metrics` alone**, as restricted rules
+(`ip saddr { <node>/32 } tcp dport 9154 accept`), never to anyone. Nothing opens until `fleet.metrics` is set.
+The exporters themselves listen on every address (the stock packages' default) -- the firewall is the gate,
+and `hearth doctor` notes an exporter that answers anyone because the firewall feature is off. A node whose
+`trusted_nets` cover the fleet plane already lets every fleet node in; that is the admin's choice there.
+
+### The doctor
+Each feature's `check` reports its exporter not answering `/metrics` on this machine as a **problem**, only
+while metrics are wanted; `fleet.metrics` unset is a **note** (the exporters answer nobody yet); the firewall
+feature off with `fleet.metrics` set is a note per port. `hearth status` shows the exporter units in the
+feature's row like any unit of its own.
+
+## Checking by hand
+From the metrics node (every other address is refused):
+```
+curl -s http://<node>:9154/metrics | grep ^postfix_up
+curl -s http://<node>:9166/metrics | grep ^dovecot_auth
+curl -s http://<node>:9187/metrics | grep ^pg_up
+curl -s http://<node>:9113/metrics | grep ^nginx_up
+curl -s http://<node>:8081/metrics | grep ^pdns_auth_uptime
+curl -s http://<node>:11334/metrics | grep ^rspamd_scanned
+curl -s -H "Host: login.<base_domain>" http://<node>/metrics | grep ^hearth_build_info
+cat /var/lib/prometheus/node-exporter/hearth.prom          # on the node
+```
+On the node, `hearth doctor` probes every exporter; `hearth firewall status` lists the ports and whom they are
+open to; `hearth web render notes` shows the `/metrics` location.
+
+## Files hearth writes for this
+- `/etc/systemd/system/<exporter>.service.d/hearth-metrics.conf` -- a drop-in on a stock exporter's unit (the
+  nginx exporter's `stub_status` address; the postgres exporter's environment file; the postfix exporter's log file). Removed when metrics
+  are not wanted; `hearth forget <feature>` removes it too.
+- `/etc/nginx/conf.d/hearth-stub-status.conf` -- nginx's `stub_status` on `127.0.0.1:8099` (web and edge write
+  the same text).
+- `/etc/hearth/metrics/postgres-exporter.env` -- `DATA_SOURCE_NAME` for the postgres exporter (no secret in it).
+- Lines in files hearth already writes: Dovecot's `conf.d/90-hearth.conf` (the stats listener, the metric
+  blocks), pdns's `pdns.d/hearth.conf` (`webserver=yes` ...), rspamd's `local.d/worker-controller.inc`
+  (`bind_socket`, `secure_ip`), bad-ips's `94-role.conf` (`metrics_dir`, `metrics_interval`).

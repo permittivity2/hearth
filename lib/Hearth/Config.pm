@@ -76,6 +76,13 @@ sub edges ($self) {
     return ref $e eq 'ARRAY' ? @$e : defined $e && length $e ? ($e) : ();
 }
 
+# fleet.metrics: the node that scrapes the fleet (docs/metrics-exposed.md); undef when none is named
+sub metrics_node ($self) { return Hearth::Util::metrics_node($self->load) }
+# Are the exporters wanted on this node? When the metrics feature is enabled here -- or, until that
+# feature runs everywhere, when fleet.metrics names a metrics node: a node that knows who scrapes it
+# exposes. The one switch every feature's exporter, the firewall and the doctor read.
+sub metrics_on ($self) { return ($self->is_enabled('metrics') || defined $self->metrics_node) ? 1 : 0 }
+
 sub enabled_features ($self) {
     my $f = $self->load->{features};
     return sort grep { bool($f->{$_}{enabled}) } keys %$f;

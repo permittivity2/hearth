@@ -68,7 +68,7 @@ sub new ($class, %o) {
 # ---- wiring ----------------------------------------------------------------
 
 sub config   ($self) { $self->{config}   //= Hearth::Config->new }
-sub features ($self) { $self->{features} //= Hearth::Features->new }
+sub features ($self) { $self->{features} //= Hearth::Features->new(metrics => sub { $self->config->metrics_on }) }   # the exporters follow the config's switch
 sub node     ($self) { $self->{node}     //= Hearth::Node->new(dry_run => $self->{opt}{'dry-run'}, log => $self->logger) }
 sub state    ($self) { $self->{state}    //= Hearth::State->new(dry_run => $self->{opt}{'dry-run'}) }
 sub systemd  ($self) { $self->{systemd}  //= Hearth::Systemd->new(dry_run => $self->{opt}{'dry-run'}, no_block => ($self->{opt}{boot} ? 1 : 0), log => $self->logger) }

@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg bool);
+use Hearth::Exporters ();
 
 # Feature module `antispam`: rspamd in front of the mail feature's Postfix (a
 # milter on 127.0.0.1:11332), with Redis for its statistics, greylisting and
@@ -51,7 +52,7 @@ sub check ($self) {
     push @problems, 'reject_score must be above spam_score' if !@problems && $self->reject_score <= $self->spam_score;
     push @notes, 'greylisting is on: a sender\'s first mail waits a few minutes' if $self->greylist;
     push @problems, 'rspamd is not answering on 127.0.0.1:11334 (hearth logs antispam)' unless $self->stats;
-    return { problems => \@problems, notes => \@notes };
+    return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 
 # ---- what the mail feature renders for us -------------------------------------------
@@ -116,7 +117,7 @@ sub rspamd_files ($self) {
     my %f = (
         'worker-proxy.inc'      => "bind_socket = \"127.0.0.1:11332\";\nmilter = yes;\ntimeout = 120s;\nupstream \"local\" {\n  default = yes;\n  self_scan = yes;\n}\n",
         'worker-normal.inc'     => "bind_socket = \"127.0.0.1:11333\";\n",
-        'worker-controller.inc' => "bind_socket = \"127.0.0.1:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n",
+        'worker-controller.inc' => $self->controller_text,
         'redis.conf'            => "servers = \"127.0.0.1:6379\";\n",
         'classifier-bayes.conf' => "backend = \"redis\";\nautolearn = $auto;\nnew_schema = true;\nexpire = 8640000;\n",
         # headers on every scanned message, also from loopback and private addresses (a relay node
@@ -127,6 +128,17 @@ sub rspamd_files ($self) {
         'actions.conf'          => "reject = " . $self->reject_score . ";\nadd_header = " . $self->spam_score . ";\ngreylist = " . ($self->spam_score - 2) . ";\n",
     );
     return \%f;
+}
+
+# The controller: the loopback, trusted without a password (rspamc as root). With metrics wanted it
+# listens on every address and trusts the metrics node too, which reads /metrics from it (docs/
+# metrics-exposed.md); the firewall opens 11334 to that node alone. One bind line: the loopback and the
+# wildcard on one port would collide.
+sub controller_port { return 11334 }
+sub controller_text ($self) {
+    my $on = Hearth::Exporters::on($self);
+    my $node = $on ? Hearth::Exporters::node($self) : undef;
+    return 'bind_socket = "' . ($on ? '*' : '127.0.0.1') . ':' . controller_port() . "\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n" . (defined $node ? "secure_ip = \"$node\";   # the metrics node reads /metrics\n" : '');
 }
 
 sub prepare ($self) {
