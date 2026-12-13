@@ -176,7 +176,10 @@ sub check ($self) {
             push @{ $h->{$svc}{age} < 90 ? \@notes : \@problems }, "$svc is running but not answering on 127.0.0.1:$PORT{$svc}" . ($h->{$svc}{age} < 90 ? ' (started just now)' : '');
         }
         if ($h->{prometheus}{up}) {
-            push @problems, "target down: $_->{job} $_->{instance}" . ($_->{host} ? " ($_->{host})" : '') . ($_->{error} ? ": $_->{error}" : '') for grep { $_->{health} ne 'up' } $self->targets_live;
+            # a target Prometheus has not scraped yet (health unknown: new in the list) is not down, it is new
+            push @problems, "target down: $_->{job} $_->{instance}" . ($_->{host} ? " ($_->{host})" : '') . ($_->{error} ? ": $_->{error}" : '') for grep { $_->{health} eq 'down' } $self->targets_live;
+            my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } $self->targets_live;
+            push @notes, "$new target" . ($new == 1 ? '' : 's') . ' waiting for the first scrape' if $new;
             push @problems, 'no alert rules are loaded (hearth metrics reload)' unless $h->{rules};
         }
         push @problems, 'Alertmanager has no mail receiver (hearth metrics reload)' if $h->{alertmanager}{up} && !$h->{receiver};
@@ -935,7 +938,7 @@ sub cmd_status ($self, @args) {
     for (@t) { $job{ $_->{job} }{total}++; $job{ $_->{job} }{up}++ if $_->{health} eq 'up' }
     my $data = { role => 'server', url => $self->url, retention => $self->retention, tsdb_mb => $self->tsdb_mb, services => $h, rules => $h->{rules}, receiver => $h->{receiver},
                  watchdog => $self->watchdog_alive, jobs => \%job, targets => \@t, alerts => \@alerts, mail_to => $self->mail_to, smtp => $self->smtp, nodes_asked_at => $self->state->{asked_at} };
-    my $bad = (grep { $_->{health} ne 'up' } @t) || grep { !$h->{$_}{up} } (qw(prometheus alertmanager blackbox), ($self->grafana_installed ? 'grafana' : ()));
+    my $bad = (grep { $_->{health} eq 'down' } @t) || grep { !$h->{$_}{up} } (qw(prometheus alertmanager blackbox), ($self->grafana_installed ? 'grafana' : ()));
     if ($self->opt('json')) { $self->json($data); return $bad ? 1 : 0 }
     $self->say('metrics: server at ' . $self->url);
     for my $svc (qw(prometheus alertmanager blackbox grafana)) {
@@ -947,7 +950,9 @@ sub cmd_status ($self, @args) {
     if (%job) {
         $self->say('  targets:');
         $self->say(sprintf('    %-16s %d/%d up', $_, $job{$_}{up} // 0, $job{$_}{total})) for sort keys %job;
-        $self->say("    down: $_->{job} $_->{instance}" . ($_->{error} ? " -- $_->{error}" : '')) for grep { $_->{health} ne 'up' } @t;
+        $self->say("    down: $_->{job} $_->{instance}" . ($_->{error} ? " -- $_->{error}" : '')) for grep { $_->{health} eq 'down' } @t;
+        my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } @t;
+        $self->say("    $new waiting for the first scrape") if $new;
     }
     else { $self->say('  targets:      none yet' . ($h->{prometheus}{up} ? '' : ' (Prometheus is not answering)')) }
     $self->say('  alerts:       ' . (@alerts ? scalar(@alerts) . ' firing (hearth metrics alerts)' : 'none firing'));
@@ -975,17 +980,20 @@ sub cmd_targets ($self, @args) {
             for my $t (@{ $g->{targets} }) {
                 my $l = $live{"$job $t"};
                 push @rows, { job => $job, target => $t, host => $g->{labels}{host} // '', feature => $g->{labels}{feature} // ($g->{labels}{extra} ? 'config' : ''),
-                              state => !$self->server ? '' : $l ? ($l->{health} eq 'up' ? 'up' : "DOWN" . ($l->{error} ? ": $l->{error}" : '')) : 'not scraped yet' };
+                              state => !$self->server ? '' : $l ? _state($l) : 'not scraped yet' };
             }
         }
     }
-    for my $g (@{ $self->probe_groups }) { push @rows, map { my $l = $live{"blackbox-http $_"}; +{ job => 'blackbox-http', target => $_, host => $g->{labels}{host} // '', feature => 'probe', state => !$self->server ? '' : $l ? ($l->{health} eq 'up' ? 'up' : 'DOWN') : 'not scraped yet' } } @{ $g->{targets} } }
+    for my $g (@{ $self->probe_groups }) { push @rows, map { my $l = $live{"blackbox-http $_"}; +{ job => 'blackbox-http', target => $_, host => $g->{labels}{host} // '', feature => 'probe', state => !$self->server ? '' : $l ? _state($l) : 'not scraped yet' } } @{ $g->{targets} } }
     if ($self->opt('json')) { $self->json({ targets => \@rows, files => $self->targets_dir, asked_at => $self->state->{asked_at} }); return 0 }
     return $self->say('no targets: no node of the fleet has a feature with an exporter yet') // 0 unless @rows;
     $self->say(table([ 'JOB', 'TARGET', 'HOST', 'FEATURE', 'STATE' ], map { [ @$_{qw(job target host feature state)} ] } @rows));
     $self->say('files: ' . $self->targets_dir . '/<job>.json' . ($self->server ? '' : ' (this node is not the server: what the server would write for the fleet it sees)'));
     return (grep { $_->{state} =~ /^DOWN/ } @rows) ? 1 : 0;
 }
+
+# a target's state for people: up, DOWN with Prometheus's reason, or new in the list and not scraped yet (health unknown)
+sub _state ($l) { return $l->{health} eq 'up' ? 'up' : $l->{health} eq 'down' ? 'DOWN' . ($l->{error} ? ": $l->{error}" : '') : 'waiting for the first scrape' }
 
 sub cmd_alerts ($self, @args) {
     $self->getopts(\@args);

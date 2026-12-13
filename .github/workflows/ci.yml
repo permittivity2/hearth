@@ -485,6 +485,8 @@ jobs:
           for i in $(seq 1 30); do curl -fsS -G --data-urlencode 'query=probe_success{instance="https://login.example.com/"}' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null && break; sleep 2; done
           curl -fsS -G --data-urlencode 'query=probe_success{instance="https://login.example.com/"}' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null   # the site answers over TLS the prober trusts
           sudo hearth metrics test | grep "sent HearthTestAlert" >/dev/null
+          for i in $(seq 1 60); do sudo hearth metrics targets | grep -E "DOWN|waiting for the first scrape" >/dev/null || break; sleep 3; done   # the exporters apply just started, their first scrapes
+          sudo hearth metrics targets
           sudo hearth metrics status
           curl -sS -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 401 >/dev/null          # a stranger
           curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep "Ready" >/dev/null             # ann is an admin
