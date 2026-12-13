@@ -133,6 +133,7 @@ sub note_seen ($self, $entry, $peer) {
 
 # `hearth --json <verb>`: ($rc, $json_text) or ($rc, undef, $error)
 sub run_hearth ($self, $verb) {
+    local $ENV{HEARTH_FLEET_INSIDE} = 1;        # the fleet feature's own check must not probe the listener that is running it
     my ($rc, $out, $err) = $self->runner->($self->hearth_bin, '--json', $verb);
     return ($rc, undef, "hearth $verb exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0 || $rc == 1;   # 1: something is wrong on the box, still JSON
     return ($rc, undef, "no JSON from hearth $verb: " . errmsg($err || $out || 'no output')) unless ($out // '') =~ /^\s*[\{\[]/ && eval { JSON::PP->new->decode($out); 1 };

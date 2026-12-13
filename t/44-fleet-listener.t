@@ -1,0 +1,408 @@
+# The fleet listener (Hearth::Fleet::App under Test::Mojo with a fake runner and a fake
+# systemd-run), the feature module's checks, and the client against a real TLS listener in a
+# forked daemon: signing end to end, the certificate name pinned on first contact, a changed
+# name refused, the error lines a person reads.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use IO::Socket::INET ();
+use JSON::PP ();
+use POSIX ();
+use lib "$FindBin::Bin/../lib";
+use Hearth;
+use Hearth::Util qw(spew_atomic slurp run_cmd);
+
+plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
+plan skip_all => 'CryptX is not installed (apt install libcryptx-perl)' unless eval { require Crypt::PK::Ed25519; 1 };
+require Hearth::Fleet::Sign;
+require Hearth::Fleet::App;
+require Hearth::Fleet::Client;
+require Hearth::Fleet::Listener;
+
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(jobs keys state config.d features etc tls);
+$ENV{HEARTH_FLEET_JOBS} = "$d/jobs"; $ENV{HEARTH_FLEET_SEEN} = "$d/state/seen.json"; $ENV{HEARTH_BIN} = "$d/hearth";
+$ENV{HEARTH_PROC} = "$d/noproc"; delete $ENV{HEARTH_FLEET_AUDIT};
+
+# two masters: one trusted below, one not
+my $line  = Hearth::Fleet::Sign::keygen("$d/keys/master.key", 'master');
+my $pk    = Hearth::Fleet::Sign::load_private("$d/keys/master.key");
+my $other_line = Hearth::Fleet::Sign::keygen("$d/keys/other.key", 'other');
+my $other = Hearth::Fleet::Sign::load_private("$d/keys/other.key");
+my $T0 = 1_800_000_000;
+
+# ---- the fake machine: hearth, systemd-run, systemctl --------------------------------------------------
+my (@cmds, %unit);     # %unit: unit name -> { shows => n, state => 'running'|'exited'|'failed', rc }
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, [@cmd];
+    if ($cmd[0] eq "$d/hearth") {
+        my $verb = $cmd[2];
+        $main::inside = $ENV{HEARTH_FLEET_INSIDE};
+        return (0, qq({"hearth":"$Hearth::VERSION","hostname":"node1","ok":true,"features":[{"name":"web","enabled":true}]}\n), '') if $verb eq 'status';
+        return (1, qq({"hearth":"$Hearth::VERSION","healthy":false,"problems":["web: nginx.service inactive"]}\n), '') if $verb eq 'doctor';
+        return (0, qq([{"name":"web","summary":"w"}]\n), '') if $verb eq 'features';
+        return (2, '', "usage: nonsense\n");
+    }
+    if ($cmd[0] eq 'systemd-run') {
+        my ($u) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '--unit' } 0 .. $#cmd;
+        my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @cmd;
+        return (1, '', "Failed to start transient service unit: Unit $u.service already exists.\n") if $unit{"$u.service"};
+        $unit{"$u.service"} = { state => 'running', rc => 0, log => $log };
+        open my $fh, '>>', $log; print {$fh} "job started\n"; close $fh;
+        return (0, '', '');
+    }
+    if ($cmd[0] eq 'systemctl') {
+        my $u = $cmd[-1];
+        if ($cmd[2] eq 'show') {
+            my $j = $unit{$u} or return (0, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\n", '');
+            my ($a, $s) = $j->{state} eq 'running' ? ('active', 'running') : $j->{state} eq 'exited' ? ('active', 'exited') : ('failed', 'failed');
+            return (0, "LoadState=loaded\nActiveState=$a\nSubState=$s\nResult=" . ($j->{state} eq 'failed' ? 'exit-code' : 'success') . "\nExecMainStatus=$j->{rc}\n", '');
+        }
+        if ($cmd[2] eq 'stop' || $cmd[2] eq 'reset-failed') { delete $unit{$u}; return (0, '', '') }
+    }
+    return (0, '', '');
+};
+sub finish_job ($id, $rc = 0) {   # the job ends on the fake machine
+    my $u = "hearth-job-$id.service";
+    open my $fh, '>>', $unit{$u}{log}; print {$fh} ($rc ? "something failed\n" : "  nothing to change\n"); close $fh;
+    $unit{$u}{state} = $rc ? 'failed' : 'exited'; $unit{$u}{rc} = $rc;
+}
+
+my @audit;
+my $now = $T0;
+my $t = Test::Mojo->new('Hearth::Fleet::App');
+my $app = $t->app;
+$app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
+$app->node_name('node1.home.test');
+$app->runner($runner);
+$app->now(sub { $now });
+$app->audit_to(sub ($l) { push @audit, $l });
+
+# one signed request: the four headers for this method and path (a fresh nonce unless given)
+sub signed ($key, $method, $path, $body = '', %o) { return { Hearth::Fleet::Sign::sign($key, $method, $path, $body, $o{time} // $now, $o{nonce}) } }
+
+# ---- healthz, unsigned ---------------------------------------------------------------------------------
+$t->get_ok('/healthz')->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/hearthd' => $Hearth::VERSION)->json_is('/node' => 'node1.home.test')
+  ->header_is('X-Hearth-Node' => 'node1.home.test')->header_is('Cache-Control' => 'no-store');
+is scalar @audit, 0, 'healthz is not logged';
+
+# ---- unsigned and badly signed: 401 with the reason, one audit line each -------------------------------
+$t->get_ok('/status')->status_is(401)->json_is('/error' => 'refused: unsigned request');
+like $audit[-1], qr/^from=127\.0\.0\.1 GET \/status refused "unsigned request" \d+ms$/, 'the refusal is logged: peer, verb, reason, ms' or diag $audit[-1];
+$t->get_ok('/status' => signed($other, 'GET', '/status'))->status_is(401)->json_is('/error' => 'refused: unknown key');
+$t->get_ok('/status' => signed($pk, 'GET', '/status', '', time => $now - 61))->status_is(401)->json_like('/error' => qr/^refused: stale time: the request is 61 s behind this node's clock \(allowed 60 s either way\)$/);
+$t->get_ok('/status' => signed($pk, 'GET', '/status', '', time => $now + 61))->status_is(401)->json_like('/error' => qr/61 s ahead of this node's clock/);
+my $h = signed($pk, 'GET', '/status');
+$t->get_ok('/status' => $h)->status_is(200);
+$t->get_ok('/status' => $h)->status_is(401)->json_is('/error' => 'refused: replayed nonce');
+like $audit[-1], qr/refused "replayed nonce"/, 'the replay is logged';
+$h = signed($pk, 'GET', '/status');
+$t->get_ok('/doctor' => $h)->status_is(401)->json_is('/error' => 'refused: bad signature', 'a signature for another path');
+$t->post_ok('/status' => $h)->status_is(401)->json_is('/error' => 'refused: bad signature', 'a signature for another method');
+{ my %part = %$h; delete $part{'X-Hearth-Nonce'}; $t->get_ok('/status' => \%part)->status_is(401)->json_like('/error' => qr/^refused: incomplete signature/) }
+# the wrong address: the master may only ask from elsewhere
+$app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['203.0.113.9'] } ] } });
+$t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(401)->json_is('/error' => 'refused: address 127.0.0.1 not allowed for the key of master');
+$app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.0/8'] } ] } });
+$t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200, 'a network in from');
+$app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
+
+# ---- the verbs: hearth --json as it printed it, the exit code in a header -------------------------------
+@cmds = ();
+$t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->content_type_like(qr{^application/json})->header_is('X-Hearth-Exit' => '0')
+  ->json_is('/hostname' => 'node1')->json_is('/ok' => JSON::PP::true)->header_is('X-Hearth-Node' => 'node1.home.test');
+is_deeply $cmds[-1], [ "$d/hearth", '--json', 'status' ], 'hearth --json status, a fixed argv';
+is $main::inside, 1, 'hearth runs with HEARTH_FLEET_INSIDE set: its fleet check must not probe the listener that runs it';
+ok !$ENV{HEARTH_FLEET_INSIDE}, 'and the mark does not outlive the call';
+like $audit[-1], qr/^key=master from=127\.0\.0\.1 GET \/status ok exit=0 \d+ms$/, 'a good call is logged with the master' or diag $audit[-1];
+$t->get_ok('/doctor' => signed($pk, 'GET', '/doctor'))->status_is(200)->header_is('X-Hearth-Exit' => '1')->json_is('/healthy' => JSON::PP::false);
+$t->get_ok('/features' => signed($pk, 'GET', '/features'))->status_is(200)->json_is('/0/name' => 'web');
+ok -f "$d/state/seen.json", 'the master is remembered';
+my $seen = JSON::PP->new->decode(slurp("$d/state/seen.json"));
+my ($b64) = $line =~ /^hearth-key ed25519 (\S+)/;
+is $seen->{$b64}{label}, 'master', '... by key, with its label'; is $seen->{$b64}{from}, '127.0.0.1', '... and where from'; is $seen->{$b64}{at}, $now, '... and when';
+$t->get_ok('/nonsense' => signed($pk, 'GET', '/nonsense'))->status_is(404)->json_is('/error' => 'no such path');
+$t->post_ok('/status' => signed($pk, 'POST', '/status'))->status_is(404, 'a verb with the wrong method is no path');
+$t->get_ok('/nonsense')->status_is(401, 'unsigned: 401 before anything else');
+ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } @audit), 'an unknown path is logged') or diag explain \@audit;
+# hearth breaking is a 500
+{
+    my $saved = $app->runner;
+    $app->runner(sub (@c) { return (3, '', "hearth: boom\n") });
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(500)->json_like('/error' => qr/^hearth status exited 3: hearth: boom$/);
+    $app->runner(sub (@c) { return (0, "not json\n", '') });
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(500)->json_like('/error' => qr/^no JSON from hearth status/);
+    $app->runner($saved);
+}
+
+# ---- jobs: a transient unit, one at a time, its state and log -------------------------------------------
+@cmds = ();
+$t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202)->json_is('/what' => 'apply')->json_is('/state' => 'running')->json_like('/job' => qr/^\d{8}-\d{6}-[0-9a-f]{6}$/);
+my $id = $t->tx->res->json->{job};
+my ($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
+my $argv = join ' ', @$sr;
+like $argv, qr/^systemd-run --quiet --unit hearth-job-\Q$id\E --description Hearth fleet job: apply --no-block --service-type exec -p RemainAfterExit=yes -p StandardOutput=append:\Q$d\E\/jobs\/\Q$id\E\.log -p StandardError=inherit -- \Q$d\E\/hearth apply$/, 'systemd-run: a unit of its own, output appended to the job log, hearth apply' or diag $argv;
+like $audit[-1], qr/POST \/jobs\/apply ok \d+ms job=\Q$id\E$/, 'the job id in the log line';
+ok -f "$d/jobs/$id.json" && -f "$d/jobs/$id.log", 'the record and the log';
+$t->post_ok('/jobs/upgrade' => signed($pk, 'POST', '/jobs/upgrade'))->status_is(409)->json_is('/job' => $id)->json_like('/error' => qr/^a apply job is already running: \Q$id\E$/);
+like $audit[-1], qr/POST \/jobs\/upgrade busy \d+ms job=\Q$id\E$/, 'busy is logged';
+$t->get_ok("/jobs/$id" => signed($pk, 'GET', "/jobs/$id"))->status_is(200)->json_is('/state' => 'running')->json_is('/log' => "job started\n")->json_is('/started' => $now)->json_hasnt('/rc');
+finish_job($id);
+$now += 30;
+$t->get_ok("/jobs/$id" => signed($pk, 'GET', "/jobs/$id"))->status_is(200)->json_is('/state' => 'done')->json_is('/rc' => 0)->json_is('/finished' => $now)->json_is('/log' => "job started\n  nothing to change\n");
+ok((grep { "@$_" eq "systemctl --no-ask-password stop -- hearth-job-$id.service" } @cmds), 'a finished unit is stopped (unloaded)');
+is JSON::PP->new->decode(slurp("$d/jobs/$id.json"))->{state}, 'done', 'the outcome is kept in the record';
+@cmds = ();
+$t->get_ok("/jobs/$id" => signed($pk, 'GET', "/jobs/$id"))->status_is(200)->json_is('/state' => 'done');
+ok !(grep { $_->[0] eq 'systemctl' } @cmds), 'a finished job is answered from the record, systemd is not asked again';
+# the upgrade: apt through sh -c with the noninteractive frontend
+@cmds = ();
+$t->post_ok('/jobs/upgrade' => signed($pk, 'POST', '/jobs/upgrade'))->status_is(202)->json_is('/what' => 'upgrade');
+my $uid = $t->tx->res->json->{job};
+($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
+like join(' ', @$sr), qr/-p Environment=DEBIAN_FRONTEND=noninteractive -- \/bin\/sh -c apt-get -q update >\/dev\/null && apt-get -q -y install hearthd$/, 'the upgrade command' or diag "@$sr";
+finish_job($uid, 100);
+$t->get_ok("/jobs/$uid" => signed($pk, 'GET', "/jobs/$uid"))->status_is(200)->json_is('/state' => 'failed')->json_is('/rc' => 100)->json_like('/log' => qr/something failed/);
+ok((grep { "@$_" eq "systemctl --no-ask-password reset-failed -- hearth-job-$uid.service" } @cmds), 'a failed unit is reset');
+# a job whose unit vanished (the node rebooted)
+$t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202);
+my $gone = $t->tx->res->json->{job};
+delete $unit{"hearth-job-$gone.service"};
+$t->get_ok("/jobs/$gone" => signed($pk, 'GET', "/jobs/$gone"))->status_is(200)->json_is('/state' => 'failed')->json_like('/note' => qr/unit is gone/);
+$t->get_ok('/jobs/20250101-000000-abcdef' => signed($pk, 'GET', '/jobs/20250101-000000-abcdef'))->status_is(404)->json_is('/error' => 'no such job');
+$t->get_ok('/jobs/../etc' => signed($pk, 'GET', '/jobs/../etc'))->status_is(404, 'an id that is not one is no path');
+# pruning: a day later the finished jobs are gone, the record of one still running stays
+$now += 86401;
+is $app->prune_jobs, 3, 'three finished jobs pruned';
+ok !-e "$d/jobs/$id.json" && !-e "$d/jobs/$id.log", 'record and log gone';
+$t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202, 'and a new job starts');
+my $live = $t->tx->res->json->{job};
+is $app->prune_jobs, 0, 'the running one stays';
+finish_job($live);
+# systemd-run failing is a 500 with its words
+{
+    my $saved = $app->runner;
+    $app->runner(sub (@c) { return $c[0] eq 'systemd-run' ? (1, '', "Failed to start transient service unit: Access denied\n") : $saved->(@c) });
+    $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(500)->json_like('/error' => qr/^cannot start the job: systemd-run failed: Failed to start transient service unit: Access denied$/);
+    $app->runner($saved);
+}
+
+# ---- the masters as the app reads them: junk left out; the config re-read when it changes on disk -------
+is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry is not a master';
+{
+    local $ENV{HEARTH_CONF} = "$d/hearth.conf"; local $ENV{HEARTH_CONF_D} = "$d/config.d";
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+    my $a2 = Hearth::Fleet::App->new;
+    is_deeply $a2->masters, [], 'no masters configured';
+    is $a2->node_name, 'node.home.test', 'no hostname readable: node.<base_domain>';
+    spew_atomic("$d/config.d/fleet-masters.yml", "fleet:\n  masters:\n    - key: \"$line\"\n      from: [127.0.0.1]\n");
+    utime time + 2, time + 2, "$d/config.d/fleet-masters.yml";    # a new file: the directory's mtime changes too
+    is_deeply [ map { $_->{label} } @{ $a2->masters } ], ['master'], 'the new drop-in is seen without a restart';
+}
+
+# ---- the feature module ----------------------------------------------------------------------------------
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [198.51.100.7, 198.51.100.8]\n  masters:\n    - key: \"$line\"\n      from: [198.51.100.7]\n    - key: nonsense\n      from: [198.51.100.7]\n");
+    unlink "$d/config.d/fleet-masters.yml";
+    spew_atomic("$d/features/fleet.yml", slurp("$FindBin::Bin/../features/fleet.yml"));
+    spew_atomic("$d/features/certificates.yml", slurp("$FindBin::Bin/../features/certificates.yml"));
+    spew_atomic("$d/config.d/fleet.yml", "features:\n  fleet:\n    enabled: true\n  certificates:\n    enabled: true\n");
+    local $ENV{HEARTH_CONF} = "$d/hearth.conf"; local $ENV{HEARTH_FEATURES_DIR} = "$d/features"; local $ENV{HEARTH_STATE} = "$d/state.yml";
+    local $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; local $ENV{HEARTH_LOCK} = "$d/lock"; local $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+    local $ENV{HEARTH_TLS_DIR} = "$d/tls"; local $ENV{HEARTH_FLEET_DIR} = "$d/fleetdir"; local $ENV{HEARTH_FLEET_STATE} = "$d/fleetstate"; local $ENV{HEARTH_FLEET_SEEN} = "$d/fleetstate/seen.json";
+    require Hearth::CLI;
+    { package FakeNode; sub hostname { 'Node-One' } sub ipv4_addresses { ('203.0.113.1', '198.51.100.8') } }
+    my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
+    my (@runs, $probe);
+    my $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => sub (@c) { push @runs, [@c]; (0, '', '') }, probe => sub ($m) { $probe });
+    is $mod->address, '198.51.100.8', 'the fleet address: the fleet.nodes entry that is ours';
+    is $mod->listen, 'https://198.51.100.8:8470', 'where it listens';
+    is $mod->listen_url, "https://198.51.100.8:8470?cert=$d/tls/node-fullchain.crt&key=$d/tls/node.key", 'the daemon\'s listen URL with the node certificate';
+    is $mod->node_name, 'node-one.home.test', 'the node\'s name: the hostname\'s first label, lower-cased, under base_domain';
+    is_deeply [ $mod->tls_names ], ['node-one.home.test'], 'asked of the certificate';
+    is_deeply [ $mod->firewall_ports ], [ { port => 8470, proto => 'tcp', from => ['198.51.100.7/32'] } ], 'the firewall: 8470 from the masters alone (a bad entry opens nothing)';
+    is_deeply [ $mod->http_sites ], [], 'no nginx site'; is_deeply [ $mod->verbs ], [], 'no verbs of its own (hearth fleet ... is the command)';
+    is_deeply [ $mod->prepare ], [ "made $d/fleetdir (root only)", "made $d/fleetstate (root only)", "made $d/fleetstate/jobs (root only)" ], 'prepare: the root-only directories';
+    is((stat "$d/fleetstate")[2] & 0777, 0700, '... 0700'); is_deeply [ $mod->prepare ], [], 'prepare is idempotent';
+    is_deeply [ $mod->tls_changed ], ['restarted hearth-fleet (new certificate)'], 'a new certificate restarts the daemon';
+    is "@{ $runs[-1] }", 'systemctl --no-ask-password restart -- hearth-fleet.service', '... with systemctl';
+    # check: no certificate yet
+    my $c = $mod->check;
+    is_deeply $c->{problems}, ['fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'a bad master entry is a problem';
+    is_deeply $c->{notes}, ['no certificate yet (hearth apply issues one)', 'master has never asked this node', 'no master key on this node (hearth fleet key) -- only needed to ask other nodes'], 'the notes' or diag explain $c;
+    spew_atomic("$d/tls/node-fullchain.crt", "x\n"); spew_atomic("$d/tls/node.key", "x\n");
+    $probe = { up => 0, answers => 0, error => 'no listener on 198.51.100.8:8470 (sudo hearth enable fleet there)' };
+    $c = $mod->check;
+    like $c->{problems}[0], qr/^hearth-fleet is not answering on https:\/\/198\.51\.100\.8:8470 \(no listener on .*; journalctl -u hearth-fleet\.service\)$/, 'not answering is a problem';
+    is $mod->status_text, 'not answering', 'status text';
+    $probe = { up => 1, answers => 1, hearthd => $Hearth::VERSION, node => 'node-one.home.test', names => ['home.test', 'www.home.test'] };
+    $c = $mod->check;
+    is_deeply $c->{problems}, ["the certificate does not carry this node's name node-one.home.test (hearth cert renew)", 'fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'the certificate without the node name';
+    $probe->{names} = ['home.test', 'node-one.home.test'];
+    spew_atomic("$d/fleetstate/seen.json", JSON::PP->new->encode({ $b64 => { label => 'master', from => '198.51.100.7', at => 1 } }));
+    spew_atomic("$d/fleetdir/master.key", "x\n");
+    $c = $mod->check;
+    is_deeply $c->{problems}, ['fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'healthy but for the bad entry';
+    is_deeply $c->{notes}, [], 'no notes once the master has asked and a key is here';
+    is $mod->status_text, 'answering on 198.51.100.8:8470, 1 master', 'status text with the masters';
+    { local $ENV{HEARTH_FLEET_INSIDE} = 1; is_deeply $mod->health, { up => 1, answers => 1, hearthd => $Hearth::VERSION, inside => 1 }, 'inside the listener: answering, no probe' }
+    is_deeply [ $mod->data ], [ { what => 'the pinned node names, the job logs and who asked', path => "$d/fleetstate" } ], 'what forget keeps';
+    # reconcile (Hearth::Daemon's): an old daemon is restarted
+    @runs = ();
+    $probe = { up => 1, answers => 1, hearthd => '0.1.0', names => [] };
+    like join('|', $mod->reconcile), qr/^restarted hearth-fleet \(ran 0\.1\.0, now \Q$Hearth::VERSION\E\)$/, 'reconcile restarts a daemon from an older hearthd';
+    # a config with no masters and the address given by hand
+    $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, address => '203.0.113.5', port => 9000 }, runner => sub { (0, '', '') }, probe => sub { $probe });
+    is $mod->listen, 'https://203.0.113.5:9000', 'address and port from the config';
+    $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+    $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, probe => sub { $probe });
+    is $mod->address, '203.0.113.1', 'no fleet.nodes: the first global address';
+    is_deeply [ $mod->firewall_ports ], [], 'no masters: nothing opened';
+    like $mod->check->{notes}[-1], qr/^no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow/, 'says how to allow one';
+}
+
+# ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
+SKIP: {
+    my ($orc) = run_cmd('openssl', 'version');
+    skip 'openssl is not installed', 40 if $orc != 0;
+    # a CA and two node certificates: node1.home.test and node2.home.test (a rebuilt node)
+    my $ssl = "$d/ssl"; mkdir $ssl;
+    sub ossl (@a) { my ($rc, $out, $err) = run_cmd('openssl', @a); die "openssl @a: $err" if $rc != 0; return $out }
+    ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/ca.key", '-out', "$ssl/ca.crt", '-subj', '/CN=Test Fleet CA', '-days', '2');
+    ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/other-ca.key", '-out', "$ssl/other-ca.crt", '-subj', '/CN=Another CA', '-days', '2');
+    for my $n (qw(node1 node2)) {
+        spew_atomic("$ssl/$n.ext", "basicConstraints=CA:FALSE\nsubjectAltName=DNS:home.test,DNS:$n.home.test\n");
+        ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', "$ssl/$n.key");
+        ossl('req', '-new', '-key', "$ssl/$n.key", '-subj', '/CN=home.test', '-out', "$ssl/$n.csr");
+        ossl('x509', '-req', '-in', "$ssl/$n.csr", '-CA', "$ssl/ca.crt", '-CAkey', "$ssl/ca.key", '-CAcreateserial', '-days', '1', '-sha256', '-extfile', "$ssl/$n.ext", '-out', "$ssl/$n.crt");
+        spew_atomic("$ssl/$n-fullchain.crt", slurp("$ssl/$n.crt") . slurp("$ssl/ca.crt"));
+    }
+    my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 3;
+    my @kids;
+    # a listener in a child: the app with a fake machine, the certificate of $node, trusting $line from 127.0.0.1
+    my $serve = sub ($node, $port, $masters) {
+        my $pid = fork // die "fork: $!";
+        if (!$pid) {
+            require Mojo::Server::Daemon;
+            $ENV{HEARTH_FLEET_JOBS} = "$d/jobs-$node"; mkdir $ENV{HEARTH_FLEET_JOBS};
+            $ENV{HEARTH_FLEET_SEEN} = "$d/state/seen-$node.json";
+            $ENV{HEARTH_FLEET_AUDIT} = "$d/audit-$node.log";
+            my %shows;
+            my $kid_runner = sub (@c) {
+                pop @c if ref $c[-1];
+                if ($c[0] eq "$d/hearth") { return $c[2] eq 'status' ? (0, qq({"hearth":"$Hearth::VERSION","hostname":"$node","ok":true,"features":[]}\n), '') : $c[2] eq 'doctor' ? (1, qq({"healthy":false,"problems":["x"]}\n), '') : (0, "[]\n", '') }
+                if ($c[0] eq 'systemd-run') { my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @c; open my $fh, '>>', $log; print {$fh} "applying on $node\n"; close $fh; return (0, '', '') }
+                if ($c[0] eq 'systemctl' && $c[2] eq 'show') {
+                    my $u = $c[-1];
+                    if ($shows{$u}++ < 1) { return (0, "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\n", '') }
+                    my ($log) = $u =~ /^hearth-job-(.+)\.service$/; open my $fh, '>>', "$ENV{HEARTH_FLEET_JOBS}/$log.log"; print {$fh} "  nothing to change\n"; close $fh;
+                    return (0, "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\n", '');
+                }
+                return (0, '', '');
+            };
+            my $app = Hearth::Fleet::App->new;
+            $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => $masters } });
+            $app->node_name("$node.home.test");
+            $app->runner($kid_runner);
+            $app->log->level('fatal');
+            my $daemon = Mojo::Server::Daemon->new(app => $app, listen => ["https://127.0.0.1:$port?cert=$ssl/$node-fullchain.crt&key=$ssl/$node.key"], silent => 1);
+            $daemon->run;
+            POSIX::_exit(0);
+        }
+        push @kids, $pid;
+        for (1 .. 100) { last if IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 1); select undef, undef, undef, 0.05 }
+        return $pid;
+    };
+    END { kill 'TERM', $_ for @kids }
+    my @masters = ({ key => $line, from => ['127.0.0.1'] });
+    $serve->('node1', $ports[0], \@masters);
+    $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
+    my $cnow = time;
+    my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
+    my $c = Hearth::Fleet::Client->new(%copts, port => $ports[0]);
+    # first contact: the chain verifies, the node names itself, the name is in the certificate and under .home.test -> pinned
+    my $a = $c->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'ask status over TLS with the signature' or diag $a->{error};
+    is $a->{hostname}, 'node1', 'the node\'s answer'; is $a->{exit}, 0, 'hearth\'s exit code'; like $a->{text}, qr/^\{"hearth"/, 'the JSON text as the node printed it';
+    my $pin = $c->pin('127.0.0.1');
+    is $pin->{name}, 'node1.home.test', 'the certificate name pinned on first contact'; is $pin->{hearthd}, $Hearth::VERSION, '... with the hearthd version'; ok $pin->{first_seen} >= $cnow && $pin->{last_contact} >= $cnow, '... and when';
+    like slurp("$d/state/nodes.yml"), qr/^# Hearth: the certificate name each node showed/, 'the pins file says what it is'; is((stat "$d/state/nodes.yml")[2] & 0777, 0600, 'root-only');
+    $a = $c->ask('127.0.0.1', 'doctor');
+    is $a->{exit}, 1, 'doctor: exit 1 rides along'; ok !$a->{healthy}, 'and its JSON';
+    $a = $c->ask('ops@127.0.0.1', 'features');
+    is_deeply $a->{features}, [], 'features (a list); a user@ prefix from the ssh days is dropped';
+    my $h = $c->healthz('127.0.0.1');
+    is $h->{name}, 'node1.home.test', 'healthz: unsigned, the pinned name'; is $h->{hearthd}, $Hearth::VERSION, '... the version'; is_deeply $h->{names}, ['home.test', 'node1.home.test'], '... the certificate\'s names';
+    # a job, followed to its end
+    my @log;
+    my $r = $c->run('127.0.0.1', 'apply', on_log => sub ($t) { push @log, $t }, sleep => sub { });
+    is $r->{state}, 'done', 'run apply: done' or diag explain $r; is $r->{rc}, 0, 'rc 0'; like $r->{job}, qr/^\d{8}-\d{6}-[0-9a-f]{6}$/, 'the job id';
+    is join('', @log), "applying on node1\n  nothing to change\n", 'the log, as it appeared';
+    my $j = $c->job('127.0.0.1', $r->{job});
+    is $j->{state}, 'done', 'job: looked at again';
+    {
+        # the listener away for a while (an upgrade restarts it mid-job): follow waits up to the grace, then gives up
+        package AwayClient; our @ISA = ('Hearth::Fleet::Client');
+        our (@answers, $calls);
+        sub job ($self, $node, $id) { $calls++; return shift @answers // { node => $node, error => "no listener on $node:1 (sudo hearth enable fleet there)" } }
+        package main;
+        my $clock = 1000;
+        my $ac = AwayClient->new(%copts, now => sub { $clock });
+        @AwayClient::answers = ({ node => 'n', error => 'no listener on n:1 (x)' }, { node => 'n', error => 'cannot connect to n:1: y' }, { node => 'n', job => 'j', state => 'running', log => "a\n" }, { node => 'n', job => 'j', state => 'done', rc => 0, log => "a\nb\n" });
+        my @l;
+        my $fr = $ac->follow('n', '20250101-000000-abcdef', on_log => sub ($t) { push @l, $t }, sleep => sub ($n) { $clock += $n });
+        is $fr->{state}, 'done', 'follow rode out two connection errors'; is join('', @l), "a\nb\n", 'and lost no log';
+        @AwayClient::answers = (); $AwayClient::calls = 0;
+        $fr = $ac->follow('n', '20250101-000000-abcdef', sleep => sub ($n) { $clock += $n }, grace => 10);
+        like $fr->{error}, qr/^no listener on n:1 .* -- the listener went away while job 20250101-000000-abcdef ran; hearth fleet job n 20250101-000000-abcdef looks again$/, 'gone for longer than the grace: gives up and says how to look again';
+        ok $AwayClient::calls >= 5 && $AwayClient::calls <= 7, 'polled through the grace' or diag $AwayClient::calls;
+        @AwayClient::answers = ({ node => 'n', error => 'n refused: unknown key' });
+        is $ac->follow('n', '20250101-000000-abcdef')->{error}, 'n refused: unknown key', 'any other error ends the follow at once';
+    }
+    like(eval { $c->job('127.0.0.1', '../x'); 1 } ? '' : $@, qr/is not a job id/, 'a job id is checked before it goes on the wire');
+    # the audit on the node
+    my $audit = slurp("$d/audit-node1.log");
+    like $audit, qr/^key=master from=127\.0\.0\.1 GET \/status ok exit=0 \d+ms$/m, 'the node logged the call' or diag $audit;
+    like $audit, qr/POST \/jobs\/apply ok \d+ms job=\Q$r->{job}\E/, 'and the job';
+    # refusals: a key the node does not trust, a clock out of step
+    my $c2 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/other.key", port => $ports[0]);
+    $a = $c2->ask('127.0.0.1', 'status');
+    is $a->{error}, '127.0.0.1 refused: unknown key -- on 127.0.0.1: hearth fleet allow "<this node\'s line>" --from <this node\'s address>', 'an untrusted key: the listener\'s reason and what to do';
+    my $c3 = Hearth::Fleet::Client->new(%copts, port => $ports[0], now => sub { time - 300 });
+    $a = $c3->ask('127.0.0.1', 'status');
+    like $a->{error}, qr/^127\.0\.0\.1 refused: stale time: the request is \d+ s behind this node's clock \(allowed 60 s either way\) -- the clocks differ: check NTP on both nodes$/, 'a clock out of step';
+    like slurp("$d/audit-node1.log"), qr/refused "unknown key"/, 'refusals are logged on the node';
+    # the "rebuilt" node: same address, another certificate name -> refused before anything is sent
+    my $c4 = Hearth::Fleet::Client->new(%copts, port => $ports[1]);
+    $a = $c4->ask('127.0.0.1', 'status');
+    is $a->{error}, '127.0.0.1: certificate name changed -- it was node1.home.test, the certificate now carries home.test, node2.home.test (if the node was rebuilt: sudo hearth fleet forget 127.0.0.1)', 'a changed certificate name is refused' or diag $a->{error};
+    ok !-e "$d/audit-node2.log" || slurp("$d/audit-node2.log") eq '', 'nothing reached node2: the request was never sent';
+    ok $c4->forget('127.0.0.1'), 'forget clears the pin'; ok !$c4->forget('127.0.0.1'), 'twice: nothing to clear';
+    $a = $c4->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'after forget the new name is accepted' or diag $a->{error}; is $c4->pin('127.0.0.1')->{name}, 'node2.home.test', 'and pinned';
+    # no listener; the wrong CA; a certificate without a name under base_domain
+    my $c5 = Hearth::Fleet::Client->new(%copts, port => $ports[2]);
+    $a = $c5->ask('127.0.0.1', 'status');
+    is $a->{error}, "no listener on 127.0.0.1:$ports[2] (sudo hearth enable fleet there)", 'no listener: says to enable fleet there';
+    my $c6 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => "$ssl/other-ca.crt");
+    $a = $c6->ask('127.0.0.1', 'status');
+    like $a->{error}, qr/^127\.0\.0\.1: certificate not trusted here \(.*certificate verify failed.*\) -- the fleet's CA: sudo hearth cert ca export/, 'another CA: not trusted, and what to do' or diag $a->{error};
+    my $c7 = Hearth::Fleet::Client->new(%copts, port => $ports[1], base_domain => 'elsewhere.test', pins_file => "$d/state/nodes2.yml");
+    $a = $c7->ask('127.0.0.1', 'status');
+    like $a->{error}, qr/^127\.0\.0\.1: the certificate carries no name of this node under \.elsewhere\.test \(home\.test, node2\.home\.test; it calls itself node2\.home\.test\)/, 'a certificate of another suite' or diag $a->{error};
+    # no master key here
+    my $c8 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/none.key", port => $ports[1]);
+    is $c8->ask('127.0.0.1', 'status')->{error}, 'no master key on this node (sudo hearth fleet key makes one)', 'no key: says to make one';
+    # the liveness probe the feature module uses: no chain check, the names it saw
+    my $p = Hearth::Fleet::Client->probe('127.0.0.1', port => $ports[1], timeout => 3);
+    is_deeply [ @$p{qw(up answers hearthd node)} ], [ 1, 1, $Hearth::VERSION, 'node2.home.test' ], 'probe: up, the version, the name' or diag explain $p;
+    is_deeply $p->{names}, ['home.test', 'node2.home.test'], '... and the certificate\'s names';
+    $p = Hearth::Fleet::Client->probe('127.0.0.1', port => $ports[2], timeout => 3);
+    is_deeply [ @$p{qw(up answers)} ], [ 0, 0 ], 'probe: nothing there'; like $p->{error}, qr/^no listener on/, '... says so';
+    kill 'TERM', $_ for @kids; waitpid $_, 0 for @kids; @kids = ();
+}
+
+done_testing;

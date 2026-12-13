@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Daemon';
 use File::Path qw(make_path);
 use JSON::PP ();
+use Hearth;
 use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
@@ -102,10 +103,23 @@ sub prepare ($self) {
 }
 
 # the listener's health: an unsigned /healthz over TLS without verifying the chain (the probe asks whether
-# it answers; whether the certificate is right is check()'s question, answered from the names it saw)
+# it answers; whether the certificate is right is check()'s question, answered from the certificate file).
+# Inside the listener itself -- it runs `hearth status` for a master, and that status checks this feature
+# -- the probe would wait on the one process that is busy running us: being asked is the proof it answers.
 sub health ($self) {
+    return { up => 1, answers => 1, hearthd => $Hearth::VERSION, inside => 1 } if $ENV{HEARTH_FLEET_INSIDE};
     return $self->{probe}->($self) if $self->{probe};
-    return Hearth::Fleet::Client->probe($self->address, port => $self->port, timeout => 3);
+    my $h = Hearth::Fleet::Client->probe($self->address, port => $self->port, timeout => 3);
+    unless ($h->{answers}) { sleep 1; $h = Hearth::Fleet::Client->probe($self->address, port => $self->port, timeout => 3) }   # busy with a master's status?
+    return $h;
+}
+
+# the names in the node certificate, read from the file (the certificates feature's reader); undef when unknown
+sub cert_names ($self) {
+    my $cli = $self->cli or return undef;
+    my $c = eval { $cli->module('certificates') } or return undef;
+    my $info = eval { $c->cert_info($c->cert_file) } or return undef;
+    return ref $info->{names} eq 'ARRAY' ? $info->{names} : undef;
 }
 
 sub check ($self) {
@@ -116,8 +130,9 @@ sub check ($self) {
     if (!-f $self->cert_file || !-f $self->key_file) { push @notes, 'no certificate yet (hearth apply issues one)' }
     else {
         my $h = $self->health;
-        if (!$h->{answers}) { push @problems, 'hearth-fleet is not answering on ' . $self->listen . " ($h->{error}; journalctl -u " . $self->unit . ')' }
-        elsif (ref $h->{names} eq 'ARRAY' && !grep { $_ eq $name } @{ $h->{names} }) { push @problems, "the certificate does not carry this node's name $name (hearth cert renew)" }
+        push @problems, 'hearth-fleet is not answering on ' . $self->listen . " ($h->{error}; journalctl -u " . $self->unit . ')' unless $h->{answers};
+        my $names = $self->cert_names // ($h->{answers} ? $h->{names} : undef);
+        push @problems, "the certificate does not carry this node's name $name (hearth cert renew)" if ref $names eq 'ARRAY' && !grep { $_ eq $name } @$names;
     }
     my ($good, $bad) = $self->masters;
     push @problems, "fleet.masters: $_" for @$bad;

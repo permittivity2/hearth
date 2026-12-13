@@ -105,7 +105,11 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   auth => 1 | 'basic', extra => '<nginx lines>', metrics => '<the daemon>' }`; `docs/web.md`). `metrics` names
   the daemon whose `/metrics` (a Hearth daemon's own counters) the web feature serves to the fleet's metrics node
   as `/_hearth/metrics/<name>/` on the default server.
-- `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`).
+- `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`); `{ port, proto, from => [nets] }`
+  opens a port to some addresses only (the db feature's 5432 to its `allow` list, the fleet listener's 8470 to the masters).
+- `tls_names()` / `tls_changed()` -- the names the certificates feature puts into the node certificate for this module
+  (the web feature's sites, the mail host, the fleet listener's `<hostname>.<base_domain>`), and what to do when a new
+  certificate is in place (reload nginx, restart the listener).
 - `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
@@ -152,7 +156,10 @@ brings `<name>.<base_domain>` as a reverse proxy (`site_auth` 1 puts it behind t
 verbs every daemon has, `status` and `url`. A subclass sets `default_port` and adds its own
 (`lib/Hearth/Notes.pm` is the example: schema migrations in `prepare`/`reconcile`, three more verbs;
 `lib/Hearth/Drive.pm` adds `service_groups` -- extra groups for the service user -- and a site with
-`extra` nginx lines, the WebDAV location).
+`extra` nginx lines, the WebDAV location). One daemon is different: the fleet listener (`lib/Hearth/Fleet/Listener.pm`)
+listens on the node's fleet address over HTTPS with the node certificate, has no nginx site, runs as root, and
+keeps its verbs on the top-level `hearth fleet` command -- it overrides `prepare`, `health`, `check`, `http_sites`
+and `verbs`, and keeps `Hearth::Daemon`'s `reconcile` (`docs/fleet.md`).
 
 ## Testing a module
 

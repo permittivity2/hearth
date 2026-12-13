@@ -143,12 +143,15 @@ sub _connect ($self, $host, $port, %o) {
     local $@;
     my $sock = IO::Socket::SSL->new(%ssl);
     return ($sock) if $sock;
-    my $e = errmsg(($IO::Socket::SSL::SSL_ERROR // '') || ($@ // '') || ($! // '') || 'no answer');
-    return (undef, "no listener on $host:$port (sudo hearth enable fleet there)") if $e =~ /Connection refused|ECONNREFUSED/i;
-    return (undef, "no answer from $host:$port in $t s (is fleet enabled there, and its firewall open to this node?)") if $e =~ /timed? ?out/i;
-    return (undef, "no route to $host ($e)") if $e =~ /No route|unreachable|Name or service/i;
+    # what went wrong: the TCP connect (errno), or the TLS handshake (SSL_ERROR)
+    my ($refused, $timeout) = ($!{ECONNREFUSED} ? 1 : 0, $!{ETIMEDOUT} ? 1 : 0);
+    my $os = "$!";
+    my $e = errmsg(($IO::Socket::SSL::SSL_ERROR // '') || ($@ // '') || $os || 'no answer');
     return (undef, "$host: certificate not trusted here ($e) -- the fleet's CA: sudo hearth cert ca export on a node that has it, sudo hearth cert ca import here") if $e =~ /certificate verify failed|unknown ca|self.signed/i;
-    return (undef, "cannot connect to $host:$port: $e");
+    return (undef, "no listener on $host:$port (sudo hearth enable fleet there)") if $refused || "$e $os" =~ /Connection refused|ECONNREFUSED/i;
+    return (undef, "no answer from $host:$port in $t s (is fleet enabled there, and its firewall open to this node?)") if $timeout || "$e $os" =~ /timed? ?out/i;
+    return (undef, "no route to $host ($e)") if "$e $os" =~ /No route|unreachable|Name or service/i;
+    return (undef, "cannot connect to $host:$port: $e" . ($os && $e !~ /\Q$os\E/ ? " ($os)" : ''));
 }
 
 # the DNS names in the peer certificate's subjectAltName, lower-cased
@@ -238,11 +241,18 @@ sub run ($self, $node, $what, %o) {
 sub follow ($self, $node, $id, %o) {
     my $poll = $o{poll} // 2;
     my $deadline = $self->{now}->() + ($o{timeout} // 3600);
-    my $seen = 0;
-    my $s;
+    my ($seen, $away, $s) = (0, undef, undef);
     while (1) {
         $s = $self->job($node, $id);
-        return $s if $s->{error};
+        if ($s->{error}) {
+            # the listener may be away for a moment: an upgrade of hearthd restarts it in the middle of the job
+            return $s unless $s->{error} =~ /no listener|no answer|cannot connect|did not answer|cannot send/;
+            $away //= $self->{now}->();
+            return { %$s, error => "$s->{error} -- the listener went away while job $id ran; hearth fleet job " . host_of($node) . " $id looks again" } if $self->{now}->() - $away > ($o{grace} // 90);
+            $o{sleep} ? $o{sleep}->($poll) : sleep $poll;
+            next;
+        }
+        $away = undef;
         my $log = $s->{log} // '';
         if (length $log > $seen) { $o{on_log}->(substr($log, $seen)) if $o{on_log}; $seen = length $log }
         last if $s->{state} ne 'running';

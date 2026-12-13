@@ -532,6 +532,31 @@ jobs:
           fi
           for i in $(seq 1 20); do sudo hearth metrics targets | grep DOWN >/dev/null || break; sleep 3; done     # Grafana's first scrape after it came up
           sudo hearth doctor
+          # the fleet listener: the box is its own master -- its key allowed from its own address, asked over TLS with
+          # the node certificate (the Hearth CA), refused when unsigned, a job started and followed, the name pinned
+          sudo hearth enable fleet
+          systemctl is-active hearth-fleet.service
+          sudo hearth cert status | grep -E "^  covers:.* $(hostname -s | tr A-Z a-z).example.com( |$)" >/dev/null   # the node's own name joined the certificate
+          line=$(sudo hearth fleet key | grep '^  hearth-key ' | sed 's/^  //')
+          echo "$line" | grep -E '^hearth-key ed25519 [A-Za-z0-9+/]{43}= ' >/dev/null
+          sudo hearth fleet allow "$line" --from "$ip"
+          sudo hearth fleet allow | grep -E "^$(hostname -s | tr A-Z a-z)\s+$ip\s+never" >/dev/null
+          sudo hearth fleet ask "$ip" status | grep '"hearth"' >/dev/null
+          sudo hearth fleet ask "$ip" features | grep '"name" : "fleet"' >/dev/null
+          sudo hearth fleet ask "$ip" doctor >/dev/null || true                                                  # exit 1 is the box's own doctor, still JSON
+          curl -sk -o /dev/null -w '%{http_code}\n' "https://$ip:8470/status" | grep -x 401 >/dev/null              # unsigned: refused
+          curl -sk "https://$ip:8470/status" | grep '"error":"refused: unsigned request"' >/dev/null
+          curl -sk "https://$ip:8470/healthz" | grep '"hearthd"' >/dev/null                                         # healthz needs no signature
+          sudo hearth fleet run "$ip" apply                                                                        # hearth apply as a transient unit, followed to the end
+          sudo hearth fleet nodes | grep -E "^$ip\s+answering\s+$(hostname -s | tr A-Z a-z).example.com\s+" >/dev/null   # the pinned name
+          sudo hearth fleet allow | grep -E "^$(hostname -s | tr A-Z a-z)\s+$ip\s+[0-9]+ s ago" >/dev/null       # the master has asked
+          sudo journalctl -t hearth-fleet --no-pager | grep -c "GET /status ok exit=" | grep -vx 0 >/dev/null
+          sudo journalctl -t hearth-fleet --no-pager | grep 'refused "unsigned request"' >/dev/null
+          sudo hearth fleet deny "$(hostname -s | tr A-Z a-z)"
+          sudo hearth fleet ask "$ip" status 2>&1 | grep "refused: unknown key" >/dev/null && exit 1 || true          # denied: refused (the command exits 1)
+          sudo hearth fleet ask "$ip" status 2>&1 | grep -c "refused: unknown key" | grep -x 1 >/dev/null
+          sudo hearth fleet allow "$line" --from "$ip" >/dev/null
+          sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb
@@ -550,5 +575,8 @@ jobs:
           sudo journalctl --no-pager -n 120 -t hearth -u 'hearth-*' || true
           sudo journalctl --no-pager -n 40 -u 'prometheus-*' || true
           sudo hearth metrics status || true
+          sudo hearth fleet nodes || true
+          sudo hearth fleet allow || true
+          sudo journalctl --no-pager -n 40 -t hearth-fleet -u hearth-fleet.service || true
           sudo journalctl --no-pager -n 40 -u prometheus.service -u prometheus-alertmanager.service -u prometheus-blackbox-exporter.service -u grafana-server.service || true
           ls -la /etc/nginx/sites-enabled/ || true

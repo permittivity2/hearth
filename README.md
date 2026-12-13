@@ -121,6 +121,11 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Firewall:** `hearth enable firewall` closes input with nftables and opens only what the enabled features listen on
   (the db port only from its allow networks), ssh from `admin_nets`; its own table, so bad-ips and other tables under
   `/etc/nftables.d/` are untouched by a reload (`docs/firewall.md`).
+- **Fleet:** `hearth enable fleet` on every node runs the fleet listener: what a node answers to the fleet's masters
+  over HTTPS on its fleet address (status, doctor, features; apply and upgrade as jobs), each request signed with the
+  master's ed25519 key (`hearth fleet key`, `hearth fleet allow` on the nodes), the node's certificate name pinned on
+  first contact. `hearth fleet ask|run|nodes` use it; the older `fleet status|doctor|upgrade|apply` still go over ssh
+  in this version. `docs/fleet.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
   Where things are, the edge asks the nodes (`hearth status --json` over the fleet key) at every apply and keeps
