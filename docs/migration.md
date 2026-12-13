@@ -6,7 +6,7 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 
 | what | verb | takes |
 |---|---|---|
-| accounts, roles, status, password hashes, aliases, blocked addresses | `hearth account import [--dry-run] < accounts.jsonl` | one JSON object per line (`docs/identity.md`, "Importing accounts"); hashes in sha512-crypt, sha256-crypt, bcrypt, yescrypt or argon2 form stay as they are |
+| accounts, roles, status, password hashes, aliases, blocked addresses | `hearth account import [--dry-run] < accounts.jsonl` | one JSON object per line (`docs/identity.md`, "Importing accounts"); hashes in sha512-crypt, sha256-crypt, bcrypt, yescrypt or argon2 form stay as they are. The old system's per-user masking domains need no rows: every Hearth account owns `<local>.<domain>` by rule (`docs/mail.md`); one whose old label differs from the local part comes in as a catch-all alias, and the blocked addresses under them as paused aliases |
 | the DKIM key a domain signs with | `hearth mail dkim import <domain> <selector> [--sign] < key.pem` | the PEM private key; the record DNS already publishes keeps matching (`docs/mail.md`) |
 | files | `hearth drive import <email> <dir>` | a directory tree, copied into the account's folder (`docs/drive.md`) |
 | notes | `hearth notes import <email> < notes.jsonl` | one JSON object per line: title, body, notebook, pinned, created_at, updated_at (`docs/notes.md`) |

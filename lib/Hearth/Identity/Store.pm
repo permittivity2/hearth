@@ -153,27 +153,62 @@ sub add_alias ($self, $id, $address, $forward_to = undef) {
     $self->_audit($id, 'alias.added', { address => $address, forward_to => $forward_to });
     return $aid;
 }
-# The click-to-block link: pause the alias a message came to, or -- for an address only the
-# account's catch-all matched -- add it as an exact alias, paused (exact beats catch-all, so the
-# catch-all no longer takes it). One event, alias.blocked, says how it came about. Returns
-# 'paused' or 'added'; dies when the alias is somebody else's or the address is an account.
-sub block_alias ($self, $id, $address) {
+# What an address is to an account, as Postfix resolves it (Hearth::Mail's maps), or undef when it is
+# not the account's: 'primary' (its own address), 'alias' (an exact row of its own, with the row),
+# 'domain' (at the account's own domain -- ann@example.com owns everything @ann.example.com, when
+# example.com is one of the mail domains given), 'catchall' (a catch-all row of its own covers the
+# domain). An exact row of another account, or another account's address, is never the account's,
+# whatever domain it sits at. The rule the block link, the account page and `hearth account alias`
+# agree on; Hearth::Util::own_domain is the same rule for the domain.
+sub address_kind ($self, $id, $address, $domains = undef) {
+    my $addr = lc($address // '');
+    return undef unless $addr =~ /^[^\s@]+@([^\s@]+\.[^\s@]+)$/;
+    my $domain = $1;
+    my $me = $self->{dbh}->selectrow_hashref('SELECT account_id, email FROM identity.accounts WHERE account_id = ?', undef, $id) or return undef;
+    return { kind => 'primary' } if lc($me->{email}) eq $addr;
+    return undef if $self->find($addr);                                    # another account's address
+    if (my $a = $self->find_alias($addr)) { return $a->{account_id} == $id ? { kind => 'alias', alias => $a } : undef }
+    # an explicit, enabled catch-all row for the domain wins over the own-domain rule, as in Postfix's alias map
+    if (my $c = $self->find_alias("\@$domain")) { return $c->{account_id} == $id ? { kind => 'catchall', alias => $c } : undef if $c->{enabled} // 1 }
+    my ($mine_domain) = lc($me->{email}) =~ /@(.+)$/;
+    return { kind => 'domain' } if $domain eq Hearth::Util::own_domain($me->{email}) && (!$domains || grep { $_ eq $mine_domain } @$domains);
+    return undef;
+}
+
+# Block an address of the account's: pause the alias a message came to, or -- for an address at the
+# account's own domain, or one only its catch-all matched -- add it as an exact alias, paused (the
+# exact address beats the domain and the catch-all, so they go on working for everything else).
+# One event, alias.blocked, says how it came about and through what (via: block_link, the mail's
+# link; page, the account page). Returns 'paused' or 'added'; dies when the address is not the
+# account's to block ($domains: the mail domains, as address_kind takes them).
+sub block_alias ($self, $id, $address, %o) {
     my $addr = lc $address;
     my $dbh = $self->{dbh};
-    my $a = $self->find_alias($addr);
-    die "$addr is not your alias\n" if $a && $a->{account_id} != $id;
-    die "$addr is an account's own address\n" if !$a && $self->find($addr);
+    my $k = $self->address_kind($id, $addr, $o{domains});
+    die "$addr is an account's own address\n" if $k && $k->{kind} eq 'primary';
+    die "$addr is not one of your addresses\n" unless $k;
+    my $a = $k->{alias} && $k->{kind} eq 'alias' ? $k->{alias} : undef;
     $dbh->begin_work;
     my $how = eval {
         my $how;
         if ($a) { $dbh->do('UPDATE identity.aliases SET enabled = false WHERE alias_id = ?', undef, $a->{alias_id}); $how = 'paused' }
         else    { $dbh->do('INSERT INTO identity.aliases (address, account_id, enabled) VALUES (?, ?, false)', undef, $addr, $id); $how = 'added' }
-        $self->_audit($id, 'alias.blocked', { address => $addr, via => 'block_link', how => $how });
+        $self->_audit($id, 'alias.blocked', { address => $addr, via => ($o{via} // 'block_link'), how => $how, ($k->{kind} ne 'alias' ? (kind => $k->{kind}) : ()) });
         $dbh->commit;
         $how;
     };
     if (!defined $how) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
     return $how;
+}
+# ...and let it through again: the paused row of the account's is resumed. Returns 1, or 0 when there
+# is no such paused row of theirs (nothing was blocked).
+sub unblock_alias ($self, $id, $address, %o) {
+    my $addr = lc $address;
+    my $a = $self->find_alias($addr);
+    return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1);
+    $self->{dbh}->do('UPDATE identity.aliases SET enabled = true WHERE alias_id = ?', undef, $a->{alias_id});
+    $self->_audit($id, 'alias.unblocked', { address => $addr, via => ($o{via} // 'page') });
+    return 1;
 }
 sub remove_alias ($self, $address) {
     my $a = $self->find_alias($address) or return 0;

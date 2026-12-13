@@ -48,8 +48,9 @@ checked through crypt(3) -- and argon2 (`$argon2id$`, `$argon2i$`, `$argon2d$`, 
 Crypt::Argon2, which the login feature installs; Dovecot has its own ARGON2 schemes and the mail feature
 hands it the right prefix). `roles` defaults to `[user]`, `status` to `active` (`disabled` locks the
 account), `aliases` are added when missing (`enabled: false` = paused, `@domain` = catch-all,
-`forward_to` = delivered elsewhere). Without `password_hash` the account has no password (send an
-invitation). An account that exists is left alone, its missing aliases still added, so an import can be
+`forward_to` = delivered elsewhere). Addresses at the account's own domain (`anything@ann.example.com` for
+`ann@example.com`, `docs/mail.md`) need no alias at all -- only the blocked ones come in, as paused aliases.
+Without `password_hash` the account has no password (send an invitation). An account that exists is left alone, its missing aliases still added, so an import can be
 repeated. A line with a fault is reported and skipped (exit 1 at the end); `--dry-run` tells what would
 happen. Writing the exporter for the old system is that system's job; this is the format it writes.
 

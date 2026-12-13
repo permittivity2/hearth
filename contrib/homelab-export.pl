@@ -19,6 +19,11 @@
 # catch-all); a destination that is no account is a forward and is attached to the account named by
 # --forward-owner, else reported. Blocked recipients (domainadmin.recipient_access, action REJECT,
 # user_email set) become paused aliases of that account; the ones without an owner are reported.
+# The old fleet's per-user masking domains (`@<label>.<domain>` catch-all rows, post-cutover #75) and
+# the blocks under them come along too: in Hearth every account owns `<local>.<domain>` by rule
+# (docs/mail.md), so a catch-all for exactly that domain is left out (nothing to import), one whose
+# label differs from the account's local part (cleaned, or de-duplicated with a number) stays a
+# catch-all alias, and a blocked address under either becomes a paused alias as any other block.
 use v5.36;
 use JSON::PP;
 use Getopt::Long qw(GetOptionsFromArray);
@@ -55,16 +60,17 @@ SELECT u.id, lower(u.email) AS email, u.password_hash, u.active, u.created_at,
  GROUP BY u.id
  ORDER BY lower(u.email)
 SQL
-    my $aliases = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain);
+    # at the domain, and under it: the per-user masking domains (<label>.<domain>) and the blocks there
+    my $aliases = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain, ".$domain");
 SELECT lower(source_pattern) AS source, lower(destination) AS destination, active
   FROM domainadmin.mail_aliases
- WHERE lower(split_part(source_pattern, '@', 2)) = ?
+ WHERE lower(split_part(source_pattern, '@', 2)) = ? OR lower(split_part(source_pattern, '@', 2)) LIKE '%' || ?
  ORDER BY lower(source_pattern)
 SQL
-    my $blocks = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain);
+    my $blocks = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain, ".$domain");
 SELECT lower(recipient) AS recipient, lower(user_email) AS user_email, action
   FROM domainadmin.recipient_access
- WHERE lower(split_part(recipient, '@', 2)) = ?
+ WHERE lower(split_part(recipient, '@', 2)) = ? OR lower(split_part(recipient, '@', 2)) LIKE '%' || ?
  ORDER BY lower(recipient)
 SQL
     my %by_email = map { $_->{email} => $_ } @$users;
@@ -73,6 +79,9 @@ SQL
         my $owner = $by_email{ $a->{destination} } ? $a->{destination}
                   : ($o{forward_owner} && $by_email{ lc $o{forward_owner} }) ? lc $o{forward_owner} : undef;
         if (!$owner) { push @notes, "alias $a->{source} -> $a->{destination}: the destination is no account of $domain and no --forward-owner was given; skipped"; next }
+        # the account's own domain in Hearth is its address with the @ made a dot: a catch-all for exactly that is the rule
+        # there already; one with another label (ann.smith -> ann-smith, a de-duplicating number) is kept as a catch-all alias
+        if ($a->{source} eq '@' . ($owner =~ s/\@/./r)) { next }
         push @{ $alias_of{$owner} }, { address => $a->{source}, ($a->{destination} ne $owner ? (forward_to => $a->{destination}) : ()), ($a->{active} ? () : (enabled => JSON::PP::false)) };
     }
     for my $b (@$blocks) {

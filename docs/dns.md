@@ -10,6 +10,13 @@ What the zone for `base_domain` contains:
   `NS` per nameserver;
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
   (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list);
+- what the other features publish: the mail feature's `MX`, SPF, DKIM and DMARC records, and -- for every
+  account's own domain (`ann.<base_domain>`, `docs/mail.md`) -- a **wildcard** `*.<base_domain>` `MX` and SPF
+  `TXT`, one pair for them all. A wildcard never answers for a name that has records of its own (`login`,
+  `mail`, a site): `hearth dns test anything.<base_domain> MX` names the mail host, `hearth dns test
+  login.<base_domain> MX` has no answer. No wildcard `A`, so a typo is not a host; no wildcard DMARC, so
+  `_dmarc.ann.<base_domain>` falls back to the domain's `_dmarc` (what a verifier does when the wildcard TXT it
+  finds there is not a DMARC record);
 - the extra records from the config.
 
 ```yaml

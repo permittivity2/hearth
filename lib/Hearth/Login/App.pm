@@ -27,9 +27,13 @@ use Hearth::Util ();
 #
 # Self-service, signed in (the account page at /account):
 #   POST /account/password          change the password (current one required)
-#   POST /account/aliases           add an alias address (under base_domain or a mail domain), optionally forwarding outside
-#   POST /account/aliases/remove    remove one of your aliases
+#   POST /account/block             block one of your masked addresses (an address at your own domain, an alias,
+#                                   a catch-all hit): mail to it is refused from then on
+#   POST /account/unblock           let it through again
 #   POST /account/sessions/clear    sign out everywhere else
+# Nobody makes aliases here: every account owns <local>.<domain> and any address at it is the account's
+# already (docs/mail.md, "Every account's own domain"); the page shows that domain and the masked
+# addresses mail has come to (the block links' records) with a Block/Unblock each.
 # These POSTs must come from a page of ours: the Origin (or Referer) header has to be
 # under base_domain, on top of the SameSite=Lax cookie.
 #
@@ -77,7 +81,6 @@ sub blocklinks ($self, @set) {
     return $self->{blocklinks} = Hearth::Mail::BlockLink::Store->new(dbh => $dbh);
 }
 has session_days => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{session_days} : undef) // 30 };
-has max_aliases  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_aliases} : undef) // 50 };
 # the throttle: this many failed sign-ins for an address or from a client in 15 minutes, and sign-in is refused for a while
 has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{max_failures} : undef) // 10 };
 has cookie_name  => 'hearth_session';
@@ -85,8 +88,9 @@ has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{logi
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
-# the domains an alias may live in: base_domain and the mail feature's extra domains
-has alias_domains => sub ($self) {
+# the mail domains: base_domain and the mail feature's extra domains -- an account under one of them owns
+# <local>.<domain> (Hearth::Util::own_domain), an account elsewhere has no domain of its own here
+has mail_domains => sub ($self) {
     my $m = $self->hearth->{features}{mail};
     my $extra = ref $m eq 'HASH' ? $m->{domains} : undef;
     my %seen;
@@ -125,9 +129,8 @@ sub startup ($self) {
     $me->get('/')->to('main#account');
     my $act = $me->under('/')->to('main#same_origin');
     $act->post('/password')->to('main#password');
-    $act->post('/aliases')->to('main#alias_add');
-    $act->post('/aliases/remove')->to('main#alias_remove');
-    $act->post('/aliases/toggle')->to('main#alias_toggle');
+    $act->post('/block')->to('main#address_block');
+    $act->post('/unblock')->to('main#address_unblock');
     $act->post('/blocklink')->to('main#blocklink_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
@@ -199,14 +202,47 @@ sub same_origin ($c) {
 sub account ($c, %o) {
     my $s = $c->current;
     my $store = $c->app->store;
-    my @aliases  = eval { $store->aliases_of($s->{account_id}) };
     my @sessions = eval { $store->sessions_of($s->{account_id}) };
     # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
     my $bl = eval { $c->app->blocklinks };
     my $blocklink = ($bl && eval { $bl->optout_table_ok }) ? { on => ($bl->opted_out($s->{account_id}) ? 0 : 1) } : undef;
-    $c->stash(s => $s, aliases => \@aliases, sessions => \@sessions, domains => $c->app->alias_domains, max_aliases => $c->app->max_aliases, blocklink => $blocklink,
+    $c->stash(s => $s, own_domain => $c->own_domain, masked => [ $c->masked_addresses ], sessions => \@sessions, blocklink => $blocklink,
               notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
     return $c->render('account', status => ($o{error} ? 400 : 200));
+}
+
+# the signed-in account's own domain (ann@example.com: ann.example.com), or undef when its address is not
+# under one of the mail domains (then no domain is served for it)
+sub own_domain ($c) {
+    my $s = $c->current or return undef;
+    my ($domain) = lc($s->{email}) =~ /@(.+)$/;
+    return (grep { $_ eq ($domain // '') } @{ $c->app->mail_domains }) ? Hearth::Util::own_domain($s->{email}) : undef;
+}
+
+# The account's masked addresses for the page: its exact alias rows (a blocked address is a paused row;
+# an administrator's alias, forward or catch-all is a row too) and the addresses the block links saw mail
+# come to -- at its own domain, or through a catch-all -- that have no row. Each: address, state
+# (delivering | blocked), kind (domain | alias | forward | catchall), what the row says, when mail last
+# came. Blocked ones first, then by when they were last seen, newest first, then by name.
+sub masked_addresses ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $own = $c->own_domain // '';
+    my (%by, @out);
+    for my $a (eval { $store->aliases_of($s->{account_id}) }) {
+        my $addr = lc $a->{address};
+        my ($domain) = $addr =~ /@(.+)$/;
+        my $kind = $addr =~ /^@/ ? 'catchall' : $a->{forward_to} ? 'forward' : (length $own && $domain eq $own) ? 'domain' : 'alias';
+        $by{$addr} = { address => $addr, state => (($a->{enabled} // 1) ? 'delivering' : 'blocked'), kind => $kind, forward_to => $a->{forward_to}, row => 1 };
+    }
+    my $bl = eval { $c->app->blocklinks };
+    for my $r ($bl && eval { $bl->table_ok } ? eval { $bl->seen($s->{account_id}) } : ()) {
+        my $addr = lc $r->{address};
+        if (my $have = $by{$addr}) { $have->{last_seen} //= $r->{last_seen}; $have->{messages} //= $r->{messages}; next }
+        next if $r->{kind} eq 'alias';                               # an alias that is a row no more: an administrator removed it
+        $by{$addr} = { address => $addr, state => 'delivering', kind => $r->{kind}, last_seen => $r->{last_seen}, messages => $r->{messages} };
+    }
+    return sort { ($b->{state} eq 'blocked') <=> ($a->{state} eq 'blocked') || ($b->{last_seen} // '') cmp ($a->{last_seen} // '') || $a->{address} cmp $b->{address} } values %by;
 }
 
 sub password ($c) {
@@ -222,62 +258,31 @@ sub password ($c) {
     return $c->redirect_to('/account');
 }
 
-# a random alias name, memorable enough to type: word-word-NN
-my @WORDS = qw(amber birch cedar coral delta ember fable grove harbor ivory jade kestrel lantern maple north olive pebble quartz river
-                slate thistle umber violet willow yarrow zephyr anvil basil canyon dune falcon glacier heron island juniper lagoon meadow nova);
-sub random_alias_name ($domain) {
-    my @c = ('a' .. 'z');
-    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
-    read $fh, my $bytes, 3 or die "cannot read /dev/urandom: $!\n";
-    close $fh;
-    my @b = map { ord } split //, $bytes;
-    return sprintf('%s-%s-%02d@%s', $WORDS[ $b[0] % @WORDS ], $WORDS[ $b[1] % @WORDS ], $b[2] % 100, $domain);
-}
-
-# an alias: a name under one of our domains (a bare name goes under base_domain),
-# optionally forwarding to an outside address; or a random one (random=1)
-sub alias_add ($c) {
+# Block one of your masked addresses: typed in, or one of the listed ones. An address at your own
+# domain or one your catch-all took gets an exact row, paused; an alias of yours is paused. The store
+# decides whose the address is (Hearth::Identity::Store::address_kind), the page only asks.
+sub address_block ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
     my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
-    my $forward = lc($c->param('forward_to') // ''); $forward =~ s/^\s+|\s+$//g;
-    my @domains = @{ $c->app->alias_domains };
-    if ($c->param('random')) {
-        for (1 .. 20) { $address = random_alias_name($domains[0]); last unless $store->find($address) || $store->find_alias($address) }
-    }
-    $address .= '@' . $domains[0] if length $address && $address !~ /@/;
-    my ($local, $domain) = $address =~ /^([^@]+)@([^@]+)$/ ? ($1, $2) : ('', '');
-    return $c->account(error => 'An alias looks like name or name@' . $domains[0] . '.') unless length $local && $local =~ /^[a-z0-9][a-z0-9._+-]{0,63}$/ && length $domain;
-    return $c->account(error => "Aliases can only be under " . join(', ', @domains) . '.') unless grep { $_ eq $domain } @domains;
-    return $c->account(error => 'The forwarding address is not an email address.') if length $forward && $forward !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return $c->account(error => "You already have " . $c->app->max_aliases . ' aliases.') if scalar($store->aliases_of($s->{account_id})) >= $c->app->max_aliases;
-    return $c->account(error => "$address is taken.") if $store->find($address) || $store->find_alias($address);
-    eval { $store->add_alias($s->{account_id}, $address, length $forward ? $forward : undef) } or return $c->account(error => "$address could not be added: " . ($@ =~ s/\s+$//r));
-    $c->flash(notice => "$address now " . (length $forward ? "forwards to $forward." : 'delivers to your mailbox.'));
+    my $own = $c->own_domain;
+    return $c->account(error => 'An address looks like ' . (defined $own ? "shop\@$own" : 'name@domain') . '.') unless $address =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    my $k = eval { $store->address_kind($s->{account_id}, $address, $c->app->mail_domains) };
+    return $c->account(error => "$address is your own address; it cannot be blocked.") if $k && $k->{kind} eq 'primary';
+    return $c->account(error => "$address is not one of your addresses" . (defined $own ? " (yours are anything\@$own)" : '') . '.') unless $k;
+    return $c->account(error => "$address is blocked already.") if $k->{alias} && !($k->{alias}{enabled} // 1);
+    eval { $store->block_alias($s->{account_id}, $address, via => 'page', domains => $c->app->mail_domains); 1 } or return $c->account(error => "$address could not be blocked: " . ($@ =~ s/\s+$//r));
+    $c->flash(notice => "$address is blocked: mail to it is refused from now on.");
     return $c->redirect_to('/account');
 }
 
-sub alias_remove ($c) {
+# ...and let one through again
+sub address_unblock ($c) {
     my $s = $c->current;
-    my $store = $c->app->store;
-    my $address = lc($c->param('address') // '');
-    my $a = $store->find_alias($address);
-    return $c->account(error => 'That alias is not yours.') unless $a && $a->{account_id} == $s->{account_id};
-    $store->remove_alias($address);
-    $c->flash(notice => "$address removed.");
-    return $c->redirect_to('/account');
-}
-
-# pause (mail to it is refused) or resume one of your aliases
-sub alias_toggle ($c) {
-    my $s = $c->current;
-    my $store = $c->app->store;
-    my $address = lc($c->param('address') // '');
-    my $a = $store->find_alias($address);
-    return $c->account(error => 'That alias is not yours.') unless $a && $a->{account_id} == $s->{account_id};
-    my $on = ($a->{enabled} // 1) ? 0 : 1;
-    $store->set_alias_enabled($address, $on);
-    $c->flash(notice => $on ? "$address resumed: mail to it reaches you again." : "$address paused: mail to it is refused until you resume it.");
+    my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
+    my $n = eval { $c->app->store->unblock_alias($s->{account_id}, $address, via => 'page') };
+    return $c->account(error => "$address is not a blocked address of yours.") unless $n;
+    $c->flash(notice => "$address is unblocked: mail to it reaches you again.");
     return $c->redirect_to('/account');
 }
 
@@ -289,7 +294,7 @@ sub blocklink_toggle ($c) {
     my $want = ($c->param('on') // '') eq '1' ? 1 : 0;
     $bl->set_optout($s->{account_id}, $want ? 0 : 1);
     eval { $c->app->store->_audit($s->{account_id}, $want ? 'blocklink.on' : 'blocklink.off', {}) };
-    $c->flash(notice => $want ? 'Block links are back in your incoming mail.' : 'Your incoming mail carries no block link now; the aliases above can still be paused here.');
+    $c->flash(notice => $want ? 'Block links are back in your incoming mail.' : 'Your incoming mail carries no block link now; addresses can still be blocked here.');
     return $c->redirect_to('/account');
 }
 
@@ -394,7 +399,8 @@ sub _block_link ($c) {
 }
 
 # the link's recipients that are the visitor's, each with what the page can do about it:
-#   block    an alias of theirs, still enabled; or an address their catch-all took (add + pause)
+#   block    an alias of theirs, still enabled; or an address at their own domain or one their catch-all
+#            took (add a paused row; `kind` says which)
 #   blocked  an alias of theirs that is paused already
 #   primary  the account's own address: nothing to block
 sub _block_entries ($c, $link, $s) {
@@ -406,7 +412,7 @@ sub _block_entries ($c, $link, $s) {
         if (($r->{kind} // '') eq 'primary' || lc($s->{email}) eq $addr) { push @out, { address => $addr, state => 'primary' }; next }
         my $a = eval { $store->find_alias($addr) };
         if ($a && $a->{account_id} != $s->{account_id}) { next }                  # became somebody else's since: not ours to touch
-        push @out, { address => $addr, state => ($a && !($a->{enabled} // 1)) ? 'blocked' : 'block', catchall => (!$a && ($r->{kind} // '') eq 'catchall') ? 1 : 0 };
+        push @out, { address => $addr, state => ($a && !($a->{enabled} // 1)) ? 'blocked' : 'block', kind => ($a ? 'alias' : ($r->{kind} // 'alias')) };
     }
     return @out;
 }
@@ -433,7 +439,7 @@ sub block ($c) {
     my $store = $c->app->store;
     my (@done, @failed);
     for my $addr (@chosen) {
-        eval { $store->block_alias($s->{account_id}, $addr); push @done, $addr; 1 } or push @failed, "$addr (" . ($@ =~ s/\s+$//r) . ')';
+        eval { $store->block_alias($s->{account_id}, $addr, via => 'block_link', domains => $c->app->mail_domains); push @done, $addr; 1 } or push @failed, "$addr (" . ($@ =~ s/\s+$//r) . ')';
     }
     $c->stash(done => \@done, failed => \@failed);
     return $c->render('block_done', status => (@failed && !@done ? 400 : 200));
@@ -881,7 +887,7 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 % for my $e (@$entries) {
   <div class="item"><div class="who"><span class="addr"><%= $e->{address} %></span></div><div class="acts">
 %   if ($e->{state} eq 'block') {
-    <label class="check"><input type="checkbox" name="address" value="<%= $e->{address} %>" checked> <%= $e->{catchall} ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
+    <label class="check"><input type="checkbox" name="address" value="<%= $e->{address} %>" checked> <%= $e->{kind} eq 'domain' ? 'Block this address (an address at your own domain; every other address there keeps working)' : $e->{kind} eq 'catchall' ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
 %   } elsif ($e->{state} eq 'blocked') {
     <small>already blocked</small>
 %   } else {
@@ -908,14 +914,14 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 % if (@$failed) {
 <p class="banner banner--error error">Could not block: <%= join '; ', @$failed %></p>
 % }
-<p class="lead">Changed your mind? <a href="/account">Your account page</a> lists your aliases; resume one there.</p>
+<p class="lead">Changed your mind? <a href="/account">Your account page</a> lists your blocked addresses; unblock one there.</p>
 </div>
 
 @@ block_invalid.html.ep
 % layout 'hearth', title => 'Link not valid', app_name => 'Account', menu_email => (current ? current->{email} : '');
 <div class="narrow">
 <h1>This link is not valid any more</h1>
-<p class="lead">It is too old, or never existed. Your aliases can still be paused on <a href="/account">your account page</a>.</p>
+<p class="lead">It is too old, or never existed. An address can still be blocked on <a href="/account">your account page</a>.</p>
 </div>
 
 @@ account.html.ep
@@ -943,38 +949,43 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 </form>
 </div></section>
 
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Aliases <small>(<%= scalar @$aliases %> of <%= $max_aliases %>)</small></h2></div><div class="panel__body">
-<p>Extra addresses that reach you. Hand one out instead of your real address; pause it when it leaks (mail to a paused alias is refused). A bare name goes under <%= $domains->[0] %>; with a forwarding address the mail goes there instead of your mailbox.</p>
-% if (@$aliases) {
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Your addresses</h2></div><div class="panel__body">
+% if ($own_domain) {
+<p>Every address at <strong>@<%= $own_domain %></strong> is yours and lands in your mailbox -- there is nothing to set up. Give each party an address of its own, say <code>shop@<%= $own_domain %></code> to the shop, and when one starts bringing mail you do not want, block it here (or with the link in the mail): mail to it is refused from then on, every other address keeps working. You can also write <em>from</em> such an address (in webmail, an identity under Settings; in any other client, the From address), so the other side only ever sees it.</p>
+% } else {
+<p>Your address is not under one of this suite's mail domains, so no domain of your own is served here.</p>
+% }
+<h3>Masked addresses <small>(the ones mail has come to, and the blocked ones)</small></h3>
+% if (@$masked) {
 <div class="rows">
-% for my $a (@$aliases) {
-%   my $on = $a->{enabled} // 1;
-  <div class="item <%= $on ? 'on' : 'paused' %>"><div class="who"><span class="addr"><%= $a->{address} %></span><small><%= $on ? ($a->{forward_to} ? "forwards to $a->{forward_to}" : 'your mailbox') : 'paused' %></small></div>
-  <div class="acts"><form method="post" action="/account/aliases/toggle"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="btn btn-sm"><%= $on ? 'pause' : 'resume' %></button></form>
-  <form method="post" action="/account/aliases/remove"><input type="hidden" name="address" value="<%= $a->{address} %>"><button type="submit" class="btn btn-sm btn-danger">remove</button></form></div></div>
+% for my $m (@$masked) {
+%   my $what = $m->{kind} eq 'domain' ? 'at your own domain' : $m->{kind} eq 'catchall' ? ($m->{row} ? 'your catch-all: everything at the domain, set up by an administrator' : 'reached you through your catch-all') : $m->{kind} eq 'forward' ? "an alias forwarding to $m->{forward_to}, set up by an administrator" : 'an alias, set up by an administrator';
+%   my $seen = $m->{last_seen} ? ' · last mail ' . substr("$m->{last_seen}", 0, 10) . ($m->{messages} && $m->{messages} > 1 ? " ($m->{messages} messages)" : '') : '';
+  <div class="item <%= $m->{state} eq 'blocked' ? 'paused' : 'on' %>"><div class="who"><span class="addr"><%= $m->{address} %></span><small><%= $m->{state} eq 'blocked' ? 'blocked: mail to it is refused' : $what %><%= $seen %></small></div>
+  <div class="acts">
+%   if ($m->{state} eq 'blocked') {
+    <form method="post" action="/account/unblock"><input type="hidden" name="address" value="<%= $m->{address} %>"><button type="submit" class="btn btn-sm">unblock</button></form>
+%   } elsif ($m->{kind} ne 'catchall' || !$m->{row}) {
+    <form method="post" action="/account/block"><input type="hidden" name="address" value="<%= $m->{address} %>"><button type="submit" class="btn btn-sm btn-danger">block</button></form>
+%   }
+  </div></div>
 % }
 </div>
 % } else {
-<p><small>No aliases yet.</small></p>
+<p><small>None seen yet<%= $own_domain ? ': the addresses at @' . $own_domain . ' that mail comes to will be listed here' : '' %>.</small></p>
 % }
-<form method="post" action="/account/aliases" class="form-inline">
-  <input type="hidden" name="random" value="1">
-  <button type="submit" class="btn">Make a random alias</button><span class="form-hint">(word-word-number@<%= $domains->[0] %>, to your mailbox)</span>
-</form>
-<form method="post" action="/account/aliases">
-  <div class="form-row"><label class="form-label" for="address">New alias</label>
-  <input class="form-input" id="address" name="address" type="text" placeholder="shop, or shop@<%= $domains->[0] %>" required></div>
-  <div class="form-row"><label class="form-label" for="forward_to">Forward to <small>(optional, an outside address)</small></label>
-  <input class="form-input" id="forward_to" name="forward_to" type="email" placeholder="you@elsewhere.example"></div>
-  <div class="form-actions"><button type="submit" class="btn btn-primary">Add alias</button></div>
+<form method="post" action="/account/block">
+  <div class="form-row"><label class="form-label" for="address">Block an address <small>(one of yours that is not listed yet)</small></label>
+  <input class="form-input" id="address" name="address" type="text" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'name@domain' %>" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Block</button></div>
 </form>
 % if ($blocklink) {
 <h3>The block link in your mail</h3>
 % if ($blocklink->{on}) {
-<p>Mail sent to one of your aliases carries a link that pauses that alias in one step, from any mail client.</p>
+<p>Mail sent to one of your masked addresses carries a link that blocks that address in one step, from any mail client. The list above is drawn from it.</p>
 <form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit" class="btn">Stop adding the link to my mail</button></form>
 % } else {
-<p>Your incoming mail carries no block link. Aliases can still be paused here.</p>
+<p>Your incoming mail carries no block link, and new masked addresses are not listed above. Addresses can still be blocked here.</p>
 <form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit" class="btn">Add the link to my mail again</button></form>
 % }
 % }

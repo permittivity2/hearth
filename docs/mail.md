@@ -24,8 +24,9 @@ features:
 What runs:
 
 - **Postfix**: port 25 inbound (STARTTLS offered, no AUTH), port 587 submission (TLS required, SASL
-  through Dovecot, only for accounts), virtual mailboxes looked up in `identity.accounts` through
-  `postfix-pgsql`, delivery to Dovecot over LMTP (a socket), no relay for strangers.
+  through Dovecot, only for accounts, and only from addresses the account owns), virtual mailboxes looked up
+  in `identity.accounts` through `postfix-pgsql`, every account's own domain (`<local>.<domain>`, below)
+  accepted and routed the same way, delivery to Dovecot over LMTP (a socket), no relay for strangers.
 - **Dovecot**: IMAP on 143 (STARTTLS) and 993, LMTP for Postfix, SQL passdb/userdb against the identity
   schema with a read-only `mail` database role (SELECT on a few columns of `identity.accounts` and
   `identity.credentials`), maildir storage owned by `vmail`.
@@ -49,19 +50,21 @@ What runs:
   or visible from its resolver); `retire` drops the old key early. Several mail nodes for one domain must sign with the same keys: `hearth export | hearth import` carries
   them (and which selector signs) from one node to the next; a rotation done on one node reaches the others the same way.
 - **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
-  (`v=spf1 mx -all`), the DKIM public key at `<selector>._domainkey` and a DMARC record (`p=` from
-  `dmarc_policy`, reports to `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the
-  certificate) get A records at `public_ip`.
+  (`v=spf1 mx -all`), the same two under a wildcard `*.<domain>` for the accounts' own domains, the DKIM public
+  key at `<selector>._domainkey` and a DMARC record (`p=` from `dmarc_policy`, reports to
+  `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the certificate) get A
+  records at `public_ip`.
   Start with `dmarc_policy: none`, tighten to `quarantine` and `reject` once the reports look right.
 
-Hearth owns `/etc/dovecot/conf.d/90-hearth.conf`, `/etc/postfix/hearth-mailbox.cf`, the main.cf
-settings it lists (applied with `postconf -e`, only the ones that differ) and the submission service
-in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
+Hearth owns `/etc/dovecot/conf.d/90-hearth.conf`, the `/etc/postfix/hearth-*.cf` maps (mailbox, alias,
+blocked, domain, sender), the main.cf settings it lists (applied with `postconf -e`, only the ones that differ)
+and the submission service in master.cf (`postconf -M/-P`). It comments out Dovecot's system-user login (`auth-system.conf.ext`)
 so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
 
 **Opting out:** an account can turn the link off for its own mail on the account page (`login.<base_domain>/account`,
-"The block link in your mail"); its aliases and catch-all hits then earn no link and never show on anyone's
-block page (`mail.block_link_optout`, a row per opted-out account). The aliases can still be paused on the account page.
+"The block link in your mail"); its masked addresses then earn no link, never show on anyone's block page and
+are not listed on its own page any more (`mail.block_link_optout`, a row per opted-out account). An address can
+still be blocked on the account page by typing it.
 
 ## XOAUTH2: tokens from the login service
 
@@ -109,28 +112,94 @@ sudo hearth mail dkim retire                     drop the old key now
 sudo hearth mail blocklink purge                 drop click-to-block links older than 90 days (the timer's verb)
 ```
 
-## Aliases, catch-alls, paused aliases
-`hearth account alias add sales@example.com ann@example.com` (delivers to the account) or `--forward-to
-someone@elsewhere.example`; `hearth account alias add @example.com ann@example.com` is a **catch-all**:
-everything else at the domain reaches that account. The account page of the login service manages the same
-aliases (`docs/login.md`). Postfix resolves them live from `identity.aliases` (`/etc/postfix/hearth-alias.cf`):
-the full address first -- an alias, or an account's own address, which maps to itself so that a catch-all never
-takes an account's mail -- then `@domain`. A **paused** alias (`hearth account alias disable`, the page's
-*pause*, or the click-to-block link below) is refused at RCPT time with `5.1.1 This address is not accepting
-mail`, through a `check_recipient_access` map (`/etc/postfix/hearth-blocked.cf`) that runs before the permits:
-the sender sees the refusal, no bounce is generated, and a catch-all at the domain does not take the address
-either. Resume it and mail flows again. (Mail handed to `sendmail` on the node itself does not pass the SMTP
-checks: with a catch-all it is delivered there, without one it bounces as unknown.)
+## Every account's own domain
+
+**Every account owns a domain: its address with the `@` turned into a dot.** `ann@example.com` owns
+`ann.example.com`, and any address at it -- `shop@ann.example.com`, `bank@ann.example.com`, a random string --
+lands in Ann's mailbox. Nobody makes an alias for that; the account page offers no way to (`docs/login.md`): she
+hands the shop `shop@ann.example.com` and that is the whole setup. When an address starts bringing mail she does
+not want she **blocks** it -- on the account page, or with the click-to-block link in the mail (below) -- and
+Postfix refuses that one address at RCPT from then on; every other address at her domain keeps working. She can
+also **write from** any address at her domain (a Roundcube identity, or the From address in any client), so the
+other side only ever sees the masked address. Every account under `base_domain` or one of `features.mail.domains`
+has its domain; an account whose address is not under a mail domain has none (Postfix must not take mail for a
+domain it does not serve).
+
+This is how the fleet Hearth replaces does it (its per-user masking domains, `<label>.<base>`: a `domains` row
+and a `@<label>.<base>` catch-all row per account, written at signup and by a backfill, a wildcard MX and SPF in
+the zone, the base domain's DKIM key signing the subdomain's mail, the same recipient blocking as any address).
+Hearth keeps the shape but not the rows: the rule *is* the data, so a new account has its domain the moment it
+exists and nothing is provisioned, backfilled or de-duplicated. The one difference that follows: the domain is
+the address as written (`ann.smith@example.com` owns `ann.smith.example.com`, a fine DNS name), where the old
+fleet cleaned the label (`ann-smith`); an imported account whose old label differs keeps that label as a
+catch-all alias (`docs/migration.md`). An underscore in a local part makes a domain the wider world cannot
+resolve well; such an account should be given an alias elsewhere.
+
+How it runs, map by map (every one live SQL through `postfix-pgsql`; `Hearth::Mail` renders them from the mail
+domains, `Hearth::Util::own_domain` is the same rule in Perl):
+
+- **Acceptance** -- `virtual_mailbox_domains` is the list of mail domains plus `/etc/postfix/hearth-domain.cf`:
+  "is there an active account whose address, `@` made a dot, is this domain, under one of the mail domains?"
+  Unknown domains (`nobody.example.com`, a disabled account's) are refused as before.
+- **Routing** -- `/etc/postfix/hearth-alias.cf` (`virtual_alias_maps`): Postfix asks for the full address, then
+  for `@domain`. The full address finds an exact alias row (an administrator's, or a blocked address's paused
+  row -- which the blocked map refuses first); `@ann.example.com` finds the account whose own domain it is --
+  the **implicit catch-all**, unless an administrator made an explicit, enabled catch-all row for that very
+  domain (then only that row answers: never two deliveries). Postfix's `reject_unlisted_recipient` is satisfied
+  by the same answer.
+- **Blocking** -- a blocked masked address is an exact row in `identity.aliases` with `enabled = false`, the
+  very row a paused alias is, refused at RCPT by `/etc/postfix/hearth-blocked.cf` (`check_recipient_access`,
+  before the permits) with `5.1.1 This address is not accepting mail` -- the sender sees it, nothing bounces.
+  `hearth account alias disable shop@ann.example.com` writes the same row from the command line; `enable`
+  lets it through again.
+- **Sending** -- submission (587, and the edge's listener) runs `reject_authenticated_sender_login_mismatch`
+  against `/etc/postfix/hearth-sender.cf` (`smtpd_sender_login_maps`): an account may send from its own
+  address, from its aliases (exact or catch-all), and from anything at its own domain -- and from nothing else
+  (`554 5.7.1 Sender address rejected: not owned by user`). A blocked address can still be written from: it is
+  still hers. New in this version: before it, an authenticated account could send from any address at all.
+- **DKIM** -- the SigningTable gets `*@*.<domain>` next to `*@<domain>`, so mail from `shop@ann.example.com`
+  is signed with example.com's key, `d=example.com`. DMARC's relaxed alignment (its default, and
+  what Hearth publishes) counts that as aligned. No key per account.
+- **DNS** (the dns feature, `docs/dns.md`) -- one wildcard per mail domain: `*.<domain> MX 10 mail.<base_domain>`
+  and `*.<domain> TXT "v=spf1 mx -all"` (the `mx` mechanism follows the wildcard MX, so replies from the
+  domain pass SPF). A name with records of its own (`login`, `mail`, `imap`, a site) is never matched by the
+  wildcard: that is how DNS works, and the CI asks both. There is no wildcard DMARC record:
+  `_dmarc.ann.example.com` hits the wildcard TXT, which is no DMARC record, so a verifier falls back to
+  `_dmarc.<domain>` -- the policy of the domain, which is what we want. No wildcard A: a typo is not a host.
+- **The block link and the page** -- the milter resolves `shop@ann.example.com` to Ann (kind `domain`) and
+  records it with the link; the page's list of masked addresses comes from those records, so an address shows up
+  once mail has come to it (and only while the link is on for the account). Nothing else records the addresses:
+  the domain is a rule, not rows.
+- **Roundcube** (`docs/webmail.md`) -- an identity may use the account's address or any address at its own
+  domain, nothing else; the `hearth_sso` plugin says so when one is saved.
+
+## Aliases, catch-alls, paused aliases -- the administrator's tools
+The accounts' own domains cover the masked-address use. Exact aliases stay for what they are good at, and
+only an administrator makes them: `hearth account alias add sales@example.com ann@example.com` (an address at
+the mail domain itself delivers to the account), `--forward-to someone@elsewhere.example` (delivered outside
+instead), `hearth account alias add @other.example ann@example.com` (a **catch-all**: everything at a whole
+domain reaches that account), and `hearth account import` brings an older system's aliases in the same form
+(`docs/migration.md`). Postfix resolves them live from `identity.aliases` (`/etc/postfix/hearth-alias.cf`): the
+full address first -- an alias, or an account's own address, which maps to itself so that a catch-all never takes
+an account's mail -- then `@domain` (an explicit catch-all row, else the account whose own domain it is). A
+**paused** alias (`hearth account alias disable`, the page's *block*, or the click-to-block link below) is
+refused at RCPT time with `5.1.1 This address is not accepting mail`, through a `check_recipient_access` map
+(`/etc/postfix/hearth-blocked.cf`) that runs before the permits: the sender sees the refusal, no bounce is
+generated, and neither a catch-all nor the own-domain rule takes the address. Resume it and mail flows again.
+(Mail handed to `sendmail` on the node itself does not pass the SMTP checks: with a catch-all it is delivered
+there, without one it bounces as unknown.) The account page lists an administrator's aliases among the account's
+masked addresses, with a *block* each, and nothing to add or remove.
 
 ## The click-to-block link
-Mail you receive at an alias usually came from whoever you gave that alias to. When they start sending
-what you do not want, you pause the alias -- from the account page, or, with `block_link` on, from the
-message itself, in any mail client: the mail feature's milter puts **one link** into every inbound message
-addressed to an alias or a catch-all of a suite account, `https://login.<base_domain>/block/<token>`. Opening
-it shows the address the message came to with a *Block* box; blocking pauses the alias. An address that
-only your catch-all matched gets an exact alias of its own, paused (the exact address beats the catch-all,
-so the catch-all keeps working for everything else). Your account's own address is shown as such and
-cannot be blocked. A message to primary addresses only gets no link.
+Mail you receive at a masked address usually came from whoever you gave that address to. When they start
+sending what you do not want, you block the address -- from the account page, or, with `block_link` on, from
+the message itself, in any mail client: the mail feature's milter puts **one link** into every inbound message
+addressed to an address at an account's own domain, an alias or a catch-all of a suite account,
+`https://login.<base_domain>/block/<token>`. Opening it shows the address the message came to with a *Block*
+box; blocking writes the paused row (an alias is paused; an address at your own domain, or one only your
+catch-all matched, gets an exact row of its own, paused -- the exact address beats the domain and the catch-all,
+so they keep working for everything else). Your account's own address is shown as such and cannot be blocked. A
+message to primary addresses only gets no link.
 
 ```yaml
 features:

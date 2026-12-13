@@ -363,4 +363,14 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like "@f", qr/removed \Q$d\E\/plugins\/hearth_sso \(the hearth_sso plugin\)/, 'forget: the plugin gone'; ok !-e "$d/plugins/hearth_sso" && !-l "$d/plugin-links/hearth_sso", 'really';
 }
 
+# the identity rule in the plugin: an identity may use the account's address or any address at its own domain, nothing else
+{
+    my $php = Hearth::Webmail::sso_plugin_php();
+    like $php, qr/add_hook\('identity_create', \[\$this, 'identity_check'\]\);\n\s+\$this->add_hook\('identity_update', \[\$this, 'identity_check'\]\);/, 'identity_create and identity_update go through identity_check';
+    like $php, qr/public function identity_check\(\$args\)\n\s+\{\n\s+if \(!empty\(\$args\['login'\]\)\) \{\n\s+return \$args;/, 'the first identity (login) is never questioned';
+    like $php, qr/\$own = '\@' \. str_replace\('\@', '\.', \$me\);/, 'the own domain is the address with the @ made a dot (Hearth::Util::own_domain)';
+    like $php, qr/\$args\['abort'\] = true;\n\s+\$args\['message'\] = \$this->gettext\(\['name' => 'identitydomain'/, 'anything else aborts the save with the label';
+    like Hearth::Webmail::sso_plugin_labels(), qr/^\$labels\['identitydomain'\] = 'An identity here can only use your own address or an address at your own domain, @\$domain \(anything@\$domain reaches your mailbox\)\.';$/m, 'the label, with the domain filled in';
+}
+
 done_testing;

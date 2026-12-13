@@ -6,7 +6,14 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node own_domain);
+
+# Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
+# ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
+# domain"). One rule, in one place: Postfix's maps spell it in SQL (Hearth::Mail), the block-link
+# milter, the login's account page and Roundcube's identity check all come here or copy it
+# literally. Lower-cased, since addresses match case-insensitively everywhere else too.
+sub own_domain ($email) { return lc($email // '') =~ s/@/./r }
 
 # A copy of a data structure (the effective config, a tool's arguments) with every value under a
 # secret-looking key replaced by '***': password, passwd, secret, token, passphrase, and key in its

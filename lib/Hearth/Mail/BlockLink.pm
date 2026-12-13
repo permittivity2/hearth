@@ -8,7 +8,7 @@ use Hearth::Util qw(bool spew_atomic);
 
 # The click-to-block link: a milter (hearth-mail-blocklink.service, user hearth-mail,
 # inet:127.0.0.1:8893) that puts one link into every inbound message addressed to an
-# alias or a catch-all of a suite account. The link opens the login service's
+# alias, a catch-all or the own domain of a suite account. The link opens the login service's
 # /block/<token> page, where the signed-in recipient pauses the alias the message came
 # to -- from any mail client, not only webmail. features.mail.block_link says how the
 # link travels: `header` (List-Unsubscribe), `body` (a short footer in every text part),
@@ -67,8 +67,9 @@ sub store ($self) { return Hearth::Mail::BlockLink::Store->new(dbh => $self->dbh
 
 # ---- resolution: the recipient as Postfix delivers it ------------------------------------
 # The exact address first (an enabled alias, or an account's own address: Postfix's
-# user@domain lookup), then the domain's catch-all (@domain). Postfix refuses a paused
-# alias before this milter hears of it, so one never gets here.
+# user@domain lookup), then the domain: an explicit catch-all (@domain), else the account
+# whose own domain it is (shop@ann.example.com is ann's: Hearth::Mail's alias map, same
+# order). Postfix refuses a paused alias before this milter hears of it, so one never gets here.
 sub resolve ($self, $address) {
     my $addr = lc($address // '');
     $addr =~ s/^<|>$//g;
@@ -81,14 +82,16 @@ sub resolve ($self, $address) {
     return { address => $addr, account_id => $id + 0, kind => 'primary' } if defined $id;
     ($id) = $dbh->selectrow_array('SELECT l.account_id FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = ? AND l.enabled AND a.status = \'active\'', undef, "\@$domain");
     return $self->_unless_opted_out({ address => $addr, account_id => $id + 0, kind => 'catchall' }) if defined $id;
+    ($id) = $dbh->selectrow_array('SELECT account_id FROM identity.accounts WHERE replace(lower(email), \'@\', \'.\') = ? AND status = \'active\'', undef, $domain);
+    return $self->_unless_opted_out({ address => $addr, account_id => $id + 0, kind => 'domain' }) if defined $id;
     return undef;
 }
 # an account that asked for no link (the account page) is left out of the message's recipients,
 # so its address never shows on the page either; the table missing (an older schema) means nobody did
 sub _unless_opted_out ($self, $r) { return $self->store->opted_out($r->{account_id}) ? undef : $r }
 
-# does this set of recipients earn a link? (an alias or a catch-all among them; a message
-# to primary addresses only has nothing to block)
+# does this set of recipients earn a link? (an alias, a catch-all hit or an address at an account's
+# own domain among them; a message to primary addresses only has nothing to block)
 sub wants_link ($recipients) { return (grep { $_->{kind} ne 'primary' } @{ $recipients // [] }) ? 1 : 0 }
 
 # ---- what goes into the message -----------------------------------------------------
