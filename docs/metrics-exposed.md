@@ -18,8 +18,8 @@ With the switch on, the exporter packages and units of every enabled feature are
 and started by `hearth enable <feature>` or `hearth apply`, tied to `hearth.target`, shown in `hearth status`),
 their configuration is written, and the firewall opens their ports to the metrics node. Switched off, the
 configuration goes and the exporter units hearth tied are stopped and masked. Nothing opens or answers
-anyone until `fleet.metrics` is set: an exporter nobody may reach is not opened, and `/metrics` on a site is
-denied to everyone. `hearth doctor` notes that state.
+anyone until `fleet.metrics` is set: an exporter nobody may reach is not opened, and the daemons' metrics paths
+are denied to everyone. `hearth doctor` notes that state.
 
 ## The jobs
 
@@ -32,7 +32,7 @@ denied to everyone. `hearth doctor` notes that state.
 | `nginx` | web, edge | `:9113/metrics` | `prometheus-nginx-exporter`, reading `stub_status` on `127.0.0.1:8099` (hearth adds it) | `nginx_up`, `nginx_connections_active|accepted|handled|reading|writing|waiting`, `nginx_http_requests_total`. The edge's stream half (443, mail, DNS passed through) has no `stub_status`: what nginx counts there is the :80 half |
 | `pdns` | dns | `<fleet address>:8081/metrics` | PowerDNS's built-in webserver (`webserver-allow-from` the metrics node, the loopback and itself; no API, no key) | `pdns_auth_udp_queries`, `pdns_auth_tcp_queries`, answers by rcode, latency, cache hits/misses, backend queries, `pdns_auth_uptime` |
 | `rspamd` | antispam | `:11334/metrics` | rspamd's controller (`secure_ip` the metrics node; the firewall keeps the port to it) | `rspamd_scanned_total`, `rspamd_actions_total{type=reject|add header|no action|...}`, `rspamd_learned_total`, `rspamd_spam_count`, `rspamd_ham_count`, connections, `rspamd_build_info` |
-| `hearth` | login, notes, drive, calendar, contacts, search | `/metrics` on the daemon's site, through nginx (`Host: login.<base_domain>` on `:80`) | the daemon itself (`Hearth::App::Metrics`) | `hearth_http_requests_total{app,method,status_class}`, `hearth_http_request_seconds` (a histogram: 5 ms to 5 s), `hearth_http_in_flight{app}`, `hearth_build_info{app,version}`, `process_start_time_seconds`, `process_resident_memory_bytes` |
+| `hearth` | login, notes, drive, calendar, contacts, search | `:80/_hearth/metrics/<site>/` on the node's default server, through nginx (any Host) | the daemon itself (`Hearth::App::Metrics`) | `hearth_http_requests_total{app,method,status_class}`, `hearth_http_request_seconds` (a histogram: 5 ms to 5 s), `hearth_http_in_flight{app}`, `hearth_build_info{app,version}`, `process_start_time_seconds`, `process_resident_memory_bytes` |
 
 Webmail is PHP (Roundcube) and has no job; its traffic is in `nginx`. The edge is nginx too and has the
 `nginx` job; its routes are in `hearth edge routes`.
@@ -40,19 +40,25 @@ Webmail is PHP (Roundcube) and has no job; its traffic is in `nginx`. The edge i
 ### The Hearth daemons' `/metrics`
 Every Hearth daemon (the login service and every app built on `Hearth::App`) answers `/metrics` on its loopback
 port, counted by the dispatch hooks so every request is seen and the daemon's own code is untouched. The
-scrape itself is not counted. It is reached through nginx only: the web feature renders, on every proxied site
-with a Hearth daemon behind it (and on the plain-HTTP server that otherwise only redirects to https),
+scrape itself is not counted. It is reached through nginx only, and not by the daemon's site: Prometheus cannot
+send a Host header of its own, so the metrics node asks the node **by address**, and the web feature renders, on
+the node's **default server** (the landing site, which answers whatever Host arrives on `:80` -- and on its
+plain-HTTP half when that one otherwise only redirects to https), one location per proxied site with a Hearth
+daemon behind it, named after the site:
 
 ```
-location = /metrics { allow <fleet.metrics>; deny all; access_log off; proxy_pass <the daemon>; }
+location ^~ /_hearth/metrics/<site>/ { allow <fleet.metrics>; deny all; access_log off; proxy_pass <the daemon>/metrics; }
 ```
 
 first in the server, so none of the site's guards (the login's `auth_request`) is in its way -- the metrics
-node needs no cookie. Without `fleet.metrics` the location denies everyone. The server scrapes it over http on
-the node's fleet address with the site's host name (`Host: notes.<base_domain>`), and gets `hearth_build_info`
-for the version every daemon runs. The manifests say `via: web` with the site's `host` (a bare word is a name
-under `base_domain`); the calendar site sends `/metrics` to the web view's daemon (Radicale, the site's upstream,
-has none).
+node needs no cookie. The daemon's own site answers 404 to `/metrics` (it would otherwise pass straight to the
+daemon, for anyone the site admits). Without `fleet.metrics` the locations deny everyone; without a hearth default server
+(`features.web.landing` or `default_server` off) there is nowhere to put them, and `hearth doctor` says so. The
+server scrapes `http://<node>:80/_hearth/metrics/<site>/` -- the path is fixed by the site's name, so it needs
+nothing from the node to know it -- and gets `hearth_build_info` for the version every daemon runs; the target
+carries `app=<site>`, so `up{job="hearth",app="login"}` is one series per node that runs it. The manifests say
+`via: web` with the `site` (the name of the site the daemon is behind; `Hearth::Features` derives the path); the
+calendar site's path leads to the web view's daemon (Radicale, the site's upstream, has none).
 
 ### The textfile collector
 The node exporter's textfile collector reads `*.prom` from `/var/lib/prometheus/node-exporter/` (the stock
@@ -95,11 +101,11 @@ curl -s http://<node>:9187/metrics | grep ^pg_up
 curl -s http://<node>:9113/metrics | grep ^nginx_up
 curl -s http://<node>:8081/metrics | grep ^pdns_auth_uptime
 curl -s http://<node>:11334/metrics | grep ^rspamd_scanned
-curl -s -H "Host: login.<base_domain>" http://<node>/metrics | grep ^hearth_build_info
+curl -s http://<node>/_hearth/metrics/login/ | grep ^hearth_build_info
 cat /var/lib/prometheus/node-exporter/hearth.prom          # on the node
 ```
 On the node, `hearth doctor` probes every exporter; `hearth firewall status` lists the ports and whom they are
-open to; `hearth web render notes` shows the `/metrics` location.
+open to; `hearth web render landing` shows the daemons' locations.
 
 ## Files hearth writes for this
 - `/etc/systemd/system/<exporter>.service.d/hearth-metrics.conf` -- a drop-in on a stock exporter's unit (the

@@ -25,7 +25,7 @@ spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(metrics
 spew_atomic("$d/features/mail.yml", "name: mail\nsummary: mail\nmetrics:\n  - { job: postfix, port: 9154 }\n  - { job: dovecot, port: 9166 }\n");
 spew_atomic("$d/features/db.yml", "name: db\nsummary: db\nmetrics:\n  - { job: postgres, port: 9187 }\n");
 spew_atomic("$d/features/dns.yml", "name: dns\nsummary: dns\nmetrics:\n  - { job: pdns, port: 8081 }\n");
-spew_atomic("$d/features/notes.yml", "name: notes\nsummary: notes\nmetrics:\n  - { job: hearth, via: web, host: notes }\n");
+spew_atomic("$d/features/notes.yml", "name: notes\nsummary: notes\nmetrics:\n  - { job: hearth, via: web, site: notes }\n");
 spew_atomic("$d/features/backup.yml", "name: backup\nsummary: backup\n");       # no exporter: nothing to scrape
 spew_atomic("$d/config.d/$_.yml", "features:\n  $_:\n    enabled: true\n") for qw(web login notes certificates);
 spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n");
@@ -78,7 +78,7 @@ my $http = sub ($method, $url, $body = undef) {
     return $no if $url =~ /:3000\// && $down{grafana};
     return $no if $url =~ /:9100\// && $down{node};
     return $ok->({ status => 'success', data => { version => '2.53.5' } }) if $url =~ m{/prometheus/api/v1/status/buildinfo};
-    return $ok->({ status => 'success', data => { activeTargets => [ map { { labels => { job => $_->[0], instance => $_->[1], host => $_->[2] }, health => $_->[3], lastError => $_->[4] // '', scrapePool => $_->[0] } } @targets ] } }) if $url =~ m{/api/v1/targets};
+    return $ok->({ status => 'success', data => { activeTargets => [ map { { labels => { job => $_->[0], instance => $_->[1], host => $_->[2], ($_->[5] ? (app => $_->[5]) : ()) }, health => $_->[3], lastError => $_->[4] // '', scrapePool => $_->[0] } } @targets ] } }) if $url =~ m{/api/v1/targets};
     return $ok->({ status => 'success', data => { groups => [ map { { name => "g$_" } } 1 .. $rule_groups ] } }) if $url =~ m{/api/v1/rules};
     return $ok->({ cluster => { status => 'ready' }, versionInfo => { version => '0.28.1' }, config => { original => $am_config } }) if $url =~ m{/alertmanager/api/v2/status};
     if ($url =~ m{/alertmanager/api/v2/alerts} && $method eq 'POST') { push @posted, $J->decode($body); return $ok->([]) }
@@ -195,7 +195,7 @@ like join("\n", @{ metrics(fcfg => { smtp_user => 'alerts@home.test' })->check->
 # ---- what to scrape: the manifests
 my $jobs = $s->jobs;
 is_deeply [ sort keys %$jobs ], [qw(dovecot hearth nginx node pdns postfix postgres)], 'every job the manifests declare (nginx from the real web manifest)';
-is_deeply $jobs->{hearth}, [ { job => 'hearth', via => 'web', host => 'login', path => '/metrics', feature => 'login' }, { job => 'hearth', via => 'web', host => 'notes', path => '/metrics', feature => 'notes' } ], 'the daemons reached through their sites';
+is_deeply $jobs->{hearth}, [ { job => 'hearth', via => 'web', site => 'login', path => '/_hearth/metrics/login/', feature => 'login' }, { job => 'hearth', via => 'web', site => 'notes', path => '/_hearth/metrics/notes/', feature => 'notes' } ], 'the daemons reached through their sites, each with the path its name fixes';
 is_deeply $jobs->{node}, [ { job => 'node', port => 9100, path => '/metrics', feature => 'metrics' } ], 'the node exporter, from this feature';
 
 # ---- the fleet's view
@@ -230,8 +230,11 @@ is_deeply $g->{node}, [ { targets => ['10.0.0.11:9100'], labels => { host => 'no
 is_deeply $g->{postfix}, [ { targets => ['10.0.0.12:9154'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'mail' } } ], 'postfix: the mail node only';
 is_deeply $g->{postgres}, [ { targets => ['10.0.0.12:9187'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'db' } } ], 'postgres: the db node';
 is_deeply $g->{pdns}, [], 'pdns: nobody runs dns';
-is_deeply $g->{hearth}, [ { targets => ['login.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'login', __scheme__ => 'http' } },
-                        { targets => ['notes.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'http' } } ], 'a daemon via web: by its site name, http without TLS';
+is_deeply $g->{hearth}, [ { targets => ['10.0.0.11:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'login', app => 'login', __metrics_path__ => '/_hearth/metrics/login/' } },
+                        { targets => ['10.0.0.11:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', app => 'notes', __metrics_path__ => '/_hearth/metrics/notes/' } } ], 'a daemon via web: the node\'s address on :80, the path of its site, an app label -- no name, no scheme';
+# the flaw this replaces: two nodes serving login were one target, login.<bd>:443, which resolves to one of them
+my $two = { %$view, '10.0.0.12' => { hostname => 'node-b', features => [qw(login web metrics)], hosts => ['login.home.test'], tls => 1 } };
+is_deeply [ map { "$_->{targets}[0] $_->{labels}{app} $_->{labels}{host}" } @{ $s->target_groups($two)->{hearth} } ], ['10.0.0.11:80 login node-a', '10.0.0.11:80 notes node-a', '10.0.0.12:80 login node-b'], 'two nodes serving the same site are two targets, told apart by address (and by host)';
 my $x1 = metrics(fcfg => { targets_extra => [ { job => 'node', targets => ['198.51.100.5:9100'], labels => { host => 'nas' } }, { job => 'ups', targets => ['198.51.100.6:9199'] } ] });
 my $gx = $x1->target_groups;
 is_deeply $gx->{node}[2], { targets => ['198.51.100.5:9100'], labels => { host => 'nas', extra => 'config' } }, 'targets_extra adds to a job';
@@ -247,7 +250,7 @@ spew_atomic("$d/tls/node-fullchain.crt", "crt\n"); spew_atomic("$d/tls/node.key"
 $s = metrics();
 is $s->site_scheme, 'https', 'TLS now';
 is $s->ca_source, "$d/ca/ca.crt", 'the Hearth CA is known';
-is_deeply $s->target_groups->{hearth}[1], { targets => ['notes.home.test:443'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'https' } }, 'the daemon via web is scraped over https';
+is_deeply $s->target_groups->{hearth}[1], { targets => ['10.0.0.11:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', app => 'notes', __metrics_path__ => '/_hearth/metrics/notes/' } }, 'TLS changes nothing for a daemon: plain http on :80 by address, no CA to trust';
 is_deeply $s->probe_groups->[0]{targets}, [ map { "https://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], 'the probes over https';
 is_deeply $s->probe_groups->[0]{labels}, { host => 'node-a', node => '10.0.0.11' }, 'with the default (TLS-requiring) module';
 
@@ -261,7 +264,8 @@ like $p, qr/^alerting:\n  alertmanagers:\n    - path_prefix: \/alertmanager\/\n 
 like $p, qr/^rule_files:\n  - \Q$d\E\/prom\/rules\/\*\.yml\n/m, 'the rules directory';
 like $p, qr/^  - job_name: $_(?:    # [a-z, ]+)?\n/m, "a scrape job: $_" for qw(prometheus alertmanager blackbox grafana node postfix dovecot postgres pdns hearth nginx blackbox-http);
 like $p, qr/^  - job_name: postfix    # mail\n    file_sd_configs:\n      - files: \['\Q$d\E\/prom\/targets\/postfix\.json'\]\n        refresh_interval: 30s\n/m, 'a job reads its target file';
-like $p, qr/^  - job_name: hearth    # login, notes\n    tls_config:\n      ca_file: \Q$d\E\/prom\/ca\.crt\n/m, 'the https scrape of a daemon trusts the Hearth CA';
+like $p, qr/^  - job_name: hearth    # login, notes\n    honor_labels: true    # the daemons' own app label stands; the target's names up\{\}\n    file_sd_configs:\n/m, 'the daemons job: honor_labels for the app label the daemons carry themselves, nothing per site';
+unlike $p, qr/tls_config|ca_file/, 'no scrape trusts a CA: every exporter is plain http on the fleet plane';
 like $p, qr/^  - job_name: pdns    # dns\n    file_sd_configs:.*\n.*\n.*\n    metric_relabel_configs:\n.*\n        regex: 'pdns_auth_\(backend_queries/m, 'PowerDNS counters get their _total';
 like $p, qr/job_name: blackbox-http\n    metrics_path: \/probe\n    params:\n      module: \[https_site\]\n.*\n      - files: \['\Q$d\E\/prom\/targets\/blackbox-http\.json'\].*\n.*\n    relabel_configs:.*\n.*__address__\]\n        target_label: __param_target\n.*\n        target_label: instance\n      - target_label: __address__\n        replacement: 127\.0\.0\.1:9115\n/s, 'the probes go through the blackbox exporter';
 unlike $p, qr/job_name: ups/, 'no extra job without targets_extra';
@@ -405,10 +409,19 @@ is $rc, 0, 'nothing firing: exit 0';
 like $out, qr/^no alerts firing \(the Watchdog is: the pipeline lives\)\n/, 'and says the pipeline lives';
 @alerts = ();
 like((run_verb(metrics(), 'alerts'))[1], qr/no Watchdog: Prometheus is not reaching Alertmanager/, 'no Watchdog either: says so');
-($rc, $out) = run_verb($s, 'targets');
+push @targets, ['hearth', '10.0.0.11:80', 'node-a', 'up', '', 'login'], ['hearth', '10.0.0.11:80', 'node-a', 'down', 'server returned HTTP status 403 Forbidden', 'notes'];
+($rc, $out) = run_verb(metrics(), 'targets');
 is $rc, 1, 'targets exits 1 with one down';
 like $out, qr/^JOB\s+TARGET\s+HOST\s+FEATURE\s+STATE\n/, 'the targets table';
-like $out, qr/^hearth\s+notes\.home\.test:443\s+node-a\s+notes\s+not scraped yet\n/m, 'a target Prometheus has not seen yet';
+like $out, qr/^hearth\s+10\.0\.0\.11:80\/_hearth\/metrics\/login\/\s+node-a\s+login\s+up\n/m, 'a daemon\'s row: the address and the path fetched there';
+like $out, qr/^hearth\s+10\.0\.0\.11:80\/_hearth\/metrics\/notes\/\s+node-a\s+notes\s+DOWN: server returned HTTP status 403 Forbidden\n/m, 'another daemon of the same node, same instance: its own state (the app tells them apart)';
+like join("\n", @{ metrics()->check->{problems} }), qr/^target down: hearth 10\.0\.0\.11:80 notes \(node-a\): server returned HTTP status 403 Forbidden$/m, 'the doctor names the app';
+my $jm = metrics(); $jm->{cli}{opt}{json} = 1; my ($jrc, $jout) = run_verb($jm, 'targets');
+my ($jrow) = grep { $_->{job} eq 'hearth' && ($_->{app} // '') eq 'notes' } @{ JSON::PP->new->decode($jout)->{targets} };
+is_deeply $jrow, { job => 'hearth', target => '10.0.0.11:80/_hearth/metrics/notes/', instance => '10.0.0.11:80', app => 'notes', path => '/_hearth/metrics/notes/', host => 'node-a', feature => 'notes', state => 'DOWN: server returned HTTP status 403 Forbidden' }, '--json: instance, app and path apart';
+pop @targets; pop @targets;
+($rc, $out) = run_verb($s, 'targets');
+like $out, qr/^hearth\s+10\.0\.0\.11:80\/_hearth\/metrics\/notes\/\s+node-a\s+notes\s+not scraped yet\n/m, 'a target Prometheus has not seen yet';
 like $out, qr/^node\s+10\.0\.0\.11:9100\s+node-a\s+metrics\s+up\n/m, 'one that is up';
 like $out, qr/^postfix\s+10\.0\.0\.12:9154\s+node-b\s+mail\s+DOWN: connection refused\n/m, 'one that is down';
 like $out, qr/^dovecot\s+10\.0\.0\.12:9166\s+node-b\s+mail\s+waiting for the first scrape\n/m, 'one Prometheus knows but has not scraped';

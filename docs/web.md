@@ -95,8 +95,13 @@ for the names for 180 days, so turn the redirect on only once every site is mean
 ## Metrics it exposes
 Two things for the fleet's metrics node (`docs/metrics-exposed.md`), while metrics are wanted here. The **`nginx`**
 job on `:9113`: `prometheus-nginx-exporter`, installed and gated with the feature, reading nginx's `stub_status`
-that hearth serves on `127.0.0.1:8099` (`conf.d/hearth-stub-status.conf`). And `/metrics` on every proxied site
-with a Hearth daemon behind it (the module's `http_sites` entry says `metrics => <the daemon>`): a
-`location = /metrics` first in the server, allowed to `fleet.metrics` and denied to everyone else, no login, not
-logged -- also on the plain-HTTP server that otherwise only redirects to https, since the metrics node scrapes
-over http. Without `fleet.metrics` it denies everyone. `hearth web render <site>` shows it.
+that hearth serves on `127.0.0.1:8099` (`conf.d/hearth-stub-status.conf`). And the **Hearth daemons'** own
+counters: for every proxied site with a Hearth daemon behind it (the module's `http_sites` entry says
+`metrics => <the daemon>`), a `location ^~ /_hearth/metrics/<site>/` on the **default server** (the landing),
+first in the server, passed to the daemon's `/metrics`, allowed to `fleet.metrics` and denied to everyone else,
+no login, not logged -- also on the landing's plain-HTTP server when that one otherwise only redirects to https.
+The default server because the metrics node asks this node by address (Prometheus sends no Host of its own),
+and the path by site name so the server can predict it; the daemon's own site answers 404 to `/metrics`, so its
+counters never reach the site's visitors. Without `fleet.metrics` the locations deny everyone;
+with no hearth site as the default (`landing` or `default_server` off) they are not written and `hearth doctor`
+notes it. `hearth web render landing` shows them.

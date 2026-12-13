@@ -102,7 +102,8 @@ sub sites ($self) {
                 push @problems, "site $hs->{name}: role must be a lower-case word" if defined $hs->{role} && $hs->{role} !~ /^[a-z][a-z0-9_-]*$/;
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : defined $hs->{redirect} ? 'redirect' : 'root';
-                # metrics: the daemon behind the site answers /metrics there (a Hearth daemon's own counters), for the metrics node alone
+                # metrics: the daemon behind the site has /metrics (a Hearth daemon's own counters); the default server
+                # serves it to the metrics node as /_hearth/metrics/<name>/ (metrics_locations)
                 push @problems, "site $hs->{name}: metrics must be an http://host:port URL" if defined $hs->{metrics} && $hs->{metrics} !~ m{^http://[A-Za-z0-9.\[\]:_-]+(?::\d+)?/?$};
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
@@ -127,6 +128,11 @@ sub sites ($self) {
         if ($site->{yield}) { next if grep { $host{$_} } @{ $site->{hosts} }; $host{$_} = $site->{name} for @{ $site->{hosts} } }
         push @kept, $site;
     }
+    # The daemons' metrics paths (/_hearth/metrics/<site>/, Hearth::Exporters::web_path) live on the default
+    # server: the metrics node asks this node by its address, so the Host it sends matches no site's name and
+    # lands there -- and it has to, since Prometheus cannot send a Host of its own. One place for all of them.
+    my @apps = map { { name => $_->{name}, upstream => $_->{metrics} } } grep { defined $_->{metrics} } @kept;
+    if (my ($def) = grep { $_->{default} } @kept) { $def->{metrics_apps} = \@apps if @apps }
     return (\@kept, \@problems);
 }
 
@@ -218,10 +224,13 @@ EOT
 EOT
     # a module's own nginx lines for its site (a DAV server's .well-known redirects)
     my $extra = defined $site->{extra} ? ($site->{extra} =~ s/\n?\z/\n/r) : '';
-    # /metrics for the metrics node alone (fleet.metrics; nobody at all until it is named): the daemon's
-    # own counters, no login, nothing logged -- first, so none of the site's guards is in its way, and in
-    # the plain-HTTP server too when that one only redirects (the metrics node scrapes over http)
-    my $metrics = $self->metrics_location($site);
+    # the daemons' metrics for the metrics node alone (fleet.metrics; nobody at all until it is named), on the
+    # default server only: no login, nothing logged -- first, so none of the site's guards is in its way, and
+    # in the plain-HTTP server when that one only redirects (the metrics node scrapes over plain http)
+    my $metrics = $self->metrics_locations($site);
+    # a daemon's own site shows no counters: /metrics there would pass straight to the daemon, to anyone the site
+    # admits (the login's admits everyone) -- they are read on the default server, by the metrics node alone
+    my $own = defined $site->{metrics} ? "    location = /metrics { return 404; }\n" : '';
     # a PHP application: static files from the root, .php through php-fpm
     # PHP learns the port the public sees: behind an edge the request arrives on the :8443 listener, and an
     # application building its own URLs (Roundcube's OAuth callback) would otherwise name that port
@@ -240,7 +249,7 @@ EOT
     # a redirect site: one answer, on plain HTTP and TLS alike
     my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
-$metrics$auth_pre    location / {
+$metrics$own$auth_pre    location / {
 $auth_in        proxy_pass $site->{proxy};
 $auth_hdr
         proxy_http_version 1.1;
@@ -252,7 +261,7 @@ $auth_hdr
     }
 $extra
 EOT
-$auth_pre    root $site->{root};
+$metrics$auth_pre    root $site->{root};
     index $index;
     location / {
 $auth_in        try_files $try;
@@ -295,12 +304,14 @@ $headers$body}
 EOT
 }
 
-# the /metrics location of a proxied site with a Hearth daemon behind it ('' for the others)
-sub metrics_location ($self, $site) {
-    return '' unless $site->{kind} eq 'proxy' && defined $site->{metrics};
+# the daemons' metrics locations, on the default server ('' for every other site): one per proxied site with a
+# Hearth daemon behind it, /_hearth/metrics/<site>/ passed to the daemon's /metrics. ^~ so no regex location of
+# the site's own (a PHP one) can take the request; the Host the scraper sent (an address) is passed as it came.
+sub metrics_locations ($self, $site) {
+    my @apps = @{ $site->{metrics_apps} // [] } or return '';
     my $node = $self->config->metrics_node;
     my $allow = defined $node ? "        allow $node;\n" : "        # fleet.metrics is not set: nobody\n";
-    return "    location = /metrics {\n$allow        deny all;\n        access_log off;\n        proxy_pass $site->{metrics};\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n    }\n";
+    return join '', map { "    location ^~ " . Hearth::Exporters::web_path($_->{name}) . " {\n$allow        deny all;\n        access_log off;\n        proxy_pass $_->{upstream}/metrics;\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n    }\n" } @apps;
 }
 
 sub landing_html ($self) {
@@ -510,6 +521,12 @@ sub check ($self) {
     push @notes, 'fleet.edges is set but this node has no TLS yet (hearth enable certificates): the edge listener needs it' if $self->edges && !$self->tls;
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
         push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
+    }
+    # the daemons' metrics paths are served by the default server; with no hearth site as the default the metrics
+    # node's scrapes by address land in whatever answers unknown hosts here, and find nothing
+    if (my @m = grep { defined $_->{metrics} } @$sites) {
+        push @notes, 'the metrics node scrapes ' . join(', ', map { $_->{name} } @m) . ' at /_hearth/metrics/<site>/ on the default server, and no hearth site is the default here (features.web.landing, default_server): it will find nothing'
+            if Hearth::Exporters::on($self) && defined Hearth::Exporters::node($self) && !grep { $_->{default} } @$sites;
     }
     # nginx running but not answering (or failing) for base_domain is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');

@@ -200,4 +200,5 @@ invitations by mail (iMIP); the rules listed above as not expanded.
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
 class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
-on `calendar.<base_domain>` to `fleet.metrics` alone, no login (the calendar site sends it to the web view's daemon; Radicale has none).
+to `fleet.metrics` alone as `/_hearth/metrics/calendar/` on the node's default server (by address, any Host), no login
+(the path leads to the web view's daemon; Radicale has none).

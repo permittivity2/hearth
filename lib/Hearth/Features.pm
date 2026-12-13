@@ -3,6 +3,7 @@ use v5.36;
 use YAML::XS ();
 use Carp qw(croak);
 use Hearth::Util qw(slurp);
+use Hearth::Exporters ();
 
 use constant DEFAULT_DIR => '/usr/share/hearth/features';
 
@@ -27,9 +28,9 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #       port: 9154                  #   port: an exporter on the node's addresses (path /metrics unless said)
 #       packages: [prometheus-postfix-exporter]       # the exporter's package(s) and unit(s): installed and
 #       units: [prometheus-postfix-exporter.service]  # gated with the feature only while metrics are wanted
-#     - job: hearth                 #   a Hearth daemon reached through nginx: via: web, host: the site's host
-#       via: web                    #   (a bare word is a name under base_domain); the web feature renders
-#       host: notes                 #   `location = /metrics` on that site for the metrics node alone
+#     - job: hearth                 #   a Hearth daemon reached through nginx: via: web, site: the name of the
+#       via: web                    #   site the daemon is behind. The web feature renders /_hearth/metrics/<site>/
+#       site: notes                 #   on the node's default server for the metrics node alone; path is derived
 
 # `metrics` says whether the exporters are wanted here (a code ref asked each time, so a config change
 # within one run is seen; the CLI passes Hearth::Config::metrics_on). Off, the manifests' metrics packages
@@ -41,7 +42,7 @@ sub new ($class, %opt) {
 sub dir ($self) { $self->{dir} }
 sub metrics_on ($self) { my $m = $self->{metrics}; return (ref $m eq 'CODE' ? $m->() : $m) ? 1 : 0 }
 
-# the manifest's metrics entries (every one validated: job, and port or via web + host)
+# the manifest's metrics entries (every one validated: job, and port or via web + site; path always set)
 sub metrics_jobs ($self, $name) { return @{ $self->get($name)->{metrics} } }
 # the exporter packages and units the metrics entries bring (whatever the switch says)
 sub metrics_packages ($self, $name) { my %s; return grep { !$s{$_}++ } map { @{ $_->{packages} // [] } } $self->metrics_jobs($name) }
@@ -171,20 +172,23 @@ sub _validate ($m, $name) {
     croak "feature manifest for $name: certified must map package -> list of version prefixes\n"
         unless ref $m->{certified} eq 'HASH' && !grep { ref $_ ne 'ARRAY' } values %{ $m->{certified} };
     $m->{metrics} //= [];
-    croak "feature manifest for $name: metrics must be a list of { job, port | via: web + host }\n" unless ref $m->{metrics} eq 'ARRAY';
+    croak "feature manifest for $name: metrics must be a list of { job, port | via: web + site }\n" unless ref $m->{metrics} eq 'ARRAY';
     for my $e (@{ $m->{metrics} }) {
         croak "feature manifest for $name: every metrics entry is a mapping\n" unless ref $e eq 'HASH';
         croak "feature manifest for $name: metrics job '" . ($e->{job} // '') . "' must be a lower-case word\n" unless ($e->{job} // '') =~ /^[a-z][a-z0-9_-]*$/;
         if (defined $e->{via}) {
             croak "feature manifest for $name: metrics job $e->{job}: via must be web\n" unless $e->{via} eq 'web';
-            croak "feature manifest for $name: metrics job $e->{job}: via web needs host (the site's host)\n" unless ($e->{host} // '') =~ /^[a-z0-9][a-z0-9.-]*$/;
+            croak "feature manifest for $name: metrics job $e->{job}: via web needs site (the name of the site the daemon is behind)\n" unless ($e->{site} // '') =~ /^[a-z][a-z0-9-]*$/;
             croak "feature manifest for $name: metrics job $e->{job}: via web takes no port\n" if defined $e->{port};
+            # the path is the site's, not the manifest's to choose: the web feature renders the very same one
+            croak "feature manifest for $name: metrics job $e->{job}: via web takes no path (it is /_hearth/metrics/<site>/)\n" if defined $e->{path};
+            $e->{path} = Hearth::Exporters::web_path($e->{site});
         }
         else {
             croak "feature manifest for $name: metrics job $e->{job}: bad port '" . ($e->{port} // '') . "'\n" unless ($e->{port} // '') =~ /^\d+$/ && $e->{port} > 0 && $e->{port} < 65536;
+            $e->{path} //= '/metrics';
+            croak "feature manifest for $name: metrics job $e->{job}: path must start with /\n" unless $e->{path} =~ m{^/\S*$};
         }
-        $e->{path} //= '/metrics';
-        croak "feature manifest for $name: metrics job $e->{job}: path must start with /\n" unless $e->{path} =~ m{^/\S*$};
         for my $k (qw(packages units)) { croak "feature manifest for $name: metrics job $e->{job}: $k must be a list\n" if defined $e->{$k} && ref $e->{$k} ne 'ARRAY' }
         for my $p (@{ $e->{packages} // [] }) { croak "feature manifest for $name: bad package name '$p'\n" unless $p =~ /^[a-z0-9][a-z0-9+.-]+$/ }
         _check_units($e->{units} // [], $name);

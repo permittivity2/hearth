@@ -123,7 +123,9 @@ sub web ($self) { my $cli = $self->cli or return undef; return $cli->config->is_
 sub site_scheme ($self) { my $w = $self->web; return ($w && $w->tls) ? 'https' : 'http' }
 sub site_host   ($self) { return 'metrics.' . $self->base_domain }
 sub url ($self) { return $self->site_scheme . '://' . $self->site_host . '/' }
-# the Hearth CA, when the certificates feature signs with one: the prober and the https scrapes trust it
+# the Hearth CA, when the certificates feature signs with one: the prober trusts it for the sites (and Alertmanager
+# for a TLS mail server). The scrapes themselves never need it: every exporter is read over plain http on the
+# fleet plane, the daemons through nginx's /_hearth/metrics/<site>/ on :80.
 sub ca_source ($self) {
     my $cli = $self->cli or return undef;
     return undef unless $cli->config->is_enabled('certificates');
@@ -181,7 +183,7 @@ sub check ($self) {
         }
         if ($h->{prometheus}{up}) {
             # a target Prometheus has not scraped yet (health unknown: new in the list) is not down, it is new
-            push @problems, "target down: $_->{job} $_->{instance}" . ($_->{host} ? " ($_->{host})" : '') . ($_->{error} ? ": $_->{error}" : '') for grep { $_->{health} eq 'down' } $self->targets_live;
+            push @problems, "target down: $_->{job} $_->{instance}" . ($_->{app} ? " $_->{app}" : '') . ($_->{host} ? " ($_->{host})" : '') . ($_->{error} ? ": $_->{error}" : '') for grep { $_->{health} eq 'down' } $self->targets_live;
             my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } $self->targets_live;
             push @notes, "$new target" . ($new == 1 ? '' : 's') . ' waiting for the first scrape' if $new;
             push @problems, 'no alert rules are loaded (hearth metrics reload)' unless $h->{rules};
@@ -289,10 +291,11 @@ sub health ($self) {
     };
 }
 
-# every target Prometheus has, as { job, instance, host, health, error }
+# every target Prometheus has, as { job, instance, app, host, feature, health, error }; `app` is a daemon's site name
+# (several share one instance, <node>:80: the app tells them apart)
 sub targets_live ($self) {
     my $d = $self->prom_api('targets') or return ();
-    return map { { job => $_->{labels}{job} // $_->{scrapePool} // '?', instance => $_->{labels}{instance} // '?', host => $_->{labels}{host}, feature => $_->{labels}{feature},
+    return map { { job => $_->{labels}{job} // $_->{scrapePool} // '?', instance => $_->{labels}{instance} // '?', app => $_->{labels}{app}, host => $_->{labels}{host}, feature => $_->{labels}{feature},
                    health => $_->{health} // 'unknown', error => ($_->{lastError} // '') =~ s/\s+$//r, last => $_->{lastScrape} } }
            sort { ($a->{labels}{job} // '') cmp ($b->{labels}{job} // '') || ($a->{labels}{instance} // '') cmp ($b->{labels}{instance} // '') } @{ $d->{activeTargets} // [] };
 }
@@ -366,25 +369,25 @@ sub view ($self) {
 }
 
 # ---- what to scrape: the manifests say how each feature is scraped ---------------------------------
-# { job => [ { feature, port | via => 'web', host, path }, ... ] } from every manifest's `metrics:` block
+# { job => [ { feature, path, port | via => 'web', site }, ... ] } from every manifest's `metrics:` block
 sub jobs ($self) {
     my $f = $self->cli->features;
     my %jobs;
     for my $n ($f->names) {
-        my @e = eval { $f->metrics_jobs($n) };          # validated with the manifest: job, and port or via web + host, path
+        my @e = eval { $f->metrics_jobs($n) };          # validated with the manifest: job, path, and port or via web + site
         push @{ $jobs{ $_->{job} } }, { %$_, feature => $n } for @e;
     }
     return \%jobs;
 }
 sub job_names ($self) { my %j = (%{ $self->jobs }, map { $_->{job} => 1 } $self->targets_extra); return sort keys %j }
 
-# the file_sd groups per job: for every node, every exporter of a feature enabled there. A daemon reached
-# through the web feature (via: web) is scraped by its site's name -- the Host header is the name, and
-# Prometheus cannot set one apart from the address -- so the names must resolve from the metrics node.
+# the file_sd groups per job: for every node, every exporter of a feature enabled there, always by the node's
+# fleet address. A daemon reached through the web feature (via: web) is <address>:80 with the path nginx serves
+# for that site (__metrics_path__, /_hearth/metrics/<site>/) and an `app` label naming it: no name to resolve,
+# no TLS to trust, and two nodes serving the same site are two targets (by a name they would be one address).
 sub target_groups ($self, $view = undef) {
     $view //= $self->view;
     my $jobs = $self->jobs;
-    my $bd = $self->base_domain;
     my %by_job = map { $_ => [] } $self->job_names;
     for my $addr (sort keys %$view) {
         my $n = $view->{$addr};
@@ -395,11 +398,7 @@ sub target_groups ($self, $view = undef) {
                 my %labels = (host => $n->{hostname} // $addr, node => $addr, feature => $e->{feature});
                 my $path = $e->{path} // '/metrics';
                 my $t;
-                if (($e->{via} // '') eq 'web') {
-                    my $host = defined $e->{host} ? ($e->{host} =~ /\./ ? lc $e->{host} : lc($e->{host}) . ".$bd") : $bd;
-                    $t = $host . ($n->{tls} ? ':443' : ':80');
-                    $labels{__scheme__} = $n->{tls} ? 'https' : 'http';
-                }
+                if (($e->{via} // '') eq 'web') { $t = "$addr:80"; $labels{app} = $e->{site} }
                 else { $t = "$addr:$e->{port}" }
                 $labels{__metrics_path__} = $path if $path ne '/metrics';
                 push @{ $by_job{$job} }, { targets => [$t], labels => \%labels };
@@ -429,7 +428,6 @@ sub _target_json ($groups) { return JSON::PP->new->canonical->pretty->encode($gr
 sub render_prometheus ($self) {
     my ($dir, $t, $bd) = ($self->prom_dir, $self->targets_dir, $self->base_domain);
     my $jobs = $self->jobs;
-    my $ca = -f $self->ca_copy ? $self->ca_copy : undef;
     my $y = "$MARK\n# Prometheus for the fleet: 15 s scrapes of every exporter the features declare, the targets from\n# $t/<job>.json (hearth metrics targets), the rules from $dir/rules/.\n";
     $y .= "global:\n  scrape_interval: 15s\n  evaluation_interval: 15s\n  external_labels:\n    fleet: '$bd'\n";
     $y .= "alerting:\n  alertmanagers:\n    - path_prefix: /alertmanager/\n      static_configs:\n        - targets: ['127.0.0.1:$PORT{alertmanager}']\n";
@@ -445,7 +443,9 @@ sub render_prometheus ($self) {
         my @f = sort keys %{ { map { $_->{feature} => 1 } @{ $jobs->{$job} // [] } } };
         my $web = grep { ($_->{via} // '') eq 'web' } @{ $jobs->{$job} // [] };
         $y .= "  - job_name: $job" . (@f ? "    # " . join(', ', @f) : '') . "\n";
-        $y .= "    tls_config:\n      ca_file: $ca\n" if $web && $ca;
+        # a daemon's target carries app=<site> so up{} can name it; the daemon labels its own metrics app=<name> too,
+        # and without honor_labels Prometheus would keep both as app and exported_app on every sample
+        $y .= "    honor_labels: true    # the daemons' own app label stands; the target's names up{}\n" if $web;
         $y .= "    file_sd_configs:\n      - files: ['$t/$job.json']\n        refresh_interval: 30s\n";
         # PowerDNS counts without the _total a counter carries, and Prometheus warns on every rate() over such a name (the
         # dashboards would show the warning): the few the shipped dashboards use get the suffix here
@@ -954,7 +954,7 @@ sub cmd_status ($self, @args) {
     if (%job) {
         $self->say('  targets:');
         $self->say(sprintf('    %-16s %d/%d up', $_, $job{$_}{up} // 0, $job{$_}{total})) for sort keys %job;
-        $self->say("    down: $_->{job} $_->{instance}" . ($_->{error} ? " -- $_->{error}" : '')) for grep { $_->{health} eq 'down' } @t;
+        $self->say("    down: $_->{job} $_->{instance}" . ($_->{app} ? " $_->{app}" : '') . ($_->{error} ? " -- $_->{error}" : '')) for grep { $_->{health} eq 'down' } @t;
         my $new = grep { $_->{health} ne 'up' && $_->{health} ne 'down' } @t;
         $self->say("    $new waiting for the first scrape") if $new;
     }
@@ -977,18 +977,21 @@ sub cmd_targets ($self, @args) {
         $self->say("  $_") for @w;
     }
     my $groups = $self->target_groups;
-    my %live = map { ("$_->{job} $_->{instance}" => $_) } $self->targets_live;
+    my %live = map { (_tkey($_->{job}, $_->{instance}, $_->{app}) => $_) } $self->targets_live;
     my @rows;
     for my $job (sort keys %$groups) {
         for my $g (@{ $groups->{$job} }) {
+            my ($app, $path) = @{ $g->{labels} }{qw(app __metrics_path__)};
             for my $t (@{ $g->{targets} }) {
-                my $l = $live{"$job $t"};
-                push @rows, { job => $job, target => $t, host => $g->{labels}{host} // '', feature => $g->{labels}{feature} // ($g->{labels}{extra} ? 'config' : ''),
+                my $l = $live{ _tkey($job, $t, $app) };
+                # shown as what is fetched: the address, and the path when it is not the plain /metrics
+                push @rows, { job => $job, target => $t . ($path // ''), instance => $t, (defined $app ? (app => $app) : ()), (defined $path ? (path => $path) : ()),
+                              host => $g->{labels}{host} // '', feature => $g->{labels}{feature} // ($g->{labels}{extra} ? 'config' : ''),
                               state => !$self->server ? '' : $l ? _state($l) : 'not scraped yet' };
             }
         }
     }
-    for my $g (@{ $self->probe_groups }) { push @rows, map { my $l = $live{"blackbox-http $_"}; +{ job => 'blackbox-http', target => $_, host => $g->{labels}{host} // '', feature => 'probe', state => !$self->server ? '' : $l ? _state($l) : 'not scraped yet' } } @{ $g->{targets} } }
+    for my $g (@{ $self->probe_groups }) { push @rows, map { my $l = $live{ _tkey('blackbox-http', $_) }; +{ job => 'blackbox-http', target => $_, instance => $_, host => $g->{labels}{host} // '', feature => 'probe', state => !$self->server ? '' : $l ? _state($l) : 'not scraped yet' } } @{ $g->{targets} } }
     if ($self->opt('json')) { $self->json({ targets => \@rows, files => $self->targets_dir, asked_at => $self->state->{asked_at} }); return 0 }
     return $self->say('no targets: no node of the fleet has a feature with an exporter yet') // 0 unless @rows;
     $self->say(table([ 'JOB', 'TARGET', 'HOST', 'FEATURE', 'STATE' ], map { [ @$_{qw(job target host feature state)} ] } @rows));
@@ -996,6 +999,8 @@ sub cmd_targets ($self, @args) {
     return (grep { $_->{state} =~ /^DOWN/ } @rows) ? 1 : 0;
 }
 
+# what tells one target from another: job and instance -- and the app, since the daemons of one node share an instance (<node>:80)
+sub _tkey ($job, $instance, $app = undef) { return "$job $instance " . ($app // '') }
 # a target's state for people: up, DOWN with Prometheus's reason, or new in the list and not scraped yet (health unknown)
 sub _state ($l) { return $l->{health} eq 'up' ? 'up' : $l->{health} eq 'down' ? 'DOWN' . ($l->{error} ? ": $l->{error}" : '') : 'waiting for the first scrape' }
 

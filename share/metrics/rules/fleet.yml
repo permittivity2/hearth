@@ -38,14 +38,15 @@ groups:
           description: "Something is writing a log or a spool without bound. On the node: journalctl --disk-usage; du -sh /var/log/* /var/cache/apt."
 
       # An exporter the node declares (its feature is enabled there) has not answered for 10 minutes while the node
-      # itself has: the daemon behind it, or the exporter, is down. HostDown covers the node job.
+      # itself has: the daemon behind it, or the exporter, is down. HostDown covers the node job. A Hearth daemon's
+      # instance is its node's :80 (several share it): the app label says which daemon.
       - alert: ExporterDown
         expr: up{job!~"node|blackbox-http"} == 0 and on (host) up{job="node"} == 1
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.host }}: the {{ $labels.job }} exporter ({{ $labels.instance }}) is not answering"
+          summary: "{{ $labels.host }}: the {{ $labels.job }} exporter ({{ $labels.instance }}{{ with $labels.app }} {{ . }}{{ end }}) is not answering"
           description: "hearth doctor on {{ $labels.host }}; hearth logs {{ $labels.feature }} there."
 
       # The PostgreSQL exporter dies with the database: the earliest cheap signal for the tier everything else uses.

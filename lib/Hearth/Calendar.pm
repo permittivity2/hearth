@@ -124,7 +124,7 @@ sub http_sites ($self) {
         return 302 \$scheme://login.$bd/login?next=\$scheme://\$host\$request_uri;
     }
 EOT
-    # /metrics goes to the web view's daemon (Radicale, the site's upstream, has none)
+    # the metrics (/_hearth/metrics/calendar/ on the default server) are the web view daemon's: Radicale, the site's upstream, has none
     return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, metrics => $self->web->listen, auth => 'basic', extra => $extra });
 }
 sub firewall_ports ($self) { return () }      # loopback; nginx fronts it

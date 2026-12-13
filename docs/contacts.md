@@ -181,4 +181,4 @@ decision about keeping it; left out. Sharing an address book with another accoun
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
 class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
-on `contacts.<base_domain>` to `fleet.metrics` alone, no login.
+to `fleet.metrics` alone as `/_hearth/metrics/contacts/` on the node's default server (by address, any Host), no login.

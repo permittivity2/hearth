@@ -316,12 +316,12 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "sum by(app)(rate(hearth_http_requests_total[5m]))",
-          "legendFormat" : "{{app}}",
+          "expr" : "sum by(host, app)(rate(hearth_http_requests_total[5m]))",
+          "legendFormat" : "{{app}} on {{host}}",
           "refId" : "A"
         }
       ],
-      "title" : "Request rate by app",
+      "title" : "Request rate by app and node",
       "type" : "timeseries"
     },
     {
@@ -367,12 +367,12 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "sum by(app)(rate(hearth_http_requests_total{status_class=\"5xx\"}[5m]))",
-          "legendFormat" : "{{app}}",
+          "expr" : "sum by(host, app)(rate(hearth_http_requests_total{status_class=\"5xx\"}[5m]))",
+          "legendFormat" : "{{app}} on {{host}}",
           "refId" : "A"
         }
       ],
-      "title" : "5xx error rate by app",
+      "title" : "5xx error rate by app and node",
       "type" : "timeseries"
     },
     {
@@ -418,12 +418,12 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "sum by(app)(rate(hearth_http_request_seconds_sum[5m])) / clamp_min(sum by(app)(rate(hearth_http_request_seconds_count[5m])), 1)",
-          "legendFormat" : "{{app}}",
+          "expr" : "sum by(host, app)(rate(hearth_http_request_seconds_sum[5m])) / clamp_min(sum by(host, app)(rate(hearth_http_request_seconds_count[5m])), 1)",
+          "legendFormat" : "{{app}} on {{host}}",
           "refId" : "A"
         }
       ],
-      "title" : "Avg request latency by app",
+      "title" : "Avg request latency by app and node",
       "type" : "timeseries"
     },
     {
@@ -469,12 +469,12 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "sum by(app)(hearth_http_in_flight)",
-          "legendFormat" : "{{app}}",
+          "expr" : "sum by(host, app)(hearth_http_in_flight)",
+          "legendFormat" : "{{app}} on {{host}}",
           "refId" : "A"
         }
       ],
-      "title" : "Requests in flight by app",
+      "title" : "Requests in flight by app and node",
       "type" : "timeseries"
     },
     {
@@ -598,12 +598,12 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "max by(app)(time() - process_start_time_seconds{job=\"hearth\"})",
-          "legendFormat" : "{{app}}",
+          "expr" : "max by(host, app)(time() - process_start_time_seconds{job=\"hearth\"})",
+          "legendFormat" : "{{app}} on {{host}}",
           "refId" : "A"
         }
       ],
-      "title" : "Uptime (since last restart) by app",
+      "title" : "Uptime (since last restart) by app and node",
       "type" : "timeseries"
     }
   ],

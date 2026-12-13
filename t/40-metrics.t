@@ -1,6 +1,6 @@
 # The exposing half of fleet metrics (docs/metrics-exposed.md): fleet.metrics and the one switch, the
 # manifests' `metrics:` key and what it brings (packages, units), the firewall's ports to the metrics node
-# alone, the /metrics location on every daemon's site, /metrics itself on a Hearth app and on the login,
+# alone, the daemons' /_hearth/metrics/<site>/ locations on the default server, /metrics itself on a Hearth app and on the login,
 # the features' rendered exporter configs with and without metrics, the monitor's hearth.prom, the
 # doctor's view, and apply asserting the exporters off when metrics go.
 use v5.36;
@@ -49,7 +49,8 @@ set_metrics_feature(undef);
 {
     my $f = Hearth::Features->new(dir => "$d/features");
     is_deeply [ map { $_->{job} } $f->metrics_jobs('mail') ], [qw(postfix dovecot)], 'mail declares two jobs';
-    is_deeply [ $f->metrics_jobs('login') ], [ { job => 'hearth', via => 'web', host => 'login', path => '/metrics' } ], 'a daemon through nginx: via web, the site host, the default path';
+    is_deeply [ $f->metrics_jobs('login') ], [ { job => 'hearth', via => 'web', site => 'login', path => '/_hearth/metrics/login/' } ], 'a daemon through nginx: via web, the site, the path derived from its name';
+    is Hearth::Exporters::web_path('notes'), '/_hearth/metrics/notes/', 'the one definition of the path the web feature renders and the server scrapes';
     is_deeply [ $f->metrics_jobs('firewall') ], [], 'none by default';
     is_deeply [ $f->metrics_packages('mail') ], ['prometheus-postfix-exporter'], 'the exporter package'; is_deeply [ $f->metrics_units('mail') ], ['prometheus-postfix-exporter.service'], 'its unit';
     ok !$f->metrics_on, 'the switch is off without a word';
@@ -69,8 +70,10 @@ set_metrics_feature(undef);
         "metrics: [{ job: a }]"                                => qr/job a: bad port ''/,
         "metrics: [{ job: a, port: 70000 }]"                   => qr/bad port '70000'/,
         "metrics: [{ job: a, via: ssh, host: x }]"             => qr/via must be web/,
-        "metrics: [{ job: a, via: web }]"                      => qr/via web needs host/,
-        "metrics: [{ job: a, via: web, host: x, port: 9 }]"    => qr/via web takes no port/,
+        "metrics: [{ job: a, via: web }]"                      => qr/via web needs site/,
+        "metrics: [{ job: a, via: web, site: x.y }]"           => qr/via web needs site/,
+        "metrics: [{ job: a, via: web, site: x, port: 9 }]"    => qr/via web takes no port/,
+        "metrics: [{ job: a, via: web, site: x, path: /p }]"   => qr{via web takes no path \(it is /_hearth/metrics/<site>/\)},
         "metrics: [{ job: a, port: 9, path: metrics }]"        => qr/path must start with/,
         "metrics: [{ job: a, port: 9, packages: nginx }]"      => qr/packages must be a list/,
         "metrics: [{ job: a, port: 9, units: [nope] }]"        => qr/not a systemd unit name/,
@@ -120,7 +123,7 @@ sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt =
     unlink "$d/config.d/on.yml";
 }
 
-# ---- the web feature: /metrics on every proxied site with a Hearth daemon behind it
+# ---- the web feature: the daemons' metrics on the default server, one path per proxied site with a Hearth daemon behind it
 {
     require Hearth::Web;
     spew_atomic("$d/features/shop.yml", "name: shop\nsummary: s\nmodule: Hearth::Module::Shop\n");
@@ -132,25 +135,41 @@ sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt =
     my ($sites, $problems) = $web->()->sites;
     is_deeply $problems, [], 'no problems' or diag explain $problems;
     my %by = map { $_->{name} => $_ } @$sites;
-    is $by{shop}{metrics}, 'http://127.0.0.1:4000', 'the site carries where /metrics goes, without a trailing slash';
+    is $by{shop}{metrics}, 'http://127.0.0.1:4000', 'the site carries where its daemon\'s /metrics is, without a trailing slash';
     ok !exists $by{plain}{metrics}, 'a site without a Hearth daemon says nothing'; ok !exists $by{files}{metrics}, 'a root site ignores it';
+    is_deeply $by{landing}{metrics_apps}, [ { name => 'login', upstream => 'http://127.0.0.1:8081' }, { name => 'shop', upstream => 'http://127.0.0.1:4000' } ], 'the default server (the landing) carries every daemon\'s path (the login\'s too); nobody else does';
+    ok !exists $by{shop}{metrics_apps} && !exists $by{plain}{metrics_apps}, 'the sites themselves carry none';
     my $r = $web->()->render($by{shop});
-    like $r, qr/    location = \/metrics \{\n        # fleet\.metrics is not set: nobody\n        deny all;\n        access_log off;\n        proxy_pass http:\/\/127\.0\.0\.1:4000;\n        proxy_http_version 1\.1;\n        proxy_set_header Host \$host;\n    \}\n    location = \/_hearth\/auth \{/, 'without fleet.metrics: denied to everyone, and before the login\'s locations' or diag $r;
-    unlike $r, qr/location = \/metrics \{[^}]*auth_request/s, 'no auth_request in it: the metrics node has no cookie';
-    unlike $web->()->render($by{plain}), qr/location = \/metrics/, 'nothing on a site without one';
+    unlike $r, qr{/_hearth/metrics}, 'no metrics path on the daemon\'s own site: its name is not what the metrics node sends as Host';
+    like $r, qr/    absolute_redirect off;\n    location = \/metrics \{ return 404; \}\n    location = \/_hearth\/auth \{/, 'and /metrics there is 404, before the login\'s locations: the daemon answers it, but not to the site\'s visitors';
+    unlike $web->()->render($by{plain}), qr{location = /metrics}, 'a site without a daemon has no such thing to hide';
+    $r = $web->()->render($by{landing});
+    like $r, qr/    absolute_redirect off;\n    location \^~ \/_hearth\/metrics\/login\/ \{\n(?:.*\n){6}    \}\n    location \^~ \/_hearth\/metrics\/shop\/ \{\n        # fleet\.metrics is not set: nobody\n        deny all;\n        access_log off;\n        proxy_pass http:\/\/127\.0\.0\.1:4000\/metrics;\n        proxy_http_version 1\.1;\n        proxy_set_header Host \$host;\n    \}\n    root /, 'on the default server, by the site\'s name, to the daemon\'s /metrics; without fleet.metrics denied to everyone' or diag $r;
+    unlike $r, qr/auth_request/, 'no auth_request anywhere near it: the metrics node has no cookie';
+    is scalar(() = $r =~ /location \^~ \/_hearth\/metrics\//g), 2, 'one location per daemon (the login and the shop), once each';
+    unlike $web->()->render($by{plain}), qr{/_hearth/metrics}, 'nothing on a site without a daemon either';
     set_fleet("fleet:\n  metrics: 10.0.0.9\n");
-    $r = $web->()->render($by{shop});
-    like $r, qr/    location = \/metrics \{\n        allow 10\.0\.0\.9;\n        deny all;\n/, 'with fleet.metrics: the node alone';
+    $r = $web->()->render($by{landing});
+    like $r, qr/    location \^~ \/_hearth\/metrics\/shop\/ \{\n        allow 10\.0\.0\.9;\n        deny all;\n/, 'with fleet.metrics: the node alone';
     my (undef, $p2) = do { local $Hearth::Module::Shop::{http_sites}; no warnings 'redefine'; local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', metrics => 'ftp://x' }) }; $web->()->sites };
     like "@$p2", qr/site shop: metrics must be an http:\/\/host:port URL/, 'a bad metrics address is a problem';
-    # the plain-HTTP server that only redirects to https still answers /metrics (the metrics node scrapes over http)
+    # the plain-HTTP default server that only redirects to https still serves the paths (the metrics node scrapes over http, by address)
     mkdir "$d/tls"; spew_atomic("$d/tls/node-fullchain.crt", "CERT\n"); spew_atomic("$d/tls/node.key", "KEY\n"); $ENV{HEARTH_TLS_DIR} = "$d/tls";
     spew_atomic("$d/config.d/certs.yml", "features:\n  certificates: { enabled: true, manager: letsencrypt }\n");
     my ($s2) = $web->()->sites; my %b2 = map { $_->{name} => $_ } @$s2;
-    my $rt = $web->()->render($b2{shop});
-    like $rt, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name shop\.home\.test;\n    location = \/metrics \{\n        allow 10\.0\.0\.9;\n        deny all;\n.*?    \}\n    location \/ \{\n        return 301 https:\/\/\$host\$request_uri;\n    \}\n\}\nserver \{\n    listen 443 ssl;/ms, ':80 serves /metrics and redirects the rest' or diag $rt;
-    is scalar(() = $rt =~ /location = \/metrics/g), 2, 'on both servers';
-    like $web->()->render($b2{plain}), qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name plain\.home\.test;\n    return 301 https:\/\/\$host\$request_uri;\n\}\n/m, 'a site without /metrics keeps the bare redirect';
+    my $rt = $web->()->render($b2{landing});
+    like $rt, qr/^server \{\n    listen 80 default_server;\n    listen \[::\]:80 default_server;\n    server_name home\.test www\.home\.test;\n    location \^~ \/_hearth\/metrics\/login\/ \{\n.*?    \}\n    location \^~ \/_hearth\/metrics\/shop\/ \{\n        allow 10\.0\.0\.9;\n        deny all;\n.*?    \}\n    location \/ \{\n        return 301 https:\/\/\$host\$request_uri;\n    \}\n\}\nserver \{\n    listen 443 ssl default_server;/ms, ':80 serves the paths and redirects the rest' or diag $rt;
+    is scalar(() = $rt =~ /location \^~ \/_hearth\/metrics\/shop\//g), 2, 'on both servers';
+    like $web->()->render($b2{shop}), qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name shop\.home\.test;\n    return 301 https:\/\/\$host\$request_uri;\n\}\n/m, 'the daemon\'s own site keeps the bare redirect';
+    # no default server: the paths have nowhere to live, and the doctor says so once somebody scrapes
+    my ($s3) = $web->(default_server => 0)->sites;
+    ok !grep({ $_->{metrics_apps} } @$s3), 'without a default server no site carries the paths';
+    unlike join('', map { $web->(default_server => 0)->render($_) } @$s3), qr{/_hearth/metrics}, 'and none is rendered';
+    set_metrics_feature(1);
+    my $w0 = $web->(default_server => 0); $w0->{exporter_probe} = sub { { success => 1, status => 200 } };
+    like join("\n", @{ $w0->check->{notes} }), qr/^the metrics node scrapes login, shop at \/_hearth\/metrics\/<site>\/ on the default server, and no hearth site is the default here \(features\.web\.landing, default_server\): it will find nothing$/m, 'the doctor notes it';
+    unlike join("\n", @{ $web->()->check->{notes} }), qr/no hearth site is the default/, 'not with the landing as the default';
+    set_metrics_feature(undef);
     unlink "$d/config.d/certs.yml"; delete $ENV{HEARTH_TLS_DIR};
     # reconcile: the stub_status server and the exporter's drop-in while metrics are wanted, gone after
     set_metrics_feature(1);
