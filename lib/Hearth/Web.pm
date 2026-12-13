@@ -442,18 +442,43 @@ sub _reload_nginx ($self) {
     # is waited for, up to reload_wait seconds (a loaded machine takes its time: CI saw more than 5 s),
     # and then for the old workers to go, so a request made the moment this returns is the new
     # config's for sure. Either wait running out is said, not hidden.
+    my ($live, $settled) = $self->_swap_wait(\%old);
+    return 'reloaded nginx' if $settled;
+    return 'reloaded nginx (old workers still finishing requests)' if $live;
+    # No new worker in the whole wait. A SIGHUP that lands while the master is still busy with the
+    # previous one is lost (signals do not queue), and systemd folds a reload asked while one is
+    # running into it: either way the new sites sit unserved (CI met it right after the certificates
+    # feature's own reload). Ask once more before giving up, and say what nginx logged if that fails too.
+    ($rrc, $rout, $rerr) = $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
+    die "nginx reload failed: " . errmsg($rerr || $rout) . "\n" if $rrc != 0;
+    ($live, $settled) = $self->_swap_wait(\%old);
+    return 'reloaded nginx (asked twice: the first reload spawned no workers)' if $settled;
+    return 'reloaded nginx (asked twice; old workers still finishing requests)' if $live;
+    return 'reloaded nginx (its workers have not swapped yet after two reloads: the new sites answer once they have; nginx said: ' . $self->_nginx_emerg . ')';
+}
+
+# wait up to reload_wait seconds for a worker that is not in %$old (the new config is live from then),
+# then for the old ones to go; (live, settled)
+sub _swap_wait ($self, $old) {
     my ($live, $settled) = (0, 0);
     my $until = time + ($self->{reload_wait} // 15);
     while (1) {
         my @now = $self->_workers;
-        $live ||= grep { !$old{$_} } @now;
-        $settled = $live && !grep { $old{$_} } @now;
+        $live ||= grep { !$old->{$_} } @now;
+        $settled = $live && !grep { $old->{$_} } @now;
         last if $settled || time >= $until;
         select(undef, undef, undef, 0.1);
     }
-    return 'reloaded nginx' if $settled;
-    return 'reloaded nginx (old workers still finishing requests)' if $live;
-    return 'reloaded nginx (its workers have not swapped yet: the new sites answer once they have)';
+    return ($live, $settled);
+}
+
+# the last [emerg] line of nginx's error log, or a word saying there is none
+sub _nginx_emerg ($self) {
+    my $log = $self->{nginx_error_log} // '/var/log/nginx/error.log';
+    open my $fh, '<', $log or return 'nothing (no readable error log)';
+    my $last;
+    while (my $l = <$fh>) { $last = $l if $l =~ /\[emerg\]/ }
+    return defined $last ? ($last =~ s/^.*\[emerg\]\s*//r =~ s/\s+$//r) : 'nothing (no emerg line in the error log)';
 }
 
 # the certificates feature (re)issued the node certificate: nginx must re-read it

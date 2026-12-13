@@ -141,8 +141,16 @@ $spawn->(4242);
     is_deeply [ $w5->_workers ], [4242], 'worker found in /proc';
     my $t0 = time;
     my @c5 = $w5->reconcile;
-    like "@c5", qr/reloaded nginx \(its workers have not swapped yet: the new sites answer once they have\)/, 'no new worker within the wait: says so';
-    cmp_ok time - $t0, '>=', 1, 'it did wait';
+    like "@c5", qr/reloaded nginx \(its workers have not swapped yet after two reloads: the new sites answer once they have; nginx said: nothing \(no readable error log\)\)/, 'no new worker within the wait, twice: says so';
+    cmp_ok time - $t0, '>=', 2, 'it did wait, twice';
+    is scalar(grep { /reload -- nginx/ } @cmds[ @saved .. $#cmds ]), 2, 'the reload was asked twice';
+    spew_atomic("$d/nginx-error.log", "2026/12/13 03:22:46 [notice] 1#1: signal process started\n2026/12/13 03:22:46 [emerg] 1#1: bind() to 0.0.0.0:443 failed (98: Address already in use)\n");
+    my $w5b = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w5b->{reload_wait} = 1; $w5b->{nginx_error_log} = "$d/nginx-error.log";
+    like "@{[ $w5b->reconcile ]}", qr/nginx said: 1#1: bind\(\) to 0\.0\.0\.0:443 failed \(98: Address already in use\)\)/, 'and quotes the error log';
+    my $asked = 0; $on_reload = sub { $spawn->(4343) if ++$asked == 2 };   # the first SIGHUP is lost, the second spawns
+    my $w5c = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5c->{reload_wait} = 1;
+    like "@{[ $w5c->reconcile ]}", qr/reloaded nginx \(asked twice; old workers still finishing requests\)/, 'a lost first reload: the second one counts';
+    $gone->(4343); $asked = 0;
     $on_reload = sub { $spawn->(4343) };       # the master spawns a new worker; the old one lingers over a request
     my $w6 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w6->{reload_wait} = 1;
     @c5 = $w6->reconcile;
