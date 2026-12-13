@@ -1,8 +1,10 @@
 # The contacts app (Hearth::Contacts::App under Test::Mojo with a fake CardDAV client): the vCard
 # round trips (3.0, 4.0, folding, a photo, unknown X- properties kept), Google's CSV, the list (Favorites
 # first, then alphabetical), search, labels with counts, the card, create / edit / star / trash / restore /
-# merge / import / export over CardDAV (PUT bodies, If-Match, a stale edit refused), and the CLI module
-# (verbs, the site, accounts, import, export, purge, the launcher tile, the manifest).
+# merge / import / export over CardDAV (PUT bodies, If-Match, a stale edit refused), Merge & fix's "not duplicates"
+# memory on the cards, a photo that is a link (http(s) only), the birthdays page (next occurrence, the year wrap,
+# 29 February, the age only with a year, the badge), and the CLI module (verbs, the site, accounts, import, export,
+# purge, the launcher tile, the manifest).
 use v5.36;
 use utf8;
 use Test::More;
@@ -84,6 +86,40 @@ sub vcf (@lines) { return join '', map { "$_\r\n" } 'BEGIN:VCARD', @lines, 'END:
     ($cards) = Hearth::Contacts::Book::parse_import($apple, 'phone.vcf'); is scalar @$cards, 1;
     ($cards) = Hearth::Contacts::Book::parse_import($new); is scalar @$cards, 1, 'without a name, told by the content';
     is Hearth::Contacts::Book::card_file('abc-123'), 'abc-123.vcf'; like Hearth::Contacts::Book::card_file('urn:uuid:5a3b'), qr/^urn_uuid_5a3b-[0-9a-f]{8}\.vcf$/, 'a UID that is not a plain file name is made one, kept apart';
+    # a photo that is a link: http(s) is one, nothing else is
+    is_deeply Hearth::Contacts::VCard->parse(vcf('VERSION:4.0', 'PHOTO;VALUE=URI:HTTPS://photos.example/a.jpg'))->photo, { uri => 'HTTPS://photos.example/a.jpg' }, 'an https: link, whatever the case';
+    is_deeply Hearth::Contacts::VCard->parse(vcf('VERSION:3.0', 'PHOTO;VALUE=uri:http://photos.example/a.jpg'))->photo, { uri => 'http://photos.example/a.jpg' }, 'an http: one';
+    for my $bad ('javascript:alert(1)', 'data:text/html,<b>x</b>', 'file:///etc/passwd', 'ftp://photos.example/a.png', 'https:no-slashes', '//photos.example/a.jpg') {
+        ok !Hearth::Contacts::VCard->parse(vcf('VERSION:3.0', "PHOTO;VALUE=URI:$bad"))->photo, "'$bad' is no photo";
+    }
+    # the not-duplicate memory: one X-HEARTH-NOT-DUP line per other card, never twice, left out of an export
+    my $nd = Hearth::Contacts::VCard->new(uid => 'nd1'); $nd->set_fn('Pat');
+    is_deeply [ $nd->not_dups ], [], 'none yet';
+    $nd->add_not_dup('nd2'); $nd->add_not_dup('nd3'); $nd->add_not_dup('nd2');
+    is_deeply [ $nd->not_dups ], [ 'nd2', 'nd3' ], 'two others remembered, the repeat not twice';
+    like $nd->to_string, qr/\r\nFN:Pat\r\nX-HEARTH-NOT-DUP:nd2\r\nX-HEARTH-NOT-DUP:nd3\r\nEND:VCARD\r\n$/, 'stored as one line each';
+    is $nd->export_string, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:nd1\r\nPRODID:-//Hearth//contacts//EN\r\nFN:Pat\r\nEND:VCARD\r\n", 'the export leaves them out';
+    is_deeply [ $nd->not_dups ], [ 'nd2', 'nd3' ], 'and the card itself keeps them';
+    is_deeply [ Hearth::Contacts::VCard->parse(vcf('VERSION:3.0', 'FN:X', 'X-HEARTH-NOT-DUP: nd9 ', 'X-HEARTH-NOT-DUP:'))->not_dups ], ['nd9'], 'read back trimmed, an empty one ignored';
+}
+
+# ---- the next time a birthday comes round: the year wrap, 29 February, the age only with a year
+{
+    my $next = \&Hearth::Contacts::App::Controller::Main::next_birthday;
+    my $day = sub (@ymd) { Hearth::Calendar::ICal::days_from_ymd(@ymd) };
+    my $dec12 = $day->(2026, 12, 12);
+    is_deeply $next->('1985-04-12', $dec12), { days => $day->(2027, 4, 12), ymd => [ 2027, 4, 12 ], age => 42 }, 'past this year: next year, the age turned then';
+    is_deeply $next->('--12-12', $dec12), { days => $dec12, ymd => [ 2026, 12, 12 ], age => undef }, 'today counts as coming; no year, no age';
+    is_deeply $next->('1990-12-31', $dec12), { days => $day->(2026, 12, 31), ymd => [ 2026, 12, 31 ], age => 36 }, 'later this year';
+    is_deeply $next->('2026-12-20', $dec12)->{age}, undef, 'born this year: no age 0 shown';
+    is_deeply $next->('2026-06-01', $dec12), { days => $day->(2027, 6, 1), ymd => [ 2027, 6, 1 ], age => 1 }, 'the first birthday is next year';
+    is_deeply $next->('2000-02-29', $day->(2028, 2, 29)), { days => $day->(2028, 2, 29), ymd => [ 2028, 2, 29 ], age => 28 }, '29 February in a leap year, today';
+    is_deeply $next->('2000-02-29', $day->(2027, 2, 1)), { days => $day->(2027, 2, 28), ymd => [ 2027, 2, 28 ], age => 27 }, '29 February in a year without one: the 28th';
+    is_deeply $next->('2000-02-29', $day->(2027, 3, 1)), { days => $day->(2028, 2, 29), ymd => [ 2028, 2, 29 ], age => 28 }, 'past it: the real day next year';
+    is_deeply $next->('--02-29', $day->(2027, 2, 28)), { days => $day->(2027, 2, 28), ymd => [ 2027, 2, 28 ], age => undef }, 'the 28th is today, so today';
+    ok !defined $next->($_, $dec12), "'$_' is not a birthday" for '', '2000-13-01', '2000-01-00', 'nonsense', '1985-4-12';
+    ok !Hearth::Contacts::App::Controller::Main::_photo_link({ uri => 'javascript:alert(1)' }), 'the page would not link a javascript: photo even if the parser passed one';
+    is Hearth::Contacts::App::Controller::Main::_photo_link({ uri => 'https://photos.example/a.jpg' }), 'https://photos.example/a.jpg';
 }
 
 {
@@ -148,8 +184,9 @@ sub vcf (@lines) { return join '', map { "$_\r\n" } 'BEGIN:VCARD', @lines, 'END:
 my $dav = FakeDAV->new;
 sub fresh (%o) {
     my $t = Test::Mojo->new('Hearth::Contacts::App');
-    $t->app->hearth({ base_domain => 'home.test', features => { contacts => { %{ $o{fcfg} // {} } }, calendar => { enabled => 1 }, login => { enabled => 1 } } });
+    $t->app->hearth({ base_domain => 'home.test', features => { contacts => { %{ $o{fcfg} // {} } }, calendar => { enabled => 1, %{ $o{cal} // {} } }, login => { enabled => 1 } } });
     $t->app->dav($dav);
+    $t->app->clock(sub { $o{now} }) if defined $o{now};
     $t->ua->max_redirects(0);
     $t->ua->on(start => sub ($ua, $tx) { $tx->req->headers->header(Host => 'contacts.home.test'); $tx->req->headers->header('X-Hearth-Email' => $o{as}) if $o{as}; $tx->req->headers->header('X-Hearth-Account' => 1) if $o{as} });
     return $t;
@@ -171,6 +208,7 @@ $ann->get_ok('/')->status_is(503)->text_like('.error' => qr/The contacts server 
 $dav->{down} = 0;
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Contacts .{1,2} home\.test$/)->header_is('Cache-Control' => 'no-store')->text_is('.empty__title' => 'No contacts yet.')->element_exists('nav.sidenav a.create[href="/new"]')
     ->text_is('nav.sidenav a[href="/"] .badge' => '0')->element_exists('nav.sidenav a[href="/merge"]')->element_exists_not('nav.sidenav a[href="/merge"] .badge', 'no duplicates, no badge')->element_exists('nav.sidenav a[href="/import"]')->element_exists('nav.sidenav a[href="/export"]')->element_exists('nav.sidenav a[href="/trash"]')
+    ->element_exists('nav.sidenav a[href="/"] + a[href="/birthdays"]', 'Birthdays right under the list')->element_exists_not('nav.sidenav a[href="/birthdays"] .badge', 'none coming, no badge')
     ->element_exists('nav.sidenav details.pop form[action="/labels"] input[name=action][value=new]', 'the + makes a label')->element_exists('.menu a[href="http://login.home.test/account"]', 'the account menu')->element_exists('a.launcher__tile[href="//calendar.home.test/app/"]', 'the launcher');
 is $dav->{calls}[-1][1], 'ann@home.test', 'asked as the account, lowercased (Radicale\'s folder is named that way)';
 
@@ -327,6 +365,83 @@ $ann->post_ok('/merge' => \%origin => form => { keep => 'aaron2', drop => $aaron
 like $dav->item('ann@home.test', 'contacts', 'aaron2.vcf')->{vcf}, qr/\r\nN:Becker;Aaron;;;\r\nORG:Acme\r\nTITLE:Engineer\r\nBDAY:1985-04-12\r\n/, 'name parts, company, title, birthday filled into the kept card';
 $ann->get_ok('/merge')->text_is('.empty__title' => 'Nothing to fix.');
 
+# ---- not duplicates: the decision is written on both cards (If-Match), the pair is not proposed again, a third card still is
+$dav->add('ann@home.test', 'contacts', 'trio1.vcf', vcf('VERSION:3.0', 'UID:trio1', 'FN:Pat One', 'EMAIL:shared@example.org', 'REV:2020-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'trio2.vcf', vcf('VERSION:3.0', 'UID:trio2', 'FN:Pat Two', 'EMAIL:shared@example.org', 'REV:2021-01-01T00:00:00Z'));
+$dav->add('ann@home.test', 'contacts', 'trio3.vcf', vcf('VERSION:3.0', 'UID:trio3', 'FN:Pat Three', 'EMAIL:shared@example.org', 'REV:2022-01-01T00:00:00Z'));
+$ann->get_ok('/merge')->status_is(200); is head($ann), 'Merge & fix (3)';
+$ann->element_count_is('ul.pairs > li', 3)->element_count_is('ul.pairs form[action="/merge/not"]', 3, 'every pair has the action')->text_is('ul.pairs li:nth-child(1) form[action="/merge/not"] button' => 'Not duplicates')
+    ->element_exists('ul.pairs li:nth-child(1) form[action="/merge"] + form[action="/merge/not"]', 'next to Merge');
+is_deeply [ map { $_->attr('value') } $ann->tx->res->dom->find('form[action="/merge/not"] input')->each ], [qw(trio1 trio3 trio1 trio2 trio2 trio3)], 'the three pairs, the older card first in each, in a steady order';
+my ($e1, $e2) = map { $dav->item('ann@home.test', 'contacts', "$_.vcf")->{etag} } qw(trio1 trio2);
+$n = @{ $dav->{calls} };
+$ann->post_ok('/merge/not' => \%origin => form => { a => 'trio1', b => 'trio2' })->status_is(302)->header_is(Location => '/merge');
+my @nd = calls_since($n, 'PUT'); is scalar @nd, 2, 'both cards written';
+is $nd[0][2], '/ann%40home.test/contacts/trio1.vcf'; is_deeply $nd[0][4], { etag => $e1 }, 'the first with If-Match'; like $nd[0][3], qr/\r\nEMAIL:shared\@example\.org\r\nREV:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\r\nX-HEARTH-NOT-DUP:trio2\r\nEND:VCARD\r\n$/, 'it names the other card';
+is $nd[1][2], '/ann%40home.test/contacts/trio2.vcf'; is_deeply $nd[1][4], { etag => $e2 }, 'the second with If-Match'; like $nd[1][3], qr/\r\nX-HEARTH-NOT-DUP:trio1\r\n/, 'and the other names it';
+$ann->get_ok('/merge')->status_is(200)->content_like(qr/Pat One and Pat Two are not the same person; they will not be proposed again\./); is head($ann), 'Merge & fix (2)';
+is_deeply [ map { $_->attr('value') } $ann->tx->res->dom->find('form[action="/merge/not"] input')->each ], [qw(trio3 trio1 trio3 trio2)], 'the marked pair is gone; the third card is still proposed with each -- and kept, now the older by REV (the marking revised the other two)';
+$ann->get_ok('/')->text_is('nav.sidenav a[href="/merge"] .badge' => '2', 'the badge agrees');
+$ann->post_ok('/merge/not' => \%origin => form => { a => 'trio1', b => 'trio2' })->status_is(302, 'marking again');
+is scalar(() = $dav->item('ann@home.test', 'contacts', 'trio1.vcf')->{vcf} =~ /X-HEARTH-NOT-DUP/g), 1, 'does not write the line twice';
+$ann->post_ok('/merge/not' => \%origin => form => { a => 'trio1', b => 'trio1' })->status_is(400); $ann->post_ok('/merge/not' => \%origin => form => { a => 'trio1', b => 'nope' })->status_is(400); $ann->post_ok('/merge/not' => form => { a => 'trio1', b => 'trio3' })->status_is(403, 'our Origin needed');
+# one card naming the other is enough: a phone that strips X- lines from one of them does not bring the pair back
+$dav->add('ann@home.test', 'contacts', 'trio2.vcf', vcf('VERSION:3.0', 'UID:trio2', 'FN:Pat Two', 'EMAIL:shared@example.org'));
+$ann->get_ok('/merge'); is head($ann), 'Merge & fix (2)', 'still skipped with the memory on one card only';
+# the memory survives an edit of the card (a property the form does not know, kept as it was) and leaves with no export
+$ann->post_ok('/c/trio1' => \%origin => form => { given => 'Pat', family => 'One', email => 'shared@example.org', etag => $dav->item('ann@home.test', 'contacts', 'trio1.vcf')->{etag} })->status_is(302);
+like $dav->item('ann@home.test', 'contacts', 'trio1.vcf')->{vcf}, qr/\r\nX-HEARTH-NOT-DUP:trio2\r\n/, 'kept through an edit';
+$ann->get_ok('/c/trio1.vcf')->status_is(200)->content_like(qr/FN:Pat One/)->content_unlike(qr/X-HEARTH-NOT-DUP/, 'the download leaves it out');
+$ann->get_ok('/export')->status_is(200)->content_unlike(qr/X-HEARTH-NOT-DUP/, 'so does the export')->content_like(qr/FN:Pat One\r\n.*FN:Pat Two/s, 'with both cards in it');
+# merging the pair that is left: the kept card does not inherit the other's memory (absorb takes the fields it knows)
+$ann->post_ok('/merge' => \%origin => form => { keep => 'trio2', drop => 'trio3' })->status_is(302); $ann->get_ok('/merge'); is head($ann), 'Merge & fix (0)'; ok $dav->item('ann@home.test', 'trash', 'trio3.vcf'), 'the third card in the trash';
+$ann->text_like('.empty p + p' => qr/pairs marked Not duplicates are left alone/);
+
+# ---- a photo that is a link: shown for http(s) only, the browser fetches it (never Hearth), without a referrer
+$dav->add('ann@home.test', 'contacts', 'linked.vcf', vcf('VERSION:4.0', 'UID:linked', 'FN:Linked Photo', 'PHOTO;VALUE=URI:https://photos.example/linked.jpg'));
+$dav->add('ann@home.test', 'contacts', 'scripty.vcf', vcf('VERSION:3.0', 'UID:scripty', 'FN:Scripty Photo', 'PHOTO;VALUE=URI:javascript:alert(1)'));
+$ann->get_ok('/')->status_is(200)->element_exists('td.nm a[href="/c/linked?back=%2F"] img.av[src="https://photos.example/linked.jpg"][referrerpolicy=no-referrer][loading=lazy]', 'the list shows the linked photo, fetched by the browser without a referrer')
+    ->text_is('td.nm a[href="/c/scripty?back=%2F"] span.av' => 'S', 'a javascript: link is no photo: the initial')->element_exists_not('img[src^="javascript"]');
+$ann->get_ok('/c/linked')->status_is(200)->element_exists('.card__head img.av--big[src="https://photos.example/linked.jpg"][referrerpolicy=no-referrer]')->element_exists_not('.card__head span.av');
+$ann->get_ok('/c/scripty')->status_is(200)->element_exists_not('img.av')->text_is('.card__head span.av' => 'S');
+$ann->get_ok('/p/contacts/linked.vcf')->status_is(404, 'nothing to proxy: the picture is not here');
+$ann->get_ok('/c/linked/edit')->status_is(200)->element_exists('form#contact img.av--big[src="https://photos.example/linked.jpg"][referrerpolicy=no-referrer]')->element_exists('input[name=photo_remove]', 'the form shows it and can take it off');
+$ann->post_ok('/c/linked' => \%origin => form => { given => 'Linked', family => 'Photo', photo_remove => 1, etag => $dav->item('ann@home.test', 'contacts', 'linked.vcf')->{etag} })->status_is(302);
+unlike $dav->item('ann@home.test', 'contacts', 'linked.vcf')->{vcf}, qr/PHOTO/, 'taken off';
+$dav->add('ann@home.test', 'contacts', 'linked.vcf', vcf('VERSION:4.0', 'UID:linked', 'FN:Linked Photo', 'PHOTO;VALUE=URI:https://photos.example/linked.jpg'));
+
+# ---- birthdays: next occurrence first, grouped; the year wraps; 29 February; the age only with a year; the badge counts 30 days
+$dav->add('ann@home.test', 'contacts', 'bd-today.vcf', vcf('VERSION:3.0', 'UID:bd-today', 'FN:Birthday Today', 'BDAY:1990-12-12'));
+$dav->add('ann@home.test', 'contacts', 'bd-tomorrow.vcf', vcf('VERSION:3.0', 'UID:bd-tomorrow', 'FN:Birthday Tomorrow', 'BDAY;X-APPLE-OMIT-YEAR=1604:1604-12-13'));
+$dav->add('ann@home.test', 'contacts', 'bd-week.vcf', vcf('VERSION:4.0', 'UID:bd-week', 'FN:Birthday Week', 'BDAY:--1215'));
+$dav->add('ann@home.test', 'contacts', 'bd-month.vcf', vcf('VERSION:3.0', 'UID:bd-month', 'FN:Birthday Month', 'BDAY:2001-12-28', 'PHOTO;VALUE=URI:https://photos.example/month.jpg'));
+$dav->add('ann@home.test', 'contacts', 'bd-ny.vcf', vcf('VERSION:3.0', 'UID:bd-ny', 'FN:New Year', 'BDAY:1970-01-02'));
+$dav->add('ann@home.test', 'contacts', 'bd-leap.vcf', vcf('VERSION:3.0', 'UID:bd-leap', 'FN:Leap Day', 'BDAY:1992-02-29'));
+my $noon = Hearth::Calendar::ICal::local_epoch('UTC', 2026, 12, 12, 12);    # a Saturday
+my $dec = fresh(as => 'ann@home.test', now => $noon, cal => { timezone => 'UTC' });
+$dec->get_ok('/')->status_is(200)->text_is('nav.sidenav a[href="/birthdays"] .badge' => '5', 'five birthdays within 30 days (Aaron\'s April one is not)')->element_exists('nav.sidenav a[href="/birthdays"] .badge[title="5 birthdays in the next 30 days"]');
+$dec->get_ok('/birthdays')->status_is(200)->text_like('title' => qr/^Birthdays/)->element_exists('nav.sidenav a.is-active[href="/birthdays"]'); is head($dec), 'Birthdays (7)';
+$dec->text_is('table.bdays th:nth-child(1)' => 'Name')->text_is('table.bdays th:nth-child(2)' => 'Birthday')->text_is('table.bdays th:nth-child(3)' => 'Turns')->element_exists('table.bdays th:nth-child(4).hide-sm');
+is_deeply [ map { $_->all_text =~ s/^\s+|\s+$//gr } $dec->tx->res->dom->find('table.bdays tr.grp td, table.bdays td.nm span.n')->each ],
+    [ 'Today (1)', 'Birthday Today', 'This week (2)', 'Birthday Tomorrow', 'Birthday Week', 'This month (1)', 'Birthday Month', 'Later (3)', 'New Year', 'Leap Day', 'A. Becker' ],
+    'next occurrence first: today, the week, the rest of the month, then on past New Year (January before February before April)';
+is_deeply [ map { [ map { $_->text } $_->find('td.dt, td.age, td.in')->each ] } $dec->tx->res->dom->find('table.bdays tbody tr:not(.grp)')->each ],
+    [ [ '12 Dec', '36', 'today' ], [ '13 Dec', '', 'tomorrow' ], [ '15 Dec', '', 'in 3 days' ], [ '28 Dec', '25', 'in 16 days' ], [ '2 Jan', '57', 'in 21 days' ], [ '28 Feb', '35', 'in 78 days' ], [ '12 Apr', '42', 'in 121 days' ] ],
+    'the date as "12 Dec", the age turned only when the year is known (Apple\'s omitted year and v4\'s --MMDD show none), 29 February on the 28th in 2027';
+$dec->element_exists('table.bdays td.nm a[href="/c/bd-today?back=%2Fbirthdays"] span.av', 'the row links to the card')->element_exists('table.bdays td.nm a[href="/c/bd-month?back=%2Fbirthdays"] img.av[src="https://photos.example/month.jpg"][referrerpolicy=no-referrer]', 'with the avatar as in the list');
+$dec->get_ok('/c/bd-leap')->status_is(200)->content_like(qr/<dt>Birthday<\/dt><dd>1992-02-29<\/dd>/, 'the card still shows the birthday as stored');
+# the day is read in the calendar feature's zone: far enough east it is already the 13th
+SKIP: {
+    skip 'no tzdata for Pacific/Kiritimati here', 2 unless Hearth::Calendar::ICal::valid_timezone('Pacific/Kiritimati');
+    my $east = fresh(as => 'ann@home.test', now => $noon, cal => { timezone => 'Pacific/Kiritimati' });
+    $east->get_ok('/birthdays')->status_is(200);
+    is_deeply [ map { $_->all_text =~ s/^\s+|\s+$//gr } $east->tx->res->dom->find('table.bdays tr.grp td, table.bdays td.nm span.n')->each ],
+        [ 'Today (1)', 'Birthday Tomorrow', 'This week (1)', 'Birthday Week', 'This month (1)', 'Birthday Month', 'Later (4)', 'New Year', 'Leap Day', 'A. Becker', 'Birthday Today' ], 'noon UTC is the 13th there: the 12 December birthday has wrapped to next year';
+}
+my $none = fresh(as => 'bob@home.test', now => $noon);
+$none->get_ok('/birthdays')->status_is(200)->text_is('.empty__title' => 'No birthdays yet.');
+$dav->{down} = 1; $dec->get_ok('/birthdays')->status_is(503)->text_like('.error' => qr/did not answer/); $dav->{down} = 0;
+
 # ---- import: a .vcf and Google's CSV through the page; export
 $ann->get_ok('/import')->status_is(200)->element_exists('form[action="/import"][enctype="multipart/form-data"] input[type=file][name=file]')->element_exists('select[name=book] option[value=work]', 'two books: a choice');
 $ann->post_ok('/import' => \%origin => form => { file => { content => 'nothing', filename => 'x.vcf' } })->status_is(302); $ann->get_ok('/import')->text_like('.error' => qr/Nothing to import/);
@@ -339,7 +454,7 @@ $ann->get_ok('/')->content_like(qr/Imported 1 contact into Contacts\./); is_deep
 $ann->post_ok('/import' => \%origin => form => { file => { content => qq{Name,E-mail 1 - Value,Phone 1 - Value,Group Membership\r\nCsv Person,csv\@example.org,555 0100,* myContacts ::: * starred\r\n}, filename => 'contacts.csv' } })->status_is(302);
 $ann->get_ok('/')->content_like(qr/Imported 0 contacts into Contacts \(1 already there\)\./, 'the same CSV again adds nothing');
 $ann->get_ok('/export')->status_is(200)->header_like('Content-Type' => qr{^text/vcard})->header_like('Content-Disposition' => qr/^attachment; filename="contacts-\d{4}-\d\d-\d\d\.vcf"$/);
-is scalar(() = $ann->tx->res->body =~ /BEGIN:VCARD/g), 8, 'every live card, the trash left out'; like $ann->tx->res->body, qr/FN:Imported One/;
+is scalar(() = $ann->tx->res->body =~ /BEGIN:VCARD/g), 18, 'every live card, the trash left out'; like $ann->tx->res->body, qr/FN:Imported One/; unlike $ann->tx->res->body, qr/X-HEARTH-NOT-DUP/, 'the not-duplicate memory stays home';
 
 # ---- Bob sees none of it; odd paths
 my $bob = fresh(as => 'bob@home.test');
@@ -418,19 +533,19 @@ delete $cli->{opt}{'dry-run'};
 ($rc, $out, $x) = run_verb($m, 'import', 'old@home.test', "$d/new.vcf"); like $x, qr/is deleted/; ($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/nope.vcf"); like $x, qr/not a file/;
 spew_atomic("$d/empty.vcf", "hello\n"); ($rc, $out, $x) = run_verb($m, 'import', 'ann@home.test', "$d/empty.vcf"); like $x, qr/nothing to import/;
 # export: to a file, or stdout
-($rc, $out) = run_verb($m, 'export', 'ann@home.test', "$d/out.vcf"); is $rc, 0; like $out, qr/^wrote 11 contacts of ann\@home\.test to \Q$d\E\/out\.vcf\n$/ or diag $out;
-my $exported = do { local (@ARGV, $/) = "$d/out.vcf"; <> }; is scalar(() = $exported =~ /BEGIN:VCARD/g), 11, 'every live card'; unlike $exported, qr/X-HEARTH-TRASHED/, 'not the trash';
+($rc, $out) = run_verb($m, 'export', 'ann@home.test', "$d/out.vcf"); is $rc, 0; like $out, qr/^wrote 21 contacts of ann\@home\.test to \Q$d\E\/out\.vcf\n$/ or diag $out;
+my $exported = do { local (@ARGV, $/) = "$d/out.vcf"; <> }; is scalar(() = $exported =~ /BEGIN:VCARD/g), 21, 'every live card'; unlike $exported, qr/X-HEARTH-TRASHED/, 'not the trash'; unlike $exported, qr/X-HEARTH-NOT-DUP/, 'nor the not-duplicate memory'; like $exported, qr/FN:Pat One/, 'the card that carries it is there';
 ($rc, $out) = run_verb($m, 'export', 'ann@home.test'); like $out, qr/^BEGIN:VCARD\r\n/, 'to stdout without a file';
 # purge: the trash, by the stamp, over CardDAV as each account that has one
 $dav->add('ann@home.test', 'trash', 'old.vcf', vcf('VERSION:3.0', 'UID:old', 'FN:Old', 'X-HEARTH-TRASHED:2020-01-01T00:00:00Z'));
 $dav->add('ann@home.test', 'trash', 'new.vcf', vcf('VERSION:3.0', 'UID:new', 'FN:New', 'X-HEARTH-TRASHED:' . Hearth::Contacts::now_stamp()));
 $dav->add('ann@home.test', 'trash', 'nostamp.vcf', vcf('VERSION:3.0', 'UID:nostamp', 'FN:Put here by a phone'));
-$cli->{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($m, 'purge'); like $out, qr/^would drop 1 contact from the trash \(older than 30 days\), 3 newer kept, 1 without a date stamped today\n$/, 'dry run' or diag $out;
+$cli->{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($m, 'purge'); like $out, qr/^would drop 1 contact from the trash \(older than 30 days\), 4 newer kept, 1 without a date stamped today\n$/, 'dry run' or diag $out;
 ok $dav->item('ann@home.test', 'trash', 'old.vcf'), 'still there'; unlike $dav->item('ann@home.test', 'trash', 'nostamp.vcf')->{vcf}, qr/X-HEARTH-TRASHED/, 'not stamped yet';
 delete $cli->{opt}{'dry-run'};
-($rc, $out) = run_verb($m, 'purge'); is $rc, 0; like $out, qr/^dropped 1 contact from the trash \(older than 30 days\), 3 newer kept, 1 without a date stamped today\n$/ or diag $out;
+($rc, $out) = run_verb($m, 'purge'); is $rc, 0; like $out, qr/^dropped 1 contact from the trash \(older than 30 days\), 4 newer kept, 1 without a date stamped today\n$/ or diag $out;
 ok !$dav->item('ann@home.test', 'trash', 'old.vcf'), 'the old one gone'; ok $dav->item('ann@home.test', 'trash', 'new.vcf'), 'the new one kept'; like $dav->item('ann@home.test', 'trash', 'nostamp.vcf')->{vcf}, qr/X-HEARTH-TRASHED:\d{4}-/, 'the unstamped one stamped now';
-($rc, $out) = run_verb(mod(fcfg => { trash_days => 0 }), 'purge'); like $out, qr/^dropped 4 contacts from the trash \(older than 0 days\)\n$/, 'trash_days 0: everything';
+($rc, $out) = run_verb(mod(fcfg => { trash_days => 0 }), 'purge'); like $out, qr/^dropped 5 contacts from the trash \(older than 0 days\)\n$/, 'trash_days 0: everything';
 SKIP: {
     skip 'the hearth group exists on this machine', 2 if getgrnam('hearth');
     my @ch = $m->prepare;

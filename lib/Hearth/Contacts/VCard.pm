@@ -18,6 +18,7 @@ use Hearth::Calendar::ICal qw(fold escape unescape);
 #   my $card  = Hearth::Contacts::VCard->new(uid => $uid);         # a new 3.0 card
 #   $card->fn, ->n, ->emails, ->tels, ->adrs, ->urls, ->org, ->title, ->bday, ->note, ->nickname,
 #   ->categories, ->photo, ->uid, ->rev, ->version, ->starred, ->trashed, ->display_name
+#   ->not_dups (the UIDs Merge & fix must not pair this card with), ->add_not_dup($uid), ->export_string
 #   $card->set_fn($t), ->set_n(%parts), ->set_emails([{value,type,pref}]), ->set_tels(...), ->set_adrs([...]),
 #   ->set_urls([...]), ->set_org($t), ->set_title($t), ->set_bday($ymd), ->set_note($t), ->set_nickname($t),
 #   ->set_categories([...]), ->set_photo($mime, $bytes) / ->set_photo(undef), ->set_starred($on), ->set_trashed($stamp)
@@ -201,7 +202,12 @@ sub categories ($self) {
 sub labels  ($self) { return grep { lc $_ ne 'starred' } $self->categories }
 sub starred ($self) { return (grep { lc $_ eq 'starred' } $self->categories) ? 1 : 0 }
 sub trashed ($self) { return $self->value('X-HEARTH-TRASHED') }
-# PHOTO: { mime, data } for one carried in the card (v3 ENCODING=b, v4 data: URI), { uri } for a link, undef for none
+# X-HEARTH-NOT-DUP: one line per card Merge & fix must not pair this one with again (its UID); the memory lives on the
+# cards because the page keeps nothing of its own. A UID of a card since trashed or deleted is a harmless leftover.
+sub not_dups ($self) { return grep { length } map { _trim(unescape($_->{value})) } $self->all('X-HEARTH-NOT-DUP') }
+sub add_not_dup ($self, $uid) { return $self if grep { $_ eq $uid } $self->not_dups; $self->add_text('X-HEARTH-NOT-DUP', $uid); return $self }
+# PHOTO: { mime, data } for one carried in the card (v3 ENCODING=b, v4 data: URI), { uri } for a link -- only an http(s) one, the
+# kind a browser may be sent to fetch; a javascript:, file: or other scheme is no picture and is left out -- undef for none
 sub photo ($self) {
     my $p = $self->first('PHOTO') or return undef;
     my $v = $p->{value} =~ s/\s+//gr;
@@ -346,6 +352,9 @@ sub to_string ($self) {
     my @lines = ('BEGIN:VCARD', 'VERSION:' . $self->{version}, (map { _prop_line($_) } @{ $self->{props} }), 'END:VCARD');
     return join '', map { fold($_) . "\r\n" } @lines;
 }
+# the card for a file that leaves this address book (the export, a download): without the not-duplicate memory, which
+# names cards of this book and means nothing anywhere else; everything else as stored
+sub export_string ($self) { my $copy = bless { version => $self->{version}, props => [ grep { $_->{name} ne 'X-HEARTH-NOT-DUP' } @{ $self->{props} } ] }, ref $self; return $copy->to_string }
 
 # ---- comparing --------------------------------------------------------------------------------------
 sub normal_email ($e) { return lc _trim($e) }

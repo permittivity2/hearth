@@ -26,12 +26,13 @@ features:
 
 Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
 
-- **Down the left:** a big **Create contact** button; **Contacts** with the count; under *Fix & manage*:
+- **Down the left:** a big **Create contact** button; **Contacts** with the count; **Birthdays** (with how many
+  fall in the next 30 days); under *Fix & manage*:
   **Merge & fix** (with a red count when two cards may be one person), **Import**, **Export**, **Trash**;
   under **Labels** (with a `+`), every label with how many contacts carry it. On a phone the column is behind
   a **Menu** button and a `+` sits next to the search box.
-- **The list:** a search box across the top, then the table **Name** (a round avatar: the card's photo, or
-  the initial on a colour taken from the name) · **Email** · **Phone number** · **Job title & company**,
+- **The list:** a search box across the top, then the table **Name** (a round avatar: the card's photo -- carried
+  in the card or a link, below -- or the initial on a colour taken from the name) · **Email** · **Phone number** · **Job title & company**,
   with a star at the end of every row. **Favorites** come first, then everyone else, alphabetical by name;
   a card without a name is listed by its company, email or number. Email and job leave the table on narrow
   screens. Every address book of the account is in the one list (a phone or an import may have made several).
@@ -48,6 +49,17 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
   `×` takes one away, and without scripts there is always one empty row), birthday (`YYYY-MM-DD`, or
   `--MM-DD` without the year), websites, notes, and the labels as checkboxes plus a box for new ones. A name,
   a company, an email or a phone is enough to save. The first email and phone are the preferred ones.
+- **A photo that is a link** (a `PHOTO` holding a URL, as Google's and some phones' cards do) is shown as the
+  picture in the list, on the card and in the form **when it is `http:` or `https:`**; any other scheme
+  (`javascript:`, `file:`, ...) gets the initial. The browser fetches the picture, as a mail client would, sending
+  no referrer (`referrerpolicy="no-referrer"`); **Hearth never fetches the link itself** (no proxying), so the page
+  tells the other side nothing about who is looking, and the form's *Remove the photo* takes the link off.
+- **Birthdays** (`/birthdays`): everyone whose card has a `BDAY`, sorted by the next time it comes round from
+  today -- **Today**, **This week** (the next seven days), **This month** (the rest of it), **Later** (on through the
+  year and past New Year) -- each row the contact (a link to its card), the date as *12 Dec*, the age they turn
+  when the card has the year (a `--MM-DD` birthday shows none), and *today* / *tomorrow* / *in N days*. The day
+  is read in the calendar feature's `timezone`, as the calendar does; a 29 February falls on the 28th in a year
+  without one. The sidebar's count is those within the next 30 days. The card page shows the birthday as stored.
 - **Favorites** are the cards carrying the label **Starred** (Google's CSV writes `* starred` in *Group
   Membership*; phones show it as a group like any other). Starred never appears among the labels.
 - **Labels** are the vCard's `CATEGORIES`, which phones show as groups. `/labels` lists them with counts;
@@ -56,8 +68,13 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
 - **Merge & fix** (`/merge`) lists pairs of cards that share an email address, a phone number (compared by
   their last ten digits) or a name. **Merge** keeps the older card (the earlier `REV`; a card without one
   counts as older) and adds the other's emails, phones, addresses, websites, labels and notes to it, filling
-  in a missing name, company, title, birthday or photo; the other card goes to the trash. A pair that is not
-  one person is simply left alone (there is no "not a duplicate" memory yet).
+  in a missing name, company, title, birthday or photo; the other card goes to the trash. **Not duplicates**,
+  next to Merge, says the pair is two people: each card gets a line `X-HEARTH-NOT-DUP:<the other card's UID>` (a
+  card may hold several), and a pair is not proposed again while either card names the other -- so the memory
+  survives an edit from a phone that strips `X-` lines from one of them. It lives on the cards because the page
+  keeps nothing of its own; the UID of a card since trashed or deleted is a harmless leftover. Both cards are
+  written with `If-Match` like every other change here. A third card sharing the same address is still proposed
+  with each of the two.
 - **Import** (`/import`): a `.vcf` (vCard 3.0 or 4.0, any number of cards: what a phone, Outlook, Thunderbird
   or Apple Contacts exports) or **Google's CSV** (contacts.google.com: Export, "Google CSV"; both the old
   shape with *Given Name* / *E-mail 1 - Type* and the 2023 one with *First Name* / *E-mail 1 - Label* are
@@ -67,7 +84,9 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
   alone, so importing the same file twice adds nothing; a CSV row gets a UID made from the row for the same
   reason. With several address books the form asks which.
 - **Export** (`/export`) hands over every contact (the trash left out) as one `contacts-YYYY-MM-DD.vcf`, each
-  card as it is stored.
+  card as it is stored except for the `X-HEARTH-NOT-DUP` lines, which are left out (they name cards of this
+  address book and mean nothing anywhere else); **Download .vcf** on a card and `hearth contacts export` do the
+  same. The memory stays on the stored cards.
 - **The trash:** **Delete** moves the card into a second address book of the account named **Trash** (made
   the first time), stamped `X-HEARTH-TRASHED` with when; `/trash` lists what is there with **Restore** (back
   into the first address book) and **Delete for good**, plus **Empty the trash**; what has sat there longer
@@ -86,7 +105,7 @@ and keeps everything else byte for byte: Apple's `item1.X-ABLabel` groups, `X-AN
 `KEY`, a photo the form did not touch, the card's own version (a 4.0 card stays 4.0, with `PREF=1` and `--MMDD`
 the way 4.0 writes them). The write goes with `If-Match: <the ETag the form carried>`: changed on a phone
 meanwhile, Radicale answers 412 and the page refuses with the saved version shown under what was typed,
-nothing overwritten (the calendar's and notes' rule). Star, labels and merge write the same way.
+nothing overwritten (the calendar's and notes' rule). Star, labels, merge and Not duplicates write the same way.
 
 POSTs must come from a page under `base_domain` (Origin or Referer). The daemon trusts `X-Hearth-Email` alone,
 which nginx sets from the login's answer and overwrites whatever the client sent; `hearth contacts status`
@@ -137,6 +156,5 @@ the same way this page does. The trash is not shown. Details and the knob for a 
 
 **Adding or editing a contact from webmail** (the source is read-only there this round). **Frequent** and
 **Other contacts** (addresses seen in mail but never saved) need the mail feature's data (Dovecot's or Postfix's
-view of who was written to) and a decision about keeping it; left out. A "not a duplicate" memory for Merge &
-fix; sharing an address book with another account (Radicale's rights file); a photo that is a URL (shown as the
-initial); a birthdays panel.
+view of who was written to) and a decision about keeping it; left out. Sharing an address book with another
+account (Radicale's rights file).
