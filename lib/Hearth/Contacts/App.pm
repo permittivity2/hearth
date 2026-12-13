@@ -618,7 +618,6 @@ __DATA__
 <style>
 .banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}
 .app__main .btn{min-height:40px}
-.sidenav-btn{display:none}
 .sidenav .create{margin:0 var(--space-2) var(--space-3);justify-content:flex-start;gap:var(--space-2);font-weight:var(--weight-medium)}
 .sidenav__group.lbl{display:flex;align-items:center;gap:var(--space-2)}.sidenav__group.lbl span{flex:1 1 auto}.sidenav__group.lbl summary{min-height:28px;min-width:28px;padding:0 var(--space-2);font-size:var(--app-md);line-height:1}
 .badge--hot{background:var(--error);color:#fff}
@@ -652,7 +651,7 @@ form.ct .photo{display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap
 table.bdays td.dt{white-space:nowrap}table.bdays td.age,table.bdays td.in{color:var(--text-secondary);white-space:nowrap}table.bdays td.age{font-variant-numeric:tabular-nums}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
-@media (max-width:860px){.sidenav-btn{display:inline-flex}.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
+@media (max-width:860px){.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
 </style></head><body class="app">
 % my $me = current();
 <%= theme_header app => 'Contacts', email => ($me ? $me->{email} // '' : ''), home => '/' %>
