@@ -403,6 +403,11 @@ like $out, qr/^metrics: server at https:\/\/metrics\.home\.test\/\n  prometheus:
 ($rc, $out) = run_verb($s, 'alerts');
 is $rc, 1, 'alerts exits 1 when one fires';
 like $out, qr/^ALERT     SEVERITY  WHERE   SINCE             SUMMARY\nHostDown  critical  node-c  2026-12-12 10:00  node-c is not answering/, 'the alerts table, the Watchdog left out';
+# two or more alerts: the sort block runs (it did not with one), and once died on a lexical $a hiding sort's own
+@alerts = (['Watchdog', 'none', undef, 'Always firing'], ['RootDiskFilling', 'warning', 'node-b', 'root past 85 %'], ['HostDown', 'critical', 'node-c', 'node-c is not answering'], ['PublicVhostDown', 'critical', 'node-a', 'https://x.home.test/ has failed its https probe']);
+($rc, $out) = run_verb(metrics(), 'alerts');
+like $out, qr/\nHostDown\s.*\nPublicVhostDown\s.*\nRootDiskFilling\s/, 'three alerts firing: listed by name, none lost';
+is_deeply [ grep { /alert/ } @{ metrics()->check->{notes} } ], ['3 alerts firing (hearth metrics alerts)'], 'and counted by the doctor';
 @alerts = (['Watchdog', 'none', undef, 'Always firing']);
 ($rc, $out) = run_verb(metrics(), 'alerts');
 is $rc, 0, 'nothing firing: exit 0';

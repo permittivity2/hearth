@@ -300,14 +300,16 @@ sub targets_live ($self) {
            sort { ($a->{labels}{job} // '') cmp ($b->{labels}{job} // '') || ($a->{labels}{instance} // '') cmp ($b->{labels}{instance} // '') } @{ $d->{activeTargets} // [] };
 }
 # the alerts firing now, the Watchdog left out (it fires forever on purpose: its presence means the pipeline lives)
+# (not `my $a`: a lexical of that name hides sort's own $a, and the sort block -- run only with two or more alerts to
+# order -- then dereferenced the whole list and died, so the doctor and status broke the moment a second alert fired)
 sub alerts_live ($self) {
-    my $a = $self->am_api('alerts?active=true&silenced=false&inhibited=false');
-    return () unless ref $a eq 'ARRAY';
+    my $list = $self->am_api('alerts?active=true&silenced=false&inhibited=false');
+    return () unless ref $list eq 'ARRAY';
     return map { { name => $_->{labels}{alertname} // '?', severity => $_->{labels}{severity} // '', host => $_->{labels}{host}, instance => $_->{labels}{instance},
                    summary => $_->{annotations}{summary} // '', since => $_->{startsAt} // '' } }
-           sort { ($a->{labels}{alertname} // '') cmp ($b->{labels}{alertname} // '') } grep { ($_->{labels}{alertname} // '') ne 'Watchdog' } @$a;
+           sort { ($a->{labels}{alertname} // '') cmp ($b->{labels}{alertname} // '') } grep { ($_->{labels}{alertname} // '') ne 'Watchdog' } @$list;
 }
-sub watchdog_alive ($self) { my $a = $self->am_api('alerts?active=true'); return (ref $a eq 'ARRAY' && grep { ($_->{labels}{alertname} // '') eq 'Watchdog' } @$a) ? 1 : 0 }
+sub watchdog_alive ($self) { my $list = $self->am_api('alerts?active=true'); return (ref $list eq 'ARRAY' && grep { ($_->{labels}{alertname} // '') eq 'Watchdog' } @$list) ? 1 : 0 }
 
 # ---- the fleet's view: which node runs what --------------------------------------------------------
 
