@@ -37,6 +37,10 @@ How it is set up:
   `roundcube` role may execute that function and nothing else in identity (hearth grants it on the node that
   runs the database). The current password is required; at least 10 characters, like the account page.
   `/etc/roundcube/plugins/password/config.inc.php` is hearth's. `password: false` turns it off.
+- **`hearth account deprovision <email> --purge`** removes the account's rows from the `roundcube` database too:
+  its user row, and by cascade its preferences, identities, Roundcube's own address book and the caches (the
+  suite's address-book cache among them). Through the roundcube role over the network, as Roundcube itself
+  connects, so it works where the database is on another node; the plan lists it as `webmail: Roundcube rows`.
 
 ## The mail host name in a browser
 
@@ -103,13 +107,41 @@ forget webmail`. It reads the keys hearth writes into `config.inc.php`: `hearth_
 With the calendar feature on the same node, Roundcube's **Contacts** tab shows a second source next to
 Roundcube's own *Personal Addresses*: **Contacts** -- the account's address book, the cards the contacts app
 (`docs/contacts.md`) and a phone keep in Radicale over CardDAV. Searching the tab searches it, opening a card
-shows it (photo included), and the compose window's autocomplete draws on it as well as on Roundcube's own
-book (`autocomplete_addressbooks = ['sql', 'hearth_contacts']`). Every live address book of the account is
-in the one source; the contacts app's **Trash** book is left out.
+shows it (photo included), the compose window's autocomplete draws on it as well as on Roundcube's own
+book (`autocomplete_addressbooks = ['sql', 'hearth_contacts']`), and Roundcube's contact form **makes,
+changes and deletes** contacts in it: a contact saved in webmail is on the contacts page at once and on the
+phone at its next sync, one made there is in webmail at its next look (within a minute). Every live address
+book of the account is in the one source; the contacts app's **Trash** book is left out. Roundcube's own
+*Personal Addresses* stays, for what Roundcube keeps of its own.
 
-**Read-only in Roundcube.** A contact is made, changed or deleted on the contacts page or on the phone, and
-Roundcube shows the change at its next look; Roundcube's own address book stays for what is saved from a
-message. (Writing from Roundcube is a later cut.)
+**Writing from Roundcube** follows the contacts app's rules (`docs/contacts.md`, "How it writes"):
+
+- **A new contact** (Create in the Contacts tab, or "Add to address book" from a message with *Contacts*
+  chosen) becomes a vCard 3.0 with a fresh UUID as `UID` and file name, `PRODID:-//Hearth//webmail//EN` and
+  `REV`, in the account's first address book -- made as *Contacts* when the account has none -- written with
+  `If-None-Match: *`, so nothing is ever replaced by accident.
+- **An edit** fetches the stored card and rewrites only the properties Roundcube's form owns -- `FN`, `N`,
+  `NICKNAME`, `ORG` (the company; units a phone wrote after it stay), `TITLE`, `EMAIL`, `TEL`, `ADR`, `BDAY`,
+  `URL`, `NOTE`, the `X-` fields of Roundcube's form (department, gender, maiden name, anniversary, assistant,
+  manager, spouse, the instant-messaging names), `PHOTO` only when the photo was changed, `REV` -- each where the
+  old one stood, rendered by Roundcube's own `rcube_vcard`, so a card written here reads back exactly as one of
+  Roundcube's own. Every other line goes back out as it came in: the contacts app's labels and favorite
+  (`CATEGORIES`), its `X-HEARTH-*` lines, Apple's `item1.X-ABLabel` groups, `X-ANDROID-CUSTOM`, `KEY`, `GEO`,
+  a photo the form did not touch, the card's own version (a 4.0 card stays 4.0). The write carries `If-Match`
+  with the ETag of the version Roundcube last showed; changed on a phone or on the contacts page meanwhile,
+  nothing is overwritten and the form says *"This contact was changed somewhere else after webmail last looked
+  at it; nothing was overwritten. Open it again to see the saved version, then make your change on that."*
+- **A photo** uploaded in the form (Roundcube scales it to 160 px) is carried in the card as the contacts app
+  carries one: `PHOTO;ENCODING=b;TYPE=JPEG` (PNG, GIF) in a 3.0 card, a `data:` URI in a 4.0 card; the form's
+  *Delete* takes it off. A photo that is a link stays a link until the form replaces or removes it.
+- **Delete** is the contacts app's Delete: the card, stamped `X-HEARTH-TRASHED` with when, goes into the
+  account's **Trash** address book (made the first time) and then leaves its own with `If-Match` -- so it
+  leaves the phone too, and the contacts page's Trash lists it with **Restore**. Roundcube's own Undo is not
+  offered (the Trash is the undo); what has sat there longer than `features.contacts.trash_days` is dropped by
+  the contacts feature's timer.
+- **Required:** well-formed email addresses, and a name, a company, an email address or a phone number -- the
+  contacts page's rule; Roundcube shows the message. No groups in this source: labels are set on the contacts
+  page and are kept by every write from here.
 
 How it works: `hearth_contacts.php`, part of the `hearth_sso` plugin, is an `rcube_addressbook` of Hearth's
 own -- no third-party Roundcube plugin exists in a stock package. It asks Radicale on the loopback **as the
@@ -118,9 +150,11 @@ signed-in account**: Radicale runs with `auth type = http_x_remote_user`, so a r
 does. One `PROPFIND` finds the books and their ctags, one `addressbook-query` `REPORT` per book brings the
 cards; plain PHP streams, cards parsed by Roundcube's own `rcube_vcard`. The cards (without photos) are kept
 in Roundcube's per-user cache (the `cache` table of the `roundcube` database): for a minute nothing is asked
-of Radicale, then one `PROPFIND` says whether a book changed and only that book is fetched again. When
-Radicale is down the source is empty (or what the cache has), one line goes to `/var/log/roundcube/errors.log`,
-and the rest of Roundcube works as before.
+of Radicale, then one `PROPFIND` says whether a book changed and only that book is fetched again; a write puts
+the card as stored (or takes it out) into the cache at once and forgets that book's ctag, so the next check
+fetches the book again. When Radicale is down the source is empty (or what the cache has), one line goes to
+`/var/log/roundcube/errors.log`, a save says the server did not answer, and the rest of Roundcube works as
+before.
 
 `hearth_carddav_url` in `config.inc.php` is the calendar feature's `listen` (`http://127.0.0.1:5232`) when
 calendar is enabled on this node; `hearth enable calendar` after webmail is enough -- webmail renders its
