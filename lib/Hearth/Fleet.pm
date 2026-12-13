@@ -99,7 +99,13 @@ sub upgrade ($self, @nodes) {
                           error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) };
             last;
         }
-        my $after = $self->_ask_again($node, 'status');
+        # the node's daemons were just restarted by the postinst: give them a moment before judging "ok afterwards"
+        my $after;
+        for my $try (1 .. 8) {
+            $after = $self->_ask_again($node, 'status');
+            last if $after->{ok} && !$after->{error};
+            $self->{sleep} ? $self->{sleep}->(2) : sleep 2;
+        }
         push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} && !$after->{error} ? 1 : 0), job => $j->{job},
                       changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $j->{log} // '' ] };   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
     }

@@ -117,6 +117,11 @@ sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt =
     is_deeply [ map { @{ $_->{from} } } @p ], [ ('10.0.0.9/32') x 7 ], 'all from the metrics node alone';
     like $fw->()->render, qr/^        ip saddr \{ 10\.0\.0\.9\/32 \} tcp dport 9154 accept    # mail \(postfix metrics\)$/m, 'rendered as a restricted port';
     like $fw->()->render, qr/ip saddr \{ 10\.0\.0\.9\/32 \} tcp dport 9100 accept    # node exporter \(metrics\)/, '9100 too';
+    # the metrics manifest says ports: [9100] for the status line; walked by the firewall (no ports => [] here) it must not become "9100 from anywhere"
+    spew_atomic("$d/features/metrics.yml", slurp("$root/features/metrics.yml"));
+    my @walked = do { my $c = cfg(); Hearth::Firewall->new(cli => cli($c), name => 'firewall', config => $c, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, is_root => 0)->feature_ports };
+    ok scalar(grep { $_->{feature} eq 'metrics' } @walked) == 0, 'the metrics feature opens no port of its own: 9100 is the metrics node\'s alone' or diag explain \@walked;
+    unlink "$d/features/metrics.yml";
     unlike $fw->()->render, qr/tcp dport (?:\{[^}]*)?9154[^\n]*accept    # (?!mail \(postfix)/, 'never from anywhere';
     like $fw->()->summary, qr/9154 from 10\.0\.0\.9\/32/, 'in the summary';
     set_metrics_feature(undef); set_fleet(undef);

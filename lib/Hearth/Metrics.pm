@@ -82,6 +82,9 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 # hearth enable|disable metrics applies every feature, not this one alone: the exporters of the
 # other features come and go with this switch (Hearth::Config::metrics_on)
 sub applies_to_all { 1 }
+# the firewall: the exporters' ports (9100 among them) are its metrics_ports, open to the metrics node alone;
+# without this the manifest's `ports: [9100]` would open the node exporter to everyone
+sub firewall_ports ($self) { return () }
 
 sub verbs ($self) {
     return (

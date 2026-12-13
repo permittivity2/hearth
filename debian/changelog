@@ -1,3 +1,27 @@
+hearthd (0.56.2) unstable; urgency=medium
+
+  The firewall no longer opens the node exporter to everyone; a fleet
+  upgrade lets the node settle before judging it.
+
+  [metrics, firewall]
+  * The metrics manifest lists port 9100 for the status line, and the
+    firewall took that as "open to anyone" next to its own rule opening
+    9100 to the metrics node alone. Nothing was reachable -- the node
+    exporter binds the fleet address only -- but the rule was wrong and
+    is gone: the exporters' ports are opened to the metrics node, and to
+    nobody else.
+
+  [fleet]
+  * hearth fleet upgrade asked a node whether it was ok the moment its
+    daemons had been restarted by the upgrade, and could report "NOT ok
+    afterwards" for a node that was fine a second later. It now gives
+    the node up to a quarter of a minute to settle.
+  * CI pins hearthd to the build under test: the apt repo it adds for
+    bad-ips and Grafana also carries hearthd, and the upgrade job
+    reinstalled it.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 16:52:00 -0600
+
 hearthd (0.56.1) unstable; urgency=medium
 
   The listener sees two trust changes within one second.

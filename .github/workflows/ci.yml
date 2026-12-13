@@ -176,6 +176,8 @@ jobs:
             sudo install -d /etc/apt/keyrings
             curl -fsS -m 20 https://projects.silverliningsllc.com/apt/silverlinings-archive-keyring.asc | sudo tee /etc/apt/keyrings/silverlinings.asc >/dev/null
             echo "deb [signed-by=/etc/apt/keyrings/silverlinings.asc] https://projects.silverliningsllc.com/apt unstable main" | sudo tee /etc/apt/sources.list.d/silverlinings.list >/dev/null
+            # the repo also carries hearthd: keep the box on the build under test (the fleet upgrade job must find nothing to do)
+            printf "Package: hearthd\nPin: origin projects.silverliningsllc.com\nPin-Priority: -1\n" | sudo tee /etc/apt/preferences.d/hearthd-ci >/dev/null
             sudo apt-get update -qq
             sudo hearth enable badips
             test ! -f /usr/local/etc/badips.conf
