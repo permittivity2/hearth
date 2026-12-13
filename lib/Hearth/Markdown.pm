@@ -6,15 +6,18 @@ our @EXPORT_OK = qw(markdown escape_html);
 # A small, strictly safe Markdown renderer for the notes app: a CommonMark
 # subset -- ATX headings, paragraphs, *em* / **strong**, `code`, fenced and
 # indented code blocks, ordered and unordered lists (nested), blockquotes,
-# horizontal rules, <autolinks>, bare http(s) URLs, [text](url) links, hard
-# line breaks (two spaces or a backslash before the newline), backslash escapes.
+# horizontal rules, pipe tables (GitHub's: a header row, a row of dashes with
+# optional colons for the alignment, rows until a blank line or another block;
+# it may follow a paragraph line directly), <autolinks>, bare
+# http(s) URLs, [text](url) links, hard line breaks (two spaces or a backslash
+# before the newline), backslash escapes.
 #
 # Nothing of the source reaches the page as markup: every character is
 # HTML-escaped as it is emitted (raw HTML in a note shows as the text that was
 # typed; `&amp;` stays `&amp;` on the screen), and a link keeps its href only
 # when the URL is http:, https: or mailto: -- a javascript: or data: link, or
 # an image, is rendered as the text that was written. Not supported, on
-# purpose: raw HTML, setext headings, reference links, tables, entities.
+# purpose: raw HTML, setext headings, reference links, entities.
 # Debian's Text::Markdown passes raw HTML through, which is why this exists.
 #
 #   use Hearth::Markdown qw(markdown);
@@ -47,6 +50,7 @@ my $ITEM   = qr/^( {0,3})([-*+]|\d{1,9}[.)])(?:( {1,4})(?=\S)|( +)|$)(.*)$/;
 my $QUOTE  = qr/^ {0,3}>/;
 my $BLANK  = qr/^[ \t]*$/;
 my $INDENT = qr/^ {4}/;
+my $DELIM  = qr/^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;    # a table's second row: dashes, colons for the alignment
 
 # a fence line: (indent, fence, info string), or nothing (a backtick fence's info may not hold a backtick)
 sub _fence ($l) {
@@ -99,6 +103,13 @@ sub _blocks ($lines, $depth, $tight) {
             next;
         }
         if ($depth < $DEPTH && $l =~ $ITEM) { $out .= _list($lines, \$i, $depth); next }
+        if (my ($head, $align) = _table_head($lines, $i)) {
+            my @rows;
+            $i += 2;
+            while ($i < $n && $lines->[$i] !~ $BLANK && !_starts_block($lines->[$i], $depth)) { push @rows, _cells($lines->[$i]); $i++ }
+            $out .= _table($head, $align, \@rows);
+            next;
+        }
         if ($l =~ $INDENT) {
             my @code;
             while ($i < $n && ($lines->[$i] =~ $INDENT || $lines->[$i] =~ $BLANK)) { push @code, $lines->[$i] =~ s/^ {4}//r; $i++ }
@@ -108,12 +119,41 @@ sub _blocks ($lines, $depth, $tight) {
         }
         # a paragraph: up to a blank line or a line that opens another block
         my @p = ($l); $i++;
-        while ($i < $n && $lines->[$i] !~ $BLANK && !_starts_block($lines->[$i], $depth)) { push @p, $lines->[$i]; $i++ }
+        # (a table may begin on the line after a paragraph line, as on GitHub)
+        while ($i < $n && $lines->[$i] !~ $BLANK && !_starts_block($lines->[$i], $depth) && !_table_head($lines, $i)) { push @p, $lines->[$i]; $i++ }
         $p[-1] =~ s/\s+$//;
         my $html = _inline(join "\n", map { s/^\s+//r } @p);
         $out .= $tight ? "$html\n" : "<p>$html</p>\n";
     }
     return $out;
+}
+
+# ---- tables -------------------------------------------------------------------------------
+
+# a row's cells: an unescaped | separates them, one at either edge is the edge, a \| is a pipe
+sub _cells ($l) {
+    $l =~ s/^ {0,3}//; $l =~ s/[ \t]+$//;
+    $l =~ s/^\|//; $l =~ s/(?<!\\)\|$//;
+    return [ map { s/^[ \t]+|[ \t]+$//gr =~ s/\\\|/|/gr } split /(?<!\\)\|/, $l, -1 ];
+}
+
+# is a table starting at $i? the header row holds a pipe and the next row is dashes with the same
+# number of cells; returns (header cells, alignments) or nothing
+sub _table_head ($lines, $i) {
+    return () unless $i + 1 < @$lines && $lines->[$i] =~ /(?<!\\)\|/ && $lines->[$i + 1] =~ $DELIM && $lines->[$i] !~ $BLANK;
+    my ($head, $delim) = (_cells($lines->[$i]), _cells($lines->[$i + 1]));
+    return () unless @$head == @$delim;
+    my @align = map { /^:-+:$/ ? 'center' : /^-+:$/ ? 'right' : /^:-+$/ ? 'left' : '' } @$delim;
+    return ($head, \@align);
+}
+
+# the header's width rules: a short row is padded with empty cells, a long one is cut
+sub _table ($head, $align, $rows) {
+    my $cell = sub ($tag, $j, $text) { my $a = $align->[$j] ? qq{ class="align-$align->[$j]"} : ''; return "<$tag$a>" . _inline($text) . "</$tag>" };
+    my $row = sub ($tag, $cells) { return "<tr>\n" . join('', map { $cell->($tag, $_, $cells->[$_] // '') . "\n" } 0 .. $#$head) . "</tr>\n" };
+    my $html = "<table>\n<thead>\n" . $row->('th', $head) . "</thead>\n";
+    $html .= "<tbody>\n" . join('', map { $row->('td', $_) } @$rows) . "</tbody>\n" if @$rows;
+    return $html . "</table>\n";
 }
 
 # a list starting at $$i: every item's content (the lines indented to its text) parsed

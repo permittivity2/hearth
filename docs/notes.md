@@ -53,8 +53,9 @@ CommonMark subset:
 text that was typed, and entities (`&amp;`, `&lt;`) are shown as typed, never decoded. A link keeps its
 `href` only when the URL is `http:`, `https:` or `mailto:` -- `javascript:`, `data:`, `vbscript:`,
 relative paths and anything else are rendered as the literal `[text](url)` -- and images (`![alt](url)`)
-are rendered as the text that was written. Not supported, on purpose: raw HTML, tables, reference-style
-links, footnotes. `t/28-markdown.t` is the contract.
+are rendered as the text that was written. Tables are GitHub's pipe tables (a header row, a row of dashes with
+colons for the alignment, then rows). Not supported, on purpose: raw HTML, reference-style links, footnotes.
+`t/28-markdown.t` is the contract.
 
 ## Notebooks
 
@@ -169,6 +170,5 @@ the database (`hearth forget db --data` is what drops the database).
 
 ## Not yet
 
-Sharing with a named account (a share link is the only sharing), attachments, tables and other Markdown
-beyond the subset above, and a search across the other apps (REWRITE-PLAN §H: `search` is rebuilt on the
-new side, not migrated). The old `homelab-notes` data is `copy-at-cutover`.
+Sharing with a named account (a share link is the only sharing), attachments, and Markdown beyond the subset
+above. The old `homelab-notes` data is `copy-at-cutover`.

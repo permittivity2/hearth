@@ -25,6 +25,22 @@ md("> quoted\n> *line*\n\nafter\n", "<blockquote>\n<p>quoted\n<em>line</em></p>\
 md("> # h\n> - a\n> - b\n", "<blockquote>\n<h1>h</h1>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n</blockquote>\n", 'blocks inside a quote');
 md(">> twice\n", "<blockquote>\n<blockquote>\n<p>twice</p>\n</blockquote>\n</blockquote>\n", 'nested quotes');
 
+# tables (GitHub's pipe tables)
+md("| a | b |\n|---|---|\n| 1 | 2 |\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n", 'a table');
+md("a | b\n-|-\nc | d\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n", 'the edge pipes are optional');
+md("| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n", "<table>\n<thead>\n<tr>\n<th class=\"align-left\">a</th>\n<th class=\"align-center\">b</th>\n<th class=\"align-right\">c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td class=\"align-left\">1</td>\n<td class=\"align-center\">2</td>\n<td class=\"align-right\">3</td>\n</tr>\n</tbody>\n</table>\n", 'colons set the alignment');
+md("| a | b |\n|---|---|\n| only\n| x | y | z |\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>only</td>\n<td></td>\n</tr>\n<tr>\n<td>x</td>\n<td>y</td>\n</tr>\n</tbody>\n</table>\n", 'a short row is padded, a long one cut to the header');
+md("| a |\n|---|\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n", 'a header alone has no body');
+md("| a | b |\n|---|\n| 1 | 2 |\n", "<p>| a | b |\n|---|\n| 1 | 2 |</p>\n", 'the dashes must match the header in cells, else no table');
+md("a b\n---\n", "<p>a b</p>\n<hr>\n", 'no pipe in the first line: no table (and no setext heading)');
+md("| `x\\|y` | *em* \\| <b> |\n|--:|--|\n", "<table>\n<thead>\n<tr>\n<th class=\"align-right\"><code>x|y</code></th>\n<th><em>em</em> | &lt;b&gt;</th>\n</tr>\n</thead>\n</table>\n", 'cells: inline markup, escaped pipes (in code too), HTML escaped');
+md("| a |\n|---|\n| 1 |\n\n| 2 |\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n</tr>\n</tbody>\n</table>\n<p>| 2 |</p>\n", 'a blank line ends the table');
+md("| a |\n|---|\n| 1 |\n# head\n", "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n</tr>\n</tbody>\n</table>\n<h1>head</h1>\n", 'another block ends the table');
+md("text\nx | y\n-|-\n1|2\n", "<p>text</p>\n<table>\n<thead>\n<tr>\n<th>x</th>\n<th>y</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n", 'a table may follow a paragraph line directly');
+md("- item\n  | a |\n  |---|\n  | 1 |\n", "<ul>\n<li>item\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n</tr>\n</tbody>\n</table></li>\n</ul>\n", 'a table inside a list item');
+md("> | a |\n> |---|\n", "<blockquote>\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n</blockquote>\n", 'a table inside a quote');
+md("| [x](javascript:alert(1)) | <script>s</script> |\n|---|---|\n", "<table>\n<thead>\n<tr>\n<th>[x](javascript:alert(1))</th>\n<th>&lt;script&gt;s&lt;/script&gt;</th>\n</tr>\n</thead>\n</table>\n", 'a cell is as safe as a paragraph');
+
 # code
 md("    code <x>\n    more\n\nafter\n", "<pre><code>code &lt;x&gt;\nmore\n</code></pre>\n<p>after</p>\n", 'indented code, escaped');
 md("para\n    not code\n", "<p>para\nnot code</p>\n", 'indentation does not interrupt a paragraph');

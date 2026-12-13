@@ -333,7 +333,7 @@ h2.note{font-size:var(--app-xl);margin:var(--space-2) 0 var(--space-1);overflow-
 .md code{font-family:var(--font-mono);font-size:.92em;background:var(--black-secondary);padding:0 var(--space-1);border-radius:var(--radius-sm)}.md pre code{background:none;padding:0;font-size:inherit}
 .md blockquote{padding:var(--space-1) var(--space-4);border-left:3px solid var(--border-strong);color:var(--text-secondary)}.md hr{border:0;border-top:1px solid var(--border);margin:var(--space-6) 0}
 .md a{color:var(--silver-bright);text-decoration:underline;text-decoration-color:var(--border-strong)}.md img{max-width:100%}
-.md table{border-collapse:collapse;display:block;overflow-x:auto}.md th,.md td{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}
+.md table{border-collapse:collapse;display:block;overflow-x:auto}.md th,.md td{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}.md th{text-align:left}.md .align-left{text-align:left}.md .align-center{text-align:center}.md .align-right{text-align:right}
 .app__main .btn{min-height:40px}
 
 @@ layouts/notes.html.ep
