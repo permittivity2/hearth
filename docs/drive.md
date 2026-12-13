@@ -5,9 +5,9 @@
 
 - **The page** -- `https://drive.<base_domain>/`, behind the login: a file manager in the browser
   (below): browse, search, upload (several files at once, or dropped on the page), download, folders,
-  rename, delete (to a trash), share by link or with another account (they see it under *Shared with
-  me*, read-only). A small Mojolicious daemon of Hearth's own (`hearth-drive.service`, user
-  `hearth-drive`, `127.0.0.1:8083`).
+  rename, move, delete (to a trash), several at once (ticked: trash, move, share, download as one zip),
+  share by link or with another account (they see it under *Shared with me*, read-only). A small
+  Mojolicious daemon of Hearth's own (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
 - **WebDAV** -- `https://drive.<base_domain>/dav/`, served by **nginx itself** (its `dav` module plus
   `dav-ext` for PROPFIND and locks), with **email + password the HTTP way**: Windows Explorer ("Map
   network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
@@ -29,6 +29,7 @@ features:
     listen: http://127.0.0.1:8083   # where the page's daemon listens (loopback; nginx proxies to it)
     root: /srv/hearth/drive          # where the files live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
+    max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
     quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
 ```
@@ -53,8 +54,8 @@ fills the window:
   sub-folders first, then files, each alphabetical regardless of case -- with the columns **Name**
   (a folder opens, a file downloads), **Size**, **Shared**, **Uploaded** (the file's time), **Type** (a
   word from the name: Folder, Image, Video, Audio, PDF, Document, Spreadsheet, Presentation, Text,
-  Archive, Code, or File) and a menu per row (Download, *Open in a new tab* for images, PDFs and text,
-  Rename, Move to trash).
+  Archive, Code, or File), a checkbox per row (below), and a menu per row (Download, *Open in a new tab*
+  for images, PDFs and text, Rename, Move to a folder, Move to trash).
 - **Shared** says *no*, or who the item is shared with, comma-separated: each person's address, then
   the public links as a count -- *bob@example.com, shop@example.com, 2 links*. Click it and the row's
   panel opens with two parts. **People**: each address with **Remove**, and a box to type the next
@@ -80,6 +81,45 @@ Names on disk are UTF-8 bytes; the page decodes them to show them and encodes th
 (`/f/Caf%C3%A9`), so a *Café* folder reads as such, and the trash's record (`.Trash/.meta.json`) is UTF-8
 JSON. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
 than a redirect.
+
+## Several at once
+
+Every row of a folder (and of the search results) has a **checkbox**, with one in the table's head to tick
+them all. Once something is ticked a bar appears above the table -- *3 selected · Move · Share · Download ·
+Trash · Clear* -- and acts on all of it:
+
+- **Trash** moves each ticked file or folder to the trash, as the row's own *Move to trash* does
+  (`POST /delete` with several `path`s). Each item goes on its own: one that is not there any more, or a
+  path that will not do, is named in the notice (*2 items moved to the trash. Could not: nope (no such file
+  or folder).*) and the rest go all the same.
+- **Move** takes a folder -- typed, or picked from the list of the drive's folders the box offers; `/` is
+  *My Drive* -- and moves every ticked item into it (`POST /move`: the `path`s and `to`), each by one
+  rename, so an item is moved whole or not at all. A name already in that folder, a folder moved into
+  itself, an item that is there already: named in the notice, the rest move. The row menu has the same
+  *Move* for one item. As after a rename, a link or a grant on a moved item points at its old path.
+- **Share** takes an address and shares every ticked item with that person (`POST /grant` with several
+  `path`s; each row's Shared column updates). The address is judged once, with the one answer a single
+  share gives (*No account with that address*), and what was shared with them already counts as done, not
+  as a failure. **A link is per item** -- its own address, expiry and count -- so the bar does not make
+  links; each item's Shared column does.
+- **Download** sends the ticked items as **one zip** (`POST /zip`), named after the folder and the day
+  (`Reports-2026-12-12.zip`; `Drive-...` from the search results, where the entries carry their whole
+  path). Folders go in whole, as the page shows them (dot entries and symlinks left out; an empty folder
+  stays a folder). The zip is **streamed as it is made** -- nothing is written to disk and no file is read
+  whole, so the daemon's memory stays flat whatever the size, and the browser is not told the size up
+  front. Images, video, audio and archives are stored as they are (compressed already), the rest is
+  deflated, names are UTF-8 and flagged so. One file alone is simply the file. A selection adding up to
+  more than `features.drive.max_zip_mb` (2048, as uploads are capped) is refused with a word, and so is
+  one whose item is not there any more: nothing is half sent.
+- **Clear** unticks everything.
+
+Without scripts the same works as a plain form: the bar is always there, every checkbox belongs to it
+(`form="sel"`), each button posts to its own endpoint, and the notice comes back in the folder. With the
+page's script the bar shows once something is ticked and announces the count (`aria-live="polite"`);
+Trash, Move and Share then change the page in place (asked with `Accept: application/json`, the endpoints
+answer `{ ok, done, failed: [ { path, why } ], notice }` -- plus `trashed` for the badge, and for Share
+`items`, each row's people and links), Download is left to the browser. Each checkbox is labelled by its
+item (*Select plan.pdf*), the one in the head *Select everything here*.
 
 ## Sharing by link
 

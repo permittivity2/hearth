@@ -13,7 +13,8 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
 # Two doors to the same folder:
 #   the page      https://drive.<bd>/        Hearth::Drive::App (hearth-drive.service): browse, upload,
-#                                            download, folders, rename, delete (to a trash), share by link
+#                                            download, folders, rename, move, delete (to a trash), several at
+#                                            once (trash, move, share, download as one zip), share by link
 #                                            or with another account (it sees it under "Shared with me",
 #                                            read-only) -- behind the login (cookie)
 #   WebDAV        https://drive.<bd>/dav/    nginx's own dav module (+ dav-ext for PROPFIND and locks) with
@@ -34,6 +35,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #       listen: http://127.0.0.1:8083   # where the page's daemon listens (loopback; nginx proxies to it)
 #       root: /srv/hearth/drive          # where the files live (a drop-in lets the daemon write there)
 #       max_file_mb: 2048                # the biggest single upload, either door
+#       max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
 #       quota: 0                         # everyone's folder limit (10G, 500M; 0 = unlimited); drive.quotas overrides per account
 #       trash_days: 30                   # what the page deleted is dropped from <folder>/.Trash/ after this many days
 #
@@ -233,7 +235,7 @@ sub ensure_folders ($self) {
 sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "root must be an absolute path (got '" . $self->root . "')" unless $self->root =~ m{^/};
-    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb trash_days);
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb max_zip_mb trash_days);
     my $q = $self->fcfg->{quota};
     push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
     return $r;
