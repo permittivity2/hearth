@@ -8,6 +8,8 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Identity::Password;
 use Hearth::Mailer;
+use Hearth::Fleet::Overview ();
+use POSIX ();
 use Hearth::Util ();
 
 # The login service: sign in with a suite account, get a session cookie that
@@ -45,6 +47,13 @@ use Hearth::Util ();
 #   POST /reset/<token>     password + password2 -> set, link spent, every session ended, back to /login
 #   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
 #   POST /admin/accounts/invite  a new account without a password, and its invitation link
+#
+# The fleet screen (docs/fleet.md, "The fleet screen"), for the admin role like the rest of /admin:
+#   GET  /admin/fleet            every node of the fleet and every feature on it, ok/problem/down, from the overview
+#                                hearth-fleet-refresh.timer writes every minute (/var/lib/hearth/fleet-overview.json,
+#                                root:hearth 0640 -- this daemon only reads it, nothing is asked of any node here);
+#                                ?fragment=1 answers the grid alone, which the page fetches every 30 s to repaint
+#   GET  /admin/fleet.json       the overview as written, plus age_seconds and stale (older than three minutes)
 #
 # The click-to-block link the mail feature's milter puts into inbound mail (mail.block_links,
 # features.mail.block_link; the table is read straight through the login's handle, mail may
@@ -88,6 +97,7 @@ has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{logi
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
+has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master
 # the mail domains: base_domain and the mail feature's extra domains -- an account under one of them owns
 # <local>.<domain> (Hearth::Util::own_domain), an account elsewhere has no domain of its own here
 has mail_domains => sub ($self) {
@@ -144,6 +154,8 @@ sub startup ($self) {
     # the admin page: accounts, roles, password resets -- for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
     $adm->get('/')->to('main#admin');
+    $adm->get('/fleet')->to('main#admin_fleet');
+    $adm->get('/fleet.json')->to('main#admin_fleet_json');
     my $aact = $adm->under('/')->to('main#same_origin');
     $aact->post('/accounts')->to('main#admin_add');
     $aact->post('/accounts/status')->to('main#admin_status');
@@ -323,8 +335,31 @@ sub admin ($c, %o) {
     my $store = $c->app->store;
     my @accounts = eval { @{ $store->list(all => 1) } };
     my @roles = eval { $store->known_roles };
-    $c->stash(s => $s, accounts => \@accounts, roles => [ map { $_->{role} } @roles ], notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
+    $c->stash(s => $s, accounts => \@accounts, roles => [ map { $_->{role} } @roles ], notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
+              ov => $c->fleet_overview, now => time);
     return $c->render('admin', status => ($o{error} ? 400 : 200));
+}
+
+# ---- the fleet screen: the overview the fleet feature's timer wrote, read, never asked for here ----------------
+
+# the structure as last written (Hearth::Fleet::Overview::read), or undef when this node asks no nodes
+sub fleet_overview ($c) { return Hearth::Fleet::Overview::read($c->app->fleet_overview_file) }
+
+sub admin_fleet ($c) {
+    my $s = $c->current;
+    my $compact = $c->param('compact') ? 1 : 0;
+    $c->stash(s => $s, ov => $c->fleet_overview, now => time, compact => $compact);
+    $c->res->headers->cache_control('no-store');
+    return $c->render('fleet_grid', layout => undef) if $c->param('fragment');      # the page's repaint every 30 s
+    return $c->render('admin_fleet');
+}
+
+sub admin_fleet_json ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $ov = $c->fleet_overview
+        or return $c->render(json => { error => 'no fleet overview on this node: it asks no nodes yet (sudo hearth fleet key; fleet.nodes in the config; hearth-fleet-refresh.timer writes the overview every minute)' }, status => 404);
+    my $now = time;
+    return $c->render(json => { %$ov, age_seconds => Hearth::Fleet::Overview::age($ov, $now), stale => (Hearth::Fleet::Overview::stale($ov, $now) ? \1 : \0) });
 }
 
 # the account an admin action names: active or disabled, never yourself for status and role
@@ -802,10 +837,40 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
 @media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-actions{flex-wrap:wrap}}
+/* the fleet grid (admin/fleet, and its compact form on admin): rows the nodes, columns the features; the status
+   colours are the skin's tokens, and every cell also says its state in a word -- never a colour alone */
+.fleet .panel__head{flex-wrap:wrap}.fleet__age{margin-left:auto;font-size:var(--app-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}.fleet__age.is-stale{color:var(--warning)}
+.fleet__stats{margin-bottom:var(--space-4)}.stat--bad .stat__value{color:var(--error)}.stat--ok .stat__value{color:var(--success)}
+.fleet__wrap{max-height:70vh}.fleet__grid{font-size:var(--app-xs);white-space:nowrap}.fleet__grid th,.fleet__grid td{padding:var(--space-2) var(--space-3);text-align:center}
+.fleet__grid th.fleet__host,.fleet__grid td.fleet__host{position:sticky;left:0;z-index:2;text-align:left;background:var(--surface);border-right:1px solid var(--border);min-width:14rem;font-size:var(--app-sm)}
+.fleet__grid thead th.fleet__host{z-index:3;background:var(--black-secondary)}.fleet__grid tbody tr:hover td.fleet__host{background:var(--surface-hover)}
+.fleet__grid th.fleet__f{font-weight:var(--weight-normal);text-transform:none;letter-spacing:0}
+.fleet__name{display:block;color:var(--silver-bright);font-weight:var(--weight-semibold)}.fleet__host small{display:block;color:var(--text-muted);white-space:normal;overflow-wrap:anywhere}.fleet__host .pill{margin-top:var(--space-1)}
+.fleet__cell--ok{color:var(--success);background:rgba(92,158,124,.10)}.fleet__cell--problem{color:var(--error);background:rgba(216,92,92,.16);font-weight:var(--weight-semibold)}
+.fleet__cell--down{color:#fff;background:rgba(216,92,92,.55);font-weight:var(--weight-semibold)}.fleet__cell--off{color:var(--text-muted)}
+.fleet__grid tr.fleet__node--unreachable td.fleet__host{box-shadow:inset 3px 0 0 var(--error)}td.fleet__unreachable{text-align:left;color:var(--error);background:rgba(216,92,92,.16);white-space:normal;overflow-wrap:anywhere}
+.fleet__problems{list-style:none;margin-top:var(--space-4);font-size:var(--app-sm)}.fleet__problems li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.fleet__problems li:first-child{border-top:none}.fleet__problems b{color:var(--silver-bright);font-weight:var(--weight-medium)}
+.fleet__legend{margin-top:var(--space-3);font-size:var(--app-xs);color:var(--text-muted)}.fleet__legend span{display:inline-block;margin-right:var(--space-3);padding:0 var(--space-2);border-radius:var(--radius-sm)}
+.fleet__cards{display:none}.fleet__card{padding:var(--space-3) 0;border-top:1px solid var(--border)}.fleet__card:first-child{border-top:none}.fleet__card--unreachable{box-shadow:inset 3px 0 0 var(--error);padding-left:var(--space-3)}
+.fleet__card .fleet__name{display:inline;margin-right:var(--space-2)}.fleet__card small{display:block;color:var(--text-muted);overflow-wrap:anywhere}.fleet__card .fleet__err{color:var(--error);font-size:var(--app-sm);overflow-wrap:anywhere}
+.fleet__chips{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);margin-top:var(--space-2)}.fleet__chip{display:inline-block;padding:1px var(--space-2);border-radius:var(--radius-sm);font-size:var(--app-xs);border:1px solid var(--border-strong)}
+.fleet__chip--ok{color:var(--success);border-color:rgba(92,158,124,.4)}.fleet__chip--problem{color:var(--error);border-color:rgba(216,92,92,.5);background:rgba(216,92,92,.12)}.fleet__chip--down{color:#fff;background:rgba(216,92,92,.55);border-color:transparent}
+@media (max-width:860px){.fleet__wrap{display:none}.fleet__cards{display:block}}
 </style></head><body class="app">
 <%= theme_header app => (stash('app_name') // 'Sign in'), email => (stash('menu_email') // ''), home => '/', links => (stash('links') // []) %>
 <div class="app__body"><main class="app__main"><%= content %></main></div>
 <%= theme_footer %>
+<script>
+/* the fleet grid repaints itself: the "updated N s ago" line every second from the age the server gave, the
+   grid every 30 s from GET /admin/fleet?fragment=1 (the same markup, rendered afresh from the file) */
+(function(){var loaded=Date.now();
+function el(){return document.getElementById('fleet')}
+function age(){var f=el();if(!f)return;var a=f.querySelector('.fleet__age'),g=f.getAttribute('data-age');if(!a||g==='')return;var s=Math.round(+g+(Date.now()-loaded)/1000);
+  a.textContent='updated '+(s<90?s+' s':Math.round(s/60)+' min')+' ago';a.classList.toggle('is-stale',s>180)}
+function refresh(){var f=el();if(!f)return;fetch(f.getAttribute('data-src'),{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.text()})
+  .then(function(h){var t=document.createElement('div');t.innerHTML=h;var n=t.querySelector('#fleet');if(n){f.replaceWith(n);loaded=Date.now();age()}}).catch(function(){})}
+if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
+</script>
 </body></html>
 
 @@ form.html.ep
@@ -1007,17 +1072,18 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 </div>
 
 @@ admin.html.ep
-% layout 'hearth', title => 'Accounts', app_name => 'Admin', menu_email => $s->{email};
+% layout 'hearth', title => 'Admin', app_name => 'Admin', menu_email => $s->{email}, links => [ { href => '/admin/fleet', label => 'Fleet' } ];
 <div class="wide">
-<h1>Accounts</h1>
-<p class="lead">Signed in as <%= $s->{email} %> · <a href="/account">Your account</a></p>
+<h1>Admin</h1>
+<p class="lead">Signed in as <%= $s->{email} %> · <a href="/account">Your account</a> · <a href="/admin/fleet">The fleet</a></p>
 % if ($error) {
 <p class="banner banner--error error"><%= $error %></p>
 % }
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Every account <small>(<%= scalar @$accounts %>)</small></h2></div><div class="panel__body">
+%= include 'fleet_grid', compact => 1
+<section class="panel" id="accounts"><div class="panel__head"><h2 class="panel__title">Every account <small>(<%= scalar @$accounts %>)</small></h2></div><div class="panel__body">
 <div class="rows">
 % for my $a (@$accounts) {
   <div class="item <%= $a->{status} %>"><div class="who"><span class="addr"><%= $a->{email} %></span><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></div>
@@ -1066,3 +1132,113 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 </div></section>
 <p class="form-hint">Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</p>
 </div>
+
+@@ admin_fleet.html.ep
+% layout 'hearth', title => 'Fleet', app_name => 'Admin', menu_email => $s->{email}, links => [ { href => '/admin', label => 'Accounts' } ];
+<div class="wide">
+<h1>The fleet</h1>
+<p class="lead">Every node this one asks, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code>; this page repaints itself every 30 seconds.</p>
+%= include 'fleet_grid', compact => 0
+</div>
+
+@@ fleet_grid.html.ep
+%# The grid itself: rows the nodes, columns the features any node enables. Rendered into the admin page (compact:
+%# no words under the table, the host cell shorter) and the fleet page, and alone for the page's repaint
+%# (?fragment=1). `ov` is the overview as the file holds it, or undef; `now` the time it was read.
+% my $compact = stash('compact') ? 1 : 0;
+% my $age = $ov ? Hearth::Fleet::Overview::age($ov, $now) : '';
+% my $stale = $ov ? Hearth::Fleet::Overview::stale($ov, $now) : 0;
+% my %word = (ok => 'ok', problem => 'problem', down => 'down', off => '–');
+% my $title = sub { my $c = shift; join("\n", @{ $c->{problems} // [] }, (map { "note: $_" } @{ $c->{notes} // [] })) };
+% my $up = sub { my $s = shift; defined $s ? ($s >= 172800 ? 'up ' . int($s / 86400) . ' d' : $s >= 7200 ? 'up ' . int($s / 3600) . ' h' : 'up ' . int($s / 60) . ' min') : '' };
+<section class="panel fleet" id="fleet" data-src="/admin/fleet?fragment=1<%= $compact ? '&compact=1' : '' %>" data-age="<%= $age %>">
+<div class="panel__head"><h2 class="panel__title">Fleet
+% if ($ov) {
+<small><%= $ov->{summary}{nodes} %> node<%= $ov->{summary}{nodes} == 1 ? '' : 's' %>, asked from <%= $ov->{from}{hostname} // 'this node' %></small>
+% }
+</h2>
+% if ($compact) {
+<a class="btn btn-sm" href="/admin/fleet">Fleet page</a>
+% }
+% if ($ov) {
+<span class="fleet__age<%= $stale ? ' is-stale' : '' %>">updated <%= Hearth::Fleet::Overview::ago($age) %></span>
+% }
+</div>
+<div class="panel__body">
+% if (!$ov) {
+<p class="banner banner--info">This node asks no nodes yet &mdash; on it: <code>sudo hearth fleet key</code>, <code>fleet.nodes</code> in the config; the overview is refreshed every minute by <code>hearth-fleet-refresh.timer</code>.</p>
+% } else {
+%   my $s = $ov->{summary};
+%   if ($stale) {
+<p class="banner banner--warn">This overview is <%= Hearth::Fleet::Overview::ago($age) =~ s/ ago$//r %> old: <code>hearth-fleet-refresh.timer</code> on <%= $ov->{from}{hostname} // 'this node' %> is not refreshing it (<code>journalctl -u hearth-fleet-refresh</code>).</p>
+%   }
+<div class="stat-grid fleet__stats">
+  <div class="stat"><div class="stat__label">Nodes</div><div class="stat__value"><%= $s->{nodes} %></div></div>
+  <div class="stat <%= $s->{unreachable} ? 'stat--bad' : 'stat--ok' %>"><div class="stat__label">Reachable</div><div class="stat__value"><%= $s->{reachable} %> of <%= $s->{nodes} %></div></div>
+  <div class="stat <%= $s->{problems} ? 'stat--bad' : 'stat--ok' %>"><div class="stat__label">Features with problems</div><div class="stat__value"><%= $s->{problems} %></div></div>
+</div>
+<div class="table-wrap fleet__wrap"><table class="table table--compact fleet__grid">
+<thead><tr><th class="fleet__host">Node</th>
+%   for my $f (@{ $ov->{features} }) {
+<th class="fleet__f"><%= $f %></th>
+%   }
+</tr></thead>
+<tbody>
+%   for my $n (@{ $ov->{nodes} }) {
+%     my $who = $n->{hostname} // $n->{node};
+%     if (!$n->{reachable}) {
+<tr class="fleet__node fleet__node--unreachable"><td class="fleet__host"><span class="fleet__name"><%= $who %></span><small><%= $n->{node} %><%= $n->{hearthd} ? " · hearthd $n->{hearthd}" : '' %><%= $n->{last_contact} ? ' · last seen ' . Hearth::Fleet::Overview::ago($now - $n->{last_contact}) : '' %></small> <span class="pill pill--error">DOWN</span></td>
+<td class="fleet__unreachable" colspan="<%= scalar @{ $ov->{features} } || 1 %>">UNREACHABLE: <%= $n->{error} %></td></tr>
+%     } else {
+<tr class="fleet__node fleet__node--<%= ($n->{counts}{down} || $n->{counts}{problem} || @{ $n->{problems} // [] }) ? 'problem' : 'ok' %>"><td class="fleet__host"><span class="fleet__name"><%= $who %></span>
+%       unless ($compact) {
+<small><%= $n->{node} %> · hearthd <%= $n->{hearthd} // '?' %><%= defined $n->{uptime_seconds} ? ' · ' . $up->($n->{uptime_seconds}) : '' %><%= defined $n->{ram_avail_mb} && defined $n->{ram_mb} ? " · RAM $n->{ram_avail_mb} of $n->{ram_mb} MB free" : '' %><%= defined $n->{disk_avail_mb} ? " · disk $n->{disk_avail_mb} MB free" : '' %></small>
+%       }
+<span class="pill pill--ok">up</span><%= $n->{healthy} ? '' : defined $n->{healthy} ? ' ' : '' %>
+%       if (defined $n->{healthy} && !$n->{healthy}) {
+<span class="pill pill--error" title="<%= join('; ', @{ $n->{problems} // [] }) || 'hearth doctor is not healthy there' %>">not healthy</span>
+%       }
+</td>
+%       for my $f (@{ $ov->{features} }) {
+%         my $c = $n->{features}{$f} // { state => 'off' };
+<td class="fleet__cell fleet__cell--<%= $c->{state} %>" title="<%= $title->($c) %>"><%= $word{ $c->{state} } // $c->{state} %></td>
+%       }
+</tr>
+%     }
+%   }
+</tbody></table></div>
+<div class="fleet__cards">
+%   for my $n (@{ $ov->{nodes} }) {
+%     my $who = $n->{hostname} // $n->{node};
+%     if (!$n->{reachable}) {
+<div class="fleet__card fleet__card--unreachable"><span class="fleet__name"><%= $who %></span> <span class="pill pill--error">DOWN</span><small><%= $n->{node} %><%= $n->{hearthd} ? " · hearthd $n->{hearthd}" : '' %></small><div class="fleet__err">UNREACHABLE: <%= $n->{error} %></div></div>
+%     } else {
+<div class="fleet__card"><span class="fleet__name"><%= $who %></span> <span class="pill pill--ok">up</span>
+%       if (defined $n->{healthy} && !$n->{healthy}) {
+ <span class="pill pill--error">not healthy</span>
+%       }
+<small><%= $n->{node} %> · hearthd <%= $n->{hearthd} // '?' %><%= defined $n->{uptime_seconds} ? ' · ' . $up->($n->{uptime_seconds}) : '' %></small>
+<div class="fleet__chips">
+%       for my $f (grep { ($n->{features}{$_}{state} // 'off') ne 'off' } @{ $ov->{features} }) {
+%         my $c = $n->{features}{$f};
+<span class="fleet__chip fleet__chip--<%= $c->{state} %>" title="<%= $title->($c) %>"><%= $f %><%= $c->{state} eq 'ok' ? '' : ": $word{ $c->{state} }" %></span>
+%       }
+</div></div>
+%     }
+%   }
+</div>
+%   my @lines = Hearth::Fleet::Overview::problem_lines($ov);
+%   if (!$compact && @lines) {
+<ul class="fleet__problems">
+%     for my $l (@lines) {
+%       my ($who, $rest) = split /: /, $l, 2;
+<li><b><%= $who %></b>: <%= $rest %></li>
+%     }
+</ul>
+%   }
+%   if (!$compact) {
+<p class="fleet__legend"><span class="fleet__cell--ok">ok</span><span class="fleet__cell--problem">problem</span><span class="fleet__cell--down">down: a unit is not running</span><span class="fleet__cell--off">– not enabled there</span> Hover a cell for the words. Asked at <%= POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at})) %> by hearthd <%= $ov->{hearth} %>.</p>
+%   }
+% }
+</div>
+</section>

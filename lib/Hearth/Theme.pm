@@ -151,13 +151,15 @@ sub sites ($self) {
     return [ sort { lc($a->{label}) cmp lc($b->{label}) } @l ];
 }
 
-# the tiles only an account with the admin role sees, after the apps: the admin page (the login's), and
-# the metrics site when the metrics feature runs somewhere in the fleet (fleet.metrics names its node, or
-# it is enabled here). Not part of theme.sites: an installation's own tile list is about apps, and a
-# plain user must never see these. `menu` is the entry's name in the account menu, under its Admin heading.
+# the tiles only an account with the admin role sees, after the apps: the admin page (the login's), the fleet
+# screen (the admin page's grid of every node and feature, docs/fleet.md), and the metrics site when the
+# metrics feature runs somewhere in the fleet (fleet.metrics names its node, or it is enabled here). Not
+# part of theme.sites: an installation's own tile list is about apps, and a plain user must never see
+# these. `menu` is the entry's name in the account menu, under its Admin heading.
 sub admin_sites ($self) {
     my $bd = $self->cfg->{base_domain} // 'localhost';
-    my @l = ({ href => "//login.$bd/admin", label => 'Admin', menu => 'Admin page', icon => 'admin' });
+    my @l = ({ href => "//login.$bd/admin", label => 'Admin', menu => 'Admin page', icon => 'admin' },
+             { href => "//login.$bd/admin/fleet", label => 'Fleet', menu => 'Fleet', icon => 'fleet' });
     push @l, { href => "//metrics.$bd/", label => 'Metrics', menu => 'Metrics', icon => 'metrics' } if $self->metrics_anywhere;
     return \@l;
 }
@@ -174,7 +176,7 @@ sub is_admin ($roles) {
 }
 
 # the icons: small line drawings in the text colour, inline (24x24 boxes stroked with currentColor). The
-# launcher's tiles (account admin calendar contacts drive mail metrics notes search; an unknown name gets the generic one) and
+# launcher's tiles (account admin calendar contacts drive fleet mail metrics notes search; an unknown name gets the generic one) and
 # the file types a listing shows (folder file image video audio text document spreadsheet presentation
 # archive pdf code: one per type word, lower-cased)
 my $FILE = '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>';
@@ -188,6 +190,7 @@ my %ICON = (
     search   => '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
     admin    => '<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',   # a shield with a tick: the admin page
     metrics  => '<path d="M4 20h16"/><path d="M7 16v-5M12 16V7M17 16v-8"/>',                       # bars rising: the metrics site
+    fleet    => '<rect x="3" y="4" width="18" height="5" rx="1"/><rect x="3" y="11" width="18" height="5" rx="1"/><path d="M6 6.5h.01M6 13.5h.01M3 20h18"/>',   # a rack of nodes: the fleet screen
     generic  => '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
     folder       => '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     file         => $FILE,

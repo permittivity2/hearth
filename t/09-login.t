@@ -271,7 +271,8 @@ $t5->post_ok('/account/block' => \%origin => form => { address => 'x@ann.home.te
 
 # ---- the admin page: ann has the admin role
 $t->get_ok('/account')->text_is('.topbar a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins, in the top bar');
-$t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Accounts/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]');
+$t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Admin/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]')
+  ->element_exists('#fleet', 'the fleet grid is the first section of the admin page')->element_exists('#fleet a[href="/admin/fleet"]', 'with the link to the fleet page')->text_is('.topbar a[href="/admin/fleet"]' => 'Fleet', 'and the top bar has it');
 $t5->get_ok('/admin')->status_is(302)->header_is(Location => '/login?next=%2Fadmin');
 # add an account
 $t->post_ok('/admin/accounts' => \%origin => form => { email => 'Bob@Home.test', name => 'Bob', password => 'bobs password 1' })->status_is(302)->header_is(Location => '/admin');
@@ -289,6 +290,64 @@ $tb->post_ok('/login' => form => { email => 'bob@home.test', password => 'bobs p
 $tb->get_ok('/admin')->status_is(403)->content_like(qr/for accounts with the admin role/);
 $tb->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(403);
 $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link for a plain user');
+
+# ---- the fleet screen: the overview the fleet feature's timer wrote, read from its file; the admin role only
+{
+    my $dir = File::Temp::tempdir(CLEANUP => 1);
+    my $file = "$dir/fleet-overview.json";
+    $_->app->fleet_overview_file($file) for $t, $tb, $t5;
+    # no file yet: the page says what to do (the admin's words), the JSON is a 404 with the same
+    $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">This node asks no nodes yet &mdash; on it: <code>sudo hearth fleet key<\/code>, <code>fleet\.nodes<\/code> in the config; the overview is refreshed every minute by <code>hearth-fleet-refresh\.timer<\/code>\./, 'no overview: the words that say what to do')
+      ->element_exists_not('#fleet table', 'and no grid');
+    $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/asks no nodes yet/);
+    $t->get_ok('/admin')->status_is(200)->content_like(qr/<p class="banner banner--info">This node asks no nodes yet/, 'the compact grid on the admin page says the same');
+    # the overview: two nodes answering (one with a feature down and one with a problem), one unreachable
+    require Hearth::Fleet::Overview;
+    my $T = JSON::PP::true; my $F = JSON::PP::false;
+    my $u = sub ($u, $st = 'active') { { unit => $u, status => $st, tied => $T } };
+    my $ov = Hearth::Fleet::Overview::build(now => time - 20, features => [qw(db login mail web)], from => { hostname => 'node-a', address => '198.51.100.1' }, answers => [
+        { node => '198.51.100.1', pin => { name => 'node-a.home.test', hearthd => '0.56.1', last_contact => time - 20 },
+          status => { hearth => '0.56.1', hostname => 'node-a', ok => $F, ram_mb => 1536, ram_avail_mb => 700, disk_avail_mb => 4000, uptime_seconds => 400000, warnings => [],
+                      features => [ { name => 'db', enabled => $T, problem => $F, units => [ $u->('postgresql.service') ], warnings => [] }, { name => 'login', enabled => $T, problem => $F, units => [ $u->('hearth-login.service') ], warnings => [] },
+                                    { name => 'mail', enabled => $T, problem => $T, units => [ $u->('postfix.service'), $u->('dovecot.service', 'FAILED') ], warnings => [ 'mail: dovecot.service is not running' ] }, { name => 'web', enabled => $T, problem => $F, units => [ $u->('nginx.service') ], warnings => [] } ] },
+          doctor => { healthy => $F, problems => [ 'mail: dovecot.service FAILED' ] } },
+        { node => '198.51.100.2', pin => { name => 'node-b.home.test', hearthd => '0.56.1', last_contact => time - 20 },
+          status => { hearth => '0.56.1', hostname => 'node-b', ok => $F, warnings => [],
+                      features => [ { name => 'web', enabled => $T, problem => $T, units => [ $u->('nginx.service') ], warnings => [ 'web: site drive has no certificate' ] } ] },
+          doctor => { healthy => $F, problems => [ 'web: site drive has no certificate' ] } },
+        { node => '198.51.100.3', pin => { name => 'node-c.home.test', hearthd => '0.55.0', last_contact => time - 90000 }, status => { error => 'no listener on 198.51.100.3:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)' }, doctor => {} },
+    ]);
+    Hearth::Fleet::Overview::write($ov, $file);
+    $t->get_ok('/admin/fleet')->status_is(200)->element_exists('#fleet table.fleet__grid', 'the grid')
+      ->text_is('#fleet thead th:nth-child(1)' => 'Node')->text_is('#fleet thead th:nth-child(2)' => 'db')->text_is('#fleet thead th:nth-child(5)' => 'web', 'one column per feature, manifest order')
+      ->text_is('#fleet tbody tr:nth-child(1) .fleet__name' => 'node-a')->text_like('#fleet tbody tr:nth-child(1) td.fleet__host small' => qr/^198\.51\.100\.1 . hearthd 0\.56\.1 . up 4 d . RAM 700 of 1536 MB free . disk 4000 MB free$/, 'the host cell: address, version, uptime, RAM, disk')
+      ->text_is('#fleet tbody tr:nth-child(1) td.fleet__host .pill--ok' => 'up')->text_is('#fleet tbody tr:nth-child(1) td.fleet__host .pill--error' => 'not healthy')
+      ->text_is('#fleet tbody tr:nth-child(1) td.fleet__cell--down' => 'down')->element_exists('#fleet tbody tr:nth-child(1) td.fleet__cell--down[title*="dovecot.service FAILED"]', 'the words on hover')
+      ->element_count_is('#fleet tbody tr:nth-child(1) td.fleet__cell--ok', 3, 'three ok cells')
+      ->text_is('#fleet tbody tr:nth-child(2) td.fleet__cell--problem' => 'problem')->element_count_is('#fleet tbody tr:nth-child(2) td.fleet__cell--off', 3, 'node-b: three features off')
+      ->element_exists('#fleet tbody tr:nth-child(3).fleet__node--unreachable')->text_is('#fleet tbody tr:nth-child(3) .fleet__name' => 'node-c', 'the unreachable node, named from its pin')
+      ->text_like('#fleet tbody tr:nth-child(3) td.fleet__unreachable' => qr/^UNREACHABLE: no listener on 198\.51\.100\.3:8470/)->element_exists('#fleet tbody tr:nth-child(3) td.fleet__unreachable[colspan="4"]', 'one red row across the grid')
+      ->text_like('#fleet tbody tr:nth-child(3) td.fleet__host small' => qr/hearthd 0\.55\.0 . last seen 25 h ago$/, 'what the pin knew of it, and when it was last seen')
+      ->text_is('#fleet .fleet__stats .stat:nth-child(1) .stat__value' => '3')->text_is('#fleet .fleet__stats .stat--bad:nth-child(2) .stat__value' => '2 of 3')->text_is('#fleet .fleet__stats .stat:nth-child(3) .stat__value' => '2', 'the headline numbers: nodes, reachable, features with problems')
+      ->content_like(qr/<li><b>node-a<\/b>: mail: DOWN -- dovecot\.service FAILED; dovecot\.service is not running<\/li>/)->content_like(qr/<li><b>node-c<\/b>: UNREACHABLE: no listener on 198\.51\.100\.3:8470/, 'the words under the table')
+      ->element_count_is('#fleet .fleet__cards .fleet__card', 3, 'one card per node for a phone')->element_count_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip', 4)->text_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip--down' => 'mail: down')
+      ->element_exists('#fleet[data-src="/admin/fleet?fragment=1"]')->text_like('#fleet .fleet__age' => qr/^updated 2\d s ago$/, 'the age line')->element_exists_not('#fleet .banner--warn', 'fresh: no stale banner');
+    # the fragment the page fetches every 30 s: the grid alone, no layout
+    $t->get_ok('/admin/fleet?fragment=1')->status_is(200)->header_is('Cache-Control' => 'no-store')->content_unlike(qr/<html/)->content_like(qr/^\s*<section class="panel fleet" id="fleet"/)->element_exists('#fleet table.fleet__grid')->element_exists('#fleet .fleet__problems');
+    $t->get_ok('/admin/fleet?fragment=1&compact=1')->status_is(200)->element_exists_not('#fleet .fleet__problems', 'compact: no words under the table')->element_exists('#fleet[data-src="/admin/fleet?fragment=1&compact=1"]');
+    # the JSON, with its age
+    $t->get_ok('/admin/fleet.json')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/summary/nodes' => 3)->json_is('/nodes/0/features/mail/state' => 'down')->json_is('/nodes/2/reachable' => JSON::PP::false)->json_is('/stale' => JSON::PP::false)->json_like('/age_seconds' => qr/^2\d$/);
+    # the compact grid on the admin page: the table and the numbers, the link to the page, no word list
+    $t->get_ok('/admin')->status_is(200)->element_exists('#fleet table.fleet__grid')->element_exists_not('#fleet .fleet__problems')->text_is('#fleet .panel__head a.btn' => 'Fleet page')->element_exists_not('#fleet tbody tr:nth-child(1) td.fleet__host small', 'compact: the host cell is the name alone')->element_exists('#fleet tbody tr:nth-child(3) td.fleet__host small', 'except for an unreachable node, whose last-seen matters');
+    # stale: older than three minutes
+    Hearth::Fleet::Overview::write({ %$ov, generated_at => time - 600 }, $file);
+    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/<p class="banner banner--warn">This overview is 10 min old: <code>hearth-fleet-refresh\.timer<\/code> on node-a is not refreshing it \(<code>journalctl -u hearth-fleet-refresh<\/code>\)\.<\/p>/, 'stale is said')->element_exists('#fleet .fleet__age.is-stale');
+    $t->get_ok('/admin/fleet.json')->json_is('/stale' => JSON::PP::true);
+    # a plain user: 403; a stranger: to the form and back
+    $tb->get_ok('/admin/fleet')->status_is(403)->content_like(qr/for accounts with the admin role/); $tb->get_ok('/admin/fleet.json')->status_is(403);
+    $t5->get_ok('/admin/fleet')->status_is(302)->header_is(Location => '/login?next=%2Fadmin%2Ffleet'); $t5->get_ok('/admin/fleet.json')->status_is(302);
+    $_->app->fleet_overview_file("$dir/none.json") for $t, $tb, $t5;
+}
 # disable / enable bob (his session goes), set his password, roles
 $t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'disabled' })->status_is(302);
 is $bob->{status}, 'disabled', 'disabled'; $tb->get_ok('/whoami')->status_is(401);

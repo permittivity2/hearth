@@ -29,9 +29,9 @@ is_deeply [ map { "$_->{label} $_->{href} $_->{icon}" } @{ $t->sites } ],
     'the launcher: every enabled app, alphabetical, scheme-relative, webmail under its host; Account is the account site';
 is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { base_domain => 'home.test', features => { notes => { enabled => 1 }, drive => { enabled => 0 } } })->sites } ], ['Notes'], 'only what is on';
 # the admin tiles: the admin page always, the metrics site once the metrics feature runs somewhere (fleet.metrics, or enabled here)
-is_deeply [ map { "$_->{label} $_->{href} $_->{icon} $_->{menu}" } @{ $t->admin_sites } ], [ 'Admin //login.home.test/admin admin Admin page' ], 'admin_sites: the admin page; no metrics anywhere';
-is_deeply [ map { "$_->{label} $_->{href}" } @{ Hearth::Theme->new(config => { %$cfg, fleet => { metrics => '203.0.113.9' } })->admin_sites } ], [ 'Admin //login.home.test/admin', 'Metrics //metrics.home.test/' ], 'fleet.metrics names a node: the Metrics tile';
-is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { %$cfg, features => { %{ $cfg->{features} }, metrics => { enabled => 1 } } })->admin_sites } ], [ 'Admin', 'Metrics' ], 'the metrics feature enabled here: the Metrics tile';
+is_deeply [ map { "$_->{label} $_->{href} $_->{icon} $_->{menu}" } @{ $t->admin_sites } ], [ 'Admin //login.home.test/admin admin Admin page', 'Fleet //login.home.test/admin/fleet fleet Fleet' ], 'admin_sites: the admin page and the fleet screen; no metrics anywhere';
+is_deeply [ map { "$_->{label} $_->{href}" } @{ Hearth::Theme->new(config => { %$cfg, fleet => { metrics => '203.0.113.9' } })->admin_sites } ], [ 'Admin //login.home.test/admin', 'Fleet //login.home.test/admin/fleet', 'Metrics //metrics.home.test/' ], 'fleet.metrics names a node: the Metrics tile';
+is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { %$cfg, features => { %{ $cfg->{features} }, metrics => { enabled => 1 } } })->admin_sites } ], [ 'Admin', 'Fleet', 'Metrics' ], 'the metrics feature enabled here: the Metrics tile';
 ok Hearth::Theme::is_admin('admin,user') && Hearth::Theme::is_admin([ 'user', 'admin' ]) && !Hearth::Theme::is_admin('user') && !Hearth::Theme::is_admin('administrator') && !Hearth::Theme::is_admin(undef), 'is_admin: the admin role in a session row or a list, nothing else';
 is_deeply $t->origins, [ map { [ $_, "$root/share/theme/default/$_" ] } sort(Hearth::Theme::parts(), Hearth::Theme::assets()) ], 'every file from the stock skin';
 is $t->footer_html, undef, 'no footer set: the skin\'s own line';
@@ -39,7 +39,7 @@ is Hearth::Theme->new(config => { theme => { footer => 'Made by <Us> - https://u
    'Made by &lt;Us&gt; - <a href="https://us.example/x?y=1">https://us.example/x?y=1</a> and more', 'theme.footer: escaped, links made clickable';
 like Hearth::Theme::icon_svg('drive'), qr/^<svg class="launcher__icon"/, 'an icon'; is Hearth::Theme::icon_svg('nope'), Hearth::Theme::icon_svg('generic'), 'unknown: the generic one';
 # the file-type icons: sized for a listing, classed by type so theme.css colours them, the type word in any case
-is_deeply [ grep { !/^(account|admin|calendar|contacts|drive|mail|metrics|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
+is_deeply [ grep { !/^(account|admin|calendar|contacts|drive|fleet|mail|metrics|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
 like Hearth::Theme::icon_svg('pdf', size => 18), qr/^<svg class="icon icon--pdf" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"/, 'a file icon: sized, classed by type';
 is Hearth::Theme::icon_svg('Folder', size => 18), Hearth::Theme::icon_svg('folder', size => 18), 'the type word in any case';
 like Hearth::Theme::icon_svg('nope', size => 18), qr/^<svg class="icon icon--generic"/, 'an unknown type: the generic drawing, classed as such';
@@ -101,9 +101,9 @@ SKIP: {
       ->content_unlike(qr{launcher__group|menu-group|login\.home\.test/admin}, 'a plain user: nothing admin-like');
     # an admin: the Admin tile (and the Metrics tile once metrics runs somewhere) after the apps, and the same entries in the account menu
     $t->get_ok('/?as=ann@home.test&roles=admin,user')->status_is(200)
-      ->content_like(qr{</div>\s*<div class="launcher__group">Admin</div>\s*<div class="launcher__grid launcher__grid--admin">\s*<a class="launcher__tile" role="menuitem" href="//login.home.test/admin"><svg class="launcher__icon".*?</svg><span class="launcher__label">Admin</span></a>\s*</div>}s, 'the Admin tile, an anchor, under its own caption')
+      ->content_like(qr{</div>\s*<div class="launcher__group">Admin</div>\s*<div class="launcher__grid launcher__grid--admin">\s*<a class="launcher__tile" role="menuitem" href="//login.home.test/admin"><svg class="launcher__icon".*?</svg><span class="launcher__label">Admin</span></a>\s*<a class="launcher__tile" role="menuitem" href="//login.home.test/admin/fleet"><svg class="launcher__icon".*?</svg><span class="launcher__label">Fleet</span></a>\s*</div>}s, 'the Admin and Fleet tiles, anchors, under their own caption')
       ->content_unlike(qr{metrics\.home\.test}, 'no Metrics tile: no metrics anywhere')
-      ->content_like(qr{Manage your account</a>\s*<div class="menu-sep"></div>\s*<div class="menu-group">Admin</div>\s*<a class="menu-item" role="menuitem" href="//login.home.test/admin">Admin page</a>\s*<div class="menu-sep"></div>\s*<form}s, 'the account menu: an Admin heading with the admin page')
+      ->content_like(qr{Manage your account</a>\s*<div class="menu-sep"></div>\s*<div class="menu-group">Admin</div>\s*<a class="menu-item" role="menuitem" href="//login.home.test/admin">Admin page</a>\s*<a class="menu-item" role="menuitem" href="//login.home.test/admin/fleet">Fleet</a>\s*<div class="menu-sep"></div>\s*<form}s, 'the account menu: an Admin heading with the admin page and the fleet screen')
       ->content_unlike(qr{onclick}, 'no click handler on anything');
     { local $main::cfg = { %$cfg, fleet => { metrics => '203.0.113.9' } };
       $t->get_ok('/?as=ann@home.test&roles=admin')->status_is(200)->element_exists('a.launcher__tile[href="//metrics.home.test/"]', 'the Metrics tile once fleet.metrics is set')->element_exists('a.menu-item[href="//metrics.home.test/"]', 'and its menu entry');
