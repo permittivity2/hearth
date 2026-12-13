@@ -1,3 +1,42 @@
+hearthd (0.54.0) unstable; urgency=medium
+
+  Every account owns its own alias domain. Admin tiles, account.<bd>, a
+  wider desktop.
+
+  [mail, login]
+  * Every account owns the domain that is its address with the @ made a
+    dot: ann@example.com owns ann.example.com, and any address under it
+    delivers to her. Blocking one (the account page, the block link in
+    the mail, hearth account alias disable) refuses it from then on;
+    sending from one is her mail (submission accepts it, DKIM signs it
+    with the domain's key, Roundcube lets her add such an identity and
+    no other); the zone carries the wildcard MX and SPF. The account
+    page no longer offers to make aliases or forwards: it shows the
+    account's domain, the masked addresses seen and the blocked ones.
+    hearth account alias add stays for administrators and the importer.
+  * Submission refuses a From the account does not own (it accepted
+    any address before).
+
+  [theme, login, webmail]
+  * Administrators get an Admin tile and, when the fleet has a metrics
+    node, a Metrics tile in the launcher, and the same entries in the
+    account menu; others see neither.
+  * account.<base_domain> is the account page; the Account tile, the
+    account menu and Roundcube's account link go there.
+    login.<base_domain>/account keeps working.
+  * The desktop uses the width of the screen (up to 1600px); forms stay
+    at a readable width.
+  * The account menu's script leaves a middle, Ctrl or Shift click
+    alone, so an entry opens in a new tab like any link.
+
+  [web]
+  * A certificate change inside an apply reloads nginx once, on the web
+    feature's turn: two reloads a second apart left :443 unbound on a
+    slow machine. A reload that still spawns no worker says who holds
+    the port.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 23:59:10 -0600
+
 hearthd (0.53.3) unstable; urgency=medium
 
   The metrics site sends a stranger to sign in.
