@@ -19,6 +19,13 @@ sub systemd_etc  { return $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
 sub textfile_dir { return $ENV{HEARTH_TEXTFILE_DIR} // '/var/lib/prometheus/node-exporter' }
 sub stub_status_port { return 8099 }     # nginx's stub_status on the loopback, for the nginx exporter
 
+# Where a Hearth daemon's own counters are read through nginx: /_hearth/metrics/<site>/ on the node's plain-http
+# default server, whatever Host the scraper sends. The path is fixed by the site's name so the metrics server
+# can address a daemon by the node's fleet address alone -- Prometheus cannot send a Host header of its own, and
+# two nodes serving the same site must be two targets, not one name that resolves to one of them. The web
+# feature renders the location from this; Hearth::Features fills the manifests' path from it: one definition.
+sub web_path ($site) { return "/_hearth/metrics/$site/" }
+
 # the module's metrics entries, as its manifest declares them (validated by Hearth::Features)
 sub jobs ($mod) { my $cli = $mod->cli or return (); return eval { $cli->features->metrics_jobs($mod->name) } }
 sub port_jobs ($mod) { return grep { !$_->{via} } jobs($mod) }
@@ -96,7 +103,7 @@ sub check ($mod, %o) {
             . (@{ $j->{units} // [] } ? " -- journalctl -u $j->{units}[0]" : '') unless $r->{success};
     }
     unless (defined $node) {
-        push @notes, 'fleet.metrics is not set: ' . (@ports ? 'the ' . join(', ', map { $_->{job} } @ports) . ' exporter' . (@ports == 1 ? '' : 's') . ' answer' . (@ports == 1 ? 's' : '') . ' nobody yet' : '/metrics is denied to everyone')
+        push @notes, 'fleet.metrics is not set: ' . (@ports ? 'the ' . join(', ', map { $_->{job} } @ports) . ' exporter' . (@ports == 1 ? '' : 's') . ' answer' . (@ports == 1 ? 's' : '') . ' nobody yet' : "the daemons' metrics paths are denied to everyone")
                    . ' (it names the node that scrapes the fleet)';
     }
     elsif (!firewall_on($mod)) {

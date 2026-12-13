@@ -10,4 +10,4 @@ footprint:
   disk_mb: 10
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
-  - { job: hearth, via: web, host: search }
+  - { job: hearth, via: web, site: search }

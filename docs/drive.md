@@ -298,4 +298,4 @@ feature's (`docs/search.md`).
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
 class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
-on `drive.<base_domain>` to `fleet.metrics` alone, no login.
+to `fleet.metrics` alone as `/_hearth/metrics/drive/` on the node's default server (by address, any Host), no login.

@@ -103,7 +103,8 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 
 - `http_sites()` -- the sites the web feature should serve for this module (`{ name, host, root | proxy,
   auth => 1 | 'basic', extra => '<nginx lines>', metrics => '<the daemon>' }`; `docs/web.md`). `metrics` names
-  where nginx sends `/metrics` for the fleet's metrics node (a Hearth daemon's own counters).
+  the daemon whose `/metrics` (a Hearth daemon's own counters) the web feature serves to the fleet's metrics node
+  as `/_hearth/metrics/<name>/` on the default server.
 - `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`).
 - `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
@@ -119,7 +120,7 @@ A feature that exposes numbers to the fleet's metrics node declares them in its 
 ```yaml
 metrics:
   - { job: postfix, port: 9154, packages: [prometheus-postfix-exporter], units: [prometheus-postfix-exporter.service] }
-  - { job: hearth, via: web, host: notes }     # a daemon reached through nginx: the site's host
+  - { job: hearth, via: web, site: notes }     # a daemon reached through nginx: the name of its site (the path follows)
 ```
 
 While metrics are wanted on the node (`Hearth::Config::metrics_on`) the entries' `packages` and `units` are the

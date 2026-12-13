@@ -54,12 +54,12 @@ node's fleet address if nothing set it before.
 | file | what |
 |---|---|
 | `/etc/prometheus/hearth/prometheus.yml` | 15 s scrapes; one `file_sd` job per exporter kind the manifests declare, plus `prometheus`, `alertmanager`, `grafana`, `blackbox` (its own) and `blackbox-http` (the probes) |
-| `/etc/prometheus/hearth/targets/<job>.json` | the targets per job: for every node of the fleet, every exporter of a feature enabled there, labelled `host` (the node's hostname), `node` (its address), `feature`; `targets_extra` added |
+| `/etc/prometheus/hearth/targets/<job>.json` | the targets per job: for every node of the fleet, every exporter of a feature enabled there, labelled `host` (the node's hostname), `node` (its address), `feature` -- a Hearth daemon's is `<node>:80` with the path nginx serves it at and an `app` label (its site's name); `targets_extra` added |
 | `/etc/prometheus/hearth/targets/blackbox-http.json` | `https://<name>/` for every site each node serves (http where a node has no TLS yet), plus `probes_extra` |
 | `/etc/prometheus/hearth/rules/*.yml` | the shipped rules (below), copied from `/usr/share/hearth/metrics/rules/`; your own files may sit beside them |
 | `/etc/prometheus/hearth/alertmanager.yml`, `.tmpl` | the mail receiver and the wording |
 | `/etc/prometheus/hearth/blackbox.yml` | the prober's modules (`https_site`, `http_site`) |
-| `/etc/prometheus/hearth/ca.crt` | a copy of the Hearth CA when the certificates feature signs with one: the prober and the https scrapes trust it |
+| `/etc/prometheus/hearth/ca.crt` | a copy of the Hearth CA when the certificates feature signs with one: the prober trusts it for the sites (no scrape needs it: every exporter is read over plain http on the fleet plane) |
 | `/etc/systemd/system/<unit>.d/hearth-metrics.conf` | each daemon's flags (loopback listeners, the external URLs under the site, the data paths); the packages' `/etc/default/*` stay stock conffiles |
 | `/etc/grafana/provisioning/{datasources,dashboards}/hearth.yaml` | the Prometheus data source (uid `hearth-prometheus`) and the dashboards folder |
 | `/var/lib/hearth/metrics/fleet.json` | the nodes' last answers |
@@ -68,13 +68,15 @@ node's fleet address if nothing set it before.
 (`hearth-metrics-refresh.timer`), the server asks every other node in `fleet.nodes` `hearth status --json` over
 the fleet key (`sudo hearth fleet key`, authorized on the nodes as the fleet feature describes) and reads off its
 enabled features and the sites its web feature serves; this node is read locally. Each feature's manifest says
-how it is scraped (`metrics: [{ job: postfix, port: 9154 }]`, or `{ job: hearth, via: web, host: notes }` for a
-daemon reached through its site), and the server writes one target per node and exporter. A node that does not
-answer keeps its last answer (`hearth metrics status` says so); one that never answered is not scraped yet. A
-daemon scraped `via: web` is addressed by its site's name (`notes.<base_domain>:443`), because the Host header is
-the name and Prometheus cannot set one apart from the address -- so the fleet's names must resolve from the
-metrics node (they do wherever the suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
-The probes resolve the same way.
+how it is scraped (`metrics: [{ job: postfix, port: 9154 }]`, or `{ job: hearth, via: web, site: notes }` for a
+daemon reached through nginx), and the server writes one target per node and exporter, every one by the node's
+fleet address. A node that does not answer keeps its last answer (`hearth metrics status` says so); one that never
+answered is not scraped yet. A daemon scraped `via: web` is `<node>:80` with `__metrics_path__` set to
+`/_hearth/metrics/<site>/`, the path the node's web feature serves on its default server for the metrics node alone
+(`metrics-exposed.md`): no name to resolve, no certificate to trust, and two nodes serving the same site are two
+targets (by a name they would be one address, scraped twice while the other never was). Only the **probes** go by
+name, since a site's name is what they check: those must resolve from the metrics node (they do wherever the
+suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
 
 **Prometheus** listens on `127.0.0.1:9090` under `/prometheus/`, keeps `retention` of samples in
 `/var/lib/prometheus/metrics2`. **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
