@@ -158,11 +158,22 @@ every other line -- labels and the star (`CATEGORIES`), `X-HEARTH-*`, what a pho
 refused with a message when the card changed meanwhile; a photo as `PHOTO;ENCODING=b`; and a delete that is
 this page's **Delete**: stamped `X-HEARTH-TRASHED`, into the Trash, out of the live book. A contact made or
 changed in webmail is here at once; one made here is in webmail at its next look (within a minute). Roundcube
-speaks to Radicale as the signed-in account the same way this page does. The trash is not shown there, and
-labels are set here. Details and the knob for a split fleet: `docs/webmail.md`, "The suite's address book".
+speaks to Radicale as the signed-in account the same way this page does. The trash is not shown there.
+
+**Labels are Roundcube's groups there.** The group list under *Contacts* in webmail is this page's labels (the
+`CATEGORIES` in use, *Starred* left out, since that is Favorites); choosing one lists the contacts carrying
+it; dragging a contact into a group, the *Groups* tab of a contact, *Rename* and *Delete* on a group do what
+the label pop-up and the labels page do here -- rewrite `CATEGORIES` on the cards concerned and nothing else,
+with `If-Match`; deleting a group removes the label, never the contacts. A group made in webmail with no
+contact in it yet waits there until the first contact is dragged in (there is no card to store an empty label
+on): until then it is not on this page, and *a label with no contacts in it is forgotten after a while* (a day
+without webmail's address book being used). Mailing a label from webmail -- the group in the compose window's
+autocomplete, or *Compose* on a selected group -- addresses every contact in it that has an email address.
+A label set here is a group in webmail at its next look (within a minute). Details and the knob for a split
+fleet: `docs/webmail.md`, "The suite's address book".
 
 ## Not yet
 
-**Labels from webmail** (Roundcube's groups; set here). **Frequent** and **Other contacts** (addresses seen in
+**Frequent** and **Other contacts** (addresses seen in
 mail but never saved) need the mail feature's data (Dovecot's or Postfix's view of who was written to) and a
 decision about keeping it; left out. Sharing an address book with another account (Radicale's rights file).

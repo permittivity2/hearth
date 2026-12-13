@@ -108,9 +108,10 @@ With the calendar feature on the same node, Roundcube's **Contacts** tab shows a
 Roundcube's own *Personal Addresses*: **Contacts** -- the account's address book, the cards the contacts app
 (`docs/contacts.md`) and a phone keep in Radicale over CardDAV. Searching the tab searches it, opening a card
 shows it (photo included), the compose window's autocomplete draws on it as well as on Roundcube's own
-book (`autocomplete_addressbooks = ['sql', 'hearth_contacts']`), and Roundcube's contact form **makes,
-changes and deletes** contacts in it: a contact saved in webmail is on the contacts page at once and on the
-phone at its next sync, one made there is in webmail at its next look (within a minute). Every live address
+book (`autocomplete_addressbooks = ['sql', 'hearth_contacts']`), Roundcube's contact form **makes,
+changes and deletes** contacts in it, and its **groups** on this source are the contacts app's **labels**: a
+contact saved or labelled in webmail is on the contacts page at once and on the phone at its next sync, one
+made or labelled there is in webmail at its next look (within a minute). Every live address
 book of the account is in the one source; the contacts app's **Trash** book is left out. Roundcube's own
 *Personal Addresses* stays, for what Roundcube keeps of its own.
 
@@ -140,8 +141,31 @@ book of the account is in the one source; the contacts app's **Trash** book is l
   offered (the Trash is the undo); what has sat there longer than `features.contacts.trash_days` is dropped by
   the contacts feature's timer.
 - **Required:** well-formed email addresses, and a name, a company, an email address or a phone number -- the
-  contacts page's rule; Roundcube shows the message. No groups in this source: labels are set on the contacts
-  page and are kept by every write from here.
+  contacts page's rule; Roundcube shows the message.
+
+**Groups are the contacts app's labels.** The group list under *Contacts* is the labels in use -- the distinct
+`CATEGORIES` across the account's live cards, sorted, **Starred** (the contacts page's favorites) left out --
+and a group's members are the cards carrying that label; the ID Roundcube passes around is the name, URL-safe
+base64 like a contact's ID. Choosing a group narrows the list, the search and the count to its members; the
+*Groups* tab of a contact ticks its labels; the compose window's autocomplete offers *Friends (3)* and expands
+it to every member with an email address, as does *Compose* on a selected group. Every change is a rewrite of
+the `CATEGORIES` line of the cards concerned and of nothing else on them (`REV` bumped), with `If-Match` on the
+version just fetched -- a card changed on a phone in that moment is skipped and Roundcube says so:
+
+- **Add to group / remove from group** (drag and drop, the *Groups* tab, *Remove from group*) writes the label
+  onto the card or takes it off; the star and the other labels stay; a card already in the state asked is
+  skipped, and Roundcube counts what changed (*"No group assignments changed."* when nothing did). A new
+  contact saved while a group is selected gets its label, as in Roundcube's own book.
+- **Rename** rewrites every card carrying the label, as the contacts page's labels page does (`docs/contacts.md`);
+  renamed to a name another label has, the two become one. **Delete** takes the label off every card carrying
+  it -- **the contacts stay**, only the label goes.
+- **Create group** has no card to write an empty label on, so the new group **waits** in Roundcube's per-user
+  cache until the first contact is dragged into it; then it is a label like any other, on the contacts page
+  and on the phone. While it waits it is listed only in webmail, and *a label with no contacts in it is
+  forgotten after a while* -- when the cache lapses (a day without the address book being used), or when the
+  label is deleted. Creating a group with the name of a label in use is that label (no *Friends (2)*).
+- A label name is 1 to 100 characters as on the contacts page; a comma in it (the `CATEGORIES` separator)
+  becomes a space; *Starred* cannot be made, renamed to or chosen as a group.
 
 How it works: `hearth_contacts.php`, part of the `hearth_sso` plugin, is an `rcube_addressbook` of Hearth's
 own -- no third-party Roundcube plugin exists in a stock package. It asks Radicale on the loopback **as the
