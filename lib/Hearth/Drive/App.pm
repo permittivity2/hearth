@@ -1,10 +1,10 @@
 package Hearth::Drive::App;
 use Mojo::Base 'Hearth::App', -signatures;
 use Mojo::UserAgent;
-use Mojo::ByteStream;
 use Mojo::Util qw(xml_escape url_escape encode decode);
 use Mojolicious::Types;
 use Hearth;
+use Hearth::Theme;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
 use Hearth::Util qw(parse_size size_text);
@@ -135,26 +135,9 @@ sub type_word ($name, $is_dir = 0) {
     return $mime =~ m{^image/} ? 'Image' : $mime =~ m{^video/} ? 'Video' : $mime =~ m{^audio/} ? 'Audio' : $mime =~ m{^text/} ? 'Text' : 'File';
 }
 
-# small line icons in the text colour, one per type word (and the folder)
-my $FILE = '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>';
-my %ICON = (
-    Folder       => '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
-    Image        => '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M3 17l5-5 4 4 3-3 6 6"/>',
-    Video        => '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
-    Audio        => '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
-    PDF          => $FILE . '<path d="M9 13h6M9 17h3"/>',
-    Document     => $FILE . '<path d="M9 12h6M9 15h6M9 18h4"/>',
-    Spreadsheet  => '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 4v16"/>',
-    Presentation => '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/>',
-    Text         => $FILE . '<path d="M9 13h6M9 16h6M9 19h3"/>',
-    Archive      => '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M12 3v4M12 9v2M12 13v2M10 17h4"/>',
-    Code         => '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
-    File         => $FILE,
-);
-sub icon_svg ($type) {
-    my $d = $ICON{$type} // $ICON{File};
-    return '<svg class="icon icon--' . lc($type) . qq{" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">$d</svg>};
-}
+# The icons are the theme's: Hearth::Theme::icon_svg draws one per type word (theme_icon in the templates;
+# the words above are its names, in any case). The tree's arrow is not a file type and has no icon of its
+# own there; the page's script draws the same glyph for the folders it adds.
 my $CHEVRON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
 
 # ---- the folder tree ---------------------------------------------------------------------------
@@ -215,7 +198,7 @@ sub tree_html ($nodes, $current, %o) {
             $h .= qq{<a class="tree__toggle" href="$url" data-children="1" aria-expanded="} . ($open ? 'true' : 'false') . '" aria-label="' . ($open ? 'Collapse ' : 'Expand ') . xml_escape($n->{name}) . qq{">$CHEVRON</a>};
         }
         else { $h .= '<span class="tree__toggle is-leaf"></span>' }
-        $h .= qq{<a class="tree__name" href="$url"} . ($active ? ' aria-current="page"' : '') . '>' . icon_svg('Folder') . '<span>' . xml_escape($n->{name}) . '</span></a></div>';
+        $h .= qq{<a class="tree__name" href="$url"} . ($active ? ' aria-current="page"' : '') . '>' . Hearth::Theme::icon_svg('folder', size => 18) . '<span>' . xml_escape($n->{name}) . '</span></a></div>';
         $h .= tree_html($n->{kids}, $current, %o) if $open;
         $h .= '</li>';
     }
@@ -236,7 +219,6 @@ sub startup ($self) {
     $self->helper(rel_url => sub ($c, $rel) { rel_url($rel) });
     $self->helper(folder_url => sub ($c, $rel) { folder_url($rel) });
     $self->helper(type_word => sub ($c, $name, $is_dir = 0) { type_word($name, $is_dir) });
-    $self->helper(drive_icon => sub ($c, $type) { Mojo::ByteStream->new(icon_svg($type)) });
     $self->helper(share_summary => sub ($c, $links, $people = []) { share_summary($links, $people) });
     $self->helper(link_expiry => sub ($c, $l) { link_expiry($l) });
     my $r = $self->routes;
@@ -757,72 +739,41 @@ __DATA__
 @@ _css.html.ep
 <script>document.documentElement.classList.add('js')</script>
 <style>
-/* the drive's own rules, on the theme's variables (theme.css is the look; this is the layout of a file manager) */
-.drive-nav { padding: var(--space-3) var(--space-2); gap: 0; }
-.drive-nav .sidenav__item { min-height: 40px; }
-.tree__root { font-weight: var(--weight-medium); }
-.tree__list { list-style: none; margin: 0; padding: 0; }
-.tree__list .tree__list { padding-left: var(--space-4); }
-.tree__list ul[hidden] { display: none; }
-.tree--full { display: none; }
-html:not(.js) .tree--lazy { display: none; }
-html:not(.js) .tree--full { display: block; }
-.tree__row { display: flex; align-items: center; min-height: 36px; border-radius: var(--radius-md); color: var(--text-secondary); }
-.tree__row:hover { background: var(--surface-hover); }
-.tree__row.is-active { background: var(--surface); color: var(--silver-bright); box-shadow: inset 2px 0 0 var(--silver-medium); }
-.tree__row.is-drop, .tree__root.is-drop { background: var(--surface-hover); outline: 2px dashed var(--silver-medium); outline-offset: -2px; }
-.drive-main.is-drop { outline: 2px dashed var(--silver-medium); outline-offset: -8px; }
-.tree__toggle { flex: 0 0 28px; width: 28px; height: 36px; display: grid; place-items: center; color: var(--text-muted); border-radius: var(--radius-md); }
-a.tree__toggle:hover { color: var(--silver-bright); background: var(--surface-hover); }
-.tree__toggle svg { transition: transform var(--transition-fast); }
-.tree__toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-.tree__toggle[aria-busy="true"] { opacity: 0.5; }
-.tree__name { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2) var(--space-1) 0; color: inherit; }
-.tree__name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tree__cut { font-size: var(--app-xs); color: var(--text-muted); padding: var(--space-2) var(--space-3); }
-.icon { flex: none; color: var(--text-muted); }
-.icon--folder { color: var(--silver-medium); }
-.sidenav__foot { margin-top: auto; padding-top: var(--space-4); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--space-1); }
-.count { margin-left: auto; min-width: 1.6em; padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--black-tertiary); color: var(--text-secondary); font-size: var(--app-xs); text-align: center; }
+/* Drive-only rules. The look is theme.css's (docs/theme.md): the side nav and its tree, the popovers, the
+   file icons, the badge, the sticky table head, the column helpers .hide-md/.only-md. What is here is the
+   layout of a file manager and the states only the drive has -- a drop target, an upload under way, the
+   Shared column -- written on the theme's variables so a skin's palette carries through. */
+/* the quota, at the foot of the side nav */
 .storage { padding: var(--space-3); }
 .storage__label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); margin-bottom: var(--space-2); }
 .storage__text { font-size: var(--app-sm); color: var(--text-secondary); margin-top: var(--space-2); }
+/* the page: search on top, the folder's name and actions, the listing */
 .drive-main { display: flex; flex-direction: column; gap: var(--space-4); }
 .drive-top { display: flex; align-items: center; gap: var(--space-3); }
 .drive-search { flex: 1 1 auto; display: flex; gap: var(--space-2); max-width: 640px; }
 .drive-search .form-input { flex: 1 1 auto; min-height: 40px; }
-.drive-nav-btn { display: none; }
 .drive-head { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
 .drive-head h1 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .drive-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
 .drive-actions form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
+/* the upload: a file input and a button without scripts; with them, one button opening the picker, and a bar */
 .upload__input { max-width: 240px; font-size: var(--app-sm); }
 .upload__pick { display: none; }
 .js .upload__pick { display: inline-flex; }
 .js .upload__input, .js .upload__go { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
 .upload__progress { width: 100%; }
 .upload__progress[hidden] { display: none; }
+/* the listing's columns: n name, s size, sh shared, m when, t type, f from, a actions */
 .files { width: 100%; }
-.files th { top: var(--topbar-height); }
 .files td { vertical-align: middle; }
 .files td.n .name { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 100%; color: var(--text-primary); overflow-wrap: anywhere; }
 .files td.n a.name:hover { color: var(--silver-bright); }
-.files .icon, .files td.a svg { max-width: none; }
 .files .path { font-size: var(--app-xs); color: var(--text-muted); margin-top: 2px; padding-left: calc(18px + var(--space-2)); }
 .files td.s, .files td.m, .files td.t, .files td.f { white-space: nowrap; color: var(--text-secondary); }
 .files td.a { text-align: right; white-space: nowrap; }
 .files td.sh { white-space: nowrap; }
-.only-sm { display: none; }
-.pop__close { display: none; }
-details.pop { position: relative; display: inline-block; }
-details.pop > summary { list-style: none; cursor: pointer; }
-details.pop > summary::-webkit-details-marker { display: none; }
-.pop__panel { position: absolute; top: calc(100% + var(--space-1)); left: 0; z-index: var(--z-dropdown); min-width: 340px; max-width: min(460px, calc(100vw - 2 * var(--space-4))); padding: var(--space-3); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: var(--space-2); text-align: left; white-space: normal; }
-.pop--right .pop__panel { left: auto; right: 0; }
-.pop__panel form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
-.pop__panel .form-input, .pop__panel .form-select { min-width: 0; flex: 1 1 10em; width: auto; }
-.pop__panel .menu-item { padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); }
-.pop__panel form.inline { display: contents; }
+/* the Shared column: the summary is the row's word on it, the panel the people and the links */
+details.share .pop__panel { min-width: 340px; }   /* the link field with its Copy and Revoke needs more room than the theme's 300px panel */
 .share__sum { color: var(--text-secondary); }
 .share__sum.is-shared { color: var(--silver-medium); text-decoration: underline dotted; }
 .share__label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); margin-top: var(--space-1); }
@@ -838,33 +789,26 @@ details.pop > summary::-webkit-details-marker { display: none; }
 .files td.sh summary.share__sum { display: inline-block; max-width: 26em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .shared-by { color: var(--text-muted); font-size: var(--app-sm); margin-top: calc(-1 * var(--space-2)); }
 .files td.gone { color: var(--text-muted); }
-html:not(.js) .copy { display: none; }
+html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a script */
 .drive-foot { font-size: var(--app-sm); color: var(--text-muted); }
 .dav { background: var(--black-secondary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-4); white-space: pre-wrap; }
 .sync-list { padding-left: var(--space-6); display: flex; flex-direction: column; gap: var(--space-2); }
-.shares tr.new td { background: rgba(92,158,124,0.08); }
+.shares tr.new td { background: rgba(92,158,124,0.08); }   /* the link just made */
 .actions { display: flex; gap: var(--space-2); flex-wrap: nowrap; justify-content: flex-end; }
 .actions form { display: inline; }
 @media (max-width: 860px) {
-  .drive-nav { display: none; flex-direction: column; overflow: visible; }
-  .drive-nav-toggle:checked ~ .app__body .drive-nav { display: flex; }
-  .drive-nav-btn { display: inline-flex; min-height: 40px; }
+  .btn { min-height: 40px; }   /* a thumb-sized target on every narrow screen; the theme grows them for a coarse pointer only */
+  /* the listing in fixed columns: the name takes half, the hidden ones (.hide-md) give their room to the rest */
   .files { table-layout: fixed; }
   .files th.col-name { width: 50%; } .files th.col-size { width: 19%; } .files th.col-shared { width: 19%; } .files th.col-act { width: 12%; }
   .files.trash th.col-name { width: 42%; } .files.trash th.col-size { width: 18%; } .files.trash th.col-act { width: 40%; }
-  .files .col-when, .files .col-type, .files .col-from, .files .col-kind { display: none; }
-  .files td.sh summary.share__sum { max-width: 100%; }
-  .only-sm { display: block; }
   .files th, .files td { padding: var(--space-2) var(--space-1); }
-  .files td.n .name { overflow-wrap: anywhere; }
   .files td.sh { white-space: normal; }
   .files td.sh > details { display: block; max-width: 100%; }
   .files td.sh > details > summary { display: flex; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 40px; }
+  .files td.sh summary.share__sum { max-width: 100%; }
   .files td.a { white-space: normal; }
   .actions { flex-direction: column; align-items: stretch; }
-  .btn, .tree__row, .sidenav__item, details.pop > summary.btn { min-height: 40px; }
-  .pop__panel { position: fixed; top: auto; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); z-index: var(--z-modal); min-width: 0; max-width: none; max-height: 75vh; overflow: auto; box-shadow: var(--shadow-lg); }
-  .pop__close { display: inline-flex; align-self: flex-end; }
 }
 </style>
 
@@ -1011,16 +955,7 @@ html:not(.js) .copy { display: none; }
       .catch(function () { f.submit(); });
   });
 
-  /* --- one open menu at a time --- */
-  document.addEventListener('toggle', function (e) {
-    var d = e.target;
-    if (!(d instanceof HTMLDetailsElement) || !d.open || !d.classList.contains('pop')) return;
-    document.querySelectorAll('details.pop[open]').forEach(function (o) { if (o !== d) o.open = false; });
-    var first = d.querySelector('.pop__panel input:not([type=hidden]), .pop__panel a, .pop__panel button');
-    if (first && first.focus) first.focus();
-  }, true);
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; }); });
-  document.addEventListener('click', function (e) { var b = e.target.closest('.pop__close'); if (b) { var d = b.closest('details'); if (d) d.open = false; } });
+  /* the popovers (details.pop) -- one open at a time, Escape, the Close button -- are the theme's shell.js's */
 })();
 </script>
 
@@ -1030,17 +965,17 @@ html:not(.js) .copy { display: none; }
 %= include '_css'
 </head><body class="app drive">
 <%= theme_header app => 'Drive', email => ((current() // {})->{email} // '') %>
-<input type="checkbox" id="drive-nav" class="drive-nav-toggle sr-only" aria-label="Show the folders">
+<input type="checkbox" id="nav" class="sidenav-toggle sr-only" aria-label="Show the folders">
 <div class="app__body">
-<nav class="sidenav drive-nav" aria-label="Folders">
-  <a class="sidenav__item tree__root<%= defined(stash('rel')) && stash('rel') eq '' ? ' is-active' : '' %>" href="/" data-rel=""><%= drive_icon('Folder') %>My Drive</a>
+<nav class="sidenav sidenav--tree" aria-label="Folders">
+  <a class="sidenav__item tree__root<%= defined(stash('rel')) && stash('rel') eq '' ? ' is-active' : '' %>" href="/" data-rel=""><%= theme_icon('folder', size => 18) %>My Drive</a>
   <div class="tree tree--lazy"><%== $tree %></div>
   <div class="tree tree--full"><%== $tree_full %><% if ($tree_cut) { %><p class="tree__cut">Only the first folders are shown here; open one to see what is under it.</p><% } %></div>
   <div class="sidenav__foot">
-    <a class="sidenav__item<%= stash('grant') || (stash('name') // '') eq 'Shared with me' ? ' is-active' : '' %>" href="/shared">Shared with me<% if ($shared_count) { %> <span class="count" title="<%= $shared_count == 1 ? '1 item' : "$shared_count items" %> shared with you"><%= $shared_count %></span><% } %></a>
+    <a class="sidenav__item<%= stash('grant') || (stash('name') // '') eq 'Shared with me' ? ' is-active' : '' %>" href="/shared">Shared with me<% if ($shared_count) { %> <span class="badge" title="<%= $shared_count == 1 ? '1 item' : "$shared_count items" %> shared with you"><%= $shared_count %></span><% } %></a>
     <a class="sidenav__item<%= (stash('name') // '') eq 'Sharing' ? ' is-active' : '' %>" href="/shares">Sharing</a>
     <a class="sidenav__item<%= (stash('name') // '') eq 'Sync to a device' ? ' is-active' : '' %>" href="/sync">Sync to a device</a>
-    <a class="sidenav__item<%= (stash('name') // '') eq 'Trash' ? ' is-active' : '' %>" href="/trash">Trash<% if ($trashed) { %> <span class="count" title="<%= $trashed == 1 ? '1 item' : "$trashed items" %> in the trash"><%= $trashed %></span><% } %></a>
+    <a class="sidenav__item<%= (stash('name') // '') eq 'Trash' ? ' is-active' : '' %>" href="/trash">Trash<% if ($trashed) { %> <span class="badge" title="<%= $trashed == 1 ? '1 item' : "$trashed items" %> in the trash"><%= $trashed %></span><% } %></a>
     <div class="storage">
       <div class="storage__label">Storage</div>
       <div class="progress" role="progressbar" aria-label="Storage used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="<%= $limit ? int(100 * $used / $limit + 0.5) : 0 %>"><div class="progress__bar" style="width: <%= $limit ? ($used >= $limit ? 100 : int(100 * $used / $limit + 0.5)) : 0 %>%"></div></div>
@@ -1050,7 +985,7 @@ html:not(.js) .copy { display: none; }
 </nav>
 <main class="app__main drive-main"<%== defined(stash('rel')) ? ' data-dir="' . Mojo::Util::xml_escape(stash('rel')) . '"' : '' %>>
 <div class="drive-top">
-  <label for="drive-nav" class="btn btn-ghost drive-nav-btn">Folders</label>
+  <label for="nav" class="btn btn-ghost sidenav-btn">Folders</label>
   <form class="drive-search" method="get" action="/search" role="search"><input class="form-input" type="search" name="q" placeholder="Search in Drive" aria-label="Search in Drive" value="<%= stash('q') // '' %>" maxlength="200"><button type="submit" class="btn btn-ghost" aria-label="Search"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></button></form>
 </div>
 % if (stash('error')) {
@@ -1080,13 +1015,13 @@ html:not(.js) .copy { display: none; }
 
 @@ _rows.html.ep
 %# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
-<table class="table files">
-<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="col-when">Uploaded</th><th class="col-type">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
+<table class="table table--sticky files">
+<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
 % my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // [];
 <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>">
-  <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= drive_icon($it->{type}) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
+  <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
   <td class="sh"><details class="pop share" data-rel="<%= $it->{rel} %>" data-back="<%= $back %>"><summary class="share__sum<%= @$ls || @$ps ? ' is-shared' : '' %>" title="<%= share_summary($ls, $ps) %>"><%= share_summary($ls, $ps) %></summary>
     <div class="pop__panel">
@@ -1109,8 +1044,8 @@ html:not(.js) .copy { display: none; }
       <div class="share__meta">Anyone with the link can <%= $it->{is_dir} ? 'see and download what is in the folder' : 'download the file' %>, no account needed.</div>
       <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
     </div></details></td>
-  <td class="m col-when"><%= stamp($it->{mtime}) %></td>
-  <td class="t col-type"><%= $it->{type} %></td>
+  <td class="m hide-md"><%= stamp($it->{mtime}) %></td>
+  <td class="t hide-md"><%= $it->{type} %></td>
   <td class="a"><details class="pop pop--right rowmenu"><summary class="btn btn-ghost btn-sm" aria-label="Actions for <%= $it->{name} %>" title="Actions"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></summary>
     <div class="pop__panel">
 % if ($it->{is_dir}) {
@@ -1175,12 +1110,12 @@ html:not(.js) .copy { display: none; }
 </div>
 <p class="drive-foot">What you delete on the page lands here and still counts towards your space. It is deleted for good after <%= app->trash_days %> days, or when you say so here. (A file deleted from a synced device is gone at once.)</p>
 % if (@$items) {
-<table class="table files trash">
-<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-from">From</th><th class="col-when">Deleted</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
+<table class="table table--sticky files trash">
+<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="hide-md">From</th><th class="hide-md">Deleted</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $i (@$items) {
-  <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name})) %><%= $i->{name} %></span><div class="path only-sm">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
-  <td class="f col-from"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m col-when"><%= stamp($i->{at}) %></td>
+  <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= theme_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name}), size => 18) %><%= $i->{name} %></span><div class="path only-md">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
+  <td class="f hide-md"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m hide-md"><%= stamp($i->{at}) %></td>
   <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
   <form method="post" action="/trash/destroy"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
 % }
@@ -1197,14 +1132,14 @@ html:not(.js) .copy { display: none; }
 <p class="drive-foot">What you share, with whom. Both are made from a file's or folder's <em>Shared</em> column; take one back here or there and it stops at once. What others share with you is under <a href="/shared">Shared with me</a>.</p>
 <h2>People</h2>
 % if (@$people) {
-<table class="table files people">
-<thead><tr><th>What</th><th>With</th><th class="col-kind">Kind</th><th class="col-when">Since</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<table class="table table--sticky files people">
+<thead><tr><th>What</th><th>With</th><th class="hide-md">Kind</th><th class="hide-md">Since</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $p (@$people) {
-  <tr><td class="n"><a class="name <%= $p->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $p->{kind} eq 'folder' ? folder_url($p->{rel}) : '/d/' . rel_url($p->{rel}) %>"><%= drive_icon($p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel})) %><%= $p->{rel} %></a></td>
+  <tr><td class="n"><a class="name <%= $p->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $p->{kind} eq 'folder' ? folder_url($p->{rel}) : '/d/' . rel_url($p->{rel}) %>"><%= theme_icon($p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}), size => 18) %><%= $p->{rel} %></a></td>
   <td class="w"><%= $p->{address} %></td>
-  <td class="t col-kind"><%= $p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}) %></td>
-  <td class="m col-when"><%= stamp($p->{created_at}) %></td>
+  <td class="t hide-md"><%= $p->{kind} eq 'folder' ? 'Folder' : type_word($p->{rel}) %></td>
+  <td class="m hide-md"><%= stamp($p->{created_at}) %></td>
   <td class="a"><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></td></tr>
 % }
 </tbody>
@@ -1215,13 +1150,13 @@ html:not(.js) .copy { display: none; }
 <h2>Links</h2>
 <p class="drive-foot">Anyone with one of these links can download the file, or see and download what is in the folder, without an account.</p>
 % if (@$links) {
-<table class="table files shares">
-<thead><tr><th>What</th><th>Link</th><th class="col-when">Made</th><th>Expires</th><th class="num">Fetched</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<table class="table table--sticky files shares">
+<thead><tr><th>What</th><th>Link</th><th class="hide-md">Made</th><th>Expires</th><th class="num">Fetched</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $l (@$links) {
-  <tr<%== ($new // '') eq $l->{token} ? ' class="new"' : '' %>><td class="n"><a class="name <%= $l->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $l->{kind} eq 'folder' ? folder_url($l->{rel}) : '/d/' . rel_url($l->{rel}) %>"><%= drive_icon($l->{kind} eq 'folder' ? 'Folder' : type_word($l->{rel})) %><%= $l->{rel} %></a></td>
+  <tr<%== ($new // '') eq $l->{token} ? ' class="new"' : '' %>><td class="n"><a class="name <%= $l->{kind} eq 'folder' ? 'dir' : 'file' %>" href="<%= $l->{kind} eq 'folder' ? folder_url($l->{rel}) : '/d/' . rel_url($l->{rel}) %>"><%= theme_icon($l->{kind} eq 'folder' ? 'Folder' : type_word($l->{rel}), size => 18) %><%= $l->{rel} %></a></td>
   <td class="u"><div class="share__link"><input class="form-input url" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button></div></td>
-  <td class="m col-when"><%= stamp($l->{created_at}) %></td>
+  <td class="m hide-md"><%= stamp($l->{created_at}) %></td>
   <td class="e"><%= $l->{expired} ? 'expired ' . stamp($l->{expires_at}) : $l->{expires_at} ? 'expires ' . stamp($l->{expires_at}) : 'never expires' %></td>
   <td class="num"><%= $l->{downloads} == 1 ? '1 download' : "$l->{downloads} downloads" %></td>
   <td class="a"><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><button type="submit" class="btn btn-sm btn-danger"><%= $l->{expired} ? 'Remove' : 'Revoke' %></button></form></td></tr>
@@ -1244,11 +1179,11 @@ html:not(.js) .copy { display: none; }
 <h1>Shared with you: <%= length $inside ? $inside =~ s{.*/}{}r : $name %></h1>
 % }
 % if (@$items) {
-<table class="table files">
-<thead><tr><th>Name</th><th class="num">Size</th><th class="col-when">Uploaded</th><th class="col-type">Type</th></tr></thead>
+<table class="table table--sticky files">
+<thead><tr><th>Name</th><th class="num">Size</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th></tr></thead>
 <tbody>
 % for my $it (@$items) {
-  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= drive_icon($it->{type}) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m col-when"><%= stamp($it->{mtime}) %></td><td class="t col-type"><%= $it->{type} %></td></tr>
+  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m hide-md"><%= stamp($it->{mtime}) %></td><td class="t hide-md"><%= $it->{type} %></td></tr>
 % }
 </tbody>
 </table>
@@ -1266,12 +1201,12 @@ html:not(.js) .copy { display: none; }
 <nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Shared with me</span></nav>
 <h1>Shared with me</h1>
 % if (@$items) {
-<table class="table files shared-list">
-<thead><tr><th class="col-name">Name</th><th class="hide-sm">Shared by</th><th class="col-kind">Kind</th><th class="col-when">Since</th></tr></thead>
+<table class="table table--sticky files shared-list">
+<thead><tr><th class="col-name">Name</th><th class="hide-sm">Shared by</th><th class="hide-md">Kind</th><th class="hide-md">Since</th></tr></thead>
 <tbody>
 % for my $g (@$items) {
-  <tr class="<%= $g->{kind} eq 'folder' ? 'is-folder' : 'is-file' %><%= $g->{gone} ? ' is-gone' : '' %>"><td class="n<%= $g->{gone} ? ' gone' : '' %>"><% if ($g->{gone}) { %><span class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></span><div class="path">not there any more: <%= $g->{owner} %> moved or removed it</div><% } else { %><a class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>" href="/shared/<%= $g->{grant_id} %>"><%= drive_icon($g->{type}) %><%= $g->{name} %></a><% } %><div class="path only-sm">by <%= $g->{owner} %>, <%= stamp($g->{created_at}) %></div></td>
-  <td class="f hide-sm"><%= $g->{owner} %></td><td class="t col-kind"><%= $g->{type} %></td><td class="m col-when"><%= stamp($g->{created_at}) %></td></tr>
+  <tr class="<%= $g->{kind} eq 'folder' ? 'is-folder' : 'is-file' %><%= $g->{gone} ? ' is-gone' : '' %>"><td class="n<%= $g->{gone} ? ' gone' : '' %>"><% if ($g->{gone}) { %><span class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= theme_icon($g->{type}, size => 18) %><%= $g->{name} %></span><div class="path">not there any more: <%= $g->{owner} %> moved or removed it</div><% } else { %><a class="name <%= $g->{kind} eq 'folder' ? 'dir' : 'file' %>" href="/shared/<%= $g->{grant_id} %>"><%= theme_icon($g->{type}, size => 18) %><%= $g->{name} %></a><% } %><div class="path only-md">by <%= $g->{owner} %>, <%= stamp($g->{created_at}) %></div></td>
+  <td class="f hide-sm"><%= $g->{owner} %></td><td class="t hide-md"><%= $g->{type} %></td><td class="m hide-md"><%= stamp($g->{created_at}) %></td></tr>
 % }
 </tbody>
 </table>

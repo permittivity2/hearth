@@ -42,7 +42,7 @@ like Hearth::Theme::icon_svg('code', class => 'x'), qr/^<svg class="x" viewBox="
 my %drawn; $drawn{ Hearth::Theme::icon_svg($_, size => 18) }++ for Hearth::Theme::icon_names(); is scalar(keys %drawn), scalar(Hearth::Theme::icon_names()), 'every icon its own drawing';
 # the stylesheet carries the shared components of docs/theme.md, so no app has to
 my $css = slurp("$root/share/theme/default/theme.css");
-like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__foot', '.sidenav-btn', '.badge', '.tree__root', '.tree__list', '.tree__row', '.tree__toggle', '.tree__name', '.tree__cut', 'details.pop', '.pop__panel', '.pop--right .pop__panel', '.pop__close', 'summary.no-marker', '.table--sticky th', '.icon', '.icon--folder', '.launcher-btn';
+like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__foot', '.sidenav-btn', '.badge', '.tree__root', '.tree__list', '.tree--full', 'html:not(.js) .tree--lazy', '.tree__row', '.tree__toggle', '.tree__name', '.tree__cut', 'details.pop', '.pop__panel', '.pop--right .pop__panel', '.pop__close', 'summary.no-marker', '.table--sticky th', '.icon', '.icon--folder', '.launcher-btn';
 like $css, qr/\Q$_->[0]\E \{ display: none !important; \}/, "$_->[0] $_->[1]" for [ '.hide-md', 'under 860px' ], [ '.hide-sm', 'under 480px' ], [ '.only-md', 'above 860px' ], [ '.only-sm', 'above 480px' ];
 like $css, qr/^svg \{ display: block; max-width: none; \}/m, 'an svg keeps the size its attributes give it';
 like $css, qr/\.sidenav-toggle:checked ~ \.app__body \.sidenav--tree \{ display: flex; \}/, 'the tree nav opens from its checkbox on narrow screens';

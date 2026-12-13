@@ -173,7 +173,7 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .sidenav--tree { padding: var(--space-3) var(--space-2); gap: 0; }
 .sidenav--tree .sidenav__item { min-height: 40px; }
 .sidenav__foot { margin-top: auto; padding-top: var(--space-4); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--space-1); }
-.sidenav-btn { display: none; }   /* the label that shows the tree nav: narrow screens only */
+.sidenav-btn, .btn.sidenav-btn { display: none; }   /* the label that shows the tree nav: narrow screens only (named with .btn too: the .btn rule comes later and would show it) */
 /* a count at the end of a nav item or a row: <a class="sidenav__item">Trash <span class="badge">3</span></a> */
 .badge { display: inline-block; margin-left: auto; min-width: 1.6em; padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--black-tertiary); color: var(--text-secondary); font-size: var(--app-xs); line-height: 1.7; text-align: center; font-variant-numeric: tabular-nums; }
 
@@ -191,6 +191,11 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .tree__list { list-style: none; margin: 0; padding: 0; }
 .tree__list .tree__list { padding-left: var(--space-4); }
 .tree__list ul[hidden] { display: none; }
+/* a tree fetched as it is opened is drawn twice: .tree--lazy for a browser running scripts (the page puts the
+   class `js` on <html> from a script in its head), .tree--full -- the whole thing, no arrows -- for one without */
+.tree--full { display: none; }
+html:not(.js) .tree--lazy { display: none; }
+html:not(.js) .tree--full { display: block; }
 .tree__row { display: flex; align-items: center; min-height: 36px; border-radius: var(--radius-md); color: var(--text-secondary); }
 .tree__row:hover { background: var(--surface-hover); }
 .tree__row.is-active { background: var(--surface); color: var(--silver-bright); box-shadow: inset 2px 0 0 var(--silver-medium); }
@@ -491,7 +496,7 @@ summary.no-marker::-webkit-details-marker { display: none; }
   .sidenav--tree { display: none; flex-direction: column; overflow: visible; }
   .sidenav-toggle:checked ~ .app__body .sidenav--tree { display: flex; }
   .sidenav--tree .sidenav__item { width: 100%; white-space: normal; }
-  .sidenav-btn { display: inline-flex; min-height: 40px; }
+  .sidenav-btn, .btn.sidenav-btn { display: inline-flex; min-height: 40px; }
   .tree__row, details.pop > summary.btn { min-height: 40px; }
   /* the popover becomes a sheet at the bottom of the screen, with its close button */
   .pop__panel { position: fixed; top: auto; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); z-index: var(--z-modal); min-width: 0; max-width: none; max-height: 75vh; overflow: auto; box-shadow: var(--shadow-lg); }
