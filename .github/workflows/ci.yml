@@ -498,6 +498,7 @@ jobs:
           else
             echo "grafana is not installable here (the fleet's apt source did not answer): the Grafana checks are skipped"
           fi
+          for i in $(seq 1 20); do sudo hearth metrics targets | grep DOWN >/dev/null || break; sleep 3; done     # Grafana's first scrape after it came up
           sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:
