@@ -110,7 +110,8 @@ hearth fleet key                       this node's master key (made once, root o
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
 hearth fleet allow                     the masters this node answers to, and when each last asked
 hearth fleet deny <label|key>          stop answering a master
-hearth fleet nodes                     every node in fleet.nodes: listener answering?, its certificate name (by hand?), hearthd, last contact
+hearth fleet nodes                     every node in fleet.nodes, and every other node asked from here (an edge's features.edge.nodes):
+                                       listener answering?, its certificate name (by hand?), hearthd, last contact
 hearth fleet ask <node> status|doctor|features   the node's hearth --json <verb>, printed as it printed it; exit code the node's
 hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its log to the end; exit code the job's
 hearth fleet job <node> <id>           a job's state and log (after --no-wait, or later)

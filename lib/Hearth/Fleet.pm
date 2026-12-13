@@ -48,7 +48,7 @@ sub verbs ($self) {
         { name => 'allow', args => '"<hearth-key line>" --from <addr>[,<addr>...]', summary => 'let that master ask this node from those addresses (and open the firewall to them)', root => 1 },
         { name => 'allow', args => '[--json]', summary => 'the masters this node answers to, and when each last asked', read => 1 },
         { name => 'deny', args => '<label|key>', summary => 'stop answering a master', root => 1 },
-        { name => 'nodes', args => '[--json]', summary => 'every node in fleet.nodes: is its listener answering, its certificate name, hearthd version, last contact', root => 1, read => 1 },
+        { name => 'nodes', args => '[--json]', summary => 'every node in fleet.nodes, and every other node asked from here: is its listener answering, its certificate name, hearthd version, last contact', root => 1, read => 1 },
         { name => 'ask', args => '<node> status|doctor|features', summary => 'the node\'s `hearth --json <verb>` through its listener; the exit code is the node\'s', root => 1, read => 1 },
         { name => 'run', args => '<node> apply|upgrade [--no-wait]', summary => 'start hearth apply or the hearthd upgrade on the node as a job and follow it to the end', root => 1 },
         { name => 'job', args => '<node> <id>', summary => 'a job\'s state and log', root => 1, read => 1 },
@@ -272,13 +272,15 @@ sub _apply_firewall ($self) {
 
 # ---- over the listener (nodes|ask|run|job|forget) -------------------------------------------------------
 
+# every node in fleet.nodes, and every other node pinned here (the edge's features.edge.nodes, a node trusted by hand)
 sub cmd_nodes ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth fleet nodes [--json]\n" if @args;
-    my @nodes = $self->nodes;
-    die "fleet: no nodes listed (fleet.nodes in the config)\n" unless @nodes;
     $self->{cli}->need_root('fleet nodes');
     my $c = $self->client;
+    my %seen;
+    my @nodes = grep { !$seen{ Hearth::Fleet::Client::host_of($_) }++ } ($self->nodes, sort keys %{ $c->pins->{nodes} });
+    die "fleet: no nodes listed (fleet.nodes in the config) and none asked from here yet\n" unless @nodes;
     my (@rows, $bad);
     for my $n (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($n);

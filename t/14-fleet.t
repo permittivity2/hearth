@@ -41,6 +41,7 @@ my $NO_LISTENER = 'no listener on 10.0.0.7:8470 (sudo hearth enable fleet there,
         return { node => $node, job => '20260101-120000-abcdef', what => $what, %$j };
     }
     sub healthz ($self, $node) { push @{ $self->{calls} }, [ 'healthz', $node ]; my $h = $self->{health}{ host($node) } // { error => 'no listener on ' . host($node) . ':8470 (x)' }; return { node => $node, %$h } }
+    sub pins ($self) { return { nodes => $self->{pins} } }
     sub pin ($self, $host) { return $self->{pins}{$host} }
     sub trust ($self, $host, $name) { push @{ $self->{calls} }, [ 'trust', $host, $name ]; return $self->{pins}{$host} = { name => $name, by_hand => 1, first_seen => 1 } }
     sub forget ($self, $host) { push @{ $self->{calls} }, [ 'forget', $host ]; return delete $self->{pins}{$host} ? 1 : 0 }
@@ -239,6 +240,20 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     like $out, qr/^nothing was pinned for 203\.0\.113\.9$/, 'twice: nothing';
     ($rc, $out, $err) = run('--dry-run', 'fleet', 'trust', '203.0.113.9', 'node9.other.test');
     like $out, qr/^would trust 203\.0\.113\.9 as node9\.other\.test \(by hand\)$/, 'dry run'; ok !exists $fake->{pins}{'203.0.113.9'}, '... writes nothing';
+    # a node outside fleet.nodes that was asked from here (the edge's features.edge.nodes) is listed too
+    $fake->{pins}{'198.51.100.7'} = { name => 'node7.third.test', by_hand => 1, first_seen => 1 };
+    $fake->{health}{'198.51.100.7'} = { ok => 1, hearthd => '0.25.0', name => 'node7.third.test' };
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    like $out, qr/^198\.51\.100\.7\s+answering\s+node7\.third\.test \(by hand\)\s+0\.25\.0\s+never$/m, 'a pinned node outside fleet.nodes is listed (with its hand pin)' or diag $out;
+    is scalar(() = $out =~ /^(?:10\.0\.0\.5|203\.0\.113\.9|198\.51\.100\.7)\s/mg), 3, 'fleet.nodes first, then the others, each once';
+    delete $fake->{pins}{'198.51.100.7'};
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+    $fake->{pins} = {};
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 1, 'no nodes and nothing pinned'; like $err, qr/no nodes listed .* and none asked from here yet/, 'says so';
+    $fake->{pins}{'10.0.0.5'} = { name => 'node5.home.test', first_seen => 1 };
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 0, 'nothing in fleet.nodes, one pinned: listed' or diag $err; like $out, qr/^10\.0\.0\.5\s+answering/m, 'the pinned node';
 }
 
 # ---- the ssh days: the old key files go at hearth apply; fleet.user/fleet.ssh are a warning

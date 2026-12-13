@@ -158,7 +158,8 @@ each last asked. B<deny> removes one.
 
 =item B<fleet nodes>
 
-Every node in C<fleet.nodes> over its fleet listener: answering or not, the
+Every node in C<fleet.nodes>, and every other node asked from here (an edge's
+C<features.edge.nodes>), over its fleet listener: answering or not, the
 certificate name pinned for it (and whether by hand), its hearthd version, the
 last contact.
 
