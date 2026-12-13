@@ -49,3 +49,10 @@ hearth monitor status [--json]  the last check, the open problems and since when
 hearth monitor test             send a test mail to mail_to
 ```
 `hearth status` shows the same in one line (`2 problems since 2026-12-07 03:10 (checked 3 min ago)`).
+
+## Metrics it exposes
+After every check the monitor also writes **`hearth.prom`** into node_exporter's textfile directory
+(`/var/lib/prometheus/node-exporter/`, when it exists -- the metrics feature's node exporter brings it), whole and
+renamed into place: `hearth_doctor_problems`, `hearth_doctor_last_run_seconds`, `hearth_backup_age_seconds` (since
+the last good backup), `hearth_cert_days_left{name="node"}`, `hearth_version_info{version}`,
+`hearth_feature_enabled{feature}`. The metrics server's rules read these (`docs/metrics-exposed.md`).

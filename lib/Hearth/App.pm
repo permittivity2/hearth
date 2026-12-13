@@ -6,6 +6,7 @@ use Hearth::Theme;
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Util qw(bool size_text);
+use Hearth::App::Metrics ();
 
 # The shared half of Hearth's web apps (notes, drive, search): the hearth
 # config, the session (the login's cookie, looked up in identity.sessions),
@@ -58,6 +59,9 @@ sub hearth_startup ($self, $class) {
     $self->secrets([ random_string(32) ]);
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, $class;
+    # /metrics (Hearth::App::Metrics), first so no guard of the app's own is in its way; the app's name
+    # is the class's middle word (Hearth::Notes::App -> notes)
+    Hearth::App::Metrics::install($self, app => lc(($class =~ /^Hearth::([A-Za-z]+)/)[0] // 'hearth'));
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
         my $id = $c->cookie($self->cookie_name);

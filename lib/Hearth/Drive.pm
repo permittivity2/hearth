@@ -151,7 +151,7 @@ sub http_sites ($self) {
         proxy_set_header X-Remote-User "";
     }
 EOT
-    return ({ name => 'drive', host => 'drive', proxy => $self->listen, auth => 1, extra => $extra });
+    return ({ name => 'drive', host => 'drive', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra });
 }
 
 # Before the daemon starts: the user (in www-data), the root (setgid, group www-data),

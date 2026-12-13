@@ -10,3 +10,6 @@ footprint:
   disk_mb: 80
 certified:
   rspamd: ['3']
+# rspamd's controller answers /metrics (docs/metrics-exposed.md)
+metrics:
+  - { job: rspamd, port: 11334 }

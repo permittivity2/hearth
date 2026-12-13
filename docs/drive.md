@@ -294,3 +294,8 @@ Previews; a password on a link; an upload link (write access for a visitor); wri
 shared with you. The old `homelab-drive`
 metadata is `copy-at-cutover`; its files live on NFS. The search across the files is the `search`
 feature's (`docs/search.md`).
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `drive.<base_domain>` to `fleet.metrics` alone, no login.

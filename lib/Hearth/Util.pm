@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node);
 
 # A copy of a data structure (the effective config, a tool's arguments) with every value under a
 # secret-looking key replaced by '***': password, passwd, secret, token, passphrase, and key in its
@@ -43,6 +43,14 @@ sub random_token ($n, $kind = 'url') {
     # the url alphabet's first character is always a letter or digit
     substr($out, 0, 1) = random_token(1, 'alnum') if $kind eq 'url' && $n && $out =~ /^[-_]/;
     return $out;
+}
+
+# fleet.metrics: the fleet address of the node that scrapes the fleet (the metrics feature's server), or
+# undef when none is named. The one address every exporter is opened to; the firewall and nginx read it here.
+sub metrics_node ($cfg) {
+    my $f = ref $cfg eq 'HASH' ? $cfg->{fleet} : undef;
+    my $m = ref $f eq 'HASH' ? $f->{metrics} : undef;
+    return defined $m && !ref $m && $m =~ /\S/ ? ($m =~ s/^\s+|\s+$//gr) : undef;
 }
 
 # equal strings, in time that does not depend on where they differ (secrets, token hashes)

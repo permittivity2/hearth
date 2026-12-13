@@ -55,3 +55,9 @@ hearth firewall rules             the ruleset hearth derives (what /etc/nftables
 hearth firewall test              nft -c on it (root)
 hearth firewall live              nft list table inet hearth (root)
 ```
+
+## The exporters
+With metrics wanted and `fleet.metrics` set, every enabled feature's `metrics:` ports from the manifests (the
+postfix, dovecot, postgres, nginx, pdns and rspamd exporters) and the node exporter's 9100 are opened **to the
+metrics node alone**, as restricted rules; nothing opens until the node is named (`docs/metrics-exposed.md`).
+`hearth firewall status` lists them with the feature and job.

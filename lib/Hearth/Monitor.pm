@@ -5,6 +5,8 @@ use File::Path qw(make_path);
 use POSIX qw(strftime);
 use YAML::XS ();
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool);
+use Hearth;
+use Hearth::Exporters ();
 
 use constant FIRST_RUN => '5min';      # OnActiveSec in systemd/hearth-monitor.timer: the first check after the timer starts
 
@@ -200,7 +202,49 @@ sub run_check ($self) {
         $new{last_alert} = $stamp; $new{last_alert_subject} = $subject; $new{last_alert_sent} = $mailed ? JSON::PP::true : JSON::PP::false;
     }
     $self->save_state(%new);
-    return { problems => $problems, nodes => $nodes, changed => $changed, mailed => $mailed, first => !$st->{last_run} };
+    my $r = { problems => $problems, nodes => $nodes, changed => $changed, mailed => $mailed, first => !$st->{last_run} };
+    $self->write_metrics($r);
+    return $r;
+}
+
+# ---- hearth.prom: this node's state as numbers, for node_exporter's textfile collector --------------
+#
+# Written after every check into the textfile directory when it exists (the metrics feature's node exporter
+# brings it), whole and renamed into place, so a scrape never reads half. The names the metrics server's
+# rules use (docs/metrics-exposed.md): the doctor's problem count and when it last ran, the age of the last
+# good backup, the certificate's days left, the hearthd version, every enabled feature. No label carries a
+# host or domain name: the scrape adds the node.
+
+sub metrics_file ($self) { return Hearth::Exporters::textfile_dir() . '/hearth.prom' }
+
+sub metrics_text ($self, $r) {
+    my $me = $self->hostname;
+    my $now = $self->now;
+    my $mine = grep { /^\Q$me\E: / } @{ $r->{problems} // [] };     # fleet mode lists every node's: this node's are the ones with its name
+    my @l = ('# HELP hearth_doctor_problems Problems hearth doctor found on this node at the monitor\'s last run.', '# TYPE hearth_doctor_problems gauge', "hearth_doctor_problems $mine",
+             '# HELP hearth_doctor_last_run_seconds When the monitor last ran the doctor (unix time).', '# TYPE hearth_doctor_last_run_seconds gauge', "hearth_doctor_last_run_seconds $now");
+    if ($self->config->is_enabled('backup')) {
+        my $st = eval { $self->cli->module('backup')->state } // {};
+        my $good = $st->{good_epoch} // (($st->{status} // '') eq 'ok' ? $st->{epoch} : undef);
+        push @l, '# HELP hearth_backup_age_seconds Seconds since the last good backup.', '# TYPE hearth_backup_age_seconds gauge', 'hearth_backup_age_seconds ' . ($now - $good) if defined $good;
+    }
+    if ($self->config->is_enabled('certificates')) {
+        my $cert = eval { $self->cli->module('certificates') };
+        my $left = $cert ? eval { $cert->days_left($cert->cert_info($cert->cert_file)) } : undef;
+        push @l, '# HELP hearth_cert_days_left Days until the node certificate expires.', '# TYPE hearth_cert_days_left gauge', sprintf('hearth_cert_days_left{name="node"} %.2f', $left) if defined $left;
+    }
+    push @l, '# HELP hearth_version_info The hearthd this node runs.', '# TYPE hearth_version_info gauge', "hearth_version_info{version=\"$Hearth::VERSION\"} 1";
+    push @l, '# HELP hearth_feature_enabled The features enabled on this node.', '# TYPE hearth_feature_enabled gauge';
+    push @l, map { "hearth_feature_enabled{feature=\"$_\"} 1" } grep { /^[a-z][a-z0-9-]*$/ } $self->config->enabled_features;
+    return join("\n", @l) . "\n";
+}
+
+# into the textfile directory when it is there; nothing (and no complaint) when it is not
+sub write_metrics ($self, $r) {
+    my $f = $self->metrics_file;
+    return 0 unless -d Hearth::Exporters::textfile_dir();
+    spew_atomic($f, $self->metrics_text($r), 0644);
+    return 1;
 }
 
 # one mail through the suite's mailer; 1 when the mail server took it, 0 when not (the journal still has the alert)

@@ -5,6 +5,7 @@ use File::Path qw(make_path);
 use Hearth::Util qw(run_cmd table read_secret write_secret errmsg bool slurp spew_atomic);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
+use Hearth::Exporters ();
 
 # Feature module `db`: PostgreSQL for the suite. The manifest gates the
 # distribution's postgresql.service (manager systemd, the default) or Patroni's
@@ -90,7 +91,43 @@ sub check ($self) {
             if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
         }
     }
-    return { problems => \@problems, notes => \@notes };
+    push @notes, 'metrics: on a Patroni node create the exporter role by hand (CREATE ROLE prometheus LOGIN; GRANT pg_monitor TO prometheus)' if Hearth::Exporters::on($self) && $self->manager ne 'systemd';
+    return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
+}
+
+# ---- the postgres exporter (docs/metrics-exposed.md) ------------------------------------------------
+#
+# prometheus-postgres-exporter runs as the OS user prometheus and connects over the cluster's unix
+# socket, where pg_hba's `local all all peer` lets an OS user in as the role of the same name: a role
+# named prometheus with pg_monitor (read-only statistics) and no password anywhere. The DSN goes in an
+# environment file of hearth's that the unit reads after the distribution's (a later file wins).
+
+sub exporter_unit { return 'prometheus-postgres-exporter.service' }
+sub exporter_env_file { return ($ENV{HEARTH_ETC} // '/etc/hearth') . '/metrics/postgres-exporter.env' }
+sub exporter_role { return 'prometheus' }
+sub exporter_env_text ($self) {
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    return "# Managed by hearth (db feature, metrics) -- do not edit. The postgres exporter's connection: the OS user prometheus\n"
+         . "# over the cluster's socket (peer authentication), the suite's database. No password: pg_hba trusts the socket's user.\n"
+         . "DATA_SOURCE_NAME=postgresql://" . exporter_role() . "\@/$s->{name}?host=/var/run/postgresql&sslmode=disable\n";
+}
+# the role on the local cluster and the unit's environment; nothing on a remote or Patroni-managed cluster
+sub exporter_setup ($self) {
+    my @changed;
+    my $on = Hearth::Exporters::on($self);
+    if ($on && $self->manager eq 'systemd' && defined $self->local_port && !$self->role_exists(exporter_role())) {
+        $self->superuser_sql('CREATE ROLE ' . exporter_role() . " LOGIN;\nGRANT pg_monitor TO " . exporter_role() . ";\n") unless $self->dry_run;
+        push @changed, 'created database role ' . exporter_role() . ' (pg_monitor, for the postgres exporter)';
+    }
+    my $f = exporter_env_file();
+    my $want = $on ? $self->exporter_env_text : '';
+    my $have = -f $f ? slurp($f) : '';
+    if ($have ne $want) {
+        unless ($self->dry_run) { if ($want eq '') { unlink $f } else { make_path((split m{/(?=[^/]+$)}, $f)[0]); spew_atomic($f, $want, 0644) } }
+        push @changed, ($want eq '' ? 'removed' : $have eq '' ? 'wrote' : 'updated') . " $f (the postgres exporter's connection)";
+    }
+    push @changed, Hearth::Exporters::dropin($self, exporter_unit(), "[Service]\nEnvironmentFile=-$f\n");
+    return @changed;
 }
 
 # ---- other nodes: who may reach this cluster ----------------------------------------------
@@ -151,8 +188,10 @@ sub apply_cluster_access ($self, $online) {
 # ---- forget: hearth's lines leave the cluster's config; the cluster itself is the data ----------
 
 sub forget ($self) {
-    return () if $self->manager ne 'systemd';
     my @changed;
+    if (-f exporter_env_file()) { unlink exporter_env_file() unless $self->dry_run; push @changed, 'removed ' . exporter_env_file() }
+    push @changed, Hearth::Exporters::remove_dropin($self, exporter_unit());
+    return @changed if $self->manager ne 'systemd';
     my $clusters = eval { $self->clusters } // [];               # pg_lsclusters may already be gone
     for my $c (@$clusters) {
         my $dir  = $self->pg_conf_dir($c);
@@ -202,7 +241,7 @@ sub forget_data ($self) {
 # ---- reconcile: provision once the cluster runs ------------------------------------
 
 sub reconcile ($self) {
-    return () if $self->manager ne 'systemd';
+    return $self->exporter_setup if $self->manager ne 'systemd';
     my @changed;
     my $c = $self->clusters;
     my ($online) = grep { $_->{status} =~ /online/ } @$c;
@@ -259,6 +298,7 @@ sub reconcile ($self) {
         my $applied = $schema->apply_all;
         push @changed, map { "migrated $_ to " . sprintf('%03d', $applied->{$_}[-1]{version}) } sort keys %$applied;
     }
+    push @changed, $self->exporter_setup;
     return @changed;
 }
 

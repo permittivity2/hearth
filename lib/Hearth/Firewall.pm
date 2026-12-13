@@ -115,7 +115,27 @@ sub feature_ports ($self) {
     }
     return @p;
 }
-sub all_ports ($self) { return ($self->feature_ports, $self->open_entries) }
+sub all_ports ($self) { return ($self->feature_ports, $self->metrics_ports, $self->open_entries) }
+
+# The exporters (docs/metrics-exposed.md): every enabled feature's manifest `metrics` ports, and the node
+# exporter's 9100, open to the metrics node alone -- one source, the manifests, no list here. Nothing at
+# all until fleet.metrics names that node: a port nobody may reach is not opened.
+use constant NODE_EXPORTER_PORT => 9100;
+sub metrics_ports ($self) {
+    my $cli = $self->cli or return ();
+    return () unless $cli->config->metrics_on;
+    my $node = $cli->config->metrics_node // return ();
+    my $from = [ $node =~ m{/} ? $node : "$node/32" ];
+    my (@p, %seen);
+    for my $n (grep { $_ ne $self->name && $cli->config->is_enabled($_) } $cli->features->names) {
+        for my $j (grep { !$_->{via} } eval { $cli->features->metrics_jobs($n) }) {
+            next if $seen{ $j->{port} }++;
+            push @p, { port => "$j->{port}", proto => 'tcp', from => $from, feature => "$n ($j->{job} metrics)" };
+        }
+    }
+    push @p, { port => '' . NODE_EXPORTER_PORT, proto => 'tcp', from => $from, feature => 'node exporter (metrics)' } unless $seen{ NODE_EXPORTER_PORT() };
+    return @p;
+}
 
 sub _port_num ($p) { return ($p =~ /^(\d+)/)[0] // 0 }
 sub _nft_set ($list) { return '{ ' . join(', ', @$list) . ' }' }

@@ -177,3 +177,8 @@ fleet: `docs/webmail.md`, "The suite's address book".
 **Frequent** and **Other contacts** (addresses seen in
 mail but never saved) need the mail feature's data (Dovecot's or Postfix's view of who was written to) and a
 decision about keeping it; left out. Sharing an address book with another account (Radicale's rights file).
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `contacts.<base_domain>` to `fleet.metrics` alone, no login.

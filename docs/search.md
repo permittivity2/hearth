@@ -45,3 +45,8 @@ hearth search probe <email> <words>      ask every source as that account: how m
 Mail (see above), the content of files, a search across the fleet when apps run on other nodes
 (today the drive's and the calendar's files are local to a node; the notes are in the shared database
 and found from any node).
+
+## Metrics it exposes
+The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
+class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
+on `search.<base_domain>` to `fleet.metrics` alone, no login.

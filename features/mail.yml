@@ -11,3 +11,8 @@ footprint:
 certified:
   postfix: ['3.8', '3.9', '3.10']
   dovecot-core: ['2.3', '2.4']
+# what the metrics node scrapes (docs/metrics-exposed.md): the postfix exporter (installed and gated
+# with the feature while metrics are wanted) and Dovecot's own stats listener
+metrics:
+  - { job: postfix, port: 9154, packages: [prometheus-postfix-exporter], units: [prometheus-postfix-exporter.service] }
+  - { job: dovecot, port: 9166 }

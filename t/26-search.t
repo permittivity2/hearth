@@ -170,7 +170,7 @@ my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg },
 sub mod (%o) { my $m = Hearth::Search->new(cli => $cli, name => 'search', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $httpd, sources => $o{sources}, connect => sub { ProbeDbh->new }); $m->{wait_tries} = 1; $m->{identity} = $ids; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod(sources => $fake);
-is_deeply [ $m->http_sites ], [ { name => 'search', host => 'search', proxy => 'http://127.0.0.1:8084', auth => 1 } ], 'the site, behind the login';
+is_deeply [ $m->http_sites ], [ { name => 'search', host => 'search', proxy => 'http://127.0.0.1:8084', metrics => 'http://127.0.0.1:8084', auth => 1 } ], 'the site, behind the login (and where /metrics goes)';
 is_deeply [ $m->service_groups ], ['www-data'], 'reads the drive folders'; is $m->service_user, 'hearth-search'; is $m->unit, 'hearth-search.service';
 is_deeply [ $m->sources_here ], [qw(notes files calendar contacts)], 'what is here to ask (the notes table, drive, calendar)';
 is_deeply $m->check->{notes}, [], 'something to search: no note';

@@ -4,6 +4,7 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use POSIX qw(strftime);
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool read_secret write_secret table);
+use Hearth::Exporters ();
 
 # Feature module `badips`: bad-ips -- the distributed ban list (attacks detected
 # in the logs, the addresses dropped with nftables and shared between nodes
@@ -148,9 +149,25 @@ sub role_text ($self, $role = undef) {
                 report => 'detects and reports to the shared list; never drops',
                 off    => 'installed and configured, switched off');
     my @if = $self->interfaces;
+    # metrics_dir: where bad-ips drops badips.prom for node_exporter's textfile collector every
+    # metrics_interval seconds (docs/metrics-exposed.md); empty, it writes none
+    my $metrics = Hearth::Exporters::on($self) ? 'metrics_dir = ' . Hearth::Exporters::textfile_dir() . "\nmetrics_interval = " . $self->metrics_interval . "\n" : "metrics_dir =\n";
     return HDR . "# $why{$role}.\n[global]\n" . $line{$role}
          . (($role eq 'block' || $role eq 'watch') ? 'block_interfaces = ' . join(', ', @if) . "\n" : '')
-         . "metrics_dir =\n";
+         . $metrics;
+}
+sub metrics_interval ($self) { return $self->fcfg->{metrics_interval} // 30 }
+
+# bad-ips (user badips) must be able to write badips.prom there: the directory is root:badips 0775 -- made
+# when the node exporter's package has not brought it yet (dpkg leaves an existing directory's mode alone)
+sub ensure_textfile_dir ($self) {
+    return () unless Hearth::Exporters::on($self);
+    my $gid = (getgrnam('badips'))[2] // return ();            # before the package: nothing to grant yet
+    my $dir = Hearth::Exporters::textfile_dir();
+    my @st = stat $dir;
+    return () if @st && $st[5] == $gid && ($st[2] & 0775) == 0775;
+    unless ($self->dry_run) { make_path($dir) unless -d $dir; chown 0, $gid, $dir if $> == 0; chmod 0775, $dir }
+    return ("$dir writable by group badips (bad-ips writes badips.prom there)");
 }
 sub never_text ($self) {
     return HDR . "# Addresses that are never banned: the private and loopback ranges, the firewall\n# feature's networks, the fleet, the database host, features.badips.never_block.\n[global]\n"
@@ -268,6 +285,7 @@ sub prepare ($self) {
         }
     }
     push @changed, $self->_put($self->role_file, $self->role_text);
+    push @changed, $self->ensure_textfile_dir;
     push @changed, $self->_put($self->never_file, $self->never_text);
     push @changed, $self->_put($self->db_file, $self->uses_list ? $self->db_text($pw) : '');
     push @changed, $self->_put($self->rules_file, $self->rules_text);
@@ -357,6 +375,7 @@ sub check ($self) {
     push @problems, "role '" . $self->role . "' is not one of block, watch, report, off" unless ROLES->{ $self->role };
     push @problems, "interfaces: '$_' is not an interface name" for grep { !/^[A-Za-z0-9_.-]{1,15}$/ } $self->interfaces;
     push @problems, "never_block: '$_' is not a network" for grep { !_valid_net($_) } _list($self->fcfg->{never_block}), _list($self->fcfg->{never_block_v6});
+    push @problems, "metrics_interval must be 5-3600 seconds (got '" . $self->metrics_interval . "')" unless $self->metrics_interval =~ /^\d+$/ && $self->metrics_interval >= 5 && $self->metrics_interval <= 3600;
     return { problems => \@problems, notes => \@notes } if @problems || !$self->is_root;
     push @problems, $self->conf_main . ' exists: standalone mode would shadow the role (remove it)' if -f $self->conf_main;
     my ($rc, $out, $err) = $self->test_config;

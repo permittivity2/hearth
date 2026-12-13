@@ -147,6 +147,7 @@ sub _feature ($self, $name, $cfg, $r) {
         my $errs = @{ $r->{errors} };
         $self->_ensure_on($name, $m, \@pkgs, $units, $mask, $manager, $r);
         $self->{state}->manage($name);
+        $self->_exporters_off($name, $cfg, $r) unless $self->{features}->metrics_on;
         $self->_reconcile_module($name, $m, $r) if $self->{reconcile} && @{ $r->{errors} } == $errs;
     }
     elsif ($configured || $managed) {
@@ -163,6 +164,16 @@ sub _feature ($self, $name, $cfg, $r) {
                 if $self->{systemd}->is_active($u);
         }
     }
+}
+
+# The feature's exporters (its manifest's metrics units) when metrics are no longer wanted here: a unit
+# hearth tied to hearth.target is hearth's and is asserted off like a disabled feature's; one hearth
+# never touched (the admin's own exporter, metrics never configured) is left alone, as the rule is.
+sub _exporters_off ($self, $name, $cfg, $r) {
+    my @u = grep { $self->{systemd}->has_want($_) || defined $cfg->{features}{metrics} } $self->{features}->metrics_units($name);
+    return unless @u;
+    my $claimed = $self->_claimed_units($cfg);
+    $self->_ensure_off($name, [ grep { !$claimed->{$_} } @u ], [], $r);
 }
 
 # units an enabled feature runs: two features may share one (web and edge both run nginx), and

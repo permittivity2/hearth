@@ -10,6 +10,7 @@ use Hearth;
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Daemon ();
+use Hearth::Exporters ();
 
 # Feature module `mail`: Postfix + Dovecot for base_domain, generated from the
 # config and the identity schema -- every active account is a mailbox, its
@@ -204,7 +205,7 @@ sub check ($self) {
     if ($self->_active('postfix.service')) { my $b = $self->banner(25); push @problems, 'postfix is running but smtp (25) does not answer' unless defined $b && $b =~ /^220/ }
     if ($self->_active('dovecot.service')) { my $b = $self->banner(143); push @problems, 'dovecot is running but imap (143) does not answer' unless defined $b && $b =~ /^\* OK/ }
     if ($self->block_link_on && $self->_active(blocklink_unit())) { push @problems, 'the block-link milter is running but does not answer on 127.0.0.1:' . blocklink_port() . ' (hearth logs mail)' unless $self->port_open(blocklink_port()) }
-    return { problems => \@problems, notes => \@notes };
+    return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 
 # what the dns feature publishes for us: MX + A for the mail host, SPF for every domain
@@ -544,7 +545,23 @@ sub helper_modules ($self, $hook) {
     return @m;
 }
 sub dovecot_extras ($self, $is24) {
-    return join '', map { "# -- from the " . $_->name . " feature\n" . $_->dovecot_conf_extra($is24) } $self->helper_modules('dovecot_conf_extra');
+    return $self->dovecot_metrics($is24) . join '', map { "# -- from the " . $_->name . " feature\n" . $_->dovecot_conf_extra($is24) } $self->helper_modules('dovecot_conf_extra');
+}
+
+# Dovecot's own numbers for the metrics node (docs/metrics-exposed.md): the stats process answers
+# /metrics (OpenMetrics) on this port, and counts what is named here -- sign-ins that worked and failed,
+# IMAP commands by name, deliveries. Nothing is counted without a metric block. 2.3 lists group_by on one
+# line, 2.4 as a block. Only while metrics are wanted here; the firewall opens the port to the metrics node.
+sub dovecot_metrics_port { return 9166 }
+sub dovecot_metrics ($self, $is24) {
+    return '' unless Hearth::Exporters::on($self);
+    my $port = dovecot_metrics_port();
+    my $by_cmd = $is24 ? "  group_by cmd_name {\n    method discrete {\n    }\n  }\n" : "  group_by = cmd_name\n";
+    return "# -- metrics (fleet.metrics scrapes :$port/metrics)\nservice stats {\n  inet_listener http {\n    port = $port\n  }\n}\n"
+         . "metric auth_success {\n  filter = (event=auth_request_finished AND success=yes)\n}\n"
+         . "metric auth_failure {\n  filter = (event=auth_request_finished AND NOT success=yes)\n}\n"
+         . "metric imap_command {\n  filter = event=imap_command_finished\n$by_cmd}\n"
+         . "metric mail_delivery {\n  filter = event=mail_delivery_finished\n}\n";
 }
 
 # another feature changed what mail must render (a milter, Dovecot config): re-render and reload what changed

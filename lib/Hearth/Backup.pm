@@ -280,7 +280,7 @@ sub run_backup ($self) {
     $self->borg_ok('prune', '--keep-daily', $k->{daily}, '--keep-weekly', $k->{weekly}, '--keep-monthly', $k->{monthly}, $self->repository);
     $self->borg_ok('compact', $self->repository);
     push @report, "pruned to $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly";
-    $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, archive => $archive, status => 'ok', error => undef, paths => \@paths);
+    $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, good_epoch => $now, archive => $archive, status => 'ok', error => undef, paths => \@paths);
     return @report;
 }
 

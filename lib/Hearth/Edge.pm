@@ -5,6 +5,7 @@ use File::Path qw(make_path);
 use IO::Socket::IP;
 use JSON::PP;
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_hostname valid_ipv4);
+use Hearth::Exporters ();
 
 # Feature module `edge`: the fleet's front door. An edge is the machine with the
 # public address; the features live on other nodes. It passes traffic on without
@@ -114,7 +115,7 @@ sub check ($self) {
     push @notes, "$_" for @{ $routes->{notes} };
     # no TCP probes here: check runs at every status/doctor/apply, and a node that is down would cost
     # seconds per port; `hearth edge status` probes, the node's own doctor reports it
-    return { problems => \@problems, notes => \@notes };
+    return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 sub _addr_ok ($a) { return defined $a && !ref $a && valid_ipv4($a) }
 
@@ -327,6 +328,7 @@ sub write_files ($self) {
         unlink $enabled unless $self->dry_run;
         push @changed, "disabled nginx's stock default site (the edge answers on :80 now)";
     }
+    push @changed, Hearth::Exporters::stub_status($self);        # nginx's counters for the nginx exporter, while metrics are wanted
     if (@changed && !$self->dry_run) {
         my ($ok, $msg) = $self->nginx_test;
         unless ($ok) {
@@ -342,7 +344,7 @@ sub prepare ($self) {
     push @changed, map { "asked $_: new answers" } $self->ask_nodes if $self->discover && $self->nodes;
     my @w = $self->write_files;
     $self->{files_changed} = 1 if @w;
-    return (@changed, @w);
+    return (@changed, @w, Hearth::Exporters::nginx_exporter_dropin($self));
 }
 
 sub reconcile ($self) {
@@ -371,6 +373,7 @@ sub _remove_files ($self) {
         symlink $avail, $enabled unless $self->dry_run;
         push @changed, "re-enabled nginx's stock default site";
     }
+    push @changed, Hearth::Exporters::remove_nginx_bits($self);
     if (@changed && !$self->dry_run) {
         my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
         if ($arc == 0) { my ($ok, $msg) = $self->nginx_test; $self->runner->('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service') if $ok }

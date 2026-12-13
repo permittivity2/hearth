@@ -18,3 +18,6 @@ managers:
     mask: [postgresql.service]
     note: Patroni owns postgres on this node; the stock unit stays masked; hearth does not provision roles here
 default_manager: systemd
+# the postgres exporter (docs/metrics-exposed.md), installed and gated with the feature while metrics are wanted
+metrics:
+  - { job: postgres, port: 9187, packages: [prometheus-postgres-exporter], units: [prometheus-postgres-exporter.service] }

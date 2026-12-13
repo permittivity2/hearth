@@ -96,3 +96,8 @@ does not answer keeps its last answer.
 probe (a node that is down would cost seconds at every run; that node's own doctor reports the failure).
 `hearth disable edge` removes the two files and reloads nginx;
 `hearth forget edge` also drops the kept answers.
+
+## Metrics it exposes
+The **`nginx`** job on `:9113` (`docs/metrics-exposed.md`), while metrics are wanted here: `prometheus-nginx-exporter`
+over a `stub_status` on `127.0.0.1:8099`, the same two files the web feature writes. The stream half (443, mail
+and DNS passed through) has no `stub_status`; what nginx counts here is the :80 half's connections and requests.

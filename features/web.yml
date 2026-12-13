@@ -9,3 +9,6 @@ footprint:
   disk_mb: 60
 certified:
   nginx: ['1.24', '1.26', '1.28']
+# the nginx exporter (docs/metrics-exposed.md), installed and gated with the feature while metrics are wanted
+metrics:
+  - { job: nginx, port: 9113, packages: [prometheus-nginx-exporter], units: [prometheus-nginx-exporter.service] }

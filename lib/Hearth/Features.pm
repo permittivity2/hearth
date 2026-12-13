@@ -22,12 +22,30 @@ use constant DEFAULT_DIR => '/usr/share/hearth/features';
 #   module: Hearth::Registrar       # optional: Perl class behind `hearth <name> <verb>`
 #   command: account                # optional: the word on the command line, if not the name
 #   requires: [identity, web]       # optional: features that must be enabled too
+#   metrics:                        # optional: what the feature exposes to the fleet's metrics node
+#     - job: postfix                #   (docs/metrics-exposed.md). job: the Prometheus job name;
+#       port: 9154                  #   port: an exporter on the node's addresses (path /metrics unless said)
+#       packages: [prometheus-postfix-exporter]       # the exporter's package(s) and unit(s): installed and
+#       units: [prometheus-postfix-exporter.service]  # gated with the feature only while metrics are wanted
+#     - job: hearth                 #   a Hearth daemon reached through nginx: via: web, host: the site's host
+#       via: web                    #   (a bare word is a name under base_domain); the web feature renders
+#       host: notes                 #   `location = /metrics` on that site for the metrics node alone
 
+# `metrics` says whether the exporters are wanted here (a code ref asked each time, so a config change
+# within one run is seen; the CLI passes Hearth::Config::metrics_on). Off, the manifests' metrics packages
+# and units are not the feature's.
 sub new ($class, %opt) {
-    return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {} }, $class;
+    return bless { dir => $opt{dir} // $ENV{HEARTH_FEATURES_DIR} // DEFAULT_DIR, cache => {}, metrics => $opt{metrics} }, $class;
 }
 
 sub dir ($self) { $self->{dir} }
+sub metrics_on ($self) { my $m = $self->{metrics}; return (ref $m eq 'CODE' ? $m->() : $m) ? 1 : 0 }
+
+# the manifest's metrics entries (every one validated: job, and port or via web + host)
+sub metrics_jobs ($self, $name) { return @{ $self->get($name)->{metrics} } }
+# the exporter packages and units the metrics entries bring (whatever the switch says)
+sub metrics_packages ($self, $name) { my %s; return grep { !$s{$_}++ } map { @{ $_->{packages} // [] } } $self->metrics_jobs($name) }
+sub metrics_units    ($self, $name) { my %s; return grep { !$s{$_}++ } map { @{ $_->{units} // [] } } $self->metrics_jobs($name) }
 
 # Several names at once (hearth enable a b c): a feature after the ones it requires among
 # them, otherwise in the order given. Reverse it to take them down.
@@ -79,6 +97,7 @@ sub units_for ($self, $name, $fcfg = {}, $mod = undef) {
     my $m = $self->get($name);
     my @extra = ($mod && $mod->can('units')) ? $mod->units : ();
     _check_units(\@extra, $name) if @extra;
+    push @extra, $self->metrics_units($name) if $self->metrics_on;      # the exporters run (and stop) with the feature
     return ([ @{ $m->{units} }, @extra ], [], undef) unless $m->{managers};
     my $mgr = $fcfg->{manager} // $m->{default_manager};
     croak "feature $name: unknown manager '$mgr' (choose one of: " . join(', ', sort keys %{ $m->{managers} }) . ")\n"
@@ -96,6 +115,7 @@ sub packages_for ($self, $name, $fcfg = {}) {
         my (undef, undef, $mgr) = $self->units_for($name, $fcfg);
         push @p, @{ $m->{managers}{$mgr}{packages} // [] };
     }
+    push @p, $self->metrics_packages($name) if $self->metrics_on;       # the exporters come and go with the switch
     my %seen;
     return grep { !$seen{$_}++ } @p;
 }
@@ -150,6 +170,25 @@ sub _validate ($m, $name) {
     }
     croak "feature manifest for $name: certified must map package -> list of version prefixes\n"
         unless ref $m->{certified} eq 'HASH' && !grep { ref $_ ne 'ARRAY' } values %{ $m->{certified} };
+    $m->{metrics} //= [];
+    croak "feature manifest for $name: metrics must be a list of { job, port | via: web + host }\n" unless ref $m->{metrics} eq 'ARRAY';
+    for my $e (@{ $m->{metrics} }) {
+        croak "feature manifest for $name: every metrics entry is a mapping\n" unless ref $e eq 'HASH';
+        croak "feature manifest for $name: metrics job '" . ($e->{job} // '') . "' must be a lower-case word\n" unless ($e->{job} // '') =~ /^[a-z][a-z0-9_-]*$/;
+        if (defined $e->{via}) {
+            croak "feature manifest for $name: metrics job $e->{job}: via must be web\n" unless $e->{via} eq 'web';
+            croak "feature manifest for $name: metrics job $e->{job}: via web needs host (the site's host)\n" unless ($e->{host} // '') =~ /^[a-z0-9][a-z0-9.-]*$/;
+            croak "feature manifest for $name: metrics job $e->{job}: via web takes no port\n" if defined $e->{port};
+        }
+        else {
+            croak "feature manifest for $name: metrics job $e->{job}: bad port '" . ($e->{port} // '') . "'\n" unless ($e->{port} // '') =~ /^\d+$/ && $e->{port} > 0 && $e->{port} < 65536;
+        }
+        $e->{path} //= '/metrics';
+        croak "feature manifest for $name: metrics job $e->{job}: path must start with /\n" unless $e->{path} =~ m{^/\S*$};
+        for my $k (qw(packages units)) { croak "feature manifest for $name: metrics job $e->{job}: $k must be a list\n" if defined $e->{$k} && ref $e->{$k} ne 'ARRAY' }
+        for my $p (@{ $e->{packages} // [] }) { croak "feature manifest for $name: bad package name '$p'\n" unless $p =~ /^[a-z0-9][a-z0-9+.-]+$/ }
+        _check_units($e->{units} // [], $name);
+    }
     if (my $mg = $m->{managers}) {
         croak "feature manifest for $name: managers must be a mapping\n" unless ref $mg eq 'HASH' && %$mg;
         for my $k (sort keys %$mg) {
