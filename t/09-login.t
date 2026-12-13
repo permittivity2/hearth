@@ -107,6 +107,27 @@ $t->get_ok('/account')->element_exists_not('a.launcher__tile[href="//notes.home.
     local $t->app->hearth->{features}{notes} = { enabled => JSON::PP::true };
     $t->get_ok('/account')->status_is(200)->text_is('a.launcher__tile[href="//notes.home.test/"] .launcher__label' => 'Notes', 'the header\'s launcher lists notes once it is enabled');
 }
+# ann has the admin role: the Admin tile (an anchor, no handler) and the Admin entries of the account menu; the Metrics
+# tile only once the metrics feature runs somewhere (fleet.metrics); the Account entry goes to the account site
+$t->get_ok('/account')->status_is(200)->text_is('a.launcher__tile[href="//login.home.test/admin"] .launcher__label' => 'Admin', 'an admin gets the Admin tile')
+  ->element_exists_not('a.launcher__tile[href="//metrics.home.test/"]', 'no Metrics tile: no metrics anywhere')
+  ->text_is('.menu-group' => 'Admin')->text_is('#hearth-account-menu a.menu-item[href="//login.home.test/admin"]' => 'Admin page', 'and the menu entry under its heading')
+  ->element_exists('#hearth-account-menu a.menu-item[href="http://account.home.test/"]', 'Manage your account points at the account site')
+  ->content_unlike(qr/onclick=/, 'nothing carries a click handler');
+{
+    local $t->app->hearth->{fleet} = { metrics => '203.0.113.9' };
+    $t->get_ok('/account')->status_is(200)->text_is('a.launcher__tile[href="//metrics.home.test/"] .launcher__label' => 'Metrics', 'fleet.metrics set: the Metrics tile')->element_exists('#hearth-account-menu a.menu-item[href="//metrics.home.test/"]');
+}
+# a plain user sees nothing of it
+{
+    $store->create(email => 'plain@home.test', display_name => 'Plain', roles => ['user'], secret_hash => Hearth::Identity::Password::hash('open sesame'));
+    my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->ua->max_redirects(0);
+    $tp->post_ok('/login' => form => { email => 'plain@home.test', password => 'open sesame' })->status_is(302);
+    $tp->get_ok('/account')->status_is(200)->element_exists('.launcher-btn', 'the launcher')->element_exists('#hearth-account-menu a.menu-item[href="http://account.home.test/"]', 'the account entry')
+      ->element_exists_not('a.launcher__tile[href="//login.home.test/admin"]', 'no Admin tile')->element_exists_not('.launcher__group')->element_exists_not('.menu-group', 'no Admin entries in the menu')
+      ->element_exists_not('a[href="/admin"]', 'no admin link at all');
+    $tp->get_ok('/admin')->status_is(403, 'and the admin page says no');
+}
 # bearer token, no cookie
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
 $t2->get_ok('/whoami' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/email' => 'ann@home.test');
@@ -289,7 +310,7 @@ my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
 my $mod = Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $http);
 $mod->{wait_tries} = 2;   # tests must not wait 10 s for a daemon that is not there
-is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081' } ], 'brings the login site (and says where /metrics goes)';
+is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081' }, { name => 'account', host => 'account', proxy => 'http://127.0.0.1:8081', extra => "    location = / { return 302 /account; }\n" } ], 'brings the login site (and says where /metrics goes) and the account site, where / is the account page';
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
 SKIP: {

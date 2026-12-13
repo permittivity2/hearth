@@ -6,7 +6,8 @@ use parent 'Hearth::Daemon';
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
 # shares -- the service account, the health check, the restart of a daemon
 # from an older hearthd, the site at login.<base_domain> -- is Hearth::Daemon's;
-# this adds the checks on the login's own settings.
+# this adds the second site, account.<base_domain>, and the checks on the
+# login's own settings.
 #
 #   features:
 #     login:
@@ -19,6 +20,17 @@ use parent 'Hearth::Daemon';
 
 sub default_port ($self) { return 8081 }
 sub url_label    ($self) { return 'sign in at' }
+
+# Two sites on the one daemon: login.<base_domain> (sign in, /whoami, /auth, the admin page, /metrics for the
+# metrics node) and account.<base_domain>, where / is the account page -- the launcher's Account tile and the
+# account menu point there, and the name says what the page is. nginx answers / with the redirect itself (no
+# round trip to the daemon; absolute_redirect is off on every site, so the Location stays a path behind an
+# edge too); everything else, /account and its POSTs, /login for a stranger sent to sign in, /logout, is the
+# same daemon and the same cookie (Domain=<base_domain>). login.<base_domain>/account keeps working.
+sub http_sites ($self) {
+    my ($login) = $self->SUPER::http_sites;
+    return ($login, { name => 'account', host => 'account', proxy => $self->listen, extra => "    location = / { return 302 /account; }\n" });
+}
 sub verbs ($self) {
     return (
         { name => 'status', summary => 'is the daemon answering, which version, how many live sessions', code => 'cmd_status', root => 1, read => 1 },

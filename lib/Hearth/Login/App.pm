@@ -778,7 +778,10 @@ __DATA__
 <!doctype html>
 <html lang="en"><head><%= theme_head(title) %>
 <style>
-.narrow{max-width:28rem;margin-inline:auto}.wide{max-width:64rem;margin-inline:auto}
+.narrow{max-width:28rem;margin-inline:auto}
+/* the account and admin pages take the width a desktop has (the theme's container cap); the rows of
+   aliases and accounts use it, a form's fields and a paragraph keep a readable measure */
+.wide{max-width:var(--container-max-width);margin-inline:auto}.wide .form-row .form-input,.wide .form-row .form-select{max-width:40rem}.wide .lead,.wide .panel__body>p,.wide p.form-hint{max-width:72rem}
 h1{margin-bottom:var(--space-4)}h1 small,.panel__title small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
 .lead{color:var(--text-secondary);margin-bottom:var(--space-6);overflow-wrap:anywhere}
 .banner{margin-bottom:var(--space-4);overflow-wrap:anywhere}

@@ -155,7 +155,7 @@ is_deeply [ cell($ann, '2026-01-10') ], ['23:00Late show'], 'an event ending at 
 $ann->element_exists('a.ev[style="--c:#FF0000"][href^="/app/e/family/dentist.ics"]', 'the colour a client set, the link to the event')->element_exists('a.ev[style="--c:#2E8B57"][href^="/app/e/work/standup.ics"]', 'the palette for a calendar without one')
     ->element_exists('aside.cals input[name=show][value=family][checked]')->element_exists('aside.cals input[name=show][value=work][checked]')->element_exists('aside.cals .dot[style="--c:#FF0000"]')
     ->element_exists('a.ev.allday[href^="/app/e/family/bday.ics"]', 'whole-day events are solid')->element_exists('a.ev[title="Dentist - Main St, 3 (Family)"]', 'the location in the hover text, unescaped')
-    ->content_unlike(qr/Not an event|No start/, 'a to-do and an event without a start are left out')->element_exists('.menu a[href="http://login.home.test/account"]', 'the account menu')->content_like(qr/times in Europe\/Berlin/);
+    ->content_unlike(qr/Not an event|No start/, 'a to-do and an event without a start are left out')->element_exists('.menu a[href="http://account.home.test/"]', 'the account menu')->content_like(qr/times in Europe\/Berlin/);
 # hide a calendar
 $before = @{ $dav->{calls} };
 $ann->get_ok('/app/?m=2026-01&f=1&show=family')->status_is(200)->element_exists_not('a.ev[href^="/app/e/work/"]', 'work hidden')->element_exists('a.ev[href^="/app/e/family/"]')

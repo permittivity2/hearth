@@ -25,8 +25,14 @@ with `auth: true` uses `auth_request` against `/whoami` and forwards `X-Hearth-A
 `X-Hearth-Email` and `X-Hearth-Roles` to the app (`docs/web.md`). Every sign-in, failure and sign-out
 is an `identity.audit` event.
 
-## The account page: `login.<base_domain>/account`
-Where `/` lands once signed in. Self-service for the account:
+## The account page: `account.<base_domain>`
+The login feature brings a second site, **`account.<base_domain>`**, on the same daemon: `/` there is the
+account page (nginx answers it with a redirect to `/account`; the sign-in form, `/logout` and the page's
+POSTs are the same daemon and the same cookie, which is for every host under `base_domain`). The
+launcher's Account tile and the account menu's "Manage your account" go there. The name joins the node
+certificate like any site's, and an edge routes it like any other host of the node.
+`login.<base_domain>/account` is the same page and keeps working; `/` on `login.<base_domain>` lands there
+once signed in. Self-service for the account:
 
 - **Password** -- change it (the current one is required); every *other* session is signed out.
 - **Aliases** -- extra addresses that reach you: a bare name (`shop`) goes under `base_domain`, or a full
@@ -37,9 +43,11 @@ Where `/` lands once signed in. Self-service for the account:
   `identity.aliases` that `hearth account alias` manages and that Postfix resolves live, so a new alias
   receives mail at once.
 - **Sessions** -- where you are signed in, and "sign out everywhere else".
-- **Apps** -- links to the suite's apps enabled on this node (Notes at `notes.<base_domain>`).
+- The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
+  admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
 
 ```
+GET  /                         on account.<base_domain>: 302 to /account (nginx); on login.<base_domain>: /account when signed in, else /login
 GET  /account                  the page (sends you to /login?next=/account when signed out)
 POST /account/password         current, password, password2
 POST /account/aliases          address, forward_to (optional)
@@ -149,7 +157,8 @@ right password or not, until the failures age out. Every refusal is an `identity
 so it holds across restarts and nodes sharing a database.
 
 ## The admin page: `login.<base_domain>/admin`
-For accounts with the `admin` role (the account page links to it). Every account with status, roles and
+For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
+and the Admin entries of the account menu on every page, which a plain user never sees). Every account with status, roles and
 creation date; add an account (email, name, password, admin role) or invite someone (no password: they set
 one through a mailed link, or a link shown to you); disable or enable one (its sessions end); set someone's
 password (their sessions end) or mail them a reset link; grant or revoke the admin role. You cannot disable

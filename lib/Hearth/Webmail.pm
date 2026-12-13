@@ -45,6 +45,8 @@ sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new
 # (the local daemon when the login runs here, else the same public address)
 sub web_tls ($self) { my $w = eval { $self->cli->module('web') }; return $w && $w->tls ? 1 : 0 }
 sub login_url ($self) { return ($self->web_tls ? 'https' : 'http') . '://login.' . $self->base_domain }
+# the account page: the login's second site (docs/login.md), where the launcher's Account tile goes too
+sub account_url ($self) { return ($self->web_tls ? 'https' : 'http') . '://account.' . $self->base_domain . '/' }
 sub login_internal ($self) {
     return $self->login_url unless $self->config->is_enabled('login');
     my $f = $self->config->load->{features}{login};
@@ -206,7 +208,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
         [ oauth_scope => "'email'" ], [ oauth_identity_fields => "['email']" ], [ oauth_login_redirect => 'true' ], [ oauth_verify_peer => ($self->login_internal =~ /^https:/ ? 'true' : 'false') ],
         # for hearth_sso: where Roundcube's sign-out goes on to, the account menu's entries, the colour default
         [ hearth_logout_uri => "'" . $self->login_url . "/logout'" ],
-        [ hearth_account_url => _php_q($self->login_url . '/account') ],
+        [ hearth_account_url => _php_q($self->account_url) ],
         [ hearth_sites => '[' . join(', ', map { "['href' => " . _php_q($_->{href}) . ", 'label' => " . _php_q($_->{label}) . ']' } @{ $self->menu_sites }) . ']' ],
         [ hearth_dark_default => ($self->dark_default ? 'true' : 'false') ], @dav_conf);
     # the suite's logo and tab icon, the files every app shows (nginx serves the merged theme at /_theme/
@@ -283,7 +285,7 @@ sub _php_q ($s) { $s //= ''; $s =~ s/\\/\\\\/g; $s =~ s/'/\\'/g; return "'$s'" }
 # webmail and the account page, which the menu names itself
 sub menu_sites ($self) {
     my $me = lc $self->host;
-    my $account = ($self->login_url . '/account') =~ s{^https?:}{}r;
+    my $account = $self->account_url =~ s{^https?:}{}r;
     my @s;
     for my $t (@{ Hearth::Theme->new(config => $self->config->load)->sites }) {
         my $href = $t->{href} // next;

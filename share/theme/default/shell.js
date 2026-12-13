@@ -38,6 +38,10 @@
   }
 
   document.addEventListener('click', function (e) {
+    // A modified click (Ctrl, Cmd, Shift, Alt) or a non-primary button means "open this in a new tab
+    // or window": that is the browser's business, so the shell never touches it. (A middle click fires
+    // auxclick, not click, in today's browsers; the button check is for the ones that still send click.)
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     var trigger = e.target.closest('[data-menu], .profile-btn');
     if (trigger) {
       var panel = panelFor(trigger);

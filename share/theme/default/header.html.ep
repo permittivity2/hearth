@@ -2,8 +2,12 @@
 %# name, the app launcher (one tile per app of the suite) and the account menu.
 %# Variables: theme_base, theme_home, theme_app, theme_email (empty: nobody signed
 %# in, no launcher, no menu), theme_links ([{href,label}] buttons of the page),
-%# theme_sites ([{href,label,icon}]), theme_settings_url, theme_account_url,
-%# theme_signout_url, theme_product. theme_icon(name) draws a tile's icon.
+%# theme_sites ([{href,label,icon}]), theme_admin_sites (the same shape plus
+%# `menu`, the entry's name in the account menu; empty unless the visitor is an
+%# admin), theme_settings_url, theme_account_url, theme_signout_url,
+%# theme_product. theme_icon(name) draws a tile's icon.
+%# Every tile and menu entry is a plain <a href>: no script handles its click,
+%# so a middle-click or a Ctrl-click opens it in a new tab as any link does.
 <header class="topbar">
   <div class="topbar__brand">
     <a href="<%= $theme_home %>" aria-label="Home"><img class="topbar__logo" src="<%= $theme_base %>/logo.svg" alt="<%= $theme_product %>"></a>
@@ -27,6 +31,14 @@
             <a class="launcher__tile" role="menuitem" href="<%= $s->{href} %>"><%= theme_icon($s->{icon}) %><span class="launcher__label"><%= $s->{label} %></span></a>
             % }
           </div>
+          % if (@$theme_admin_sites) {
+          <div class="launcher__group">Admin</div>
+          <div class="launcher__grid launcher__grid--admin">
+            % for my $s (@$theme_admin_sites) {
+            <a class="launcher__tile" role="menuitem" href="<%= $s->{href} %>"><%= theme_icon($s->{icon}) %><span class="launcher__label"><%= $s->{label} %></span></a>
+            % }
+          </div>
+          % }
         </div>
       </div>
       <div class="profile">
@@ -45,6 +57,13 @@
             <div class="menu-sep"></div>
           % }
           <a class="menu-item" role="menuitem" href="<%= $theme_account_url %>">Manage your account</a>
+          % if (@$theme_admin_sites) {
+          <div class="menu-sep"></div>
+          <div class="menu-group">Admin</div>
+            % for my $s (@$theme_admin_sites) {
+          <a class="menu-item" role="menuitem" href="<%= $s->{href} %>"><%= $s->{menu} // $s->{label} %></a>
+            % }
+          % }
           <div class="menu-sep"></div>
           <form method="post" action="<%= $theme_signout_url %>">
             <button type="submit" class="menu-item danger" role="menuitem">Sign out</button>
