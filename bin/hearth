@@ -28,7 +28,7 @@ B<hearth> [I<options>] I<command> [I<feature>]
   hearth logs [<feature>] [-f] [--lines N] [--since=<when>]
   hearth doctor
   hearth fleet status|doctor|upgrade|apply [<node>...]
-  hearth fleet key | allow | deny | nodes | ask | run | job | forget
+  hearth fleet key | allow | deny | nodes | ask | run | job | trust | forget
   hearth export | hearth import
   hearth mcp [--list [--all]]
   hearth version | help
@@ -127,16 +127,18 @@ wrong; B<--json> for machines.
 
 =item B<fleet> [B<status>|B<doctor>] [I<node>...]
 
-The same for every node in C<fleet.nodes> (ssh targets; this one may be among
-them), over ssh as C<fleet.user> with C<sudo -n> on the node, in one table.
-Exit 1 if any node is not ok or unreachable; B<--json> returns every node's
-answer.
+The same for every node in C<fleet.nodes> (fleet addresses; this one may be
+among them), through each node's fleet listener, signed with this node's master
+key, in one table. Exit 1 if any node is not ok or unreachable; B<--json> returns
+every node's answer. A node without a listener is C<UNREACHABLE: no listener on
+E<lt>nodeE<gt>:8470 (sudo hearth enable fleet there, then hearth fleet allow ...)>
+-- Hearth never uses ssh between nodes.
 
 =item B<fleet upgrade> [I<node>...]
 
-C<apt-get install hearthd> on every node in C<fleet.nodes>, one after the
-other, each node's version before and after and what its upgrade applied.
-Stops at the first node whose apt fails, so a broken upgrade does not roll
+The hearthd upgrade on every node in C<fleet.nodes> as a job there, one after
+the other, each node's version before and after and what its upgrade applied.
+Stops at the first node whose upgrade fails, so a broken upgrade does not roll
 across the fleet. B<fleet apply> runs C<hearth apply> on every node instead.
 
 =item B<fleet key>
@@ -144,7 +146,7 @@ across the fleet. B<fleet apply> runs C<hearth apply> on every node instead.
 Makes this node's master key, F</etc/hearth/fleet/master.key> (root only, made
 once), and prints its public line -- C<hearth-key ed25519 E<lt>base64E<gt> E<lt>labelE<gt>>
 -- with the C<hearth fleet allow> command to run on every node this one is to
-ask. The ssh key hearth made until now is not made any more.
+ask.
 
 =item B<fleet allow> "I<line>" B<--from> I<addr>[,I<addr>...]  |  B<fleet allow>  |  B<fleet deny> I<label>|I<key>
 
@@ -157,7 +159,8 @@ each last asked. B<deny> removes one.
 =item B<fleet nodes>
 
 Every node in C<fleet.nodes> over its fleet listener: answering or not, the
-certificate name pinned for it, its hearthd version, the last contact.
+certificate name pinned for it (and whether by hand), its hearthd version, the
+last contact.
 
 =item B<fleet ask> I<node> B<status>|B<doctor>|B<features>
 
@@ -168,25 +171,35 @@ node's master key, printed as the node printed it; the exit code is the node's.
 
 Starts C<hearth apply> or the hearthd upgrade on the node as a job (a transient
 systemd unit that outlives the listener) and follows its log to the end; the
-exit code is the job's. B<fleet job> I<node> I<id> shows a job again;
-B<fleet forget> I<node> clears the certificate name pinned for a node that was
-rebuilt.
+exit code is the job's. B<fleet job> I<node> I<id> shows a job again.
+
+=item B<fleet trust> I<node> I<name>  |  B<fleet forget> I<node>
+
+B<trust> pins a node's certificate name by hand, for a node of another suite
+this one asks (an edge in front of two suites): its name is not under this
+base_domain, so the first-contact rule would refuse it. Its certificate must
+still verify here (Let's Encrypt, or that suite's CA imported). B<forget>
+clears the certificate name pinned for a node -- one that was rebuilt, or one
+trusted by hand.
 
 =item B<export>
 
 The suite's identity as a YAML bundle on stdout: base_domain, how to reach
 the database (this node's listen address, never 127.0.0.1), the suite's role
 passwords, the Hearth CA, the DKIM keys and which selector signs (every mail
-node of a domain signs with the same keys), the fleet list. It contains
-secrets: pipe it to the other node's B<import>, never keep it.
+node of a domain signs with the same keys), the fleet block and this node's
+master key line (C<fleet.master>). It contains secrets: pipe it to the other
+node's B<import>, never keep it.
 
 =item B<import>
 
 Reads such a bundle on stdin and makes this node part of that suite: config
 drop-ins (base_domain, database, the mail feature's DKIM selector), secrets,
 the DKIM keys, the CA (the node certificate is reissued when the certificates
-feature is on), the fleet list. Idempotent; a DKIM rotation done on one node
-reaches the others through another export | import.
+feature is on), the fleet list, and the trust: the exporting node and the
+masters it answers to are allowed here as C<hearth fleet allow> would, so this
+node answers its master from the moment it joins. Idempotent; a DKIM rotation
+done on one node reaches the others through another export | import.
 
   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
   sudo hearth enable identity login web     # on node-b: the same accounts, the same CA
@@ -529,8 +542,9 @@ client asks for (TLS is not opened here; the certificate stays on the node that
 serves the site), 80 by Host (the node answers with its redirect), the mail ports
 (25, 587, 143, 993) and DNS (53 tcp and udp) by port, to the nodes that serve
 them. Where things are comes from the nodes: every node in C<fleet.nodes> (or
-C<features.edge.nodes>) is asked C<hearth status --json> over the fleet key at
-each apply, and its last answer is kept, so a node that is down keeps its routes.
+C<features.edge.nodes>) is asked C<hearth status --json> through its fleet
+listener at each apply, and its last answer is kept, so a node that is down
+keeps its routes. A node of another suite is trusted once with C<hearth fleet trust>.
 C<features.edge.routes> (C<sites>, C<mail>, C<dns>) adds or overrides by hand. An
 edge does not run the web feature (both want :443); mail or dns on the edge
 itself are served there and not passed on. Files:
@@ -558,8 +572,9 @@ allow-list of routes and nothing else: C</status>, C</doctor>, C</features>
 (C<hearth --json E<lt>verbE<gt>>), C</jobs/apply> and C</jobs/upgrade> (a transient
 systemd unit each, one at a time; C</jobs/E<lt>idE<gt>> gives state and log). The
 one Hearth daemon that runs as root. C<hearth enable fleet> on every node; the
-verbs are the top-level B<fleet> command's (above). The fleet verbs
-B<status>|B<doctor>|B<upgrade>|B<apply> still use ssh in this version.
+verbs are the top-level B<fleet> command's (above). Every fleet verb, the edge,
+the metrics server and the monitor go through it; Hearth never uses ssh between
+nodes. The ssh key of earlier versions is removed by C<hearth apply>.
 
 Full reference: F</usr/share/doc/hearthd/fleet.md>.
 

@@ -65,9 +65,11 @@ node's fleet address if nothing set it before.
 | `/var/lib/hearth/metrics/fleet.json` | the nodes' last answers |
 
 **How the targets are found.** At every apply, by `hearth metrics targets --refresh`, and every ten minutes
-(`hearth-metrics-refresh.timer`), the server asks every other node in `fleet.nodes` `hearth status --json` over
-the fleet key (`sudo hearth fleet key`, authorized on the nodes as the fleet feature describes) and reads off its
-enabled features and the sites its web feature serves; this node is read locally. Each feature's manifest says
+(`hearth-metrics-refresh.timer`), the server asks every other node in `fleet.nodes` `hearth status --json` through
+its fleet listener (`docs/fleet.md`: `sudo hearth fleet key` on the metrics server, `hearth fleet allow "<its line>"
+--from <its address>` on every node it asks) and reads off its enabled features and the sites its web feature
+serves; this node is read locally. A node that does not answer is named with the reason by `hearth metrics targets
+--refresh` and in `hearth doctor`. Each feature's manifest says
 how it is scraped (`metrics: [{ job: postfix, port: 9154 }]`, or `{ job: hearth, via: web, site: notes }` for a
 daemon reached through nginx), and the server writes one target per node and exporter, every one by the node's
 fleet address. A node that does not answer keeps its last answer (`hearth metrics status` says so); one that never

@@ -2,19 +2,27 @@
 
 Every node runs a small Hearth daemon, **hearth-fleet.service**, on its fleet address, port **8470**, over
 HTTPS with the node certificate the certificates feature already issues. A node that needs to ask another
--- the one you run `hearth fleet` on, and in time the edge, the metrics server and the monitor -- connects
-to it, proves who it is with a key, and gets JSON back or a job started. ssh stays the human's (and
-Claude's) tool for setting up and administering a node; Hearth itself never uses it between nodes once the
-callers have switched over (see "This version" at the end).
+-- the one you run `hearth fleet` on, the edge, the metrics server, the monitor -- connects to it, proves
+who it is with a key, and gets JSON back or a job started. ssh stays the human's (and Claude's) tool for
+setting up and administering a node; **Hearth itself never uses ssh between nodes** (see "This version" at
+the end for what to remove from the ssh days).
 
 ```sh
 sudo hearth enable fleet                       # on every node (needs certificates)
 sudo hearth fleet key                          # on the node that asks (the master): prints its public line
 sudo hearth fleet allow "hearth-key ed25519 <base64> node1" --from 203.0.113.9    # on every node it asks
-sudo hearth fleet ask 203.0.113.10 status      # from the master: the node's hearth status --json
-sudo hearth fleet nodes                        # every node in fleet.nodes: listener, certificate name, version
-sudo hearth fleet run 203.0.113.10 apply       # hearth apply on the node, as a job, followed to the end
+sudo hearth fleet status                       # from the master: every node in fleet.nodes, one table
+sudo hearth fleet doctor                       # hearth doctor on every node
+sudo hearth fleet upgrade                      # the hearthd upgrade on every node, one after the other
+sudo hearth fleet apply                        # hearth apply on every node
+sudo hearth fleet nodes                        # every node: listener, certificate name, version, last contact
+sudo hearth fleet ask 203.0.113.10 status      # one node's hearth status --json, as it printed it
+sudo hearth fleet run 203.0.113.10 apply       # hearth apply on one node, as a job, followed to the end
 ```
+
+A node in `fleet.nodes` that runs no listener yet shows in `hearth fleet status` as `UNREACHABLE: no listener
+on 203.0.113.10:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this
+address>)` -- there is no ssh fallback; enable the feature there and allow this node's key.
 
 ## Two keys, in plain words
 
@@ -22,12 +30,23 @@ sudo hearth fleet run 203.0.113.10 apply       # hearth apply on the node, as a 
   `<hostname>.<base_domain>` (the first label of the hostname, lower-cased), into the node certificate
   when the fleet feature is on. A caller addresses a node by IP, so it cannot check the certificate against
   the address; instead the listener names itself in every answer (`X-Hearth-Node`), and the caller checks
-  that the name is in the certificate and under `.<base_domain>`, and verifies the chain -- against the
-  Hearth CA when the certificates feature runs one (`/etc/hearth/tls/ca.crt`, the same CA on every node of
-  the fleet), else against the system store (Let's Encrypt). On the **first contact** the caller **pins**
-  that name for the node's address (`/var/lib/hearth/fleet/nodes.yml`, root only); from then on the
-  certificate must carry the pinned name before a request is sent. A node that was rebuilt under another
-  hostname is refused until `hearth fleet forget <node>`.
+  that the name is in the certificate and under `.<base_domain>`, and verifies the chain -- against **both**
+  the Hearth CA when there is one here (`/etc/hearth/tls/ca.crt` or `/etc/hearth/ca/ca.crt`; the same CA
+  on every node of the fleet, `hearth cert ca export | import`) **and** the system store (`/etc/ssl/certs`,
+  Let's Encrypt). An estate with Let's Encrypt on some nodes and the Hearth CA on others works; the name
+  decides identity. On the **first contact** the caller **pins** that name for the node's address
+  (`/var/lib/hearth/fleet/nodes.yml`, root only); from then on the certificate must carry the pinned name
+  before a request is sent. A node that was rebuilt under another hostname is refused until
+  `hearth fleet forget <node>`.
+- **A pinned name wins; a name can be pinned by hand.** The base_domain rule only decides the first contact.
+  A node of **another suite** -- its name is under another base_domain -- is refused by that rule ("the
+  certificate carries no name of this node under .example.com ... a node of another suite: sudo hearth fleet
+  trust"); **`hearth fleet trust <node> <name>`** pins its certificate name by hand (`by_hand: 1` in
+  `nodes.yml`; `hearth fleet nodes` shows "by hand"), and from then on that node is held to that name like
+  any other. The case: one edge in front of two suites asks both suites' nodes for their sites. Its
+  certificate must still verify here -- Let's Encrypt does by itself; the other suite's Hearth CA has to be
+  imported (`hearth cert ca import`) first. `trust` writes the pin at once and then asks the listener whether
+  it shows that name, as information; `forget` clears a hand pin like any other.
 - **The master's key says who asked.** `hearth fleet key` makes an ed25519 key on the asking node,
   `/etc/hearth/fleet/master.key` (root only, made once), and prints its public half as one line:
   `hearth-key ed25519 <base64> <label>`. Each asking node has its own key; every node allows the keys of the
@@ -82,20 +101,32 @@ when it changes on disk, so `hearth fleet allow` and `deny` take effect at once,
 ## The verbs
 
 ```
+hearth fleet status [<node>...]        every node in fleet.nodes: version, enabled set, state, in one table (exit 1 if one is not ok)
+hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
+hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a job, one after the other, version before and
+                                       after and what its postinst applied; stops at the first node whose upgrade fails
+hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
 hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
 hearth fleet allow                     the masters this node answers to, and when each last asked
 hearth fleet deny <label|key>          stop answering a master
-hearth fleet nodes                     every node in fleet.nodes: listener answering?, its certificate name, hearthd, last contact
+hearth fleet nodes                     every node in fleet.nodes: listener answering?, its certificate name (by hand?), hearthd, last contact
 hearth fleet ask <node> status|doctor|features   the node's hearth --json <verb>, printed as it printed it; exit code the node's
 hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its log to the end; exit code the job's
 hearth fleet job <node> <id>           a job's state and log (after --no-wait, or later)
-hearth fleet forget <node>             clear the certificate name pinned for a rebuilt node
+hearth fleet trust <node> <name>       pin the node's certificate name by hand (a node of another suite)
+hearth fleet forget <node>             clear the certificate name pinned for a node (rebuilt, or trusted by hand)
 ```
 
 `--json` on every one that prints data (`ask` prints the node's JSON always); `--dry-run` says what would
-be written or started. `allow`, `deny`, `key`, `forget` and everything that signs need root (the key and
-the state are root's).
+be written or started. `allow`, `deny`, `key`, `trust`, `forget` and everything that signs need root (the
+key and the state are root's). `status` and `doctor` sign too: run them as root.
+
+**Who else asks.** The **edge** asks every node in `fleet.nodes` (or `features.edge.nodes`) for its sites at
+every apply and refresh; the **metrics server** asks every other node in `fleet.nodes` for its features every
+ten minutes; the **monitor** runs `hearth fleet doctor` on its timer. Each of those nodes has its own master
+key (`hearth fleet key` there) that every node it asks allows from its address. A node that does not answer
+is reported with the reason (`hearth edge status`, `hearth metrics targets --refresh`, the monitor's mail).
 
 ## The config
 
@@ -118,6 +149,15 @@ where you put them (the drop-ins merge). The **firewall** feature opens 8470 to 
 -- never to everyone; with no masters, no port is opened. `hearth fleet allow` applies the firewall at once
 when it is enabled here.
 
+**A node joins with its trust in place.** `hearth export` on a master bundles the `fleet` block (nodes,
+edges, metrics, the masters it answers to itself) and -- when it has a master key -- its own public line with
+its fleet address as `fleet.master`. `hearth import` on the joining node writes `fleet.nodes` and the rest
+when it has none yet, and **allows every master in the bundle through the same path as `hearth fleet
+allow`** (`config.d/fleet-masters.yml`, the firewall following), the exporting node first: a node trusts its
+master from the moment it joins. `hearth enable fleet` there, and the master's `hearth fleet status` lists it.
+A master that is not the exporting node (an edge, a metrics server) is allowed with `hearth fleet allow` by
+hand, or is in the exporter's own masters and travels that way.
+
 ## Doctor and status
 
 `hearth status` shows `answering on 203.0.113.10:8470, 2 masters`; `hearth doctor` checks that the
@@ -131,7 +171,7 @@ master that has never asked, no master key on this node (only needed to ask othe
 |---|---|
 | `/etc/hearth/fleet/master.key` | this node's master key (root, 0600; `hearth fleet key`) |
 | `/etc/hearth/config.d/fleet-masters.yml` | who may ask this node (`hearth fleet allow` / `deny`) |
-| `/var/lib/hearth/fleet/nodes.yml` | the certificate name pinned for each node asked from here |
+| `/var/lib/hearth/fleet/nodes.yml` | the certificate name pinned for each node asked from here (`by_hand: 1` when `hearth fleet trust` wrote it) |
 | `/var/lib/hearth/fleet/seen.json` | which master asked last, and when (the doctor's note, `hearth fleet allow`) |
 | `/var/lib/hearth/fleet/jobs/` | job records and logs, a day |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
@@ -140,9 +180,18 @@ master that has never asked, no master key on this node (only needed to ask othe
 
 ## This version
 
-The fleet verbs **`status`, `doctor`, `upgrade` and `apply` still use ssh** (`fleet.user`, the ssh key
-`/etc/hearth/fleet/id_ed25519` if one exists -- `hearth fleet key` does not make one any more), as do the
-edge's route discovery, the metrics server's targets and the monitor's fleet check. The next version moves
-them to the listener (`hearth fleet status` will then say "no listener: enable fleet there" for a node
-without one), carries the master's line in `hearth export | import` so a joining node trusts its master
-from the start, and removes the ssh path.
+**Hearth no longer uses ssh between nodes.** `hearth fleet status|doctor|upgrade|apply`, the edge's route
+discovery, the metrics server's targets and the monitor's fleet check all go through the listeners; there
+is no ssh fallback. What is left from the ssh days, and what to do with it:
+
+- `fleet.user` and `fleet.ssh` in the config are not read any more; `hearth doctor` and `hearth apply` note
+  "fleet.user/fleet.ssh are no longer used" while they are there -- delete the lines.
+- The ssh key hearth made until 0.54, `/etc/hearth/fleet/id_ed25519` (and `.pub`, and hearth's
+  `known_hosts`), is removed by the next `hearth apply` on each node ("removed the old ssh fleet key").
+- The `hearth-fleet@<host>` lines it put into `~/.ssh/authorized_keys` of `fleet.user` on every node are
+  yours to remove, by hand: Hearth never touches a person's `authorized_keys`.
+- The one-time move: `hearth enable fleet` on every node, `hearth fleet key` on each node that asks (the
+  admin's node, the edge, the metrics server, the monitor's node), `hearth fleet allow "<its line>" --from
+  <its address>` on every node it asks -- or `hearth export | hearth import` for a new node, which carries
+  the trust. `hearth fleet nodes` shows every listener answering with its name; `journalctl -u ssh` shows
+  no `hearth-fleet` key again.

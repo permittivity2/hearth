@@ -556,6 +556,38 @@ jobs:
           denied=$(sudo hearth fleet ask "$ip" status 2>&1) && exit 1 || true                                              # denied: the command must fail (pipefail: no pipe here)...
           echo "$denied" | grep "refused: unknown key" >/dev/null                                                         # ...with the listener's reason
           sudo hearth fleet allow "$line" --from "$ip" >/dev/null
+          # the callers through the listener (fleet.nodes names this box): status, doctor, apply and the upgrade as jobs --
+          # hearthd is already current, so the job ends done with the version unchanged
+          sudo hearth fleet status | tee /tmp/fleet-status.out | grep -E "^$(hostname -s | tr A-Z a-z) \($ip\)\s+$(hearth version | awk '{print $2}')\s+.*\s+ok" >/dev/null
+          grep -x "1 node, all ok" /tmp/fleet-status.out >/dev/null
+          sudo hearth fleet doctor | grep -E "^$(hostname -s | tr A-Z a-z): healthy$" >/dev/null
+          sudo hearth fleet apply | tee /tmp/fleet-apply.out | grep -E "^$(hostname -s | tr A-Z a-z): applied$" >/dev/null
+          grep -x "1 node, all ok" /tmp/fleet-apply.out >/dev/null
+          sudo hearth fleet upgrade | tee /tmp/fleet-upgrade.out | grep -E "^$(hostname -s | tr A-Z a-z): already $(hearth version | awk '{print $2}')$" >/dev/null
+          grep -x "1 node, all ok" /tmp/fleet-upgrade.out >/dev/null
+          sudo journalctl -t hearth-fleet --no-pager | grep "POST /jobs/upgrade ok" >/dev/null
+          sudo hearth fleet nodes | grep -E "^$ip\s+answering\s+$(hostname -s | tr A-Z a-z).example.com\s+$(hearth version | awk '{print $2}')\s+" >/dev/null
+          # a name trusted by hand: the pin wins over the base_domain rule, so the box under a name its certificate does
+          # not carry is refused before anything is sent; nodes says "by hand"; forget puts the first-contact rule back
+          sudo hearth fleet trust "$ip" nobody.example.net 2>&1 | tee /tmp/fleet-trust.out | grep -E "^trusted $ip as nobody.example.net \(by hand" >/dev/null
+          grep "note: $ip: the certificate does not carry nobody.example.net, the name trusted by hand" /tmp/fleet-trust.out >/dev/null
+          refused=$(sudo hearth fleet ask "$ip" status 2>&1) && exit 1 || true
+          echo "$refused" | grep "the certificate does not carry nobody.example.net, the name trusted by hand" >/dev/null
+          nodes=$(sudo hearth fleet nodes 2>&1) && exit 1 || true
+          echo "$nodes" | grep -E "^$ip\s+NO: .*nobody.example.net \(by hand\)" >/dev/null
+          sudo hearth fleet forget "$ip" | grep "trusted by hand" >/dev/null
+          sudo hearth fleet ask "$ip" status | grep '"hearth"' >/dev/null
+          sudo hearth fleet nodes | grep -E "^$ip\s+answering\s+$(hostname -s | tr A-Z a-z).example.com\s+" >/dev/null
+          # the ssh days: an old key under /etc/hearth/fleet goes at hearth apply; fleet.user is a warning, nothing more
+          sudo touch /etc/hearth/fleet/id_ed25519 /etc/hearth/fleet/id_ed25519.pub /etc/hearth/fleet/known_hosts
+          printf "fleet:\n  user: ops\n" | sudo tee /etc/hearth/config.d/fleet-user.yml >/dev/null
+          sudo hearth apply 2>&1 | tee /tmp/fleet-ssh.out | grep -x "  removed the old ssh fleet key (Hearth no longer uses ssh between nodes)" >/dev/null
+          grep "warning: fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)" /tmp/fleet-ssh.out >/dev/null
+          test ! -e /etc/hearth/fleet/id_ed25519 && test ! -e /etc/hearth/fleet/id_ed25519.pub && test ! -e /etc/hearth/fleet/known_hosts
+          sudo test -f /etc/hearth/fleet/master.key
+          sudo hearth doctor | grep "note fleet.user/fleet.ssh are no longer used" >/dev/null
+          sudo rm /etc/hearth/config.d/fleet-user.yml
+          sudo hearth fleet status >/dev/null
           sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:

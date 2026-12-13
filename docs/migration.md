@@ -21,6 +21,24 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 4. Mailboxes: a full copy ahead of time, a short freeze, the delta, then the DNS/edge change that sends mail here.
 5. `hearth doctor`, a sign-in with an **imported** password, a mail in and out.
 
+## Joining nodes to the suite
+
+A suite is several Hearth nodes sharing one database, one CA and one `fleet` block; Hearth never uses ssh
+between them (`docs/fleet.md`). To bring a node in:
+
+1. On the node you administer from (the **master**): `sudo hearth fleet key` -- made once, prints its public line.
+2. `ssh master 'sudo hearth export' | ssh node 'sudo hearth import'` -- base_domain, the database, the secrets,
+   the CA, the DKIM keys, `fleet.nodes`, and the trust: the master's line (and every master the exporting node
+   answers to) is allowed on the node as `hearth fleet allow` would. Add the node to `fleet.nodes` on the master.
+3. On the node: `sudo hearth enable fleet` (with the features it is for). From the master: `sudo hearth fleet
+   status` lists it.
+
+Without `export | import` (a node that is not joining the database, or a master added later such as an edge or
+the metrics server): `sudo hearth fleet key` on the master, `sudo hearth fleet allow "<that line>" --from <the
+master's fleet address>` on each node it asks, by hand. The ssh days left `fleet.user` in some configs and an
+`id_ed25519` under `/etc/hearth/fleet/`: delete the config lines, `hearth apply` removes the key, and the
+`hearth-fleet@<host>` lines in people's `~/.ssh/authorized_keys` on the nodes are theirs to remove.
+
 ## The exporter
 
 The exporter knows the old system; Hearth does not. For the `homelab-*` fleet Hearth replaces, `contrib/homelab-export.pl`

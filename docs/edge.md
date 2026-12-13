@@ -17,9 +17,13 @@ and there can be several (one public address each, one A record each -- the DNS 
 ## Where things are: the nodes say
 
 At every `hearth apply` the edge asks every node in `fleet.nodes` (or `features.edge.nodes`)
-`hearth status --json` over the fleet key (`hearth fleet key`, authorized on the nodes as the
-fleet does it) and reads off which host names its web feature serves and whether mail and dns are
-enabled there. The answers are kept in `/var/lib/hearth/edge/routes.json`, so a node that is down
+`hearth status --json` through the node's **fleet listener** (`docs/fleet.md`: `hearth fleet key` on the
+edge, `hearth fleet allow "<the edge's line>" --from <the edge's address>` on every node it asks) and reads
+off which host names its web feature serves and whether mail and dns are enabled there. An edge in front of
+**two suites** asks both suites' nodes: the other suite's node is under another base_domain, so its
+certificate name is pinned by hand once -- `hearth fleet trust <node> <hostname>.<its base_domain>` -- and
+its certificate must verify here (Let's Encrypt does; a Hearth CA is imported with `hearth cert ca import`).
+A node that does not answer keeps its last routes and `hearth edge status` says why it did not. The answers are kept in `/var/lib/hearth/edge/routes.json`, so a node that is down
 keeps its routes (`hearth edge status` says since when). Routes written in the config add to or
 override what the nodes said, per host name or per service:
 
@@ -74,8 +78,8 @@ the edge exactly the ports that have a route.
 
 ## Watching the fleet from the edge
 
-An edge is a good place for the `monitor` feature (it holds the fleet key, it is the machine the world
-reaches, and it has no mail of its own): set `features.login.smtp` to the mail node's fleet address and port
+An edge is a good place for the `monitor` feature (it already holds a master key the nodes allow, it is the
+machine the world reaches, and it has no mail of its own): set `features.login.smtp` to the mail node's fleet address and port
 (`198.51.100.11:25`) so alerts go there, and `bad-ips` bans attackers at the front door with the fleet's shared
 list once the edge has joined the suite (`hearth export | hearth import` for the database).
 

@@ -24,8 +24,8 @@ hearth features             # what this version knows, with RAM/disk footprints
 sudo hearth enable web      # installs nginx, ties it to hearth.target, starts it
 hearth status               # what's enabled here and whether it's running (exit 1 if not)
 hearth doctor               # every check in one place; hearth logs mail -f follows a feature's journal
-hearth fleet status         # every node in fleet.nodes, over ssh, in one table (hearth fleet doctor too;
-                            #  sudo hearth fleet key makes the root-only key the nodes must authorize)
+sudo hearth fleet status    # every node in fleet.nodes, through its fleet listener, in one table (hearth fleet doctor
+                            #  too; sudo hearth fleet key makes the root-only key the nodes allow -- no ssh between nodes)
 sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
 sudo hearth forget web      # takes a disabled feature off the machine: its packages (and what only they
                             #  pulled in), the config hearth wrote for it; its data stays unless --data
@@ -39,7 +39,7 @@ Day two, from any node:
 ```sh
 sudo hearth doctor                 # every check, exit 1 if anything is wrong (the monitor feature mails you when this changes)
 sudo hearth fleet status           # every node in fleet.nodes in one table; hearth fleet doctor for their checks
-sudo hearth fleet upgrade          # apt-get install hearthd on every node in turn (each upgrade applies itself)
+sudo hearth fleet upgrade          # the hearthd upgrade on every node in turn, as a job there (each upgrade applies itself)
 sudo hearth backup drill           # extract the latest archive and read the database dump back
 sudo hearth account audit --last 20  # who signed in, what failed, what changed
 hearth logs mail -f                # a feature's journal
@@ -49,7 +49,7 @@ A second machine joins the suite with one pipe (the database node must `features
 address the others reach):
 
 ```sh
-ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'   # base_domain, database, secrets, the CA, the DKIM keys, the fleet list
+ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'   # base_domain, database, secrets, the CA, the DKIM keys, the fleet list and its trust
 ssh node-b 'sudo hearth enable identity login web'                   # the same accounts, the same CA, on node-b
 ```
 
@@ -124,12 +124,13 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
 - **Fleet:** `hearth enable fleet` on every node runs the fleet listener: what a node answers to the fleet's masters
   over HTTPS on its fleet address (status, doctor, features; apply and upgrade as jobs), each request signed with the
   master's ed25519 key (`hearth fleet key`, `hearth fleet allow` on the nodes), the node's certificate name pinned on
-  first contact. `hearth fleet ask|run|nodes` use it; the older `fleet status|doctor|upgrade|apply` still go over ssh
-  in this version. `docs/fleet.md`.
+  first contact (`hearth fleet trust` pins one by hand for a node of another suite). `hearth fleet status|doctor|
+  upgrade|apply|ask|run|nodes`, the edge, the metrics server and the monitor all go through it; Hearth never uses ssh
+  between nodes. `hearth export | import` carries the trust to a joining node. `docs/fleet.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
-  Where things are, the edge asks the nodes (`hearth status --json` over the fleet key) at every apply and keeps
-  their last answers; routes written in the config win. No certificate, no login, no data on an edge. `docs/edge.md`.
+  Where things are, the edge asks the nodes (`hearth status --json` through their fleet listeners) at every apply
+  and keeps their last answers; routes written in the config win. No certificate, no login, no data on an edge. `docs/edge.md`.
 - **bad-ips:** `hearth enable badips` installs [bad-ips](https://projects.silverliningsllc.com/bad-ips/) -- attacks found in the
   logs dropped with nftables and shared between nodes through one list -- and drives it: role, never-block list from
   the firewall and the fleet, a login and schema on the suite database, the nginx rules on the web feature's logs
