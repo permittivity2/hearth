@@ -519,6 +519,29 @@ disabled while the edge is on.
 
 Full reference: F</usr/share/doc/hearthd/edge.md>.
 
+=head2 metrics
+
+Prometheus and Grafana for the fleet. Every node with the feature exports: the node
+exporter on its fleet address (:9100) with the textfile collector reading
+F</var/lib/prometheus/node-exporter/> (hearth's own numbers from the monitor), and the
+exporters of the features enabled there (C<metrics-exposed.md>). The node with
+C<features.metrics.server: true> runs Prometheus (file_sd targets written from the
+fleet's nodes and the manifests, re-asked every ten minutes), Alertmanager (one mail
+receiver through the suite's own mail path, worded like the monitor), the blackbox
+prober (every site the fleet serves, over https, with the certificate's expiry) and
+Grafana with the shipped dashboards, all on the loopback behind
+C<https://metrics.E<lt>base_domainE<gt>/> for the suite's admins (C<auth: basic>, the
+admin role). C<fleet.metrics> names that node; the server sets it when enabled.
+
+  hearth metrics status [--json]      the role here; the server: targets, alerts, versions, retention, disk
+  hearth metrics targets [--refresh]  what is scraped and whether it answers (--refresh asks the nodes)
+  hearth metrics alerts [--json]      the alerts firing now (exit 1 when any is)
+  hearth metrics reload               rewrite the configuration, tell the daemons
+  hearth metrics test                 a test alert: a mail within a minute
+  hearth metrics url                  where the dashboards are
+
+Full reference: F</usr/share/doc/hearthd/metrics.md>.
+
 =head2 firewall
 
 nftables for this node, derived from the enabled features: input closed except

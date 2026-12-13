@@ -2,6 +2,7 @@ etc/hearth/hearth.conf etc/hearth
 features/*.yml usr/share/hearth/features
 schema usr/share/hearth
 share/theme usr/share/hearth
+share/metrics usr/share/hearth
 systemd/hearth.target usr/lib/systemd/system
 systemd/hearth-apply.service usr/lib/systemd/system
 systemd/hearth-login.service usr/lib/systemd/system
@@ -31,6 +32,8 @@ systemd/hearth-contacts-purge.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.timer usr/lib/systemd/system
 systemd/hearth-edge-refresh.service usr/lib/systemd/system
 systemd/hearth-edge-refresh.timer usr/lib/systemd/system
+systemd/hearth-metrics-refresh.service usr/lib/systemd/system
+systemd/hearth-metrics-refresh.timer usr/lib/systemd/system
 systemd/hearth-mail-blocklink.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.service usr/lib/systemd/system
 systemd/hearth-mail-blocklink-purge.timer usr/lib/systemd/system

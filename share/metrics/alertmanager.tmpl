@@ -1,0 +1,30 @@
+{{/* Hearth's Alertmanager notification templates: plain text, worded like the monitor's mails (readable in every
+     mail app, greppable, no images). hearth.subject and hearth.text are what alertmanager.yml's receiver uses. */}}
+
+{{ define "hearth.subject" -}}
+[hearth] {{ if eq .Status "firing" }}{{ len .Alerts.Firing }} alert{{ if ne (len .Alerts.Firing) 1 }}s{{ end }} firing: {{ else }}resolved: {{ end }}{{ .CommonLabels.alertname }}{{ if .CommonLabels.host }} on {{ .CommonLabels.host }}{{ end }}
+{{- end }}
+
+{{ define "hearth.text" -}}
+{{ if gt (len .Alerts.Firing) 0 -}}
+Firing ({{ len .Alerts.Firing }}):
+{{ range .Alerts.Firing }}
+  - {{ .Annotations.summary }}
+    {{ .Labels.alertname }}{{ if .Labels.severity }}, {{ .Labels.severity }}{{ end }}, since {{ .StartsAt.Format "2006-01-02 15:04 MST" }}
+{{- if .Annotations.description }}
+    {{ .Annotations.description }}
+{{- end }}
+{{ end }}
+{{- end }}
+{{- if gt (len .Alerts.Resolved) 0 }}
+Resolved ({{ len .Alerts.Resolved }}):
+{{ range .Alerts.Resolved }}
+  - {{ .Annotations.summary }}
+    fired {{ .StartsAt.Format "2006-01-02 15:04 MST" }}, resolved {{ .EndsAt.Format "15:04 MST" }}
+{{ end }}
+{{- end }}
+
+-- 
+hearth metrics; {{ .ExternalURL }} shows what is firing, `hearth metrics alerts` on the metrics node too.
+To silence: amtool --alertmanager.url=http://127.0.0.1:9093/alertmanager silence add alertname={{ .CommonLabels.alertname }}{{ if .CommonLabels.host }} host={{ .CommonLabels.host }}{{ end }} -d 4h -c "reason"
+{{- end }}

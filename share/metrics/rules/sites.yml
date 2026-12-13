@@ -1,0 +1,46 @@
+# The sites, as a visitor sees them: the blackbox prober here asks https://<name>/ for every site the fleet
+# serves (hearth writes the list from the nodes' answers) and reads the certificate's expiry off the connection.
+groups:
+  - name: hearth-sites
+    rules:
+      # No probe at all: the target list is empty or the job is gone. A fleet with the web feature always has sites.
+      - alert: PublicProbesMissing
+        expr: absent(up{job="blackbox-http"})
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No site is being probed"
+          description: "hearth metrics targets on the metrics node: the blackbox-http list should name every site; hearth metrics targets --refresh asks the nodes again."
+
+      # The probe accepts any served answer (2xx, a redirect to the login, 401/403/404) and fails only on no TLS, a bad
+      # certificate, a timeout or a 5xx: this is nginx, the certificate or the daemon behind it being down.
+      - alert: PublicVhostDown
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} has failed its https probe for 5 minutes"
+          description: "As seen from the metrics node. On {{ $labels.host }}: hearth web sites, hearth cert status, hearth doctor."
+
+      # The certificate a site serves runs out in under 14 days: the certificates feature reissues at 30 days left, so
+      # its renewal has stalled (a Let's Encrypt challenge failing, the timer stopped).
+      - alert: PublicCertExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox-http"} - time()) / 86400 < 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The certificate {{ $labels.instance }} serves expires in {{ $value | printf \"%.1f\" }} days"
+          description: "On {{ $labels.host }}: hearth cert status; hearth cert renew --force; hearth logs certificates."
+
+      # The prober itself did not answer the scrape: probe_success says nothing right now.
+      - alert: PublicProbeExporterDown
+        expr: up{job="blackbox-http"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The blackbox prober did not answer for {{ $labels.instance }}"
+          description: "On the metrics node: systemctl status prometheus-blackbox-exporter; hearth metrics status."

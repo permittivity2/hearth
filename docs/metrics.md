@@ -1,0 +1,159 @@
+# metrics -- Prometheus and Grafana for the fleet
+
+`hearth enable metrics` on a node makes it **export**: the node exporter answers on its fleet address (:9100)
+with the machine's numbers and, through its textfile collector, hearth's own (what the monitor writes: doctor
+problems, backup age, certificate days left, the hearthd version, the enabled features). The features that
+own an exporter -- mail, db, dns, antispam, web, edge, badips, every Hearth daemon's `/metrics` -- turn it on
+when this feature is; what each exposes is in `metrics-exposed.md`.
+
+One node adds **`server: true`** and becomes the fleet's metrics server: stock **Prometheus** scrapes every
+exporter the nodes' features declare, **Alertmanager** mails the suite's hostmaster when a rule fires,
+the **blackbox** prober asks every site the fleet serves over https (and reads the certificate's expiry
+off the connection), and **Grafana** shows the dashboards -- all on the loopback, behind nginx at
+`https://metrics.<base_domain>/` for the suite's admins. Prometheus alerts on trends; the doctor
+(`hearth doctor`, the monitor feature) stays the alarm for "broken or not".
+
+```yaml
+features:
+  metrics:
+    enabled: true
+    server: true                    # this node runs Prometheus, Alertmanager, the prober and Grafana
+    retention: 30d                  # how long Prometheus keeps samples (15 s scrapes)
+    listen: 198.51.100.11           # the node exporter's address (default: this node's fleet address)
+    mail_to: you@example.com        # alerts go here (default: the monitor's mail_to, else hostmaster@<base_domain>)
+    mail_from: hearth@example.com   # (default: the monitor's mail_from, else hearth@<base_domain>)
+    smtp: 198.51.100.12:25          # the mail server (default: the suite's own, as the monitor mails -- no password)
+    smtp_user: alerts@example.com   # a server that wants a password: the user, and the password in
+    smtp_password_file: /etc/hearth/secrets/metrics-smtp.password     # a 0600 file, never in the config
+    targets_extra:                  # scrape targets outside the fleet (a NAS with a node exporter)
+      - { job: node, targets: ['198.51.100.5:9100'], labels: { host: nas } }
+    probes_extra: [https://status.example.net/]   # more sites for the prober
+fleet:
+  nodes: [198.51.100.11, 198.51.100.12]
+  metrics: 198.51.100.11            # the metrics node: every node lets it scrape (the server sets this when enabled)
+```
+
+## The two roles
+
+**Client (every node).** `prometheus-node-exporter` on `listen:9100`, the textfile collector reading
+`/var/lib/prometheus/node-exporter/` -- owned by root, group `hearth-metrics`, group-writable (mode 2775), so the
+monitor (root) and any feature whose daemon is in that group can drop a `*.prom` file there. The firewall feature
+opens 9100 and the other exporter ports to `fleet.metrics` and nobody else. That is all a client does; `hearth
+metrics status` there says where it exports to.
+
+**Server (`server: true`).** Needs the web and login features on the same node (the site is behind the login) and
+about 450 MB RAM on top of the manifests' numbers (Prometheus ~200, Grafana ~200). The module installs
+`prometheus`, `prometheus-alertmanager`, `prometheus-blackbox-exporter` and `grafana` on that node only (a
+manifest cannot say "these too, but only there"), writes everything below, and sets `fleet.metrics` to this
+node's fleet address if nothing set it before.
+
+## What the server writes
+
+| file | what |
+|---|---|
+| `/etc/prometheus/hearth/prometheus.yml` | 15 s scrapes; one `file_sd` job per exporter kind the manifests declare, plus `prometheus`, `alertmanager`, `grafana`, `blackbox` (its own) and `blackbox-http` (the probes) |
+| `/etc/prometheus/hearth/targets/<job>.json` | the targets per job: for every node of the fleet, every exporter of a feature enabled there, labelled `host` (the node's hostname), `node` (its address), `feature`; `targets_extra` added |
+| `/etc/prometheus/hearth/targets/blackbox-http.json` | `https://<name>/` for every site each node serves (http where a node has no TLS yet), plus `probes_extra` |
+| `/etc/prometheus/hearth/rules/*.yml` | the shipped rules (below), copied from `/usr/share/hearth/metrics/rules/`; your own files may sit beside them |
+| `/etc/prometheus/hearth/alertmanager.yml`, `.tmpl` | the mail receiver and the wording |
+| `/etc/prometheus/hearth/blackbox.yml` | the prober's modules (`https_site`, `http_site`) |
+| `/etc/prometheus/hearth/ca.crt` | a copy of the Hearth CA when the certificates feature signs with one: the prober and the https scrapes trust it |
+| `/etc/systemd/system/<unit>.d/hearth-metrics.conf` | each daemon's flags (loopback listeners, the external URLs under the site, the data paths); the packages' `/etc/default/*` stay stock conffiles |
+| `/etc/grafana/provisioning/{datasources,dashboards}/hearth.yaml` | the Prometheus data source (uid `hearth-prometheus`) and the dashboards folder |
+| `/var/lib/hearth/metrics/fleet.json` | the nodes' last answers |
+
+**How the targets are found.** At every apply, by `hearth metrics targets --refresh`, and every ten minutes
+(`hearth-metrics-refresh.timer`), the server asks every other node in `fleet.nodes` `hearth status --json` over
+the fleet key (`sudo hearth fleet key`, authorized on the nodes as the fleet feature describes) and reads off its
+enabled features and the sites its web feature serves; this node is read locally. Each feature's manifest says
+how it is scraped (`metrics: [{ job: postfix, port: 9154 }]`, or `{ job: hearth, via: web, host: notes }` for a
+daemon reached through its site), and the server writes one target per node and exporter. A node that does not
+answer keeps its last answer (`hearth metrics status` says so); one that never answered is not scraped yet. A
+daemon scraped `via: web` is addressed by its site's name (`notes.<base_domain>:443`), because the Host header is
+the name and Prometheus cannot set one apart from the address -- so the fleet's names must resolve from the
+metrics node (they do wherever the suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
+The probes resolve the same way.
+
+**Prometheus** listens on `127.0.0.1:9090` under `/prometheus/`, keeps `retention` of samples in
+`/var/lib/prometheus/metrics2`. **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
+`127.0.0.1:3000`, configured through `GF_*` variables in its unit drop-in: the signed-in suite account from the
+`X-Remote-User` header the login's auth_request sets (trusted from this box only), auto sign-up, no login form
+of its own, no anonymous access, no analytics, update checks or news, cookies Secure when the site is https.
+Everyone who reaches the site is a suite admin, so everyone is a Grafana admin (`GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin`).
+
+## The site
+
+`metrics.<base_domain>` (the name joins the node certificate like every site's): `/` is Grafana, `/prometheus/`
+Prometheus's own UI and API, `/alertmanager/` Alertmanager's. Every path is behind the login with
+**`auth: basic` and the admin role**: a browser signed in to the suite rides the cookie, a script may send HTTP
+Basic (email and password), and the login answers 403 to any account without the `admin` role -- nginx then refuses
+the request (the web feature's `role => 'admin'` on the site; the login's `/auth?role=admin`).
+
+## Alerts and where they go
+
+Alertmanager mails `mail_to` from `mail_from` through `smtp`: by default the suite's own mail server, found as the
+monitor finds it (the local Postfix on a mail node, else the mail host, or what `features.login.smtp` names),
+plain SMTP on the fleet plane with no password -- a suite address is a local recipient there. With `smtp_user`
+set, the password comes from `smtp_password_file` (0600) and TLS is required. The mail reads like the monitor's:
+`[hearth] 1 alert firing: HostDown on node-b`, a line per alert with its summary, since when, what to do; a
+"resolved" mail when it clears. Critical alerts go after 30 s and repeat every 4 h; warnings wait 5 min, batch for
+10 min and repeat daily; a critical on a host silences that host's warnings. `hearth metrics test` sends a test
+alert (it resolves itself in five minutes). To silence one: `amtool --alertmanager.url=http://127.0.0.1:9093/alertmanager silence add alertname=HostDown host=node-b -d 24h -c parked`.
+
+The rules (`/usr/share/hearth/metrics/rules/`):
+
+| rule | fires when | severity |
+|---|---|---|
+| `HostDown` | a node's node exporter has not answered for 10 min | critical |
+| `RootDiskFilling` | the root filesystem past 85 % for 30 min | warning |
+| `RootDiskGrowingFast` | more than 100 MB of free space lost in an hour, for 30 min | warning |
+| `ExporterDown` | an exporter of an enabled feature down 10 min while the node answers | warning |
+| `DatabaseDown` | the PostgreSQL exporter down 5 min | critical |
+| `MailQueueBacklog` | more than 50 messages in a Postfix queue for 30 min | warning |
+| `PublicVhostDown` | a site's https probe failing for 5 min (no TLS, a bad certificate, a timeout, a 5xx) | critical |
+| `PublicCertExpiringSoon` | the certificate a site serves expires in under 14 days | warning |
+| `PublicProbesMissing`, `PublicProbeExporterDown` | nothing is probed / the prober is down | warning |
+| `HearthDoctorUnhealthy` | `hearth doctor` reports problems on a node for 15 min | warning |
+| `HearthBackupStale` | the last good backup on a node is older than 36 h | warning |
+| `HearthVersionSkew` | more than one hearthd version across the fleet for an hour | warning |
+| `HearthMonitorSilent` | the monitor on a node has not run the doctor for an hour | warning |
+| `Watchdog` | always; routed nowhere: its presence proves Prometheus reaches Alertmanager | -- |
+
+## Dashboards
+
+Shipped in `/usr/share/hearth/metrics/dashboards/`, provisioned read-only into Grafana's "Hearth" folder (an
+upgrade brings the new versions; copies you make in Grafana are yours): **Fleet host health** (the home
+dashboard), **Mail flow** (Postfix and Dovecot), **Database** (PostgreSQL), **DNS** (PowerDNS), **Web and edge**
+(nginx), **Hearth daemons** (requests, errors, latency, in flight, uptime per app) and **bad-ips**. Only Grafana's
+built-in panels, no plugins.
+
+## Verbs, doctor, status
+
+```
+hearth metrics status [--json]     the role here; the server: targets up/down per job, alerts firing, versions, retention, disk
+hearth metrics targets [--refresh] what the server scrapes and whether each answers (--refresh asks the nodes first)
+hearth metrics alerts [--json]     the alerts firing now (exit 1 when any is)
+hearth metrics reload              rewrite the configuration and tell Prometheus, Alertmanager and the prober
+hearth metrics test                a test alert: a mail to mail_to within a minute
+hearth metrics url                 where the dashboards are
+```
+
+`hearth doctor` on the server: Prometheus, Alertmanager, the prober and Grafana answering, every target up (a
+down one is a problem naming job and instance), rules loaded, a mail receiver configured, and a note "N alerts
+firing". On every node: the node exporter answering, and a note when `fleet.metrics` is not set. The verbs marked
+read-only are MCP tools too (`hearth mcp`).
+
+## Backup, forget, footprint
+
+The backup feature takes Grafana's `/var/lib/grafana` (its sqlite: users, preferences; small). Prometheus's TSDB
+is left out on purpose -- history is not worth the archive; a rebuilt server starts collecting again. `hearth
+forget metrics` removes the files above and the drop-ins; `--data` also drops the TSDB, Grafana's database and the
+textfile directory. The manifest's footprint is the client's (30 MB); the server role is about 450 MB more.
+
+## Grafana: the one non-stock package
+
+Grafana OSS is AGPL-3.0 (hearthd's licence); the fleet's apt repository carries the official OSS build,
+unmodified, with the upstream version and source tag noted for the AGPL source offer -- never Grafana's own
+repository, never the Enterprise edition. One major per year, upgraded on purpose after the dashboards are
+checked against it; pinned at **13.3.1** now. Everything else here is Debian's: `prometheus`,
+`prometheus-alertmanager`, `prometheus-blackbox-exporter`, `prometheus-node-exporter`.

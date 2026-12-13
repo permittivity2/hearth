@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth metrics -- ask the nodes every ten minutes
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the metrics feature's server role.
+# A node that gained an exporter (a feature enabled there) is scraped within this long.
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min

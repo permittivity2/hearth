@@ -1,0 +1,468 @@
+# The metrics feature, server half: the roles and their config, the fleet's view and the target files
+# written from it and the manifests, prometheus.yml, the rules, Alertmanager's config and template, the
+# prober's modules and targets, the unit drop-ins, Grafana's environment and provisioning, the site behind
+# the login with the admin role, prepare/reconcile/forget, the checks the doctor sees, the verbs -- all
+# against fake systemctl, apt, HTTP and fleet answers. The shipped dashboards are checked too.
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use FindBin ();
+use JSON::PP;
+use YAML::XS ();
+use Time::HiRes ();
+use lib "$FindBin::Bin/../lib";
+use Hearth::Config;
+use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Metrics;
+use Hearth::Web;
+
+my $root = "$FindBin::Bin/..";
+my $d = tempdir(CLEANUP => 1);
+mkdir "$d/$_" for qw(config.d features etc state prom grafana tls ca nginx nginx/sites-available nginx/sites-enabled www proc proc/sys proc/sys/kernel);
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.11, 10.0.0.12]\n");
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(metrics web login certificates monitor);
+# the other features' manifests as the exposing half writes them: how each is scraped
+spew_atomic("$d/features/mail.yml", "name: mail\nsummary: mail\nmetrics:\n  - { job: postfix, port: 9154 }\n  - { job: dovecot, port: 9166 }\n");
+spew_atomic("$d/features/db.yml", "name: db\nsummary: db\nmetrics:\n  - { job: postgres, port: 9187 }\n");
+spew_atomic("$d/features/dns.yml", "name: dns\nsummary: dns\nmetrics:\n  - { job: pdns, port: 8081 }\n");
+spew_atomic("$d/features/notes.yml", "name: notes\nsummary: notes\nmetrics:\n  - { job: hearth, via: web, host: notes }\n");
+spew_atomic("$d/features/backup.yml", "name: backup\nsummary: backup\n");       # no exporter: nothing to scrape
+spew_atomic("$d/config.d/$_.yml", "features:\n  $_:\n    enabled: true\n") for qw(web login notes certificates);
+spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n");
+spew_atomic("$d/proc/sys/kernel/hostname", "node-a\n");
+spew_atomic("$d/proc/meminfo", "MemTotal:        2048000 kB\n");
+$ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
+$ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_PROC} = "$d/proc";
+$ENV{HEARTH_PROMETHEUS_DIR} = "$d/prom"; $ENV{HEARTH_GRAFANA_DIR} = "$d/grafana"; $ENV{HEARTH_METRICS_SHARE} = "$root/share/metrics";
+$ENV{HEARTH_METRICS_STATE} = "$d/state/fleet.json"; $ENV{HEARTH_METRICS_TEXTFILE_DIR} = "$d/textfile";
+$ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_CA_DIR} = "$d/ca"; $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+
+# ---- the manifest
+require Hearth::Features;
+my $m = Hearth::Features->new(dir => "$d/features")->get('metrics');
+is $m->{module}, 'Hearth::Metrics', 'manifest names the module';
+is_deeply $m->{packages}, ['prometheus-node-exporter'], 'the client installs the node exporter only';
+is_deeply $m->{units}, ['prometheus-node-exporter.service'], 'and runs it';
+is_deeply $m->{metrics}, [ { job => 'node', port => 9100 } ], 'the node exporter is declared the way every exporter is';
+
+# ---- fakes: systemctl, apt, promtool, du; HTTP; the fleet
+our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana);
+$rule_groups = 3; $am_config = "receivers:\n  - name: mail\n    email_configs:\n      - to: x\n";
+my $mono = sub { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
+my $runner = sub (@cmd) {
+    my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+    push @cmds, "@cmd";
+    my $line = "@cmd";
+    if ($line =~ /systemctl .*show -p ActiveState,ActiveEnterTimestampMonotonic -- (\S+)$/) {
+        my $u = $1;
+        return (0, "ActiveState=inactive\nActiveEnterTimestampMonotonic=0\n", '') unless $active{$u};
+        return (0, "ActiveState=active\nActiveEnterTimestampMonotonic=" . int(($mono->() - ($age{$u} // 3600)) * 1e6) . "\n", '');
+    }
+    return (0, "LoadState=loaded\nActiveState=" . ($active{$1} ? 'active' : 'inactive') . "\n", '') if $line =~ /systemctl .*show -p .* -- (\S+)$/;
+    return ($active{$1} ? (0, "active\n", '') : (3, "inactive\n", '')) if $line =~ /is-active -- (\S+)$/;
+    return (1, '', '') if $line =~ /^dpkg-query .* -- (\S+)$/ && $missing{$1};
+    return (0, 'installed 1.0', '') if $line =~ /^dpkg-query/;
+    return (0, "grafana:\n  Installed: (none)\n  Candidate: " . ($no_grafana ? '(none)' : '13.3.1') . "\n  Version table:\n", '') if $line eq 'apt-cache policy grafana';
+    return ($promtool_bad ? (1, '', "  FAILED: parsing YAML file: bad\n") : (0, 'SUCCESS\n', '')) if $line =~ /^promtool/;
+    return (0, '', '') if $line =~ /^amtool/;
+    return (0, "512\t/var/lib/prometheus/metrics2\n", '') if $line =~ /^du -sm/;
+    return (0, '', '');
+};
+my $J = JSON::PP->new->canonical;
+my $http = sub ($method, $url, $body = undef) {
+    my $ok = sub ($data) { { success => 1, status => 200, content => $J->encode($data) } };
+    my $no = { success => 0, status => 599, content => '' };
+    return $no if $url =~ /:9090\// && $down{prometheus};
+    return $no if $url =~ /:9093\// && $down{alertmanager};
+    return $no if $url =~ /:9115\// && $down{blackbox};
+    return $no if $url =~ /:3000\// && $down{grafana};
+    return $no if $url =~ /:9100\// && $down{node};
+    return $ok->({ status => 'success', data => { version => '2.53.5' } }) if $url =~ m{/prometheus/api/v1/status/buildinfo};
+    return $ok->({ status => 'success', data => { activeTargets => [ map { { labels => { job => $_->[0], instance => $_->[1], host => $_->[2] }, health => $_->[3], lastError => $_->[4] // '', scrapePool => $_->[0] } } @targets ] } }) if $url =~ m{/api/v1/targets};
+    return $ok->({ status => 'success', data => { groups => [ map { { name => "g$_" } } 1 .. $rule_groups ] } }) if $url =~ m{/api/v1/rules};
+    return $ok->({ cluster => { status => 'ready' }, versionInfo => { version => '0.28.1' }, config => { original => $am_config } }) if $url =~ m{/alertmanager/api/v2/status};
+    if ($url =~ m{/alertmanager/api/v2/alerts} && $method eq 'POST') { push @posted, $J->decode($body); return $ok->([]) }
+    return $ok->([ map { { labels => { alertname => $_->[0], severity => $_->[1], host => $_->[2] }, annotations => { summary => $_->[3] }, startsAt => '2026-12-12T10:00:00.000Z' } } @alerts ]) if $url =~ m{/alertmanager/api/v2/alerts};
+    return $ok->({ database => 'ok', version => '13.3.1' }) if $url =~ m{:3000/api/health};
+    return { success => 1, status => 200, content => "# metrics\n" } if $url =~ m{/metrics$};
+    return $no;
+};
+package FakeFleet { sub new ($c, %o) { bless {%o}, $c } sub ask ($self, $node, $what) { my $a = $main::answers{$node}; return { node => $node, error => "ssh: connect to host $node port 22: No route to host" } unless $a; return { node => $node, %$a } } }
+sub node_answer (%o) {
+    return { hearth => '0.52.0', hostname => $o{hostname}, ok => JSON::PP::true,
+             features => [ map { { name => $_, enabled => JSON::PP::true, ($_ eq 'web' ? (hosts => $o{hosts} // []) : ()) } } @{ $o{features} // [] } ] };
+}
+require Hearth::CLI;
+require Hearth::Node;
+require Hearth::Systemd;
+my $err = '';
+sub cli ($cfg) {
+    open my $e, '>', \$err;
+    my $cli = bless { out => \*STDOUT, err => $e, opt => {}, config => $cfg }, 'Hearth::CLI';
+    $cli->{node} = Hearth::Node->new(runner => $runner, proc => "$d/proc");
+    $cli->{systemd} = Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc");
+    return $cli;
+}
+sub metrics (%o) {
+    my %fcfg = %{ delete $o{fcfg} // {} };
+    my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $f = $cfg->feature('metrics');
+    my $cli = cli($cfg);
+    my $mod = Hearth::Metrics->new(cli => $cli, name => 'metrics', config => $cfg, fcfg => { %$f, %fcfg }, runner => $runner, http => $http, fleet => FakeFleet->new,
+                                   node_ips => ['10.0.0.11', '192.0.2.11'], now => sub { 1_800_000_000 }, getgr => sub ($g) { $main::groups{$g} }, tsdb_dir => "$d/tsdb", grafana_data => "$d/grafana-data", %o);
+    $cli->{module}{metrics} = $mod;        # the web feature asks the CLI for the metrics module: the same object, with its fakes
+    return $mod;
+}
+our %groups = (grafana => 999);
+sub run_verb ($mod, @argv) { my $out = ''; open my $o, '>', \$out; $mod->{cli}{out} = $o; my $rc = eval { $mod->run(@argv) }; my $x = $@; close $o; $mod->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
+sub set_server ($on) { spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n" . ($on ? "    server: true\n" : '')) }
+
+# ---- the client role
+my $c = metrics();
+ok !$c->server, 'a client by default';
+is_deeply [ $c->units ], [], 'no units of its own on a client';
+is $c->local_address, '10.0.0.11', 'this node is known by its fleet.nodes entry';
+is $c->listen, '10.0.0.11', 'the node exporter listens there';
+is metrics(fcfg => { listen => '10.0.0.99' })->listen, '10.0.0.99', 'or where the config says';
+is $c->metrics_node, undef, 'no metrics node yet';
+is $c->mail_to, 'hostmaster@home.test', 'alerts to the hostmaster by default';
+is $c->mail_from, 'hearth@home.test', 'from hearth';
+is $c->smtp, 'mail.home.test:25', "through the suite's mail host, as the monitor";
+spew_atomic("$d/config.d/monitor.yml", "features:\n  monitor:\n    enabled: true\n    mail_to: ops\@home.test\n");
+is metrics()->mail_to, 'ops@home.test', "the monitor's mail_to when it has one";
+unlink "$d/config.d/monitor.yml";
+like $c->render_dropin('node'), qr{^ExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10\.0\.0\.11:9100 --collector\.textfile\.directory=\Q$d\E/textfile\n}m, 'the node exporter drop-in: the address and the textfile directory';
+$active{'prometheus-node-exporter.service'} = 1;
+my $ck = $c->check;
+is_deeply $ck->{problems}, [], 'client: no problems' or diag explain $ck;
+like join("\n", @{ $ck->{notes} }), qr/fleet\.metrics is not set/, 'but a note: nobody scrapes it yet';
+is $c->status_text, 'exporting on 10.0.0.11:9100 (fleet.metrics unset)', 'status text';
+$down{node} = 1;
+like join("\n", @{ metrics()->check->{problems} }), qr/node exporter is running but not answering on 10\.0\.0\.11:9100/, 'exporter running but silent: a problem';
+$age{'prometheus-node-exporter.service'} = 5;
+is_deeply metrics()->check->{problems}, [], 'not in its first minute though' or diag explain metrics()->check;
+delete $age{'prometheus-node-exporter.service'}; delete $down{node};
+like join("\n", @{ metrics(fcfg => { listen => 'eth0', retention => 'forever' })->check->{problems} }), qr/retention 'forever'.*\n.*listen 'eth0'/, 'bad retention and listen are problems';
+my ($rc, $out) = run_verb($c, 'status');
+is $rc, 0, 'metrics status on a client exits 0';
+like $out, qr/^metrics: client -- exporting on 10\.0\.0\.11:9100 \(fleet\.metrics unset\)\n  textfile metrics: \Q$d\E\/textfile\n  metrics node:     not set/, 'and says the role';
+($rc, $out) = run_verb($c, 'url');
+like $out, qr/^this node is not the metrics server\n/, 'url on a client';
+($rc, $out, my $x) = run_verb($c, 'alerts');
+like $x, qr/not the metrics server/, 'alerts on a client says where to look';
+# prepare on a client: the group, the directory, the drop-in
+@cmds = ();
+my @ch = $c->prepare;
+like "@cmds", qr/groupadd --system hearth-metrics/, 'the hearth-metrics group is made';
+ok -d "$d/textfile", 'the textfile directory exists';
+ok -f "$d/etc/prometheus-node-exporter.service.d/hearth-metrics.conf", 'the node exporter drop-in is written';
+like join("\n", @ch), qr/created group hearth-metrics\n.*made .*textfile.*\n.*wrote .*hearth-metrics\.conf/, 'and all three are reported';
+like "@cmds", qr/daemon-reload/, 'systemd re-reads';
+$groups{'hearth-metrics'} = 998;
+is_deeply [ metrics()->prepare ], [], 'a second prepare changes nothing';
+$active{'prometheus-node-exporter.service'} = 1;
+is_deeply [ $c->reconcile ], ['restarted prometheus-node-exporter.service'], 'the drop-in change restarts the exporter';
+is_deeply [ $c->reconcile ], [], 'once';
+
+# ---- the server role: config
+set_server(1);
+my $s = metrics();
+ok $s->server, 'server: true';
+is_deeply [ $s->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service hearth-metrics-refresh.timer)], 'the server units come from the module';
+is $s->retention, '30d', 'retention 30d by default';
+is $s->site_scheme, 'http', 'no TLS yet: http';
+is $s->url, 'http://metrics.home.test/', 'the site';
+is_deeply [ $s->tls_names ], ['metrics.home.test'], 'the name joins the certificate';
+$ck = $s->check;
+like join("\n", @{ $ck->{problems} }), qr/^$/, 'server with web and login: no config problem' or diag explain $ck;
+spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: false\n");
+like join("\n", @{ metrics()->check->{problems} }), qr/server: true needs the web and login features/, 'the server needs web and login';
+spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+spew_atomic("$d/config.d/fleet-m.yml", "fleet:\n  metrics: 10.0.0.12\n");
+like join("\n", @{ metrics()->check->{problems} }), qr/fleet\.metrics is 10\.0\.0\.12 but this node is the server \(10\.0\.0\.11\)/, 'fleet.metrics pointing elsewhere is a problem';
+unlink "$d/config.d/fleet-m.yml";
+like join("\n", @{ metrics(fcfg => { mail_to => 'nobody', smtp => 'mailhost' })->check->{problems} }), qr/mail_to 'nobody'.*\n.*smtp 'mailhost'/, 'mail_to and smtp are checked';
+like join("\n", @{ metrics(fcfg => { smtp_user => 'alerts@home.test' })->check->{problems} }), qr/smtp_user is set but .*metrics-smtp\.password is missing/, 'a user needs its password file';
+
+# ---- what to scrape: the manifests
+my $jobs = $s->jobs;
+is_deeply [ sort keys %$jobs ], [qw(dovecot hearth node pdns postfix postgres)], 'every job the manifests declare';
+is_deeply $jobs->{hearth}, [ { job => 'hearth', via => 'web', host => 'notes', feature => 'notes' } ], 'a daemon reached through its site';
+is_deeply $jobs->{node}, [ { job => 'node', port => 9100, feature => 'metrics' } ], 'the node exporter, from this feature';
+
+# ---- the fleet's view
+my $lv = $s->local_view;
+is $lv->{hostname}, 'node-a', 'this node: its hostname';
+is_deeply $lv->{features}, [qw(certificates login metrics notes web)], 'its enabled features';
+is_deeply $lv->{hosts}, [qw(home.test login.home.test metrics.home.test www.home.test)], 'the sites its web feature serves (the metrics site among them)';
+is $lv->{tls}, 0, 'no certificate yet';
+%answers = ('10.0.0.12' => node_answer(hostname => 'node-b', features => [qw(metrics mail db certificates)]));
+my @asked = $s->ask_nodes;
+is_deeply \@asked, ['10.0.0.12'], 'the other node answered for the first time';
+ok -f "$d/state/fleet.json", 'the answers are kept';
+my $view = $s->view;
+is_deeply [ sort keys %$view ], [qw(10.0.0.11 10.0.0.12)], 'the view: this node and the other';
+is_deeply $view->{'10.0.0.12'}{features}, [qw(certificates db mail metrics)], 'what the other runs';
+is $view->{'10.0.0.12'}{tls}, 1, 'it has certificates';
+is_deeply [ metrics()->ask_nodes ], [], 'the same answer again is no change';
+%answers = ();
+is_deeply [ metrics()->ask_nodes ], [], 'a node that does not answer...';
+my $s2 = metrics();
+is $s2->view->{'10.0.0.12'}{hostname}, 'node-b', '...keeps its last answer';
+like join("\n", @{ $s2->check->{notes} }), qr/10\.0\.0\.12 did not answer \(ssh: connect.*\); scraping what it said before/, 'and the doctor notes it';
+%answers = ('10.0.0.12' => node_answer(hostname => 'node-b', features => [qw(metrics mail db certificates)]));
+metrics()->ask_nodes;
+
+# ---- the target files
+my $g = $s->target_groups;
+is_deeply [ sort keys %$g ], [qw(dovecot hearth node pdns postfix postgres)], 'a file per job, empty or not';
+is_deeply $g->{node}, [ { targets => ['10.0.0.11:9100'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'metrics' } },
+                        { targets => ['10.0.0.12:9100'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'metrics' } } ], 'node: both nodes, labelled host/node/feature';
+is_deeply $g->{postfix}, [ { targets => ['10.0.0.12:9154'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'mail' } } ], 'postfix: the mail node only';
+is_deeply $g->{postgres}, [ { targets => ['10.0.0.12:9187'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'db' } } ], 'postgres: the db node';
+is_deeply $g->{pdns}, [], 'pdns: nobody runs dns';
+is_deeply $g->{hearth}, [ { targets => ['notes.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'http' } } ], 'a daemon via web: by its site name, http without TLS';
+my $x1 = metrics(fcfg => { targets_extra => [ { job => 'node', targets => ['198.51.100.5:9100'], labels => { host => 'nas' } }, { job => 'ups', targets => ['198.51.100.6:9199'] } ] });
+my $gx = $x1->target_groups;
+is_deeply $gx->{node}[2], { targets => ['198.51.100.5:9100'], labels => { host => 'nas', extra => 'config' } }, 'targets_extra adds to a job';
+is_deeply $gx->{ups}, [ { targets => ['198.51.100.6:9199'], labels => { extra => 'config' } } ], 'or makes one';
+like $x1->render_prometheus, qr/^  - job_name: ups\n    file_sd_configs:/m, 'and the job is scraped';
+my $pg = $s->probe_groups;
+is_deeply $pg, [ { targets => [ map { "http://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], labels => { host => 'node-a', node => '10.0.0.11', __param_module => 'http_site' } } ],
+    'the probes: every site this node serves, http without TLS; the other node serves none';
+is_deeply metrics(fcfg => { probes_extra => ['https://status.example.net/'] })->probe_groups->[-1], { targets => ['https://status.example.net/'], labels => { extra => 'config' } }, 'probes_extra';
+
+# ---- with TLS: the Hearth CA is trusted, the scrapes and probes go https
+spew_atomic("$d/tls/node-fullchain.crt", "crt\n"); spew_atomic("$d/tls/node.key", "key\n"); spew_atomic("$d/ca/ca.crt", "-----BEGIN CERTIFICATE-----\nfake\n");
+$s = metrics();
+is $s->site_scheme, 'https', 'TLS now';
+is $s->ca_source, "$d/ca/ca.crt", 'the Hearth CA is known';
+is_deeply $s->target_groups->{hearth}, [ { targets => ['notes.home.test:443'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'https' } } ], 'the daemon via web is scraped over https';
+is_deeply $s->probe_groups->[0]{targets}, [ map { "https://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], 'the probes over https';
+is_deeply $s->probe_groups->[0]{labels}, { host => 'node-a', node => '10.0.0.11' }, 'with the default (TLS-requiring) module';
+
+# ---- the rendered files
+my @w = $s->write_server_files;
+ok -f "$d/prom/prometheus.yml", 'prometheus.yml written';
+my $p = slurp("$d/prom/prometheus.yml");
+like $p, qr/^# Managed by hearth \(metrics feature\)/, 'marked as ours';
+like $p, qr/^global:\n  scrape_interval: 15s\n  evaluation_interval: 15s\n  external_labels:\n    fleet: 'home\.test'\n/m, '15 s scrapes, the fleet label';
+like $p, qr/^alerting:\n  alertmanagers:\n    - path_prefix: \/alertmanager\/\n      static_configs:\n        - targets: \['127\.0\.0\.1:9093'\]/m, 'Alertmanager under its prefix on the loopback';
+like $p, qr/^rule_files:\n  - \Q$d\E\/prom\/rules\/\*\.yml\n/m, 'the rules directory';
+like $p, qr/^  - job_name: $_(?:    # [a-z]+)?\n/m, "a scrape job: $_" for qw(prometheus alertmanager blackbox grafana node postfix dovecot postgres pdns hearth blackbox-http);
+like $p, qr/^  - job_name: postfix    # mail\n    file_sd_configs:\n      - files: \['\Q$d\E\/prom\/targets\/postfix\.json'\]\n        refresh_interval: 30s\n/m, 'a job reads its target file';
+like $p, qr/^  - job_name: hearth    # notes\n    tls_config:\n      ca_file: \Q$d\E\/prom\/ca\.crt\n/m, 'the https scrape of a daemon trusts the Hearth CA';
+like $p, qr/^  - job_name: pdns    # dns\n    file_sd_configs:.*\n.*\n.*\n    metric_relabel_configs:\n.*\n        regex: 'pdns_auth_\(backend_queries/m, 'PowerDNS counters get their _total';
+like $p, qr/job_name: blackbox-http\n    metrics_path: \/probe\n    params:\n      module: \[https_site\]\n.*\n      - files: \['\Q$d\E\/prom\/targets\/blackbox-http\.json'\].*\n.*\n    relabel_configs:.*\n.*__address__\]\n        target_label: __param_target\n.*\n        target_label: instance\n      - target_label: __address__\n        replacement: 127\.0\.0\.1:9115\n/s, 'the probes go through the blackbox exporter';
+unlike $p, qr/job_name: ups/, 'no extra job without targets_extra';
+is_deeply JSON::PP->new->decode(slurp("$d/prom/targets/node.json")), $s->target_groups->{node}, 'targets/node.json holds the node job';
+is_deeply JSON::PP->new->decode(slurp("$d/prom/targets/pdns.json")), [], 'an empty job file is an empty list';
+is_deeply JSON::PP->new->decode(slurp("$d/prom/targets/blackbox-http.json")), $s->probe_groups, 'the probe list';
+ok -f "$d/prom/rules/$_.yml", "rules/$_.yml copied" for qw(fleet sites hearth);
+like slurp("$d/prom/rules/fleet.yml"), qr/^# Managed by hearth.*\n# The plain ones/, 'a copied rule file carries the mark and the original';
+my $am = slurp("$d/prom/alertmanager.yml");
+like $am, qr/^global:\n  resolve_timeout: 5m\n  smtp_smarthost: 'mail\.home\.test:25'\n  smtp_from: 'hearth\@home\.test'\n  smtp_hello: 'node-a'\n  smtp_require_tls: false/m, "Alertmanager mails through the suite's server, plain, as the monitor";
+like $am, qr/^templates:\n  - '\Q$d\E\/prom\/alertmanager\.tmpl'/m, 'with the template';
+like $am, qr/^route:\n  receiver: mail\n  group_by: \['alertname', 'host'\]\n  group_wait: 30s\n  group_interval: 5m\n  repeat_interval: 4h\n  routes:\n    - matchers: \['alertname="Watchdog"'\]\n      receiver: 'null'/m, 'group wait 30 s, repeat 4 h, the Watchdog to null';
+like $am, qr/^receivers:\n  - name: 'null'\n  - name: mail\n    email_configs:\n      - to: 'hostmaster\@home\.test'\n        send_resolved: true\n        headers:\n          Subject: '\{\{ template "hearth\.subject" \. \}\}'\n        text: '\{\{ template "hearth\.text" \. \}\}'/m, 'one mail receiver, worded by the template';
+like slurp("$d/prom/alertmanager.tmpl"), qr/define "hearth\.subject".*define "hearth\.text"/s, 'the template defines both';
+spew_atomic("$d/state/metrics-smtp.password", "x\n");
+my $ams = metrics(fcfg => { smtp => 'smtp.example.net:587', smtp_user => 'alerts@home.test', smtp_password_file => "$d/state/metrics-smtp.password" })->render_alertmanager;
+like $ams, qr/smtp_smarthost: 'smtp\.example\.net:587'\n.*\n.*\n  smtp_auth_username: 'alerts\@home\.test'\n  smtp_auth_password_file: '\Q$d\E\/state\/metrics-smtp\.password'\n  smtp_require_tls: true\n/, 'a server with a password: the user, the file, TLS required';
+unlike $ams, qr/^x$/m, 'the password itself is nowhere in the config';
+my $bb = slurp("$d/prom/blackbox.yml");
+like $bb, qr/^modules:\n  https_site:\n    prober: http\n    timeout: 10s\n    http:\n      method: GET\n      valid_status_codes: \[200, 204, 301, 302, 303, 307, 308, 401, 403, 404\]\n      follow_redirects: false\n      fail_if_not_ssl: true\n      preferred_ip_protocol: ip4\n      tls_config:\n        ca_file: \Q$d\E\/prom\/ca\.crt/m, 'the https module: served over TLS is up, the Hearth CA trusted';
+like $bb, qr/^  http_site:\n    prober: http\n(?:.*\n){4}      follow_redirects: false\n      preferred_ip_protocol: ip4\n/m, 'and the plain one';
+is slurp("$d/prom/ca.crt"), slurp("$d/ca/ca.crt"), 'the CA copied for the prometheus user';
+like slurp("$d/etc/prometheus.service.d/hearth-metrics.conf"), qr{^ExecStart=\nExecStart=/usr/bin/prometheus --config\.file=\Q$d\E/prom/prometheus\.yml --storage\.tsdb\.path=\Q$d\E/tsdb --storage\.tsdb\.retention\.time=30d --web\.listen-address=127\.0\.0\.1:9090 --web\.external-url=https://metrics\.home\.test/prometheus/ --web\.route-prefix=/prometheus/\n}m, 'the Prometheus flags';
+like slurp("$d/etc/prometheus-alertmanager.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/alertmanager\.yml .*--web\.listen-address=127\.0\.0\.1:9093 --web\.external-url=https://metrics\.home\.test/alertmanager/ --web\.route-prefix=/alertmanager/ --cluster\.listen-address=\n}m, 'the Alertmanager flags';
+like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/blackbox\.yml --web\.listen-address=127\.0\.0\.1:9115\n}m, 'the prober flags';
+my $gf = slurp("$d/etc/grafana-server.service.d/hearth-metrics.conf");
+like $gf, qr/^Environment=$_\n/m, "Grafana: $_" for ('GF_SERVER_HTTP_ADDR=127.0.0.1', 'GF_SERVER_ROOT_URL=https://metrics.home.test/', 'GF_AUTH_PROXY_ENABLED=true', 'GF_AUTH_PROXY_HEADER_NAME=X-Remote-User',
+    'GF_AUTH_PROXY_WHITELIST=127.0.0.1', 'GF_AUTH_PROXY_AUTO_SIGN_UP=true', 'GF_AUTH_DISABLE_LOGIN_FORM=true', 'GF_AUTH_ANONYMOUS_ENABLED=false', 'GF_AUTH_BASIC_ENABLED=false', 'GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin',
+    'GF_ANALYTICS_REPORTING_ENABLED=false', 'GF_ANALYTICS_CHECK_FOR_UPDATES=false', 'GF_SECURITY_COOKIE_SECURE=true', "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=$root/share/metrics/dashboards/fleet-host-health.json");
+like slurp("$d/grafana/provisioning/datasources/hearth.yaml"), qr/^datasources:\n  - name: Prometheus\n    uid: hearth-prometheus\n    type: prometheus\n    access: proxy\n    url: http:\/\/127\.0\.0\.1:9090\/prometheus\n    isDefault: true\n    editable: false/m, 'the data source the dashboards refer to';
+like slurp("$d/grafana/provisioning/dashboards/hearth.yaml"), qr/^providers:\n  - name: hearth\n.*\n    folder: Hearth\n    type: file\n    disableDeletion: true\n.*\n    allowUiUpdates: false\n    options:\n      path: \Q$root\E\/share\/metrics\/dashboards\n/m, 'the dashboards folder, read-only';
+like "@cmds", qr/promtool check config \Q$d\E\/prom\/prometheus\.yml/, 'promtool checked the result';
+like "@cmds", qr/amtool check-config \Q$d\E\/prom\/alertmanager\.yml/, 'amtool too';
+is_deeply [ metrics()->write_server_files ], [], 'written once';
+# a rejected configuration is put back
+$promtool_bad = 1;
+my $before = slurp("$d/prom/prometheus.yml");
+my $bad = metrics(fcfg => { retention => '60d', targets_extra => [ { job => 'ups', targets => ['198.51.100.6:9199'] } ] });
+eval { $bad->write_server_files };
+like $@, qr/promtool rejects the new configuration, the previous files were put back: .*bad/, 'promtool says no: an error';
+is slurp("$d/prom/prometheus.yml"), $before, 'and the previous prometheus.yml is back';
+$promtool_bad = 0;
+
+# ---- the site
+my ($site) = $s->http_sites;
+is $site->{name}, 'metrics', 'the site is named metrics';
+is $site->{host}, 'metrics', 'under base_domain';
+is $site->{proxy}, 'http://127.0.0.1:3000', 'to Grafana';
+is $site->{auth}, 'basic', 'behind the login, HTTP Basic allowed';
+is $site->{role}, 'admin', 'for admins';
+like $site->{extra}, qr{location /prometheus/ \{\n        auth_request /_hearth/auth;\n        proxy_pass http://127\.0\.0\.1:9090;}, 'Prometheus under /prometheus/, behind the same auth';
+like $site->{extra}, qr{location /alertmanager/ \{\n        auth_request /_hearth/auth;\n        proxy_pass http://127\.0\.0\.1:9093;}, 'Alertmanager under /alertmanager/';
+like $site->{extra}, qr{location /api/live/ \{\n        auth_request /_hearth/auth;\n.*Upgrade \$http_upgrade;.*X-Remote-User \$hearth_email;}s, 'Grafana Live as a WebSocket, with the account';
+my $web = $s->cli->module('web');
+my ($sites, $problems) = $web->sites;
+is_deeply $problems, [], 'the web feature takes the site' or diag explain $problems;
+my ($ms) = grep { $_->{name} eq 'metrics' } @$sites;
+is_deeply $ms->{hosts}, ['metrics.home.test'], 'metrics.home.test';
+is $ms->{role}, 'admin', 'with its role';
+my $nginx = $web->render($ms);
+like $nginx, qr{location = /_hearth/auth \{\n        internal;\n        proxy_pass http://127\.0\.0\.1:8081/auth\?role=admin;}, 'nginx asks the login for the admin role: 403 to everyone else';
+like $nginx, qr{server_name metrics\.home\.test;}, 'the server name';
+like $nginx, qr{proxy_set_header X-Remote-User \$hearth_email;}, 'Grafana reads the account from X-Remote-User';
+like $nginx, qr{location /prometheus/ \{}, 'the extra locations are in';
+is_deeply [ grep { $_->{name} eq 'metrics' } @{ (metrics(fcfg => { server => 0 })->cli->module('web')->sites)[0] } ], [], 'a client brings no site';
+# a role that is not a word is refused
+{ package BadRole; our @ISA = ('Hearth::Metrics'); sub http_sites { return ({ name => 'metrics', host => 'metrics', proxy => 'http://127.0.0.1:3000', auth => 1, role => 'Admin Role' }) } }
+my $br = metrics(); bless $br, 'BadRole';
+like join("\n", @{ ($br->cli->module('web')->sites)[1] }), qr/site metrics: role must be a lower-case word/, 'the web feature checks the role name';
+
+# ---- prepare on the server: install, fleet.metrics, the files; reconcile
+set_server(1);
+%missing = map { $_ => 1 } qw(prometheus prometheus-alertmanager prometheus-blackbox-exporter grafana);
+@cmds = ();
+$s = metrics();
+@ch = $s->prepare;
+like join("\n", @ch), qr/installed prometheus prometheus-alertmanager prometheus-blackbox-exporter grafana/, 'the server packages are installed by the module';
+like "@cmds", qr/systemctl --no-ask-password mask --runtime -- prometheus\.service prometheus-alertmanager\.service prometheus-blackbox-exporter\.service grafana-server\.service .*apt-get -q -y --no-install-recommends .*install -- prometheus prometheus-alertmanager prometheus-blackbox-exporter grafana .*unmask --runtime -- prometheus\.service/, 'masked before the install so no postinst starts a stock daemon, unmasked after';
+like join("\n", @ch), qr/set fleet\.metrics to 10\.0\.0\.11 \(the nodes let this node scrape them\)/, 'fleet.metrics is set to this node';
+ok -f "$d/config.d/fleet.yml", 'in the fleet drop-in';
+is Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{metrics}, '10.0.0.11', 'and the config says so';
+is_deeply [ Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{nodes}->@* ], [qw(10.0.0.11 10.0.0.12)], 'fleet.nodes untouched';
+%missing = ();
+is_deeply [ grep { !/^(asked|wrote|rewrote|removed)/ } metrics()->prepare ], [], 'a second prepare installs and sets nothing' or diag explain [ metrics()->prepare ];
+# a node without the fleet's apt source: Prometheus and the rest run, Grafana waits, and the doctor says so
+$no_grafana = 1; $missing{grafana} = 1;
+my $ng = metrics();
+is_deeply [ $ng->install_server ], ['grafana is not available from any apt source here (the fleet\'s repository, docs/metrics.md): no dashboards until it is'], 'no candidate for grafana: a note, nothing installed';
+unlike "@cmds", qr/apt-get .*install -- grafana/, 'and no apt-get for it';
+is_deeply [ $ng->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service hearth-metrics-refresh.timer)], 'grafana-server.service is not among the units then';
+like join("\n", @{ $ng->check->{notes} }), qr/Grafana is not installed \(it comes from the fleet's apt repository/, 'the doctor notes it';
+$no_grafana = 0; %missing = ();
+is_deeply metrics()->check->{notes}, [], 'no note about fleet.metrics any more' or diag explain metrics()->check;
+$active{$_} = 1 for qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service);
+@cmds = ();
+$s = metrics(); $s->{touched} = { 'prometheus-unit' => 1, alertmanager => 1, grafana => 1, blackbox => 1 };
+is_deeply [ $s->reconcile ], ['reloaded prometheus-alertmanager.service', 'reloaded prometheus-blackbox-exporter.service', 'restarted grafana-server.service', 'restarted prometheus.service'], 'a flag change restarts, a file change reloads, Grafana only restarts';
+like "@cmds", qr/systemctl --no-ask-password reload -- prometheus-alertmanager\.service/, 'through systemctl';
+$s = metrics(); $s->{touched} = { prometheus => 1 }; delete $active{'prometheus.service'};
+is_deeply [ $s->reconcile ], [], 'a daemon that is not running is not reloaded';
+$active{'prometheus.service'} = 1;
+
+# ---- the checks the doctor sees, the status, the verbs (fake HTTP)
+@targets = (['node', '10.0.0.11:9100', 'node-a', 'up'], ['node', '10.0.0.12:9100', 'node-b', 'up'], ['postfix', '10.0.0.12:9154', 'node-b', 'up'], ['blackbox-http', 'https://login.home.test/', 'node-a', 'up']);
+@alerts = (['Watchdog', 'none', undef, 'Always firing']);
+$s = metrics();
+$ck = $s->check;
+is_deeply $ck->{problems}, [], 'all up: no problem' or diag explain $ck;
+is_deeply $ck->{notes}, [], 'and nothing firing';
+is $s->status_text, 'server: 4/4 targets up, keeps 30d', 'status text';
+is_deeply $s->status_extra, { role => 'server', alerts_firing => 0, url => 'https://metrics.home.test/' }, 'status extra for the fleet';
+@targets[2] = ['postfix', '10.0.0.12:9154', 'node-b', 'down', 'connection refused'];
+@alerts = (['Watchdog', 'none', undef, 'Always firing'], ['HostDown', 'critical', 'node-c', 'node-c is not answering (node exporter down for 10 minutes)']);
+$s = metrics();
+$ck = $s->check;
+is_deeply $ck->{problems}, ['target down: postfix 10.0.0.12:9154 (node-b): connection refused'], 'a down target is a problem naming job and instance';
+is_deeply $ck->{notes}, ['1 alert firing (hearth metrics alerts)'], 'the firing alert is a note (the Watchdog is not counted)';
+is $s->status_text, 'server: 3/4 targets up, 1 alert firing, keeps 30d', 'status text with trouble';
+$rule_groups = 0; $am_config = 'receivers: []';
+like join("\n", @{ metrics()->check->{problems} }), qr/no alert rules are loaded.*\n.*Alertmanager has no mail receiver/, 'no rules, no receiver: problems';
+$rule_groups = 3; $am_config = "email_configs:\n";
+$down{grafana} = 1;
+like join("\n", @{ metrics()->check->{problems} }), qr/grafana is running but not answering on 127\.0\.0\.1:3000/, 'Grafana silent: a problem';
+$age{'grafana-server.service'} = 10;
+like join("\n", @{ metrics()->check->{notes} }), qr/grafana is running but not answering on 127\.0\.0\.1:3000 \(started just now\)/, 'unless it just started: a note';
+delete $age{'grafana-server.service'}; delete $down{grafana};
+($rc, $out) = run_verb($s, 'status');
+is $rc, 1, 'metrics status exits 1 with a target down';
+like $out, qr/^metrics: server at https:\/\/metrics\.home\.test\/\n  prometheus:   answering \(2\.53\.5\)\n  alertmanager: answering \(0\.28\.1\)\n  blackbox:     answering\n  grafana:      answering \(13\.3\.1\)\n  retention:    30d, 512 MB on disk\n  alerts to:    hostmaster\@home\.test through mail\.home\.test:25\n  rules:        3 groups loaded, the Watchdog reaches Alertmanager\n  targets:\n    blackbox-http    1\/1 up\n    node             2\/2 up\n    postfix          0\/1 up\n    down: postfix 10\.0\.0\.12:9154 -- connection refused\n  alerts:       1 firing \(hearth metrics alerts\)\n/, 'the status page';
+($rc, $out) = run_verb($s, 'alerts');
+is $rc, 1, 'alerts exits 1 when one fires';
+like $out, qr/^ALERT     SEVERITY  WHERE   SINCE             SUMMARY\nHostDown  critical  node-c  2026-12-12 10:00  node-c is not answering/, 'the alerts table, the Watchdog left out';
+@alerts = (['Watchdog', 'none', undef, 'Always firing']);
+($rc, $out) = run_verb(metrics(), 'alerts');
+is $rc, 0, 'nothing firing: exit 0';
+like $out, qr/^no alerts firing \(the Watchdog is: the pipeline lives\)\n/, 'and says the pipeline lives';
+@alerts = ();
+like((run_verb(metrics(), 'alerts'))[1], qr/no Watchdog: Prometheus is not reaching Alertmanager/, 'no Watchdog either: says so');
+($rc, $out) = run_verb($s, 'targets');
+is $rc, 1, 'targets exits 1 with one down';
+like $out, qr/^JOB\s+TARGET\s+HOST\s+FEATURE\s+STATE\n/, 'the targets table';
+like $out, qr/^hearth\s+notes\.home\.test:443\s+node-a\s+notes\s+not scraped yet\n/m, 'a target Prometheus has not seen yet';
+like $out, qr/^node\s+10\.0\.0\.11:9100\s+node-a\s+metrics\s+up\n/m, 'one that is up';
+like $out, qr/^postfix\s+10\.0\.0\.12:9154\s+node-b\s+mail\s+DOWN: connection refused\n/m, 'one that is down';
+like $out, qr/^blackbox-http\s+https:\/\/login\.home\.test\/\s+node-a\s+probe\s+up\n/m, 'a probe';
+%answers = ('10.0.0.12' => node_answer(hostname => 'node-b', features => [qw(metrics mail db dns certificates)]));
+($rc, $out) = run_verb(metrics(), 'targets', '--refresh');
+like $out, qr/^new answers from 10\.0\.0\.12\n  rewrote .*\/targets\/pdns\.json\n/, '--refresh asks the nodes and rewrites what changed';
+is_deeply JSON::PP->new->decode(slurp("$d/prom/targets/pdns.json")), [ { targets => ['10.0.0.12:8081'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'dns' } } ], 'dns enabled on node-b: a pdns target';
+($rc, $out) = run_verb(metrics(), 'targets', '--refresh', '--quiet');
+is $out, '', '--quiet with nothing changed says nothing';
+($rc, $out) = run_verb($s, 'url');
+is $out, "https://metrics.home.test/\nhttps://metrics.home.test/prometheus/\nhttps://metrics.home.test/alertmanager/\n", 'the URLs';
+($rc, $out) = run_verb($s, 'test');
+is $rc, 0, 'a test alert is sent';
+is $posted[0][0]{labels}{alertname}, 'HearthTestAlert', 'to Alertmanager';
+is $posted[0][0]{labels}{host}, 'node-a', 'naming this node';
+like $out, qr/^sent HearthTestAlert to Alertmanager: a mail to hostmaster\@home\.test through mail\.home\.test:25 within a minute/, 'and says so';
+@cmds = ();
+($rc, $out) = run_verb(metrics(fcfg => { retention => '60d', targets_extra => [ { job => 'ups', targets => ['198.51.100.6:9199'] } ] }), 'reload');
+like $out, qr/rewrote .*prom\/prometheus\.yml\n.*wrote .*targets\/ups\.json\n.*rewrote .*prometheus\.service\.d\/hearth-metrics\.conf\n.*reloaded prometheus\.service\n.*prometheus\.service needs a restart for its new flags \(hearth apply\)/s, 'reload rewrites what the config changed, reloads, and says what waits for apply';
+unlike "@cmds", qr/restart/, 'reload never restarts';
+($rc, $out) = run_verb(metrics(fcfg => { retention => '60d', targets_extra => [ { job => 'ups', targets => ['198.51.100.6:9199'] } ] }), 'reload');
+like $out, qr/^nothing to change/, 'twice: nothing';
+run_verb(metrics(), 'reload');
+($rc, $out, $x) = run_verb($s, 'bogus');
+like $x, qr/unknown verb 'bogus'/, 'an unknown verb';
+ok((grep { $_->{read} } $s->verbs) == 4, 'four read-only verbs for the MCP side');
+
+# ---- forget, data, backup
+set_server(1);
+mkdir "$d/tsdb"; mkdir "$d/grafana-data";
+$s = metrics();
+is_deeply [ $s->backup_paths ], ["$d/grafana-data"], "the backup takes Grafana's database, not the TSDB";
+is_deeply [ map { $_->{path} } $s->data ], ["$d/tsdb", "$d/grafana-data", "$d/textfile"], 'the data forget keeps without --data';
+my @gone = $s->forget;
+ok !-e "$d/prom/prometheus.yml" && !-e "$d/prom/targets" && !-e "$d/prom/rules" && !-d "$d/prom", 'forget: the Prometheus directory is gone';
+ok !-e "$d/etc/prometheus.service.d/hearth-metrics.conf" && !-e "$d/etc/grafana-server.service.d/hearth-metrics.conf" && !-e "$d/etc/prometheus-node-exporter.service.d/hearth-metrics.conf", 'the drop-ins are gone';
+ok !-e "$d/grafana/provisioning/datasources/hearth.yaml", 'the provisioning too';
+ok !-e "$d/state/fleet.json", 'and the nodes\' answers';
+ok -d "$d/tsdb" && -d "$d/textfile", 'the data stays';
+like join("\n", @gone), qr/removed .*prometheus\.yml/, 'reported';
+is_deeply [ metrics()->forget ], [], 'nothing twice';
+
+# ---- what ships: rules, template, dashboards
+for my $f (qw(fleet sites hearth)) {
+    my $y = YAML::XS::Load(slurp("$root/share/metrics/rules/$f.yml"));
+    ok ref $y->{groups} eq 'ARRAY' && @{ $y->{groups} }, "rules/$f.yml parses with groups";
+    for my $r (map { @{ $_->{rules} } } @{ $y->{groups} }) { ok defined $r->{alert} && defined $r->{expr} && ($r->{alert} eq 'Watchdog' || defined $r->{for}) && defined $r->{annotations}{summary}, "rule $r->{alert}: alert, expr, for, summary" }
+}
+my %alerts = map { $_->{alert} => 1 } map { @{ $_->{rules} } } map { @{ YAML::XS::Load(slurp("$root/share/metrics/rules/$_.yml"))->{groups} } } qw(fleet sites hearth);
+is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown HearthBackupStale HearthDoctorUnhealthy HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskGrowingFast Watchdog)], 'the rule set';
+opendir my $dh, "$root/share/metrics/dashboards" or die;
+my @dash = sort grep { /\.json$/ } readdir $dh;
+closedir $dh;
+is_deeply \@dash, [qw(badips.json daemons.json db-overview.json dns-overview.json fleet-host-health.json mail-flow.json web-nginx.json)], 'the seven dashboards';
+for my $f (@dash) {
+    my $text = slurp("$root/share/metrics/dashboards/$f");
+    my $j = eval { JSON::PP->new->decode($text) };
+    ok $j, "$f parses";
+    is $j->{uid}, 'hearth-' . ($f =~ s/\.json$//r), "$f: its uid";
+    ok !$j->{editable}, "$f: not editable";
+    my (%types, %ds, $n);
+    my $walk; $walk = sub ($ps) { for my $x (@$ps) { $types{ $x->{type} }++; $n++ unless $x->{type} eq 'row'; $ds{ $x->{datasource}{uid} // '?' }++ if ref $x->{datasource}; $ds{ $_->{datasource}{uid} // '?' }++ for grep { ref $_->{datasource} } @{ $x->{targets} // [] }; $walk->($x->{panels}) if $x->{panels} } };
+    $walk->($j->{panels});
+    ok $n >= 5, "$f: $n panels";
+    is_deeply [ sort grep { $_ ne 'row' } keys %types ], [ grep { $types{$_} } qw(stat timeseries) ], "$f: only Grafana's built-in stat and timeseries panels";
+    is_deeply [ keys %ds ], ['hearth-prometheus'], "$f: every query on the hearth-prometheus data source";
+    unlike $text, qr/homelab|mailmasker|silverlinings|prod-|10\.50\.|forge\.name|\bservice\b/i, "$f: no literal of the old fleet";
+}
+like slurp("$root/share/metrics/dashboards/daemons.json"), qr/hearth_http_requests_total\{status_class=\\"5xx\\"\}/, 'the daemons dashboard uses the contract\'s metric names';
+like slurp("$root/share/metrics/dashboards/dns-overview.json"), qr/pdns_auth_udp_queries_total/, 'the DNS dashboard uses the renamed PowerDNS counters';
+
+done_testing;

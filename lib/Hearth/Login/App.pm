@@ -18,6 +18,7 @@ use Hearth::Util ();
 #   GET  /login     the form (?next=/where/to/go, same base_domain only)
 #   POST /login     email + password -> session cookie, 302 to next
 #   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer), 401 otherwise
+#                   ?role=admin: 403 unless the account has that role (a site for admins only)
 #   GET  /auth      the same for nginx's auth_request on a site with auth: basic -- the cookie, a
 #                   bearer token, or HTTP Basic (email + password, for a phone's calendar client);
 #                   401 with WWW-Authenticate otherwise. A checked password is remembered 10 minutes.
@@ -596,6 +597,9 @@ sub logout ($c) {
 sub whoami ($c) {
     $c->res->headers->cache_control('no-store');
     my $s = $c->current or return $c->render(json => { error => 'not signed in' }, status => 401);
+    # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
+    # shut without sending the account to sign in again (it is signed in; it is just not that)
+    if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
     # headers too: nginx's auth_request hands them to the protected app
     my $h = $c->res->headers;
     $h->header('X-Hearth-Account' => $s->{account_id});
@@ -700,6 +704,9 @@ sub auth ($c) {
         $c->res->headers->www_authenticate('Basic realm="' . $c->app->base_domain . '"');
         return $c->render(json => { error => 'not signed in' }, status => 401);
     }
+    # a site for one role asks for it (?role=admin, from the web feature's role => on the site): 403 keeps the door
+    # shut without sending the account to sign in again (it is signed in; it is just not that)
+    if (my $need = $c->param('role')) { return $c->render(json => { error => "needs the $need role" }, status => 403) unless grep { $_ eq $need } split /,/, ($s->{roles} // '') }
     my $h = $c->res->headers;
     $h->header('X-Hearth-Account' => $s->{account_id});
     $h->header('X-Hearth-Email' => $s->{email});

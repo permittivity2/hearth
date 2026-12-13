@@ -96,6 +96,9 @@ my $sid = $cookie->value;
 
 $t->get_ok('/whoami')->status_is(200)->json_is('/email' => 'ann@home.test')->json_is('/roles' => [qw(admin user)])->json_is('/account_id' => 1);
 $t->header_is('X-Hearth-Email' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->header_is('X-Hearth-Roles' => 'admin,user');   # for nginx auth_request
+# a site for one role (the metrics site, admins only): the role on the account passes, any other is a 403, not a 401
+$t->get_ok('/whoami?role=admin')->status_is(200)->json_is('/email' => 'ann@home.test');
+$t->get_ok('/whoami?role=editor')->status_is(403)->json_is('/error' => 'needs the editor role');
 ok $store->{touched}{$sid}, 'session touched';
 $t->get_ok('/')->status_is(302)->header_is(Location => '/account');
 $t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/No aliases yet/)->content_like(qr/Sessions <small>\(1\)/);
@@ -114,6 +117,8 @@ $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
     $ta->get_ok('/auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"')->json_is('/error' => 'not signed in');
     $ta->get_ok('/auth' => { Cookie => "hearth_session=$sid" })->status_is(200)->header_is('X-Remote-User' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->json_is('/via' => 'session');
     $ta->get_ok('/auth' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/via' => 'session');
+    $ta->get_ok('/auth?role=admin' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/via' => 'session');
+    $ta->get_ok('/auth?role=editor' => { Authorization => "Bearer $sid" })->status_is(403)->json_is('/error' => 'needs the editor role');
     my $basic = sub ($u, $p) { return { Authorization => 'Basic ' . Mojo::Util::b64_encode("$u:$p", '') } };
     my $n = @{ $store->{audit} };
     $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(200)->header_is('X-Remote-User' => 'ann@home.test')->header_is('X-Hearth-Roles' => 'admin,user')->json_is('/via' => 'basic')->json_is('/roles' => [qw(admin user)]);

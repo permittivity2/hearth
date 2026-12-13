@@ -1,0 +1,8 @@
+[Unit]
+Description=Hearth metrics -- ask the fleet's nodes what they run and scrape accordingly
+Documentation=man:hearth(8)
+After=network-online.target prometheus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth metrics targets --refresh --quiet
