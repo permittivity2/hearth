@@ -488,8 +488,8 @@ jobs:
           sudo hearth metrics status
           curl -sS -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 401 >/dev/null          # a stranger
           curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep "Ready" >/dev/null             # ann is an admin
-          echo "user-password" | sudo hearth account add bob@example.test --name Bob >/dev/null
-          curl -sS -o /dev/null -w "%{http_code}\n" -u bob@example.test:user-password --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 403 >/dev/null   # bob is not
+          echo "user-password" | sudo hearth account add viewer@example.test --name Viewer >/dev/null
+          curl -sS -o /dev/null -w "%{http_code}\n" -u viewer@example.test:user-password --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 403 >/dev/null   # viewer is not
           if dpkg -s grafana >/dev/null 2>&1; then
             for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break; sleep 1; done
             curl -fsS -H "X-Remote-User: ann@example.test" http://127.0.0.1:3000/api/health | grep '"database": *"ok"' >/dev/null

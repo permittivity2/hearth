@@ -43,7 +43,7 @@ my $m = Hearth::Features->new(dir => "$d/features")->get('metrics');
 is $m->{module}, 'Hearth::Metrics', 'manifest names the module';
 is_deeply $m->{packages}, ['prometheus-node-exporter'], 'the client installs the node exporter only';
 is_deeply $m->{units}, ['prometheus-node-exporter.service'], 'and runs it';
-is_deeply $m->{metrics}, [ { job => 'node', port => 9100 } ], 'the node exporter is declared the way every exporter is';
+is_deeply $m->{metrics}, [ { job => 'node', port => 9100, path => '/metrics' } ], 'the node exporter is declared the way every exporter is';
 
 # ---- fakes: systemctl, apt, promtool, du; HTTP; the fleet
 our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana);
@@ -192,9 +192,9 @@ like join("\n", @{ metrics(fcfg => { smtp_user => 'alerts@home.test' })->check->
 
 # ---- what to scrape: the manifests
 my $jobs = $s->jobs;
-is_deeply [ sort keys %$jobs ], [qw(dovecot hearth node pdns postfix postgres)], 'every job the manifests declare';
-is_deeply $jobs->{hearth}, [ { job => 'hearth', via => 'web', host => 'notes', feature => 'notes' } ], 'a daemon reached through its site';
-is_deeply $jobs->{node}, [ { job => 'node', port => 9100, feature => 'metrics' } ], 'the node exporter, from this feature';
+is_deeply [ sort keys %$jobs ], [qw(dovecot hearth nginx node pdns postfix postgres)], 'every job the manifests declare (nginx from the real web manifest)';
+is_deeply $jobs->{hearth}, [ { job => 'hearth', via => 'web', host => 'login', path => '/metrics', feature => 'login' }, { job => 'hearth', via => 'web', host => 'notes', path => '/metrics', feature => 'notes' } ], 'the daemons reached through their sites';
+is_deeply $jobs->{node}, [ { job => 'node', port => 9100, path => '/metrics', feature => 'metrics' } ], 'the node exporter, from this feature';
 
 # ---- the fleet's view
 my $lv = $s->local_view;
@@ -221,13 +221,15 @@ metrics()->ask_nodes;
 
 # ---- the target files
 my $g = $s->target_groups;
-is_deeply [ sort keys %$g ], [qw(dovecot hearth node pdns postfix postgres)], 'a file per job, empty or not';
+is_deeply [ sort keys %$g ], [qw(dovecot hearth nginx node pdns postfix postgres)], 'a file per job, empty or not';
+is_deeply $g->{nginx}, [ { targets => ['10.0.0.11:9113'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'web' } } ], 'nginx: the web node';
 is_deeply $g->{node}, [ { targets => ['10.0.0.11:9100'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'metrics' } },
                         { targets => ['10.0.0.12:9100'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'metrics' } } ], 'node: both nodes, labelled host/node/feature';
 is_deeply $g->{postfix}, [ { targets => ['10.0.0.12:9154'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'mail' } } ], 'postfix: the mail node only';
 is_deeply $g->{postgres}, [ { targets => ['10.0.0.12:9187'], labels => { host => 'node-b', node => '10.0.0.12', feature => 'db' } } ], 'postgres: the db node';
 is_deeply $g->{pdns}, [], 'pdns: nobody runs dns';
-is_deeply $g->{hearth}, [ { targets => ['notes.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'http' } } ], 'a daemon via web: by its site name, http without TLS';
+is_deeply $g->{hearth}, [ { targets => ['login.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'login', __scheme__ => 'http' } },
+                        { targets => ['notes.home.test:80'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'http' } } ], 'a daemon via web: by its site name, http without TLS';
 my $x1 = metrics(fcfg => { targets_extra => [ { job => 'node', targets => ['198.51.100.5:9100'], labels => { host => 'nas' } }, { job => 'ups', targets => ['198.51.100.6:9199'] } ] });
 my $gx = $x1->target_groups;
 is_deeply $gx->{node}[2], { targets => ['198.51.100.5:9100'], labels => { host => 'nas', extra => 'config' } }, 'targets_extra adds to a job';
@@ -243,7 +245,7 @@ spew_atomic("$d/tls/node-fullchain.crt", "crt\n"); spew_atomic("$d/tls/node.key"
 $s = metrics();
 is $s->site_scheme, 'https', 'TLS now';
 is $s->ca_source, "$d/ca/ca.crt", 'the Hearth CA is known';
-is_deeply $s->target_groups->{hearth}, [ { targets => ['notes.home.test:443'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'https' } } ], 'the daemon via web is scraped over https';
+is_deeply $s->target_groups->{hearth}[1], { targets => ['notes.home.test:443'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'https' } }, 'the daemon via web is scraped over https';
 is_deeply $s->probe_groups->[0]{targets}, [ map { "https://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], 'the probes over https';
 is_deeply $s->probe_groups->[0]{labels}, { host => 'node-a', node => '10.0.0.11' }, 'with the default (TLS-requiring) module';
 
@@ -255,9 +257,9 @@ like $p, qr/^# Managed by hearth \(metrics feature\)/, 'marked as ours';
 like $p, qr/^global:\n  scrape_interval: 15s\n  evaluation_interval: 15s\n  external_labels:\n    fleet: 'home\.test'\n/m, '15 s scrapes, the fleet label';
 like $p, qr/^alerting:\n  alertmanagers:\n    - path_prefix: \/alertmanager\/\n      static_configs:\n        - targets: \['127\.0\.0\.1:9093'\]/m, 'Alertmanager under its prefix on the loopback';
 like $p, qr/^rule_files:\n  - \Q$d\E\/prom\/rules\/\*\.yml\n/m, 'the rules directory';
-like $p, qr/^  - job_name: $_(?:    # [a-z]+)?\n/m, "a scrape job: $_" for qw(prometheus alertmanager blackbox grafana node postfix dovecot postgres pdns hearth blackbox-http);
+like $p, qr/^  - job_name: $_(?:    # [a-z, ]+)?\n/m, "a scrape job: $_" for qw(prometheus alertmanager blackbox grafana node postfix dovecot postgres pdns hearth nginx blackbox-http);
 like $p, qr/^  - job_name: postfix    # mail\n    file_sd_configs:\n      - files: \['\Q$d\E\/prom\/targets\/postfix\.json'\]\n        refresh_interval: 30s\n/m, 'a job reads its target file';
-like $p, qr/^  - job_name: hearth    # notes\n    tls_config:\n      ca_file: \Q$d\E\/prom\/ca\.crt\n/m, 'the https scrape of a daemon trusts the Hearth CA';
+like $p, qr/^  - job_name: hearth    # login, notes\n    tls_config:\n      ca_file: \Q$d\E\/prom\/ca\.crt\n/m, 'the https scrape of a daemon trusts the Hearth CA';
 like $p, qr/^  - job_name: pdns    # dns\n    file_sd_configs:.*\n.*\n.*\n    metric_relabel_configs:\n.*\n        regex: 'pdns_auth_\(backend_queries/m, 'PowerDNS counters get their _total';
 like $p, qr/job_name: blackbox-http\n    metrics_path: \/probe\n    params:\n      module: \[https_site\]\n.*\n      - files: \['\Q$d\E\/prom\/targets\/blackbox-http\.json'\].*\n.*\n    relabel_configs:.*\n.*__address__\]\n        target_label: __param_target\n.*\n        target_label: instance\n      - target_label: __address__\n        replacement: 127\.0\.0\.1:9115\n/s, 'the probes go through the blackbox exporter';
 unlike $p, qr/job_name: ups/, 'no extra job without targets_extra';

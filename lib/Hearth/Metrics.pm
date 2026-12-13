@@ -95,9 +95,8 @@ sub _list ($v) { return ref $v eq 'ARRAY' ? @$v : (defined $v && length $v) ? ($
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub server      ($self) { return bool($self->fcfg->{server}) }
 sub retention   ($self) { return $self->fcfg->{retention} // '30d' }
-# fleet.metrics: the node every other node lets scrape. Hearth::Util::metrics_node is the one reader
-# once the exposing half lands; until then the same one line lives here.
-sub metrics_node ($self) { my $f = $self->config->load->{fleet}; return ref $f eq 'HASH' ? $f->{metrics} : undef }
+# fleet.metrics: the node every other node lets scrape (one reader for every feature: Hearth::Util::metrics_node)
+sub metrics_node ($self) { return Hearth::Util::metrics_node($self->config->load) }
 sub fleet_nodes  ($self) { my $f = $self->config->load->{fleet}; return _list(ref $f eq 'HASH' ? $f->{nodes} : undef) }
 sub monitor_cfg  ($self) { my $m = $self->config->load->{features}{monitor}; return ref $m eq 'HASH' ? $m : {} }
 sub mail_to   ($self) { return $self->fcfg->{mail_to}   // $self->monitor_cfg->{mail_to}   // ('hostmaster@' . $self->base_domain) }
@@ -364,15 +363,8 @@ sub jobs ($self) {
     my $f = $self->cli->features;
     my %jobs;
     for my $n ($f->names) {
-        my $m = eval { $f->get($n) } or next;
-        my $list = $m->{metrics} // next;
-        $list = [$list] if ref $list eq 'HASH';
-        next unless ref $list eq 'ARRAY';
-        for my $e (@$list) {
-            next unless ref $e eq 'HASH' && defined $e->{job} && $e->{job} =~ /^[a-z][a-z0-9_-]*$/;
-            next unless (defined $e->{port} && $e->{port} =~ /^\d+$/) || ($e->{via} // '') eq 'web';
-            push @{ $jobs{ $e->{job} } }, { %$e, feature => $n };
-        }
+        my @e = eval { $f->metrics_jobs($n) };          # validated with the manifest: job, and port or via web + host, path
+        push @{ $jobs{ $_->{job} } }, { %$_, feature => $n } for @e;
     }
     return \%jobs;
 }
