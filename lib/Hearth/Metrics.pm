@@ -6,6 +6,7 @@ use JSON::PP ();
 use POSIX qw(strftime);
 use Time::HiRes ();
 use Hearth;
+use Hearth::Exporters ();
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_ipv4 valid_hostname);
 
 # Feature module `metrics`: Prometheus and Grafana for the fleet, in two roles.
@@ -69,7 +70,7 @@ sub grafana_etc  ($self) { return $self->{grafana_etc} // $ENV{HEARTH_GRAFANA_DI
 sub share_dir    ($self) { return $self->{share_dir} // $ENV{HEARTH_METRICS_SHARE} // '/usr/share/hearth/metrics' }
 sub systemd_etc  ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
 sub state_file   ($self) { return $self->{state_file} // $ENV{HEARTH_METRICS_STATE} // '/var/lib/hearth/metrics/fleet.json' }
-sub textfile_dir ($self) { return $self->{textfile_dir} // $ENV{HEARTH_METRICS_TEXTFILE_DIR} // '/var/lib/prometheus/node-exporter' }
+sub textfile_dir ($self) { return $self->{textfile_dir} // Hearth::Exporters::textfile_dir() }   # the one directory every feature's numbers go to
 sub tsdb_dir     ($self) { return $self->{tsdb_dir} // '/var/lib/prometheus/metrics2' }
 sub grafana_data ($self) { return $self->{grafana_data} // '/var/lib/grafana' }
 sub secrets_dir  ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
@@ -818,10 +819,12 @@ sub prepare ($self) {
         unless ($self->dry_run) { make_path($dir); if (defined $gid && $> == 0) { chown 0, $gid, $dir; chmod 02775, $dir } }
         push @changed, "made $dir (group hearth-metrics may write)";
     }
-    elsif (defined $gid && ($self->{stat} ? $self->{stat}->($dir) : do { my @st = stat $dir; { gid => $st[5], mode => $st[2] & 07777 } })) {
-        # the directory was there before hearth (the node exporter's package, a template): the group and the setgid bit are set now
+    elsif (defined $gid) {
+        # the directory was there before hearth (the node exporter's package, a template): opened to the group now. One that
+        # another feature already opened to its own writer's group (bad-ips: root:badips) is left as it is -- root writes the
+        # monitor's file anyway, and two features taking turns at the group would change it at every apply
         my $st = $self->{stat} ? $self->{stat}->($dir) : do { my @st = stat $dir; { gid => $st[5], mode => $st[2] & 07777 } };
-        if ($st->{gid} != $gid || ($st->{mode} & 02775) != 02775) {
+        if (!($st->{mode} & 0020)) {
             if (!$self->dry_run && $> == 0) { chown 0, $gid, $dir; chmod 02775, $dir }
             push @changed, "opened $dir to group hearth-metrics";
         }

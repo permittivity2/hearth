@@ -34,7 +34,7 @@ spew_atomic("$d/proc/meminfo", "MemTotal:        2048000 kB\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_PROC} = "$d/proc";
 $ENV{HEARTH_PROMETHEUS_DIR} = "$d/prom"; $ENV{HEARTH_GRAFANA_DIR} = "$d/grafana"; $ENV{HEARTH_METRICS_SHARE} = "$root/share/metrics";
-$ENV{HEARTH_METRICS_STATE} = "$d/state/fleet.json"; $ENV{HEARTH_METRICS_TEXTFILE_DIR} = "$d/textfile";
+$ENV{HEARTH_METRICS_STATE} = "$d/state/fleet.json"; $ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";
 $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_CA_DIR} = "$d/ca"; $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
 
 # ---- the manifest
@@ -166,6 +166,8 @@ is_deeply [ metrics()->prepare ], [], 'a second prepare changes nothing';
 is_deeply [ grep { !/hearth-metrics\.conf/ } metrics()->prepare ], ["opened $d/textfile to group hearth-metrics"], 'an existing textfile directory is opened to the group';
 %dirstat = (gid => 998, mode => 02775);
 is_deeply [ metrics()->prepare ], [], 'and left alone once it is';
+%dirstat = (gid => 7, mode => 0775);
+is_deeply [ metrics()->prepare ], [], 'a directory another feature opened to its own group (bad-ips) is left as it is';
 $active{'prometheus-node-exporter.service'} = 1;
 is_deeply [ $c->reconcile ], ['restarted prometheus-node-exporter.service'], 'the drop-in change restarts the exporter';
 is_deeply [ $c->reconcile ], [], 'once';

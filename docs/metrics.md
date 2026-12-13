@@ -37,7 +37,9 @@ fleet:
 
 **Client (every node).** `prometheus-node-exporter` on `listen:9100`, the textfile collector reading
 `/var/lib/prometheus/node-exporter/` -- owned by root, group `hearth-metrics`, group-writable (mode 2775), so the
-monitor (root) and any feature whose daemon is in that group can drop a `*.prom` file there. The firewall feature
+monitor (root) and any feature whose daemon is in that group can drop a `*.prom` file there (a feature that opened
+the directory to its own writer's group first, as badips does for `bad-ips`, keeps it that way: the files get
+written either way, and nothing takes turns at the group). The firewall feature
 opens 9100 and the other exporter ports to `fleet.metrics` and nobody else. That is all a client does; `hearth
 metrics status` there says where it exports to.
 
