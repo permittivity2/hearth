@@ -11,7 +11,8 @@ goes over **CardDAV to Radicale** (the `calendar` feature, `docs/calendar.md`) o
 signed-in account* -- the `X-Remote-User` header Radicale trusts from this machine -- so the address book on
 the page is the one a phone syncs with `https://calendar.<base_domain>/`, the account's email and password.
 A contact made on the page is on the phone at its next sync; one the phone made is on the page at once.
-Webmail's autocomplete is next (below).
+**Webmail sees the same address book**: Roundcube lists it as *Contacts* next to its own and completes
+addresses from it when composing (read-only there; `docs/webmail.md`, "The suite's address book").
 
 ```
 features:
@@ -123,11 +124,19 @@ one `.vcf` per contact (`docs/calendar.md`). The **backup** feature archives it 
 nothing to take away, and the `search` feature's contact hits link to the card here once contacts is enabled.
 Like the calendar, run `contacts` on the node that runs `calendar`.
 
+## In webmail
+
+Roundcube (the `webmail` feature) shows this address book as a source of its own, **Contacts**, next to its
+*Personal Addresses*: the Contacts tab lists and searches it, a card opens with its photo, and the compose
+window's autocomplete completes from it. Read-only there: a change is made here or on the phone and webmail
+shows it at its next look (within a minute). Roundcube reads the cards from Radicale as the signed-in account
+the same way this page does. The trash is not shown. Details and the knob for a split fleet:
+`docs/webmail.md`, "The suite's address book".
+
 ## Not yet
 
-**Webmail autocomplete from this address book**: Roundcube's `carddav` plugin pointed at the suite's CardDAV
-(`https://calendar.<base_domain>/`, the account's email and password) would make the one address book the one
-webmail completes from -- the next cut. **Frequent** and **Other contacts** (addresses seen in mail but never
-saved) need the mail feature's data (Dovecot's or Postfix's view of who was written to) and a decision about
-keeping it; left out. A "not a duplicate" memory for Merge & fix; sharing an address book with another account
-(Radicale's rights file); a photo that is a URL (shown as the initial); a birthdays panel.
+**Adding or editing a contact from webmail** (the source is read-only there this round). **Frequent** and
+**Other contacts** (addresses seen in mail but never saved) need the mail feature's data (Dovecot's or Postfix's
+view of who was written to) and a decision about keeping it; left out. A "not a duplicate" memory for Merge &
+fix; sharing an address book with another account (Radicale's rights file); a photo that is a URL (shown as the
+initial); a birthdays panel.
