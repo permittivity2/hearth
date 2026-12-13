@@ -333,6 +333,12 @@ class hearth_sso extends rcube_plugin
     {
         $this->rc = rcmail::get_instance();
         $this->add_hook('logout_after', [$this, 'logout_after']);
+        // Settings > Identities: an identity's address is the account's own, or any address at the account's
+        // own domain (shop@ann.example.com for ann@example.com: the masked addresses she may write from) --
+        // nothing else. The same rule Postfix's submission applies (Hearth::Mail's sender map); checked here so
+        // the person learns it when saving, not from a bounce.
+        $this->add_hook('identity_create', [$this, 'identity_check']);
+        $this->add_hook('identity_update', [$this, 'identity_check']);
 
         // the suite's address book, for every kind of request: the compose autocomplete and the contacts
         // list are JSON answers, not pages
@@ -361,6 +367,29 @@ class hearth_sso extends rcube_plugin
             header('Location: ' . $url, true, 302);
             exit;
         }
+        return $args;
+    }
+
+    // the identity being made or changed: its address must be the account's, or at the account's own domain
+    // (the address with the @ made a dot: Hearth::Util::own_domain). The identity Roundcube makes at the first
+    // sign-in (login => true) carries the account's own address and is never questioned.
+    public function identity_check($args)
+    {
+        if (!empty($args['login'])) {
+            return $args;
+        }
+        $email = strtolower(trim((string) ($args['record']['email'] ?? '')));
+        $me = strtolower($this->signed_in_as());
+        $own = '@' . str_replace('@', '.', $me);
+        if ($email === '' || $me === '' || $email === $me) {
+            return $args;   // no address: Roundcube's own check says so; the account's own: fine
+        }
+        $local = substr($email, 0, -strlen($own));
+        if (strlen($email) > strlen($own) && substr($email, -strlen($own)) === $own && strpos($local, '@') === false) {
+            return $args;
+        }
+        $args['abort'] = true;
+        $args['message'] = $this->gettext(['name' => 'identitydomain', 'vars' => ['domain' => substr($own, 1)]]);
         return $args;
     }
 
@@ -522,6 +551,7 @@ $labels['account'] = 'Account';   // the logo button's accessible name
 $labels['signedinas'] = 'Signed in as';
 $labels['manageaccount'] = 'Manage your account';
 $labels['signout'] = 'Sign out';
+$labels['identitydomain'] = 'An identity here can only use your own address or an address at your own domain, @$domain (anything@$domain reaches your mailbox).';
 EOT
 sub sso_plugin_contacts_php { return <<'EOT' }
 <?php

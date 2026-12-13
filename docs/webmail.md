@@ -68,6 +68,19 @@ visitor back to the login. Signing out inside Roundcube ends Roundcube's own ses
 `features.webmail.oauth: false` keeps Roundcube's own form (email and password against Dovecot). While the
 identity schema is older than 007 (no OAuth tables yet), the form stays too and `hearth status` says so.
 
+## Writing from a masked address: identities
+
+Every account owns a domain, `<local>.<domain>`, and any address at it is the account's (`docs/mail.md`, "Every
+account's own domain"). To write *from* one in Roundcube -- so the shop only ever sees `shop@ann.example.com`
+-- add it under Settings > Identities. The `hearth_sso` plugin checks every identity saved (`identity_create`,
+`identity_update`): its address must be the account's own or any address at the account's own domain, nothing
+else, and the save is refused with a message saying so. The same rule holds at the server: Postfix's submission
+accepts a sender only from the account that owns it (`smtpd_sender_login_maps`), so a client that lets you type
+any From address is told `554 5.7.1 Sender address rejected: not owned by user`. The identity Roundcube makes at
+the first sign-in carries the account's address and is never questioned. An administrator's exact aliases
+(`hearth account alias`) are the account's to send from at the server, but Roundcube cannot see them: an
+identity for one is refused there, a phone or desktop client may use it.
+
 ## The suite's look
 
 Roundcube wears the same look as the other apps, through supported Roundcube options and a plugin of

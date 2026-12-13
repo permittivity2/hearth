@@ -32,9 +32,13 @@ sub verbs ($self) {
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
         { name => 'sessions', args => 'purge', summary => 'delete expired sessions and spent or expired one-time links', code => 'cmd_sessions', root => 1 },
         { name => 'audit', args => '[<email>] [--last <count>]', summary => 'the audit log, newest first: sign-ins, failures, throttles, changes', code => 'cmd_audit', root => 1, read => 1 },
-        { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside)', code => 'cmd_alias', root => 1 },
+        # the administrator's exception: accounts make no aliases themselves -- every account owns <local>.<domain>,
+        # and any address at it is the account's already (docs/mail.md); an exact row is for an address elsewhere,
+        # a forward, a catch-all, or an import
+        { name => 'alias', args => 'add <address> <email> [--forward-to <outside address>]', summary => 'an extra address that delivers to the account (or forwards outside); @domain is a catch-all. Addresses at an account\'s own domain need no alias', code => 'cmd_alias', root => 1 },
         { name => 'alias', args => 'remove <address>', summary => 'drop an alias', code => 'cmd_alias', root => 1 },
-        { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s', code => 'cmd_alias', root => 1, read => 1 },
+        { name => 'alias', args => 'disable|enable <address>', summary => 'pause an alias (mail to it is refused at RCPT) or resume it; disable also blocks an address at an account\'s own domain', code => 'cmd_alias', root => 1 },
+        { name => 'alias', args => 'list [<email>]', summary => 'aliases, all or one account\'s (paused ones are the blocked addresses)', code => 'cmd_alias', root => 1, read => 1 },
         { name => 'import', args => '[--dry-run]', summary => 'accounts from another system, one JSON object per line on stdin (email, name, roles, status, password_hash, aliases); passwords stay', code => 'cmd_import', root => 1 },
         { name => 'check-schema', summary => 'every table with an account_id must cascade from identity.accounts', code => 'cmd_check_schema', root => 1, read => 1 },
     );
@@ -287,9 +291,13 @@ sub cmd_alias ($self, $action = '', @args) {
         $self->getopts(\@args);
         my ($address) = @args;
         die $usage unless defined $address && @args == 1;
-        die "identity: no alias $address\n" unless $self->store->find_alias($address);
         my $on = $action eq 'enable' ? 1 : 0;
-        if ($self->dry_run) { $self->say("identity: would " . ($on ? 'resume' : 'pause') . " alias $address"); return 0 }
+        # disable may also block an address at an account's own domain (no row yet): the paused exact row is the
+        # block, as the account page and the click-to-block link write it
+        my $owner = !$on && !$self->store->find_alias($address) ? $self->_own_domain_owner($address) : undef;
+        die "identity: no alias $address\n" unless $owner || $self->store->find_alias($address);
+        if ($self->dry_run) { $self->say("identity: would " . ($on ? 'resume' : 'pause') . " alias $address" . ($owner ? " (an address at $owner->{email}'s own domain: a paused alias is added)" : '')); return 0 }
+        if ($owner) { $self->store->block_alias($owner->{account_id}, $address, via => 'cli'); $self->say("identity: $address blocked: it is at $owner->{email}'s own domain; mail to it is refused until it is enabled again"); return 0 }
         $self->store->set_alias_enabled($address, $on);
         $self->say("identity: alias $address " . ($on ? 'resumed: mail to it is delivered again' : 'paused: mail to it is refused until it is enabled again'));
         return 0;
@@ -377,6 +385,17 @@ sub cmd_check_schema ($self, @args) {
 sub _find ($self, $email) {
     die "identity: '$email' is not an email address\n" unless _email_ok($email);
     return $self->store->find($email) // die "identity: no account with the email $email\n";
+}
+# the account whose own domain an address is at (shop@ann.example.com -> ann@example.com), or undef
+sub _own_domain_owner ($self, $address) {
+    my ($domain) = lc($address // '') =~ /^[^\s@]+@([^\s@]+\.[^\s@]+)$/ or return undef;
+    # a dotted local part (ann.smith@example.com owns ann.smith.example.com): try every split
+    my @parts = split /\./, $domain;
+    for my $i (1 .. $#parts) {
+        my $a = $self->store->find(join('.', @parts[0 .. $i - 1]) . '@' . join('.', @parts[$i .. $#parts]));
+        return $a if $a && $a->{status} eq 'active';
+    }
+    return undef;
 }
 sub _email_ok ($e) { return defined $e && $e =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? 1 : 0 }
 

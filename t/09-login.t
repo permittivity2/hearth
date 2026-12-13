@@ -7,7 +7,7 @@ use File::Temp qw(tempdir);
 use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth;
-use Hearth::Util qw(spew_atomic);
+use Hearth::Util qw(spew_atomic own_domain);
 use Hearth::Identity::Password;
 use JSON::PP ();
 
@@ -56,6 +56,26 @@ require Hearth::Login;
     sub add_alias ($self, $id, $address, $forward_to = undef) { die "duplicate key value\n" if $self->{aliases}{ lc $address }; $self->{aliases}{ lc $address } = { alias_id => ++$self->{next_alias}, address => $address, account_id => $id, forward_to => $forward_to, created_at => 'now' }; push @{ $self->{audit} }, "alias.added:$address"; return $self->{next_alias} }
     sub remove_alias ($self, $address) { return 0 unless delete $self->{aliases}{ lc $address }; push @{ $self->{audit} }, "alias.removed:$address"; 1 }
     sub set_alias_enabled ($self, $address, $on) { my $a = $self->{aliases}{ lc $address } or return 0; $a->{enabled} = $on ? 1 : 0; push @{ $self->{audit} }, ($on ? 'alias.enabled' : 'alias.disabled') . ":$address"; 1 }
+    # the ownership rule and the block, as Hearth::Identity::Store spells them (the SQL ones are exercised against the real schema in t/42)
+    sub address_kind ($self, $id, $address, $domains = undef) {
+        my $addr = lc $address; my ($domain) = $addr =~ /@(.+)$/ or return undef;
+        my $me = $self->{accounts}{$id} or return undef;
+        return { kind => 'primary' } if lc($me->{email}) eq $addr;
+        return undef if $self->find($addr);
+        if (my $a = $self->find_alias($addr)) { return $a->{account_id} == $id ? { kind => 'alias', alias => $a } : undef }
+        if (my $c = $self->find_alias("\@$domain")) { return $c->{account_id} == $id ? { kind => 'catchall', alias => $c } : undef if $c->{enabled} // 1 }
+        my ($mine) = lc($me->{email}) =~ /@(.+)$/;
+        return { kind => 'domain' } if $domain eq Hearth::Util::own_domain($me->{email}) && (!$domains || grep { $_ eq $mine } @$domains);
+        return undef;
+    }
+    sub block_alias ($self, $id, $address, %o) {
+        my $addr = lc $address; my $k = $self->address_kind($id, $addr, $o{domains});
+        die "$addr is an account's own address\n" if $k && $k->{kind} eq 'primary'; die "$addr is not one of your addresses\n" unless $k;
+        my $how;
+        if ($k->{kind} eq 'alias') { $self->{aliases}{$addr}{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
+        push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // 'block_link'); return $how;
+    }
+    sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; push @{ $self->{audit} }, 'alias.unblocked:' . lc $address; 1 }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $_->{used} = 1 for grep { $_->{account_id} == $id && $_->{kind} eq $kind } values %{ $self->{tokens} // {} }; $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; push @{ $self->{audit} }, "token.$kind:$id"; return $raw }
     sub token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return undef; return undef if $t->{used}; my $a = $self->{accounts}{ $t->{account_id} }; return { %$t, token_hash => 'h', expires_at => 'later', email => $a->{email}, display_name => $a->{display_name}, status => $a->{status} } }
     sub spend_token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return 0; return 0 if $t->{used}; $t->{used} = 1; 1 }
@@ -101,7 +121,7 @@ $t->get_ok('/whoami?role=admin')->status_is(200)->json_is('/email' => 'ann@home.
 $t->get_ok('/whoami?role=editor')->status_is(403)->json_is('/error' => 'needs the editor role');
 ok $store->{touched}{$sid}, 'session touched';
 $t->get_ok('/')->status_is(302)->header_is(Location => '/account');
-$t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/No aliases yet/)->content_like(qr/Sessions <small>\(1\)/);
+$t->get_ok('/account')->status_is(200)->text_like('h1' => qr/Your account/)->content_like(qr/ann\@home\.test/)->content_like(qr/None seen yet: the addresses at \@ann\.home\.test that mail comes to will be listed here/)->content_like(qr/Sessions <small>\(1\)/);
 $t->get_ok('/account')->element_exists_not('a.launcher__tile[href="//notes.home.test/"]', 'no notes tile in the launcher: notes is not enabled')->element_exists_not('.apps', 'no row of app buttons on the page: the launcher in the header is the one list');
 {
     local $t->app->hearth->{features}{notes} = { enabled => JSON::PP::true };
@@ -173,47 +193,60 @@ $t4->post_ok('/login' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'ht
 my $c4 = $t4->tx->res->cookie('hearth_session');
 is $c4->domain, 'home.test', 'cookie shared across base_domain'; ok $c4->secure, 'Secure behind TLS';
 
-# ---- the account page: aliases, sessions, password (POSTs must come from a page of ours)
+# ---- the account page: the account's own domain and its masked addresses, sessions, password (POSTs must come from a page of ours)
 my %origin = (Origin => 'http://login.home.test');
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'Shop' })->status_is(302)->header_is(Location => '/account');
-is_deeply [ map { $_->{address} } $store->aliases_of(1) ], ['shop@home.test'], 'a bare name goes under base_domain, lowercased';
-$t->get_ok('/account')->status_is(200)->content_like(qr/shop\@home\.test now delivers to your mailbox/)->content_like(qr/Aliases <small>\(1 of 50\)/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'shop@home.test' })->status_is(400)->text_like('.error' => qr/shop\@home\.test is taken/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/is taken/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'x@evil.test' })->status_is(400)->text_like('.error' => qr/only be under home\.test/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'bad name!' })->status_is(400)->text_like('.error' => qr/looks like name or name\@home\.test/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'fwd', forward_to => 'nope' })->status_is(400)->text_like('.error' => qr/forwarding address is not an email address/);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'fwd', forward_to => 'Me@Elsewhere.example' })->status_is(302);
-is $store->{aliases}{'fwd@home.test'}{forward_to}, 'me@elsewhere.example', 'forwarding alias stored (lowercased)';
-$t->get_ok('/account')->content_like(qr/fwd\@home\.test.*forwards to me\@elsewhere\.example/s);
-$t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'fwd@home.test' })->status_is(302);
-ok !$store->{aliases}{'fwd@home.test'}, 'alias removed';
-# pause and resume; a random alias
-$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
-is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'paused'; is $store->{audit}[-1], 'alias.disabled:shop@home.test', 'audited';
-$t->get_ok('/account')->content_like(qr/shop\@home\.test paused: mail to it is refused/)->content_like(qr/<div class="item paused"><div class="who"><span class="addr">shop\@home\.test<\/span><small>paused<\/small>/)->content_like(qr/>resume</);
-$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'shop@home.test' })->status_is(302);
-is $store->{aliases}{'shop@home.test'}{enabled}, 1, 'resumed'; $t->get_ok('/account')->content_like(qr/shop\@home\.test resumed/);
-$t->post_ok('/account/aliases/toggle' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/) if $store->{aliases}{'other@home.test'};
-$t->post_ok('/account/aliases' => \%origin => form => { random => 1 })->status_is(302);
-my ($rand) = grep { /^[a-z]+-[a-z]+-\d\d\@home\.test$/ } keys %{ $store->{aliases} };
-ok $rand, "a random alias was made ($rand)"; is $store->{aliases}{$rand}{account_id}, 1, 'for ann'; ok !$store->{aliases}{$rand}{forward_to}, 'to the mailbox';
-$t->get_ok('/account')->content_like(qr/\Q$rand\E now delivers to your mailbox/);
-delete $store->{aliases}{$rand};
-$store->{aliases}{'other@home.test'} = { alias_id => 99, address => 'other@home.test', account_id => 2, forward_to => undef, created_at => 'now' };
-$t->post_ok('/account/aliases/remove' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not yours/);
-ok $store->{aliases}{'other@home.test'}, 'someone else\'s alias stays';
-# the mail feature's extra domains count too; a cap on aliases
-$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7, max_aliases => 2 }, mail => { domains => ['Other.Example'] } } });
-delete $t->app->{$_} for qw(alias_domains max_aliases);
-is_deeply $t->app->alias_domains, ['home.test', 'other.example'], 'alias domains: base_domain plus the mail feature\'s';
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'sales@other.example' })->status_is(302);
-$t->post_ok('/account/aliases' => \%origin => form => { address => 'third' })->status_is(400)->text_like('.error' => qr/already have 2 aliases/);
-$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(alias_domains max_aliases);
+# no alias is made here, ever: the page has no form for one (the own domain makes every address the account's already)
+$t->get_ok('/account')->status_is(200)->element_exists_not('form[action="/account/aliases"]', 'no alias form')->content_unlike(qr/Make a random alias|New alias|Forward to/, 'none of the old alias forms')
+  ->content_like(qr/Every address at <strong>\@ann\.home\.test<\/strong> is yours and lands in your mailbox/, 'the own domain, explained')->content_like(qr/shop\@ann\.home\.test/, 'with an example')
+  ->element_exists('form[action="/account/block"] input[name=address][placeholder="shop@ann.home.test"]', 'a Block form');
+ok !$t->app->can('max_aliases'), 'no alias cap any more: nothing to cap';
+# block an address at the own domain: a paused exact row appears, the list shows it blocked, unblock resumes it
+$t->post_ok('/account/block' => \%origin => form => { address => ' Shop@Ann.home.test ' })->status_is(302)->header_is(Location => '/account');
+is_deeply $store->{aliases}{'shop@ann.home.test'}, { alias_id => 99, address => 'shop@ann.home.test', account_id => 1, enabled => 0 }, 'blocked: an exact row of hers, paused (lowercased, trimmed)';
+is $store->{audit}[-1], 'alias.blocked:shop@ann.home.test:added:page', 'audited as a block from the page';
+$t->get_ok('/account')->status_is(200)->content_like(qr/shop\@ann\.home\.test is blocked: mail to it is refused from now on/)
+  ->content_like(qr/<div class="item paused"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>blocked: mail to it is refused<\/small>/, 'listed as blocked')
+  ->element_exists('form[action="/account/unblock"] input[value="shop@ann.home.test"]', 'with an unblock button')->element_exists_not('form[action="/account/block"] input[type=hidden][value="shop@ann.home.test"]', 'and no block button');
+$t->post_ok('/account/block' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is blocked already/);
+$t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(302);
+is $store->{aliases}{'shop@ann.home.test'}{enabled}, 1, 'unblocked: the row is resumed'; is $store->{audit}[-1], 'alias.unblocked:shop@ann.home.test', 'audited';
+$t->get_ok('/account')->content_like(qr/shop\@ann\.home\.test is unblocked: mail to it reaches you again/)->content_like(qr/<div class="item on"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>at your own domain<\/small>/, 'listed as delivering, at the own domain')
+  ->element_exists('form[action="/account/block"] input[type=hidden][value="shop@ann.home.test"]', 'with a block button');
+$t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/not a blocked address of yours/);
+# what cannot be blocked: her own address, somebody else's address or alias, an address at another's domain, garbage
+$t->post_ok('/account/block' => \%origin => form => { address => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/ann\@home\.test is your own address; it cannot be blocked/);
+$t->post_ok('/account/block' => \%origin => form => { address => 'off@home.test' })->status_is(400)->text_like('.error' => qr/off\@home\.test is not one of your addresses \(yours are anything\@ann\.home\.test\)/);
+$t->post_ok('/account/block' => \%origin => form => { address => 'x@off.home.test' })->status_is(400)->text_like('.error' => qr/is not one of your addresses/);
+$t->post_ok('/account/block' => \%origin => form => { address => 'x@evil.test' })->status_is(400)->text_like('.error' => qr/is not one of your addresses/);
+$t->post_ok('/account/block' => \%origin => form => { address => 'bad name!' })->status_is(400)->text_like('.error' => qr/An address looks like shop\@ann\.home\.test/);
+$store->{aliases}{'other@home.test'} = { alias_id => 98, address => 'other@home.test', account_id => 2, forward_to => undef, created_at => 'now' };
+$t->post_ok('/account/block' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not one of your addresses/);
+ok $store->{aliases}{'other@home.test'}{enabled} // 1, 'someone else\'s alias stays as it is';
+$t->post_ok('/account/unblock' => \%origin => form => { address => 'other@home.test' })->status_is(400);
+# an administrator's rows for her are listed and blockable: an alias elsewhere, a forward, a catch-all (the catch-all itself is not blockable from here)
+$store->{aliases}{'sales@home.test'} = { alias_id => 97, address => 'sales@home.test', account_id => 1, forward_to => undef, created_at => 'now' };
+$store->{aliases}{'fwd@home.test'} = { alias_id => 96, address => 'fwd@home.test', account_id => 1, forward_to => 'me@elsewhere.example', created_at => 'now' };
+$store->{aliases}{'@other.example'} = { alias_id => 95, address => '@other.example', account_id => 1, forward_to => undef, created_at => 'now' };
+$t->get_ok('/account')->status_is(200)->content_like(qr/sales\@home\.test<\/span><small>an alias, set up by an administrator/)->content_like(qr/fwd\@home\.test<\/span><small>an alias forwarding to me\@elsewhere\.example, set up by an administrator/)
+  ->content_like(qr/\@other\.example<\/span><small>your catch-all: everything at the domain, set up by an administrator/)->element_exists_not('form[action="/account/block"] input[type=hidden][value="@other.example"]', 'the catch-all has no block button');
+$t->post_ok('/account/block' => \%origin => form => { address => 'sales@home.test' })->status_is(302);
+is $store->{aliases}{'sales@home.test'}{enabled}, 0, 'an administrator\'s alias of hers: paused'; is $store->{audit}[-1], 'alias.blocked:sales@home.test:paused:page';
+$t->post_ok('/account/block' => \%origin => form => { address => 'anything@other.example' })->status_is(302, 'an address her catch-all takes');
+is_deeply $store->{aliases}{'anything@other.example'}, { alias_id => 99, address => 'anything@other.example', account_id => 1, enabled => 0 }, 'gets its own paused row';
+delete $store->{aliases}{$_} for qw(sales@home.test fwd@home.test @other.example anything@other.example shop@ann.home.test other@home.test);
+# the mail domains: base_domain and the mail feature's; an account under none of them has no domain of its own
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 }, mail => { domains => ['Other.Example'] } } });
+delete $t->app->{mail_domains};
+is_deeply $t->app->mail_domains, ['home.test', 'other.example'], 'mail domains: base_domain plus the mail feature\'s';
+$t->app->hearth({ base_domain => 'other.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
+$t->get_ok('/account')->status_is(200)->content_like(qr/Your address is not under one of this suite's mail domains, so no domain of your own is served here/)->content_like(qr/None seen yet\./);
+$t->post_ok('/account/block' => { Origin => 'http://login.other.test' } => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is not one of your addresses\./, 'no own domain: nothing at it is hers');
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
 # not from a page of ours: refused
-$t->post_ok('/account/aliases' => form => { address => 'x' })->status_is(403)->content_like(qr/did not come from a page of home\.test/);
-$t->post_ok('/account/aliases' => { Origin => 'https://evil.test' } => form => { address => 'x' })->status_is(403);
-$t->post_ok('/account/aliases' => { Referer => 'https://wiki.home.test/page' } => form => { address => 'viaref' })->status_is(302);
+$t->post_ok('/account/block' => form => { address => 'x@ann.home.test' })->status_is(403)->content_like(qr/did not come from a page of home\.test/);
+$t->post_ok('/account/block' => { Origin => 'https://evil.test' } => form => { address => 'x@ann.home.test' })->status_is(403);
+$t->post_ok('/account/block' => { Referer => 'https://wiki.home.test/page' } => form => { address => 'viaref@ann.home.test' })->status_is(302);
+delete $store->{aliases}{'viaref@ann.home.test'};
 # sessions: a second one, then sign out everywhere else
 $store->create_session(session_id => 'z' x 48, account_id => 1, days => 7, client => '203.0.113.9');
 my $nsess = scalar $store->sessions_of(1);   # the logins above left several
@@ -234,7 +267,7 @@ $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
 # not signed in: the account page sends you to the form, and back afterwards
 my $t5 = Test::Mojo->new('Hearth::Login::App'); $t5->app->hearth($t->app->hearth); $t5->app->store($store); $t5->ua->max_redirects(0);
 $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Faccount');
-$t5->post_ok('/account/aliases' => \%origin => form => { address => 'x' })->status_is(302);
+$t5->post_ok('/account/block' => \%origin => form => { address => 'x@ann.home.test' })->status_is(302);
 
 # ---- the admin page: ann has the admin role
 $t->get_ok('/account')->text_is('.topbar a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins, in the top bar');

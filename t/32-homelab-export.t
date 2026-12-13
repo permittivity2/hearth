@@ -31,12 +31,15 @@ my $aliases = [
     { source => 'paused@home.test', destination => 'ann@home.test', active => 0 },
     { source => '@home.test', destination => 'bob@home.test', active => 1 },
     { source => 'out@home.test', destination => 'ann@elsewhere.example', active => 1 },
+    { source => '@ann.home.test', destination => 'ann@home.test', active => 1 },        # her per-user masking domain: Hearth's rule already, nothing to import
+    { source => '@bobby.home.test', destination => 'bob@home.test', active => 1 },      # a label that is not the local part (de-duplicated there): kept as a catch-all
 ];
 my $blocks = [
     { recipient => 'junk@home.test', user_email => 'ann@home.test', action => 'REJECT' },
     { recipient => 'paused@home.test', user_email => 'ann@home.test', action => 'REJECT' },     # already a paused alias
     { recipient => 'nobody@home.test', user_email => undef, action => 'REJECT' },
     { recipient => 'ok@home.test', user_email => 'ann@home.test', action => 'OK' },
+    { recipient => 'leak@ann.home.test', user_email => 'ann@home.test', action => 'REJECT' },   # a blocked address at her masking domain
 ];
 my $dbh = FakeDBH->new('api.users' => $users, 'domainadmin.mail_aliases' => $aliases, 'domainadmin.recipient_access' => $blocks);
 my ($lines, $notes) = main::export_accounts($dbh, domain => 'home.test');
@@ -44,9 +47,11 @@ is scalar(@$lines), 3, 'three accounts';
 my @a = map { JSON::PP->new->decode($_) } @$lines;
 is $a[0]{email}, 'ann@home.test', 'email'; is_deeply $a[0]{roles}, ['admin', 'user'], 'site_admin -> admin'; is $a[0]{status}, 'active', 'active';
 is $a[0]{password_hash}, '$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA', 'hash as it is';
-is_deeply $a[0]{aliases}, [ { address => 'shop@home.test' }, { address => 'paused@home.test', enabled => JSON::PP::false }, { address => 'junk@home.test', enabled => JSON::PP::false } ], 'aliases: plain, paused, and a block as a paused alias (no duplicate for the paused one)';
+is_deeply $a[0]{aliases}, [ { address => 'shop@home.test' }, { address => 'paused@home.test', enabled => JSON::PP::false }, { address => 'junk@home.test', enabled => JSON::PP::false }, { address => 'leak@ann.home.test', enabled => JSON::PP::false } ],
+    'aliases: plain, paused, a block as a paused alias (no duplicate for the paused one), a block at her masking domain -- and no row for @ann.home.test itself (Hearth\'s rule)';
 is $a[1]{status}, 'disabled', 'inactive -> disabled'; is_deeply $a[1]{roles}, ['user'], 'system_agent dropped';
-is_deeply $a[1]{aliases}, [ { address => '@home.test' } ], 'the catch-all';
+is_deeply $a[1]{aliases}, [ { address => '@home.test' }, { address => '@bobby.home.test' } ], 'the catch-alls: the domain\'s, and his masking domain whose label is not his local part';
+like $dbh->{asked}[1][0], qr/LIKE '%' \|\| \?/, 'aliases under the domain are asked for too'; is $dbh->{asked}[1][2], '.home.test', 'by suffix';
 is_deeply $a[2]{roles}, ['user'], 'no roles -> user'; ok !exists $a[2]{aliases}, 'no aliases key when none';
 is scalar(@$notes), 2, 'two notes';
 like $notes->[0], qr/alias out\@home\.test -> ann\@elsewhere\.example: the destination is no account of home\.test and no --forward-owner/, 'a forward without an owner is noted';

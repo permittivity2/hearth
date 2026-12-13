@@ -44,6 +44,8 @@ $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.con
             return $l->{enabled} && $self->_active($l->{id}) ? ($l->{id}) : ();
         }
         if ($sql =~ /SELECT account_id FROM identity\.accounts WHERE lower\(email\) = \? AND status = 'active'/) { my $a = $self->{accounts}{ $b[0] }; return $a && $a->{status} eq 'active' ? ($a->{id}) : () }
+        # the own-domain rule: the account whose address with the @ made a dot is the key
+        if ($sql =~ /SELECT account_id FROM identity\.accounts WHERE replace\(lower\(email\), '\@', '\.'\) = \? AND status = 'active'/) { my ($e) = grep { ($_ =~ s/\@/./r) eq $b[0] } keys %{ $self->{accounts} }; my $a = $e ? $self->{accounts}{$e} : undef; return $a && $a->{status} eq 'active' ? ($a->{id}) : () }
         die "unexpected query: $sql";
     }
     sub selectrow_hashref ($self, $sql, $attr = undef, @b) {
@@ -85,7 +87,19 @@ sub bl (%o) { return Hearth::Mail::BlockLink->new(config => { base_domain => 'ho
     $st->set_optout(1, 1); ok $st->opted_out(1), 'opted out'; $st->set_optout(1, 0); ok !$st->opted_out(1), 'back';
     is_deeply $b->resolve('paused@home.test'), { address => 'paused@home.test', account_id => 2, kind => 'catchall' }, 'a paused alias is not an alias (Postfix refuses it before we hear of it; the catch-all is what the query says)';
     is $b->resolve('garbage'), undef, 'not an address';
+    # every account's own domain: anything@ann.home.test is ann's (kind domain); an explicit catch-all row for that domain wins; nobody's domain is nobody's
+    is_deeply $b->resolve('<Anything@Ann.home.test>'), { address => 'anything@ann.home.test', account_id => 1, kind => 'domain' }, 'an address at an account\'s own domain resolves to the account, kind domain';
+    is_deeply $b->resolve('ann@ann.home.test'), { address => 'ann@ann.home.test', account_id => 1, kind => 'domain' }, 'the local part does not matter';
+    is $b->resolve('x@off.home.test'), undef, 'a disabled account\'s domain: nothing';
+    is $b->resolve('x@nobody.home.test'), undef, 'no such account: nothing';
+    is $b->resolve('x@deep.ann.home.test'), undef, 'a name below the own domain is not it';
+    $dbh->{aliases}{'@bob.home.test'} = { id => 1, enabled => 1 };
+    is_deeply $b->resolve('x@bob.home.test'), { address => 'x@bob.home.test', account_id => 1, kind => 'catchall' }, 'an explicit catch-all row for the domain (an administrator\'s) wins over the own-domain rule';
+    delete $dbh->{aliases}{'@bob.home.test'};
+    is $b->resolve('x@bob.home.test')->{kind}, 'domain', 'without it, bob\'s own domain is bob\'s';
+    $dbh->{optout}{1} = 1; is $b->resolve('x@ann.home.test'), undef, 'opted out: the own-domain hit earns no link'; delete $dbh->{optout}{1};
     ok Hearth::Mail::BlockLink::wants_link([ { kind => 'primary' }, { kind => 'alias' } ]), 'an alias among the recipients earns a link';
+    ok Hearth::Mail::BlockLink::wants_link([ { kind => 'domain' } ]), 'an own-domain address earns a link';
     ok !Hearth::Mail::BlockLink::wants_link([ { kind => 'primary' } ]), 'primary addresses only: nothing to block, no link';
     is $b->settings->{url}, 'https://login.home.test', 'the link base defaults to the login under base_domain';
     is bl(mail => { block_link_url => 'https://sso.example.net/' })->settings->{url}, 'https://sso.example.net', 'block_link_url overrides (trailing slash dropped)';
@@ -326,7 +340,7 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     is((stat "$d/secrets")[2] & 07777, 0750, 'secrets dir opened to the group') if getgrnam('hearth');
     is_deeply [ grep { /the mail schema/ } map { $_->{what} } mail()->data ], [ 'the mail schema (quotas, block links) and the mail role' ], 'data names the links';
     # what Postfix asks: an account's own address maps to itself (the catch-all does not take it), a paused alias is refused at RCPT
-    like Hearth::Mail::alias_query(), qr/UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'/, 'an account address maps to itself (the catch-all does not take it)';
+    like mail()->alias_query, qr/UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active' UNION SELECT email FROM identity\.accounts WHERE status = 'active' AND replace\(lower\(email\), '\@', '\.'\) = substr\(lower\('%s'\), 2\)/, 'an account address maps to itself (the catch-all does not take it), then the own-domain rule';
     like Hearth::Mail::blocked_query(), qr/^SELECT 'REJECT 5\.1\.1 This address is not accepting mail' FROM identity\.aliases WHERE lower\(address\) = lower\('%s'\) AND NOT enabled$/, 'a paused alias: REJECT from check_recipient_access, catch-all or not';
     like mail()->postfix_settings->{smtpd_recipient_restrictions}, qr{^check_recipient_access proxy:pgsql:\Q$d\E/postfix/hearth-blocked\.cf, permit_mynetworks}, 'checked before the permits';
 }
@@ -356,21 +370,35 @@ SKIP: {
         sub find_alias ($self, $address) { my $a = $self->{aliases}{ lc $address } or return undef; return { %$a, email => $self->{accounts}{ $a->{account_id} }{email} } }
         sub aliases_of ($self, $id) { return map { { %$_ } } grep { $_->{account_id} == $id } values %{ $self->{aliases} } }
         sub sessions_of ($self, $id) { () }
-        sub block_alias ($self, $id, $address) {
-            my $addr = lc $address;
-            my $a = $self->{aliases}{$addr};
-            die "$addr is not your alias\n" if $a && $a->{account_id} != $id;
-            die "$addr is an account's own address\n" if !$a && $self->find($addr);
+        # the ownership rule and the block, as Hearth::Identity::Store spells them (t/42 runs the real ones against the schema)
+        sub address_kind ($self, $id, $address, $domains = undef) {
+            my $addr = lc $address; my ($domain) = $addr =~ /@(.+)$/ or return undef;
+            my $me = $self->{accounts}{$id} or return undef;
+            return { kind => 'primary' } if lc($me->{email}) eq $addr;
+            return undef if $self->find($addr);
+            if (my $a = $self->find_alias($addr)) { return $a->{account_id} == $id ? { kind => 'alias', alias => $a } : undef }
+            if (my $c = $self->find_alias("\@$domain")) { return $c->{account_id} == $id ? { kind => 'catchall', alias => $c } : undef if $c->{enabled} // 1 }
+            my ($mine) = lc($me->{email}) =~ /@(.+)$/;
+            return { kind => 'domain' } if $domain eq Hearth::Util::own_domain($me->{email}) && (!$domains || grep { $_ eq $mine } @$domains);
+            return undef;
+        }
+        sub block_alias ($self, $id, $address, %o) {
+            my $addr = lc $address; my $k = $self->address_kind($id, $addr, $o{domains});
+            die "$addr is an account's own address\n" if $k && $k->{kind} eq 'primary'; die "$addr is not one of your addresses\n" unless $k;
             my $how;
-            if ($a) { $a->{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
-            push @{ $self->{audit} }, "alias.blocked:$addr:$how";
+            if ($k->{kind} eq 'alias') { $self->{aliases}{$addr}{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
+            push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // '?') . ($k->{kind} ne 'alias' ? ":$k->{kind}" : '');
             return $how;
         }
+        sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; 1 }
     }
     {
         package FakeLinks;
         sub new { bless { links => {}, looked => [], optout => {}, table => 1 }, shift }
         sub find ($self, $t) { push @{ $self->{looked} }, $t; return $self->{links}{$t} }
+        sub table_ok ($self) { $self->{table} }
+        # the masked addresses mail came to, from the links (the real one is SQL over mail.block_links; t/42 runs it)
+        sub seen ($self, $id, $limit = 200) { my %s; for my $l (values %{ $self->{links} }) { for my $r (@{ $l->{recipients} }) { next unless $r->{account_id} == $id && $r->{kind} ne 'primary'; my $e = $s{ $r->{address} } //= { address => $r->{address}, kind => $r->{kind}, last_seen => '2026-12-09 10:00:00+00', messages => 0 }; $e->{messages}++ } } return sort { $a->{address} cmp $b->{address} } values %s }
         sub optout_table_ok ($self) { $self->{table} }
         sub opted_out ($self, $id) { $self->{optout}{$id} ? 1 : 0 }
         sub set_optout ($self, $id, $out) { if ($out) { $self->{optout}{$id} = 1 } else { delete $self->{optout}{$id} } 1 }
@@ -380,6 +408,7 @@ SKIP: {
     my $T = 'c' x 64;
     $links->{links}{$T} = { token => $T, recipients => [ { address => 'shop@home.test', account_id => 1, kind => 'alias' }, { address => 'old@home.test', account_id => 1, kind => 'alias' },
                                                          { address => 'ann@home.test', account_id => 1, kind => 'primary' }, { address => 'random@home.test', account_id => 1, kind => 'catchall' },
+                                                         { address => 'thing@ann.home.test', account_id => 1, kind => 'domain' },
                                                          { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ], created_at => 'now' };
     my $t = Test::Mojo->new('Hearth::Login::App');
     $t->app->hearth({ base_domain => 'home.test', features => { login => {} } });
@@ -398,6 +427,8 @@ SKIP: {
       ->element_exists('input[type=checkbox][name=address][value="shop@home.test"]', 'her alias: a Block box')
       ->element_exists('input[type=checkbox][name=address][value="random@home.test"]', 'the catch-all hit: a Block box')
       ->content_like(qr/random\@home\.test.*it reaches you through your catch-all/s, 'said to be the catch-all\'s')
+      ->element_exists('input[type=checkbox][name=address][value="thing@ann.home.test"]', 'an address at her own domain: a Block box')
+      ->content_like(qr/thing\@ann\.home\.test.*an address at your own domain; every other address there keeps working/s, 'said to be at her own domain')
       ->content_like(qr/old\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'her paused alias: already blocked')
       ->content_like(qr/ann\@home\.test<\/span><\/div><div class="acts">\s*<small>your main address: it cannot be blocked/s, 'her own address: cannot be blocked')
       ->content_unlike(qr/bobs\@home\.test/, 'bob\'s alias on the same link is not shown to ann')
@@ -411,18 +442,28 @@ SKIP: {
     $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => {})->status_is(400)->text_like('.error' => qr/Tick at least one address/);
     $t->post_ok('/block/' . ('0' x 64) => { Origin => 'http://login.home.test' } => form => { address => 'shop@home.test' })->status_is(404);
     # the real thing: her alias paused, the catch-all address gets its own paused alias
-    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => [ 'shop@home.test', 'random@home.test' ] })->status_is(200)->text_like('h1' => qr/^Blocked$/)
-      ->content_like(qr/Mail to shop\@home\.test, random\@home\.test is refused from now on/)->content_like(qr/href="\/account"/, 'with the way back to resume');
+    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => [ 'shop@home.test', 'random@home.test', 'thing@ann.home.test' ] })->status_is(200)->text_like('h1' => qr/^Blocked$/)
+      ->content_like(qr/Mail to shop\@home\.test, random\@home\.test, thing\@ann\.home\.test is refused from now on/)->content_like(qr/href="\/account"/, 'with the way back to unblock');
     is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'the alias is paused';
     is_deeply $store->{aliases}{'random@home.test'}, { alias_id => 99, address => 'random@home.test', account_id => 1, enabled => 0 }, 'the catch-all address is now an exact alias, paused';
-    is_deeply $store->{audit}, [ 'alias.blocked:shop@home.test:paused', 'alias.blocked:random@home.test:added' ], 'audited as alias.blocked';
+    is_deeply $store->{aliases}{'thing@ann.home.test'}, { alias_id => 99, address => 'thing@ann.home.test', account_id => 1, enabled => 0 }, 'the own-domain address too: the paused row is the block (Postfix refuses it at RCPT from now on)';
+    is_deeply $store->{audit}, [ 'alias.blocked:shop@home.test:paused:block_link', 'alias.blocked:random@home.test:added:block_link:catchall', 'alias.blocked:thing@ann.home.test:added:block_link:domain' ], 'audited as alias.blocked, via the link, with the kind';
     $t->get_ok("/block/$T")->status_is(200)->content_like(qr/shop\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'revisited: already blocked')->element_exists_not('form[action^="/block/"] button[type=submit]', 'nothing left to block: no button');
     # a link that is nobody's business of hers
     my $T2 = 'd' x 64;
     $links->{links}{$T2} = { token => $T2, recipients => [ { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ] };
     $t->get_ok("/block/$T2")->status_is(200)->content_like(qr/was not sent to any address of ann\@home\.test/, 'another account\'s link: nothing shown, nothing offered');
     $t->post_ok("/block/$T2" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(403);
-    # the account page: the block link can be turned off for one account
+    # the account page lists the masked addresses the links saw (blocked first), the own domain explained
+    $t->get_ok('/account')->status_is(200)->content_like(qr/Every address at <strong>\@ann\.home\.test<\/strong> is yours/, 'her own domain')
+      ->content_like(qr/thing\@ann\.home\.test<\/span><small>blocked: mail to it is refused .{1,3} last mail 2026-12-09<\/small>/, 'the blocked own-domain address, when mail last came')
+      ->content_like(qr/random\@home\.test<\/span><small>blocked: mail to it is refused .{1,3} last mail 2026-12-09/, 'the blocked catch-all address')
+      ->content_like(qr/<div class="item paused">.*<div class="item paused">.*<div class="item paused">.*<div class="item paused">/s, 'four blocked rows (shop, old, random, thing) come first')
+      ->content_unlike(qr/bobs\@home\.test/, 'nothing of bob\'s')->element_exists('form[action="/account/unblock"] input[value="thing@ann.home.test"]', 'with an unblock button');
+    $t->post_ok('/account/unblock' => { Origin => 'http://login.home.test' } => form => { address => 'thing@ann.home.test' })->status_is(302);
+    is $store->{aliases}{'thing@ann.home.test'}{enabled}, 1, 'unblocked from the page';
+    $t->get_ok('/account')->content_like(qr/thing\@ann\.home\.test<\/span><small>at your own domain .{1,3} last mail 2026-12-09<\/small>/, 'listed as delivering again, at her own domain');
+    # the block link can be turned off for one account
     $t->get_ok('/account')->status_is(200)->content_like(qr/The block link in your mail/)->content_like(qr/Stop adding the link to my mail/, 'on by default');
     $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(302);
     ok $links->{optout}{1}, 'opted out';

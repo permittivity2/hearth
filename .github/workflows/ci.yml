@@ -77,15 +77,15 @@ jobs:
           curl -fsS -H "Host: login.example.com" http://127.0.0.1/login | grep "Sign in to example.com" >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=ann@example.test&password=ci-password" http://127.0.0.1/login | grep 302 >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/whoami | grep '"email":"ann@example.test"' >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
-          # the account page: an alias added from the page is a real identity alias
+          # the account page: no alias is made from it (every account owns <local>.<domain>); ann is not under a mail domain, so no domain of her own
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "Your account" >/dev/null
-          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "address=shop" http://127.0.0.1/account/aliases | grep 302 >/dev/null
-          sudo hearth account alias list | grep "shop@example.com" >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep -c "Make a random alias\|New alias\|/account/aliases" | grep -x 0 >/dev/null
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "not under one of this suite's mail domains" >/dev/null
           # the admin page (ann has the admin role): add an account from it
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin | grep "<h1>Accounts</h1>" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=fromadmin@example.com&name=From+Admin&password=admin-made-pass-1" http://127.0.0.1/admin/accounts | grep 302 >/dev/null
           sudo hearth account list | grep "fromadmin@example.com" >/dev/null
-          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: https://evil.example" --data "address=bad" http://127.0.0.1/account/aliases | grep 403 >/dev/null
+          curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: https://evil.example" --data "address=bad@ann.example.test" http://127.0.0.1/account/block | grep 403 >/dev/null
           systemctl is-active hearth-identity-purge.timer
           # dns for real: PowerDNS on the suite database, zone derived from base_domain and the sites
           sudo hearth enable dns
@@ -230,6 +230,30 @@ jobs:
           sudo hearth account alias list | grep "bl-shop@example.com" | grep paused >/dev/null
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt bl-shop@example.com -T /tmp/bl.eml; then echo "mail to a paused alias was accepted"; exit 1; fi
           sudo hearth mail blocklink purge
+          # every account's own domain: anything@mailbox.example.com is mailbox@example.com's (no alias made); the wildcard MX
+          # answers for it and not for a name with records of its own; blocking it from the account page refuses the next
+          # one at RCPT while a sibling address still delivers; the account sends FROM such an address through submission,
+          # DKIM-signed with the domain's key, and may not send as somebody else
+          sudo hearth dns records | grep "^\*\.example\.com *MX" >/dev/null
+          hearth dns test anything.example.com MX | grep "10 mail.example.com" >/dev/null
+          if hearth dns test login.example.com MX | grep "mail.example.com" >/dev/null; then echo "the wildcard MX shadows login.example.com"; exit 1; fi
+          sed 's/bl-shop@example.com/shop@mailbox.example.com/; s/^Subject: .*/Subject: own domain/' /tmp/bl.eml > /tmp/od.eml
+          curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt shop@mailbox.example.com -T /tmp/od.eml
+          msg=""; for i in $(seq 1 20); do msg=$(sudo sh -c 'grep -l "^Subject: own domain" /var/mail/vhosts/example.com/mailbox/new/*' 2>/dev/null | head -1); test -n "$msg" && break; sleep 1; done; test -n "$msg"
+          sudo grep -c "^List-Unsubscribe: <https://login.example.com/block/" "$msg" | grep -x 1 >/dev/null     # an own-domain address earns the link too
+          sudo hearth account alias list | grep -c "shop@mailbox.example.com" | grep -x 0 >/dev/null              # and no alias row was made for it
+          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 https://login.example.com/account | grep "Every address at <strong>@mailbox.example.com</strong> is yours" >/dev/null
+          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 https://login.example.com/account | grep 'value="shop@mailbox.example.com"' >/dev/null   # seen, with a block button
+          curl -fsS -b /tmp/jar3 -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 -H "Origin: https://login.example.com" --data "address=shop@mailbox.example.com" https://login.example.com/account/block | grep 302 >/dev/null
+          sudo hearth account alias list | grep "shop@mailbox.example.com" | grep paused >/dev/null
+          if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt shop@mailbox.example.com -T /tmp/od.eml; then echo "mail to a blocked own-domain address was accepted"; exit 1; fi
+          curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt news@mailbox.example.com -T /tmp/od.eml     # a sibling address still delivers
+          printf 'From: shop@mailbox.example.com\nTo: hostmaster@example.com\nSubject: from a masked address\n\nhello from the shop address\n' > /tmp/from.eml
+          curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from shop@mailbox.example.com --mail-rcpt hostmaster@example.com -T /tmp/from.eml
+          out=""; for i in $(seq 1 20); do out=$(sudo sh -c 'grep -l "^Subject: from a masked address" /var/mail/vhosts/example.com/hostmaster/new/*' 2>/dev/null | head -1); test -n "$out" && break; sleep 1; done; test -n "$out"
+          sudo grep "^DKIM-Signature:" "$out" >/dev/null && sudo grep -A3 "^DKIM-Signature:" "$out" | grep "d=example.com" >/dev/null
+          sudo grep "^From: shop@mailbox.example.com" "$out" >/dev/null
+          if curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from hostmaster@example.com --mail-rcpt hostmaster@example.com -T /tmp/from.eml; then echo "submission accepted a sender the account does not own"; exit 1; fi
           sudo hearth doctor
           # the apps: notes, calendar (radicale), drive (nginx webdav) and search, all behind the login; ann's jar is still good
           sudo hearth enable notes calendar drive search

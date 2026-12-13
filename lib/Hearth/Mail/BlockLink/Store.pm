@@ -35,6 +35,20 @@ sub find ($self, $token) {
     return $row;
 }
 
+# The masked addresses of an account that mail has come to, newest first, from the links' recipient
+# lists: address, kind (alias | catchall | domain), when the last message came and how many there were.
+# This is how the account page knows the addresses at the account's own domain (nothing else records
+# them: the domain is a rule, not rows), so it goes back as far as the links do (`days`) and only
+# while the link is on for the account -- an opted-out account's hits are never recorded.
+sub seen ($self, $id, $limit = 200) {
+    return @{ $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $id + 0, $limit + 0) };
+SELECT r->>'address' AS address, r->>'kind' AS kind, max(l.created_at) AS last_seen, count(*) AS messages
+  FROM mail.block_links l, jsonb_array_elements(l.recipients) r
+ WHERE (r->>'account_id')::bigint = ? AND r->>'kind' <> 'primary'
+ GROUP BY 1, 2 ORDER BY max(l.created_at) DESC, 1 LIMIT ?
+SQL
+}
+
 # drop the links older than `days`; returns how many went
 sub purge ($self) {
     my $n = $self->{dbh}->do('DELETE FROM mail.block_links WHERE created_at < now() - make_interval(days => ?)', undef, $self->{days} + 0);

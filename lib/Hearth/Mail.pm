@@ -208,13 +208,20 @@ sub check ($self) {
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 
-# what the dns feature publishes for us: MX + A for the mail host, SPF for every domain
+# what the dns feature publishes for us: MX + A for the mail host, SPF for every domain -- and the same
+# MX and SPF under a wildcard, for every account's own domain (ann.example.com): one record for them all,
+# nothing per account. The wildcard never shadows a name that has records of its own (login, mail, ...):
+# that is how DNS works, and t/10-dns.t and the CI prove it. No wildcard DMARC: _dmarc.ann.example.com
+# hits the wildcard TXT, which is no DMARC record, so verifiers fall back to _dmarc.example.com -- the
+# policy of the domain, which is what we want (the fleet this was written for publishes the same shape).
 sub dns_records ($self) {
     my $mx = $self->mail_host;
     my @r;
     for my $zone ($self->domains) {
-        push @r, { zone => $zone, name => '@', type => 'MX', content => "10 $mx" };
-        push @r, { zone => $zone, name => '@', type => 'TXT', content => '"v=spf1 mx -all"' };
+        for my $name ('@', '*') {
+            push @r, { zone => $zone, name => $name, type => 'MX', content => "10 $mx" };
+            push @r, { zone => $zone, name => $name, type => 'TXT', content => '"v=spf1 mx -all"' };
+        }
     }
     my %seen;
     for my $h (grep { !$seen{$_}++ } $self->tls_names) {                  # mail., imap., smtp. -- the names the certificate carries
@@ -273,7 +280,9 @@ sub dkim_tables ($self) {
             next if $s ne $sel && !-f "$dir/$zone/$s.private";
             push @key, "$s._domainkey.$zone $zone:$s:$dir/$zone/$s.private";
         }
-        push @sign, "*\@$zone $sel._domainkey.$zone";
+        # mail from an account's own domain (shop@ann.example.com) is signed with the domain's key, d=example.com:
+        # relaxed alignment (DMARC's default) counts that as aligned, and the own domains have no key of their own
+        push @sign, "*\@$zone $sel._domainkey.$zone", "*\@*.$zone $sel._domainkey.$zone";
     }
     return (join("\n", @key) . "\n", join("\n", @sign) . "\n", "127.0.0.1\n::1\nlocalhost\n");
 }
@@ -286,12 +295,38 @@ sub pgsql_cf ($self, $pw, $query) {
     return "# Managed by hearth (mail feature) -- do not edit.\nhosts = $s->{host}:$s->{port}\nuser = mail\npassword = $pw\ndbname = $s->{name}\nquery = $query\n";
 }
 sub mailbox_query { "SELECT 1 FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'" }
+
+# Every account's own domain (docs/mail.md): ann@example.com owns ann.example.com, and any address at
+# it is hers -- the masked addresses she hands out. In SQL the domain is the address with the @ made a
+# dot (Hearth::Util::own_domain is the same rule in Perl); only accounts under a mail domain have one,
+# since Postfix must not take mail for a domain it never serves. The three maps below share the rule:
+# the domain map accepts the domain, the alias map routes everything at it to the account unless an
+# exact row says otherwise, the sender map lets the account send from it. No row per account: the rule
+# is the data, so a new account has its domain the moment it exists.
+sub own_domains_in ($self) { return 'IN (' . join(', ', map { "'$_'" } $self->domains) . ')' }     # domains are checked host names: nothing to quote
+sub _own_domain_arm ($self, $key) { return "replace(lower(email), '\@', '.') = $key AND split_part(lower(email), '\@', 2) " . $self->own_domains_in }
+# virtual_mailbox_domains, next to the mail domains themselves: is this an account's own domain?
+sub domain_query ($self) { return "SELECT 1 FROM identity.accounts WHERE status = 'active' AND " . $self->_own_domain_arm("lower('%s')") }
 # An alias delivers to its account's address, or forwards outside. Postfix looks the full address up
 # first and the domain's catch-all (@domain) only when that finds nothing, so an account's own address
-# maps to itself here: without that row a catch-all would take the account's mail.
-sub alias_query {
+# maps to itself here: without that row a catch-all would take the account's mail. The last arm is the
+# account's own domain as an implicit catch-all -- Postfix asks for '@ann.example.com' once the full
+# address found nothing -- unless an explicit catch-all row for that domain exists (two answers would
+# deliver twice).
+sub alias_query ($self) {
     "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'"
   . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND " . $self->_own_domain_arm("substr(lower('%s'), 2)") . " AND left('%s', 1) = '\@'"
+  . " AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') AND x.enabled)"
+}
+# smtpd_sender_login_maps: who may send from an address (submission, reject_authenticated_sender_login_mismatch).
+# The account itself, the account an alias belongs to (an exact one, or a catch-all when Postfix falls back to
+# '@domain'), and the account whose own domain the address is under. The login name Dovecot hands Postfix
+# is the account's address.
+sub sender_query ($self) {
+    "SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
+  . " UNION SELECT a.email FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND a.status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND " . $self->_own_domain_arm("substr(lower('%s'), 2)") . " AND left('%s', 1) = '\@'"
 }
 # A paused alias is refused at RCPT time, whatever else would take the address: a check_recipient_access
 # map in front of the permits. (An alias absent from the alias map is merely unknown -- 550 by itself, but
@@ -500,9 +535,11 @@ sub postfix_settings ($self) {
         myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
         inet_interfaces => 'all', inet_protocols => 'all', smtp_address_preference => 'ipv4',
         mydestination => '', local_recipient_maps => '', mynetworks => '127.0.0.0/8 [::1]/128',
-        virtual_mailbox_domains => join(', ', $self->domains),
+        # the mail domains, and every account's own domain under them (hearth-domain.cf asks the database)
+        virtual_mailbox_domains => join(', ', $self->domains, 'proxy:pgsql:' . $self->postfix_dir . '/hearth-domain.cf'),
         virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',
         virtual_alias_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-alias.cf',
+        smtpd_sender_login_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-sender.cf',
         virtual_transport => 'lmtp:unix:private/dovecot-lmtp',
         smtpd_sasl_type => 'dovecot', smtpd_sasl_path => 'private/auth', smtpd_sasl_auth_enable => 'no',
         smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
@@ -582,11 +619,13 @@ sub rerender ($self) {
     return @c;
 }
 
-# master.cf: the submission service, as postconf -M/-P see it
+# master.cf: the submission service, as postconf -M/-P see it. An account may send only from its own
+# addresses (smtpd_sender_login_maps, main.cf): its address, its aliases, anything at its own domain.
 sub submission_params {
     return (
         syslog_name => 'postfix/submission', smtpd_tls_security_level => 'encrypt', smtpd_sasl_auth_enable => 'yes',
         smtpd_tls_auth_only => 'yes', smtpd_reject_unlisted_recipient => 'no',
+        smtpd_sender_restrictions => 'reject_authenticated_sender_login_mismatch',
         smtpd_relay_restrictions => 'permit_sasl_authenticated,reject', smtpd_recipient_restrictions => 'permit_sasl_authenticated,reject',
     );
 }
@@ -706,9 +745,13 @@ sub prepare ($self) {
     my $mcf = $self->postfix_dir . '/hearth-mailbox.cf';
     if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
     my $acf = $self->postfix_dir . '/hearth-alias.cf';
-    if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, alias_query()), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
+    if ($self->_write_if_changed($acf, $self->pgsql_cf($pw, $self->alias_query), 0640, 'postfix')) { push @changed, "wrote $acf"; $self->{postfix_changed} = 1 }
     my $bcf = $self->postfix_dir . '/hearth-blocked.cf';
     if ($self->_write_if_changed($bcf, $self->pgsql_cf($pw, blocked_query()), 0640, 'postfix')) { push @changed, "wrote $bcf"; $self->{postfix_changed} = 1 }
+    my $dcf = $self->postfix_dir . '/hearth-domain.cf';
+    if ($self->_write_if_changed($dcf, $self->pgsql_cf($pw, $self->domain_query), 0640, 'postfix')) { push @changed, "wrote $dcf"; $self->{postfix_changed} = 1 }
+    my $scf = $self->postfix_dir . '/hearth-sender.cf';
+    if ($self->_write_if_changed($scf, $self->pgsql_cf($pw, $self->sender_query), 0640, 'postfix')) { push @changed, "wrote $scf"; $self->{postfix_changed} = 1 }
     my $set = $self->postfix_settings;
     my @diff;
     for my $k (sort keys %$set) {
@@ -812,7 +855,7 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
 sub forget ($self) {
     my @changed;
     my $dkim = $self->dkim_dir;
-    for my $f ($self->postfix_dir . '/hearth-mailbox.cf', $self->postfix_dir . '/hearth-alias.cf', $self->postfix_dir . '/hearth-blocked.cf',
+    for my $f ((map { $self->postfix_dir . "/hearth-$_.cf" } qw(mailbox alias blocked domain sender)),
                $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
                (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file) {
         next unless -e $f;

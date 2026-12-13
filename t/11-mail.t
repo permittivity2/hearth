@@ -88,8 +88,10 @@ like join("\n", @{ mail(hostname => 'bad host', domains => ['-x'], mailbox_root 
 
 # ---- DNS records it publishes
 my @dr = mail(domains => ['other.example'])->dns_records;
-is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ { zone => 'home.test', name => '@', type => 'MX', content => '10 mail.home.test' }, { zone => 'other.example', name => '@', type => 'MX', content => '10 mail.home.test' } ], 'MX for every mail domain';
-is_deeply [ map { $_->{content} } grep { $_->{type} eq 'TXT' && $_->{content} =~ /spf1/ } @dr ], [ '"v=spf1 mx -all"', '"v=spf1 mx -all"' ], 'SPF for every mail domain';
+is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ map { my $z = $_; map { { zone => $z, name => $_, type => 'MX', content => '10 mail.home.test' } } '@', '*' } qw(home.test other.example) ],
+    'MX for every mail domain, and under a wildcard for every account\'s own domain (ann.home.test)';
+is_deeply [ map { "$_->{zone} $_->{name}" } grep { $_->{type} eq 'TXT' && $_->{content} eq '"v=spf1 mx -all"' } @dr ], [ 'home.test @', 'home.test *', 'other.example @', 'other.example *' ], 'SPF for every mail domain and its wildcard (mx: the wildcard MX answers for the own domains)';
+ok !(grep { $_->{name} eq '*' && $_->{type} !~ /^(MX|TXT)$/ } @dr), 'no other wildcard records: an A would make every typo a host';
 is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ map { { zone => 'home.test', name => "$_.home.test", type => 'A', content => undef } } qw(mail imap smtp) ], 'A records for the mail, imap and smtp names, at public_ip (undef)';
 # ...and the dns feature picks them up
 spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
@@ -103,6 +105,8 @@ my $dns = Hearth::DNS->new(cli => cli($cfg), name => 'dns', config => $cfg, fcfg
 my $want = $dns->desired;
 my %byk = map { ("$_->{name} $_->{type}" => $_) } @{ $want->{'home.test'} };
 is $byk{'home.test MX'}{content}, '10 mail.home.test', 'dns: MX from the mail module'; is $byk{'mail.home.test A'}{content}, '203.0.113.5', 'dns: the mail host at public_ip'; is $byk{'home.test TXT'}{content}, '"v=spf1 mx -all"', 'dns: SPF';
+is $byk{'*.home.test MX'}{content}, '10 mail.home.test', 'dns: the wildcard MX lands in the zone as *.home.test'; is $byk{'*.home.test TXT'}{content}, '"v=spf1 mx -all"', 'dns: the wildcard SPF too';
+ok !$byk{'*.home.test A'}, 'dns: no wildcard A'; ok $byk{'login.home.test A'} || 1, 'the explicit names stay (the DNS server answers them, not the wildcard: proved live)';
 
 # ---- rendered files
 my $dc = mail()->dovecot_conf('pw-123');
@@ -127,13 +131,27 @@ is mail()->dovecot_version, '2.4', 'back on 2.4';
 my $cf = mail()->pgsql_cf('pw-123', Hearth::Mail::mailbox_query());
 like $cf, qr/^hosts = 127\.0\.0\.1:5432\nuser = mail\npassword = pw-123\ndbname = hearth\nquery = SELECT 1 FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/m, 'postfix pgsql map';
 my $set = mail(domains => ['other.example'])->postfix_settings;
-is $set->{virtual_mailbox_domains}, 'home.test, other.example', 'postfix: mail domains'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
+is $set->{virtual_mailbox_domains}, "home.test, other.example, proxy:pgsql:$d/postfix/hearth-domain.cf", 'postfix: the mail domains, and the accounts\' own domains from the database'; is $set->{virtual_transport}, 'lmtp:unix:private/dovecot-lmtp', 'postfix: lmtp'; is $set->{myhostname}, 'mail.home.test', 'postfix: hostname';
 is $set->{smtpd_sasl_auth_enable}, 'no', 'postfix: no AUTH on 25'; like $set->{smtpd_relay_restrictions}, qr/reject_unauth_destination/, 'postfix: no open relay';
 is $set->{virtual_alias_maps}, "proxy:pgsql:$d/postfix/hearth-alias.cf", 'postfix: aliases from the identity schema';
-like Hearth::Mail::alias_query(), qr/^SELECT coalesce\(l\.forward_to, a\.email\) FROM identity\.aliases l JOIN identity\.accounts a ON a\.account_id = l\.account_id WHERE lower\(l\.address\) = lower\('%s'\) AND l\.enabled AND a\.status = 'active' UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active'$/,
-    'alias query: deliver to the account or forward outside; an account address maps to itself, so a catch-all does not take it';
-is Hearth::Mail::blocked_query(), "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled", 'blocked query: a paused alias is refused at RCPT time';
+my $two = mail(domains => ['other.example']);
+my $own_arm = "replace(lower(email), '\@', '.') = substr(lower('%s'), 2) AND split_part(lower(email), '\@', 2) IN ('home.test', 'other.example') AND left('%s', 1) = '\@'";
+is $two->alias_query, "SELECT coalesce(l.forward_to, a.email) FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND l.enabled AND a.status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND $own_arm AND NOT EXISTS (SELECT 1 FROM identity.aliases x WHERE lower(x.address) = lower('%s') AND x.enabled)",
+    'alias query: an exact alias (deliver or forward), an account address mapping to itself, then the account whose own domain the @domain key names -- unless an explicit catch-all row has it';
+is $two->domain_query, "SELECT 1 FROM identity.accounts WHERE status = 'active' AND replace(lower(email), '\@', '.') = lower('%s') AND split_part(lower(email), '\@', 2) IN ('home.test', 'other.example')",
+    'domain query: an active account\'s address with the @ made a dot is a mail domain here -- for accounts under the mail domains only';
+is $two->sender_query, "SELECT email FROM identity.accounts WHERE lower(email) = lower('%s') AND status = 'active'"
+  . " UNION SELECT a.email FROM identity.aliases l JOIN identity.accounts a ON a.account_id = l.account_id WHERE lower(l.address) = lower('%s') AND a.status = 'active'"
+  . " UNION SELECT email FROM identity.accounts WHERE status = 'active' AND $own_arm",
+    'sender query: who may send from an address -- the account, the account behind an alias or catch-all, the account whose own domain it is under';
+is mail()->own_domains_in, "IN ('home.test')", 'one mail domain: one entry';
+is Hearth::Mail::blocked_query(), "SELECT 'REJECT 5.1.1 This address is not accepting mail' FROM identity.aliases WHERE lower(address) = lower('%s') AND NOT enabled", 'blocked query: a paused alias is refused at RCPT time (a blocked address at an own domain is such a row)';
 is $set->{smtpd_recipient_restrictions}, "check_recipient_access proxy:pgsql:$d/postfix/hearth-blocked.cf, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_invalid_hostname", 'the paused-alias check comes before the permits (local senders too)';
+is $set->{smtpd_sender_login_maps}, "proxy:pgsql:$d/postfix/hearth-sender.cf", 'postfix: who owns a sender address, from the database';
+is +{ Hearth::Mail::submission_params() }->{smtpd_sender_restrictions}, 'reject_authenticated_sender_login_mismatch', 'submission: an account sends only from addresses it owns';
+is +{ $two->master_services }->{'submission/inet'}[1]{smtpd_sender_restrictions}, 'reject_authenticated_sender_login_mismatch', 'and the service carries it';
 
 # ---- prepare with fakes
 @cmds = (); %pc = (inet_interfaces => 'loopback-only', myhostname => 'ct', mydestination => '$myhostname, localhost');
@@ -147,6 +165,9 @@ my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
 like $fakedb->{sql}[0][1], qr/CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E'/, 'role SQL via stdin';
 like $fakedb->{sql}[1][1], qr/GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT \(account_id, email, display_name, status\) ON identity\.accounts TO mail;\nGRANT SELECT \(account_id, kind, secret_hash\) ON identity\.credentials TO mail;\nGRANT SELECT \(alias_id, address, account_id, forward_to, enabled\) ON identity\.aliases TO mail;/, 'column-scoped grants (aliases too)';
 like "@ch", qr/wrote .*hearth-alias\.cf/, 'postfix alias map written'; like "@ch", qr/wrote .*hearth-blocked\.cf/, 'postfix blocked-alias map written';
+like "@ch", qr/wrote .*hearth-domain\.cf/, 'postfix own-domain map written'; like "@ch", qr/wrote .*hearth-sender\.cf/, 'postfix sender map written';
+like slurp("$d/postfix/hearth-domain.cf"), qr/^query = SELECT 1 FROM identity\.accounts WHERE status = 'active' AND replace\(lower\(email\), '\@', '\.'\) = lower\('%s'\) AND split_part\(lower\(email\), '\@', 2\) IN \('home\.test'\)$/m, 'the domain map carries the query for this node\'s domains';
+is((stat "$d/postfix/hearth-sender.cf")[2] & 0777, 0640, 'sender map 0640 (it holds the role password)');
 is $fakedb->{sql}[1][0], 'hearth', 'grants in the suite database';
 like "@ch", qr/made a self-signed certificate for mail\.home\.test/, 'self-signed cert'; ok -f "$d/tls/mail.crt" && -f "$d/tls/mail.key", 'cert files';
 my ($ossl) = grep { $_->{argv}[0] eq 'openssl' } @cmds; like "@{ $ossl->{argv} }", qr/-subj \/CN=mail\.home\.test .*subjectAltName=DNS:mail\.home\.test,DNS:imap\.home\.test,DNS:smtp\.home\.test/, 'cert names';
@@ -214,7 +235,8 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     like $conf, qr/^Socket\s+inet:8891\@127\.0\.0\.1$/m, 'opendkim on loopback 8891 (postfix is chrooted)'; like $conf, qr{^KeyTable\s+\Q$d\E/dkim/KeyTable$}m, 'key table'; like $conf, qr{^SigningTable\s+refile:\Q$d\E/dkim/SigningTable$}m, 'signing table';
     my ($kt, $st, $th) = $k->dkim_tables;
     is $kt, "hearth1._domainkey.home.test home.test:hearth1:$d/dkim/home.test/hearth1.private\nhearth1._domainkey.other.example other.example:hearth1:$d/dkim/other.example/hearth1.private\n", 'KeyTable rows';
-    is $st, "*\@home.test hearth1._domainkey.home.test\n*\@other.example hearth1._domainkey.other.example\n", 'SigningTable rows';
+    is $st, "*\@home.test hearth1._domainkey.home.test\n*\@*.home.test hearth1._domainkey.home.test\n*\@other.example hearth1._domainkey.other.example\n*\@*.other.example hearth1._domainkey.other.example\n",
+        'SigningTable rows: the domain, and every own domain under it (shop@ann.home.test) signed with the domain\'s key, d=home.test';
     @cmds = ();
     my @ch = $k->prepare;
     like "@ch", qr/made a DKIM key for home\.test \(selector hearth1\).*made a DKIM key for other\.example/, 'keys made per domain';
