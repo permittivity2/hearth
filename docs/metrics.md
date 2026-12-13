@@ -88,10 +88,11 @@ Everyone who reaches the site is a suite admin, so everyone is a Grafana admin (
 ## The site
 
 `metrics.<base_domain>` (the name joins the node certificate like every site's): `/` is Grafana, `/prometheus/`
-Prometheus's own UI and API, `/alertmanager/` Alertmanager's. Every path is behind the login with
-**`auth: basic` and the admin role**: a browser signed in to the suite rides the cookie, a script may send HTTP
-Basic (email and password), and the login answers 403 to any account without the `admin` role -- nginx then refuses
-the request (the web feature's `role => 'admin'` on the site; the login's `/auth?role=admin`).
+Prometheus's own UI and API, `/alertmanager/` Alertmanager's. Every path is behind the login **for the admin
+role**: a browser signed in to the suite rides the cookie, a stranger is sent to the sign-in page as on every app
+site, and the login answers 403 to any account without the `admin` role -- nginx then refuses the request (the web
+feature's `role => 'admin'` on the site; the login's `/whoami?role=admin`). A script wanting Prometheus's API signs
+in the same way (the login cookie); HTTP Basic is not offered here.
 
 ## Alerts and where they go
 

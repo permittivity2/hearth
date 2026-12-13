@@ -665,6 +665,7 @@ sub http_sites ($self) {
         $extra .= <<"EOT";
     location /$svc/ {
         auth_request /_hearth/auth;
+        error_page 401 = \@hearth_signin;
         proxy_pass http://127.0.0.1:$PORT{$svc};
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -677,6 +678,7 @@ EOT
     $extra .= <<"EOT";
     location /api/live/ {
         auth_request /_hearth/auth;
+        error_page 401 = \@hearth_signin;
         auth_request_set \$hearth_email \$upstream_http_x_hearth_email;
         proxy_pass http://127.0.0.1:$PORT{grafana};
         proxy_http_version 1.1;
@@ -687,7 +689,7 @@ EOT
         proxy_read_timeout 1h;
     }
 EOT
-    return ({ name => 'metrics', host => 'metrics', proxy => "http://127.0.0.1:$PORT{grafana}", auth => 'basic', role => 'admin', extra => $extra });
+    return ({ name => 'metrics', host => 'metrics', proxy => "http://127.0.0.1:$PORT{grafana}", auth => 1, role => 'admin', extra => $extra });
 }
 sub tls_names ($self) { return $self->server ? ($self->site_host) : () }
 
