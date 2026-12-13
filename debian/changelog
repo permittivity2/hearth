@@ -1,3 +1,33 @@
+hearthd (0.49.0) unstable; urgency=medium
+
+  Webmail sees the suite's address book.
+
+  [webmail]
+  * The contacts the suite keeps (the contacts app, phones over CardDAV)
+    are an address-book source in Roundcube: "Contacts" in its Contacts
+    tab and in compose autocomplete, read-only. Hearth writes the source
+    itself, in PHP, inside its hearth_sso plugin; it reads Radicale on
+    the loopback as the signed-in account, so there is no new package.
+    On only when the calendar feature is on this node (or
+    features.webmail.carddav names a trusted URL; false turns it off).
+  * The webmail module reconciles after the others: enabling another
+    feature re-renders Roundcube's config and the plugin at once (the
+    account menu's app list and the address book), not at the next full
+    apply.
+
+  [notes]
+  * Markdown renders GitHub-style pipe tables: a header row, a row of
+    dashes (colons set the alignment), then rows until a blank line or
+    another block; a table may follow a paragraph line. Cells are as
+    safe as paragraphs; \| is a pipe, in code spans too.
+
+  [identity]
+  * hearth account show names the column when a table points at the
+    accounts twice (drive.grants: owner and grantee were listed as two
+    identical lines).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 18:20:15 -0600
+
 hearthd (0.48.1) unstable; urgency=medium
 
   A feature enabled later is reachable without a hand on it.
