@@ -1,3 +1,37 @@
+hearthd (0.56.0) unstable; urgency=medium
+
+  Hearth no longer uses ssh between nodes: every fleet verb, the edge,
+  the metrics server and the monitor go through the fleet listener.
+
+  [fleet]
+  * hearth fleet status|doctor|upgrade|apply ask every node through its
+    listener; upgrade and apply run as jobs on the node, followed to
+    their end (an upgrade restarts the listener in the middle; the
+    caller waits for it to come back). A node without a listener is
+    UNREACHABLE with the two commands that fix it.
+  * The edge learns a node's sites, the metrics server its targets and
+    the monitor its fleet report the same way; hearth metrics targets
+    names a node that did not answer, and why.
+  * hearth fleet trust <node> <name> pins a node's certificate name by
+    hand: a node of another suite this one asks (an edge in front of
+    two suites). The client trusts the Hearth CA, when there is one
+    here, and the public CAs together, so an estate with Let's Encrypt
+    on some nodes and the Hearth CA on others works; the name decides.
+    hearth fleet nodes lists every node asked from here, not only
+    fleet.nodes, and marks a name trusted by hand.
+  * hearth export carries the exporting node's key and the masters it
+    answers to; hearth import allows them, so a node trusts its master
+    from the moment it joins. docs/migration.md: joining nodes.
+  * The ssh path is gone: the code, fleet.user and fleet.ssh (hearth
+    apply warns while they are still in the config), and the key Hearth
+    made until 0.54 (/etc/hearth/fleet/id_ed25519, removed by hearth
+    apply). The hearth-fleet@<host> lines in ~/.ssh/authorized_keys on
+    the nodes are the administrator's to remove; Hearth never touches
+    them.
+  * The pinned-names file is written only when something changed.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 16:11:00 -0600
+
 hearthd (0.55.0) unstable; urgency=medium
 
   The fleet listener: nodes ask each other over HTTPS with signed
