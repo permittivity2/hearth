@@ -1,3 +1,38 @@
+hearthd (0.57.0) unstable; urgency=medium
+
+  The fleet screen: every host, what it runs, whether it works.
+
+  [fleet, login]
+  * One screen for the administrator, login.<base_domain>/admin/fleet
+    (also the first section of the admin page, and a Fleet tile for
+    admins): one row per node of the fleet, one column per feature,
+    each cell ok, PROBLEM (with the words), DOWN (a unit the feature
+    wants is not running) or off; a node that does not answer is a red
+    row with the reason. Host, address, version, last contact, RAM and
+    disk per row; repainted every half minute from the file; stale data
+    says so.
+  * The data is gathered by root on a timer (hearth-fleet-refresh.timer,
+    every minute, on a node that holds a master key and lists
+    fleet.nodes): every node's status and doctor through the listeners,
+    asked in parallel, merged into /var/lib/hearth/fleet-overview.json
+    (readable by the hearth group, which the login daemon is in). The
+    doctor notes a missing overview and flags one older than five
+    minutes.
+  * hearth fleet overview [--json] [--cached] prints the same grid in the
+    terminal; --write is what the timer runs. The MCP server gets it as
+    a read tool.
+  * hearth status --json carries each unit's wanted flag, the node's
+    uptime and the RAM available; a unit a feature masks on purpose
+    (certbot.timer under certificates) is not "down".
+
+  [metrics]
+  * On the metrics server the same refresh writes fleet.prom
+    (hearth_fleet_node_up, hearth_fleet_feature_state), and a Fleet
+    overview dashboard -- nodes up, the node by feature grid, state
+    timelines -- is Grafana's home dashboard.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 17:22:00 -0600
+
 hearthd (0.56.2) unstable; urgency=medium
 
   The firewall no longer opens the node exporter to everyone; a fleet
