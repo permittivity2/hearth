@@ -307,13 +307,13 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
       sub selectrow_array ($self, $sql, $attr, @bind) { my $r = $self->{rows}{ $bind[0] }; return $r ? @$r : () }
       sub do ($self, $sql, $attr, @bind) { push @{ $self->{done} }, [ $sql, @bind ]; return delete $self->{rows}{ $bind[0] } ? 1 : '0E0' } }
     my $rcdb = FakeRcDbh->new;
-    my $md = wm(); $md->init(roundcube_dbh => $rcdb);
+    my $mdeprov = wm(); $mdeprov->init(roundcube_dbh => $rcdb);
     ok Hearth::Webmail->can('account_objects') && Hearth::Webmail->can('account_purge'), 'webmail is an object module of hearth account deprovision';
-    is_deeply [ $md->account_objects('Tester@home.test') ], [ { what => 'Roundcube rows', path => 'roundcube user #7', detail => 'user #7 of the roundcube database: preferences, 1 identity, its own address book, caches' } ], 'the account\'s Roundcube rows, the username matched case-blind';
-    is_deeply [ $md->account_objects('nobody@home.test') ], [], 'nothing for an account Roundcube never saw';
-    is_deeply [ $md->account_purge('Tester@home.test') ], ["removed Roundcube's rows for Tester\@home.test from the roundcube database (the user, preferences, identities, its own address book, caches)"], 'purge deletes the user row; the rest goes by cascade';
+    is_deeply [ $mdeprov->account_objects('Tester@home.test') ], [ { what => 'Roundcube rows', path => 'roundcube user #7', detail => 'user #7 of the roundcube database: preferences, 1 identity, its own address book, caches' } ], 'the account\'s Roundcube rows, the username matched case-blind';
+    is_deeply [ $mdeprov->account_objects('nobody@home.test') ], [], 'nothing for an account Roundcube never saw';
+    is_deeply [ $mdeprov->account_purge('Tester@home.test') ], ["removed Roundcube's rows for Tester\@home.test from the roundcube database (the user, preferences, identities, its own address book, caches)"], 'purge deletes the user row; the rest goes by cascade';
     is_deeply $rcdb->{done}, [ [ 'DELETE FROM users WHERE lower(username) = ?', 'tester@home.test' ] ], 'one DELETE, the address bound';
-    is_deeply [ $md->account_purge('tester@home.test') ], [], 'and then nothing';
+    is_deeply [ $mdeprov->account_purge('tester@home.test') ], [], 'and then nothing';
     { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; is_deeply [ wm()->account_objects('tester@home.test') ], [], 'never prepared here: nothing to say, no connection tried' }
     # the generated PHP parses (php -l), when php is here; the CI box has it
     if (grep { -x "$_/php" } split /:/, $ENV{PATH}) {
