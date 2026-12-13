@@ -553,6 +553,17 @@ sub dovecot_extras ($self, $is24) {
 # IMAP commands by name, deliveries. Nothing is counted without a metric block. 2.3 lists group_by on one
 # line, 2.4 as a block. Only while metrics are wanted here; the firewall opens the port to the metrics node.
 sub dovecot_metrics_port { return 9166 }
+
+# The postfix exporter's stock unit reads Postfix's lines from the journal, where it does not find them
+# (seen live: postfix_up 1, every counter 0 after a delivery -- the fleet this was written for met the same).
+# Where rsyslog writes /var/log/mail.log the exporter reads that instead; the unit's adm group may. A node
+# without the file keeps the stock unit. Only while metrics are wanted here.
+sub postfix_exporter_unit { return 'prometheus-postfix-exporter.service' }
+sub mail_log { return $ENV{HEARTH_MAIL_LOG} // '/var/log/mail.log' }
+sub postfix_exporter_dropin ($self) {
+    return Hearth::Exporters::remove_dropin($self, postfix_exporter_unit()) unless -f mail_log();
+    return Hearth::Exporters::dropin($self, postfix_exporter_unit(), "[Service]\nExecStart=\nExecStart=/usr/bin/prometheus-postfix-exporter --postfix.logfile_path=" . mail_log() . " \$ARGS\n");
+}
 sub dovecot_metrics ($self, $is24) {
     return '' unless Hearth::Exporters::on($self);
     my $port = dovecot_metrics_port();
@@ -690,6 +701,7 @@ sub prepare ($self) {
         my ($rc, $out, $err) = $self->runner->('doveconf', '-n');
         die "dovecot rejects the configuration: " . errmsg($err || $out) . "\n" if $rc != 0;
     }
+    push @changed, $self->postfix_exporter_dropin;
     # postfix
     my $mcf = $self->postfix_dir . '/hearth-mailbox.cf';
     if ($self->_write_if_changed($mcf, $self->pgsql_cf($pw, mailbox_query()), 0640, 'postfix')) { push @changed, "wrote $mcf"; $self->{postfix_changed} = 1 }
@@ -812,6 +824,7 @@ sub forget ($self) {
         unless ($self->dry_run) { $t =~ s/^#(!include auth-system\.conf\.ext)   # hearth: [^\n]*/$1/m; spew_atomic($auth, $t) }
         push @changed, "dovecot's system-user login back on ($auth)";
     }
+    push @changed, Hearth::Exporters::remove_dropin($self, postfix_exporter_unit());
     return @changed;
 }
 

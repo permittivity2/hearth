@@ -239,6 +239,17 @@ SKIP: {
     like $m24, qr/metric auth_success \{\n  filter = \(event=auth_request_finished AND success=yes\)\n\}\nmetric auth_failure \{\n  filter = \(event=auth_request_finished AND NOT success=yes\)\n\}\n/, 'sign-ins that worked and failed';
     like $m24, qr/metric imap_command \{\n  filter = event=imap_command_finished\n  group_by cmd_name \{\n    method discrete \{\n    \}\n  \}\n\}\nmetric mail_delivery \{\n  filter = event=mail_delivery_finished\n\}\n$/, 'IMAP commands by name (2.4 block form), deliveries';
     like $mail->()->dovecot_metrics(0), qr/metric imap_command \{\n  filter = event=imap_command_finished\n  group_by = cmd_name\n\}\n/, '2.3 lists group_by on one line';
+    # the postfix exporter reads /var/log/mail.log where rsyslog writes one (the journal reader finds nothing)
+    { local $ENV{HEARTH_MAIL_LOG} = "$d/mail.log";
+      my $mm = sub { my $m = $mail->(); $m->{runner} = sub { (3, '', '') }; $m };
+      is_deeply [ $mm->()->postfix_exporter_dropin ], [], 'no log file: the stock unit (the journal)';
+      spew_atomic("$d/mail.log", "");
+      like join('', $mm->()->postfix_exporter_dropin), qr/^wrote \Q$d\E\/etc\/prometheus-postfix-exporter\.service\.d\/hearth-metrics\.conf/, 'a log file: a drop-in';
+      like slurp("$d/etc/prometheus-postfix-exporter.service.d/hearth-metrics.conf"), qr/^\[Service\]\nExecStart=\nExecStart=\/usr\/bin\/prometheus-postfix-exporter --postfix\.logfile_path=\Q$d\E\/mail\.log \$ARGS\n$/m, 'reads the file, no --systemd.enable';
+      unlink "$d/mail.log";
+      like join('', $mm->()->postfix_exporter_dropin), qr/^removed /, 'the file gone: back to the stock unit';
+      spew_atomic("$d/mail.log", ""); $mm->()->postfix_exporter_dropin; set_fleet(undef);
+      like join('', $mm->()->postfix_exporter_dropin), qr/^removed /, 'metrics off: gone'; unlink "$d/mail.log" }
     set_fleet(undef);
 }
 

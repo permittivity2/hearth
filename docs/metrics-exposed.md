@@ -26,7 +26,7 @@ denied to everyone. `hearth doctor` notes that state.
 | job | feature | where (on the node) | exporter | carries |
 |---|---|---|---|---|
 | `node` | metrics | `:9100/metrics` | `prometheus-node-exporter` (the `metrics` feature installs it) | the machine: CPU, memory, disks, network -- plus the textfile collector below |
-| `postfix` | mail | `:9154/metrics` | `prometheus-postfix-exporter` (stock: reads Postfix's journal and the showq socket) | the queue (`postfix_showq_message_size_bytes_count` by queue), `postfix_smtpd_connects_total`, deliveries (`postfix_smtp_delivery_delay_seconds_count`, `postfix_qmgr_messages_inserted_receipients`), rejects (`postfix_smtpd_messages_rejected_total`), SASL failures (`postfix_smtpd_sasl_authentication_failures_total`), `postfix_up` |
+| `postfix` | mail | `:9154/metrics` | `prometheus-postfix-exporter` (stock; reads `/var/log/mail.log` where rsyslog writes one -- the journal reader finds nothing -- and the showq socket) | the queue (`postfix_showq_message_size_bytes_count` by queue), `postfix_smtpd_connects_total`, deliveries (`postfix_smtp_delivery_delay_seconds_count`, `postfix_qmgr_messages_inserted_receipients`), rejects (`postfix_smtpd_messages_rejected_total`), SASL failures (`postfix_smtpd_sasl_authentication_failures_total`), `postfix_up` |
 | `dovecot` | mail | `:9166/metrics` | Dovecot's own stats process (OpenMetrics) | `dovecot_auth_success_total`, `dovecot_auth_failure_total` (sign-ins that worked and failed, IMAP and submission alike), `dovecot_imap_command_total{cmd_name=...}` with durations, `dovecot_mail_delivery_total` (LMTP deliveries) |
 | `postgres` | db | `:9187/metrics` | `prometheus-postgres-exporter` as a `pg_monitor` role named `prometheus`, peer authentication over the cluster's socket (no password anywhere); the suite's database | `pg_up`, connections, transactions, cache hits, locks, table and index statistics of the suite database, database size |
 | `nginx` | web, edge | `:9113/metrics` | `prometheus-nginx-exporter`, reading `stub_status` on `127.0.0.1:8099` (hearth adds it) | `nginx_up`, `nginx_connections_active|accepted|handled|reading|writing|waiting`, `nginx_http_requests_total`. The edge's stream half (443, mail, DNS passed through) has no `stub_status`: what nginx counts there is the :80 half |
@@ -103,7 +103,7 @@ open to; `hearth web render notes` shows the `/metrics` location.
 
 ## Files hearth writes for this
 - `/etc/systemd/system/<exporter>.service.d/hearth-metrics.conf` -- a drop-in on a stock exporter's unit (the
-  nginx exporter's `stub_status` address; the postgres exporter's environment file). Removed when metrics
+  nginx exporter's `stub_status` address; the postgres exporter's environment file; the postfix exporter's log file). Removed when metrics
   are not wanted; `hearth forget <feature>` removes it too.
 - `/etc/nginx/conf.d/hearth-stub-status.conf` -- nginx's `stub_status` on `127.0.0.1:8099` (web and edge write
   the same text).
