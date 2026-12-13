@@ -255,6 +255,11 @@ SKIP: {
     set_fleet("fleet:\n  nodes: [10.0.1.5, 10.0.1.6]\n");
     is Hearth::Exporters::own_address($mod->(), '10.0.0.5', '10.0.1.5'), '10.0.1.5', 'the fleet address among the candidates';
     is Hearth::Exporters::own_address($mod->(), '10.0.0.5', '10.0.0.6'), '10.0.0.5', 'none listed: the first';
+    set_fleet("fleet:\n  nodes: [10.0.1.5]\n  metrics: 10.0.2.9\n");
+    is Hearth::Exporters::own_address($mod->(), '10.0.0.5', '10.0.2.5'), '10.0.2.5', 'not listed (an edge): the address on the metrics node\'s /24';
+    is Hearth::Exporters::own_address($mod->(), '10.20.0.5', '10.0.7.5'), '10.0.7.5', '... or its /16';
+    is Hearth::Exporters::own_address($mod->(), '192.168.0.5', '172.16.0.5'), '192.168.0.5', 'on neither: the first';
+    ok Hearth::Exporters::same_net('10.0.2.5', '10.0.2.200', 24) && !Hearth::Exporters::same_net('10.0.2.5', '10.0.3.5', 24) && Hearth::Exporters::same_net('10.0.2.5', '10.0.3.5', 16) && !Hearth::Exporters::same_net('fe80::1', '10.0.0.1', 16), 'same_net';
     ok !defined Hearth::Exporters::own_address($mod->()), 'no candidates: undef';
     set_scrape(0);
 }

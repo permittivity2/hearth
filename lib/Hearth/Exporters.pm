@@ -30,14 +30,28 @@ sub web_path ($site) { return "/_hearth/metrics/$site/" }
 sub jobs ($mod) { my $cli = $mod->cli or return (); return eval { $cli->features->metrics_jobs($mod->name) } }
 sub port_jobs ($mod) { return grep { !$_->{via} } jobs($mod) }
 
-# This node's own fleet address among the candidates: the one listed in fleet.nodes, else the first.
-# For a daemon that binds its metrics listener to one address (pdns's webserver).
+# This node's own fleet address among the candidates: the one listed in fleet.nodes; else the one on
+# the metrics node's network (an edge lists the nodes it fronts, not itself, and its first address is
+# the management plane, which carries no metrics); else the first. For a daemon that binds its
+# metrics listener to one address (pdns's webserver, the node exporter).
 sub own_address ($mod, @candidates) {
     return undef unless @candidates;
-    my $f = eval { $mod->config->load->{fleet} };
+    my $cfg = eval { $mod->config->load } // {};
+    my $f = $cfg->{fleet};
     my %fleet = map { $_ => 1 } (ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY') ? @{ $f->{nodes} } : ();
     my ($own) = grep { $fleet{$_} } @candidates;
-    return $own // $candidates[0];
+    return $own if defined $own;
+    if (my $m = Hearth::Util::metrics_node($cfg)) {
+        for my $bits (24, 16) { my ($near) = grep { same_net($_, $m, $bits) } @candidates; return $near if defined $near }
+    }
+    return $candidates[0];
+}
+# two IPv4 addresses in one /$bits network (anything else: no)
+sub same_net ($a, $b, $bits) {
+    my @x = map { /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/ ? pack('C4', $1, $2, $3, $4) : undef } $a, $b;
+    return 0 if grep { !defined } @x;
+    my $mask = pack('B32', ('1' x $bits) . ('0' x (32 - $bits)));
+    return (($x[0] &. $mask) eq ($x[1] &. $mask)) ? 1 : 0;   # the string AND: under use v5.36 a bare & is numeric
 }
 
 # A drop-in on a stock exporter's unit: /etc/systemd/system/<unit>.d/hearth-metrics.conf (hearth.conf

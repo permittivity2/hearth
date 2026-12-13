@@ -147,8 +147,8 @@ sub local_address ($self) {
     return $mine =~ s/^[^@]+@//r if defined $mine;
     my $m = $self->metrics_node;
     return $m if defined $m && $self->is_local($m);
-    my ($first) = $self->node_ips;
-    return $first // '127.0.0.1';
+    # not listed in fleet.nodes and not the server: the address on the metrics node's network, else the first
+    return Hearth::Exporters::own_address($self, $self->node_ips) // '127.0.0.1';
 }
 sub listen ($self) { return $self->fcfg->{listen} // $self->local_address }
 
