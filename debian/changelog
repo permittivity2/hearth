@@ -1,3 +1,22 @@
+hearthd (0.53.2) unstable; urgency=medium
+
+  Daemons are scraped by node address, not by site name.
+
+  [metrics]
+  * A Hearth daemon's numbers are served at
+    /_hearth/metrics/<site>/ on the node's plain-http default server,
+    for the metrics node alone; the scraper addresses the node by its
+    fleet address with that path. Scraping by site name needed the names
+    to resolve from the metrics node and made two nodes serving the same
+    site one target. /metrics on a site itself answers 404 now.
+  * hearth status and doctor died on the metrics server with "Not a
+    HASH reference" once two alerts were firing (a lexical shadowed
+    sort's $a); fixed, with a regression test.
+  * The daemons dashboard and the exporter-down alert name the app and
+    the node.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 23:19:24 -0600
+
 hearthd (0.53.1) unstable; urgency=medium
 
   Enabling metrics brings every exporter at once.
