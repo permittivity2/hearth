@@ -44,6 +44,27 @@ sub run ($self) {
         }
         @names = (@first, @last);
     }
+    # every module this run will reconcile is told so up front: one that is asked for something
+    # while another module prepares (the certificates feature telling web the certificate changed)
+    # can then leave it for its own turn instead of doing it twice -- two nginx reloads a second
+    # apart left :443 unbound on a slow box (bind: address in use, from the first reload's cycle)
+    if ($self->{reconcile} && $self->{modules}) {
+        my %later = map { $_ => 1 } @names;
+        if ($self->{only}) {
+            for my $name ($self->{features}->names) {
+                my $m = eval { $self->{features}->get($name) } or next;
+                next unless $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled});
+                my $mod = eval { $self->{modules}->($name) } or next;
+                $later{$name} = 1 if $mod->can('reconcile_after_others');
+            }
+        }
+        for my $name (keys %later) {
+            my $m = eval { $self->{features}->get($name) } or next;
+            next unless $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled});
+            my $mod = eval { $self->{modules}->($name) } or next;
+            $mod->{reconcile_ahead} = 1 if ref $mod;
+        }
+    }
     for my $name (@names) {
         eval { $self->_feature($name, $cfg, \%r); 1 }
             or push @{ $r{errors} }, "$name: " . ($@ =~ s/\s+$//r);

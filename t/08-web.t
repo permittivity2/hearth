@@ -33,10 +33,12 @@ $INC{'Hearth/Module/Shop.pm'} = 1;
 my (@cmds, $nginx_rc, $active, $web_http);
 ($nginx_rc, $active) = (0, 1);
 my $on_reload;                                 # the settle test: what the fake nginx does when told to reload
+my $ss_holder = '';                            # what the fake ss says holds a port
 my $runner = sub (@cmd) {
     pop @cmd if ref $cmd[-1];
     push @cmds, join ' ', @cmd;
     $on_reload->() if $on_reload && "@cmd" =~ /reload/;
+    return (0, $ss_holder ? "$ss_holder\n" : '', '') if $cmd[0] eq 'ss';
     return ($nginx_rc, '', $nginx_rc ? 'nginx: [emerg] unexpected "}" in /etc/nginx/sites-enabled/hearth-bad.conf:3' : 'nginx: configuration file /etc/nginx/nginx.conf test is successful') if "@cmd" eq 'nginx -t';
     return ($active ? 0 : 3, $active ? "active\n" : "inactive\n", '') if "@cmd" =~ /is-active/;
     return (0, '', '');
@@ -146,7 +148,23 @@ $spawn->(4242);
     is scalar(grep { /reload -- nginx/ } @cmds[ @saved .. $#cmds ]), 2, 'the reload was asked twice';
     spew_atomic("$d/nginx-error.log", "2026/12/13 03:22:46 [notice] 1#1: signal process started\n2026/12/13 03:22:46 [emerg] 1#1: bind() to 0.0.0.0:443 failed (98: Address already in use)\n");
     my $w5b = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w5b->{reload_wait} = 1; $w5b->{nginx_error_log} = "$d/nginx-error.log";
-    like "@{[ $w5b->reconcile ]}", qr/nginx said: 1#1: bind\(\) to 0\.0\.0\.0:443 failed \(98: Address already in use\)\)/, 'and quotes the error log';
+    like "@{[ $w5b->reconcile ]}", qr/nginx said: 1#1: bind\(\) to 0\.0\.0\.0:443 failed \(98: Address already in use\); held by: nobody now\)/, 'and quotes the error log, asking ss who holds the port';
+    $ss_holder = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=7115,fd=9))';
+    my $w5d = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5d->{reload_wait} = 1; $w5d->{nginx_error_log} = "$d/nginx-error.log";
+    like "@{[ $w5d->reconcile ]}", qr/held by: LISTEN 0 511 0\.0\.0\.0:443 0\.0\.0\.0:\* users:\(\("nginx",pid=7115,fd=9\)\)\)/, 'and names the holder when ss shows one';
+    $ss_holder = '';
+    # inside an apply that reconciles web later, a certificate change does not reload on its own: web's turn does, once
+    { my $w9 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } }); $w9->{reconcile_ahead} = 1;
+      my @before = @cmds;
+      like "@{[ $w9->tls_changed ]}", qr/^the certificate changed: nginx reloads when the web feature is applied$/, 'deferred: says so';
+      is scalar(grep { /reload -- nginx/ } @cmds[ @before .. $#cmds ]), 0, 'no reload yet';
+      @before = @cmds;
+      my @c9 = $w9->reconcile;
+      like "@c9", qr/reloaded nginx/, 'web\'s own turn reloads'; cmp_ok scalar(grep { /reload -- nginx/ } @cmds[ @before .. $#cmds ]), '>=', 1, 'then (the fake spawns no worker, so the retry may ask again)';
+      ok !$w9->{reload_pending} && !$w9->{reconcile_ahead}, 'and forgets both flags';
+      @before = @cmds; is_deeply [ $w9->reconcile ], [], 'nothing pending: no reload';
+      my $w10 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' } });
+      like "@{[ $w10->tls_changed ]}", qr/reloaded nginx/, 'outside an apply (hearth cert renew): reloads at once'; }
     my $asked = 0; $on_reload = sub { $spawn->(4343) if ++$asked == 2 };   # the first SIGHUP is lost, the second spawns
     my $w5c = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5c->{reload_wait} = 1;
     like "@{[ $w5c->reconcile ]}", qr/reloaded nginx \(asked twice; old workers still finishing requests\)/, 'a lost first reload: the second one counts';

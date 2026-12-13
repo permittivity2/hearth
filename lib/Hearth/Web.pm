@@ -389,6 +389,8 @@ sub reconcile ($self) {
             $touched++;
         }
     }
+    my $pending = delete $self->{reload_pending};    # a certificate change that waited for this turn
+    delete $self->{reconcile_ahead};
     if ($touched && !$self->dry_run) {
         my ($rc, $out, $err) = $self->runner->('nginx', '-t');
         if ($rc != 0) {
@@ -397,6 +399,7 @@ sub reconcile ($self) {
         }
         push @changed, $self->_reload_nginx;
     }
+    elsif ($pending && !$self->dry_run) { push @changed, $self->_reload_nginx }
     return @changed;
 }
 
@@ -485,17 +488,31 @@ sub _swap_wait ($self, $old) {
     return ($live, $settled);
 }
 
-# the last [emerg] line of nginx's error log, or a word saying there is none
+# the last [emerg] line of nginx's error log, or a word saying there is none; a bind() failure
+# names the port, and who holds it is asked of ss right then (the holder may be gone later)
 sub _nginx_emerg ($self) {
     my $log = $self->{nginx_error_log} // '/var/log/nginx/error.log';
     open my $fh, '<', $log or return 'nothing (no readable error log)';
     my $last;
     while (my $l = <$fh>) { $last = $l if $l =~ /\[emerg\]/ }
-    return defined $last ? ($last =~ s/^.*\[emerg\]\s*//r =~ s/\s+$//r) : 'nothing (no emerg line in the error log)';
+    return 'nothing (no emerg line in the error log)' unless defined $last;
+    my $msg = $last =~ s/^.*\[emerg\]\s*//r =~ s/\s+$//r;
+    if (my ($port) = $msg =~ /bind\(\) to \S+:(\d+) failed/) {
+        my ($rc, $out) = $self->runner->('ss', '-ltnpH', "sport = :$port");
+        my @held = grep { /\S/ } split /\n/, $out // '';
+        $msg .= '; held by: ' . (@held ? join(' | ', map { s/^\s+|\s+$//gr } @held) : 'nobody now') if $rc == 0;
+    }
+    return $msg;
 }
 
-# the certificates feature (re)issued the node certificate: nginx must re-read it
-sub tls_changed ($self) { return $self->_reload_nginx }
+# the certificates feature (re)issued the node certificate: nginx must re-read it. Inside an apply
+# that reconciles this module later (apply says so with reconcile_ahead), the reload waits for that
+# turn: the sites may change too, and nginx is reloaded once, not twice a second apart.
+sub tls_changed ($self) {
+    return $self->_reload_nginx unless $self->{reconcile_ahead};
+    $self->{reload_pending} = 1;
+    return ('the certificate changed: nginx reloads when the web feature is applied');
+}
 
 # PIDs of the nginx worker processes (from /proc; HEARTH_PROC points tests elsewhere)
 sub _workers ($self) {
