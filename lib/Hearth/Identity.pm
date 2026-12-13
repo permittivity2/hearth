@@ -265,12 +265,14 @@ sub cmd_deprovision ($self, @args) {
                (map { sprintf('    %-32s %-9s %s', "$_->{feature}: $_->{what}", ($o->{purge} ? 'DELETE' : 'kept'), $_->{detail}) } @objects));
     return 0 if $self->dry_run;
     if ($o->{purge}) {
-        $self->store->purge($a->{account_id});
-        $self->say("identity: $email purged");
+        # the features first: they find the account by email to know what is theirs (drive's folder is
+        # named by the account id), so the row must still be there
         for my $m ($self->object_modules) {
             my @c = eval { $m->account_purge($email) };
             $self->say($@ ? $m->name . ': ' . errmsg($@) : (map { $m->name . ": $_" } @c));
         }
+        $self->store->purge($a->{account_id});
+        $self->say("identity: $email purged");
     }
     else {
         if ($a->{status} eq 'deleted') { $self->say("identity: $email was already deprovisioned") }

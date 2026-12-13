@@ -24,7 +24,8 @@ spew_atomic("$d/config.d/holder.yml", "features:\n  holder:\n    enabled: true\n
     use parent 'Hearth::Module';
     our @purged;
     sub account_objects ($self, $email) { return $email =~ /^bob/ ? ({ what => 'mailbox', path => "/m/$email", detail => "/m/$email (3 MB)" }) : () }
-    sub account_purge ($self, $email) { push @purged, $email; return ("removed /m/$email (3 MB)") }
+    our $store_at_purge;   # set by the test: the hook looks the account up as drive's does, so the row must still be there
+    sub account_purge ($self, $email) { push @purged, $store_at_purge && $store_at_purge->find($email) ? $email : "$email (row already gone)"; return ("removed /m/$email (3 MB)") }
 }
 $INC{'Hearth/Module/Holder.pm'} = 1;
 
@@ -97,6 +98,7 @@ $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 require Hearth::CLI;
 my $store = FakeStore->new;
+$Hearth::Module::Holder::store_at_purge = $store;
 {
     no warnings 'redefine';
     my $orig = \&Hearth::CLI::module;
@@ -180,7 +182,7 @@ like $out, qr/^    holder: mailbox\s+DELETE\s+\/m\/bob\@example\.test \(3 MB\)$/
 ok exists $store->{accounts}{2}, 'still there';
 ($rc, $out, $err) = run('account', 'deprovision', 'bob@example.test', '--purge');
 like $out, qr/bob\@example\.test purged/, 'purged'; ok !exists $store->{accounts}{2}, 'gone';
-like $out, qr/^holder: removed \/m\/bob\@example\.test \(3 MB\)$/m, 'the other feature removed its object'; is_deeply \@Hearth::Module::Holder::purged, ['bob@example.test'], 'after the database purge';
+like $out, qr/^holder: removed \/m\/bob\@example\.test \(3 MB\)$/m, 'the other feature removed its object'; is_deeply \@Hearth::Module::Holder::purged, ['bob@example.test'], 'while the account row was still there (drive names its folder by the id)';
 
 # aliases: extra addresses for an account, or forwards
 ($rc, $out, $err) = run('account', 'alias', 'list');
