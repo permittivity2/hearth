@@ -76,7 +76,7 @@ sub temp_dir ($self) { return $self->var_dir . '/lib/roundcube/temp' }
 sub schema_sql ($self) { return $self->{schema_sql} // $ENV{HEARTH_ROUNDCUBE_SCHEMA} // '/usr/share/dbconfig-common/data/roundcube/install/pgsql' }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version plugins_dir) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version plugins_dir roundcube_dbh) }
 
 sub verbs ($self) {
     return (
@@ -317,7 +317,8 @@ sub sso_plugin_php { return <<'EOT' }
 //    skin's own Light/Dark mode button in the rail changes it from then on (and keeps that for a year);
 //  - the suite's address book (hearth_contacts.php) as an address-book source, when hearth_carddav_url
 //    says where Radicale is: listed next to Roundcube's own, searched, and drawn on by the compose
-//    window's autocomplete (autocomplete_addressbooks in config.inc.php). Read-only.
+//    window's autocomplete (autocomplete_addressbooks in config.inc.php); its contact form makes, changes
+//    and deletes cards in it, the contacts app's way (hearth_contacts.php says how).
 class hearth_sso extends rcube_plugin
 {
     public $task = '';   // app-wide: on every task, not only mail
@@ -405,7 +406,7 @@ class hearth_sso extends rcube_plugin
         $args['sources'][hearth_contacts::ID] = [
             'id'       => hearth_contacts::ID,
             'name'     => $this->contacts_name(),
-            'readonly' => true,
+            'readonly' => false,
             'groups'   => false,
         ];
         return $args;
@@ -523,25 +524,41 @@ sub sso_plugin_contacts_php { return <<'EOT' }
 <?php
 // Managed by hearth (webmail feature) -- do not edit.
 // The suite's address book as a Roundcube address-book source: the cards the contacts app keeps in
-// Radicale (CardDAV, the calendar feature), read as the signed-in account. Roundcube lists it next to
-// its own "Personal Addresses", searches it, and the compose window's autocomplete draws on it
-// (autocomplete_addressbooks in config.inc.php). Read-only here: a contact is made and changed on the
-// contacts page or a phone, and is here at once.
+// Radicale (CardDAV, the calendar feature), read and written as the signed-in account. Roundcube lists
+// it next to its own "Personal Addresses", searches it, the compose window's autocomplete draws on it
+// (autocomplete_addressbooks in config.inc.php), and its contact form makes, changes and deletes cards
+// in it -- the same cards the contacts page and a phone show.
 //
 // How it reads: Radicale runs on the loopback with `auth type = http_x_remote_user`, so a request
 // carrying X-Remote-User: <account> is that account, with its rights and nobody else's -- what the
 // contacts app does too. A PROPFIND (Depth 1) on /<account>/ finds the address books and their ctag
 // (a value Radicale changes whenever a card in the book changes); an addressbook-query REPORT per
 // book brings every card; the "Trash" book (the contacts app's: a deleted card waits there) is left
-// out. Plain PHP streams, no library: two methods, one trusted server. Cards are parsed with
-// Roundcube's own rcube_vcard, so a card shows here exactly as one of Roundcube's own would.
+// out. Plain PHP streams, no library: one trusted server. Cards are parsed with Roundcube's own
+// rcube_vcard, so a card shows here exactly as one of Roundcube's own would.
+//
+// How it writes, the contacts app's way (docs/contacts.md, "How it writes"):
+//  - a new contact is a vCard 3.0 with a fresh UUID as its UID and file name, in the account's first
+//    address book (made, as "Contacts", when there is none), PUT with If-None-Match: * so nothing is
+//    ever replaced by accident;
+//  - an edit fetches the stored card and rewrites only the properties Roundcube's form owns (FN, N,
+//    NICKNAME, ORG, TITLE, EMAIL, TEL, ADR, BDAY, URL, NOTE, the X- fields of its form, PHOTO when
+//    changed, REV), each where the old one stood; every other line -- CATEGORIES (the contacts app's
+//    labels and favorite), X-HEARTH-*, a phone's X-ANDROID-CUSTOM, Apple's item1.X-ABLabel groups, KEY,
+//    GEO, a photo the form did not touch, the card's own version -- goes back out as it came in. The
+//    PUT carries If-Match with the ETag of the version Roundcube last showed; changed on a phone or on
+//    the contacts page meanwhile, nothing is overwritten and the form says so;
+//  - delete moves the card into the account's "Trash" address book (made the first time), stamped
+//    X-HEARTH-TRASHED with when, then takes it out of its own book with If-Match -- so it leaves the
+//    phone, and the contacts page's Trash can bring it back. No undo here (the trash is the undo).
 //
 // Caching: the cards, without photos and vCard text, are kept in Roundcube's per-user cache (the
 // roundcube database's cache table) together with the books' ctags. For a minute after a fetch nothing
 // is asked of Radicale; after that one PROPFIND tells whether anything changed, and only a changed
-// book is fetched again. Opening a contact fetches that one card whole, photo included. A thousand
-// contacts stay a few hundred kilobytes, read only when the address book is used -- not on every
-// request, as they would be in the session.
+// book is fetched again. Opening a contact fetches that one card whole, photo included. A write puts
+// the card as now stored (or takes it out) into the cache at once, and forgets that book's ctag so
+// the next check fetches the book again. A thousand contacts stay a few hundred kilobytes, read only
+// when the address book is used -- not on every request, as they would be in the session.
 //
 // When Radicale does not answer, the source shows what the cache has (or nothing), says so once in
 // Roundcube's errors log, and the page goes on working with Roundcube's own address book.
@@ -550,13 +567,24 @@ class hearth_contacts extends rcube_addressbook
     const ID = 'hearth_contacts';     // the source's id in Roundcube (autocomplete_addressbooks, _source=)
     const FRESH_SECONDS = 60;         // how long a fetch is trusted before Radicale is asked for the ctags again
     const TIMEOUT = 5;                // seconds per request to Radicale; the loopback answers in milliseconds
+    const BOOK_NAME = 'Contacts';     // the first address book, when the account has none yet (the contacts app's name for it)
+    const TRASH_NAME = 'Trash';       // the contacts app's trash: an address book of its own (Hearth::Contacts::Book::trash_name)
 
     const PROPFIND_BOOKS = '<D:propfind xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/"><D:prop><D:resourcetype/><D:displayname/><CS:getctag/><D:sync-token/></D:prop></D:propfind>';
     // every card: a filter that matches everything (test="allof" with no prop-filter is vacuously true), as the contacts app asks
     const REPORT_CARDS = '<CR:addressbook-query xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><CR:address-data/></D:prop><CR:filter test="allof"/></CR:addressbook-query>';
+    // a new address book: an extended MKCOL naming the resource type, as DAVx5, iOS and the contacts app send it
+    const MKCOL_BOOK = '<D:mkcol xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:set><D:prop><D:resourcetype><D:collection/><CR:addressbook/></D:resourcetype><D:displayname>%s</D:displayname></D:prop></D:set></D:mkcol>';
+
+    // the vCard properties Roundcube's contact form owns -- its fields as rcube_vcard writes them (its field map
+    // and IM map), FN and N for the names, ORG and TITLE for the job. A save replaces these, and these alone,
+    // on the stored card; PHOTO joins them only when the form changed the photo, REV is bumped in place.
+    const OWNED = ['FN', 'N', 'NICKNAME', 'ORG', 'TITLE', 'EMAIL', 'TEL', 'ADR', 'BDAY', 'URL', 'NOTE',
+        'X-DEPARTMENT', 'X-GENDER', 'X-MAIDENNAME', 'X-ANNIVERSARY', 'X-ASSISTANT', 'X-MANAGER', 'X-SPOUSE',
+        'X-JABBER', 'X-ICQ', 'X-MSN', 'X-AIM', 'X-YAHOO', 'X-SKYPE', 'X-SKYPE-USERNAME'];
 
     public $primary_key = 'ID';
-    public $readonly    = true;
+    public $readonly    = false;
     public $groups      = false;
     public $undelete    = false;
     public $ready       = false;
@@ -576,6 +604,7 @@ class hearth_contacts extends rcube_addressbook
     private $records;           // every live card of the account, compact; null until loaded
     private $by_id;             // ID => index into $records
     private $checked = false;   // Radicale was asked for the ctags during this request
+    private $all_books;         // every address book of the account as last asked of Radicale, the trash included
     private $filter;            // the search set (search())
     private $matched;           // the records the filter lets through, in order; null until wanted
     private $result;
@@ -663,7 +692,9 @@ class hearth_contacts extends rcube_addressbook
         return $this->result;
     }
 
-    // one contact, whole: the card is fetched now for the photo and the vCard text the cache leaves out
+    // one contact, whole: the card is fetched now for the photo and the vCard text the cache leaves out.
+    // The ETag the fetch brings is what the next save of this contact is checked against, so the cache
+    // learns it (and the card's fields) when it differs from what the listing had.
     public function get_record($id, $assoc = false)
     {
         $rec = $this->find($id);
@@ -677,15 +708,486 @@ class hearth_contacts extends rcube_addressbook
             return $assoc ? null : new rcube_result_set(0);
         }
 
-        list($status, $body) = $this->request('GET', $rec['href']);
-        if ($status == 200 && ($full = $this->record($rec['book'], $rec['href'], $rec['etag'], $body, true))) {
-            $rec = $full;
+        list($status, $body, $headers) = $this->request('GET', $rec['href']);
+        if ($status == 200) {
+            $etag = $headers['etag'] ?? $rec['etag'];
+            if ($full = $this->record($rec['book'], $rec['href'], $etag, $body, true)) {
+                if ($etag !== $rec['etag']) {
+                    $this->remember($this->record($rec['book'], $rec['href'], $etag, $body));
+                }
+                $rec = $full;
+            }
         }
 
         $this->result = new rcube_result_set(1);
         $this->result->add($rec);
 
         return $assoc ? $rec : $this->result;
+    }
+
+    // ---- writing ----------------------------------------------------------------------------------
+
+    // what rcube_contacts asks too: addresses well-formed (the base class), and something to call the
+    // contact by -- a name, a company, an email address or a phone number, as the contacts page requires
+    public function validate(&$save_data, $autofix = false)
+    {
+        $valid = parent::validate($save_data, $autofix);
+
+        if ($valid) {
+            $named = '';
+            foreach (['name', 'firstname', 'surname', 'organization'] as $col) {
+                $named .= is_string($save_data[$col] ?? null) ? trim($save_data[$col]) : '';
+            }
+            if ($named === '' && !array_filter($this->get_col_values('email', $save_data, true))
+                && !array_filter($this->get_col_values('phone', $save_data, true))) {
+                $this->set_error(self::ERROR_VALIDATE, 'A name, a company, an email address or a phone number is needed to save a contact.');
+                $valid = false;
+            }
+        }
+
+        return $valid;
+    }
+
+    // a new card in the account's first address book: a fresh UUID for UID and file name, If-None-Match: *
+    // (the record's ID when written; false with the error set). With $check, a contact already carrying one
+    // of the addresses is not made again (what "add to address book" from a message asks). A record that
+    // brings its own vCard text (Roundcube's import, a copy from its own book) keeps that card's other lines.
+    public function insert($save_data, $check = false)
+    {
+        if (!is_array($save_data)) {
+            return false;
+        }
+
+        if ($check) {
+            $filter = $this->filter;
+            foreach ($this->get_col_values('email', $save_data, true) as $email) {
+                if ($email !== '' && $this->search('email', $email, self::SEARCH_STRICT, false)->count) {
+                    $this->set_search_set($filter);
+                    return false;
+                }
+            }
+            $this->set_search_set($filter);
+        }
+
+        $book = $this->book_for_writes();
+        if ($book === null) {
+            return false;
+        }
+
+        $uid  = self::uuid();
+        $href = $book . $uid . '.vcf';
+        $vcf  = $this->compose(!empty($save_data['vcard']) && is_string($save_data['vcard']) ? $save_data['vcard'] : '', $save_data, $uid);
+
+        list($status, , $headers) = $this->request('PUT', $href, $vcf, null, ['If-None-Match: *'], 'text/vcard; charset=utf-8');
+        if ($status == 412) {   // a card of that name is there already: one chance in 2^122
+            $this->set_error(self::ERROR_SAVING, 'The address book server has a card of that name already; try again.');
+            return false;
+        }
+        if (!in_array($status, [200, 201, 204])) {
+            $this->fail("PUT of a new card answered $status", 'The address book server refused the new contact (answered ' . $status . ').');
+            return false;
+        }
+
+        $rec = $this->record($book, $href, $this->etag_after($href, $headers), $vcf);
+        if (!$rec) {   // written, yet not a card rcube_vcard would list (no name, no address): not expected past validate()
+            $this->forget_book($book);
+            return self::id_of($href);
+        }
+        $this->remember($rec);
+
+        return $rec['ID'];
+    }
+
+    // Roundcube's fields written onto the stored card, If-Match with the ETag of the version Roundcube last
+    // showed; a change made elsewhere meanwhile is kept and the save refused (true when saved)
+    public function update($id, $save_cols)
+    {
+        $rec = $this->find($id);
+        if (!$rec && !$this->checked) {
+            $this->load(true);
+            $rec = $this->find($id);
+        }
+        if (!$rec) {
+            $this->set_error(self::ERROR_SAVING, 'This contact is no longer in the address book.');
+            return false;
+        }
+
+        list($status, $body, $headers) = $this->request('GET', $rec['href']);
+        if ($status == 404) {
+            $this->remember($rec, true);
+            $this->set_error(self::ERROR_SAVING, 'This contact was deleted somewhere else; nothing was saved.');
+            return false;
+        }
+        if ($status != 200) {
+            $this->fail("GET of $rec[href] answered $status", 'The address book server did not hand the contact over (answered ' . $status . ').');
+            return false;
+        }
+
+        $etag = $headers['etag'] ?? '';
+        if ($etag === '' || $rec['etag'] === '') {   // Radicale always tells; without it nothing is overwritten blind
+            $this->set_error(self::ERROR_SAVING, 'The address book server did not say which version this is; nothing was saved.');
+            return false;
+        }
+        if ($etag !== $rec['etag']) {
+            return $this->conflict($rec, $etag, $body);
+        }
+
+        $vcf = $this->compose($body, $save_cols, null);
+        list($status, , $headers) = $this->request('PUT', $rec['href'], $vcf, null, ['If-Match: ' . $etag], 'text/vcard; charset=utf-8');
+        if ($status == 412) {   // changed in the moment between the GET and the PUT
+            return $this->conflict($rec);
+        }
+        if (!in_array($status, [200, 201, 204])) {
+            $this->fail("PUT of $rec[href] answered $status", 'The address book server refused the change (answered ' . $status . ').');
+            return false;
+        }
+
+        $this->learn($rec, $this->etag_after($rec['href'], $headers), $vcf);
+
+        return true;
+    }
+
+    // changed on a phone or on the contacts page since Roundcube last looked: nothing overwritten, and the
+    // cache learns the version saved there (fetched now unless given) so that the next look -- and the next
+    // save -- are of it
+    private function conflict($rec, $etag = null, $body = null)
+    {
+        if ($etag === null) {
+            list($status, $body, $headers) = $this->request('GET', $rec['href']);
+            if ($status == 404) {
+                $this->remember($rec, true);
+                $this->set_error(self::ERROR_SAVING, 'This contact was deleted somewhere else; nothing was saved.');
+                return false;
+            }
+            $etag = $status == 200 ? ($headers['etag'] ?? '') : '';
+        }
+        $this->learn($rec, $etag, $body);
+        $this->set_error(self::ERROR_SAVING, 'This contact was changed somewhere else after webmail last looked at it; nothing was overwritten. Open it again to see the saved version, then make your change on that.');
+        return false;
+    }
+
+    // the card as Radicale has it now ($body, with $etag) takes the cached record's place; what is not a card
+    // rcube_vcard would list (or was not had) leaves the book to be fetched again at the next look
+    private function learn($rec, $etag, $body)
+    {
+        if ($etag !== '' && ($cur = $this->record($rec['book'], $rec['href'], $etag, (string) $body))) {
+            $this->remember($cur);
+        }
+        else {
+            $this->forget_book($rec['book']);
+        }
+    }
+
+    // to the suite's trash, as the contacts app does: the card, stamped X-HEARTH-TRASHED, goes into the "Trash"
+    // address book (made the first time), then leaves its own with If-Match. How many went; false with the
+    // error set when none did. $force is Roundcube's "no undo wanted": there is none here either way.
+    public function delete($ids, $force = true)
+    {
+        if (!is_array($ids)) {
+            $ids = explode(',', (string) $ids);
+        }
+
+        $done = 0;
+        foreach ($ids as $id) {
+            if ($this->trash(trim((string) $id))) {
+                $done++;
+            }
+        }
+
+        return $done ?: false;
+    }
+
+    private function trash($id)
+    {
+        $rec = $this->find($id);
+        if (!$rec && !$this->checked) {
+            $this->load(true);
+            $rec = $this->find($id);
+        }
+        if (!$rec) {
+            $this->set_error(self::ERROR_SAVING, 'This contact is no longer in the address book.');
+            return false;
+        }
+
+        list($status, $body, $headers) = $this->request('GET', $rec['href']);
+        if ($status == 404) {   // gone already (deleted somewhere else): what was asked is so
+            $this->remember($rec, true);
+            return true;
+        }
+        if ($status != 200) {
+            $this->fail("GET of $rec[href] answered $status", 'The address book server did not hand the contact over (answered ' . $status . ').');
+            return false;
+        }
+        $etag = $headers['etag'] ?? '';
+        if ($etag === '' || $rec['etag'] === '' || $etag !== $rec['etag']) {
+            $this->learn($rec, $etag, $body);
+            $this->set_error(self::ERROR_SAVING, 'This contact was changed somewhere else after webmail last looked at it; it was not deleted. Look at it again first.');
+            return false;
+        }
+
+        $trash = $this->trash_book();
+        if ($trash === null) {
+            return false;
+        }
+
+        list($version, $lines) = self::card_lines($body);
+        self::put_line($lines, 'X-HEARTH-TRASHED', 'X-HEARTH-TRASHED:' . gmdate('Y-m-d\TH:i:s\Z'));
+        $vcf  = self::card_text($version, $lines);
+        $file = basename($rec['href']);
+        list($status) = $this->request('PUT', $trash . $file, $vcf, null, ['If-None-Match: *'], 'text/vcard; charset=utf-8');
+        if ($status == 412) {   // a card of that name waits in the trash already (deleted, restored, deleted again): another name
+            $file = preg_replace('/\.vcf$/', '', $file) . '-' . bin2hex(random_bytes(4)) . '.vcf';
+            list($status) = $this->request('PUT', $trash . $file, $vcf, null, ['If-None-Match: *'], 'text/vcard; charset=utf-8');
+        }
+        if (!in_array($status, [200, 201, 204])) {
+            $this->fail("PUT into the trash answered $status", 'The trash would not take the contact (the address book server answered ' . $status . ').');
+            return false;
+        }
+
+        list($status) = $this->request('DELETE', $rec['href'], null, null, ['If-Match: ' . $etag]);
+        if ($status == 412) {
+            $this->forget_book($rec['book']);
+            $this->set_error(self::ERROR_SAVING, 'This contact was changed somewhere else meanwhile; it is in the trash and still in its address book. Look at it again.');
+            return false;
+        }
+        if (!in_array($status, [200, 202, 204, 404])) {
+            $this->fail("DELETE of $rec[href] answered $status", 'The address book server would not take the contact out of its book (answered ' . $status . '); it is in the trash too.');
+            return false;
+        }
+
+        $this->remember($rec, true);
+
+        return true;
+    }
+
+    // ---- composing a card -------------------------------------------------------------------------
+
+    // the stored card ($old; '' for a new one) with Roundcube's fields written onto it: the properties the
+    // form owns (OWNED, and PHOTO when the form changed it) are replaced where the first of them stood, by the
+    // lines rcube_vcard renders for the fields -- so a card written here reads back exactly as one of
+    // Roundcube's own -- and every other line goes back out as it came in. ORG keeps the units a phone wrote
+    // after the company. REV is bumped in place; UID is set for a new card. 3.0 for a new card, the old
+    // card's own version otherwise (a 4.0 card stays 4.0, with its photo as a data: URI).
+    private function compose($old, $save_data, $uid)
+    {
+        list($version, $lines) = self::card_lines($old);
+        $v4 = strpos($version, '4') === 0;
+
+        // Roundcube's rendering of the fields (name and email first, as rcube_vcard orders them)
+        $card = new rcube_vcard();
+        foreach ($save_data as $key => $values) {
+            list($field, $section) = rcube_utils::explode(':', $key);
+            if ($field === 'photo' || !in_array($field, $this->coltypes)) {
+                continue;
+            }
+            if (is_object($values) && is_a($values, 'DateTime')) {
+                $values = [$values];
+            }
+            foreach ((array) $values as $value) {
+                if (isset($value)) {
+                    $card->set($field, $value, $section);
+                }
+            }
+        }
+        if (!strlen(trim((string) ($save_data['name'] ?? '')))) {   // every card has an FN: the parts, else the address, the company or the number
+            $fn = rcube_addressbook::compose_display_name($save_data, true);
+            if (!strlen($fn)) {
+                $phones = $this->get_col_values('phone', $save_data, true);
+                $fn = trim((string) ($save_data['organization'] ?? '')) ?: (string) ($phones[0] ?? '');
+            }
+            $card->set('name', $fn);
+        }
+
+        $owned = self::OWNED;
+        if (isset($save_data['photo'])) {
+            $owned[] = 'PHOTO';
+        }
+        if ($uid !== null) {
+            $owned[] = 'UID';
+        }
+
+        $keep     = [];
+        $at       = null;
+        $org_tail = null;
+        foreach ($lines as $line) {
+            $name = self::prop_name($line);
+            if ($name === 'ORG' && $org_tail === null) {
+                $org_tail = self::structured_tail(self::prop_value($line));
+            }
+            if (in_array($name, $owned, true) || $name === 'REV') {
+                if ($at === null && $name !== 'REV') {
+                    $at = count($keep);
+                }
+                continue;
+            }
+            $keep[] = $line;
+        }
+
+        $fresh = [];
+        foreach (self::card_lines($card->export(false))[1] as $line) {
+            $name = self::prop_name($line);
+            if ($name === 'ORG' && $org_tail !== null) {
+                $line .= ';' . $org_tail;
+                $org_tail = null;
+            }
+            $fresh[] = $line;
+        }
+        if ($org_tail !== null && trim($org_tail, ';') !== '') {   // the company emptied, the units kept
+            $fresh[] = 'ORG:;' . $org_tail;
+        }
+        if (isset($save_data['photo']) && is_string($save_data['photo']) && $save_data['photo'] !== '') {
+            $fresh[] = self::photo_line($save_data['photo'], $v4);
+        }
+
+        array_splice($keep, $at ?? count($keep), 0, $fresh);
+
+        if ($uid !== null) {
+            if ($old === '') {
+                array_unshift($keep, 'UID:' . $uid, 'PRODID:-//Hearth//webmail//EN');
+            }
+            else {
+                self::put_line($keep, 'UID', 'UID:' . $uid);
+            }
+        }
+        $keep[] = 'REV:' . ($v4 ? gmdate('Ymd\THis\Z') : gmdate('Y-m-d\TH:i:s\Z'));
+
+        return self::card_text($uid !== null && $old === '' ? '3.0' : $version, $keep);
+    }
+
+    // the photo Roundcube's form uploaded (raw bytes, scaled by Roundcube) as the contacts app stores one:
+    // ENCODING=b with its TYPE in a 3.0 card, a data: URI in a 4.0 one; a link stays a link
+    private static function photo_line($photo, $v4)
+    {
+        if (preg_match('#^https?://\S+$#i', $photo)) {
+            return $v4 ? 'PHOTO:' . $photo : 'PHOTO;VALUE=uri:' . $photo;
+        }
+        $mime = rcube_mime::image_content_type($photo);
+        if ($v4) {
+            return 'PHOTO:data:' . $mime . ';base64,' . base64_encode($photo);
+        }
+
+        return 'PHOTO;ENCODING=b;TYPE=' . strtoupper(substr($mime, strlen('image/'))) . ':' . base64_encode($photo);
+    }
+
+    // a card's text -> [version, property lines] (unfolded; BEGIN, VERSION and END taken out; '' -> 3.0, nothing)
+    private static function card_lines($text)
+    {
+        $version = '3.0';
+        $lines   = [];
+        $text    = preg_replace("/\r?\n[ \t]/", '', str_replace("\r\n", "\n", (string) $text));
+        foreach (explode("\n", $text) as $line) {
+            $line = rtrim($line, "\r");
+            if ($line === '' || preg_match('/^(?:BEGIN|END):VCARD\s*$/i', $line)) {
+                continue;
+            }
+            if (preg_match('/^VERSION:\s*(\S+)/i', $line, $m)) {
+                $version = $m[1];
+                continue;
+            }
+            $lines[] = $line;
+        }
+
+        return [$version, $lines];
+    }
+
+    // the lines as a card: CRLF, folded at 75 octets without splitting a character (RFC 6350 and 2426)
+    private static function card_text($version, $lines)
+    {
+        $out = "BEGIN:VCARD\r\nVERSION:" . $version . "\r\n";
+        foreach ($lines as $line) {
+            $out .= self::fold($line) . "\r\n";
+        }
+
+        return $out . "END:VCARD\r\n";
+    }
+
+    private static function fold($line)
+    {
+        $out = '';
+        $n   = 0;
+        for ($i = 0, $len = strlen($line); $i < $len; $i++) {
+            $c = $line[$i];
+            if ($n >= 75 && (ord($c) & 0xC0) !== 0x80) {   // never inside a multibyte character
+                $out .= "\r\n ";
+                $n = 1;
+            }
+            $out .= $c;
+            $n++;
+        }
+
+        return $out;
+    }
+
+    // the property a line carries, upper-cased, without Apple's item1. group ('' for a line that is not one)
+    private static function prop_name($line)
+    {
+        return preg_match('/^(?:[A-Za-z0-9-]+\.)?([A-Za-z0-9-]+)[;:]/', $line, $m) ? strtoupper($m[1]) : '';
+    }
+
+    // a line's value: what follows the first colon outside a quoted parameter (X-FOO;LABEL="a:b":value)
+    private static function prop_value($line)
+    {
+        if (preg_match('/^[^:;]*(?:;(?:"[^"]*"|[^";:])*)*:/', $line, $m)) {
+            return substr($line, strlen($m[0]));
+        }
+
+        return ($pos = strpos($line, ':')) !== false ? substr($line, $pos + 1) : '';
+    }
+
+    // replace the first line of that property (and drop any other) with the one given, or add it at the end
+    private static function put_line(&$lines, $name, $line)
+    {
+        $out = [];
+        $put = false;
+        foreach ($lines as $l) {
+            if (self::prop_name($l) === $name) {
+                if (!$put) {
+                    $out[] = $line;
+                    $put = true;
+                }
+                continue;
+            }
+            $out[] = $l;
+        }
+        if (!$put) {
+            $out[] = $line;
+        }
+        $lines = $out;
+    }
+
+    // of a structured value (ORG: company;unit;unit) what follows the first unescaped ';', or null when nothing does
+    private static function structured_tail($value)
+    {
+        for ($i = 0, $len = strlen($value); $i < $len; $i++) {
+            if ($value[$i] === '\\') {
+                $i++;
+            }
+            else if ($value[$i] === ';') {
+                return substr($value, $i + 1);
+            }
+        }
+
+        return null;
+    }
+
+    private static function uuid()
+    {
+        $b    = random_bytes(16);
+        $b[6] = chr((ord($b[6]) & 0x0f) | 0x40);
+        $b[8] = chr((ord($b[8]) & 0x3f) | 0x80);
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
+    }
+
+    // the ETag of what was just written: Radicale sends it with the PUT's answer; asked for when it did not
+    private function etag_after($href, $headers)
+    {
+        if (!empty($headers['etag'])) {
+            return $headers['etag'];
+        }
+        list($status, , $h) = $this->request('GET', $href);
+
+        return $status == 200 ? ($h['etag'] ?? '') : '';
     }
 
     // ---- the records -------------------------------------------------------------------------------
@@ -753,6 +1255,41 @@ class hearth_contacts extends rcube_addressbook
         $this->matched = null;
 
         return $this->records;
+    }
+
+    // a card as now stored (or gone, with $gone): the records in memory and in the cache follow at once, and
+    // the book's ctag is forgotten so that the next check after the fresh minute fetches the book again
+    private function remember($rec, $gone = false)
+    {
+        $this->load();
+        unset($rec['photo'], $rec['vcard']);
+
+        $records = [];
+        foreach ($this->records as $r) {
+            if ($r['ID'] !== $rec['ID']) {
+                $records[] = $r;
+            }
+        }
+        if (!$gone) {
+            $records[] = $rec;
+        }
+        $this->set_records($records);
+
+        $cached = $this->cache_get() ?: ['email' => $this->email, 'at' => time(), 'books' => []];
+        $cached['records'] = $this->records;
+        $cached['books'][$rec['book']] = '';
+        $this->cache_set($cached);
+    }
+
+    // a book changed under Roundcube's feet (a conflict, a write of unknown outcome): fetched again at the next look
+    private function forget_book($href)
+    {
+        if ($cached = $this->cache_get()) {
+            $cached['books'][$href] = '';
+            $cached['at'] = 0;
+            $this->cache_set($cached);
+        }
+        $this->records = null;
     }
 
     // a Roundcube record from a card: rcube_vcard's fields, the ID, and where the card lives
@@ -947,13 +1484,28 @@ class hearth_contacts extends rcube_addressbook
 
     // ---- Radicale ------------------------------------------------------------------------------------
 
-    // the account's address books, href => ['name', 'ctag'], the trash left out; null when Radicale
-    // did not answer as it should
+    // the account's live address books, href => ['name', 'slug', 'ctag'], the trash left out; null when
+    // Radicale did not answer as it should
     private function books()
     {
+        $all = $this->all_books();
+        if ($all === null) {
+            return null;
+        }
+
+        return array_filter($all, function ($b) { return !$b['trash']; });
+    }
+
+    // every address book of the account, as Radicale lists them now; null when it did not answer as it should
+    private function all_books($fresh = false)
+    {
+        if ($this->all_books !== null && !$fresh) {
+            return $this->all_books;
+        }
+
         list($status, $body) = $this->request('PROPFIND', $this->user_path(), self::PROPFIND_BOOKS, 1);
         if ($status == 404) {   // no address book yet
-            return [];
+            return $this->all_books = [];
         }
         $xp = $status == 207 ? $this->xpath($body) : null;
         if (!$xp) {
@@ -976,18 +1528,64 @@ class hearth_contacts extends rcube_addressbook
             if ($name === '') {
                 $name = $slug;
             }
-            // the contacts app's trash is an address book named Trash (Hearth::Contacts::Book::is_trash)
-            if (mb_strtolower($name) === 'trash' || mb_strtolower($slug) === 'trash') {
-                continue;
-            }
             $ctag = $xp->evaluate('string(.//CS:getctag)', $resp);
             if ($ctag === '') {
                 $ctag = $xp->evaluate('string(.//D:sync-token)', $resp);
             }
-            $books[$href] = ['name' => $name, 'ctag' => $ctag];
+            // the contacts app's trash is an address book named Trash (Hearth::Contacts::Book::is_trash)
+            $books[$href] = ['name' => $name, 'slug' => $slug, 'ctag' => $ctag,
+                'trash' => mb_strtolower($name) === 'trash' || mb_strtolower($slug) === 'trash'];
         }
 
-        return $books;
+        return $this->all_books = $books;
+    }
+
+    // where a new card goes: the account's first address book as the contacts app counts them (by name,
+    // then slug), made as "Contacts" when there is none; null with the error set when Radicale would not
+    private function book_for_writes()
+    {
+        $books = $this->all_books(true);
+        if ($books === null) {
+            return null;
+        }
+        $live = array_filter($books, function ($b) { return !$b['trash']; });
+        if ($live) {
+            uasort($live, function ($a, $b) {
+                return strcmp(mb_strtolower($a['name']), mb_strtolower($b['name'])) ?: strcmp($a['slug'], $b['slug']);
+            });
+            return array_key_first($live);
+        }
+
+        return $this->make_book(self::BOOK_NAME, 'contacts');
+    }
+
+    // the trash, made the first time a contact is deleted here
+    private function trash_book()
+    {
+        $books = $this->all_books(true);
+        if ($books === null) {
+            return null;
+        }
+        foreach ($books as $href => $b) {
+            if ($b['trash']) {
+                return $href;
+            }
+        }
+
+        return $this->make_book(self::TRASH_NAME, 'trash');
+    }
+
+    private function make_book($name, $slug)
+    {
+        $href = $this->user_path() . rawurlencode($slug) . '/';
+        list($status) = $this->request('MKCOL', $href, sprintf(self::MKCOL_BOOK, htmlspecialchars($name, ENT_XML1 | ENT_QUOTES, 'UTF-8')));
+        if ($status != 201) {
+            $this->fail("MKCOL of $href answered $status", 'The address book server would not make the "' . $name . '" address book (answered ' . $status . ').');
+            return null;
+        }
+        $this->all_books = null;
+
+        return $href;
     }
 
     // every card of an address book with its ETag; null when Radicale did not answer as it should
@@ -1021,15 +1619,19 @@ class hearth_contacts extends rcube_addressbook
         return '/' . rawurlencode($this->email) . '/';
     }
 
-    // one request to Radicale as the account: [status, body]; status 0 when it did not answer at all
-    private function request($method, $path, $body = null, $depth = null)
+    // one request to Radicale as the account: [status, body, headers (names lower-cased)]; status 0 when it
+    // did not answer at all. $extra: more header lines (If-Match ...); $type: the body's, XML by default.
+    private function request($method, $path, $body = null, $depth = null, $extra = [], $type = 'application/xml; charset=utf-8')
     {
         $headers = ['X-Remote-User: ' . $this->email];
         if ($depth !== null) {
             $headers[] = 'Depth: ' . (int) $depth;
         }
         if ($body !== null) {
-            $headers[] = 'Content-Type: application/xml; charset=utf-8';
+            $headers[] = 'Content-Type: ' . $type;
+        }
+        foreach ($extra as $h) {
+            $headers[] = $h;
         }
         $context = stream_context_create(['http' => [
             'method'          => $method,
@@ -1044,11 +1646,17 @@ class hearth_contacts extends rcube_addressbook
         $http_response_header = [];
         $data   = @file_get_contents($this->url . $path, false, $context);
         $status = 0;
+        $got    = [];
         if (!empty($http_response_header[0]) && preg_match('#^HTTP/\S+\s+(\d{3})#', $http_response_header[0], $m)) {
             $status = (int) $m[1];
         }
+        foreach ($http_response_header as $line) {
+            if (($pos = strpos($line, ':')) !== false) {
+                $got[strtolower(trim(substr($line, 0, $pos)))] = trim(substr($line, $pos + 1));
+            }
+        }
 
-        return [$status, $data === false ? '' : $data];
+        return [$status, $data === false ? '' : $data, $got];
     }
 
     // a DAV answer as XPath, with the namespaces the answers use; nothing fetched from the network
@@ -1074,10 +1682,11 @@ class hearth_contacts extends rcube_addressbook
         return $xp;
     }
 
-    // Radicale did not answer as it should: the source says so, Roundcube's errors log hears it once
-    private function fail($why)
+    // Radicale did not answer as it should: the source says so ($why for the person, when the plain "did not
+    // answer" would mislead), Roundcube's errors log hears it once
+    private function fail($why, $message = 'The address book server did not answer')
     {
-        $this->set_error(self::ERROR_NO_CONNECTION, 'The address book server did not answer');
+        $this->set_error(self::ERROR_NO_CONNECTION, $message);
         if ($this->failed) {
             return;
         }
@@ -1117,6 +1726,33 @@ sub sso_plugin_apply ($self, $on) {
         push @changed, "removed $dir (the hearth_sso plugin)";
     }
     return @changed;
+}
+
+# hearth account deprovision: Roundcube's rows for the account in the roundcube database -- its user row, and
+# by cascade its preferences, identities, Roundcube's own address book and the caches (the suite's address-book
+# cache among them). Through the roundcube role over the network, as Roundcube itself connects, so it works
+# where the database is on another node. Nothing to say before webmail was first prepared (no password yet).
+sub roundcube_dbh ($self) {
+    return $self->{roundcube_dbh} if $self->{roundcube_dbh};
+    my $pwf = $self->password_file;
+    return undef unless -f $pwf;
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    require DBI;
+    my $dbh = eval { DBI->connect("dbi:Pg:dbname=roundcube;host=$s->{host};port=$s->{port};connect_timeout=5", 'roundcube', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1 }) }
+        or die "cannot connect to the roundcube database on $s->{host}:$s->{port}: " . errmsg($@ || $DBI::errstr // 'unknown error') . "\n";
+    return $self->{roundcube_dbh} = $dbh;
+}
+sub account_objects ($self, $email) {
+    my $dbh = eval { $self->roundcube_dbh } or return ();
+    my ($id, $n) = $dbh->selectrow_array('SELECT u.user_id, (SELECT count(*) FROM identities i WHERE i.user_id = u.user_id) FROM users u WHERE lower(u.username) = ?', undef, lc $email);
+    return () unless defined $id;
+    return ({ what => 'Roundcube rows', path => "roundcube user #$id", detail => "user #$id of the roundcube database: preferences, $n identit" . ($n == 1 ? 'y' : 'ies') . ", its own address book, caches" });
+}
+sub account_purge ($self, $email) {
+    my $dbh = $self->roundcube_dbh or return ();
+    my $n = $dbh->do('DELETE FROM users WHERE lower(username) = ?', undef, lc $email);
+    return () unless $n && $n > 0;
+    return ("removed Roundcube's rows for $email from the roundcube database (the user, preferences, identities, its own address book, caches)");
 }
 
 sub data ($self) {

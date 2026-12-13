@@ -11,8 +11,9 @@ goes over **CardDAV to Radicale** (the `calendar` feature, `docs/calendar.md`) o
 signed-in account* -- the `X-Remote-User` header Radicale trusts from this machine -- so the address book on
 the page is the one a phone syncs with `https://calendar.<base_domain>/`, the account's email and password.
 A contact made on the page is on the phone at its next sync; one the phone made is on the page at once.
-**Webmail sees the same address book**: Roundcube lists it as *Contacts* next to its own and completes
-addresses from it when composing (read-only there; `docs/webmail.md`, "The suite's address book").
+**Webmail has the same address book**: Roundcube lists it as *Contacts* next to its own, completes addresses
+from it when composing, and its contact form makes, changes and deletes contacts in it by this page's rules
+(`docs/webmail.md`, "The suite's address book").
 
 ```
 features:
@@ -105,7 +106,9 @@ and keeps everything else byte for byte: Apple's `item1.X-ABLabel` groups, `X-AN
 `KEY`, a photo the form did not touch, the card's own version (a 4.0 card stays 4.0, with `PREF=1` and `--MMDD`
 the way 4.0 writes them). The write goes with `If-Match: <the ETag the form carried>`: changed on a phone
 meanwhile, Radicale answers 412 and the page refuses with the saved version shown under what was typed,
-nothing overwritten (the calendar's and notes' rule). Star, labels, merge and Not duplicates write the same way.
+nothing overwritten (the calendar's and notes' rule). Star, labels, merge and Not duplicates write the same way,
+and so does Roundcube's contact form (the `webmail` feature): it owns the same properties but the labels, keeps
+every other line, and its delete is this page's Delete ("In webmail" below).
 
 POSTs must come from a page under `base_domain` (Origin or Referer). The daemon trusts `X-Hearth-Email` alone,
 which nginx sets from the login's answer and overwrites whatever the client sent; `hearth contacts status`
@@ -146,15 +149,20 @@ Like the calendar, run `contacts` on the node that runs `calendar`.
 ## In webmail
 
 Roundcube (the `webmail` feature) shows this address book as a source of its own, **Contacts**, next to its
-*Personal Addresses*: the Contacts tab lists and searches it, a card opens with its photo, and the compose
-window's autocomplete completes from it. Read-only there: a change is made here or on the phone and webmail
-shows it at its next look (within a minute). Roundcube reads the cards from Radicale as the signed-in account
-the same way this page does. The trash is not shown. Details and the knob for a split fleet:
-`docs/webmail.md`, "The suite's address book".
+*Personal Addresses*: the Contacts tab lists and searches it, a card opens with its photo, the compose
+window's autocomplete completes from it, and Roundcube's contact form writes to it by this page's rules -- a
+new contact as a 3.0 card with a fresh UUID, `If-None-Match: *`, into the first address book (made when there
+is none); an edit that rewrites only the properties Roundcube's form owns (`FN`, `N`, `NICKNAME`, `ORG`,
+`TITLE`, `EMAIL`, `TEL`, `ADR`, `BDAY`, `URL`, `NOTE`, its `X-` fields, `PHOTO` when changed, `REV`) and keeps
+every other line -- labels and the star (`CATEGORIES`), `X-HEARTH-*`, what a phone wrote -- with `If-Match`,
+refused with a message when the card changed meanwhile; a photo as `PHOTO;ENCODING=b`; and a delete that is
+this page's **Delete**: stamped `X-HEARTH-TRASHED`, into the Trash, out of the live book. A contact made or
+changed in webmail is here at once; one made here is in webmail at its next look (within a minute). Roundcube
+speaks to Radicale as the signed-in account the same way this page does. The trash is not shown there, and
+labels are set here. Details and the knob for a split fleet: `docs/webmail.md`, "The suite's address book".
 
 ## Not yet
 
-**Adding or editing a contact from webmail** (the source is read-only there this round). **Frequent** and
-**Other contacts** (addresses seen in mail but never saved) need the mail feature's data (Dovecot's or Postfix's
-view of who was written to) and a decision about keeping it; left out. Sharing an address book with another
-account (Radicale's rights file).
+**Labels from webmail** (Roundcube's groups; set here). **Frequent** and **Other contacts** (addresses seen in
+mail but never saved) need the mail feature's data (Dovecot's or Postfix's view of who was written to) and a
+decision about keeping it; left out. Sharing an address book with another account (Radicale's rights file).

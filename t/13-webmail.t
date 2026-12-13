@@ -221,20 +221,41 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     # features.webmail.carddav says so), and not otherwise
     my $cphp = slurp("$d/plugins/hearth_sso/hearth_contacts.php");
     like $cphp, qr/^<\?php\n\/\/ Managed by hearth \(webmail feature\)/, 'hearth_contacts.php, marked ours';
-    like $cphp, qr/class hearth_contacts extends rcube_addressbook\n\{.*const ID = 'hearth_contacts';.*public \$readonly\s+= true;.*public \$groups\s+= false;/s, 'a read-only source without groups';
-    like $cphp, qr/public function $_\(/, "implements $_" for qw(get_name set_search_set get_search_set reset list_records search count get_result get_record);
+    like $cphp, qr/class hearth_contacts extends rcube_addressbook\n\{.*const ID = 'hearth_contacts';.*public \$readonly\s+= false;.*public \$groups\s+= false;.*public \$undelete\s+= false;/s, 'a writable source without groups and without Roundcube\'s undo (the trash is the undo)';
+    like $cphp, qr/public function $_\(/, "implements $_" for qw(get_name set_search_set get_search_set reset list_records search count get_result get_record validate insert update delete);
+    # the writes, the contacts app's way (docs/contacts.md, "How it writes")
+    like $cphp, qr/\$uid  = self::uuid\(\);\n\s+\$href = \$book \. \$uid \. '\.vcf';.*\$this->request\('PUT', \$href, \$vcf, null, \['If-None-Match: \*'\], 'text\/vcard; charset=utf-8'\)/s, 'a new card: a fresh UUID as UID and file name, PUT with If-None-Match: * into the first book';
+    like $cphp, qr/return \$this->make_book\(self::BOOK_NAME, 'contacts'\);/, 'no book yet: "Contacts" is made'; like $cphp, qr/const MKCOL_BOOK = '<D:mkcol xmlns:D="DAV:" xmlns:CR="urn:ietf:params:xml:ns:carddav"><D:set><D:prop><D:resourcetype><D:collection\/><CR:addressbook\/><\/D:resourcetype><D:displayname>%s<\/D:displayname>/, 'by the extended MKCOL the contacts app sends';
+    like $cphp, qr/return self::card_text\(\$uid !== null && \$old === '' \? '3\.0' : \$version, \$keep\);/, 'a new card is 3.0, an edited one keeps its version';
+    like $cphp, qr/if \(\$etag !== \$rec\['etag'\]\) \{\n\s+return \$this->conflict\(\$rec, \$etag, \$body\);/, 'an edit of a card that changed since Roundcube last showed it: a conflict, nothing overwritten';
+    like $cphp, qr/\$vcf = \$this->compose\(\$body, \$save_cols, null\);\n\s+list\(\$status, , \$headers\) = \$this->request\('PUT', \$rec\['href'\], \$vcf, null, \['If-Match: ' \. \$etag\], 'text\/vcard; charset=utf-8'\);\n\s+if \(\$status == 412\) \{.*return \$this->conflict\(\$rec\);/s, 'the edit rewrites the stored card with If-Match; a 412 is a conflict too';
+    like $cphp, qr/set_error\(self::ERROR_SAVING, 'This contact was changed somewhere else after webmail last looked at it; nothing was overwritten\. Open it again to see the saved version, then make your change on that\.'\)/, 'and the form says so';
+    like $cphp, qr/const OWNED = \['FN', 'N', 'NICKNAME', 'ORG', 'TITLE', 'EMAIL', 'TEL', 'ADR', 'BDAY', 'URL', 'NOTE',\n\s+'X-DEPARTMENT', 'X-GENDER', 'X-MAIDENNAME', 'X-ANNIVERSARY', 'X-ASSISTANT', 'X-MANAGER', 'X-SPOUSE',\n\s+'X-JABBER', 'X-ICQ', 'X-MSN', 'X-AIM', 'X-YAHOO', 'X-SKYPE', 'X-SKYPE-USERNAME'\];/, 'the properties Roundcube\'s form owns: its fields as rcube_vcard writes them, FN, N, ORG, TITLE';
+    unlike $cphp, qr/const OWNED = \[[^\]]*(?:CATEGORIES|X-HEARTH|UID|PRODID|KEY|GEO)/s, 'labels, the suite\'s own lines, the UID and what a phone wrote are never Roundcube\'s to rewrite';
+    like $cphp, qr/if \(in_array\(\$name, \$owned, true\) \|\| \$name === 'REV'\) \{.*\$keep\[\] = \$line;/s, 'every other line goes back out as it came in';
+    like $cphp, qr/\$card = new rcube_vcard\(\);.*\$card->set\(\$field, \$value, \$section\);.*self::card_lines\(\$card->export\(false\)\)/s, 'Roundcube\'s own rcube_vcard renders its fields';
+    like $cphp, qr/\$org_tail = self::structured_tail\(self::prop_value\(\$line\)\);.*\$line \.= ';' \. \$org_tail;/s, 'the units a phone wrote after the company stay on ORG';
+    like $cphp, qr/\$keep\[\] = 'REV:' \. \(\$v4 \? gmdate\('Ymd\\THis\\Z'\) : gmdate\('Y-m-d\\TH:i:s\\Z'\)\);/, 'REV bumped, in the card\'s version\'s form';
+    like $cphp, qr/if \(\$n >= 75 && \(ord\(\$c\) & 0xC0\) !== 0x80\) \{/, 'folded at 75 octets, never inside a character';
+    like $cphp, qr/return 'PHOTO;ENCODING=b;TYPE=' \. strtoupper\(substr\(\$mime, strlen\('image\/'\)\)\) \. ':' \. base64_encode\(\$photo\);/, 'a photo as the contacts app stores one in a 3.0 card'; like $cphp, qr/return \$v4 \? 'PHOTO:' \. \$photo : 'PHOTO;VALUE=uri:' \. \$photo;/, 'a link stays a link';
+    like $cphp, qr/if \(isset\(\$save_data\['photo'\]\)\) \{\n\s+\$owned\[\] = 'PHOTO';/, 'PHOTO is Roundcube\'s only when the form changed it';
+    like $cphp, qr/\$trash = \$this->trash_book\(\);.*self::put_line\(\$lines, 'X-HEARTH-TRASHED', 'X-HEARTH-TRASHED:' \. gmdate\('Y-m-d\\TH:i:s\\Z'\)\);.*\$this->request\('PUT', \$trash \. \$file, \$vcf, null, \['If-None-Match: \*'\].*\$this->request\('DELETE', \$rec\['href'\], null, null, \['If-Match: ' \. \$etag\]\)/s, 'delete: stamped into the Trash book (made the first time), then out of its own with If-Match';
+    like $cphp, qr/return \$this->make_book\(self::TRASH_NAME, 'trash'\);/, 'the trash is made when missing, as the contacts app names it';
+    like $cphp, qr/'A name, a company, an email address or a phone number is needed to save a contact\.'/, 'validate: the contacts page\'s rule for what is enough, after the base class\'s email check';
+    like $cphp, qr/private function remember\(\$rec, \$gone = false\).*\$cached\['books'\]\[\$rec\['book'\]\] = '';/s, 'a write goes into the cache at once; the book\'s ctag is forgotten so the next check fetches it again';
+    like $cphp, qr/if \(\$etag !== \$rec\['etag'\]\) \{\n\s+\$this->remember\(\$this->record\(\$rec\['book'\], \$rec\['href'\], \$etag, \$body\)\);/, 'opening a card teaches the cache the ETag the next save is checked against';
     like $cphp, qr/'X-Remote-User: ' \. \$this->email/, 'speaks to Radicale as the account, the way the contacts app does';
     like $cphp, qr/stream_context_create\(\['http' => \[\n\s+'method'\s+=> \$method,.*'timeout'\s+=> self::TIMEOUT,.*'ignore_errors'\s+=> true,/s, 'plain PHP streams, a short timeout'; unlike $cphp, qr/curl_|GuzzleHttp/, 'no curl, no Guzzle';
     like $cphp, qr/'PROPFIND', \$this->user_path\(\), self::PROPFIND_BOOKS, 1\)/, 'the books by a PROPFIND, depth 1'; like $cphp, qr/<D:resourcetype\/><D:displayname\/><CS:getctag\/><D:sync-token\/>/, 'asking for the ctag';
     like $cphp, qr/'REPORT', \$href, self::REPORT_CARDS, 1\)/, 'the cards by a REPORT'; like $cphp, qr/<CR:filter test="allof"\/><\/CR:addressbook-query>/, 'the addressbook-query the contacts app sends (everything)';
-    like $cphp, qr/mb_strtolower\(\$name\) === 'trash' \|\| mb_strtolower\(\$slug\) === 'trash'\) \{\n\s+continue;/, 'the Trash book is not shown';
+    like $cphp, qr/'trash' => mb_strtolower\(\$name\) === 'trash' \|\| mb_strtolower\(\$slug\) === 'trash'\];/, 'the contacts app\'s Trash book is known by its name'; like $cphp, qr/private function books\(\)\n\s+\{.*return array_filter\(\$all, function \(\$b\) \{ return !\$b\['trash'\]; \}\);/s, 'and not shown';
     like $cphp, qr/rcube_vcard::import\(\$vcf\)/, 'cards parsed by Roundcube\'s own rcube_vcard'; like $cphp, qr/unset\(\$rec\['photo'\]\)/, 'the cached record carries no photo';
     like $cphp, qr/const FRESH_SECONDS = 60;.*time\(\) - \$cached\['at'\] < self::FRESH_SECONDS.*\(\$cached\['books'\]\[\$href\] \?\? null\) === \$book\['ctag'\]\) \{/s, 'cached a minute without asking, then by the books\' ctags';
     like $cphp, qr/base64_encode\(\$href\), '\+\/', '-_'\), '='\)/, 'a record ID that is the card\'s path, URL-safe';
     like $cphp, qr/compare_search_value\(\$col, \$val, \$search, \$mode\)/, 'the mode bits compared as rcube_addressbook does'; like $cphp, qr/\$fields === 'ID' \|\| \$fields === \$this->primary_key/, 'the direct ID search';
     like $cphp, qr/set_error\(self::ERROR_NO_CONNECTION.*rcube::raise_error\(\[/s, 'Radicale down: an error on the source and one line in the errors log';
     like $php, qr/config->get\('hearth_carddav_url'\)\) \{\n\s+require_once __DIR__ \. '\/hearth_contacts\.php';\n\s+\$this->add_hook\('addressbooks_list'.*add_hook\('addressbook_get'.*output->type != 'html'\) \{\n\s+return;/s, 'the hooks registered on every request, before the page-only part, only with a URL';
-    like $php, qr/public function addressbooks_list\(\$args\).*\$args\['sources'\]\[hearth_contacts::ID\] = \[.*'readonly' => true,\n\s+'groups'\s+=> false,/s, 'listed read-only, without groups';
+    like $php, qr/public function addressbooks_list\(\$args\).*\$args\['sources'\]\[hearth_contacts::ID\] = \[.*'readonly' => false,\n\s+'groups'\s+=> false,/s, 'listed writable, without groups';
     like $php, qr/new hearth_contacts\(\n\s+\(string\) \$this->rc->config->get\('hearth_carddav_url'\),\n\s+\$this->signed_in_as\(\),\n\s+\$this->contacts_name\(\),\n\s+\$this->rc->get_cache\('hearth_contacts', 'db', '1d'\)\)/, 'the instance: Radicale, the signed-in address, Roundcube\'s per-user cache';
     unlike $conf, qr/hearth_carddav_url|hearth_contacts_name|autocomplete_addressbooks/, 'no calendar here: no address book keys, Roundcube completes from its own book alone';
     spew_atomic("$d/config.d/calendar.yml", "features:\n  calendar:\n    enabled: true\n");
@@ -264,6 +285,19 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; is_deeply [ wm()->reconcile ], [], 'never prepared here: reconcile leaves it to prepare' }
     unlink "$d/config.d/calendar.yml";
     my $mq = wm(); $mq->{identity} = $id; $mq->prepare;
+    # hearth account deprovision: Roundcube's rows for the account, through the roundcube role (a fake handle here)
+    { package FakeRcDbh; sub new { bless { rows => { 'tester@home.test' => [ 7, 1 ] }, done => [] }, shift }
+      sub selectrow_array ($self, $sql, $attr, @bind) { my $r = $self->{rows}{ $bind[0] }; return $r ? @$r : () }
+      sub do ($self, $sql, $attr, @bind) { push @{ $self->{done} }, [ $sql, @bind ]; return delete $self->{rows}{ $bind[0] } ? 1 : '0E0' } }
+    my $rcdb = FakeRcDbh->new;
+    my $md = wm(); $md->init(roundcube_dbh => $rcdb);
+    ok Hearth::Webmail->can('account_objects') && Hearth::Webmail->can('account_purge'), 'webmail is an object module of hearth account deprovision';
+    is_deeply [ $md->account_objects('Tester@home.test') ], [ { what => 'Roundcube rows', path => 'roundcube user #7', detail => 'user #7 of the roundcube database: preferences, 1 identity, its own address book, caches' } ], 'the account\'s Roundcube rows, the username matched case-blind';
+    is_deeply [ $md->account_objects('nobody@home.test') ], [], 'nothing for an account Roundcube never saw';
+    is_deeply [ $md->account_purge('Tester@home.test') ], ["removed Roundcube's rows for Tester\@home.test from the roundcube database (the user, preferences, identities, its own address book, caches)"], 'purge deletes the user row; the rest goes by cascade';
+    is_deeply $rcdb->{done}, [ [ 'DELETE FROM users WHERE lower(username) = ?', 'tester@home.test' ] ], 'one DELETE, the address bound';
+    is_deeply [ $md->account_purge('tester@home.test') ], [], 'and then nothing';
+    { local $ENV{HEARTH_SECRETS_DIR} = "$d/nosecrets"; is_deeply [ wm()->account_objects('tester@home.test') ], [], 'never prepared here: nothing to say, no connection tried' }
     # the generated PHP parses (php -l), when php is here; the CI box has it
     if (grep { -x "$_/php" } split /:/, $ENV{PATH}) {
         for my $f (sort grep { /\.(?:php|inc)$/ } keys %{ Hearth::Webmail::sso_plugin_files() }) {
