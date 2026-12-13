@@ -294,7 +294,7 @@ like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"),
 my $gf = slurp("$d/etc/grafana-server.service.d/hearth-metrics.conf");
 like $gf, qr/^Environment=$_\n/m, "Grafana: $_" for ('GF_SERVER_HTTP_ADDR=127.0.0.1', 'GF_SERVER_ROOT_URL=https://metrics.home.test/', 'GF_AUTH_PROXY_ENABLED=true', 'GF_AUTH_PROXY_HEADER_NAME=X-Remote-User',
     'GF_AUTH_PROXY_WHITELIST=127.0.0.1', 'GF_AUTH_PROXY_AUTO_SIGN_UP=true', 'GF_AUTH_DISABLE_LOGIN_FORM=true', 'GF_AUTH_ANONYMOUS_ENABLED=false', 'GF_AUTH_BASIC_ENABLED=false', 'GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin',
-    'GF_ANALYTICS_REPORTING_ENABLED=false', 'GF_ANALYTICS_CHECK_FOR_UPDATES=false', 'GF_SECURITY_COOKIE_SECURE=true', "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=$root/share/metrics/dashboards/fleet-host-health.json");
+    'GF_ANALYTICS_REPORTING_ENABLED=false', 'GF_ANALYTICS_CHECK_FOR_UPDATES=false', 'GF_SECURITY_COOKIE_SECURE=true', "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=$root/share/metrics/dashboards/fleet-overview.json");
 like slurp("$d/grafana/provisioning/datasources/hearth.yaml"), qr/^datasources:\n  - name: Prometheus\n    uid: hearth-prometheus\n    type: prometheus\n    access: proxy\n    url: http:\/\/127\.0\.0\.1:9090\/prometheus\n    isDefault: true\n    editable: false/m, 'the data source the dashboards refer to';
 like slurp("$d/grafana/provisioning/dashboards/hearth.yaml"), qr/^providers:\n  - name: hearth\n.*\n    folder: Hearth\n    type: file\n    disableDeletion: true\n.*\n    allowUiUpdates: false\n    options:\n      path: \Q$root\E\/share\/metrics\/dashboards\n/m, 'the dashboards folder, read-only';
 like "@cmds", qr/promtool check config \Q$d\E\/prom\/prometheus\.yml/, 'promtool checked the result';
@@ -482,7 +482,7 @@ is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown HearthBackupStale
 opendir my $dh, "$root/share/metrics/dashboards" or die;
 my @dash = sort grep { /\.json$/ } readdir $dh;
 closedir $dh;
-is_deeply \@dash, [qw(badips.json daemons.json db-overview.json dns-overview.json fleet-host-health.json mail-flow.json web-nginx.json)], 'the seven dashboards';
+is_deeply \@dash, [qw(badips.json daemons.json db-overview.json dns-overview.json fleet-host-health.json fleet-overview.json mail-flow.json web-nginx.json)], 'the eight dashboards';
 for my $f (@dash) {
     my $text = slurp("$root/share/metrics/dashboards/$f");
     my $j = eval { JSON::PP->new->decode($text) };
@@ -493,11 +493,18 @@ for my $f (@dash) {
     my $walk; $walk = sub ($ps) { for my $x (@$ps) { $types{ $x->{type} }++; $n++ unless $x->{type} eq 'row'; $ds{ $x->{datasource}{uid} // '?' }++ if ref $x->{datasource}; $ds{ $_->{datasource}{uid} // '?' }++ for grep { ref $_->{datasource} } @{ $x->{targets} // [] }; $walk->($x->{panels}) if $x->{panels} } };
     $walk->($j->{panels});
     ok $n >= 5, "$f: $n panels";
-    is_deeply [ sort grep { $_ ne 'row' } keys %types ], [ grep { $types{$_} } qw(stat timeseries) ], "$f: only Grafana's built-in stat and timeseries panels";
+    is_deeply [ sort grep { $_ ne 'row' } keys %types ], [ grep { $types{$_} } qw(stat state-timeline table timeseries) ], "$f: only Grafana's built-in stat, timeseries, table and state-timeline panels";
     is_deeply [ keys %ds ], ['hearth-prometheus'], "$f: every query on the hearth-prometheus data source";
     unlike $text, qr/homelab|mailmasker|silverlinings|prod-|10\.50\.|forge\.name|\bservice\b/i, "$f: no literal of the old fleet";
 }
 like slurp("$root/share/metrics/dashboards/daemons.json"), qr/hearth_http_requests_total\{status_class=\\"5xx\\"\}/, 'the daemons dashboard uses the contract\'s metric names';
+my $fo = JSON::PP->new->decode(slurp("$root/share/metrics/dashboards/fleet-overview.json"));
+is $fo->{title}, 'Fleet overview', 'the fleet overview dashboard (the home dashboard)';
+my ($matrix) = grep { $_->{type} eq 'table' } @{ $fo->{panels} };
+is $matrix->{transformations}[0]{id}, 'groupingToMatrix', 'the grid: a node x feature matrix'; is $matrix->{transformations}[0]{options}{rowField}, 'hostname'; is $matrix->{transformations}[0]{options}{columnField}, 'feature';
+like $matrix->{targets}[0]{expr}, qr/^max by \(hostname, feature\) \(hearth_fleet_feature_state\)$/, 'from hearth_fleet_feature_state (fleet.prom)';
+is_deeply [ map { $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{$_}{text} } 0 .. 3 ], [qw(off ok problem down)], 'the four states as words'; is $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{1}{color}, 'green'; is $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{3}{color}, 'dark-red';
+ok((grep { $_->{type} eq 'state-timeline' && $_->{targets}[0]{expr} =~ /hearth_fleet_node_up/ } @{ $fo->{panels} }), 'nodes up over time, from hearth_fleet_node_up');
 like slurp("$root/share/metrics/dashboards/dns-overview.json"), qr/pdns_auth_udp_queries_total/, 'the DNS dashboard uses the renamed PowerDNS counters';
 
 done_testing;

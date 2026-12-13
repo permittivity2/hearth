@@ -613,7 +613,7 @@ Environment=GF_ANALYTICS_CHECK_FOR_UPDATES=false
 Environment=GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
 Environment=GF_NEWS_NEWS_FEED_ENABLED=false
 Environment=GF_SNAPSHOTS_EXTERNAL_ENABLED=false
-Environment=GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=$dash/fleet-host-health.json
+Environment=GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=$dash/fleet-overview.json
 Environment=GF_DATABASE_WAL=true
 Environment=GF_LOG_MODE=console
 EOT

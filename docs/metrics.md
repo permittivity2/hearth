@@ -129,10 +129,13 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 ## Dashboards
 
 Shipped in `/usr/share/hearth/metrics/dashboards/`, provisioned read-only into Grafana's "Hearth" folder (an
-upgrade brings the new versions; copies you make in Grafana are yours): **Fleet host health** (the home
-dashboard), **Mail flow** (Postfix and Dovecot), **Database** (PostgreSQL), **DNS** (PowerDNS), **Web and edge**
-(nginx), **Hearth daemons** (requests, errors, latency, in flight, uptime per app) and **bad-ips**. Only Grafana's
-built-in panels, no plugins.
+upgrade brings the new versions; copies you make in Grafana are yours): **Fleet overview** (the home dashboard:
+every node and every feature on it as a grid -- off, ok, problem, down -- nodes answering, features with
+problems, and both over time, from `fleet.prom` on the node that asks the fleet; the admin page at
+`login.<base_domain>/admin/fleet` shows the same with the words, `docs/fleet.md`), **Fleet host health**,
+**Mail flow** (Postfix and Dovecot), **Database** (PostgreSQL), **DNS** (PowerDNS), **Web and edge** (nginx),
+**Hearth daemons** (requests, errors, latency, in flight, uptime per app) and **bad-ips**. Only Grafana's
+built-in panels (stat, timeseries, table, state timeline), no plugins.
 
 ## Verbs, doctor, status
 

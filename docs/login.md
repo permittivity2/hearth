@@ -162,7 +162,11 @@ so it holds across restarts and nodes sharing a database.
 
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
-and the Admin entries of the account menu on every page, which a plain user never sees). Every account with status, roles and
+and the Admin entries of the account menu on every page, which a plain user never sees). Its first section is
+**the fleet**: every node this one asks and every feature on it, ok/problem/down, compact, with a link to the
+full screen at **`/admin/fleet`** (the Fleet tile; `docs/fleet.md`, "The fleet screen") -- read from the
+overview the fleet feature's timer writes, never asked of a node inside a request; without it the section says
+what to run. `/admin/fleet.json` serves the same structure. Then every account with status, roles and
 creation date; add an account (email, name, password, admin role) or invite someone (no password: they set
 one through a mailed link, or a link shown to you); disable or enable one (its sessions end); set someone's
 password (their sessions end) or mail them a reset link; grant or revoke the admin role. You cannot disable

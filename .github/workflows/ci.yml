@@ -527,7 +527,8 @@ jobs:
           if dpkg -s grafana >/dev/null 2>&1; then
             for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break; sleep 1; done
             curl -fsS -H "X-Remote-User: ann@example.test" http://127.0.0.1:3000/api/health | grep '"database": *"ok"' >/dev/null
-            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep -o '"uid":"hearth-[a-z-]*"' | sort -u | wc -l | grep -x 7 >/dev/null   # the shipped dashboards
+            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep -o '"uid":"hearth-[a-z-]*"' | sort -u | wc -l | grep -x 8 >/dev/null   # the shipped dashboards
+            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep '"uid":"hearth-fleet-overview"' >/dev/null                   # among them the fleet overview, the home dashboard
             curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/api/health | grep '"database": *"ok"' >/dev/null
           else
             echo "grafana is not installable here (the fleet's apt source did not answer): the Grafana checks are skipped"
@@ -590,6 +591,31 @@ jobs:
           sudo hearth doctor | grep "note fleet.user/fleet.ssh are no longer used" >/dev/null
           sudo rm /etc/hearth/config.d/fleet-user.yml
           sudo hearth fleet status >/dev/null
+          # the fleet overview: the timer the key tied (the box is its own master with fleet.nodes), the file for the admin
+          # page (0640 root:hearth), the grid in the terminal, the page and its JSON for ann (an admin), fleet.prom for the
+          # metrics server here, and the Grafana dashboard among the provisioned ones
+          systemctl is-active hearth-fleet-refresh.timer
+          sudo systemctl start hearth-fleet-refresh.service
+          sudo test -f /var/lib/hearth/fleet-overview.json
+          sudo stat -c "%a %U %G" /var/lib/hearth/fleet-overview.json | grep -x "640 root hearth" >/dev/null
+          sudo hearth fleet overview | tee /tmp/fleet-overview.out | grep -E "^$(hostname -s | tr A-Z a-z) \($ip\)\s+$(hearth version | awk '{print $2}')\s+ok(\s+ok)*$" >/dev/null   # every enabled feature ok
+          grep -E "^NODE\s+HEARTHD\s+.*\bfleet\b.*\blogin\b" /tmp/fleet-overview.out >/dev/null
+          grep -x "1 node, 1 reachable, 0 features with problems" /tmp/fleet-overview.out >/dev/null
+          sudo hearth fleet overview --cached | grep -E "^1 node, 1 reachable, 0 features with problems \(asked [0-9]+ s ago, " >/dev/null
+          sudo hearth fleet overview --json | python3 -c 'import json,sys; d=json.load(sys.stdin); n=d["nodes"][0]; assert n["reachable"] and n["features"]["fleet"]["state"]=="ok" and "fleet" in d["features"], d'
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/fleet | tee /tmp/fleet-page.html | grep "<h1>The fleet</h1>" >/dev/null
+          grep -E "class=\"fleet__name\">$(hostname -s | tr A-Z a-z)<" /tmp/fleet-page.html >/dev/null                                  # the host row
+          grep -c 'class="fleet__cell fleet__cell--ok"' /tmp/fleet-page.html | grep -vx 0 >/dev/null                                      # with ok cells
+          test "$(grep -c 'class="fleet__cell fleet__cell--down"\|class="fleet__cell fleet__cell--problem"\|class="fleet__unreachable"' /tmp/fleet-page.html || true)" = 0   # and nothing wrong
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin | grep 'id="fleet"' >/dev/null                        # the compact grid first on the admin page
+          curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin/fleet.json | grep -o '"reachable":true' >/dev/null
+          curl -sS -o /dev/null -w "%{http_code}\n" -b /tmp/jar-viewer -H "Host: login.example.com" http://127.0.0.1/admin/fleet | grep -x 403 >/dev/null   # a plain user: no
+          test -f /var/lib/prometheus/node-exporter/fleet.prom
+          grep -E "^hearth_fleet_node_up\{node=\"$ip\",hostname=\"$(hostname -s | tr A-Z a-z)\",hearthd=\"$(hearth version | awk '{print $2}')\"\} 1$" /var/lib/prometheus/node-exporter/fleet.prom >/dev/null
+          grep -E "^hearth_fleet_feature_state\{node=\"$ip\",hostname=\"[a-z0-9-]+\",feature=\"login\"\} 1$" /var/lib/prometheus/node-exporter/fleet.prom >/dev/null
+          for i in $(seq 1 30); do curl -fsS -G --data-urlencode 'query=hearth_fleet_node_up' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null && break; sleep 2; done   # scraped off this node
+          curl -fsS -G --data-urlencode 'query=hearth_fleet_node_up' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null
+          sudo hearth doctor | grep -c "fleet overview" | grep -x 0 >/dev/null                                                               # fresh: nothing to say
           sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:
@@ -611,6 +637,8 @@ jobs:
           sudo hearth metrics status || true
           sudo hearth fleet nodes || true
           sudo hearth fleet allow || true
+          sudo hearth fleet overview || true
           sudo journalctl --no-pager -n 40 -t hearth-fleet -u hearth-fleet.service || true
+          sudo journalctl --no-pager -n 20 -u hearth-fleet-refresh || true
           sudo journalctl --no-pager -n 40 -u prometheus.service -u prometheus-alertmanager.service -u prometheus-blackbox-exporter.service -u grafana-server.service || true
           ls -la /etc/nginx/sites-enabled/ || true

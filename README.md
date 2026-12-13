@@ -126,7 +126,11 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   master's ed25519 key (`hearth fleet key`, `hearth fleet allow` on the nodes), the node's certificate name pinned on
   first contact (`hearth fleet trust` pins one by hand for a node of another suite). `hearth fleet status|doctor|
   upgrade|apply|ask|run|nodes`, the edge, the metrics server and the monitor all go through it; Hearth never uses ssh
-  between nodes. `hearth export | import` carries the trust to a joining node. `docs/fleet.md`.
+  between nodes. `hearth export | import` carries the trust to a joining node. **The fleet screen**: on a master,
+  `hearth-fleet-refresh.timer` asks every node for status and doctor each minute and writes one overview --
+  every node, every feature, ok/problem/down, an unreachable node as one red row -- that the admin page shows at
+  `login.<bd>/admin/fleet` (the Fleet tile), `hearth fleet overview` prints, and Grafana's home dashboard draws
+  from `fleet.prom`. `docs/fleet.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
   Where things are, the edge asks the nodes (`hearth status --json` through their fleet listeners) at every apply

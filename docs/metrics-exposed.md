@@ -62,8 +62,8 @@ calendar site's path leads to the web view's daemon (Radicale, the site's upstre
 
 ### The textfile collector
 The node exporter's textfile collector reads `*.prom` from `/var/lib/prometheus/node-exporter/` (the stock
-package's directory). Two features write there, each file whole and renamed into place so a scrape never reads
-half:
+package's directory). Three features write there, each file whole and renamed into place so a scrape never
+reads half:
 
 - **`hearth.prom`** -- the monitor, after every check (`hearth monitor run`, the timer): `hearth_doctor_problems`
   (this node's problems at the last run), `hearth_doctor_last_run_seconds` (unix time), `hearth_backup_age_seconds`
@@ -72,6 +72,12 @@ half:
   feature), `hearth_version_info{version="..."} 1`, `hearth_feature_enabled{feature="..."} 1` per enabled feature.
   No label carries a host or domain name: the scrape adds the node. Written only when the directory exists
   (the node exporter brought it); a node without it writes nothing and says nothing.
+- **`fleet.prom`** -- the fleet feature, on a node that asks the fleet (a master key and `fleet.nodes`), every
+  minute with the fleet overview (`hearth fleet overview --write`, `hearth-fleet-refresh.timer`; `fleet.md`):
+  `hearth_fleet_node_up{node,hostname,hearthd}` 1 when the node answered its listener, 0 when not;
+  `hearth_fleet_feature_state{node,hostname,feature}` 0 off, 1 ok, 2 problem, 3 down (a unit not running), one
+  per node and feature of the grid; `hearth_fleet_overview_seconds`, when it was made. These labels do name
+  the nodes asked: that is the point of the series (the Fleet overview dashboard draws the grid from them).
 - **`badips.prom`** -- bad-ips itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`),
   when hearth's role file names the directory (`metrics_dir`): detections, reports pushed, drops by list and by
   port group, the ban list's size, the database connection, the feeds' age. The directory is `root:badips 0775`

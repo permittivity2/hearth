@@ -103,6 +103,7 @@ when it changes on disk, so `hearth fleet allow` and `deny` take effect at once,
 ```
 hearth fleet status [<node>...]        every node in fleet.nodes: version, enabled set, state, in one table (exit 1 if one is not ok)
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
+hearth fleet overview [--json] [--cached | --write]   the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (see "The fleet screen")
 hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a job, one after the other, version before and
                                        after and what its postinst applied; stops at the first node whose upgrade fails
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
@@ -128,6 +129,60 @@ every apply and refresh; the **metrics server** asks every other node in `fleet.
 ten minutes; the **monitor** runs `hearth fleet doctor` on its timer. Each of those nodes has its own master
 key (`hearth fleet key` there) that every node it asks allows from its address. A node that does not answer
 is reported with the reason (`hearth edge status`, `hearth metrics targets --refresh`, the monitor's mail).
+
+## The fleet screen
+
+One screen that says, host by host, what each node runs and whether it works: **`login.<base_domain>/admin/fleet`**
+(the Fleet tile and menu entry every admin has; the same grid, compact, is the first section of the admin page).
+Rows are the nodes in `fleet.nodes`, columns every feature any node enables; a cell is **ok**, **problem**
+(running, but `hearth status` flags it or `hearth doctor` names it -- the words on hover and listed under the
+table), **down** (enabled, and one of its units is not running) or **–** (not enabled there). The host column
+carries the hostname, the fleet address, the hearthd version, uptime, free RAM and disk, an up/down badge and
+"not healthy" when the doctor says so; a node that does not answer is **one red row** with the client's error
+line (no listener there, refused, a certificate of another suite -- the same line `hearth fleet status` prints).
+Headline numbers on top: nodes, reachable, features with problems. On a phone: one card per node, its
+features as chips. The page repaints itself every 30 s and says "updated N s ago"; an overview older than
+three minutes is called stale, and the page says which timer to look at.
+
+The daemon asks nothing of any node: it **reads a file** a root timer writes.
+
+- **`hearth-fleet-refresh.timer`**, every minute (`OnBootSec=1min`), runs `hearth fleet overview --write --quiet`
+  on a node that asks the fleet -- a master key here and `fleet.nodes` set. The fleet feature ties the timer
+  to hearth.target on such a node (`hearth fleet key` applies the feature at once; `fleet.nodes` set by hand
+  takes effect at the next `hearth apply`). Anywhere else the unit exits 0 with one line.
+- The run asks every node for `status` and `doctor` through its listener, **in parallel** (forked children,
+  ten at a time: a dead node costs its timeout once, about 6 s), merges both with the pins (certificate
+  name, version, last contact) and writes **`/var/lib/hearth/fleet-overview.json`**, 0640 `root:hearth`, whole
+  and renamed into place. The login daemon (user `hearth-login`, group `hearth`) reads it. The doctor notes
+  a master without an overview yet and flags one over five minutes old.
+- With the metrics feature on here, it also writes **`fleet.prom`** into the node exporter's textfile
+  directory: `hearth_fleet_node_up{node,hostname,hearthd} 0|1`, `hearth_fleet_feature_state{node,hostname,
+  feature} 0|1|2|3` (off, ok, problem, down) and `hearth_fleet_overview_seconds`. The metrics server scrapes
+  them off this node, and the **Fleet overview** dashboard -- Grafana's home dashboard -- draws the same
+  grid from them (`docs/metrics.md`).
+
+```
+hearth fleet overview              the grid in the terminal, from a fresh ask (exit 1 when anything is wrong)
+hearth fleet overview --json       the structure: generated_at, from, features (the columns), nodes (one row each,
+                                   features => { <name> => { state, problems, notes } }, warnings, problems, counts), summary
+hearth fleet overview --cached     the file the timer wrote, and when it was asked (stale after three minutes)
+hearth fleet overview --write      ask and write the file (and fleet.prom); what the timer runs; exit 0 always
+```
+
+```
+NODE                     HEARTHD  certificates  db  fleet  login  mail  web
+node-a (203.0.113.9)     0.57.0   ok            ok  ok     ok     DOWN  ok
+node-b (203.0.113.10)    0.57.0   ok            -   ok     -      -     PROBLEM
+node-c (203.0.113.11)    UNREACHABLE: no listener on 203.0.113.11:8470 (sudo hearth enable fleet there, ...)
+
+  node-a: mail: DOWN -- dovecot.service inactive
+  node-b: web: site drive has no certificate (hearth cert renew)
+
+3 nodes, 2 reachable, 2 features with problems
+```
+
+`GET /admin/fleet.json` (the admin role, like the page) serves the structure with `age_seconds` and `stale`;
+`hearth fleet overview --json` prints it from a fresh ask. The MCP server offers `fleet overview` as a read.
 
 ## The config
 
@@ -163,8 +218,9 @@ hand, or is in the exporter's own masters and travels that way.
 
 `hearth status` shows `answering on 203.0.113.10:8470, 2 masters`; `hearth doctor` checks that the
 listener answers on its address, that the certificate carries the node's name, and reports a malformed
-`fleet.masters` entry as a problem. Notes (not problems): no master allowed yet (and how to allow one), a
-master that has never asked, no master key on this node (only needed to ask others).
+`fleet.masters` entry as a problem; on a master, an overview over five minutes old is a problem too (the
+refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
+master that has never asked, no master key on this node (only needed to ask others), no overview yet.
 
 ## Files
 
@@ -175,9 +231,11 @@ master that has never asked, no master key on this node (only needed to ask othe
 | `/var/lib/hearth/fleet/nodes.yml` | the certificate name pinned for each node asked from here (`by_hand: 1` when `hearth fleet trust` wrote it) |
 | `/var/lib/hearth/fleet/seen.json` | which master asked last, and when (the doctor's note, `hearth fleet allow`) |
 | `/var/lib/hearth/fleet/jobs/` | job records and logs, a day |
+| `/var/lib/hearth/fleet-overview.json` | the fleet overview the admin page shows (`hearth fleet overview --write`, the timer; 0640 root:hearth) |
+| `/var/lib/prometheus/node-exporter/fleet.prom` | the same as numbers for the metrics server, when the metrics feature is on here |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
 
-`hearth forget fleet` keeps `/var/lib/hearth/fleet` (`--data` removes it) and never touches the master key.
+`hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview (`--data` removes them) and never touches the master key.
 
 ## This version
 
