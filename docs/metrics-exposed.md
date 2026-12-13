@@ -11,9 +11,9 @@ fleet:
   metrics: 198.51.100.20     # the metrics node's fleet address: the one address every exporter is opened to
 ```
 
-**When are the exporters on?** When the `metrics` feature is enabled on the node -- or, until that feature
-runs everywhere, when `fleet.metrics` names a metrics node: a node that knows who scrapes it exposes. The one
-switch is `Hearth::Config::metrics_on`; `hearth metrics` on the server sets `fleet.metrics` for the fleet.
+**When are the exporters on?** When the `metrics` feature is enabled on the node (`hearth enable metrics`:
+the node exporter comes with it, see `docs/metrics.md`). The one switch is `Hearth::Config::metrics_on`;
+`hearth metrics` on the server sets `fleet.metrics` for the fleet, which says who may reach what is exposed.
 With the switch on, the exporter packages and units of every enabled feature are the feature's own (installed
 and started by `hearth enable <feature>` or `hearth apply`, tied to `hearth.target`, shown in `hearth status`),
 their configuration is written, and the firewall opens their ports to the metrics node. Switched off, the

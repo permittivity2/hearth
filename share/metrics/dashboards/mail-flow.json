@@ -277,7 +277,7 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "sum(rate(dovecot_imap_command_total[5m]))",
+          "expr" : "sum(rate(dovecot_imap_command_count[5m]) or rate(dovecot_imap_command_total[5m]))",
           "legendFormat" : "",
           "refId" : "A"
         }
@@ -583,7 +583,7 @@
             "type" : "prometheus",
             "uid" : "hearth-prometheus"
           },
-          "expr" : "rate(dovecot_imap_command_total[5m])",
+          "expr" : "rate(dovecot_imap_command_count[5m]) or rate(dovecot_imap_command_total[5m])",
           "legendFormat" : "{{host}}",
           "refId" : "A"
         }

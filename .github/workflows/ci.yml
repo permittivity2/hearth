@@ -423,10 +423,11 @@ jobs:
           test "$(hearth mcp --list | grep -c ' read ')" -gt 0
           hearth mcp --list --all | grep "^hearth_disable *never" >/dev/null
           sudo hearth logs mcp | grep "tools/call hearth_status" >/dev/null
-          # metrics, the exposing half (docs/metrics-exposed.md): fleet.metrics names the scraper (here: this box); the exporters of
-          # the features enabled here come with it, a daemon's /metrics answers that address alone through nginx
+          # metrics, the exposing half (docs/metrics-exposed.md): the metrics feature on a node brings the exporters of the
+          # features enabled there (and the node exporter); fleet.metrics names the scraper (here: this box), the one address a
+          # daemon's /metrics answers through nginx
           printf "fleet:\n  metrics: 127.0.0.1\n" | sudo tee /etc/hearth/config.d/fleet.yml >/dev/null
-          sudo hearth apply
+          sudo hearth enable metrics
           hearth status
           sudo hearth doctor
           curl -fsS -o /dev/null -H "Host: login.example.com" http://127.0.0.1/login
@@ -443,15 +444,15 @@ jobs:
           curl -fsS "http://$ip:8081/metrics" | grep "^pdns_auth_uptime" >/dev/null
           # another address than the metrics node is refused by nginx (the exporters' ports are the firewall's to keep)
           curl -sS -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" "http://$ip/metrics" | grep "^403$" >/dev/null
-          # the node exporter's textfile directory gets hearth.prom from the monitor (on a real node the metrics feature installs the exporter)
-          sudo apt-get install -y --no-install-recommends prometheus-node-exporter
+          # the node exporter's textfile directory gets hearth.prom from the monitor; the exporter (the metrics feature's) serves it
           sudo hearth monitor run >/dev/null || true
           sudo grep "^hearth_doctor_problems " /var/lib/prometheus/node-exporter/hearth.prom
           sudo grep '^hearth_feature_enabled{feature="mail"} 1' /var/lib/prometheus/node-exporter/hearth.prom
-          for i in 1 2 3 4 5 6 7 8 9 10; do curl -fsS http://127.0.0.1:9100/metrics 2>/dev/null | grep "^hearth_version_info" >/dev/null && break; sleep 1; done
-          curl -fsS http://127.0.0.1:9100/metrics | grep "^hearth_version_info" >/dev/null
+          for i in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "http://$ip:9100/metrics" 2>/dev/null | grep "^hearth_version_info" >/dev/null && break; sleep 1; done
+          curl -fsS "http://$ip:9100/metrics" | grep "^hearth_version_info" >/dev/null
           if dpkg -s bad-ips >/dev/null 2>&1; then sudo grep "^metrics_dir = /var/lib/prometheus/node-exporter" /usr/local/etc/badips.d/94-role.conf; fi
-          # fleet.metrics gone: the exporters hearth tied are stopped and masked, nginx denies everyone
+          # metrics disabled: the exporters hearth tied are stopped and masked; with fleet.metrics gone nginx denies everyone
+          sudo hearth disable metrics
           sudo rm /etc/hearth/config.d/fleet.yml
           sudo hearth apply
           systemctl is-active prometheus-postfix-exporter.service && exit 1

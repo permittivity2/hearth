@@ -28,6 +28,8 @@ $ENV{HEARTH_MONITOR_STATE} = "$d/state/monitor.yml"; $ENV{HEARTH_BACKUP_STATE} =
 
 sub set_fleet ($text) { if (defined $text) { spew_atomic("$d/config.d/fleet.yml", $text) } else { unlink "$d/config.d/fleet.yml" } }
 sub set_metrics_feature ($v) { if (defined $v) { spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: " . ($v ? 'true' : 'false') . "\n") } else { unlink "$d/config.d/metrics.yml" } }
+# the whole switch at once: the metrics feature on this node and the node that scrapes it
+sub set_scrape ($on) { if ($on) { set_fleet("fleet:\n  metrics: 10.0.0.9\n"); set_metrics_feature(1) } else { set_fleet(undef); set_metrics_feature(0) } }
 sub cfg { return Hearth::Config->new(conf_path => "$d/hearth.conf") }
 
 # ---- the address and the switch
@@ -37,7 +39,7 @@ ok !defined metrics_node({ fleet => { metrics => '' } }), 'empty is unset'; ok !
 ok !defined metrics_node({ fleet => { metrics => ['a'] } }), 'a list is not an address';
 ok !cfg()->metrics_on, 'off by default'; ok !defined cfg()->metrics_node, 'no node by default';
 set_fleet("fleet:\n  metrics: 10.0.0.9\n");
-is cfg()->metrics_node, '10.0.0.9', 'the config knows the node'; ok cfg()->metrics_on, 'fleet.metrics alone turns the exporters on (until the metrics feature runs everywhere)';
+is cfg()->metrics_node, '10.0.0.9', 'the config knows the node'; ok !cfg()->metrics_on, 'fleet.metrics alone does not turn the exporters on: the metrics feature does';
 set_fleet(undef); set_metrics_feature(1);
 ok cfg()->metrics_on, 'the metrics feature enabled turns them on'; ok !defined cfg()->metrics_node, '... with no node yet';
 set_metrics_feature(0); ok !cfg()->metrics_on, 'metrics configured off: off';
@@ -83,9 +85,9 @@ set_metrics_feature(undef);
 require Hearth::CLI;
 sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, 'Hearth::CLI'; $c->{config} = $cfg if $cfg; return $c }
 {
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_metrics_feature(1);
     ok cli()->features->metrics_on, 'the CLI\'s manifests see the switch';
-    set_fleet(undef);
+    set_metrics_feature(0);
     ok !cli()->features->metrics_on, '... and its absence';
 }
 
@@ -142,13 +144,14 @@ sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt =
     like $web->()->render($b2{plain}), qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name plain\.home\.test;\n    return 301 https:\/\/\$host\$request_uri;\n\}\n/m, 'a site without /metrics keeps the bare redirect';
     unlink "$d/config.d/certs.yml"; delete $ENV{HEARTH_TLS_DIR};
     # reconcile: the stub_status server and the exporter's drop-in while metrics are wanted, gone after
+    set_metrics_feature(1);
     my @ch = $web->()->reconcile;
     like "@ch", qr/wrote \Q$d\E\/nginx\/conf\.d\/hearth-stub-status\.conf \(the stub_status server\)/, 'stub_status written';
     like "@ch", qr/wrote \Q$d\E\/etc\/prometheus-nginx-exporter\.service\.d\/hearth-metrics\.conf \(the prometheus-nginx-exporter\.service drop-in\)/, 'exporter drop-in written';
     like slurp("$d/nginx/conf.d/hearth-stub-status.conf"), qr/^server \{\n    listen 127\.0\.0\.1:8099;\n    server_name _;\n    access_log off;\n    location = \/stub_status \{\n        stub_status;\n        allow 127\.0\.0\.1;\n        deny all;\n    \}\n\}\n$/m, 'the loopback stub_status server';
     like slurp("$d/etc/prometheus-nginx-exporter.service.d/hearth-metrics.conf"), qr/^\[Service\]\nExecStart=\nExecStart=\/usr\/bin\/prometheus-nginx-exporter --nginx\.scrape-uri=http:\/\/127\.0\.0\.1:8099\/stub_status \$ARGS\n$/m, 'the exporter reads it';
     is_deeply [ grep { /stub_status|drop-in/ } $web->()->reconcile ], [], 'second reconcile: nothing';
-    set_fleet(undef);
+    set_metrics_feature(0); set_fleet(undef);
     @ch = $web->()->reconcile;
     like "@ch", qr/removed .*hearth-stub-status\.conf/, 'off: stub_status removed'; like "@ch", qr/removed .*prometheus-nginx-exporter\.service\.d\/hearth-metrics\.conf/, 'off: drop-in removed';
     ok !-e "$d/nginx/conf.d/hearth-stub-status.conf" && !-e "$d/etc/prometheus-nginx-exporter.service.d", 'gone, directory too';
@@ -206,7 +209,7 @@ SKIP: {
     my @cmds; my $active = 1;
     { package Hearth::Module::Exp; use parent 'Hearth::Module'; sub runner ($self) { $self->{runner} } sub init ($self, %o) { $self->{runner} = $o{runner} } }
     my $mod = sub { my $c = cfg(); Hearth::Module::Exp->new(cli => cli($c), name => 'exp', config => $c, fcfg => {}, runner => sub (@cmd) { push @cmds, "@cmd"; return ($active ? 0 : 3, '', '') if "@cmd" =~ /is-active/; (0, '', '') }) };
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_fleet("fleet:\n  metrics: 10.0.0.9\n"); set_metrics_feature(1);
     my @c = Hearth::Exporters::dropin($mod->(), 'x-exporter.service', "[Service]\nEnvironment=A=b\n");
     is_deeply \@c, [ "wrote $d/etc/x-exporter.service.d/hearth-metrics.conf (the x-exporter.service drop-in)" ], 'written';
     like slurp("$d/etc/x-exporter.service.d/hearth-metrics.conf"), qr/^# Managed by hearth \(exp feature, metrics\) -- do not edit; it goes when metrics are not wanted here\.\n\[Service\]\nEnvironment=A=b\n$/, 'header and text';
@@ -215,17 +218,17 @@ SKIP: {
     @cmds = (); $active = 0;
     @c = Hearth::Exporters::dropin($mod->(), 'x-exporter.service', "[Service]\nEnvironment=A=c\n");
     like "@c", qr/^updated /, 'a change is an update'; ok !(grep { /restart/ } @cmds), 'not running: no restart (apply starts it)';
-    set_fleet(undef);
+    set_metrics_feature(0);
     @c = Hearth::Exporters::dropin($mod->(), 'x-exporter.service', "[Service]\nEnvironment=A=c\n");
     like "@c", qr/^removed /, 'off: removed'; ok !-e "$d/etc/x-exporter.service.d", 'and its directory';
-    { my $dm = $mod->(); $dm->{cli}{opt}{'dry-run'} = 1; set_fleet("fleet:\n  metrics: 10.0.0.9\n"); @cmds = ();
+    { my $dm = $mod->(); $dm->{cli}{opt}{'dry-run'} = 1; set_metrics_feature(1); @cmds = ();
       like join('', Hearth::Exporters::dropin($dm, 'y.service', "[Service]\n")), qr/^wrote/, 'dry run says'; ok !-e "$d/etc/y.service.d" && !@cmds, 'dry run does nothing'; set_fleet(undef) }
     # own_address: the candidate fleet.nodes lists, else the first
     set_fleet("fleet:\n  nodes: [10.0.1.5, 10.0.1.6]\n");
     is Hearth::Exporters::own_address($mod->(), '10.0.0.5', '10.0.1.5'), '10.0.1.5', 'the fleet address among the candidates';
     is Hearth::Exporters::own_address($mod->(), '10.0.0.5', '10.0.0.6'), '10.0.0.5', 'none listed: the first';
     ok !defined Hearth::Exporters::own_address($mod->()), 'no candidates: undef';
-    set_fleet(undef);
+    set_scrape(0);
 }
 
 # ---- mail: Dovecot's stats listener and metric blocks, 2.3 and 2.4, only while wanted
@@ -233,7 +236,7 @@ SKIP: {
     require Hearth::Mail;
     my $mail = sub { my $c = cfg(); Hearth::Mail->new(cli => cli($c), name => 'mail', config => $c, fcfg => { enabled => 1 }) };
     is $mail->()->dovecot_metrics(1), '', 'off: nothing'; is $mail->()->dovecot_metrics(0), '', 'off: nothing (2.3)';
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_scrape(1);
     my $m24 = $mail->()->dovecot_metrics(1);
     like $m24, qr/^# -- metrics \(fleet\.metrics scrapes :9166\/metrics\)\nservice stats \{\n  inet_listener http \{\n    port = 9166\n  \}\n\}\n/, 'the stats listener';
     like $m24, qr/metric auth_success \{\n  filter = \(event=auth_request_finished AND success=yes\)\n\}\nmetric auth_failure \{\n  filter = \(event=auth_request_finished AND NOT success=yes\)\n\}\n/, 'sign-ins that worked and failed';
@@ -248,9 +251,9 @@ SKIP: {
       like slurp("$d/etc/prometheus-postfix-exporter.service.d/hearth-metrics.conf"), qr/^\[Service\]\nExecStart=\nExecStart=\/usr\/bin\/prometheus-postfix-exporter --postfix\.logfile_path=\Q$d\E\/mail\.log \$ARGS\n$/m, 'reads the file, no --systemd.enable';
       unlink "$d/mail.log";
       like join('', $mm->()->postfix_exporter_dropin), qr/^removed /, 'the file gone: back to the stock unit';
-      spew_atomic("$d/mail.log", ""); $mm->()->postfix_exporter_dropin; set_fleet(undef);
+      spew_atomic("$d/mail.log", ""); $mm->()->postfix_exporter_dropin; set_scrape(0);
       like join('', $mm->()->postfix_exporter_dropin), qr/^removed /, 'metrics off: gone'; unlink "$d/mail.log" }
-    set_fleet(undef);
+    set_scrape(0);
 }
 
 # ---- db: the exporter's role (pg_monitor, peer authentication: no password), its environment, the drop-in
@@ -264,7 +267,7 @@ SKIP: {
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
     my $db = sub (%f) { my $c = cfg(); Hearth::DB->new(cli => cli($c), name => 'db', config => $c, fcfg => { enabled => 1, %f }, runner => $runner) };
     is_deeply [ $db->()->exporter_setup ], [], 'off: nothing';
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_scrape(1);
     my @c = $db->()->exporter_setup;
     like "@c", qr/created database role prometheus \(pg_monitor, for the postgres exporter\)/, 'the role';
     my ($sql) = map { $_->{stdin} } grep { "@{ $_->{argv} }" =~ /psql .* -f -$/ } @cmds;
@@ -277,7 +280,7 @@ SKIP: {
     is_deeply [ $db->()->exporter_setup ], [], 'again: nothing';
     is_deeply [ grep { /role/ } $db->(manager => 'patroni')->reconcile ], [], 'patroni: no role work';
     like join("\n", @{ $db->(manager => 'patroni')->check->{notes} }), qr/metrics: on a Patroni node create the exporter role by hand/, '... but a note';
-    set_fleet(undef);
+    set_scrape(0);
     @c = $db->()->exporter_setup;
     like "@c", qr/removed .*postgres-exporter\.env/, 'off: env file gone'; like "@c", qr/removed .*prometheus-postgres-exporter\.service\.d/, 'off: drop-in gone';
     unlink "$d/config.d/database.yml";
@@ -289,12 +292,12 @@ SKIP: {
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
     my $dns = sub (%f) { my $c = cfg(); Hearth::DNS->new(cli => cli($c), name => 'dns', config => $c, fcfg => { enabled => 1, listen => [ '10.0.0.5', '10.0.1.5' ], %f }, runner => sub { (0, '', '') }, node_ips => ['10.0.0.5']) };
     unlike $dns->()->pdns_conf_text('pw'), qr/webserver/, 'off: no webserver';
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n  nodes: [10.0.1.5]\n");
+    set_fleet("fleet:\n  metrics: 10.0.0.9\n  nodes: [10.0.1.5]\n"); set_metrics_feature(1);
     my $t = $dns->()->pdns_conf_text('pw');
     like $t, qr/\nsecurity-poll-suffix=\n# metrics: \/metrics on the webserver, for the metrics node\nwebserver=yes\nwebserver-address=10\.0\.1\.5\nwebserver-port=8081\nwebserver-allow-from=127\.0\.0\.1,10\.0\.1\.5,10\.0\.0\.9\nwebserver-loglevel=none\napi=no\n$/, 'bound to the listen address that is in fleet.nodes; the node, the loopback and itself may ask' or diag $t;
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_scrape(1);
     like $dns->()->pdns_conf_text('pw'), qr/webserver-address=10\.0\.0\.5\n/, 'no fleet.nodes match: the first listen address';
-    set_metrics_feature(1); set_fleet(undef);
+    set_scrape(0); set_metrics_feature(1);
     like $dns->()->pdns_conf_text('pw'), qr/webserver=yes\nwebserver-address=10\.0\.0\.5\nwebserver-port=8081\nwebserver-allow-from=127\.0\.0\.1,10\.0\.0\.5\n/, 'metrics enabled, no node yet: the webserver waits for it';
     my $dm = $dns->(); $dm->{exporter_probe} = sub ($addr, $port, $path) { ok "$addr:$port$path" eq '10.0.0.5:8081/metrics', 'the doctor asks the webserver address'; { success => 1, status => 200 } };
     like join("\n", @{ $dm->check->{notes} }), qr/fleet\.metrics is not set: the pdns exporter answers nobody yet/, 'noted';
@@ -306,9 +309,9 @@ SKIP: {
     require Hearth::Antispam;
     my $as = sub { my $c = cfg(); Hearth::Antispam->new(cli => cli($c), name => 'antispam', config => $c, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }) };
     is $as->()->rspamd_files->{'worker-controller.inc'}, "bind_socket = \"127.0.0.1:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n", 'off: the loopback, as before';
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_scrape(1);
     is $as->()->rspamd_files->{'worker-controller.inc'}, "bind_socket = \"*:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\nsecure_ip = \"10.0.0.9\";   # the metrics node reads /metrics\n", 'on: every address, the node trusted (one bind line: loopback + wildcard would collide)';
-    set_fleet(undef); set_metrics_feature(1);
+    set_scrape(0); set_metrics_feature(1);
     is $as->()->rspamd_files->{'worker-controller.inc'}, "bind_socket = \"*:11334\";\nsecure_ip = \"127.0.0.1\";\nsecure_ip = \"::1\";\n", 'enabled without a node: listens, trusts nobody new';
     set_metrics_feature(undef);
 }
@@ -319,12 +322,12 @@ SKIP: {
     $ENV{HEARTH_BADIPS_CONF_DIR} = "$d/badips.d"; $ENV{HEARTH_BADIPS_CONF_MAIN} = "$d/badips.conf"; $ENV{HEARTH_BADIPS_BIN} = "$d/nobin";
     my $bi = sub (%f) { my $c = cfg(); Hearth::BadIPs->new(cli => cli($c), name => 'badips', config => $c, fcfg => { enabled => 1, %f }, runner => sub { (0, '', '') }, is_root => 0) };
     like $bi->()->role_text, qr/\nmetrics_dir =\n$/, 'off: no metrics file';
-    set_fleet("fleet:\n  metrics: 10.0.0.9\n");
+    set_scrape(1);
     like $bi->()->role_text, qr/\nblock_interfaces = \nmetrics_dir = \Q$d\E\/textfile\nmetrics_interval = 30\n$/, 'on: the textfile directory, every 30 s';
     like $bi->(metrics_interval => 60)->role_text, qr/metrics_interval = 60\n/, 'the interval from the config';
     like join("\n", @{ $bi->(metrics_interval => 2)->check->{problems} }), qr/metrics_interval must be 5-3600 seconds \(got '2'\)/, 'bounds (what bad-ips accepts)';
     is_deeply [ $bi->()->ensure_textfile_dir ], [ (getgrnam('badips')) ? ("$d/textfile writable by group badips (bad-ips writes badips.prom there)") : () ], 'the directory is granted only once the badips group exists (the package made it)';
-    set_fleet(undef);
+    set_scrape(0);
 }
 
 # ---- monitor: hearth.prom after every check, whole and renamed into place; absent directory, no file
@@ -417,13 +420,13 @@ SKIP: {
     my $r = $world->()->run;
     is_deeply $r->{errors}, [], 'no errors'; like "@{ $r->{changed} }", qr/installed nginx\b(?! nginx-exporter)/, 'metrics off: nginx alone';
     ok !$pkg{'nginx-exporter'}, 'no exporter package';
-    spew_atomic("$x/config.d/fleet.yml", "fleet:\n  metrics: 10.0.0.9\n");
+    spew_atomic("$x/config.d/fleet.yml", "fleet:\n  metrics: 10.0.0.9\n"); spew_atomic("$x/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n");
     $r = $world->()->run;
     is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
-    like "@{ $r->{changed} }", qr/installed nginx-exporter.*tied nginx-exporter\.service to hearth\.target.*started nginx-exporter\.service/, 'fleet.metrics set: the exporter installed, tied and started with the feature' or diag explain $r;
+    like "@{ $r->{changed} }", qr/installed nginx-exporter.*tied nginx-exporter\.service to hearth\.target.*started nginx-exporter\.service/, 'metrics on: the exporter installed, tied and started with the feature' or diag explain $r;
     is $unit{'nginx-exporter.service'}{ActiveState}, 'active', 'running'; ok -l "$x/etc/hearth.target.wants/nginx-exporter.service", 'hearth\'s';
     is_deeply $world->()->run->{changed}, [], 'again: nothing';
-    unlink "$x/config.d/fleet.yml";
+    unlink "$x/config.d/fleet.yml", "$x/config.d/metrics.yml";
     $r = $world->()->run;
     like "@{ $r->{changed} }", qr/^web: stopped nginx-exporter\.service, masked nginx-exporter\.service, untied nginx-exporter\.service$/m, 'metrics gone: the exporter hearth tied is stopped, masked and untied; nginx stays' or diag explain $r;
     is $unit{'nginx.service'}{ActiveState}, 'active', 'nginx untouched'; is $unit{'nginx-exporter.service'}{LoadState}, 'masked', 'off is asserted';
