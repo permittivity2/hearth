@@ -172,7 +172,7 @@ sub cmd_export ($self, @args) {
     my $dav = $self->dav;
     my $books = Hearth::Contacts::Book::books($dav, lc $email);
     my $entries = Hearth::Contacts::Book::entries($dav, lc $email, $books->{live});
-    my $text = join '', map { $_->{card}->to_string } @$entries;
+    my $text = join '', map { $_->{card}->export_string } @$entries;    # without the not-duplicate memory: it names cards of this book, nothing elsewhere
     utf8::encode($text);
     if (defined $file) { spew_atomic($file, $text, 0600) unless $self->dry_run; $self->say(sprintf('%s %d contact%s of %s to %s', $self->dry_run ? 'would write' : 'wrote', scalar @$entries, @$entries == 1 ? '' : 's', $email, $file)) }
     else { print { $self->{cli}{out} } $text }

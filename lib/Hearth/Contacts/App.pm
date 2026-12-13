@@ -24,17 +24,27 @@ use Hearth::Contacts::DAV;
 #   POST /c/<uid>/star         on=1|0 (the label Starred);  POST /c/<uid>/labels  label=... (several) + new=a, b
 #   POST /c/<uid>/delete       to the trash: the card moves to the address book "Trash" (made on demand), stamped
 #   GET  /trash                what is in the trash;  POST /trash/restore uid=;  /trash/destroy uid=;  /trash/empty
+#   GET  /birthdays            everyone with a BDAY, the next time it comes round first: Today / This week / This month /
+#                              Later (the rest of the year, then past New Year); the age they turn when the card has the year
 #   GET  /labels  POST /labels action=new|rename|delete: a label is the CATEGORIES of the cards that carry it
 #   GET  /merge   POST /merge  Merge & fix: cards sharing an email, a phone or a name; keep=<uid>&drop=<uid> joins
 #                              the second into the first and moves it to the trash
+#   POST /merge/not            a=<uid>&b=<uid>: not duplicates -- each card remembers the other (X-HEARTH-NOT-DUP), the
+#                              pair is not proposed again
 #   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped
 #   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
 # POSTs must come from a page under base_domain (Origin or Referer). The form knows FN, N, NICKNAME, EMAIL, TEL,
-# ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was.
+# ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was. A PHOTO that
+# is a link is shown as the picture only for http(s): the browser fetches it (Hearth never does), sending no referrer.
+
+use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
 has config_ttl => 60;       # a changed listen or trash_days is seen within a minute
+has clock => sub { sub { time } };    # what "today" is read from; the tests pin it
 sub fcfg ($self) { return $self->feature('contacts') }
 sub trash_days ($self) { return $self->fcfg->{trash_days} // 30 }
+# the zone a birthday is "today" in: the calendar feature's timezone, as its own pages read it (else the machine's)
+sub tz ($self) { my $tz = $self->feature('calendar')->{timezone}; return valid_timezone($tz) ? $tz : system_timezone() }
 sub radicale ($self) { return ($self->feature('calendar')->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r }
 sub dav ($self, @set) {
     if (@set) { $self->{dav} = $set[0]; $self->{dav_pinned} = 1; return $self }
@@ -61,6 +71,7 @@ sub startup ($self) {
     $me->get('/')->to('main#index');
     $me->get('/new')->to('main#new_form');
     $me->get('/trash')->to('main#trash_list');
+    $me->get('/birthdays')->to('main#birthdays_page');
     $me->get('/labels')->to('main#labels_page');
     $me->get('/merge')->to('main#merge_page');
     $me->get('/import')->to('main#import_form');
@@ -79,6 +90,7 @@ sub startup ($self) {
     $act->post('/trash/empty')->to('main#empty_trash');
     $act->post('/labels')->to('main#labels_act');
     $act->post('/merge')->to('main#merge');
+    $act->post('/merge/not')->to('main#not_duplicates');
     $act->post("/import")->to("main#do_import");
 }
 
@@ -88,11 +100,13 @@ use Mojo::Util ();
 use Digest::SHA ();
 use Hearth;
 use Hearth::Calendar::DAV ();
+use Hearth::Calendar::ICal qw(days_from_ymd ymd_from_days days_in_month epoch_local);
 use Hearth::Contacts::Book;
 use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone normal_email);
 use Hearth::Util qw(random_token);
 
 my @COLORS = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
+my @MONTHS = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
 my @EMAIL_TYPES = ([ home => 'Home' ], [ work => 'Work' ], [ other => 'Other' ]);
 my @TEL_TYPES = ([ cell => 'Mobile' ], [ home => 'Home' ], [ work => 'Work' ], [ main => 'Main' ], [ fax => 'Fax' ], [ pager => 'Pager' ], [ other => 'Other' ]);
 
@@ -127,9 +141,14 @@ sub _row ($e) {
     my $photo = $card->photo;
     my $sum = 0; $sum += ord for split //, lc $name;
     return { %$e, name => (length $name ? $name : '(no name)'), named => (length $name ? 1 : 0), sort => lc($name), initial => $card->initial, color => $COLORS[ $sum % @COLORS ],
-             photo => ($photo && $photo->{data} ? 1 : 0), emails => \@em, tels => \@tel, email => ($em[0] ? $em[0]{value} : ''), tel => ($tel[0] ? $tel[0]{value} : ''),
-             org => $org, title => $title, job => join(', ', grep { length } $title, $org), starred => $card->starred, labels => [ $card->labels ], nickname => $card->nickname };
+             photo => ($photo && $photo->{data} ? 1 : 0), photo_uri => _photo_link($photo), emails => \@em, tels => \@tel, email => ($em[0] ? $em[0]{value} : ''), tel => ($tel[0] ? $tel[0]{value} : ''),
+             org => $org, title => $title, job => join(', ', grep { length } $title, $org), starred => $card->starred, labels => [ $card->labels ], nickname => $card->nickname,
+             bday => $card->bday, not_dup => { map { $_ => 1 } $card->not_dups } };
 }
+# a PHOTO that is a link goes into an <img src> only as http(s), the one kind of link a browser may be sent to fetch
+# as a picture: a javascript:, data:, file: or other scheme gets the initials instead. Decided here, where the HTML is
+# made, whatever the parser lets through. Hearth never fetches the link itself (no proxying: the browser loads it).
+sub _photo_link ($photo) { return $photo && defined $photo->{uri} && $photo->{uri} =~ m{^https?://}i ? $photo->{uri} : undef }
 sub _find ($c, $uid, $rows = undef) { my ($r) = grep { $_->{uid} eq $uid } @{ $rows // $c->rows }; return $r }
 # the labels in use, with counts, alphabetical; Starred is the Favorites group and not a label
 sub label_counts ($c) {
@@ -150,15 +169,58 @@ sub duplicates ($c) {
         my %seen; @g = grep { !$seen{ $_->{uid} }++ } @g;
         next if @g < 2;
         for my $i (0 .. $#g) { for my $j ($i + 1 .. $#g) {
+            # a pair someone said is not one person: either card naming the other is enough (one write may have failed)
+            next if $g[$i]{not_dup}{ $g[$j]{uid} } || $g[$j]{not_dup}{ $g[$i]{uid} };
             my ($keep, $drop) = sort { ($a->{card}->rev // "") cmp ($b->{card}->rev // "") || $a->{uid} cmp $b->{uid} } $g[$i], $g[$j];
             my $p = $pair{"$keep->{uid}\0$drop->{uid}"} //= { keep => $keep, drop => $drop, why => [] };
             push @{ $p->{why} }, $k =~ /^name / ? 'the same name' : $k =~ /^email (.*)/ ? "the email $1" : 'a phone number';
         } }
     }
-    return [ sort { $a->{keep}{sort} cmp $b->{keep}{sort} } values %pair ];
+    return [ sort { $a->{keep}{sort} cmp $b->{keep}{sort} || $a->{drop}{sort} cmp $b->{drop}{sort} || $a->{drop}{uid} cmp $b->{drop}{uid} } values %pair ];    # the same order on every load
 }
 sub _common ($c) {
-    $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), count => scalar @{ $c->rows }, labels => $c->label_counts, dups => scalar @{ $c->duplicates }, label => undef, q => undef);
+    $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), count => scalar @{ $c->rows }, labels => $c->label_counts, dups => scalar @{ $c->duplicates },
+              bdays => scalar(grep { $_->{in} <= 30 } @{ $c->birthdays }), label => undef, q => undef);
+}
+# ---- birthdays -------------------------------------------------------------------------------------------
+sub today_days ($c) { return days_from_ymd(@{ epoch_local($c->app->tz, $c->app->clock->()) }[0 .. 2]) }
+# the next time a birthday (YYYY-MM-DD or --MM-DD) comes round on or after today (a day number): { days, ymd, age },
+# the age only when the card has the year. 29 February falls on the 28th in a year without one, as calendars do it;
+# a date that is not one (month 13) is left out rather than guessed at
+sub next_birthday ($bday, $today) {
+    my ($y0, $m, $d) = ($bday // '') =~ /^(\d{4}|-)-(\d\d)-(\d\d)$/ or return undef;
+    return undef unless $m >= 1 && $m <= 12 && $d >= 1;
+    my ($ty) = ymd_from_days($today);
+    for my $y ($ty, $ty + 1) {
+        my $last = days_in_month($y, $m);
+        my $dd = $d > $last ? $last : $d;
+        my $n = days_from_ymd($y, $m, $dd);
+        return { days => $n, ymd => [ $y, $m + 0, $dd + 0 ], age => ($y0 ne '-' && $y - $y0 > 0 ? $y - $y0 : undef) } if $n >= $today;
+    }
+    return undef;
+}
+# every contact with a birthday, the next one first: the row plus next (above), in (days from today), when ("12 Dec")
+# and group -- Today, This week (the next seven days), This month (the rest of it), Later (on past New Year)
+sub birthdays ($c) {
+    return $c->stash->{bdays_rows} if $c->stash->{bdays_rows};
+    my $today = $c->today_days;
+    my ($ty, $tm) = ymd_from_days($today);
+    my @out;
+    for my $r (@{ $c->rows }) {
+        my $n = next_birthday($r->{bday}, $today) or next;
+        my $in = $n->{days} - $today;
+        my $group = $in == 0 ? 'Today' : $in <= 7 ? 'This week' : $n->{ymd}[0] == $ty && $n->{ymd}[1] == $tm ? 'This month' : 'Later';
+        push @out, { %$r, next => $n, in => $in, when => sprintf('%d %s', $n->{ymd}[2], $MONTHS[ $n->{ymd}[1] - 1 ]), group => $group };
+    }
+    return $c->stash->{bdays_rows} = [ sort { $a->{in} <=> $b->{in} || $a->{sort} cmp $b->{sort} } @out ];
+}
+sub birthdays_page ($c) {
+    return $c->_page(sub {
+        my (@groups, %at);
+        for my $r (@{ $c->birthdays }) { push @{ ($at{ $r->{group} } //= do { push @groups, { name => $r->{group}, rows => [] }; $groups[-1] })->{rows} }, $r }
+        $c->stash(groups => \@groups, total => scalar @{ $c->birthdays });
+        return $c->render('birthdays');
+    });
 }
 # every page starts with the address books: a Radicale that will not answer is an error page
 sub _page ($c, $code) {
@@ -168,7 +230,7 @@ sub _page ($c, $code) {
     return $code->();
 }
 sub _fail ($c, $e) {
-    $c->stash(notice => undef, error => 'The contacts server did not answer: ' . _clean($e), count => 0, labels => [], dups => 0, label => undef, q => undef);
+    $c->stash(notice => undef, error => 'The contacts server did not answer: ' . _clean($e), count => 0, labels => [], dups => 0, bdays => 0, label => undef, q => undef);
     return $c->render('fail', status => 503);
 }
 # the address book new cards go into: the first one, made as "Contacts" when the account has none yet
@@ -218,7 +280,7 @@ sub card ($c) {
         if ($vcf) {
             my $name = lc($r->{name}) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
             $c->res->headers->content_disposition('attachment; filename="' . (substr($name, 0, 60) || 'contact') . '.vcf"');
-            return $c->render(data => do { my $t = $r->{card}->to_string; utf8::encode($t); $t }, format => 'vcf');
+            return $c->render(data => do { my $t = $r->{card}->export_string; utf8::encode($t); $t }, format => 'vcf');
         }
         my $photo = $r->{card}->photo;
         $c->stash(r => $r, trashed => $trashed, photo_src => ($photo && $photo->{data} ? 'data:' . $photo->{mime} . ';base64,' . Mojo::Util::b64_encode($photo->{data}, '') : undef), back => $c->_back('/'));
@@ -334,7 +396,7 @@ sub _fill ($c, $r) {
     my $photo = $card->photo;
     return (is_new => 0, r => $r, etag => $r->{etag}, (map { $_ => $n->{$_} } qw(prefix given additional family suffix)), nickname => $card->nickname, org => $card->org, title => $card->title, bday => $card->bday, note => $card->note,
             emails => [ $card->emails ], tels => [ $card->tels ], urls => [ $card->urls ], adrs => [ $card->adrs ], card_labels => [ $card->labels ],
-            photo_src => ($photo && $photo->{data} ? 'data:' . $photo->{mime} . ';base64,' . Mojo::Util::b64_encode($photo->{data}, '') : undef));
+            photo_src => ($photo && $photo->{data} ? 'data:' . $photo->{mime} . ';base64,' . Mojo::Util::b64_encode($photo->{data}, '') : _photo_link($photo)));
 }
 sub edit ($c) {
     return $c->_page(sub {
@@ -482,7 +544,7 @@ sub labels_act ($c) {
     });
 }
 # ---- merge & fix --------------------------------------------------------------------------------------------
-sub merge_page ($c) { return $c->_page(sub { $c->stash(pairs => $c->duplicates); return $c->render('merge') }) }
+sub merge_page ($c) { return $c->_page(sub { $c->stash(pairs => $c->duplicates, marked => scalar(grep { %{ $_->{not_dup} } } @{ $c->rows })); return $c->render('merge') }) }
 sub merge ($c) {
     return $c->_page(sub {
         my ($keep, $drop) = map { $c->_find($c->param($_) // '') } qw(keep drop);
@@ -491,6 +553,19 @@ sub merge ($c) {
         return $c->redirect_to('/merge') unless $ok;
         my $t = eval { $c->_to_trash($drop) };
         $c->flash($t ? (notice => "Merged $drop->{name} into $keep->{name}; $drop->{name} is in the trash.") : (error => "Merged, but $drop->{name} could not be moved to the trash: " . _clean($@)));
+        return $c->redirect_to('/merge');
+    });
+}
+# not one person: each card remembers the other's UID (X-HEARTH-NOT-DUP), so the pair stays apart whichever of the
+# two is edited, exported or synced later -- the page keeps nothing of its own. Both writes carry If-Match; one
+# card naming the other is already enough for the page, so a second write refused leaves the pair skipped anyway
+sub not_duplicates ($c) {
+    return $c->_page(sub {
+        my ($one, $two) = map { $c->_find($c->param($_) // '') } qw(a b);
+        return $c->render(text => "a and b must name two contacts.\n", status => 400) unless $one && $two && $one->{uid} ne $two->{uid};
+        my $ok = $c->_rewrite($one, $one->{etag}, sub ($card) { $card->add_not_dup($two->{uid}) }, undef)
+              && $c->_rewrite($two, $two->{etag}, sub ($card) { $card->add_not_dup($one->{uid}) }, undef);
+        $c->flash(notice => "$one->{name} and $two->{name} are not the same person; they will not be proposed again.") if $ok;
         return $c->redirect_to('/merge');
     });
 }
@@ -523,7 +598,7 @@ sub do_import ($c) {
 }
 sub export ($c) {
     return $c->_page(sub {
-        my $text = join '', map { $_->{card}->to_string } @{ $c->rows };
+        my $text = join '', map { $_->{card}->export_string } @{ $c->rows };
         utf8::encode($text);
         my @d = (localtime)[5, 4, 3];
         $c->res->headers->content_disposition(sprintf('attachment; filename="contacts-%04d-%02d-%02d.vcf"', $d[0] + 1900, $d[1] + 1, $d[2]));
@@ -573,6 +648,8 @@ form.ct .photo{display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap
 .conflict{border-left:3px solid var(--error);max-width:44rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
 .pairs{list-style:none;max-width:60rem}.pairs>li{border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-3) var(--space-4);margin-bottom:var(--space-3)}
 .pairs .two{display:flex;gap:var(--space-4);flex-wrap:wrap}.pairs .two>div{flex:1 1 16rem;display:flex;gap:var(--space-3);align-items:flex-start;min-width:0}.pairs .two .d{color:var(--text-secondary);font-size:var(--app-sm);overflow-wrap:anywhere}.pairs .why{color:var(--text-muted);font-size:var(--app-sm);margin:var(--space-2) 0}
+.pairs .bar{margin:var(--space-2) 0 0}
+table.bdays td.dt{white-space:nowrap}table.bdays td.age,table.bdays td.in{color:var(--text-secondary);white-space:nowrap}table.bdays td.age{font-variant-numeric:tabular-nums}
 p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 .empty a{color:var(--silver-medium);text-decoration:underline}
 @media (max-width:860px){.sidenav-btn{display:inline-flex}.card__head .av--big{width:72px;height:72px;font-size:1.8rem}}
@@ -594,6 +671,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <nav class="sidenav sidenav--tree" aria-label="Contacts">
   <a class="btn btn-primary create" href="/new">+ Create contact</a>
   <a class="sidenav__item<%= $where eq 'all' ? ' is-active' : '' %>" href="/">Contacts <span class="badge"><%= $count %></span></a>
+  <a class="sidenav__item<%= $where eq 'birthdays' ? ' is-active' : '' %>" href="/birthdays">Birthdays<% if ($bdays) { %> <span class="badge" title="<%= $bdays == 1 ? '1 birthday' : "$bdays birthdays" %> in the next 30 days"><%= $bdays %></span><% } %></a>
   <div class="sidenav__group">Fix &amp; manage</div>
   <a class="sidenav__item<%= $where eq 'merge' ? ' is-active' : '' %>" href="/merge">Merge &amp; fix<% if ($dups) { %> <span class="badge badge--hot" title="<%= $dups == 1 ? '1 pair' : "$dups pairs" %> that may be one person"><%= $dups %></span><% } %></a>
   <a class="sidenav__item<%= $where eq 'import' ? ' is-active' : '' %>" href="/import">Import</a>
@@ -609,6 +687,9 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 @@ _avatar.html.ep
 % if ($r->{photo}) {
 <img class="av<%= stash('big') ? ' av--big' : '' %>" src="<%= stash('src') // photo_url($r) %>" alt=""<%== stash('big') ? '' : ' loading="lazy"' %>>
+% } elsif ($r->{photo_uri}) {
+%# a photo that is a link (http(s) only, decided in _row): the browser fetches it, as a mail client would, telling the other side nothing about this page
+<img class="av<%= stash('big') ? ' av--big' : '' %>" src="<%= $r->{photo_uri} %>" referrerpolicy="no-referrer" loading="lazy" alt="">
 % } else {
 <span class="av<%= stash('big') ? ' av--big' : '' %>" style="--c:<%= $r->{color} %>" aria-hidden="true"><%= $r->{initial} %></span>
 % }
@@ -740,7 +821,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <h2 class="hd"><%= $is_new ? 'New contact' : 'Edit ' . $r->{name} %></h2>
 <div class="form-row photo">
 % if ($photo_src) {
-<img class="av av--big" src="<%= $photo_src %>" alt="">
+<img class="av av--big" src="<%= $photo_src %>" referrerpolicy="no-referrer" alt="">
 % } else {
 <span class="av av--big" style="--c:<%= $r ? $r->{color} : '#7F8C8D' %>"><%= $r ? $r->{initial} : '+' %></span>
 % }
@@ -871,7 +952,7 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 <main class="app__main">
 %= include '_toolbar'
 <h2 class="hd">Merge &amp; fix <small>(<%= scalar @$pairs %>)</small></h2>
-<p class="meta">Contacts that share an email address, a phone number or a name may be one person. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash.</p>
+<p class="meta">Contacts that share an email address, a phone number or a name may be one person. Merge keeps the older card and adds the other's emails, phones, addresses, labels and notes to it; the other goes to the trash. Not duplicates remembers that on both cards, and the pair is not proposed again.</p>
 % if (@$pairs) {
 <ul class="pairs">
 % for my $p (@$pairs) {
@@ -881,11 +962,33 @@ p.hint{color:var(--text-secondary);max-width:44rem}code{font-size:var(--app-sm);
 % }
 </div>
 <p class="why">Shares: <%= join ', ', @{ $p->{why} } %>.</p>
-<form method="post" action="/merge"><input type="hidden" name="keep" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="drop" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-primary btn-sm">Merge into <%= $p->{keep}{name} %></button></form></li>
+<div class="bar"><form method="post" action="/merge"><input type="hidden" name="keep" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="drop" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-primary btn-sm">Merge into <%= $p->{keep}{name} %></button></form>
+<form method="post" action="/merge/not"><input type="hidden" name="a" value="<%= $p->{keep}{uid} %>"><input type="hidden" name="b" value="<%= $p->{drop}{uid} %>"><button type="submit" class="btn btn-ghost btn-sm">Not duplicates</button></form></div></li>
 % }
 </ul>
 % } else {
-<div class="empty"><p class="empty__title">Nothing to fix.</p><p>No two contacts share an email address, a phone number or a name.</p></div>
+<div class="empty"><p class="empty__title">Nothing to fix.</p><p>No two contacts share an email address, a phone number or a name<%= $marked ? ' (pairs marked Not duplicates are left alone)' : '' %>.</p></div>
+% }
+</main>
+
+@@ birthdays.html.ep
+% layout 'contacts', title => 'Birthdays', where => 'birthdays';
+<main class="app__main">
+%= include '_toolbar'
+<h2 class="hd">Birthdays <small>(<%= $total %>)</small></h2>
+<p class="meta">Everyone whose card has a birthday, the next one first, on past New Year. The age is the one they turn, shown when the card has the year.</p>
+% if (@$groups) {
+<table class="table table--sticky contacts bdays"><thead><tr><th>Name</th><th>Birthday</th><th>Turns</th><th class="hide-sm">When</th></tr></thead><tbody>
+% for my $g (@$groups) {
+<tr class="grp"><td colspan="4"><%= $g->{name} %> (<%= scalar @{ $g->{rows} } %>)</td></tr>
+% for my $r (@{ $g->{rows} }) {
+<tr><td class="nm"><a href="<%= card_url($r) %>?back=%2Fbirthdays"><%= include '_avatar', r => $r %><span class="n"><%= $r->{name} %></span></a></td>
+<td class="dt"><%= $r->{when} %></td><td class="age"><%= $r->{next}{age} // '' %></td><td class="in hide-sm"><%= $r->{in} == 0 ? 'today' : $r->{in} == 1 ? 'tomorrow' : "in $r->{in} days" %></td></tr>
+% }
+% }
+</tbody></table>
+% } else {
+<div class="empty"><p class="empty__title">No birthdays yet.</p><p>Open a contact, <strong>Edit</strong>, and fill in the birthday (<code>YYYY-MM-DD</code>, or <code>--MM-DD</code> without the year); the ones a phone keeps come along on their own.</p></div>
 % }
 </main>
 
