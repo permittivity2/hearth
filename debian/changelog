@@ -1,3 +1,38 @@
+hearthd (0.50.0) unstable; urgency=medium
+
+  Contacts: birthdays, photo links, a memory for Merge & fix. Drive on
+  the theme's components.
+
+  [contacts]
+  * A Birthdays page (in the side navigation, with a count of the next
+    30 days): everyone whose card has a birthday, the next one first,
+    grouped Today / This week / This month / Later, with the age they
+    turn when the card has the year. 29 February falls on the 28th in a
+    year without one.
+  * A photo that is a link (http or https) shows in the list, the card,
+    the edit form and Merge & fix; the browser loads it, Hearth never
+    fetches it. Any other scheme shows the initials.
+  * Merge & fix: "Not duplicates" on a proposal remembers the decision
+    on both cards (X-HEARTH-NOT-DUP), so the pair is not proposed again;
+    a third card is still. Exports leave those lines out.
+  * The side-nav button no longer needs the app's own hiding rule.
+
+  [drive]
+  * The tree, side navigation, badges, file icons, sticky table head,
+    narrow-screen column helpers and popovers come from the theme now
+    instead of drive's own copies (66 lines of CSS and a private icon
+    table gone; the pages look the same).
+
+  [theme]
+  * .sidenav-btn is hidden on wide screens as intended (the .btn rule
+    came later and won; contacts had hidden it by hand).
+  * The side nav as a row on narrow screens fades at its right edge, so
+    it reads as something that scrolls.
+  * .tree--lazy / .tree--full with the no-script fallback are theme
+    classes (documented in docs/theme.md).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 18:48:31 -0600
+
 hearthd (0.49.0) unstable; urgency=medium
 
   Webmail sees the suite's address book.
