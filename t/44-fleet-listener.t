@@ -267,7 +267,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
 SKIP: {
     my ($orc) = run_cmd('openssl', 'version');
-    skip 'openssl is not installed', 40 if $orc != 0;
+    skip 'openssl is not installed', 70 if $orc != 0;
     # a CA and two node certificates: node1.home.test and node2.home.test (a rebuilt node)
     my $ssl = "$d/ssl"; mkdir $ssl;
     sub ossl (@a) { my ($rc, $out, $err) = run_cmd('openssl', @a); die "openssl @a: $err" if $rc != 0; return $out }
@@ -386,13 +386,58 @@ SKIP: {
     # no listener; the wrong CA; a certificate without a name under base_domain
     my $c5 = Hearth::Fleet::Client->new(%copts, port => $ports[2]);
     $a = $c5->ask('127.0.0.1', 'status');
-    is $a->{error}, "no listener on 127.0.0.1:$ports[2] (sudo hearth enable fleet there)", 'no listener: says to enable fleet there';
+    is $a->{error}, "no listener on 127.0.0.1:$ports[2] (sudo hearth enable fleet there, then hearth fleet allow \"<this line>\" --from <this address>)", 'no listener: says to enable fleet there, then allow this node';
     my $c6 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => "$ssl/other-ca.crt");
     $a = $c6->ask('127.0.0.1', 'status');
     like $a->{error}, qr/^127\.0\.0\.1: certificate not trusted here \(.*certificate verify failed.*\) -- the fleet's CA: sudo hearth cert ca export/, 'another CA: not trusted, and what to do' or diag $a->{error};
     my $c7 = Hearth::Fleet::Client->new(%copts, port => $ports[1], base_domain => 'elsewhere.test', pins_file => "$d/state/nodes2.yml");
     $a = $c7->ask('127.0.0.1', 'status');
-    like $a->{error}, qr/^127\.0\.0\.1: the certificate carries no name of this node under \.elsewhere\.test \(home\.test, node2\.home\.test; it calls itself node2\.home\.test\)/, 'a certificate of another suite' or diag $a->{error};
+    like $a->{error}, qr/^127\.0\.0\.1: the certificate carries no name of this node under \.elsewhere\.test \(home\.test, node2\.home\.test; it calls itself node2\.home\.test\) -- is that a Hearth node of this suite\? \(a node of another suite: sudo hearth fleet trust 127\.0\.0\.1 <its name>\)$/, 'a certificate of another suite: refused, and how to trust it by hand' or diag $a->{error};
+    # ... trusted by hand: the pinned name wins over the base_domain rule
+    my $tp = $c7->trust('127.0.0.1', 'Node2.Home.Test');
+    is_deeply [ @$tp{qw(name by_hand)} ], [ 'node2.home.test', 1 ], 'trust: the pin, lower-cased, marked by hand';
+    $a = $c7->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'a node of another suite answers once its name is trusted by hand' or diag $a->{error}; is $a->{hostname}, 'node2', '... with its answer';
+    ok $c7->pin('127.0.0.1')->{by_hand}, 'the contact keeps the hand mark'; is $c7->pin('127.0.0.1')->{hearthd}, $Hearth::VERSION, '... and records the version';
+    $c7->trust('127.0.0.1', 'node3.home.test');
+    $a = $c7->ask('127.0.0.1', 'status');
+    is $a->{error}, '127.0.0.1: the certificate does not carry node3.home.test, the name trusted by hand; it carries home.test, node2.home.test (sudo hearth fleet trust 127.0.0.1 <the right name>, or hearth fleet forget 127.0.0.1)', 'a hand pin the certificate does not carry: refused before anything is sent';
+    ok !$c7->pin('127.0.0.1')->{hearthd}, 'a new name by hand starts a fresh record';
+    ok $c7->forget('127.0.0.1'), 'forget clears the hand pin';
+    like $c7->ask('127.0.0.1', 'status')->{error}, qr/carries no name of this node under \.elsewhere\.test/, 'without the pin the base_domain rule refuses it again';
+    # the trust roots: the Hearth CA file AND the system directory, both loaded; the name decides identity
+    my $hashed = "$ssl/hashed"; mkdir $hashed;
+    spew_atomic("$hashed/fleet-ca.pem", slurp("$ssl/ca.crt"));
+    my ($hrc, $hout, $herr) = run_cmd('openssl', 'rehash', $hashed);
+    SKIP: {
+        skip "openssl rehash: $herr", 2 if $hrc != 0;
+        my $c9 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => "$ssl/other-ca.crt", ca_path => $hashed, pins_file => "$d/state/nodes3.yml");
+        $a = $c9->ask('127.0.0.1', 'status');
+        ok !$a->{error}, 'the CA in the directory is trusted while the file names another CA: both roots are loaded' or diag $a->{error};
+        my $c10 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => undef, ca_path => $hashed, pins_file => "$d/state/nodes3.yml");
+        ok !$c10->ask('127.0.0.1', 'status')->{error}, 'no CA file, the directory alone';
+    }
+    my $c11 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => "$ssl/ca.crt", ca_path => '/etc/ssl/certs', pins_file => "$d/state/nodes3.yml");
+    ok !$c11->ask('127.0.0.1', 'status')->{error}, 'the Hearth CA file with the system store beside it (an estate with Let\'s Encrypt on other nodes)';
+    my $c12 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => undef, ca_path => '/etc/ssl/certs', pins_file => "$d/state/nodes3.yml");
+    like $c12->ask('127.0.0.1', 'status')->{error}, qr/^127\.0\.0\.1: certificate not trusted here/, 'the system store alone does not know the test CA';
+    my $c13 = Hearth::Fleet::Client->new(%copts, port => $ports[1], ca_file => "$d/no-such-ca.crt", ca_path => "$d/no-such-dir", pins_file => "$d/state/nodes3.yml");
+    like $c13->ask('127.0.0.1', 'status')->{error}, qr/certificate not trusted here/, 'roots that do not exist are left out, not an error of their own';
+    # the pins file is not a heartbeat: written when a field changed or the last write is over a minute old
+    {
+        package CountingClient; our @ISA = ('Hearth::Fleet::Client'); our $saves = 0;
+        sub _save_pins ($self, $d) { $saves++; return $self->SUPER::_save_pins($d) }
+        package main;
+        my $clock = time;
+        my $cc = CountingClient->new(%copts, port => $ports[0], pins_file => "$d/state/nodes4.yml", now => sub { $clock });
+        ok !$cc->ask('127.0.0.1', 'status')->{error}, 'first contact'; is $CountingClient::saves, 1, '... written once';
+        $clock += 2; $cc->ask('127.0.0.1', 'status'); $clock += 2; $cc->healthz('127.0.0.1');
+        is $CountingClient::saves, 1, 'two more contacts within the minute: not written again';
+        $clock += 61; $cc->ask('127.0.0.1', 'status');
+        is $CountingClient::saves, 2, 'over a minute later: written'; is $cc->pin('127.0.0.1')->{last_contact}, $clock, '... with the contact time';
+        $clock += 2; $cc->trust('127.0.0.1', 'node1.home.test');
+        is $CountingClient::saves, 3, 'trust always writes';
+    }
     # no master key here
     my $c8 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/none.key", port => $ports[1]);
     is $c8->ask('127.0.0.1', 'status')->{error}, 'no master key on this node (sudo hearth fleet key makes one)', 'no key: says to make one';

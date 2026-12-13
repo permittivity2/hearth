@@ -1,77 +1,102 @@
-# hearth fleet status|doctor: every node over ssh (a fake one here), one table.
+# hearth fleet status|doctor|upgrade|apply: every node through its fleet listener (a fake client here),
+# one table; the master key and the trust (key|allow|deny); trust|forget|nodes; the ssh leftovers.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
 use FindBin ();
+use JSON::PP ();
 use lib "$FindBin::Bin/../lib";
-use Hearth::Util qw(spew_atomic);
+use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Fleet;
 
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/$_" for qw(config.d features etc state);
-spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, ops\@10.0.0.6, root\@10.0.0.7]\n");
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, ops\@10.0.0.6, 10.0.0.7]\n");
 spew_atomic("$d/features/web.yml", "name: web\nsummary: w\nunits: [nginx.service]\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_FLEET_DIR} = "$d/fleet";
 
-{ package FakeNode; sub hostname { 'ct' } }
-my @cmds;
-my %answer = (
-    '10.0.0.5'     => [ 0, '{"hearth":"0.14.0","hostname":"node5","ok":true,"features":[{"name":"web","enabled":true,"problem":false},{"name":"db","enabled":true,"problem":false}],"warnings":[]}' ],
-    'ops@10.0.0.6' => [ 1, '{"hearth":"0.13.0","hostname":"node6","ok":false,"features":[{"name":"mail","enabled":true,"problem":true}],"warnings":["mail: postfix.service inactive"]}' ],
-    'root@10.0.0.7' => [ 255, '', 'ssh: connect to host 10.0.0.7 port 22: Connection refused' ],
-);
-my $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; push @cmds, [@cmd]; my ($node) = grep { exists $answer{$_} } @cmd; my $a = $answer{$node} // [ 255, '', 'unknown node' ]; return ($a->[0], $a->[1], $a->[2] // '') };
+{ package FakeNode; sub hostname { 'ct' } sub ipv4_addresses { ('10.0.0.5') } }
+my $NO_LISTENER = 'no listener on 10.0.0.7:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)';
+
+# ---- the fake client: what Hearth::Fleet::Client answers, without a network -------------------------
+{
+    package FakeClient;
+    sub new ($class, %o) { return bless { %o, calls => [], pins => {} }, $class }
+    sub host ($n) { return $n =~ s/^[^@]+@//r }
+    # answers: host -> { error => ..., status => { exit, json }, doctor => {...} }
+    sub ask ($self, $node, $what) {
+        push @{ $self->{calls} }, [ 'ask', $node, $what ];
+        my $h = $self->{answers}{ host($node) } // { error => 'unknown node' };
+        return { node => $node, error => $h->{error} } if $h->{error};
+        my $a = $h->{$what} or return { node => $node, error => "no $what answer" };
+        my $j = ref $a->{json} eq 'CODE' ? $a->{json}->() : $a->{json};
+        return { node => $node, exit => $a->{exit} // 0, text => JSON::PP->new->canonical->encode($j), %$j };
+    }
+    # jobs: host -> { apply => { state, rc, log } | CODE, upgrade => ... }
+    sub run ($self, $node, $what, %o) {
+        push @{ $self->{calls} }, [ 'run', $node, $what ];
+        my $j = $self->{jobs}{ host($node) }{$what} // { error => host($node) . ": no job for $what" };
+        $j = $j->() if ref $j eq 'CODE';
+        return { node => $node, job => '20260101-120000-abcdef', what => $what, %$j };
+    }
+    sub healthz ($self, $node) { push @{ $self->{calls} }, [ 'healthz', $node ]; my $h = $self->{health}{ host($node) } // { error => 'no listener on ' . host($node) . ':8470 (x)' }; return { node => $node, %$h } }
+    sub pin ($self, $host) { return $self->{pins}{$host} }
+    sub trust ($self, $host, $name) { push @{ $self->{calls} }, [ 'trust', $host, $name ]; return $self->{pins}{$host} = { name => $name, by_hand => 1, first_seen => 1 } }
+    sub forget ($self, $host) { push @{ $self->{calls} }, [ 'forget', $host ]; return delete $self->{pins}{$host} ? 1 : 0 }
+}
+my $fake = FakeClient->new(answers => {
+    '10.0.0.5' => { status => { json => { hearth => '0.14.0', hostname => 'node5', ok => JSON::PP::true, features => [ { name => 'web', enabled => 1, problem => 0 }, { name => 'db', enabled => 1, problem => 0 } ], warnings => [] } } },
+    '10.0.0.6' => { status => { exit => 1, json => { hearth => '0.13.0', hostname => 'node6', ok => JSON::PP::false, features => [ { name => 'mail', enabled => 1, problem => 1 } ], warnings => ['mail: postfix.service inactive'] } } },
+    '10.0.0.7' => { error => $NO_LISTENER },
+});
 require Hearth::CLI;
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, 'Hearth::CLI';
-my $fleet = Hearth::Fleet->new(cli => $cli, runner => $runner);
-is_deeply [ $fleet->nodes ], [ '10.0.0.5', 'ops@10.0.0.6', 'root@10.0.0.7' ], 'nodes from the config';
+my $fleet = Hearth::Fleet->new(cli => $cli, client => $fake, runner => sub { die 'the runner is the ssh days' });
+is_deeply [ $fleet->nodes ], [ '10.0.0.5', 'ops@10.0.0.6', '10.0.0.7' ], 'nodes from the config';
 my @a = $fleet->status;
 is scalar @a, 3, 'one answer per node';
 is $a[0]{hostname}, 'node5', 'json parsed'; ok $a[0]{ok}, 'node5 ok';
-ok !$a[1]{ok}, 'node6 not ok (hearth exit 1 still carries json)';
-like $a[2]{error}, qr/Connection refused/, 'unreachable node reported';
-like "@{ $cmds[0] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 10\.0\.0\.5 sudo -n hearth --json status$/, 'ssh as the operator, sudo -n on the node';
-like "@{ $cmds[2] }", qr/root\@10\.0\.0\.7 hearth --json status$/, 'no sudo when the ssh user is root';
+ok !$a[1]{ok}, 'node6 not ok (hearth exit 1 still carries json)'; is $a[1]{exit}, 1, 'the node\'s exit code rides along';
+is $a[2]{error}, $NO_LISTENER, 'a node without a listener: what to do there, then here';
+is_deeply [ map { "@$_" } @{ $fake->{calls} } ], [ 'ask 10.0.0.5 status', 'ask ops@10.0.0.6 status', 'ask 10.0.0.7 status' ], 'every node asked through the client (a user@ from the ssh days is passed on; the client drops it)';
 my @rows = $fleet->status_rows(@a);
 is_deeply $rows[0], [ 'node5 (10.0.0.5)', '0.14.0', 'db web', 'ok' ], 'status row' or diag explain \@rows;
-like $rows[1][3], qr/^PROBLEM: mail \(1 warning\)$/, 'problem row'; like $rows[2][3], qr/^UNREACHABLE: /, 'unreachable row';
+like $rows[1][3], qr/^PROBLEM: mail \(1 warning\)$/, 'problem row';
+is $rows[2][3], "UNREACHABLE: $NO_LISTENER", 'the UNREACHABLE row says exactly what to do';
 
 sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
 {
     no warnings 'redefine';
     my $orig = \&Hearth::Fleet::new;
-    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, runner => $runner) };
+    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, client => $fake, sleep => sub { }) };
 }
 my ($rc, $out, $err) = run('fleet');
 is $rc, 1, 'fleet status exits 1 when a node is not ok' or diag $err;
 like $out, qr/^NODE\s+HEARTH\s+ENABLED\s+STATE$/m, 'table header'; like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.14\.0\s+db web\s+ok$/m, 'node5 row'; like $out, qr/node6: mail: postfix\.service inactive/, 'warnings listed under the node';
+like $out, qr/^10\.0\.0\.7\s+-\s+-\s+UNREACHABLE: \Q$NO_LISTENER\E$/m, 'the unreachable row in the table' or diag $out;
 like $out, qr/^2 of 3 nodes not ok$/m, 'summary';
 ($rc, $out, $err) = run('fleet', 'status', '10.0.0.5');
 is $rc, 0, 'a chosen node only'; like $out, qr/^1 node, all ok$/m, 'summary for one node';
-%answer = ('10.0.0.5' => [ 0, '{"hostname":"node5","healthy":true,"problems":[],"ok":[]}' ], 'ops@10.0.0.6' => [ 1, '{"hostname":"node6","healthy":false,"problems":["mail: postfix.service inactive"],"ok":[]}' ], 'root@10.0.0.7' => [ 255, '', 'down' ]);
+$fake->{answers} = { '10.0.0.5' => { doctor => { json => { hostname => 'node5', healthy => JSON::PP::true, problems => [], ok => [] } } },
+                     '10.0.0.6' => { doctor => { exit => 1, json => { hostname => 'node6', healthy => JSON::PP::false, problems => ['mail: postfix.service inactive'], ok => [] } } },
+                     '10.0.0.7' => { error => '10.0.0.7 refused: unknown key -- on 10.0.0.7: hearth fleet allow "<this node\'s line>" --from <this node\'s address>' } };
 ($rc, $out, $err) = run('fleet', 'doctor');
-is $rc, 1, 'fleet doctor exits 1'; like $out, qr/^node5: healthy$/m, 'healthy node'; like $out, qr/^node6: 1 problem\n  BAD  mail: postfix\.service inactive$/m, 'problem listed'; like $out, qr/^root\@10\.0\.0\.7: UNREACHABLE: down$/m, 'unreachable';
+is $rc, 1, 'fleet doctor exits 1'; like $out, qr/^node5: healthy$/m, 'healthy node'; like $out, qr/^node6: 1 problem\n  BAD  mail: postfix\.service inactive$/m, 'problem listed';
+like $out, qr/^10\.0\.0\.7: UNREACHABLE: 10\.0\.0\.7 refused: unknown key -- on 10\.0\.0\.7: hearth fleet allow/m, 'a refusal: the listener\'s reason and what to do';
 ($rc, $out, $err) = run('--json', 'fleet', 'doctor', '10.0.0.5');
 like $out, qr/"healthy" : true/, 'json passthrough';
 ($rc, $out, $err) = run('fleet', 'nonsense');
 is $rc, 2, 'usage error';
+($rc, $out, $err) = run('fleet', 'help');
+is $rc, 0, 'fleet help'; like $out, qr/^  ask <node> status\|doctor\|features/m, 'lists the verbs'; like $out, qr/^  trust <node> <certificate name>/m, 'trust among them'; unlike $out, qr/ssh/, 'nothing about ssh';
 spew_atomic("$d/hearth.conf", "base_domain: home.test\n");
 ($rc, $out, $err) = run('fleet');
 is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
 
-# ---- fleet.user and the fleet key: root-only, hearth's own known_hosts, used by whoever can read it
+# ---- the master key, allow and deny: config.d/fleet-masters.yml
 {
-    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, root\@10.0.0.7]\n  user: ops\n");
-    my $cfgu = Hearth::Config->new(conf_path => "$d/hearth.conf");
-    my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfgu, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), runner => $runner);
-    is $fu->target('10.0.0.5'), 'ops@10.0.0.5', 'fleet.user prefixes a bare node'; is $fu->target('root@10.0.0.7'), 'root@10.0.0.7', 'an explicit user wins';
-    ok !-e $fu->key_file, 'no key yet'; like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8$/, 'without a key: plain ssh options';
-    @cmds = (); %answer = ('ops@10.0.0.5' => [ 0, '{"hostname":"node5","ok":true,"features":[]}' ], 'root@10.0.0.7' => [ 0, '{"hostname":"node7","ok":true,"features":[]}' ]);
-    my @a = $fu->status;
-    like "@{ $cmds[0] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 ops\@10\.0\.0\.5 sudo -n hearth --json status$/, 'ssh as fleet.user with sudo -n';
-    like "@{ $cmds[1] }", qr/root\@10\.0\.0\.7 hearth --json status$/, 'root: no sudo';
-    # `hearth fleet key`: the master key (Hearth::Fleet::Sign), not an ssh key any more; the ssh verbs go on without one
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.7]\n");
     SKIP: {
         skip 'CryptX is not installed', 9 unless eval { require Crypt::PK::Ed25519; 1 };
         my ($rc, $out, $err) = run('fleet', 'key');
@@ -83,14 +108,15 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         like $out, qr/^the master key is .*; its public line:\n\n  \Q$line\E\n/, 'second call: the same key' or diag $out;
         ($rc, $out, $err) = run('fleet', 'key', 'extra');
         is $rc, 2, 'fleet key takes no arguments';
-        like "@{[ $fu->ssh_opts ]}", qr/^-o BatchMode=yes -o ConnectTimeout=8$/, 'the ssh verbs: still no ssh key, plain options';
         # allow / deny: fleet.masters in config.d/fleet-masters.yml
         ($rc, $out, $err) = run('fleet', 'allow', $line, '--from', '10.0.0.5,10.0.1.0/24');
         is $rc, 0, 'fleet allow ok' or diag $err;
         like $out, qr/^  allowed localhost from 10\.0\.0\.5 10\.0\.1\.0\/24 \(\Q$d\E\/config\.d\/fleet-masters\.yml\)$/m, 'says what it allowed, and where' or diag $out;
         my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
         is_deeply $cfg->{fleet}{masters}, [ { key => $line, from => ['10.0.0.5', '10.0.1.0/24'] } ], 'fleet.masters in the config' or diag explain $cfg->{fleet};
-        is_deeply [ @{ $cfg->{fleet}{nodes} } ], [ '10.0.0.5', 'root@10.0.0.7' ], 'fleet.nodes from hearth.conf untouched (the drop-in merges)';
+        is_deeply [ @{ $cfg->{fleet}{nodes} } ], [ '10.0.0.5', '10.0.0.7' ], 'fleet.nodes from hearth.conf untouched (the drop-in merges)';
+        my $fl = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI'));
+        ok $fl->allows($line, ['10.0.1.0/24', '10.0.0.5']), 'allows: the same addresses in any order'; ok !$fl->allows($line, ['10.0.0.5']), '... not a subset';
         ($rc, $out, $err) = run('fleet', 'allow', $line, '--from', '10.0.0.6');
         $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
         is_deeply $cfg->{fleet}{masters}, [ { key => $line, from => ['10.0.0.6'] } ], 'the same key again replaces its entry';
@@ -112,66 +138,125 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         is_deeply $cfg->{fleet}{masters}, [], 'gone from the config';
         ($rc, $out, $err) = run('fleet', 'allow');
         like $out, qr/^no master may ask this node yet/, 'the empty list says what to do';
-        ($rc, $out, $err) = run('fleet', 'help');
-        is $rc, 0, 'fleet help'; like $out, qr/^  ask <node> status\|doctor\|features/m, 'lists the verbs';
     }
 }
 
-# ---- fleet upgrade: apt on each node, version before and after; stops at a failing node. fleet apply.
+# ---- fleet upgrade: the job on each node, version before and after, the postinst's lines from the job log;
+# stops at a failing node. fleet apply.
 {
-    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n  user: ops\n");
-    my $cfgu = Hearth::Config->new(conf_path => "$d/hearth.conf");
-    my (%ver, %apt_fail);
-    %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.24.0');
-    my $fr = sub (@cmd) {
-        pop @cmd if ref $cmd[-1];
-        push @cmds, [@cmd];
-        my ($node) = grep { /@/ } @cmd;
-        my $last = $cmd[-1];
-        if ($last =~ /apt-get .*install hearthd/) {
-            return (100, '', "E: Unable to locate package hearthd") if $apt_fail{$node};
-            my $was = $ver{$node}; $ver{$node} = '0.25.0';
-            return (0, $was eq '0.25.0' ? "hearthd is already the newest version (0.25.0).\n" : "The following packages will be upgraded:\n  hearthd\nSetting up hearthd (0.25.0) ...\n  login: restarted hearth-login (ran 0.24.0, now 0.25.0)\n", '');
-        }
-        return (0, "  nothing to change\n", '') if $last eq 'sudo -n hearth apply';
-        return (0, qq({"hearth":"$ver{$node}","hostname":"host-) . ($node =~ /(\d+)$/)[0] . qq(","ok":true,"features":[]}), '') if $last eq 'status';
-        return (255, '', 'unexpected');
-    };
-    my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfgu, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), runner => $fr);
-    $fu->{runner} = $fr;   # the fleet-key block above left Hearth::Fleet::new injecting the other runner
-    @cmds = ();
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n");
+    my (%ver, %fail);
+    my $status = sub ($host) { return { json => sub { +{ hearth => $ver{$host}, hostname => 'host-' . ($host =~ /(\d+)$/)[0], ok => JSON::PP::true, features => [] } } } };
+    my $upgrade = sub ($host) { return sub {
+        return { state => 'failed', rc => 100, log => "Reading package lists...\nE: Unable to locate package hearthd\n" } if $fail{$host};
+        my $was = $ver{$host}; $ver{$host} = '0.25.0';
+        return { state => 'done', rc => 0, log => $was eq '0.25.0' ? "hearthd is already the newest version (0.25.0).\n" : "The following packages will be upgraded:\n  hearthd\nSetting up hearthd (0.25.0) ...\n  login: restarted hearth-login (ran 0.24.0, now 0.25.0)\n" };
+    } };
+    $fake->{answers} = { map { $_ => { status => $status->($_) } } qw(10.0.0.5 10.0.0.6) };
+    $fake->{jobs} = { map { $_ => { upgrade => $upgrade->($_), apply => { state => 'done', rc => 0, log => "  nothing to change\n" } } } qw(10.0.0.5 10.0.0.6) };
+    %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0'); $fake->{calls} = [];
+    my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), client => $fake, sleep => sub { });
     my @rows = $fu->upgrade;
     is scalar @rows, 2, 'both nodes'; is_deeply [ map { "$_->{was}->$_->{now}" } @rows ], [ '0.24.0->0.25.0', '0.24.0->0.25.0' ], 'versions before and after';
-    is_deeply $rows[0]{changed}, [ '  login: restarted hearth-login (ran 0.24.0, now 0.25.0)' ], 'what the upgrade applied';
-    like "@{ $cmds[1] }", qr/^ssh -o BatchMode=yes -o ConnectTimeout=8 (?:-i \S+ -o IdentitiesOnly=yes -o UserKnownHostsFile=\S+ -o StrictHostKeyChecking=accept-new )?ops\@10\.0\.0\.5 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get -q update >\/dev\/null && apt-get -q -y install hearthd'$/, 'the apt command, one shell string through sudo -n';
-    is scalar(grep { $_->[-1] =~ /apt-get/ } @cmds), 2, 'apt ran on both';
+    is_deeply $rows[0]{changed}, [ '  login: restarted hearth-login (ran 0.24.0, now 0.25.0)' ], 'what the upgrade applied, from the job log';
+    is $rows[0]{job}, '20260101-120000-abcdef', 'the job id in the row'; ok $rows[0]{ok}, 'ok afterwards';
+    is_deeply [ map { "@$_" } @{ $fake->{calls} } ], [ 'ask 10.0.0.5 status', 'run 10.0.0.5 upgrade', 'ask 10.0.0.5 status', 'ask 10.0.0.6 status', 'run 10.0.0.6 upgrade', 'ask 10.0.0.6 status' ], 'status, the job, status again, node by node';
     # a failing node stops the roll-out
-    %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.24.0'); %apt_fail = ('ops@10.0.0.5' => 1); @cmds = ();
+    %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0'); %fail = ('10.0.0.5' => 1); $fake->{calls} = [];
     @rows = $fu->upgrade;
-    is scalar @rows, 1, 'stopped after the first node'; like $rows[0]{error}, qr/^apt failed: E: Unable to locate package hearthd/, 'its error';
-    is $ver{'ops@10.0.0.6'}, '0.24.0', 'the second node was not touched';
-    %apt_fail = ();
+    is scalar @rows, 1, 'stopped after the first node'; is $rows[0]{error}, 'upgrade failed: exit 100: Reading package lists... | E: Unable to locate package hearthd', 'its error, with the log\'s last lines';
+    is $ver{'10.0.0.6'}, '0.24.0', 'the second node was not touched'; ok !(grep { $_->[1] eq '10.0.0.6' } @{ $fake->{calls} }), '... nor asked';
+    %fail = ();
+    # a node without a listener is skipped, the rest go on
+    $fake->{answers}{'10.0.0.5'} = { error => $NO_LISTENER =~ s/10\.0\.0\.7/10.0.0.5/r };
+    @rows = $fu->upgrade;
+    is scalar @rows, 2, 'an unreachable node is reported and the next one upgraded'; like $rows[0]{error}, qr/^no listener on 10\.0\.0\.5:8470/, 'its row'; is $rows[1]{now}, '0.25.0', 'the other node upgraded';
+    $fake->{answers}{'10.0.0.5'} = { status => $status->('10.0.0.5') };
+    # a listener away right after the upgrade (hearthd restarted it): status is asked again
+    {
+        my $n = 0;
+        local $fake->{answers}{'10.0.0.5'} = { status => { json => sub { die 'x' } } };
+        no warnings 'redefine';
+        local *FakeClient::ask = sub ($self, $node, $what) { $n++; return $n == 1 ? { node => $node, hearth => '0.24.0', hostname => 'host-5', ok => 1 } : $n <= 3 ? { node => $node, error => 'no listener on 10.0.0.5:8470 (x)' } : { node => $node, hearth => '0.25.0', hostname => 'host-5', ok => 1 } };
+        %ver = ('10.0.0.5' => '0.24.0');
+        my @r = $fu->upgrade('10.0.0.5');
+        is $r[0]{now}, '0.25.0', 'the version after the upgrade, once the listener is back' or diag explain \@r; is $n, 4, 'asked until it answered';
+    }
     # fleet apply
-    @cmds = (); @rows = $fu->apply_all;
-    is_deeply [ map { $_->{ok} } @rows ], [ 1, 1 ], 'applied on both'; like "@{ $cmds[1] }", qr/ops\@10\.0\.0\.5 sudo -n hearth apply$/, 'the apply command';
+    $fake->{calls} = []; @rows = $fu->apply_all;
+    is_deeply [ map { $_->{ok} } @rows ], [ 1, 1 ], 'applied on both'; is $rows[0]{out}, "  nothing to change\n", 'the job log is the output';
+    is_deeply [ map { "@$_" } @{ $fake->{calls} } ], [ 'ask 10.0.0.5 status', 'run 10.0.0.5 apply', 'ask 10.0.0.6 status', 'run 10.0.0.6 apply' ], 'status then the apply job, node by node';
+    $fake->{jobs}{'10.0.0.6'}{apply} = { state => 'failed', rc => 1, log => "  web: nginx -t failed\n" };
+    @rows = $fu->apply_all;
+    is $rows[1]{ok}, 0, 'a failed apply'; is $rows[1]{error}, 'hearth apply exited 1', 'its error';
+    $fake->{jobs}{'10.0.0.6'}{apply} = { state => 'done', rc => 0, log => "  nothing to change\n" };
     # through the CLI
     {
-        no warnings 'redefine';
-        local *Hearth::Fleet::new = sub ($class, %o) { bless { cli => $o{cli}, runner => $fr }, $class };
-        %ver = ('ops@10.0.0.5' => '0.24.0', 'ops@10.0.0.6' => '0.25.0');
+        %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
         my ($rc, $out, $err) = run('fleet', 'upgrade');
         is $rc, 0, 'fleet upgrade ok' or diag $err;
         like $out, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n/, 'the report' or diag $out;
         like $out, qr/^2 nodes, all ok$/m, 'summary';
-        %apt_fail = ('ops@10.0.0.6' => 1); %ver = ('ops@10.0.0.5' => '0.25.0', 'ops@10.0.0.6' => '0.24.0');
+        %fail = ('10.0.0.6' => 1); %ver = ('10.0.0.5' => '0.25.0', '10.0.0.6' => '0.24.0');
         ($rc, $out, $err) = run('fleet', 'upgrade');
-        is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: apt failed: E: Unable to locate package hearthd\n1 of 2 nodes not ok$/m, 'failure reported';
-        %apt_fail = ();
+        is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: upgrade failed: exit 100: Reading package lists\.\.\. \| E: Unable to locate package hearthd\n1 of 2 nodes not ok$/m, 'failure reported';
+        %fail = ();
         ($rc, $out, $err) = run('fleet', 'apply');
         is $rc, 0, 'fleet apply ok'; like $out, qr/^host-5: applied\n  nothing to change\nhost-6: applied\n  nothing to change\n2 nodes, all ok$/m, 'apply report' or diag $out;
-        ($rc, $out, $err) = run('fleet', 'nonsense');
-        is $rc, 2, 'usage';
+        ($rc, $out, $err) = run('--json', 'fleet', 'apply');
+        like $out, qr/"job" : "20260101-120000-abcdef"/, 'json rows carry the job id';
     }
+}
+
+# ---- trust, forget, nodes: the certificate name pinned for a node, by hand or cleared
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 203.0.113.9]\n");
+    $fake->{health} = { '10.0.0.5' => { ok => 1, hearthd => '0.25.0', name => 'node5.home.test' }, '203.0.113.9' => { ok => 1, hearthd => '0.25.0', name => 'node9.other.test' } };
+    $fake->{pins} = { '10.0.0.5' => { name => 'node5.home.test', hearthd => '0.25.0', last_contact => time - 10, first_seen => 1 } };
+    my ($rc, $out, $err) = run('fleet', 'trust', '203.0.113.9', 'Node9.Other.Test');
+    is $rc, 0, 'fleet trust ok' or diag $err;
+    like $out, qr/^trusted 203\.0\.113\.9 as node9\.other\.test \(by hand; hearth fleet forget 203\.0\.113\.9 clears it\)\n  its listener answers with that name, hearthd 0\.25\.0\n/, 'the pin written (lower-cased), the listener asked' or diag $out;
+    is_deeply $fake->{pins}{'203.0.113.9'}, { name => 'node9.other.test', by_hand => 1, first_seen => 1 }, 'pinned by hand';
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 0, 'fleet nodes ok' or diag $err;
+    like $out, qr/^10\.0\.0\.5\s+answering\s+node5\.home\.test\s+0\.25\.0\s+10 s ago$/m, 'a node pinned on contact' or diag $out;
+    like $out, qr/^203\.0\.113\.9\s+answering\s+node9\.other\.test \(by hand\)\s+0\.25\.0\s+never$/m, 'a node trusted by hand says so' or diag $out;
+    ($rc, $out, $err) = run('--json', 'fleet', 'nodes');
+    like $out, qr/"by_hand" : true/, 'json: by_hand';
+    $fake->{health}{'203.0.113.9'} = { error => '203.0.113.9: the certificate does not carry node9.other.test, the name trusted by hand; it carries node9.elsewhere.test (sudo hearth fleet trust 203.0.113.9 <the right name>, or hearth fleet forget 203.0.113.9)' };
+    ($rc, $out, $err) = run('fleet', 'trust', '203.0.113.9', 'node9.other.test');
+    is $rc, 0, 'trust writes the pin even when the listener does not show the name' or diag $err; like $err, qr/^note: 203\.0\.113\.9: the certificate does not carry node9\.other\.test, the name trusted by hand/, '... and says so';
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 1, 'nodes: a node refused exits 1'; like $out, qr/^203\.0\.113\.9\s+NO: 203\.0\.113\.9: the certificate does not carry .*\s+node9\.other\.test \(by hand\)/m, 'the row names the reason and the hand pin' or diag $out;
+    ($rc, $out, $err) = run('fleet', 'trust', '203.0.113.9', 'not a name');
+    is $rc, 1, 'trust: a name that is not one'; like $err, qr/'not a name' is not a DNS name/, 'says so';
+    ($rc, $out, $err) = run('fleet', 'trust', '203.0.113.9');
+    is $rc, 2, 'trust: usage';
+    ($rc, $out, $err) = run('fleet', 'forget', '203.0.113.9');
+    is $rc, 0, 'forget ok'; like $out, qr/^forgot the certificate name pinned for 203\.0\.113\.9 \(node9\.other\.test, trusted by hand\) \(the next contact pins the name it shows, if it is under \.home\.test\)$/, 'forget names the hand pin it cleared' or diag $out;
+    ok !exists $fake->{pins}{'203.0.113.9'}, 'the pin is gone';
+    ($rc, $out, $err) = run('fleet', 'forget', '203.0.113.9');
+    like $out, qr/^nothing was pinned for 203\.0\.113\.9$/, 'twice: nothing';
+    ($rc, $out, $err) = run('--dry-run', 'fleet', 'trust', '203.0.113.9', 'node9.other.test');
+    like $out, qr/^would trust 203\.0\.113\.9 as node9\.other\.test \(by hand\)$/, 'dry run'; ok !exists $fake->{pins}{'203.0.113.9'}, '... writes nothing';
+}
+
+# ---- the ssh days: the old key files go at hearth apply; fleet.user/fleet.ssh are a warning
+{
+    my $fl = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), client => $fake);
+    is_deeply [ $fl->remove_ssh_key ], [], 'nothing to remove';
+    mkdir "$d/fleet"; spew_atomic("$d/fleet/id_ed25519", "k\n", 0600); spew_atomic("$d/fleet/id_ed25519.pub", "p\n"); spew_atomic("$d/fleet/known_hosts", "h\n");
+    { local $fl->{cli}{opt}{'dry-run'} = 1; is_deeply [ $fl->remove_ssh_key ], ['would remove the old ssh fleet key (Hearth no longer uses ssh between nodes)'], 'dry run says so'; ok -e "$d/fleet/id_ed25519", '... and leaves it' }
+    is_deeply [ $fl->remove_ssh_key ], ['removed the old ssh fleet key (Hearth no longer uses ssh between nodes)'], 'the changed line';
+    ok !-e "$d/fleet/$_", "$_ gone" for qw(id_ed25519 id_ed25519.pub known_hosts);
+    ok -e "$d/fleet/master.key", 'the master key stays' if -e "$d/fleet/master.key";
+    is_deeply [ $fl->remove_ssh_key ], [], 'idempotent';
+    spew_atomic("$d/fleet/known_hosts", "h\n");
+    is_deeply [ $fl->remove_ssh_key ], ['removed the old ssh fleet key (Hearth no longer uses ssh between nodes)'], 'a known_hosts alone goes too';
+    is_deeply [ Hearth::Fleet::config_warnings({ fleet => { nodes => ['10.0.0.5'] } }) ], [], 'no warning for a clean fleet block';
+    is_deeply [ Hearth::Fleet::config_warnings({ fleet => { nodes => ['10.0.0.5'], user => 'ops' } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.user is a warning';
+    is_deeply [ Hearth::Fleet::config_warnings({ fleet => { ssh => ['-p', '2222'] } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.ssh too';
+    is_deeply [ Hearth::Fleet::config_warnings({}) ], [], 'no fleet block: nothing';
 }
 
 done_testing;

@@ -9,9 +9,9 @@ use Hearth;
 use Hearth::Fleet::Sign ();
 use Hearth::Util qw(slurp spew_atomic errmsg);
 
-# The asking half of the fleet (docs/fleet.md): what `hearth fleet ask|run|nodes` -- and, in
-# time, Hearth::Fleet->ask/run_on for the edge, the metrics server and the monitor -- use to
-# reach a node's listener (Hearth::Fleet::App) at https://<node>:8470.
+# The asking half of the fleet (docs/fleet.md): what `hearth fleet status|doctor|upgrade|apply|
+# ask|run|nodes` -- and Hearth::Fleet->ask/doctor for the edge, the metrics server and the
+# monitor -- use to reach a node's listener (Hearth::Fleet::App) at https://<node>:8470.
 #
 #   my $c = Hearth::Fleet::Client->for_cli($cli);          # the master key, the fleet's CA, base_domain, the pins
 #   my $a = $c->ask($node, 'status');                      # { node, exit, %json } or { node, error }
@@ -19,24 +19,30 @@ use Hearth::Util qw(slurp spew_atomic errmsg);
 #   my $s = $c->job($node, $j->{job});                     # { node, job, state, rc, log, ... } or { node, error }
 #   my $r = $c->run($node, 'apply', on_log => sub ($text) { print $text });   # start, follow, { node, job, state, rc, log }
 #   my $h = $c->healthz($node);                            # unsigned: { node, ok, hearthd, name } or { node, error }
+#   $c->trust($node, 'node.other.example');                # pin a certificate name by hand (a node of another suite)
 #
 # Every request is signed with /etc/hearth/fleet/master.key (Hearth::Fleet::Sign). The
-# connection verifies the node's certificate chain against the Hearth CA when the
-# certificates feature runs one here (/etc/hearth/tls/ca.crt), else against the system
-# store (Let's Encrypt). A node is addressed by IP, so its certificate is not checked
-# against the address: the listener names itself (X-Hearth-Node: <hostname>.<base_domain>),
-# that name must be in the certificate and under .<base_domain>, and on first contact it is
-# pinned for the node's address in /var/lib/hearth/fleet/nodes.yml -- afterwards the
-# certificate must carry the pinned name before a request is sent, or the node is refused
-# ("hearth fleet forget <node>" clears a pin). Errors are one line that says what to do:
-# no listener there, refused with the listener's reason, a clock out of step.
+# connection verifies the node's certificate chain against the Hearth CA when there is one
+# here (/etc/hearth/tls/ca.crt or /etc/hearth/ca/ca.crt) AND against the system store
+# (/etc/ssl/certs: Let's Encrypt) -- an estate with Let's Encrypt on some nodes and the Hearth
+# CA on others works, and the name decides identity. A node is addressed by IP, so its
+# certificate is not checked against the address: the listener names itself (X-Hearth-Node:
+# <hostname>.<base_domain>), that name must be in the certificate and under .<base_domain>,
+# and on first contact it is pinned for the node's address in /var/lib/hearth/fleet/nodes.yml
+# -- afterwards the certificate must carry the pinned name before a request is sent, or the
+# node is refused ("hearth fleet forget <node>" clears a pin). A pinned name wins over the
+# base_domain rule: `hearth fleet trust <node> <name>` pins a name by hand (by_hand: 1) for a
+# node of another suite this one asks (an edge in front of two suites). Errors are one line
+# that says what to do: no listener there, refused with the listener's reason, a clock out
+# of step, a certificate of another suite.
 
 use constant PORT => 8470;
 
 sub new ($class, %o) {
     return bless {
         key_file    => $o{key_file} // (($ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet') . '/master.key'),
-        ca_file     => $o{ca_file},                        # undef: the system store
+        ca_file     => $o{ca_file},                        # the Hearth CA here, if any
+        ca_path     => (exists $o{ca_path} ? $o{ca_path} : '/etc/ssl/certs'),   # and the system store, always
         base_domain => lc($o{base_domain} // 'example.com'),
         pins_file   => $o{pins_file} // (($ENV{HEARTH_FLEET_STATE} // '/var/lib/hearth/fleet') . '/nodes.yml'),
         port        => $o{port} // PORT,
@@ -77,11 +83,26 @@ sub _save_pins ($self, $d) {
     unless (-d $dir) { make_path($dir, { mode => 0700 }); chmod 0700, $dir }
     spew_atomic($f, "# Hearth: the certificate name each node showed on first contact (hearth fleet nodes; hearth fleet forget <node> clears one). Not configuration.\n" . YAML::XS::Dump($d), 0600);
 }
+# a contact with the node: its name (and version) recorded, the file written only when a field changed
+# or the last write is over a minute old (follow polls every 2 s; the file is not a heartbeat)
 sub remember ($self, $host, %f) {
     my $d = $self->pins;
-    my $p = $d->{nodes}{$host} //= { first_seen => $self->{now}->() };
-    $p->{$_} = $f{$_} for grep { defined $f{$_} } keys %f;
-    $p->{last_contact} = $self->{now}->();
+    my $now = $self->{now}->();
+    my $p = $d->{nodes}{$host};
+    my $changed = !$p;
+    $p = $d->{nodes}{$host} = { first_seen => $now } unless $p;
+    for (grep { defined $f{$_} } keys %f) { $changed++ if ($p->{$_} // '') ne $f{$_}; $p->{$_} = $f{$_} }
+    my $stale = !defined $p->{last_contact} || $now - $p->{last_contact} >= 60;
+    $p->{last_contact} = $now;
+    $self->_save_pins($d) if $changed || $stale;
+    return $p;
+}
+# a name asserted by hand (hearth fleet trust): the pin, marked by_hand, replaces whatever was pinned
+sub trust ($self, $host, $name) {
+    my $d = $self->pins;
+    my $old = $d->{nodes}{$host};
+    my $p = $d->{nodes}{$host} = { first_seen => $self->{now}->(), name => lc $name, by_hand => 1,
+                                   (ref $old eq 'HASH' && ($old->{name} // '') eq lc $name ? (map { $_ => $old->{$_} } grep { defined $old->{$_} } qw(first_seen hearthd last_contact)) : ()) };
     $self->_save_pins($d);
     return $p;
 }
@@ -108,7 +129,10 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
     my $pin = $self->pin($host);
     if ($pin && !grep { $_ eq $pin->{name} } @names) {
         close $sock;
-        return { error => "$host: certificate name changed -- it was $pin->{name}, the certificate now carries " . (join(', ', @names) || 'no name') . " (if the node was rebuilt: sudo hearth fleet forget $host)" };
+        my $carries = join(', ', @names) || 'no name';
+        return { error => $pin->{by_hand}
+            ? "$host: the certificate does not carry $pin->{name}, the name trusted by hand; it carries $carries (sudo hearth fleet trust $host <the right name>, or hearth fleet forget $host)"
+            : "$host: certificate name changed -- it was $pin->{name}, the certificate now carries $carries (if the node was rebuilt: sudo hearth fleet forget $host)" };
     }
     my $r = $self->_exchange($sock, $host, $port, $method, $path, $body, $pk ? { Hearth::Fleet::Sign::sign($pk, $method, $path, $body // '', $self->{now}->()) } : {});
     return $r if $r->{error};
@@ -121,7 +145,7 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
         $r->{pinned} = 1;
     }
     else {
-        return { error => "$host: the certificate carries no name of this node under .$bd (" . (join(', ', @names) || 'no name') . ($claimed ? "; it calls itself $claimed" : '') . ') -- is that a Hearth node of this suite?' };
+        return { error => "$host: the certificate carries no name of this node under .$bd (" . (join(', ', @names) || 'no name') . ($claimed ? "; it calls itself $claimed" : '') . ") -- is that a Hearth node of this suite? (a node of another suite: sudo hearth fleet trust $host <its name>)" };
     }
     my $hearthd = ref $r->{json} eq 'HASH' ? ($r->{json}{hearthd} // $r->{json}{hearth}) : undef;
     eval { $self->remember($host, name => $r->{name}, (defined $hearthd ? (hearthd => $hearthd) : ())); 1 } or warn 'cannot record the node: ' . errmsg($@) . "\n";
@@ -133,12 +157,20 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
     return $r;
 }
 
+# the one line for a node without a listener: what to do there, and then here
+sub no_listener ($host, $port) { return "no listener on $host:$port (sudo hearth enable fleet there, then hearth fleet allow \"<this line>\" --from <this address>)" }
+
 # a TLS connection to the node, chain verified (or not: a liveness probe); the host name is not checked
 # against the address -- the certificate's names are read and judged by the caller. ($sock) or (undef, $why)
 sub _connect ($self, $host, $port, %o) {
     my $t = $self->{timeout};
     my %ssl = (PeerAddr => $host, PeerPort => $port, Proto => 'tcp', Timeout => $t, SSL_hostname => '', SSL_verifycn_scheme => 'none');
-    if ($o{verify}) { $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_PEER(); $ssl{SSL_ca_file} = $self->{ca_file} if defined $self->{ca_file} }
+    if ($o{verify}) {
+        # both roots at once (OpenSSL loads a file and a directory together): the Hearth CA when there is one, the system store always
+        $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_PEER();
+        $ssl{SSL_ca_file} = $self->{ca_file} if defined $self->{ca_file} && -f $self->{ca_file};
+        $ssl{SSL_ca_path} = $self->{ca_path} if defined $self->{ca_path} && -d $self->{ca_path};
+    }
     else { $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_NONE() }
     local $@;
     my $sock = IO::Socket::SSL->new(%ssl);
@@ -148,7 +180,7 @@ sub _connect ($self, $host, $port, %o) {
     my $os = "$!";
     my $e = errmsg(($IO::Socket::SSL::SSL_ERROR // '') || ($@ // '') || $os || 'no answer');
     return (undef, "$host: certificate not trusted here ($e) -- the fleet's CA: sudo hearth cert ca export on a node that has it, sudo hearth cert ca import here") if $e =~ /certificate verify failed|unknown ca|self.signed/i;
-    return (undef, "no listener on $host:$port (sudo hearth enable fleet there)") if $refused || "$e $os" =~ /Connection refused|ECONNREFUSED/i;
+    return (undef, no_listener($host, $port)) if $refused || "$e $os" =~ /Connection refused|ECONNREFUSED/i;
     return (undef, "no answer from $host:$port in $t s (is fleet enabled there, and its firewall open to this node?)") if $timeout || "$e $os" =~ /timed? ?out/i;
     return (undef, "no route to $host ($e)") if "$e $os" =~ /No route|unreachable|Name or service/i;
     return (undef, "cannot connect to $host:$port: $e" . ($os && $e !~ /\Q$os\E/ ? " ($os)" : ''));

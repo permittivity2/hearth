@@ -326,7 +326,7 @@ sub _write_state ($self) {
     spew_atomic($self->state_file, JSON::PP->new->canonical->pretty->encode($self->state), 0644);
 }
 
-# what this node runs, read here rather than asked over ssh
+# what this node runs, read here rather than asked through its listener
 sub local_view ($self) {
     my $cli = $self->cli;
     my @on = grep { $cli->features->exists($_) } $cli->config->enabled_features;
@@ -978,6 +978,8 @@ sub cmd_targets ($self, @args) {
         my @w = $self->write_targets;
         return 0 if $o->{quiet} && !@w;
         $self->say(@asked ? 'new answers from ' . join(', ', @asked) : $self->fleet_nodes ? 'the nodes say what they said before' : 'no fleet.nodes: this node only');
+        my $st = $self->state;
+        $self->say("  $_ did not answer: " . ($st->{nodes}{$_}{error} =~ s/\s+/ /gr) . ($st->{nodes}{$_}{asked_at} ? ' (scraping what it said before)' : ' (nothing of it is scraped yet)')) for grep { $st->{nodes}{$_}{error} } sort keys %{ $st->{nodes} };
         $self->say("  $_") for @w;
     }
     my $groups = $self->target_groups;
