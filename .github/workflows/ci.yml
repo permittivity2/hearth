@@ -458,6 +458,50 @@ jobs:
           curl -sS -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" http://127.0.0.1/metrics | grep "^403$" >/dev/null
           test ! -e /etc/nginx/conf.d/hearth-stub-status.conf
           hearth status
+          # metrics: this node exports (the node exporter) and is the server too: Prometheus scrapes it and probes the sites
+          # through the Hearth CA, the rules load, Alertmanager has the mail receiver and takes a test alert, the site is
+          # admins-only; Grafana comes from the fleet's apt source (added above when it answered) and is checked when installed
+          # (the box is its own fleet: fleet.nodes and fleet.metrics name its address, so every exporter is scraped there as a
+          # metrics node would, the daemons' /metrics let that address in, and the sites resolve to it for the prober)
+          ip=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+          printf "fleet:\n  nodes: [$ip]\n  metrics: $ip\n" | sudo tee /etc/hearth/config.d/fleet.yml >/dev/null
+          printf "features:\n  metrics:\n    server: true\n" | sudo tee /etc/hearth/config.d/metrics.yml >/dev/null
+          hosts=$(sudo hearth status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join(h for f in d["features"] if f["name"]=="web" for h in f.get("hosts",[])))')
+          echo "$ip $hosts metrics.example.com" | sudo tee -a /etc/hosts >/dev/null
+          sudo hearth enable metrics
+          sudo hearth apply                                                                                   # the other features' exporters come back with fleet.metrics
+          hearth config | grep -E "^  metrics: $ip$" >/dev/null
+          systemctl is-active prometheus-node-exporter.service prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service hearth-metrics-refresh.timer
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9090/prometheus/-/ready >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:9090/prometheus/api/v1/rules | grep '"name":"HostDown"' >/dev/null
+          curl -fsS http://127.0.0.1:9093/alertmanager/api/v2/status | grep email_configs >/dev/null
+          curl -fsS http://127.0.0.1:9115/metrics >/dev/null
+          for i in $(seq 1 40); do sudo hearth metrics targets | grep -E "^node\s+\S+\s+\S+\s+metrics\s+up$" >/dev/null && break; sleep 2; done
+          sudo hearth metrics targets | grep -E "^node\s+\S+\s+\S+\s+metrics\s+up$" >/dev/null
+          for i in $(seq 1 40); do sudo hearth metrics targets | grep -E "^hearth\s+login.example.com:443\s+\S+\s+login\s+up$" >/dev/null && break; sleep 2; done
+          sudo hearth metrics targets | grep -E "^hearth\s+login.example.com:443\s+\S+\s+login\s+up$" >/dev/null                 # a daemon scraped through its site, over TLS
+          for i in $(seq 1 45); do sudo hearth metrics targets | grep -E "^blackbox-http\s+https://login.example.com/\s+\S+\s+probe\s+up$" >/dev/null && break; sleep 2; done   # file_sd re-reads the probe list within 60 s
+          sudo hearth metrics targets | grep -E "^blackbox-http\s+https://login.example.com/\s+\S+\s+probe\s+up$" >/dev/null
+          for i in $(seq 1 30); do curl -fsS -G --data-urlencode 'query=probe_success{instance="https://login.example.com/"}' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null && break; sleep 2; done
+          curl -fsS -G --data-urlencode 'query=probe_success{instance="https://login.example.com/"}' http://127.0.0.1:9090/prometheus/api/v1/query | grep '"1"' >/dev/null   # the site answers over TLS the prober trusts
+          sudo hearth metrics test | grep "sent HearthTestAlert" >/dev/null
+          for i in $(seq 1 60); do sudo hearth metrics targets | grep -E "DOWN|waiting for the first scrape" >/dev/null || break; sleep 3; done   # the exporters apply just started, their first scrapes
+          sudo hearth metrics targets
+          sudo hearth metrics status
+          curl -sS -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 401 >/dev/null          # a stranger
+          curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep "Ready" >/dev/null             # ann is an admin
+          echo "user-password" | sudo hearth account add viewer@example.test --name Viewer >/dev/null
+          curl -sS -o /dev/null -w "%{http_code}\n" -u viewer@example.test:user-password --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 403 >/dev/null   # viewer is not
+          if dpkg -s grafana >/dev/null 2>&1; then
+            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break; sleep 1; done
+            curl -fsS -H "X-Remote-User: ann@example.test" http://127.0.0.1:3000/api/health | grep '"database": *"ok"' >/dev/null
+            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep -o '"uid":"hearth-[a-z-]*"' | sort -u | wc -l | grep -x 7 >/dev/null   # the shipped dashboards
+            curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/api/health | grep '"database": *"ok"' >/dev/null
+          else
+            echo "grafana is not installable here (the fleet's apt source did not answer): the Grafana checks are skipped"
+          fi
+          for i in $(seq 1 20); do sudo hearth metrics targets | grep DOWN >/dev/null || break; sleep 3; done     # Grafana's first scrape after it came up
+          sudo hearth doctor
       - uses: actions/upload-artifact@v4
         with:
           name: hearthd-deb
@@ -475,4 +519,6 @@ jobs:
           ps -o pid,ppid,etimes,cmd -C nginx || true
           sudo journalctl --no-pager -n 120 -t hearth -u 'hearth-*' || true
           sudo journalctl --no-pager -n 40 -u 'prometheus-*' || true
+          sudo hearth metrics status || true
+          sudo journalctl --no-pager -n 40 -u prometheus.service -u prometheus-alertmanager.service -u prometheus-blackbox-exporter.service -u grafana-server.service || true
           ls -la /etc/nginx/sites-enabled/ || true

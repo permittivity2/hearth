@@ -1,0 +1,507 @@
+{
+  "annotations" : {
+    "list" : []
+  },
+  "editable" : false,
+  "id" : null,
+  "panels" : [
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 0,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_udp_queries_total[5m])) + sum(rate(pdns_auth_tcp_queries_total[5m]))",
+          "instant" : true,
+          "legendFormat" : "queries/s",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Queries/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 5,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_servfail_packets_total[5m]))",
+          "instant" : true,
+          "legendFormat" : "servfail/s",
+          "refId" : "A"
+        }
+      ],
+      "title" : "SERVFAIL/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 4,
+        "x" : 10,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_nxdomain_packets_total[5m]))",
+          "instant" : true,
+          "legendFormat" : "nxdomain/s",
+          "refId" : "A"
+        }
+      ],
+      "title" : "NXDOMAIN/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 14,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "100 * sum(rate(pdns_auth_packetcache_hit_total[5m])) / clamp_min(sum(rate(pdns_auth_packetcache_hit_total[5m])) + sum(rate(pdns_auth_packetcache_miss_total[5m])), 0.001)",
+          "instant" : true,
+          "legendFormat" : "hit %",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Packet cache hit",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 19,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "count(up{job=\"pdns\"} == 1)",
+          "instant" : true,
+          "legendFormat" : "up",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Nodes answering",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(host)(rate(pdns_auth_udp_queries_total[5m]) + rate(pdns_auth_tcp_queries_total[5m]))",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Queries/s by node",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_noerror_packets_total[5m]))",
+          "legendFormat" : "NOERROR",
+          "refId" : "A"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_nxdomain_packets_total[5m]))",
+          "legendFormat" : "NXDOMAIN",
+          "refId" : "B"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_servfail_packets_total[5m]))",
+          "legendFormat" : "SERVFAIL",
+          "refId" : "C"
+        }
+      ],
+      "title" : "Answers/s by result",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(pdns_auth_backend_queries_total[5m]))",
+          "legendFormat" : "backend queries/s",
+          "refId" : "A"
+        }
+      ],
+      "title" : "PowerDNS backend queries /s",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "µs"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "pdns_auth_latency",
+          "legendFormat" : "latency",
+          "refId" : "A"
+        }
+      ],
+      "title" : "PowerDNS answer latency (us)",
+      "type" : "timeseries"
+    }
+  ],
+  "refresh" : "30s",
+  "schemaVersion" : 39,
+  "tags" : [
+    "hearth",
+    "dns"
+  ],
+  "templating" : {
+    "list" : []
+  },
+  "time" : {
+    "from" : "now-6h",
+    "to" : "now"
+  },
+  "timezone" : "browser",
+  "title" : "DNS (PowerDNS)",
+  "uid" : "hearth-dns-overview",
+  "version" : 1
+}

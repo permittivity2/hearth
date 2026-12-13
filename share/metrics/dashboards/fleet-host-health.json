@@ -1,0 +1,475 @@
+{
+  "annotations" : {
+    "list" : []
+  },
+  "editable" : false,
+  "id" : null,
+  "panels" : [
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "red",
+                "value" : null
+              },
+              {
+                "color" : "green",
+                "value" : 1
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 6,
+        "x" : 0,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "none",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value_and_name"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "count(up{job=\"node\"} == 1)",
+          "instant" : true,
+          "legendFormat" : "up",
+          "refId" : "A"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "count(up{job=\"node\"})",
+          "instant" : true,
+          "legendFormat" : "total",
+          "refId" : "B"
+        }
+      ],
+      "title" : "Hosts Up",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "max" : 100,
+          "min" : 0,
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 70
+              },
+              {
+                "color" : "red",
+                "value" : 90
+              }
+            ]
+          },
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 6,
+        "x" : 6,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "background",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "avg(100 - (avg by(host)(rate(node_cpu_seconds_total{job=\"node\",mode=\"idle\"}[5m])) * 100))",
+          "legendFormat" : "cpu",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Fleet CPU Busy (avg)",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "max" : 100,
+          "min" : 0,
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 80
+              },
+              {
+                "color" : "red",
+                "value" : 92
+              }
+            ]
+          },
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 6,
+        "x" : 12,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "background",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "avg(100 * (1 - node_memory_MemAvailable_bytes{job=\"node\"} / node_memory_MemTotal_bytes{job=\"node\"}))",
+          "legendFormat" : "mem",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Fleet Memory Used (avg)",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "max" : 100,
+          "min" : 0,
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 75
+              },
+              {
+                "color" : "red",
+                "value" : 90
+              }
+            ]
+          },
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 6,
+        "x" : 18,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "background",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "max(100 * (1 - node_filesystem_avail_bytes{job=\"node\",mountpoint=\"/\"} / node_filesystem_size_bytes{job=\"node\",mountpoint=\"/\"}))",
+          "legendFormat" : "disk",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Fleet Root Disk Used (max)",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "max" : 100,
+          "min" : 0,
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 9,
+        "w" : 12,
+        "x" : 0,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "100 - (avg by(host)(rate(node_cpu_seconds_total{job=\"node\",mode=\"idle\"}[5m])) * 100)",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "CPU Busy % by host",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "max" : 100,
+          "min" : 0,
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 9,
+        "w" : 12,
+        "x" : 12,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "100 * (1 - node_memory_MemAvailable_bytes{job=\"node\"} / node_memory_MemTotal_bytes{job=\"node\"})",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Memory Used % by host",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "max" : 100,
+          "min" : 0,
+          "unit" : "percent"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 9,
+        "w" : 12,
+        "x" : 0,
+        "y" : 13
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "100 * (1 - node_filesystem_avail_bytes{job=\"node\",mountpoint=\"/\"} / node_filesystem_size_bytes{job=\"node\",mountpoint=\"/\"})",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Root Disk Used % by host",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never"
+          },
+          "min" : 0,
+          "unit" : "short"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 9,
+        "w" : 12,
+        "x" : 12,
+        "y" : 13
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "node_load1{job=\"node\"}",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Load (1m) by host",
+      "type" : "timeseries"
+    }
+  ],
+  "refresh" : "30s",
+  "schemaVersion" : 39,
+  "tags" : [
+    "hearth",
+    "nodes"
+  ],
+  "templating" : {
+    "list" : []
+  },
+  "time" : {
+    "from" : "now-6h",
+    "to" : "now"
+  },
+  "timezone" : "browser",
+  "title" : "Fleet host health",
+  "uid" : "hearth-fleet-host-health",
+  "version" : 1
+}

@@ -1,0 +1,612 @@
+{
+  "annotations" : {
+    "list" : []
+  },
+  "editable" : false,
+  "id" : null,
+  "panels" : [
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "red",
+                "value" : null
+              },
+              {
+                "color" : "green",
+                "value" : 1
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 4,
+        "x" : 0,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value_and_name"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "min(postfix_up)",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Postfix up",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 10
+              },
+              {
+                "color" : "red",
+                "value" : 100
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 4,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(postfix_showq_queue_depth)",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Deferred queue (msgs)",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 9,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(postfix_smtpd_connects_total[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "SMTPD connects/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 0.2
+              },
+              {
+                "color" : "red",
+                "value" : 2
+              }
+            ]
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 14,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(postfix_smtpd_sasl_authentication_failures_total[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "SASL auth fails/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 19,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(dovecot_imap_command_total[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "IMAP cmds/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(postfix_cleanup_messages_processed_total[5m])",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Postfix messages processed /s (by host)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(postfix_smtp_deferred_messages_total[5m])",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Postfix SMTP deferred /s (by host)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "short"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(host)(postfix_showq_queue_depth)",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Postfix deferred queue depth (by host)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(postfix_smtpd_sasl_authentication_failures_total[5m])",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Postfix SMTPD SASL auth failures /s (by host)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 20
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(dovecot_auth_success_total[5m])",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Dovecot auth success /s (by host)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "ops"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 20
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(dovecot_imap_command_total[5m])",
+          "legendFormat" : "{{host}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Dovecot IMAP commands /s (by host)",
+      "type" : "timeseries"
+    }
+  ],
+  "refresh" : "30s",
+  "schemaVersion" : 39,
+  "tags" : [
+    "hearth",
+    "mail"
+  ],
+  "templating" : {
+    "list" : []
+  },
+  "time" : {
+    "from" : "now-6h",
+    "to" : "now"
+  },
+  "timezone" : "browser",
+  "title" : "Mail flow (Postfix and Dovecot)",
+  "uid" : "hearth-mail-flow",
+  "version" : 1
+}

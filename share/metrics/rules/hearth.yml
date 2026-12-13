@@ -1,0 +1,49 @@
+# Hearth's own numbers, written by the monitor feature into the node exporter's textfile directory on every node
+# (hearth_doctor_problems, hearth_doctor_last_run_seconds, hearth_backup_age_seconds, hearth_version_info,
+# hearth_feature_enabled, hearth_cert_days_left). The doctor is the alarm; these are the trends it cannot see.
+groups:
+  - name: hearth
+    rules:
+      # The doctor has reported a problem on a node for a quarter of an hour. The monitor mails the first time it
+      # changes; this is the standing reminder every four hours while nobody has fixed it.
+      - alert: HearthDoctorUnhealthy
+        expr: hearth_doctor_problems > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: hearth doctor reports {{ $value }} problem(s)"
+          description: "hearth doctor on {{ $labels.host }} names them; hearth fleet doctor from any node."
+
+      # No good backup for a day and a half where the backup feature runs (nightly: one missed night is noise,
+      # two is a stopped timer, a full disk, a repository that cannot be reached).
+      - alert: HearthBackupStale
+        expr: hearth_backup_age_seconds > 36 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the last good backup is {{ $value | humanizeDuration }} old"
+          description: "On {{ $labels.host }}: hearth backup status; hearth backup run; hearth logs backup."
+
+      # More than one hearthd version across the fleet for an hour: an upgrade stopped half way (hearth fleet upgrade
+      # stops at the first node whose apt fails). The fleet is meant to run one version.
+      - alert: HearthVersionSkew
+        expr: count(count by (version) (hearth_version_info)) > 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The fleet runs {{ $value }} different hearthd versions"
+          description: "hearth fleet status shows which node has which; hearth fleet upgrade finishes the job."
+
+      # The monitor has not run the doctor for an hour on a node: its timer is stopped or stuck, and nothing there
+      # would mail about a problem. The doctor itself notices a late check, but only when somebody runs it.
+      - alert: HearthMonitorSilent
+        expr: time() - hearth_doctor_last_run_seconds > 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the monitor has not checked for {{ $value | humanizeDuration }}"
+          description: "On {{ $labels.host }}: systemctl status hearth-monitor.timer; hearth monitor run; hearth apply restarts a stuck timer."

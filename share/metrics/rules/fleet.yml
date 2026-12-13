@@ -1,0 +1,80 @@
+# The plain ones: is the host there, is its disk filling, is an exporter gone, is mail piling up. Every
+# target carries `host` (the node's hostname, from hearth's target files), so an alert names the machine.
+# Routed by Alertmanager: critical mails at once and repeats every 4 h, warning batches and repeats daily.
+groups:
+  - name: hearth-fleet
+    rules:
+      # A node's node exporter has not answered for 10 minutes: 40 missed scrapes, a down host or a dead
+      # network path, not a blip. A node stopped on purpose: silence it (hearth metrics alerts shows it;
+      # amtool --alertmanager.url=http://127.0.0.1:9093/alertmanager silence add alertname=HostDown host=... -d 24h -c parked).
+      - alert: HostDown
+        expr: up{job="node"} == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.host }} is not answering (node exporter down for 10 minutes)"
+          description: "Either the node is down or nothing reaches it. hearth fleet status from another node; hearth doctor on it."
+
+      # The root filesystem past 85 % for half an hour: a log or spool filling the disk takes a service down next.
+      - alert: RootDiskFilling
+        expr: (1 - node_filesystem_avail_bytes{job="node",mountpoint="/"} / node_filesystem_size_bytes{job="node",mountpoint="/"}) * 100 > 85
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the root filesystem is {{ $value | printf \"%.0f\" }}% full"
+          description: "Find what grew: journalctl --disk-usage, du -sh /var/log/* /var/cache/apt, the mail spool."
+
+      # A runaway writer, caught by rate rather than at 85 %: more than 100 MB of free space lost in an hour,
+      # sustained half an hour, is well above normal churn and below every flood seen so far.
+      - alert: RootDiskGrowingFast
+        expr: (node_filesystem_avail_bytes{job="node",mountpoint="/"} offset 1h) - node_filesystem_avail_bytes{job="node",mountpoint="/"} > 100 * 1024 * 1024
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the root filesystem lost {{ $value | humanize1024 }}B of free space in the last hour"
+          description: "Something is writing a log or a spool without bound. On the node: journalctl --disk-usage; du -sh /var/log/* /var/cache/apt."
+
+      # An exporter the node declares (its feature is enabled there) has not answered for 10 minutes while the node
+      # itself has: the daemon behind it, or the exporter, is down. HostDown covers the node job.
+      - alert: ExporterDown
+        expr: up{job!~"node|blackbox-http"} == 0 and on (host) up{job="node"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the {{ $labels.job }} exporter ({{ $labels.instance }}) is not answering"
+          description: "hearth doctor on {{ $labels.host }}; hearth logs {{ $labels.feature }} there."
+
+      # The PostgreSQL exporter dies with the database: the earliest cheap signal for the tier everything else uses.
+      - alert: DatabaseDown
+        expr: up{job="postgres"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.host }}: the PostgreSQL exporter is not answering"
+          description: "hearth db status on {{ $labels.host }}; the suite's logins, notes, drive and mail all read that database."
+
+      # Mail waiting in a Postfix queue: more than 50 messages for 30 minutes means deliveries are deferring (a dead
+      # LMTP target, a milter down, outbound 25 blocked), not normal traffic.
+      - alert: MailQueueBacklog
+        expr: postfix_showq_queue_depth > 50
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }} has {{ $value }} messages in Postfix's {{ $labels.queue }} queue for 30 minutes"
+          description: "On the node: hearth mail queue; journalctl -u postfix --since -1h | grep -E 'deferred|refused|timed out'."
+
+      # Fires forever on purpose and is routed to Alertmanager's null receiver. Its presence (hearth metrics alerts,
+      # hearth metrics status) proves Prometheus evaluates rules and reaches Alertmanager; its absence is the alarm
+      # nobody else can raise. Never mailed.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Always firing: Prometheus reaches Alertmanager"

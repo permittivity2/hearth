@@ -99,12 +99,13 @@ sub sites ($self) {
             my $mod = eval { $cli->module($n) } or next;
             next unless $mod->can('http_sites');
             for my $hs ($mod->http_sites) {
+                push @problems, "site $hs->{name}: role must be a lower-case word" if defined $hs->{role} && $hs->{role} !~ /^[a-z][a-z0-9_-]*$/;
                 my @hosts = map { $self->host_for($_) } (ref $hs->{host} eq 'ARRAY' ? @{ $hs->{host} } : ($hs->{host}));
                 my $kind = defined $hs->{proxy} ? 'proxy' : defined $hs->{redirect} ? 'redirect' : 'root';
                 # metrics: the daemon behind the site answers /metrics there (a Hearth daemon's own counters), for the metrics node alone
                 push @problems, "site $hs->{name}: metrics must be an http://host:port URL" if defined $hs->{metrics} && $hs->{metrics} !~ m{^http://[A-Za-z0-9.\[\]:_-]+(?::\d+)?/?$};
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
-                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), ($hs->{yield} ? (yield => 1) : ()),
+                           (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()) };
             }
         }
@@ -180,10 +181,11 @@ sub render ($self, $site) {
     # (auth basic: the login service's 401 carries WWW-Authenticate, and nginx's auth_request
     # passes that header on to the client by itself -- no error_page needed)
     my $basic = ($site->{auth} // '') eq 'basic';
+    my $role = defined $site->{role} ? "?role=$site->{role}" : '';   # a site for one role (role => 'admin'): the login answers 403 to everyone else
     my $auth_pre = !$site->{auth} ? '' : $basic ? <<"EOT" : <<"EOT";
     location = /_hearth/auth {
         internal;
-        proxy_pass $site->{login_listen}/auth;
+        proxy_pass $site->{login_listen}/auth$role;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI \$request_uri;
@@ -191,7 +193,7 @@ sub render ($self, $site) {
 EOT
     location = /_hearth/auth {
         internal;
-        proxy_pass $site->{login_listen}/whoami;
+        proxy_pass $site->{login_listen}/whoami$role;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI \$request_uri;

@@ -137,7 +137,7 @@ $spawn->(4242);
 {
     local $ENV{HEARTH_PROC} = "$d/proc";
     my @saved = @cmds;                         # the settle test adds commands; the assertion below counts the first run's
-    my $w5 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5->{reload_wait} = 1;
+    my $w5 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' }, wiki => { root => '/srv/wiki' }, late => { root => '/srv/late' } }); $w5->{reload_wait} = 1; $w5->{nginx_error_log} = "$d/no-such-error.log";   # not the box's own: a CI runner has an nginx error log of its own
     is_deeply [ $w5->_workers ], [4242], 'worker found in /proc';
     my $t0 = time;
     my @c5 = $w5->reconcile;

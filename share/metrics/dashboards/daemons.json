@@ -1,0 +1,627 @@
+{
+  "annotations" : {
+    "list" : []
+  },
+  "editable" : false,
+  "id" : null,
+  "panels" : [
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 0,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "count(up{job=\"hearth\"} == 1)",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Daemons up",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 5,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Requests/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              },
+              {
+                "color" : "yellow",
+                "value" : 0.01
+              },
+              {
+                "color" : "red",
+                "value" : 0.5
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 4,
+        "x" : 10,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"5xx\"}[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "5xx errors/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 14,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"4xx\"}[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "4xx/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 5,
+        "x" : 19,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(hearth_http_in_flight)",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "In-flight",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(app)(rate(hearth_http_requests_total[5m]))",
+          "legendFormat" : "{{app}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Request rate by app",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(app)(rate(hearth_http_requests_total{status_class=\"5xx\"}[5m]))",
+          "legendFormat" : "{{app}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "5xx error rate by app",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "s"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(app)(rate(hearth_http_request_seconds_sum[5m])) / clamp_min(sum by(app)(rate(hearth_http_request_seconds_count[5m])), 1)",
+          "legendFormat" : "{{app}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Avg request latency by app",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "short"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum by(app)(hearth_http_in_flight)",
+          "legendFormat" : "{{app}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Requests in flight by app",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "normal"
+            }
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 20
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"2xx\"}[5m]))",
+          "legendFormat" : "2xx",
+          "refId" : "A"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"3xx\"}[5m]))",
+          "legendFormat" : "3xx",
+          "refId" : "B"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"4xx\"}[5m]))",
+          "legendFormat" : "4xx",
+          "refId" : "C"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(hearth_http_requests_total{status_class=\"5xx\"}[5m]))",
+          "legendFormat" : "5xx",
+          "refId" : "D"
+        }
+      ],
+      "title" : "Requests/s by status class",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "s"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 20
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "max by(app)(time() - process_start_time_seconds{job=\"hearth\"})",
+          "legendFormat" : "{{app}}",
+          "refId" : "A"
+        }
+      ],
+      "title" : "Uptime (since last restart) by app",
+      "type" : "timeseries"
+    }
+  ],
+  "refresh" : "30s",
+  "schemaVersion" : 39,
+  "tags" : [
+    "hearth",
+    "daemons"
+  ],
+  "templating" : {
+    "list" : []
+  },
+  "time" : {
+    "from" : "now-6h",
+    "to" : "now"
+  },
+  "timezone" : "browser",
+  "title" : "Hearth daemons",
+  "uid" : "hearth-daemons",
+  "version" : 1
+}

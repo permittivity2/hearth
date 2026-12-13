@@ -1,0 +1,315 @@
+{
+  "annotations" : {
+    "list" : []
+  },
+  "editable" : false,
+  "id" : null,
+  "panels" : [
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "red",
+                "value" : null
+              },
+              {
+                "color" : "green",
+                "value" : 1
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 8,
+        "x" : 0,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value_and_name"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "nginx_up",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "nginx up",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "none"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 8,
+        "x" : 8,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(nginx_connections_active)",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "nginx active conns",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "thresholds" : {
+            "mode" : "absolute",
+            "steps" : [
+              {
+                "color" : "green",
+                "value" : null
+              }
+            ]
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 4,
+        "w" : 8,
+        "x" : 16,
+        "y" : 0
+      },
+      "options" : {
+        "colorMode" : "value",
+        "graphMode" : "area",
+        "reduceOptions" : {
+          "calcs" : [
+            "lastNotNull"
+          ],
+          "fields" : "",
+          "values" : false
+        },
+        "textMode" : "value"
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "sum(rate(nginx_http_requests_total[5m]))",
+          "legendFormat" : "",
+          "refId" : "A"
+        }
+      ],
+      "title" : "nginx req/s",
+      "type" : "stat"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "reqps"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 0,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "rate(nginx_http_requests_total[5m])",
+          "legendFormat" : "requests/s",
+          "refId" : "A"
+        }
+      ],
+      "title" : "nginx requests / sec",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "short"
+        },
+        "overrides" : []
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 12,
+        "x" : 12,
+        "y" : 12
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "nginx_connections_active",
+          "legendFormat" : "active",
+          "refId" : "A"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "nginx_connections_reading",
+          "legendFormat" : "reading",
+          "refId" : "B"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "nginx_connections_writing",
+          "legendFormat" : "writing",
+          "refId" : "C"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "nginx_connections_waiting",
+          "legendFormat" : "waiting",
+          "refId" : "D"
+        }
+      ],
+      "title" : "nginx connections",
+      "type" : "timeseries"
+    }
+  ],
+  "refresh" : "30s",
+  "schemaVersion" : 39,
+  "tags" : [
+    "hearth",
+    "web"
+  ],
+  "templating" : {
+    "list" : []
+  },
+  "time" : {
+    "from" : "now-6h",
+    "to" : "now"
+  },
+  "timezone" : "browser",
+  "title" : "Web and edge (nginx)",
+  "uid" : "hearth-web-nginx",
+  "version" : 1
+}
