@@ -64,7 +64,7 @@ sub hearth ($self, @set) {
 sub _config_stamp ($self) {
     my $c = Hearth::Config->new;
     my @f = ($c->conf_path, $c->conf_d, glob($c->conf_d . '/*.yml'));
-    return join ',', map { my @s = stat $_; @s ? "$_=$s[9]" : () } @f;
+    return join ',', map { my @s = Time::HiRes::stat($_); @s ? "$_=$s[1]:$s[7]:$s[9]" : () } @f;   # inode (spew_atomic renames a new file in), size, mtime to the microsecond: two writes within one second are both seen
 }
 sub base_domain ($self) { return lc($self->hearth->{base_domain} // 'example.com') }
 

@@ -198,8 +198,12 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is_deeply $a2->masters, [], 'no masters configured';
     is $a2->node_name, 'node.home.test', 'no hostname readable: node.<base_domain>';
     spew_atomic("$d/config.d/fleet-masters.yml", "fleet:\n  masters:\n    - key: \"$line\"\n      from: [127.0.0.1]\n");
-    utime time + 2, time + 2, "$d/config.d/fleet-masters.yml";    # a new file: the directory's mtime changes too
     is_deeply [ map { $_->{label} } @{ $a2->masters } ], ['master'], 'the new drop-in is seen without a restart';
+    # deny right after allow, within the same second (CI did): the stamp is inode+size+mtime to the microsecond, so the second write is seen too
+    spew_atomic("$d/config.d/fleet-masters.yml", "fleet:\n  masters: []\n");
+    is_deeply $a2->masters, [], 'a second write within the same second is seen too (deny right after allow)';
+    spew_atomic("$d/config.d/fleet-masters.yml", "fleet:\n  masters:\n    - key: \"$line\"\n      from: [127.0.0.1]\n");
+    is_deeply [ map { $_->{label} } @{ $a2->masters } ], ['master'], 'and a third';
 }
 
 # ---- the feature module ----------------------------------------------------------------------------------
