@@ -517,10 +517,11 @@ jobs:
           for i in $(seq 1 60); do sudo hearth metrics targets | grep -E "DOWN|waiting for the first scrape" >/dev/null || break; sleep 3; done   # the exporters apply just started, their first scrapes
           sudo hearth metrics targets
           sudo hearth metrics status
-          curl -sS -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 401 >/dev/null          # a stranger
+          curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep "^302 https://login.example.com/login?next=" >/dev/null   # a stranger is sent to sign in
           curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep "Ready" >/dev/null             # ann is an admin
           echo "user-password" | sudo hearth account add viewer@example.test --name Viewer >/dev/null
-          curl -sS -o /dev/null -w "%{http_code}\n" -u viewer@example.test:user-password --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 403 >/dev/null   # viewer is not
+          curl -fsS -c /tmp/jar-viewer -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=viewer@example.test&password=user-password" https://login.example.com/login
+          curl -sS -o /dev/null -w "%{http_code}\n" -b /tmp/jar-viewer --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/prometheus/-/ready | grep -x 403 >/dev/null   # signed in but not an admin: refused
           if dpkg -s grafana >/dev/null 2>&1; then
             for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break; sleep 1; done
             curl -fsS -H "X-Remote-User: ann@example.test" http://127.0.0.1:3000/api/health | grep '"database": *"ok"' >/dev/null
