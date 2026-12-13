@@ -202,13 +202,15 @@ sub server_units ($self) { return @SERVER_UNITS }
 sub server_packages ($self) { return @SERVER_PACKAGES }
 # the manifest lists the client's unit; the server's are only known from the config. Grafana's only once the package
 # is here: it comes from the fleet's own apt repository, and a node without that source runs the rest.
-sub units ($self) { return () unless $self->server; return ((grep { $_ ne 'grafana-server.service' || $self->grafana_installed } @SERVER_UNITS), $REFRESH_TIMER) }
+sub units ($self) { return () unless $self->server; return ((grep { $_ ne 'grafana-server.service' || $self->grafana_wanted } @SERVER_UNITS), $REFRESH_TIMER) }
 sub grafana_installed ($self) { return $self->{_grafana} //= ($self->cli && $self->cli->node->pkg_installed('grafana')) ? 1 : 0 }
 # is grafana installable here? (apt knows a candidate)
 sub grafana_available ($self) {
-    my ($rc, $out) = $self->runner->('apt-cache', 'policy', 'grafana');
-    return ($rc == 0 && $out =~ /^\s*Candidate:\s*(?!\(none\))\S/m) ? 1 : 0;
+    return $self->{_grafana_avail} //= do { my ($rc, $out) = $self->runner->('apt-cache', 'policy', 'grafana'); ($rc == 0 && $out =~ /^\s*Candidate:\s*(?!\(none\))\S/m) ? 1 : 0 };
 }
+# installed, or about to be: apply lists the units before prepare() installs the packages, so the unit is wanted as
+# soon as apt can provide the package and apply starts it in the same run
+sub grafana_wanted ($self) { return ($self->grafana_installed || $self->grafana_available) ? 1 : 0 }
 
 # HTTP on the loopback (HTTP::Tiny; `http` injectable): { success, status, content }
 sub http ($self, $method, $url, $body = undef, %o) {

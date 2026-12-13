@@ -339,6 +339,10 @@ is_deeply [ grep { !/^(asked|wrote|rewrote|removed)/ } metrics()->prepare ], [],
 # a node without the fleet's apt source: Prometheus and the rest run, Grafana waits, and the doctor says so
 $no_grafana = 1; $missing{grafana} = 1;
 my $ng = metrics();
+is_deeply [ metrics(fcfg => {})->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service hearth-metrics-refresh.timer)], 'not installed and not installable: grafana-server.service is not a unit here';
+$no_grafana = 0;
+is_deeply [ metrics()->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service hearth-metrics-refresh.timer)], 'not installed but installable: the unit is wanted (apply installs and starts it in one run)';
+$no_grafana = 1;
 is_deeply [ $ng->install_server ], ['grafana is not available from any apt source here (the fleet\'s repository, docs/metrics.md): no dashboards until it is'], 'no candidate for grafana: a note, nothing installed';
 unlike "@cmds", qr/apt-get .*install -- grafana/, 'and no apt-get for it';
 is_deeply [ $ng->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service hearth-metrics-refresh.timer)], 'grafana-server.service is not among the units then';

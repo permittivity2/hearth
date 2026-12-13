@@ -480,6 +480,7 @@ jobs:
           sudo hearth metrics targets | grep -E "^node\s+\S+\s+\S+\s+metrics\s+up$" >/dev/null
           for i in $(seq 1 40); do sudo hearth metrics targets | grep -E "^hearth\s+login.example.com:443\s+\S+\s+login\s+up$" >/dev/null && break; sleep 2; done
           sudo hearth metrics targets | grep -E "^hearth\s+login.example.com:443\s+\S+\s+login\s+up$" >/dev/null                 # a daemon scraped through its site, over TLS
+          for i in $(seq 1 45); do sudo hearth metrics targets | grep -E "^blackbox-http\s+https://login.example.com/\s+\S+\s+probe\s+up$" >/dev/null && break; sleep 2; done   # file_sd re-reads the probe list within 60 s
           sudo hearth metrics targets | grep -E "^blackbox-http\s+https://login.example.com/\s+\S+\s+probe\s+up$" >/dev/null
           for i in $(seq 1 30); do curl -fsS 'http://127.0.0.1:9090/prometheus/api/v1/query?query=probe_success{instance="https://login.example.com/"}' | grep '"1"' >/dev/null && break; sleep 2; done
           curl -fsS 'http://127.0.0.1:9090/prometheus/api/v1/query?query=probe_success{instance="https://login.example.com/"}' | grep '"1"' >/dev/null   # the site answers over TLS the prober trusts
