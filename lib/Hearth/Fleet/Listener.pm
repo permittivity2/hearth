@@ -7,6 +7,7 @@ use Hearth;
 use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
+use Hearth::Fleet::Overview ();
 use Hearth::Util qw(slurp valid_ipv4 node_label);
 
 # Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
@@ -38,6 +39,13 @@ sub daemon       ($self) { return 'fleet' }
 sub default_port ($self) { return 8470 }
 sub verbs        ($self) { return () }        # the verbs are `hearth fleet ...`, the top-level command
 sub http_sites   ($self) { return () }        # no site: the masters speak to the listener itself
+
+# the overview timer (hearth fleet overview --write every minute, docs/fleet.md "The fleet screen") runs on a
+# node that asks the fleet: a master key here and fleet.nodes set; elsewhere the unit is not the feature's
+use constant REFRESH_TIMER => 'hearth-fleet-refresh.timer';
+sub units ($self) { return $self->is_master ? (REFRESH_TIMER) : () }
+sub is_master ($self) { my $f = $self->config->load->{fleet}; return (-f $self->master_key_file && ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY' && @{ $f->{nodes} }) ? 1 : 0 }
+sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
 
 sub fleet_dir { return $ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet' }
 sub state_dir { return $ENV{HEARTH_FLEET_STATE} // '/var/lib/hearth/fleet' }
@@ -142,6 +150,12 @@ sub check ($self) {
         push @notes, 'no master key on this node (hearth fleet key) -- only needed to ask other nodes' unless -f $self->master_key_file;
     }
     else { push @notes, 'no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow "<that line>" --from <its address>' }
+    if ($self->is_master) {
+        # the overview the admin page shows: written every minute by the timer; old means the timer is not running it
+        my $ov = Hearth::Fleet::Overview::read($self->overview_file);
+        if (!$ov) { push @notes, 'no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)' }
+        elsif ((my $age = Hearth::Fleet::Overview::age($ov)) > 300) { push @problems, 'the fleet overview is ' . Hearth::Fleet::Overview::ago($age) . ' old -- hearth-fleet-refresh.timer is not refreshing it (journalctl -u hearth-fleet-refresh)' }
+    }
     return { problems => \@problems, notes => \@notes };
 }
 
@@ -153,7 +167,8 @@ sub status_text ($self) {
 }
 
 sub data ($self) {
-    return -d state_dir() ? ({ what => 'the pinned node names, the job logs and who asked', path => state_dir() }) : ();
+    return ((-d state_dir() ? { what => 'the pinned node names, the job logs and who asked', path => state_dir() } : ()),
+            (-f $self->overview_file ? { what => 'the fleet overview the admin page shows', path => $self->overview_file } : ()));
 }
 
 1;

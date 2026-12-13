@@ -283,7 +283,8 @@ sub cmd_status ($self, $name = undef, @rest) {
     if ($self->{opt}{json}) {
         print {$self->{out}} JSON::PP->new->canonical->pretty->encode({
             hearth => $Hearth::VERSION, hostname => $self->node->hostname, base_domain => $cfg->{base_domain},
-            ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, disk_avail_mb => $disk,
+            ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, ram_avail_mb => $self->node->mem_avail_mb, disk_avail_mb => $disk,
+            uptime_seconds => $self->node->uptime_seconds,    # the fleet overview shows these per node (docs/fleet.md)
             features => \@rows, warnings => \@warn, ok => ($bad ? JSON::PP::false : JSON::PP::true),
         });
         return $bad ? 1 : 0;
@@ -341,8 +342,8 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
-    if ($what =~ /^(?:key|allow|deny|nodes|ask|run|job|trust|forget)$/) { my $m = "cmd_$what"; return $fleet->$m(@nodes) // 0 }
-    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | key | allow | deny | nodes | ask | run | job | trust | forget   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|job|trust|forget)$/) { my $m = "cmd_$what"; return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | job | trust | forget   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
@@ -517,6 +518,8 @@ usage: hearth <command> [options]
   logs [<feature>] [-f] [--lines N] [--since=<when>]   journal of the feature's units (or all of Hearth)
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, through its fleet listener
+  fleet overview [--json|--cached]   the fleet grid: every node, every feature, ok/PROBLEM/down (what the admin page shows;
+                         --write is what hearth-fleet-refresh.timer runs every minute on a master)
   fleet upgrade [<node>...]   the hearthd upgrade on every node as a job, one after the other (stops at a failure)
   fleet apply [<node>...]     hearth apply on every node as a job
   fleet key              this node's master key (made once, root only); prints the line the nodes allow

@@ -246,13 +246,25 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is_deeply $c->{problems}, ["the certificate does not carry this node's name node-one.home.test (hearth cert renew)", 'fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'the certificate without the node name';
     $probe->{names} = ['home.test', 'node-one.home.test'];
     spew_atomic("$d/fleetstate/seen.json", JSON::PP->new->encode({ $b64 => { label => 'master', from => '198.51.100.7', at => 1 } }));
+    is_deeply [ $mod->units ], [], 'no master key: the overview timer is not this node\'s';
     spew_atomic("$d/fleetdir/master.key", "x\n");
+    # a master now (a key, and fleet.nodes in the config): the overview timer is the feature's, and the overview it writes is checked
+    local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleetstate/overview.json";
+    is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'a key and fleet.nodes: hearth-fleet-refresh.timer is tied with the feature';
     $c = $mod->check;
     is_deeply $c->{problems}, ['fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'healthy but for the bad entry';
-    is_deeply $c->{notes}, [], 'no notes once the master has asked and a key is here';
+    is_deeply $c->{notes}, ['no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)'], 'a master without an overview yet: a note';
+    require Hearth::Fleet::Overview;
+    Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time), $ENV{HEARTH_FLEET_OVERVIEW});
+    $c = $mod->check;
+    is_deeply $c->{notes}, [], 'no notes once the master has asked, a key is here and the overview is fresh';
+    Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time - 1800), $ENV{HEARTH_FLEET_OVERVIEW});
+    $c = $mod->check;
+    like $c->{problems}[-1], qr/^the fleet overview is 30 min ago old -- hearth-fleet-refresh\.timer is not refreshing it/, 'an overview half an hour old: the timer is not running it';
+    Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(answers => [], features => [], now => time), $ENV{HEARTH_FLEET_OVERVIEW});
     is $mod->status_text, 'answering on 198.51.100.8:8470, 1 master', 'status text with the masters';
     { local $ENV{HEARTH_FLEET_INSIDE} = 1; is_deeply $mod->health, { up => 1, answers => 1, hearthd => $Hearth::VERSION, inside => 1 }, 'inside the listener: answering, no probe' }
-    is_deeply [ $mod->data ], [ { what => 'the pinned node names, the job logs and who asked', path => "$d/fleetstate" } ], 'what forget keeps';
+    is_deeply [ $mod->data ], [ { what => 'the pinned node names, the job logs and who asked', path => "$d/fleetstate" }, { what => 'the fleet overview the admin page shows', path => "$d/fleetstate/overview.json" } ], 'what forget keeps: the state, and the overview';
     # reconcile (Hearth::Daemon's): an old daemon is restarted
     @runs = ();
     $probe = { up => 1, answers => 1, hearthd => '0.1.0', names => [] };

@@ -1,0 +1,12 @@
+[Unit]
+Description=Hearth fleet -- ask every node what it runs and whether it works, write the fleet overview
+Documentation=man:hearth(8)
+After=network-online.target hearth-fleet.service
+
+# What hearth-fleet-refresh.timer runs every minute on a node that asks the fleet (a master key and
+# fleet.nodes): `hearth fleet overview --write` asks every node through its listener and writes
+# /var/lib/hearth/fleet-overview.json (0640 root:hearth) for the admin page, and fleet.prom for the
+# metrics server when the metrics feature is on here. Elsewhere it exits 0 with one line.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth fleet overview --write --quiet

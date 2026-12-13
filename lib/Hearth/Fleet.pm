@@ -5,6 +5,8 @@ use JSON::PP ();
 use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
+use Hearth::Fleet::Overview ();
+use POSIX ();
 use Hearth::Util qw(table slurp errmsg valid_ipv4 node_label);
 
 # `hearth fleet ...`: the fleet-wide half of "off is asserted" -- every node's enabled set,
@@ -24,6 +26,9 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 node_label);
 #
 #   status|doctor|upgrade|apply   every node in fleet.nodes: `hearth --json status|doctor` through its listener;
 #                                 apply and the hearthd upgrade as jobs there, followed to their end
+#   overview                      the fleet grid -- every node, every feature, ok/PROBLEM/down -- from both answers
+#                                 of every node at once (Hearth::Fleet::Overview); --write is what
+#                                 hearth-fleet-refresh.timer runs every minute on a master, for the admin page
 #   nodes|ask|run|job             one node: its listener, a verb, a job
 #   key|allow|deny                this node's master key; who may ask this node
 #   trust|forget                  the certificate name pinned for a node: asserted by hand (a node of another
@@ -32,16 +37,17 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 node_label);
 # The edge, the metrics server and the monitor use ->ask and ->doctor; a `runner` passed by
 # them is accepted and ignored (the ssh days).
 
-sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep} }
+sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep}; $self->{parallel} = $o{parallel} }
 sub new ($class, %o) {
     my $cli = $o{cli};
-    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep});
+    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep}, parallel => $o{parallel});
 }
 
 sub verbs ($self) {
     return (
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
+        { name => 'overview', args => '[--json] [--cached | --write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: the file the timer wrote; --write: write it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (stops at a failure)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
         { name => 'key', args => '[--json]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow', root => 1 },
@@ -143,6 +149,110 @@ sub doctor ($self, @nodes) {
     return map { $self->ask($_, 'doctor') } @nodes;
 }
 
+# ---- the overview: both answers of every node, in one pass ----------------------------------------
+
+use constant PARALLEL => 10;    # nodes asked at once: a dead node costs its timeout once, not once per node
+
+sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
+# this node asks the fleet: it has a master key and fleet.nodes names whom
+sub is_master ($self) { return (-f $self->master_key_file && $self->nodes) ? 1 : 0 }
+
+# status and doctor of every node: [ { node, status => {...}, doctor => {...} }, ... ] in the order given. The
+# nodes are asked in parallel (forked children, PARALLEL at a time; each child asks one node twice and hands
+# both answers back as JSON over a pipe), so the whole pass takes about one node's time -- a node that does not
+# answer costs its timeout once. A test's fake client runs in-process (parallel => 0).
+sub ask_both ($self, @nodes) {
+    my $par = $self->{parallel} // 1;
+    return map { { node => $_, status => $self->ask($_, 'status'), doctor => $self->ask($_, 'doctor') } } @nodes unless $par && @nodes > 1;
+    my @out;
+    while (my @batch = splice @nodes, 0, PARALLEL) {
+        my @kids;
+        for my $node (@batch) {
+            pipe(my $r, my $w) or die "pipe: $!\n";
+            my $pid = fork;
+            die "fork: $!\n" unless defined $pid;
+            if (!$pid) {
+                close $r;
+                my $a = eval { { status => $self->ask($node, 'status'), doctor => $self->ask($node, 'doctor') } } // { status => { node => $node, error => Hearth::Fleet::Client::host_of($node) . ': asking failed: ' . errmsg($@) } };
+                print {$w} JSON::PP->new->encode($a);
+                close $w;
+                POSIX::_exit(0);     # not exit: no END blocks, no destructors of the parent's objects
+            }
+            close $w;
+            push @kids, [ $node, $pid, $r ];
+        }
+        for my $k (@kids) {
+            my ($node, $pid, $r) = @$k;
+            my $txt = do { local $/; <$r> };
+            close $r;
+            waitpid $pid, 0;
+            my $a = eval { JSON::PP->new->decode($txt // '') };
+            $a = { status => { node => $node, error => Hearth::Fleet::Client::host_of($node) . ': the ask of this node died without an answer' } } unless ref $a eq 'HASH';
+            push @out, { node => $node, %$a };
+        }
+    }
+    return @out;
+}
+
+# the overview structure (Hearth::Fleet::Overview::build) from a fresh ask of every node in fleet.nodes
+sub gather_overview ($self, %o) {
+    my @nodes = $self->nodes;
+    die "fleet: no nodes listed (fleet.nodes in the config)\n" unless @nodes;
+    my $c = $self->client;
+    $c->key;    # no master key: say so before forking anything
+    local $c->{timeout} = $o{timeout} // 6;     # a dead node: its connect timeout, once; a status takes a node a few seconds
+    my @answers = $self->ask_both(@nodes);
+    $_->{pin} = $c->pin(Hearth::Fleet::Client::host_of($_->{node})) for @answers;
+    my $cli = $self->{cli};
+    return Hearth::Fleet::Overview::build(answers => \@answers, features => [ $cli->features->names ], now => time,
+                                          from => { hostname => (eval { $cli->node->hostname } // ''), address => $self->own_address, hearth => $Hearth::VERSION });
+}
+
+# the file for the admin page (0640 root:hearth), and fleet.prom for the metrics server when the metrics feature
+# is on here and the node exporter's textfile directory exists; the paths written
+sub write_overview ($self, $ov) {
+    my @w = (Hearth::Fleet::Overview::write($ov));
+    if (eval { $self->{cli}->config->is_enabled('metrics') } && -d Hearth::Exporters::textfile_dir()) {
+        my $f = Hearth::Exporters::textfile_dir() . '/fleet.prom';
+        Hearth::Util::spew_atomic($f, Hearth::Fleet::Overview::prom_text($ov), 0644);
+        push @w, $f;
+    }
+    return @w;
+}
+
+# `hearth fleet overview [--json] [--cached | --write [--quiet]]`
+sub cmd_overview ($self, @args) {
+    my $o = $self->getopts(\@args, 'cached', 'write', 'quiet');
+    die "usage: hearth fleet overview [--json] [--cached | --write [--quiet]]\n" if @args || ($o->{cached} && $o->{write});
+    my $ov;
+    if ($o->{cached}) {
+        $ov = Hearth::Fleet::Overview::read($self->overview_file)
+            or die 'no fleet overview here yet (' . $self->overview_file . "): this node asks no nodes, or hearth-fleet-refresh.timer has not run -- sudo hearth fleet overview asks now\n";
+    }
+    else {
+        $self->{cli}->need_root('fleet overview');
+        unless ($self->is_master) {
+            # the timer's unit runs this on every node with the fleet feature: where nothing is to be asked, one line and exit 0
+            my $why = -f $self->master_key_file ? 'fleet.nodes is not set in the config' : 'no master key here (sudo hearth fleet key makes one)';
+            if ($o->{write}) { $self->say("this node asks no nodes: $why -- the fleet overview is made on a node that does"); return 0 }
+            die "this node asks no nodes: $why (docs/fleet.md, \"The fleet screen\")\n";
+        }
+        $ov = $self->gather_overview;
+        if ($o->{write}) {
+            my @w = $self->write_overview($ov);
+            if ($self->opt('json')) { $self->json({ written => \@w, summary => $ov->{summary} }); return 0 }
+            unless ($o->{quiet}) {
+                $self->say("wrote $_") for @w;
+                $self->say(sprintf('  %d node%s, %d reachable, %d feature%s with problems', $ov->{summary}{nodes}, $ov->{summary}{nodes} == 1 ? '' : 's', $ov->{summary}{reachable}, $ov->{summary}{problems}, $ov->{summary}{problems} == 1 ? '' : 's'));
+            }
+            return 0;     # the timer's run is not a doctor: what is wrong is on the page, not in a failed unit
+        }
+    }
+    if ($self->opt('json')) { $self->json($ov); return Hearth::Fleet::Overview::trouble($ov) }
+    $self->say(Hearth::Fleet::Overview::text($ov, cached => $o->{cached}));
+    return Hearth::Fleet::Overview::trouble($ov);
+}
+
 # rows for the status table: node, hearth version, enabled features, problems
 sub status_rows ($self, @answers) {
     my @rows;
@@ -182,11 +292,22 @@ sub cmd_key ($self, @args) {
     elsif ($self->dry_run) { $self->say("would make the master key $file (root only)"); return 0 }
     else { $line = Hearth::Fleet::Sign::keygen($file, $self->label); $made = 1 }
     my $addr = $self->own_address // '<this node\'s fleet address>';
-    if ($self->opt('json')) { $self->json({ key => $line, file => $file, created => ($made ? JSON::PP::true : JSON::PP::false), from => $addr }); return 0 }
+    my @changed = $made ? $self->_apply_fleet : ();     # a master now: the overview timer follows (when fleet.nodes is set)
+    if ($self->opt('json')) { $self->json({ key => $line, file => $file, created => ($made ? JSON::PP::true : JSON::PP::false), from => $addr, changed => \@changed }); return 0 }
     $self->say(($made ? 'made the master key ' : 'the master key is ') . "$file (root only); its public line:", '', "  $line", '',
                'On every node this one is to ask (fleet.nodes), as root:', '', "  hearth fleet allow \"$line\" --from $addr", '',
-               'Then, here: hearth fleet ask <node> status; hearth fleet nodes.');
+               'Then, here: hearth fleet ask <node> status; hearth fleet nodes; hearth fleet overview (the admin page shows the same grid).');
+    $self->say(map { "  $_" } @changed);
     return 0;
+}
+# the fleet feature applied here, when it is on: hearth-fleet-refresh.timer is tied on a node with a key and fleet.nodes
+sub _apply_fleet ($self) {
+    my $cli = $self->{cli};
+    return () unless eval { $cli->config->is_enabled('fleet') && $cli->features->exists('fleet') } && $cli->can('apply_obj');
+    my $r = $cli->apply_obj(only => ['fleet'])->run;
+    $self->say_err("warning: $_") for @{ $r->{warnings} };
+    $self->say_err("error: $_") for @{ $r->{errors} };
+    return @{ $r->{changed} };
 }
 
 sub cmd_allow ($self, @args) {

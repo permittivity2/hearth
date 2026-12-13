@@ -5,6 +5,7 @@ use IO::Select ();
 use JSON::PP ();
 use YAML::XS ();
 use File::Path qw(make_path);
+use Fcntl qw(:flock);
 use Hearth;
 use Hearth::Fleet::Sign ();
 use Hearth::Util qw(slurp spew_atomic errmsg);
@@ -79,13 +80,27 @@ sub pins ($self) {
 sub pin ($self, $host) { my $p = $self->pins->{nodes}{$host}; return ref $p eq 'HASH' ? $p : undef }
 sub _save_pins ($self, $d) {
     my $f = $self->{pins_file};
-    my $dir = $f =~ s{/[^/]+$}{}r;
-    unless (-d $dir) { make_path($dir, { mode => 0700 }); chmod 0700, $dir }
+    $self->_pins_dir;
     spew_atomic($f, "# Hearth: the certificate name each node showed on first contact (hearth fleet nodes; hearth fleet forget <node> clears one). Not configuration.\n" . YAML::XS::Dump($d), 0600);
+}
+sub _pins_dir ($self) {
+    my $dir = $self->{pins_file} =~ s{/[^/]+$}{}r;
+    unless (-d $dir) { make_path($dir, { mode => 0700 }); chmod 0700, $dir }
+    return $dir;
+}
+# every read-modify-write of the pins under one lock: the fleet overview asks the nodes in parallel
+# (forked children, each recording its node), and two writers must not lose each other's pin
+sub _pins_lock ($self) {
+    my $lock = $self->{pins_file} . '.lock';
+    $self->_pins_dir;
+    open my $fh, '>>', $lock or die "open $lock: $!\n";
+    flock($fh, LOCK_EX) or die "lock $lock: $!\n";
+    return $fh;     # released when it goes out of scope
 }
 # a contact with the node: its name (and version) recorded, the file written only when a field changed
 # or the last write is over a minute old (follow polls every 2 s; the file is not a heartbeat)
 sub remember ($self, $host, %f) {
+    my $lock = $self->_pins_lock;
     my $d = $self->pins;
     my $now = $self->{now}->();
     my $p = $d->{nodes}{$host};
@@ -99,6 +114,7 @@ sub remember ($self, $host, %f) {
 }
 # a name asserted by hand (hearth fleet trust): the pin, marked by_hand, replaces whatever was pinned
 sub trust ($self, $host, $name) {
+    my $lock = $self->_pins_lock;
     my $d = $self->pins;
     my $old = $d->{nodes}{$host};
     my $p = $d->{nodes}{$host} = { first_seen => $self->{now}->(), name => lc $name, by_hand => 1,
@@ -107,6 +123,7 @@ sub trust ($self, $host, $name) {
     return $p;
 }
 sub forget ($self, $host) {
+    my $lock = $self->_pins_lock;
     my $d = $self->pins;
     return 0 unless delete $d->{nodes}{$host};
     $self->_save_pins($d);

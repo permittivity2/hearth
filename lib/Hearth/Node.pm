@@ -36,6 +36,18 @@ sub mem_total_mb ($self) {
     return $mi =~ /^MemTotal:\s+(\d+)\s*kB/m ? int($1 / 1024) : undef;
 }
 
+# what is free to use now (MemAvailable: the kernel's own estimate, cache counted as free)
+sub mem_avail_mb ($self) {
+    my $mi = eval { slurp("$self->{proc}/meminfo") } // '';
+    return $mi =~ /^MemAvailable:\s+(\d+)\s*kB/m ? int($1 / 1024) : undef;
+}
+
+# seconds since boot, whole
+sub uptime_seconds ($self) {
+    my $u = eval { slurp("$self->{proc}/uptime") } // '';
+    return $u =~ /^(\d+)/ ? $1 + 0 : undef;
+}
+
 sub disk_avail_mb ($self, $path = undef) {
     my ($rc, $out) = $self->{runner}->('df', '-Pm', '--', $path // $self->{root});
     return undef unless $rc == 0;

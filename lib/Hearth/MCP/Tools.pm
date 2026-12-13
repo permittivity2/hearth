@@ -75,6 +75,7 @@ my @TOP = (
     { name => 'logs',     args => '[<feature>] [--lines N] [--since <when>]', summary => 'the journal of a feature\'s units, or of all of Hearth with this server\'s audit lines (100 lines unless --lines; feature mcp is the audit alone)', read => 1, code => \&_logs },
     { name => 'fleet',    args => 'status [<node>...] [--json]', summary => 'every node in fleet.nodes through its fleet listener: version, enabled set, state', read => 1, fleet => 1 },
     { name => 'fleet',    args => 'doctor [<node>...] [--json]', summary => 'hearth doctor on every node in fleet.nodes, through its fleet listener', read => 1, fleet => 1 },
+    { name => 'fleet',    args => 'overview [--json] [--cached]', summary => 'the fleet grid: every node in fleet.nodes, every feature, each cell off/ok/problem/down with the words, a node that does not answer as one row (--cached: the file the timer wrote, as the admin page shows it)', read => 1, fleet => 1 },
     { name => 'fleet',    args => 'nodes [--json]', summary => 'every node in fleet.nodes over its fleet listener: answering or not, its certificate name, hearthd version, last contact', read => 1, fleet => 1 },
     { name => 'fleet',    args => 'ask <node> status|doctor|features', summary => 'a node\'s hearth --json <verb> through its fleet listener, signed with this node\'s master key; the node\'s JSON as it printed it', read => 1 },
     { name => 'fleet',    args => 'allow [--json]', summary => 'the masters this node\'s fleet listener answers to, and when each last asked', read => 1 },

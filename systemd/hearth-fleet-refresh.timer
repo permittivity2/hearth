@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth fleet -- refresh the fleet overview every minute
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the fleet feature on a node that has a
+# master key and fleet.nodes (the one the admin page and the metrics server read the overview from).
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
