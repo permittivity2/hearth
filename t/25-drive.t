@@ -1,7 +1,8 @@
 # The drive: the page (Hearth::Drive::App under Test::Mojo, a temp root, a fake
 # identity store, the drive schema in memory) -- browse, upload, download, folders,
 # the trash, sharing by link (public, confined) and with a person (Shared with me,
-# the grantee only, confined), the usage total and the quota at both doors -- and
+# the grantee only, confined), several items at once (the selection bar: trash, move,
+# share, download as one streamed zip), the usage total and the quota at both doors -- and
 # its CLI module (the site with the WebDAV and /s/ locations, prepare: user + root
 # + nginx snippet + drop-in, reconcile: reload + folders, accounts, quota, recount,
 # shares, unshare, grants, ungrant, purge, deprovision hooks, forget).
@@ -22,6 +23,8 @@ require Hearth::Drive;
 require Hearth::Drive::Trash;
 require Hearth::CLI;
 require Mojo::JSON;
+require IO::Uncompress::Unzip;
+require Hearth::Drive::Zip;
 
 my $d = tempdir(CLEANUP => 1);
 $ENV{HEARTH_DRIVE_ROOT} = "$d/root"; make_path("$d/root"); chmod 02770, "$d/root";   # as hearth makes the root: setgid, group-writable
@@ -91,6 +94,12 @@ sub fresh (%o) {
 }
 my %origin = (Origin => 'https://drive.home.test');
 sub trash_names () { opendir my $dh, "$d/root/1/.Trash" or return (); return sort grep { !/^\./ } readdir $dh }
+sub zip_entries ($bytes) {    # a zip's entries, by name (bytes): { data, method (0 stored, 8 deflated) }
+    my $u = IO::Uncompress::Unzip->new(\$bytes) or die "unzip: cannot read that";
+    my %e;
+    do { my $h = $u->getHeaderInfo; my ($data, $buf) = (''); while ($u->read($buf) > 0) { $data .= $buf } $e{ $h->{Name} } = { data => $data, method => $h->{MethodID} } } while ($u->nextStream > 0);
+    return \%e;
+}
 
 # ---- strangers and health
 my $t = fresh();
@@ -405,7 +414,7 @@ like $s_block, qr/proxy_set_header X-Hearth-Account "";\n\s+proxy_set_header X-H
 like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_body_size 100m;/, 'max_file_mb from config');
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/root"], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => "$d/root" } ], 'forget --data';
-is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M or 0/;
+is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_zip_mb => '2G' })->check->{problems} }), qr/^max_zip_mb must be a whole number$/, 'max_zip_mb is checked'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M or 0/;
 is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 0, 'unlimited by default'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
 { local $ENV{HEARTH_DRIVE_ROOT}; like join("\n", @{ mod(fcfg => { root => 'relative' })->check->{problems} }), qr/root must be an absolute path/; is mod()->root, '/srv/hearth/drive', 'default root' }
 # prepare: the snippet (and the drop-in only for a non-default root)
@@ -556,7 +565,7 @@ symlink "$d/root", "$d/root/2/out";
 $bb->get_ok('/')->status_is(200);
 my $dom = $bb->tx->res->dom;
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.n a.name')->each ], [ 'apple', 'Work', 'Zoo', 'alpha.pdf', 'Beta.txt', 'gamma.JPG' ], 'folders first, then files, case-insensitive';
-is_deeply [ map { $_->text } $dom->find('table.files thead th')->each ], [ 'Name', 'Size', 'Shared', 'Uploaded', 'Type', '' ], 'the columns';
+is_deeply [ map { $_->text } $dom->find('table.files thead th')->each ], [ '', 'Name', 'Size', 'Shared', 'Uploaded', 'Type', '' ], 'the columns (the first is the checkbox)';
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.t')->each ], [ 'Folder', 'Folder', 'Folder', 'PDF', 'Text', 'Image' ], 'type words';
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.sh summary')->each ], [ ('no') x 6 ], 'nothing shared: "no"';
 is $dom->at('table.files tbody tr:nth-child(1) td.s')->text, "\x{2014}", 'a folder has no size'; is $dom->at('table.files tbody tr:nth-child(4) td.s')->text, '1 B';
@@ -641,6 +650,104 @@ $bb->post_ok('/trash/restore' => \%origin => form => { name => $row->at('form[ac
 $bb->get_ok('/trash')->content_like(qr{men\x{fc}\.txt restored to Caf\x{e9}\.});
 my $meta2 = Mojo::JSON::decode_json(slurp("$d/root/2/.Trash/.meta.json")); is_deeply [ sort keys %$meta2 ], ['gamma.JPG'], 'the record is UTF-8 JSON, the restored one gone from it';
 unlink "$d/root/2/out";
+
+# ---- several at once: a checkbox per row posts with the selection bar's form (form=sel); Trash, Move, Share and
+# Download take every ticked path, each item done or reported on its own; a plain form (the flash) or JSON (the script)
+$bb->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Batch' })->status_is(302);
+$bb->post_ok('/mkdir' => \%origin => form => { dir => 'Batch', name => $_ })->status_is(302) for 'Sub', 'Empty';
+$bb->post_ok('/upload' => \%origin => form => { dir => 'Batch', file => [ { content => 'one', filename => 'a.txt' }, { content => 'two', filename => 'b.txt' }, { content => 'x' x 3000, filename => 'c.jpg' } ] })->status_is(302);
+$bb->post_ok('/upload' => \%origin => form => { dir => 'Batch/Sub', file => { content => "deep\n", filename => 'deep.txt' } })->status_is(302);
+$bb->get_ok('/f/Batch')->status_is(200); $dom = $bb->tx->res->dom;
+# the markup: the bar is a form of its own above the table, the checkboxes belong to it, select-all in the head, one folder list
+ok $dom->at('form#sel.selbar[method="post"] input[name="back"][value="Batch"]'), 'the bar: a form, with the folder to come back to';
+is $dom->at('form#sel .selbar__count')->attr('aria-live'), 'polite', 'the count is announced'; like $dom->at('form#sel .selbar__count')->text, qr/^Tick items to act on several at once\.$/, 'and reads as an invitation without scripts';
+is_deeply [ map { $_->attr('formaction') } $dom->find('form#sel button[type="submit"]')->each ], [ '/move', '/grant', '/zip', '/delete' ], 'Move, Share, Download, Trash -- each to its endpoint';
+is_deeply [ map { $_->matches('[formnovalidate]') ? 1 : 0 } $dom->find('form#sel button[type="submit"]')->each ], [ 0, 1, 1, 1 ], 'only Move checks its box (Enter in the address box lands on Move and must not move anything)';
+ok $dom->at('form#sel button[type="reset"]'), 'and Clear, a reset: no script needed';
+is_deeply [ map { $_->attr('value') } $dom->find('table.files tbody input.sel[type="checkbox"][name="path"][form="sel"]')->each ], [ 'Batch/Empty', 'Batch/Sub', 'Batch/a.txt', 'Batch/b.txt', 'Batch/c.jpg' ], 'a checkbox per row (its path), in the bar\'s form';
+is $dom->at('table.files tbody input.sel[value="Batch/a.txt"]')->attr('aria-label'), 'Select a.txt', 'labelled by its item'; is $dom->at('table.files thead th.col-sel input.sel-all[type="checkbox"]')->attr('aria-label'), 'Select everything here', 'select all in the head';
+ok $dom->at('form#sel input[name="to"][list="drive-folders"][required]'), 'Move: a folder box with suggestions'; ok $dom->at('form#sel input[name="email"][type="email"]'), 'Share: an address box'; ok !$dom->at('form#sel select[name="expires"]'), 'no link for several: a link is per item';
+is_deeply [ map { $_->attr('value') } $dom->find('datalist#drive-folders option')->each ], [ '/', 'apple', 'Batch', 'Batch/Empty', 'Batch/Sub', "Caf\x{e9}", 'Work', 'Work/archive', 'Work/Reports', 'Work/Reports/2026', 'Zoo' ], 'the folders to pick from (/ is the top), once in the page';
+ok $dom->at('table.files tbody tr:nth-child(3) td.a details.rowmenu form[action="/move"] input[name="path"][value="Batch/a.txt"] ~ input[name="to"][list="drive-folders"]'), 'Move in the row menu too, with the same list';
+# Trash: each item on its own, what could not is named, the rest go; the trash's count comes back for the badge
+$bb->post_ok('/delete' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/nope', 'Batch/Empty', '.Trash' ], back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch', 'back to the folder the form names');
+ok !-e "$d/root/2/Batch/a.txt" && -f "$d/root/2/.Trash/a.txt" && -d "$d/root/2/.Trash/Empty", 'the two that could go are in the trash';
+$bb->get_ok('/f/Batch')->status_is(200)->content_like(qr{<div class="banner banner--ok" role="status">2 items moved to the trash\. Could not: nope \(no such file or folder\), \.Trash \(that path will not do\)\.</div>}, 'the notice: what went, what could not and why');
+$bb->post_ok('/delete' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/b.txt', 'Batch/gone.txt' ], back => 'Batch' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/done' => [ 'Batch/b.txt' ])->json_is('/failed' => [ { path => 'Batch/gone.txt', why => 'no such file or folder' } ])
+    ->json_is('/notice' => 'b.txt moved to the trash. Could not: gone.txt (no such file or folder).')->json_is('/trashed' => 4, 'the script: done, failed, the notice, the badge\'s count');
+$bb->post_ok('/delete' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/nope1', 'Batch/nope2' ] })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/done' => [])->json_is('/notice' => 'Could not: nope1 (no such file or folder), nope2 (no such file or folder).', 'nothing done: ok is false');
+$bb->post_ok('/delete' => \%origin => form => { path => [ 'Batch/nope1', 'Batch/nope2' ], back => 'Batch' })->status_is(302); $bb->get_ok('/f/Batch')->content_like(qr{banner--error" role="alert">Could not: nope1 \(no such file or folder\), nope2}, 'without scripts: an error banner');
+$bb->post_ok('/delete' => \%origin => form => { path => 'Batch/nope' })->status_is(404, 'one path alone answers as the row menu always had it'); $bb->post_ok('/delete' => \%origin => form => { path => [ 'Batch/c.jpg', 'Batch/Sub' ], back => 'nope' })->status_is(302)->header_is(Location => '/f/Batch', 'a back that is no folder: the first item\'s own');
+$bb->post_ok('/trash/restore' => \%origin => form => { name => $_ })->status_is(302) for 'a.txt', 'b.txt', 'Empty', 'c.jpg', 'Sub';
+ok -f "$d/root/2/Batch/a.txt" && -f "$d/root/2/Batch/b.txt" && -d "$d/root/2/Batch/Empty" && -f "$d/root/2/Batch/Sub/deep.txt", 'restored, each to Batch';
+# Move: into a folder (`to`; / is the top), each item by one rename -- whole or not at all; a name already there, a folder
+# into itself, an item that is there already: named, the rest move
+spew_atomic("$d/root/2/Batch/Sub/b.txt", 'taken');
+$bb->post_ok('/move' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/b.txt', 'Batch/Sub', 'Batch/Sub/deep.txt', 'Batch/nope' ], to => 'Batch/Sub', back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch');
+ok -f "$d/root/2/Batch/Sub/a.txt" && !-e "$d/root/2/Batch/a.txt", 'a.txt moved'; is slurp("$d/root/2/Batch/Sub/b.txt"), 'taken', 'b.txt: the one there is untouched'; ok -f "$d/root/2/Batch/b.txt", 'and ours stays where it was';
+ok -d "$d/root/2/Batch/Sub" && !-e "$d/root/2/Batch/Sub/Sub", 'Sub was not moved into itself'; ok -f "$d/root/2/Batch/Sub/deep.txt", 'deep.txt was there already';
+$bb->get_ok('/f/Batch')->content_like(qr{banner--ok" role="status">a\.txt moved to Batch/Sub\. Could not: b\.txt \(there is already something called b\.txt there\), Sub \(a folder cannot be moved into itself\), deep\.txt \(it is there already\), nope \(no such file or folder\)\.</div>}, 'the notice names each');
+$bb->post_ok('/move' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/Sub/a.txt', 'Batch/Empty' ], to => '/' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/done' => [ 'Batch/Sub/a.txt', 'Batch/Empty' ])->json_is('/failed' => [])->json_is('/notice' => '2 items moved to the top folder.', '/ is the top');
+ok -f "$d/root/2/a.txt" && -d "$d/root/2/Empty", 'at the top';
+$bb->post_ok('/move' => \%origin => form => { path => [ 'a.txt', 'Empty' ], to => '/', back => '' })->status_is(302)->header_is(Location => '/'); $bb->get_ok('/')->content_like(qr{banner--error" role="alert">Could not: a\.txt \(it is there already\), Empty \(it is there already\)\.});
+$bb->post_ok('/move' => \%origin => form => { path => [ 'a.txt', 'Empty' ], to => '', back => '' })->status_is(302); $bb->get_ok('/')->content_like(qr{banner--error" role="alert">Say which folder to move to \(/ is My Drive\)\.}, 'an empty box moves nothing (Enter in the bar\'s address box lands on Move)');
+$bb->post_ok('/move' => { %origin, Accept => 'application/json' } => form => { path => 'a.txt', to => ' ' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/done' => []); ok -f "$d/root/2/a.txt", 'still there';
+$bb->post_ok('/move' => \%origin => form => { path => 'a.txt', to => 'Batch' })->status_is(302)->header_is(Location => '/', 'one path (the row menu): back to where it was'); ok -f "$d/root/2/Batch/a.txt", 'moved'; $bb->get_ok('/')->content_like(qr{banner--ok" role="status">a\.txt moved to Batch\.});
+$bb->post_ok('/move' => \%origin => form => { path => 'Empty', to => 'Batch' })->status_is(302); ok -d "$d/root/2/Batch/Empty";
+$bb->post_ok('/move' => \%origin => form => { path => 'Batch/a.txt', to => 'nope' })->status_is(404, 'no such folder'); $bb->post_ok('/move' => \%origin => form => { path => 'Batch/a.txt', to => '../1' })->status_is(400); $bb->post_ok('/move' => \%origin => form => { path => 'Batch/a.txt', to => '.Trash' })->status_is(400, 'not into the trash this way');
+$bb->post_ok('/move' => \%origin => form => { path => 'Batch/a.txt', to => 'Batch/b.txt' })->status_is(404, 'a file is no folder'); $bb->post_ok('/move' => \%origin => form => { to => 'Batch' })->status_is(400, 'nothing to move');
+$bb->post_ok('/move' => \%origin => form => { path => 'Batch/nope', to => 'Batch/Sub' })->status_is(404, 'one path alone: 404 as the row menu has it'); $bb->post_ok('/move' => \%origin => form => { path => 'Batch/Sub', to => 'Batch/Sub' })->status_is(500)->content_like(qr/^A folder cannot be moved into itself\.$/m);
+$bb->post_ok('/move' => form => { path => 'Batch/a.txt', to => '/' })->status_is(403, 'needs our Origin');
+ok -f "$d/root/2/Batch/a.txt" && -f "$d/root/2/Batch/b.txt" && -f "$d/root/2/Batch/c.jpg" && -d "$d/root/2/Batch/Empty" && -f "$d/root/2/Batch/Sub/deep.txt" && -f "$d/root/2/Batch/Sub/b.txt", 'Batch as it was, plus Sub/b.txt';
+# Share with a person: the same address for every ticked item -- one answer about the address (the same whatever is
+# wrong with it), then each item; the script gets each row's people and links back; the other side lists them all
+$bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'nobody@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.')->json_is('/done' => [])->json_is('/failed' => []);
+$bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'paused@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.', 'a paused alias: the same answer');
+$bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'bob@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'That is your own address.');
+$bb->post_ok('/grant' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'nobody@home.test', back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch'); $bb->get_ok('/f/Batch')->content_like(qr{banner--error" role="alert">No account with that address\.</div>});
+is scalar(grep { $_->{account_id} == 2 } values %{ $store->{g} }), 0, 'none of those shared anything';
+$bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub', 'Batch/nope' ], email => ' Ann@home.test ' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/done' => [ 'Batch/a.txt', 'Batch/Sub' ])->json_is('/failed' => [ { path => 'Batch/nope', why => 'no such file or folder' } ])
+    ->json_is('/notice' => '2 items are now shared with ann@home.test. Could not: nope (no such file or folder).')->json_is('/items/Batch~1a.txt/summary' => 'ann@home.test')->json_is('/items/Batch~1a.txt/people/0/address' => 'ann@home.test')->json_like('/items/Batch~1a.txt/people/0/grant_id' => qr/^\d+$/)
+    ->json_is('/items/Batch~1Sub/summary' => 'ann@home.test')->json_is('/items/Batch~1Sub/links' => [])->json_hasnt('/items/Batch~1nope', 'each row\'s people and links, for its panel');
+my @bg = sort { $a->{rel} cmp $b->{rel} } grep { $_->{account_id} == 2 } values %{ $store->{g} };
+is_deeply [ map { [ $_->{rel}, $_->{kind}, $_->{grantee_id}, $_->{address} ] } @bg ], [ [ 'Batch/Sub', 'folder', 1, 'ann@home.test' ], [ 'Batch/a.txt', 'file', 1, 'ann@home.test' ] ], 'two grants to ann, the address as named';
+$bb->post_ok('/grant' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/Sub', 'Batch/b.txt' ], email => 'ann@home.test', back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch');
+$bb->get_ok('/f/Batch')->status_is(200)->content_like(qr{banner--ok" role="status">3 items are now shared with ann\@home\.test \(2 of them already\)\.</div>}, 'without scripts: the banner; what was shared already is no failure');
+is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh summary')->each ], [ 'no', 'ann@home.test', 'ann@home.test', 'ann@home.test', 'no' ], 'the Shared column says so (Empty, Sub, a, b, c)';
+$bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'ann@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/notice' => '2 items were shared with ann@home.test already.');
+$ann->get_ok('/shared')->status_is(200); is_deeply [ map { $_->text } $ann->tx->res->dom->find('table.shared-list tbody td.n .name')->each ], [ 'b.txt', 'Sub', 'a.txt' ], "ann's Shared with me lists all three, newest first";
+$ann->get_ok("/shared/$bg[0]{grant_id}/deep.txt")->status_is(200)->content_is("deep\n", 'and the folder opens for her');
+# Download: several items as one zip, streamed in pieces; folders go in whole (dot entries and symlinks left out, an
+# empty folder kept), entries named from the folder, the zip after the folder and the day
+symlink "$d/root", "$d/root/2/Batch/Sub/esc"; spew_atomic("$d/root/2/Batch/Sub/.hidden", 'h');
+$bb->post_ok('/zip' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/Sub', 'Batch/c.jpg', 'Batch/Empty' ], back => 'Batch' })->status_is(200)->content_type_is('application/zip')->header_like('Content-Disposition' => qr/^attachment; filename="Batch-\d{4}-\d\d-\d\d\.zip"; filename\*=UTF-8''Batch-\d{4}-\d\d-\d\d\.zip$/, 'named after the folder and the day');
+# (the answer is chunked -- no size up front -- but Mojo's client unchunks it and writes a Content-Length, so that is proved on Hearth::Drive::Zip below)
+my $ze = zip_entries($bb->tx->res->body);
+is_deeply [ sort keys %$ze ], [ 'Empty/', 'Sub/', 'Sub/b.txt', 'Sub/deep.txt', 'a.txt', 'c.jpg' ], 'the entries: named from the folder, folders walked, the symlink and the dot file left out, the empty folder kept';
+is $ze->{'a.txt'}{data}, 'one'; is $ze->{'Sub/deep.txt'}{data}, "deep\n"; is $ze->{'c.jpg'}{data}, 'x' x 3000, 'the bytes';
+is $ze->{'c.jpg'}{method}, 0, 'an image is stored as it is (compressed already)'; is $ze->{'a.txt'}{method}, 8, 'text is deflated';
+$bb->post_ok('/zip' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/nope', 'Batch/Sub/esc' ], back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch'); $bb->get_ok('/f/Batch')->content_like(qr{banner--error" role="alert">nope, esc are not there any more\.</div>}, 'an item that is gone (or a symlink): nothing is sent, the folder says so');
+unlink "$d/root/2/Batch/Sub/esc", "$d/root/2/Batch/Sub/.hidden";
+$bb->post_ok('/zip' => \%origin => form => { path => 'Batch/a.txt', back => 'Batch' })->status_is(200)->content_is('one')->header_like('Content-Disposition' => qr/^attachment; filename="a\.txt"/, 'one file alone: the file itself');
+$bb->post_ok('/zip' => \%origin => form => { path => 'Batch/Sub', back => 'Batch' })->status_is(200)->content_type_is('application/zip', 'one folder alone: a zip'); is_deeply [ sort keys %{ zip_entries($bb->tx->res->body) } ], [ 'Sub/', 'Sub/b.txt', 'Sub/deep.txt' ];
+$bb->post_ok('/zip' => \%origin => form => { back => 'Batch' })->status_is(302); $bb->get_ok('/f/Batch')->content_like(qr{banner--error" role="alert">Nothing was ticked\.});
+$bb->post_ok('/zip' => \%origin => form => { path => 'Batch/a.txt', back => 'nope' })->status_is(400); $bb->post_ok('/zip' => form => { path => 'Batch/a.txt', back => 'Batch' })->status_is(403, 'needs our Origin');
+$bb->post_ok('/zip' => \%origin => form => { path => [ 'Batch/a.txt', 'Work/report-draft.docx', "Caf\x{e9}" ], back => '' })->status_is(200)->header_like('Content-Disposition' => qr/^attachment; filename="Drive-\d{4}-\d\d-\d\d\.zip"/, 'from the search results (no folder): the drive\'s zip');
+is_deeply [ sort keys %{ zip_entries($bb->tx->res->body) } ], [ 'Batch/a.txt', "Caf\xc3\xa9/", "Caf\xc3\xa9/men\xc3\xbc.txt", 'Work/report-draft.docx' ], 'entries by their whole path (two a.txt would stay apart), names in UTF-8';
+# the cap: max_zip_mb (2 GB unless configured), on what the selection adds up to
+spew_atomic("$d/root/2/Batch/big.bin", 'B' x 1572864); $store->mark_stale(2);
+my $capped = fresh(as => 'b' x 48, fcfg => { max_zip_mb => 1 });
+$capped->post_ok('/zip' => \%origin => form => { path => [ 'Batch/big.bin', 'Batch/a.txt' ], back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch');
+$capped->get_ok('/f/Batch')->content_like(qr{banner--error" role="alert">That is 1\.5 MB together; one download is limited to 1 MB\. Tick fewer items\.</div>}, 'over the cap: refused with a word');
+$capped->post_ok('/zip' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/b.txt' ], back => 'Batch' })->status_is(200, 'under it: fine');
+is fresh()->app->max_zip_mb, 2048, '2 GB unless configured'; unlink "$d/root/2/Batch/big.bin"; $store->mark_stale(2);
+# Hearth::Drive::Zip itself: the plan counts what goes in, the archive comes in pieces no bigger than a read and a header
+my $zz = Hearth::Drive::Zip->new(items => [ { path => "$d/root/2/Batch", name => 'Batch' } ], chunk => 1000);
+is_deeply [ $zz->plan ], [ 5, 3 + 3 + 3000 + 5 + 5 ], 'files and bytes: a.txt, b.txt, c.jpg, Sub/b.txt, Sub/deep.txt';
+my (@pieces, $whole) = (); while (defined(my $p = $zz->next_chunk)) { push @pieces, length $p; $whole .= $p }
+ok @pieces >= 5, 'in pieces (' . scalar(@pieces) . ')'; ok !(grep { $_ > 1400 } @pieces), 'none bigger than a read plus the headers around it (' . join(',', @pieces) . ')';
+is_deeply [ sort keys %{ zip_entries($whole) } ], [ 'Batch/', 'Batch/Empty/', 'Batch/Sub/', 'Batch/Sub/b.txt', 'Batch/Sub/deep.txt', 'Batch/a.txt', 'Batch/b.txt', 'Batch/c.jpg' ], 'and whole'; is zip_entries($whole)->{'Batch/c.jpg'}{method}, 8, 'deflated unless told what to store';
+is_deeply [ Hearth::Drive::Zip->new(items => [])->plan ], [ 0, 0 ], 'nothing planned'; ok !defined Hearth::Drive::Zip->new(items => [])->next_chunk, 'nothing in, nothing out';
 
 # ---- the shipped units
 my $root = "$FindBin::Bin/..";

@@ -7,6 +7,7 @@ use Hearth;
 use Hearth::Theme;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
+use Hearth::Drive::Zip;
 use Hearth::Util qw(parse_size size_text);
 
 # The drive page: the account's files, behind the login. Runs as hearth-drive
@@ -27,7 +28,10 @@ use Hearth::Util qw(parse_size size_text);
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
 #   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
 #   POST /upload              dir + file(s)            POST /mkdir    dir + name
-#   POST /rename              path + name              POST /delete   path (to the trash: <folder>/.Trash/)
+#   POST /rename              path + name              POST /delete   path... (to the trash: <folder>/.Trash/)
+#   POST /move                path... + to (a folder; '' or '/' is the top): each by one rename, whole or not at all
+#   POST /zip                 path... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
+#                             a file alone is sent as itself; a selection over max_zip_mb (2048) is refused with a word
 #   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  name;  POST /trash/empty
 #   POST /share               path + expires (1|7|30|0 days) [+ back]: a public link;  POST /shares/revoke  token [+ path, back]
 #   POST /grant               path + email [+ back]: share with the account that address belongs to (its own or an alias);
@@ -45,6 +49,10 @@ use Hearth::Util qw(parse_size size_text);
 # "Accept: application/json" (the page's own script) is answered in JSON instead of a redirect:
 # /upload { ok, uploaded, skipped }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
 # people, summary, notice } (ok false when nothing changed: no account with that address, say).
+# /delete, /move and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
+# row belongs to the bar's form, so the ticked paths post together, script or no script); with several,
+# each item is done or reported on its own and the answer is { ok, done, failed: [ { path, why } ],
+# notice, ... } in JSON, or the notice in the flash and back to the folder.
 # Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner
 # typed; the shared path is served from the owner's folder, confined to it like a link's. A path
 # that was renamed or trashed is simply not there any more (404), for a link and a grant alike.
@@ -60,6 +68,7 @@ use Hearth::Util qw(parse_size size_text);
 sub fcfg ($self) { return $self->feature('drive') }
 sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // '/srv/hearth/drive' }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
+sub max_zip_mb  ($self) { return $self->fcfg->{max_zip_mb} // 2048 }     # the most a Download of several items may add up to (uploads are capped alike)
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
 sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
 sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
@@ -183,6 +192,8 @@ sub _tree_all ($dir, $prel, $left) {
     }
     return $list;
 }
+# every folder of a tree, depth first (a folder, then what is under it): the Move box's suggestions
+sub tree_rels ($nodes) { return map { ($_->{rel}, tree_rels($_->{kids} // [])) } @$nodes }
 # the tree as HTML: nested lists; a folder with children gets an arrow (a link to the folder, which
 # the page's script turns into expand-in-place), the current folder is marked. full => 1 draws the
 # whole tree with no arrows.
@@ -246,6 +257,8 @@ sub startup ($self) {
     $act->post('/mkdir')->to('main#mkdir');
     $act->post('/rename')->to('main#rename');
     $act->post('/delete')->to('main#delete');
+    $act->post('/move')->to('main#move');
+    $act->post('/zip')->to('main#zip');
     $act->post('/trash/restore')->to('main#trash_restore');
     $act->post('/trash/destroy')->to('main#trash_destroy');
     $act->post('/trash/empty')->to('main#trash_empty');
@@ -311,7 +324,7 @@ sub frame ($c, $rel = undef) {
     my $id = $c->current->{account_id};
     my ($full, $cut) = Hearth::Drive::App::tree_full($home);
     $c->stash(tree => Hearth::Drive::App::tree_html(Hearth::Drive::App::tree_path($home, $rel), $rel),
-              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, rel => $rel,
+              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, folders => [ Hearth::Drive::App::tree_rels($full) ], rel => $rel,
               used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $c->trash->count, shared_count => scalar @{ $c->grants_for_me },
               notice => $c->flash('notice'), error => $c->flash('error'));
     return $c;
@@ -481,18 +494,122 @@ sub rename ($c) {
     return $c->_back($parent);
 }
 
-# to the trash (still on disk, still counted); the trash page deletes for good
+# ---- one item or several: the row's menu sends one path, the selection bar every ticked one --------
+# Each path is resolved and checked on its own, then $do->($rel, $path) acts on that one item (dying
+# with a sentence when it cannot), so an item that fails -- gone meanwhile, a name taken -- is reported
+# and the rest proceed; an item is whole or untouched (one rename(2) each). Returns (\@done, \@failed):
+# done [ { rel, name, dir } ], failed [ { rel, name, why, status } ] (status: what one path alone answers)
+sub _each ($c, $paths, $do) {
+    my (@done, @failed);
+    for my $p (@$paths) {
+        my $name = ($p // '') =~ s{.*/}{}r;
+        my ($rel, $path) = $c->resolve($p);
+        if (!defined $rel || !length $rel) { push @failed, { rel => ($p // ''), name => $name, why => 'that path will not do', status => 400 }; next }
+        if (!-e $path && !-l $path) { push @failed, { rel => $rel, name => $name, why => 'no such file or folder', status => 404 }; next }
+        my $dir = -d $path && !-l $path ? 1 : 0;
+        if (eval { $do->($rel, $path); 1 }) { push @done, { rel => $rel, name => $name, dir => $dir }; next }
+        my $e = $@ =~ s/\n$//r;
+        push @failed, { rel => $rel, name => $name, why => lcfirst($e =~ s/\.$//r), status => ($e =~ /will not do/ ? 400 : $e =~ /^No such/ ? 404 : $e =~ /already/ ? 409 : 500) };
+    }
+    return (\@done, \@failed);
+}
+# the answer after acting on several: JSON for the page's script ({ ok, done, failed, notice, %more }),
+# else the notice in the flash and back to the folder. ok: at least one item was done.
+sub _many_done ($c, $back, $done, $failed, $said, %more) {
+    my $notice = join ' ', grep { length } $said, (@$failed ? 'Could not: ' . join(', ', map { (length $_->{name} ? $_->{name} : 'the top folder') . " ($_->{why})" } @$failed) . '.' : ());
+    return $c->render(json => { ok => (@$done ? \1 : \0), done => [ map { $_->{rel} } @$done ], failed => [ map { { path => $_->{rel}, why => $_->{why} } } @$failed ], notice => $notice, %more }) if $c->wants_json;
+    $c->flash((@$done ? 'notice' : 'error') => $notice);
+    return $c->_back($back);
+}
+sub _count ($n) { return $n == 1 ? '1 item' : "$n items" }
+# where to come back to: the folder the form names (`back`: the one being looked at), else the first path's own
+sub _back_folder ($c, $paths) {
+    for my $cand ($c->param('back'), (($paths->[0] // '') =~ s{/?[^/]+$}{}r)) {
+        next unless defined $cand;
+        my ($rel, $path) = $c->resolve($cand);
+        return $rel if defined $rel && -d $path;
+    }
+    return '';
+}
+
+# to the trash (still on disk, still counted); the trash page deletes for good. One path answers as it
+# always has (400, 404); several are each reported, and the trash's new count comes back for the badge
 sub delete ($c) {
-    my ($rel, $path) = $c->resolve($c->param('path'));
-    return $c->bad unless defined $rel && length $rel;
-    return $c->missing unless -e $path || -l $path;
-    my $parent = $rel =~ s{/?[^/]+$}{}r;
-    my $name = $rel =~ s{.*/}{}r;
-    my $is_dir = -d $path && !-l $path;
-    my $ok = eval { $c->trash->add($rel); 1 };
-    unless ($ok) { my $e = $@ =~ s/\n$//r; return $e =~ /will not do/ ? $c->bad($e) : $c->render(text => "$e\n", status => 500) }
-    $c->flash(notice => ($is_dir ? "Folder $name" : $name) . ' moved to the trash.');
-    return $c->_back($parent);
+    my @paths = @{ $c->every_param('path') };
+    return $c->bad unless @paths;
+    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel) });
+    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
+    my $said = !@$done ? '' : (@$done == 1 ? ($done->[0]{dir} ? "Folder $done->[0]{name}" : $done->[0]{name}) : _count(scalar @$done)) . ' moved to the trash.';
+    return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said, trashed => $c->trash->count);
+}
+
+# into another folder (`to`: a path; '' or '/' is the top), one item or several, each by one rename -- so
+# whole or not at all. A name already there, a folder into itself, an item already there: said, the rest go.
+# Links and grants point at the old path, as after a rename.
+sub move ($c) {
+    my @paths = @{ $c->every_param('path') };
+    return $c->bad unless @paths;
+    my $to = ($c->param('to') // '') =~ s/^\s+|\s+$//gr;
+    if (!length $to) {                             # the box left empty (Enter in the bar's address box lands here): nothing moves
+        return $c->render(json => { ok => \0, done => [], failed => [], notice => 'Say which folder to move to (/ is My Drive).' }) if $c->wants_json;
+        $c->flash(error => 'Say which folder to move to (/ is My Drive).');
+        return $c->_back($c->_back_folder(\@paths));
+    }
+    $to = '' if $to eq '/';
+    my ($trel, $tpath) = $c->resolve($to);
+    return $c->bad('That folder will not do.') unless defined $trel;
+    return $c->missing('folder') unless -d $tpath && !-l $tpath;
+    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) {
+        my $name = $rel =~ s{.*/}{}r;
+        die "A folder cannot be moved into itself.\n" if $trel eq $rel || index($trel, "$rel/") == 0;
+        die "It is there already.\n" if ($rel =~ s{/?[^/]+$}{}r) eq $trel;
+        my $dest = "$tpath/" . encode('UTF-8', $name);
+        die "There is already something called $name there.\n" if -e $dest || -l $dest;
+        CORE::rename($path, $dest) or die "Cannot move it: $!\n";
+    });
+    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
+    my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' moved to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
+    return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said);
+}
+
+# the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip: pieces, never the whole), named after
+# the folder and the day. Folders go in whole; a selection over max_zip_mb is refused with a word, an item that
+# is not there any more stops it (nothing half sent); one file alone is simply the file.
+sub zip ($c) {
+    my @paths = @{ $c->every_param('path') };
+    my ($drel, $dpath) = $c->resolve($c->param('back'));
+    return $c->bad unless defined $drel && -d $dpath;
+    my $refuse = sub ($why) { $c->flash(error => $why); return $c->_back($drel) };
+    return $refuse->('Nothing was ticked.') unless @paths;
+    my (@items, @gone);
+    for my $p (@paths) {
+        my ($rel, $path) = $c->resolve($p);
+        if (!defined $rel || !length $rel || !-e $path || -l $path) { push @gone, ($p // '') =~ s{.*/}{}r; next }
+        # entries are named from the folder being looked at; from the search page (no folder) by their whole path, so two a.txt stay apart
+        push @items, { rel => $rel, path => $path, name => encode('UTF-8', length $drel && index($rel, "$drel/") == 0 ? substr($rel, length($drel) + 1) : $rel) };
+    }
+    return $refuse->(join(', ', @gone) . (@gone == 1 ? ' is' : ' are') . ' not there any more.') if @gone;
+    return $c->_send($items[0]{path}, $items[0]{rel} =~ s{.*/}{}r) if @items == 1 && -f $items[0]{path};
+    my $z = Hearth::Drive::Zip->new(items => \@items, stored => sub ($name) { Hearth::Drive::App::type_word($name) =~ /^(Image|Video|Audio|Archive)$/ ? 1 : 0 });
+    my (undef, $bytes) = $z->plan;
+    my $max_mb = $c->app->max_zip_mb;
+    return $refuse->('That is ' . Hearth::App::human_size($bytes) . ' together; one download is limited to ' . size_text($max_mb) . '. Tick fewer items.') if $max_mb && $bytes > $max_mb * 1048576;
+    my @t = localtime;
+    my $name = (length $drel ? $drel =~ s{.*/}{}r : 'Drive') . sprintf('-%04d-%02d-%02d.zip', $t[5] + 1900, $t[4] + 1, $t[3]);
+    my $safe = $name =~ s/["\r\n\\]/_/gr;
+    $c->res->headers->content_type('application/zip');
+    $c->res->headers->content_disposition(qq{attachment; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(encode('UTF-8', $name)));
+    $c->inactivity_timeout(600);                 # a big zip to a slow line
+    # one piece per turn of the event loop: the next is made when the last has gone out, so memory stays flat
+    my $step;
+    $step = sub ($c, @) {                    # the drain callback gets the controller and more
+        my $piece = $z->next_chunk;
+        return $c->write_chunk($piece, $step) if defined $piece;
+        undef $step;
+        return $c->finish;
+    };
+    $c->on(finish => sub { undef $step });       # the browser went away, or the end: let go of the file under way
+    return $step->($c);
 }
 
 sub trash_list ($c) {
@@ -528,9 +645,9 @@ sub trash_empty ($c) {
 sub share_url ($c, $token) { my $u = $c->req->url->to_abs; return ($u->scheme // 'https') . '://' . $u->host . "/s/$token" }
 # what an item is shared as, for the row's panel: { ok, people => [ { grant_id, address, since } ],
 # links => [ { token, url, expires, downloads } ], summary, notice }; ok => 0 when the action changed nothing
-sub share_payload ($c, $rel, $notice = undef, $ok = 1) {
-    my $links = $c->links_by_rel->{$rel} // [];
-    my $people = $c->people_by_rel->{$rel} // [];
+sub share_payload ($c, $rel, $notice = undef, $ok = 1, $links = undef, $people = undef) {
+    $links //= $c->links_by_rel->{$rel} // [];
+    $people //= $c->people_by_rel->{$rel} // [];
     return { ok => ($ok ? \1 : \0), summary => Hearth::Drive::App::share_summary($links, $people), (defined $notice ? (notice => $notice) : ()),
              people => [ map { { grant_id => $_->{grant_id} + 0, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @$people ],
              links => [ map { { token => $_->{token}, url => $_->{url}, expires => Hearth::Drive::App::link_expiry($_), downloads => $_->{downloads} + 0 } } @$links ] };
@@ -588,6 +705,8 @@ sub share_revoke ($c) {
 # alias or an account that is not active all get the same answer, so nothing about anyone is given away
 sub grant ($c) {
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
+    my @paths = @{ $c->every_param('path') };
+    return $c->grant_many(\@paths) if @paths > 1;
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->bad unless defined $rel && length $rel;
     return $c->missing unless -e $path && !-l $path;
@@ -604,6 +723,26 @@ sub grant ($c) {
     return $c->render(json => $c->share_payload($rel, $notice, $ok)) if $c->wants_json;
     $c->flash($ok ? 'notice' : 'error', $notice);
     return $c->_back_to;
+}
+# the same person for every ticked item (the selection bar): one answer about the address -- the same one
+# whatever is wrong with it -- then each item on its own. What was shared with them already is no failure.
+# JSON carries each item's people and links (items: { rel => { summary, people, links } }) for its row's panel.
+sub grant_many ($c, $paths) {
+    my $who = $c->account_by_address($c->param('email'));
+    my $notice = !$who ? 'No account with that address.' : $who->{account_id} == $c->current->{account_id} ? 'That is your own address.' : undef;
+    if (defined $notice) {
+        return $c->render(json => { ok => \0, done => [], failed => [], notice => $notice }) if $c->wants_json;
+        $c->flash(error => $notice);
+        return $c->_back($c->_back_folder($paths));
+    }
+    my $already = 0;
+    my ($done, $failed) = $c->_each($paths, sub ($rel, $path) { $c->app->store->create_grant($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $who->{account_id}, $who->{address}) or $already++ });
+    my $said = !@$done ? ''
+             : $already == @$done ? _count($already) . ($already == 1 ? ' was' : ' were') . " shared with $who->{address} already."
+             : _count(scalar @$done) . (@$done == 1 ? ' is' : ' are') . " now shared with $who->{address}" . ($already ? " ($already of them already)" : '') . '.';
+    my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
+    return $c->_many_done($c->_back_folder($paths), $done, $failed, $said,
+                          items => { map { $_->{rel} => $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) } @$done });
 }
 sub grant_revoke ($c) {
     my $gid = $c->param('grant_id') // '';
@@ -790,6 +929,17 @@ details.share .pop__panel { min-width: 340px; }   /* the link field with its Cop
 .shared-by { color: var(--text-muted); font-size: var(--app-sm); margin-top: calc(-1 * var(--space-2)); }
 .files td.gone { color: var(--text-muted); }
 html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a script */
+/* the selection: a checkbox per row (form=sel: the bar's form) and the bar above the table. Without scripts the bar is
+   always there (the one way to post what is ticked); with them it shows once something is ticked, with the count */
+.files th.col-sel, .files td.c { width: 2em; padding-right: 0; }
+.files td.c input, .files th.col-sel input { accent-color: var(--silver-bright); width: 16px; height: 16px; margin: 0; vertical-align: middle; cursor: pointer; }
+.files tbody tr:has(.sel:checked) td { background: rgba(192,192,192,0.07); }   /* a ticked row, no script needed */
+.selbar { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-2) var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-raised); }
+.js .selbar:not(.is-on) { display: none; }
+html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a script */
+.selbar__count { flex: 1 1 auto; font-weight: 600; color: var(--text-primary); }
+.selbar__field { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
+.selbar__field .form-input { min-width: 0; flex: 1 1 10em; width: auto; }
 .drive-foot { font-size: var(--app-sm); color: var(--text-muted); }
 .dav { background: var(--black-secondary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-4); white-space: pre-wrap; }
 .sync-list { padding-left: var(--space-6); display: flex; flex-direction: column; gap: var(--space-2); }
@@ -800,7 +950,8 @@ html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a s
   .btn { min-height: 40px; }   /* a thumb-sized target on every narrow screen; the theme grows them for a coarse pointer only */
   /* the listing in fixed columns: the name takes half, the hidden ones (.hide-md) give their room to the rest */
   .files { table-layout: fixed; }
-  .files th.col-name { width: 50%; } .files th.col-size { width: 19%; } .files th.col-shared { width: 19%; } .files th.col-act { width: 12%; }
+  .files th.col-sel { width: 9%; } .files th.col-name { width: 43%; } .files th.col-size { width: 18%; } .files th.col-shared { width: 18%; } .files th.col-act { width: 12%; }
+  .files td.c input, .files th.col-sel input { width: 20px; height: 20px; }   /* a thumb-sized box */
   .files.trash th.col-name { width: 42%; } .files.trash th.col-size { width: 18%; } .files.trash th.col-act { width: 40%; }
   .files th, .files td { padding: var(--space-2) var(--space-1); }
   .files td.sh { white-space: normal; }
@@ -955,6 +1106,67 @@ html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a s
       .catch(function () { f.submit(); });
   });
 
+  /* --- the selection: a checkbox per row belongs to the bar's form (form=sel); the bar shows the count and acts on what is ticked --- */
+  var sel = document.getElementById('sel');
+  if (sel) {
+    var all = document.querySelector('.sel-all'), count = sel.querySelector('.selbar__count');
+    function boxes() { return Array.prototype.slice.call(document.querySelectorAll('input.sel')); }
+    function update() {
+      var total = boxes().length, n = boxes().filter(function (b) { return b.checked; }).length;
+      sel.classList.toggle('is-on', n > 0);
+      count.textContent = n === 1 ? '1 selected' : n + ' selected';
+      if (all) { all.checked = n > 0 && n === total; all.indeterminate = n > 0 && n < total; }
+    }
+    document.addEventListener('change', function (e) {
+      if (e.target === all) { boxes().forEach(function (b) { b.checked = all.checked; }); update(); }
+      else if (e.target.classList && e.target.classList.contains('sel')) update();
+    });
+    sel.addEventListener('reset', function () { setTimeout(update, 0); });   /* the boxes are cleared after the event */
+    update();
+    /* Enter in a box of the bar means its own button, not the form's first one */
+    sel.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      var b = e.target.name === 'email' ? sel.querySelector('.selbar__share') : e.target.name === 'to' ? sel.querySelector('.selbar__move') : null;
+      if (b) { e.preventDefault(); b.click(); }
+    });
+    function rowOf(path) { var b = boxes().filter(function (x) { return x.value === path; })[0]; return b ? b.closest('tr') : null; }
+    function trashBadge(n) {
+      var a = document.querySelector('.sidenav__foot a[href="/trash"]'); if (!a) return;
+      var badge = a.querySelector('.badge');
+      if (!n) { if (badge) badge.remove(); return; }
+      if (!badge) { badge = node('span', 'badge'); a.appendChild(document.createTextNode(' ')); a.appendChild(badge); }
+      badge.textContent = n; badge.title = (n === 1 ? '1 item' : n + ' items') + ' in the trash';
+    }
+    /* Trash, Move and Share go by fetch and change the page in place (rows gone, the Shared column and its panel
+       redrawn); Download is left to the browser, which saves the zip without leaving the page */
+    sel.addEventListener('submit', function (e) {
+      var btn = e.submitter; if (!btn) return;
+      var action = btn.getAttribute('formaction') || sel.action;
+      if (/\/zip$/.test(action)) return;
+      e.preventDefault();
+      var fd = new FormData(sel), paths = fd.getAll('path');
+      if (!paths.length) return;
+      btn.classList.add('is-loading');
+      fetch(action, { method: 'POST', body: fd, credentials: 'same-origin', headers: { Accept: 'application/json' } })
+        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+        .then(function (d) {
+          btn.classList.remove('is-loading');
+          var done = d.done || (d.ok ? paths : []);
+          if (/\/grant$/.test(action)) {
+            var items = d.items || {}; if (d.people && paths.length === 1) items[paths[0]] = d;   /* one item: the single answer */
+            Object.keys(items).forEach(function (p) { var tr = rowOf(p), panel = tr && tr.querySelector('details.share'); if (panel) renderShare(panel, items[p]); });
+            var who = sel.querySelector('input[name=email]'); if (who && d.ok) who.value = '';
+          }
+          else { done.forEach(function (p) { var tr = rowOf(p); if (tr) tr.remove(); }); if (d.trashed != null) trashBadge(d.trashed); }
+          if (d.notice) toast(d.notice, d.ok ? 'ok' : 'error');
+          sel.querySelectorAll('details.pop[open]').forEach(function (o) { o.open = false; });
+          if (done.length && !/\/grant$/.test(action)) { sel.reset(); if (!boxes().length) location.reload(); }
+          else update();
+        })
+        .catch(function () { btn.classList.remove('is-loading'); sel.action = action; sel.submit(); });
+    });
+  }
+
   /* the popovers (details.pop) -- one open at a time, Escape, the Close button -- are the theme's shell.js's */
 })();
 </script>
@@ -1015,12 +1227,27 @@ html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a s
 
 @@ _rows.html.ep
 %# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
+%# A checkbox per row belongs (form="sel") to the selection bar's form above the table, so the ticked paths post together: as a
+%# plain form without scripts (the bar is always there then), in place with them (it shows once something is ticked, with the
+%# count). Each button names its endpoint (formaction); Move needs its folder (/ is My Drive), the rest skip that check. A link
+%# is per item, so the bar has no "Add a link". The folder list for Move is one datalist, shared by the bar and the row menus.
+<form id="sel" class="selbar" method="post" action="/delete" aria-label="What to do with the ticked items">
+  <input type="hidden" name="back" value="<%= $back %>">
+  <span class="selbar__count" aria-live="polite">Tick items to act on several at once.</span>
+  <details class="pop"><summary class="btn btn-sm">Move</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move the ticked items to" required maxlength="4096"><button type="submit" class="btn btn-sm selbar__move" formaction="/move">Move</button></div><div class="share__meta">Type a folder's path, or pick one from the list.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
+  <details class="pop"><summary class="btn btn-sm">Share</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share the ticked items with the account at this address" maxlength="254"><button type="submit" class="btn btn-sm selbar__share" formaction="/grant" formnovalidate>Share</button></div><div class="share__meta">They see each item under <em>Shared with me</em>, read-only. A link is made one item at a time, in its Shared column.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
+  <button type="submit" class="btn btn-sm" formaction="/zip" formnovalidate>Download</button>
+  <button type="submit" class="btn btn-sm btn-danger" formaction="/delete" formnovalidate>Trash</button>
+  <button type="reset" class="btn btn-ghost btn-sm">Clear</button>
+</form>
+<datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
 <table class="table table--sticky files">
-<thead><tr><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
+<thead><tr><th class="col-sel"><input type="checkbox" class="sel-all" aria-label="Select everything here"></th><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
 % my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // [];
 <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>">
+  <td class="c"><input type="checkbox" class="sel" name="path" value="<%= $it->{rel} %>" form="sel" aria-label="Select <%= $it->{name} %>"></td>
   <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
   <td class="sh"><details class="pop share" data-rel="<%= $it->{rel} %>" data-back="<%= $back %>"><summary class="share__sum<%= @$ls || @$ps ? ' is-shared' : '' %>" title="<%= share_summary($ls, $ps) %>"><%= share_summary($ls, $ps) %></summary>
@@ -1057,6 +1284,7 @@ html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a s
 % }
 % }
       <form method="post" action="/rename"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input class="form-input" type="text" name="name" value="<%= $it->{name} %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
+      <form method="post" action="/move"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move <%= $it->{name} %> to" required maxlength="4096"><button type="submit" class="btn btn-sm">Move</button></form>
       <form method="post" action="/delete"><input type="hidden" name="path" value="<%= $it->{rel} %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
       <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
     </div></details></td>
