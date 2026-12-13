@@ -74,9 +74,9 @@ so nothing is ever replaced by accident. An edit rewrites only the properties th
 stays UTC, a `TZID` event stays in its zone, converted from what was typed) -- and goes with `If-Match:
 <the ETag the form carried>`: changed on a phone meanwhile, Radicale answers 412 and the page refuses
 with the saved version shown next to what was typed, nothing overwritten (like notes' stale revision).
-**Editing a recurring event edits the whole series** (the form says so); occurrences a phone moved or
-changed one by one (`RECURRENCE-ID`) stay as they are. Delete removes the file, the whole series for a
-recurring one; a stale delete is refused the same way.
+A recurring event opened on its first day is the series; opened on any other day it offers **This event
+only** or **All events in the series** (below). Delete removes the file, the whole series for a recurring one;
+a stale delete is refused the same way.
 
 Who the visitor is comes from nginx: the site is `auth: basic` for the phones' sake, and under `/app/` the
 same `auth_request` to the login's `/auth` runs (a cookie counts, so does a password), but a stranger is
@@ -96,6 +96,42 @@ did, a whole-day event never gains an hour -- and `DTSTART` is always the first 
 `BYSETPOS`, `BYWEEKNO`, `BYYEARDAY`, `BYHOUR` and finer, `HOURLY` and finer, a yearly `BYDAY` without a month,
 `RDATE`: such an event is shown on its first day only, marked `↻?` (hover says why); the phone that wrote
 the rule still shows every occurrence, and the event can still be edited here.
+
+## One occurrence of a series
+
+Clicking an occurrence of a repeating event -- any day of it but the first -- opens its form with a choice at
+the top: **This event only** (the default; the form shows that occurrence's own day and times) or **All events
+in the series** (the series' form, with its own start and its repeat). The choice is two pages rather than a
+dialog, so each shows the right dates. What is written is RFC 5545's, in the same `.ics` as the series, so a
+phone syncing the calendar sees exactly the same thing:
+
+- **Save** under *This event only* adds a `VEVENT` with the series' `UID` and a `RECURRENCE-ID` -- the
+  occurrence's original start, written as the series' `DTSTART` is (`;TZID=Europe/Berlin:20260120T100000`,
+  `:20260114T120000Z` for a series kept in UTC, `;VALUE=DATE:20260112` for whole days) -- carrying the fields
+  typed (`DTSTART`/`DTEND`, `SUMMARY`, `LOCATION`, `DESCRIPTION`; never a rule), `DTSTAMP`, `CREATED`,
+  `LAST-MODIFIED` and the series' `SEQUENCE`. An occurrence that already has such an override (a phone's, or an
+  earlier save here) gets it replaced -- its alarms kept, its `SEQUENCE` + 1 -- never doubled. The series' own
+  `VEVENT` is not touched, not even its stamp.
+- **Delete this event** (the button under an occurrence's form) adds an `EXDATE` to the series' `VEVENT`, in the
+  same form as the `RECURRENCE-ID` above (one `EXDATE` line per deleted occurrence), removes the override for
+  that occurrence if there is one, and moves the series' `DTSTAMP`/`LAST-MODIFIED`/`SEQUENCE`. The file stays.
+- **All events in the series** is the ordinary edit of the series (above). The occurrences changed or deleted one
+  by one are keyed on the series' own starts, so they stay while the start and the repeat do: a new title or a
+  longer end for the series leaves a moved occurrence where it was moved to, with its own title (as RFC 5545 has
+  it) and a deleted one deleted. **Change when the series starts (the date, the time, or whole-day or not) or how
+  it repeats, and the series is whole again:** the overrides and the `EXDATE`s go and every occurrence is where
+  the rule puts it -- their keys would name nothing otherwise. The form says so whenever there is something to
+  lose ("1 occurrence changed and 1 deleted one by one keep that, unless the start or the repeat changes here").
+  *Repeats: never* does the same. **Delete the series** removes the file, as before.
+
+Every write is a `PUT` of the whole file with `If-Match`: changed on a phone meanwhile, Radicale answers 412 and
+the page refuses, showing the saved version of that occurrence next to what was typed, nothing overwritten; a
+stale delete sends you back to the occurrence's form. The month, week and day views show an edited occurrence
+at its new time and not at the old one, a deleted one not at all, and the rest of the series as it was -- the
+same reading as for what a phone wrote (an override stands in for the occurrence its `RECURRENCE-ID` names,
+`EXDATE`s are skipped). An occurrence's link carries its key (`?r=20260120T100000`: the original start in the
+series' own zone, the day alone for whole days); the first occurrence, and a series reached any other way, is
+the series itself (an occurrence a phone changed on its own is reached by its key, the first one too).
 
 ## Where the data is
 
@@ -159,5 +195,4 @@ view's service user `hearth-calendar` (group `hearth`) is made like the other da
 
 Contacts on the page are the `contacts` feature's (`docs/contacts.md`: the same address books, over CardDAV);
 sharing a calendar with another account (Radicale's `rights` file could, hearth does not write one yet);
-invitations by mail (iMIP); editing one occurrence of a series on the page (a phone can, and the page
-honours what it did); the rules listed above as not expanded.
+invitations by mail (iMIP); the rules listed above as not expanded.
