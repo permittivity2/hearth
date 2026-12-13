@@ -46,6 +46,7 @@ like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__f
 like $css, qr/\Q$_->[0]\E \{ display: none !important; \}/, "$_->[0] $_->[1]" for [ '.hide-md', 'under 860px' ], [ '.hide-sm', 'under 480px' ], [ '.only-md', 'above 860px' ], [ '.only-sm', 'above 480px' ];
 like $css, qr/^svg \{ display: block; max-width: none; \}/m, 'an svg keeps the size its attributes give it';
 like $css, qr/\.sidenav-toggle:checked ~ \.app__body \.sidenav--tree \{ display: flex; \}/, 'the tree nav opens from its checkbox on narrow screens';
+like $css, qr/\.sidenav:not\(\.sidenav--tree\)::after \{[^}]*position: sticky; right: 0;[^}]*linear-gradient\(to right, transparent/, 'the row nav fades at its right edge on narrow screens: it scrolls';
 like $css, qr/\.menu\.launcher__panel \{ position: fixed; left: auto; right: var\(--space-4\)/, 'the launcher panel hangs from the screen edge on narrow screens';
 like slurp("$root/share/theme/default/shell.js"), qr/details\.pop\[open\]/, 'shell.js closes the other popovers';
 

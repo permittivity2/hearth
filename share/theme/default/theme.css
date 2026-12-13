@@ -492,6 +492,13 @@ summary.no-marker::-webkit-details-marker { display: none; }
   .launcher__tile { min-height: 88px; }
   /* the side nav as a row: items keep their own width, in one line */
   .sidenav__item { width: auto; flex: 0 0 auto; white-space: nowrap; }
+  /* the row scrolls sideways, which nothing shows: a fade at its right edge does (a sticky strip at the end
+     of the row; the row keeps that much padding there so the last item is clear of it once scrolled to) */
+  .sidenav:not(.sidenav--tree) { padding-right: var(--space-6); }
+  .sidenav:not(.sidenav--tree)::after {
+    content: ''; position: sticky; right: 0; flex: 0 0 var(--space-6); margin-left: calc(-1 * var(--space-6));
+    align-self: stretch; background: linear-gradient(to right, transparent, var(--black-primary)); pointer-events: none;
+  }
   /* the tree variant stays a column, shown by its label (.sidenav-btn) */
   .sidenav--tree { display: none; flex-direction: column; overflow: visible; }
   .sidenav-toggle:checked ~ .app__body .sidenav--tree { display: flex; }
