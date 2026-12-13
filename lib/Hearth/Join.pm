@@ -4,6 +4,7 @@ use POSIX qw(strftime);
 use YAML::XS ();
 use Hearth;
 use File::Path qw(make_path);
+use Hearth::Fleet::Sign ();
 use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg);
 
 # Joining a node to the suite:
@@ -14,11 +15,14 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg);
 # base_domain, how to reach the database (the exporter's own listen address, never
 # 127.0.0.1), the suite's role passwords, the Hearth CA, the DKIM keys (every mail
 # node of a domain must sign with the same ones) and which selector signs, the fleet
-# list. `hearth import` on another node reads it on stdin and writes the config
-# drop-ins, secrets and keys, imports the CA (reissuing its certificate when the
-# certificates feature is on) -- after which `hearth enable identity login mail ...`
-# there joins the same accounts, mail and CA. Idempotent: a second import changes
-# nothing.
+# block (nodes, edges, metrics, the masters the exporting node answers to) and the
+# exporting node's own master key line with its address (fleet.master). `hearth
+# import` on another node reads it on stdin and writes the config drop-ins, secrets
+# and keys, imports the CA (reissuing its certificate when the certificates feature
+# is on), and allows the masters -- the exporter first of all, so a node trusts its
+# master from the moment it joins (docs/fleet.md) -- after which `hearth enable
+# identity login mail fleet ...` there joins the same accounts, mail, CA and fleet.
+# Idempotent: a second import changes nothing.
 #
 # The bundle carries secrets: pipe it, never keep it.
 
@@ -68,7 +72,16 @@ sub bundle ($self) {
     $out{secrets} = \%s;
     my $ca = eval { $cli->module('certificates') };
     $out{ca} = { key => slurp($ca->ca_key), cert => slurp($ca->ca_cert) } if $ca && $ca->manager eq 'internal' && -f $ca->ca_key && -f $ca->ca_cert;
-    $out{fleet} = $cfg->{fleet} if ref $cfg->{fleet} eq 'HASH' && %{ $cfg->{fleet} };
+    my %fleet = ref $cfg->{fleet} eq 'HASH' ? %{ $cfg->{fleet} } : ();
+    delete @fleet{qw(user ssh master)};                   # fleet.user/fleet.ssh: the ssh days, nothing reads them
+    require Hearth::Fleet;
+    my $fl = Hearth::Fleet->new(cli => $cli);
+    if (-f $fl->master_key_file) {                       # this node asks the others: the joining node allows it at once
+        my $from = $fl->own_address;
+        my $line = eval { Hearth::Fleet::Sign::public_line($fl->master_key_file, $fl->label) };
+        $fleet{master} = { key => $line, from => [$from] } if defined $line && defined $from;
+    }
+    $out{fleet} = \%fleet if %fleet;
     my $dkim = dkim_keys();
     if (%$dkim) {
         $out{dkim} = $dkim;
@@ -143,9 +156,26 @@ sub import_bundle ($self, $text) {
             }
         }
     }
-    if (ref $b->{fleet} eq 'HASH' && %{ $b->{fleet} } && !(ref $cfg->{fleet} eq 'HASH' && %{ $cfg->{fleet} })) {
-        $cli->config->update_dropin('fleet', sub ($doc) { $doc->{fleet} = $b->{fleet} }, "# The fleet (hearth import): hearth fleet status|doctor, the monitor.\n");
-        push @changed, 'fleet: ' . join(' ', @{ $b->{fleet}{nodes} // [] });
+    if (ref $b->{fleet} eq 'HASH') {
+        my %f = %{ $b->{fleet} };
+        my ($masters, $master) = (delete $f{masters}, delete $f{master});
+        delete @f{qw(user ssh)};
+        # the shared part (nodes, edges, metrics): written when this node has none of it yet
+        my $have = ref $cfg->{fleet} eq 'HASH' ? $cfg->{fleet} : {};
+        if (%f && !grep { $_ ne 'masters' } keys %$have) {
+            $cli->config->update_dropin('fleet', sub ($doc) { $doc->{fleet} = \%f }, "# The fleet (hearth import): hearth fleet status|doctor, the monitor, the edge, the metrics server.\n");
+            push @changed, 'fleet: ' . join(' ', @{ $f{nodes} // [] });
+        }
+        # the trust: the exporting node itself (the master this node joins under), then every master it answers to
+        require Hearth::Fleet;
+        my $fl = Hearth::Fleet->new(cli => $cli);
+        for my $m ((ref $master eq 'HASH' ? $master : ()), (ref $masters eq 'ARRAY' ? grep { ref $_ eq 'HASH' } @$masters : ())) {
+            my $p = Hearth::Fleet::Sign::parse_line($m->{key}) or next;
+            my @from = ref $m->{from} eq 'ARRAY' ? @{ $m->{from} } : defined $m->{from} && length $m->{from} ? ($m->{from}) : ();
+            next unless @from && !grep { !/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/ } @from;
+            next if $fl->allows($m->{key}, \@from);
+            push @changed, $fl->allow_master($m->{key} =~ s/^\s+|\s+$//gr, \@from);
+        }
     }
     return @changed;
 }

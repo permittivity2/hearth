@@ -57,10 +57,10 @@ is_deeply $b->{mail}, { dkim_selector => 'hearth1' }, 'and which selector signs'
 # a node that itself points at a remote database exports that address
 {
     spew_atomic("$a/config.d/database.yml", "database:\n  host: 203.0.113.10\n  port: 6432\n  name: hearth\n  user: hearth\n  password_file: $a/secrets/db.password\n");
-    spew_atomic("$a/config.d/fleet.yml", "fleet:\n  nodes: [203.0.113.9, 203.0.113.11]\n  user: ops\n");
+    spew_atomic("$a/config.d/fleet.yml", "fleet:\n  nodes: [203.0.113.9, 203.0.113.11]\n  edges: [203.0.113.2]\n  user: ops\n");
     my $b2 = YAML::XS::Load(with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }));
     is_deeply $b2->{database}, { host => '203.0.113.10', port => 6432, name => 'hearth', user => 'hearth' }, 'remote address passed through';
-    is_deeply $b2->{fleet}, { nodes => ['203.0.113.9', '203.0.113.11'], user => 'ops' }, 'fleet block carried';
+    is_deeply $b2->{fleet}, { nodes => ['203.0.113.9', '203.0.113.11'], edges => ['203.0.113.2'] }, 'fleet block carried, without fleet.user (the ssh days)';
     $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
 
@@ -74,6 +74,7 @@ like "@ch", qr/base_domain home\.test/, 'base_domain set'; like "@ch", qr/databa
 like "@ch", qr/wrote \Q$n\E\/secrets\/db\.password/, 'db password written'; like "@ch", qr/wrote \Q$n\E\/secrets\/mail\.password/, 'mail password written';
 like "@ch", qr/imported the CA O ?= ?Hearth, CN ?= ?Hearth CA home\.test \(sha256 /, 'CA imported (OpenSSL 3.0 spaces its subject, 3.5 does not)'; unlike "@ch", qr/issued a certificate/, 'no certificate issued while the feature is off';
 like "@ch", qr/fleet: 203\.0\.113\.9 203\.0\.113\.11/, 'fleet set';
+unlike "@ch", qr/allowed/, 'no master to allow: a has no master key and answers to nobody';
 like "@ch", qr/wrote DKIM key hearth1 for home\.test.*mail signs with DKIM selector hearth1/s, 'DKIM key and selector carried';
 is slurp("$n/dkim/home.test/hearth1.private"), slurp("$a/dkim/home.test/hearth1.private"), 'same private key'; is((stat "$n/dkim/home.test/hearth1.private")[2] & 0777, 0640, 'private key 0640'); ok -f "$n/dkim/home.test/hearth1.public", 'public half too';
 my $ncfg = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load });
@@ -102,6 +103,51 @@ like join("\n", with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.c
 for my $junk ([ '', qr/not a hearth export bundle/ ], [ "hello: world\n", qr/no hearth_export marker/ ], [ "hearth_export: 1\n", qr/no base_domain/ ], [ "hearth_export: 1\nbase_domain: x.test\n", qr/no database block/ ]) {
     my $e = with_env($n, sub { eval { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($junk->[0]) }; $@ });
     like $e, $junk->[1], "refused: $junk->[1]";
+}
+
+# ---- the fleet's trust travels: a's master key line (a asks the nodes) and the masters a answers to; b allows them
+SKIP: {
+    skip 'CryptX is not installed', 14 unless eval { require Crypt::PK::Ed25519; 1 };
+    require Hearth::Fleet::Sign;
+    { package FakeNodeA; sub hostname { 'node-a' } sub ipv4_addresses { ('203.0.113.9') } }
+    my $akey = Hearth::Fleet::Sign::keygen("$a/fleet/master.key", 'node-a');
+    my $edge = Hearth::Fleet::Sign::keygen("$a/fleet/edge.key", 'edge');
+    spew_atomic("$a/config.d/fleet-masters.yml", "fleet:\n  masters:\n    - key: \"$edge\"\n      from: [203.0.113.2]\n    - key: junk\n      from: [203.0.113.3]\n");
+    my $cli_a = sub { my $c = cli_for("$a/hearth.conf", "$a/features"); $c->{node} = bless({}, 'FakeNodeA'); $c };
+    local $ENV{HEARTH_FLEET_DIR} = "$a/fleet";
+    my $fb = YAML::XS::Load(with_env($a, sub { Hearth::Join->new(cli => $cli_a->())->bundle }));
+    is_deeply $fb->{fleet}{master}, { key => $akey, from => ['203.0.113.9'] }, 'the exporting node\'s own key line with its fleet address: it is the master the joining node answers to';
+    is_deeply $fb->{fleet}{masters}, [ { key => $edge, from => ['203.0.113.2'] }, { key => 'junk', from => ['203.0.113.3'] } ], 'and the masters it answers to itself, as configured';
+    is_deeply [ sort keys %{ $fb->{fleet} } ], [qw(edges master masters nodes)], 'the fleet block: nodes, edges, masters, master; never user/ssh';
+    my $fbundle = with_env($a, sub { Hearth::Join->new(cli => $cli_a->())->bundle });
+    # b already has a fleet block of its own (its nodes stay) and allows nobody yet
+    my $m = tempdir(CLEANUP => 1);
+    mkdir "$m/$_" for qw(config.d features secrets ca tls etc fleet);
+    spew_atomic("$m/hearth.conf", "base_domain: home.test\ninclude: $m/config.d/\n");
+    spew_atomic("$m/config.d/fleet.yml", "fleet:\n  nodes: [203.0.113.9, 203.0.113.12]\n");
+    spew_atomic("$m/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db);
+    local $ENV{HEARTH_FLEET_DIR} = "$m/fleet";
+    my @mch = with_env($m, sub { Hearth::Join->new(cli => cli_for("$m/hearth.conf", "$m/features"))->import_bundle($fbundle) });
+    my @allowed = grep { /^allowed / } @mch;
+    is_deeply \@allowed, [ "allowed node-a from 203.0.113.9 ($m/config.d/fleet-masters.yml)", "allowed edge from 203.0.113.2 ($m/config.d/fleet-masters.yml)" ], 'import allows the exporting node first, then its masters; the junk entry is left out' or diag explain \@mch;
+    ok !(grep { /^fleet: / } @mch), 'b\'s own fleet.nodes are kept (the shared part is written only when there is none)';
+    my $mcfg = with_env($m, sub { Hearth::Config->new(conf_path => "$m/hearth.conf")->load });
+    is_deeply $mcfg->{fleet}{nodes}, ['203.0.113.9', '203.0.113.12'], 'b\'s nodes untouched';
+    is_deeply $mcfg->{fleet}{masters}, [ { key => $akey, from => ['203.0.113.9'] }, { key => $edge, from => ['203.0.113.2'] } ], 'the masters in config.d/fleet-masters.yml (the file hearth fleet allow owns)';
+    ok -f "$m/config.d/fleet-masters.yml", 'that file'; ok !exists $mcfg->{fleet}{master}, 'fleet.master is not config: it became an allow';
+    is_deeply [ with_env($m, sub { Hearth::Join->new(cli => cli_for("$m/hearth.conf", "$m/features"))->import_bundle($fbundle) }) ], [], 'again: nothing (the masters are already allowed from those addresses)';
+    # a node with nothing: the shared part is written (without masters), the masters allowed
+    my $e = tempdir(CLEANUP => 1);
+    mkdir "$e/$_" for qw(config.d features secrets ca tls etc fleet);
+    spew_atomic("$e/hearth.conf", "base_domain: home.test\ninclude: $e/config.d/\n");
+    spew_atomic("$e/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db);
+    local $ENV{HEARTH_FLEET_DIR} = "$e/fleet";
+    my @ech = with_env($e, sub { Hearth::Join->new(cli => cli_for("$e/hearth.conf", "$e/features"))->import_bundle($fbundle) });
+    like "@ech", qr/fleet: 203\.0\.113\.9 203\.0\.113\.11/, 'the fleet list written'; is scalar(grep { /^allowed / } @ech), 2, 'and two masters allowed';
+    my $ecfg = with_env($e, sub { Hearth::Config->new(conf_path => "$e/hearth.conf")->load });
+    is_deeply [ sort keys %{ $ecfg->{fleet} } ], [qw(edges masters nodes)], 'nodes and edges in fleet.yml, masters in fleet-masters.yml, nothing else';
+    unlike slurp("$e/config.d/fleet.yml"), qr/masters|master:/, 'fleet.yml carries no masters (that file is hearth fleet allow\'s)';
+    unlink "$a/config.d/fleet-masters.yml";
 }
 
 # ---- through the CLI: export prints the bundle, import reads stdin
