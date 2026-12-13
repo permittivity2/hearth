@@ -12,7 +12,7 @@ the skin `default` (dark, no web fonts, nothing fetched from outside the suite) 
 | `logo.svg` | the logo in the top bar; the stock one says NEED LOGO |
 | `favicon.svg` | the tab icon |
 | `head.html.ep` | the `<head>` parts of a page (title, icon, stylesheet) |
-| `header.html.ep` | the top bar: logo, the app's name, the launcher (one tile per app of the suite), the account menu (settings, account page, sign out) |
+| `header.html.ep` | the top bar: logo, the app's name, the launcher (one tile per app of the suite; the admin tiles for an admin), the account menu (settings, account page, the admin entries, sign out) |
 | `footer.html.ep` | the footer line and the script tag |
 
 ## Changing the look
@@ -40,6 +40,19 @@ theme:
     - { href: "//drive.example.com/", label: Drive, icon: drive }      # icons: account calendar contacts drive mail notes search
 ```
 
+The derived tiles are the apps enabled in this node's config, alphabetical, scheme-relative: Calendar,
+Contacts, Drive, Email (webmail), Notes, Search, and **Account** (`account.<base_domain>`, the login's
+account page). An account with the **admin** role gets two more, under an "Admin" caption after the apps,
+and the same two entries under an "Admin" heading in the account menu: **Admin** (`login.<base_domain>/admin`,
+the accounts page) and **Metrics** (`metrics.<base_domain>`), the latter only when the metrics feature runs
+somewhere in the fleet (`fleet.metrics` names its node, or the feature is enabled here). A plain user never
+sees them; `theme.sites` does not change them. The header learns the roles the way it learns the address:
+from the app's `current` (a session row carries `admin,user`; an app behind `auth_request` reads
+`X-Hearth-Roles`), or outright from `theme_header ... roles => '...'`.
+
+Every tile and menu entry is a plain `<a href>` and `shell.js` never handles its click (a modified or
+middle click is the browser's: a new tab), so a tile opens in a new tab like any link.
+
 `hearth apply` merges the layers into `/var/lib/hearth/theme/`; nginx serves that directory at `/_theme/`
 on every site (`/_theme/theme.css`, `/_theme/logo.svg`, ...), and the daemons read their page parts from
 it. The files are the same on every node that serves pages: put the skin on each (or ship it in a package).
@@ -61,6 +74,11 @@ logo and the app's name otherwise (the sign-in page). An app adds its own few ru
 own, written against the variables of `theme.css` (`--surface`, `--border`, `--text-muted`, ...), so a
 skin's palette carries through.
 
+A desktop page uses most of the screen: `.container` (and the login's pages) stop at
+`--container-max-width`, `min(1600px, 94vw)`. Listings, grids and panels take that width; prose and forms
+keep a readable measure of their own (a `max-width` on the app's `.reading`, on a form's fields -- the
+account page caps its fields at 40rem).
+
 ## The class vocabulary
 
 `theme.css` carries the parts the apps share, so an app's own `<style>` is only its layout. The names,
@@ -69,8 +87,8 @@ by component (every colour and size is a variable, so a skin's palette carries t
 | component | classes |
 |---|---|
 | the shell | `.app` on `<body>`, `.app__body` (the row of side nav and main), `.app__main`, `.container`, `.container--narrow` (a sign-in-style page) |
-| the top bar | `.topbar`, `.topbar__brand`, `.topbar__logo`, `.topbar__app`, `.topbar__spacer`, `.topbar__actions`; the launcher `.launcher`, `.launcher-btn`, `.launcher__panel`, `.launcher__grid`, `.launcher__tile`, `.launcher__icon`, `.launcher__label`; the account menu `.profile`, `.profile-btn`, `.avatar`, `.caret` |
-| menus | `.menu` (+ `.open`), `.menu--left`, `.menu-head`, `.menu-email`, `.menu-sub`, `.menu-item` (+ `.danger`), `.menu-sep`; a trigger carries `data-menu="<panel id>"` |
+| the top bar | `.topbar`, `.topbar__brand`, `.topbar__logo`, `.topbar__app`, `.topbar__spacer`, `.topbar__actions`; the launcher `.launcher`, `.launcher-btn`, `.launcher__panel`, `.launcher__grid`, `.launcher__group` (the caption over the admin tiles), `.launcher__tile`, `.launcher__icon`, `.launcher__label`; the account menu `.profile`, `.profile-btn`, `.avatar`, `.caret` |
+| menus | `.menu` (+ `.open`), `.menu--left`, `.menu-head`, `.menu-email`, `.menu-sub`, `.menu-group` (a caption over a group of entries), `.menu-item` (+ `.danger`), `.menu-sep`; a trigger carries `data-menu="<panel id>"` |
 | side nav | `.sidenav` (a column; a scrolling row under 860px, fading at its right edge to say so), `.sidenav__item` (+ `.is-active`), `.sidenav__group`, `.sidenav__foot` (pinned to the bottom, above a line), `.badge` (a count at the end of an item) |
 | side nav, tree variant | `.sidenav--tree` stays a column on narrow screens, hidden until the checkbox `.sidenav-toggle` before `.app__body` is ticked by a `.sidenav-btn` label in the page (the markup is in `theme.css`) |
 | tree | `.tree`, `.tree__root`, `.tree__list` (nested lists indent; `[hidden]` ones are closed), `.tree--lazy` / `.tree--full` (a tree fetched as it opens is drawn twice; the full one shows when `<html>` lacks the class `js`, which the page adds from a script in its head), `.tree--lazy` / `.tree--full` (a tree fetched as it opens is drawn twice; the full one shows when `<html>` lacks the class `js`, which the page adds from a script in its head), `.tree__row` (+ `.is-active`, `.is-drop`), `.tree__toggle` (`aria-expanded` turns the arrow, `aria-busy` dims it, `.is-leaf` is the empty one), `.tree__name`, `.tree__cut` |
@@ -79,7 +97,7 @@ by component (every colour and size is a variable, so a skin's palette carries t
 | panels | `.panel`, `.panel__head`, `.panel__title`, `.panel__body`, `.panel__foot` |
 | tables | `.table-wrap` (scrolls sideways), `.table`, `.table--compact`, `.table--sticky` (a table outside a wrap: its head sticks under the top bar), `th.sortable` + `aria-sort`, `.num` (right-aligned, tabular figures) |
 | popover | `details.pop` (+ `.pop--right`: the panel hangs from the right edge), `.pop__panel`, `.pop__close` (shown on narrow screens, where the panel is a sheet at the bottom); `shell.js` keeps one open at a time and closes on Escape. `summary.no-marker` is a summary without the disclosure triangle |
-| icons | `theme_icon('drive')` draws a launcher icon (28px, `.launcher__icon`); `theme_icon('pdf', size => 18)` a file-type icon (`.icon .icon--pdf`; `.icon--folder` is the brighter one). Names: `account calendar contacts drive mail notes search` and `folder file image video audio text document spreadsheet presentation archive pdf code`; an unknown name draws the generic one |
+| icons | `theme_icon('drive')` draws a launcher icon (28px, `.launcher__icon`); `theme_icon('pdf', size => 18)` a file-type icon (`.icon .icon--pdf`; `.icon--folder` is the brighter one). Names: `account admin calendar contacts drive mail metrics notes search` and `folder file image video audio text document spreadsheet presentation archive pdf code`; an unknown name draws the generic one |
 | chips, banners, toasts | `.pill` (+ `--ok --warn --error --info`), `.banner` (+ the same), `.toasts` / `.toast` (made by `HearthShell.toast(text, kind)`) |
 | modal | `.backdrop`, `.modal`, `.modal__head`, `.modal__body`, `.modal__foot`; `data-modal-open="<id>"` and `data-modal-close` on buttons |
 | small patterns | `.kv` (a definition list in two columns), `.progress` / `.progress__bar`, `.stat` / `.stat-grid`, `.breadcrumb` / `.breadcrumb__sep`, `.empty` / `.empty__title`, `.spinner`, `.toolbar` / `.toolbar__spacer`, `.appfoot` |

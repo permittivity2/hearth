@@ -177,7 +177,7 @@ $bob->post_ok('/n/1' => \%origin => form => { title => 'mine now', body => '', r
 $bob->post_ok('/n/1/trash' => \%origin)->status_is(404);
 is $notes->{notes}{1}{title}, 'Shopping list', 'untouched';
 # the page links to the account and the sign-out, with the request's scheme
-$ann->get_ok('/' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->element_exists('.menu a[href="https://login.home.test/account"]', 'the account menu, with the scheme nginx saw')->element_exists('.menu form[action="https://login.home.test/logout"]');
+$ann->get_ok('/' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->element_exists('.menu a[href="https://account.home.test/"]', 'the account menu (the account site), with the scheme nginx saw')->element_exists('.menu form[action="https://login.home.test/logout"]');
 
 # ---- Markdown: the note page renders it, the editor and the text keep the source
 $ann->post_ok('/new' => \%origin => form => { title => 'Readme', body => "# Heading\n\nSome *em* and **strong** and `code`.\n\n- one\n- two\n\n```\nraw <b>\n```\n\nA [link](https://example.test/x) and <script>alert(1)</script> and [bad](javascript:alert(1)).\n" })->status_is(302);

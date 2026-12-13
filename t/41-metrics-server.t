@@ -202,7 +202,7 @@ is_deeply $jobs->{node}, [ { job => 'node', port => 9100, path => '/metrics', fe
 my $lv = $s->local_view;
 is $lv->{hostname}, 'node-a', 'this node: its hostname';
 is_deeply $lv->{features}, [qw(certificates login metrics notes web)], 'its enabled features';
-is_deeply $lv->{hosts}, [qw(home.test login.home.test metrics.home.test www.home.test)], 'the sites its web feature serves (the metrics site among them)';
+is_deeply $lv->{hosts}, [qw(account.home.test home.test login.home.test metrics.home.test www.home.test)], 'the sites its web feature serves (the metrics site among them)';
 is $lv->{tls}, 0, 'no certificate yet';
 %answers = ('10.0.0.12' => node_answer(hostname => 'node-b', features => [qw(metrics mail db certificates)]));
 my @asked = $s->ask_nodes;
@@ -238,7 +238,7 @@ is_deeply $gx->{node}[2], { targets => ['198.51.100.5:9100'], labels => { host =
 is_deeply $gx->{ups}, [ { targets => ['198.51.100.6:9199'], labels => { extra => 'config' } } ], 'or makes one';
 like $x1->render_prometheus, qr/^  - job_name: ups\n    file_sd_configs:/m, 'and the job is scraped';
 my $pg = $s->probe_groups;
-is_deeply $pg, [ { targets => [ map { "http://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], labels => { host => 'node-a', node => '10.0.0.11', __param_module => 'http_site' } } ],
+is_deeply $pg, [ { targets => [ map { "http://$_/" } qw(account.home.test home.test login.home.test metrics.home.test www.home.test) ], labels => { host => 'node-a', node => '10.0.0.11', __param_module => 'http_site' } } ],
     'the probes: every site this node serves, http without TLS; the other node serves none';
 is_deeply metrics(fcfg => { probes_extra => ['https://status.example.net/'] })->probe_groups->[-1], { targets => ['https://status.example.net/'], labels => { extra => 'config' } }, 'probes_extra';
 
@@ -248,7 +248,7 @@ $s = metrics();
 is $s->site_scheme, 'https', 'TLS now';
 is $s->ca_source, "$d/ca/ca.crt", 'the Hearth CA is known';
 is_deeply $s->target_groups->{hearth}[1], { targets => ['notes.home.test:443'], labels => { host => 'node-a', node => '10.0.0.11', feature => 'notes', __scheme__ => 'https' } }, 'the daemon via web is scraped over https';
-is_deeply $s->probe_groups->[0]{targets}, [ map { "https://$_/" } qw(home.test login.home.test metrics.home.test www.home.test) ], 'the probes over https';
+is_deeply $s->probe_groups->[0]{targets}, [ map { "https://$_/" } qw(account.home.test home.test login.home.test metrics.home.test www.home.test) ], 'the probes over https';
 is_deeply $s->probe_groups->[0]{labels}, { host => 'node-a', node => '10.0.0.11' }, 'with the default (TLS-requiring) module';
 
 # ---- the rendered files

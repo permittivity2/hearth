@@ -25,16 +25,21 @@ my $t = Hearth::Theme->new(config => $cfg);
 is $t->skin, 'default'; is $t->product, 'home.test', 'the product name is base_domain unless set';
 is_deeply [ $t->check ], [], 'no problems';
 is_deeply [ map { "$_->{label} $_->{href} $_->{icon}" } @{ $t->sites } ],
-    [ 'Account //login.home.test/account account', 'Calendar //calendar.home.test/app/ calendar', 'Drive //drive.home.test/ drive', 'Email //mail.home.test/ mail', 'Notes //notes.home.test/ notes', 'Search //search.home.test/ search' ],
-    'the launcher: every enabled app, alphabetical, scheme-relative, webmail under its host';
+    [ 'Account //account.home.test/ account', 'Calendar //calendar.home.test/app/ calendar', 'Drive //drive.home.test/ drive', 'Email //mail.home.test/ mail', 'Notes //notes.home.test/ notes', 'Search //search.home.test/ search' ],
+    'the launcher: every enabled app, alphabetical, scheme-relative, webmail under its host; Account is the account site';
 is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { base_domain => 'home.test', features => { notes => { enabled => 1 }, drive => { enabled => 0 } } })->sites } ], ['Notes'], 'only what is on';
+# the admin tiles: the admin page always, the metrics site once the metrics feature runs somewhere (fleet.metrics, or enabled here)
+is_deeply [ map { "$_->{label} $_->{href} $_->{icon} $_->{menu}" } @{ $t->admin_sites } ], [ 'Admin //login.home.test/admin admin Admin page' ], 'admin_sites: the admin page; no metrics anywhere';
+is_deeply [ map { "$_->{label} $_->{href}" } @{ Hearth::Theme->new(config => { %$cfg, fleet => { metrics => '203.0.113.9' } })->admin_sites } ], [ 'Admin //login.home.test/admin', 'Metrics //metrics.home.test/' ], 'fleet.metrics names a node: the Metrics tile';
+is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { %$cfg, features => { %{ $cfg->{features} }, metrics => { enabled => 1 } } })->admin_sites } ], [ 'Admin', 'Metrics' ], 'the metrics feature enabled here: the Metrics tile';
+ok Hearth::Theme::is_admin('admin,user') && Hearth::Theme::is_admin([ 'user', 'admin' ]) && !Hearth::Theme::is_admin('user') && !Hearth::Theme::is_admin('administrator') && !Hearth::Theme::is_admin(undef), 'is_admin: the admin role in a session row or a list, nothing else';
 is_deeply $t->origins, [ map { [ $_, "$root/share/theme/default/$_" ] } sort(Hearth::Theme::parts(), Hearth::Theme::assets()) ], 'every file from the stock skin';
 is $t->footer_html, undef, 'no footer set: the skin\'s own line';
 is Hearth::Theme->new(config => { theme => { footer => 'Made by <Us> - https://us.example/x?y=1 and more' } })->footer_html,
    'Made by &lt;Us&gt; - <a href="https://us.example/x?y=1">https://us.example/x?y=1</a> and more', 'theme.footer: escaped, links made clickable';
 like Hearth::Theme::icon_svg('drive'), qr/^<svg class="launcher__icon"/, 'an icon'; is Hearth::Theme::icon_svg('nope'), Hearth::Theme::icon_svg('generic'), 'unknown: the generic one';
 # the file-type icons: sized for a listing, classed by type so theme.css colours them, the type word in any case
-is_deeply [ grep { !/^(account|calendar|contacts|drive|mail|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
+is_deeply [ grep { !/^(account|admin|calendar|contacts|drive|mail|metrics|notes|search|generic)$/ } Hearth::Theme::icon_names() ], [qw(archive audio code document file folder image pdf presentation spreadsheet text video)], 'the file-type icons';
 like Hearth::Theme::icon_svg('pdf', size => 18), qr/^<svg class="icon icon--pdf" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"/, 'a file icon: sized, classed by type';
 is Hearth::Theme::icon_svg('Folder', size => 18), Hearth::Theme::icon_svg('folder', size => 18), 'the type word in any case';
 like Hearth::Theme::icon_svg('nope', size => 18), qr/^<svg class="icon icon--generic"/, 'an unknown type: the generic drawing, classed as such';
@@ -42,13 +47,17 @@ like Hearth::Theme::icon_svg('code', class => 'x'), qr/^<svg class="x" viewBox="
 my %drawn; $drawn{ Hearth::Theme::icon_svg($_, size => 18) }++ for Hearth::Theme::icon_names(); is scalar(keys %drawn), scalar(Hearth::Theme::icon_names()), 'every icon its own drawing';
 # the stylesheet carries the shared components of docs/theme.md, so no app has to
 my $css = slurp("$root/share/theme/default/theme.css");
-like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__foot', '.sidenav-btn', '.badge', '.tree__root', '.tree__list', '.tree--full', 'html:not(.js) .tree--lazy', '.tree__row', '.tree__toggle', '.tree__name', '.tree__cut', 'details.pop', '.pop__panel', '.pop--right .pop__panel', '.pop__close', 'summary.no-marker', '.table--sticky th', '.icon', '.icon--folder', '.launcher-btn';
+like $css, qr/^\Q$_\E\b/m, "theme.css has $_" for '.sidenav--tree', '.sidenav__foot', '.sidenav-btn', '.badge', '.tree__root', '.tree__list', '.tree--full', 'html:not(.js) .tree--lazy', '.tree__row', '.tree__toggle', '.tree__name', '.tree__cut', 'details.pop', '.pop__panel', '.pop--right .pop__panel', '.pop__close', 'summary.no-marker', '.table--sticky th', '.icon', '.icon--folder', '.launcher-btn', '.launcher__group', '.menu-group';
+like $css, qr/--container-max-width: min\(1600px, 94vw\);/, 'the container takes most of a wide screen';
 like $css, qr/\Q$_->[0]\E \{ display: none !important; \}/, "$_->[0] $_->[1]" for [ '.hide-md', 'under 860px' ], [ '.hide-sm', 'under 480px' ], [ '.only-md', 'above 860px' ], [ '.only-sm', 'above 480px' ];
 like $css, qr/^svg \{ display: block; max-width: none; \}/m, 'an svg keeps the size its attributes give it';
 like $css, qr/\.sidenav-toggle:checked ~ \.app__body \.sidenav--tree \{ display: flex; \}/, 'the tree nav opens from its checkbox on narrow screens';
 like $css, qr/\.sidenav:not\(\.sidenav--tree\)::after \{[^}]*position: sticky; right: 0;[^}]*linear-gradient\(to right, transparent/, 'the row nav fades at its right edge on narrow screens: it scrolls';
 like $css, qr/\.menu\.launcher__panel \{ position: fixed; left: auto; right: var\(--space-4\)/, 'the launcher panel hangs from the screen edge on narrow screens';
 like slurp("$root/share/theme/default/shell.js"), qr/details\.pop\[open\]/, 'shell.js closes the other popovers';
+# the launcher's tiles and the menu's entries are plain links: the shell leaves a modified or non-primary click to the browser (a new tab)
+like slurp("$root/share/theme/default/shell.js"), qr/if \(e\.button !== 0 \|\| e\.ctrlKey \|\| e\.metaKey \|\| e\.shiftKey \|\| e\.altKey\) return;/, 'shell.js never touches a modified or middle click';
+unlike slurp("$root/share/theme/default/header.html.ep"), qr/onclick|launcher__tile[^>]*data-/, 'the tiles carry no click handler of their own';
 
 # ---- the build and the layers
 my @ch = $t->build;
@@ -76,7 +85,7 @@ is_deeply [ $t->build ], ["built the theme (skin default): 7 files in $d/built"]
 SKIP: {
     skip 'Mojolicious is not installed', 23 unless eval { require Test::Mojo; require Mojolicious; 1 };
     package ThemeTestApp { use Mojo::Base 'Mojolicious', -signatures; sub startup ($self) {
-        Hearth::Theme::install($self, config => sub { $main::cfg }, email => sub ($c) { $c->param('as') // '' });
+        Hearth::Theme::install($self, config => sub { $main::cfg }, email => sub ($c) { $c->param('as') // '' }, roles => sub ($c) { $c->param('roles') // '' });
         $self->routes->get('/')->to(cb => sub ($c) { $c->render(inline => "<!doctype html><html><head><%= theme_head 'Things' %></head><body><%= theme_header app => 'Things', links => [ { href => '/new', label => 'New thing' } ], settings => '/settings' %><main>hi</main><%= theme_footer %></body></html>") });
         $self->routes->get('/icon')->to(cb => sub ($c) { $c->render(inline => "<%= theme_icon 'pdf', size => 18 %>") });
     } }
@@ -88,7 +97,17 @@ SKIP: {
       ->content_like(qr{<footer class="appfoot">Product of Silver Linings, LLC - <a href="https://projects.silverliningsllc.com/">https://projects.silverliningsllc.com/</a></footer>\n<script src="/_theme/shell.js" defer></script>});
     $t->get_ok('/?as=ann@home.test')->content_like(qr{<span class="avatar" aria-hidden="true">A</span>\s*<span class="who">ann\@home.test</span>})
       ->content_like(qr{<a class="launcher__tile" role="menuitem" href="//drive.home.test/"><svg class="launcher__icon".*?</svg><span class="launcher__label">Drive</span></a>}s)
-      ->content_like(qr{<a class="menu-item" role="menuitem" href="/settings">Settings</a>.*<a class="menu-item" role="menuitem" href="http://login.home.test/account">Manage your account</a>.*<form method="post" action="http://login.home.test/logout">}s);
+      ->content_like(qr{<a class="menu-item" role="menuitem" href="/settings">Settings</a>.*<a class="menu-item" role="menuitem" href="http://account.home.test/">Manage your account</a>.*<form method="post" action="http://login.home.test/logout">}s)
+      ->content_unlike(qr{launcher__group|menu-group|login\.home\.test/admin}, 'a plain user: nothing admin-like');
+    # an admin: the Admin tile (and the Metrics tile once metrics runs somewhere) after the apps, and the same entries in the account menu
+    $t->get_ok('/?as=ann@home.test&roles=admin,user')->status_is(200)
+      ->content_like(qr{</div>\s*<div class="launcher__group">Admin</div>\s*<div class="launcher__grid launcher__grid--admin">\s*<a class="launcher__tile" role="menuitem" href="//login.home.test/admin"><svg class="launcher__icon".*?</svg><span class="launcher__label">Admin</span></a>\s*</div>}s, 'the Admin tile, an anchor, under its own caption')
+      ->content_unlike(qr{metrics\.home\.test}, 'no Metrics tile: no metrics anywhere')
+      ->content_like(qr{Manage your account</a>\s*<div class="menu-sep"></div>\s*<div class="menu-group">Admin</div>\s*<a class="menu-item" role="menuitem" href="//login.home.test/admin">Admin page</a>\s*<div class="menu-sep"></div>\s*<form}s, 'the account menu: an Admin heading with the admin page')
+      ->content_unlike(qr{onclick}, 'no click handler on anything');
+    { local $main::cfg = { %$cfg, fleet => { metrics => '203.0.113.9' } };
+      $t->get_ok('/?as=ann@home.test&roles=admin')->status_is(200)->element_exists('a.launcher__tile[href="//metrics.home.test/"]', 'the Metrics tile once fleet.metrics is set')->element_exists('a.menu-item[href="//metrics.home.test/"]', 'and its menu entry');
+      $t->get_ok('/?as=bob@home.test&roles=user')->status_is(200)->element_exists_not('a.launcher__tile[href="//metrics.home.test/"]')->element_exists_not('a.launcher__tile[href="//login.home.test/admin"]', 'a plain user sees neither')->element_exists_not('.menu-group'); }
     $t->get_ok('/_theme/theme.css')->status_is(200)->header_like('Content-Type', qr{text/css})->header_is('Cache-Control', 'public, max-age=300');
     $t->get_ok('/_theme/header.html.ep')->status_is(404, 'the templates are not served');
     $t->get_ok('/_theme/nope.css')->status_is(404);

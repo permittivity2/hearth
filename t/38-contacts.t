@@ -209,7 +209,7 @@ $dav->{down} = 0;
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^Contacts .{1,2} home\.test$/)->header_is('Cache-Control' => 'no-store')->text_is('.empty__title' => 'No contacts yet.')->element_exists('nav.sidenav a.create[href="/new"]')
     ->text_is('nav.sidenav a[href="/"] .badge' => '0')->element_exists('nav.sidenav a[href="/merge"]')->element_exists_not('nav.sidenav a[href="/merge"] .badge', 'no duplicates, no badge')->element_exists('nav.sidenav a[href="/import"]')->element_exists('nav.sidenav a[href="/export"]')->element_exists('nav.sidenav a[href="/trash"]')
     ->element_exists('nav.sidenav a[href="/"] + a[href="/birthdays"]', 'Birthdays right under the list')->element_exists_not('nav.sidenav a[href="/birthdays"] .badge', 'none coming, no badge')
-    ->element_exists('nav.sidenav details.pop form[action="/labels"] input[name=action][value=new]', 'the + makes a label')->element_exists('.menu a[href="http://login.home.test/account"]', 'the account menu')->element_exists('a.launcher__tile[href="//calendar.home.test/app/"]', 'the launcher');
+    ->element_exists('nav.sidenav details.pop form[action="/labels"] input[name=action][value=new]', 'the + makes a label')->element_exists('.menu a[href="http://account.home.test/"]', 'the account menu')->element_exists('a.launcher__tile[href="//calendar.home.test/app/"]', 'the launcher');
 is $dav->{calls}[-1][1], 'ann@home.test', 'asked as the account, lowercased (Radicale\'s folder is named that way)';
 
 # ---- the first contact: the form, the PUT, the address book made on the way

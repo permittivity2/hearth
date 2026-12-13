@@ -116,6 +116,23 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
     unlike $w->render($by{wiki}), qr/auth_request/, 'a plain site has none of it';
     unlink "$d/config.d/login.yml";
 }
+# the login feature itself (its real module) brings two sites on the one daemon: login.<bd> and account.<bd>, where
+# / is the account page; both names go on the certificate (tls_names is what the certificates feature asks)
+{
+    spew_atomic("$d/features/login.yml", slurp("$root/features/login.yml"));
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n    listen: http://127.0.0.1:8099\n");
+    my $wl = web();
+    my ($sl, $pl) = $wl->sites;
+    is_deeply $pl, [], 'no problems with the login feature on' or diag explain $pl;
+    my %byl = map { $_->{name} => $_ } @$sl;
+    is_deeply $byl{account}, { name => 'account', hosts => ['account.home.test'], kind => 'proxy', proxy => 'http://127.0.0.1:8099', default => 0, source => 'login', auth => 0, extra => "    location = / { return 302 /account; }\n" }, 'the account site: the login daemon under its own name';
+    is $byl{login}{hosts}[0], 'login.home.test', 'next to the login site';
+    my %tls = map { $_ => 1 } $wl->tls_names; ok $tls{'account.home.test'} && $tls{'login.home.test'} && $tls{'home.test'}, 'account.<base_domain> is on the certificate (tls_names: what the certificates feature asks)' or diag join ' ', sort keys %tls;
+    my $tl = $wl->render($byl{account});
+    like $tl, qr/server_name account\.home\.test;.*?location \/ \{\n\s+proxy_pass http:\/\/127\.0\.0\.1:8099;.*?\n    \}\n    location = \/ \{ return 302 \/account; \}\n/s, '/ on account.<base_domain> is the account page, the rest the daemon' or diag $tl;
+    unlike $tl, qr/auth_request/, 'the daemon does its own sign-in check';
+    unlink "$d/config.d/login.yml", "$d/features/login.yml";
+}
 
 # ---- reconcile into the temp tree
 @cmds = ();

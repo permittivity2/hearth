@@ -146,13 +146,35 @@ sub sites ($self) {
         push @l, { href => "//calendar.$bd/app/", label => 'Calendar', icon => 'calendar' } if $on->('calendar');
         push @l, { href => "//contacts.$bd/", label => 'Contacts', icon => 'contacts' } if $on->('contacts');
         push @l, { href => "//search.$bd/", label => 'Search', icon => 'search' } if $on->('search');
-        push @l, { href => "//login.$bd/account", label => 'Account', icon => 'account' } if $on->('login');
+        push @l, { href => "//account.$bd/", label => 'Account', icon => 'account' } if $on->('login');   # the login's second site (docs/login.md)
     }
     return [ sort { lc($a->{label}) cmp lc($b->{label}) } @l ];
 }
 
+# the tiles only an account with the admin role sees, after the apps: the admin page (the login's), and
+# the metrics site when the metrics feature runs somewhere in the fleet (fleet.metrics names its node, or
+# it is enabled here). Not part of theme.sites: an installation's own tile list is about apps, and a
+# plain user must never see these. `menu` is the entry's name in the account menu, under its Admin heading.
+sub admin_sites ($self) {
+    my $bd = $self->cfg->{base_domain} // 'localhost';
+    my @l = ({ href => "//login.$bd/admin", label => 'Admin', menu => 'Admin page', icon => 'admin' });
+    push @l, { href => "//metrics.$bd/", label => 'Metrics', menu => 'Metrics', icon => 'metrics' } if $self->metrics_anywhere;
+    return \@l;
+}
+sub metrics_anywhere ($self) {
+    my $cfg = $self->cfg;
+    return 1 if defined Hearth::Util::metrics_node($cfg);
+    my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{metrics} : undef;
+    return (ref $f eq 'HASH' && bool($f->{enabled})) ? 1 : 0;
+}
+# does this roles value (a session row's 'admin,user', or a list) carry the admin role?
+sub is_admin ($roles) {
+    my @r = ref $roles eq 'ARRAY' ? @$roles : split /,/, ($roles // '');
+    return (grep { ($_ // '') =~ /^\s*admin\s*$/ } @r) ? 1 : 0;
+}
+
 # the icons: small line drawings in the text colour, inline (24x24 boxes stroked with currentColor). The
-# launcher's tiles (account calendar contacts drive mail notes search; an unknown name gets the generic one) and
+# launcher's tiles (account admin calendar contacts drive mail metrics notes search; an unknown name gets the generic one) and
 # the file types a listing shows (folder file image video audio text document spreadsheet presentation
 # archive pdf code: one per type word, lower-cased)
 my $FILE = '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>';
@@ -164,6 +186,8 @@ my %ICON = (
     mail     => '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
     notes    => '<path d="M6 3h9l5 5v13H6z"/><path d="M14 3v6h6M9 13h6M9 17h6"/>',
     search   => '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+    admin    => '<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',   # a shield with a tick: the admin page
+    metrics  => '<path d="M4 20h16"/><path d="M7 16v-5M12 16V7M17 16v-8"/>',                       # bars rising: the metrics site
     generic  => '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
     folder       => '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     file         => $FILE,
@@ -191,10 +215,12 @@ sub icon_svg ($name = '', %o) {
 
 # ---- the Mojolicious side -------------------------------------------------------------------------
 # install($app, config => sub { the loaded hearth config }, login_base => sub ($c) { 'https://login...' },
-#         email => sub ($c) { the signed-in address or '' })
+#         email => sub ($c) { the signed-in address or '' }, roles => sub ($c) { their roles: 'admin,user', or a list })
 # gives the app the helpers its templates use:
 #   %= theme_head 'Title'                       the <head> parts (charset, viewport, title, icon, stylesheet)
 #   %= theme_header app => 'Drive', links => [{href,label}], settings => '/settings', home => '/'
+#                                                (email => ..., roles => ... name the visitor outright; by default both
+#                                                come from the app's `current`; the admin tiles need the roles)
 #   %= theme_footer
 #   theme_base                                   '/_theme'
 #   theme_icon('drive')                          a launcher icon; theme_icon('pdf', size => 18) a file icon (class icon icon--pdf)
@@ -204,8 +230,11 @@ sub install ($app, %o) {
     require Mojo::ByteStream;
     my $theme = Hearth::Theme->new(config => $o{config});
     my $login_base = $o{login_base} // sub ($c) { ($c->req->url->to_abs->scheme // 'http') . '://login.' . ($theme->cfg->{base_domain} // 'localhost') };
-    # the signed-in address: the app's `current` helper (helpers are not methods, so no can(): just ask)
+    # the signed-in address: the app's `current` helper (helpers are not methods, so no can(): just ask);
+    # the roles the same way (a session row carries them as 'admin,user'; an app behind auth_request reads
+    # X-Hearth-Roles into its `current`), asked only once somebody is signed in: the sign-in page has no menu
     my $email = $o{email} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{email} // '') : '' };
+    my $roles = $o{roles} // sub ($c) { my $s = eval { $c->current }; return ref $s eq 'HASH' ? ($s->{roles} // '') : '' };
     $app->helper(theme => sub ($c) { $theme });
     $app->helper(theme_base => sub ($c) { web_path() });
     $app->helper(theme_icon => sub ($c, $name = '', %o) { Mojo::ByteStream->new(icon_svg($name, %o)) });
@@ -215,10 +244,16 @@ sub install ($app, %o) {
     });
     $app->helper(theme_header => sub ($c, %p) {
         my $lb = $login_base->($c);
+        my $who = $p{email} // $email->($c);
+        # the admin tiles and menu entries: only for a signed-in account with the admin role
+        my $admin = length $who ? is_admin($p{roles} // $roles->($c)) : 0;
+        # the account page is the login's second site, reached on the same scheme as the login
+        my $account = ($lb =~ m{^(https?)://} ? $1 : 'http') . '://account.' . ($theme->cfg->{base_domain} // 'localhost') . '/';
         return Mojo::ByteStream->new($c->render_to_string(inline => $theme->text('header.html.ep'),
-            theme_base => web_path(), theme_home => $p{home} // '/', theme_app => $p{app} // '', theme_email => $p{email} // $email->($c),
-            theme_links => $p{links} // [], theme_sites => $theme->sites, theme_settings_url => $p{settings} // '',
-            theme_account_url => "$lb/account", theme_signout_url => "$lb/logout", theme_product => $theme->product));
+            theme_base => web_path(), theme_home => $p{home} // '/', theme_app => $p{app} // '', theme_email => $who,
+            theme_links => $p{links} // [], theme_sites => $theme->sites, theme_admin_sites => ($admin ? $theme->admin_sites : []),
+            theme_settings_url => $p{settings} // '',
+            theme_account_url => $account, theme_signout_url => "$lb/logout", theme_product => $theme->product));
     });
     $app->helper(theme_footer => sub ($c) {
         my $html = $theme->footer_html;

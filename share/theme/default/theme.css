@@ -78,7 +78,10 @@
 
   --topbar-height: 56px;
   --sidenav-width: 220px;
-  --container-max-width: 1200px;
+  /* A wide screen is for working on, not for margins: the page uses most of it, capped where a line of
+     a table or a form row stops making sense. Prose keeps its own measure (an app's .reading, a form's
+     fields at 40rem); the container is for listings, grids and panels. */
+  --container-max-width: min(1600px, 94vw);
   --container-padding: var(--space-6);
 }
 
@@ -264,6 +267,8 @@ a.tree__toggle:hover { color: var(--silver-bright); background: var(--surface-ho
 .menu-item.danger { color: var(--error); }
 .menu-item.danger:hover { background: rgba(216,92,92,0.12); }
 .menu-sep { height: 1px; background: var(--border); margin: var(--space-2) 0; }
+/* a caption over a group of entries (the Admin entries an admin sees under "Manage your account") */
+.menu-group { padding: var(--space-1) var(--space-4); font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); }
 
 /* --- buttons ------------------------------------------------------------- */
 .btn {
@@ -474,6 +479,9 @@ summary.no-marker::-webkit-details-marker { display: none; }
 .launcher__icon { width: 28px; height: 28px; color: var(--silver-medium); }
 .launcher__tile:hover .launcher__icon, .launcher__tile:focus-visible .launcher__icon { color: var(--silver-bright); }
 .launcher__label { line-height: 1.2; text-align: center; }
+/* the admin tiles (an account with the admin role: the admin page, the metrics site): a caption and a
+   second grid under the apps, set off by a line, so they never read as apps of the suite */
+.launcher__group { margin: var(--space-3) var(--space-2) var(--space-1); padding-top: var(--space-3); border-top: 1px solid var(--border); font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); }
 
 @media (max-width: 860px) {
   .app__body { flex-direction: column; }

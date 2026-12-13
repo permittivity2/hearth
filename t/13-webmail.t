@@ -207,7 +207,7 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     is readlink("$d/plugin-links/hearth_sso"), "$d/plugins/hearth_sso", 'the link';
     like $conf, qr/^\$config\['plugins'\] = \['archive', 'zipdownload', 'password', 'hearth_sso'\];$/m, 'plugin on';
     like $conf, qr/^\$config\['hearth_logout_uri'\] = 'http:\/\/login\.home\.test\/logout';$/m, 'where the browser goes after Roundcube\'s own logout';
-    like $conf, qr/^\$config\['hearth_account_url'\] = 'http:\/\/login\.home\.test\/account';$/m, 'the account page for the menu';
+    like $conf, qr/^\$config\['hearth_account_url'\] = 'http:\/\/account\.home\.test\/';$/m, 'the account page (the account site) for the menu';
     like $conf, qr/^\$config\['hearth_sites'\] = \[\];$/m, 'no other apps in this config: an empty list';
     like $conf, qr/^\$config\['hearth_dark_default'\] = true;$/m, 'dark by default';
     # the suite's look is not tied to the sign-in: the logo and tab icon are the theme's, by full URL on this site
