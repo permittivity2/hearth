@@ -18,12 +18,18 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #   GET  /app/new[?d=2026-01-15]        the form for a new event;  POST /app/new  writes it (PUT, If-None-Match: *)
 #   GET  /app/e/<calendar>/<file>       the event's form;  POST /app/e/<calendar>/<file>  saves it (PUT, If-Match:
 #                                       the ETag the form carried -- changed meanwhile: refused, nothing overwritten)
+#   GET  /app/e/<calendar>/<file>?r=<key>   one occurrence of a series (key: its original start, 20260113T100000 or
+#                                       20260113 for whole days); the form offers "This event only" (default) and "All
+#                                       events in the series" (&scope=all).  POST with r=<key>  writes an override
+#                                       (a VEVENT with RECURRENCE-ID in the same file, RFC 5545);  /delete with r=
+#                                       adds an EXDATE to the master -- both a PUT of the whole file with If-Match
 #   POST /app/e/<calendar>/<file>/delete   DELETE (If-Match)
 #   POST /app/calendars/new             name=...  MKCALENDAR, for an account without a calendar yet
 # Times are shown and typed in features.calendar.timezone (default: the machine's zone); a new
 # event is written with that TZID, an edited one keeps the zone it had. A recurring event is
 # shown on each of its days (Hearth::Calendar::RRule: the common rules; a rule it does not expand
-# shows the first day, marked); editing one edits the whole series.
+# shows the first day, marked); every occurrence but the first opens with the choice above, the
+# first (and a series opened any other way) is the series itself.
 
 has config_ttl => 60;       # a changed timezone or listen is seen within a minute
 sub fcfg ($self) { return $self->feature('calendar') }
@@ -52,7 +58,10 @@ sub startup ($self) {
     $self->helper(month_name => sub ($c, $m) { return $MONTHS[ $m - 1 ] });
     $self->helper(day_name => sub ($c, $wd) { return $DAYS[$wd] });
     $self->helper(ymd => sub ($c, @d) { return sprintf('%04d-%02d-%02d', @d[0 .. 2]) });
-    $self->helper(event_url => sub ($c, $e) { return '/app/e/' . Mojo::Util::url_escape($e->{cal}{slug}) . '/' . Mojo::Util::url_escape($e->{file}) });
+    $self->helper(event_url => sub ($c, $e, %q) {   # ?r=<key> names one occurrence of a series (not its first); back= where Cancel returns
+        my @q = (($e->{rid} ? "r=$e->{rid}" : ()), (defined $q{back} ? 'back=' . Mojo::Util::url_escape($q{back}) : ()));
+        return '/app/e/' . Mojo::Util::url_escape($e->{cal}{slug}) . '/' . Mojo::Util::url_escape($e->{file}) . (@q ? '?' . join('&', @q) : '');
+    });
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     my $me = $r->under('/app')->to('main#signed_in');
@@ -146,6 +155,19 @@ sub _duration ($ev, $tz) {
     if (defined(my $d = parse_duration($p->{DURATION}[0]{value}))) { return $d > 0 ? $d : 0 }
     return $start->{time} ? 0 : 86400;
 }
+# an override's RECURRENCE-ID as the key the views use for the occurrence it replaces: the master's wall clock
+# (20260113T100000, 20260113 for whole days) -- the same key ?r= carries, and what a RECURRENCE-ID this page writes says
+sub _rid_key ($ov, $master, $tz) {
+    my $d = parse_dt($ov->{props}{'RECURRENCE-ID'}[0]{value}, $ov->{props}{'RECURRENCE-ID'}[0]{params}) or return undef;
+    return wall_key(@{ $master && $master->{start} ? _in_domain($d, $master->{start}, $tz) : _wall($d) });
+}
+# the EXDATEs and the UNTIL of a master, in its own wall clock, as the expander takes them
+sub _rule_bounds ($m, $tz) {
+    my @ex;
+    for my $x (@{ $m->{props}{EXDATE} // [] }) { for my $val (split /,/, $x->{value}) { my $d = parse_dt($val, $x->{params}); push @ex, _in_domain($d, $m->{start}, $tz) if $d } }
+    my ($until) = ($m->{props}{RRULE}[0]{value} // '') =~ /UNTIL=(\d{8}T\d{6}Z)/ ? (parse_dt($1)) : ();
+    return (exdates => \@ex, ($until ? (until => _in_domain($until, $m->{start}, $tz)) : ()));
+}
 # one stored item (a VCALENDAR: the event, or a series with the instances a client changed) -> its entries in the range
 sub entries_of ($c, $cal, $item, $from_days, $to_days) {
     my $tz = $c->tz;
@@ -157,26 +179,25 @@ sub entries_of ($c, $cal, $item, $from_days, $to_days) {
     my %base = (cal => $cal, href => $item->{href}, file => Hearth::Calendar::DAV::unesc($file // ''), etag => $item->{etag});
     my @masters = grep { !$_->{props}{'RECURRENCE-ID'} } @ev;
     my @overrides = grep { $_->{props}{'RECURRENCE-ID'} } @ev;
+    # an instance a client (or this page) changed stands on its own, keyed by the occurrence it replaces; the series' own steps aside
+    $_->{rid} = _rid_key($_, $masters[0], $tz) for @overrides;
+    my %skip = map { defined $_->{rid} ? ($_->{rid} => 1) : () } @overrides;
     my @out;
     for my $m (@masters) {
         my $dur = _duration($m, $tz);
+        my $first = wall_key(@{ _wall($m->{start}) });
         my (@occ, %flags);
         if (my $rr = $m->{props}{RRULE}[0]{value}) {
             $flags{recurring} = 1;
-            my @ex;
-            for my $x (@{ $m->{props}{EXDATE} // [] }) { for my $val (split /,/, $x->{value}) { my $d = parse_dt($val, $x->{params}); push @ex, _in_domain($d, $m->{start}, $tz) if $d } }
-            my ($until) = $rr =~ /UNTIL=(\d{8}T\d{6}Z)/ ? (parse_dt($1)) : ();
-            my $r = Hearth::Calendar::RRule::expand(start => _wall($m->{start}), rrule => $rr, exdates => \@ex, ($until ? (until => _in_domain($until, $m->{start}, $tz)) : ()),
-                                                    from => [ ymd_from_days($from_days - 1) ], to => [ ymd_from_days($to_days + 1) ]);
+            my $r = Hearth::Calendar::RRule::expand(start => _wall($m->{start}), rrule => $rr, _rule_bounds($m, $tz), from => [ ymd_from_days($from_days - 1) ], to => [ ymd_from_days($to_days + 1) ]);
             $flags{partial} = $r->{partial};
-            # an instance a client moved or changed stands on its own below; the series' own steps aside
-            my %skip = map { my $d = parse_dt($_->{props}{'RECURRENCE-ID'}[0]{value}, $_->{props}{'RECURRENCE-ID'}[0]{params}); $d ? (wall_key(@{ _in_domain($d, $m->{start}, $tz) }) => 1) : () } @overrides;
             @occ = grep { !$skip{ wall_key(@$_) } } @{ $r->{occurrences} };
         }
         else { @occ = (_wall($m->{start})) }
-        push @out, $c->place(\%base, $m, $_, $dur, $from_days, $to_days, %flags) for @occ;
+        # every occurrence but the first links to itself (?r=<key>); the first is the series
+        push @out, $c->place(\%base, $m, $_, $dur, $from_days, $to_days, %flags, (wall_key(@$_) ne $first ? (rid => wall_key(@$_)) : ())) for @occ;
     }
-    push @out, $c->place(\%base, $_, _wall($_->{start}), _duration($_, $tz), $from_days, $to_days, recurring => 1, instance => 1) for @overrides;
+    push @out, $c->place(\%base, $_, _wall($_->{start}), _duration($_, $tz), $from_days, $to_days, recurring => 1, instance => 1, (defined $_->{rid} ? (rid => $_->{rid}) : ())) for @overrides;
     return @out;
 }
 # one occurrence -> an entry for each day it covers within the range, times in the account's zone
@@ -316,7 +337,7 @@ sub _editor ($c, %s) {
     $c->_common;
     my $t = $c->today;
     $c->stash(is_new => 1, cal => undef, title => '', allday => 0, start_date => $c->ymd(@$t), start_time => '09:00', end_date => '', end_time => '10:00', location => '', notes => '',
-              repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, back => '/app/', conflict => undef, cals => $c->cals, %s);
+              repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals, %s);
 }
 sub new_form ($c) {
     return $c->_page(sub {
@@ -364,7 +385,8 @@ sub create ($c) {
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
 }
-# the stored event behind /e/<cal>/<file>: the calendar, the item and its master VEVENT (the first, when a client wrote a series oddly)
+# the stored event behind /e/<cal>/<file>: the calendar, the item, its master VEVENT (the first, when a client
+# wrote a series oddly) and its overrides -- the VEVENTs with a RECURRENCE-ID, each keyed as the views key them
 sub _item ($c) {
     my ($slug, $file) = ($c->param('cal'), $c->param('file'));
     return (undef, 'No such event.') if $slug =~ /^\.|\// || $file =~ /^\.|\// || !length $slug || !length $file;
@@ -374,77 +396,169 @@ sub _item ($c) {
     return (undef, 'The calendar server did not answer: ' . _clean($@)) if $@;
     return (undef, 'No such event.') unless $it;
     my $v = parse_vobject($it->{ics});
-    my @ev = grep { $_->{tag} eq 'VEVENT' } @{ $v->{items} };
-    my ($master) = ((grep { !defined Hearth::Calendar::ICal::vprop($_->{lines}, 'RECURRENCE-ID') } @ev), @ev);
+    my @ev = map { my $p = parse_props($_->{lines}); { props => $p, lines => $_->{lines}, start => parse_dt($p->{DTSTART}[0]{value}, $p->{DTSTART}[0]{params}) } } grep { $_->{tag} eq 'VEVENT' } @{ $v->{items} };
+    my ($master) = ((grep { !$_->{props}{'RECURRENCE-ID'} } @ev), @ev);
     return (undef, 'That is not an event.') unless $master;
-    my $p = parse_props($master->{lines});
-    my $start = parse_dt($p->{DTSTART}[0]{value}, $p->{DTSTART}[0]{params}) or return (undef, 'That event has no start.');
-    return ({ cal => $cal, file => $file, href => $href, etag => $it->{etag}, ics => $it->{ics}, v => $v, master => { props => $p, lines => $master->{lines}, start => $start }, instances => (@ev > 1 ? @ev - 1 : 0) }, undef);
+    return (undef, 'That event has no start.') unless $master->{start};
+    my @overrides = grep { $_ != $master && $_->{props}{'RECURRENCE-ID'} } @ev;
+    $_->{rid} = _rid_key($_, $master, $c->tz) for @overrides;
+    my @excluded = map { split /,/, $_->{value} } @{ $master->{props}{EXDATE} // [] };
+    return ({ cal => $cal, file => $file, href => $href, etag => $it->{etag}, ics => $it->{ics}, v => $v, master => $master, overrides => \@overrides, instances => scalar @overrides, excluded => scalar @excluded }, undef);
 }
-# the form filled from the stored event: times in the account's zone, the repeat select from the rule
-sub _fill ($c, $it) {
+# ?r=<key> (a form field on POST): one occurrence of the series, named by its original start as the views key it --
+# 20260113T100000 in the master's own wall clock, 20260113 for whole days. It is one when a client (or this page)
+# wrote an override for it, or when the rule puts an occurrence there; (undef, undef) when no r was given
+sub _occurrence ($c, $it) {
+    my $key = $c->param('r') // '';
+    return (undef, undef) unless length $key;
     my ($m, $tz) = ($it->{master}, $c->tz);
-    my ($p, $start) = ($m->{props}, $m->{start});
-    my $dur = _duration($m, $tz);
+    my $dt = $key =~ ($m->{start}{time} ? qr/^\d{8}T\d{6}$/ : qr/^\d{8}$/) ? parse_dt($key) : undef;
+    return (undef, 'No such occurrence of that event.') unless $dt;
+    my ($ov) = grep { ($_->{rid} // '') eq $key } @{ $it->{overrides} };
+    unless ($ov) {
+        my $rr = $m->{props}{RRULE}[0]{value};
+        my $r = $rr ? Hearth::Calendar::RRule::expand(start => _wall($m->{start}), rrule => $rr, _rule_bounds($m, $tz), from => $dt->{date}, to => $dt->{date}) : { occurrences => [] };
+        return (undef, 'No such occurrence of that event.') unless grep { wall_key(@$_) eq $key } @{ $r->{occurrences} };
+    }
+    # what a RECURRENCE-ID or an EXDATE for it says: the key, written as the master's DTSTART is (its TZID, Z, or a date)
+    return ({ key => $key, wall => _wall($dt), rid => { date => $dt->{date}, time => $dt->{time}, tzid => $m->{start}{tzid}, utc => $m->{start}{utc} }, override => $ov }, undef);
+}
+# the choice above an occurrence's form -- "This event only" (its own fields) or "All events in the series" (the
+# series' form, the choice still shown): the two links, and what the page is about when it is the one occurrence
+sub _choice ($c, $it, $occ, $all, $back) {
+    return () unless $occ;
+    my $tz = $c->tz;
+    my @w = @{ $occ->{wall} };
+    my @l = @w > 3 ? @{ epoch_local($tz, local_epoch(_zone_of($it->{master}{start}, $tz), @w)) } : @w;   # the occurrence's own start, in the account's zone
+    my $when = $DAYS[ weekday(days_from_ymd(@l[0 .. 2])) ] . " $l[2] " . $MONTHS[ $l[1] - 1 ] . " $l[0]" . (@w > 3 ? sprintf(', %02d:%02d', @l[3, 4]) : '');
+    my $url = '/app/e/' . Mojo::Util::url_escape($it->{cal}{slug}) . '/' . Mojo::Util::url_escape($it->{file}) . '?r=' . $occ->{key} . '&back=' . Mojo::Util::url_escape($back // '');
+    return (choice => { scope => ($all ? 'all' : 'one'), one => $url, all => "$url&scope=all", key => $occ->{key} },
+            occ => ($all ? undef : { key => $occ->{key}, when => $when, changed => ($occ->{override} ? 1 : 0) }));
+}
+# the form filled from the stored event: times in the account's zone, the repeat select from the rule. For one
+# occurrence ($occ): the override's own fields when a client wrote one, else the series' fields on that day
+sub _fill ($c, $it, $occ = undef) {
+    my ($m, $tz) = ($it->{master}, $c->tz);
+    my $ev = $occ && $occ->{override} && $occ->{override}{start} ? $occ->{override} : $m;
+    my ($p, $start) = ($ev->{props}, $ev->{start});
+    my $wall = $occ && $ev == $m ? $occ->{wall} : _wall($start);
+    my $dur = _duration($ev, $tz);
     my ($s, $e);
-    if ($start->{time}) { my $z = _zone_of($start, $tz); $s = epoch_local($tz, local_epoch($z, @{ _wall($start) })); $e = epoch_local($tz, local_epoch($z, @{ wall_add(_wall($start), $dur) })) }
-    else { $s = _wall($start); $e = [ ymd_from_days(days_from_ymd(@$s) + ($dur >= 86400 ? int($dur / 86400) - 1 : 0)) ] }   # whole days: the last day, inclusive, for the form
-    my $rr = $p->{RRULE}[0]{value};
+    if ($start->{time}) { my $z = _zone_of($start, $tz); $s = epoch_local($tz, local_epoch($z, @$wall)); $e = epoch_local($tz, local_epoch($z, @{ wall_add($wall, $dur) })) }
+    else { $s = [ @$wall ]; $e = [ ymd_from_days(days_from_ymd(@$s) + ($dur >= 86400 ? int($dur / 86400) - 1 : 0)) ] }   # whole days: the last day, inclusive, for the form
+    my $rr = $m->{props}{RRULE}[0]{value};
     my ($repeat) = $rr ? (grep { $RULE{$_} eq ($rr =~ s/;INTERVAL=1$//r) } keys %RULE) : ('none');
     return (is_new => 0, cal => $it->{cal}, file => $it->{file}, etag => $it->{etag}, title => _trim(unescape($p->{SUMMARY}[0]{value})), allday => ($start->{time} ? 0 : 1),
             start_date => $c->ymd(@$s), end_date => $c->ymd(@$e), start_time => ($start->{time} ? sprintf('%02d:%02d', @$s[3, 4]) : '09:00'), end_time => ($start->{time} ? sprintf('%02d:%02d', @$e[3, 4]) : '10:00'),
             location => _trim(unescape($p->{LOCATION}[0]{value})), notes => _trim(unescape($p->{DESCRIPTION}[0]{value})),
-            repeat => ($repeat // 'keep'), custom_rule => ($rr && !$repeat ? $rr : undef), recurring => ($rr ? 1 : 0), instance => $it->{instances}, back => '/app/?m=' . sprintf('%04d-%02d', @$s[0, 1]));
+            repeat => ($repeat // 'keep'), custom_rule => ($rr && !$repeat ? $rr : undef), recurring => ($rr ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded}, back => '/app/?m=' . sprintf('%04d-%02d', @$s[0, 1]));
 }
 sub edit ($c) {
     return $c->_page(sub {
         my ($it, $err) = $c->_item;
         return $c->render(text => "$err\n", status => ($err =~ /did not answer/ ? 503 : 404)) unless $it;
-        my %s = $c->_fill($it);
+        my ($occ, $oerr) = $c->_occurrence($it);
+        return $c->render(text => "$oerr\n", status => 404) if $oerr;
+        my $all = $occ && ($c->param('scope') // '') eq 'all';        # the choice made: the series, with the choice still shown
+        my %s = $c->_fill($it, $all ? undef : $occ);
         $s{back} = $c->param('back') if ($c->param('back') // '') =~ m{^/app/[^\s]*$};
-        $c->_editor(%s);
+        $c->_editor(%s, $c->_choice($it, $occ, $all, $s{back}));
         return $c->render('edit');
     });
 }
-# the stored VCALENDAR with the master's edited properties: everything else (alarms, attendees,
-# the instances a client changed, the zones still referred to) stays as it was
+# ---- writing back -----------------------------------------------------------------------------------
+# the zone an event is written in: a whole day has none (the account's for the typing), UTC stays UTC, a known zone
+# stays, anything else becomes the account's
+sub _zone_for ($c, $start, $allday) { return $allday ? $c->tz : $start->{utc} ? 'UTC' : valid_timezone($start->{tzid}) ? $start->{tzid} : $c->tz }
+sub _next_seq ($ev) { my $s = $ev->{props}{SEQUENCE}[0]{value} // 0; return $s =~ /^\d+$/ ? $s + 1 : 1 }
+# a component's lines between BEGIN and END, less the properties named: its own properties, then its sub-components
+# (alarms), kept apart so a property added behind them still comes first, as RFC 5545's grammar wants
+sub _kept_lines ($lines, $drop) {
+    my (@props, @subs, $depth);
+    for my $l (@$lines[1 .. $#$lines - 1]) {
+        if ($l =~ /^BEGIN:/i) { $depth++; push @subs, $l; next }
+        if ($l =~ /^END:/i) { $depth--; push @subs, $l; next }
+        if ($depth) { push @subs, $l; next }
+        next if $l =~ /^([A-Za-z0-9-]+)[;:]/ && $drop->{ uc $1 };
+        push @props, $l;
+    }
+    return (\@props, \@subs);
+}
+# the whole file back: VERSION/PRODID, the VCALENDAR's own lines, the VTIMEZONEs still referred to, the components given
+sub _calendar_text ($it, @components) {
+    my $v = $it->{v};
+    my @lines = map { @$_ } @components;
+    my %want = map { $_ => 1 } map { s/^"(.*)"$/$1/r } map { /;TZID=("[^"]*"|[^;:]+)/g } @lines;
+    my @tz = map { @{ $_->{lines} } } grep { defined $_->{tzid} && $want{ $_->{tzid} } } @{ $v->{timezones} };
+    my @head = grep { !/^(?:VERSION|PRODID):/i } @{ $v->{head} };
+    return _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:' . ($v->{props}{PRODID} // '-//Hearth//calendar//EN'), @head, @tz, @lines, 'END:VCALENDAR' ]);
+}
+# the stored VCALENDAR with the master's edited properties: everything else (alarms, attendees, the zones still
+# referred to) stays as it was. The occurrences changed or deleted one by one (RECURRENCE-ID overrides, EXDATEs)
+# are keyed on the series' own starts: they stay while the start and the rule do, and go when either changes --
+# the series is whole again, as the form warns -- rather than hang on keys that no longer name an occurrence
 sub _rewrite ($c, $it, %f) {
     my ($v, $m) = ($it->{v}, $it->{master});
     my $start = $m->{start};
-    # the zone the event is written in: UTC stays UTC, a known zone stays, anything else becomes the account's
-    $f{zone} = $f{allday} ? $c->tz : $start->{utc} ? 'UTC' : valid_timezone($start->{tzid}) ? $start->{tzid} : $c->tz;
-    my %drop = map { $_ => 1 } qw(SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE), ($f{repeat} eq 'keep' ? () : 'RRULE');
-    my (@kept, $depth);
-    for my $l (@{ $m->{lines} }[1 .. $#{ $m->{lines} } - 1]) {
-        if ($l =~ /^BEGIN:/i) { $depth++ } elsif ($l =~ /^END:/i) { $depth-- }
-        elsif (!$depth && $l =~ /^([A-Za-z0-9-]+)[;:]/ && $drop{ uc $1 }) { next }
-        push @kept, $l;
-    }
+    $f{zone} = $c->_zone_for($start, $f{allday});
+    my ($new) = $c->_dts(%f);
+    my $old_rule = ($m->{props}{RRULE}[0]{value} // '') =~ s/;INTERVAL=1$//r;
+    my $new_rule = $f{repeat} eq 'keep' ? $old_rule : ($RULE{ $f{repeat} } // '');
+    my $whole = wall_key(@{ _wall($new) }) ne wall_key(@{ _wall($start) }) || $new_rule ne $old_rule;
+    my %drop = map { $_ => 1 } qw(SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE), ($f{repeat} eq 'keep' ? () : 'RRULE'), ($whole ? 'EXDATE' : ());
+    my ($props, $subs) = _kept_lines($m->{lines}, \%drop);
+    my $now = _stamp();
+    my @event = ('BEGIN:VEVENT', "DTSTAMP:$now", "LAST-MODIFIED:$now", 'SEQUENCE:' . _next_seq($m), $c->_prop_lines(%f), @$props, @$subs, 'END:VEVENT');
+    my %gone = map { ("$_->{lines}" => 1) } $m, ($whole ? @{ $it->{overrides} } : ());
+    return _calendar_text($it, \@event, map { $_->{lines} } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }, @{ $v->{others} });
+}
+# the stored VCALENDAR with one occurrence changed: a VEVENT of the series' UID carrying RECURRENCE-ID (the
+# occurrence's original start, written as the master's DTSTART is) and the form's fields, in place of the override
+# that was there for it (whose alarms and the like it keeps); the master and the other overrides stay as they are
+# (RFC 5545 3.8.4.4), so a phone reading the same file sees the same change
+sub _override ($c, $it, $occ, %f) {
+    my ($v, $m, $old) = ($it->{v}, $it->{master}, $occ->{override});
+    $f{zone} = $c->_zone_for($m->{start}, $f{allday});
+    my %drop = map { $_ => 1 } qw(UID RECURRENCE-ID SUMMARY DTSTART DTEND DURATION LOCATION DESCRIPTION DTSTAMP LAST-MODIFIED SEQUENCE RRULE RDATE EXDATE);
+    my ($props, $subs) = $old ? _kept_lines($old->{lines}, \%drop) : ([], []);
     my $now = _stamp();
     my $seq = $m->{props}{SEQUENCE}[0]{value} // 0;
-    my @event = ('BEGIN:VEVENT', "DTSTAMP:$now", "LAST-MODIFIED:$now", 'SEQUENCE:' . ($seq =~ /^\d+$/ ? $seq + 1 : 1), $c->_prop_lines(%f), @kept, 'END:VEVENT');
-    my @others = map { @{ $_->{lines} } } grep { $_->{lines} != $m->{lines} } @{ $v->{items} }, @{ $v->{others} };
-    my %want = map { $_ => 1 } map { s/^"(.*)"$/$1/r } map { /;TZID=("[^"]*"|[^;:]+)/g } @event, @others;
-    my @tz = map { @{ $_->{lines} } } grep { defined $_->{tzid} && $want{ $_->{tzid} } } @{ $v->{timezones} };
-    my @head = grep { !/^(?:VERSION|PRODID):/i } @{ $v->{head} };
-    return _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:' . ($v->{props}{PRODID} // '-//Hearth//calendar//EN'), @head, @tz, @event, @others, 'END:VCALENDAR' ]);
+    my @event = ('BEGIN:VEVENT', 'UID:' . ($m->{props}{UID}[0]{value} // $it->{file} =~ s/\.ics$//r), dt_line('RECURRENCE-ID', $occ->{rid}), "DTSTAMP:$now", ($old ? () : ("CREATED:$now")), "LAST-MODIFIED:$now",
+                 'SEQUENCE:' . ($old ? _next_seq($old) : ($seq =~ /^\d+$/ ? $seq : 0)), $c->_prop_lines(%f, repeat => 'none'), @$props, @$subs, 'END:VEVENT');
+    my %gone = $old ? ("$old->{lines}" => 1) : ();
+    return _calendar_text($it, (map { $_->{lines} } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }), \@event, map { $_->{lines} } @{ $v->{others} });
+}
+# the stored VCALENDAR with one occurrence taken out: an EXDATE on the master (written as its DTSTART is) and the
+# override for it, if any, gone; the master's stamps and SEQUENCE move as for any change to it
+sub _exclude ($c, $it, $occ) {
+    my ($v, $m, $old) = ($it->{v}, $it->{master}, $occ->{override});
+    my ($props, $subs) = _kept_lines($m->{lines}, { map { $_ => 1 } qw(DTSTAMP LAST-MODIFIED SEQUENCE) });
+    my $now = _stamp();
+    my @event = ('BEGIN:VEVENT', "DTSTAMP:$now", "LAST-MODIFIED:$now", 'SEQUENCE:' . _next_seq($m), @$props, dt_line('EXDATE', $occ->{rid}), @$subs, 'END:VEVENT');
+    my %gone = map { ("$_->{lines}" => 1) } $m, ($old // ());
+    return _calendar_text($it, \@event, map { $_->{lines} } grep { !$gone{"$_->{lines}"} } @{ $v->{items} }, @{ $v->{others} });
 }
 sub save ($c) {
     return $c->_page(sub {
         my ($it, $err) = $c->_item;
         return $c->render(text => "$err\n", status => ($err =~ /did not answer/ ? 503 : 404)) unless $it;
+        my ($occ, $oerr) = $c->_occurrence($it);
+        return $c->render(text => "$oerr\n", status => 404) if $oerr;
+        my $all = ($c->param('scope') // '') eq 'all';       # the series' form reached through the choice posts r along (for the choice); the write is the series'
+        my $one = $all ? undef : $occ;
         my %f = $c->fields;
         my $etag = $c->param('etag') // '';
-        my %keep = (cal => $it->{cal}, file => $it->{file}, etag => $etag, is_new => 0, recurring => ($it->{master}{props}{RRULE} ? 1 : 0), instance => $it->{instances}, custom_rule => ($f{repeat} eq 'keep' ? $it->{master}{props}{RRULE}[0]{value} : undef));
+        my %keep = (cal => $it->{cal}, file => $it->{file}, etag => $etag, is_new => 0, recurring => ($it->{master}{props}{RRULE} ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded},
+                    custom_rule => ($f{repeat} eq 'keep' ? $it->{master}{props}{RRULE}[0]{value} : undef), $c->_choice($it, $occ, $all, $f{back}));
         if ($f{error}) { $c->_editor(%f, %keep, error => $f{error}); return $c->render('edit', status => 400) }
-        my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, $c->_rewrite($it, %f), etag => $etag) } : { stale => 1 };
+        my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, ($one ? $c->_override($it, $one, %f) : $c->_rewrite($it, %f)), etag => $etag) } : { stale => 1 };
         if (!$r) { $c->_editor(%f, %keep, error => 'The calendar server refused the change: ' . _clean($@)); return $c->render('edit', status => 503) }
         if ($r->{stale}) {
             # changed on a phone or in another window since the form was opened: nothing is overwritten; what is saved now is shown
-            $c->_editor(%f, %keep, etag => $it->{etag}, conflict => { $c->_fill($it) }, error => 'This event was changed somewhere else after you opened it. Your entries are below, unsaved; the saved version is further down. Save again to keep yours.');
+            $c->_editor(%f, %keep, etag => $it->{etag}, conflict => { $c->_fill($it, $one) }, error => 'This event was changed somewhere else after you opened it. Your entries are below, unsaved; the saved version is further down. Save again to keep yours.');
             return $c->render('edit', status => 409);
         }
-        $c->flash(notice => 'Saved "' . $f{title} . '".');
+        $c->flash(notice => 'Saved "' . $f{title} . '"' . ($one ? " for $keep{occ}{when} only" : '') . '.');
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
 }
@@ -454,11 +568,23 @@ sub remove ($c) {
         if (!$it && $err eq 'No such event.') { $c->flash(notice => 'That event was already gone.'); return $c->redirect_to('/app/') }
         return $c->render(text => "$err\n", status => ($err =~ /did not answer/ ? 503 : 404)) unless $it;
         my $etag = $c->param('etag') // '';
+        my $back = ($c->param('back') // '') =~ m{^/app/[^\s]*$} ? $c->param('back') : '/app/';
+        my $title = sub ($ev) { return _trim(unescape($ev->{props}{SUMMARY}[0]{value})) || '(no title)' };
+        if (length($c->param('r') // '')) {
+            # one occurrence of the series: the file stays, its master gets an EXDATE (the override for it goes) -- a PUT with If-Match
+            my ($occ) = $c->_occurrence($it);
+            if (!$occ) { $c->flash(notice => 'That occurrence was already gone.'); return $c->redirect_to($back) }
+            my %ch = $c->_choice($it, $occ, 0, $back);
+            my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, $c->_exclude($it, $occ), etag => $etag) } : { stale => 1 };
+            return $c->render(text => 'The calendar server refused: ' . _clean($@) . "\n", status => 503) unless $r;
+            if ($r->{stale}) { $c->flash(error => 'This event was changed somewhere else after you opened it; look at it again before deleting it.'); return $c->redirect_to($ch{choice}{one}) }
+            $c->flash(notice => 'Removed "' . $title->($occ->{override} // $it->{master}) . "\" on $ch{occ}{when} from the series; the others stay.");
+            return $c->redirect_to($back);
+        }
         my $r = eval { $c->app->dav->delete($c->me, $it->{href}, (length $etag ? (etag => $etag) : ())) };
         return $c->render(text => 'The calendar server refused: ' . _clean($@) . "\n", status => 503) unless $r;
-        my $back = ($c->param('back') // '') =~ m{^/app/[^\s]*$} ? $c->param('back') : '/app/';
         if ($r->{stale}) { $c->flash(error => 'This event was changed somewhere else after you opened it; look at it again before deleting it.'); return $c->redirect_to('/app/e/' . Mojo::Util::url_escape($it->{cal}{slug}) . '/' . Mojo::Util::url_escape($it->{file}) . '?back=' . Mojo::Util::url_escape($back)) }
-        $c->flash(notice => 'Deleted "' . (_trim(unescape($it->{master}{props}{SUMMARY}[0]{value})) || '(no title)') . '"' . ($it->{master}{props}{RRULE} ? ', the whole series' : '') . '.');
+        $c->flash(notice => 'Deleted "' . $title->($it->{master}) . '"' . ($it->{master}{props}{RRULE} ? ', the whole series' : '') . '.');
         return $c->redirect_to($back);
     });
 }
@@ -522,8 +648,12 @@ form.ev{max-width:36rem}form.ev .title{font-size:var(--app-md)}form.ev .row{disp
 form.ev .check{min-height:40px;margin-bottom:var(--space-3)}form.ev .form-textarea{min-height:7rem}form.ev .cal-name{display:flex;align-items:center;gap:var(--space-2);min-height:40px}
 .bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin:var(--space-4) 0}.bar form{display:contents}.bar .sp{flex:1 1 auto}.bar small{color:var(--text-muted)}
 .conflict{border-left:3px solid var(--error);max-width:36rem;margin:var(--space-4) 0}.conflict h3{margin-bottom:var(--space-1)}.conflict p{color:var(--text-secondary)}
+nav.scope{display:inline-flex;max-width:100%;border:1px solid var(--border);border-radius:var(--radius-md);padding:2px;margin-bottom:var(--space-4);background:var(--black-secondary)}
+nav.scope a{display:inline-flex;align-items:center;min-height:36px;padding:0 var(--space-3);border-radius:var(--radius-sm);color:var(--text-secondary);font-size:var(--app-sm);white-space:nowrap}
+nav.scope a:hover{background:var(--surface-hover);color:var(--silver-bright)}nav.scope a.on{background:var(--surface);color:var(--silver-bright);box-shadow:inset 0 -2px 0 var(--silver-medium)}
 p.hint{color:var(--text-secondary)}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 @media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}}
+@media (max-width:640px){nav.scope{display:flex}nav.scope a{flex:1 1 0;justify-content:center;white-space:normal;text-align:center}}
 @media (max-width:640px){.grid{display:block;border:0;background:none;border-radius:0}.grid .hd{display:none}.cell{min-height:0;border:0;border-bottom:1px solid var(--border);padding:var(--space-2) 0;overflow:visible}.cell.empty{display:none}.cell .n{text-align:left;font-weight:var(--weight-semibold)}.cell .n a{min-width:0;height:auto;padding:0 var(--space-1);border-radius:var(--radius-sm)}
 a.ev{white-space:normal;font-size:var(--app-sm);padding:var(--space-2) var(--space-3);min-height:40px;display:flex;align-items:center;gap:var(--space-1)}a.ev .t{margin-right:var(--space-2)}.week .cell{min-height:0}
 nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day li{flex-wrap:wrap}ul.day .t{flex:0 0 100%}}
@@ -557,7 +687,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 </aside>
 
 @@ _entry.html.ep
-<a class="ev<%= $e->{allday} ? ' allday' : '' %><%= $e->{cont} ? ' cont' : '' %>" style="--c:<%= $e->{cal}{color} %>" href="<%= event_url($e) %>?back=<%= Mojo::Util::url_escape($back) %>" title="<%= $e->{title} %><%= length $e->{location} ? " - $e->{location}" : '' %> (<%= $e->{cal}{name} %>)"><% if (!$e->{allday} && !$e->{cont}) { %><span class="t"><%= $e->{time} %></span><% } elsif ($e->{cont}) { %><span class="t">&rarr;</span><% } %><%= $e->{title} %><% if ($e->{recurring}) { %><span class="r" title="<%= $e->{partial} ? 'repeats by a rule this page does not expand: only the first day is shown' : 'repeats' %>"><%= $e->{partial} ? "\x{21bb}?" : "\x{21bb}" %></span><% } %></a>
+<a class="ev<%= $e->{allday} ? ' allday' : '' %><%= $e->{cont} ? ' cont' : '' %>" style="--c:<%= $e->{cal}{color} %>" href="<%= event_url($e, back => $back) %>" title="<%= $e->{title} %><%= length $e->{location} ? " - $e->{location}" : '' %> (<%= $e->{cal}{name} %>)"><% if (!$e->{allday} && !$e->{cont}) { %><span class="t"><%= $e->{time} %></span><% } elsif ($e->{cont}) { %><span class="t">&rarr;</span><% } %><%= $e->{title} %><% if ($e->{recurring}) { %><span class="r" title="<%= $e->{partial} ? 'repeats by a rule this page does not expand: only the first day is shown' : 'repeats' %>"><%= $e->{partial} ? "\x{21bb}?" : "\x{21bb}" %></span><% } %></a>
 
 @@ _when.html.ep
 %# the navigation above a view: back, forward, the heading, today, and the three views
@@ -629,7 +759,7 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <ul class="day">
 % for my $e (@$entries) {
 <li><span class="t"><%= $e->{allday} ? ($e->{days} > 1 ? "all day ($e->{nth} of $e->{days})" : 'all day') : $e->{cont} ? ($e->{last} ? "until $e->{end_time}" : 'all day') : $e->{last} ? ($e->{end_time} ne $e->{time} ? "$e->{time}-$e->{end_time}" : $e->{time}) : "from $e->{time}" %></span>
-<span class="dot" style="--c:<%= $e->{cal}{color} %>"></span><span><a href="<%= event_url($e) %>?back=<%= Mojo::Util::url_escape($back) %>"><%= $e->{title} %></a><%= $e->{recurring} ? " \x{21bb}" : '' %>
+<span class="dot" style="--c:<%= $e->{cal}{color} %>"></span><span><a href="<%= event_url($e, back => $back) %>"><%= $e->{title} %></a><%= $e->{recurring} ? " \x{21bb}" : '' %>
 % if (length $e->{location}) {
  <span class="where">- <%= $e->{location} %></span>
 % }
@@ -650,23 +780,41 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % if ($notice) {
 <p class="banner banner--ok notice"><%= $notice %></p>
 % }
-% if (!$is_new && $recurring) {
-<p class="banner banner--info notice">This event repeats. A change here changes the whole series<%= $instance ? '; the occurrences moved or changed one by one on a phone stay as they are' : '' %>.</p>
+% if ($choice) {
+%# one occurrence of a series was opened: which events the form is about -- two pages, each with the right dates, so no script is needed
+<nav class="scope" aria-label="Which events to change"><a<%== $choice->{scope} eq 'one' ? ' class="on" aria-current="page"' : '' %> href="<%= $choice->{one} %>">This event only</a><a<%== $choice->{scope} eq 'all' ? ' class="on" aria-current="page"' : '' %> href="<%= $choice->{all} %>">All events in the series</a></nav>
+% }
+% if ($occ) {
+<p class="banner banner--info notice">Only <%= $occ->{when} %> changes here; the rest of the series stays as it is.<%= $occ->{changed} ? ' This occurrence was already changed on its own.' : '' %></p>
+% } elsif (!$is_new && $recurring) {
+<p class="banner banner--info notice">This event repeats. A change here changes the whole series.<% if ($instance || $excluded) { %> <%= join ' and ', ($instance ? "$instance occurrence" . ($instance == 1 ? '' : 's') . ' changed' : ()), ($excluded ? "$excluded deleted" : ()) %> one by one <%= $instance + $excluded == 1 ? 'keeps' : 'keep' %> that, unless the start or the repeat changes here: then the series is whole again.<% } %></p>
 % }
 <form class="ev" method="post" action="<%= $is_new ? '/app/new' : '/app/e/' . Mojo::Util::url_escape($cal->{slug}) . '/' . Mojo::Util::url_escape($file) %>" id="event">
 <input type="hidden" name="back" value="<%= $back %>">
 % if (!$is_new) {
 <input type="hidden" name="etag" value="<%= $etag %>">
 % }
+% if ($choice) {
+<input type="hidden" name="r" value="<%= $choice->{key} %>">
+%   if (!$occ) {
+<input type="hidden" name="scope" value="all">
+%   }
+% }
 <div class="form-row"><label class="form-label" for="title">Title</label><input class="form-input title" id="title" name="title" value="<%= $title %>" maxlength="200" required autocomplete="off"<%== $is_new ? ' autofocus' : '' %>></div>
 <label class="check"><input type="checkbox" name="allday" value="1"<%== $allday ? ' checked' : '' %> id="allday"> All day</label>
 <div class="row"><div class="form-row"><label class="form-label" for="sd">Starts</label><input class="form-input" type="date" id="sd" name="start_date" value="<%= $start_date %>" required></div><div class="form-row tm"><label class="form-label" for="st">at</label><input class="form-input" type="time" id="st" name="start_time" value="<%= $start_time %>"></div></div>
 <div class="row"><div class="form-row"><label class="form-label" for="ed">Ends</label><input class="form-input" type="date" id="ed" name="end_date" value="<%= $end_date %>"></div><div class="form-row tm"><label class="form-label" for="et">at</label><input class="form-input" type="time" id="et" name="end_time" value="<%= $end_time %>"></div></div>
-<div class="row"><div class="form-row"><label class="form-label" for="rp">Repeats</label><select class="form-select" id="rp" name="repeat">
-% for my $o (($custom_rule ? [ keep => "as it does now ($custom_rule)" ] : ()), [ none => 'never' ], [ daily => 'every day' ], [ weekly => 'every week' ], [ monthly => 'every month' ], [ yearly => 'every year' ]) {
+<div class="row"><div class="form-row">
+% if ($occ) {
+<span class="form-label">Repeats</span><div class="cal-name">part of a series; this occurrence only</div>
+% } else {
+<label class="form-label" for="rp">Repeats</label><select class="form-select" id="rp" name="repeat">
+%   for my $o (($custom_rule ? [ keep => "as it does now ($custom_rule)" ] : ()), [ none => 'never' ], [ daily => 'every day' ], [ weekly => 'every week' ], [ monthly => 'every month' ], [ yearly => 'every year' ]) {
 <option value="<%= $o->[0] %>"<%== $repeat eq $o->[0] ? ' selected' : '' %>><%= $o->[1] %></option>
+%   }
+</select>
 % }
-</select></div>
+</div>
 <div class="form-row"><label class="form-label" for="cal">Calendar</label>
 % if ($is_new) {
 <select class="form-select" id="cal" name="cal">
@@ -683,11 +831,15 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 <div class="bar"><button type="submit" class="btn btn-primary"><%= $is_new ? 'Add' : 'Save' %></button><a class="btn btn-ghost" href="<%= $back %>">Cancel</a><span class="sp"></span><small>times in <%= $tz %></small></div>
 </form>
 % if (!$is_new) {
-<div class="bar"><form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/delete" onsubmit="return confirm('Delete this event<%= $recurring ? ' and every occurrence of it' : '' %>?')"><input type="hidden" name="etag" value="<%= $etag %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-danger">Delete<%= $recurring ? ' the series' : '' %></button></form></div>
+<div class="bar"><form method="post" action="/app/e/<%= Mojo::Util::url_escape($cal->{slug}) %>/<%= Mojo::Util::url_escape($file) %>/delete" onsubmit="return confirm('<%= $occ ? 'Remove this occurrence from the series? The others stay.' : 'Delete this event' . ($recurring ? ' and every occurrence of it' : '') . '?' %>')"><input type="hidden" name="etag" value="<%= $etag %>"><input type="hidden" name="back" value="<%= $back %>">
+%   if ($occ) {
+<input type="hidden" name="r" value="<%= $occ->{key} %>">
+%   }
+<button type="submit" class="btn btn-danger"><%= $occ ? 'Delete this event' : $recurring ? 'Delete the series' : 'Delete' %></button></form></div>
 % }
 % if ($conflict) {
 <div class="conflict panel"><div class="panel__body"><h3>The saved version</h3>
-<p><strong><%= $conflict->{title} %></strong><br><%= $conflict->{start_date} %><%= $conflict->{allday} ? '' : " $conflict->{start_time}" %> - <%= $conflict->{end_date} %><%= $conflict->{allday} ? ' (all day)' : " $conflict->{end_time}" %><%= $conflict->{custom_rule} || $conflict->{repeat} ne 'none' ? ', repeats' : '' %><% if (length $conflict->{location}) { %><br><%= $conflict->{location} %><% } %><% if (length $conflict->{notes}) { %><br><small><%= $conflict->{notes} %></small><% } %></p></div></div>
+<p><strong><%= $conflict->{title} %></strong><br><%= $conflict->{start_date} %><%= $conflict->{allday} ? '' : " $conflict->{start_time}" %> - <%= $conflict->{end_date} %><%= $conflict->{allday} ? ' (all day)' : " $conflict->{end_time}" %><%= !$occ && ($conflict->{custom_rule} || $conflict->{repeat} ne 'none') ? ', repeats' : '' %><% if (length $conflict->{location}) { %><br><%= $conflict->{location} %><% } %><% if (length $conflict->{notes}) { %><br><small><%= $conflict->{notes} %></small><% } %></p></div></div>
 % }
 <script>
 (function () {

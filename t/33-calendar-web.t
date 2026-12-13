@@ -267,7 +267,108 @@ $ann->get_ok('/app/e/work/standup.ics')->status_is(200)->content_like(qr/This ev
 $ann->post_ok('/app/e/work/standup.ics' => \%origin => form => { title => 'Standup', start_date => '2026-01-05', start_time => '09:30', end_date => '2026-01-05', end_time => '09:45', repeat => 'keep', etag => $standup_etag })->status_is(302);
 like $dav->{calls}[-1][3], qr/\r\nDTSTART;TZID=Europe\/Berlin:20260105T093000\r\nDTEND;TZID=Europe\/Berlin:20260105T094500\r\nSUMMARY:Standup\r\nUID:standup\r\n.*RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=6\r\n/s, 'the rule kept as it was';
 $ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ cell($ann, '2026-01-07') ], ['09:30Standup↻'], 'the whole series moved';
-$ann->get_ok('/app/e/work/yoga.ics')->status_is(200)->element_exists('select[name=repeat] option[value=keep][selected]', 'COUNT=3 is not a plain weekly rule: kept as it is')->content_like(qr/the occurrences moved or changed one by one on a phone stay as they are/);
+$ann->get_ok('/app/e/work/yoga.ics')->status_is(200)->element_exists('select[name=repeat] option[value=keep][selected]', 'COUNT=3 is not a plain weekly rule: kept as it is')->text_is('.banner--info' => 'This event repeats. A change here changes the whole series. 1 occurrence changed one by one keeps that, unless the start or the repeat changes here: then the series is whole again.');
+
+# ---- one occurrence of a series: the choice on the form, an override written into the same file (RECURRENCE-ID), an
+# EXDATE for a deleted one, the views after each write, the series' own edit leaving them be -- or not
+$ann->get_ok('/app/?m=2026-01')->status_is(200)
+    ->element_exists('a.ev[href="/app/e/work/yoga.ics?back=%2Fapp%2F%3Fm%3D2026-01"]', 'the first occurrence links to the series')
+    ->element_exists('a.ev[href="/app/e/work/yoga.ics?r=20260120T100000&back=%2Fapp%2F%3Fm%3D2026-01"]', 'a later one carries its key: the original start, in the series\' own zone')
+    ->element_exists('a.ev[href="/app/e/work/yoga.ics?r=20260113T100000&back=%2Fapp%2F%3Fm%3D2026-01"]', 'the one a phone moved: the key of the occurrence it replaces, not the day it sits on')
+    ->element_exists_not('a.ev[href^="/app/e/family/bday.ics?r="]', 'a single event has no key');
+$ann->get_ok('/app/day/2026-01-20')->status_is(200)->element_exists('ul.day a[href="/app/e/work/yoga.ics?r=20260120T100000&back=%2Fapp%2Fday%2F2026-01-20"]', 'the day list too');
+my $yoga_etag = $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag};
+$ann->get_ok('/app/e/work/yoga.ics?r=20260120T100000&back=/app/?m=2026-01')->status_is(200)->text_like('title' => qr/^Yoga /)
+    ->text_is('nav.scope a.on' => 'This event only', 'the default for an occurrence')->text_is('nav.scope a:not(.on)' => 'All events in the series')
+    ->element_exists('nav.scope a[href="/app/e/work/yoga.ics?r=20260120T100000&back=%2Fapp%2F%3Fm%3D2026-01&scope=all"]', 'the other choice is the series\' own form')
+    ->text_is('.banner--info' => 'Only Tuesday 20 January 2026, 10:00 changes here; the rest of the series stays as it is.')
+    ->element_exists('input[name=start_date][value=2026-01-20]', 'the occurrence\'s own day')->element_exists('input[name=start_time][value="10:00"]')->element_exists('input[name=end_date][value=2026-01-20]')->element_exists('input[name=end_time][value="11:00"]')->element_exists('input[name=title][value=Yoga]')
+    ->element_exists('form#event input[name=r][value=20260120T100000]')->element_exists_not('form#event input[name=scope]')->element_exists_not('select[name=repeat]', 'an occurrence has no rule of its own')->content_like(qr/part of a series; this occurrence only/)
+    ->text_is('form .btn-danger' => 'Delete this event')->element_exists('form[action="/app/e/work/yoga.ics/delete"] input[name=r][value=20260120T100000]')->element_exists(qq{form#event input[name=etag][value='$yoga_etag']}, 'the file\'s ETag, as for the series');
+$ann->get_ok('/app/e/work/yoga.ics?r=20260120T100000&scope=all&back=/app/?m=2026-01')->status_is(200)->text_is('nav.scope a.on' => 'All events in the series')
+    ->element_exists('input[name=start_date][value=2026-01-06]', 'the series\' own dates')->element_exists('select[name=repeat] option[value=keep][selected]')->element_exists('form#event input[name=scope][value=all]')->element_exists('form#event input[name=r][value=20260120T100000]')
+    ->text_is('.banner--info' => 'This event repeats. A change here changes the whole series. 1 occurrence changed one by one keeps that, unless the start or the repeat changes here: then the series is whole again.')->text_is('form .btn-danger' => 'Delete the series');
+$ann->get_ok('/app/e/work/yoga.ics?r=20260113T100000')->status_is(200)->element_exists('input[name=title][value="Yoga (moved)"]', 'an occurrence a phone changed: its own fields')->element_exists('input[name=start_date][value=2026-01-14]')->element_exists('input[name=start_time][value="11:00"]')
+    ->text_like('.banner--info' => qr/^Only Tuesday 13 January 2026, 10:00 changes here; .* This occurrence was already changed on its own\.$/);
+$ann->get_ok('/app/e/work/yoga.ics?r=20260121T100000')->status_is(404)->content_like(qr/No such occurrence/, 'a Wednesday: the rule has nothing there');
+$ann->get_ok('/app/e/work/yoga.ics?r=20260127T100000')->status_is(404, 'COUNT=3 ran out'); $ann->get_ok('/app/e/work/yoga.ics?r=20260120')->status_is(404, 'a day is not a key for a timed series'); $ann->get_ok('/app/e/work/yoga.ics?r=junk')->status_is(404);
+# this event only: an override, the master untouched
+$ann->post_ok('/app/e/work/yoga.ics' => \%origin => form => { r => '20260120T100000', title => 'Yoga (late)', start_date => '2026-01-20', start_time => '18:00', end_date => '2026-01-20', end_time => '19:00', location => 'Gym', etag => $yoga_etag, back => '/app/?m=2026-01' })
+    ->status_is(302)->header_is(Location => '/app/?m=2026-01');
+$put = $dav->{calls}[-1];
+is $put->[2], '/ann%40home.test/work/yoga.ics', 'the same file: the series and its changed occurrences travel together'; is_deeply $put->[4], { etag => $yoga_etag }, 'If-Match';
+$body = $put->[3];
+like $body, qr/\r\nBEGIN:VEVENT\r\nUID:yoga\r\nDTSTAMP:20250101T000000Z\r\nDTSTART;TZID=Europe\/Berlin:20260106T100000\r\nDTEND;TZID=Europe\/Berlin:20260106T110000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Yoga\r\nEND:VEVENT\r\n/, 'the master untouched, not even its stamp';
+like $body, qr/\r\nBEGIN:VEVENT\r\nUID:yoga\r\nRECURRENCE-ID;TZID=Europe\/Berlin:20260113T100000\r\n.*?SUMMARY:Yoga \(moved\)\r\nEND:VEVENT\r\n/s, 'the override the phone wrote stays';
+like $body, qr/\r\nBEGIN:VEVENT\r\nUID:yoga\r\nRECURRENCE-ID;TZID=Europe\/Berlin:20260120T100000\r\nDTSTAMP:\d{8}T\d{6}Z\r\nCREATED:\d{8}T\d{6}Z\r\nLAST-MODIFIED:\d{8}T\d{6}Z\r\nSEQUENCE:0\r\nDTSTART;TZID=Europe\/Berlin:20260120T180000\r\nDTEND;TZID=Europe\/Berlin:20260120T190000\r\nSUMMARY:Yoga \(late\)\r\nLOCATION:Gym\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n$/,
+    'a new override: the series\' UID, RECURRENCE-ID = the original start in the series\' zone (the key the views use), the fields typed, no rule';
+is scalar(() = $body =~ /BEGIN:VEVENT/g), 3, 'three events in the file';
+$ann->get_ok('/app/?m=2026-01')->status_is(200)->content_like(qr/Saved &quot;Yoga \(late\)&quot; for Tuesday 20 January 2026, 10:00 only\./);
+is_deeply [ cell($ann, '2026-01-20') ], ['18:00Yoga (late)↻'], 'the occurrence at its new time, not at the old one'; is_deeply [ cell($ann, '2026-01-06') ], ['10:00Yoga↻'], 'the series as before'; is_deeply [ cell($ann, '2026-01-14') ], ['09:30Standup↻', '11:00Yoga (moved)↻'], 'the phone\'s one as before';
+$ann->element_exists('a.ev[href^="/app/e/work/yoga.ics?r=20260120T100000&"]', 'the changed one still links by the key of the occurrence it replaces');
+# again: the override is replaced, not doubled
+$yoga_etag = $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag};
+$ann->post_ok('/app/e/work/yoga.ics' => \%origin => form => { r => '20260113T100000', title => 'Yoga (moved twice)', start_date => '2026-01-14', start_time => '12:00', end_date => '2026-01-14', end_time => '13:00', etag => $yoga_etag })->status_is(302);
+$body = $dav->{calls}[-1][3];
+is scalar(() = $body =~ /BEGIN:VEVENT/g), 3, 'still three: the override for the 13th was replaced'; is scalar(() = $body =~ /RECURRENCE-ID;TZID=Europe\/Berlin:20260113T100000\r\n/g), 1, 'one RECURRENCE-ID for it';
+like $body, qr/\r\nUID:yoga\r\nRECURRENCE-ID;TZID=Europe\/Berlin:20260113T100000\r\nDTSTAMP:\d{8}T\d{6}Z\r\nLAST-MODIFIED:\d{8}T\d{6}Z\r\nSEQUENCE:1\r\nDTSTART;TZID=Europe\/Berlin:20260114T120000\r\nDTEND;TZID=Europe\/Berlin:20260114T130000\r\nSUMMARY:Yoga \(moved twice\)\r\nEND:VEVENT/, 'its sequence bumped (it had none), no new CREATED';
+unlike $body, qr/Yoga \(moved\)\r/, 'the old text gone';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ cell($ann, '2026-01-14') ], ['09:30Standup↻', '12:00Yoga (moved twice)↻'];
+# delete this one: an EXDATE on the master, the override for it gone, a PUT not a DELETE
+$yoga_etag = $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag};
+$ann->post_ok('/app/e/work/yoga.ics/delete' => \%origin => form => { r => '20260120T100000', etag => $yoga_etag, back => '/app/?m=2026-01' })->status_is(302)->header_is(Location => '/app/?m=2026-01');
+$put = $dav->{calls}[-1]; is $put->[0], 'PUT', 'the file stays'; is_deeply $put->[4], { etag => $yoga_etag }, 'If-Match';
+$body = $put->[3];
+like $body, qr/\r\nBEGIN:VEVENT\r\nDTSTAMP:\d{8}T\d{6}Z\r\nLAST-MODIFIED:\d{8}T\d{6}Z\r\nSEQUENCE:1\r\nUID:yoga\r\nDTSTART;TZID=Europe\/Berlin:20260106T100000\r\nDTEND;TZID=Europe\/Berlin:20260106T110000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Yoga\r\nEXDATE;TZID=Europe\/Berlin:20260120T100000\r\nEND:VEVENT\r\n/, 'the master: an EXDATE in its own zone, its stamps and sequence moved, nothing else changed';
+is scalar(() = $body =~ /BEGIN:VEVENT/g), 2, 'the override for that occurrence is gone'; unlike $body, qr/Yoga \(late\)/; like $body, qr/RECURRENCE-ID;TZID=Europe\/Berlin:20260113T100000/, 'the other stays';
+ok $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}, 'the file is there';
+$ann->get_ok('/app/?m=2026-01')->status_is(200)->content_like(qr/Removed &quot;Yoga \(late\)&quot; on Tuesday 20 January 2026, 10:00 from the series; the others stay\./);
+is_deeply [ cell($ann, '2026-01-20') ], [], 'gone'; is_deeply [ cell($ann, '2026-01-06') ], ['10:00Yoga↻']; is_deeply [ cell($ann, '2026-01-14') ], ['09:30Standup↻', '12:00Yoga (moved twice)↻'], 'the rest unchanged';
+$ann->get_ok('/app/e/work/yoga.ics?r=20260120T100000')->status_is(404, 'no longer an occurrence');
+$ann->post_ok('/app/e/work/yoga.ics/delete' => \%origin => form => { r => '20260120T100000', etag => $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag}, back => '/app/?m=2026-01' })->status_is(302); $ann->get_ok('/app/?m=2026-01')->content_like(qr/That occurrence was already gone/);
+# all events: the fields change on the master, what was done one by one stays -- while the start and the rule do
+$yoga_etag = $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag};
+$ann->get_ok('/app/e/work/yoga.ics?r=20260113T100000&scope=all')->status_is(200)->text_is('.banner--info' => 'This event repeats. A change here changes the whole series. 1 occurrence changed and 1 deleted one by one keep that, unless the start or the repeat changes here: then the series is whole again.');
+$ann->post_ok('/app/e/work/yoga.ics' => \%origin => form => { r => '20260113T100000', scope => 'all', title => 'Yoga!', start_date => '2026-01-06', start_time => '10:00', end_date => '2026-01-06', end_time => '11:30', repeat => 'keep', etag => $yoga_etag })->status_is(302);
+$body = $dav->{calls}[-1][3];
+like $body, qr/\r\nSUMMARY:Yoga!\r\n/, 'the series renamed'; like $body, qr/DTEND;TZID=Europe\/Berlin:20260106T113000/, 'and longer';
+like $body, qr/RECURRENCE-ID;TZID=Europe\/Berlin:20260113T100000\r\n.*?SUMMARY:Yoga \(moved twice\)/s, 'the occurrence changed on its own keeps its change'; like $body, qr/EXDATE;TZID=Europe\/Berlin:20260120T100000/, 'the deleted one stays deleted';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ cell($ann, '2026-01-06') ], ['10:00Yoga!↻']; is_deeply [ cell($ann, '2026-01-14') ], ['09:30Standup↻', '12:00Yoga (moved twice)↻']; is_deeply [ cell($ann, '2026-01-20') ], [];
+$ann->post_ok('/app/e/work/yoga.ics' => \%origin => form => { title => 'Yoga!', start_date => '2026-01-06', start_time => '10:30', end_date => '2026-01-06', end_time => '11:30', repeat => 'keep', etag => $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{etag} })->status_is(302);
+$body = $dav->{calls}[-1][3];
+is scalar(() = $body =~ /BEGIN:VEVENT/g), 1, 'the start moved: the occurrence changed on its own is forgotten (its key names nothing now)'; unlike $body, qr/EXDATE|RECURRENCE-ID/, 'and so is the deleted one';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ cell($ann, '2026-01-13') ], ['10:30Yoga!↻'], 'whole again, at the new time'; is_deeply [ cell($ann, '2026-01-20') ], ['10:30Yoga!↻']; is_deeply [ grep { /Yoga/ } cell($ann, '2026-01-14') ], [];
+# stale: the file changed after the occurrence's form was opened -- refused, the choice kept, the saved occurrence shown
+$ann->post_ok('/app/e/work/yoga.ics' => \%origin => form => { r => '20260113T103000', title => 'Yoga (late)', start_date => '2026-01-13', start_time => '19:00', end_date => '2026-01-13', end_time => '20:00', etag => $yoga_etag })->status_is(409)
+    ->text_like('.error' => qr/changed somewhere else after you opened it/)->text_is('nav.scope a.on' => 'This event only', 'the choice stays')->element_exists('form#event input[name=r][value=20260113T103000]')->element_exists('input[name=title][value="Yoga (late)"]', 'what was typed')
+    ->text_is('.conflict strong' => 'Yoga!', 'the saved version of that occurrence')->text_like('.conflict p' => qr/2026-01-13 10:30 - 2026-01-13 11:30/)->text_unlike('.conflict p' => qr/repeats/, 'the one occurrence, not the series');
+is scalar(() = $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{ics} =~ /BEGIN:VEVENT/g), 1, 'nothing written';
+$ann->post_ok('/app/e/work/yoga.ics/delete' => \%origin => form => { r => '20260113T103000', etag => $yoga_etag, back => '/app/?m=2026-01' })->status_is(302)->header_is(Location => '/app/e/work/yoga.ics?r=20260113T103000&back=%2Fapp%2F%3Fm%3D2026-01', 'a stale delete goes back to the occurrence');
+unlike $dav->{acct}{'ann@home.test'}{work}{items}{'yoga.ics'}{ics}, qr/EXDATE/, 'nothing excluded';
+$ann->get_ok('/app/e/work/yoga.ics?r=20260113T103000&back=/app/?m=2026-01')->status_is(200)->text_like('.error' => qr/changed somewhere else after you opened it; look at it again/)->text_is('nav.scope a.on' => 'This event only');
+# a whole-day series: the key is the day; RECURRENCE-ID and EXDATE are dates
+$dav->add('ann@home.test', 'family', 'rota.ics', ev('UID:rota', 'DTSTAMP:20250101T000000Z', 'DTSTART;VALUE=DATE:20260105', 'RRULE:FREQ=WEEKLY', 'SUMMARY:Rota'));
+$ann->get_ok('/app/?m=2026-01')->status_is(200)->element_exists('a.ev[href^="/app/e/family/rota.ics?r=20260112&"]', 'a day as the key')->element_exists('a.ev[href="/app/e/family/rota.ics?back=%2Fapp%2F%3Fm%3D2026-01"]', 'the first Monday is the series');
+$ann->get_ok('/app/e/family/rota.ics?r=20260112')->status_is(200)->text_like('.banner--info' => qr/^Only Monday 12 January 2026 changes here/)->element_exists('input[name=allday][checked]')->element_exists('input[name=start_date][value=2026-01-12]')->element_exists('input[name=end_date][value=2026-01-12]');
+$ann->get_ok('/app/e/family/rota.ics?r=20260112T000000')->status_is(404, 'a time is not a key for whole days'); $ann->get_ok('/app/e/family/rota.ics?r=20260113')->status_is(404, 'a Tuesday');
+my $rota_etag = $dav->{acct}{'ann@home.test'}{family}{items}{'rota.ics'}{etag};
+$ann->post_ok('/app/e/family/rota.ics' => \%origin => form => { r => '20260112', title => 'Rota (Tue)', allday => 1, start_date => '2026-01-13', end_date => '2026-01-13', etag => $rota_etag })->status_is(302);
+like $dav->{calls}[-1][3], qr/\r\nBEGIN:VEVENT\r\nUID:rota\r\nRECURRENCE-ID;VALUE=DATE:20260112\r\nDTSTAMP:\d{8}T\d{6}Z\r\nCREATED:\d{8}T\d{6}Z\r\nLAST-MODIFIED:\d{8}T\d{6}Z\r\nSEQUENCE:0\r\nDTSTART;VALUE=DATE:20260113\r\nDTEND;VALUE=DATE:20260114\r\nSUMMARY:Rota \(Tue\)\r\nEND:VEVENT/, 'a date as RECURRENCE-ID; the occurrence moved a day';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ grep { /Rota/ } cell($ann, '2026-01-12') ], [], 'not on the Monday'; is_deeply [ grep { /Rota/ } cell($ann, '2026-01-13') ], ['Rota (Tue)↻'], 'on the Tuesday'; is_deeply [ grep { /Rota/ } cell($ann, '2026-01-19') ], ['Rota↻'], 'the next Monday as before';
+$ann->get_ok('/app/e/family/rota.ics?r=20260112')->status_is(200)->element_exists('input[name=title][value="Rota (Tue)"]', 'the override, by the key of the day it replaces');
+$ann->post_ok('/app/e/family/rota.ics/delete' => \%origin => form => { r => '20260119', etag => $dav->{acct}{'ann@home.test'}{family}{items}{'rota.ics'}{etag} })->status_is(302);
+like $dav->{calls}[-1][3], qr/\r\nSUMMARY:Rota\r\nEXDATE;VALUE=DATE:20260119\r\nEND:VEVENT/, 'a date as EXDATE, after the properties';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ grep { /Rota/ } cell($ann, '2026-01-19') ], [], 'gone'; is_deeply [ grep { /Rota/ } cell($ann, '2026-01-26') ], ['Rota↻'], 'the next one there';
+$ann->post_ok('/app/e/family/rota.ics' => \%origin => form => { title => 'Rota', allday => 1, start_date => '2026-01-05', end_date => '2026-01-05', repeat => 'none', etag => $dav->{acct}{'ann@home.test'}{family}{items}{'rota.ics'}{etag} })->status_is(302);
+unlike $dav->{calls}[-1][3], qr/RRULE|EXDATE|RECURRENCE-ID/, 'repeat never: the rule goes, and with it what was done to its occurrences'; is scalar(() = $dav->{calls}[-1][3] =~ /BEGIN:VEVENT/g), 1;
+# a series in UTC: the key is its UTC clock, RECURRENCE-ID ends in Z, the typed time is written in UTC
+$dav->add('ann@home.test', 'family', 'noon.ics', ev('UID:noon', 'DTSTAMP:20250101T000000Z', 'DTSTART:20260107T120000Z', 'DTEND:20260107T123000Z', 'RRULE:FREQ=WEEKLY;COUNT=3', 'SUMMARY:Noon call'));
+$ann->get_ok('/app/?m=2026-01')->status_is(200)->element_exists('a.ev[href^="/app/e/family/noon.ics?r=20260114T120000&"]', 'the key in the series\' own clock (UTC), though shown at 13:00'); is_deeply [ grep { /Noon/ } cell($ann, '2026-01-14') ], ['13:00Noon call↻'];
+$ann->get_ok('/app/e/family/noon.ics?r=20260114T120000')->status_is(200)->text_like('.banner--info' => qr/^Only Wednesday 14 January 2026, 13:00 changes here/, 'said in the account\'s zone')->element_exists('input[name=start_time][value="13:00"]');
+$ann->post_ok('/app/e/family/noon.ics' => \%origin => form => { r => '20260114T120000', title => 'Noon call', start_date => '2026-01-14', start_time => '14:00', end_date => '2026-01-14', end_time => '14:30', etag => $dav->{acct}{'ann@home.test'}{family}{items}{'noon.ics'}{etag} })->status_is(302);
+like $dav->{calls}[-1][3], qr/\r\nRECURRENCE-ID:20260114T120000Z\r\n.*?\r\nDTSTART:20260114T130000Z\r\nDTEND:20260114T133000Z\r\n/s, 'RECURRENCE-ID in UTC; Berlin 14:00 written as 13:00Z';
+$ann->get_ok('/app/?m=2026-01')->status_is(200); is_deeply [ grep { /Noon/ } cell($ann, '2026-01-14') ], ['14:00Noon call↻']; is_deeply [ grep { /Noon/ } cell($ann, '2026-01-21') ], ['13:00Noon call↻'];
+delete $dav->{acct}{'ann@home.test'}{family}{items}{$_} for qw(rota.ics noon.ics);
 $dav->add('ann@home.test', 'work', 'plain.ics', ev('UID:plain', 'DTSTAMP:20250101T000000Z', 'DTSTART;VALUE=DATE:20260109', 'RRULE:FREQ=WEEKLY', 'SUMMARY:Plain'));
 $ann->get_ok('/app/e/work/plain.ics')->status_is(200)->element_exists('select[name=repeat] option[value=weekly][selected]', 'a plain weekly rule is the weekly choice')->element_exists_not('select[name=repeat] option[value=keep]');
 $ann->post_ok('/app/e/work/standup.ics' => \%origin => form => { title => 'Standup', start_date => '2026-01-05', start_time => '09:30', end_date => '2026-01-05', end_time => '09:45', repeat => 'none', etag => $dav->{acct}{'ann@home.test'}{work}{items}{'standup.ics'}{etag} })->status_is(302);
