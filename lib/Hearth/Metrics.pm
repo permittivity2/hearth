@@ -76,7 +76,7 @@ sub secrets_dir  ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secre
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 sub now          ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner http prom_dir grafana_etc share_dir systemd_etc state_file textfile_dir tsdb_dir grafana_data fleet now node_ips getgr) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner http prom_dir grafana_etc share_dir systemd_etc state_file textfile_dir tsdb_dir grafana_data fleet now node_ips getgr stat) }
 
 sub verbs ($self) {
     return (
@@ -821,13 +821,18 @@ sub prepare ($self) {
         unless ($self->dry_run) { my ($rc, $out, $err) = $self->runner->('groupadd', '--system', 'hearth-metrics'); die 'groupadd hearth-metrics failed: ' . errmsg($err || $out) . "\n" if $rc != 0 }
         push @changed, 'created group hearth-metrics';
     }
+    my $gid = $self->{getgr} ? $self->{getgr}->('hearth-metrics') : (getgrnam('hearth-metrics'))[2];
     unless (-d $dir) {
-        unless ($self->dry_run) {
-            make_path($dir);
-            my $gid = $self->{getgr} ? $self->{getgr}->('hearth-metrics') : (getgrnam('hearth-metrics'))[2];
-            if (defined $gid && $> == 0) { chown 0, $gid, $dir; chmod 02775, $dir }
-        }
+        unless ($self->dry_run) { make_path($dir); if (defined $gid && $> == 0) { chown 0, $gid, $dir; chmod 02775, $dir } }
         push @changed, "made $dir (group hearth-metrics may write)";
+    }
+    elsif (defined $gid && ($self->{stat} ? $self->{stat}->($dir) : do { my @st = stat $dir; { gid => $st[5], mode => $st[2] & 07777 } })) {
+        # the directory was there before hearth (the node exporter's package, a template): the group and the setgid bit are set now
+        my $st = $self->{stat} ? $self->{stat}->($dir) : do { my @st = stat $dir; { gid => $st[5], mode => $st[2] & 07777 } };
+        if ($st->{gid} != $gid || ($st->{mode} & 02775) != 02775) {
+            if (!$self->dry_run && $> == 0) { chown 0, $gid, $dir; chmod 02775, $dir }
+            push @changed, "opened $dir to group hearth-metrics";
+        }
     }
     if (my @c = $self->_put($self->dropin_path($UNIT_OF{node}), $self->render_dropin('node'))) { push @changed, @c; $self->{touched}{'node-unit'} = 1 }
     if ($self->server) {

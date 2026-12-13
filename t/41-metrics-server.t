@@ -109,11 +109,12 @@ sub metrics (%o) {
     my $f = $cfg->feature('metrics');
     my $cli = cli($cfg);
     my $mod = Hearth::Metrics->new(cli => $cli, name => 'metrics', config => $cfg, fcfg => { %$f, %fcfg }, runner => $runner, http => $http, fleet => FakeFleet->new,
-                                   node_ips => ['10.0.0.11', '192.0.2.11'], now => sub { 1_800_000_000 }, getgr => sub ($g) { $main::groups{$g} }, tsdb_dir => "$d/tsdb", grafana_data => "$d/grafana-data", %o);
+                                   node_ips => ['10.0.0.11', '192.0.2.11'], now => sub { 1_800_000_000 }, getgr => sub ($g) { $main::groups{$g} }, stat => sub ($p) { +{ %main::dirstat } }, tsdb_dir => "$d/tsdb", grafana_data => "$d/grafana-data", %o);
     $cli->{module}{metrics} = $mod;        # the web feature asks the CLI for the metrics module: the same object, with its fakes
     return $mod;
 }
 our %groups = (grafana => 999);
+our %dirstat = (gid => 998, mode => 02775);     # what stat says of the textfile directory (the real one is this user's)
 sub run_verb ($mod, @argv) { my $out = ''; open my $o, '>', \$out; $mod->{cli}{out} = $o; my $rc = eval { $mod->run(@argv) }; my $x = $@; close $o; $mod->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 sub set_server ($on) { spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n" . ($on ? "    server: true\n" : '')) }
 
@@ -160,6 +161,11 @@ like join("\n", @ch), qr/created group hearth-metrics\n.*made .*textfile.*\n.*wr
 like "@cmds", qr/daemon-reload/, 'systemd re-reads';
 $groups{'hearth-metrics'} = 998;
 is_deeply [ metrics()->prepare ], [], 'a second prepare changes nothing';
+# a directory that was there before hearth (the package's, a template's) gets the group and the setgid bit
+%dirstat = (gid => 0, mode => 0755);
+is_deeply [ grep { !/hearth-metrics\.conf/ } metrics()->prepare ], ["opened $d/textfile to group hearth-metrics"], 'an existing textfile directory is opened to the group';
+%dirstat = (gid => 998, mode => 02775);
+is_deeply [ metrics()->prepare ], [], 'and left alone once it is';
 $active{'prometheus-node-exporter.service'} = 1;
 is_deeply [ $c->reconcile ], ['restarted prometheus-node-exporter.service'], 'the drop-in change restarts the exporter';
 is_deeply [ $c->reconcile ], [], 'once';
