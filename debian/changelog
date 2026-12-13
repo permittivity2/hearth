@@ -1,3 +1,46 @@
+hearthd (0.53.0) unstable; urgency=medium
+
+  Fleet metrics: Prometheus, Alertmanager, Grafana, and every node
+  exposing.
+
+  [metrics]
+  * A new feature. On every node, hearth enable metrics brings the node
+    exporter and the exporters of the features enabled there. On the one
+    node with features.metrics.server: true it brings Prometheus (targets
+    written from what the fleet runs, 30 days kept), Alertmanager (one
+    mail, worded like the monitor's), blackbox probes of every public
+    name, and Grafana 13.3.1 from the fleet's own apt repo (Grafana OSS,
+    AGPL-3.0, mirrored unmodified; one major a year, on purpose), behind
+    the login at metrics.<base_domain> for admins: the fleet's host
+    health, mail flow, database, DNS, web, daemons and bad-ips
+    dashboards. hearth metrics status|targets|alerts|reload|test|url.
+  * Rules: host down, root disk filling or growing fast, exporter down,
+    database down, mail queue backlog, public site down, public
+    certificate expiring, doctor unhealthy, backup stale, version skew
+    across the fleet, monitor silent, and a watchdog.
+
+  [mail, db, dns, antispam, web, edge, badips, monitor]
+  * Each exposes its numbers when metrics is on: the postfix exporter
+    and Dovecot's own metrics, the postgres exporter (peer auth, no
+    password), PowerDNS's and rspamd's metrics pages, the nginx exporter,
+    bad-ips's own file, and the monitor's doctor results as metrics
+    (problems, last run, backup age, certificate days left, version,
+    enabled features). The firewall opens exporter ports to the metrics
+    node only.
+
+  [login, notes, drive, calendar, contacts, search]
+  * Every Hearth daemon serves /metrics (requests, latency, in flight,
+    build info), reachable through its site from the metrics node only.
+
+  [login]
+  * /whoami and /auth take ?role=: a site may ask for the admin role.
+
+  [web]
+  * A reload that spawns no worker is asked again, and nginx's error
+    log is quoted when both fail (a CI flake, seen twice).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 12 Dec 2026 22:25:03 -0600
+
 hearthd (0.52.0) unstable; urgency=medium
 
   Labels in webmail; several files at once in drive.
