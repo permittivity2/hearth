@@ -601,7 +601,8 @@ sub feature_row ($self, $name, $cfg = undef) {
         my $should_run = $enabled && grep { $_ eq $unit } @$units;
         $problem = 1 if $should_run && $status ne 'active';
         $problem = 1 if !$enabled && $state eq 'off' && $status eq 'active';
-        push @u, { unit => $unit, status => $status, tied => ($sd->has_want($unit) ? JSON::PP::true : JSON::PP::false) };
+        # wanted: this unit should run for the feature (the masks it asserts off are listed too, for the eye -- and the fleet overview must not count them as down)
+        push @u, { unit => $unit, status => $status, tied => ($sd->has_want($unit) ? JSON::PP::true : JSON::PP::false), wanted => ($should_run ? JSON::PP::true : JSON::PP::false) };
     }
     push @u, { unit => "(managed by $manager)", status => '' } if $manager && !@$units;
     if ($enabled) {

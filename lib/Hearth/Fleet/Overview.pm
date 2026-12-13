@@ -24,8 +24,8 @@ use Hearth::Util qw(slurp spew_atomic);
 #   $ov->{summary}               nodes, reachable, unreachable, features, problems (cells in problem or down), nodes_with_problems
 #   $ov->{generated_at}, $ov->{hearth}, $ov->{from}
 #
-# A cell's state: `off` -- not enabled there; `down` -- enabled and one of its units is not running
-# (status says so, unit by unit); `problem` -- running, but status flags it or the doctor names it
+# A cell's state: `off` -- not enabled there; `down` -- enabled and one of the units it wants is not running
+# (status says so, unit by unit; a unit the feature masks on purpose is not one); `problem` -- running, but status flags it or the doctor names it
 # (the words ride along); `ok`. A node without an answer is one row, reachable => false, the error
 # the one line the client gives (what to do there), its cells absent.
 
@@ -91,13 +91,17 @@ sub _node_row ($a, $now) {
         my $name = $f->{name} // next;
         my @w = map { s/^\Q$name\E: //r } @{ $f->{warnings} // [] };
         my @units = grep { $_->{unit} !~ /^\(/ } @{ $f->{units} // [] };
+        # the units the feature wants running (status says so since 0.57: wanted); a unit the feature masks on purpose
+        # (certbot.timer under the certificates feature, postgresql.service under patroni) is listed too and is not down.
+        # An older node without the flag: a masked unit is taken as one of those
+        my @stopped = grep { (defined $_->{wanted} ? $_->{wanted} : $_->{status} ne 'masked') && $_->{status} ne 'active' } @units;
         my ($state, @problems, @notes);
         if (!$f->{enabled}) {
             # off is asserted: a unit still running while the feature is off is the doctor's problem, so it shows
             $state = ($f->{problem} || $dp{$name}) ? 'problem' : 'off';
             push @problems, (map { "$_->{unit} $_->{status} (the feature is off)" } grep { $_->{status} eq 'active' } @units), @{ $dp{$name} // [] } if $state eq 'problem';
         }
-        elsif (my @stopped = grep { $_->{status} ne 'active' } @units) {
+        elsif (@stopped && $f->{problem}) {
             $state = 'down';
             push @problems, (map { "$_->{unit} $_->{status}" } @stopped), @w, grep { my $p = $_; !grep { index($p, $_->{unit}) == 0 } @stopped } @{ $dp{$name} // [] };
         }

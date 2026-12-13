@@ -23,11 +23,12 @@ $ENV{HEARTH_FLEET_DIR} = "$d/fleet"; $ENV{HEARTH_FLEET_STATE} = "$d/fleetstate";
 
 my $T = JSON::PP::true; my $F = JSON::PP::false;
 my $NO_LISTENER = 'no listener on 10.0.0.7:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)';
-sub unit ($u, $s = 'active') { return { unit => $u, status => $s, tied => $T } }
+sub unit ($u, $s = 'active') { return { unit => $u, status => $s, tied => $T } }     # no `wanted`: as a node before 0.57 answers
+sub mask ($u, $s = 'masked') { return { unit => $u, status => $s, tied => $F, wanted => $F } }
 my %status = (
     '10.0.0.5' => { hearth => '0.56.1', hostname => 'node5', base_domain => 'home.test', ok => $F, ram_mb => 1024, ram_avail_mb => 500, disk_avail_mb => 9000, uptime_seconds => 86400 * 3 + 7,
                     features => [ { name => 'web', enabled => $T, problem => $F, units => [ unit('nginx.service') ], warnings => [] },
-                                  { name => 'db', enabled => $T, problem => $F, units => [ unit('postgresql.service') ], warnings => [ 'db: 3 roles' ] },
+                                  { name => 'db', enabled => $T, problem => $F, units => [ { unit => 'patroni.service', status => 'active', tied => $T, wanted => $T }, mask('postgresql.service') ], warnings => [ 'db: 3 roles' ] },
                                   { name => 'mail', enabled => $T, problem => $T, units => [ unit('postfix.service'), unit('dovecot.service', 'inactive') ], warnings => [ 'mail: dovecot.service is not running' ] },
                                   { name => 'login', enabled => $T, problem => $T, units => [ unit('hearth-login.service') ], warnings => [ 'login: hearth-login is not answering on http://127.0.0.1:8081' ] },
                                   { name => 'backup', enabled => $F, state => 'off', problem => $F, units => [ unit('hearth-backup.timer', 'masked') ], warnings => [] } ],
@@ -68,6 +69,16 @@ ok !$n7->{reachable}, 'node7 unreachable'; is $n7->{error}, $NO_LISTENER, 'with 
 is_deeply $ov->{summary}, { nodes => 3, reachable => 2, unreachable => 1, features => 6, problems => 3, nodes_with_problems => 3 }, 'the summary' or diag explain $ov->{summary};
 is $ov->{generated_at}, 2000; is $ov->{hearth}, $Hearth::VERSION; is $ov->{from}{hostname}, 'master';
 ok Hearth::Fleet::Overview::trouble($ov), 'trouble';
+
+# the units a feature masks on purpose are not down: with the flag (db above: postgresql.service masked under patroni -> ok),
+# and without it as an older node answers (a masked unit is taken as such); a wanted unit masked by hand is down
+{
+    my $o = Hearth::Fleet::Overview::build(features => [qw(certificates db)], now => 1, answers => [ { node => '10.0.0.8', doctor => { healthy => $T, problems => [] }, status => { hostname => 'node8', ok => $T, warnings => [],
+        features => [ { name => 'certificates', enabled => $T, problem => $F, units => [ unit('hearth-certificates.timer'), unit('certbot.timer', 'masked') ], warnings => [] },
+                      { name => 'db', enabled => $T, problem => $T, units => [ { unit => 'postgresql.service', status => 'masked', tied => $T, wanted => $T } ], warnings => [ 'db: postgresql.service masked' ] } ] } } ]);
+    is $o->{nodes}[0]{features}{certificates}{state}, 'ok', 'an older node: certbot.timer masked under the certificates feature is not down';
+    is $o->{nodes}[0]{features}{db}{state}, 'down', 'a wanted unit masked by hand is down'; is_deeply $o->{nodes}[0]{features}{db}{problems}, [ 'postgresql.service masked' ];
+}
 
 # a doctor that did not answer while status did: reachable, healthy unknown, a warning
 my $ov2 = Hearth::Fleet::Overview::build(answers => [ { node => '10.0.0.6', status => $answers[1]{status}, doctor => { node => '10.0.0.6', error => 'node6 answered HTTP 500: boom' } } ], features => [qw(web)], now => 1);
