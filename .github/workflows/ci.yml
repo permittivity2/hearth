@@ -342,8 +342,8 @@ jobs:
           sudo hearth contacts export ann@example.test | grep -c "BEGIN:VCARD" | grep -x 3 >/dev/null
           sudo hearth contacts purge | grep "dropped 0 contacts" >/dev/null
           # webmail sees the suite's address book: config.inc.php learnt Radicale's address when calendar was enabled (webmail's reconcile, no apply by hand), the plugin's PHP parses, and Roundcube lists the three cards and completes an address from them as ann
-          sudo grep "^\$config\['hearth_carddav_url'\] = 'http://127.0.0.1:5232';" /etc/roundcube/config.inc.php >/dev/null || { sudo grep -n "hearth_" /etc/roundcube/config.inc.php; exit 1; }
-          sudo grep "^\$config\['autocomplete_addressbooks'\] = \['sql', 'hearth_contacts'\];" /etc/roundcube/config.inc.php >/dev/null
+          sudo grep -F "\$config['hearth_carddav_url'] = 'http://127.0.0.1:5232';" /etc/roundcube/config.inc.php >/dev/null || { sudo grep -n "hearth_" /etc/roundcube/config.inc.php; exit 1; }
+          sudo grep -F "\$config['autocomplete_addressbooks'] = ['sql', 'hearth_contacts'];" /etc/roundcube/config.inc.php >/dev/null
           for f in /usr/share/roundcube/plugins/hearth_sso/*.php /usr/share/roundcube/plugins/hearth_sso/localization/*.inc; do php -l "$f" >/dev/null; done
           curl -sSL -b /tmp/jar -c /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 --resolve login.example.com:443:127.0.0.1 https://webmail.example.com/ -o /tmp/rc2.html -w "%{http_code} %{url_effective}\n" | grep "200 https://webmail.example.com/?_task=mail" >/dev/null
           RCTOKEN=$(grep -o '"request_token":"[^"]*"' /tmp/rc2.html | head -1 | cut -d'"' -f4); test -n "$RCTOKEN"
