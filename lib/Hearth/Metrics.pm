@@ -79,6 +79,10 @@ sub now          ($self) { return $self->{now} ? $self->{now}->() : time }
 
 sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner http prom_dir grafana_etc share_dir systemd_etc state_file textfile_dir tsdb_dir grafana_data fleet now node_ips getgr stat) }
 
+# hearth enable|disable metrics applies every feature, not this one alone: the exporters of the
+# other features come and go with this switch (Hearth::Config::metrics_on)
+sub applies_to_all { 1 }
+
 sub verbs ($self) {
     return (
         { name => 'status',  args => '[--json]', summary => 'the role here; the server: targets up and down per job, alerts firing, versions, retention, disk', code => 'cmd_status', read => 1 },

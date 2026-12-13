@@ -85,6 +85,14 @@ sub run_module ($self, $word, @args) {
     return $self->module($name)->run(@args);
 }
 
+# what an enable or disable applies: the feature alone (plus the modules that go after the others),
+# unless its module says the switch reaches every feature -- metrics does: the exporters of every
+# enabled feature come and go with it, and an apply of metrics alone would leave them as they were
+sub apply_scope ($self, $name) {
+    my $mod = eval { $self->module($name) };
+    return $mod && $mod->can('applies_to_all') && $mod->applies_to_all ? undef : [$name];
+}
+
 sub module ($self, $name) {
     return $self->{module}{$name} //= do {
         my $class = $self->features->get($name)->{module} or die "$name has no module\n";
@@ -171,9 +179,10 @@ sub cmd_enable ($self, $name = undef, @rest) {
 
     my $was = $self->config->is_enabled($name);
     my $path = $self->config->set_feature($name, enabled => 1) unless $self->{opt}{'dry-run'};
-    $self->say($self->{opt}{'dry-run'} ? "$name: would enable" : $was ? "$name: already enabled; re-applying" : "$name: enabled ($path)");
+    my $scope = $self->apply_scope($name);
+    $self->say(($self->{opt}{'dry-run'} ? "$name: would enable" : $was ? "$name: already enabled; re-applying" : "$name: enabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
     delete $self->{config};                              # re-read with the new drop-in
-    my $rc = $self->report($self->apply_obj(only => [$name])->run);
+    my $rc = $self->report($self->apply_obj(only => $scope)->run);
     $self->say($self->feature_line($name));
     return $rc;
 }
@@ -184,9 +193,10 @@ sub cmd_disable ($self, $name = undef, @rest) {
     $self->need_root("disable $name");
     my $lock = $self->lock;
     my $path = $self->config->set_feature($name, enabled => 0) unless $self->{opt}{'dry-run'};
-    $self->say($self->{opt}{'dry-run'} ? "$name: would disable" : "$name: disabled ($path)");
+    my $scope = $self->apply_scope($name);
+    $self->say(($self->{opt}{'dry-run'} ? "$name: would disable" : "$name: disabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
     delete $self->{config};
-    my $rc = $self->report($self->apply_obj(only => [$name])->run);
+    my $rc = $self->report($self->apply_obj(only => $scope)->run);
     $self->say($self->feature_line($name));
     return $rc;
 }

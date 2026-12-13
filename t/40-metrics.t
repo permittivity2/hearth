@@ -84,6 +84,15 @@ set_metrics_feature(undef);
 # ---- the CLI's features follow the config
 require Hearth::CLI;
 sub cli ($cfg = undef) { my $c = bless { out => \*STDOUT, err => \*STDERR, opt => {} }, 'Hearth::CLI'; $c->{config} = $cfg if $cfg; return $c }
+{   # enabling or disabling metrics applies every feature (their exporters follow the switch); any other feature, itself alone
+    { package Hearth::Module::Allof; use parent 'Hearth::Module'; sub applies_to_all { 1 } }
+    { package Hearth::Module::Oneof; use parent 'Hearth::Module'; }
+    my $c = cli(); $c->{module}{allof} = bless {}, 'Hearth::Module::Allof'; $c->{module}{oneof} = bless {}, 'Hearth::Module::Oneof';
+    is $c->apply_scope('allof'), undef, 'a switch that reaches every feature: the apply has no --only';
+    is_deeply $c->apply_scope('oneof'), ['oneof'], 'any other feature: itself alone';
+    is_deeply $c->apply_scope('nosuch'), ['nosuch'], 'no module: itself (apply says what is wrong)';
+    require Hearth::Metrics; ok Hearth::Metrics->applies_to_all, 'metrics is such a switch';
+}
 {
     set_metrics_feature(1);
     ok cli()->features->metrics_on, 'the CLI\'s manifests see the switch';
