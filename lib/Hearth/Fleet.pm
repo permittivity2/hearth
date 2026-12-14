@@ -7,7 +7,7 @@ use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
 use POSIX ();
-use Hearth::Util qw(table slurp errmsg valid_ipv4 node_label);
+use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label fleet_dns_node);
 
 # `hearth fleet ...`: the fleet-wide half of "off is asserted" -- every node's enabled set,
 # what is running, what is wrong, asked of every Hearth node in one go (docs/fleet.md).
@@ -33,6 +33,9 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 node_label);
 #   key|allow|deny                this node's master key; who may ask this node
 #   trust|forget                  the certificate name pinned for a node: asserted by hand (a node of another
 #                                 suite), or cleared (a rebuilt node)
+#   dns-challenge                 a DNS-01 proof published on (or removed from) a dns node through its listener --
+#                                 the explicit form of what the certbot hook does on a node without the dns
+#                                 feature (fleet.dns; docs/fleet.md "DNS-01 through the listener")
 #
 # The edge, the metrics server and the monitor use ->ask and ->doctor; a `runner` passed by
 # them is accepted and ignored (the ssh days).
@@ -60,6 +63,7 @@ sub verbs ($self) {
         { name => 'job', args => '<node> <id>', summary => 'a job\'s state and log', root => 1, read => 1 },
         { name => 'trust', args => '<node> <certificate name>', summary => 'pin the node\'s certificate name by hand: a node of another suite this one asks (an edge in front of two suites)', root => 1 },
         { name => 'forget', args => '<node>', summary => 'clear the certificate name pinned for the node (a rebuilt node, or one trusted by hand)', root => 1 },
+        { name => 'dns-challenge', args => '<node> set <name> <value> | <node> clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) on a dns node through its listener -- what the certbot hook does on a node without the dns feature (fleet.dns)', code => 'cmd_dns_challenge', root => 1 },
     );
 }
 
@@ -68,6 +72,8 @@ sub nodes ($self) {
     my $n = ref $f eq 'HASH' ? $f->{nodes} : undef;
     return ref $n eq 'ARRAY' ? @$n : defined $n ? ($n) : ();
 }
+# fleet.dns: the dns node a node without the dns feature asks for its DNS-01 proofs; undef when unset
+sub fleet_dns ($self) { return fleet_dns_node($self->{cli}->config->load) }
 
 # ---- every node (status|doctor|upgrade|apply), through the listeners ---------------------------------
 
@@ -399,14 +405,15 @@ sub _apply_firewall ($self) {
 
 # ---- over the listener (nodes|ask|run|job|forget) -------------------------------------------------------
 
-# every node in fleet.nodes, and every other node pinned here (the edge's features.edge.nodes, a node trusted by hand)
+# every node in fleet.nodes, the dns node fleet.dns names, and every other node pinned here (the edge's
+# features.edge.nodes, a node trusted by hand)
 sub cmd_nodes ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth fleet nodes [--json]\n" if @args;
     $self->{cli}->need_root('fleet nodes');
     my $c = $self->client;
     my %seen;
-    my @nodes = grep { !$seen{ Hearth::Fleet::Client::host_of($_) }++ } ($self->nodes, sort keys %{ $c->pins->{nodes} });
+    my @nodes = grep { !$seen{ Hearth::Fleet::Client::host_of($_) }++ } ($self->nodes, $self->fleet_dns // (), sort keys %{ $c->pins->{nodes} });
     die "fleet: no nodes listed (fleet.nodes in the config) and none asked from here yet\n" unless @nodes;
     my (@rows, $bad);
     for my $n (@nodes) {
@@ -505,6 +512,28 @@ sub cmd_forget ($self, @args) {
     if ($self->opt('json')) { $self->json({ node => $host, forgotten => ($gone ? JSON::PP::true : JSON::PP::false) }); return 0 }
     my $bd = lc($self->{cli}->config->load->{base_domain} // 'example.com');
     $self->say($gone ? "forgot the certificate name pinned for $host" . ($was->{by_hand} ? " ($was->{name}, trusted by hand)" : '') . " (the next contact pins the name it shows, if it is under .$bd)" : "nothing was pinned for $host");
+    return 0;
+}
+
+# `hearth fleet dns-challenge <node> set <name> <value> | <node> clear <name>`: the DNS-01 proof published on the
+# dns node (or removed), through its listener -- the explicit form of what the certbot hook's `hearth dns
+# challenge` does on a node without the dns feature; for an admin to try the path by hand
+sub cmd_dns_challenge ($self, @args) {
+    $self->getopts(\@args);
+    my ($node, $what, $name, $value) = @args;
+    die "usage: hearth fleet dns-challenge <node> set <name> <value> | <node> clear <name>\n"
+        unless defined $what && (($what eq 'set' && @args == 4 && length $value) || ($what eq 'clear' && @args == 3));
+    my $host = Hearth::Fleet::Client::host_of($node);
+    $name = lc($name =~ s/\.$//r);
+    die "dns-challenge: '$name' is not a DNS name\n" unless valid_hostname($name);
+    die "dns-challenge: the value must be 1 to 128 characters of A-Z a-z 0-9 - _ (what Let's Encrypt hands certbot)\n" if $what eq 'set' && $value !~ /^[A-Za-z0-9_-]{1,128}$/;
+    $self->{cli}->need_root('fleet dns-challenge');
+    if ($self->dry_run) { $self->say("would ask $host to " . ($what eq 'set' ? "publish _acme-challenge.$name TXT \"$value\"" : "remove the _acme-challenge.$name records")); return 0 }
+    my $r = $self->client->dns_challenge($node, $what, $name, $value);
+    die "$r->{error}\n" if $r->{error};
+    if ($self->opt('json')) { $self->json({ map { $_ => $r->{$_} } grep { defined $r->{$_} } qw(node node_name what name record value output) }); return 0 }
+    my $who = $r->{node_name} ? "$host ($r->{node_name})" : $host;
+    $self->say($what eq 'set' ? "$who published _acme-challenge.$name TXT \"$value\"" : "$who removed the _acme-challenge.$name records", map { "  $_" } @{ $r->{output} // [] });
     return 0;
 }
 

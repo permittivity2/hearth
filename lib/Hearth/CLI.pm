@@ -342,8 +342,8 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
-    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|job|trust|forget)$/) { my $m = "cmd_$what"; return $fleet->$m(@nodes) // 0 }
-    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | job | trust | forget   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|job|trust|forget|dns-challenge)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | job | trust | forget | dns-challenge   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");

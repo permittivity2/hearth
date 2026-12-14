@@ -29,7 +29,7 @@ _hearth() {
             COMPREPLY=($(compgen -W "$features" -- "$cur")); return ;;
         logs) COMPREPLY=($(compgen -W "$features mcp" -- "$cur")); return ;;
         mcp) COMPREPLY=($(compgen -W "--list --all" -- "$cur")); return ;;
-        fleet) COMPREPLY=($(compgen -W "status doctor overview upgrade apply key allow deny nodes ask run job trust forget help" -- "$cur")); return ;;
+        fleet) COMPREPLY=($(compgen -W "status doctor overview upgrade apply key allow deny nodes ask run job trust forget dns-challenge help" -- "$cur")); return ;;
         features|apply|config|doctor|export|import|version|help) return ;;
     esac
     # a feature's verbs: ask hearth itself

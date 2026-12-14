@@ -45,6 +45,12 @@ my $NO_LISTENER = 'no listener on 10.0.0.7:8470 (sudo hearth enable fleet there,
     sub pin ($self, $host) { return $self->{pins}{$host} }
     sub trust ($self, $host, $name) { push @{ $self->{calls} }, [ 'trust', $host, $name ]; return $self->{pins}{$host} = { name => $name, by_hand => 1, first_seen => 1 } }
     sub forget ($self, $host) { push @{ $self->{calls} }, [ 'forget', $host ]; return delete $self->{pins}{$host} ? 1 : 0 }
+    # a DNS-01 proof on the dns node: answers as Hearth::Fleet::Client::dns_challenge would
+    sub dns_challenge ($self, $node, $what, $name, $value = undef) {
+        push @{ $self->{calls} }, [ 'dns_challenge', $node, $what, $name, $value ];
+        return { node => $node, error => $self->{dns_error} } if $self->{dns_error};
+        return { node => $node, ok => 1, what => $what, name => $name, record => "_acme-challenge.$name", value => $value, node_name => 'ns5.home.test', output => [ "published _acme-challenge.$name TXT" ] };
+    }
 }
 my $fake = FakeClient->new(answers => {
     '10.0.0.5' => { status => { json => { hearth => '0.14.0', hostname => 'node5', ok => JSON::PP::true, features => [ { name => 'web', enabled => 1, problem => 0 }, { name => 'db', enabled => 1, problem => 0 } ], warnings => [] } } },
@@ -272,6 +278,39 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     is_deeply [ Hearth::Fleet::config_warnings({ fleet => { nodes => ['10.0.0.5'], user => 'ops' } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.user is a warning';
     is_deeply [ Hearth::Fleet::config_warnings({ fleet => { ssh => ['-p', '2222'] } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.ssh too';
     is_deeply [ Hearth::Fleet::config_warnings({}) ], [], 'no fleet block: nothing';
+}
+
+# ---- fleet dns-challenge: the explicit form of what the certbot hook does on a node without the dns feature;
+# fleet nodes lists the dns node fleet.dns names
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5]\n  dns: 10.0.0.9\n");
+    $fake->{calls} = [];
+    my ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'Edge.home.test.', 'tok_123-X');
+    is $rc, 0, 'dns-challenge set' or diag $err;
+    is_deeply $fake->{calls}[-1], [ 'dns_challenge', '10.0.0.9', 'set', 'edge.home.test', 'tok_123-X' ], 'the client asked the dns node: the name lower-cased, no trailing dot';
+    like $out, qr/^10\.0\.0\.9 \(ns5\.home\.test\) published _acme-challenge\.edge\.home\.test TXT "tok_123-X"\n  published _acme-challenge\.edge\.home\.test TXT$/m, 'says so, with what hearth said there' or diag $out;
+    ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'clear', 'edge.home.test');
+    is $rc, 0, 'clear'; is_deeply $fake->{calls}[-1], [ 'dns_challenge', '10.0.0.9', 'clear', 'edge.home.test', undef ], 'asked to remove'; like $out, qr/^10\.0\.0\.9 \(ns5\.home\.test\) removed the _acme-challenge\.edge\.home\.test records$/m, 'says so';
+    ($rc, $out, $err) = run('--json', 'fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test', 'v');
+    like $out, qr/"record" : "_acme-challenge\.edge\.home\.test"/, 'json'; like $out, qr/"node_name" : "ns5\.home\.test"/, '... with the node\'s name';
+    my $n = scalar @{ $fake->{calls} };
+    ($rc, $out, $err) = run('--dry-run', 'fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test', 'v');
+    like $out, qr/^would ask 10\.0\.0\.9 to publish _acme-challenge\.edge\.home\.test TXT "v"$/m, 'dry run'; is scalar @{ $fake->{calls} }, $n, '... asks nothing';
+    ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test', 'has space');
+    is $rc, 1, 'a bad value is refused here'; like $err, qr/the value must be 1 to 128 characters of A-Z a-z 0-9 - _/, 'says so'; is scalar @{ $fake->{calls} }, $n, '... before the wire';
+    ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'bad name', 'v');
+    is $rc, 1, 'a bad name is refused here'; like $err, qr/'bad name' is not a DNS name/, 'says so';
+    ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test');
+    is $rc, 2, 'usage'; like $err, qr/^usage: hearth fleet dns-challenge <node> set <name> <value> \| <node> clear <name>$/m, 'the usage line';
+    ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'clear');
+    is $rc, 2, 'usage (clear)';
+    { local $fake->{dns_error} = "10.0.0.9 refused the challenge: 'edge.home.test' is not under this node's base_domain other.test";
+      ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test', 'v');
+      is $rc, 1, 'the dns node\'s refusal fails the verb'; like $err, qr/^hearth: 10\.0\.0\.9 refused the challenge: 'edge\.home\.test' is not under this node's base_domain other\.test$/m, 'with its words' }
+    # fleet nodes: the dns node is listed with the rest, before any contact
+    $fake->{health} = { '10.0.0.5' => { ok => 1, hearthd => '0.57.0', name => 'node5.home.test' }, '10.0.0.9' => { ok => 1, hearthd => '0.57.0', name => 'ns5.home.test' } };
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 0, 'nodes ok' or diag $err; like $out, qr/^10\.0\.0\.5\s+answering\s+node5\.home\.test/m, 'the fleet.nodes entry'; like $out, qr/^10\.0\.0\.9\s+answering\s+ns5\.home\.test/m, 'the fleet.dns node too' or diag $out;
 }
 
 done_testing;
