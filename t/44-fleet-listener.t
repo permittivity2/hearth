@@ -57,6 +57,7 @@ my $runner = sub (@cmd) {
     if ($cmd[0] eq 'systemctl') {
         my $u = $cmd[-1];
         if ($cmd[2] eq 'show') {
+            return (1, '', "Failed to get properties: Connection timed out\n") if $main::systemd_down;   # systemd reloading (the upgrade installs units)
             my $j = $unit{$u} or return (0, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\n", '');
             my ($a, $s) = $j->{state} eq 'running' ? ('active', 'running') : $j->{state} eq 'exited' ? ('active', 'exited') : ('failed', 'failed');
             return (0, "LoadState=loaded\nActiveState=$a\nSubState=$s\nResult=" . ($j->{state} eq 'failed' ? 'exit-code' : 'success') . "\nExecMainStatus=$j->{rc}\n", '');
@@ -238,11 +239,21 @@ $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202)
 my $gone = $t->tx->res->json->{job};
 delete $unit{"hearth-job-$gone.service"};
 $t->get_ok("/jobs/$gone" => signed($pk, 'GET', "/jobs/$gone"))->status_is(200)->json_is('/state' => 'failed')->json_like('/note' => qr/unit is gone/);
+# systemd not answering for a moment (the hearthd upgrade the job runs reloads it): the job is still running, not gone,
+# and nothing is written to the record until systemd answers again
+$t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202);
+my $quiet = $t->tx->res->json->{job};
+$main::systemd_down = 1;
+$t->get_ok("/jobs/$quiet" => signed($pk, 'GET', "/jobs/$quiet"))->status_is(200)->json_is('/state' => 'running')->json_like('/note' => qr/^systemd did not answer when asked; asked again next time$/);
+is JSON::PP->new->decode(slurp("$d/jobs/$quiet.json"))->{state}, 'running', 'nothing concluded in the record while systemd is silent';
+$main::systemd_down = 0;
+finish_job($quiet);
+$t->get_ok("/jobs/$quiet" => signed($pk, 'GET', "/jobs/$quiet"))->status_is(200)->json_is('/state' => 'done')->json_hasnt('/note');
 $t->get_ok('/jobs/20250101-000000-abcdef' => signed($pk, 'GET', '/jobs/20250101-000000-abcdef'))->status_is(404)->json_is('/error' => 'no such job');
 $t->get_ok('/jobs/../etc' => signed($pk, 'GET', '/jobs/../etc'))->status_is(404, 'an id that is not one is no path');
 # pruning: a day later the finished jobs are gone, the record of one still running stays
 $now += 86401;
-is $app->prune_jobs, 3, 'three finished jobs pruned';
+is $app->prune_jobs, 4, 'four finished jobs pruned';
 ok !-e "$d/jobs/$id.json" && !-e "$d/jobs/$id.log", 'record and log gone';
 $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202, 'and a new job starts');
 my $live = $t->tx->res->json->{job};

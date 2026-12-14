@@ -231,7 +231,13 @@ sub job_state ($self, $id) {
         my %p = map { /^([^=]+)=(.*)$/ ? ($1, $2) : () } split /\n/, $out // '';
         my ($load, $active, $sub) = map { $p{$_} // '' } qw(LoadState ActiveState SubState);
         my $now = $self->now->();
-        if ($load eq 'not-found' || $load eq '') {
+        if ($rc != 0 || !%p) {
+            # systemd did not answer (it was reloading: the hearthd upgrade the job runs installs units; or the bus was
+            # busy): nothing is known, the job is taken as still running and asked again next time -- never as gone
+            $m->{state} = 'running';
+            $m->{note} = 'systemd did not answer when asked; asked again next time';
+        }
+        elsif ($load eq 'not-found') {
             # the unit is gone before we saw it end: the node rebooted, or someone cleaned it up
             @$m{qw(state rc finished note)} = ('failed', undef, $now, 'the job\'s unit is gone before its end was seen (rebooted?)');
         }
