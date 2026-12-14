@@ -333,6 +333,14 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
       ->element_count_is('#fleet .fleet__cards .fleet__card', 3, 'one card per node for a phone')->element_count_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip', 4)->text_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip--down' => 'mail: down')
       ->element_exists('#fleet[data-src="/admin/fleet?fragment=1"]')->text_like('#fleet .fleet__age' => qr/^updated 2\d s ago$/, 'the age line')->element_exists_not('#fleet .banner--warn', 'fresh: no stale banner');
     # the fragment the page fetches every 30 s: the grid alone, no layout
+    # the second block: each node and its hearthd; who is behind
+    $t->get_ok('/admin/fleet')->status_is(200)->element_exists('#fleet #fleet-versions table.fleet__vtable', 'the versions block under the grid')
+      ->text_like('#fleet .fleet__versions-line--warn' => qr/^2 versions in the fleet: 0\.56\.1 on node-a, node-b; 0\.55\.0 on node-c /, 'which version runs where, newest first')
+      ->element_count_is('#fleet .fleet__vtable tbody tr', 3)->text_is('#fleet .fleet__vtable tbody tr:nth-child(1) td:nth-child(2)' => '198.51.100.1')
+      ->text_like('#fleet .fleet__vtable tbody tr:nth-child(1) td:nth-child(3)' => qr/^0\.56\.1\s*$/)->text_like('#fleet .fleet__vtable tbody tr:nth-child(1) td:nth-child(4)' => qr/^up 4 d/)
+      ->text_is('#fleet .fleet__vtable tbody tr:nth-child(3) td:nth-child(3) .pill--warn' => 'behind', 'the node on the older version')->text_is('#fleet .fleet__vtable tbody tr:nth-child(3) td:nth-child(3) .pill--error' => 'DOWN')
+      ->text_like('#fleet .fleet__vtable tbody tr:nth-child(3) td:nth-child(5)' => qr/^25 h ago$/, 'last answered');
+    $t->get_ok('/admin/fleet?fragment=1&compact=1')->element_exists_not('#fleet-versions', 'compact (the admin page): no versions block');
     $t->get_ok('/admin/fleet?fragment=1')->status_is(200)->header_is('Cache-Control' => 'no-store')->content_unlike(qr/<html/)->content_like(qr/^\s*<section class="panel fleet" id="fleet"/)->element_exists('#fleet table.fleet__grid')->element_exists('#fleet .fleet__problems');
     $t->get_ok('/admin/fleet?fragment=1&compact=1')->status_is(200)->element_exists_not('#fleet .fleet__problems', 'compact: no words under the table')->element_exists('#fleet[data-src="/admin/fleet?fragment=1&compact=1"]');
     # the JSON, with its age

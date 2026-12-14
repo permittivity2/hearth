@@ -853,6 +853,9 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .fleet__legend{margin-top:var(--space-3);font-size:var(--app-xs);color:var(--text-muted)}.fleet__legend span{display:inline-block;margin-right:var(--space-3);padding:0 var(--space-2);border-radius:var(--radius-sm)}
 .fleet__cards{display:none}.fleet__card{padding:var(--space-3) 0;border-top:1px solid var(--border)}.fleet__card:first-child{border-top:none}.fleet__card--unreachable{box-shadow:inset 3px 0 0 var(--error);padding-left:var(--space-3)}
 .fleet__card .fleet__name{display:inline;margin-right:var(--space-2)}.fleet__card small{display:block;color:var(--text-muted);overflow-wrap:anywhere}.fleet__card .fleet__err{color:var(--error);font-size:var(--app-sm);overflow-wrap:anywhere}
+.fleet__versions{margin-top:var(--space-6);padding-top:var(--space-4);border-top:1px solid var(--border)}.fleet__versions h2{font-size:var(--app-md);margin:0 0 var(--space-2)}
+.fleet__versions-line{margin:0 0 var(--space-3);font-size:var(--app-sm)}.fleet__versions-line--ok{color:var(--success)}.fleet__versions-line--warn{color:var(--warning)}.fleet__vtable td,.fleet__vtable th{white-space:nowrap}
+.pill--warn{color:var(--warning);border-color:var(--warning)}
 .fleet__chips{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);margin-top:var(--space-2)}.fleet__chip{display:inline-block;padding:1px var(--space-2);border-radius:var(--radius-sm);font-size:var(--app-xs);border:1px solid var(--border-strong)}
 .fleet__chip--ok{color:var(--success);border-color:rgba(92,158,124,.4)}.fleet__chip--problem{color:var(--error);border-color:rgba(216,92,92,.5);background:rgba(216,92,92,.12)}.fleet__chip--down{color:#fff;background:rgba(216,92,92,.55);border-color:transparent}
 @media (max-width:860px){.fleet__wrap{display:none}.fleet__cards{display:block}}
@@ -1238,6 +1241,34 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 %   }
 %   if (!$compact) {
 <p class="fleet__legend"><span class="fleet__cell--ok">ok</span><span class="fleet__cell--problem">problem</span><span class="fleet__cell--down">down: a unit is not running</span><span class="fleet__cell--off">– not enabled there</span> Hover a cell for the words. Asked at <%= POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at})) %> by hearthd <%= $ov->{hearth} %>.</p>
+%#  the second block: each node and the hearthd it runs (one version across the fleet, or which are behind)
+%   my %by; push @{ $by{ $_->{hearthd} // '?' } }, ($_->{hostname} // $_->{node}) for @{ $ov->{nodes} };
+%   my $vnum = sub { my $v = shift; my @p = ($v // '') =~ /(\d+)/g; join '', map { sprintf '%06d', $p[$_] // 0 } 0 .. 3 };
+%   my @versions = sort { $vnum->($b) cmp $vnum->($a) } grep { $_ ne '?' } keys %by;
+%   push @versions, '?' if $by{'?'};
+%   my $newest = $versions[0];
+<div class="fleet__versions" id="fleet-versions">
+<h2>Versions</h2>
+%   if (@versions == 1 && $newest ne '?') {
+<p class="fleet__versions-line fleet__versions-line--ok">All <%= scalar @{ $ov->{nodes} } %> node<%= @{ $ov->{nodes} } == 1 ? '' : 's' %> run hearthd <%= $newest %>.</p>
+%   } else {
+<p class="fleet__versions-line fleet__versions-line--warn"><%= scalar @versions %> versions in the fleet: <%= join('; ', map { ($_ eq '?' ? 'unknown' : $_) . ' on ' . join(', ', @{ $by{$_} }) } @versions) %> &mdash; <code>hearth fleet upgrade</code> brings every node to the newest.</p>
+%   }
+<div class="table-wrap"><table class="table table--compact fleet__vtable">
+<thead><tr><th>Node</th><th>Address</th><th>hearthd</th><th>Uptime</th><th>Last answered</th></tr></thead>
+<tbody>
+%   for my $n (@{ $ov->{nodes} }) {
+<tr><td><b><%= $n->{hostname} // $n->{node} %></b></td><td><%= $n->{node} %></td><td><%= $n->{hearthd} // '?' %>
+%     if (defined $n->{hearthd} && @versions > 1 && $n->{hearthd} ne $newest) {
+ <span class="pill pill--warn">behind</span>
+%     }
+%     if (!$n->{reachable}) {
+ <span class="pill pill--error">DOWN</span>
+%     }
+</td><td><%= ($n->{reachable} && defined $n->{uptime_seconds}) ? $up->($n->{uptime_seconds}) : '–' %></td><td><%= $n->{last_contact} ? Hearth::Fleet::Overview::ago($now - $n->{last_contact}) : 'never' %></td></tr>
+%   }
+</tbody></table></div>
+</div>
 %   }
 % }
 </div>
