@@ -57,7 +57,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "{{ $labels.hostname }} ({{ $labels.node }}) does not answer its fleet listener"
+          summary: "{{ $labels.hostname }} ({{ $labels.fleet_node }}) does not answer its fleet listener"
           description: "hearth fleet nodes on the master names the reason; on the node: systemctl status hearth-fleet; hearth doctor."
 
       # A feature on a node has been in problem (2) or down (3) on the fleet screen for a quarter of an hour.
@@ -67,5 +67,5 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.hostname }}: {{ $labels.feature }} is {{ if eq $value 3.0 }}down (a unit it needs is not running){{ else }}not well{{ end }}"
-          description: "The fleet screen (login.<base_domain>/admin/fleet) has the words; on {{ $labels.hostname }}: hearth status {{ $labels.feature }}; hearth doctor."
+          summary: "{{ $labels.hostname }}: {{ $labels.fleet_feature }} is {{ if eq $value 3.0 }}down (a unit it needs is not running){{ else }}not well{{ end }}"
+          description: "The fleet screen (login.<base_domain>/admin/fleet) has the words; on {{ $labels.hostname }}: hearth status {{ $labels.fleet_feature }}; hearth doctor."

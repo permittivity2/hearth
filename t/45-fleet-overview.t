@@ -107,12 +107,12 @@ like((Hearth::Fleet::Overview::text($ov, now => 2000 + 600, cached => 1))[-1], q
 # ---- fleet.prom
 my $prom = Hearth::Fleet::Overview::prom_text($ov);
 like $prom, qr/^# HELP hearth_fleet_node_up .*\n# TYPE hearth_fleet_node_up gauge\n/m, 'HELP and TYPE';
-like $prom, qr/^hearth_fleet_node_up\{node="10\.0\.0\.5",hostname="node5",hearthd="0\.56\.1"\} 1$/m, 'a node up';
-like $prom, qr/^hearth_fleet_node_up\{node="10\.0\.0\.7",hostname="node7",hearthd="0\.55\.0"\} 0$/m, 'a node down, with what the pin knew';
-like $prom, qr/^hearth_fleet_feature_state\{node="10\.0\.0\.5",hostname="node5",feature="mail"\} 3$/m, 'down = 3';
-like $prom, qr/^hearth_fleet_feature_state\{node="10\.0\.0\.5",hostname="node5",feature="login"\} 2$/m, 'problem = 2';
-like $prom, qr/^hearth_fleet_feature_state\{node="10\.0\.0\.5",hostname="node5",feature="web"\} 1$/m, 'ok = 1';
-like $prom, qr/^hearth_fleet_feature_state\{node="10\.0\.0\.5",hostname="node5",feature="backup"\} 0$/m, 'off = 0';
+like $prom, qr/^hearth_fleet_node_up\{fleet_node="10\.0\.0\.5",hostname="node5",hearthd="0\.56\.1"\} 1$/m, 'a node up';
+like $prom, qr/^hearth_fleet_node_up\{fleet_node="10\.0\.0\.7",hostname="node7",hearthd="0\.55\.0"\} 0$/m, 'a node down, with what the pin knew';
+like $prom, qr/^hearth_fleet_feature_state\{fleet_node="10\.0\.0\.5",hostname="node5",fleet_feature="mail"\} 3$/m, 'down = 3';
+like $prom, qr/^hearth_fleet_feature_state\{fleet_node="10\.0\.0\.5",hostname="node5",fleet_feature="login"\} 2$/m, 'problem = 2';
+like $prom, qr/^hearth_fleet_feature_state\{fleet_node="10\.0\.0\.5",hostname="node5",fleet_feature="web"\} 1$/m, 'ok = 1';
+like $prom, qr/^hearth_fleet_feature_state\{fleet_node="10\.0\.0\.5",hostname="node5",fleet_feature="backup"\} 0$/m, 'off = 0';
 unlike $prom, qr/node="10\.0\.0\.7",hostname="node7",feature=/, 'no feature rows for an unreachable node';
 like $prom, qr/^hearth_fleet_overview_seconds 2000$/m, 'when';
 is scalar(grep { /^hearth_fleet_feature_state\{/ } split /\n/, $prom), 12, '2 reachable nodes x 6 features';
@@ -176,9 +176,13 @@ like $out, qr/^wrote \Q$d\E\/state\/overview\.json$/m, 'the file named'; like $o
 unlike $out, qr/fleet\.prom/, 'no fleet.prom: the metrics feature is not on here';
 ok -f "$d/state/overview.json", 'written'; is((stat "$d/state/overview.json")[2] & 07777, 0640, 'mode 0640');
 spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n");
+spew_atomic("$d/textfile/fleet.prom", "stale\n");
+($rc, $out, $err) = run('fleet', 'overview', '--write');
+is $rc, 0; like $out, qr/^removed \Q$d\E\/textfile\/fleet\.prom \(not the metrics server\)$/m, 'a metrics client (an edge) writes no fleet.prom, and a stale one goes'; ok !-e "$d/textfile/fleet.prom", 'gone';
+spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n    server: true\n");
 ($rc, $out, $err) = run('fleet', 'overview', '--write', '--quiet');
-is $rc, 0; is $out, '', '--quiet: nothing said'; ok -f "$d/textfile/fleet.prom", 'fleet.prom written with the metrics feature on';
-like slurp("$d/textfile/fleet.prom"), qr/^hearth_fleet_node_up\{node="10\.0\.0\.7",hostname="node7",hearthd="0\.56\.1"\} 0$/m, 'the unreachable node in fleet.prom' or diag slurp("$d/textfile/fleet.prom");
+is $rc, 0; is $out, '', '--quiet: nothing said'; ok -f "$d/textfile/fleet.prom", 'fleet.prom written on the metrics server';
+like slurp("$d/textfile/fleet.prom"), qr/^hearth_fleet_node_up\{fleet_node="10\.0\.0\.7",hostname="node7",hearthd="0\.56\.1"\} 0$/m, 'the unreachable node in fleet.prom' or diag slurp("$d/textfile/fleet.prom");
 # --cached: the file, and when it was made
 ($rc, $out, $err) = run('fleet', 'overview', '--cached');
 is $rc, 1; like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok\s+PROBLEM\s+DOWN\s+ok\s+-$/m, '--cached: the same grid from the file'; like $out, qr/\(asked \d+ s ago, /, 'and when it was asked';

@@ -1,3 +1,21 @@
+hearthd (0.58.2) unstable; urgency=medium
+
+  Grafana's Fleet overview counts each node once and shows the features.
+
+  [fleet, metrics]
+  * Only the metrics server writes fleet.prom. A metrics client that
+    also asks the fleet (an edge) wrote its own copy, which the server
+    scraped too, so a node it saw was counted twice: "3 nodes answering"
+    with two nodes listed. A fleet.prom left on such a node goes at the
+    next refresh.
+  * The series' labels are fleet_node and fleet_feature, not node and
+    feature: the scrape attaches its own node and feature labels to
+    everything it collects, and the collision hid the per-feature
+    breakdown (the grid showed no features). The dashboard and the two
+    fleet alerts use the new names; the dashboard counts nodes by name.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 19:12:41 -0600
+
 hearthd (0.58.1) unstable; urgency=medium
 
   Two alerts from the fleet screen's numbers.

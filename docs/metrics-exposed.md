@@ -74,8 +74,8 @@ reads half:
   (the node exporter brought it); a node without it writes nothing and says nothing.
 - **`fleet.prom`** -- the fleet feature, on a node that asks the fleet (a master key and `fleet.nodes`), every
   minute with the fleet overview (`hearth fleet overview --write`, `hearth-fleet-refresh.timer`; `fleet.md`):
-  `hearth_fleet_node_up{node,hostname,hearthd}` 1 when the node answered its listener, 0 when not;
-  `hearth_fleet_feature_state{node,hostname,feature}` 0 off, 1 ok, 2 problem, 3 down (a unit not running), one
+  `hearth_fleet_node_up{fleet_node,hostname,hearthd}` 1 when the node answered its listener, 0 when not;
+  `hearth_fleet_feature_state{fleet_node,hostname,fleet_feature}` 0 off, 1 ok, 2 problem, 3 down (a unit not running), one
   per node and feature of the grid; `hearth_fleet_overview_seconds`, when it was made. These labels do name
   the nodes asked: that is the point of the series (the Fleet overview dashboard draws the grid from them).
 - **`badips.prom`** -- bad-ips itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`),

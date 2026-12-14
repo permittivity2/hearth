@@ -214,15 +214,22 @@ sub gather_overview ($self, %o) {
                                           from => { hostname => (eval { $cli->node->hostname } // ''), address => $self->own_address, hearth => $Hearth::VERSION });
 }
 
-# the file for the admin page (0640 root:hearth), and fleet.prom for the metrics server when the metrics feature
-# is on here and the node exporter's textfile directory exists; the paths written
+# the file for the admin page (0640 root:hearth), and fleet.prom when this node is the metrics SERVER
+# (features.metrics.server) and the node exporter's textfile directory exists -- the server scrapes its own
+# textfile; a client that also asked the fleet (an edge) must not write one, or the server would scrape the same
+# nodes twice. A fleet.prom left by an earlier version on a node that is not the server goes. The paths written.
 sub write_overview ($self, $ov) {
     my @w = (Hearth::Fleet::Overview::write($ov));
-    if (eval { $self->{cli}->config->is_enabled('metrics') } && -d Hearth::Exporters::textfile_dir()) {
-        my $f = Hearth::Exporters::textfile_dir() . '/fleet.prom';
+    my $cfg = eval { $self->{cli}->config->load } // {};
+    my $m = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{metrics} eq 'HASH' ? $cfg->{features}{metrics} : {};
+    my $server = Hearth::Util::bool($m->{enabled}) && Hearth::Util::bool($m->{server});
+    my $dir = Hearth::Exporters::textfile_dir();
+    my $f = "$dir/fleet.prom";
+    if ($server && -d $dir) {
         Hearth::Util::spew_atomic($f, Hearth::Fleet::Overview::prom_text($ov), 0644);
         push @w, $f;
     }
+    elsif (-f $f) { unlink $f; $self->say("removed $f (not the metrics server)") unless $self->opt('quiet') }
     return @w;
 }
 

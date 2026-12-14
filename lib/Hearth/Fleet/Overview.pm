@@ -174,17 +174,19 @@ sub ago ($d) { return $d < 90 ? "$d s ago" : $d < 5400 ? int($d / 60) . ' min ag
 
 # hearth_fleet_node_up{node,hostname,hearthd} 0|1 and hearth_fleet_feature_state{node,hostname,feature} 0..3
 # (off, ok, problem, down), plus when the grid was made -- the metrics server scrapes them off the master's
+# The labels are fleet_node and fleet_feature, not node and feature: the scrape job attaches its own node and
+# feature labels to every series it collects (exported_* would hide them otherwise).
 # node exporter; the Fleet overview dashboard draws them (docs/metrics.md)
 sub prom_text ($ov) {
     my @l = ('# HELP hearth_fleet_node_up Whether the node answered its fleet listener at the last overview (1) or not (0).', '# TYPE hearth_fleet_node_up gauge');
     my $q = sub ($s) { ($s // '') =~ s/\\/\\\\/gr =~ s/"/\\"/gr =~ s/\n/ /gr };
     for my $n (@{ $ov->{nodes} }) {
-        push @l, sprintf('hearth_fleet_node_up{node="%s",hostname="%s",hearthd="%s"} %d', $q->($n->{node}), $q->($n->{hostname} // $n->{node}), $q->($n->{hearthd} // ''), $n->{reachable} ? 1 : 0);
+        push @l, sprintf('hearth_fleet_node_up{fleet_node="%s",hostname="%s",hearthd="%s"} %d', $q->($n->{node}), $q->($n->{hostname} // $n->{node}), $q->($n->{hearthd} // ''), $n->{reachable} ? 1 : 0);
     }
     push @l, '# HELP hearth_fleet_feature_state A feature on a node at the last overview: 0 off, 1 ok, 2 problem, 3 down (its unit is not running).', '# TYPE hearth_fleet_feature_state gauge';
     for my $n (grep { $_->{reachable} } @{ $ov->{nodes} }) {
         for my $f (@{ $ov->{features} }) {
-            push @l, sprintf('hearth_fleet_feature_state{node="%s",hostname="%s",feature="%s"} %d', $q->($n->{node}), $q->($n->{hostname} // $n->{node}), $f, STATE_VALUE->{ $n->{features}{$f}{state} } // 0);
+            push @l, sprintf('hearth_fleet_feature_state{fleet_node="%s",hostname="%s",fleet_feature="%s"} %d', $q->($n->{node}), $q->($n->{hostname} // $n->{node}), $f, STATE_VALUE->{ $n->{features}{$f}{state} } // 0);
         }
     }
     push @l, '# HELP hearth_fleet_overview_seconds When the fleet overview was last made (unix time).', '# TYPE hearth_fleet_overview_seconds gauge', "hearth_fleet_overview_seconds $ov->{generated_at}";

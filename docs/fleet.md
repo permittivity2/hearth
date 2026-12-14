@@ -210,8 +210,8 @@ The daemon asks nothing of any node: it **reads a file** a root timer writes.
   and renamed into place. The login daemon (user `hearth-login`, group `hearth`) reads it. The doctor notes
   a master without an overview yet and flags one over five minutes old.
 - With the metrics feature on here, it also writes **`fleet.prom`** into the node exporter's textfile
-  directory: `hearth_fleet_node_up{node,hostname,hearthd} 0|1`, `hearth_fleet_feature_state{node,hostname,
-  feature} 0|1|2|3` (off, ok, problem, down) and `hearth_fleet_overview_seconds`. The metrics server scrapes
+  directory: `hearth_fleet_node_up{fleet_node,hostname,hearthd} 0|1`, `hearth_fleet_feature_state{fleet_node,hostname,
+  fleet_feature} 0|1|2|3` (off, ok, problem, down) and `hearth_fleet_overview_seconds`. The metrics server scrapes
   them off this node, and the **Fleet overview** dashboard -- Grafana's home dashboard -- draws the same
   grid from them (`docs/metrics.md`).
 
