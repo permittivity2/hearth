@@ -69,7 +69,9 @@ require Hearth::CLI;
 our $NOW = time;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
 { package FakeNode; sub hostname { 'ct' } }
-sub certs (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Certificates->new(cli => cli($cfg), name => 'certificates', command => 'cert', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, now => sub { $NOW }) }
+our (%fleet_probe, %fleet_ask, @probed, @asked);    # the dns node fleet.dns names, as the fakes answer
+sub certs (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Certificates->new(cli => cli($cfg), name => 'certificates', command => 'cert', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, now => sub { $NOW },
+                                                                                                          fleet_probe => sub ($n) { push @probed, $n; +{ %fleet_probe } }, fleet_ask => sub ($n) { push @asked, $n; +{ %fleet_ask } }) }
 
 # ---- names and config
 my $c = certs();
@@ -78,7 +80,7 @@ is_deeply [ certs(names => ['Extra.example.net', 'home.test'])->names ], [ 'home
 is $c->manager, 'internal', 'internal by default'; is $c->email, 'hostmaster@home.test', 'default email'; is $c->days, 365, 'default days'; is $c->renew_days, 30, 'default renew_days';
 is_deeply $c->check->{problems}, [], 'good config';
 like join("\n", @{ certs(manager => 'acme', names => ['bad name'], days => 'x')->check->{problems} }), qr/manager must be.*not a host name.*whole numbers/s, 'config problems';
-like join("\n", @{ certs(manager => 'letsencrypt', email => 'nope')->check->{problems} }), qr/letsencrypt needs the dns feature.*email 'nope'/s, 'letsencrypt needs dns and an address';
+like join("\n", @{ certs(manager => 'letsencrypt', email => 'nope')->check->{problems} }), qr/letsencrypt needs the dns feature on this node, or fleet\.dns naming a node that runs it \(docs\/fleet\.md\).*email 'nope'/s, 'letsencrypt needs dns (here or through fleet.dns) and an address';
 like join("\n", @{ $c->check->{notes} }), qr/no certificate yet/, 'note before the first certificate';
 is $c->status_text, 'no certificate yet', 'status before'; is $c->reason_to_issue, 'no certificate yet', 'reason before';
 
@@ -205,12 +207,66 @@ like $out, qr/copied the Let's Encrypt certificate into/, 'deploy copies'; is_de
 like $out, qr/already the current one/, 'deploy: nothing new';
 ($rc, $out, $err, $x) = run_verb($le, 'ca');
 like $x, qr/only for manager internal/, 'no CA with letsencrypt';
+is $le->dns_here, 1, 'the dns feature is here'; ok !defined $le->fleet_dns, 'no fleet.dns';
+($rc, $out) = run_verb($le, 'status'); like $out, qr/^  dns-01:       answered by the dns feature on this node$/m, 'status: who answers the proof';
 # without dns: refused
 unlink "$d/config.d/dns.yml";
 my $nodns = certs(manager => 'letsencrypt');
 unlink "$d/tls/node.key";
-like join("\n", @{ $nodns->check->{problems} }), qr/letsencrypt needs the dns feature/, 'check: dns needed';
-eval { $nodns->prepare }; like $@, qr/letsencrypt needs the dns feature/, 'prepare: refused without dns';
+like join("\n", @{ $nodns->check->{problems} }), qr/letsencrypt needs the dns feature on this node, or fleet\.dns naming a node that runs it/, 'check: dns needed, here or through fleet.dns';
+eval { $nodns->prepare }; like $@, qr/^certificates: letsencrypt needs the dns feature on this node, or fleet\.dns naming a node that runs it \(docs\/fleet\.md\)$/, 'prepare: refused without either';
+ok !@probed && !@asked, 'nothing probed without fleet.dns';
+
+# ---- fleet.dns: a node without the dns feature (the edge) publishes its proofs through a dns node's listener
+{
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: 198.51.100.9\n");
+    %fleet_probe = (answers => 1, node => 'ns.home.test'); %fleet_ask = (ok => 1, base_domain => 'home.test', name => 'ns.home.test'); @probed = @asked = ();
+    my $via = certs(manager => 'letsencrypt', email => 'ops@home.test');
+    ok !$via->dns_here, 'no dns feature here'; is $via->fleet_dns, '198.51.100.9', 'fleet.dns read'; ok $via->dns_available, 'the proof can be published: through the listener';
+    is_deeply $via->check->{problems}, [], 'check: nothing wrong when the dns node answers and takes this node' or diag explain $via->check;
+    $via->dns_available; $via->check;
+    is_deeply \@probed, ['198.51.100.9'], 'probed once for the run'; is_deeply \@asked, ['198.51.100.9'], 'asked once for the run';
+    @cmds = (); @told = ();
+    my @ch = $via->prepare;
+    like "@ch", qr/Let's Encrypt issued a certificate for \d+ names \(no certificate yet\)/, 'issued: certbot ran with the hook (which delegates on this node)' or diag explain \@ch;
+    like "@{ (grep { $_->[0] eq 'certbot' } @cmds)[0] }", qr/--manual-auth-hook \/usr\/libexec\/hearth\/hearth-certbot-hook auth/, 'the same hook as with the dns feature here';
+    is_deeply \@told, [ 'mailish', 'shop' ], 'consumers told';
+    my ($rc, $out) = run_verb($via, 'status');
+    like $out, qr/^  dns-01:       published through the listener of 198\.51\.100\.9 \(fleet\.dns\)$/m, 'status: the dns node' or diag $out;
+    ($rc, $out) = run_verb($via, 'status', '--json'); like $out, qr/"dns" : "through 198\.51\.100\.9"/, 'json';
+    # the dns node's listener not answering: a note while the certificate is current, a problem when one is due
+    %fleet_probe = (answers => 0, error => 'no listener on 198.51.100.9:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)'); @asked = ();
+    my $down = certs(manager => 'letsencrypt', email => 'ops@home.test');
+    ok !$down->dns_available, 'not available while the listener is down';
+    is_deeply $down->check->{problems}, [], 'not a problem while the certificate is current';
+    like join("\n", @{ $down->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: its listener does not answer \(no listener on 198\.51\.100\.9:8470 .*\) -- the DNS-01 proof cannot be published from here$/m, '... a note' or diag explain $down->check;
+    is_deeply \@asked, [], 'a listener that does not answer is not asked';
+    {
+        local $NOW = $NOW + 80 * 86400;    # 90-day certificate, renew_days 30: due
+        my $due = certs(manager => 'letsencrypt', email => 'ops@home.test');
+        like join("\n", @{ $due->check->{problems} }), qr/^fleet\.dns 198\.51\.100\.9: its listener does not answer/m, 'a problem when a certificate is due';
+        eval { $due->issue_letsencrypt }; like $@, qr/^certificates: the dns node fleet\.dns names, 198\.51\.100\.9, does not answer: no listener on 198\.51\.100\.9:8470 .* -- the DNS-01 proof cannot be published from here$/, 'issue refuses with the reason, before certbot';
+        @cmds = (); eval { $due->prepare }; ok !(grep { $_->[0] eq 'certbot' } @cmds), 'certbot was not run';
+    }
+    # the dns node refusing this node's key, or running no dns feature: how to fix it
+    %fleet_probe = (answers => 1, node => 'ns.home.test');
+    %fleet_ask = (error => '198.51.100.9 refused: unknown key -- on 198.51.100.9: hearth fleet allow "<this node\'s line>" --from <this node\'s address>', refused => 'unknown key');
+    my $refused = certs(manager => 'letsencrypt', email => 'ops@home.test');
+    like join("\n", @{ $refused->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: its listener refuses this node's key \(unknown key\) -- on 198\.51\.100\.9: hearth fleet allow "<this node's line>" --from <this node's address>$/m, 'refused: how to allow this node' or diag explain $refused->check;
+    ok $refused->dns_available, 'the listener answers, so the proof may be publishable (the key is the doctor\'s finding)';
+    eval { $refused->issue_letsencrypt }; like $@, qr/^certificates: the dns node fleet\.dns names, 198\.51\.100\.9, will not publish this node's proofs: 198\.51\.100\.9 refused: unknown key -- on 198\.51\.100\.9: hearth fleet allow/, 'issue refuses with the listener\'s reason';
+    %fleet_ask = (error => '198.51.100.9: this node runs no dns feature: fleet.dns must name one that does', no_dns => 1);
+    like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9 runs no dns feature: it must name a node that does$/m, 'fleet.dns naming a node without the feature';
+    %fleet_ask = (error => '198.51.100.9 answered HTTP 500: boom');
+    like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: cannot ask it to publish a proof: 198\.51\.100\.9 answered HTTP 500: boom$/m, 'any other answer, as it came';
+    # with the dns feature here, fleet.dns is not looked at
+    spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
+    @probed = @asked = ();
+    my $both = certs(manager => 'letsencrypt', email => 'ops@home.test');
+    ok $both->dns_here && $both->dns_available, 'the dns feature here answers'; is_deeply $both->check->{problems}, [], 'nothing wrong'; is_deeply [ @probed, @asked ], [], 'the dns node is not probed';
+    unlink "$d/config.d/dns.yml", "$d/config.d/fleet.yml";
+    unlink "$d/tls/node.key";
+}
 
 # ---- the certbot hook: calls hearth dns challenge
 {

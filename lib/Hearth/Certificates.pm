@@ -5,7 +5,7 @@ use File::Path qw(make_path);
 use File::Temp ();
 use Time::Piece ();
 use POSIX ();
-use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
+use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool fleet_dns_node);
 
 # Feature module `certificates` (on the command line: hearth cert): one certificate
 # for every name this node serves -- base_domain, the web feature's sites, the mail
@@ -22,6 +22,9 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 #                       challenges the dns feature answers (hearth dns challenge),
 #                       so no port has to be open for the proof -- but the zone must
 #                       be base_domain's public one, delegated to this dns feature.
+#                       A node without the dns feature (the edge) names a dns node of
+#                       the suite in fleet.dns: `hearth dns challenge` then publishes
+#                       the proof there through its fleet listener (docs/fleet.md).
 #                       Renewal: the same timer runs certbot renew and copies the
 #                       result into place (hearth cert deploy).
 #
@@ -38,6 +41,8 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 #       staging: false                 # Let's Encrypt's staging environment (test certificates)
 #       days: 365                      # internal: how long a certificate lasts
 #       renew_days: 30                 # reissue this many days before it expires
+#   fleet:
+#     dns: 203.0.113.9                 # letsencrypt without the dns feature here: the dns node that publishes the proofs
 
 sub tls_dir   ($self) { return $self->{tls_dir} // $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' }
 sub ca_dir    ($self) { return $self->{ca_dir} // $ENV{HEARTH_CA_DIR} // '/etc/hearth/ca' }
@@ -46,7 +51,7 @@ sub hook_path ($self) { return $self->{hook_path} // $ENV{HEARTH_CERTBOT_HOOK} /
 sub runner    ($self) { return $self->{runner} // \&run_cmd }
 sub now       ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner tls_dir ca_dir le_dir hook_path now) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner tls_dir ca_dir le_dir hook_path now fleet_probe fleet_ask) }
 
 sub verbs ($self) {
     return (
@@ -92,7 +97,37 @@ sub names ($self) {
     return grep { !$seen{$_}++ } @n;
 }
 
-sub dns_available ($self) { my $cli = $self->cli or return 0; return ($cli->config->is_enabled('dns') && $cli->features->exists('dns')) ? 1 : 0 }
+# ---- who answers the DNS-01 challenges -----------------------------------------------------
+#
+# The dns feature on this node, or -- a node without it, the edge first of all -- the dns node
+# `fleet.dns` names, asked through its fleet listener by `hearth dns challenge` when the certbot
+# hook runs it here (docs/fleet.md, "DNS-01 through the listener"). The probes are cached for the
+# run: a check, an apply and a status each ask once.
+
+sub dns_here  ($self) { my $cli = $self->cli or return 0; return ($cli->config->is_enabled('dns') && $cli->features->exists('dns')) ? 1 : 0 }
+sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
+# the dns node's listener answers (unsigned /healthz, no chain check: is it there?) -- { answers, node, error }
+sub fleet_dns_probe ($self) {
+    return $self->{fleet_dns_probe} //= do {
+        my $node = $self->fleet_dns;
+        !defined $node ? { answers => 0, error => 'fleet.dns is not set' }
+        : $self->{fleet_probe} ? $self->{fleet_probe}->($node)
+        : do { require Hearth::Fleet::Client; Hearth::Fleet::Client->probe($node, timeout => 3) };
+    };
+}
+# ... and will it publish a proof for this node? (signed GET /dns/challenge: a refused key and a node without the
+# dns feature are told apart) -- { ok, base_domain, name } or { error, refused?, no_dns? }; needs this node's master key
+sub fleet_dns_ask ($self) {
+    return $self->{fleet_dns_ask} //= do {
+        my $node = $self->fleet_dns;
+        !defined $node ? { error => 'fleet.dns is not set' }
+        : $self->{fleet_ask} ? $self->{fleet_ask}->($node)
+        : do { require Hearth::Fleet::Client; my $c = eval { Hearth::Fleet::Client->for_cli($self->cli) }; $c ? $c->dns_answers($node) : { error => errmsg($@) } };
+    };
+}
+# the DNS-01 proof can be published from here: the dns feature on this node, or fleet.dns naming a node whose listener answers
+sub dns_available ($self) { return 1 if $self->dns_here; return 0 unless defined $self->fleet_dns; return $self->fleet_dns_probe->{answers} ? 1 : 0 }
+use constant NEEDS_DNS => 'letsencrypt needs the dns feature on this node, or fleet.dns naming a node that runs it (docs/fleet.md)';
 
 # ---- files ------------------------------------------------------------------------------
 
@@ -190,7 +225,15 @@ sub issue_internal ($self) {
 # ---- Let's Encrypt through certbot ---------------------------------------------------
 
 sub issue_letsencrypt ($self, %o) {
-    die "certificates: letsencrypt needs the dns feature on this node to answer the DNS-01 challenges (sudo hearth enable dns)\n" unless $self->dns_available;
+    die 'certificates: ' . NEEDS_DNS . "\n" unless $self->dns_here || defined $self->fleet_dns;
+    unless ($self->dns_here) {
+        # the dns node first, with the reason on one line: certbot's hook would fail with the same words, buried in its output
+        my $node = $self->fleet_dns;
+        my $p = $self->fleet_dns_probe;
+        die "certificates: the dns node fleet.dns names, $node, does not answer: $p->{error} -- the DNS-01 proof cannot be published from here\n" unless $p->{answers};
+        my $a = $self->fleet_dns_ask;
+        die "certificates: the dns node fleet.dns names, $node, will not publish this node's proofs: $a->{error}\n" if $a->{error};
+    }
     my @names = $self->names;
     my $hook = $self->hook_path;
     my ($rc, $out, $err) = $self->runner->('certbot', 'certonly', '--non-interactive', '--agree-tos', '--email', $self->email, '--cert-name', 'hearth',
@@ -283,8 +326,22 @@ sub check ($self) {
     push @problems, "manager must be internal or letsencrypt (got '$m')" unless $m =~ /^(internal|letsencrypt)$/;
     push @problems, "names: '$_' is not a host name" for grep { !valid_hostname($_) } $self->extra_names;
     push @problems, 'days and renew_days must be whole numbers' unless $self->days =~ /^\d+$/ && $self->renew_days =~ /^\d+$/;
+    my $due = $self->have_cert ? $self->reason_to_issue : 'no certificate yet';
     if ($m eq 'letsencrypt') {
-        push @problems, 'letsencrypt needs the dns feature on this node (sudo hearth enable dns)' unless $self->dns_available;
+        if (!$self->dns_here && !defined $self->fleet_dns) { push @problems, NEEDS_DNS }
+        elsif (!$self->dns_here) {
+            # the dns node the proofs go through: not answering, or refusing this node, matters when a certificate is due
+            my $node = $self->fleet_dns;
+            my $p = $self->fleet_dns_probe;
+            my $wrong = !$p->{answers} ? "fleet.dns $node: its listener does not answer ($p->{error}) -- the DNS-01 proof cannot be published from here" : undef;
+            if (!$wrong && ($> == 0 || $ENV{HEARTH_NO_ROOT_CHECK})) {
+                my $a = $self->fleet_dns_ask;
+                $wrong = defined $a->{refused} ? "fleet.dns $node: its listener refuses this node's key ($a->{refused}) -- on $node: hearth fleet allow \"<this node's line>\" --from <this node's address>"
+                       : $a->{no_dns}          ? "fleet.dns $node runs no dns feature: it must name a node that does"
+                                               : "fleet.dns $node: cannot ask it to publish a proof: $a->{error}" if $a->{error};
+            }
+            push @{ $due ? \@problems : \@notes }, $wrong if $wrong;
+        }
         push @problems, "email '" . $self->email . "' is not an address" unless $self->email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
         push @notes, "Let's Encrypt staging: the certificate is not trusted by browsers (features.certificates.staging)" if $self->staging;
     }
@@ -293,7 +350,7 @@ sub check ($self) {
         my $info = $self->cert_info($self->cert_file);
         my $left = $self->days_left($info);
         if (defined $left && $left < 0) { push @problems, 'the certificate has expired (hearth cert renew)' }
-        elsif (my $why = $self->reason_to_issue) { push @notes, "a new certificate is due: $why (hearth cert renew)" }
+        elsif ($due) { push @notes, "a new certificate is due: $due (hearth cert renew)" }
     }
     return { problems => \@problems, notes => \@notes };
 }
@@ -315,11 +372,13 @@ sub cmd_status ($self, @args) {
     my $left = $self->days_left($info);
     my $data = { manager => $self->manager, names => [ $self->names ], due => $self->reason_to_issue,
                  ca => ($self->manager eq 'internal' && -f $self->ca_cert ? $self->ca_cert : undef), ca_fingerprint => ($self->manager eq 'internal' ? $self->ca_fingerprint : undef),
+                 dns => ($self->manager eq 'letsencrypt' ? ($self->dns_here ? 'here' : defined $self->fleet_dns ? 'through ' . $self->fleet_dns : undef) : undef),
                  certificate => ($info ? { file => $self->cert_file, chain => $self->chain_file, key => $self->key_file, names => $info->{names}, subject => $info->{subject},
                                            issuer => $info->{issuer}, not_after => $info->{not_after_text}, days_left => (defined $left ? int($left) : undef) } : undef) };
     if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
     $self->say('certificates: ' . $self->manager . ($self->manager eq 'letsencrypt' && $self->staging ? ' (staging)' : ''),
                '  names:        ' . join(' ', @{ $data->{names} }));
+    $self->say('  dns-01:       ' . ($data->{dns} eq 'here' ? 'answered by the dns feature on this node' : 'published through the listener of ' . $self->fleet_dns . ' (fleet.dns)')) if $data->{dns};
     if ($info) {
         $self->say('  certificate:  ' . $self->cert_file . ' (chain ' . $self->chain_file . ')', "  issuer:       $info->{issuer}",
                    '  expires:      ' . ($info->{not_after_text} // '?') . (defined $left ? sprintf(' (%d days)', $left) : ''),
