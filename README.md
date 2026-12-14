@@ -117,7 +117,8 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   you once when the problems change -- broke, changed, or all clear again (`docs/monitor.md`).
 - **Certificates:** `hearth enable certificates` issues one certificate for every name the node serves -- from a
   Hearth CA made on the node (install it on your devices: `hearth cert ca`) or from Let's Encrypt through the dns
-  feature's DNS-01 answers; every site gets :443 and mail serves it too; renewed by a timer (`docs/certificates.md`).
+  feature's DNS-01 answers -- on a node without the dns feature (the edge) through a dns node's fleet listener
+  (`fleet.dns`); every site gets :443 and mail serves it too; renewed by a timer (`docs/certificates.md`).
 - **Firewall:** `hearth enable firewall` closes input with nftables and opens only what the enabled features listen on
   (the db port only from its allow networks), ssh from `admin_nets`; its own table, so bad-ips and other tables under
   `/etc/nftables.d/` are untouched by a reload (`docs/firewall.md`).

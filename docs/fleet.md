@@ -18,6 +18,7 @@ sudo hearth fleet apply                        # hearth apply on every node
 sudo hearth fleet nodes                        # every node: listener, certificate name, version, last contact
 sudo hearth fleet ask 203.0.113.10 status      # one node's hearth status --json, as it printed it
 sudo hearth fleet run 203.0.113.10 apply       # hearth apply on one node, as a job, followed to the end
+sudo hearth fleet dns-challenge 203.0.113.9 set www.example.com <value>   # a DNS-01 proof on the dns node (see "DNS-01 through the listener")
 ```
 
 A node in `fleet.nodes` that runs no listener yet shows in `hearth fleet status` as `UNREACHABLE: no listener
@@ -81,6 +82,9 @@ command line:
 | `GET /status`, `/doctor`, `/features` | yes | `/usr/bin/hearth --json <verb>`, the JSON as hearth printed it; hearth's exit code in `X-Hearth-Exit` (1 is still JSON: something is wrong on the box) |
 | `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd, as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
 | `GET /jobs/<id>` | yes | `{ job, what, state: running\|done\|failed, rc, started, finished, log }` |
+| `GET /dns/challenge` | yes | does this node publish DNS-01 proofs? `{ ok, base_domain }`, or **501** `{ error }` when the dns feature is not enabled here (an asking node's doctor tells that from a refused key) |
+| `POST /dns/challenge` | yes | body `{ "name": "<fqdn>", "value": "<validation>" }`: `/usr/bin/hearth dns challenge set <name> <value>` -- the TXT record `_acme-challenge.<name>` for a node of the suite that runs no dns feature ("DNS-01 through the listener" below). The name must be a DNS name **under this node's base_domain** (a master may not plant records in another zone), the value `[A-Za-z0-9_-]{1,128}` (what Let's Encrypt hands certbot); anything else is **400** `{ error }`, nothing runs. **501** when the dns feature is not enabled here |
+| `POST /dns/challenge/clear` | yes | body `{ "name": "<fqdn>" }`: `hearth dns challenge clear <name>`, the same checks |
 
 A job is a unit of its own, not a child of the listener: an upgrade of hearthd restarts the listener, and
 the job must outlive it. Its output goes to `/var/lib/hearth/fleet/jobs/<id>.log`; the outcome is kept in
@@ -90,7 +94,8 @@ the job must outlive it. Its output goes to `/var/lib/hearth/fleet/jobs/<id>.log
 Every signed call and every refusal is one line in the journal under the identifier **hearth-fleet**
 (`journalctl -t hearth-fleet`, or `hearth logs fleet`): the master's label, the peer address, the verb, the
 result, the milliseconds -- `key=node1 from=203.0.113.9 GET /status ok exit=0 1840ms`,
-`from=203.0.113.11 GET /status refused "unknown key" 1ms`.
+`from=203.0.113.11 GET /status refused "unknown key" 1ms`, `key=edge from=203.0.113.2 POST /dns/challenge ok
+312ms name=edge.example.com value=<the validation>` (the value is published in DNS: not a secret).
 
 The listener is the one Hearth daemon that runs as **root**: it runs `hearth status --json` as root and
 starts systemd jobs. Its unit is hardened as far as that still works (`/usr`, `/boot`, `/etc` read-only,
@@ -118,17 +123,64 @@ hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its 
 hearth fleet job <node> <id>           a job's state and log (after --no-wait, or later)
 hearth fleet trust <node> <name>       pin the node's certificate name by hand (a node of another suite)
 hearth fleet forget <node>             clear the certificate name pinned for a node (rebuilt, or trusted by hand)
+hearth fleet dns-challenge <node> set <name> <value> | <node> clear <name>
+                                       a DNS-01 proof published on (or removed from) the dns node through its listener:
+                                       the explicit form of what the certbot hook does on a node without the dns feature
 ```
 
 `--json` on every one that prints data (`ask` prints the node's JSON always); `--dry-run` says what would
-be written or started. `allow`, `deny`, `key`, `trust`, `forget` and everything that signs need root (the
-key and the state are root's). `status` and `doctor` sign too: run them as root.
+be written or started. `allow`, `deny`, `key`, `trust`, `forget`, `dns-challenge` and everything that signs
+need root (the key and the state are root's). `status` and `doctor` sign too: run them as root.
 
 **Who else asks.** The **edge** asks every node in `fleet.nodes` (or `features.edge.nodes`) for its sites at
 every apply and refresh; the **metrics server** asks every other node in `fleet.nodes` for its features every
 ten minutes; the **monitor** runs `hearth fleet doctor` on its timer. Each of those nodes has its own master
 key (`hearth fleet key` there) that every node it asks allows from its address. A node that does not answer
 is reported with the reason (`hearth edge status`, `hearth metrics targets --refresh`, the monitor's mail).
+
+## DNS-01 through the listener
+
+Let's Encrypt proves a name by DNS: certbot is handed a value, and a TXT record `_acme-challenge.<name>` with
+that value must appear in the zone before the certificate is issued (`docs/certificates.md`). Only the nodes
+that run the **dns** feature serve the zone, so only they can publish the proof -- and the **edge** (or a
+metrics server, a backup server, any node that is not a dns node) has no DNS of its own. Yet every node that
+runs the listener needs a certificate under base_domain with its own name in it, and on a Let's Encrypt suite
+that certificate should be Let's Encrypt's too, so that the fleet verifies it from the system store with
+nothing to import.
+
+So a node without the dns feature **names a dns node of the suite**, and asks it:
+
+```yaml
+fleet:
+  dns: 203.0.113.9        # the fleet address of a node that runs the dns feature (one address)
+features:
+  certificates:
+    manager: letsencrypt
+```
+
+With that, `hearth dns challenge set|clear` on this node -- what certbot's hook runs (`/usr/libexec/hearth/
+hearth-certbot-hook`) -- does not touch a zone here (there is none): it sends the signed request `POST
+/dns/challenge { name, value }` to the dns node's listener, which runs the same verb there with a fixed argv,
+and PowerDNS answers the proof within the minute. `clear` goes the same way when certbot is done. One code
+path: on a node that *does* run the dns feature nothing changes, the verb publishes locally. The dns node
+accepts a name only **under its own base_domain** and a value that looks like a validation; a request that
+does not fit is refused with 400 and nothing runs. `hearth fleet dns-challenge <node> set|clear ...` is the
+same request by hand, for trying the path.
+
+**Who must allow whom.** The asking node signs with **its** master key (`hearth fleet key` there), so the
+dns node allows it like any master: on the dns node, `hearth fleet allow "<the asking node's line>" --from
+<its fleet address>`. An edge usually has that already (it asks the nodes for their sites). Nothing else:
+the dns node needs no key of its own for this, and the asking node's own listener is not involved.
+
+What the asking node says when it cannot: `no listener on <node>:8470 ...`, `<node> refused: unknown key --
+on <node>: hearth fleet allow ...`, `<node>: this node runs no dns feature: fleet.dns must name one that
+does` -- each on one line from `hearth dns challenge` with a non-zero exit, so certbot fails cleanly with the
+reason in `hearth cert issue`'s output. `hearth cert status` shows `dns-01: published through the listener
+of <node>`; the certificates doctor checks the dns node before a certificate is due (its listener answering,
+accepting this node's key, running the dns feature -- a problem when a certificate is due, a note otherwise),
+and the fleet feature's doctor notes `fleet.dns <node>: listener answering (<its name>)` or not. `fleet.dns`
+travels in `hearth export | hearth import` with the rest of the `fleet` block, so a joining node has it; a dns
+node that received it ignores it (its own feature answers) and the doctor says so.
 
 ## The fleet screen
 
@@ -195,6 +247,8 @@ features:
     port: 8470
 fleet:
   nodes: [203.0.113.9, 203.0.113.10]      # the nodes `hearth fleet nodes|status|doctor` go through
+  dns: 203.0.113.9                         # a node without the dns feature: the dns node whose listener publishes
+                                           #  its DNS-01 proofs (letsencrypt; "DNS-01 through the listener")
   masters:                                 # who may ask THIS node -- hearth fleet allow writes config.d/fleet-masters.yml
     - key: hearth-key ed25519 <base64> node1
       from: [203.0.113.9]                  # an address or a network (a.b.c.d/bits); required
@@ -220,7 +274,10 @@ hand, or is in the exporter's own masters and travels that way.
 listener answers on its address, that the certificate carries the node's name, and reports a malformed
 `fleet.masters` entry as a problem; on a master, an overview over five minutes old is a problem too (the
 refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
-master that has never asked, no master key on this node (only needed to ask others), no overview yet.
+master that has never asked, no master key on this node (only needed to ask others), no overview yet, and with
+`fleet.dns` set whether that node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
+`fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
+dns node with the rest.
 
 ## Files
 

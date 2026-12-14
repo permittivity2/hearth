@@ -62,7 +62,18 @@ With a remote database the role and schema must exist already; hearth tells you.
 sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
 sudo hearth dns records [<zone>]      what is in the database for a zone
 hearth dns test [<name> [<type>]]     ask this node's pdns (default: SOA of base_domain); exit 1 if it fails
+sudo hearth dns challenge set <name> <value> | clear <name>
+                                      publish or remove a DNS-01 proof: the TXT record _acme-challenge.<name> (ttl 60,
+                                      several values per name coexist, pdns caches purged) -- what the certbot hook runs
 ```
+
+**DNS-01 proofs.** The certificates feature with `manager: letsencrypt` proves every name by a TXT record at
+`_acme-challenge.<name>`; certbot's hook runs `hearth dns challenge set <name> <value>` and `clear <name>` when
+done. The pending proofs live in `/var/lib/hearth/dns-challenges.yml` and are derived into the zone like
+every other record (the name must be under a zone served here). A node of the suite **without** the dns feature
+(the edge) runs the same verb: it sends the proof to the dns node `fleet.dns` names, through that node's fleet
+listener, and the dns node publishes it with this verb (`docs/fleet.md`, "DNS-01 through the listener" --
+the dns node allows the asking node's key).
 
 `hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".
 

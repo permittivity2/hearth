@@ -559,6 +559,23 @@ jobs:
           denied=$(sudo hearth fleet ask "$ip" status 2>&1) && exit 1 || true                                              # denied: the command must fail (pipefail: no pipe here)...
           echo "$denied" | grep "refused: unknown key" >/dev/null                                                         # ...with the listener's reason
           sudo hearth fleet allow "$line" --from "$ip" >/dev/null
+          # DNS-01 through the listener (docs/fleet.md): the box asks its own listener to publish a proof -- what the certbot
+          # hook's `hearth dns challenge` does on a node without the dns feature (fleet.dns) -- the TXT record answers, clear
+          # removes it, a name outside the suite is refused with 400 before anything runs
+          sudo hearth fleet dns-challenge "$ip" set probe.example.com abc123 | tee /tmp/fleet-dns.out | grep -E "^$ip \($(hostname -s | tr A-Z a-z)\.example\.com\) published _acme-challenge\.probe\.example\.com TXT \"abc123\"$" >/dev/null
+          hearth dns test _acme-challenge.probe.example.com TXT | grep abc123 >/dev/null
+          sudo journalctl -t hearth-fleet --no-pager | grep "POST /dns/challenge ok" | grep "name=probe.example.com value=abc123" >/dev/null
+          sudo hearth fleet dns-challenge "$ip" clear probe.example.com | grep "removed the _acme-challenge.probe.example.com records" >/dev/null
+          cleared=$(hearth dns test _acme-challenge.probe.example.com TXT) && exit 1 || true                                    # gone: NXDOMAIN is exit 1 (no pipe)
+          echo "$cleared" | grep -c abc123 | grep -x 0 >/dev/null
+          outside=$(sudo hearth fleet dns-challenge "$ip" set probe.example.net abc123 2>&1) && exit 1 || true                   # another zone: refused by the listener
+          echo "$outside" | grep "refused the challenge: 'probe.example.net' is not under this node's base_domain example.com" >/dev/null
+          sudo journalctl -t hearth-fleet --no-pager | grep "POST /dns/challenge bad request" | grep "name=probe.example.net status=400" >/dev/null
+          badvalue=$(sudo hearth fleet dns-challenge "$ip" set probe.example.com 'not;a;value' 2>&1) && exit 1 || true
+          echo "$badvalue" | grep "the value must be 1 to 128 characters" >/dev/null
+          sudo hearth dns challenge set probe2.example.com def456 | grep "published _acme-challenge.probe2.example.com TXT" >/dev/null   # with the dns feature here the verb publishes locally, as before
+          sudo hearth dns challenge clear probe2.example.com >/dev/null
+          test "$(sudo hearth cert status | grep -c 'dns-01:' || true)" = 0                                                        # the internal manager says nothing about DNS-01
           # the callers through the listener (fleet.nodes names this box): status, doctor, apply and the upgrade as jobs --
           # hearthd is already current, so the job ends done with the version unchanged
           sudo hearth fleet status | tee /tmp/fleet-status.out | grep -E "^$(hostname -s | tr A-Z a-z) \($ip\)\s+$(hearth version | awk '{print $2}')\s+.*\s+ok" >/dev/null

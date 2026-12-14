@@ -48,17 +48,26 @@ features:
     email: hostmaster@example.com   # the Let's Encrypt account (default hostmaster@<base_domain>)
     staging: false                  # true: Let's Encrypt's staging CA (test certificates, no rate limits)
 ```
-Requires the **dns feature on this node**, and the zone it serves must be `base_domain`'s *public* zone
-(delegated to this node's PowerDNS). Then no port has to be open for the proof: certbot calls
+The proof is DNS: the zone must be `base_domain`'s *public* zone, delegated to the suite's PowerDNS (the
+**dns feature**). Then no port has to be open for the proof: certbot calls
 `/usr/libexec/hearth/hearth-certbot-hook`, which runs `hearth dns challenge set <name> <token>`; the
 dns feature publishes the `_acme-challenge.<name>` TXT record (ttl 60, PowerDNS caches purged) and
-removes it afterwards (`clear`). Certificates are ECDSA. certbot's own timer stays masked; renewal
-goes through Hearth's (below), which runs `certbot renew` and copies the result into place
-(`hearth cert deploy`). With Let's Encrypt the web feature **redirects :80 to https** by default
-(`features.web.https_redirect`).
+removes it afterwards (`clear`). Who answers that verb depends on the node:
 
-*Status 2026-12-07: the internal manager is live-tested; the letsencrypt path has unit tests (a fake
-certbot) but no live test yet -- it needs a publicly delegated zone.*
+- **the dns feature on this node** -- the proof is published here; or
+- **`fleet.dns: <a dns node's fleet address>`** -- a node without the dns feature (the edge, a metrics or
+  backup server) sends the proof to that node's **fleet listener**, signed with this node's master key, and
+  the dns node publishes it (`docs/fleet.md`, "DNS-01 through the listener"). On the dns node: `hearth fleet
+  allow "<this node's line>" --from <this node's fleet address>`. `hearth cert status` shows `dns-01:
+  published through the listener of <node>`; the doctor checks that node before a certificate is due.
+
+Without either, `hearth apply` says so: *letsencrypt needs the dns feature on this node, or fleet.dns naming
+a node that runs it*. Certificates are ECDSA. certbot's own timer stays masked; renewal goes through
+Hearth's (below), which runs `certbot renew` and copies the result into place (`hearth cert deploy`). With
+Let's Encrypt the web feature **redirects :80 to https** by default (`features.web.https_redirect`).
+
+*Live-tested: the internal manager on the test nodes; the letsencrypt path with the dns feature on the
+internet-facing suite node (2026-12-07), and through the listener from its edge (2026-12-13).*
 
 ## When a new certificate is issued
 `hearth apply` and the daily **`hearth-certificates.timer`** (`hearth cert renew`, 04:30 + up to 1 h)
@@ -80,6 +89,8 @@ features:
     names: [extra.example.net]   # names besides the derived ones (they must point at this node)
     days: 365                    # internal: validity of the node certificate
     renew_days: 30               # reissue this many days before expiry
+fleet:
+  dns: 203.0.113.9               # letsencrypt on a node without the dns feature: the dns node that publishes its proofs
 ```
 
 ## Verbs

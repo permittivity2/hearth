@@ -10,9 +10,11 @@ other nodes; the edge passes traffic on to them without opening it:
 | 25, 587, 143, 993 | by port | the mail node (a list: the first that answers) |
 | 53 tcp and udp | by port | the DNS nodes, spread over them |
 
-No certificate, no login, no data live on an edge: it can be rebuilt from its config in a minute,
+No site certificate, no login, no data live on an edge: it can be rebuilt from its config in a minute,
 and there can be several (one public address each, one A record each -- the DNS feature's
-`public_ip`). nginx does the work, with its stream module (`libnginx-mod-stream`).
+`public_ip`). nginx does the work, with its stream module (`libnginx-mod-stream`). The one certificate an
+edge holds is its own node certificate for the fleet listener; on a Let's Encrypt suite it gets a real one
+without a DNS of its own by naming a dns node in `fleet.dns` (`docs/fleet.md`, "DNS-01 through the listener").
 
 ## Where things are: the nodes say
 

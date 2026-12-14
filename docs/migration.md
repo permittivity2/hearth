@@ -35,7 +35,13 @@ between them (`docs/fleet.md`). To bring a node in:
 
 Without `export | import` (a node that is not joining the database, or a master added later such as an edge or
 the metrics server): `sudo hearth fleet key` on the master, `sudo hearth fleet allow "<that line>" --from <the
-master's fleet address>` on each node it asks, by hand. The ssh days left `fleet.user` in some configs and an
+master's fleet address>` on each node it asks, by hand.
+
+**The edge, and any node without the dns feature, on a Let's Encrypt suite:** set `fleet.dns: <a dns node's fleet
+address>` beside `features.certificates.manager: letsencrypt` (`export | import` carries `fleet.dns` when the
+master has it). Its certificate's DNS-01 proofs then go through that dns node's listener, signed with the
+node's own master key -- so the dns node allows that key (`hearth fleet allow` there; an edge is usually allowed
+already, it asks the nodes for their sites). `docs/fleet.md`, "DNS-01 through the listener". The ssh days left `fleet.user` in some configs and an
 `id_ed25519` under `/etc/hearth/fleet/`: delete the config lines, `hearth apply` removes the key, and the
 `hearth-fleet@<host>` lines in people's `~/.ssh/authorized_keys` on the nodes are theirs to remove.
 
