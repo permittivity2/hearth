@@ -1,3 +1,15 @@
+hearthd (0.58.4) unstable; urgency=medium
+
+  Grafana's Fleet overview grid fits the screen.
+
+  [metrics]
+  * The node by feature grid has the features as rows and the nodes as
+    columns: a fleet of a dozen nodes fits where twenty-odd feature
+    columns needed a scroll. The timelines say up and ok instead of a
+    threshold's name. CI checks the renamed labels.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 19:32:23 -0600
+
 hearthd (0.58.3) unstable; urgency=medium
 
   A fleet upgrade is not called failed while systemd is reloading.

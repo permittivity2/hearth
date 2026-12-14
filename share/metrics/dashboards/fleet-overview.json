@@ -309,12 +309,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "hostname\\feature"
+              "options": "fleet_feature\\hostname"
             },
             "properties": [
               {
                 "id": "displayName",
-                "value": "node"
+                "value": "feature"
               },
               {
                 "id": "custom.cellOptions",
@@ -328,14 +328,14 @@
               },
               {
                 "id": "custom.width",
-                "value": 220
+                "value": 160
               }
             ]
           }
         ]
       },
       "gridPos": {
-        "h": 11,
+        "h": 24,
         "w": 24,
         "x": 0,
         "y": 4
@@ -354,7 +354,7 @@
         "sortBy": [
           {
             "desc": false,
-            "displayName": "node"
+            "displayName": "feature"
           }
         ]
       },
@@ -371,14 +371,14 @@
           "refId": "A"
         }
       ],
-      "title": "Every node, every feature",
+      "title": "Every feature on every node",
       "transformations": [
         {
           "id": "groupingToMatrix",
           "options": {
-            "columnField": "fleet_feature",
+            "columnField": "hostname",
             "emptyValue": "null",
-            "rowField": "hostname",
+            "rowField": "fleet_feature",
             "valueField": "Value"
           }
         }
@@ -394,7 +394,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "fixed",
+            "fixedColor": "green"
           },
           "custom": {
             "fillOpacity": 80,
@@ -433,14 +434,14 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 28
       },
       "options": {
         "alignValue": "left",
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": false
         },
         "mergeValues": true,
         "rowHeight": 0.8,
@@ -473,7 +474,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "fixed",
+            "fixedColor": "green"
           },
           "custom": {
             "fillOpacity": 80,
@@ -522,14 +524,14 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 28
       },
       "options": {
         "alignValue": "left",
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": false
         },
         "mergeValues": true,
         "rowHeight": 0.8,

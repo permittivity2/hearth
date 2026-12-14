@@ -501,7 +501,7 @@ like slurp("$root/share/metrics/dashboards/daemons.json"), qr/hearth_http_reques
 my $fo = JSON::PP->new->decode(slurp("$root/share/metrics/dashboards/fleet-overview.json"));
 is $fo->{title}, 'Fleet overview', 'the fleet overview dashboard (the home dashboard)';
 my ($matrix) = grep { $_->{type} eq 'table' } @{ $fo->{panels} };
-is $matrix->{transformations}[0]{id}, 'groupingToMatrix', 'the grid: a node x feature matrix'; is $matrix->{transformations}[0]{options}{rowField}, 'hostname'; is $matrix->{transformations}[0]{options}{columnField}, 'fleet_feature';
+is $matrix->{transformations}[0]{id}, 'groupingToMatrix', 'the grid: a node x feature matrix'; is $matrix->{transformations}[0]{options}{rowField}, 'fleet_feature'; is $matrix->{transformations}[0]{options}{columnField}, 'hostname';
 like $matrix->{targets}[0]{expr}, qr/^max by \(hostname, fleet_feature\) \(hearth_fleet_feature_state\)$/, 'from hearth_fleet_feature_state (fleet.prom)';
 is_deeply [ map { $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{$_}{text} } 0 .. 3 ], [qw(off ok problem down)], 'the four states as words'; is $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{1}{color}, 'green'; is $matrix->{fieldConfig}{defaults}{mappings}[0]{options}{3}{color}, 'dark-red';
 ok((grep { $_->{type} eq 'state-timeline' && $_->{targets}[0]{expr} =~ /hearth_fleet_node_up/ } @{ $fo->{panels} }), 'nodes up over time, from hearth_fleet_node_up');
