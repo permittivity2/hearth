@@ -1,3 +1,32 @@
+hearthd (0.58.0) unstable; urgency=medium
+
+  Let's Encrypt on a node without DNS: the proof goes through the
+  listener of the dns node. The edge holds a real certificate.
+
+  [fleet, certificates, dns]
+  * A node that runs no dns feature answers its DNS-01 challenge by
+    asking a dns node of the suite through the fleet listener:
+    fleet.dns names that node, the certbot hook's hearth dns challenge
+    set|clear goes there signed, and the dns node publishes the TXT
+    record -- only for a name under its own base_domain, only a value
+    shaped like a proof, with a fixed command behind it, every call in
+    its journal. The dns node must allow the asking node's key.
+  * certificates: letsencrypt needs the dns feature here or fleet.dns
+    naming a node that runs it; hearth cert status says where the
+    proofs are published; the doctor says when the dns node does not
+    answer or refuses this node's key, as a problem once a certificate
+    is due.
+  * hearth fleet dns-challenge <node> set <name> <value> | clear <name>
+    publishes or removes a proof by hand, to test the path; hearth fleet
+    nodes lists the dns node. Inside a listener-run status the
+    certificates check only probes the dns node's health, so the fleet
+    screen's refresh leaves no audit lines there.
+  * docs/fleet.md "DNS-01 through the listener", docs/certificates.md,
+    docs/dns.md (the challenge verb), docs/migration.md (an edge or any
+    node without dns sets fleet.dns when it joins).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 18:28:30 -0600
+
 hearthd (0.57.0) unstable; urgency=medium
 
   The fleet screen: every host, what it runs, whether it works.
