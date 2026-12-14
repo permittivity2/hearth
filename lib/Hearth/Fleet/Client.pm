@@ -21,6 +21,9 @@ use Hearth::Util qw(slurp spew_atomic errmsg);
 #   my $r = $c->run($node, 'apply', on_log => sub ($text) { print $text });   # start, follow, { node, job, state, rc, log }
 #   my $h = $c->healthz($node);                            # unsigned: { node, ok, hearthd, name } or { node, error }
 #   $c->trust($node, 'node.other.example');                # pin a certificate name by hand (a node of another suite)
+#   my $p = $c->dns_challenge($node, 'set', 'www.example.com', $validation);   # a DNS-01 proof published on the dns node
+#   $c->dns_challenge($node, 'clear', 'www.example.com');                        # ... and removed (docs/fleet.md, "DNS-01 through the listener")
+#   my $w = $c->dns_answers($node);                        # { node, ok, base_domain } or { node, error, refused | no_dns }
 #
 # Every request is signed with /etc/hearth/fleet/master.key (Hearth::Fleet::Sign). The
 # connection verifies the node's certificate chain against the Hearth CA when there is one
@@ -309,6 +312,42 @@ sub follow ($self, $node, $id, %o) {
         $o{sleep} ? $o{sleep}->($poll) : sleep $poll;
     }
     return $s;
+}
+
+# ---- DNS-01 proofs through a dns node (docs/fleet.md, "DNS-01 through the listener") -----------------
+
+# the one line for a node whose listener runs no dns feature (it answered 501)
+sub _no_dns_line ($host, $text) { return "$host: $text" }
+
+# POST /dns/challenge { name, value } or POST /dns/challenge/clear { name } on the dns node: the TXT record
+# _acme-challenge.<name> published there, or removed. { node, ok, name, record, value, node_name } or { node, error }
+sub dns_challenge ($self, $node, $what, $name, $value = undef) {
+    die "dns_challenge: $what is not set or clear\n" unless ($what // '') =~ /^(set|clear)$/;
+    die "dns_challenge: a name is needed\n" unless defined $name && length $name;
+    die "dns_challenge: set needs a value\n" if $what eq 'set' && !(defined $value && length $value);
+    my $path = $what eq 'set' ? '/dns/challenge' : '/dns/challenge/clear';
+    my $body = JSON::PP->new->canonical->encode({ name => lc $name, ($what eq 'set' ? (value => $value) : ()) });
+    my $r = $self->request($node, 'POST', $path, $body);
+    return { node => $node, error => $r->{error} } if $r->{error};
+    my $host = host_of($node);
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    return { node => $node, no_dns => 1, error => _no_dns_line($host, $said // 'this node runs no dns feature: fleet.dns must name one that does') } if $r->{status} == 501;
+    return { node => $node, error => "$host refused the challenge: " . ($said // $r->{reason}) } if $r->{status} == 400;
+    return { node => $node, error => "$host answered HTTP $r->{status}: " . ($said // $r->{reason}) } unless $r->{status} == 200 && ref $r->{json} eq 'HASH';
+    my $j = $r->{json};
+    return { node => $node, ok => 1, what => $what, name => $j->{name}, record => $j->{record}, value => $j->{value}, node_name => $j->{node} // $r->{name}, output => $j->{output} // [] };
+}
+
+# GET /dns/challenge: will the dns node publish proofs for this one? Tells a refused key (401) from a node
+# without the dns feature (501) from one that answers: { node, ok, base_domain, name } or { node, error, refused?, no_dns? }
+sub dns_answers ($self, $node) {
+    my $r = $self->request($node, 'GET', '/dns/challenge');
+    return { node => $node, error => $r->{error}, (defined $r->{refused} ? (refused => $r->{refused}) : ()) } if $r->{error};
+    my $host = host_of($node);
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    return { node => $node, no_dns => 1, error => _no_dns_line($host, $said // 'this node runs no dns feature: fleet.dns must name one that does') } if $r->{status} == 501;
+    return { node => $node, error => "$host answered HTTP $r->{status}: " . ($said // $r->{reason}) } unless $r->{status} == 200 && ref $r->{json} eq 'HASH';
+    return { node => $node, ok => 1, base_domain => $r->{json}{base_domain}, name => $r->{name} // $r->{json}{node} };
 }
 
 # unsigned: is a listener there, and whose

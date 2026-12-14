@@ -23,6 +23,12 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #   POST /jobs/apply       signed: start `hearth apply` as a transient systemd unit, answer { job } at once
 #   POST /jobs/upgrade     signed: the same for the apt upgrade of hearthd
 #   GET  /jobs/<id>        signed: { job, what, state: running|done|failed, rc, started, finished, log }
+#   GET  /dns/challenge    signed: does this node publish DNS-01 proofs? { ok, base_domain } -- 501 when the dns
+#                          feature is not enabled here (the asking node's doctor tells the two apart)
+#   POST /dns/challenge    signed, { name, value }: `hearth dns challenge set <name> <value>` -- the TXT record
+#                          _acme-challenge.<name> for a node of the suite that runs no dns feature (fleet.dns there,
+#                          docs/fleet.md "DNS-01 through the listener"); the name must be under this node's base_domain
+#   POST /dns/challenge/clear  signed, { name }: `hearth dns challenge clear <name>`
 #
 # A job is a unit of its own (systemd-run), not a child of this process: an upgrade of
 # hearthd restarts this listener, and the job must outlive it. One apply or upgrade runs
@@ -95,6 +101,9 @@ sub startup ($self) {
     $signed->post('/jobs/apply')->to('main#start_job', what => 'apply');
     $signed->post('/jobs/upgrade')->to('main#start_job', what => 'upgrade');
     $signed->get('/jobs/<id:job>')->to('main#job');
+    $signed->get('/dns/challenge')->to('main#dns_answers');
+    $signed->post('/dns/challenge')->to('main#dns_challenge', what => 'set');
+    $signed->post('/dns/challenge/clear')->to('main#dns_challenge', what => 'clear');
     $signed->any('/*whatever' => { whatever => '' })->to('main#unknown');
     eval { $self->prune_jobs; 1 } or $self->log->warn('cannot prune old jobs: ' . errmsg($@));
 }
@@ -138,6 +147,36 @@ sub run_hearth ($self, $verb) {
     return ($rc, undef, "hearth $verb exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0 || $rc == 1;   # 1: something is wrong on the box, still JSON
     return ($rc, undef, "no JSON from hearth $verb: " . errmsg($err || $out || 'no output')) unless ($out // '') =~ /^\s*[\{\[]/ && eval { JSON::PP->new->decode($out); 1 };
     return ($rc, $out);
+}
+
+# ---- DNS-01 proofs for a node without the dns feature ------------------------------------------------------
+
+# the dns feature is enabled on this node (the config as the listener reads it)
+sub dns_enabled ($self) { my $f = $self->hearth->{features}; return (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH' && Hearth::Util::bool($f->{dns}{enabled})) ? 1 : 0 }
+use constant NO_DNS_HERE => 'this node runs no dns feature: fleet.dns must name one that does';
+
+# a challenge name as the request sent it: lower-cased, one trailing dot allowed, a DNS name under this node's
+# base_domain (a master may not plant records in another zone); ($name) or (undef, $why)
+sub challenge_name ($self, $name) {
+    return (undef, 'name is missing') unless defined $name && !ref $name && length $name;
+    $name = lc($name =~ s/\.$//r);
+    return (undef, "'$name' is not a DNS name") unless Hearth::Util::valid_hostname($name);
+    my $bd = $self->base_domain;
+    return (undef, "'$name' is not under this node's base_domain $bd") unless $name eq $bd || $name =~ /\.\Q$bd\E$/;
+    return ($name);
+}
+# the validation string Let's Encrypt wants in the TXT record: base64url, 43 characters in practice
+sub challenge_value ($self, $value) {
+    return (undef, 'value is missing') unless defined $value && !ref $value && length $value;
+    return (undef, 'value must be 1 to 128 characters of A-Z a-z 0-9 - _') unless $value =~ /^[A-Za-z0-9_-]{1,128}$/;
+    return ($value);
+}
+# `hearth dns challenge set <name> <value>` / `clear <name>` here, a fixed argv: ($ok, $text)
+sub run_challenge ($self, $what, $name, $value = undef) {
+    local $ENV{HEARTH_FLEET_INSIDE} = 1;
+    my ($rc, $out, $err) = $self->runner->($self->hearth_bin, 'dns', 'challenge', $what, $name, ($what eq 'set' ? ($value) : ()));
+    return (0, "hearth dns challenge $what exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0;
+    return (1, $out // '');
 }
 
 # ---- jobs ----------------------------------------------------------------------------------------------
@@ -233,6 +272,7 @@ sub prune_jobs ($self) {
 
 package Hearth::Fleet::App::Controller::Main;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
+use JSON::PP ();
 use Time::HiRes ();
 use Hearth;
 use Hearth::Fleet::Sign ();
@@ -302,6 +342,47 @@ sub job ($c) {
     }
     $c->_done("ok state=$st->{state}");
     return $c->render(json => { map { $_ => $st->{$_} } grep { defined $st->{$_} } qw(job what unit state rc started finished note log) });
+}
+
+# GET /dns/challenge: whether this node can publish a DNS-01 proof for the caller (and for which zone)
+sub dns_answers ($c) {
+    my $app = $c->app;
+    unless ($app->dns_enabled) {
+        $c->_done('no dns here', status => 501);
+        return $c->render(json => { error => Hearth::Fleet::App::NO_DNS_HERE, dns => JSON::PP::false }, status => 501);
+    }
+    $c->_done('ok');
+    return $c->render(json => { ok => JSON::PP::true, dns => JSON::PP::true, base_domain => $app->base_domain, node => $app->node_name });
+}
+
+# POST /dns/challenge { name, value } and POST /dns/challenge/clear { name }: the proof published or removed here
+sub dns_challenge ($c) {
+    my $app = $c->app;
+    my $what = $c->stash('what');
+    my $body = $c->req->json;
+    unless (ref $body eq 'HASH') {
+        $c->_done('bad request', status => 400);
+        return $c->render(json => { error => 'the body must be a JSON object { name, value }' }, status => 400);
+    }
+    my ($name, $why) = $app->challenge_name($body->{name});
+    my $value;
+    ($value, $why) = $app->challenge_value($body->{value}) if $name && $what eq 'set';
+    if (defined $why) {
+        $c->_done('bad request', status => 400, (defined $body->{name} && !ref $body->{name} ? (name => $body->{name} =~ s/[^\x21-\x7e]/?/gr) : ()));
+        return $c->render(json => { error => $why }, status => 400);
+    }
+    unless ($app->dns_enabled) {
+        $c->_done('no dns here', status => 501, name => $name);
+        return $c->render(json => { error => Hearth::Fleet::App::NO_DNS_HERE }, status => 501);
+    }
+    my ($ok, $text) = $app->run_challenge($what, $name, $value);
+    unless ($ok) {
+        $c->_done('error', status => 500, name => $name);
+        return $c->render(json => { error => $text }, status => 500);
+    }
+    $c->_done('ok', name => $name, ($what eq 'set' ? (value => $value) : ()));     # the value is not a secret: it is published in DNS
+    return $c->render(json => { ok => JSON::PP::true, what => $what, name => $name, record => "_acme-challenge.$name", ($what eq 'set' ? (value => $value) : ()),
+                                node => $app->node_name, output => [ grep { length } split /\n/, $text ] });
 }
 
 sub unknown ($c) {

@@ -8,7 +8,7 @@ use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
-use Hearth::Util qw(slurp valid_ipv4 node_label);
+use Hearth::Util qw(slurp valid_ipv4 node_label fleet_dns_node);
 
 # Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
 # Hearth::Fleet::App behind /usr/bin/hearth-fleet, answering the fleet's masters over
@@ -34,6 +34,8 @@ use Hearth::Util qw(slurp valid_ipv4 node_label);
 #     masters:                   # who may ask (hearth fleet allow writes this file: config.d/fleet-masters.yml)
 #       - key: hearth-key ed25519 <base64> node1
 #         from: [203.0.113.9]
+#     dns: 203.0.113.9           # a node without the dns feature: the dns node whose listener publishes its
+#                                #  DNS-01 proofs (docs/fleet.md, "DNS-01 through the listener"); noted by the doctor
 
 sub daemon       ($self) { return 'fleet' }
 sub default_port ($self) { return 8470 }
@@ -55,7 +57,7 @@ sub key_file  ($self) { return tls_dir() . '/node.key' }
 sub master_key_file ($self) { return fleet_dir() . '/master.key' }
 sub seen_file ($self) { return $ENV{HEARTH_FLEET_SEEN} // (state_dir() . '/seen.json') }
 
-sub init ($self, %o) { $self->SUPER::init(%o); $self->{node_ips} = $o{node_ips}; $self->{probe} = $o{probe} }
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{node_ips} = $o{node_ips}; $self->{probe} = $o{probe}; $self->{node_probe} = $o{node_probe} }
 
 # ---- where it listens ----------------------------------------------------------------------
 
@@ -122,6 +124,16 @@ sub health ($self) {
     return $h;
 }
 
+# fleet.dns: the dns node this one asks to publish its DNS-01 proofs (a node without the dns feature); undef when unset
+sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
+# ... and whether its listener answers: { answers, node, hearthd, error } -- never this node's own listener (it would
+# be the one process asking), that case is judged from the config alone
+sub fleet_dns_health ($self) {
+    my $node = $self->fleet_dns // return undef;
+    return $self->{node_probe}->($node) if $self->{node_probe};
+    return Hearth::Fleet::Client->probe($node, port => $self->port, timeout => 3);
+}
+
 # the names in the node certificate, read from the file (the certificates feature's reader); undef when unknown
 sub cert_names ($self) {
     my $cli = $self->cli or return undef;
@@ -150,6 +162,18 @@ sub check ($self) {
         push @notes, 'no master key on this node (hearth fleet key) -- only needed to ask other nodes' unless -f $self->master_key_file;
     }
     else { push @notes, 'no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow "<that line>" --from <its address>' }
+    if (defined(my $dns = $self->fleet_dns)) {
+        my $cli = $self->cli;
+        my $dns_here = $cli && eval { $cli->config->is_enabled('dns') };
+        if ($dns eq $self->address || grep { $_ eq $dns } $self->node_ips) {
+            push @problems, "fleet.dns names this node ($dns), but the dns feature is not enabled here -- the DNS-01 proofs of the nodes that ask it cannot be published" unless $dns_here;
+        }
+        elsif ($dns_here) { push @notes, "fleet.dns $dns is not used here: the dns feature answers this node's own DNS-01 proofs" }
+        else {
+            my $h = $self->fleet_dns_health;
+            push @notes, "fleet.dns $dns: " . ($h->{answers} ? 'listener answering' . ($h->{node} ? " ($h->{node})" : '') : "listener not answering ($h->{error})") . ' -- the DNS-01 proofs of this node go through it';
+        }
+    }
     if ($self->is_master) {
         # the overview the admin page shows: written every minute by the timer; old means the timer is not running it
         my $ov = Hearth::Fleet::Overview::read($self->overview_file);

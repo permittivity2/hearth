@@ -40,6 +40,7 @@ my $runner = sub (@cmd) {
     if ($cmd[0] eq "$d/hearth") {
         my $verb = $cmd[2];
         $main::inside = $ENV{HEARTH_FLEET_INSIDE};
+        return (0, ($cmd[3] eq 'set' ? "published _acme-challenge.$cmd[4] TXT\n" : "removed the _acme-challenge.$cmd[4] records\n"), '') if $cmd[1] eq 'dns' && $verb eq 'challenge';
         return (0, qq({"hearth":"$Hearth::VERSION","hostname":"node1","ok":true,"features":[{"name":"web","enabled":true}]}\n), '') if $verb eq 'status';
         return (1, qq({"hearth":"$Hearth::VERSION","healthy":false,"problems":["web: nginx.service inactive"]}\n), '') if $verb eq 'doctor';
         return (0, qq([{"name":"web","summary":"w"}]\n), '') if $verb eq 'features';
@@ -135,6 +136,72 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $app->runner(sub (@c) { return (0, "not json\n", '') });
     $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(500)->json_like('/error' => qr/^no JSON from hearth status/);
     $app->runner($saved);
+}
+
+# ---- DNS-01 proofs for a node without the dns feature: POST /dns/challenge, /dns/challenge/clear, GET /dns/challenge
+{
+    my $enc = JSON::PP->new->canonical;
+    my $body = $enc->encode({ name => 'Edge.home.test.', value => 'abc_DEF-123' });
+    # the dns feature is not enabled here (no features in the config above): 501 with the one line, nothing runs
+    @cmds = ();
+    $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(501)->json_is('/error' => 'this node runs no dns feature: fleet.dns must name one that does');
+    ok !@cmds, 'nothing ran without the dns feature';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 POST \/dns\/challenge no dns here \d+ms name=edge\.home\.test status=501$/, 'logged' or diag $audit[-1];
+    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(501)->json_is('/dns' => JSON::PP::false)->json_like('/error' => qr/runs no dns feature/);
+    # with the dns feature enabled here
+    $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+    ok $app->dns_enabled, 'dns enabled as the listener reads the config';
+    $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/dns' => JSON::PP::true)->json_is('/base_domain' => 'home.test')->json_is('/node' => 'node1.home.test');
+    like $audit[-1], qr/GET \/dns\/challenge ok \d+ms$/, 'the probe is logged';
+    @cmds = ();
+    $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/what' => 'set')
+      ->json_is('/name' => 'edge.home.test')->json_is('/record' => '_acme-challenge.edge.home.test')->json_is('/value' => 'abc_DEF-123')->json_is('/node' => 'node1.home.test')->json_is('/output/0' => 'published _acme-challenge.edge.home.test TXT');
+    is_deeply $cmds[-1], [ "$d/hearth", 'dns', 'challenge', 'set', 'edge.home.test', 'abc_DEF-123' ], 'hearth dns challenge set with a fixed argv: the name lower-cased, its trailing dot gone';
+    is $main::inside, 1, 'run with HEARTH_FLEET_INSIDE';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 POST \/dns\/challenge ok \d+ms name=edge\.home\.test value=abc_DEF-123$/, 'the audit line carries the name and the value (published in DNS, not a secret)' or diag $audit[-1];
+    my $clear = $enc->encode({ name => 'edge.home.test' });
+    $t->post_ok('/dns/challenge/clear' => signed($pk, 'POST', '/dns/challenge/clear', $clear), $clear)->status_is(200)->json_is('/what' => 'clear')->json_is('/record' => '_acme-challenge.edge.home.test')->json_hasnt('/value');
+    is_deeply $cmds[-1], [ "$d/hearth", 'dns', 'challenge', 'clear', 'edge.home.test' ], 'clear: the same, without a value';
+    like $audit[-1], qr/POST \/dns\/challenge\/clear ok \d+ms name=edge\.home\.test$/, 'clear logged';
+    my $apex = $enc->encode({ name => 'home.test', value => 'v' });
+    $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $apex), $apex)->status_is(200, 'base_domain itself is under base_domain');
+    # refused before anything runs: a name outside base_domain, not a name, a bad value, no body
+    @cmds = ();
+    for my $bad ([ { name => 'www.elsewhere.test', value => 'v' }, qr/^'www\.elsewhere\.test' is not under this node's base_domain home\.test$/ ],
+                 [ { name => 'nothome.test', value => 'v' }, qr/is not under this node's base_domain/ ],
+                 [ { name => 'home.test.evil.example', value => 'v' }, qr/is not under this node's base_domain/ ],
+                 [ { name => 'bad name.home.test', value => 'v' }, qr/is not a DNS name/ ],
+                 [ { name => '-x.home.test', value => 'v' }, qr/is not a DNS name/ ],
+                 [ { name => ('a' x 64) . '.home.test', value => 'v' }, qr/is not a DNS name/ ],
+                 [ { name => 'x.home.test', value => 'has space' }, qr/^value must be 1 to 128 characters of A-Z a-z 0-9 - _$/ ],
+                 [ { name => 'x.home.test', value => 'a' x 129 }, qr/value must be/ ],
+                 [ { name => 'x.home.test', value => 'semi;colon' }, qr/value must be/ ],
+                 [ { name => 'x.home.test' }, qr/^value is missing$/ ],
+                 [ { value => 'v' }, qr/^name is missing$/ ],
+                 [ { name => ['x.home.test'], value => 'v' }, qr/^name is missing$/ ]) {
+        my $b = $enc->encode($bad->[0]);
+        $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $b), $b)->status_is(400)->json_like('/error' => $bad->[1]);
+    }
+    $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', 'not json'), 'not json')->status_is(400)->json_like('/error' => qr/must be a JSON object/);
+    $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', '[1]'), '[1]')->status_is(400, 'a JSON list is no body');
+    $t->post_ok('/dns/challenge/clear' => signed($pk, 'POST', '/dns/challenge/clear', $enc->encode({ name => 'x.elsewhere.test' })), $enc->encode({ name => 'x.elsewhere.test' }))->status_is(400)->json_like('/error' => qr/not under this node's base_domain/);
+    ok !@cmds, 'nothing ran for any of them';
+    like $audit[-1], qr/POST \/dns\/challenge\/clear bad request \d+ms name=x\.elsewhere\.test status=400$/, 'a refusal is logged with the name as sent' or diag $audit[-1];
+    # unsigned: 401 before the body is read; the body is part of the signature
+    $t->post_ok('/dns/challenge' => $body)->status_is(401)->json_is('/error' => 'refused: unsigned request');
+    my $h = signed($pk, 'POST', '/dns/challenge', $body);
+    my $other_body = $enc->encode({ name => 'other.home.test', value => 'abc' });
+    $t->post_ok('/dns/challenge' => $h, $other_body)->status_is(401)->json_is('/error' => 'refused: bad signature', 'a body other than the signed one');
+    $t->get_ok('/dns/challenge')->status_is(401, 'the probe is signed too');
+    # hearth failing there is a 500 with its words
+    {
+        my $saved = $app->runner;
+        $app->runner(sub (@c) { return (1, '', "challenge: 'x' is not under a zone hearth serves here\n") });
+        $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(500)->json_like('/error' => qr/^hearth dns challenge set exited 1: challenge: 'x' is not under a zone hearth serves here$/);
+        like $audit[-1], qr/POST \/dns\/challenge error \d+ms name=edge\.home\.test status=500$/, 'the failure is logged';
+        $app->runner($saved);
+    }
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
 
 # ---- jobs: a transient unit, one at a time, its state and log -------------------------------------------
@@ -278,6 +345,26 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is $mod->address, '203.0.113.1', 'no fleet.nodes: the first global address';
     is_deeply [ $mod->firewall_ports ], [], 'no masters: nothing opened';
     like $mod->check->{notes}[-1], qr/^no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow/, 'says how to allow one';
+    # fleet.dns: the dns node this one asks for its DNS-01 proofs is noted, answering or not; never probed when it is this node
+    my (@probed, $np);
+    my $with_dns = sub ($conf) {
+        spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n$conf");
+        my $c = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
+        return Hearth::Fleet::Listener->new(cli => $c, name => 'fleet', config => $c->config, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, probe => sub { $probe }, node_probe => sub ($n) { push @probed, $n; $np });
+    };
+    $np = { answers => 1, node => 'ns.home.test', hearthd => $Hearth::VERSION };
+    like join("\n", @{ $with_dns->("fleet:\n  dns: 198.51.100.9\n")->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: listener answering \(ns\.home\.test\) -- the DNS-01 proofs of this node go through it$/m, 'fleet.dns answering: a note with its name';
+    $np = { answers => 0, error => 'no listener on 198.51.100.9:8470 (sudo hearth enable fleet there)' };
+    like join("\n", @{ $with_dns->("fleet:\n  dns: 198.51.100.9\n")->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: listener not answering \(no listener on 198\.51\.100\.9:8470 .*\) -- the DNS-01 proofs of this node go through it$/m, 'fleet.dns not answering: says so';
+    is_deeply \@probed, [ '198.51.100.9', '198.51.100.9' ], 'the dns node probed';
+    @probed = ();
+    like join("\n", @{ $with_dns->("fleet:\n  dns: 203.0.113.1\n")->check->{problems} }), qr/^fleet\.dns names this node \(203\.0\.113\.1\), but the dns feature is not enabled here -- the DNS-01 proofs of the nodes that ask it cannot be published$/m, 'fleet.dns naming this node without the feature: a problem';
+    spew_atomic("$d/features/dns.yml", slurp("$FindBin::Bin/../features/dns.yml")); spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
+    my $self_dns = $with_dns->("fleet:\n  dns: 198.51.100.9\n")->check;
+    like join("\n", @{ $self_dns->{notes} }), qr/^fleet\.dns 198\.51\.100\.9 is not used here: the dns feature answers this node's own DNS-01 proofs$/m, 'with the dns feature here, fleet.dns is noted as unused';
+    is_deeply \@probed, [], '... and nothing was probed in either case';
+    unlink "$d/config.d/dns.yml";
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 }
 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
@@ -299,7 +386,7 @@ SKIP: {
     my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 3;
     my @kids;
     # a listener in a child: the app with a fake machine, the certificate of $node, trusting $line from 127.0.0.1
-    my $serve = sub ($node, $port, $masters) {
+    my $serve = sub ($node, $port, $masters, $features = {}) {
         my $pid = fork // die "fork: $!";
         if (!$pid) {
             require Mojo::Server::Daemon;
@@ -309,7 +396,7 @@ SKIP: {
             my %shows;
             my $kid_runner = sub (@c) {
                 pop @c if ref $c[-1];
-                if ($c[0] eq "$d/hearth") { return $c[2] eq 'status' ? (0, qq({"hearth":"$Hearth::VERSION","hostname":"$node","ok":true,"features":[]}\n), '') : $c[2] eq 'doctor' ? (1, qq({"healthy":false,"problems":["x"]}\n), '') : (0, "[]\n", '') }
+                if ($c[0] eq "$d/hearth") { return $c[1] eq 'dns' ? (0, "published on $node\n", '') : $c[2] eq 'status' ? (0, qq({"hearth":"$Hearth::VERSION","hostname":"$node","ok":true,"features":[]}\n), '') : $c[2] eq 'doctor' ? (1, qq({"healthy":false,"problems":["x"]}\n), '') : (0, "[]\n", '') }
                 if ($c[0] eq 'systemd-run') { my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @c; open my $fh, '>>', $log; print {$fh} "applying on $node\n"; close $fh; return (0, '', '') }
                 if ($c[0] eq 'systemctl' && $c[2] eq 'show') {
                     my $u = $c[-1];
@@ -320,7 +407,7 @@ SKIP: {
                 return (0, '', '');
             };
             my $app = Hearth::Fleet::App->new;
-            $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => $masters } });
+            $app->hearth({ base_domain => 'home.test', features => $features, fleet => { masters => $masters } });
             $app->node_name("$node.home.test");
             $app->runner($kid_runner);
             $app->log->level('fatal');
@@ -334,7 +421,7 @@ SKIP: {
     };
     END { kill 'TERM', $_ for @kids }
     my @masters = ({ key => $line, from => ['127.0.0.1'] });
-    $serve->('node1', $ports[0], \@masters);
+    $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1 } });     # node1 runs the dns feature
     $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
     my $cnow = time;
     my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
@@ -453,6 +540,34 @@ SKIP: {
         is $CountingClient::saves, 2, 'over a minute later: written'; is $cc->pin('127.0.0.1')->{last_contact}, $clock, '... with the contact time';
         $clock += 2; $cc->trust('127.0.0.1', 'node1.home.test');
         is $CountingClient::saves, 3, 'trust always writes';
+    }
+    # DNS-01 proofs through the listener (docs/fleet.md): node1 runs the dns feature, node2 does not
+    {
+        my $dc = Hearth::Fleet::Client->new(%copts, port => $ports[0], pins_file => "$d/state/nodes-dns.yml");
+        my $r = $dc->dns_challenge('127.0.0.1', 'set', 'Edge.home.test', 'tok-123_X');
+        ok $r->{ok}, 'dns_challenge set over TLS, signed' or diag $r->{error};
+        is_deeply [ @$r{qw(what name record value node_name)} ], [ 'set', 'edge.home.test', '_acme-challenge.edge.home.test', 'tok-123_X', 'node1.home.test' ], 'what the dns node answered'; is_deeply $r->{output}, ['published on node1'], 'and what hearth said there';
+        like slurp("$d/audit-node1.log"), qr/^key=master from=127\.0\.0\.1 POST \/dns\/challenge ok \d+ms name=edge\.home\.test value=tok-123_X$/m, 'the dns node logged it';
+        $r = $dc->dns_challenge('127.0.0.1', 'clear', 'edge.home.test');
+        ok $r->{ok}, 'clear' or diag $r->{error}; is $r->{what}, 'clear';
+        my $w = $dc->dns_answers('127.0.0.1');
+        ok $w->{ok}, 'dns_answers: node1 publishes proofs' or diag $w->{error}; is $w->{base_domain}, 'home.test', '... for home.test'; is $w->{name}, 'node1.home.test', '... its name';
+        $r = $dc->dns_challenge('127.0.0.1', 'set', 'www.elsewhere.test', 'v');
+        is $r->{error}, "127.0.0.1 refused the challenge: 'www.elsewhere.test' is not under this node's base_domain home.test", 'a name of another zone: the dns node\'s refusal, one line';
+        like(eval { $dc->dns_challenge('127.0.0.1', 'set', 'x.home.test'); 1 } ? '' : $@, qr/set needs a value/, 'checked before the wire');
+        # the untrusted key: the same line as every other verb, with what to do
+        my $dc2 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/other.key", port => $ports[0], pins_file => "$d/state/nodes-dns.yml");
+        $r = $dc2->dns_challenge('127.0.0.1', 'set', 'x.home.test', 'v');
+        is $r->{error}, '127.0.0.1 refused: unknown key -- on 127.0.0.1: hearth fleet allow "<this node\'s line>" --from <this node\'s address>', 'refused: how to allow this node';
+        $w = $dc2->dns_answers('127.0.0.1');
+        is $w->{refused}, 'unknown key', 'dns_answers tells a refused key apart'; like $w->{error}, qr/refused: unknown key/, '... with the line';
+        # node2 runs no dns feature
+        my $dc3 = Hearth::Fleet::Client->new(%copts, port => $ports[1], pins_file => "$d/state/nodes-dns2.yml");
+        $w = $dc3->dns_answers('127.0.0.1');
+        ok $w->{no_dns}, 'dns_answers: node2 runs no dns feature'; is $w->{error}, '127.0.0.1: this node runs no dns feature: fleet.dns must name one that does', '... the line';
+        $r = $dc3->dns_challenge('127.0.0.1', 'set', 'x.home.test', 'v');
+        is $r->{error}, '127.0.0.1: this node runs no dns feature: fleet.dns must name one that does', 'and a challenge sent there says the same'; ok $r->{no_dns}, '... marked';
+        ok !-e "$d/audit-node2.log" || slurp("$d/audit-node2.log") !~ /POST \/dns\/challenge ok/, 'nothing was published on node2';
     }
     # no master key here
     my $c8 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/none.key", port => $ports[1]);
