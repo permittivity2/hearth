@@ -1,3 +1,17 @@
+hearthd (0.58.1) unstable; urgency=medium
+
+  Two alerts from the fleet screen's numbers.
+
+  [metrics]
+  * FleetNodeUnreachable (critical): a node has not answered its fleet
+    listener for five minutes. FleetFeatureNotWell (warning): a feature
+    on a node has been in problem or down on the fleet screen for a
+    quarter of an hour. Both from hearth_fleet_node_up and
+    hearth_fleet_feature_state, which the metrics server's refresh
+    writes; mailed like the other alerts.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 13 Dec 2026 18:45:43 -0600
+
 hearthd (0.58.0) unstable; urgency=medium
 
   Let's Encrypt on a node without DNS: the proof goes through the

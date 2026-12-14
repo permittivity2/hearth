@@ -124,6 +124,8 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 | `HearthBackupStale` | the last good backup on a node is older than 36 h | warning |
 | `HearthVersionSkew` | more than one hearthd version across the fleet for an hour | warning |
 | `HearthMonitorSilent` | the monitor on a node has not run the doctor for an hour | warning |
+| `FleetNodeUnreachable` | a node has not answered its fleet listener for 5 min (from the fleet screen's numbers, `hearth_fleet_node_up`) | critical |
+| `FleetFeatureNotWell` | a feature on a node is in problem or down on the fleet screen for 15 min (`hearth_fleet_feature_state`) | warning |
 | `Watchdog` | always; routed nowhere: its presence proves Prometheus reaches Alertmanager | -- |
 
 ## Dashboards

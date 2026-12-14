@@ -47,3 +47,25 @@ groups:
         annotations:
           summary: "{{ $labels.host }}: the monitor has not checked for {{ $value | humanizeDuration }}"
           description: "On {{ $labels.host }}: systemctl status hearth-monitor.timer; hearth monitor run; hearth apply restarts a stuck timer."
+
+      # The fleet screen (hearth_fleet_*: written every minute by hearth-fleet-refresh on a master; docs/fleet.md).
+      # A node has not answered its fleet listener for five minutes: the node is down, its listener is, or its
+      # firewall shut the master out. The master's own doctor says the same; this is the mail.
+      - alert: FleetNodeUnreachable
+        expr: hearth_fleet_node_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.hostname }} ({{ $labels.node }}) does not answer its fleet listener"
+          description: "hearth fleet nodes on the master names the reason; on the node: systemctl status hearth-fleet; hearth doctor."
+
+      # A feature on a node has been in problem (2) or down (3) on the fleet screen for a quarter of an hour.
+      - alert: FleetFeatureNotWell
+        expr: hearth_fleet_feature_state >= 2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.hostname }}: {{ $labels.feature }} is {{ if eq $value 3.0 }}down (a unit it needs is not running){{ else }}not well{{ end }}"
+          description: "The fleet screen (login.<base_domain>/admin/fleet) has the words; on {{ $labels.hostname }}: hearth status {{ $labels.feature }}; hearth doctor."
