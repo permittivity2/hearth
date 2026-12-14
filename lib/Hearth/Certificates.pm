@@ -334,7 +334,10 @@ sub check ($self) {
             my $node = $self->fleet_dns;
             my $p = $self->fleet_dns_probe;
             my $wrong = !$p->{answers} ? "fleet.dns $node: its listener does not answer ($p->{error}) -- the DNS-01 proof cannot be published from here" : undef;
-            if (!$wrong && ($> == 0 || $ENV{HEARTH_NO_ROOT_CHECK})) {
+            # the signed question (will it take this node's key?) needs root; inside this node's own listener -- a master's
+            # status, the fleet screen's every minute -- it is asked only when a certificate is due, so the dns node's journal
+            # is not one audit line a minute; hearth doctor and the monitor ask it every time
+            if (!$wrong && ($> == 0 || $ENV{HEARTH_NO_ROOT_CHECK}) && (!$ENV{HEARTH_FLEET_INSIDE} || $due)) {
                 my $a = $self->fleet_dns_ask;
                 $wrong = defined $a->{refused} ? "fleet.dns $node: its listener refuses this node's key ($a->{refused}) -- on $node: hearth fleet allow \"<this node's line>\" --from <this node's address>"
                        : $a->{no_dns}          ? "fleet.dns $node runs no dns feature: it must name a node that does"

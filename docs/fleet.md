@@ -177,7 +177,9 @@ on <node>: hearth fleet allow ...`, `<node>: this node runs no dns feature: flee
 does` -- each on one line from `hearth dns challenge` with a non-zero exit, so certbot fails cleanly with the
 reason in `hearth cert issue`'s output. `hearth cert status` shows `dns-01: published through the listener
 of <node>`; the certificates doctor checks the dns node before a certificate is due (its listener answering,
-accepting this node's key, running the dns feature -- a problem when a certificate is due, a note otherwise),
+accepting this node's key, running the dns feature -- a problem when a certificate is due, a note otherwise;
+from a status this node's own listener runs for a master, the fleet screen's every minute, only whether the
+listener answers is probed unless a certificate is due, so the dns node's journal is not one line a minute),
 and the fleet feature's doctor notes `fleet.dns <node>: listener answering (<its name>)` or not. `fleet.dns`
 travels in `hearth export | hearth import` with the rest of the `fleet` block, so a joining node has it; a dns
 node that received it ignores it (its own feature answers) and the doctor says so.

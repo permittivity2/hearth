@@ -259,6 +259,18 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9 runs no dns feature: it must name a node that does$/m, 'fleet.dns naming a node without the feature';
     %fleet_ask = (error => '198.51.100.9 answered HTTP 500: boom');
     like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.9: cannot ask it to publish a proof: 198\.51\.100\.9 answered HTTP 500: boom$/m, 'any other answer, as it came';
+    # inside this node's own listener (a master's status, every minute): the signed question only when a certificate is due
+    {
+        local $ENV{HEARTH_FLEET_INSIDE} = 1;
+        %fleet_ask = (error => '198.51.100.9 refused: unknown key', refused => 'unknown key'); @probed = @asked = ();
+        my $inside = certs(manager => 'letsencrypt', email => 'ops@home.test');
+        is_deeply [ grep { /fleet\.dns/ } @{ $inside->check->{notes} }, @{ $inside->check->{problems} } ], [], 'current certificate: nothing asked, nothing said';
+        is_deeply \@probed, ['198.51.100.9'], '... the listener probed (unlogged healthz)'; is_deeply \@asked, [], '... the signed question not asked';
+        local $NOW = $NOW + 80 * 86400;
+        like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{problems} }), qr/refuses this node's key/, 'due: asked, and a problem';
+        is_deeply \@asked, ['198.51.100.9'], '... asked once';
+    }
+    %fleet_ask = (ok => 1, base_domain => 'home.test', name => 'ns.home.test');
     # with the dns feature here, fleet.dns is not looked at
     spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
     @probed = @asked = ();
