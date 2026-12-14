@@ -4,7 +4,7 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use DBI;
 use YAML::XS ();
-use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool fleet_dns_node);
 use Hearth::DB::Client;
 use Hearth::DNS::Probe;
 use Hearth::Exporters ();
@@ -47,7 +47,7 @@ sub secrets_dir  { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/dns.password' }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe fleet_client) }
 sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 53, proto => 'tcp' }) }   # the firewall feature: DNS is udp and tcp
 
 sub verbs ($self) {
@@ -55,8 +55,17 @@ sub verbs ($self) {
         { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1, read => 1 },
         { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1, read => 1 },
         { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test', read => 1 },
-        { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls', code => 'cmd_challenge', root => 1 },
+        { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls; without the dns feature here, through the listener of the node fleet.dns names', code => 'cmd_challenge', root => 1 },
     );
+}
+
+# `hearth dns challenge` is what the certbot hook runs on every node with Let's Encrypt, dns feature or not.
+# On a node without the feature the proof goes to the dns node `fleet.dns` names, through its fleet listener
+# (docs/fleet.md, "DNS-01 through the listener"); every other verb needs the feature here, as usual.
+sub run ($self, $verb = undef, @args) {
+    return $self->SUPER::run($verb, @args) unless ($verb // '') eq 'challenge' && !$self->{cli}->config->is_enabled($self->name);
+    $self->{cli}->need_root('dns challenge');
+    return $self->challenge_remote(@args) // 0;
 }
 
 # ---- what the config asks for ------------------------------------------------------------
@@ -500,12 +509,37 @@ sub cmd_test ($self, @args) {
     return $r->{rcode} eq 'NOERROR' && @{ $r->{answers} } ? 0 : 1;
 }
 
-sub cmd_challenge ($self, @args) {
+# set <name> <value> | clear <name>, checked: ($verb, $name, $value)
+sub _challenge_args ($self, @args) {
     my ($verb, $name, $value) = @args;
     die "usage: hearth dns challenge set <name> <value> | clear <name>\n"
         unless defined $verb && (($verb eq 'set' && @args == 3 && length $value) || ($verb eq 'clear' && @args == 2));
     $name = lc($name =~ s/\.$//r);
     die "challenge: '$name' is not a host name\n" unless valid_hostname($name);
+    return ($verb, $name, $value);
+}
+
+# the dns node this one asks for its proofs, fleet.dns (a node without the dns feature); undef when unset
+sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
+sub fleet_client ($self) { return $self->{fleet_client} //= do { require Hearth::Fleet::Client; Hearth::Fleet::Client->for_cli($self->{cli}) } }
+
+# the proof published on (or removed from) the dns node fleet.dns names, through its listener; one line that
+# says what to do when it cannot be, and a non-zero exit so certbot fails cleanly
+sub challenge_remote ($self, @args) {
+    my ($verb, $name, $value) = $self->_challenge_args(@args);
+    my $node = $self->fleet_dns
+        or die "dns challenge: the dns feature is not enabled here and fleet.dns names no node that runs it -- a DNS-01 proof needs one"
+             . " (sudo hearth enable dns here, or fleet.dns: <the dns node's fleet address> in the config; docs/fleet.md)\n";
+    if ($self->dry_run) { $self->say("would ask $node to " . ($verb eq 'set' ? "publish _acme-challenge.$name TXT" : "remove the _acme-challenge.$name records")); return 0 }
+    my $r = $self->fleet_client->dns_challenge($node, $verb, $name, $value);
+    die "dns challenge: $r->{error}\n" if $r->{error};
+    my $who = $r->{node_name} ? "$node ($r->{node_name})" : $node;
+    $self->say($verb eq 'set' ? "published _acme-challenge.$name TXT through $who" : "removed the _acme-challenge.$name records through $who");
+    return 0;
+}
+
+sub cmd_challenge ($self, @args) {
+    my ($verb, $name, $value) = $self->_challenge_args(@args);
     die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless grep { _under($name, $_) } $self->zones;
     my $c = $self->challenges;
     if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }

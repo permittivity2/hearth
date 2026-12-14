@@ -198,8 +198,15 @@ spew_atomic("$d/config.d/db.yml", "features:\n  db:\n    enabled: true\n");
 {
     no warnings 'redefine';
     my $orig = \&Hearth::CLI::module;
-    *Hearth::CLI::module = sub ($self, $name) { my $mm = $orig->($self, $name); if ($mm->isa('Hearth::DNS')) { $mm->{runner} = $runner; $mm->{connect} = sub { $dbh }; $mm->{db} = $fakedb; $mm->{probe} = \&probe } $mm };
+    *Hearth::CLI::module = sub ($self, $name) { my $mm = $orig->($self, $name); if ($mm->isa('Hearth::DNS')) { $mm->{runner} = $runner; $mm->{connect} = sub { $dbh }; $mm->{db} = $fakedb; $mm->{probe} = \&probe; $mm->{fleet_client} = $main::fleet_client } $mm };
 }
+# the fleet client a node without the dns feature delegates through (docs/fleet.md, "DNS-01 through the listener")
+{
+    package FakeFleetClient;
+    sub new ($class, %o) { return bless { %o, calls => [] }, $class }
+    sub dns_challenge ($self, $node, $what, $name, $value = undef) { push @{ $self->{calls} }, [ $node, $what, $name, $value ]; return { node => $node, error => $self->{error} } if $self->{error}; return { node => $node, ok => 1, what => $what, name => $name, record => "_acme-challenge.$name", value => $value, node_name => 'ns.home.test' } }
+}
+our $fleet_client = FakeFleetClient->new;
 sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
 %probe = ();
 is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->status_text, 'not answering on 10.50.0.5', 'status when pdns is down';
@@ -246,6 +253,38 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is $rc, 1, 'a name outside the zones is refused'; like $err, qr/not under a zone hearth serves here/, 'says why';
     ($rc, $out, $err) = run('dns', 'challenge', 'bogus');
     is $rc, 2, 'usage error';
+    # a node without the dns feature: the proof goes to the dns node fleet.dns names, through its listener; the
+    # other verbs still need the feature here
+    my $dns_conf = slurp("$d/config.d/dns.yml");
+    spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: false\n");
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'Edge.home.test.', 'tok-7');
+    is $rc, 1, 'without the feature and without fleet.dns: refused'; like $err, qr/^hearth: dns challenge: the dns feature is not enabled here and fleet\.dns names no node that runs it -- a DNS-01 proof needs one \(sudo hearth enable dns here, or fleet\.dns: <the dns node's fleet address> in the config; docs\/fleet\.md\)$/m, 'says what to do' or diag $err;
+    is_deeply $fleet_client->{calls}, [], 'nothing asked';
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: 198.51.100.9\n");
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'Edge.home.test.', 'tok-7');
+    is $rc, 0, 'set through the listener' or diag $err; is_deeply $fleet_client->{calls}, [ [ '198.51.100.9', 'set', 'edge.home.test', 'tok-7' ] ], 'the dns node asked to publish: the name lower-cased, no trailing dot';
+    like $out, qr/^published _acme-challenge\.edge\.home\.test TXT through 198\.51\.100\.9 \(ns\.home\.test\)$/m, 'says so, naming the node';
+    ok !-e "$d/challenges.yml", 'nothing published here: this node serves no zone';
+    ($rc, $out, $err) = run('dns', 'challenge', 'clear', 'edge.home.test');
+    is $rc, 0, 'clear through the listener'; is_deeply $fleet_client->{calls}[-1], [ '198.51.100.9', 'clear', 'edge.home.test', undef ], 'the dns node asked to remove';
+    like $out, qr/^removed the _acme-challenge\.edge\.home\.test records through 198\.51\.100\.9/m, 'says so';
+    ($rc, $out, $err) = run('--dry-run', 'dns', 'challenge', 'set', 'edge.home.test', 'v');
+    like $out, qr/^would ask 198\.51\.100\.9 to publish _acme-challenge\.edge\.home\.test TXT$/m, 'dry run'; is scalar @{ $fleet_client->{calls} }, 2, '... asks nothing';
+    for my $e ([ 'no listener on 198.51.100.9:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)', qr/^hearth: dns challenge: no listener on 198\.51\.100\.9:8470 \(sudo hearth enable fleet there/ ],
+               [ '198.51.100.9 refused: unknown key -- on 198.51.100.9: hearth fleet allow "<this node\'s line>" --from <this node\'s address>', qr/^hearth: dns challenge: 198\.51\.100\.9 refused: unknown key -- on 198\.51\.100\.9: hearth fleet allow/ ],
+               [ '198.51.100.9: this node runs no dns feature: fleet.dns must name one that does', qr/^hearth: dns challenge: 198\.51\.100\.9: this node runs no dns feature: fleet\.dns must name one that does$/ ]) {
+        local $fleet_client->{error} = $e->[0];
+        ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test', 'v');
+        is $rc, 1, 'an error from the listener fails the verb (certbot fails cleanly)'; like $err, $e->[1], 'the one line that says what to do' or diag $err;
+    }
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'bad name', 'v');
+    is $rc, 1, 'a bad name is refused here first'; like $err, qr/is not a host name/, 'says so';
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test');
+    is $rc, 2, 'usage checked before anything is asked';
+    ($rc, $out, $err) = run('dns', 'zones');
+    is $rc, 1, 'every other verb still needs the feature here'; like $err, qr/dns is not enabled/, 'says so';
+    unlink "$d/config.d/fleet.yml";
+    spew_atomic("$d/config.d/dns.yml", $dns_conf);
 }
 
 
