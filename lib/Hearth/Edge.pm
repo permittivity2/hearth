@@ -17,8 +17,19 @@ use Hearth::Exporters ();
 #
 # Where things are comes from the nodes themselves: `hearth status --json` on
 # every node (fleet.nodes, or features.edge.nodes) says which sites, whether it
-# serves mail and DNS. Asked at every apply; the last answers are kept, so a
-# node that is down keeps its routes. Routes written by hand in the config win.
+# serves mail and DNS, and which floating addresses (vips) it knows. Asked at
+# every apply; the last answers are kept, so a node that is down keeps its
+# routes. Routes written by hand in the config win.
+#
+# Every route is a pool (docs/redundancy.md: pool shape always, pool machinery on
+# demand): an nginx `upstream` even with one server in it, so a second node that
+# serves a name joins the pool without the config changing shape. A site's pool is
+# every node that serves the name, round robin; 25 and 587 round robin over every
+# mail node; 143 and 993 go to the mail pool's floating address when the mail nodes
+# report one (the mailbox side is active/passive behind it), else to the first mail
+# node with the rest as backups; DNS is spread over the dns nodes. Every server has
+# max_fails=2 fail_timeout=10s -- nginx ignores both in a pool of one, so one node
+# behaves exactly as a direct address did.
 #
 #   features:
 #     edge:
@@ -28,8 +39,8 @@ use Hearth::Exporters ();
 #       listen: [203.0.113.2]               # the addresses to answer on (default: every global IPv4 here)
 #       routes:                             # by hand, on top of what the nodes said
 #         sites:
-#           drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here
-#         mail: 198.51.100.11                  # 25, 587, 143, 993 (a list: the first that answers)
+#           drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here (a list: the pool)
+#         mail: 198.51.100.11                  # 25, 587, 143, 993 (a list: the mail pool)
 #         dns: [198.51.100.11, 198.51.100.12]     # 53 tcp and udp, spread over them
 #
 # nginx: the stream half (443, mail, dns) is a top-level block, so it lives where
@@ -40,6 +51,8 @@ use Hearth::Exporters ();
 
 my $MARK = '# Managed by hearth (edge feature) -- do not edit; `hearth edge routes` shows where this comes from.';
 my @MAIL_PORTS = (25, 587, 143, 993);
+my %MAILBOX_PORT = (143 => 1, 993 => 1);            # the mailbox side: one node at a time (a vip, or active/passive)
+my $POOL = 'max_fails=2 fail_timeout=10s';          # a member that fails twice is left out for 10 s (ignored by nginx in a pool of one)
 
 sub nginx_dir  ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '/etc/nginx' }
 sub state_file ($self) { return $self->{state_file} // $ENV{HEARTH_EDGE_STATE} // '/var/lib/hearth/edge/routes.json' }
@@ -70,7 +83,7 @@ sub _listen ($self, $port, $udp = 0) {
 sub verbs ($self) {
     return (
         { name => 'status',  args => '[--json]', summary => 'the routes in force and when the nodes were last asked', code => 'cmd_status', read => 1 },
-        { name => 'routes',  args => '[--json]', summary => 'every route: what goes where, and who said so', code => 'cmd_routes', read => 1 },
+        { name => 'routes',  args => '[--json]', summary => 'every route: what goes where (the pool and how it is used), and who said so', code => 'cmd_routes', read => 1 },
         { name => 'refresh', args => '[--quiet]', summary => 'ask the nodes now and apply what they say (--quiet: say nothing unless something changed; what the timer runs)', code => 'cmd_refresh', root => 1 },
         { name => 'test',    summary => 'nginx -t', code => 'cmd_test', root => 1, read => 1 },
     );
@@ -94,10 +107,12 @@ sub check ($self) {
     push @problems, 'routes must be a mapping: sites, mail, dns' if defined $r && ref $r ne 'HASH';
     if (ref $r eq 'HASH') {
         my $s = $r->{sites};
-        push @problems, 'routes.sites must be a mapping: host name -> node address' if defined $s && ref $s ne 'HASH';
+        push @problems, 'routes.sites must be a mapping: host name -> node address (or a list of them)' if defined $s && ref $s ne 'HASH';
         for my $h (sort keys %{ ref $s eq 'HASH' ? $s : {} }) {
             push @problems, "routes.sites: '$h' is not a host name" unless valid_hostname(lc $h);
-            push @problems, "routes.sites: $h -> '$s->{$h}' is not an IPv4 address" unless _addr_ok($s->{$h});
+            my @v = _list($s->{$h});
+            push @problems, "routes.sites: $h names no node" unless @v;
+            push @problems, "routes.sites: $h -> '" . (ref $_ ? ref $_ : $_ // '') . "' is not an IPv4 address" for grep { !_addr_ok($_) } @v;
         }
         for my $k (qw(mail dns)) {
             push @problems, "routes.$k: '$_' is not an IPv4 address" for grep { !_addr_ok($_) } _list($r->{$k});
@@ -138,6 +153,14 @@ sub _write_state ($self) {
     spew_atomic($f, JSON::PP->new->canonical->pretty->encode($self->state), 0644);
 }
 
+# the floating addresses a node's status names (top-level `vips`, from the vip work; absent on an older
+# hearthd): { feature, address, held } each, anything malformed dropped
+sub _vips ($v) {
+    return [] unless ref $v eq 'ARRAY';
+    return [ map { { feature => $_->{feature}, address => $_->{address}, held => ($_->{held} ? 1 : 0) } }
+             grep { ref $_ eq 'HASH' && defined $_->{feature} && !ref $_->{feature} && $_->{feature} =~ /^[a-z][a-z0-9_-]*$/ && _addr_ok($_->{address}) } @$v ];
+}
+
 # ask every node what it serves; a node that does not answer keeps its last answer
 sub ask_nodes ($self) {
     my @nodes = $self->nodes or return ();
@@ -155,12 +178,14 @@ sub ask_nodes ($self) {
         my $new = {
             hearth   => $ans->{hearth},
             hostname => $ans->{hostname},
+            base_domain => (defined $ans->{base_domain} && !ref $ans->{base_domain}) ? lc $ans->{base_domain} : undef,
             hosts    => [ sort { $a cmp $b } @{ ($web && $web->{enabled} ? $web->{hosts} : undef) // [] } ],
             edge_port => ($web && $web->{enabled} && ($web->{edge_port} // '') =~ /^\d+$/) ? $web->{edge_port} + 0 : undef,
             mail     => ($seen{mail} && $seen{mail}{enabled}) ? 1 : 0,
             mail_edge_ports => ($seen{mail} && $seen{mail}{enabled} && ref $seen{mail}{edge_ports} eq 'HASH')
                 ? { map { $_ => $seen{mail}{edge_ports}{$_} + 0 } grep { ($seen{mail}{edge_ports}{$_} // '') =~ /^\d+$/ } keys %{ $seen{mail}{edge_ports} } } : undef,
             dns      => ($seen{dns}  && $seen{dns}{enabled})  ? 1 : 0,
+            vips     => _vips($ans->{vips}),
             asked_at => time,
         };
         push @changed, $node if !$old || _sig($new) ne _sig($old);
@@ -173,37 +198,50 @@ sub ask_nodes ($self) {
     return @changed;
 }
 
-sub _sig ($n) { return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port}, mail_edge_ports => $n->{mail_edge_ports} }) }
+# what counts as a changed answer: the routes it brings (who holds a vip changes at every failover and
+# changes no route, so it is not in here)
+sub _sig ($n) {
+    return JSON::PP->new->canonical->encode({ hosts => $n->{hosts} // [], mail => $n->{mail} ? 1 : 0, dns => $n->{dns} ? 1 : 0, edge_port => $n->{edge_port}, mail_edge_ports => $n->{mail_edge_ports},
+                                               base_domain => $n->{base_domain}, vips => [ sort map { "$_->{feature}=$_->{address}" } @{ $n->{vips} // [] } ] });
+}
 
-# the routes in force: what the nodes said, then the config's own on top
+# the routes in force: what the nodes said, then the config's own on top. sites: host -> [the nodes that
+# serve it] (its pool); mail and dns: the nodes; mail_vip: the mail pool's floating address when its
+# nodes report one (143 and 993 go there); the PROXY-protocol decisions per port.
 sub routes ($self) {
     return $self->{routes} //= do {
-        my (%sites, @mail, @dns, @notes, %src, %edge_port, %mail_edge);
+        my (%sites, @mail, @dns, @notes, %srcs, %edge_port, %mail_edge, %suite, %vip_of);
         my $st = $self->state;
         for my $node (sort keys %{ $st->{nodes} }) {
             my $n = $st->{nodes}{$node};
             $edge_port{$node} = $n->{edge_port} if $n->{edge_port};
             $mail_edge{$node} = $n->{mail_edge_ports} if ref $n->{mail_edge_ports} eq 'HASH' && %{ $n->{mail_edge_ports} };
+            $suite{$node} = $n->{base_domain} if defined $n->{base_domain} && length $n->{base_domain};
+            $vip_of{$node} = { map { $_->{feature} => $_ } @{ $n->{vips} // [] } };
             push @notes, "$node did not answer (" . ($n->{error} =~ s/\s+/ /gr) . '); using what it said before' if $n->{error} && $n->{asked_at};
             push @notes, "$node has never answered (" . ($n->{error} =~ s/\s+/ /gr) . ')' if $n->{error} && !$n->{asked_at};
             for my $h (@{ $n->{hosts} // [] }) {
-                if (defined $sites{$h} && $sites{$h} ne $node) { push @notes, "$h is served by $sites{$h} and $node; passing it to $sites{$h}"; next }
-                $sites{$h} = $node; $src{"site:$h"} = $n->{hostname} // $node;
+                push @{ $sites{$h} }, $node unless grep { $_ eq $node } @{ $sites{$h} // [] };
+                push @{ $srcs{"site:$h"} }, $n->{hostname} // $node;
             }
-            if ($n->{mail}) { push @mail, $node; $src{"mail:$node"} = $n->{hostname} // $node }
-            if ($n->{dns})  { push @dns,  $node; $src{"dns:$node"}  = $n->{hostname} // $node }
+            if ($n->{mail}) { push @mail, $node; $srcs{"mail:$node"} = [ $n->{hostname} // $node ] }
+            if ($n->{dns})  { push @dns,  $node; $srcs{"dns:$node"}  = [ $n->{hostname} // $node ] }
         }
+        push @notes, "$_ is pooled over " . join(', ', @{ $sites{$_} }) . ' (round robin)' for grep { @{ $sites{$_} } > 1 } sort keys %sites;
         my $hand = $self->hand_routes;
         if (ref $hand->{sites} eq 'HASH') {
-            for my $h (sort keys %{ $hand->{sites} }) { next unless _addr_ok($hand->{sites}{$h}); $sites{ lc $h } = $hand->{sites}{$h}; $src{"site:" . lc $h} = 'config' }
+            for my $h (sort keys %{ $hand->{sites} }) {
+                my @m = grep { _addr_ok($_) } _list($hand->{sites}{$h}) or next;
+                $sites{ lc $h } = \@m; $srcs{"site:" . lc $h} = ['config'];
+            }
         }
-        if (my @m = grep { _addr_ok($_) } _list($hand->{mail})) { @mail = @m; $src{"mail:$_"} = 'config' for @m }
-        if (my @d = grep { _addr_ok($_) } _list($hand->{dns}))  { @dns  = @d; $src{"dns:$_"}  = 'config' for @d }
+        if (my @m = grep { _addr_ok($_) } _list($hand->{mail})) { @mail = @m; $srcs{"mail:$_"} = ['config'] for @m }
+        if (my @d = grep { _addr_ok($_) } _list($hand->{dns}))  { @dns  = @d; $srcs{"dns:$_"}  = ['config'] for @d }
         if (@mail && $self->config->is_enabled('mail')) { push @notes, 'mail is enabled on this machine: its ports are not passed on'; @mail = () }
         if (@dns  && $self->config->is_enabled('dns'))  { push @notes, 'dns is enabled on this machine: port 53 is not passed on';     @dns  = () }
         # one 443 listener for every site: the client's address can ride along (PROXY protocol, to the
-        # nodes' edge listener) only when every node the sites point at takes it
-        my %targets = map { $_ => 1 } values %sites;
+        # nodes' edge listener) only when every member of every site's pool takes it
+        my %targets = map { $_ => 1 } map { @$_ } values %sites;
         my @plain = sort grep { !$edge_port{$_} } keys %targets;
         my $pp = %targets && !@plain ? 1 : 0;
         push @notes, 'client addresses are not passed on for https: ' . join(', ', @plain) . (@plain == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if %targets && @plain && grep { $edge_port{$_} } keys %targets;
@@ -211,21 +249,63 @@ sub routes ($self) {
         # the same per mail port: every mail node must take the PROXY protocol on that port
         my %mail_pp;
         for my $p (@MAIL_PORTS) { $mail_pp{$p} = (@mail && !grep { !($mail_edge{$_} && $mail_edge{$_}{$p}) } @mail) ? 1 : 0 }
+        my ($mail_vip, %vip_port);
         if (@mail) {
             my @plain_mail = sort grep { !$mail_edge{$_} } @mail;
             push @notes, 'client addresses are not passed on for mail: ' . join(', ', @plain_mail) . (@plain_mail == 1 ? ' does' : ' do') . ' not listen for the edge (fleet.edges on the nodes)' if @plain_mail && grep { $mail_edge{$_} } @mail;
             push @notes, 'client addresses are not passed on for mail (fleet.edges on the nodes gives them edge listeners)' if @plain_mail && !grep { $mail_edge{$_} } @mail;
+            # a mail pool is one suite's: 25 goes to every member, so members of two suites would get each other's mail
+            my %suites; push @{ $suites{ $suite{$_} } }, $_ for grep { $suite{$_} } @mail;
+            push @notes, 'the mail nodes belong to different suites (' . join('; ', map { "$_: " . join(', ', @{ $suites{$_} }) } sort keys %suites) . ') -- pin routes.mail to one suite\'s nodes' if keys %suites > 1;
+            # the mailbox side (143, 993): the mail pool's floating address when its members report one
+            my %vips; for my $node (@mail) { my $v = $vip_of{$node}{mail} or next; $vips{ $v->{address} }{$node} = 1 }
+            my @v = sort keys %vips;
+            if (@v == 1) {
+                $mail_vip = $v[0];
+                for my $p (grep { $MAILBOX_PORT{$_} } @MAIL_PORTS) {
+                    my %seen; my @ports = grep { !$seen{$_}++ } map { $mail_edge{$_}{$p} } grep { $mail_edge{$_} && $mail_edge{$_}{$p} } @mail;
+                    $vip_port{$p} = $mail_pp{$p} ? $ports[0] : $p;
+                    push @notes, "the mail nodes disagree on the edge port for $p (" . join(', ', @ports) . "); using $ports[0] at the mail vip" if $mail_pp{$p} && @ports > 1;
+                }
+            }
+            elsif (@v > 1) { push @notes, 'the mail nodes report different mail vips (' . join(', ', map { "$_ from " . join('/', sort keys %{ $vips{$_} }) } @v) . '): 143 and 993 go to the nodes, active/passive' }
         }
-        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp, mail_edge => \%mail_edge, mail_pp => \%mail_pp };
+        my %src = map { $_ => join(', ', @{ $srcs{$_} }) } keys %srcs;
+        { sites => \%sites, mail => \@mail, dns => \@dns, notes => \@notes, source => \%src, edge_port => \%edge_port, proxy_protocol => $pp,
+          mail_edge => \%mail_edge, mail_pp => \%mail_pp, mail_vip => $mail_vip, vip_port => \%vip_port, suites => \%suite };
     };
 }
+
+# ---- the pools: who is in each, and how it is used -----------------------------------------
+
+sub _tls_port ($r, $node) { return $r->{proxy_protocol} && $r->{edge_port}{$node} ? $r->{edge_port}{$node} : 443 }
+sub _mail_port ($r, $node, $p) { return $r->{mail_pp}{$p} ? $r->{mail_edge}{$node}{$p} : $p }
+# an nginx upstream's name for a site (dots to underscores: a host name has no underscore, so two names never meet)
+sub _upstream ($kind, $host) { return "hearth_edge_${kind}_" . ($host =~ tr/./_/r) }
+
+# the members of a site's pool as address:port, for https (the edge port when the client address rides along) or http
+sub site_members ($r, $host, $kind = 'tls') { return map { $kind eq 'tls' ? "$_:" . _tls_port($r, $_) : "$_:80" } @{ $r->{sites}{$host} // [] } }
+sub site_mode ($r, $host) { return @{ $r->{sites}{$host} // [] } > 1 ? 'round robin' : 'one node' }
+
+# a mail port's pool: { address, port, backup } each, and how the pool is used
+sub mail_members ($r, $p) {
+    my @m = @{ $r->{mail} } or return ();
+    return ({ address => $r->{mail_vip}, port => $r->{vip_port}{$p} // $p, backup => 0 }) if $MAILBOX_PORT{$p} && $r->{mail_vip};
+    return map { { address => $m[$_], port => _mail_port($r, $m[$_], $p), backup => ($MAILBOX_PORT{$p} && $_ > 0) ? 1 : 0 } } 0 .. $#m;
+}
+sub mail_mode ($r, $p) {
+    return 'vip' if $MAILBOX_PORT{$p} && $r->{mail_vip};
+    return 'one node' if @{ $r->{mail} } == 1;
+    return $MAILBOX_PORT{$p} ? 'active-passive' : 'round robin';
+}
+sub dns_mode ($r) { return @{ $r->{dns} } > 1 ? 'round robin' : 'one node' }
 
 # every backend address:port the routes point at
 sub backends ($self, $r = undef) {
     $r //= $self->routes;
     my %b;
-    for my $node (values %{ $r->{sites} }) { $b{"$node:" . _tls_port($r, $node)} = 1; $b{"$node:80"} = 1 }
-    for my $node (@{ $r->{mail} }) { $b{"$node:" . _mail_port($r, $node, $_)} = 1 for @MAIL_PORTS }
+    for my $h (keys %{ $r->{sites} }) { $b{$_} = 1 for site_members($r, $h, 'tls'), site_members($r, $h, 'http') }
+    for my $p (@MAIL_PORTS) { $b{"$_->{address}:$_->{port}"} = 1 for mail_members($r, $p) }
     for my $node (@{ $r->{dns} })  { $b{"$node:53"} = 1 }
     return sort keys %b;
 }
@@ -237,38 +317,41 @@ sub _connect ($self, $hostport) {
     return 1;
 }
 sub down_backends ($self, $r = undef) { return grep { !$self->_connect($_) } $self->backends($r) }
-sub _tls_port ($r, $node) { return $r->{proxy_protocol} && $r->{edge_port}{$node} ? $r->{edge_port}{$node} : 443 }
-sub _mail_port ($r, $node, $p) { return $r->{mail_pp}{$p} ? $r->{mail_edge}{$node}{$p} : $p }
 
 # ---- rendering -----------------------------------------------------------------------------
+
+sub _upstream_block ($name, @servers) { return "    upstream $name {\n" . join('', map { "        server $_;\n" } @servers) . "    }\n" }
 
 sub render_stream ($self, $r = undef) {
     $r //= $self->routes;
     my $log = $self->log_dir;
-    my $t = "$MARK\n# The fleet's front door, stream half: 443 by name (TLS is not opened here), mail and DNS by port.\n";
+    my $t = "$MARK\n# The fleet's front door, stream half: 443 by name (TLS is not opened here), mail and DNS by port.\n# Every route is a pool (an upstream), even of one node: $POOL leaves a failing member out for a while.\n";
     $t .= "stream {\n";
     $t .= "    log_format hearth_edge '\$remote_addr \$protocol :\$server_port \$ssl_preread_server_name -> \$upstream_addr \$status \$bytes_sent/\$bytes_received \$session_time';\n";
     $t .= "    access_log $log/hearth-edge.log hearth_edge;\n";
     $t .= "    proxy_connect_timeout 5s;\n";
     if (%{ $r->{sites} }) {
-        $t .= "\n    # https: the name the client asks for decides the node; no name, or an unknown one: nothing answers\n";
+        $t .= "\n    # https: the name the client asks for decides the pool; no name, or an unknown one: nothing answers\n";
+        $t .= _upstream_block(_upstream('tls', $_), map { "$_ $POOL" } site_members($r, $_, 'tls')) for sort keys %{ $r->{sites} };
         $t .= "    map \$ssl_preread_server_name \$hearth_edge_tls {\n        hostnames;\n        default 127.0.0.1:1;\n";
         my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
-        $t .= sprintf("        %-*s %s:%d;\n", $w, $_, $r->{sites}{$_}, _tls_port($r, $r->{sites}{$_})) for sort keys %{ $r->{sites} };
+        $t .= sprintf("        %-*s %s;\n", $w, $_, _upstream('tls', $_)) for sort keys %{ $r->{sites} };
         $t .= "    }\n    server {\n" . $self->_listen(443) . "        ssl_preread on;\n        proxy_pass \$hearth_edge_tls;\n"
             . ($r->{proxy_protocol} ? "        proxy_protocol on;    # the client's address rides in front of the bytes; the nodes listen for it on their edge port\n" : '') . "    }\n";
     }
     if (@{ $r->{mail} }) {
-        $t .= "\n    # mail: " . join(', ', @{ $r->{mail} }) . (@{ $r->{mail} } > 1 ? ' (the first that answers)' : '') . "\n";
+        $t .= "\n    # mail: " . join(', ', @{ $r->{mail} }) . ' -- 25 and 587 round robin over every node; 143 and 993 '
+            . ($r->{mail_vip} ? "to the mail pool's floating address $r->{mail_vip} (the mailbox side is active/passive behind it)"
+             : @{ $r->{mail} } > 1 ? 'to the first node that answers, the rest backups (one mailbox server at a time)' : 'to the one node') . "\n";
         for my $p (@MAIL_PORTS) {
-            $t .= "    upstream hearth_edge_mail_$p {\n" . join('', map { "        server $_:" . _mail_port($r, $_, $p) . ($_ eq $r->{mail}[0] ? '' : ' backup') . ";\n" } @{ $r->{mail} }) . "    }\n";
+            $t .= _upstream_block("hearth_edge_mail_$p", map { "$_->{address}:$_->{port} $POOL" . ($_->{backup} ? ' backup' : '') } mail_members($r, $p));
             $t .= "    server {\n" . $self->_listen($p) . "        proxy_pass hearth_edge_mail_$p;\n        proxy_timeout 10m;\n"
                 . ($r->{mail_pp}{$p} ? "        proxy_protocol on;\n" : '') . "    }\n";
         }
     }
     if (@{ $r->{dns} }) {
-        $t .= "\n    # dns: " . join(', ', @{ $r->{dns} }) . "\n";
-        $t .= "    upstream hearth_edge_dns {\n" . join('', map { "        server $_:53;\n" } @{ $r->{dns} }) . "    }\n";
+        $t .= "\n    # dns: " . join(', ', @{ $r->{dns} }) . (@{ $r->{dns} } > 1 ? ' (round robin)' : '') . "\n";
+        $t .= _upstream_block('hearth_edge_dns', map { "$_:53 $POOL" } @{ $r->{dns} });
         $t .= "    server {\n" . $self->_listen(53) . "        proxy_pass hearth_edge_dns;\n        proxy_timeout 10s;\n    }\n";
         $t .= "    server {\n" . $self->_listen(53, 1) . "        proxy_pass hearth_edge_dns;\n        proxy_responses 1;\n        proxy_timeout 5s;\n    }\n";
     }
@@ -278,16 +361,18 @@ sub render_stream ($self, $r = undef) {
 
 sub render_http ($self, $r = undef) {
     $r //= $self->routes;
-    my $t = "$MARK\n# The fleet's front door, http half: 80 by Host, to the node that serves the site (it answers with its redirect to https).\n";
+    my $t = "$MARK\n# The fleet's front door, http half: 80 by Host, to the pool that serves the site (the node answers with its redirect to https).\n";
+    $t .= "upstream " . _upstream('http', $_) . " {\n" . join('', map { "    server $_ $POOL;\n" } site_members($r, $_, 'http')) . "}\n" for sort keys %{ $r->{sites} };
     $t .= "map \$host \$hearth_edge_http {\n    hostnames;\n    default \"\";\n";
     my $w = 0; $w = length > $w ? length : $w for keys %{ $r->{sites} };
-    $t .= sprintf("    %-*s %s;\n", $w, $_, $r->{sites}{$_}) for sort keys %{ $r->{sites} };
+    $t .= sprintf("    %-*s %s;\n", $w, $_, _upstream('http', $_)) for sort keys %{ $r->{sites} };
     $t .= "}\n";
     my $log = $self->log_dir;
     $t .= <<"EOT";
+log_format hearth_edge_http '\$remote_addr \$host "\$request" \$status -> \$upstream_addr \$body_bytes_sent \$request_time';
 server {
 ${\ join('', map { "    listen $_:80 default_server;\n" } $self->listen_addrs) }    server_name _;
-    access_log $log/hearth-edge-http.log;
+    access_log $log/hearth-edge-http.log hearth_edge_http;
     location / {
         if (\$hearth_edge_http = "") { return 444; }
         proxy_pass http://\$hearth_edge_http;
@@ -409,7 +494,7 @@ sub status_text ($self) {
     my @p;
     my $n = keys %{ $r->{sites} };
     push @p, "$n site" . ($n == 1 ? '' : 's') . ' by name' if $n;
-    push @p, 'mail -> ' . join('/', @{ $r->{mail} }) if @{ $r->{mail} };
+    push @p, 'mail -> ' . join('/', @{ $r->{mail} }) . ($r->{mail_vip} ? " (143/993 at the vip $r->{mail_vip})" : '') if @{ $r->{mail} };
     push @p, 'dns -> ' . join('/', @{ $r->{dns} }) if @{ $r->{dns} };
     my $text = @p ? join(', ', @p) : 'no routes';
     my $st = $self->state;
@@ -417,12 +502,21 @@ sub status_text ($self) {
     return $text;
 }
 
+# one row per route: kind, what it matches, the pool's members (address:port), how the pool is used, who said so
 sub route_rows ($self) {
     my $r = $self->routes;
     my @rows;
-    push @rows, [ 'https', $_, "$r->{sites}{$_}:" . _tls_port($r, $r->{sites}{$_}) . ($r->{proxy_protocol} ? ' +client address' : ''), $r->{source}{"site:$_"} ], [ 'http', $_, "$r->{sites}{$_}:80", $r->{source}{"site:$_"} ] for sort keys %{ $r->{sites} };
-    for my $node (@{ $r->{mail} }) { push @rows, map { [ 'mail', ":$_", "$node:" . _mail_port($r, $node, $_) . ($r->{mail_pp}{$_} ? ' +client address' : ''), $r->{source}{"mail:$node"} ] } @MAIL_PORTS }
-    for my $node (@{ $r->{dns} })  { push @rows, [ 'dns', ':53 tcp+udp', "$node:53", $r->{source}{"dns:$node"} ] }
+    for my $h (sort keys %{ $r->{sites} }) {
+        push @rows, { kind => 'https', match => $h, members => [ site_members($r, $h, 'tls') ], mode => site_mode($r, $h), from => $r->{source}{"site:$h"}, client_address => $r->{proxy_protocol} },
+                    { kind => 'http',  match => $h, members => [ site_members($r, $h, 'http') ], mode => site_mode($r, $h), from => $r->{source}{"site:$h"}, client_address => 0 };
+    }
+    for my $p (grep { @{ $r->{mail} } } @MAIL_PORTS) {
+        my @m = mail_members($r, $p);
+        push @rows, { kind => 'mail', match => ":$p", members => [ map { "$_->{address}:$_->{port}" . ($_->{backup} ? ' backup' : '') } @m ], mode => mail_mode($r, $p),
+                      from => join(', ', map { $r->{source}{"mail:$_"} // $_ } @{ $r->{mail} }), client_address => $r->{mail_pp}{$p} };
+    }
+    push @rows, { kind => 'dns', match => ':53 tcp+udp', members => [ map { "$_:53" } @{ $r->{dns} } ], mode => dns_mode($r), from => join(', ', map { $r->{source}{"dns:$_"} // $_ } @{ $r->{dns} }), client_address => 0 } if @{ $r->{dns} };
+    $_->{to} = join(', ', @{ $_->{members} }) . ($_->{client_address} ? ' +client address' : '') for @rows;
     return @rows;
 }
 
@@ -433,16 +527,17 @@ sub cmd_status ($self, @args) {
     my $st = $self->state;
     my @down = $self->down_backends($r);
     if ($o->{json}) {
-        $self->json({ routes => { sites => $r->{sites}, mail => $r->{mail}, dns => $r->{dns} }, notes => $r->{notes}, asked_at => $st->{asked_at},
+        $self->json({ routes => { sites => $r->{sites}, mail => $r->{mail}, mail_vip => $r->{mail_vip}, dns => $r->{dns} }, notes => $r->{notes}, asked_at => $st->{asked_at},
                       nodes => $st->{nodes}, down => \@down, files => { stream => $self->stream_file, http => $self->http_file } });
         return 0;
     }
     $self->say('edge: ' . $self->status_text);
     for my $node (sort keys %{ $st->{nodes} }) {
         my $n = $st->{nodes}{$node};
+        my %vip = map { $_->{feature} => $_ } @{ $n->{vips} // [] };
         $self->say(sprintf '  %s%s: %s', $node, ($n->{hostname} ? " ($n->{hostname})" : ''),
             $n->{error} ? "not answering: " . ($n->{error} =~ s/\s+/ /gr) . ($n->{asked_at} ? '; routes kept from ' . _ago($n->{asked_at}) : '')
-                        : join(', ', (map { "$_" } @{ $n->{hosts} // [] }), ($n->{mail} ? 'mail' : ()), ($n->{dns} ? 'dns' : ())) || 'nothing to pass on');
+                        : join(', ', (map { "$_" } @{ $n->{hosts} // [] }), ($n->{mail} ? 'mail' . ($vip{mail} ? " (vip $vip{mail}{address}" . ($vip{mail}{held} ? ', held here' : '') . ')' : '') : ()), ($n->{dns} ? 'dns' : ())) || 'nothing to pass on');
     }
     $self->say("  note: $_") for @{ $r->{notes} };
     $self->say("  $_ is not answering") for @down;
@@ -454,9 +549,9 @@ sub cmd_routes ($self, @args) {
     my $o = $self->getopts(\@args, 'json');
     die "usage: hearth edge routes [--json]\n" if @args;
     my @rows = $self->route_rows;
-    if ($o->{json}) { $self->json([ map { { kind => $_->[0], match => $_->[1], to => $_->[2], from => $_->[3] } } @rows ]); return 0 }
+    if ($o->{json}) { $self->json([ map { { kind => $_->{kind}, match => $_->{match}, to => $_->{to}, members => $_->{members}, mode => $_->{mode}, from => $_->{from} } } @rows ]); return 0 }
     if (!@rows) { $self->say('no routes (set fleet.nodes or features.edge.routes, then hearth apply)'); return 0 }
-    $self->say(table([ 'KIND', 'MATCH', 'TO', 'SAID BY' ], @rows));
+    $self->say(table([ 'KIND', 'MATCH', 'TO', 'HOW', 'SAID BY' ], map { [ $_->{kind}, $_->{match}, $_->{to}, $_->{mode}, $_->{from} ] } @rows));
     return 0;
 }
 
