@@ -279,6 +279,15 @@ To add a node: mount the shared root there, at the same path (`findmnt -T /srv/h
 as shared*); put the node in the edge's `features.edge.nodes`, so the site is served from both. The database rows
 are the same from either node: `hearth drive accounts` shows the same totals on both.
 
+**Who owns the shared root.** nginx writes WebDAV uploads as `www-data` and the daemon as `hearth-drive`, so
+the root (and every folder under it) is `hearth-drive:www-data`, mode `2770`. On a local disk Hearth sets that
+itself. On a network share bind-mounted into an unprivileged container it cannot: the container's root is an
+ordinary uid on the storage server and may not change an owner it does not have. Set it on the storage side
+before enabling drive -- owner `hearth-drive` (uid 5003 plus the container's uid offset, 105003 with the default
+100000), group `www-data` (33 plus the offset, 100033), mode `2770`. Until then `hearth apply` says it could not
+change the owner and `hearth doctor` names the group and mode to set; uploads answer 500.
+
+
 ## Importing
 
 `sudo hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]` copies a directory

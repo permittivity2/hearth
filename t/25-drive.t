@@ -805,4 +805,16 @@ like slurp("$root/systemd/hearth-drive-purge.timer"), qr/^OnCalendar=daily$/m, '
 like slurp("$root/features/drive.yml"), qr/^units: \[hearth-drive\.service, hearth-drive-purge\.timer\]$/m, 'the manifest gates the timer with the feature';
 like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-drive-purge\.service usr\/lib\/systemd\/system\nsystemd\/hearth-drive-purge\.timer usr\/lib\/systemd\/system$/m, 'shipped';
 
+# ---- the root's owner on storage this node cannot change (a bind-mounted share in an unprivileged container):
+# prepare says it could not, the doctor says what to set on the storage side (we are not root here, so a chown to
+# another uid fails exactly like the container's would)
+{
+    my $other = ($> + 1) % 60000 + 1; my $g = ((split / /, $))[0] + 1) % 60000 + 1;
+    my $w = mod(); $w->{owner_ids} = [ $other, $g ];
+    my @ch = $w->prepare;
+    like "@ch", qr/\Q$d\E\/root is owned by \d+:\d+ mode \d{4} and could not be changed from here -- on shared storage set it on the storage side: owner hearth-drive \(uid $other\), group www-data \(gid $g\), mode 2770 \(a container adds its uid offset to both, 100000 by default\)/, 'prepare reports the chown it could not do, and the fix';
+    like join("\n", @{ $w->check->{problems} }), qr/^root \Q$d\E\/root has group \d+ mode \d{4} -- nginx \(www-data\) cannot write there; wanted group www-data \(gid $g\), mode 2770: on shared storage set it on the storage side/m, 'the doctor says so until it is set';
+    is_deeply [ grep { /has group/ } @{ mod()->check->{problems} } ], [], 'with the real ids (none on this box): nothing';
+}
+
 done_testing;

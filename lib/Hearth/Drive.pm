@@ -61,6 +61,16 @@ sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $
 sub default_port   ($self) { return 8083 }
 sub site_auth      ($self) { return 1 }
 sub service_groups ($self) { return ('www-data') }
+# who owns the root: the daemon's user, nginx's group (a test passes owner_ids => [uid, gid])
+sub owner_ids ($self) { return @{ $self->{owner_ids} } if $self->{owner_ids}; return ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]) }
+# Inside an unprivileged container, root cannot change the owner of a bind-mounted network share it does not own
+# (the server sees the container's root as an ordinary uid), so on shared storage the owner is set on the storage
+# side -- the lab's first drive pool answered 500 to every upload until it was.
+sub owner_fix ($self) {
+    my ($uid, $gid) = $self->owner_ids;
+    return 'on shared storage set it on the storage side: owner ' . $self->service_user . ' (uid ' . ($uid // '?') . '), group www-data (gid ' . ($gid // '?')
+         . '), mode 2770 (a container adds its uid offset to both, 100000 by default)';
+}
 use constant DEFAULT_ROOT => '/srv/hearth/drive';
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
@@ -170,7 +180,7 @@ sub prepare ($self) {
     my @m = eval { $self->migrate };               # no database yet: reconcile tries again, after the units
     $self->{migrated} = 1 unless $@;
     push @changed, @m;
-    my ($uid, $gid) = ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]);
+    my ($uid, $gid) = $self->owner_ids;
     if (!-d $root) {
         make_path($root) unless $self->dry_run;
         push @changed, "created $root";
@@ -178,8 +188,10 @@ sub prepare ($self) {
     if (-d $root && defined $uid && defined $gid) {
         my @st = stat $root;
         if ($st[4] != $uid || $st[5] != $gid || ($st[2] & 07777) != 02770) {
-            unless ($self->dry_run) { chown $uid, $gid, $root; chmod 02770, $root }
-            push @changed, "$root owned by " . $self->service_user . ":www-data, mode 2770 (setgid: both doors share the files)";
+            my $ok = 1;
+            unless ($self->dry_run) { $ok = (chown($uid, $gid, $root) && chmod(02770, $root)) ? 1 : 0 }
+            push @changed, $ok ? "$root owned by " . $self->service_user . ":www-data, mode 2770 (setgid: both doors share the files)"
+                               : "$root is owned by $st[4]:$st[5] mode " . sprintf('%04o', $st[2] & 07777) . ' and could not be changed from here -- ' . $self->owner_fix;
         }
     }
     my $snippet = "# Written by hearth (the drive feature): the lock table for WebDAV clients.\ndav_ext_lock_zone zone=hearth_drive:10m;\n";
@@ -250,6 +262,12 @@ sub check ($self) {
     push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
     my %s = Hearth::Storage::check($self, $self->root, $self->service_user);
     push @{ $r->{problems} }, @{ $s{problems} };
+    if (-d $self->root) {
+        my ($uid, $gid) = $self->owner_ids;
+        my @st = stat $self->root;
+        push @{ $r->{problems} }, 'root ' . $self->root . " has group $st[5] mode " . sprintf('%04o', $st[2] & 07777) . " -- nginx (www-data) cannot write there; wanted group www-data (gid $gid), mode 2770: " . $self->owner_fix
+            if defined $gid && ($st[5] != $gid || ($st[2] & 07777) != 02770);
+    }
     push @{ $r->{notes} }, @{ $s{notes} };
     return $r;
 }
