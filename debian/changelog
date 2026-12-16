@@ -1,3 +1,23 @@
+hearthd (0.61.0) unstable; urgency=medium
+
+  [ db ]
+  * features.db.manager: patroni is real: features.db.cluster { name, vip,
+    members } stands up a 3-member etcd v3 + Patroni cluster in Debian's layout
+    (scope <version>-<name>), the REST on 8008, pg_hba for the members and the
+    fleet network, the passwords from Hearth's secrets (carried by export |
+    import), bootstrap.post_init making the hearth and prometheus roles; the
+    stock postgresql.service masked, no stock main cluster made (or an empty
+    one dropped); every member's database: block points at the vip; the leader
+    alone sets the role password and runs the migrations; the vip follows the
+    leader (vip_track on Patroni's /leader); hearth db status shows the cluster
+    (leader, replicas, lag, timeline); the doctor reads etcd and Patroni.
+  * Units a feature names itself (units()) and units started without waiting
+    (units_nowait(): the first etcd member blocks until the second gives
+    quorum); the firewall confines 2379/2380/8008 to the members and 5432 to
+    the fleet network.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 16 Dec 2026 16:19:39 -0600
+
 hearthd (0.60.0) unstable; urgency=medium
 
   Redundancy, part one: a single node is a pool of one (docs/redundancy.md).
