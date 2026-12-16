@@ -1,3 +1,26 @@
+hearthd (0.62.0) unstable; urgency=medium
+
+  [ edge ]
+  * A site of a feature with a floating address goes to that address: the
+    nodes report the host names behind each vip (hearth --json status, vips[]
+    hosts), and the edge's 443/80 pool for such a name is the vip alone, on the
+    members' edge port (HOW: vip). The calendar's site and the contacts page
+    reach the Radicale that holds the vip; the web feature's own vip claims no
+    names, so a web pool stays round robin. A node serving the name without the
+    vip is left out and named; two vips for one name is a note and round robin.
+
+  [ drive ]
+  * An owner the module could not set is said, with the fix: inside an
+    unprivileged container root cannot chown a bind-mounted network share it
+    does not own, so on shared storage the root's owner (hearth-drive:www-data
+    2770) is set on the storage side; the doctor names it until then.
+
+  [ fleet screen ]
+  * A clustered feature's cell says what the member is (the database: leader
+    or replica), in the grid and in hearth fleet overview.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 16 Dec 2026 17:30:32 -0600
+
 hearthd (0.61.2) unstable; urgency=medium
 
   [ dns ]
