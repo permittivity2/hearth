@@ -121,6 +121,7 @@ like $s, qr/login\.home\.test\s+hearth_edge_tls_login_home_test;/, 'another site
     my ($hup, $hmap) = pools(slurp("$d/nginx/conf.d/hearth-edge.conf"));
     is_deeply { map { $_ => $hup->{ $hmap->{$_} } } keys %$hmap }, { map { $_ => [ "$r->{sites}{$_}[0]:80 max_fails=2 fail_timeout=10s" ] } keys %{ $r->{sites} } }, 'and on :80';
     is scalar(grep { @$_ != 1 } (map { $up->{$_} } values %$map), (map { $hup->{$_} } values %$hmap)), 0, 'no site pool has more than one server while one node serves each name';
+    is_deeply $r->{site_vip}, {}, 'no node reports a vip: no site goes to one (every pool is its nodes)';
 }
 like $s, qr/listen 203\.0\.113\.2:443;\n\s+listen 10\.0\.0\.2:443;\n\s+ssl_preread on;\n\s+proxy_pass \$hearth_edge_tls;/, '443 listener on the addresses, passes by name';
 like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25 max_fails=2 fail_timeout=10s;\n\s+\}/, 'mail upstream';
@@ -284,7 +285,9 @@ $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home
 $e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'a vip is a changed answer';
 $r = $e->routes;
 is $r->{mail_vip}, '203.0.113.140', 'the mail vip read from the nodes';
-is_deeply $e->state->{nodes}{'10.50.2.12'}{vips}, [ { feature => 'mail', address => '203.0.113.140', held => 0 }, { feature => 'db', address => '203.0.113.130', held => 0 } ], 'vips kept, junk dropped';
+is_deeply $e->state->{nodes}{'10.50.2.12'}{vips}, [ { feature => 'mail', address => '203.0.113.140', held => 0, hosts => [] }, { feature => 'db', address => '203.0.113.130', held => 0, hosts => [] } ], 'vips kept, junk dropped; no hosts from a hearthd that does not report them';
+is_deeply $r->{site_vip}, {}, 'a vip without hosts changes no site route';
+is_deeply $r->{sites}{'login.home.test'}, ['10.50.2.11'], 'the sites are their nodes as before';
 $s = $e->render_stream;
 like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:25 max_fails=2 fail_timeout=10s;\n\s+\}/, '25 still round robin over the nodes';
 like $s, qr/upstream hearth_edge_mail_143 \{\n\s+server 203\.0\.113\.140:143 max_fails=2 fail_timeout=10s;\n\s+\}/, '143: the vip, one server';
@@ -322,6 +325,83 @@ $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home
 $e = edge(); $e->ask_nodes;
 like join("\n", @{ $e->routes->{notes} }), qr/^the mail nodes belong to different suites \(home\.test: 10\.50\.2\.11; other\.test: 10\.50\.2\.12\) -- pin routes\.mail to one suite's nodes$/m, 'two suites noted';
 is_deeply [ grep { /suites/ } @{ edge(fcfg => { routes => { mail => '10.50.2.11' } })->routes->{notes} } ], [], 'pinned by hand: no note';
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1);
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
+$e = edge(); $e->ask_nodes;
+
+# ---- a site the nodes report under a floating address (vips[].hosts: calendar, with contacts riding on it): the
+# pool is the vip, one server, 443 and 80; the other sites stay pooled over the nodes
+my $cal_vip = sub ($held, @hosts) { { feature => 'calendar', address => '203.0.113.141', held => $held, hosts => \@hosts } };
+%answers = ('10.50.2.11' => node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test', 'calendar.home.test', 'contacts.home.test'], mail => 1, dns => 1,
+                                        vips => [ $cal_vip->(JSON::PP::true, 'Calendar.home.test', 'contacts.home.test'),
+                                                  { feature => 'mail', address => '203.0.113.140', held => 1, hosts => ['mail.home.test', 'imap.home.test', 'smtp.home.test'] } ]),
+            '10.50.2.12' => node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test', 'login.home.test', 'calendar.home.test', 'contacts.home.test'], dns => 1,
+                                        vips => [ $cal_vip->(JSON::PP::false, 'calendar.home.test', 'contacts.home.test', 'bad host', 'contacts.home.test') ]));
+$e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'new answers';
+is_deeply $e->state->{nodes}{'10.50.2.12'}{vips}, [ { feature => 'calendar', address => '203.0.113.141', held => 0, hosts => ['calendar.home.test', 'contacts.home.test'] } ], 'hosts kept lower-cased, sorted, once each; a bad name dropped';
+$r = $e->routes;
+is_deeply $r->{site_vip}{'calendar.home.test'}, { address => '203.0.113.141', feature => 'calendar', members => ['10.50.2.11', '10.50.2.12'], port => 443 }, 'the site goes to the vip';
+is_deeply [ sort keys %{ $r->{site_vip} } ], ['calendar.home.test', 'contacts.home.test'], 'both sites the nodes put under the vip -- the mail vip\'s names, which no node serves as a site, route nothing';
+ok !exists $r->{sites}{'imap.home.test'}, 'no route for a vip host that is not a site';
+is_deeply $r->{sites}{'calendar.home.test'}, ['10.50.2.11', '10.50.2.12'], 'its members are the nodes that said so';
+is_deeply $r->{sites}{'login.home.test'}, ['10.50.2.11', '10.50.2.12'], 'a site without a vip is pooled as before';
+like join("\n", @{ $r->{notes} }), qr/^calendar\.home\.test goes to the calendar vip 203\.0\.113\.141 \(said by 10\.50\.2\.11, 10\.50\.2\.12\)$/m, 'noted';
+like join("\n", @{ $r->{notes} }), qr/^login\.home\.test is pooled over 10\.50\.2\.11, 10\.50\.2\.12 \(round robin\)$/m, 'the round robin note stays for the other';
+unlike join("\n", @{ $r->{notes} }), qr/calendar\.home\.test is pooled/, 'no round robin note for the vip site';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_tls_calendar_home_test \{\n\s+server 203\.0\.113\.141:443 max_fails=2 fail_timeout=10s;\n\s+\}/, '443: one server, the vip';
+like $s, qr/upstream hearth_edge_tls_contacts_home_test \{\n\s+server 203\.0\.113\.141:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'contacts rides on the same vip';
+like $s, qr/upstream hearth_edge_tls_login_home_test \{\n\s+server 10\.50\.2\.11:443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'login still round robin over the nodes';
+like $s, qr/# calendar\.home\.test: the calendar vip 203\.0\.113\.141 \(one writer at a time behind it; said by 10\.50\.2\.11, 10\.50\.2\.12\)/, 'said so in the file';
+like $e->render_http, qr/upstream hearth_edge_http_calendar_home_test \{\n\s+server 203\.0\.113\.141:80 max_fails=2 fail_timeout=10s;\n\}/, ':80 to the vip too';
+is_deeply [ grep { /^203\.0\.113\.141/ } $e->backends ], [qw(203.0.113.141:443 203.0.113.141:80)], 'the vip is what is probed for those sites';
+like $e->status_text, qr/^7 sites by name \(2 at a vip\), mail/, 'status text counts them';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^https\s+calendar\.home\.test\s+203\.0\.113\.141:443\s+vip\s+node-a, node-b$/m, 'routes: HOW vip, SAID BY the members';
+like $out, qr/^http\s+contacts\.home\.test\s+203\.0\.113\.141:80\s+vip\s+node-a, node-b$/m, '... and :80';
+like $out, qr/^https\s+login\.home\.test\s+10\.50\.2\.11:443, 10\.50\.2\.12:443\s+round robin\s+node-a, node-b$/m, 'the others as before';
+($rc, $out) = run_verb($e, 'routes', '--json'); $j = JSON::PP->new->decode($out);
+is_deeply [ grep { $_->{match} eq 'calendar.home.test' } @$j ],
+    [ { kind => 'https', match => 'calendar.home.test', to => '203.0.113.141:443', members => ['203.0.113.141:443'], mode => 'vip', from => 'node-a, node-b' },
+      { kind => 'http',  match => 'calendar.home.test', to => '203.0.113.141:80',  members => ['203.0.113.141:80'],  mode => 'vip', from => 'node-a, node-b' } ], 'json: members and mode';
+($rc, $out) = run_verb($e, 'status');
+like $out, qr/^  10\.50\.2\.11 \(node-a\): .*calendar\.home\.test, .*vip calendar 203\.0\.113\.141 for calendar\.home\.test\/contacts\.home\.test, held here, mail \(vip 203\.0\.113\.140, held here\), dns$/m, 'status: the holder and the names at its vip';
+like $out, qr/^  10\.50\.2\.12 \(node-b\): .*vip calendar 203\.0\.113\.141 for calendar\.home\.test\/contacts\.home\.test, dns$/m, '... and the other member';
+($rc, $out) = run_verb($e, 'status', '--json'); like $out, qr/"calendar\.home\.test" : "203\.0\.113\.141"/, 'json: site_vip';
+# with the client address: the vip on the members' edge port (the same rule as for a node)
+$answers{$_}{features}[0]{edge_port} = 8443 for '10.50.2.11', '10.50.2.12';
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+ok $r->{proxy_protocol}, 'PROXY protocol on: every member takes it'; is $r->{site_vip}{'calendar.home.test'}{port}, 8443, 'the vip on the edge port';
+like $e->render_stream, qr/upstream hearth_edge_tls_calendar_home_test \{\n\s+server 203\.0\.113\.141:8443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'rendered so';
+like $e->render_http, qr/server 203\.0\.113\.141:80 max_fails/, ':80 stays :80';
+($rc, $out) = run_verb($e, 'routes'); like $out, qr/^https\s+calendar\.home\.test\s+203\.0\.113\.141:8443 \+client address\s+vip\s+node-a, node-b$/m, 'routes says so';
+# a node serving the site without the vip is left out of it, noted
+$answers{'10.50.2.12'}{vips} = [];
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+is_deeply $r->{sites}{'calendar.home.test'}, ['10.50.2.11'], 'the member alone'; is $r->{site_vip}{'calendar.home.test'}{address}, '203.0.113.141', 'still the vip';
+like join("\n", @{ $r->{notes} }), qr/^calendar\.home\.test goes to the calendar vip 203\.0\.113\.141 \(said by 10\.50\.2\.11\); 10\.50\.2\.12 serves it without the vip and is left out$/m, 'noted';
+($rc, $out) = run_verb($e, 'routes'); like $out, qr/^https\s+calendar\.home\.test\s+203\.0\.113\.141:8443 \+client address\s+vip\s+node-a$/m, 'said by the member alone';
+# the holder changing hands is not a changed answer; a vip's hosts changing is
+$answers{'10.50.2.12'}{vips} = [ $cal_vip->(JSON::PP::false, 'calendar.home.test', 'contacts.home.test') ]; edge()->ask_nodes;
+$answers{'10.50.2.11'}{vips}[0]{held} = JSON::PP::false; $answers{'10.50.2.12'}{vips}[0]{held} = JSON::PP::true;
+$e = edge(); is_deeply [ $e->ask_nodes ], [], 'a failover changes no route';
+$answers{'10.50.2.12'}{vips}[0]{hosts} = ['calendar.home.test'];
+$e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.12'], 'a name leaving a vip is a changed answer';
+is_deeply $e->routes->{sites}{'contacts.home.test'}, ['10.50.2.11'], 'that node is no longer a member for it';
+# the nodes disagree on the vip: noted, and the site is pooled over the nodes as before
+$answers{'10.50.2.12'}{vips} = [ { feature => 'calendar', address => '203.0.113.142', held => 0, hosts => ['calendar.home.test', 'contacts.home.test'] } ];
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+ok !$r->{site_vip}{'calendar.home.test'}, 'no vip in force';
+is_deeply $r->{sites}{'calendar.home.test'}, ['10.50.2.11', '10.50.2.12'], 'round robin over the nodes';
+like join("\n", @{ $r->{notes} }), qr/^the nodes disagree on the vip for calendar\.home\.test \(203\.0\.113\.141 from 10\.50\.2\.11, 203\.0\.113\.142 from 10\.50\.2\.12\): pooled over the nodes, round robin$/m, 'noted';
+like $e->render_stream, qr/upstream hearth_edge_tls_calendar_home_test \{\n\s+server 10\.50\.2\.11:8443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:8443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'two servers again';
+($rc, $out) = run_verb($e, 'routes'); like $out, qr/^https\s+calendar\.home\.test\s+10\.50\.2\.11:8443, 10\.50\.2\.12:8443 \+client address\s+round robin\s+node-a, node-b$/m, 'routes: round robin';
+# a hand route still wins over the vip
+$answers{'10.50.2.12'}{vips}[0]{address} = '203.0.113.141';
+$e = edge(fcfg => { routes => { sites => { 'Calendar.home.test' => '10.50.2.20' } } }); $e->ask_nodes; $r = $e->routes;
+ok !$r->{site_vip}{'calendar.home.test'}, 'the hand route replaces the vip'; is_deeply $r->{sites}{'calendar.home.test'}, ['10.50.2.20'], 'the config\'s node';
+is $r->{site_vip}{'contacts.home.test'}{address}, '203.0.113.141', 'the other vip site untouched';
+($rc, $out) = run_verb($e, 'routes'); like $out, qr/^https\s+calendar\.home\.test\s+10\.50\.2\.20:443\s+one node\s+config$/m, 'routes: config';
 $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1);
 $answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
 $e = edge(); $e->ask_nodes;

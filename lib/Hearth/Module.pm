@@ -17,6 +17,7 @@ use File::Path qw(remove_tree);
 #   status_text() -> one short string shown in the UNITS column when the feature
 #               has no units of its own (optional)
 #   vip_track() -> what keepalived tracks for the feature's vip (default: its first unit runs; see below)
+#   vip_hosts() -> the site names reached at the feature's vip, which the edge sends there (default below)
 # and, all optional, idempotent and dry-run aware, the lifecycle hooks the apply
 # step calls (each returns the list of things it changed):
 #   pre_install(@missing) before the packages go on (debconf seeds, a role file)
@@ -74,6 +75,17 @@ sub vip_track ($self) {
     require Hearth::VIP;
     my ($units) = $self->cli ? eval { $self->cli->features->units_for($self->name, $self->fcfg, $self) } : undef;
     return Hearth::VIP::default_track($units // []);
+}
+# The host names that belong to the feature's floating address: `hearth --json status` reports them under
+# `vips[].hosts`, and the edge sends those sites to the vip instead of pooling them over the nodes
+# (docs/edge.md) -- for a service that is one writer at a time behind its vip (calendar: Radicale). The
+# default is the names the module puts on the certificate (tls_names), else the hosts of its http_sites
+# made whole with base_domain, else none. A module whose sites are multi-active returns none (web).
+sub vip_hosts ($self) {
+    return map { lc } $self->tls_names if $self->can('tls_names');
+    return () unless $self->can('http_sites');
+    my $bd = lc(eval { $self->config->load->{base_domain} } // '');
+    return map { /\./ ? lc : lc($_) . ".$bd" } map { ref $_->{host} eq 'ARRAY' ? @{ $_->{host} } : ($_->{host} // ()) } eval { $self->http_sites };
 }
 sub forget ($self) { return () }
 sub data ($self) { return () }
