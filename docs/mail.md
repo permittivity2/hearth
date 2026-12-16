@@ -19,6 +19,8 @@ features:
     dmarc_policy: none             # the published DMARC policy: none | quarantine | reject
     block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias (below)
     block_link_url: https://login.example.com   # where that link points; only needed when the login runs on another node
+    storage: auto                  # local | shared | auto: is mailbox_root shared storage? (several mail nodes, below)
+    vip: 198.51.100.140            # the mail pool's floating address: IMAP, delivery and SASL fail over together (below)
 ```
 
 What runs:
@@ -29,7 +31,8 @@ What runs:
   accepted and routed the same way, delivery to Dovecot over LMTP (a socket), no relay for strangers.
 - **Dovecot**: IMAP on 143 (STARTTLS) and 993, LMTP for Postfix, SQL passdb/userdb against the identity
   schema with a read-only `mail` database role (SELECT on a few columns of `identity.accounts` and
-  `identity.credentials`), maildir storage owned by `vmail`.
+  `identity.credentials`), maildir storage owned by `vmail` -- on one node's disk, or on storage several mail
+  nodes share ("Several mail nodes", below).
 - **TLS from day one**: a self-signed certificate for `mail.<base_domain>` is made on enable
   (`/etc/hearth/tls/mail.crt`). With the **certificates feature** enabled, Postfix and Dovecot serve its node
   certificate instead (`/etc/hearth/tls/node-fullchain.crt`: the Hearth CA's, or Let's Encrypt's) and are
@@ -97,7 +100,87 @@ that way, and the firewall feature opens these ports to the edges alone -- Postf
 setting for the PROXY protocol, so with `fleet.edges` set and the firewall feature off, `hearth status` reports
 a problem; 25/587/143/993 stay as they are
 for direct connections. `hearth status --json` reports `edge_ports` so the edge knows to use them;
-`hearth mail status` lists them. Remove `fleet.edges` and the listeners go on the next apply.
+`hearth mail status` lists them. Remove `fleet.edges` and the listeners go on the next apply. Every listener,
+the edge ones included, is bound to every address of the node, so on a mail pool (below) the edge reaches them
+at the vip as well as at the node's own address.
+
+## Several mail nodes
+
+One mail node is a pool of one: nothing below is set, and nothing below is rendered. A second mail node makes
+a pool, and two things are different about a pool. **The mailboxes must be the same on every node**, and **the
+mailbox side is one node at a time**.
+
+**Shared storage.** Dovecot 2.4 has no replicator: the way several Dovecot servers serve one set of mailboxes is
+one filesystem mounted on all of them (NFS, or anything else that is the same disk everywhere). Hearth never
+mounts anything -- the admin provides the mount (`/etc/fstab`, a systemd mount unit, a container's mount point
+from the host) at `mailbox_root` on every mail node -- and Hearth checks it. `features.mail.storage`:
+
+- `auto` (the default): the root is treated as shared when the filesystem under it is a network or cluster type
+  (`findmnt -T`: nfs, nfs4, cifs, sshfs, ceph, glusterfs, ocfs2, gfs2 -- `Hearth::Storage`). A local disk is local,
+  as today.
+- `shared`: treat it as shared whatever the filesystem says (DRBD, a cluster volume that looks local).
+- `local`: treat it as local whatever the filesystem says.
+
+What shared changes (and only then; a local root renders byte for byte what it did before):
+
+- Dovecot keeps its **indexes on the node**, under `/var/lib/dovecot/indexes/<domain>/<user>` (2.4
+  `mail_index_path`; 2.3 `INDEX=` in `mail_location`), with `mmap_disable = yes`, `mail_fsync = always` and
+  `lock_method = fcntl` -- what Dovecot's own NFS page asks for (and not `mail_nfs_index`/`mail_nfs_storage`,
+  which that page says to leave off). Indexes are a cache: a node that loses them rebuilds them from the
+  maildirs.
+- `dovecot.service` and `postfix.service` get `RequiresMountsFor=<mailbox_root>`, so neither starts into an
+  empty mount point and writes a node's own copy of a mailbox into the root filesystem.
+- `vmail` is created with **uid 5000 on every node** (`Hearth::Storage::pinned_uid`) when that uid is free; a
+  file on shared storage has one owner, a number, and it must be the same number everywhere. (The fleet this
+  replaces learned it on 2026-09-25: one node mounted the storage as another uid and mail was silently
+  unreadable there.) A node whose `vmail` already exists with another uid keeps it, and `hearth doctor` says when
+  the owner on disk is not this node's `vmail`.
+- `hearth apply` refuses -- and `hearth doctor` reports -- `storage: shared` while the root sits on the root
+  filesystem (nothing is mounted there), and, once a root has been shared, a root that turns up on the root
+  filesystem again under `auto` (the mount is missing; `storage: local` says you mean it). `hearth mail status`
+  shows `storage: shared (nfs4)` or `local`.
+
+**The vip.** Dovecot does not support two servers serving the same user at the same time, so the mailbox side
+of a pool is active/passive: one node serves IMAP, takes LMTP deliveries and answers SASL for everyone, and the
+others stand by. The one address clients and the other nodes use is `features.mail.vip`, a floating address on
+the fleet plane that keepalived moves to another mail node when the holder goes away (`Hearth::VIP`,
+`docs/redundancy.md`). With a vip set:
+
+- **Postfix on every mail node** delivers over `lmtp:inet:<vip>:24` and authenticates submissions through
+  `inet:<vip>:12345` instead of Dovecot's sockets in its own queue. Postfix itself is multi-active: every mail
+  node accepts mail on 25 and 587 and signs it; the edge round-robins over them.
+- **Dovecot on every mail node** listens for LMTP on 24 and for SASL on 12345 -- on every address of the node,
+  never on the vip by name: the vip is absent on a node that does not hold it, and a listener bound to it would
+  not start. Only the holder is reached through the vip, so **IMAP, LMTP delivery and SASL fail over
+  together** (the invariant the fleet this replaces ran on): a client's IMAP session, a delivery in flight and a
+  submission all land on the same node, the one that has the indexes it is writing.
+- **The firewall** opens 24 and 12345 only to the vip's network (the one of this node's networks the vip is
+  in: the other mail nodes' Postfix connects from there), and everything else as before.
+- `hearth doctor` refuses a vip without shared storage ("a vip needs shared storage: the mailboxes must be the
+  same on every node"), a vip in none of the node's networks, and probes LMTP and SASL on the node itself as it
+  does IMAP (whether the vip answers is the edge's business). On a node that does not hold the vip it notes so.
+- **The backup** of the maildirs (the backup feature's `backup_paths`) runs on the vip holder alone: one
+  filesystem, one copy. A pool of one holds everything, so a single node backs up as before. `/etc/hearth`
+  (DKIM keys, the role's password) is backed up by every node as always.
+
+What every mail node must share travels by `hearth export | hearth import`: the mail role's password
+(`/etc/hearth/secrets/mail.password`), the DKIM keys and which selector signs, `fleet.edges`, the suite
+database. A DKIM rotation done on one node reaches the others the same way (export | import, then
+`hearth fleet apply`). Antispam (rspamd, redis) stays per node.
+
+**Adding a mail node:**
+
+1. Mount the shared storage at `mailbox_root` on the node that has mail today and on the new one (same path,
+   same export); `hearth doctor` on the first says `storage: shared` once it is a network mount, or set
+   `storage: shared`.
+2. On the node that has mail: `hearth export | ssh new sudo hearth import` (the secrets, the DKIM keys, the
+   database, the CA, the fleet block).
+3. On the new node: `sudo hearth enable mail` (and `antispam`). It renders for shared storage, `vmail` gets
+   uid 5000, Dovecot's indexes get their local home.
+4. Set `features.mail.vip` on every mail node (an unused address on the fleet plane), then `hearth fleet apply`
+   from a master: Postfix on both now delivers to the vip, Dovecot listens for it, the firewall opens the two
+   ports to the pool, keepalived floats the address, the edge sends IMAP to the vip and round-robins 25/587
+   over both.
 
 ## Verbs
 
