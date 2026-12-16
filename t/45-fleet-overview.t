@@ -28,7 +28,7 @@ sub mask ($u, $s = 'masked') { return { unit => $u, status => $s, tied => $F, wa
 my %status = (
     '10.0.0.5' => { hearth => '0.56.1', hostname => 'node5', base_domain => 'home.test', ok => $F, vips => [ { feature => 'mail', address => '10.0.0.140', held => $T } ], ram_mb => 1024, ram_avail_mb => 500, disk_avail_mb => 9000, uptime_seconds => 86400 * 3 + 7,
                     features => [ { name => 'web', enabled => $T, problem => $F, units => [ unit('nginx.service') ], warnings => [] },
-                                  { name => 'db', enabled => $T, problem => $F, units => [ { unit => 'patroni.service', status => 'active', tied => $T, wanted => $T }, mask('postgresql.service') ], warnings => [ 'db: 3 roles' ] },
+                                  { name => 'db', enabled => $T, problem => $F, units => [ { unit => 'patroni.service', status => 'active', tied => $T, wanted => $T }, mask('postgresql.service') ], warnings => [ 'db: 3 roles' ], cluster => { scope => '18-main', role => 'primary', leader => 'node5' } },
                                   { name => 'mail', enabled => $T, problem => $T, units => [ unit('postfix.service'), unit('dovecot.service', 'inactive') ], warnings => [ 'mail: dovecot.service is not running' ] },
                                   { name => 'login', enabled => $T, problem => $T, units => [ unit('hearth-login.service') ], warnings => [ 'login: hearth-login is not answering on http://127.0.0.1:8081' ] },
                                   { name => 'backup', enabled => $F, state => 'off', problem => $F, units => [ unit('hearth-backup.timer', 'masked') ], warnings => [] } ],
@@ -57,6 +57,7 @@ my ($n5, $n6, $n7) = @{ $ov->{nodes} };
 is $n5->{hostname}, 'node5'; is $n5->{name}, 'node5.home.test', 'the certificate name from the pin'; is $n5->{hearthd}, '0.56.1'; ok $n5->{reachable}, 'reachable'; ok !$n5->{ok}, 'not ok'; ok !$n5->{healthy}, 'not healthy';
 is $n5->{uptime_seconds}, 86400 * 3 + 7, 'uptime rides along'; is $n5->{ram_avail_mb}, 500; is $n5->{last_contact}, 1000;
 is_deeply { map { $_ => $n5->{features}{$_}{state} } @{ $ov->{features} } }, { backup => 'off', db => 'ok', login => 'problem', mail => 'down', web => 'ok', newthing => 'off' }, 'node5: off, ok, problem, down' or diag explain $n5->{features};
+is $n5->{features}{db}{role}, 'leader', 'a clustered feature says what the member is (Patroni\'s primary = the leader)'; ok !exists $n6->{features}{web}{role}, 'no role where none is reported';
 is_deeply $n5->{features}{mail}{problems}, [ 'dovecot.service inactive', 'dovecot.service is not running' ], 'down: the unit named, then the words (the doctor\'s line on the same unit is not repeated)' or diag explain $n5->{features}{mail};
 is_deeply $n5->{features}{login}{problems}, [ 'hearth-login is not answering on http://127.0.0.1:8081' ], 'problem: status and doctor say the same once' or diag explain $n5->{features}{login};
 is_deeply $n5->{features}{db}{notes}, [ '3 roles' ], 'an ok feature keeps its notes'; is_deeply $n5->{features}{db}{problems}, [];
@@ -95,9 +96,10 @@ is_deeply \@lines, [ 'node5: login: hearth-login is not answering on http://127.
                      'node5: warning: RAM oversubscribed: enabled features need 2000 MB, this machine has 1024 MB',
                      'node6: backup: hearth-backup.timer active (the feature is off); hearth-backup.timer active (the feature is off: hearth apply stops it)', "node7: UNREACHABLE: $NO_LISTENER" ], 'the problem lines, node by node' or diag explain \@lines;
 my @t = Hearth::Fleet::Overview::text($ov, now => 2010);
-is $t[0], 'NODE              HEARTHD  backup   db  login    mail  web  newthing', 'the header: node, version, one column per feature' or diag $t[0];
-is $t[1], 'node5 (10.0.0.5)  0.56.1   -        ok  PROBLEM  DOWN  ok   -', 'node5 row' or diag $t[1];
-is $t[2], 'node6 (10.0.0.6)  0.56.0   PROBLEM  -   -        -     ok   ok', 'node6 row' or diag $t[2];
+ok((grep { /^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok \(leader\)/ } @t), 'the terminal grid: the db cell says ok (leader)') or diag explain \@t;
+is $t[0], 'NODE              HEARTHD  backup   db           login    mail  web  newthing', 'the header: node, version, one column per feature' or diag $t[0];
+is $t[1], 'node5 (10.0.0.5)  0.56.1   -        ok (leader)  PROBLEM  DOWN  ok   -', 'node5 row' or diag $t[1];
+is $t[2], 'node6 (10.0.0.6)  0.56.0   PROBLEM  -            -        -     ok   ok', 'node6 row' or diag $t[2];
 is $t[3], "node7 (10.0.0.7)  UNREACHABLE: $NO_LISTENER", 'the unreachable row is one line, and widens no column' or diag $t[3];
 is $t[4], '', 'a blank line'; like $t[5], qr/^  node5: login: /, 'then the words'; unlike join("\n", @t), qr/node7: UNREACHABLE/, 'the unreachable row is not repeated below';
 is $t[-1], '3 nodes, 2 reachable, 3 features with problems', 'the summary line' or diag $t[-1];

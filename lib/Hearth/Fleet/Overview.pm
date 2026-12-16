@@ -110,6 +110,11 @@ sub _node_row ($a, $now) {
         else { $state = 'ok'; @notes = @w }
         my %seen;
         $cells{$name} = { state => $state, problems => [ grep { !$seen{$_}++ } @problems ], notes => [ grep { !$seen{$_}++ } @notes ] };
+        # a clustered feature says what this member is (the database: leader or replica, docs/db.md)
+        if (ref $f->{cluster} eq 'HASH' && defined $f->{cluster}{role} && length $f->{cluster}{role}) {
+            my $role = lc $f->{cluster}{role}; $role = 'leader' if $role =~ /^(primary|master)$/;
+            $cells{$name}{role} = $role;
+        }
     }
     # status's warnings: a feature's own ("mail: ...") are in its cell already; the rest are the node's
     my %feat = map { $_ => 1 } keys %cells;
@@ -154,7 +159,7 @@ sub text ($ov, %o) {
     for my $n (@{ $ov->{nodes} }) {
         my $who = ($n->{hostname} // $n->{node}) . ($n->{hostname} && $n->{hostname} ne $n->{node} ? " ($n->{node})" : '');
         if (!$n->{reachable}) { push @rows, { who => $who, error => $n->{error} }; next }
-        push @rows, { who => $who, cells => [ $n->{hearthd} // '?', map { my $s = $n->{features}{$_}{state}; $s eq 'off' ? '-' : $s eq 'problem' ? 'PROBLEM' : $s eq 'down' ? 'DOWN' : 'ok' } @f ] };
+        push @rows, { who => $who, cells => [ $n->{hearthd} // '?', map { my $c = $n->{features}{$_}; my $s = $c->{state}; ($s eq 'off' ? '-' : $s eq 'problem' ? 'PROBLEM' : $s eq 'down' ? 'DOWN' : 'ok') . ($c->{role} ? " ($c->{role})" : '') } @f ] };
     }
     # widths from the header and the reachable rows; an unreachable row is one line of its own, so its words widen nothing
     my @w = map { length } @head;

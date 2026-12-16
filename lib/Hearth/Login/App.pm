@@ -858,7 +858,7 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .fleet__grid th.fleet__f{font-weight:var(--weight-normal);text-transform:none;letter-spacing:0}
 .fleet__name{display:block;color:var(--silver-bright);font-weight:var(--weight-semibold)}.fleet__host small{display:block;color:var(--text-muted);white-space:normal;overflow-wrap:anywhere}.fleet__host .pill{margin-top:var(--space-1)}
 .fleet__cell--ok{color:var(--success);background:rgba(92,158,124,.10)}.fleet__cell--problem{color:var(--error);background:rgba(216,92,92,.16);font-weight:var(--weight-semibold)}
-.fleet__cell--down{color:#fff;background:rgba(216,92,92,.55);font-weight:var(--weight-semibold)}.fleet__cell--off{color:var(--text-muted)}
+.fleet__cell--down{color:#fff;background:rgba(216,92,92,.55);font-weight:var(--weight-semibold)}.fleet__cell--off{color:var(--text-muted)}.fleet__role{font-weight:var(--weight-normal);opacity:.8}
 .fleet__grid tr.fleet__node--unreachable td.fleet__host{box-shadow:inset 3px 0 0 var(--error)}td.fleet__unreachable{text-align:left;color:var(--error);background:rgba(216,92,92,.16);white-space:normal;overflow-wrap:anywhere}
 .fleet__problems{list-style:none;margin-top:var(--space-4);font-size:var(--app-sm)}.fleet__problems li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.fleet__problems li:first-child{border-top:none}.fleet__problems b{color:var(--silver-bright);font-weight:var(--weight-medium)}
 .fleet__legend{margin-top:var(--space-3);font-size:var(--app-xs);color:var(--text-muted)}.fleet__legend span{display:inline-block;margin-right:var(--space-3);padding:0 var(--space-2);border-radius:var(--radius-sm)}
@@ -1215,7 +1215,7 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 </td>
 %       for my $f (@{ $ov->{features} }) {
 %         my $c = $n->{features}{$f} // { state => 'off' };
-<td class="fleet__cell fleet__cell--<%= $c->{state} %>" title="<%= $title->($c) %>"><%= $word{ $c->{state} } // $c->{state} %></td>
+<td class="fleet__cell fleet__cell--<%= $c->{state} %>" title="<%= $title->($c) %>"><%= $word{ $c->{state} } // $c->{state} %><% if ($c->{role}) { %> <small class="fleet__role"><%= $c->{role} %></small><% } %></td>
 %       }
 </tr>
 %     }

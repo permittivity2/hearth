@@ -308,7 +308,7 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     my $ov = Hearth::Fleet::Overview::build(now => time - 20, features => [qw(db login mail web)], from => { hostname => 'node-a', address => '198.51.100.1' }, answers => [
         { node => '198.51.100.1', pin => { name => 'node-a.home.test', hearthd => '0.56.1', last_contact => time - 20 },
           status => { hearth => '0.56.1', hostname => 'node-a', ok => $F, vips => [ { feature => 'web', address => '198.51.100.240', held => $T } ], ram_mb => 1536, ram_avail_mb => 700, disk_avail_mb => 4000, uptime_seconds => 400000, warnings => [],
-                      features => [ { name => 'db', enabled => $T, problem => $F, units => [ $u->('postgresql.service') ], warnings => [] }, { name => 'login', enabled => $T, problem => $F, units => [ $u->('hearth-login.service') ], warnings => [] },
+                      features => [ { name => 'db', enabled => $T, problem => $F, units => [ $u->('postgresql.service') ], warnings => [], cluster => { role => 'replica', leader => 'node-b' } }, { name => 'login', enabled => $T, problem => $F, units => [ $u->('hearth-login.service') ], warnings => [] },
                                     { name => 'mail', enabled => $T, problem => $T, units => [ $u->('postfix.service'), $u->('dovecot.service', 'FAILED') ], warnings => [ 'mail: dovecot.service is not running' ] }, { name => 'web', enabled => $T, problem => $F, units => [ $u->('nginx.service') ], warnings => [] } ] },
           doctor => { healthy => $F, problems => [ 'mail: dovecot.service FAILED' ] } },
         { node => '198.51.100.2', pin => { name => 'node-b.home.test', hearthd => '0.56.1', last_contact => time - 20 },
@@ -323,7 +323,7 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
       ->text_is('#fleet tbody tr:nth-child(1) .fleet__name' => 'node-a')->text_like('#fleet tbody tr:nth-child(1) td.fleet__host small' => qr/^198\.51\.100\.1 . hearthd 0\.56\.1 . up 4 d . RAM 700 of 1536 MB free . disk 4000 MB free$/, 'the host cell: address, version, uptime, RAM, disk')
       ->text_is('#fleet tbody tr:nth-child(1) td.fleet__host .pill--ok' => 'up')->text_is('#fleet tbody tr:nth-child(1) td.fleet__host .pill--error' => 'not healthy')
       ->text_is('#fleet tbody tr:nth-child(1) td.fleet__cell--down' => 'down')->element_exists('#fleet tbody tr:nth-child(1) td.fleet__cell--down[title*="dovecot.service FAILED"]', 'the words on hover')
-      ->element_count_is('#fleet tbody tr:nth-child(1) td.fleet__cell--ok', 3, 'three ok cells')
+      ->element_count_is('#fleet tbody tr:nth-child(1) td.fleet__cell--ok', 3, 'three ok cells')->text_is('#fleet tbody tr:nth-child(1) td.fleet__cell--ok:nth-child(2) .fleet__role' => 'replica', 'the db cell says what the member is')
       ->text_is('#fleet tbody tr:nth-child(2) td.fleet__cell--problem' => 'problem')->element_count_is('#fleet tbody tr:nth-child(2) td.fleet__cell--off', 3, 'node-b: three features off')
       ->element_exists('#fleet tbody tr:nth-child(3).fleet__node--unreachable')->text_is('#fleet tbody tr:nth-child(3) .fleet__name' => 'node-c', 'the unreachable node, named from its pin')
       ->text_like('#fleet tbody tr:nth-child(3) td.fleet__unreachable' => qr/^UNREACHABLE: no listener on 198\.51\.100\.3:8470/)->element_exists('#fleet tbody tr:nth-child(3) td.fleet__unreachable[colspan="4"]', 'one red row across the grid')
