@@ -37,6 +37,7 @@ $ENV{HEARTH_ETCD_DATA}    = "$d/etcd-data/hearth";
 $ENV{HEARTH_SYSTEMD_ETC}  = "$d/etc";
 $ENV{HEARTH_ETC}          = "$d/hearth-etc";
 $ENV{HEARTH_VIP_DIR}      = "$d/vip";
+$ENV{HEARTH_KEEPALIVED_CONF} = "$d/keepalived.conf";   # the vip feature renders for cluster.vip during the apply below
 spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 mkdir "$d/schema/demo"; spew_atomic("$d/schema/demo/001_init.sql", "CREATE TABLE demo_things (id serial PRIMARY KEY);\n");
@@ -149,7 +150,7 @@ rest_leader();
     ok((grep { "@{ $_->{argv} }" eq 'apt-cache show postgresql' } @cmds), 'apt was asked which postgresql it would bring');
     mkdir "$d/pglib/18"; mkdir "$d/pglib/18/bin"; spew_atomic("$d/pglib/18/bin/postgres", "#!/bin/sh\n", 0755);
     is Hearth::DB::Cluster::pg_version(mod()), 18, 'installed: the version from /usr/lib/postgresql';
-    is_deeply [ mod()->units_nowait ], ['etcd.service'], 'etcd is started without waiting (it needs the other members)';
+    is_deeply [ mod()->units_nowait ], [ 'etcd.service', 'patroni@18-main.service' ], 'both are started without waiting (etcd needs the other members; patroni is ordered after it)';
     is_deeply mod()->vip_track, { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, fall => 2, rise => 2, weight => 50, preempt => 1 }, 'the vip track script: Patroni\'s /leader by absolute path (keepalived runs it as root), the weight decides';
     is_deeply [ mod()->firewall_ports ], [ { port => 5432, proto => 'tcp', from => ['203.0.113.0/24'] },
                                            map { { port => $_, proto => 'tcp', from => [ '203.0.113.11/32', '203.0.113.12/32', '203.0.113.13/32' ] } } 2379, 2380, 8008 ], 'the firewall: postgres from the fleet network, etcd and the REST API from the members';
@@ -378,9 +379,9 @@ rest_leader();
     like $ch, qr/told postgresql-common not to create a main cluster/, 'apply: pre_install ran before the install';
     like $ch, qr/tied etcd\.service to hearth\.target/, 'apply: etcd gated';
     like $ch, qr/started etcd\.service \(not waited for: it is ready once the other members are up\)/, 'apply: etcd started without waiting';
-    like $ch, qr/tied patroni\@18-main\.service to hearth\.target.*started patroni\@18-main\.service/, 'apply: patroni gated and started';
+    like $ch, qr/tied patroni\@18-main\.service to hearth\.target.*started patroni\@18-main\.service \(not waited for/, 'apply: patroni gated and started without waiting';
     ok((grep { /^systemctl --no-ask-password start --no-block -- etcd\.service$/ } @sys), 'systemctl start --no-block for etcd');
-    ok((grep { /^systemctl --no-ask-password start -- patroni\@18-main\.service$/ } @sys), 'a plain start for patroni');
+    ok((grep { /^systemctl --no-ask-password start --no-block -- patroni\@18-main\.service$/ } @sys), 'and for patroni (ordered after etcd, it would wait for etcd\'s quorum too)');
     ok((grep { /^systemctl --no-ask-password mask --runtime -- etcd\.service patroni\@18-main\.service$|mask --runtime -- etcd\.service$/ } @sys), 'the units runtime-masked before the install') or diag explain \@sys;
     $active{'etcd.service'} = 'activating';
     @sys = ();

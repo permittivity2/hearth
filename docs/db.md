@@ -71,8 +71,9 @@ noted when missing); a cluster block under manager systemd is a problem.
    - `/etc/default/etcd`: this member (named by its address) with peer and client URLs on its fleet
      address, the initial cluster from the members, its data in `/var/lib/etcd/hearth`, v2 off,
      revision-bounded auto-compaction. `etcd.service` is gated under `hearth.target` and started
-     without waiting for it: an etcd member is not ready before a majority of the members is up, so
-     the first `enable` returns at once and etcd waits (five minutes) for the second member.
+     without waiting for it (Patroni's unit, ordered after it, likewise): an etcd member is not ready
+     before a majority of the members is up, so the first `enable` returns at once and etcd waits
+     (five minutes) for the second member; until then `hearth status` shows both units activating.
    - `/etc/patroni/<ver>-main.yml` (root, group postgres, 0640): Debian's layout -- scope
      `<ver>-main` (the Debian helpers `pg_createcluster_patroni` / `pg_clonecluster_patroni` derive
      version and cluster from it), data in `/var/lib/postgresql/<ver>/main`, config in

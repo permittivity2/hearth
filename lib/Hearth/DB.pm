@@ -56,8 +56,9 @@ sub db_cfg ($self) { return $self->config->load->{database} }
 
 # the units whose names depend on the machine: etcd and patroni@<ver>-<name>
 sub units ($self) { return $self->patroni ? Hearth::DB::Cluster::units($self) : () }
-# started without waiting: an etcd member of a fresh cluster is not ready before the others are up
-sub units_nowait ($self) { return $self->patroni ? ('etcd.service') : () }
+# started without waiting: an etcd member of a fresh cluster is not ready before the others are up, and
+# Patroni's unit is ordered after it, so a blocking start of either would hang the first member's enable
+sub units_nowait ($self) { return $self->patroni ? Hearth::DB::Cluster::units($self) : () }
 sub pre_install ($self, @missing) { return $self->patroni ? Hearth::DB::Cluster::pre_install($self, @missing) : () }
 sub prepare ($self) { return $self->patroni ? Hearth::DB::Cluster::prepare($self) : () }
 # the vip feature's track script (Hearth::VIP): Patroni's /leader answers 200 on the leader only, so the
