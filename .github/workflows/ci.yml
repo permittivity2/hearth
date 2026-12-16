@@ -659,3 +659,55 @@ jobs:
           sudo journalctl --no-pager -n 20 -u hearth-fleet-refresh || true
           sudo journalctl --no-pager -n 40 -u prometheus.service -u prometheus-alertmanager.service -u prometheus-blackbox-exporter.service -u grafana-server.service || true
           ls -la /etc/nginx/sites-enabled/ || true
+
+  # The db feature's Patroni manager, as a cluster of one: etcd, Patroni bootstrapping through Debian's helper,
+  # post_init making the roles, `hearth db init` on the leader, the doctor reading the cluster. Its own runner:
+  # the build job's database is the stock cluster, and a node is one or the other.
+  patroni:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl libcryptx-perl
+      - name: Build the package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist && mv ../hearthd_*.deb dist/
+      - name: A Patroni cluster of one
+        run: |
+          set -x
+          sudo apt-get install -y ./dist/hearthd_*.deb
+          # the runner's own postgresql (an empty main cluster, stopped) is what an admin's box may have: hearth drops it
+          pg_lsclusters || true
+          me=$(ip -4 route get 1.1.1.1 | awk '/src/ { for (i = 1; i <= NF; i++) if ($i == "src") print $(i + 1) }')
+          printf "features:\n  db:\n    manager: patroni\n    cluster:\n      name: main\n      members: [%s]\n" "$me" | sudo tee /etc/hearth/config.d/db.yml
+          sudo hearth enable db
+          systemctl is-active etcd.service
+          systemctl is-enabled postgresql.service | grep -qx masked
+          sudo test -f /etc/patroni/*-main.yml
+          grep -q "^ETCD_INITIAL_CLUSTER=$me=http://$me:2380$" /etc/default/etcd
+          # the one member becomes the leader: Debian's helper runs initdb, post_init makes the roles
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:8008/leader && break; sleep 3; done
+          curl -sf http://127.0.0.1:8008/leader >/dev/null
+          sudo journalctl -u "patroni@*" --no-pager | grep -i "post_bootstrap\|bootstrap" | tail -5 || true
+          sudo hearth db status
+          # the leader: the role's password, the migrations; a second init changes nothing
+          sudo hearth db init
+          sudo hearth db init | grep -qx "nothing to do"
+          sudo hearth db status --json > /tmp/dbstatus.json
+          cat /tmp/dbstatus.json
+          python3 -c "import json; d = json.load(open('/tmp/dbstatus.json')); assert d['cluster']['leader'], d; assert d['probe'], d; assert d['database']['host'] == '$me', d"
+          hearth status --json > /tmp/status.json
+          python3 -c "import json; d = json.load(open('/tmp/status.json')); row = [f for f in d['features'] if f['name'] == 'db'][0]; assert row['cluster']['leader'], row; assert not row['problem'], row"
+          sudo hearth db psql --superuser -X -At -c "select rolname from pg_roles where rolname in ('hearth', 'prometheus', 'replicator') order by 1" | tee /tmp/roles
+          test "$(cat /tmp/roles)" = "$(printf 'hearth\nprometheus\nreplicator')"
+          sudo hearth db psql -X -At -c "select current_database()" | grep -qx hearth
+          sudo grep -q "^ETCD_INITIAL_CLUSTER_STATE=existing$" /etc/default/etcd
+          # off and gone: the files leave, the data too
+          sudo hearth disable db
+          sudo hearth forget db --data
+          sudo test ! -e /etc/patroni/*-main.yml
+          sudo test ! -e /var/lib/etcd/hearth
+          sudo test ! -e /etc/postgresql-common/createcluster.d/hearth.conf

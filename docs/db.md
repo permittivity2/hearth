@@ -84,7 +84,11 @@ noted when missing); a cluster block under manager systemd is a problem.
      `bootstrap.post_init: /usr/libexec/hearth/hearth-db-post-init`. The unit is the package's
      template, `patroni@<ver>-main.service`, gated under `hearth.target`, with a drop-in that orders
      it after etcd and makes it restart on failure.
-   - On the member that bootstraps the cluster (the first to find etcd's quorum), Patroni runs
+   - Patroni says `waiting on etcd` until **every** etcd member is up, not just a majority: etcd
+     decides the cluster's version only when it knows all its members, and Patroni reads that version
+     first. So enable the members within the same while, and expect the leader race only after the
+     last `enable`; the vip may sit on a member before there is a leader (nothing answers on it then).
+   - On the member that bootstraps the cluster (the first to win the leader race), Patroni runs
      `initdb` through Debian's helper and then `hearth-db-post-init`, which makes the `hearth` role,
      the `hearth` database (UTF-8 from template0) and the `prometheus` role with `pg_monitor` -- no
      password in it, it runs as postgres and cannot read root's secrets. The other members clone
