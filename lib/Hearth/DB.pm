@@ -62,7 +62,7 @@ sub pre_install ($self, @missing) { return $self->patroni ? Hearth::DB::Cluster:
 sub prepare ($self) { return $self->patroni ? Hearth::DB::Cluster::prepare($self) : () }
 # the vip feature's track script (Hearth::VIP): Patroni's /leader answers 200 on the leader only, so the
 # leader holds the cluster's vip and a switchover moves it; the weight decides, the leader always wins
-sub vip_track ($self) { return { script => 'curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, weight => 50, preempt => 1 } }
+sub vip_track ($self) { return { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, fall => 2, rise => 2, weight => 50, preempt => 1 } }
 # the fleet screen: the cluster as this member sees it (hearth status --json, the db row's `cluster`)
 sub status_extra ($self) { return $self->patroni ? { cluster => Hearth::DB::Cluster::cluster_state($self) } : {} }
 
