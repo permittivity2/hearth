@@ -5,6 +5,7 @@ use File::Path qw(make_path);
 use File::Temp qw(tempfile);
 use File::Copy qw(copy);
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool);
+use Hearth::VIP ();
 
 # Feature module `firewall`: this node's nftables ruleset, derived from the
 # enabled features. Input is closed by default; what the enabled features listen
@@ -38,7 +39,10 @@ sub runner      ($self) { return $self->{runner} // \&run_cmd }
 sub ssh_client  ($self) { return $self->{ssh_client} // (split ' ', $ENV{SSH_CLIENT} // $ENV{SSH_CONNECTION} // '')[0] }
 sub is_root     ($self) { return $self->{is_root} // ($> == 0) }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_file include_dir ssh_client ports is_root) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_file include_dir ssh_client ports is_root ifaces) }
+# the ruleset derives from every enabled feature, so a partial apply (hearth enable mail, a vip set on web)
+# re-derives it too: idempotent, nft runs only when the text changed
+sub reconcile_after_others { 1 }
 
 sub verbs ($self) {
     return (
@@ -137,6 +141,25 @@ sub metrics_ports ($self) {
     return @p;
 }
 
+# The floating addresses (Hearth::VIP, docs/redundancy.md): VRRP adverts for a vip come in on the interface
+# that carries the vip's network, from that network, to the VRRP multicast group -- that and nothing else is
+# accepted; IGMP on that interface too, so a switch that snoops multicast keeps forwarding the group to this
+# node. One entry per interface and network: { iface, net, features }. Nothing without a vip: the pool of one.
+sub vip_rules ($self) {
+    my $cli = $self->cli or return ();
+    my $cfg = eval { $cli->config->load } // return ();
+    return () unless Hearth::VIP::wanted($cfg);
+    my $ifaces = $self->{ifaces} // [ $cli->node->ipv4_interfaces ];
+    my (@r, %at);
+    for my $i (grep { !$_->{problem} } Hearth::VIP::instances($cfg, $ifaces)) {
+        my $net = Hearth::VIP::network($i->{address}, $i->{prefix});
+        my $k = "$i->{iface} $net";
+        push @r, ($at{$k} = { iface => $i->{iface}, net => $net, features => [] }) unless $at{$k};
+        push @{ $at{$k}{features} }, "$i->{feature} $i->{address}";
+    }
+    return @r;
+}
+
 sub _port_num ($p) { return ($p =~ /^(\d+)/)[0] // 0 }
 sub _nft_set ($list) { return '{ ' . join(', ', @$list) . ' }' }
 
@@ -193,6 +216,10 @@ sub render ($self) {
             push @l, sprintf('        %s saddr %s %s dport %s accept    # %s', $kw, _nft_set(\@n), $p->{proto}, $p->{port}, $p->{feature});
         }
     }
+    for my $v ($self->vip_rules) {
+        push @l, sprintf('        iifname "%s" ip saddr %s ip daddr 224.0.0.18 ip protocol 112 accept    # vrrp: %s', $v->{iface}, $v->{net}, join(', ', @{ $v->{features} }));
+        push @l, sprintf('        iifname "%s" ip protocol igmp accept    # multicast membership (vrrp)', $v->{iface});
+    }
     push @l, '    }',
              '    chain forward { type filter hook forward priority filter; policy drop; }',
              '    chain output { type filter hook output priority filter; policy accept; }',
@@ -211,7 +238,8 @@ sub summary ($self) {
     my @open = sort { _port_num($a) <=> _port_num($b) || $a cmp $b } keys %any;
     return join('; ', 'ssh from ' . (@admin ? join(', ', @admin) : 'anywhere'),
                       (@open ? 'open ' . join(', ', @open) : 'nothing else open'),
-                      (map { "$_->{port}" . ($_->{proto} eq 'udp' ? '/udp' : '') . ' from ' . join(', ', @{ $_->{from} }) } @restricted));
+                      (map { "$_->{port}" . ($_->{proto} eq 'udp' ? '/udp' : '') . ' from ' . join(', ', @{ $_->{from} }) } @restricted),
+                      (map { "vrrp on $_->{iface} from $_->{net}" } $self->vip_rules));
 }
 
 # ---- nft --------------------------------------------------------------------------------

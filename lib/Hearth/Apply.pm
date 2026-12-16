@@ -81,6 +81,13 @@ sub run ($self) {
             $self->_reconcile_module($name, $m, \%r);
         }
     }
+    # the floating addresses: keepalived rendered from every enabled feature's `vip` (Hearth::VIP), after the
+    # features so one switched on or off this run is seen; not at --boot (hearth.target starts keepalived like
+    # the rest). A node with no vip configured and nothing of this set up runs no command here: the pool of one.
+    if ($self->{reconcile}) {
+        require Hearth::VIP;
+        eval { Hearth::VIP::apply($self, $cfg, \%r); 1 } or push @{ $r{errors} }, 'vip: ' . errmsg($@);
+    }
     eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
     $self->{state}->save;
     return \%r;

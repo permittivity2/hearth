@@ -281,6 +281,16 @@ master that has never asked, no master key on this node (only needed to ask othe
 `fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
 dns node with the rest.
 
+## Pools and floating addresses
+
+A pool is the nodes of the fleet that run a feature; nothing lists it (`docs/redundancy.md`). What the
+listener adds for pools is in the status answer: `hearth --json status` carries `vips: [ { feature, address,
+held } ]`, one entry per floating address the node floats and whether it holds it now (`held` 0 or 1), and
+the fleet overview keeps that list per node (`nodes[].vips`) for the fleet screen and `hearth fleet overview
+--json`. A vip's trouble -- keepalived not running, the holder flag disagreeing with the interface, a vip that
+cannot be floated on the node -- comes through `hearth fleet doctor` as `<feature>: vip <address>: ...` lines,
+so the grid files them under the feature.
+
 ## Files
 
 | path | what |

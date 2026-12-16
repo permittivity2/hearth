@@ -11,6 +11,8 @@ use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Daemon ();
 use Hearth::Exporters ();
+use Hearth::Storage ();
+use Hearth::VIP ();
 
 # Feature module `mail`: Postfix + Dovecot for base_domain, generated from the
 # config and the identity schema -- every active account is a mailbox, its
@@ -28,6 +30,9 @@ use Hearth::Exporters ();
 #       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
 #                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
 #       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
+#       storage: auto                  # local | shared | auto: is mailbox_root shared storage (several mail nodes)? auto looks
+#                                      # at the filesystem (Hearth::Storage); shared changes what Dovecot writes (below)
+#       vip: 203.0.113.140             # the mail pool's floating address (Hearth::VIP): IMAP, LMTP delivery and SASL there
 #
 # TLS: a self-signed certificate for mail.<base_domain> is made on enable so
 # STARTTLS/IMAPS work from day one; the certificates feature will replace it.
@@ -95,11 +100,14 @@ sub tls_files ($self) {
 }
 # the names the certificate must cover (for the certificates feature)
 sub tls_names ($self) { return ($self->mail_host, 'imap.' . $self->base_domain, 'smtp.' . $self->base_domain) }
-# the firewall feature: smtp in, submission when on, imap and imaps; the edge listeners only from the edges
+# the firewall feature: smtp in, submission when on, imap and imaps; the edge listeners only from the edges;
+# with a vip, LMTP and SASL only from the vip's network (the other mail nodes' postfix)
 sub firewall_ports ($self) {
     my %e = $self->edge_ports;
+    my $net = $self->vip_net;
     return ((map { { port => $_, proto => 'tcp' } } (25, ($self->submission ? (587) : ()), 143, 993)),
-            (map { { port => $e{$_}, proto => 'tcp', from => [ map { /\// ? $_ : "$_/32" } $self->edges ] } } sort { $a <=> $b } keys %e));
+            (map { { port => $e{$_}, proto => 'tcp', from => [ map { /\// ? $_ : "$_/32" } $self->edges ] } } sort { $a <=> $b } keys %e),
+            (defined $net ? (map { { port => $_, proto => 'tcp', from => [$net] } } lmtp_port(), sasl_port()) : ()));
 }
 
 # Behind an edge (fleet.edges): a second listener per port that speaks the PROXY protocol -- the client's
@@ -144,6 +152,75 @@ sub domains ($self) {
     return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $d eq 'ARRAY' ? @$d : ($d)));
 }
 sub mailbox_root ($self) { return $self->fcfg->{mailbox_root} // '/var/mail/vhosts' }
+
+# ---- several mail nodes (docs/mail.md, "Several mail nodes") -------------------------------------
+# The mailbox root may be shared storage (features.mail.storage: local | shared | auto, Hearth::Storage):
+# Dovecot then keeps its indexes on this node and writes for a network filesystem, and the units refuse to
+# start without the mount. The mailbox side of a pool is active/passive behind features.mail.vip
+# (Hearth::VIP): Postfix on every mail node delivers over LMTP and asks SASL at the vip, so IMAP, delivery
+# and authentication fail over together; Postfix itself accepts and signs on every node. Neither set: one
+# node, today's sockets, nothing changes.
+sub storage_mode   ($self) { return Hearth::Storage::mode($self) }
+sub storage_shared ($self) { return $self->{storage_shared} //= (Hearth::Storage::shared($self, $self->mailbox_root) ? 1 : 0) }
+sub index_root { return $ENV{HEARTH_DOVECOT_INDEXES} // '/var/lib/dovecot/indexes' }
+# remembered while the root is shared: a shared root that turns up on the root filesystem is a missing
+# mount, never a reason to render for local storage (prod's 2026-09-25 bug: one node mounted as root,
+# mail silently unreadable)
+sub storage_state_file ($self) { return $self->{storage_state} // $ENV{HEARTH_MAIL_STORAGE_STATE} // '/var/lib/hearth/mail-storage' }
+sub storage_was_shared ($self) { my $f = $self->storage_state_file; return (-f $f && slurp($f) =~ /^shared/) ? 1 : 0 }
+sub storage_lost ($self) { return ($self->storage_mode eq 'auto' && !$self->storage_shared && $self->storage_was_shared) ? 1 : 0 }
+sub storage_text ($self) { return $self->storage_shared ? 'shared (' . (Hearth::Storage::fstype($self->mailbox_root) // 'storage: shared') . ')' : 'local' }
+sub vip      ($self) { return Hearth::VIP::of($self) }
+sub vip_held ($self) { return Hearth::VIP::held($self) ? 1 : 0 }
+sub lmtp_port { return 24 }
+sub sasl_port { return 12345 }
+# the network the vip lives in, read off this node's own interfaces: where LMTP and SASL may come from
+sub interface_nets ($self) {
+    my ($rc, $out) = $self->runner->('ip', '-4', '-o', 'addr', 'show', 'scope', 'global');
+    return () if $rc != 0;
+    return map { m{inet (\d+\.\d+\.\d+\.\d+/\d+)} ? $1 : () } split /\n/, $out // '';
+}
+sub vip_net ($self) {
+    my $vip = $self->vip // return undef;
+    $self->{vip_net} = _net_containing($vip, $self->interface_nets) unless exists $self->{vip_net};
+    return $self->{vip_net};
+}
+sub _ip_int ($ip) { my @o = split /\./, $ip; return (($o[0] << 24) | ($o[1] << 16) | ($o[2] << 8) | $o[3]) }
+sub _net_containing ($ip, @cidrs) {
+    for my $c (@cidrs) {
+        my ($a, $bits) = $c =~ m{^(\d+\.\d+\.\d+\.\d+)/(\d+)$} or next;
+        next if $bits > 32;
+        my $mask = $bits == 0 ? 0 : (0xFFFFFFFF << (32 - $bits)) & 0xFFFFFFFF;
+        next unless (_ip_int($ip) & $mask) == (_ip_int($a) & $mask);
+        my $n = _ip_int($a) & $mask;
+        return join('.', ($n >> 24) & 255, ($n >> 16) & 255, ($n >> 8) & 255, $n & 255) . "/$bits";
+    }
+    return undef;
+}
+# LMTP and SASL for Postfix: the sockets in Postfix's queue on one node; with a vip, inet listeners on every
+# address (the vip is on this node only while it holds it, so the vip itself is never bound). 2.3 and 2.4
+# spell these the same.
+sub postfix_endpoints_block ($self) {
+    my $queue = $self->postfix_queue;
+    my $vip = $self->vip;
+    return "service lmtp {\n  unix_listener $queue/private/dovecot-lmtp {\n    mode = 0600\n    user = postfix\n    group = postfix\n  }\n}\nservice auth {\n  unix_listener $queue/private/auth {\n    mode = 0660\n    user = postfix\n    group = postfix\n  }\n}" unless defined $vip;
+    return "# the mailbox endpoint is the pool's vip ($vip): every mail node's postfix delivers and asks SASL there\n"
+         . "service lmtp {\n  inet_listener lmtp {\n    port = " . lmtp_port() . "\n  }\n}\nservice auth {\n  inet_listener sasl {\n    port = " . sasl_port() . "\n  }\n}";
+}
+# Dovecot on shared storage (doc.dovecot.org, "NFS"): the indexes stay on this node (2.4 mail_index_path,
+# 2.3 INDEX= in mail_location), nothing is mmapped, every write is fsynced, locks are fcntl (the default,
+# written out because it must stay so: lockd carries them to the other nodes). Not mail_nfs_index or
+# mail_nfs_storage: the 2.4 documentation says to leave them off. Appended to a line, so nothing is
+# rendered -- not even a blank line -- when the storage is local.
+sub shared_storage_block ($self, $is24) {
+    return '' unless $self->storage_shared;
+    my $idx = index_root();
+    return "\n# shared storage (features.mail.storage): the maildirs are the same on every node of the pool, so the indexes\n# stay on this node, nothing is mmapped, every write is fsynced, locks are fcntl\n"
+         . ($is24 ? "mail_index_path = $idx/%{user|domain}/%{user|username}\n" : '')
+         . "mmap_disable = yes\nmail_fsync = always\nlock_method = fcntl";
+}
+sub shared_index_23 ($self) { return $self->storage_shared ? ':INDEX=' . index_root() . '/%d/%n' : '' }
+
 sub submission ($self) { return !exists $self->fcfg->{submission} || bool($self->fcfg->{submission}) }
 sub dkim ($self) { return !exists $self->fcfg->{dkim} || bool($self->fcfg->{dkim}) }
 sub dkim_selector ($self) { return lc($self->fcfg->{dkim_selector} // 'hearth1') }
@@ -183,6 +260,23 @@ sub check ($self) {
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
+    # several mail nodes: the storage setting, the vip, and that they agree
+    push @problems, "storage must be local, shared or auto (got '" . $self->storage_mode . "')" unless $self->storage_mode =~ /^(local|shared|auto)$/;
+    my $vraw = $self->fcfg->{vip};
+    push @problems, "vip '$vraw' is not an IPv4 address" if defined $vraw && length $vraw && !defined $self->vip;
+    if (defined(my $vip = $self->vip)) {
+        push @problems, 'a vip needs shared storage (the mailboxes must be the same on every node): mount it at ' . $self->mailbox_root . ' (storage: auto sees a network filesystem) or set storage: shared' unless $self->storage_shared;
+        push @problems, "the vip $vip is in none of this node's networks (ip -4 addr): LMTP and SASL from the other mail nodes could not be let in" unless defined $self->vip_net;
+        push @notes, "this node does not hold the vip $vip: the node that does serves IMAP and delivery and backs the mailboxes up" unless $self->vip_held;
+    }
+    if ($self->storage_shared) {
+        push @problems, 'storage is shared but ' . $self->mailbox_root . " is on the root filesystem: mount the shared storage there first (Hearth never mounts; mail written here would be this node's alone)" unless Hearth::Storage::on_own_mount($self->mailbox_root);
+    }
+    elsif ($self->storage_lost) {
+        push @problems, $self->mailbox_root . ' was on shared storage at the last apply and is on the root filesystem now: the mount is missing (storage: local goes back on purpose)';
+    }
+    my %sc = Hearth::Storage::check($self, $self->mailbox_root, 'vmail');
+    push @problems, @{ $sc{problems} // [] }; push @notes, @{ $sc{notes} // [] };
     if ((my %e = $self->edge_ports) && !$self->config->is_enabled('firewall')) {
         push @problems, 'fleet.edges is set but the firewall feature is off: the edge listeners (' . join(', ', sort { $a <=> $b } values %e)
             . ') would take the PROXY protocol, and so a client address, from anyone who reaches them -- hearth enable firewall opens them to the edges only';
@@ -203,7 +297,13 @@ sub check ($self) {
     push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it (sudo hearth enable certificates)' if ($self->tls_files)[2] eq 'self-signed' && -f ($self->tls_files)[0];
     # daemons that run but do not answer are a problem a unit check misses
     if ($self->_active('postfix.service')) { my $b = $self->banner(25); push @problems, 'postfix is running but smtp (25) does not answer' unless defined $b && $b =~ /^220/ }
-    if ($self->_active('dovecot.service')) { my $b = $self->banner(143); push @problems, 'dovecot is running but imap (143) does not answer' unless defined $b && $b =~ /^\* OK/ }
+    if ($self->_active('dovecot.service')) {
+        my $b = $self->banner(143); push @problems, 'dovecot is running but imap (143) does not answer' unless defined $b && $b =~ /^\* OK/;
+        if (defined $self->vip) {                       # the pool's endpoints, probed on this node like everything else (the vip is the edge's business)
+            my $l = $self->banner(lmtp_port()); push @problems, 'dovecot is running but lmtp (' . lmtp_port() . ') does not answer' unless defined $l && $l =~ /^220/;
+            push @problems, 'dovecot is running but the sasl listener (' . sasl_port() . ') does not answer' unless $self->port_open(sasl_port());
+        }
+    }
     if ($self->block_link_on && $self->_active(blocklink_unit())) { push @problems, 'the block-link milter is running but does not answer on 127.0.0.1:' . blocklink_port() . ' (hearth logs mail)' unless $self->port_open(blocklink_port()) }
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
@@ -394,10 +494,10 @@ userdb {
   driver = sql
   args = $ext
 }
-mail_location = maildir:$root/%d/%n
+mail_location = maildir:$root/%d/%n${\ $self->shared_index_23 }
 mail_home = $root/%d/%n
 mail_uid = vmail
-mail_gid = vmail
+mail_gid = vmail${\ $self->shared_storage_block(0) }
 first_valid_uid = 100
 mail_plugins = \$mail_plugins quota
 protocol imap {
@@ -411,20 +511,7 @@ ssl = yes
 ssl_cert = <$crt
 ssl_key = <$key
 auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
-service lmtp {
-  unix_listener $queue/private/dovecot-lmtp {
-    mode = 0600
-    user = postfix
-    group = postfix
-  }
-}
-service auth {
-  unix_listener $queue/private/auth {
-    mode = 0660
-    user = postfix
-    group = postfix
-  }
-}
+${\ $self->postfix_endpoints_block }
 ${\ $self->imap_login_block }
 protocol lmtp {
   auth_username_format = %Lu
@@ -483,7 +570,7 @@ userdb sql {
 mail_driver = maildir
 mail_home = $root/%{user|domain}/%{user|username}
 mail_path = $root/%{user|domain}/%{user|username}
-mail_inbox_path = $root/%{user|domain}/%{user|username}
+mail_inbox_path = $root/%{user|domain}/%{user|username}${\ $self->shared_storage_block(1) }
 # quotas: features.mail.quota for everyone, mail.quotas (hearth mail quota) for one account
 mail_plugins {
   quota = yes
@@ -508,20 +595,7 @@ ssl = yes
 ssl_server_cert_file = $crt
 ssl_server_key_file = $key
 auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
-service lmtp {
-  unix_listener $queue/private/dovecot-lmtp {
-    mode = 0600
-    user = postfix
-    group = postfix
-  }
-}
-service auth {
-  unix_listener $queue/private/auth {
-    mode = 0660
-    user = postfix
-    group = postfix
-  }
-}
+${\ $self->postfix_endpoints_block }
 ${\ $self->imap_login_block }
 EOT
 }
@@ -531,6 +605,7 @@ sub postfix_settings ($self) {
     my $bd = $self->base_domain;
     my $tls = $self->tls_dir;
     my ($crt, $key) = $self->tls_files;
+    my $vip = $self->vip;
     my %s = (
         myhostname => $self->mail_host, mydomain => $bd, myorigin => $bd,
         inet_interfaces => 'all', inet_protocols => 'all', smtp_address_preference => 'ipv4',
@@ -540,8 +615,9 @@ sub postfix_settings ($self) {
         virtual_mailbox_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-mailbox.cf',
         virtual_alias_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-alias.cf',
         smtpd_sender_login_maps => 'proxy:pgsql:' . $self->postfix_dir . '/hearth-sender.cf',
-        virtual_transport => 'lmtp:unix:private/dovecot-lmtp',
-        smtpd_sasl_type => 'dovecot', smtpd_sasl_path => 'private/auth', smtpd_sasl_auth_enable => 'no',
+        # delivery and SASL: Dovecot's sockets in the queue, or the mail pool's vip (every mail node's postfix goes there)
+        virtual_transport => (defined $vip ? "lmtp:inet:$vip:" . lmtp_port() : 'lmtp:unix:private/dovecot-lmtp'),
+        smtpd_sasl_type => 'dovecot', smtpd_sasl_path => (defined $vip ? "inet:$vip:" . sasl_port() : 'private/auth'), smtpd_sasl_auth_enable => 'no',
         smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
         smtpd_tls_cert_file => $crt, smtpd_tls_key_file => $key,
         smtpd_tls_security_level => 'may', smtp_tls_security_level => 'may',
@@ -649,17 +725,21 @@ sub prepare ($self) {
     my @changed;
     my $cfg = $self->config->load;
     die "mail: no database configured yet (hearth enable db provisions one)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
-    # the mailbox owner
-    unless (getgrnam('vmail')) { $self->_run('groupadd', '--system', 'vmail') unless $self->dry_run; push @changed, 'created group vmail' }
-    unless (getpwnam('vmail')) {
-        $self->_run('useradd', '--system', '--gid', 'vmail', '--home-dir', $self->mailbox_root, '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'Hearth mailboxes', 'vmail') unless $self->dry_run;
-        push @changed, 'created user vmail';
-    }
     my $root = $self->mailbox_root;
+    # shared storage that is not there: refuse before anything is written (Hearth never mounts, it checks)
+    if ($self->storage_shared) {
+        die "storage is shared but $root is on the root filesystem -- mount the shared storage there first (mail written here would be this node's alone)\n" unless Hearth::Storage::on_own_mount($root);
+    }
+    elsif ($self->storage_lost) {
+        die "$root was on shared storage at the last apply and is on the root filesystem now -- the mount is missing (set storage: local to go back on purpose)\n";
+    }
+    # the mailbox owner
+    push @changed, $self->_ensure_vmail;
     unless (-d $root) {
         unless ($self->dry_run) { make_path($root); my ($u, $g) = ((getpwnam('vmail'))[2], (getgrnam('vmail'))[2]); chown $u, $g, $root if defined $u && $> == 0; chmod 0770, $root }
         push @changed, "created $root";
     }
+    push @changed, $self->_prepare_storage($root);
     # the mail role: reads accounts and credentials, nothing else
     my $pwf = password_file();
     my ($pw, $new_pw);
@@ -796,6 +876,53 @@ sub prepare ($self) {
     return @changed;
 }
 
+# vmail owns every maildir. On a pool the maildirs are one filesystem seen from several nodes, and a
+# file's owner is a number, so vmail gets the same uid everywhere (Hearth::Storage::pinned_uid, 5000)
+# when that uid is still free here; otherwise whatever useradd picks, as before, and the doctor's
+# Storage::check says when the owner on disk is not this node's vmail. (prod's 2026-09-25 bug: one
+# node mounted as another uid, mail silently unreadable.)
+sub _ensure_vmail ($self) {
+    my @changed;
+    my $uid = Hearth::Storage::pinned_uid('vmail');
+    unless (getgrnam('vmail')) {
+        my @gid = (defined $uid && !defined getgrgid($uid)) ? ('--gid', $uid) : ();
+        $self->_run('groupadd', '--system', @gid, 'vmail') unless $self->dry_run;
+        push @changed, 'created group vmail' . (@gid ? " (gid $uid)" : '');
+    }
+    unless (getpwnam('vmail')) {
+        my @u = (defined $uid && !defined getpwuid($uid)) ? ('--uid', $uid) : ();
+        $self->_run('useradd', '--system', @u, '--gid', 'vmail', '--home-dir', $self->mailbox_root, '--no-create-home', '--shell', '/usr/sbin/nologin', '--comment', 'Hearth mailboxes', 'vmail') unless $self->dry_run;
+        push @changed, 'created user vmail' . (@u ? " (uid $uid, the same on every node of a pool)" : '');
+    }
+    return @changed;
+}
+
+# Shared storage: Dovecot's indexes get a home on this node, dovecot and postfix refuse to start without
+# the mount (Hearth::Storage::requires_mounts), and the fact is remembered so a missing mount is never
+# mistaken for local storage. Local: the drop-ins go, the memory goes.
+sub _prepare_storage ($self, $root) {
+    my @changed;
+    my $shared = $self->storage_shared;
+    if ($shared) {
+        my $idx = index_root();
+        unless (-d $idx) {
+            unless ($self->dry_run) { make_path($idx); my ($u, $g) = ((getpwnam('vmail'))[2], (getgrnam('vmail'))[2]); chown $u, $g, $idx if defined $u && $> == 0; chmod 0750, $idx }
+            push @changed, "created $idx (dovecot's indexes stay on this node)";
+        }
+    }
+    push @changed, map { Hearth::Storage::requires_mounts($_, $root, $shared) } qw(dovecot.service postfix.service) unless $self->dry_run;
+    my $sf = $self->storage_state_file;
+    if ($shared && !$self->storage_was_shared) {
+        unless ($self->dry_run) { make_path((split m{/(?=[^/]+$)}, $sf)[0]); spew_atomic($sf, "shared\n", 0644) }
+        push @changed, "mailbox storage is " . $self->storage_text . ': dovecot keeps its indexes under ' . index_root() . ', writes for a network filesystem';
+    }
+    elsif (!$shared && -f $sf) {                        # only reachable with storage: local (auto with the memory dies above)
+        unlink $sf unless $self->dry_run;
+        push @changed, 'mailbox storage is local again (storage: local)';
+    }
+    return @changed;
+}
+
 # The block-link milter runs as hearth-mail (group hearth) and connects to the database as the
 # suite role, so the group must be able to read the password -- what Hearth::Daemon::prepare
 # does for the login and the apps, done here for a daemon that is the mail feature's own.
@@ -857,7 +984,7 @@ sub forget ($self) {
     my $dkim = $self->dkim_dir;
     for my $f ((map { $self->postfix_dir . "/hearth-$_.cf" } qw(mailbox alias blocked domain sender)),
                $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
-               (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file) {
+               (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file, $self->storage_state_file) {
         next unless -e $f;
         unlink $f unless $self->dry_run;
         push @changed, "removed $f";
@@ -868,12 +995,14 @@ sub forget ($self) {
         push @changed, "dovecot's system-user login back on ($auth)";
     }
     push @changed, Hearth::Exporters::remove_dropin($self, postfix_exporter_unit());
+    push @changed, map { Hearth::Storage::requires_mounts($_, $self->mailbox_root, 0) } qw(dovecot.service postfix.service) unless $self->dry_run;
     return @changed;
 }
 
 sub data ($self) {
     my @d;
     push @d, { what => 'the mailboxes', path => $self->mailbox_root } if -d $self->mailbox_root;
+    push @d, { what => "dovecot's indexes for shared storage (rebuilt from the maildirs)", path => index_root() } if -d index_root();
     push @d, { what => 'the DKIM keys (the public halves are in DNS)', path => $self->dkim_dir } if -d $self->dkim_dir;
     push @d, { what => "the mail role's password", path => password_file() } if -f password_file();
     push @d, { what => 'the mail schema (quotas, block links) and the mail role', db => 1 };
@@ -985,8 +1114,9 @@ sub _dir_size_mb ($dir) {
     return int($bytes / 1048576 + 0.5);
 }
 # for `hearth account deprovision`: the mailbox, when there is one
-# the backup feature archives the mailboxes
-sub backup_paths ($self) { return ($self->mailbox_root) }
+# the backup feature archives the mailboxes -- on a pool, from the node that holds the vip alone: the
+# maildirs are one filesystem, and a pool of one holds everything (Hearth::VIP::held)
+sub backup_paths ($self) { return $self->vip_held ? ($self->mailbox_root) : () }
 
 sub account_objects ($self, $email) {
     my $dir = $self->mailbox_dir($email) or return ();
@@ -1237,7 +1367,9 @@ sub cmd_status ($self, @args) {
     my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
     my $bl = $self->block_link_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
     my %e = $self->edge_ports;
+    my $vip = $self->vip;
     my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued, (%e ? (edge_ports => \%e) : ()),
+                 storage => ($self->storage_shared ? 'shared' : 'local'), storage_mode => $self->storage_mode, vip => $vip, vip_held => (defined $vip ? ($self->vip_held ? JSON::PP::true : JSON::PP::false) : undef),
                  smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef),
                  block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef) };
     if ($self->opt('json')) { $self->json($data); return 0 }
@@ -1245,6 +1377,8 @@ sub cmd_status ($self, @args) {
         '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
         '  imap 143:       ' . ($b{143} // 'not answering'), '  imaps 993:      ' . (defined $b{993} ? 'answering (TLS)' : 'not answering'),
         "  mailboxes:      " . ($self->mailbox_count // '?') . " under " . $self->mailbox_root, '  queue:          ' . (defined $queued ? "$queued message" . ($queued == 1 ? '' : 's') : '?'),
+        '  storage:        ' . $self->storage_text . ($self->storage_mode eq 'auto' ? '' : ' (storage: ' . $self->storage_mode . ')'),
+        (defined $vip ? ('  vip:            ' . $vip . ($self->vip_held ? ' held here: IMAP, delivery and SASL answer on this node' : ' held by another node') . ' (lmtp ' . lmtp_port() . ', sasl ' . sasl_port() . ')') : ()),
         '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'),
         '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'),
         (%e ? ('  edge listeners: ' . join(', ', map { "$_ -> $e{$_}" . ($self->port_open($e{$_}) ? '' : ' (NOT listening)') } sort { $a <=> $b } keys %e) . ' (PROXY protocol from ' . join(', ', $self->edges) . ')') : ()));

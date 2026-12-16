@@ -1,0 +1,9 @@
+submission/inet: submission inet n - y - - smtpd
+  smtpd_recipient_restrictions = permit_sasl_authenticated,reject
+  smtpd_reject_unlisted_recipient = no
+  smtpd_relay_restrictions = permit_sasl_authenticated,reject
+  smtpd_sasl_auth_enable = yes
+  smtpd_sender_restrictions = reject_authenticated_sender_login_mismatch
+  smtpd_tls_auth_only = yes
+  smtpd_tls_security_level = encrypt
+  syslog_name = postfix/submission

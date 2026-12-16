@@ -110,7 +110,7 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `tls_names()` / `tls_changed()` -- the names the certificates feature puts into the node certificate for this module
   (the web feature's sites, the mail host, the fleet listener's `<hostname>.<base_domain>`), and what to do when a new
   certificate is in place (reload nginx, restart the listener).
-- `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
+- `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars); on a pool sharing one storage the module returns them on the vip holder only (mail: `Hearth::VIP::held`).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
@@ -118,8 +118,10 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `units_nowait()` -- units among them (or the manifest's) the apply step starts without waiting for: a unit whose
   readiness depends on other nodes (an etcd member of a fresh cluster is not ready before a majority of the members is
   up), where a blocking start would hang the apply until the admin has run it on the others.
-- `vip_track()` -- for a feature with a `vip`: the keepalived track script that says whether this node should hold it
-  (`{ script, interval, weight, preempt }`; the db feature asks Patroni's `/leader`), `docs/redundancy.md`.
+- `vip_track()` -- what keepalived tracks for the feature's floating address when `features.<name>.vip` is set
+  (`docs/redundancy.md`); default: its first unit runs (`/usr/bin/systemctl is-active --quiet <unit>`, every 2 s, `weight 0`:
+  a failure puts the instance in FAULT). A module returns its own `{ script, interval, fall, rise, weight, preempt }` when
+  health is more than "the unit runs" (the database leader: `curl -sf .../leader`, `weight 50, preempt 1`).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
 
 ## Metrics
