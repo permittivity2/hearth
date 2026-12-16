@@ -280,6 +280,17 @@ sub check ($self) {
     return { problems => \@problems, notes => \@notes };
 }
 
+# A node without the firewall feature keeps whatever ruleset its OS came with, and Hearth knows nothing of
+# what it lets through (a fleet template's rules once kept a metrics node from reaching new nodes). The
+# doctor's note on such a node, from `nft list ruleset`: nothing for an empty ruleset, for tables that only
+# hold sets (bad-ips's), or for Hearth's own table.
+sub foreign_ruleset_note ($ruleset) {
+    return () unless defined $ruleset && $ruleset =~ /\btype\s+filter\s+hook\s+(?:input|output|forward)\b/;
+    return () if $ruleset =~ /^table\s+inet\s+hearth\s*\{/m;
+    my @tables = $ruleset =~ /^table\s+(\S+\s+\S+)\s*\{/mg;
+    return ('this node runs a firewall Hearth did not write (nftables: ' . join(', ', @tables) . '; the firewall feature is off): Hearth does not know what it lets through -- `hearth enable firewall` takes it over and keeps the old rules as /etc/nftables.conf.before-hearth');
+}
+
 sub status_text ($self) {
     return $self->summary unless $self->is_root;
     return $self->table_loaded ? 'loaded: ' . $self->summary : 'not loaded (hearth apply): ' . $self->summary;

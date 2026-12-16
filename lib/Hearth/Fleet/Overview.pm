@@ -164,11 +164,35 @@ sub text ($ov, %o) {
     push @out, $_->{cells} ? $line->($_->{who}, @{ $_->{cells} }) : sprintf("%-$w[0]s  UNREACHABLE: %s", $_->{who}, $_->{error}) for @rows;
     my @p = grep { !/: UNREACHABLE: / } problem_lines($ov);
     push @out, '', map { "  $_" } @p if @p;
+    my @v = vip_lines($ov);
+    push @out, '', map { "  $_" } @v if @v;
     my $s = $ov->{summary};
     my $age = $now - ($ov->{generated_at} // $now);
     push @out, '', sprintf('%d node%s, %d reachable, %d feature%s with problems%s', $s->{nodes}, $s->{nodes} == 1 ? '' : 's', $s->{reachable}, $s->{problems}, $s->{problems} == 1 ? '' : 's',
                            $o{cached} ? ' (asked ' . ago($age) . ', ' . strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at} // $now)) . ($age > STALE_AFTER ? ' -- STALE: is hearth-fleet-refresh.timer running?' : '') . ')' : '');
     return @out;
+}
+# the floating addresses the nodes report (docs/redundancy.md): one line per vip -- who holds it, who is in the
+# pool; nobody or two holders is said in capitals, since that is the one thing a human must see
+sub vips ($ov) {
+    my %vip;
+    for my $n (@{ $ov->{nodes} }) {
+        for my $v (@{ $n->{vips} // [] }) {
+            next unless ref $v eq 'HASH' && defined $v->{feature};
+            my $e = $vip{ $v->{feature} } //= { feature => $v->{feature}, address => $v->{address}, holders => [], members => [] };
+            my $who = $n->{hostname} // $n->{node};
+            push @{ $e->{members} }, $who;
+            push @{ $e->{holders} }, $who if $v->{held};
+        }
+    }
+    return map { $vip{$_} } sort keys %vip;
+}
+sub vip_lines ($ov) {
+    return map {
+        my @h = @{ $_->{holders} };
+        "vip $_->{feature} $_->{address}: " . (@h == 1 ? "held by $h[0]" : !@h ? 'held by NOBODY' : 'held by ' . join(' AND ', @h) . ' (SPLIT)')
+            . ' (pool: ' . join(', ', @{ $_->{members} }) . ')'
+    } vips($ov);
 }
 sub ago ($d) { return $d < 90 ? "$d s ago" : $d < 5400 ? int($d / 60) . ' min ago' : $d < 172800 ? int($d / 3600) . ' h ago' : int($d / 86400) . ' days ago' }
 

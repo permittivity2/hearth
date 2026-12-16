@@ -69,3 +69,11 @@ With metrics wanted and `fleet.metrics` set, every enabled feature's `metrics:` 
 postfix, dovecot, postgres, nginx, pdns and rspamd exporters) and the node exporter's 9100 are opened **to the
 metrics node alone**, as restricted rules; nothing opens until the node is named (`docs/metrics-exposed.md`).
 `hearth firewall status` lists them with the feature and job.
+
+## A node without the feature
+
+A node that never enabled `firewall` keeps whatever ruleset its OS came with, and Hearth knows nothing of what it
+lets through (a fleet template's rules once kept a metrics node from reaching new nodes). On such a node `hearth
+doctor` notes it: "this node runs a firewall Hearth did not write (nftables: inet filter; the firewall feature is
+off)" -- `hearth enable firewall` takes it over and keeps the old rules as `/etc/nftables.conf.before-hearth`.
+A ruleset that only holds sets (bad-ips's) or Hearth's own table draws no note.

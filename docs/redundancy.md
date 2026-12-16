@@ -165,3 +165,7 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
 - **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`: `docs/db.md`.
 - **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP: `docs/edge.md`.
 - **fleet** -- what a node reports about its vips, and the fleet screen: `docs/fleet.md`.
+
+The fleet screen (`login.<base_domain>/admin/fleet`) shows every vip the nodes report in its **Floating addresses**
+block -- the feature, the address, the holder (nobody or two holders in red) and the pool -- and `hearth fleet
+overview` prints the same lines; `hearth status` on a node says whether it holds its vips.

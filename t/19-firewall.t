@@ -184,4 +184,11 @@ $nft{bad} = 1; ($rc, $out, $x) = run_verb($f, 'test'); like $x, qr/does not pars
 %nft = (loaded => 0); ($rc, $out, $x) = run_verb($f, 'live'); like $x, qr/table inet hearth is not loaded \(hearth apply\)/, 'live when missing';
 ($rc, $out, $x) = run_verb($f, 'rules', 'extra'); like $x, qr/^usage: hearth firewall rules/, 'usage';
 
+# a node without the feature: the doctor's note about a ruleset Hearth did not write (Hearth::CLI::doctor_data asks)
+is_deeply [ Hearth::Firewall::foreign_ruleset_note('') ], [], 'empty ruleset: nothing';
+is_deeply [ Hearth::Firewall::foreign_ruleset_note("table inet badips {\n\tset badipv4 {\n\t\ttype ipv4_addr\n\t\tflags interval,timeout\n\t}\n}\n") ], [], 'a table that only holds a set (bad-ips): nothing filters, nothing said';
+like((Hearth::Firewall::foreign_ruleset_note("table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t\tct state established,related accept\n\t}\n\tchain output {\n\t\ttype filter hook output priority filter; policy drop;\n\t}\n}\ntable inet badips {\n\tset badipv4 {\n\t\ttype ipv4_addr\n\t}\n}\n"))[0],
+     qr/^this node runs a firewall Hearth did not write \(nftables: inet filter, inet badips; the firewall feature is off\): Hearth does not know what it lets through -- `hearth enable firewall` takes it over/, 'the OS\'s own filter with hooks: the note names the tables');
+is_deeply [ Hearth::Firewall::foreign_ruleset_note("table inet hearth {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n") ], [], 'Hearth\'s own table: nothing';
+
 done_testing;

@@ -865,7 +865,7 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .fleet__cards{display:none}.fleet__card{padding:var(--space-3) 0;border-top:1px solid var(--border)}.fleet__card:first-child{border-top:none}.fleet__card--unreachable{box-shadow:inset 3px 0 0 var(--error);padding-left:var(--space-3)}
 .fleet__card .fleet__name{display:inline;margin-right:var(--space-2)}.fleet__card small{display:block;color:var(--text-muted);overflow-wrap:anywhere}.fleet__card .fleet__err{color:var(--error);font-size:var(--app-sm);overflow-wrap:anywhere}
 .fleet__versions{margin-top:var(--space-6);padding-top:var(--space-4);border-top:1px solid var(--border)}.fleet__versions h2{font-size:var(--app-md);margin:0 0 var(--space-2)}
-.fleet__versions-line{margin:0 0 var(--space-3);font-size:var(--app-sm)}.fleet__versions-line--ok{color:var(--success)}.fleet__versions-line--warn{color:var(--warning)}.fleet__vtable td,.fleet__vtable th{white-space:nowrap}
+.fleet__versions-line{margin:0 0 var(--space-3);font-size:var(--app-sm)}.fleet__versions-line--ok{color:var(--success)}.fleet__versions-line--warn{color:var(--warning)}.fleet__vtable td,.fleet__vtable th,.fleet__ptable td,.fleet__ptable th{white-space:nowrap}
 .pill--warn{color:var(--warning);border-color:var(--warning)}
 .fleet__chips{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);margin-top:var(--space-2)}.fleet__chip{display:inline-block;padding:1px var(--space-2);border-radius:var(--radius-sm);font-size:var(--app-xs);border:1px solid var(--border-strong)}
 .fleet__chip--ok{color:var(--success);border-color:rgba(92,158,124,.4)}.fleet__chip--problem{color:var(--error);border-color:rgba(216,92,92,.5);background:rgba(216,92,92,.12)}.fleet__chip--down{color:#fff;background:rgba(216,92,92,.55);border-color:transparent}
@@ -1280,6 +1280,30 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 %   }
 </tbody></table></div>
 </div>
+%   my %vip;   # feature => { address, holders, members }, from what the nodes report (docs/redundancy.md)
+%   for my $n (@{ $ov->{nodes} }) { for my $v (@{ $n->{vips} // [] }) { next unless ref $v eq 'HASH' && defined $v->{feature}; my $e = $vip{ $v->{feature} } //= { address => $v->{address}, holders => [], members => [] }; my $who = $n->{hostname} // $n->{node}; push @{ $e->{members} }, $who; push @{ $e->{holders} }, $who if $v->{held} } }
+%   if (%vip) {
+<div class="fleet__versions fleet__pools" id="fleet-pools">
+<h2>Floating addresses</h2>
+<p class="fleet__versions-line">A pool's clients reach it at one address that moves to another member when the holder fails.</p>
+<div class="table-wrap"><table class="table table--compact fleet__ptable">
+<thead><tr><th>Feature</th><th>Address</th><th>Held by</th><th>Members</th></tr></thead>
+<tbody>
+%     for my $f (sort keys %vip) {
+%       my $e = $vip{$f}; my @h = @{ $e->{holders} };
+<tr><td><b><%= $f %></b></td><td><%= $e->{address} %></td><td>
+%       if (@h == 1) {
+<%= $h[0] %>
+%       } elsif (!@h) {
+<span class="pill pill--error">nobody</span>
+%       } else {
+<span class="pill pill--error">split: <%= join(', ', @h) %></span>
+%       }
+</td><td><%= join(', ', @{ $e->{members} }) %></td></tr>
+%     }
+</tbody></table></div>
+</div>
+%   }
 %   }
 % }
 </div>

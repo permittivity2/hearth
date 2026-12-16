@@ -307,12 +307,12 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     my $u = sub ($u, $st = 'active') { { unit => $u, status => $st, tied => $T } };
     my $ov = Hearth::Fleet::Overview::build(now => time - 20, features => [qw(db login mail web)], from => { hostname => 'node-a', address => '198.51.100.1' }, answers => [
         { node => '198.51.100.1', pin => { name => 'node-a.home.test', hearthd => '0.56.1', last_contact => time - 20 },
-          status => { hearth => '0.56.1', hostname => 'node-a', ok => $F, ram_mb => 1536, ram_avail_mb => 700, disk_avail_mb => 4000, uptime_seconds => 400000, warnings => [],
+          status => { hearth => '0.56.1', hostname => 'node-a', ok => $F, vips => [ { feature => 'web', address => '198.51.100.240', held => $T } ], ram_mb => 1536, ram_avail_mb => 700, disk_avail_mb => 4000, uptime_seconds => 400000, warnings => [],
                       features => [ { name => 'db', enabled => $T, problem => $F, units => [ $u->('postgresql.service') ], warnings => [] }, { name => 'login', enabled => $T, problem => $F, units => [ $u->('hearth-login.service') ], warnings => [] },
                                     { name => 'mail', enabled => $T, problem => $T, units => [ $u->('postfix.service'), $u->('dovecot.service', 'FAILED') ], warnings => [ 'mail: dovecot.service is not running' ] }, { name => 'web', enabled => $T, problem => $F, units => [ $u->('nginx.service') ], warnings => [] } ] },
           doctor => { healthy => $F, problems => [ 'mail: dovecot.service FAILED' ] } },
         { node => '198.51.100.2', pin => { name => 'node-b.home.test', hearthd => '0.56.1', last_contact => time - 20 },
-          status => { hearth => '0.56.1', hostname => 'node-b', ok => $F, warnings => [],
+          status => { hearth => '0.56.1', hostname => 'node-b', ok => $F, vips => [ { feature => 'web', address => '198.51.100.240', held => $F } ], warnings => [],
                       features => [ { name => 'web', enabled => $T, problem => $T, units => [ $u->('nginx.service') ], warnings => [ 'web: site drive has no certificate' ] } ] },
           doctor => { healthy => $F, problems => [ 'web: site drive has no certificate' ] } },
         { node => '198.51.100.3', pin => { name => 'node-c.home.test', hearthd => '0.55.0', last_contact => time - 90000 }, status => { error => 'no listener on 198.51.100.3:8470 (sudo hearth enable fleet there, then hearth fleet allow "<this line>" --from <this address>)' }, doctor => {} },
@@ -334,6 +334,12 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
       ->element_exists('#fleet[data-src="/admin/fleet?fragment=1"]')->text_like('#fleet .fleet__age' => qr/^updated 2\d s ago$/, 'the age line')->element_exists_not('#fleet .banner--warn', 'fresh: no stale banner');
     # the fragment the page fetches every 30 s: the grid alone, no layout
     # the second block: each node and its hearthd; who is behind
+    # the third block: the floating addresses -- which feature, where it is, who holds it, who is in the pool
+    $t->get_ok('/admin/fleet')->status_is(200)->element_exists('#fleet #fleet-pools table.fleet__ptable', 'the floating addresses block')
+      ->text_is('#fleet-pools tbody tr:nth-child(1) td:nth-child(1) b' => 'web')->text_is('#fleet-pools tbody tr:nth-child(1) td:nth-child(2)' => '198.51.100.240')
+      ->text_like('#fleet-pools tbody tr:nth-child(1) td:nth-child(3)' => qr/^\s*node-a\s*$/, 'held by node-a')->text_is('#fleet-pools tbody tr:nth-child(1) td:nth-child(4)' => 'node-a, node-b', 'the pool: both nodes that report the vip')
+      ->element_exists_not('#fleet-pools .pill--error', 'one holder: nothing red');
+    $t->get_ok('/admin/fleet?fragment=1&compact=1')->element_exists_not('#fleet-pools', 'compact (the admin page): no pools block');
     $t->get_ok('/admin/fleet')->status_is(200)->element_exists('#fleet #fleet-versions table.fleet__vtable', 'the versions block under the grid')
       ->text_like('#fleet .fleet__versions-line--warn' => qr/^2 versions in the fleet: 0\.56\.1 on node-a, node-b; 0\.55\.0 on node-c /, 'which version runs where, newest first')
       ->element_count_is('#fleet .fleet__vtable tbody tr', 3)->text_is('#fleet .fleet__vtable tbody tr:nth-child(1) td:nth-child(2)' => '198.51.100.1')

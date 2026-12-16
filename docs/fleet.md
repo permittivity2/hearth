@@ -207,6 +207,11 @@ Headline numbers on top: nodes, reachable, features with problems. On a phone: o
 features as chips. The page repaints itself every 30 s and says "updated N s ago"; an overview older than
 three minutes is called stale, and the page says which timer to look at.
 
+Under the grid, two more blocks: **Versions** (each node, its address, hearthd version, uptime and when it last
+answered; who is behind) and **Floating addresses** (when any node reports a vip, `docs/redundancy.md`: the feature,
+the address, which node holds it -- `nobody` or `split: a, b` in red -- and the members of the pool). `hearth fleet
+overview` prints the same vip lines under the terminal grid.
+
 The daemon asks nothing of any node: it **reads a file** a root timer writes.
 
 - **`hearth-fleet-refresh.timer`**, every minute (`OnBootSec=1min`), runs `hearth fleet overview --write --quiet`

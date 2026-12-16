@@ -26,14 +26,14 @@ my $NO_LISTENER = 'no listener on 10.0.0.7:8470 (sudo hearth enable fleet there,
 sub unit ($u, $s = 'active') { return { unit => $u, status => $s, tied => $T } }     # no `wanted`: as a node before 0.57 answers
 sub mask ($u, $s = 'masked') { return { unit => $u, status => $s, tied => $F, wanted => $F } }
 my %status = (
-    '10.0.0.5' => { hearth => '0.56.1', hostname => 'node5', base_domain => 'home.test', ok => $F, ram_mb => 1024, ram_avail_mb => 500, disk_avail_mb => 9000, uptime_seconds => 86400 * 3 + 7,
+    '10.0.0.5' => { hearth => '0.56.1', hostname => 'node5', base_domain => 'home.test', ok => $F, vips => [ { feature => 'mail', address => '10.0.0.140', held => $T } ], ram_mb => 1024, ram_avail_mb => 500, disk_avail_mb => 9000, uptime_seconds => 86400 * 3 + 7,
                     features => [ { name => 'web', enabled => $T, problem => $F, units => [ unit('nginx.service') ], warnings => [] },
                                   { name => 'db', enabled => $T, problem => $F, units => [ { unit => 'patroni.service', status => 'active', tied => $T, wanted => $T }, mask('postgresql.service') ], warnings => [ 'db: 3 roles' ] },
                                   { name => 'mail', enabled => $T, problem => $T, units => [ unit('postfix.service'), unit('dovecot.service', 'inactive') ], warnings => [ 'mail: dovecot.service is not running' ] },
                                   { name => 'login', enabled => $T, problem => $T, units => [ unit('hearth-login.service') ], warnings => [ 'login: hearth-login is not answering on http://127.0.0.1:8081' ] },
                                   { name => 'backup', enabled => $F, state => 'off', problem => $F, units => [ unit('hearth-backup.timer', 'masked') ], warnings => [] } ],
                     warnings => [ 'mail: dovecot.service is not running', 'login: hearth-login is not answering on http://127.0.0.1:8081', 'RAM oversubscribed: enabled features need 2000 MB, this machine has 1024 MB' ] },
-    '10.0.0.6' => { hearth => '0.56.0', hostname => 'node6', ok => $T,
+    '10.0.0.6' => { hearth => '0.56.0', hostname => 'node6', ok => $T, vips => [ { feature => 'mail', address => '10.0.0.140', held => $F } ],
                     features => [ { name => 'web', enabled => $T, problem => $F, units => [ unit('nginx.service') ], warnings => [] },
                                   { name => 'backup', enabled => $F, state => 'off', problem => $T, units => [ unit('hearth-backup.timer', 'active') ], warnings => [] },
                                   { name => 'newthing', enabled => $T, problem => $F, units => [], warnings => [] } ],      # a feature only a newer node knows
@@ -211,5 +211,14 @@ like $out, qr/^  fleet overview \[--json\|--cached\]/m, 'hearth help lists it';
     is $both[1]{status}{error}, $NO_LISTENER, 'the unreachable one too';
     is scalar @{ $fake->{calls} }, $before, 'the parent recorded no call: the children asked';
 }
+
+# ---- the floating addresses the nodes report: who holds, who is in the pool; nobody or two is shouted
+is_deeply [ Hearth::Fleet::Overview::vip_lines($ov) ], [ 'vip mail 10.0.0.140: held by node5 (pool: node5, node6)' ], 'one line per vip: the holder and the pool' or diag explain [ Hearth::Fleet::Overview::vip_lines($ov) ];
+ok((grep { $_ eq '  vip mail 10.0.0.140: held by node5 (pool: node5, node6)' } Hearth::Fleet::Overview::text($ov, now => 2010)), 'the terminal grid carries it');
+is_deeply [ Hearth::Fleet::Overview::vip_lines({ nodes => [ { hostname => 'a', vips => [ { feature => 'db', address => '10.0.0.130', held => 0 } ] }, { hostname => 'b', vips => [ { feature => 'db', address => '10.0.0.130', held => 0 } ] } ] }) ],
+          [ 'vip db 10.0.0.130: held by NOBODY (pool: a, b)' ], 'held by nobody: in capitals';
+is_deeply [ Hearth::Fleet::Overview::vip_lines({ nodes => [ { hostname => 'a', vips => [ { feature => 'db', address => '10.0.0.130', held => 1 } ] }, { node => '10.0.0.9', vips => [ { feature => 'db', address => '10.0.0.130', held => 1 } ] }, { hostname => 'c', error => 'down' } ] }) ],
+          [ 'vip db 10.0.0.130: held by a AND 10.0.0.9 (SPLIT) (pool: a, 10.0.0.9)' ], 'two holders: SPLIT; an unreachable node reports none';
+is_deeply [ Hearth::Fleet::Overview::vip_lines({ nodes => [ { hostname => 'a' } ] }) ], [], 'no vips: no lines';
 
 done_testing;
