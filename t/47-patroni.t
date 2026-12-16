@@ -249,6 +249,7 @@ rest_leader();
     my $data = "$d/pgdata/18/main";
     sub make_cluster (@dbs) { File::Path::make_path("$data/base/$_") for @dbs; spew_atomic("$data/PG_VERSION", "18\n") }
     require File::Path;
+    %rest = ();                                              # Patroni not running here: the directory is to be judged
     make_cluster(1, 4, 5);
     @cmds = ();
     like join("\n", mod()->prepare), qr/dropped the empty cluster 18\/main the postgresql package made/, 'an empty stock cluster is dropped';
@@ -256,12 +257,15 @@ rest_leader();
     File::Path::remove_tree($data);
     make_cluster(1, 4, 5, 16384);
     like exception(sub { mod()->prepare }), qr/a PostgreSQL cluster 18\/main with databases of its own already exists here.*pg_dumpall.*pg_dropcluster --stop 18 main/s, 'a cluster with databases is refused with the way out';
+    { local $rest{'8008 /patroni'} = { content => { state => 'creating replica', role => 'replica' } };
+      is_deeply [ grep { /cluster/ } mod()->prepare ], [], 'while Patroni runs here the directory is its, whatever it holds (a clone in progress)' or diag explain [ mod()->prepare ] }
     spew_atomic("$data/patroni.dynamic.json", "{}\n");
     is_deeply [ grep { /cluster/ } mod()->prepare ], [], 'Patroni\'s own cluster is left alone';
     File::Path::remove_tree($data);
     File::Path::make_path("$d/pgetc/18/main"); spew_atomic("$d/pgetc/18/main/postgresql.conf", "\n");
     like exception(sub { mod()->prepare }), qr/a cluster configuration \Q$d\E\/pgetc\/18\/main exists without a data directory/, 'a stale config dir is refused';
     File::Path::remove_tree("$d/pgetc/18/main");
+    rest_leader();
 }
 
 # ---- reconcile: every member writes database: for the vip; the leader alone provisions

@@ -383,6 +383,7 @@ sub stock_cluster ($mod, $ver) {
     my $name = name($mod);
     my $data = data_dir($mod, $ver);
     return () if -f "$data/patroni.dynamic.json";                         # Patroni made this one
+    return () if patroni_state($mod);                                     # Patroni runs here: the directory is its (a clone in progress looks like anything)
     if (-f "$data/PG_VERSION") {
         opendir my $dh, "$data/base" or die "cannot read $data/base: $!\n";
         my @db = grep { /^\d+$/ } readdir $dh;                            # template0, template1, postgres: three
