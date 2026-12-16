@@ -151,9 +151,9 @@ is mail()->storage_text, 'local', 'and says so';
     # forced shared with the root on the root filesystem: nothing is mounted there -- the doctor and prepare refuse
     local $FSTYPE = 'ext4'; local $MOUNTPOINT = '/';
     ok mail(storage => 'shared')->storage_shared, 'storage: shared forces it';
-    like join("\n", @{ mail(storage => 'shared')->check->{problems} }), qr/^storage is shared but \Q$d\E\/vhosts is on the root filesystem: mount the shared storage there first \(Hearth never mounts; mail written here would be this node's alone\)$/m, 'doctor: refused';
+    like join("\n", @{ mail(storage => 'shared')->check->{problems} }), qr/^storage: \Q$d\E\/vhosts is to be shared but sits on the root filesystem \(nothing is mounted there\)$/m, 'doctor: refused (Storage::check says it)';
     eval { mail(storage => 'shared')->prepare };
-    like $@, qr/^storage is shared but \Q$d\E\/vhosts is on the root filesystem -- mount the shared storage there first/, 'prepare: refused before anything is written';
+    like $@, qr/^storage: \Q$d\E\/vhosts is to be shared but sits on the root filesystem \(nothing is mounted there\)\n\z/, 'prepare: refused before anything is written';
     ok !-e "$d/dovecot/conf.d/90-hearth.conf", 'nothing written';
 }
 

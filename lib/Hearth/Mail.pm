@@ -269,10 +269,7 @@ sub check ($self) {
         push @problems, "the vip $vip is in none of this node's networks (ip -4 addr): LMTP and SASL from the other mail nodes could not be let in" unless defined $self->vip_net;
         push @notes, "this node does not hold the vip $vip: the node that does serves IMAP and delivery and backs the mailboxes up" unless $self->vip_held;
     }
-    if ($self->storage_shared) {
-        push @problems, 'storage is shared but ' . $self->mailbox_root . " is on the root filesystem: mount the shared storage there first (Hearth never mounts; mail written here would be this node's alone)" unless Hearth::Storage::on_own_mount($self->mailbox_root);
-    }
-    elsif ($self->storage_lost) {
+    if (!$self->storage_shared && $self->storage_lost) {      # a shared root that is not mounted is Storage::check's problem below
         push @problems, $self->mailbox_root . ' was on shared storage at the last apply and is on the root filesystem now: the mount is missing (storage: local goes back on purpose)';
     }
     my %sc = Hearth::Storage::check($self, $self->mailbox_root, 'vmail');
@@ -727,9 +724,7 @@ sub prepare ($self) {
     die "mail: no database configured yet (hearth enable db provisions one)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     my $root = $self->mailbox_root;
     # shared storage that is not there: refuse before anything is written (Hearth never mounts, it checks)
-    if ($self->storage_shared) {
-        die "storage is shared but $root is on the root filesystem -- mount the shared storage there first (mail written here would be this node's alone)\n" unless Hearth::Storage::on_own_mount($root);
-    }
+    if (my $p = Hearth::Storage::mount_problem($self, $root)) { die "$p\n" }
     elsif ($self->storage_lost) {
         die "$root was on shared storage at the last apply and is on the root filesystem now -- the mount is missing (set storage: local to go back on purpose)\n";
     }
