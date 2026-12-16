@@ -7,6 +7,7 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Contacts::DAV;
 use Hearth::Contacts::Book;
+use Hearth::VIP;
 use Hearth::Util qw(slurp spew_atomic table errmsg);
 
 # Feature module `contacts`: an address book app at contacts.<base_domain> -- a list like the one
@@ -57,6 +58,10 @@ sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new
 sub radicale ($self) { my $cal = $self->config->load->{features}{calendar}; return ((ref $cal eq 'HASH' ? $cal->{listen} : undef) // 'http://127.0.0.1:5232') =~ s{/+$}{}r }
 sub dav ($self) { return $self->{dav} //= Hearth::Contacts::DAV->new(base => $self->radicale) }
 sub collections_dir { require Hearth::Calendar; return Hearth::Calendar::collections_dir() }
+# the calendar feature's view for Hearth::VIP (its vip, is it held here): the contacts have none of their own
+sub _calendar ($self) { my $f = $self->config->load->{features}; return bless { name => 'calendar', fcfg => (ref $f eq 'HASH' && ref $f->{calendar} eq 'HASH' ? $f->{calendar} : {}) }, 'Hearth::Module' }
+sub calendar_vip  ($self) { return Hearth::VIP::of($self->_calendar) }
+sub calendar_held ($self) { return Hearth::VIP::held($self->_calendar) }
 
 # the daemon talks to Radicale, not to the database: the address and the trash setting are what can be wrong
 sub check ($self) {
@@ -186,6 +191,8 @@ sub cmd_export ($self, @args) {
 sub cmd_purge ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth contacts purge\n" if @args;
+    # Radicale is one writer at a time: on a calendar pool only the node that holds the calendar's vip is live
+    unless ($self->calendar_held) { $self->say('contacts: this node does not hold the calendar vip ' . $self->calendar_vip . '; the node that does purges'); return 0 }
     my ($days, $dav) = ($self->trash_days, $self->dav);
     my $cutoff = time - $days * 86400;
     my ($n, $kept, $stamped) = (0, 0, 0);

@@ -8,6 +8,7 @@ use Digest::SHA ();
 use MIME::Base64 ();
 use Cwd ();
 use JSON::PP ();
+use Hearth::Storage;
 use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg valid_hostname valid_ipv4);
 
 # Feature module `backupserver`: the machine the fleet's backups go to. One system
@@ -30,6 +31,8 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg valid_hostname valid_
 #       user: hearth-backups           # the account the nodes ssh in as (made on enable, no password)
 #       keep_free_mb: 2048             # status/doctor warn under this much free space
 #       host: 203.0.113.9              # the address in the URLs `add` prints (default: the first global address)
+#       storage: auto                  # local | shared | auto: is root on storage other nodes share (Hearth::Storage;
+#                                      # sshd serves the repositories, so the doctor's mount check is the guard)
 #
 # Freshness is read from the repositories' mtimes (borg writes a new index.N at every
 # transaction), never with `borg info`: that needs the passphrase, which is the node's.
@@ -50,7 +53,7 @@ sub repo_path    ($self, $node) { return $self->root . "/$node" }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 sub now          ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nodes_file sshd_config now getpw stdin host_ips) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nodes_file sshd_config now getpw getgr stdin host_ips) }
 
 sub verbs ($self) {
     return (
@@ -151,15 +154,18 @@ sub ensure_repo ($self, $node) {
     return ("made the repository directory $p");
 }
 
+# A root that is to be shared but has nothing mounted at it stops the apply: the repositories
+# must not land on the root filesystem. The account owns the repositories, so on shared storage
+# it has one uid on every node: Hearth::Storage makes it with its pinned uid when that is free.
 sub prepare ($self) {
     my @changed;
+    if (my $p = Hearth::Storage::mount_problem($self, $self->root)) { die "$p\n" }
     unless ($self->user_exists) {
-        unless ($self->dry_run) {
-            my ($rc, $out, $err) = $self->runner->('useradd', '--system', '--user-group', '--home-dir', $self->root, '--no-create-home', '--shell', '/bin/sh',
-                                                   '--comment', 'Hearth backup server', $self->user);
-            die 'useradd ' . $self->user . ' failed: ' . errmsg($err || $out) . "\n" if $rc != 0;
-        }
-        push @changed, 'made the system user ' . $self->user . ' (no password; the nodes\' keys sign in)';
+        my @made = Hearth::Storage::ensure_system_user($self, $self->user, home => $self->root, shell => '/bin/sh', comment => 'Hearth backup server',
+                                                       ($self->{getpw} ? (getpwnam => sub ($n) { my @pw = $self->{getpw}->($n); return @pw >= 3 ? $pw[2] : undef }) : ()),
+                                                       ($self->{getgr} ? (getgrnam => sub ($g) { my @gr = $self->{getgr}->($g); return @gr >= 3 ? $gr[2] : undef }) : ()));
+        my ($u) = map { /^created user \S+ \((.*)\)$/ ? $1 : () } @made;      # "uid 5004", or why it is dynamic
+        push @changed, (grep { /^created group/ } @made), 'made the system user ' . $self->user . ' (' . ($u ? "$u; " : '') . 'no password; the nodes\' keys sign in)';
     }
     unless (-d $self->root) {
         $self->_dir($self->root, 0750) unless $self->dry_run;
@@ -284,6 +290,10 @@ sub check ($self) {
     push @problems, 'the system user ' . $self->user . ' does not exist (sudo hearth apply)' unless $self->user_exists;
     push @problems, $self->authorized_keys . ' is not what the nodes record says (sudo hearth apply rewrites it)' if defined $self->authorized_keys_current && !$self->authorized_keys_current;
     push @problems, $self->sshd_problems;
+    # sshd serves the repositories (no unit of Hearth's to hang a RequiresMountsFor= on): this check is the guard
+    my %s = Hearth::Storage::check($self, $root, $self->user);
+    push @problems, @{ $s{problems} };
+    push @notes, @{ $s{notes} };
     my $free = $self->free_mb;
     push @problems, sprintf('%s MB free under %s, under keep_free_mb (%s)', $free, $root, $self->keep_free_mb) if defined $free && $self->keep_free_mb =~ /^\d+$/ && $free < $self->keep_free_mb;
     my $n = $self->nodes;

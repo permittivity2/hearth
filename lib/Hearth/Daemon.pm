@@ -4,6 +4,7 @@ use parent 'Hearth::Module';
 use HTTP::Tiny;
 use JSON::PP ();
 use Hearth;
+use Hearth::Storage;
 use Hearth::Util qw(run_cmd errmsg);
 
 # The shared half of a feature that is a daemon of Hearth's own (the login
@@ -90,26 +91,12 @@ sub prepare ($self) {
 
 # The service account for a daemon of Hearth's own (also the mail feature's milter): group hearth,
 # a system user in it (and in `groups` when they exist), the secrets directory 0750 root:hearth and
-# db.password 0640, so the daemon reads the database password and nothing else. $mod gives _run
-# and dry_run (a Hearth::Module).
+# db.password 0640, so the daemon reads the database password and nothing else. $mod gives runner
+# and dry_run (a Hearth::Module). Hearth::Storage makes the group and the user: the hearth group and
+# a user that owns files on shared storage (hearth-drive) get their pinned ids when those are free.
 sub ensure_service_user ($mod, %o) {
-    my @changed;
     my $user = $o{user};
-    unless (getgrnam('hearth')) {
-        $mod->_run('groupadd', '--system', 'hearth') unless $mod->dry_run;
-        push @changed, 'created group hearth';
-    }
-    my @groups = grep { getgrnam($_) } @{ $o{groups} // [] };
-    unless (getpwnam($user)) {
-        $mod->_run('useradd', '--system', '--gid', 'hearth', (@groups ? ('--groups', join(',', @groups)) : ()), '--home-dir', '/nonexistent', '--no-create-home', '--shell', '/usr/sbin/nologin',
-                   '--comment', $o{comment} // "Hearth $user", $user)
-            unless $mod->dry_run;
-        push @changed, "created user $user" . (@groups ? ' (in ' . join(', ', @groups) . ')' : '');
-    }
-    elsif (my @missing = grep { my $g = $_; !grep { $_ eq $user } split ' ', (getgrnam($g))[3] // '' } @groups) {
-        $mod->_run('usermod', '--append', '--groups', join(',', @missing), $user) unless $mod->dry_run;
-        push @changed, "added $user to " . join(', ', @missing);
-    }
+    my @changed = Hearth::Storage::ensure_system_user($mod, $user, group => 'hearth', groups => $o{groups}, comment => $o{comment} // "Hearth $user");
     my $gid = (getgrnam('hearth'))[2];
     my $dir = secrets_dir();
     if (defined $gid && -d $dir) {

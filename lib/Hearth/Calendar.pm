@@ -10,6 +10,8 @@ use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Calendar::Web;
 use Hearth::Calendar::ICal qw(parse_vobject vprop fold system_timezone valid_timezone);
+use Hearth::Storage;
+use Hearth::VIP;
 use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 
 # Feature module `calendar`: calendars and contacts that phones and desktops
@@ -38,6 +40,10 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #       web_listen: http://127.0.0.1:8085   # where the web view's daemon listens (nginx proxies /app/ to it)
 #       timezone: Europe/Paris              # the zone the web view shows and types times in (default: the machine's)
 #       week_start: monday                  # or sunday
+#       storage: auto                       # local | shared | auto: are the collections on storage other nodes share
+#                                           # (docs/calendar.md, "Several calendar nodes"; Hearth::Storage)
+#       vip: 203.0.113.50                   # the pool's floating address (Hearth::VIP): Radicale is one writer at a
+#                                           # time, so only the node that holds it is reached, and it needs shared storage
 #
 #   hearth calendar status | url
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
@@ -159,9 +165,21 @@ level = warning
 EOT
 }
 
+# Before the package: the radicale user with its pinned uid (Hearth::Storage), so the files have one
+# owner on every node of a pool. The package's postinst makes the user only when there is none.
+sub pre_install ($self, @missing) {
+    return () unless grep { $_ eq 'radicale' } @missing;
+    return Hearth::Storage::ensure_system_user($self, $self->service_user, home => '/var/lib/radicale', comment => 'Radicale CalDAV server');
+}
+
 # Before the units start (and on every apply): Radicale's config, its directories
-# owned by its user (the package leaves them root's), and the web view's service user.
+# owned by its user (the package leaves them root's), the web view's service user, and on
+# shared storage a RequiresMountsFor= on Radicale's unit. Collections that are to be shared
+# with nothing mounted there stop the apply: Radicale must not start into an empty mountpoint.
 sub prepare ($self) {
+    my $dir = collections_dir();
+    if (my $p = Hearth::Storage::mount_problem($self, $dir)) { die "$p\n" }
+    my $shared = Hearth::Storage::shared($self, $dir);
     my @changed = $self->web->prepare;
     my $path = config_path();
     my $want = $self->render_config;
@@ -184,6 +202,7 @@ sub prepare ($self) {
             push @changed, ($exists ? "$d now owned by " : "created $d for ") . $self->service_user;
         }
     }
+    push @changed, Hearth::Storage::requires_mounts($self, $self->unit, $dir, $shared);
     return @changed;
 }
 
@@ -220,6 +239,14 @@ sub check ($self) {
     if ($arc == 0) { my $h = $self->health; push @problems, $self->unit . " is running but Radicale does not answer: $h->{error}" unless $h->{up} }
     push @problems, "timezone '" . $self->fcfg->{timezone} . "' is not a zone this machine knows (" . Hearth::Calendar::ICal::zoneinfo_dir() . ")" if defined $self->fcfg->{timezone} && !valid_timezone($self->fcfg->{timezone});
     push @problems, "week_start must be monday or sunday (got '" . $self->fcfg->{week_start} . "')" if defined $self->fcfg->{week_start} && lc $self->fcfg->{week_start} !~ /^(monday|sunday)$/;
+    my %s = Hearth::Storage::check($self, collections_dir(), $self->service_user);
+    push @problems, @{ $s{problems} };
+    push @notes, @{ $s{notes} };
+    # a floating address means the other nodes take over Radicale's files: they must be shared
+    if (my $vip = Hearth::VIP::of($self)) {
+        push @problems, "a vip needs shared storage ($vip floats to another node, which must see the same " . collections_dir() . '; features.calendar.storage, docs/calendar.md)'
+            unless Hearth::Storage::shared($self, collections_dir());
+    }
     my $w = $self->web->check;
     push @problems, @{ $w->{problems} };
     push @notes, @{ $w->{notes} };
@@ -315,6 +342,8 @@ sub cmd_import ($self, @args) {
     die "usage: hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     die "usage: hearth calendar import: --name must be 1 to 100 characters\n" if defined $o->{name} && ($o->{name} !~ /\S/ || length $o->{name} > 100);
     die "$file is not a file\n" unless -f $file;
+    # the import writes Radicale's files itself: on a pool only the node whose Radicale is live may
+    die 'this node does not hold the calendar vip ' . Hearth::VIP::of($self) . ": import on the node that does (hearth fleet status)\n" unless Hearth::VIP::held($self);
     my $a = $self->identity->find($email) or die "no account $email\n";
     die "$email is deleted; only an active or disabled account takes calendars\n" if $a->{status} eq 'deleted';
     my $raw = slurp($file);
@@ -420,10 +449,11 @@ sub account_purge ($self, $email) {
 sub backup_paths ($self) { return (collections_dir()) }
 sub data ($self) { return ({ what => 'the calendars and address books', path => collections_dir() }) }
 sub forget ($self) {
+    my @changed = Hearth::Storage::requires_mounts($self, $self->unit, collections_dir(), 0);
     my $path = config_path();
-    return () unless -f $path && slurp($path) =~ /^# Written by hearth/;
+    return @changed unless -f $path && slurp($path) =~ /^# Written by hearth/;
     unlink $path unless $self->dry_run;
-    return ("removed $path (hearth's rendering; a reinstall of radicale brings the package's back)");
+    return (@changed, "removed $path (hearth's rendering; a reinstall of radicale brings the package's back)");
 }
 
 sub _run ($self, @cmd) {

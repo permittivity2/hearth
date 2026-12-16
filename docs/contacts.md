@@ -144,7 +144,9 @@ In Radicale's directory, with the calendars: `/var/lib/radicale/collections/coll
 one `.vcf` per contact (`docs/calendar.md`). The **backup** feature archives it through the calendar feature,
 `hearth account deprovision --purge` removes it through the calendar feature, `hearth forget contacts` has
 nothing to take away, and the `search` feature's contact hits link to the card here once contacts is enabled.
-Like the calendar, run `contacts` on the node that runs `calendar`.
+Like the calendar, run `contacts` on the node that runs `calendar`. On a calendar pool (`docs/calendar.md`, "Several
+calendar nodes") the trash purge runs on the node that holds the calendar's vip; elsewhere `hearth contacts purge`
+says so and does nothing.
 
 ## In webmail
 

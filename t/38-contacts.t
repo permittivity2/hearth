@@ -16,6 +16,7 @@ use Hearth;
 use Hearth::Util qw(spew_atomic);
 use Hearth::Contacts::VCard qw(parse_vcards from_google_csv normal_phone);
 use Hearth::Calendar::ICal ();
+use Hearth::Storage;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;
@@ -550,6 +551,20 @@ SKIP: {
     skip 'the hearth group exists on this machine', 2 if getgrnam('hearth');
     my @ch = $m->prepare;
     like "@ch", qr/created group hearth/, 'prepare makes the group'; like "@ch", qr/created user hearth-contacts/, 'and the daemon\'s user';
+}
+
+# ---- once per pool: with a vip on the calendar feature, only the node that holds it purges (Radicale is one writer at a time)
+ok !defined $m->calendar_vip, 'no vip on the calendar: the pool of one'; ok $m->calendar_held, 'which holds everything';
+{
+    local $ENV{HEARTH_VIP_DIR} = "$d/vip";
+    spew_atomic("$d/hearth-vip.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { contacts: { enabled: true }, calendar: { enabled: true, listen: 'http://127.0.0.1:5232', vip: 203.0.113.50 }, login: { enabled: true } }\n");
+    my $vcfg = Hearth::Config->new(conf_path => "$d/hearth-vip.conf");
+    my $vm = Hearth::Contacts->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $vcfg }, 'Hearth::CLI'), name => 'contacts', config => $vcfg, fcfg => { enabled => 1 }, runner => $runner, http => $http, dav => $dav);
+    $vm->{identity} = FakeIdentity->new;
+    is $vm->calendar_vip, '203.0.113.50', 'the calendar\'s vip'; ok !$vm->calendar_held, 'not held here';
+    ($rc, $out) = run_verb($vm, 'purge'); is $rc, 0, 'exit 0'; is $out, "contacts: this node does not hold the calendar vip 203.0.113.50; the node that does purges\n", 'not the holder: nothing done';
+    mkdir "$d/vip"; spew_atomic("$d/vip/calendar", '');
+    ok $vm->calendar_held, 'held once keepalived\'s flag is there'; ($rc, $out) = run_verb($vm, 'purge'); like $out, qr/^dropped 0 contacts from the trash/, 'the holder purges';
 }
 
 done_testing;

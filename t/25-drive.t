@@ -14,6 +14,7 @@ use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth;
 use Hearth::Util qw(spew_atomic slurp);
+use Hearth::Storage;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;
@@ -748,6 +749,54 @@ my (@pieces, $whole) = (); while (defined(my $p = $zz->next_chunk)) { push @piec
 ok @pieces >= 5, 'in pieces (' . scalar(@pieces) . ')'; ok !(grep { $_ > 1400 } @pieces), 'none bigger than a read plus the headers around it (' . join(',', @pieces) . ')';
 is_deeply [ sort keys %{ zip_entries($whole) } ], [ 'Batch/', 'Batch/Empty/', 'Batch/Sub/', 'Batch/Sub/b.txt', 'Batch/Sub/deep.txt', 'Batch/a.txt', 'Batch/b.txt', 'Batch/c.jpg' ], 'and whole'; is zip_entries($whole)->{'Batch/c.jpg'}{method}, 8, 'deflated unless told what to store';
 is_deeply [ Hearth::Drive::Zip->new(items => [])->plan ], [ 0, 0 ], 'nothing planned'; ok !defined Hearth::Drive::Zip->new(items => [])->next_chunk, 'nothing in, nothing out';
+
+# ---- storage (Hearth::Storage): the pool of one is untouched; shared storage adds a RequiresMountsFor= drop-in and the doctor's view
+{
+    my %mnt;      # what findmnt says about the root: empty = the root filesystem (today's case)
+    local $Hearth::Storage::RUNNER = sub (@cmd) { push @cmds, join ' ', @cmd; return (0, '', '') unless $cmd[0] eq 'findmnt'; return (0, ($cmd[-1] eq 'FSTYPE' ? ($mnt{type} // 'ext4') : ($mnt{target} // '/')) . "\n", '') };
+    my $sd = "$d/systemd/hearth-drive.service.d/hearth-storage.conf";
+    my $ours = sub (@l) { grep { !/group hearth|user hearth-drive/ } @l };     # the service account is made by the fake runner on every prepare here
+    # the invariant: no storage key, the root on the root filesystem -> exactly today's files and actions
+    mod()->prepare;                 # the snippet and the root drop-in back in place (an earlier forget took them)
+    @cmds = (); my $m0 = mod(); my @sch = $ours->($m0->prepare);
+    is_deeply \@sch, [], 'pool of one: prepare changes nothing (the snippet and the root drop-in are in place) and says nothing about storage' or diag explain \@sch;
+    ok !-e $sd, 'no storage drop-in'; is_deeply [ grep { /systemctl/ } @cmds ], [], 'no daemon-reload';
+    is slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), "# Written by hearth: features.drive.root is not the default.\n[Service]\nReadWritePaths=$d/root\n", 'the root drop-in as before';
+    my $c0 = $m0->check; is_deeply [ grep { /storage/ } @{ $c0->{problems} }, @{ $c0->{notes} } ], [], 'the doctor has nothing to say about storage';
+    is Hearth::Storage::mode($m0), 'auto', 'mode auto by default'; ok !Hearth::Storage::shared($m0, $m0->root), 'not shared';
+    is_deeply [ $ours->(mod(fcfg => { storage => 'local' })->prepare) ], [], 'storage: local renders the same'; ok !-e $sd, 'still no drop-in';
+    # storage: shared forced with nothing mounted: the apply refuses (the daemon must not start into an empty mountpoint), the doctor says why, no drop-in
+    my $forced = mod(fcfg => { storage => 'shared' });
+    eval { $forced->prepare }; is $@, "storage: $d/root is to be shared but sits on the root filesystem (nothing is mounted there)\n", 'prepare refuses';
+    ok !-e $sd, 'no drop-in written'; like join("\n", @{ $forced->check->{problems} }), qr/^storage: \Q$d\E\/root is to be shared but sits on the root filesystem \(nothing is mounted there\)$/m, 'the doctor refuses with the same words';
+    is_deeply $forced->check->{notes}, [], 'no note';
+    # a mount of its own (a tmpfs, say): not a shared type, so auto stays local and shared must be forced; then the drop-in appears
+    %mnt = (type => 'tmpfs', target => "$d/root");
+    ok Hearth::Storage::on_own_mount("$d/root"), 'on its own mount'; ok !Hearth::Storage::shared(mod(), "$d/root"), 'tmpfs is not a shared type: auto says local';
+    @cmds = (); my @fch = $forced->prepare;
+    like "@fch", qr/wrote \Q$sd\E \(RequiresMountsFor=\Q$d\E\/root: hearth-drive\.service waits for the mount and does not start without it\)/, 'forced: the drop-in';
+    is slurp($sd), Hearth::Storage::dropin_text('hearth-drive.service', "$d/root"), 'its text'; like slurp($sd), qr/\[Unit\]\nRequiresMountsFor=\Q$d\E\/root\n\z/, 'the one directive';
+    is scalar(grep { $_ eq 'systemctl --no-ask-password daemon-reload' } @cmds), 1, 'one daemon-reload';
+    is_deeply [ $ours->($forced->prepare) ], [], 'again: nothing'; my $fc = $forced->check; is_deeply [ grep { /storage/ } @{ $fc->{problems} }, @{ $fc->{notes} } ], [], 'the doctor is content (forced: no note)';
+    # auto on a network filesystem: shared by detection, a note for the doctor
+    %mnt = (type => 'nfs4', target => "$d/root");
+    my $auto = mod(); ok Hearth::Storage::shared($auto, $auto->root), 'nfs4 under auto: shared';
+    is_deeply [ $ours->($auto->prepare) ], [], 'the drop-in is the same, nothing to do';
+    my $ac = $auto->check; is_deeply $ac->{problems}, [], 'no problem' or diag explain $ac; is_deeply [ grep { /storage/ } @{ $ac->{notes} } ], [ "storage: $d/root is on nfs4, treated as shared" ], 'the note';
+    # local again: the drop-in goes
+    %mnt = (); @cmds = (); my @lch = $ours->(mod(fcfg => { storage => 'local' })->prepare);
+    is_deeply \@lch, [ "removed $sd (the storage is local)" ], 'back to local: removed' or diag explain \@lch; ok !-e $sd, 'gone'; like "@cmds", qr/daemon-reload/, 'systemd told';
+    like join("\n", @{ mod(fcfg => { storage => 'nfs' })->check->{problems} }), qr/^storage must be local, shared or auto \(got 'nfs'\)$/m, 'a mode that is not a word we know';
+    # the purge runs once per pool: with a vip on the feature, only on the node that holds it (the pool of one always does)
+    local $ENV{HEARTH_VIP_DIR} = "$d/vip";
+    my $vm = mod(fcfg => { vip => '203.0.113.50' });
+    my ($vrc, $vout, $vx) = run_verb($vm, 'purge'); is $vrc, 0, 'exit 0'; is $vout, "drive: this node does not hold the drive vip 203.0.113.50; the node that does purges\n", 'not the holder: nothing done' or diag $vx;
+    make_path("$d/vip"); spew_atomic("$d/vip/drive", '');
+    ($vrc, $vout, $vx) = run_verb($vm, 'purge'); like $vout, qr/^dropped 0 items/, 'the holder purges' or diag $vx;
+    # forget takes the drop-in away too
+    %mnt = (type => 'nfs4', target => "$d/root"); mod()->prepare; ok -e $sd, 'the drop-in is back for the test';
+    like join("\n", mod()->forget), qr/^removed \Q$sd\E \(the storage is local\)$/m, 'forget removes the storage drop-in'; ok !-e $sd, 'gone';
+}
 
 # ---- the shipped units
 my $root = "$FindBin::Bin/..";

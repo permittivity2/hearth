@@ -137,6 +137,20 @@ ports to `fleet.metrics`. The module writes what its exporter needs through `Hea
 stock exporter's unit, `stub_status` for nginx) and appends `Hearth::Exporters::merge_check($self, $r)` to its
 `check()`: an exporter that does not answer is a problem, an unnamed metrics node a note.
 
+## Shared storage
+
+A module whose data on disk a pool of nodes may share (the mailboxes, the drive's files, Radicale's collections, the
+backup server's repositories) takes `storage: local | shared | auto` in its config and codes against
+`Hearth::Storage` (`docs/redundancy.md`): `shared($self, $path)` says whether the path is to be treated as shared
+(the setting, else what `findmnt` finds mounted there); `prepare()` dies with `mount_problem($self, $path)` when it
+is to be shared and nothing is mounted there, so the service is never started into an empty mountpoint;
+`requires_mounts($self, $unit, $path, $shared)` keeps the `RequiresMountsFor=` drop-in on the unit (and removes it
+in `forget()`); `check()` appends `Hearth::Storage::check($self, $path, $user)` (the mode word, the mount, the owner's
+uid, a note when `auto` found a network filesystem); the account that owns the files is made with
+`ensure_system_user($self, $name, %o)`, which gives it its pinned uid on every node (`Hearth::Daemon` does this for
+the daemons' users). Work that must run once per pool asks `Hearth::VIP::held($self)` first. With no `storage` key
+and the path on the root filesystem, nothing a module renders or does changes: the pool of one.
+
 ## Web apps
 
 A daemon that serves pages (notes, drive, search) subclasses **`Hearth::App`** (a Mojolicious
