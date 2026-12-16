@@ -299,7 +299,8 @@ dns node(s) with the rest.
 
 A pool is the nodes of the fleet that run a feature; nothing lists it (`docs/redundancy.md`). What the
 listener adds for pools is in the status answer: `hearth --json status` carries `vips: [ { feature, address,
-held } ]`, one entry per floating address the node floats and whether it holds it now (`held` 0 or 1), and
+held, hosts } ]`, one entry per floating address the node floats, whether it holds it now (`held` 0 or 1) and the
+site names reached at it (`hosts`, what the edge sends there: `docs/edge.md`), and
 the fleet overview keeps that list per node (`nodes[].vips`) for the fleet screen and `hearth fleet overview
 --json`. A vip's trouble -- keepalived not running, the holder flag disagreeing with the interface, a vip that
 cannot be floated on the node -- comes through `hearth fleet doctor` as `<feature>: vip <address>: ...` lines,

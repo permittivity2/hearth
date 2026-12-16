@@ -175,6 +175,9 @@ sub https_redirect ($self) {
 }
 # the names the certificate must cover (for the certificates feature): every site's hosts
 sub tls_names ($self) { my ($sites) = $self->sites; return map { @{ $_->{hosts} } } @$sites }
+# a web vip claims no site: the sites are multi-active and the edge pools them over every node that serves them
+# (docs/edge.md); a feature whose site is one writer at a time behind its own vip (calendar) claims its hosts itself
+sub vip_hosts ($self) { return () }
 
 sub render ($self, $site) {
     my $name = $site->{name};

@@ -126,8 +126,10 @@ vip: web 203.0.113.240 -- not held here: FAULT (the tracked service is down here
 vip: web 203.0.113.240 -- keepalived.service is not running (hearth apply)
 ```
 
-and `hearth --json status` carries `vips: [ { feature, address, held } ]` (`held` 0 or 1) -- the fleet
-listener passes it on, the fleet overview keeps it per node. The doctor's problems: a vip wanted but
+and `hearth --json status` carries `vips: [ { feature, address, held, hosts } ]` (`held` 0 or 1; `hosts` the site
+names reached at the vip, from the module's `vip_hosts()` -- calendar's site and the contacts page, none for a web
+vip) -- the fleet listener passes it on, the fleet overview keeps it per node, and the edge sends the sites of a
+feature with a vip to the vip instead of pooling them over the nodes (`docs/edge.md`). The doctor's problems: a vip wanted but
 keepalived not running; the flag and the interface disagreeing (a flag without the address on an
 interface, or the address without a flag -- `systemctl restart keepalived` puts them right).
 
@@ -165,7 +167,7 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
 - **drive** -- multi-active on shared storage, the purge on the vip holder: `docs/drive.md`.
 - **calendar / contacts** -- Radicale active/passive on `features.calendar.vip`: `docs/calendar.md`.
 - **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`: `docs/db.md`.
-- **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP: `docs/edge.md`.
+- **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP, a vip's sites at the vip: `docs/edge.md`.
 - **fleet** -- what a node reports about its vips, and the fleet screen: `docs/fleet.md`.
 
 The fleet screen (`login.<base_domain>/admin/fleet`) shows every vip the nodes report in its **Floating addresses**

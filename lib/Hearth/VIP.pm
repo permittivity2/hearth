@@ -292,8 +292,9 @@ sub config_test ($node, $text) {
 # ---- status and the doctor ------------------------------------------------------------------
 
 # one entry per vip that floats here (a vip with a config problem is a warning, not a row): { feature,
-# address, held (0|1), active (keepalived runs), on (the address is on an interface here), state
-# (keepalived's last word, or undef), text (for people) }
+# address, held (0|1), hosts (the site names reached at the vip: the module's vip_hosts(), lower-cased, sorted,
+# asked through $o{hosts_for}->($feature) when given, else []), active (keepalived runs), on (the address is on an
+# interface here), state (keepalived's last word, or undef), text (for people) }
 sub status ($cfg, %o) {
     my @w = wanted($cfg) or return ();
     my $active = $o{systemd}->is_active(UNIT) ? 1 : 0;
@@ -301,6 +302,7 @@ sub status ($cfg, %o) {
     my @out;
     for my $w (grep { !$_->{problem} } instances($cfg, \@ifaces)) {
         my $held  = -e holder_file($w->{feature}) ? 1 : 0;
+        my %seen; my @hosts = sort grep { !$seen{$_}++ } map { lc } grep { defined && !ref && /\S/ } @{ $o{hosts_for} ? ($o{hosts_for}->($w->{feature}) // []) : [] };
         my $on    = (grep { $_->{address} eq $w->{address} } @ifaces) ? 1 : 0;
         my $state = -f state_file($w->{feature}) ? (slurp(state_file($w->{feature})) =~ /^(\S+)/ ? uc $1 : undef) : undef;
         my $text = !$active        ? 'keepalived.service is not running (hearth apply)'
@@ -309,7 +311,7 @@ sub status ($cfg, %o) {
                  : $on             ? 'the address is on this node but no flag says MASTER (hearth-vip-notify did not run)'
                  : ($state // '') eq 'FAULT' ? 'not held here: FAULT (the tracked service is down here)'
                  : 'held elsewhere' . ($state ? " ($state here)" : '');
-        push @out, { feature => $w->{feature}, address => $w->{address}, held => $held, active => $active, on => $on, state => $state, text => $text };
+        push @out, { feature => $w->{feature}, address => $w->{address}, held => $held, hosts => \@hosts, active => $active, on => $on, state => $state, text => $text };
     }
     return @out;
 }

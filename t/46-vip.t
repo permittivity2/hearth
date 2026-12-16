@@ -40,6 +40,7 @@ $ENV{HEARTH_NFTABLES_CONF} = "$d/nftables.conf"; $ENV{HEARTH_NFTABLES_D} = "$d/n
     $INC{'Hearth/Module/DemoVIP.pm'} = __FILE__;      # the CLI's loader requires it by file name
     our $TRACK = { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, weight => 50, preempt => 1 };
     sub vip_track ($self) { return $TRACK }
+    sub tls_names ($self) { return ('Demo.home.test', 'app.home.test', 'app.home.test') }    # what vips[].hosts is read from (lower-cased, sorted, once each)
 }
 
 my $NOTIFY = '/usr/libexec/hearth/hearth-vip-notify';
@@ -78,6 +79,17 @@ my $cfg_two = { features => { web => { enabled => 1, vip => '203.0.113.240' }, d
 is_deeply [ Hearth::VIP::wanted($cfg_two) ], [ { feature => 'db', address => '203.0.113.130' }, { feature => 'web', address => '203.0.113.240' } ],
     'wanted: enabled features with a valid vip, by feature name (a disabled feature\'s and a bad value are not)';
 is_deeply [ Hearth::VIP::wanted({}) ], [], 'wanted: nothing';
+# vip_hosts: the site names reached at the vip (what the edge sends there, docs/edge.md) -- the module's tls_names when
+# it has them, else its http_sites' hosts made whole with base_domain, else none; the web feature's vip claims none
+{
+    package Hearth::Module::SiteOnly { use parent 'Hearth::Module'; sub http_sites ($self) { return ({ name => 'cal', host => 'Cal' }, { name => 'x', host => ['x.other.test', 'y'] }) } }
+    my $cfgm = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    is_deeply [ Hearth::Module::SiteOnly->new(name => 'cal', config => $cfgm, fcfg => {})->vip_hosts ], ['cal.home.test', 'x.other.test', 'y.home.test'], 'vip_hosts: http_sites hosts, made whole with base_domain';
+    is_deeply [ Hearth::Module->new(name => 'plain', fcfg => {})->vip_hosts ], [], 'vip_hosts: a module without sites names none';
+    is_deeply [ Hearth::Module::DemoVIP->new(name => 'demo', fcfg => {})->vip_hosts ], ['demo.home.test', 'app.home.test', 'app.home.test'], 'vip_hosts: tls_names when the module has them, lower-cased';
+    require Hearth::Web;
+    is_deeply [ Hearth::Web->new(name => 'web', fcfg => {})->vip_hosts ], [], 'the web feature\'s vip claims no site: the edge pools its sites over the nodes';
+}
 
 # ---- the checks ----------------------------------------------------------------------------------
 my $asked = 0;
@@ -340,7 +352,7 @@ ok !(grep { /apt-get.*install|mask|start|reload -- keepalived/ } @cmds), 'no cha
 
 # status: not held, held, the flag vs the interface
 ($js, $rc) = status_json($acli);
-is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.240', held => 0 } ], 'status --json: the vip, not held here';
+is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.240', held => 0, hosts => [] } ], 'status --json: the vip, not held here; no module here, so no hosts';
 is $rc, 0, 'status ok: not holding the address is not a problem';
 ($text) = status_text($acli);
 like $text, qr/^vip: web 203\.0\.113\.240 -- held elsewhere$/m, 'the line: held elsewhere (keepalived has said nothing yet)';
@@ -352,7 +364,7 @@ $doc = $acli->doctor_data;
 like join("\n", @{ $doc->{ok} }), qr/^web: vip 203\.0\.113\.240 held elsewhere$/m, 'doctor ok: held elsewhere'; is_deeply [ grep { /vip/ } @{ $doc->{problems} } ], [], 'no vip problems';
 # MASTER: the flag and the address on the interface
 system($^X, $script, 'web', 'MASTER'); $set_ip->(@eth, { iface => 'eth0', address => '203.0.113.240', prefix => 24, secondary => 1 });
-($js) = status_json($acli); is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.240', held => 1 } ], 'held here';
+($js) = status_json($acli); is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.240', held => 1, hosts => [] } ], 'held here';
 ($text) = status_text($acli); like $text, qr/^vip: web 203\.0\.113\.240 -- held here \(MASTER\)$/m, 'the line: held here';
 $doc = $acli->doctor_data; like join("\n", @{ $doc->{ok} }), qr/^web: vip 203\.0\.113\.240 held here$/m, 'doctor: held here';
 # the vip held here is a secondary: a re-render still reads the priority from the real address
@@ -389,7 +401,8 @@ like $k, qr/vrrp_script hearth_demo \{\n    script "\/usr\/bin\/curl -sf -o \/de
 like $k, qr/vrrp_instance hearth_demo \{\n    state BACKUP\n    interface eth1\n    virtual_router_id 9\n    priority 127\n    advert_int 1\n    garp_master_delay 1/, 'preempt: no nopreempt line; eth1 for the /22';
 like $k, qr/vrrp_instance hearth_web/, 'web still there';
 ($js) = status_json($acli);
-is_deeply $js->{vips}, [ { feature => 'demo', address => '198.51.100.9', held => 0 }, { feature => 'web', address => '203.0.113.241', held => 0 } ], 'two vips, by feature';
+is_deeply $js->{vips}, [ { feature => 'demo', address => '198.51.100.9', held => 0, hosts => ['app.home.test', 'demo.home.test'] }, { feature => 'web', address => '203.0.113.241', held => 0, hosts => [] } ],
+    'two vips, by feature; hosts from the module\'s tls_names, lower-cased, sorted, once each (what the edge sends to the vip)';
 
 # a bad vip: an error, the others still rendered; status flags it
 spew_atomic("$d/config.d/demo.yml", "features:\n  demo:\n    enabled: true\n    vip: 192.0.2.9\n");
@@ -398,7 +411,7 @@ is_deeply $r->{errors}, [ 'vip: demo: vip 192.0.2.9 is on none of this node\'s n
 unlike slurp("$d/keepalived.conf"), qr/hearth_demo/, 'not rendered'; like slurp("$d/keepalived.conf"), qr/hearth_web/, 'web kept';
 ($js, $rc) = status_json($acli); is $rc, 1, 'status exit 1';
 like join("\n", @{ $js->{warnings} }), qr/^demo: vip 192\.0\.2\.9 is on none of this node's networks/m, 'the warning';
-is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.241', held => 0 } ], 'only the placed vip is listed';
+is_deeply $js->{vips}, [ { feature => 'web', address => '203.0.113.241', held => 0, hosts => [] } ], 'only the placed vip is listed';
 $doc = $acli->doctor_data; like join("\n", @{ $doc->{problems} }), qr/^demo: vip 192\.0\.2\.9 is on none/m, 'and the doctor problem';
 spew_atomic("$d/config.d/demo.yml", "features:\n  demo:\n    enabled: true\n    vip: 'not an address'\n");
 ($cfg, $sd, $apply, $acli) = world(); $r = $apply->run;

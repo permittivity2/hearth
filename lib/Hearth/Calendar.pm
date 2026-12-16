@@ -134,6 +134,18 @@ EOT
     return ({ name => 'calendar', host => 'calendar', proxy => $self->listen, metrics => $self->web->listen, auth => 'basic', extra => $extra });
 }
 sub firewall_ports ($self) { return () }      # loopback; nginx fronts it
+# the sites reached at the calendar vip (reported under vips[].hosts; the edge sends them there, docs/edge.md): this
+# site, and the contacts page when that feature is on -- it reads and writes this node's Radicale too, so it must
+# reach the holder's and no other
+sub vip_hosts ($self) {
+    my @h = $self->SUPER::vip_hosts;
+    my $cli = $self->cli;
+    if ($cli && eval { $cli->config->is_enabled('contacts') && $cli->features->exists('contacts') }) {
+        my $c = eval { $cli->module('contacts') };
+        push @h, $c->vip_hosts if $c && $c->can('vip_hosts');
+    }
+    return @h;
+}
 
 sub render_config ($self) {
     my $dir = collections_dir();

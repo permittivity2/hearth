@@ -122,6 +122,10 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   (`docs/redundancy.md`); default: its first unit runs (`/usr/bin/systemctl is-active --quiet <unit>`, every 2 s, `weight 0`:
   a failure puts the instance in FAULT). A module returns its own `{ script, interval, fall, rise, weight, preempt }` when
   health is more than "the unit runs" (the database: `curl -sf .../leader`, `weight 0, preempt 1`: a member that is not the leader is FAULT, so only a leader ever holds the vip).
+- `vip_hosts()` -- the site names reached at the feature's vip, reported as `vips[].hosts` in `hearth --json status`; the edge
+  sends those sites to the vip instead of pooling them over the nodes (`docs/edge.md`). Default: the module's `tls_names()`
+  when it has them, else the hosts of its `http_sites()` made whole with `base_domain`, else none. The web feature returns
+  none (its sites are multi-active); calendar adds the contacts page (it reads this node's Radicale too).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
 
 ## Metrics

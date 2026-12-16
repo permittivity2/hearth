@@ -281,7 +281,8 @@ sub cmd_status ($self, $name = undef, @rest) {
     $bad++ if defined $mem && $fp->{ram_mb} > $mem;
     # the floating addresses (Hearth::VIP): one line per vip, its config problems, keepalived not running
     require Hearth::VIP;
-    my @vips = Hearth::VIP::status($cfg, systemd => $self->systemd, node => $self->node);
+    my @vips = Hearth::VIP::status($cfg, systemd => $self->systemd, node => $self->node,
+                                   hosts_for => sub ($n) { my $m = $self->module_if_any($n); return [ $m && $m->can('vip_hosts') ? eval { $m->vip_hosts } : () ] });
     my @vip_problems = Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
     push @warn, @vip_problems, map { "$_->{feature}: vip $_->{address}: $_->{text}" } grep { !$_->{active} } @vips;
     $bad++ if @vip_problems || grep { !$_->{active} } @vips;
@@ -292,7 +293,7 @@ sub cmd_status ($self, $name = undef, @rest) {
             ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, ram_avail_mb => $self->node->mem_avail_mb, disk_avail_mb => $disk,
             uptime_seconds => $self->node->uptime_seconds,    # the fleet overview shows these per node (docs/fleet.md)
             features => \@rows, warnings => \@warn, ok => ($bad ? JSON::PP::false : JSON::PP::true),
-            vips => [ map { { feature => $_->{feature}, address => $_->{address}, held => ($_->{held} ? 1 : 0) } } @vips ],   # this exact shape: the fleet screen and the pool work read it
+            vips => [ map { { feature => $_->{feature}, address => $_->{address}, held => ($_->{held} ? 1 : 0), hosts => $_->{hosts} } } @vips ],   # this exact shape: the fleet screen and the edge read it (hosts: what the edge sends to the vip)
         });
         return $bad ? 1 : 0;
     }

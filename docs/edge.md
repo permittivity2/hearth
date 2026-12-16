@@ -5,7 +5,7 @@ other nodes; the edge passes traffic on to them without opening it:
 
 | port | how it is routed | to |
 |---|---|---|
-| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the pool of every node that serves that site, round robin |
+| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the pool of every node that serves that site, round robin -- or, for a site the nodes report under a floating address (`vips[].hosts`: `calendar.<base_domain>` and `contacts.<base_domain>`, one writer at a time behind the calendar vip), that one address |
 | 80 | by the `Host` header (the node answers with its redirect to https) | the same pool |
 | 25, 587 | by port | every mail node, round robin |
 | 143, 993 | by port | the mail pool's floating address (`features.mail.vip`, when the mail nodes report one); else the first mail node, the rest as backups |
@@ -58,6 +58,19 @@ The same host name from two nodes is **one pool of both** (round robin), noted i
 under `routes.sites` replaces the pool: one address, or a list that is the pool. `routes.mail` and `routes.dns` take
 one address or a list likewise. The firewall feature opens on the edge exactly the ports that have a route.
 
+**A site at a floating address.** A feature whose service is one writer at a time behind its vip -- calendar's
+Radicale, with the contacts page on it -- says so in its status: every `vips[]` entry carries `hosts`, the site names
+reached at that address (the module's `vip_hosts()`, `docs/modules.md`; the web feature's own vip names none, its
+sites are multi-active). For a name the nodes serve **and** report under one vip, the 443 and 80 upstreams have one
+server, the vip, on the port the members use (their edge port when the client address rides along, below; else 443
+and 80), `max_fails` as everywhere; `hearth edge routes` shows `HOW` = `vip` and the members under `SAID BY`, and
+`hearth edge status` notes it (`calendar.example.com goes to the calendar vip 203.0.113.141 (said by node-a, node-b)`).
+A node that serves the name without reporting the vip (a copy on local storage) is left out of that pool and named in
+the note; nodes reporting **different** vips for one name is a disagreement: noted, and the name is pooled over the
+nodes as before. A hand `routes.sites` entry still wins. No vip reported, or a `vips` entry without `hosts` (an older
+hearthd): nothing changes. The nodes themselves need nothing of the edge for this: nginx on every member listens on
+all addresses, so the one that holds the vip answers.
+
 **Mail, in detail.** 25 and 587 (and their PROXY-protocol variants) go round robin to every mail node: Postfix is
 multi-active, the DKIM keys and the suite database are shared. 143 and 993 are the mailbox side, one server at a
 time: when the mail nodes report a `mail` floating address in their status (`vips`, from `features.mail.vip`; the
@@ -75,6 +88,8 @@ KIND   MATCH              TO                                                 HOW
 https  login.example.com  198.51.100.11:8443, 198.51.100.12:8443 +client address  round robin    node-a, node-b
 http   login.example.com  198.51.100.11:80, 198.51.100.12:80                 round robin    node-a, node-b
 https  drive.example.com  198.51.100.12:8443 +client address                 one node       node-b
+https  calendar.example.com  203.0.113.141:8443 +client address              vip            node-a, node-b
+http   calendar.example.com  203.0.113.141:80                                vip            node-a, node-b
 mail   :25                198.51.100.11:10025, 198.51.100.13:10025 +client address  round robin    node-a, node-c
 mail   :143               203.0.113.140:10143 +client address                vip            node-a, node-c
 dns    :53 tcp+udp        198.51.100.11:53, 198.51.100.12:53                 round robin    node-a, node-b
@@ -82,7 +97,7 @@ dns    :53 tcp+udp        198.51.100.11:53, 198.51.100.12:53                 rou
 
 `HOW` is the pool's mode: `one node`, `round robin`, `vip`, or `active-passive` (143/993 without a vip: the first node,
 the rest `backup`). `--json` gives each row's `members` and `mode`. `hearth edge status` shows per node what it said,
-including a mail vip and whether that node holds it.
+including its vips with the names at them and whether that node holds each.
 
 ## Rules
 

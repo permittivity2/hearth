@@ -28,6 +28,17 @@ sub cal (%o) { my $m = Hearth::Calendar->new(cli => $cli, name => 'calendar', co
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 
 my $m = cal();
+# vip_hosts: the sites the edge sends to the calendar vip (vips[].hosts in `hearth --json status`, docs/edge.md) -- this
+# site, and the contacts page when that feature is on: it reads and writes this node's Radicale too
+is_deeply [ $m->vip_hosts ], ['calendar.home.test'], 'vip_hosts: the calendar site';
+{
+    local $ENV{HEARTH_FEATURES_DIR} = "$FindBin::Bin/../features";
+    spew_atomic("$d/hearth-contacts.conf", "base_domain: home.test\nfeatures: { calendar: { enabled: true }, contacts: { enabled: true }, login: { enabled: true }, web: { enabled: true } }\n");
+    my $cfg2 = Hearth::Config->new(conf_path => "$d/hearth-contacts.conf");
+    my $cli2 = Hearth::CLI->new(opt => {}); $cli2->{config} = $cfg2;
+    my $m2 = Hearth::Calendar->new(cli => $cli2, name => 'calendar', config => $cfg2, fcfg => { enabled => 1 }, runner => $runner, http => $http);
+    is_deeply [ $m2->vip_hosts ], ['calendar.home.test', 'contacts.home.test'], 'vip_hosts: with contacts on, its page rides on the calendar vip';
+}
 is $m->listen, 'http://127.0.0.1:5232', 'default listen'; is $m->host_port, '127.0.0.1:5232';
 is $m->url, 'http://calendar.home.test', 'url';
 my ($site) = $m->http_sites;

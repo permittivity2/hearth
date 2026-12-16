@@ -150,8 +150,9 @@ calendar nodes", below); unlike `notes`, it would otherwise start empty.
 Radicale is **one writer at a time**: its lock is a file in the collections directory and is not safe across
 machines, so two live Radicales on one directory would tread on each other. A calendar pool is therefore
 **active/passive behind a floating address**: `features.calendar.vip` (an address on the fleet plane that keepalived
-floats among the calendar nodes, `docs/redundancy.md`), the edge sends `calendar.<base_domain>` to the vip, and only
-the node that holds it is reached. nginx listens on every address, so the vip's arrival needs nothing of it;
+floats among the calendar nodes, `docs/redundancy.md`), the edge sends `calendar.<base_domain>` and `contacts.<base_domain>`
+to the vip on its own -- the nodes report both names under the vip in `hearth --json status` (`vips[].hosts`), and
+`hearth edge routes` shows them with `HOW` = `vip` (`docs/edge.md`) -- and only the node that holds it is reached. nginx listens on every address, so the vip's arrival needs nothing of it;
 Radicale and the web view's daemon stay on the loopback behind it on every node, and clients, the web view and the
 contacts page only ever talk to the holder's. What the holder writes the next holder reads, because the collections
 are on **shared storage**: `features.calendar.storage` -- `auto`, the default, is shared when a network or cluster
@@ -169,7 +170,8 @@ fix. What must run once per pool -- the contacts' trash purge (`hearth contacts 
 -- runs on the holder only; elsewhere it says so and does nothing.
 
 To add a node: mount the collections there, at the same path; `hearth export | ssh new sudo hearth import`; set
-`features.calendar.vip` on both and `sudo hearth enable calendar` on the new one; point the edge's route at the vip.
+`features.calendar.vip` on both and `sudo hearth enable calendar` on the new one; the edge follows at its next refresh
+(within five minutes, or `sudo hearth edge refresh` there), and a hand `routes.sites` entry for the name is no longer needed.
 One server with neither key set behaves exactly as before.
 
 ## The verbs
