@@ -110,7 +110,7 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `tls_names()` / `tls_changed()` -- the names the certificates feature puts into the node certificate for this module
   (the web feature's sites, the mail host, the fleet listener's `<hostname>.<base_domain>`), and what to do when a new
   certificate is in place (reload nginx, restart the listener).
-- `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars).
+- `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars); on a pool sharing one storage the module returns them on the vip holder only (mail: `Hearth::VIP::held`).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
