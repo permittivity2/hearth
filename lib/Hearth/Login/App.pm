@@ -98,6 +98,17 @@ has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master
+# the cookie-signing secret every login node of the suite shares (docs/login.md): /etc/hearth/secrets/login.secret,
+# made by `hearth enable login`, carried by hearth export | import, readable by the hearth group. Without it (a daemon
+# run by hand, the tests) a random one -- good for this process alone.
+has secret_file => sub { ($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/login.secret' };
+sub shared_secret ($self) {
+    my $f = $self->secret_file;
+    return undef unless -e $f;
+    my $s = eval { Hearth::Util::read_secret($f) };
+    $self->log->warn("cannot read the shared login secret $f (" . Hearth::Util::errmsg($@) . "): signing with a random one for this process; sudo hearth apply makes it readable by the hearth group") unless defined $s;
+    return $s;
+}
 # the mail domains: base_domain and the mail feature's extra domains -- an account under one of them owns
 # <local>.<domain> (Hearth::Util::own_domain), an account elsewhere has no domain of its own here
 has mail_domains => sub ($self) {
@@ -108,7 +119,7 @@ has mail_domains => sub ($self) {
 };
 
 sub startup ($self) {
-    $self->secrets([ _random(32) ]);          # only for Mojolicious' own flash/CSRF cookie; sessions live in the database
+    $self->secrets([ $self->shared_secret // _random(32) ]);   # only for Mojolicious' own flash/CSRF cookie; sessions live in the database
     Hearth::App::Metrics::install($self, app => 'login');   # /metrics for the metrics node (through nginx)
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, __PACKAGE__;

@@ -5,7 +5,7 @@ use YAML::XS ();
 use Hearth;
 use File::Path qw(make_path);
 use Hearth::Fleet::Sign ();
-use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg);
+use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 
 # Joining a node to the suite:
 #
@@ -26,10 +26,11 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg);
 #
 # The bundle carries secrets: pipe it, never keep it.
 
-use constant SECRETS => [qw(db.password mail.password dns.password webmail.password webmail.des_key badips.password)];
+use constant SECRETS => [qw(db.password mail.password dns.password webmail.password webmail.des_key badips.password login.secret)];
 
-sub new ($class, %o) { return bless { cli => $o{cli} }, $class }
+sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner} }, $class }
 sub cli ($self) { $self->{cli} }
+sub runner ($self) { return $self->{runner} // \&run_cmd }
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub dkim_dir    { return $ENV{HEARTH_DKIM_DIR} // '/etc/hearth/dkim' }
 use constant DKIM_KEYS => [qw(dkim_selector dkim_next dkim_retiring)];   # the mail feature's rotation state travels with the keys
@@ -96,6 +97,18 @@ sub bundle ($self) {
          . YAML::XS::Dump(\%out);
 }
 
+# the login daemon reads login.secret as hearth-login (group hearth) at its start: readable by the group where the
+# group exists (a daemon feature set it up), and a daemon that is running restarts so it signs with the shared one now
+sub _login_secret_in_use ($self, $replaced) {
+    my @c;
+    my $p = secrets_dir() . '/login.secret';
+    if (defined(my $gid = (getgrnam('hearth'))[2])) { chown 0, $gid, $p; chmod 0640, $p }
+    return @c unless $replaced;
+    my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'hearth-login.service');
+    if ($rc == 0) { $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'hearth-login.service'); push @c, 'restarted hearth-login (it signs with the shared secret now)' }
+    return @c;
+}
+
 sub import_bundle ($self, $text) {
     my $cli = $self->cli;
     my $b = eval { YAML::XS::Load($text // '') };
@@ -123,6 +136,7 @@ sub import_bundle ($self, $text) {
         next if defined $cur && $cur eq $s->{$name};
         write_secret($p, $s->{$name});
         push @changed, (defined $cur ? 'replaced' : 'wrote') . " $p";
+        push @changed, $self->_login_secret_in_use(defined $cur) if $name eq 'login.secret';
     }
     if (ref $b->{ca} eq 'HASH' && $b->{ca}{key} && $b->{ca}{cert}) {
         my $ca = $cli->module('certificates');

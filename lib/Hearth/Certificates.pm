@@ -5,7 +5,7 @@ use File::Path qw(make_path);
 use File::Temp ();
 use Time::Piece ();
 use POSIX ();
-use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool fleet_dns_node);
+use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 
 # Feature module `certificates` (on the command line: hearth cert): one certificate
 # for every name this node serves -- base_domain, the web feature's sites, the mail
@@ -99,34 +99,59 @@ sub names ($self) {
 
 # ---- who answers the DNS-01 challenges -----------------------------------------------------
 #
-# The dns feature on this node, or -- a node without it, the edge first of all -- the dns node
-# `fleet.dns` names, asked through its fleet listener by `hearth dns challenge` when the certbot
-# hook runs it here (docs/fleet.md, "DNS-01 through the listener"). The probes are cached for the
-# run: a check, an apply and a status each ask once.
+# The dns feature on this node, or -- a node without it, the edge first of all -- a dns node
+# `fleet.dns` names (one, or a list tried in order), asked through its fleet listener by `hearth dns
+# challenge` when the certbot hook runs it here (docs/fleet.md, "DNS-01 through the listener"). The
+# probes are cached for the run: a check, an apply and a status each ask once.
 
 sub dns_here  ($self) { my $cli = $self->cli or return 0; return ($cli->config->is_enabled('dns') && $cli->features->exists('dns')) ? 1 : 0 }
-sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
-# the dns node's listener answers (unsigned /healthz, no chain check: is it there?) -- { answers, node, error }
+sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->config->load) }
+# the dns node this node's proofs go through: the first in fleet.dns whose listener answers (and, once asked, publishes
+# for this node); the first named when none answers, so that a message can name one; undef without fleet.dns
+sub fleet_dns ($self) {
+    my @n = $self->fleet_dns_nodes or return undef;
+    my $asked = ref $self->{fleet_dns_ask} eq 'HASH' ? $self->{fleet_dns_ask}{node_addr} : undef;
+    return $asked // $self->fleet_dns_probe->{node_addr} // $n[0];
+}
+# one dns node's listener, probed once for the run (unsigned /healthz, no chain check: is it there?) -- { answers, node, error }
+sub _fleet_probe ($self, $node) {
+    return $self->{fleet_probes}{$node} //= $self->{fleet_probe} ? $self->{fleet_probe}->($node)
+                                          : do { require Hearth::Fleet::Client; Hearth::Fleet::Client->probe($node, timeout => 3) };
+}
+# the dns nodes in order until one answers: that one's probe with node_addr; else { answers => 0, error } -- the one
+# node's own words, or with several "<node>: <error>; <node>: <error>" for every node tried
 sub fleet_dns_probe ($self) {
     return $self->{fleet_dns_probe} //= do {
-        my $node = $self->fleet_dns;
-        !defined $node ? { answers => 0, error => 'fleet.dns is not set' }
-        : $self->{fleet_probe} ? $self->{fleet_probe}->($node)
-        : do { require Hearth::Fleet::Client; Hearth::Fleet::Client->probe($node, timeout => 3) };
+        my @nodes = $self->fleet_dns_nodes;
+        my ($r, @tried) = ({ answers => 0, error => 'fleet.dns is not set' });
+        for my $node (@nodes) {
+            my $p = $self->_fleet_probe($node);
+            if ($p->{answers}) { $r = { %$p, node_addr => $node }; last }
+            push @tried, "$node: $p->{error}";
+            $r = { answers => 0, error => (@nodes > 1 ? join('; ', @tried) : $p->{error}) };
+        }
+        $r;
     };
 }
-# ... and will it publish a proof for this node? (signed GET /dns/challenge: a refused key and a node without the
-# dns feature are told apart) -- { ok, base_domain, name } or { error, refused?, no_dns? }; needs this node's master key
+# ... and will one publish a proof for this node? (signed GET /dns/challenge: a refused key and a node without the
+# dns feature are told apart) -- the first answering node that says yes, { ok, base_domain, name, node_addr }; else the
+# first answering node's { error, refused?, no_dns?, node_addr }; needs this node's master key
 sub fleet_dns_ask ($self) {
     return $self->{fleet_dns_ask} //= do {
-        my $node = $self->fleet_dns;
-        !defined $node ? { error => 'fleet.dns is not set' }
-        : $self->{fleet_ask} ? $self->{fleet_ask}->($node)
-        : do { require Hearth::Fleet::Client; my $c = eval { Hearth::Fleet::Client->for_cli($self->cli) }; $c ? $c->dns_answers($node) : { error => errmsg($@) } };
+        my @all = $self->fleet_dns_nodes;
+        my @nodes = grep { $self->_fleet_probe($_)->{answers} } @all;
+        my $r = @all ? { error => $self->fleet_dns_probe->{error} } : { error => 'fleet.dns is not set' };
+        for my $node (@nodes) {
+            my $a = $self->{fleet_ask} ? $self->{fleet_ask}->($node)
+                  : do { require Hearth::Fleet::Client; my $c = eval { Hearth::Fleet::Client->for_cli($self->cli) }; $c ? $c->dns_answers($node) : { error => errmsg($@) } };
+            $r = { %$a, node_addr => $node } if !$a->{error} || $node eq $nodes[0];
+            last unless $a->{error};
+        }
+        $r;
     };
 }
 # the DNS-01 proof can be published from here: the dns feature on this node, or fleet.dns naming a node whose listener answers
-sub dns_available ($self) { return 1 if $self->dns_here; return 0 unless defined $self->fleet_dns; return $self->fleet_dns_probe->{answers} ? 1 : 0 }
+sub dns_available ($self) { return 1 if $self->dns_here; return 0 unless $self->fleet_dns_nodes; return $self->fleet_dns_probe->{answers} ? 1 : 0 }
 use constant NEEDS_DNS => 'letsencrypt needs the dns feature on this node, or fleet.dns naming a node that runs it (docs/fleet.md)';
 
 # ---- files ------------------------------------------------------------------------------
@@ -225,14 +250,15 @@ sub issue_internal ($self) {
 # ---- Let's Encrypt through certbot ---------------------------------------------------
 
 sub issue_letsencrypt ($self, %o) {
-    die 'certificates: ' . NEEDS_DNS . "\n" unless $self->dns_here || defined $self->fleet_dns;
+    my @nodes = $self->fleet_dns_nodes;
+    die 'certificates: ' . NEEDS_DNS . "\n" unless $self->dns_here || @nodes;
     unless ($self->dns_here) {
         # the dns node first, with the reason on one line: certbot's hook would fail with the same words, buried in its output
-        my $node = $self->fleet_dns;
         my $p = $self->fleet_dns_probe;
-        die "certificates: the dns node fleet.dns names, $node, does not answer: $p->{error} -- the DNS-01 proof cannot be published from here\n" unless $p->{answers};
+        die 'certificates: ' . (@nodes > 1 ? "none of the dns nodes fleet.dns names answers ($p->{error})" : "the dns node fleet.dns names, $nodes[0], does not answer: $p->{error}")
+          . " -- the DNS-01 proof cannot be published from here\n" unless $p->{answers};
         my $a = $self->fleet_dns_ask;
-        die "certificates: the dns node fleet.dns names, $node, will not publish this node's proofs: $a->{error}\n" if $a->{error};
+        die "certificates: the dns node fleet.dns names, " . ($a->{node_addr} // $nodes[0]) . ", will not publish this node's proofs: $a->{error}\n" if $a->{error};
     }
     my @names = $self->names;
     my $hook = $self->hook_path;
@@ -328,17 +354,18 @@ sub check ($self) {
     push @problems, 'days and renew_days must be whole numbers' unless $self->days =~ /^\d+$/ && $self->renew_days =~ /^\d+$/;
     my $due = $self->have_cert ? $self->reason_to_issue : 'no certificate yet';
     if ($m eq 'letsencrypt') {
-        if (!$self->dns_here && !defined $self->fleet_dns) { push @problems, NEEDS_DNS }
+        my @nodes = $self->fleet_dns_nodes;
+        if (!$self->dns_here && !@nodes) { push @problems, NEEDS_DNS }
         elsif (!$self->dns_here) {
-            # the dns node the proofs go through: not answering, or refusing this node, matters when a certificate is due
-            my $node = $self->fleet_dns;
+            # the dns node the proofs go through: none answering, or the one that does refusing this node, matters when a certificate is due
             my $p = $self->fleet_dns_probe;
-            my $wrong = !$p->{answers} ? "fleet.dns $node: its listener does not answer ($p->{error}) -- the DNS-01 proof cannot be published from here" : undef;
+            my $wrong = !$p->{answers} ? (@nodes > 1 ? "fleet.dns: none of its dns nodes answers ($p->{error})" : "fleet.dns $nodes[0]: its listener does not answer ($p->{error})") . ' -- the DNS-01 proof cannot be published from here' : undef;
             # the signed question (will it take this node's key?) needs root; inside this node's own listener -- a master's
             # status, the fleet screen's every minute -- it is asked only when a certificate is due, so the dns node's journal
             # is not one audit line a minute; hearth doctor and the monitor ask it every time
             if (!$wrong && ($> == 0 || $ENV{HEARTH_NO_ROOT_CHECK}) && (!$ENV{HEARTH_FLEET_INSIDE} || $due)) {
                 my $a = $self->fleet_dns_ask;
+                my $node = $a->{node_addr} // $self->fleet_dns;
                 $wrong = defined $a->{refused} ? "fleet.dns $node: its listener refuses this node's key ($a->{refused}) -- on $node: hearth fleet allow \"<this node's line>\" --from <this node's address>"
                        : $a->{no_dns}          ? "fleet.dns $node runs no dns feature: it must name a node that does"
                                                : "fleet.dns $node: cannot ask it to publish a proof: $a->{error}" if $a->{error};

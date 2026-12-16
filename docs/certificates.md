@@ -55,11 +55,12 @@ dns feature publishes the `_acme-challenge.<name>` TXT record (ttl 60, PowerDNS 
 removes it afterwards (`clear`). Who answers that verb depends on the node:
 
 - **the dns feature on this node** -- the proof is published here; or
-- **`fleet.dns: <a dns node's fleet address>`** -- a node without the dns feature (the edge, a metrics or
-  backup server) sends the proof to that node's **fleet listener**, signed with this node's master key, and
-  the dns node publishes it (`docs/fleet.md`, "DNS-01 through the listener"). On the dns node: `hearth fleet
-  allow "<this node's line>" --from <this node's fleet address>`. `hearth cert status` shows `dns-01:
-  published through the listener of <node>`; the doctor checks that node before a certificate is due.
+- **`fleet.dns: <a dns node's fleet address>`** (or a list of them, tried in order) -- a node without the dns
+  feature (the edge, a metrics or backup server) sends the proof to that node's **fleet listener**, signed with
+  this node's master key, and the dns node publishes it (`docs/fleet.md`, "DNS-01 through the listener"). On
+  the dns node: `hearth fleet allow "<this node's line>" --from <this node's fleet address>`. `hearth cert
+  status` shows `dns-01: published through the listener of <node>` (the first that answers); the doctor checks
+  the dns nodes before a certificate is due and complains only when none answers.
 
 Without either, `hearth apply` says so: *letsencrypt needs the dns feature on this node, or fleet.dns naming
 a node that runs it*. Certificates are ECDSA. certbot's own timer stays masked; renewal goes through

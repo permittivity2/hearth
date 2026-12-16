@@ -8,7 +8,7 @@ use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
-use Hearth::Util qw(slurp valid_ipv4 node_label fleet_dns_node);
+use Hearth::Util qw(slurp valid_ipv4 node_label);
 
 # Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
 # Hearth::Fleet::App behind /usr/bin/hearth-fleet, answering the fleet's masters over
@@ -124,12 +124,11 @@ sub health ($self) {
     return $h;
 }
 
-# fleet.dns: the dns node this one asks to publish its DNS-01 proofs (a node without the dns feature); undef when unset
-sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
-# ... and whether its listener answers: { answers, node, hearthd, error } -- never this node's own listener (it would
-# be the one process asking), that case is judged from the config alone
-sub fleet_dns_health ($self) {
-    my $node = $self->fleet_dns // return undef;
+# fleet.dns: the dns node(s) this one asks to publish its DNS-01 proofs (a node without the dns feature), in order
+sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->config->load) }
+# ... and whether one's listener answers: { answers, node, hearthd, error } -- never this node's own listener (it
+# would be the one process asking), that case is judged from the config alone
+sub fleet_dns_health ($self, $node) {
     return $self->{node_probe}->($node) if $self->{node_probe};
     return Hearth::Fleet::Client->probe($node, port => $self->port, timeout => 3);
 }
@@ -162,16 +161,18 @@ sub check ($self) {
         push @notes, 'no master key on this node (hearth fleet key) -- only needed to ask other nodes' unless -f $self->master_key_file;
     }
     else { push @notes, 'no master may ask this node yet: on the master, hearth fleet key; here, hearth fleet allow "<that line>" --from <its address>' }
-    if (defined(my $dns = $self->fleet_dns)) {
+    if (my @dns = $self->fleet_dns_nodes) {
         my $cli = $self->cli;
         my $dns_here = $cli && eval { $cli->config->is_enabled('dns') };
-        if ($dns eq $self->address || grep { $_ eq $dns } $self->node_ips) {
-            push @problems, "fleet.dns names this node ($dns), but the dns feature is not enabled here -- the DNS-01 proofs of the nodes that ask it cannot be published" unless $dns_here;
-        }
-        elsif ($dns_here) { push @notes, "fleet.dns $dns is not used here: the dns feature answers this node's own DNS-01 proofs" }
+        my @mine = grep { my $d = $_; $d eq $self->address || grep { $_ eq $d } $self->node_ips } @dns;
+        my @others = grep { my $d = $_; !grep { $_ eq $d } @mine } @dns;
+        if ($dns_here) { push @notes, 'fleet.dns ' . join(', ', @others) . " is not used here: the dns feature answers this node's own DNS-01 proofs" if @others }
         else {
-            my $h = $self->fleet_dns_health;
-            push @notes, "fleet.dns $dns: " . ($h->{answers} ? 'listener answering' . ($h->{node} ? " ($h->{node})" : '') : "listener not answering ($h->{error})") . ' -- the DNS-01 proofs of this node go through it';
+            push @problems, "fleet.dns names this node ($_), but the dns feature is not enabled here -- the DNS-01 proofs of the nodes that ask it cannot be published" for @mine;
+            for my $dns (@others) {
+                my $h = $self->fleet_dns_health($dns);
+                push @notes, "fleet.dns $dns: " . ($h->{answers} ? 'listener answering' . ($h->{node} ? " ($h->{node})" : '') : "listener not answering ($h->{error})") . ' -- the DNS-01 proofs of this node go through it';
+            }
         }
     }
     if ($self->is_master) {

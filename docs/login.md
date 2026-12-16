@@ -140,6 +140,13 @@ features:
   (in that group), and makes `/etc/hearth/secrets` 0750 root:hearth and the database password 0640
   root:hearth, so daemons read secrets without being root. The unit is hardened (NoNewPrivileges,
   ProtectSystem=strict, PrivateTmp, ...), restarts on failure, and runs with `MOJO_REVERSE_PROXY=1`.
+- **Several login nodes share one secret.** The suite's sessions live in the database, so any login node
+  answers any cookie; what is signed per daemon is Mojolicious' own session cookie (the sign-in form's CSRF
+  token, flash notices). That key is `/etc/hearth/secrets/login.secret`, made on the first `hearth apply`
+  (64 random characters, 0640 root:hearth) and carried by `hearth export | hearth import` with the other
+  secrets, so a form rendered by one node behind the edge is accepted by another; an import that replaces it
+  on a node whose daemon runs restarts the daemon. Without the file (a daemon started by hand) the daemon
+  signs with a random secret of its own and says so in its log; `hearth doctor` notes a missing one.
 - After an upgrade of hearthd, `hearth apply` restarts a daemon that still runs the old version
   (`/healthz` reports it).
 - Plain HTTP for now: the cookie gets the `Secure` flag as soon as requests arrive over TLS

@@ -5,10 +5,16 @@ other nodes; the edge passes traffic on to them without opening it:
 
 | port | how it is routed | to |
 |---|---|---|
-| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the node that serves that site |
-| 80 | by the `Host` header (the node answers with its redirect to https) | the same |
-| 25, 587, 143, 993 | by port | the mail node (a list: the first that answers) |
+| 443 | by the name the client asks for (TLS SNI; the connection is passed through, the certificate stays on the node that serves the site) | the pool of every node that serves that site, round robin |
+| 80 | by the `Host` header (the node answers with its redirect to https) | the same pool |
+| 25, 587 | by port | every mail node, round robin |
+| 143, 993 | by port | the mail pool's floating address (`features.mail.vip`, when the mail nodes report one); else the first mail node, the rest as backups |
 | 53 tcp and udp | by port | the DNS nodes, spread over them |
+
+**Every route is a pool** (`docs/redundancy.md`: pool shape always, pool machinery on demand): an nginx `upstream`,
+even with one server in it, every server `max_fails=2 fail_timeout=10s` (a member that fails twice is left out for
+10 s; nginx ignores both in a pool of one, so one node behaves exactly as a direct address did). A second node that
+serves a name, or a second mail node, joins the pool at the next refresh without the config changing shape.
 
 No site certificate, no login, no data live on an edge: it can be rebuilt from its config in a minute,
 and there can be several (one public address each, one A record each -- the DNS feature's
@@ -47,9 +53,36 @@ fleet:
   edges: [198.51.100.1]                  # this edge's fleet address: the nodes then listen for it (see below)
 ```
 
-The same host name from two nodes goes to the first (sorted by address), noted in `hearth edge
-status`; write the one you mean under `routes.sites` to settle it. The firewall feature opens on
-the edge exactly the ports that have a route.
+The same host name from two nodes is **one pool of both** (round robin), noted in `hearth edge status`
+(`login.example.com is pooled over 198.51.100.11, 198.51.100.12`); a name's pool is every node that serves it. A hand route
+under `routes.sites` replaces the pool: one address, or a list that is the pool. `routes.mail` and `routes.dns` take
+one address or a list likewise. The firewall feature opens on the edge exactly the ports that have a route.
+
+**Mail, in detail.** 25 and 587 (and their PROXY-protocol variants) go round robin to every mail node: Postfix is
+multi-active, the DKIM keys and the suite database are shared. 143 and 993 are the mailbox side, one server at a
+time: when the mail nodes report a `mail` floating address in their status (`vips`, from `features.mail.vip`; the
+vip work floats it among them with keepalived), the pool for 143 and 993 has that one address as its server, on the
+same edge port rule as a node -- the client's address rides along when every mail node takes the PROXY protocol on
+the port; otherwise the first mail node with the rest as `backup`. The mail nodes disagreeing on the vip is noted,
+and the pool falls back to the nodes. **A mail pool is one suite's:** an edge in front of two suites whose nodes both
+run mail pins `routes.mail` (and `routes.dns`) to one suite's nodes, or 25 would be shared between them -- the status
+notes it (`the mail nodes belong to different suites`). The PROXY-protocol decision looks at every member of every
+pool: one node without an edge listener keeps the whole 443 listener plain, as before.
+
+```
+sudo hearth edge routes
+KIND   MATCH              TO                                                 HOW            SAID BY
+https  login.example.com  198.51.100.11:8443, 198.51.100.12:8443 +client address  round robin    node-a, node-b
+http   login.example.com  198.51.100.11:80, 198.51.100.12:80                 round robin    node-a, node-b
+https  drive.example.com  198.51.100.12:8443 +client address                 one node       node-b
+mail   :25                198.51.100.11:10025, 198.51.100.13:10025 +client address  round robin    node-a, node-c
+mail   :143               203.0.113.140:10143 +client address                vip            node-a, node-c
+dns    :53 tcp+udp        198.51.100.11:53, 198.51.100.12:53                 round robin    node-a, node-b
+```
+
+`HOW` is the pool's mode: `one node`, `round robin`, `vip`, or `active-passive` (143/993 without a vip: the first node,
+the rest `backup`). `--json` gives each row's `members` and `mode`. `hearth edge status` shows per node what it said,
+including a mail vip and whether that node holds it.
 
 ## Rules
 
@@ -62,7 +95,8 @@ the edge exactly the ports that have a route.
   `nginx -t` first and rolled back if rejected. nginx's stock default site is disabled while the
   edge is on (it would be a second `default_server` on :80) and re-enabled by `hearth disable edge`.
 - **Logs:** `/var/log/nginx/hearth-edge.log` (one line per passed connection: client, port, name,
-  node, bytes) and `hearth-edge-http.log`.
+  the pool member it went to -- two members on one line when nginx failed over mid-pool -- bytes) and
+  `hearth-edge-http.log` (likewise with the member for :80).
 - **What the nodes see -- the client's address, when they listen for the edge.** Passed through
   as plain TCP, a connection arrives at the node from the edge's address. Set `fleet.edges` (the
   edges' fleet addresses) in the shared config (`hearth export | hearth import` carries it) and every
@@ -70,7 +104,7 @@ the edge exactly the ports that have a route.
   front of the bytes, trusted only from those edges -- and says so in its status (`edge_port`). The
   edge then sends https there with the client's address (`hearth edge routes` shows `+client
   address`), so the nodes' logs, the login's sign-in throttle and bad-ips see the real client. One
-  443 listener serves every site, so this happens only when every node the sites point at listens
+  443 listener serves every site, so this happens only when every member of every site's pool listens
   for the edge; otherwise everything stays on :443 and `hearth edge status` names the node that
   does not. The firewall on a node opens :8443 only to the edges. The mail node does the same per
   port (25 -> 10025, 587 -> 10587, 143 -> 10143, 993 -> 10993, Postfix and Dovecot speaking the PROXY
@@ -98,8 +132,14 @@ sudo hearth edge test                nginx -t
 node that gained a site -- a feature enabled there -- is routed within that long without anyone's hand; a node that
 does not answer keeps its last answer.
 
-`hearth edge status` probes every backend and exits 1 when one does not answer; `hearth doctor` does not
-probe (a node that is down would cost seconds at every run; that node's own doctor reports the failure).
+`hearth edge status` probes every backend -- every member of every pool, the mail vip for 143/993 -- and exits 1
+when one does not answer (a pool keeps answering through its other members meanwhile; the stream log shows which);
+`hearth doctor` does not probe (a node that is down would cost seconds at every run; that node's own doctor reports
+the failure).
+
+*Live-tested 2026-12-16: two nodes serving `login.example.com` behind one edge -- one pool of two; nginx stopped on
+one member, every request through the edge still answered; started again, the log shows both members serving and
+nginx failing over mid-pool; a second suite's sites on the same edge untouched throughout.*
 `hearth disable edge` removes the two files and reloads nginx;
 `hearth forget edge` also drops the kept answers.
 

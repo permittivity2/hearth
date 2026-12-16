@@ -38,7 +38,7 @@ the metrics server): `sudo hearth fleet key` on the master, `sudo hearth fleet a
 master's fleet address>` on each node it asks, by hand.
 
 **The edge, and any node without the dns feature, on a Let's Encrypt suite:** set `fleet.dns: <a dns node's fleet
-address>` beside `features.certificates.manager: letsencrypt` (`export | import` carries `fleet.dns` when the
+address>` (or a list of them, tried in order) beside `features.certificates.manager: letsencrypt` (`export | import` carries `fleet.dns` when the
 master has it). Its certificate's DNS-01 proofs then go through that dns node's listener, signed with the
 node's own master key -- so the dns node allows that key (`hearth fleet allow` there; an edge is usually allowed
 already, it asks the nodes for their sites). `docs/fleet.md`, "DNS-01 through the listener". The ssh days left `fleet.user` in some configs and an

@@ -311,6 +311,11 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     $fake->{health} = { '10.0.0.5' => { ok => 1, hearthd => '0.57.0', name => 'node5.home.test' }, '10.0.0.9' => { ok => 1, hearthd => '0.57.0', name => 'ns5.home.test' } };
     ($rc, $out, $err) = run('fleet', 'nodes');
     is $rc, 0, 'nodes ok' or diag $err; like $out, qr/^10\.0\.0\.5\s+answering\s+node5\.home\.test/m, 'the fleet.nodes entry'; like $out, qr/^10\.0\.0\.9\s+answering\s+ns5\.home\.test/m, 'the fleet.dns node too' or diag $out;
+    # fleet.dns as a list: every dns node listed
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5]\n  dns: [10.0.0.9, 10.0.0.19]\n");
+    $fake->{health}{'10.0.0.19'} = { ok => 1, hearthd => '0.57.0', name => 'ns6.home.test' };
+    ($rc, $out, $err) = run('fleet', 'nodes');
+    is $rc, 0, 'nodes ok with a list' or diag $err; like $out, qr/^10\.0\.0\.9\s+answering\s+ns5\.home\.test/m, 'the first dns node'; like $out, qr/^10\.0\.0\.19\s+answering\s+ns6\.home\.test/m, 'and the second';
 }
 
 done_testing;

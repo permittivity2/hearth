@@ -1,6 +1,7 @@
 package Hearth::Login;
 use v5.36;
 use parent 'Hearth::Daemon';
+use Hearth::Util qw(write_secret random_token);
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
@@ -17,9 +18,33 @@ use parent 'Hearth::Daemon';
 #       smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: the mail feature
 #                                       #  here, else mail.<base_domain>:25); mail_from: noreply@<base_domain>
 #       reset_hours: 2                  # a reset link's life; invite_days: 7
+#
+# The cookie-signing secret (Mojolicious' own session cookie: the form's CSRF token, flash notices) lives
+# in /etc/hearth/secrets/login.secret, made here on the first apply and carried by `hearth export |
+# hearth import`, so every login node of the suite signs alike and a form rendered by one node is
+# accepted by another behind the edge. Readable by the hearth group, like db.password.
 
 sub default_port ($self) { return 8081 }
 sub url_label    ($self) { return 'sign in at' }
+sub secret_file  ($self) { return Hearth::Daemon::secrets_dir() . '/login.secret' }
+
+sub prepare ($self) {
+    my @changed = $self->SUPER::prepare;
+    my $f = $self->secret_file;
+    unless (-f $f) {
+        write_secret($f, random_token(64)) unless $self->dry_run;
+        push @changed, "made the login secret ($f; hearth export carries it to the other login nodes)";
+    }
+    my $gid = (getgrnam('hearth'))[2];
+    if (defined $gid && -f $f) {                      # the daemon runs as hearth-login in group hearth
+        my @st = stat $f;
+        if (($st[2] & 07777) != 0640 || $st[5] != $gid) {
+            unless ($self->dry_run) { chown 0, $gid, $f; chmod 0640, $f }
+            push @changed, 'login secret readable by the hearth group (0640 root:hearth)';
+        }
+    }
+    return @changed;
+}
 
 # Two sites on the one daemon: login.<base_domain> (sign in, /whoami, /auth, the admin page, /metrics for the
 # metrics node) and account.<base_domain>, where / is the account page -- the launcher's Account tile and the
@@ -43,6 +68,7 @@ sub check ($self) {
     push @{ $r->{problems} }, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days);
     push @{ $r->{problems} }, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
+    push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
     return $r;
 }
 
