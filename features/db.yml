@@ -1,5 +1,5 @@
 name: db
-summary: PostgreSQL -- the suite's database (a local instance, or Patroni-managed on an HA node)
+summary: PostgreSQL -- the suite's database (a local instance, or a Patroni cluster of two to seven nodes)
 module: Hearth::DB
 ports: [5432]
 footprint:
@@ -7,16 +7,18 @@ footprint:
   disk_mb: 300
 certified:
   postgresql: ['16', '17', '18']
+  patroni: ['4.1']
+  etcd-server: ['3.5']
 managers:
   systemd:
     packages: [postgresql]
     units: [postgresql.service]
     note: the distribution's postgresql.service; the cluster's instance unit hangs off it (PartOf)
   patroni:
-    packages: [patroni]
-    units: [patroni.service]
+    packages: [postgresql, patroni, etcd-server, etcd-client, python3-etcd]
+    units: []
     mask: [postgresql.service]
-    note: Patroni owns postgres on this node; the stock unit stays masked; hearth does not provision roles here
+    note: a member of a Patroni cluster (features.db.cluster); the module adds etcd.service and patroni@<ver>-<name>.service, Patroni runs postgres, the stock units stay masked
 default_manager: systemd
 # the postgres exporter (docs/metrics-exposed.md), installed and gated with the feature while metrics are wanted
 metrics:

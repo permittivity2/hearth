@@ -114,7 +114,10 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
-- `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).
+- `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`, `patroni@18-main.service`).
+- `units_nowait()` -- units among them (or the manifest's) the apply step starts without waiting for: a unit whose
+  readiness depends on other nodes (an etcd member of a fresh cluster is not ready before a majority of the members is
+  up), where a blocking start would hang the apply until the admin has run it on the others.
 - `vip_track()` -- what keepalived tracks for the feature's floating address when `features.<name>.vip` is set
   (`docs/redundancy.md`); default: its first unit runs (`/usr/bin/systemctl is-active --quiet <unit>`, every 2 s, `weight 0`:
   a failure puts the instance in FAULT). A module returns its own `{ script, interval, fall, rise, weight, preempt }` when

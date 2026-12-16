@@ -1,0 +1,26 @@
+#!/usr/bin/perl
+# hearth-db-post-init -- Patroni's bootstrap.post_init for the db feature's cluster (docs/db.md, "Managers").
+#
+# Patroni runs it once, on the member that initialises a new cluster, as the postgres user, with the
+# superuser's connection string as its one argument (the password reaches psql through PGPASSFILE,
+# which Patroni sets). It makes what the suite needs of a fresh cluster and holds no secret of its own:
+#   - the hearth role (its password is set by `hearth db init` on the leader, from the root-only
+#     /etc/hearth/secrets/db.password, which this script -- postgres, not root -- cannot read)
+#   - the hearth database, UTF-8 from template0 whatever the cluster's default
+#   - the prometheus role with pg_monitor, for the postgres exporter over the socket (peer auth)
+# Idempotent: every statement is skipped when its object exists, so a re-run changes nothing.
+# HEARTH_PSQL overrides the psql binary (tests).
+use v5.36;
+
+my $conn = shift @ARGV // die "usage: hearth-db-post-init <connection string>\n";
+my $psql = $ENV{HEARTH_PSQL} || '/usr/bin/psql';
+my $sql = <<'SQL';
+SELECT 'CREATE ROLE hearth LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hearth') \gexec
+SELECT 'CREATE ROLE prometheus LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'prometheus') \gexec
+GRANT pg_monitor TO prometheus;
+SELECT 'CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C.UTF-8'' LC_CTYPE ''C.UTF-8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth') \gexec
+SQL
+open my $fh, '|-', $psql, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-d', $conn, '-f', '-' or die "hearth-db-post-init: cannot run $psql: $!\n";
+print {$fh} $sql;
+close $fh or die 'hearth-db-post-init: psql failed (exit ' . ($? >> 8) . ")\n";
+exit 0;

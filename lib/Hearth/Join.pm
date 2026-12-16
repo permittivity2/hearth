@@ -26,7 +26,7 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 #
 # The bundle carries secrets: pipe it, never keep it.
 
-use constant SECRETS => [qw(db.password mail.password dns.password webmail.password webmail.des_key badips.password login.secret)];
+use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key badips.password login.secret)];
 
 sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner} }, $class }
 sub cli ($self) { $self->{cli} }
