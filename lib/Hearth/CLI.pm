@@ -279,6 +279,12 @@ sub cmd_status ($self, $name = undef, @rest) {
     for my $n (@enabled) { push @warn, "$n is enabled in the config but there is no such feature" unless $self->features->exists($n) }
     my $bad = grep { $_->{problem} } @rows;
     $bad++ if defined $mem && $fp->{ram_mb} > $mem;
+    # the floating addresses (Hearth::VIP): one line per vip, its config problems, keepalived not running
+    require Hearth::VIP;
+    my @vips = Hearth::VIP::status($cfg, systemd => $self->systemd, node => $self->node);
+    my @vip_problems = Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
+    push @warn, @vip_problems, map { "$_->{feature}: vip $_->{address}: $_->{text}" } grep { !$_->{active} } @vips;
+    $bad++ if @vip_problems || grep { !$_->{active} } @vips;
 
     if ($self->{opt}{json}) {
         print {$self->{out}} JSON::PP->new->canonical->pretty->encode({
@@ -286,6 +292,7 @@ sub cmd_status ($self, $name = undef, @rest) {
             ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, ram_avail_mb => $self->node->mem_avail_mb, disk_avail_mb => $disk,
             uptime_seconds => $self->node->uptime_seconds,    # the fleet overview shows these per node (docs/fleet.md)
             features => \@rows, warnings => \@warn, ok => ($bad ? JSON::PP::false : JSON::PP::true),
+            vips => [ map { { feature => $_->{feature}, address => $_->{address}, held => ($_->{held} ? 1 : 0) } } @vips ],   # this exact shape: the fleet screen and the pool work read it
         });
         return $bad ? 1 : 0;
     }
@@ -295,6 +302,7 @@ sub cmd_status ($self, $name = undef, @rest) {
     $self->say('');
     $self->say(table([ 'FEATURE', 'STATE', 'UNITS', 'LISTENING' ],
         map { [ $_->{name}, $_->{state}, _units_text($_), $_->{listening} || '-' ] } @rows));
+    $self->say('', map { "vip: $_->{feature} $_->{address} -- $_->{text}" } @vips) if @vips;
     $self->say('', map { "warning: $_" } @warn) if @warn;
     return $bad ? 1 : 0;
 }
@@ -451,6 +459,10 @@ sub doctor_data ($self) {
     push @{ (defined $mem && $fp->{ram_mb} > $mem) ? \@bad : \@ok }, sprintf('RAM: %d MB declared by the enabled features, %s MB on this machine', $fp->{ram_mb}, $mem // '?');
     my $disk = $self->node->disk_avail_mb;
     push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
+    # the floating addresses: keepalived running, the holder flag agreeing with the interface, the config right
+    require Hearth::VIP;
+    my %v = Hearth::VIP::doctor($cfg, systemd => $sd, node => $self->node);
+    push @ok, @{ $v{ok} }; push @bad, @{ $v{problems} }, Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
     require Hearth::Fleet;
     push @note, Hearth::Fleet::config_warnings($cfg);
     return { hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) };

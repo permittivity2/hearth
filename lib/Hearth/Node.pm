@@ -31,6 +31,23 @@ sub ipv4_addresses ($self) {
     return map { m{inet (\d+\.\d+\.\d+\.\d+)/} ? $1 : () } split /\n/, $out // '';
 }
 
+# the same with their interface and prefix, as `ip` lists them: { iface, address, prefix, secondary }.
+# A secondary is an address added to an interface that has a primary already -- a floating address
+# keepalived holds here shows up as one (Hearth::VIP).
+sub ipv4_interfaces ($self) {
+    my ($rc, $out) = $self->{runner}->('ip', '-4', '-o', 'addr', 'show', 'scope', 'global');
+    return () if $rc != 0;
+    my @a;
+    for my $l (split /\n/, $out // '') {
+        my ($iface, $addr, $bits, $rest) = $l =~ m{^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)\s+(.*)$} or next;   # copies: the next match would clobber $1..
+        push @a, { iface => $iface, address => $addr, prefix => $bits + 0, secondary => ($rest =~ /\bsecondary\b/ ? 1 : 0) };
+    }
+    return @a;
+}
+
+# run a command through the node's runner (tests inject one): ($rc, $out, $err)
+sub run ($self, @cmd) { return $self->{runner}->(@cmd) }
+
 sub mem_total_mb ($self) {
     my $mi = eval { slurp("$self->{proc}/meminfo") } // '';
     return $mi =~ /^MemTotal:\s+(\d+)\s*kB/m ? int($1 / 1024) : undef;

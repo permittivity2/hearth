@@ -19,6 +19,7 @@ use Hearth::Util qw(slurp spew_atomic);
 #   $ov->{nodes}[$i]             one row per node asked, in fleet.nodes order:
 #     node address, hostname, name (the certificate name pinned), hearthd, reachable (bool), error (one line when not),
 #     ok, healthy, ram_mb, ram_avail_mb, disk_avail_mb, uptime_seconds, last_contact, base_domain,
+#     vips => [ { feature, address, held } ] (the floating addresses the node reports; docs/redundancy.md),
 #     features => { <name> => { state => off|ok|problem|down, problems => [...], notes => [...] } },
 #     warnings (node-level, from status), problems (node-level, from the doctor), counts => { ok, problem, down }
 #   $ov->{summary}               nodes, reachable, unreachable, features, problems (cells in problem or down), nodes_with_problems
@@ -118,6 +119,7 @@ sub _node_row ($a, $now) {
     return { %row, hostname => $s->{hostname}, hearthd => $s->{hearth} // $pin->{hearthd}, base_domain => $s->{base_domain},
              reachable => _bool(1), error => undef, ok => _bool($s->{ok}), healthy => (defined $healthy ? _bool($healthy) : undef),
              (map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(ram_mb ram_avail_mb disk_avail_mb uptime_seconds)),
+             vips => (ref $s->{vips} eq 'ARRAY' ? $s->{vips} : []),      # the floating addresses the node reports: { feature, address, held } (docs/redundancy.md)
              features => \%cells, warnings => \@warn, problems => \@node_problems };
 }
 

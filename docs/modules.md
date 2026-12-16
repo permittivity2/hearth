@@ -115,6 +115,10 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`).
+- `vip_track()` -- what keepalived tracks for the feature's floating address when `features.<name>.vip` is set
+  (`docs/redundancy.md`); default: its first unit runs (`/usr/bin/systemctl is-active --quiet <unit>`, every 2 s, `weight 0`:
+  a failure puts the instance in FAULT). A module returns its own `{ script, interval, fall, rise, weight, preempt }` when
+  health is more than "the unit runs" (the database leader: `curl -sf .../leader`, `weight 50, preempt 1`).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
 
 ## Metrics
