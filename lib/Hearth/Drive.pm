@@ -8,6 +8,8 @@ use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
+use Hearth::Storage;
+use Hearth::VIP;
 use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
@@ -38,6 +40,8 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #       max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
 #       quota: 0                         # everyone's folder limit (10G, 500M; 0 = unlimited); drive.quotas overrides per account
 #       trash_days: 30                   # what the page deleted is dropped from <folder>/.Trash/ after this many days
+#       storage: auto                    # local | shared | auto: is the root on storage other nodes share (docs/drive.md,
+#                                        # "Several drive nodes"; Hearth::Storage) -- auto looks at what is mounted there
 #
 #   hearth drive status | url
 #   hearth drive accounts [--json]     who has files: how many, how much, the limit -- never the names
@@ -155,13 +159,17 @@ EOT
 }
 
 # Before the daemon starts: the user (in www-data), the root (setgid, group www-data),
-# nginx's lock zone (an http-level snippet), a drop-in when the root is not the default
+# nginx's lock zone (an http-level snippet), a drop-in when the root is not the default, and on
+# shared storage a RequiresMountsFor= on the unit. A root that is to be shared but has nothing
+# mounted at it stops the apply here: the daemon must not start into an empty mountpoint.
 sub prepare ($self) {
+    my $root = $self->root;
+    if (my $p = Hearth::Storage::mount_problem($self, $root)) { die "$p\n" }
+    my $shared = Hearth::Storage::shared($self, $root);
     my @changed = $self->SUPER::prepare;
     my @m = eval { $self->migrate };               # no database yet: reconcile tries again, after the units
     $self->{migrated} = 1 unless $@;
     push @changed, @m;
-    my $root = $self->root;
     my ($uid, $gid) = ((getpwnam($self->service_user))[2], (getgrnam('www-data'))[2]);
     if (!-d $root) {
         make_path($root) unless $self->dry_run;
@@ -194,6 +202,8 @@ sub prepare ($self) {
         unless ($self->dry_run) { unlink $dp; $self->_run('systemctl', 'daemon-reload') }
         push @changed, "removed $dp (the root is the default again)";
     }
+    # shared storage: the unit waits for the mount and does not start without it
+    push @changed, Hearth::Storage::requires_mounts($self, $self->unit, $root, $shared);
     return @changed;
 }
 
@@ -238,6 +248,9 @@ sub check ($self) {
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb max_zip_mb trash_days);
     my $q = $self->fcfg->{quota};
     push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
+    my %s = Hearth::Storage::check($self, $self->root, $self->service_user);
+    push @{ $r->{problems} }, @{ $s{problems} };
+    push @{ $r->{notes} }, @{ $s{notes} };
     return $r;
 }
 
@@ -361,10 +374,12 @@ sub cmd_ungrant ($self, @args) {
 }
 
 # the timer's work: every folder's trash loses what has sat there longer than trash_days
-# (the usage total loses it too), and expired links go from the table
+# (the usage total loses it too), and expired links go from the table. Once per pool: with a
+# vip on the feature only the node that holds it works (the pool of one always does).
 sub cmd_purge ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth drive purge\n" if @args;
+    unless (Hearth::VIP::held($self)) { $self->say('drive: this node does not hold the drive vip ' . Hearth::VIP::of($self) . '; the node that does purges'); return 0 }
     my $days = $self->trash_days;
     my ($items, $bytes, $folders) = (0, 0, 0);
     my $table_ok = eval { $self->store->table_ok };
@@ -482,6 +497,7 @@ sub forget ($self) {
         unlink $p unless $self->dry_run;
         push @changed, "removed $p";
     }
+    push @changed, Hearth::Storage::requires_mounts($self, $self->unit, $self->root, 0);
     return @changed;
 }
 

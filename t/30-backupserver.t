@@ -12,6 +12,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::BackupServer;
+use Hearth::Storage;
 
 my $root = "$FindBin::Bin/..";
 my $d = Cwd::realpath(tempdir(CLEANUP => 1));     # borg compares the repository path literally, so the module wants the real path
@@ -30,13 +31,14 @@ is $m->{module}, 'Hearth::BackupServer', 'manifest names the module';
 is_deeply $m->{packages}, ['borgbackup'], 'borg is the package'; is_deeply $m->{units}, [], 'no units: sshd is the system\'s';
 
 # fakes: the user database, df/du, borg check as the user
-my (%users, @cmds, %fake);
+my (%users, %groups, @cmds, %fake);
 %fake = (free => 20480, size => {}, borg_bad => {});
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, [@cmd];
     my $line = "@cmd";
     if ($cmd[0] eq 'useradd') { $users{ $cmd[-1] } = 1; return (0, '', '') }
+    if ($cmd[0] eq 'groupadd') { $groups{ $cmd[-1] } = 1; return (0, '', '') }
     if ($cmd[0] eq 'userdel') { delete $users{ $cmd[-1] }; return (0, '', '') }
     return (0, "Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/sda1 100000 79520 $fake{free} 80% /\n", '') if $cmd[0] eq 'df';
     return (0, ($fake{size}{ $cmd[-1] } // 1) . "\t$cmd[-1]\n", '') if $cmd[0] eq 'du';
@@ -53,7 +55,7 @@ sub bs (%o) {
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
     return Hearth::BackupServer->new(cli => cli($cfg), name => 'backupserver', config => $cfg, fcfg => { enabled => 1, root => "$d/backups", %fcfg }, runner => $runner,
                                      nodes_file => "$d/etc/backupserver/nodes.yml", sshd_config => "$d/ssh/sshd_config", now => sub { $NOW },
-                                     getpw => sub ($u) { $users{$u} ? ($u, 'x', 1234, 1234) : () }, %o);
+                                     getpw => sub ($u) { $users{$u} ? ($u, 'x', 1234, 1234) : () }, getgr => sub ($g) { $groups{$g} ? ($g, 'x', 1234) : () }, %o);
 }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 sub with_stdin ($text) { open my $fh, '<', \$text; return $fh }
@@ -79,8 +81,9 @@ like join("\n", @{ bs(fcfg => { root => 'relative', user => 'Bad User', keep_fre
 
 # ---- prepare: the user, the root, authorized_keys (empty of keys, but hearth's)
 my @ch = $s->prepare;
-like join("\n", @ch), qr/^made the system user hearth-backups \(no password; the nodes' keys sign in\)\nmade \Q$d\E\/backups\nwrote \Q$d\E\/backups\/\.ssh\/authorized_keys for 0 nodes$/, 'prepare report' or diag explain \@ch;
-is_deeply [ grep { $_->[0] eq 'useradd' } @cmds ], [[ 'useradd', '--system', '--user-group', '--home-dir', "$d/backups", '--no-create-home', '--shell', '/bin/sh', '--comment', 'Hearth backup server', 'hearth-backups' ]], 'useradd argv: a system user whose home is the root, a real shell for the forced command';
+like join("\n", @ch), qr/^(?:created group hearth-backups \(gid 5004[^)]*\)\n)?made the system user hearth-backups \((?:uid 5004; )?no password; the nodes' keys sign in\)\nmade \Q$d\E\/backups\nwrote \Q$d\E\/backups\/\.ssh\/authorized_keys for 0 nodes$/, 'prepare report' or diag explain \@ch;
+like join(" ", map { "@$_" } grep { $_->[0] eq 'useradd' } @cmds), qr/^useradd --system (?:--uid 5004 )?--gid hearth-backups --home-dir \Q$d\E\/backups --no-create-home --shell \/bin\/sh --comment Hearth backup server hearth-backups$/, 'useradd argv: a system user whose home is the root, a real shell for the forced command, its own group, the pinned uid when free (Hearth::Storage)';
+like join(" ", map { "@$_" } grep { $_->[0] eq 'groupadd' } @cmds), qr/^groupadd --system (?:--gid 5004 )?hearth-backups$/, 'its group first';
 is((stat "$d/backups")[2] & 0777, 0750, 'root 0750'); is((stat "$d/backups/.ssh")[2] & 0777, 0700, '.ssh 0700'); is((stat "$d/backups/.ssh/authorized_keys")[2] & 0777, 0600, 'authorized_keys 0600');
 my $ak = slurp("$d/backups/.ssh/authorized_keys");
 like $ak, qr/^# Managed by hearth \(backupserver feature\)/, 'marked as hearth\'s'; unlike $ak, qr/^command=/m, 'no key lines yet';
@@ -227,6 +230,21 @@ is_deeply [ bs()->data ], [ { what => 'the nodes\' repositories', path => "$d/ba
 like join("\n", @ch), qr/^removed the nodes' repositories \(\Q$d\E\/backups\)\nremoved the system user hearth-backups$/, '--data: the root and the user' or diag explain \@ch;
 ok !-d "$d/backups", 'root gone'; is_deeply [ grep { $_->[0] eq 'userdel' } @cmds ], [[ 'userdel', 'hearth-backups' ]], 'userdel (not -r: the home was the root, already gone)';
 is_deeply [ bs()->data ], [], 'nothing left to list';
+
+# ---- storage (Hearth::Storage): sshd serves the repositories, so the doctor's mount check is the guard; the pool of one is untouched
+{
+    my %mnt;      # what findmnt says about the root: empty = the root filesystem (today's case)
+    local $Hearth::Storage::RUNNER = sub (@cmd) { return (0, '', '') unless $cmd[0] eq 'findmnt'; return (0, ($cmd[-1] eq 'FSTYPE' ? ($mnt{type} // 'ext4') : ($mnt{target} // '/')) . "\n", '') };
+    my @pch = bs()->prepare; like join("\n", @pch), qr/made the system user hearth-backups/, 'the root and the user again (forget --data took them)'; unlike join("\n", @pch), qr/storage|RequiresMountsFor/, 'the pool of one: nothing about storage';
+    my $c0 = bs()->check; is_deeply [ grep { /storage/ } @{ $c0->{problems} }, @{ $c0->{notes} } ], [], 'nothing for the doctor' or diag explain $c0;
+    my $forced = bs(fcfg => { storage => 'shared' });
+    eval { $forced->prepare }; is $@, "storage: $d/backups is to be shared but sits on the root filesystem (nothing is mounted there)\n", 'shared forced with nothing mounted: prepare refuses';
+    like join("\n", @{ $forced->check->{problems} }), qr/^storage: \Q$d\E\/backups is to be shared but sits on the root filesystem \(nothing is mounted there\)$/m, 'and the doctor';
+    %mnt = (type => 'nfs4', target => "$d/backups");
+    is_deeply [ bs()->prepare ], [], 'on nfs under auto: nothing to write (no unit of hearth\'s to hang a RequiresMountsFor= on)';
+    my $ac = bs()->check; is_deeply $ac->{problems}, [], 'no problem' or diag explain $ac; is_deeply [ grep { /storage/ } @{ $ac->{notes} } ], [ "storage: $d/backups is on nfs4, treated as shared" ], 'the note';
+    like join("\n", @{ bs(fcfg => { storage => 'drbd' })->check->{problems} }), qr/^storage must be local, shared or auto \(got 'drbd'\)$/m, 'a mode that is not a word we know';
+}
 
 # ---- the dispatcher: an unknown verb, help
 sub run_cli (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }

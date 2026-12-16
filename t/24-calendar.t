@@ -11,12 +11,13 @@ use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Config;
 use Hearth::CLI;
 use Hearth::Calendar;
+use Hearth::Storage;
 
 $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 my $d = tempdir(CLEANUP => 1);
 $ENV{HEARTH_RADICALE_CONF}  = "$d/radicale.conf";
 $ENV{HEARTH_RADICALE_DIR}   = "$d/collections";
-$ENV{HEARTH_RADICALE_CACHE} = "$d/cache";
+$ENV{HEARTH_RADICALE_CACHE} = "$d/cache"; $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc";
 spew_atomic("$d/hearth.conf", "base_domain: home.test\nfeatures: { calendar: { enabled: true } }\n");
 my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
 my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI';
@@ -174,5 +175,48 @@ is_deeply [ $m->forget ], [ "removed $d/radicale.conf (hearth's rendering; a rei
 ok !-f "$d/radicale.conf", 'gone';
 spew_atomic("$d/radicale.conf", "[server]\nhosts = somewhere\n");
 is_deeply [ $m->forget ], [], 'a config hearth did not write stays';
+
+# ---- storage and the vip (Hearth::Storage, Hearth::VIP): the pool of one is untouched; shared collections get a
+# RequiresMountsFor= on Radicale's unit; a vip needs shared storage; the import runs on the holder only
+{
+    my %mnt;      # what findmnt says about the collections: empty = the root filesystem (today's case)
+    local $Hearth::Storage::RUNNER = sub (@cmd) { push @cmds, join ' ', @cmd; return (0, '', '') unless $cmd[0] eq 'findmnt'; return (0, ($cmd[-1] eq 'FSTYPE' ? ($mnt{type} // 'ext4') : ($mnt{target} // '/')) . "\n", '') };
+    my $sd = "$d/etc/radicale.service.d/hearth-storage.conf";
+    my $ours = sub (@l) { grep { !/group hearth|user hearth-calendar|radicale\.conf/ } @l };     # the web daemon's account is made by the fake runner on every prepare; the config was someone else's above
+    $active = 1; $health = { success => 1, status => 200, reason => 'OK', content => '<html>' };
+    my $m0 = cal(); my @sch = $ours->($m0->prepare); is_deeply \@sch, [], 'pool of one: prepare says nothing about storage' or diag explain \@sch; ok !-e $sd, 'no storage drop-in';
+    my $c0 = $m0->check; is_deeply [ grep { /storage|vip/ } @{ $c0->{problems} }, @{ $c0->{notes} } ], [], 'nothing for the doctor' or diag explain $c0;
+    is_deeply [ $ours->(cal(fcfg => { storage => 'local' })->prepare) ], [], 'storage: local renders the same'; ok !-e $sd, 'still none';
+    ok !defined Hearth::VIP::of($m0), 'no vip'; ok Hearth::VIP::held($m0), 'the pool of one holds everything';
+    # forced shared with nothing mounted: the apply refuses (Radicale must not start into an empty mountpoint), the doctor says why, no drop-in
+    my $forced = cal(fcfg => { storage => 'shared' });
+    eval { $forced->prepare }; is $@, "storage: $d/collections is to be shared but sits on the root filesystem (nothing is mounted there)\n", 'prepare refuses';
+    ok !-e $sd, 'no drop-in'; like join("\n", @{ $forced->check->{problems} }), qr/^storage: \Q$d\E\/collections is to be shared but sits on the root filesystem \(nothing is mounted there\)$/m, 'the doctor too';
+    # a vip without shared storage is refused
+    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50' })->check->{problems} }), qr/^calendar: a vip needs shared storage \(203\.0\.113\.50 floats to another node, which must see the same \Q$d\E\/collections; features\.calendar\.storage, docs\/calendar\.md\)$/m, 'a vip with local storage';
+    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50', storage => 'local' })->check->{problems} }), qr/^calendar: a vip needs shared storage/m, 'said so or not';
+    # the collections on nfs: shared by detection, the drop-in, the vip content
+    %mnt = (type => 'nfs4', target => "$d/collections"); @cmds = ();
+    my $auto = cal(fcfg => { vip => '203.0.113.50' }); $auto->{identity} = FakeIdentity->new; my @ach = $auto->prepare;
+    like "@ach", qr/wrote \Q$sd\E \(RequiresMountsFor=\Q$d\E\/collections: radicale\.service waits for the mount and does not start without it\)/, 'the drop-in on Radicale\'s unit';
+    is slurp($sd), Hearth::Storage::dropin_text('radicale.service', "$d/collections"), 'its text'; like "@cmds", qr/systemctl --no-ask-password daemon-reload/, 'systemd told';
+    my $ac = $auto->check; is_deeply $ac->{problems}, [], 'a vip on shared storage: fine' or diag explain $ac; is_deeply [ grep { /storage/ } @{ $ac->{notes} } ], [ "storage: $d/collections is on nfs4, treated as shared" ], 'the note';
+    is_deeply [ $ours->($auto->prepare) ], [], 'again: nothing';
+    # the import writes Radicale's files itself: only where Radicale is live
+    local $ENV{HEARTH_VIP_DIR} = "$d/vip";
+    ($rc, $out, $x) = run_verb($auto, 'import', 'ann@home.test', "$d/family.ics"); is $x, "this node does not hold the calendar vip 203.0.113.50: import on the node that does (hearth fleet status)\n", 'not the holder: refused';
+    make_path("$d/vip"); spew_atomic("$d/vip/calendar", '');
+    ($rc, $out, $x) = run_verb($auto, 'import', 'ann@home.test', "$d/family.ics"); is $rc, 0, 'the holder imports' or diag $x; remove_tree($ann);
+    # forget removes the drop-in (and the config, which this prepare made hearth's again)
+    like join("\n", $auto->forget), qr/^removed \Q$sd\E \(the storage is local\)\nremoved \Q$d\E\/radicale\.conf/, 'forget removes the drop-in'; ok !-e $sd, 'gone';
+    # pre_install: the radicale user with its pinned uid, ahead of the package (whose postinst skips an existing user)
+    @cmds = (); is_deeply [ cal()->pre_install('libmojolicious-perl') ], [], 'nothing unless radicale is about to be installed'; is_deeply [ grep { /useradd|groupadd/ } @cmds ], [], 'nothing run';
+    SKIP: {
+        skip 'the radicale user exists on this machine', 2 if defined scalar getpwnam('radicale');
+        my @pch = cal()->pre_install('radicale', 'libmojolicious-perl');
+        like "@pch", qr/created group radicale.*created user radicale/, 'made the group and the user';
+        like "@cmds", qr/groupadd --system (?:--gid 5002 )?radicale.*useradd --system (?:--uid 5002 )?--gid radicale --home-dir \/var\/lib\/radicale --no-create-home --shell \/usr\/sbin\/nologin --comment Radicale CalDAV server radicale/s, 'as the package would, with the pinned ids when they are free';
+    }
+}
 
 done_testing;
