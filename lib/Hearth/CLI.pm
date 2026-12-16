@@ -399,11 +399,12 @@ sub cmd_export ($self, @rest) {
     return 0;
 }
 sub cmd_import ($self, @rest) {
-    die "usage: hearth import < bundle   (what hearth export printed on another node)\n" if @rest;
+    my $move = grep { $_ eq '--move' } @rest; @rest = grep { $_ ne '--move' } @rest;
+    die "usage: hearth import [--move] < bundle   (what hearth export printed on another node; --move takes a node that serves another suite into this one)\n" if @rest;
     $self->need_root('import');
     require Hearth::Join;
     my $text = do { local $/; my $in = $self->{in} // \*STDIN; <$in> } // '';
-    my @c = Hearth::Join->new(cli => $self)->import_bundle($text);
+    my @c = Hearth::Join->new(cli => $self, move => $move)->import_bundle($text);
     $self->say(@c ? ((map { "  $_" } @c), 'this node is part of the suite now: sudo hearth enable identity login web ... as needed') : 'nothing to change: this node already has the suite\'s identity');
     return 0;
 }

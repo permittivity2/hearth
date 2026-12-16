@@ -30,6 +30,8 @@ between them (`docs/fleet.md`). To bring a node in:
 2. `ssh master 'sudo hearth export' | ssh node 'sudo hearth import'` -- base_domain, the database, the secrets,
    the CA, the DKIM keys, `fleet.nodes`, and the trust: the master's line (and every master the exporting node
    answers to) is allowed on the node as `hearth fleet allow` would. Add the node to `fleet.nodes` on the master.
+   A node that already serves another suite (features enabled under another base_domain) refuses the bundle;
+   `hearth import --move` takes it over on purpose.
 3. On the node: `sudo hearth enable fleet` (with the features it is for). From the master: `sudo hearth fleet
    status` lists it.
 

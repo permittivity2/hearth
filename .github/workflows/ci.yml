@@ -705,6 +705,8 @@ jobs:
           sudo hearth db psql --superuser -X -At -c "select rolname from pg_roles where rolname in ('hearth', 'prometheus', 'replicator') order by 1" | tee /tmp/roles
           test "$(cat /tmp/roles)" = "$(printf 'hearth\nprometheus\nreplicator')"
           sudo hearth db psql -X -At -c "select current_database()" | grep -qx hearth
+          # the member has data now: the next apply renders etcd's initial state as existing (db init does not touch etcd)
+          sudo hearth apply
           sudo grep -q "^ETCD_INITIAL_CLUSTER_STATE=existing$" /etc/default/etcd
           # off and gone: the files leave, the data too
           sudo hearth disable db

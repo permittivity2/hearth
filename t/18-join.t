@@ -82,6 +82,20 @@ my $ncfg = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")
 is $ncfg->{base_domain}, 'home.test', 'the drop-in overrides base_domain';
 is_deeply $ncfg->{database}, { host => '203.0.113.10', port => 6432, name => 'hearth', user => 'hearth', password_file => "$n/secrets/db.password" }, 'database block';
 is $ncfg->{features}{mail}{dkim_selector}, 'hearth1', 'mail selector set on b'; ok !$ncfg->{features}{mail}{enabled}, 'without enabling mail there';
+
+# ---- node c serves another suite (a feature enabled under its own base_domain): the bundle is refused unless --move
+{
+    my $c = tempdir(CLEANUP => 1);
+    mkdir "$c/$_" for qw(config.d features secrets ca tls etc);
+    spew_atomic("$c/hearth.conf", "base_domain: other.test\ninclude: $c/config.d/\n");
+    spew_atomic("$c/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db web);
+    spew_atomic("$c/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
+    my $err = with_env($c, sub { eval { Hearth::Join->new(cli => cli_for("$c/hearth.conf", "$c/features"))->import_bundle($bundle) }; $@ });
+    like $err, qr/^import: this node serves other\.test \(1 feature enabled\) and the bundle is home\.test's -- `hearth import --move` takes the node into that suite$/, 'a node in service in another suite refuses the bundle (the edge of one suite once took the other suite\'s)';
+    ok !-e "$c/config.d/suite.yml", 'and nothing was written';
+    my @mv = with_env($c, sub { Hearth::Join->new(cli => cli_for("$c/hearth.conf", "$c/features"), move => 1)->import_bundle($bundle) });
+    like "@mv", qr/base_domain home\.test/, '--move takes the node into the suite';
+}
 is read_secret("$n/secrets/db.password"), 'db-secret-1', 'secret content'; is((stat "$n/secrets/db.password")[2] & 0777, 0600, 'secret mode');
 is slurp("$n/ca/ca.crt"), slurp("$a/ca/ca.crt"), 'same CA certificate'; is((stat "$n/ca/ca.key")[2] & 0777, 0600, 'CA key mode');
 ok !-e "$n/secrets/backup.passphrase", 'the backup passphrase stayed home';

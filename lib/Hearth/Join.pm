@@ -28,7 +28,7 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 
 use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key badips.password login.secret)];
 
-sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner} }, $class }
+sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner}, move => $o{move} }, $class }
 sub cli ($self) { $self->{cli} }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
@@ -118,6 +118,12 @@ sub import_bundle ($self, $text) {
     my @changed;
     my $cfg = $cli->config->load;
     if (($cfg->{base_domain} // '') ne $b->{base_domain}) {
+        # a node with features running under another base_domain is in service in another suite: moving it is a
+        # deliberate act (--move), not a side effect of a bundle meant for a fresh node (the edge of one suite
+        # once took the bundle of the other and asked for a certificate under the wrong names)
+        my @on = eval { $cli->config->enabled_features };
+        die "import: this node serves $cfg->{base_domain} (" . scalar(@on) . ' feature' . (@on == 1 ? '' : 's') . " enabled) and the bundle is $b->{base_domain}'s -- `hearth import --move` takes the node into that suite\n"
+            if @on && !$self->{move} && length($cfg->{base_domain} // '');
         $cli->config->update_dropin('suite', sub ($doc) { $doc->{base_domain} = $b->{base_domain} }, "# The suite this node belongs to (hearth import).\n");
         push @changed, "base_domain $b->{base_domain}";
     }

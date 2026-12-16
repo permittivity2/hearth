@@ -201,6 +201,8 @@ feature is on), the fleet list, and the trust: the exporting node and the
 masters it answers to are allowed here as C<hearth fleet allow> would, so this
 node answers its master from the moment it joins. Idempotent; a DKIM rotation
 done on one node reaches the others through another export | import.
+A node that already serves another suite (features enabled under another
+base_domain) refuses the bundle; C<--move> takes it into the new suite on purpose.
 
   ssh node-a 'sudo hearth export' | ssh node-b 'sudo hearth import'
   sudo hearth enable identity login web     # on node-b: the same accounts, the same CA

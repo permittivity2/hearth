@@ -1,3 +1,23 @@
+hearthd (0.61.2) unstable; urgency=medium
+
+  [ dns ]
+  * The dns feature no longer requires the db feature on the same node: a
+    database: block pointing at the suite's cluster is enough (the pdns role
+    and schema must exist there, as the apply says); no block at all is a
+    problem, not a note. Found when the lab's database moved to its cluster.
+
+  [ fleet ]
+  * hearth import refuses a bundle from another suite on a node that serves
+    its own (features enabled under another base_domain); --move takes the
+    node over on purpose. The edge of one suite once took the other suite's
+    bundle and asked for a certificate under the wrong names.
+
+  [ ci ]
+  * The Patroni job applies once more before it expects etcd's initial state
+    to read existing.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 16 Dec 2026 16:52:48 -0600
+
 hearthd (0.61.1) unstable; urgency=medium
 
   [ db ]
