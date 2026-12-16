@@ -277,6 +277,26 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
         ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test', 'v');
         is $rc, 1, 'an error from the listener fails the verb (certbot fails cleanly)'; like $err, $e->[1], 'the one line that says what to do' or diag $err;
     }
+    # fleet.dns as a list: the nodes are tried in order, the first that takes the proof is it
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: [198.51.100.9, 198.51.100.19]\n");
+    $fleet_client->{calls} = [];
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test', 'v2');
+    is $rc, 0, 'a list: set' or diag $err; is_deeply $fleet_client->{calls}, [ [ '198.51.100.9', 'set', 'edge.home.test', 'v2' ] ], 'the first node took it; the second not asked';
+    {
+        package FlakyFleetClient; our @ISA = ('FakeFleetClient');
+        sub dns_challenge ($self, $node, $what, $name, $value = undef) { push @{ $self->{calls} }, [ $node, $what, $name, $value ]; return { node => $node, error => "no listener on $node:8470 (down)" } if $node eq '198.51.100.9' || $self->{all_down}; return { node => $node, ok => 1, what => $what, name => $name, node_name => 'ns2.home.test' } }
+    }
+    local $main::fleet_client = FlakyFleetClient->new;
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test', 'v3');
+    is $rc, 0, 'the first node down: the second takes it' or diag $err;
+    is_deeply $fleet_client->{calls}, [ [ '198.51.100.9', 'set', 'edge.home.test', 'v3' ], [ '198.51.100.19', 'set', 'edge.home.test', 'v3' ] ], 'tried in order';
+    like $out, qr/^published _acme-challenge\.edge\.home\.test TXT through 198\.51\.100\.19 \(ns2\.home\.test\)$/m, 'names the node that took it';
+    ($rc, $out, $err) = run('--dry-run', 'dns', 'challenge', 'clear', 'edge.home.test');
+    like $out, qr/^would ask 198\.51\.100\.9 to remove the _acme-challenge\.edge\.home\.test records \(then 198\.51\.100\.19 if it does not answer\)$/m, 'dry run names the order';
+    $fleet_client->{all_down} = 1;
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test', 'v4');
+    is $rc, 1, 'none takes it: the verb fails'; like $err, qr/^hearth: dns challenge: no dns node fleet\.dns names took it: no listener on 198\.51\.100\.9:8470 \(down\); no listener on 198\.51\.100\.19:8470 \(down\)$/m, 'every node\'s reason on the one line' or diag $err;
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: 198.51.100.9\n");
     ($rc, $out, $err) = run('dns', 'challenge', 'set', 'bad name', 'v');
     is $rc, 1, 'a bad name is refused here first'; like $err, qr/is not a host name/, 'says so';
     ($rc, $out, $err) = run('dns', 'challenge', 'set', 'edge.home.test');

@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node own_domain node_label);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -60,13 +60,16 @@ sub metrics_node ($cfg) {
     return defined $m && !ref $m && $m =~ /\S/ ? ($m =~ s/^\s+|\s+$//gr) : undef;
 }
 
-# fleet.dns: the dns node a node without the dns feature asks to publish its DNS-01 proofs, through
-# that node's fleet listener (docs/fleet.md, "DNS-01 through the listener"); its fleet address, or undef
-sub fleet_dns_node ($cfg) {
+# fleet.dns: the dns node(s) a node without the dns feature asks to publish its DNS-01 proofs, through
+# their fleet listeners (docs/fleet.md, "DNS-01 through the listener"): one fleet address or a list of
+# them, tried in order -- fleet_dns_nodes is every one (none when unset), fleet_dns_node the first or undef
+sub fleet_dns_nodes ($cfg) {
     my $f = ref $cfg eq 'HASH' ? $cfg->{fleet} : undef;
     my $n = ref $f eq 'HASH' ? $f->{dns} : undef;
-    return defined $n && !ref $n && $n =~ /\S/ ? ($n =~ s/^\s+|\s+$//gr) : undef;
+    my %seen;
+    return grep { !$seen{$_}++ } map { s/^\s+|\s+$//gr } grep { defined && !ref && /\S/ } (ref $n eq 'ARRAY' ? @$n : ($n));
 }
+sub fleet_dns_node ($cfg) { my @n = fleet_dns_nodes($cfg); return @n ? $n[0] : undef }
 
 # equal strings, in time that does not depend on where they differ (secrets, token hashes)
 sub same_string ($a, $b) {

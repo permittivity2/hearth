@@ -51,6 +51,7 @@ my $b = YAML::XS::Load($bundle);
 is $b->{hearth_export}, 1, 'marker'; is $b->{base_domain}, 'home.test', 'base_domain';
 is_deeply $b->{database}, { host => '203.0.113.9', port => 5432, name => 'hearth', user => 'hearth' }, 'the database with the listen address, never 127.0.0.1';
 is_deeply $b->{secrets}, { 'db.password' => 'db-secret-1', 'mail.password' => 'mail-secret-1' }, 'the suite role passwords; never the backup passphrase';
+ok((grep { $_ eq 'login.secret' } @{ +Hearth::Join::SECRETS }), 'the login secret is one of the secrets that travel (a pool of login nodes signs alike)');
 like $b->{ca}{key}, qr/^-----BEGIN (EC )?PRIVATE KEY-----/, 'CA key'; like $b->{ca}{cert}, qr/^-----BEGIN CERTIFICATE-----/, 'CA cert'; ok !exists $b->{fleet}, 'no fleet block when none';
 is_deeply $b->{dkim}, { 'home.test' => { hearth1 => { private => "-----BEGIN PRIVATE KEY-----\nk1\n-----END PRIVATE KEY-----\n", public => "-----BEGIN PUBLIC KEY-----\np1\n-----END PUBLIC KEY-----\n" } } }, 'the DKIM key pairs, only real ones';
 is_deeply $b->{mail}, { dkim_selector => 'hearth1' }, 'and which selector signs';
@@ -99,6 +100,31 @@ is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf"
 spew_atomic("$a/secrets/mail.password", "mail-secret-2\n", 0600);
 $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 like join("\n", with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) })), qr/^replaced \Q$n\E\/secrets\/mail\.password$/, 'a changed secret is replaced, nothing else touched';
+# the login secret: written on the joining node; replaced on a node whose login daemon runs -> that daemon is restarted
+{
+    spew_atomic("$a/secrets/login.secret", "login-secret-1\n", 0600);
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    is YAML::XS::Load($bundle)->{secrets}{'login.secret'}, 'login-secret-1', 'exported';
+    my (@cmds, $active);
+    my $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; push @cmds, "@cmd"; return ($cmd[2] eq 'is-active' ? ($active ? 0 : 3) : 0, '', '') };
+    my @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"), runner => $runner)->import_bundle($bundle) });
+    is_deeply \@w, [ "wrote $n/secrets/login.secret" ], 'written on b (no daemon to restart: first write)'; is read_secret("$n/secrets/login.secret"), 'login-secret-1', 'content';
+    is_deeply \@cmds, [], 'nothing asked of systemd for a first write';
+    spew_atomic("$a/secrets/login.secret", "login-secret-2\n", 0600);
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"), runner => $runner)->import_bundle($bundle) });
+    is_deeply \@w, [ "replaced $n/secrets/login.secret" ], 'replaced; the daemon is not running: nothing to restart';
+    is_deeply \@cmds, [ 'systemctl --no-ask-password is-active -- hearth-login.service' ], 'asked whether it runs';
+    $active = 1; @cmds = ();
+    spew_atomic("$a/secrets/login.secret", "login-secret-3\n", 0600);
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    @w = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"), runner => $runner)->import_bundle($bundle) });
+    is_deeply \@w, [ "replaced $n/secrets/login.secret", 'restarted hearth-login (it signs with the shared secret now)' ], 'a running daemon is restarted';
+    is_deeply \@cmds, [ 'systemctl --no-ask-password is-active -- hearth-login.service', 'systemctl --no-ask-password restart -- hearth-login.service' ], 'the restart';
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"), runner => $runner)->import_bundle($bundle) }) ], [], 'again: nothing';
+    unlink "$a/secrets/login.secret";
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+}
 # junk
 for my $junk ([ '', qr/not a hearth export bundle/ ], [ "hello: world\n", qr/no hearth_export marker/ ], [ "hearth_export: 1\n", qr/no base_domain/ ], [ "hearth_export: 1\nbase_domain: x.test\n", qr/no database block/ ]) {
     my $e = with_env($n, sub { eval { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($junk->[0]) }; $@ });

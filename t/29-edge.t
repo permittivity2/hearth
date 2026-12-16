@@ -1,5 +1,6 @@
 # The edge feature: routes from the nodes' answers (kept when a node is down) with the
-# config's own on top, the two nginx files (stream half by name and port, :80 by Host),
+# config's own on top, every route a pool (an nginx upstream, even of one node: the
+# pool-of-one invariant), the two nginx files (stream half by name and port, :80 by Host),
 # nginx -t with rollback, the reload, the stock default site, the firewall ports, the
 # config checks, disable/forget, and the verbs.
 use v5.36;
@@ -44,7 +45,7 @@ my $runner = sub (@cmd) {
 };
 package FakeFleet { sub new ($c, %o) { bless {%o}, $c } sub ask ($self, $node, $what) { my $a = $main::answers{$node}; return { node => $node, error => "ssh: connect to host $node port 22: No route to host" } unless $a; return { node => $node, %$a } } }
 sub node_answer (%o) {
-    return { hearth => '0.41.0', hostname => $o{hostname}, ok => JSON::PP::true, features => [
+    return { hearth => '0.41.0', hostname => $o{hostname}, ok => JSON::PP::true, ($o{base_domain} ? (base_domain => $o{base_domain}) : ()), (exists $o{vips} ? (vips => $o{vips}) : ()), features => [
         { name => 'web',  enabled => ($o{hosts} ? JSON::PP::true : JSON::PP::false), hosts => $o{hosts} // [] },
         { name => 'mail', enabled => ($o{mail} ? JSON::PP::true : JSON::PP::false), ($o{mail_edge} ? (edge_ports => { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 }) : ()) },
         { name => 'dns',  enabled => ($o{dns}  ? JSON::PP::true : JSON::PP::false) },
@@ -59,6 +60,14 @@ sub edge (%o) {
     return Hearth::Edge->new(cli => cli($cfg), name => 'edge', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner,
                              nginx_dir => "$d/nginx", state_file => "$d/state/routes.json", fleet => FakeFleet->new, log_dir => "$d/log",
                              connect => sub ($hp) { $up{$hp} // 1 }, node_ips => ['203.0.113.2', '10.0.0.2'], %o);
+}
+# what nginx would do with a rendered file: every upstream's servers, and what each map key points at
+sub pools ($text) {
+    my %up; while ($text =~ /upstream (\S+) \{\n(.*?)\n\s*\}/sg) { my ($name, $body) = ($1, $2); $up{$name} = [ $body =~ /^\s*server (.+);$/mg ] }
+    my ($map) = $text =~ /map \S+ \S+ \{\n(.*?)\n\s*\}/s;
+    my %m = map { /^\s*(\S+)\s+(\S+);$/ ? ($1 => $2) : () } split /\n/, $map // '';
+    delete @m{qw(hostnames default)};
+    return (\%up, \%m);
 }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 
@@ -95,22 +104,36 @@ ok !-e "$d/nginx/sites-enabled/default", 'the symlink is gone';
 ok -f "$d/state/routes.json", 'answers kept';
 is_deeply [ grep { "@$_" eq 'nginx -t' } @cmds ], [['nginx', '-t']], 'nginx -t once';
 $r = $e->routes;
-is_deeply $r->{sites}, { 'home.test' => '10.50.2.11', 'www.home.test' => '10.50.2.11', 'login.home.test' => '10.50.2.11', 'drive.home.test' => '10.50.2.12', 'notes.home.test' => '10.50.2.12' }, 'sites by node';
+is_deeply $r->{sites}, { 'home.test' => ['10.50.2.11'], 'www.home.test' => ['10.50.2.11'], 'login.home.test' => ['10.50.2.11'], 'drive.home.test' => ['10.50.2.12'], 'notes.home.test' => ['10.50.2.12'] }, 'sites: each a pool of the one node that serves it';
 is_deeply $r->{mail}, ['10.50.2.11'], 'mail node'; is_deeply $r->{dns}, ['10.50.2.11', '10.50.2.12'], 'both dns nodes';
 is_deeply $r->{notes}, ['client addresses are not passed on for https (fleet.edges on the nodes gives them an edge listener)', 'client addresses are not passed on for mail (fleet.edges on the nodes gives them edge listeners)'], 'the nodes have no edge listener: noted for https and mail';
 ok !$r->{proxy_protocol}, 'so no PROXY protocol';
 $s = slurp("$d/nginx/modules-enabled/70-hearth-edge.conf");
-like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+10\.50\.2\.12:443;\n/, 'SNI map';
-like $s, qr/login\.home\.test\s+10\.50\.2\.11:443;/, 'another site';
+like $s, qr/upstream hearth_edge_tls_drive_home_test \{\n\s+server 10\.50\.2\.12:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'a site is a pool: an upstream of the one node, with max_fails (which nginx ignores in a pool of one)';
+like $s, qr/map \$ssl_preread_server_name \$hearth_edge_tls \{\n\s+hostnames;\n\s+default 127\.0\.0\.1:1;\n\s+drive\.home\.test\s+hearth_edge_tls_drive_home_test;\n/, 'SNI map points at the pool';
+like $s, qr/login\.home\.test\s+hearth_edge_tls_login_home_test;/, 'another site';
+# THE POOL-OF-ONE INVARIANT: one node per name, so every pool has one server, and it is exactly the address:port the
+# map sent the name to before pools existed
+{
+    my ($up, $map) = pools($s);
+    is_deeply [ sort keys %$map ], [ sort keys %{ $r->{sites} } ], 'every site is in the SNI map';
+    is_deeply { map { $_ => $up->{ $map->{$_} } } keys %$map }, { map { $_ => [ "$r->{sites}{$_}[0]:443 max_fails=2 fail_timeout=10s" ] } keys %{ $r->{sites} } }, 'each name -> a pool of exactly its node on :443';
+    my ($hup, $hmap) = pools(slurp("$d/nginx/conf.d/hearth-edge.conf"));
+    is_deeply { map { $_ => $hup->{ $hmap->{$_} } } keys %$hmap }, { map { $_ => [ "$r->{sites}{$_}[0]:80 max_fails=2 fail_timeout=10s" ] } keys %{ $r->{sites} } }, 'and on :80';
+    is scalar(grep { @$_ != 1 } (map { $up->{$_} } values %$map), (map { $hup->{$_} } values %$hmap)), 0, 'no site pool has more than one server while one node serves each name';
+}
 like $s, qr/listen 203\.0\.113\.2:443;\n\s+listen 10\.0\.0\.2:443;\n\s+ssl_preread on;\n\s+proxy_pass \$hearth_edge_tls;/, '443 listener on the addresses, passes by name';
-like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25;\n\s+\}/, 'mail upstream';
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25 max_fails=2 fail_timeout=10s;\n\s+\}/, 'mail upstream';
+like $s, qr/# mail: 10\.50\.2\.11 -- 25 and 587 round robin over every node; 143 and 993 to the one node\n/, 'one mail node: said so';
 like $s, qr/listen 203\.0\.113\.2:993;\n\s+listen 10\.0\.0\.2:993;\n\s+proxy_pass hearth_edge_mail_993;\n\s+proxy_timeout 10m;/, 'imaps listener';
-like $s, qr/upstream hearth_edge_dns \{\n\s+server 10\.50\.2\.11:53;\n\s+server 10\.50\.2\.12:53;\n\s+\}/, 'dns upstream over both';
+like $s, qr/upstream hearth_edge_dns \{\n\s+server 10\.50\.2\.11:53 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:53 max_fails=2 fail_timeout=10s;\n\s+\}/, 'dns upstream over both, a failing one left out for a while';
 like $s, qr/listen 203\.0\.113\.2:53 udp;\n\s+listen 10\.0\.0\.2:53 udp;\n\s+proxy_pass hearth_edge_dns;\n\s+proxy_responses 1;/, 'dns over udp';
 like $s, qr/access_log \Q$d\E\/log\/hearth-edge\.log hearth_edge;/, 'its own log';
 my $h = slurp("$d/nginx/conf.d/hearth-edge.conf");
-like $h, qr/map \$host \$hearth_edge_http \{\n\s+hostnames;\n\s+default "";\n\s+drive\.home\.test\s+10\.50\.2\.12;\n/, 'Host map';
+like $h, qr/^upstream hearth_edge_http_drive_home_test \{\n\s+server 10\.50\.2\.12:80 max_fails=2 fail_timeout=10s;\n\}/m, ':80 pools in the http context';
+like $h, qr/map \$host \$hearth_edge_http \{\n\s+hostnames;\n\s+default "";\n\s+drive\.home\.test\s+hearth_edge_http_drive_home_test;\n/, 'Host map points at the pool';
 like $h, qr/proxy_pass http:\/\/\$hearth_edge_http;\n\s+proxy_set_header Host \$host;/, ':80 passed with the Host';
+like $h, qr/log_format hearth_edge_http '.*\$upstream_addr.*';\n.*access_log \Q$d\E\/log\/hearth-edge-http\.log hearth_edge_http;/s, 'the :80 log says which member answered';
 is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp 25/tcp 587/tcp 143/tcp 993/tcp 53/tcp 53/udp)], 'firewall: everything routed';
 is_deeply [ $e->backends ], [qw(10.50.2.11:143 10.50.2.11:25 10.50.2.11:443 10.50.2.11:53 10.50.2.11:587 10.50.2.11:80 10.50.2.11:993 10.50.2.12:443 10.50.2.12:53 10.50.2.12:80)], 'backends';
 like $e->status_text, qr/^5 sites by name, mail -> 10\.50\.2\.11, dns -> 10\.50\.2\.11\/10\.50\.2\.12; nodes asked \d+ s ago$/, 'status text';
@@ -126,13 +149,14 @@ is_deeply [ edge()->reconcile ], [], 'and reloads nothing';
 # ---- the verbs
 my ($rc, $out, $x) = run_verb(edge(), 'routes');
 is $rc, 0, 'routes exits 0';
-like $out, qr/^KIND\s+MATCH\s+TO\s+SAID BY\n/, 'routes table';
-like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:443\s+node-b$/m, 'a site route, said by its node';
-like $out, qr/^mail\s+:25\s+10\.50\.2\.11:25\s+node-a$/m, 'a mail route';
-like $out, qr/^dns\s+:53 tcp\+udp\s+10\.50\.2\.12:53\s+node-b$/m, 'a dns route';
+like $out, qr/^KIND\s+MATCH\s+TO\s+HOW\s+SAID BY\n/, 'routes table';
+like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:443\s+one node\s+node-b$/m, 'a site route, said by its node';
+like $out, qr/^mail\s+:25\s+10\.50\.2\.11:25\s+one node\s+node-a$/m, 'a mail route';
+like $out, qr/^dns\s+:53 tcp\+udp\s+10\.50\.2\.11:53, 10\.50\.2\.12:53\s+round robin\s+node-a, node-b$/m, 'the dns pool: one row, both members';
 ($rc, $out) = run_verb(edge(), 'routes', '--json');
 my $j = JSON::PP->new->decode($out);
 is scalar(grep { $_->{kind} eq 'https' } @$j), 5, 'json: five https routes';
+is_deeply [ grep { $_->{kind} eq 'dns' } @$j ], [ { kind => 'dns', match => ':53 tcp+udp', to => '10.50.2.11:53, 10.50.2.12:53', members => ['10.50.2.11:53', '10.50.2.12:53'], mode => 'round robin', from => 'node-a, node-b' } ], 'json: members and mode';
 ($rc, $out) = run_verb(edge(), 'status');
 is $rc, 0, 'status ok';
 like $out, qr/^edge: 5 sites by name/, 'status line';
@@ -152,7 +176,7 @@ delete $answers{'10.50.2.12'};
 $e = edge();
 is_deeply [ $e->ask_nodes ], [], 'no new answers (the quiet node keeps its old ones)';
 $r = $e->routes;
-is $r->{sites}{'drive.home.test'}, '10.50.2.12', 'route kept';
+is_deeply $r->{sites}{'drive.home.test'}, ['10.50.2.12'], 'route kept';
 like join("\n", @{ $r->{notes} }), qr/^10\.50\.2\.12 did not answer \(ssh: connect to host 10\.50\.2\.12 port 22: No route to host\); using what it said before$/m, 'noted';
 ($rc, $out) = run_verb(edge(), 'status');
 like $out, qr/10\.50\.2\.12 \(node-b\): not answering: ssh: connect.*; routes kept from \d+ s ago/, 'status shows it';
@@ -173,11 +197,27 @@ is_deeply $e->routes->{sites}, {}, 'and it brought no routes (edge.nodes replace
 $e = edge(); $e->ask_nodes;   # back to the fleet's nodes: the state follows the list
 ok !exists $e->state->{nodes}{'10.50.2.99'}, 'a node no longer listed is forgotten';
 
-# ---- the same host from two nodes: the first (sorted) wins, noted
+# ---- the same host from two nodes: one pool of both (round robin), noted
 $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'login.home.test'], dns => 1);
 $e = edge(); $e->ask_nodes;
-is $e->routes->{sites}{'login.home.test'}, '10.50.2.11', 'first node keeps the host';
-like join("\n", @{ $e->routes->{notes} }), qr/login\.home\.test is served by 10\.50\.2\.11 and 10\.50\.2\.12; passing it to 10\.50\.2\.11/, 'noted';
+is_deeply $e->routes->{sites}{'login.home.test'}, ['10.50.2.11', '10.50.2.12'], 'both nodes in the pool';
+like join("\n", @{ $e->routes->{notes} }), qr/^login\.home\.test is pooled over 10\.50\.2\.11, 10\.50\.2\.12 \(round robin\)$/m, 'noted';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_tls_login_home_test \{\n\s+server 10\.50\.2\.11:443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'one upstream with two servers';
+like $s, qr/login\.home\.test\s+hearth_edge_tls_login_home_test;/, 'the name points at it';
+like $s, qr/upstream hearth_edge_tls_drive_home_test \{\n\s+server 10\.50\.2\.12:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'the other site stays a pool of one';
+like $e->render_http, qr/upstream hearth_edge_http_login_home_test \{\n\s+server 10\.50\.2\.11:80 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:80 max_fails=2 fail_timeout=10s;\n\}/, ':80 pooled too';
+is $e->routes->{source}{'site:login.home.test'}, 'node-a, node-b', 'both said so';
+is_deeply [ grep { /:(443|80)$/ } $e->backends ], [qw(10.50.2.11:443 10.50.2.11:80 10.50.2.12:443 10.50.2.12:80)], 'every member is a backend to probe';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^https\s+login\.home\.test\s+10\.50\.2\.11:443, 10\.50\.2\.12:443\s+round robin\s+node-a, node-b$/m, 'routes shows the members and the mode';
+like $out, qr/^http\s+login\.home\.test\s+10\.50\.2\.11:80, 10\.50\.2\.12:80\s+round robin\s+node-a, node-b$/m, '... for :80 too';
+# the PROXY-protocol decision looks at every member: one node of the pool without an edge listener keeps everyone on :443
+$answers{'10.50.2.11'}{features}[0]{edge_port} = 8443;
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+ok !$r->{proxy_protocol}, 'one member plain: no PROXY protocol';
+like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for https: 10\.50\.2\.12 does not listen for the edge/, 'the plain member named';
+delete $answers{'10.50.2.11'}{features}[0]{edge_port}; edge()->ask_nodes;
 
 # ---- the nodes listen for the edge (fleet.edges on their side): the client's address rides along
 $answers{'10.50.2.11'}{features}[0]{edge_port} = 8443;
@@ -187,17 +227,20 @@ $r = $e->routes;
 ok $r->{proxy_protocol}, 'PROXY protocol on: every node takes it';
 is_deeply [ grep { /for https/ } @{ $r->{notes} } ], [], 'no https address note';
 $s = $e->render_stream;
-like $s, qr/drive\.home\.test\s+10\.50\.2\.12:8443;/, 'the map points at the edge port';
+like $s, qr/upstream hearth_edge_tls_drive_home_test \{\n\s+server 10\.50\.2\.12:8443 max_fails=2 fail_timeout=10s;/, 'the pool is on the edge port';
+like $s, qr/upstream hearth_edge_tls_login_home_test \{\n\s+server 10\.50\.2\.11:8443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:8443 max_fails=2 fail_timeout=10s;/, 'both members of the pooled name on their edge ports';
 like $s, qr/proxy_pass \$hearth_edge_tls;\n\s+proxy_protocol on;/, 'and the listener sends the client address';
 is_deeply [ grep { /:(443|8443)$/ } $e->backends ], [qw(10.50.2.11:8443 10.50.2.12:8443)], 'backends probed on the edge port';
 ($rc, $out) = run_verb($e, 'routes');
-like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:8443 \+client address\s+node-b$/m, 'routes says so';
+like $out, qr/^https\s+drive\.home\.test\s+10\.50\.2\.12:8443 \+client address\s+one node\s+node-b$/m, 'routes says so';
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1); $answers{'10.50.2.12'}{features}[0]{edge_port} = 8443;
+$e = edge(); $e->ask_nodes;
 # one node without: everything stays on 443, named
 delete $answers{'10.50.2.12'}{features}[0]{edge_port};
 $e = edge(); $e->ask_nodes; $r = $e->routes;
 ok !$r->{proxy_protocol}, 'one plain node: no PROXY protocol for anyone';
 like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for https: 10\.50\.2\.12 does not listen for the edge/, 'the plain node named';
-like $e->render_stream, qr/drive\.home\.test\s+10\.50\.2\.12:443;.*login\.home\.test\s+10\.50\.2\.11:443;/s, 'all on 443';
+like $e->render_stream, qr/server 10\.50\.2\.12:443 max_fails.*server 10\.50\.2\.11:443 max_fails/s, 'all on 443';
 unlike $e->render_stream, qr/proxy_protocol on/, 'no PROXY protocol';
 $answers{'10.50.2.11'}{features}[0]{edge_port} = undef; $e = edge(); $e->ask_nodes;
 
@@ -207,33 +250,106 @@ $e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11'], 'a changed answer';
 $r = $e->routes;
 is_deeply $r->{mail_pp}, { 25 => 1, 587 => 1, 143 => 1, 993 => 1 }, 'PROXY protocol on every mail port';
 $s = $e->render_stream;
-like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:10025;\n\s+\}\n\s+server \{\n(?:\s+listen [\d.]+:25;\n)+\s+proxy_pass hearth_edge_mail_25;\n\s+proxy_timeout 10m;\n\s+proxy_protocol on;/, 'smtp to the edge port with the client address';
-like $s, qr/server 10\.50\.2\.11:10993;/, 'imaps too';
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:10025 max_fails=2 fail_timeout=10s;\n\s+\}\n\s+server \{\n(?:\s+listen [\d.]+:25;\n)+\s+proxy_pass hearth_edge_mail_25;\n\s+proxy_timeout 10m;\n\s+proxy_protocol on;/, 'smtp to the edge port with the client address';
+like $s, qr/server 10\.50\.2\.11:10993 max_fails/, 'imaps too';
 is_deeply [ grep { /:(25|10025|993|10993)$/ } $e->backends ], [qw(10.50.2.11:10025 10.50.2.11:10993)], 'backends probed on the edge ports';
 ($rc, $out) = run_verb($e, 'routes');
-like $out, qr/^mail\s+:25\s+10\.50\.2\.11:10025 \+client address\s+node-a$/m, 'routes says so';
+like $out, qr/^mail\s+:25\s+10\.50\.2\.11:10025 \+client address\s+one node\s+node-a$/m, 'routes says so';
 ok !(grep { /for mail/ } @{ $r->{notes} }), 'no mail note';
 # the mail node stops listening for the edge
 $answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
 $e = edge(); $e->ask_nodes; $r = $e->routes;
 is_deeply [ values %{ $r->{mail_pp} } ], [0, 0, 0, 0], 'plain again';
 like join("\n", @{ $r->{notes} }), qr/client addresses are not passed on for mail \(fleet\.edges on the nodes gives them edge listeners\)/, 'noted';
-like $e->render_stream, qr/server 10\.50\.2\.11:25;/, 'back on 25';
+like $e->render_stream, qr/server 10\.50\.2\.11:25 max_fails/, 'back on 25';
+
+# ---- the mail pool: 25 and 587 round robin over every mail node; 143 and 993 to the mail vip the nodes report,
+# else to the first with the rest as backups
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], mail => 1, dns => 1);
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+is_deeply $r->{mail}, ['10.50.2.11', '10.50.2.12'], 'two mail nodes'; ok !$r->{mail_vip}, 'no vip reported';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:25 max_fails=2 fail_timeout=10s;\n\s+\}/, '25: round robin, nobody a backup';
+like $s, qr/upstream hearth_edge_mail_587 \{\n\s+server 10\.50\.2\.11:587 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:587 max_fails=2 fail_timeout=10s;\n\s+\}/, '587 too';
+like $s, qr/upstream hearth_edge_mail_143 \{\n\s+server 10\.50\.2\.11:143 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:143 max_fails=2 fail_timeout=10s backup;\n\s+\}/, '143: the first, the second a backup';
+like $s, qr/upstream hearth_edge_mail_993 \{\n\s+server 10\.50\.2\.11:993 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:993 max_fails=2 fail_timeout=10s backup;\n\s+\}/, '993 likewise';
+like $s, qr/# mail: 10\.50\.2\.11, 10\.50\.2\.12 -- 25 and 587 round robin over every node; 143 and 993 to the first node that answers, the rest backups/, 'said so';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^mail\s+:25\s+10\.50\.2\.11:25, 10\.50\.2\.12:25\s+round robin\s+node-a, node-b$/m, 'routes: 25 round robin';
+like $out, qr/^mail\s+:143\s+10\.50\.2\.11:143, 10\.50\.2\.12:143 backup\s+active-passive\s+node-a, node-b$/m, 'routes: 143 active-passive';
+# the mail nodes report the mail pool's floating address: 143 and 993 go there, one server
+my @vips = ({ feature => 'mail', address => '203.0.113.140', held => JSON::PP::true });
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1, vips => \@vips);
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], mail => 1, dns => 1, vips => [ { feature => 'mail', address => '203.0.113.140', held => JSON::PP::false }, { feature => 'db', address => '203.0.113.130', held => 0 }, 'junk', { feature => 'x', address => 'nope' } ]);
+$e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'a vip is a changed answer';
+$r = $e->routes;
+is $r->{mail_vip}, '203.0.113.140', 'the mail vip read from the nodes';
+is_deeply $e->state->{nodes}{'10.50.2.12'}{vips}, [ { feature => 'mail', address => '203.0.113.140', held => 0 }, { feature => 'db', address => '203.0.113.130', held => 0 } ], 'vips kept, junk dropped';
+$s = $e->render_stream;
+like $s, qr/upstream hearth_edge_mail_25 \{\n\s+server 10\.50\.2\.11:25 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.12:25 max_fails=2 fail_timeout=10s;\n\s+\}/, '25 still round robin over the nodes';
+like $s, qr/upstream hearth_edge_mail_143 \{\n\s+server 203\.0\.113\.140:143 max_fails=2 fail_timeout=10s;\n\s+\}/, '143: the vip, one server';
+like $s, qr/upstream hearth_edge_mail_993 \{\n\s+server 203\.0\.113\.140:993 max_fails=2 fail_timeout=10s;\n\s+\}/, '993: the vip';
+like $s, qr/143 and 993 to the mail pool's floating address 203\.0\.113\.140/, 'said so';
+is_deeply [ grep { /:(143|993)$/ } $e->backends ], [qw(203.0.113.140:143 203.0.113.140:993)], 'the vip is what is probed for 143/993';
+like $e->status_text, qr/mail -> 10\.50\.2\.11\/10\.50\.2\.12 \(143\/993 at the vip 203\.0\.113\.140\)/, 'status text names the vip';
+($rc, $out) = run_verb($e, 'routes');
+like $out, qr/^mail\s+:993\s+203\.0\.113\.140:993\s+vip\s+node-a, node-b$/m, 'routes: 993 to the vip';
+($rc, $out) = run_verb($e, 'status');
+like $out, qr/^  10\.50\.2\.11 \(node-a\): .*mail \(vip 203\.0\.113\.140, held here\), dns$/m, 'status: the holder';
+like $out, qr/^  10\.50\.2\.12 \(node-b\): .*mail \(vip 203\.0\.113\.140\), dns$/m, '... and the other member';
+($rc, $out) = run_verb($e, 'status', '--json'); like $out, qr/"mail_vip" : "203\.0\.113\.140"/, 'json has it';
+# the vip with the client address: the nodes' edge ports apply at the vip too (every member takes it)
+for my $n ('10.50.2.11', '10.50.2.12') { $answers{$n}{features}[1]{edge_ports} = { 25 => 10025, 587 => 10587, 143 => 10143, 993 => 10993 } }
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+like $e->render_stream, qr/upstream hearth_edge_mail_143 \{\n\s+server 203\.0\.113\.140:10143 max_fails=2 fail_timeout=10s;\n\s+\}\n\s+server \{\n(?:\s+listen [\d.]+:143;\n)+\s+proxy_pass hearth_edge_mail_143;\n\s+proxy_timeout 10m;\n\s+proxy_protocol on;/, 'the vip on the edge port, with the client address';
+like $e->render_stream, qr/server 10\.50\.2\.12:10587 max_fails=2 fail_timeout=10s;/, '587 on the edge ports too';
+# only one member listens for the edge: nothing goes with the client address, the vip on 143
+delete $answers{'10.50.2.12'}{features}[1]{edge_ports};
+$e = edge(); $e->ask_nodes;
+like $e->render_stream, qr/server 203\.0\.113\.140:143 max_fails/, 'back to 143 at the vip'; unlike $e->render_stream, qr/proxy_protocol on/, 'no PROXY protocol anywhere';
+# the holder changing hands is not a changed answer (no route changes)
+$answers{'10.50.2.11'}{vips}[0]{held} = JSON::PP::false; $answers{'10.50.2.12'}{vips}[0]{held} = JSON::PP::true;
+$e = edge(); is_deeply [ $e->ask_nodes ], [], 'a failover changes no route';
+# the nodes disagree on the vip: back to the nodes, noted
+$answers{'10.50.2.12'}{vips}[0]{address} = '203.0.113.141';
+$e = edge(); $e->ask_nodes; $r = $e->routes;
+ok !$r->{mail_vip}, 'no vip in force';
+like join("\n", @{ $r->{notes} }), qr/^the mail nodes report different mail vips \(203\.0\.113\.140 from 10\.50\.2\.11, 203\.0\.113\.141 from 10\.50\.2\.12\): 143 and 993 go to the nodes, active\/passive$/m, 'noted';
+like $e->render_stream, qr/server 10\.50\.2\.12:143 max_fails=2 fail_timeout=10s backup;/, 'active-passive again';
+# mail nodes of two suites in one pool: round robin would mix their mail -- noted, with the way out
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1, base_domain => 'home.test');
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], mail => 1, dns => 1, base_domain => 'Other.test');
+$e = edge(); $e->ask_nodes;
+like join("\n", @{ $e->routes->{notes} }), qr/^the mail nodes belong to different suites \(home\.test: 10\.50\.2\.11; other\.test: 10\.50\.2\.12\) -- pin routes\.mail to one suite's nodes$/m, 'two suites noted';
+is_deeply [ grep { /suites/ } @{ edge(fcfg => { routes => { mail => '10.50.2.11' } })->routes->{notes} } ], [], 'pinned by hand: no note';
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test'], dns => 1);
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
+$e = edge(); $e->ask_nodes;
 
 # ---- the config's own routes win
 $e = edge(fcfg => { routes => { sites => { 'login.home.test' => '10.50.2.20', 'Extra.Home.Test' => '10.50.2.21' }, mail => ['10.50.2.30', '10.50.2.31'], dns => '10.50.2.40' } });
 $r = $e->routes;
-is $r->{sites}{'login.home.test'}, '10.50.2.20', 'a site overridden';
-is $r->{sites}{'extra.home.test'}, '10.50.2.21', 'a site added (lower-cased)';
+is_deeply $r->{sites}{'login.home.test'}, ['10.50.2.20'], 'a site overridden';
+is_deeply $r->{sites}{'extra.home.test'}, ['10.50.2.21'], 'a site added (lower-cased)';
 is $r->{source}{'site:extra.home.test'}, 'config', 'said by the config';
 is_deeply $r->{mail}, ['10.50.2.30', '10.50.2.31'], 'mail replaced by the list';
 is_deeply $r->{dns}, ['10.50.2.40'], 'dns replaced';
 $s = $e->render_stream;
-like $s, qr/upstream hearth_edge_mail_587 \{\n\s+server 10\.50\.2\.30:587;\n\s+server 10\.50\.2\.31:587 backup;\n\s+\}/, 'second mail node is the backup';
-like $s, qr/# mail: 10\.50\.2\.30, 10\.50\.2\.31 \(the first that answers\)/, 'said so';
+like $s, qr/upstream hearth_edge_mail_587 \{\n\s+server 10\.50\.2\.30:587 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.31:587 max_fails=2 fail_timeout=10s;\n\s+\}/, 'a hand list: 587 round robin';
+like $s, qr/upstream hearth_edge_mail_993 \{\n\s+server 10\.50\.2\.30:993 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.31:993 max_fails=2 fail_timeout=10s backup;\n\s+\}/, '... 993 active-passive';
+like $s, qr/# mail: 10\.50\.2\.30, 10\.50\.2\.31 -- 25 and 587 round robin over every node; 143 and 993 to the first node that answers, the rest backups/, 'said so';
+like $s, qr/upstream hearth_edge_dns \{\n\s+server 10\.50\.2\.40:53 max_fails=2 fail_timeout=10s;\n\s+\}/, 'dns: a pool of the one hand node';
 ($rc, $out) = run_verb($e, 'routes');
-like $out, qr/^https\s+extra\.home\.test\s+10\.50\.2\.21:443\s+config$/m, 'routes shows the config as the source';
+like $out, qr/^https\s+extra\.home\.test\s+10\.50\.2\.21:443\s+one node\s+config$/m, 'routes shows the config as the source';
+like $out, qr/^mail\s+:25\s+10\.50\.2\.30:25, 10\.50\.2\.31:25\s+round robin\s+config, config$/m, 'the hand mail pool';
 is_deeply $e->check->{problems}, [], 'valid routes';
+# a hand site may name a list: its pool
+$e = edge(fcfg => { routes => { sites => { 'login.home.test' => ['10.50.2.20', '10.50.2.21'] } } });
+is_deeply $e->routes->{sites}{'login.home.test'}, ['10.50.2.20', '10.50.2.21'], 'a list is the pool';
+like $e->render_stream, qr/upstream hearth_edge_tls_login_home_test \{\n\s+server 10\.50\.2\.20:443 max_fails=2 fail_timeout=10s;\n\s+server 10\.50\.2\.21:443 max_fails=2 fail_timeout=10s;\n\s+\}/, 'rendered as one';
+is_deeply $e->check->{problems}, [], 'a list of addresses is valid';
+like "@{ edge(fcfg => { routes => { sites => { 'login.home.test' => ['10.50.2.20', 'x'] } } })->check->{problems} }", qr/routes\.sites: login\.home\.test -> 'x' is not an IPv4 address/, 'each member checked';
+like "@{ edge(fcfg => { routes => { sites => { 'login.home.test' => [] } } })->check->{problems} }", qr/routes\.sites: login\.home\.test names no node/, 'an empty list is refused';
 
 # ---- config checks
 my $c = edge(fcfg => { routes => { sites => { 'bad host' => '10.50.2.1', 'ok.home.test' => 'node-a' }, mail => 'x', dns => ['10.50.2.1', '300.1.1.1'], junk => 1 }, nodes => ['not a host'] })->check;

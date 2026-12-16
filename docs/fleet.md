@@ -184,6 +184,15 @@ and the fleet feature's doctor notes `fleet.dns <node>: listener answering (<its
 travels in `hearth export | hearth import` with the rest of the `fleet` block, so a joining node has it; a dns
 node that received it ignores it (its own feature answers) and the doctor says so.
 
+**One dns node or more.** `fleet.dns` is one fleet address or a list (`fleet.dns: [203.0.113.9, 203.0.113.19]`):
+the nodes are tried **in order** and the first whose listener answers (and takes this node's key) is the one --
+`hearth dns challenge` sends the proof to the first that takes it, the certificates doctor and `hearth cert issue`
+probe them in order and fail only when none answers (naming every node's reason on the one line), `hearth cert
+status` names the node in use, the fleet doctor notes each, `hearth fleet nodes` lists each. Every dns node serves
+the same zones from the suite database, so a proof published through any of them is seen by all. (A `clear` that
+lands on another node than its `set` -- the first went down in between -- leaves the TXT until that node's next
+change of its challenges; harmless.) An edge's Let's Encrypt renewal no longer hangs on one dns node being down.
+
 ## The fleet screen
 
 One screen that says, host by host, what each node runs and whether it works: **`login.<base_domain>/admin/fleet`**
@@ -277,9 +286,9 @@ listener answers on its address, that the certificate carries the node's name, a
 `fleet.masters` entry as a problem; on a master, an overview over five minutes old is a problem too (the
 refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
 master that has never asked, no master key on this node (only needed to ask others), no overview yet, and with
-`fleet.dns` set whether that node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
+`fleet.dns` set whether each dns node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
 `fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
-dns node with the rest.
+dns node(s) with the rest.
 
 ## Pools and floating addresses
 

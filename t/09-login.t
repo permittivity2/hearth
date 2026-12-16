@@ -397,10 +397,43 @@ $t->get_ok('/whoami')->status_is(401);
     $t6->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
 }
 
-# ---- the CLI-side module
+# ---- the shared cookie-signing secret: from /etc/hearth/secrets/login.secret when it is there (every login node of
+# the suite has the same one, so a form one node renders is accepted by another), random for this process otherwise
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600);
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
+{
+    my $ts = Test::Mojo->new('Hearth::Login::App'); $ts->app->hearth($t->app->hearth);
+    is $ts->app->secret_file, "$d/secrets/login.secret", 'the secret file is in the secrets directory';
+    like $ts->app->secrets->[0], qr/^[A-Za-z0-9]{32}$/, 'no file: a random secret for this process';
+    isnt $ts->app->secrets->[0], $t->app->secrets->[0], '... another process, another secret';
+    spew_atomic("$d/secrets/login.secret", "shared-secret-for-the-pool\n", 0640);
+    my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth);
+    my $tb = Test::Mojo->new('Hearth::Login::App'); $tb->app->hearth($t->app->hearth);
+    is_deeply $ta->app->secrets, ['shared-secret-for-the-pool'], 'with the file: its content (trailing newline dropped)';
+    is_deeply $tb->app->secrets, $ta->app->secrets, 'two daemons, one secret: a form rendered by one is accepted by the other';
+    # the Mojolicious session cookie (the form's CSRF token, flash notices) one daemon signs, the other reads
+    require Mojo::Cookie::Request;
+    my $ca = $ta->app->build_controller; $ca->session(pool => 'shared'); $ta->app->sessions->store($ca);
+    my ($ck) = grep { $_->name eq 'mojolicious' } @{ $ca->res->cookies };
+    ok $ck, 'a session cookie signed by the first';
+    my $cb = $tb->app->build_controller; $cb->req->cookies(Mojo::Cookie::Request->new(name => $ck->name, value => $ck->value)); $tb->app->sessions->load($cb);
+    is $cb->session('pool'), 'shared', 'read by the second: the same secret';
+    my $cs = $ts->app->build_controller; $cs->req->cookies(Mojo::Cookie::Request->new(name => $ck->name, value => $ck->value)); $ts->app->sessions->load($cs);
+    is $cs->session('pool'), undef, 'not by a daemon with a secret of its own';
+    chmod 0, "$d/secrets/login.secret";
+    SKIP: {
+        skip 'root reads anything', 3 if $> == 0;
+        my $tu = Test::Mojo->new('Hearth::Login::App'); $tu->app->hearth($t->app->hearth);
+        like $tu->app->secrets->[0], qr/^[A-Za-z0-9]{32}$/, 'unreadable file: random for this process, no death';
+        my @warn; $tu->app->log->level('warn')->unsubscribe('message')->on(message => sub ($log, $level, @lines) { push @warn, "@lines" if $level eq 'warn' });   # Mojolicious quiets the log under a test harness; nothing to stderr
+        is $tu->app->shared_secret, undef, 'no shared secret while the file cannot be read';
+        like "@warn", qr/^cannot read the shared login secret \Q$d\E\/secrets\/login\.secret \(cannot read secret file .*: Permission denied\): signing with a random one for this process; sudo hearth apply makes it readable by the hearth group$/, 'and says so in the log';
+    }
+    chmod 0640, "$d/secrets/login.secret";
+}
+
+# ---- the CLI-side module
 my (@cmds, %health);
 my $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; push @cmds, join ' ', @cmd; return (0, '', '') };
 my $http = sub ($url) { return $health{res} // { success => 0, status => 599, reason => 'Internal Exception', content => 'Connection refused' } };
@@ -420,6 +453,22 @@ SKIP: {
     like "@cmds", qr/groupadd --system (?:--gid \d+ )?hearth.*useradd --system --gid hearth .* hearth-login/, 'via groupadd/useradd';
 }
 eval { $mod->reconcile }; like $@, qr/^hearth-login is not answering on http:\/\/127\.0\.0\.1:8081 \(HTTP 599 Internal Exception: Connection refused; journalctl -u hearth-login\.service\)/, 'a daemon that never answers is an error of the apply, not silence';
+# prepare makes the shared secret once (hearth export carries it), and keeps it readable by the daemon's group
+unlink "$d/secrets/login.secret";
+like join("\n", @{ $mod->check->{notes} }), qr/^no shared login secret yet \(\Q$d\E\/secrets\/login\.secret; hearth apply makes one\)$/m, 'check notes a missing secret';
+my @pch = $mod->prepare;
+like "@pch", qr/made the login secret \(\Q$d\E\/secrets\/login\.secret; hearth export carries it to the other login nodes\)/, 'prepare makes it';
+ok -f "$d/secrets/login.secret", 'the file'; like Hearth::Util::read_secret("$d/secrets/login.secret"), qr/^[A-Za-z0-9_-]{64}$/, '64 random characters';
+my $made = Hearth::Util::read_secret("$d/secrets/login.secret");
+@pch = $mod->prepare;
+unlike "@pch", qr/made the login secret/, 'a second prepare keeps it'; is Hearth::Util::read_secret("$d/secrets/login.secret"), $made, 'unchanged';
+SKIP: {
+    skip 'no hearth group on this machine: the mode fix needs it', 2 unless getgrnam('hearth');
+    chmod 0600, "$d/secrets/login.secret";
+    like join(' ', $mod->prepare), qr/login secret readable by the hearth group \(0640 root:hearth\)/, 'the mode fixed';
+    is((stat "$d/secrets/login.secret")[2] & 0777, 0640, '0640');
+}
+unlike join("\n", @{ $mod->check->{notes} }), qr/no shared login secret/, 'no note once it is there';
 $health{res} = { success => 1, status => 200, reason => 'OK', content => '{"ok":true,"hearthd":"0.0.1","db":"ok"}' };
 @cmds = ();
 like join(' ', $mod->reconcile), qr/restarted hearth-login \(ran 0\.0\.1, now \Q$Hearth::VERSION\E\)/, 'an old daemon is restarted (and answers again)';

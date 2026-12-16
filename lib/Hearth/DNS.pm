@@ -4,7 +4,7 @@ use parent 'Hearth::Module';
 use File::Path qw(make_path);
 use DBI;
 use YAML::XS ();
-use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool fleet_dns_node);
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
 use Hearth::DB::Client;
 use Hearth::DNS::Probe;
 use Hearth::Exporters ();
@@ -519,23 +519,29 @@ sub _challenge_args ($self, @args) {
     return ($verb, $name, $value);
 }
 
-# the dns node this one asks for its proofs, fleet.dns (a node without the dns feature); undef when unset
-sub fleet_dns ($self) { return fleet_dns_node($self->config->load) }
+# the dns nodes this one asks for its proofs, fleet.dns (a node without the dns feature), in order; none when unset
+sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->config->load) }
+sub fleet_dns ($self) { my @n = $self->fleet_dns_nodes; return @n ? $n[0] : undef }
 sub fleet_client ($self) { return $self->{fleet_client} //= do { require Hearth::Fleet::Client; Hearth::Fleet::Client->for_cli($self->{cli}) } }
 
-# the proof published on (or removed from) the dns node fleet.dns names, through its listener; one line that
-# says what to do when it cannot be, and a non-zero exit so certbot fails cleanly
+# the proof published on (or removed from) a dns node fleet.dns names, through its listener: the nodes are tried in
+# order and the first that takes it is it (every dns node serves the same zones from the suite database); one line
+# that says what to do when none can, and a non-zero exit so certbot fails cleanly
 sub challenge_remote ($self, @args) {
     my ($verb, $name, $value) = $self->_challenge_args(@args);
-    my $node = $self->fleet_dns
+    my @nodes = $self->fleet_dns_nodes
         or die "dns challenge: the dns feature is not enabled here and fleet.dns names no node that runs it -- a DNS-01 proof needs one"
              . " (sudo hearth enable dns here, or fleet.dns: <the dns node's fleet address> in the config; docs/fleet.md)\n";
-    if ($self->dry_run) { $self->say("would ask $node to " . ($verb eq 'set' ? "publish _acme-challenge.$name TXT" : "remove the _acme-challenge.$name records")); return 0 }
-    my $r = $self->fleet_client->dns_challenge($node, $verb, $name, $value);
-    die "dns challenge: $r->{error}\n" if $r->{error};
-    my $who = $r->{node_name} ? "$node ($r->{node_name})" : $node;
-    $self->say($verb eq 'set' ? "published _acme-challenge.$name TXT through $who" : "removed the _acme-challenge.$name records through $who");
-    return 0;
+    if ($self->dry_run) { $self->say("would ask $nodes[0] to " . ($verb eq 'set' ? "publish _acme-challenge.$name TXT" : "remove the _acme-challenge.$name records") . (@nodes > 1 ? ' (then ' . join(', ', @nodes[1 .. $#nodes]) . ' if it does not answer)' : '')); return 0 }
+    my @errors;
+    for my $node (@nodes) {
+        my $r = $self->fleet_client->dns_challenge($node, $verb, $name, $value);
+        if ($r->{error}) { push @errors, $r->{error}; next }
+        my $who = $r->{node_name} ? "$node ($r->{node_name})" : $node;
+        $self->say($verb eq 'set' ? "published _acme-challenge.$name TXT through $who" : "removed the _acme-challenge.$name records through $who");
+        return 0;
+    }
+    die 'dns challenge: ' . (@errors > 1 ? 'no dns node fleet.dns names took it: ' . join('; ', @errors) : $errors[0]) . "\n";
 }
 
 sub cmd_challenge ($self, @args) {

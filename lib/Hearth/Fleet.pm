@@ -7,7 +7,7 @@ use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
 use POSIX ();
-use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label fleet_dns_node);
+use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 
 # `hearth fleet ...`: the fleet-wide half of "off is asserted" -- every node's enabled set,
 # what is running, what is wrong, asked of every Hearth node in one go (docs/fleet.md).
@@ -72,8 +72,8 @@ sub nodes ($self) {
     my $n = ref $f eq 'HASH' ? $f->{nodes} : undef;
     return ref $n eq 'ARRAY' ? @$n : defined $n ? ($n) : ();
 }
-# fleet.dns: the dns node a node without the dns feature asks for its DNS-01 proofs; undef when unset
-sub fleet_dns ($self) { return fleet_dns_node($self->{cli}->config->load) }
+# fleet.dns: the dns node(s) a node without the dns feature asks for its DNS-01 proofs, in order; none when unset
+sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->{cli}->config->load) }
 
 # ---- every node (status|doctor|upgrade|apply), through the listeners ---------------------------------
 
@@ -412,7 +412,7 @@ sub _apply_firewall ($self) {
 
 # ---- over the listener (nodes|ask|run|job|forget) -------------------------------------------------------
 
-# every node in fleet.nodes, the dns node fleet.dns names, and every other node pinned here (the edge's
+# every node in fleet.nodes, the dns nodes fleet.dns names, and every other node pinned here (the edge's
 # features.edge.nodes, a node trusted by hand)
 sub cmd_nodes ($self, @args) {
     $self->getopts(\@args);
@@ -420,7 +420,7 @@ sub cmd_nodes ($self, @args) {
     $self->{cli}->need_root('fleet nodes');
     my $c = $self->client;
     my %seen;
-    my @nodes = grep { !$seen{ Hearth::Fleet::Client::host_of($_) }++ } ($self->nodes, $self->fleet_dns // (), sort keys %{ $c->pins->{nodes} });
+    my @nodes = grep { !$seen{ Hearth::Fleet::Client::host_of($_) }++ } ($self->nodes, $self->fleet_dns_nodes, sort keys %{ $c->pins->{nodes} });
     die "fleet: no nodes listed (fleet.nodes in the config) and none asked from here yet\n" unless @nodes;
     my (@rows, $bad);
     for my $n (@nodes) {

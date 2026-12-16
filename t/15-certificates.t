@@ -270,6 +270,42 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
         like join("\n", @{ certs(manager => 'letsencrypt', email => 'ops@home.test')->check->{problems} }), qr/refuses this node's key/, 'due: asked, and a problem';
         is_deeply \@asked, ['198.51.100.9'], '... asked once';
     }
+    # fleet.dns as a list: the first node whose listener answers is the one; none answering names them all
+    {
+        spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: [198.51.100.9, 198.51.100.19]\n");
+        my %by_node = ('198.51.100.9' => { answers => 0, error => 'no listener on 198.51.100.9:8470 (down)' }, '198.51.100.19' => { answers => 1, node => 'ns2.home.test' });
+        my %ask_by = ('198.51.100.19' => { ok => 1, base_domain => 'home.test', name => 'ns2.home.test' });
+        my $mk = sub { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+                       Hearth::Certificates->new(cli => cli($cfg), name => 'certificates', command => 'cert', config => $cfg, fcfg => { enabled => 1, manager => 'letsencrypt', email => 'ops@home.test' }, runner => $runner, now => sub { $NOW },
+                                                 fleet_probe => sub ($n) { push @probed, $n; +{ %{ $by_node{$n} } } }, fleet_ask => sub ($n) { push @asked, $n; +{ %{ $ask_by{$n} // { error => "$n refused: unknown key", refused => 'unknown key' } } } }) };
+        @probed = @asked = ();
+        my $two = $mk->();
+        is_deeply [ $two->fleet_dns_nodes ], [ '198.51.100.9', '198.51.100.19' ], 'both read, in order';
+        ok $two->dns_available, 'available: the second answers'; is $two->fleet_dns, '198.51.100.19', 'the one in use is the first that answers';
+        is_deeply $two->check->{problems}, [], 'nothing wrong' or diag explain $two->check;
+        is_deeply \@probed, [ '198.51.100.9', '198.51.100.19' ], 'probed in order, once each'; is_deeply \@asked, [ '198.51.100.19' ], 'only the answering one asked';
+        my ($rc, $out) = run_verb($two, 'status'); like $out, qr/^  dns-01:       published through the listener of 198\.51\.100\.19 \(fleet\.dns\)$/m, 'status names it';
+        # the answering node refuses this node's key: that is what is reported, with its address
+        $ask_by{'198.51.100.19'} = { error => '198.51.100.19 refused: unknown key -- on 198.51.100.19: hearth fleet allow "<this node\'s line>" --from <this node\'s address>', refused => 'unknown key' };
+        like join("\n", @{ $mk->()->check->{notes} }), qr/^fleet\.dns 198\.51\.100\.19: its listener refuses this node's key \(unknown key\) -- on 198\.51\.100\.19: hearth fleet allow/m, 'the refusing node named';
+        eval { $mk->()->issue_letsencrypt }; like $@, qr/^certificates: the dns node fleet\.dns names, 198\.51\.100\.19, will not publish this node's proofs: 198\.51\.100\.19 refused: unknown key/, 'issue refuses, naming it';
+        # the first answers after all and takes the key: it is preferred (order matters)
+        $by_node{'198.51.100.9'} = { answers => 1, node => 'ns.home.test' }; $ask_by{'198.51.100.9'} = { ok => 1, base_domain => 'home.test', name => 'ns.home.test' };
+        @asked = ();
+        my $first = $mk->(); is_deeply $first->check->{problems}, [], 'clean again'; is $first->fleet_dns, '198.51.100.9', 'the first again'; is_deeply \@asked, ['198.51.100.9'], 'asked only the first';
+        # the first answers but refuses; the second answers and takes it: the second is used
+        $ask_by{'198.51.100.9'} = { error => '198.51.100.9 refused: unknown key', refused => 'unknown key' }; $ask_by{'198.51.100.19'} = { ok => 1, base_domain => 'home.test', name => 'ns2.home.test' };
+        @asked = ();
+        my $second = $mk->(); is_deeply $second->check->{problems}, [], 'clean: the second publishes'; is $second->fleet_dns, '198.51.100.19', 'the second in use'; is_deeply \@asked, [ '198.51.100.9', '198.51.100.19' ], 'asked both, in order';
+        # none answers: every node's reason, a note while the certificate is current
+        %by_node = ('198.51.100.9' => { answers => 0, error => 'no listener on 198.51.100.9:8470 (down)' }, '198.51.100.19' => { answers => 0, error => 'no listener on 198.51.100.19:8470 (down too)' });
+        my $none = $mk->();
+        ok !$none->dns_available, 'not available';
+        like join("\n", @{ $none->check->{notes} }), qr/^fleet\.dns: none of its dns nodes answers \(198\.51\.100\.9: no listener on 198\.51\.100\.9:8470 \(down\); 198\.51\.100\.19: no listener on 198\.51\.100\.19:8470 \(down too\)\) -- the DNS-01 proof cannot be published from here$/m, 'both named' or diag explain $none->check;
+        eval { $none->issue_letsencrypt }; like $@, qr/^certificates: none of the dns nodes fleet\.dns names answers \(198\.51\.100\.9: no listener .*; 198\.51\.100\.19: no listener .*\) -- the DNS-01 proof cannot be published from here$/, 'issue refuses with both reasons';
+        is $none->fleet_dns, '198.51.100.9', 'the first is named when none answers';
+        spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: 198.51.100.9\n");
+    }
     %fleet_ask = (ok => 1, base_domain => 'home.test', name => 'ns.home.test');
     # with the dns feature here, fleet.dns is not looked at
     spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");

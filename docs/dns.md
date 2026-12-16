@@ -71,9 +71,10 @@ sudo hearth dns challenge set <name> <value> | clear <name>
 `_acme-challenge.<name>`; certbot's hook runs `hearth dns challenge set <name> <value>` and `clear <name>` when
 done. The pending proofs live in `/var/lib/hearth/dns-challenges.yml` and are derived into the zone like
 every other record (the name must be under a zone served here). A node of the suite **without** the dns feature
-(the edge) runs the same verb: it sends the proof to the dns node `fleet.dns` names, through that node's fleet
-listener, and the dns node publishes it with this verb (`docs/fleet.md`, "DNS-01 through the listener" --
-the dns node allows the asking node's key).
+(the edge) runs the same verb: it sends the proof to a dns node `fleet.dns` names (one address, or a list tried in
+order: the first that takes it), through that node's fleet listener, and the dns node publishes it with this verb
+(`docs/fleet.md`, "DNS-01 through the listener" -- the dns node allows the asking node's key). Several dns nodes
+serve the same zones from the suite database, so any of them publishing is enough.
 
 `hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".
 
