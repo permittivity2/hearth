@@ -31,8 +31,9 @@ use Hearth::Util qw(valid_ipv4 bool slurp spew_atomic errmsg);
 #   virtual_router_id  = the vip's last octet (1..254; 0 and 255 are a check problem)
 #   interface          = the one carrying this node's address on the vip's network
 #   priority           = 100 + (last octet of this node's address on that network) mod 50, so 100..149:
-#                        a module's track weight of 50 or more always outranks every base priority
-#                        (the database leader's +50); equal priorities are broken by the higher address
+#                        a module's track weight of 50 or more would outrank every base priority; the
+#                        default weight 0 makes a failing track FAULT (the database: only a leader is
+#                        eligible); equal priorities are broken by the higher address
 #   adverts            = multicast (keepalived's default), no peer list: a member joins by rendering this
 #   state BACKUP, nopreempt (the holder keeps the address until it fails) unless the module's vip_track
 #                        says preempt, advert_int 1, no VRRP authentication (the firewall limits VRRP

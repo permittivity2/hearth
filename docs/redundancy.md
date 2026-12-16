@@ -74,9 +74,9 @@ rules every member computes alone and agrees on:
 | `track_script hearth_<feature>` | the feature's health, below |
 | `notify_master|backup|fault|stop` | `/usr/libexec/hearth/hearth-vip-notify <feature> <STATE>` |
 
-Why those numbers: priorities within 100..149 mean a track weight of 50 always outranks every base
-priority -- the database leader's `+50` wins wherever it is -- and two members with equal priority are
-split by VRRP itself (the higher address wins). The priority is read from this node's real address: the
+Why those numbers: priorities within 100..149 leave room for a track weight of 50 to outrank every base
+priority if a module ever needs that, and two members with equal priority are split by VRRP itself (the
+higher address wins). The priority is read from this node's real address: the
 vip keepalived holds here shows up as a secondary address and is never mistaken for it.
 
 **What keepalived tracks** is the feature module's `vip_track()` (`docs/modules.md`). The default asks
@@ -84,8 +84,10 @@ systemd every 2 seconds whether the feature's first unit runs (`/usr/bin/systemc
 nginx.service`; `fall 2`, `rise 2`, `weight 0`): two failures in a row put the instance in FAULT and the
 address leaves this node. A module whose health is more than "the unit runs" returns its own
 `{ script, interval, fall, rise, weight, preempt }` -- the database's `curl -sf http://127.0.0.1:8008/leader`
-with `weight 50, preempt 1`, so the Patroni leader holds the database's vip and takes it back after a
-switchover. Exactly those keys; the script is one line, an absolute path first (keepalived runs it as
+with `weight 0, preempt 1`: a member that is not the leader is FAULT for the vip, so only a leader ever
+holds it and nobody does between leaders (a client waits for the address to come back instead of landing
+on a read-only replica -- the lab's first hard stop showed the vip on a replica for the 30 s a leader
+election takes when the weight merely favoured the leader). Exactly those keys; the script is one line, an absolute path first (keepalived runs it as
 root under `enable_script_security`).
 
 **No VRRP authentication.** keepalived's `auth_pass` is eight characters sent in clear in every advert;

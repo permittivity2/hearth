@@ -30,8 +30,9 @@ local `db` feature then stays off.
 - **patroni**: a member of a database cluster of two to seven nodes. Patroni runs postgres on every
   member and keeps its state in an etcd cluster of the same members; one member is the leader
   (read-write), the others stream from it; a leader that goes away is replaced within the ttl (30 s).
-  The leader holds the cluster's **vip**, so every client of the suite keeps one address
-  (`database.host`). The stock `postgresql.service` and `postgresql@<ver>-<name>.service` are masked:
+  Only the leader ever holds the cluster's **vip**, so every client of the suite keeps one address
+  (`database.host`); between leaders nobody holds it and a client's connection waits rather than
+  landing on a replica. The stock `postgresql.service` and `postgresql@<ver>-<name>.service` are masked:
   Patroni starts postgres, nobody else.
 
 ```yaml
@@ -87,7 +88,7 @@ noted when missing); a cluster block under manager systemd is a problem.
    - Patroni says `waiting on etcd` until **every** etcd member is up, not just a majority: etcd
      decides the cluster's version only when it knows all its members, and Patroni reads that version
      first. So enable the members within the same while, and expect the leader race only after the
-     last `enable`; the vip may sit on a member before there is a leader (nothing answers on it then).
+     last `enable`; the vip appears only once there is a leader.
    - On the member that bootstraps the cluster (the first to win the leader race), Patroni runs
      `initdb` through Debian's helper and then `hearth-db-post-init`, which makes the `hearth` role,
      the `hearth` database (UTF-8 from template0) and the `prometheus` role with `pg_monitor` -- no
@@ -100,7 +101,8 @@ noted when missing); a cluster block under manager systemd is a problem.
      the secret and the schema migrations are applied, over the leader's own loopback. `hearth apply`
      or `hearth db init` on a replica writes the `database:` block and says that the rest is the
      leader's; `hearth db migrate` on a replica refuses. So after the three enables, **`sudo hearth
-     db init` on the leader** (or `hearth fleet apply`, which reaches it) finishes the job.
+     db init` on the leader** (or `hearth fleet apply`, which reaches it) finishes the job -- until then
+     `hearth db status` says its probe cannot authenticate as `hearth` (the role has no password yet).
 3. **The vip.** `cluster.vip` is floated by keepalived (the vip feature, `docs/redundancy.md`) with a
    track script that asks `http://127.0.0.1:8008/leader`: only the leader answers 200, so the leader
    holds the address and `patronictl switchover` moves both. With a vip postgres listens on every

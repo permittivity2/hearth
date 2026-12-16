@@ -121,7 +121,7 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 - `vip_track()` -- what keepalived tracks for the feature's floating address when `features.<name>.vip` is set
   (`docs/redundancy.md`); default: its first unit runs (`/usr/bin/systemctl is-active --quiet <unit>`, every 2 s, `weight 0`:
   a failure puts the instance in FAULT). A module returns its own `{ script, interval, fall, rise, weight, preempt }` when
-  health is more than "the unit runs" (the database leader: `curl -sf .../leader`, `weight 50, preempt 1`).
+  health is more than "the unit runs" (the database: `curl -sf .../leader`, `weight 0, preempt 1`: a member that is not the leader is FAULT, so only a leader ever holds the vip).
 - `health()` -- used by the module's own `check()`; a daemon that runs but does not answer is a problem.
 
 ## Metrics

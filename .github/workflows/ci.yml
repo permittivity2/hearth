@@ -692,10 +692,11 @@ jobs:
           for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:8008/leader && break; sleep 3; done
           curl -sf http://127.0.0.1:8008/leader >/dev/null
           sudo journalctl -u "patroni@*" --no-pager | grep -i "post_bootstrap\|bootstrap" | tail -5 || true
-          sudo hearth db status
-          # the leader: the role's password, the migrations; a second init changes nothing
+          # the leader: the role's password, the migrations (the enable ran before there was a leader, so the
+          # suite role had no password yet and status's probe failed -- seen on the first run); a second init changes nothing
           sudo hearth db init
           sudo hearth db init | grep -qx "nothing to do"
+          sudo hearth db status
           sudo hearth db status --json > /tmp/dbstatus.json
           cat /tmp/dbstatus.json
           python3 -c "import json; d = json.load(open('/tmp/dbstatus.json')); assert d['cluster']['leader'], d; assert d['probe'], d; assert d['database']['host'] == '$me', d"

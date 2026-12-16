@@ -151,7 +151,7 @@ rest_leader();
     mkdir "$d/pglib/18"; mkdir "$d/pglib/18/bin"; spew_atomic("$d/pglib/18/bin/postgres", "#!/bin/sh\n", 0755);
     is Hearth::DB::Cluster::pg_version(mod()), 18, 'installed: the version from /usr/lib/postgresql';
     is_deeply [ mod()->units_nowait ], [ 'etcd.service', 'patroni@18-main.service' ], 'both are started without waiting (etcd needs the other members; patroni is ordered after it)';
-    is_deeply mod()->vip_track, { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, fall => 2, rise => 2, weight => 50, preempt => 1 }, 'the vip track script: Patroni\'s /leader by absolute path (keepalived runs it as root), the weight decides';
+    is_deeply mod()->vip_track, { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader', interval => 2, fall => 2, rise => 2, weight => 0, preempt => 1 }, 'the vip track script: Patroni\'s /leader by absolute path (keepalived runs it as root); weight 0: only a leader is ever eligible for the vip';
     is_deeply [ mod()->firewall_ports ], [ { port => 5432, proto => 'tcp', from => ['203.0.113.0/24'] },
                                            map { { port => $_, proto => 'tcp', from => [ '203.0.113.11/32', '203.0.113.12/32', '203.0.113.13/32' ] } } 2379, 2380, 8008 ], 'the firewall: postgres from the fleet network, etcd and the REST API from the members';
     is_deeply [ mod(allow => ['198.51.100.0/22'])->firewall_ports ]->[0]{from}, [ '203.0.113.0/24', '198.51.100.0/22' ], 'plus the allow list';
