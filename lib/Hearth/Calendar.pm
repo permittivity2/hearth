@@ -244,7 +244,7 @@ sub check ($self) {
     push @notes, @{ $s{notes} };
     # a floating address means the other nodes take over Radicale's files: they must be shared
     if (my $vip = Hearth::VIP::of($self)) {
-        push @problems, "calendar: a vip needs shared storage ($vip floats to another node, which must see the same " . collections_dir() . '; features.calendar.storage, docs/calendar.md)'
+        push @problems, "a vip needs shared storage ($vip floats to another node, which must see the same " . collections_dir() . '; features.calendar.storage, docs/calendar.md)'
             unless Hearth::Storage::shared($self, collections_dir());
     }
     my $w = $self->web->check;

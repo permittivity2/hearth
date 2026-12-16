@@ -193,8 +193,8 @@ is_deeply [ $m->forget ], [], 'a config hearth did not write stays';
     eval { $forced->prepare }; is $@, "storage: $d/collections is to be shared but sits on the root filesystem (nothing is mounted there)\n", 'prepare refuses';
     ok !-e $sd, 'no drop-in'; like join("\n", @{ $forced->check->{problems} }), qr/^storage: \Q$d\E\/collections is to be shared but sits on the root filesystem \(nothing is mounted there\)$/m, 'the doctor too';
     # a vip without shared storage is refused
-    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50' })->check->{problems} }), qr/^calendar: a vip needs shared storage \(203\.0\.113\.50 floats to another node, which must see the same \Q$d\E\/collections; features\.calendar\.storage, docs\/calendar\.md\)$/m, 'a vip with local storage';
-    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50', storage => 'local' })->check->{problems} }), qr/^calendar: a vip needs shared storage/m, 'said so or not';
+    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50' })->check->{problems} }), qr/^a vip needs shared storage \(203\.0\.113\.50 floats to another node, which must see the same \Q$d\E\/collections; features\.calendar\.storage, docs\/calendar\.md\)$/m, 'a vip with local storage';
+    like join("\n", @{ cal(fcfg => { vip => '203.0.113.50', storage => 'local' })->check->{problems} }), qr/^a vip needs shared storage/m, 'said so or not';
     # the collections on nfs: shared by detection, the drop-in, the vip content
     %mnt = (type => 'nfs4', target => "$d/collections"); @cmds = ();
     my $auto = cal(fcfg => { vip => '203.0.113.50' }); $auto->{identity} = FakeIdentity->new; my @ach = $auto->prepare;
