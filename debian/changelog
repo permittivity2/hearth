@@ -1,3 +1,52 @@
+hearthd (0.60.0) unstable; urgency=medium
+
+  Redundancy, part one: a single node is a pool of one (docs/redundancy.md).
+
+  [ vip ]
+  * features.<feature>.vip floats an address with keepalived (VRRP, stock):
+    the router id from the address, the priority from the node's own address,
+    multicast adverts, nopreempt unless the module's vip_track hook says so;
+    the holder flag under /run/hearth/vip; hearth status, --json vips and the
+    doctor say who holds what.
+  * The firewall lets VRRP in from the vip's network, and re-derives its rules
+    on a partial apply (hearth enable <feature> opened nothing before).
+
+  [ storage ]
+  * storage: local | shared | auto on mail, drive, calendar and backupserver:
+    shared data gets RequiresMountsFor= on its units, a refusal to start into
+    an empty mountpoint, the doctor's checks, and pinned ids for the owning
+    accounts (vmail 5000, group hearth 5001, radicale 5002, hearth-drive 5003,
+    hearth-backups 5004).
+
+  [ mail ]
+  * features.mail.vip: LMTP and SASL over the network to the vip (Dovecot binds
+    every address, the firewall admits the vip's network); Postfix on every
+    mail node delivers to the holder; on shared storage the indexes stay local
+    (mmap_disable, mail_fsync always, fcntl locking).
+  * Backups of the mailboxes come from the vip holder; hearth mail status shows
+    the storage and the vip.
+
+  [ edge ]
+  * Every route is an nginx upstream: the same site on two nodes is round
+    robin, 25/587 round robin over the mail nodes, 143/993 to the mail vip when
+    the nodes report one, max_fails everywhere; hearth edge routes shows HOW.
+
+  [ dns, certificates ]
+  * fleet.dns takes a list: the first dns node that answers publishes the proof.
+
+  [ login ]
+  * The cookie-signing secret lives in /etc/hearth/secrets/login.secret and
+    travels with hearth export | import, so a pool of login nodes shares it.
+
+  [ fleet screen ]
+  * A Floating addresses block under the grid: feature, address, holder, pool.
+
+  [ doctor ]
+  * A node without the firewall feature that runs its OS's own nftables rules
+    is told so (Hearth does not know what they let through).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 16 Dec 2026 16:07:19 -0600
+
 hearthd (0.59.0) unstable; urgency=medium
 
   The fleet page lists each node's hearthd version under the grid.
