@@ -24,6 +24,7 @@ chmod 0700, "$d/secrets";
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
 $ENV{HEARTH_SCHEMA_DIR}  = "$d/schema";
 $ENV{HEARTH_PG_ETC} = "$d/pgetc";
+$ENV{HEARTH_PG_LIB} = "$d/pglib";      # no server binaries: the host's own postgresql must not leak into the test
 mkdir "$d/pgetc"; mkdir "$d/pgetc/18"; mkdir "$d/pgetc/18/main";
 spew_atomic("$d/pgetc/18/main/pg_hba.conf", "local   all   all   peer\nhost    all   all   127.0.0.1/32   scram-sha-256\n");
 spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
@@ -34,9 +35,9 @@ spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n")
 my $f = Hearth::Features->new(dir => "$d/features");
 ok $f->get('db'), 'db manifest valid';
 is_deeply [ $f->packages_for('db') ], ['postgresql'], 'default manager packages';
-is_deeply [ $f->packages_for('db', { manager => 'patroni' }) ], ['patroni'], 'patroni manager packages';
+is_deeply [ $f->packages_for('db', { manager => 'patroni' }) ], [qw(postgresql patroni etcd-server etcd-client python3-etcd)], 'patroni manager packages (the module names the units: t/47-patroni.t)';
 my ($u, $mask, $mgr) = $f->units_for('db', { manager => 'patroni' });
-is_deeply [ $u, $mask, $mgr ], [ ['patroni.service'], ['postgresql.service'], 'patroni' ], 'patroni gates its unit and masks the stock one';
+is_deeply [ $u, $mask, $mgr ], [ [], ['postgresql.service'], 'patroni' ], 'patroni masks the stock unit; its own units come from the module';
 like exception(sub { Hearth::Features::_validate({ name => 'x', managers => { a => { packages => 'nope' } }, default_manager => 'a' }, 'x') }), qr/packages must be a list/, 'manager packages validated';
 
 # ---- connection settings
@@ -161,9 +162,9 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     like "@ch", qr/postgres listens on localhost only.*restarted postgresql/, 'closed again when the config drops listen/allow';
     ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'conf.d file removed'; unlike slurp("$d/pgetc/18/main/pg_hba.conf"), qr/hearth/, 'pg_hba block removed';
 }
-my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner);
-is_deeply [ $pm->reconcile ], [], 'patroni: nothing provisioned';
-is $pm->status_text, 'patroni-managed', 'patroni status text';
+my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner, http => sub { { status => 599 } });
+like exception(sub { $pm->reconcile }), qr/not among features\.db\.cluster\.members/, 'patroni without a cluster block: reconcile refuses (the rest: t/47-patroni.t)';
+is $pm->status_text, 'patroni: not running', 'patroni status text';
 $pg{lsclusters} = '';
 like exception(sub { $mod->reconcile }), qr/no online postgresql cluster yet/, 'reconcile waits for a cluster';
 $pg{lsclusters} = "18  main    5432 down   postgres /var/lib/postgresql/18/main /var/log/x.log\n";
@@ -266,7 +267,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like "@fd", qr/dropped cluster 18\/main \(\/var\/lib\/postgresql\/18\/main\) removed the hearth role's password/, '--data drops the cluster and the password' or diag explain \@fd;
     ok((grep { "@{$_->{argv}}" eq 'pg_dropcluster --stop 18 main' } @cmds), 'pg_dropcluster --stop');
     ok !-e "$d/secrets/db.password", 'password gone';
-    is_deeply [ Hearth::DB->new(cli => cli_stub($cfg2), name => 'db', config => $cfg2, fcfg => { enabled => 0, manager => 'patroni' }, runner => $runner)->data ], [], 'under patroni the cluster is not hearth\'s';
+    like join("\n", map { $_->{what} } Hearth::DB->new(cli => cli_stub($cfg2), name => 'db', config => $cfg2, fcfg => { enabled => 0, manager => 'patroni' }, runner => $runner)->data), qr/this member's copy of the PostgreSQL cluster 18\/main \(the other members keep theirs\)/, 'under patroni the cluster is one member\'s copy';
     spew_atomic("$d/secrets/db.password", "pw\n", 0600);
 }
 

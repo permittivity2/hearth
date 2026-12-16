@@ -63,6 +63,8 @@ sub _change ($self, $what, @args) {
 # as the apply step exits.
 sub _job    ($self, $verb, @u) { $self->_change($verb, $verb, ($self->{no_block} ? '--no-block' : ()), '--', @u) }
 sub start   ($self, @u) { $self->_job('start',   @u) }
+# a unit whose readiness waits for other nodes (an etcd member of a fresh cluster) is started without waiting for it
+sub start_nowait ($self, @u) { $self->_change('start --no-block', 'start', '--no-block', '--', @u) }
 sub stop    ($self, @u) { $self->_job('stop',    @u) }
 sub restart ($self, @u) { $self->_job('restart', @u) }
 # A persistent mask is a symlink at /etc/systemd/system/<unit>. A unit whose own file

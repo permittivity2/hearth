@@ -308,6 +308,12 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
         }
     }
 
+    # a unit a module says not to wait for: its readiness depends on other nodes (an etcd member of a
+    # fresh cluster is not ready before a majority of the members is up), so a blocking start would
+    # hang this apply until the admin has run it on the others
+    my $nowait_mod = $self->_module($name, $m);
+    my %nowait = map { $_ => 1 } ($nowait_mod && $nowait_mod->can('units_nowait') ? $nowait_mod->units_nowait : ());
+
     for my $u (@$units) {
         my $st = $sd->show($u);
         for (1 .. 2) {                                  # the pre-install mask (runtime), an "off" mask (persistent), or both
@@ -330,7 +336,13 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
             $sd->add_want($u);
             push @changed, "took over $u from its own boot wiring";
         }
-        if ($st->{ActiveState} ne 'active') {
+        if ($nowait{$u}) {
+            next if $st->{ActiveState} =~ /^(active|activating)$/;     # starting already: it waits for its peers, not for us
+            $sd->reset_failed($u) if $st->{ActiveState} eq 'failed';
+            $sd->start_nowait($u);
+            push @changed, "started $u (not waited for: it is ready once the other members are up)";
+        }
+        elsif ($st->{ActiveState} ne 'active') {
             $sd->reset_failed($u) if $st->{ActiveState} eq 'failed';
             $sd->start($u);
             push @changed, $sd->no_block ? "queued start of $u" : "started $u";

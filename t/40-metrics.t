@@ -316,8 +316,10 @@ SKIP: {
     like slurp("$d/etc/prometheus-postgres-exporter.service.d/hearth-metrics.conf"), qr/^\[Service\]\nEnvironmentFile=-\Q$d\E\/hearth-etc\/metrics\/postgres-exporter\.env\n$/m, 'read after the distribution\'s default file (a later file wins)';
     $roles{prometheus} = 1;
     is_deeply [ $db->()->exporter_setup ], [], 'again: nothing';
-    is_deeply [ grep { /role/ } $db->(manager => 'patroni')->reconcile ], [], 'patroni: no role work';
-    like join("\n", @{ $db->(manager => 'patroni')->check->{notes} }), qr/metrics: on a Patroni node create the exporter role by hand/, '... but a note';
+    my $pm = $db->(manager => 'patroni', cluster => { name => 'main', members => ['203.0.113.11'] });
+    $pm->{http} = sub { { status => 503, content => '' } };        # Patroni not answering: not the leader, postgres not up here
+    is_deeply [ grep { /role/ } $pm->exporter_setup ], [], 'patroni, not the leader: no role work (post_init makes the role; the leader makes it good)';
+    unlike join("\n", @{ $pm->check->{notes} }), qr/create the exporter role by hand/, '... and no hand note any more (t/47-patroni.t has the rest)';
     set_scrape(0);
     @c = $db->()->exporter_setup;
     like "@c", qr/removed .*postgres-exporter\.env/, 'off: env file gone'; like "@c", qr/removed .*prometheus-postgres-exporter\.service\.d/, 'off: drop-in gone';

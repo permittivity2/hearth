@@ -82,8 +82,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   **registrar** -- your domains at Namecheap: list them, set nameservers, create glue records, edit contacts,
   check availability (`docs/registrar.md`). How to write one: `docs/modules.md`.
 - **Database:** `hearth enable db` installs PostgreSQL and provisions the suite's role, database and schema
-  migrations; `manager: patroni` for HA nodes where Patroni owns postgres (`docs/db.md`). Every module reaches
-  the database through one `database:` block, local or remote.
+  migrations; `manager: patroni` with a `cluster: { name, vip, members }` block makes a node a member of a Patroni +
+  etcd cluster of two to seven nodes -- Hearth writes etcd's and Patroni's configuration in Debian's layout, the
+  leader holds the vip, provisions and migrates, the doctor reads the cluster (`docs/db.md`). Every module reaches
+  the database through one `database:` block, local, the cluster's vip, or remote.
 - **Identity:** `hearth enable identity` applies the accounts/roles/sessions schema; `hearth account add|show|
   disable|deprovision ...` manage accounts. Deprovisioning is one cascading delete by schema rule, checked in CI
   and live (`docs/identity.md`).
