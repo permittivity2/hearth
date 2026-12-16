@@ -32,6 +32,7 @@ features:
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
     quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
+    storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
 ```
 
 ## The page
@@ -227,7 +228,8 @@ page) recounts the folder **once**, writes the row, and the deltas resume. A row
 recounted the same way. So someone who deletes files over WebDAV to make room is not blocked: the next
 upload sees the room after one walk. A `PUT` the daemon let through that never landed (the client gave up)
 leaves the total high until the next stale mark or six hours pass; `hearth drive recount` sets it right
-now. The table is shared across nodes like the rest of the database; the files are on this node.
+now. The table is shared across nodes like the rest of the database; the files are on this node, or on the storage
+the drive nodes share ("Several drive nodes").
 
 ```
 sudo hearth drive accounts            ACCOUNT  FILES  SIZE  QUOTA  TRASH  COUNTED  STATUS -- from the table, never a name
@@ -238,8 +240,44 @@ A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/
 `ReadWritePaths=`), because the unit is `ProtectSystem=strict`. Put the root on the volume with the room
 (the mailboxes' volume, say); the backup feature archives it (`backup_paths`), and
 `hearth account deprovision --purge` removes the account's folder (its quota, links, grants -- what it shared
-and what was shared with it -- and usage rows go with the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. Like the
-calendar, the files are on this node: run `drive` on one node.
+and what was shared with it -- and usage rows go with the account row by cascade). `hearth forget drive` leaves the files alone unless `--data`. The
+files are on this node unless the root is shared storage ("Several drive nodes", below).
+
+## Several drive nodes
+
+The drive is **multi-active on shared storage**: every node writes distinct files (each account's folder is one
+tree, every file its own), and what the nodes must agree on -- how much each folder uses, the quotas, the links,
+the grants -- is in the suite's database already. So two or three drive nodes behind the edge all serve
+`drive.<base_domain>` at once, provided they all see the same `root`. Hearth never mounts anything: the admin
+provides the mount (fstab, a systemd mount unit, the container's mount point on its host); Hearth checks it
+(`docs/redundancy.md`, storage).
+
+`features.drive.storage` says how the root is treated (`Hearth::Storage`):
+
+- **`auto`** (the default): shared when what is mounted at the root is a network or cluster filesystem
+  (`findmnt -T <root>` says nfs, nfs4, cifs, smb3, fuse.sshfs, ceph, glusterfs, ocfs2 or gfs2), local otherwise. A
+  root on the root filesystem -- one server, today's case -- changes nothing at all.
+- **`shared`** forces it (DRBD, a cluster filesystem that looks local). The root must then be a mount of its own:
+  with nothing mounted there `hearth apply` refuses (*storage: /srv/hearth/drive is to be shared but sits on the
+  root filesystem (nothing is mounted there)*) rather than start the daemon into an empty mountpoint, and
+  `hearth doctor` says the same.
+- **`local`** forces it off.
+
+Shared storage changes two things. **The unit waits for the mount:** a drop-in
+`/etc/systemd/system/hearth-drive.service.d/hearth-storage.conf` carries `RequiresMountsFor=<root>`, so a mount
+that fails at boot keeps the daemon down instead of letting it fill the root filesystem (the drop-in goes when the
+storage is local again, and with `hearth forget drive`). **One owner everywhere:** the files are
+`hearth-drive:www-data`, and `hearth-drive` is made with uid **5003** on every node (`www-data` is the distro's 33),
+so a file written on one node is the daemon's on the next; the doctor reports a root owned by another uid, with the
+fix (`usermod -u` there, or `chown -R`). A node installed before the uids were pinned keeps the uid it had --
+`id hearth-drive` on each node before sharing. The purge timer runs on every node unless the feature has a `vip:`
+(then on the node that holds it); its work is idempotent, so two nodes emptying the same trash is harmless.
+
+To add a node: mount the shared root there, at the same path (`findmnt -T /srv/hearth/drive` shows it);
+`hearth export | ssh new sudo hearth import` (the suite's database, secrets and CA come along);
+`sudo hearth enable drive` there (`storage: auto` sees the mount; `hearth doctor` there notes *is on nfs4, treated
+as shared*); put the node in the edge's `features.edge.nodes`, so the site is served from both. The database rows
+are the same from either node: `hearth drive accounts` shows the same totals on both.
 
 ## Importing
 

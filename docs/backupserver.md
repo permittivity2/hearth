@@ -37,10 +37,21 @@ features:
     user: hearth-backups           # the account the nodes ssh in as
     keep_free_mb: 2048             # status and doctor warn under this much free space
     host: 203.0.113.9              # the address in the URLs `add` prints (default: this machine's first global address)
+    storage: auto                  # local | shared | auto: is root on storage other machines share (below)
 ```
 
 Put `root` on the disk meant for backups (a mounted volume, another pool). It must be the real path,
 not a symlink: borg compares the repository path literally with the one in `authorized_keys`.
+
+`storage: local | shared | auto` (default `auto`) says whether `root` is on storage other machines share
+(`Hearth::Storage`, `docs/redundancy.md`): `auto` looks at what is mounted there (a network or cluster filesystem
+counts), `shared` forces it, `local` forces it off. sshd serves the repositories -- there is no unit of Hearth's to
+hang a `RequiresMountsFor=` on -- so the guard is the doctor's: `storage: shared` with nothing mounted at `root` is a
+problem (*is to be shared but sits on the root filesystem*), and `hearth apply` refuses to make the root there; on
+shared storage the account must own the repositories with one uid on every machine (`hearth-backups` is made with
+uid **5004** where that is free; the doctor says when the root is owned by another, with the fix). A pool of backup
+servers on one shared root is then a matter of the nodes' `features.backup.repository` URLs: one receiving machine
+at a time per repository, as borg wants.
 
 ## A new node, in three steps
 

@@ -38,6 +38,8 @@ features:
     web_listen: http://127.0.0.1:8085   # where the web view's daemon listens (nginx proxies /app/ to it)
     timezone: Europe/Paris              # the zone the web view shows and types times in (default: the machine's)
     week_start: monday                  # the month grid's first column: monday (default) or sunday
+    storage: auto                       # local | shared | auto: are the collections on storage other nodes share ("Several calendar nodes")
+    vip: 203.0.113.50                   # the pool's floating address: Radicale is one writer at a time, only the holder is reached
 ```
 
 ## The root
@@ -140,7 +142,35 @@ subdirectory per calendar or address book, one `.ics` or `.vcf` file per event o
 files. The **backup** feature archives the directory with the mailboxes (`docs/backup.md`), and
 `hearth account deprovision --purge` removes the account's directory with its mailbox.
 `hearth forget calendar` leaves the directory alone unless `--data`. The files are **on this node**, not
-in the suite's database: run `calendar` on one node (unlike `notes`, a second node would start empty).
+in the suite's database: a second calendar node needs them on shared storage and a floating address ("Several
+calendar nodes", below); unlike `notes`, it would otherwise start empty.
+
+## Several calendar nodes
+
+Radicale is **one writer at a time**: its lock is a file in the collections directory and is not safe across
+machines, so two live Radicales on one directory would tread on each other. A calendar pool is therefore
+**active/passive behind a floating address**: `features.calendar.vip` (an address on the fleet plane that keepalived
+floats among the calendar nodes, `docs/redundancy.md`), the edge sends `calendar.<base_domain>` to the vip, and only
+the node that holds it is reached. nginx listens on every address, so the vip's arrival needs nothing of it;
+Radicale and the web view's daemon stay on the loopback behind it on every node, and clients, the web view and the
+contacts page only ever talk to the holder's. What the holder writes the next holder reads, because the collections
+are on **shared storage**: `features.calendar.storage` -- `auto`, the default, is shared when a network or cluster
+filesystem is mounted at `/var/lib/radicale/collections`; `shared` forces it, `local` forces it off (`docs/drive.md`,
+"Several drive nodes", has the words). A vip without shared storage is a problem for the doctor (*calendar: a vip
+needs shared storage*), and so is `storage: shared` with nothing mounted there (`hearth apply` refuses rather than
+start Radicale into an empty mountpoint).
+
+On shared storage Radicale's unit gets `/etc/systemd/system/radicale.service.d/hearth-storage.conf`
+(`RequiresMountsFor=/var/lib/radicale/collections`: a mount that fails keeps Radicale down), and the files must have
+one owner everywhere: `radicale` is made with uid **5002** on every node -- Hearth makes the user just before the
+package is installed (`pre_install`), and the package's postinst leaves an existing user alone. A node where the
+package made the user first keeps its uid; the doctor says when the collections are owned by another uid, with the
+fix. What must run once per pool -- the contacts' trash purge (`hearth contacts purge`), `hearth calendar import`
+-- runs on the holder only; elsewhere it says so and does nothing.
+
+To add a node: mount the collections there, at the same path; `hearth export | ssh new sudo hearth import`; set
+`features.calendar.vip` on both and `sudo hearth enable calendar` on the new one; point the edge's route at the vip.
+One server with neither key set behaves exactly as before.
 
 ## The verbs
 
