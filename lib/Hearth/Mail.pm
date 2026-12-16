@@ -728,10 +728,10 @@ sub prepare ($self) {
     my $root = $self->mailbox_root;
     # shared storage that is not there: refuse before anything is written (Hearth never mounts, it checks)
     if ($self->storage_shared) {
-        die "mail: storage is shared but $root is on the root filesystem -- mount the shared storage there first (mail written here would be this node's alone)\n" unless Hearth::Storage::on_own_mount($root);
+        die "storage is shared but $root is on the root filesystem -- mount the shared storage there first (mail written here would be this node's alone)\n" unless Hearth::Storage::on_own_mount($root);
     }
     elsif ($self->storage_lost) {
-        die "mail: $root was on shared storage at the last apply and is on the root filesystem now -- the mount is missing (set storage: local to go back on purpose)\n";
+        die "$root was on shared storage at the last apply and is on the root filesystem now -- the mount is missing (set storage: local to go back on purpose)\n";
     }
     # the mailbox owner
     push @changed, $self->_ensure_vmail;

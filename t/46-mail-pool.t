@@ -153,7 +153,7 @@ is mail()->storage_text, 'local', 'and says so';
     ok mail(storage => 'shared')->storage_shared, 'storage: shared forces it';
     like join("\n", @{ mail(storage => 'shared')->check->{problems} }), qr/^storage is shared but \Q$d\E\/vhosts is on the root filesystem: mount the shared storage there first \(Hearth never mounts; mail written here would be this node's alone\)$/m, 'doctor: refused';
     eval { mail(storage => 'shared')->prepare };
-    like $@, qr/^mail: storage is shared but \Q$d\E\/vhosts is on the root filesystem -- mount the shared storage there first/, 'prepare: refused before anything is written';
+    like $@, qr/^storage is shared but \Q$d\E\/vhosts is on the root filesystem -- mount the shared storage there first/, 'prepare: refused before anything is written';
     ok !-e "$d/dovecot/conf.d/90-hearth.conf", 'nothing written';
 }
 
@@ -186,7 +186,7 @@ is mail()->storage_text, 'local', 'and says so';
         ok mail()->storage_lost, 'the shared root turned up on the root filesystem';
         like join("\n", @{ mail()->check->{problems} }), qr/^\Q$d\E\/vhosts was on shared storage at the last apply and is on the root filesystem now: the mount is missing \(storage: local goes back on purpose\)$/m, 'doctor: the mount is missing';
         eval { mail()->prepare };
-        like $@, qr/^mail: \Q$d\E\/vhosts was on shared storage at the last apply and is on the root filesystem now -- the mount is missing/, 'prepare refuses';
+        like $@, qr/^\Q$d\E\/vhosts was on shared storage at the last apply and is on the root filesystem now -- the mount is missing/, 'prepare refuses';
         like slurp("$d/dovecot/conf.d/90-hearth.conf"), qr/^mail_index_path = /m, 'nothing was re-rendered';
         # going back on purpose
         @rm = (); my @back = mail(storage => 'local')->prepare;
