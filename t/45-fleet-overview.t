@@ -164,7 +164,7 @@ spew_atomic("$d/fleet/master.key", "x\n");
 ($rc, $out, $err) = run('fleet', 'overview');
 is $rc, 1, 'a fresh ask: exit 1 (something is wrong)' or diag $err;
 like $out, qr/^NODE\s+HEARTHD\s+backup\s+db\s+login\s+mail\s+web\s+newthing$/m, 'the grid header' or diag $out;
-like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok\s+PROBLEM\s+DOWN\s+ok\s+-$/m, 'node5 row' or diag $out;
+like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok \(leader\)\s+PROBLEM\s+DOWN\s+ok\s+-$/m, 'node5 row' or diag $out;
 like $out, qr/^node7 \(10\.0\.0\.7\)\s+UNREACHABLE: \Q$NO_LISTENER\E$/m, 'the unreachable row (named from the pin)' or diag $out;
 like $out, qr/^3 nodes, 2 reachable, 3 features with problems$/m, 'summary';
 is_deeply [ sort @{ $fake->{calls} } ], [ sort map { ("$_ status", "$_ doctor") } qw(10.0.0.5 10.0.0.6 10.0.0.7) ], 'every node asked twice, once for status and once for the doctor';
@@ -187,7 +187,7 @@ is $rc, 0; is $out, '', '--quiet: nothing said'; ok -f "$d/textfile/fleet.prom",
 like slurp("$d/textfile/fleet.prom"), qr/^hearth_fleet_node_up\{fleet_node="10\.0\.0\.7",hostname="node7",hearthd="0\.56\.1"\} 0$/m, 'the unreachable node in fleet.prom' or diag slurp("$d/textfile/fleet.prom");
 # --cached: the file, and when it was made
 ($rc, $out, $err) = run('fleet', 'overview', '--cached');
-is $rc, 1; like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok\s+PROBLEM\s+DOWN\s+ok\s+-$/m, '--cached: the same grid from the file'; like $out, qr/\(asked \d+ s ago, /, 'and when it was asked';
+is $rc, 1; like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok \(leader\)\s+PROBLEM\s+DOWN\s+ok\s+-$/m, '--cached: the same grid from the file'; like $out, qr/\(asked \d+ s ago, /, 'and when it was asked';
 ($rc, $out, $err) = run('--json', 'fleet', 'overview', '--cached');
 is JSON::PP->new->decode($out)->{summary}{reachable}, 2, '--cached --json';
 ($rc, $out, $err) = run('fleet', 'overview', '--cached', '--write');
