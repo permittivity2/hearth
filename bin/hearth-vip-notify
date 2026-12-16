@@ -1,0 +1,39 @@
+#!/usr/bin/perl
+# hearth-vip-notify <feature> MASTER|BACKUP|FAULT|STOP -- keepalived's notify for a floating
+# address (Hearth::VIP, docs/redundancy.md). Keeps the holder flag /run/hearth/vip/<feature>
+# while this node is MASTER for the feature's vip and removes it otherwise (a timer that must
+# run on one node of the pool asks Hearth::VIP::held, which reads that flag), writes the last
+# state to <feature>.state for `hearth status`, and logs one line (syslog ident hearth-vip).
+# keepalived runs it as root from the notify_* lines hearth renders. HEARTH_VIP_DIR overrides
+# the directory (tests).
+use v5.36;
+use File::Path qw(make_path);
+use File::Temp qw(tempfile);
+use POSIX qw(strftime);
+use Sys::Syslog qw(openlog syslog closelog);
+
+my ($feature, $state, @more) = @ARGV;
+die "usage: hearth-vip-notify <feature> MASTER|BACKUP|FAULT|STOP\n"
+    unless defined $feature && $feature =~ /^[a-z][a-z0-9-]*$/ && defined $state && $state =~ /^(?:master|backup|fault|stop|deleted)$/i && !@more;
+$state = uc $state;
+my $dir = $ENV{HEARTH_VIP_DIR} // '/run/hearth/vip';
+umask 0022;                      # keepalived runs its scripts under umask 077: every reader must see the flags (hearth status, a daemon asking held)
+unless (-d $dir) { make_path($dir, { mode => 0755 }); chmod 0755, $dir }
+my $now = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime);
+write_file("$dir/$feature.state", "$state $now\n");
+if ($state eq 'MASTER') { write_file("$dir/$feature", "MASTER since $now\n") }
+else { unlink "$dir/$feature" if -e "$dir/$feature" }
+eval {
+    openlog('hearth-vip', 'ndelay,nofatal,pid', 'daemon');
+    syslog('info', '%s: %s%s', $feature, $state, $state eq 'MASTER' ? ' -- this node holds the address' : $state eq 'FAULT' ? ' -- the tracked service is down here' : '');
+    closelog();
+};
+exit 0;
+
+# atomic: a reader never sees a half-written flag
+sub write_file ($path, $text) {
+    my ($fh, $tmp) = tempfile("$path.XXXXXX");
+    print {$fh} $text; close $fh;
+    chmod 0644, $tmp;
+    rename $tmp, $path or die "hearth-vip-notify: rename $tmp -> $path: $!\n";
+}

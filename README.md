@@ -132,6 +132,13 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   every node, every feature, ok/problem/down, an unreachable node as one red row -- that the admin page shows at
   `login.<bd>/admin/fleet` (the Fleet tile), `hearth fleet overview` prints, and Grafana's home dashboard draws
   from `fleet.prom`. `docs/fleet.md`.
+- **Redundancy:** a pool is the nodes of the fleet that run a feature, and a one-server install is a pool of one that
+  behaves exactly as before. Where a pool's clients need one address, `vip: <IPv4>` on the feature floats it with
+  keepalived (VRRP from stock, installed when first wanted): one instance per vip with rules every member computes
+  alone (router id, priority, interface from the address), the feature's health tracked, `nopreempt`, no peer list and no
+  VRRP password -- the firewall accepts VRRP on the vip's network instead. The holder is marked in `/run/hearth/vip/`
+  so a job that must run once per pool runs on it; `hearth status` says who holds what, the fleet screen carries it.
+  Shared storage per feature (`storage: local|shared|auto`), what a pool shares by `export | import`. `docs/redundancy.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
   Where things are, the edge asks the nodes (`hearth status --json` through their fleet listeners) at every apply

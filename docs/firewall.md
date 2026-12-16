@@ -20,6 +20,14 @@ features:
     icmp: true                       # answer ping (default true)
 ```
 
+## VRRP for a floating address
+When a feature on this node carries a `vip:` (`docs/redundancy.md`), the ruleset accepts VRRP (IP protocol
+112) on the interface that carries the vip's network, from that network, to the multicast group
+`224.0.0.18`, and IGMP on that interface -- one pair of lines per interface and network, credited to the
+features whose vips sit there (`vrrp on eth4 from 198.51.100.0/22` in the summary). Nothing without a vip.
+The firewall re-derives its rules on every apply, partial ones included, so `hearth enable web` with a vip
+set opens VRRP in the same run.
+
 ## Its own table
 The rules live in `table inet hearth`, written to `/etc/nftables.conf` in the atomic form
 (`table inet hearth {}` / `flush table inet hearth` / the table), so a reload replaces hearth's rules

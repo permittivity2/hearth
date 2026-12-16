@@ -16,6 +16,7 @@ use File::Path qw(remove_tree);
 #               (a problem makes status exit 1; a note is just printed)
 #   status_text() -> one short string shown in the UNITS column when the feature
 #               has no units of its own (optional)
+#   vip_track() -> what keepalived tracks for the feature's vip (default: its first unit runs; see below)
 # and, all optional, idempotent and dry-run aware, the lifecycle hooks the apply
 # step calls (each returns the list of things it changed):
 #   pre_install(@missing) before the packages go on (debconf seeds, a role file)
@@ -61,6 +62,19 @@ sub json    ($self, $data) { print { $self->{cli}{out} } JSON::PP->new->canonica
 sub verbs ($self) { return () }
 sub check ($self) { return { problems => [], notes => [] } }
 sub status_text ($self) { return undef }
+
+# The health check behind the feature's floating address (docs/redundancy.md): what keepalived tracks
+# when features.<name>.vip is set. The default asks systemd about the feature's first unit, and a
+# failing check puts the instance in FAULT (weight 0): the address leaves this node. A module whose
+# health is more than "the unit runs" returns its own { script, interval, fall, rise, weight, preempt }
+# -- the database leader: { script => '/usr/bin/curl -sf -o /dev/null http://127.0.0.1:8008/leader',
+# weight => 50, preempt => 1 }, so the leader outranks every base priority and takes the address back.
+# Exactly those keys; the script is one line without quotes, an absolute path first.
+sub vip_track ($self) {
+    require Hearth::VIP;
+    my ($units) = $self->cli ? eval { $self->cli->features->units_for($self->name, $self->fcfg, $self) } : undef;
+    return Hearth::VIP::default_track($units // []);
+}
 sub forget ($self) { return () }
 sub data ($self) { return () }
 sub forget_data ($self) {

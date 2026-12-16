@@ -28,6 +28,7 @@ sub new ($class, %opt) {
 
 sub etc_dir  ($self) { $self->{etc_dir} }
 sub no_block ($self) { $self->{no_block} }
+sub dry_run  ($self) { $self->{dry_run} }
 
 sub systemctl ($self, @args) {
     return $self->{runner}->('systemctl', '--no-ask-password', @args);
@@ -65,6 +66,7 @@ sub _job    ($self, $verb, @u) { $self->_change($verb, $verb, ($self->{no_block}
 sub start   ($self, @u) { $self->_job('start',   @u) }
 sub stop    ($self, @u) { $self->_job('stop',    @u) }
 sub restart ($self, @u) { $self->_job('restart', @u) }
+sub reload  ($self, @u) { $self->_job('reload',  @u) }
 # A persistent mask is a symlink at /etc/systemd/system/<unit>. A unit whose own file
 # lives there (bad-ips ships its unit under /etc, as a conffile) cannot be masked that
 # way -- systemctl says the file already exists -- so it is held with a runtime mask
