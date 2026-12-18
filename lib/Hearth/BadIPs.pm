@@ -300,6 +300,9 @@ sub prepare ($self) {
 }
 # the errors (stderr) first, then what it understood, at most a dozen lines
 sub _problems ($err, $out) { my @l = grep { /\S/ } (split(/\n/, $err // ''), split(/\n/, $out // '')); return join("\n", map { "  $_" } @l[0 .. ($#l < 11 ? $#l : 11)]) }
+# the one line that says what is wrong: bad-ips prints its summary first (role, database, notes) and the ERROR
+# lines after it, so the first line is not the problem -- the first ERROR line is, when there is one
+sub _first_error ($err, $out) { my @l = grep { /\S/ } (split(/\n/, $err // ''), split(/\n/, $out // '')); my ($e) = grep { /^\s*ERROR\b/i } @l; return $e // $l[0] // '?' }
 
 # the daemon reads its files at start: a changed configuration restarts it (when it runs)
 sub reconcile ($self) {
@@ -379,7 +382,7 @@ sub check ($self) {
     return { problems => \@problems, notes => \@notes } if @problems || !$self->is_root;
     push @problems, $self->conf_main . ' exists: standalone mode would shadow the role (remove it)' if -f $self->conf_main;
     my ($rc, $out, $err) = $self->test_config;
-    push @problems, 'bad_ips --test-config refuses the configuration: ' . ((grep { /\S/ } (split(/\n/, $err), split(/\n/, $out)))[0] // '?') if $rc != 0;
+    push @problems, 'bad_ips --test-config refuses the configuration: ' . _first_error($err, $out) if $rc != 0;
     if (!@problems && ($self->role eq 'block' || $self->role eq 'watch') && $self->_active && !$self->table_loaded) {
         push @notes, 'no table inet badips yet (the daemon builds it once it has the list)';
     }

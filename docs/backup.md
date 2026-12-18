@@ -33,7 +33,8 @@ Any other ssh target works too: it needs borg installed and root's key in the ac
 
 The passphrase reaches borg through its environment, never a command line. The database is dumped with
 `pg_dump -Fc` as the postgres superuser on a local cluster, or over the network with the suite's
-credentials for a remote one.
+credentials for a remote one (the suite's role is a member of `pg_read_all_data` since 0.62.1, so the dump
+reads the schemas other roles own -- `pdns`, `badips` -- too; before, a remote dump failed on them).
 
 ## Verbs
 

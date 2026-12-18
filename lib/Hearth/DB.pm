@@ -368,14 +368,18 @@ sub _ensure_password ($self) {
 # stdin, never on a command line. Returns (role existed already?, @changed).
 sub _ensure_role_and_db ($self, $port, $pw, $new_pw) {
     my @changed;
-    my ($have_role, $have_db) = $self->_exists($port);
+    my ($have_role, $have_db, $reads_all) = $self->_exists($port);
     my @sql;
     push @sql, "CREATE ROLE hearth LOGIN;" unless $have_role;
     push @sql, "ALTER ROLE hearth WITH LOGIN PASSWORD '$pw';" if !$have_role || $new_pw;
+    # the suite's role reads every schema, the ones other roles own too (pdns, badips): a backup from another node
+    # dumps as this role, and a dump that cannot LOCK a table it does not own fails as a whole
+    push @sql, "GRANT pg_read_all_data TO hearth;" unless $reads_all;
     push @sql, "CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';" unless $have_db;
     $self->_superuser_sql($port, join("\n", @sql) . "\n") if @sql && !$self->dry_run;
     push @changed, 'created role hearth' unless $have_role;
     push @changed, 'set the role password' if $have_role && $new_pw;
+    push @changed, 'granted the role pg_read_all_data (dumps read every schema)' unless $reads_all;
     push @changed, 'created database hearth' unless $have_db;
     return ($have_role, @changed);
 }
@@ -435,10 +439,10 @@ sub role_exists ($self, $role) { return ($self->superuser_value("SELECT count(*)
 # (role exists?, database exists?) on the local cluster
 sub _exists ($self, $port) {
     my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c',
-        "SELECT (SELECT count(*) FROM pg_roles WHERE rolname = 'hearth'), (SELECT count(*) FROM pg_database WHERE datname = 'hearth')");
+        "SELECT (SELECT count(*) FROM pg_roles WHERE rolname = 'hearth'), (SELECT count(*) FROM pg_database WHERE datname = 'hearth'), (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.roleid WHERE r.rolname = 'hearth' AND g.rolname = 'pg_read_all_data')");
     die "asking postgres about the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
-    my ($r, $d) = split /\|/, ($out =~ s/\s+//gr);
-    return (($r // 0) + 0, ($d // 0) + 0);
+    my @v = map { /^\d+$/ ? 0 + $_ : 0 } split /\|/, ($out =~ s/\s+//gr), -1;
+    return ($v[0] // 0, $v[1] // 0, $v[2] // 0);   # (role exists, database exists, role is in pg_read_all_data)
 }
 
 sub _superuser_sql ($self, $port, $sql) {

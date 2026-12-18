@@ -91,7 +91,9 @@ noted when missing); a cluster block under manager systemd is a problem.
      last `enable`; the vip appears only once there is a leader.
    - On the member that bootstraps the cluster (the first to win the leader race), Patroni runs
      `initdb` through Debian's helper and then `hearth-db-post-init`, which makes the `hearth` role,
-     the `hearth` database (UTF-8 from template0) and the `prometheus` role with `pg_monitor` -- no
+     the `hearth` database (UTF-8 from template0), the `hearth` role's `pg_read_all_data` grant (a
+     backup taken from another node dumps as that role and must read every schema, the ones `pdns` and
+     `badips` own too) and the `prometheus` role with `pg_monitor` -- no
      password in it, it runs as postgres and cannot read root's secrets. The other members clone
      from the leader (`pg_basebackup` through the clone helper).
    - `database:` is written on every member: the vip (or the member's own address while there is

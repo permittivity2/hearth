@@ -63,9 +63,10 @@ my $runner = sub (@cmd) {
     return (0, '', '') if $cmd[0] eq 'pg_dropcluster';
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
-        return (0, "$have{role}|$have{db}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
+        return (0, "$have{role}|$have{db}|" . ($have{reads} // 0) . "\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
         return (0, ($have{prometheus} ? "1\n" : "0\n"), '') if $q =~ /rolname = 'prometheus'/;
         $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE hearth/;
+        $have{reads} = 1 if ($opt->{stdin} // '') =~ /GRANT pg_read_all_data TO hearth/;
         $have{db}   = 1 if ($opt->{stdin} // '') =~ /CREATE DATABASE hearth/;
         $have{prometheus} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE prometheus/;
         return (0, '', '');
@@ -427,7 +428,7 @@ rest_leader();
     is system($^X, $script, 'dbname=postgres user=postgres host=/var/run/postgresql port=5432') >> 8, 0, 'runs';
     is slurp("$d/psql.args"), "-X -q -v ON_ERROR_STOP=1 -d dbname=postgres user=postgres host=/var/run/postgresql port=5432 -f -\n", 'psql with the connection string Patroni hands over, SQL on stdin';
     my $sql = slurp("$d/psql.stdin");
-    like $sql, qr/^SELECT 'CREATE ROLE hearth LOGIN' WHERE NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'hearth'\) \\gexec$/m, 'the hearth role, if missing';
+    like $sql, qr/^SELECT 'CREATE ROLE hearth LOGIN' WHERE NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'hearth'\) \\gexec\nGRANT pg_read_all_data TO hearth;$/m, 'the hearth role, if missing, and its read-all grant (a dump from another node reads every schema)';
     like $sql, qr/^SELECT 'CREATE ROLE prometheus LOGIN' WHERE NOT EXISTS .* \\gexec\nGRANT pg_monitor TO prometheus;$/m, 'the exporter role with pg_monitor';
     like $sql, qr/^SELECT 'CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C\.UTF-8'' LC_CTYPE ''C\.UTF-8''' WHERE NOT EXISTS \(SELECT 1 FROM pg_database WHERE datname = 'hearth'\) \\gexec$/m, 'the database, UTF-8 from template0, if missing';
     unlike $sql, qr/PASSWORD/i, 'no password anywhere: the leader sets it from the root-only secret';
@@ -457,7 +458,7 @@ rest_leader();
     $lsclusters = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
     my @c = $one->reconcile;
     my $pwf = "$d/secrets/db.password";
-    is_deeply \@c, [ "wrote $pwf", 'created role hearth', 'created database hearth', 'database: block written (config.d/database.yml)', 'migrated demo to 001' ], 'systemd: reconcile reports exactly what it did before';
+    is_deeply \@c, [ "wrote $pwf", 'created role hearth', 'granted the role pg_read_all_data (dumps read every schema)', 'created database hearth', 'database: block written (config.d/database.yml)', 'migrated demo to 001' ], 'systemd: reconcile reports exactly what it did before (plus the read-all grant since 0.62.1)';
     my @t = localtime; my $today = sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3];
     is slurp("$d/config.d/database.yml"), "# $d/config.d/database.yml -- written by hearth on $today.\n"
       . "# The suite's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n"
@@ -465,7 +466,7 @@ rest_leader();
     is $connects[-1]{host}, '127.0.0.1', 'systemd: connects to the local cluster as before';
     my ($psql) = grep { $_->{argv}[0] eq 'runuser' && defined $_->{stdin} } @cmds;
     is_deeply $psql->{argv}, [ 'runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', 5432, '-d', 'postgres', '-f', '-' ], 'systemd: the superuser psql command as before';
-    like $psql->{stdin}, qr/^CREATE ROLE hearth LOGIN;\nALTER ROLE hearth WITH LOGIN PASSWORD '[A-Za-z0-9]{32}';\nCREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8' LC_CTYPE 'C\.UTF-8';\n$/, 'systemd: the SQL as before';
+    like $psql->{stdin}, qr/^CREATE ROLE hearth LOGIN;\nALTER ROLE hearth WITH LOGIN PASSWORD '[A-Za-z0-9]{32}';\nGRANT pg_read_all_data TO hearth;\nCREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8' LC_CTYPE 'C\.UTF-8';\n$/, 'systemd: the SQL as before, plus the read-all grant';
     my $after = $snapshot->();
     is_deeply [ sort grep { !exists $before->{$_} } keys %$after ], [ "$d/config.d/database.yml", $pwf ], 'systemd: reconcile made exactly the two files it always made';
     is_deeply [ $one->reconcile ], [], 'systemd: a second reconcile changes nothing';

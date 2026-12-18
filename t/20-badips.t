@@ -169,7 +169,10 @@ like join("\n", @{ bi()->check->{notes} }), qr/no table inet badips yet \(the da
 $st{table} = 1; is_deeply bi()->check->{notes}, [], 'table there: quiet';
 is_deeply bi(fcfg => { role => 'report' }, counts => sub { [ 0, 0 ] })->check->{notes}, [], 'report: no table expected';
 $st{test_rc} = 1; $st{test_out} = "rule nginx-probe (97-hearth-rules.conf): source '/x' must be an absolute path\n";
-like join("\n", @{ bi()->check->{problems} }), qr/bad_ips --test-config refuses the configuration: rule x: broken/, 'refused: a problem (the error line, not the summary)'; $st{test_rc} = 0; $st{test_out} = "role: block\n";
+like join("\n", @{ bi()->check->{problems} }), qr/bad_ips --test-config refuses the configuration: rule x: broken/, 'refused: a problem (the error line, not the summary)';
+$st{test_err} = ''; $st{test_out} = "role:        block  (from 94-role.conf)\nnote:        legacy sections ignored\nERROR:       never_block_cidrs is set differently by more than one file in [global]: 95-fleet.conf says 'a'; 95-hearth-never-block.conf says 'b' -- keep it in exactly one file\nconfiguration has errors; the daemon would refuse to start\n";
+like join("\n", @{ bi()->check->{problems} }), qr/refuses the configuration: ERROR:\s+never_block_cidrs is set differently by more than one file/, 'refused with the summary first: the ERROR line is the problem, not the first line';
+$st{test_rc} = 0; $st{test_out} = "role: block\n";
 spew_atomic("$d/badips.conf", "[global]\n"); like join("\n", @{ bi()->check->{problems} }), qr/badips\.conf exists: standalone mode would shadow the role/, 'main conf: a problem'; unlink "$d/badips.conf";
 is bi(counts => sub { [ 12, 3 ] })->status_text, 'block; shared list: 12 active bans (3 from here)', 'status';
 is bi(fcfg => { role => 'watch' }, counts => sub { [ 1, 0 ] })->status_text, 'watch (block, dry run); shared list: 1 active ban (0 from here)', 'watch status';

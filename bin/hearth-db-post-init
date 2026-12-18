@@ -16,6 +16,7 @@ my $conn = shift @ARGV // die "usage: hearth-db-post-init <connection string>\n"
 my $psql = $ENV{HEARTH_PSQL} || '/usr/bin/psql';
 my $sql = <<'SQL';
 SELECT 'CREATE ROLE hearth LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hearth') \gexec
+GRANT pg_read_all_data TO hearth;
 SELECT 'CREATE ROLE prometheus LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'prometheus') \gexec
 GRANT pg_monitor TO prometheus;
 SELECT 'CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C.UTF-8'' LC_CTYPE ''C.UTF-8''' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'hearth') \gexec

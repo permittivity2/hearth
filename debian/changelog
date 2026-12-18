@@ -1,3 +1,19 @@
+hearthd (0.62.1) unstable; urgency=medium
+
+  [ db ]
+  * The suite's role is granted pg_read_all_data wherever the feature has
+    superuser access (local cluster, Patroni leader, bootstrap post_init): a
+    backup taken from another node dumps as that role, and a dump that cannot
+    lock a table another role owns (pdns, badips) failed as a whole -- seen on
+    the lab master the first night after its database moved to the cluster.
+
+  [ badips ]
+  * The doctor's one-line summary of a refused configuration shows bad-ips's
+    ERROR line, not the first line of its summary (the role line), so
+    `hearth doctor` says what is wrong (a second never_block_cidrs file, say).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 18 Dec 2026 14:13:57 -0600
+
 hearthd (0.62.0) unstable; urgency=medium
 
   [ edge ]

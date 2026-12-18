@@ -100,7 +100,7 @@ unlink "$d/schema/demo/002_dup.sql";
 # ---- the module: clusters, status_text, check, reconcile
 my @cmds;
 my %pg = (lsclusters => "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n");
-my %have = (role => 0, db => 0);
+my %have = (role => 0, db => 0, reads => 0);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
@@ -108,9 +108,10 @@ my $runner = sub (@cmd) {
     return (0, '', '') if $cmd[0] eq 'systemctl' || $cmd[0] eq 'pg_dropcluster';
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
-        return (0, "$have{role}|$have{db}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
+        return (0, "$have{role}|$have{db}|$have{reads}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
         $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE/;
         $have{db}   = 1 if ($opt->{stdin} // '') =~ /CREATE DATABASE/;
+        $have{reads} = 1 if ($opt->{stdin} // '') =~ /GRANT pg_read_all_data TO hearth/;
         return (0, '', '');
     }
     return (127, '', 'not found');
@@ -127,6 +128,8 @@ unlink "$d/secrets/db.password";
 my @ch = $mod->reconcile;
 like "@ch", qr/wrote .*db\.password/, 'password written';
 like "@ch", qr/created role hearth/, 'role creation reported'; like "@ch", qr/created database hearth/, 'database creation reported';
+like "@ch", qr/granted the role pg_read_all_data \(dumps read every schema\)/, 'the read-all grant reported';
+like $cmds[-1]{stdin} // join('', map { $_->{stdin} // '' } @cmds), qr/GRANT pg_read_all_data TO hearth;/, 'the grant is in the superuser SQL' if grep { ($_->{stdin} // '') =~ /CREATE ROLE/ } @cmds;
 like "@ch", qr/database: block written/, 'config written';
 like "@ch", qr/migrated demo to 002/, 'migrations applied on reconcile';
 is((stat "$d/secrets/db.password")[2] & 0777, 0600, 'password file 0600');
