@@ -1,3 +1,12 @@
+hearthd (0.69.1) unstable; urgency=medium
+
+  [ webmail ]
+  * The mail.<base_domain> redirect to webmail follows Roundcube to a node
+    without the mail feature (features.webmail.mail_host): with webmail on
+    the web pool and the mail pool without web, nothing served
+    https://mail.<base_domain>/.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 09:42:32 -0600
 hearthd (0.69.0) unstable; urgency=medium
 
   [ webmail ]
