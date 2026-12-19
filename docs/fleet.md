@@ -80,7 +80,7 @@ command line:
 |---|---|---|
 | `GET /healthz` | no | `{ ok, hearthd, node }` -- is a listener there, and whose |
 | `GET /status`, `/doctor`, `/features` | yes | `/usr/bin/hearth --json <verb>`, the JSON as hearth printed it; hearth's exit code in `X-Hearth-Exit` (1 is still JSON: something is wrong on the box) |
-| `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd, as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
+| `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd followed by a full `hearth apply` (the postinst applies without installing packages, so a feature whose package list grew gets them here), as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
 | `GET /jobs/<id>` | yes | `{ job, what, state: running\|done\|failed, rc, started, finished, log }` |
 | `GET /dns/challenge` | yes | does this node publish DNS-01 proofs? `{ ok, base_domain }`, or **501** `{ error }` when the dns feature is not enabled here (an asking node's doctor tells that from a refused key) |
 | `POST /dns/challenge` | yes | body `{ "name": "<fqdn>", "value": "<validation>" }`: `/usr/bin/hearth dns challenge set <name> <value>` -- the TXT record `_acme-challenge.<name>` for a node of the suite that runs no dns feature ("DNS-01 through the listener" below). The name must be a DNS name **under this node's base_domain** (a master may not plant records in another zone), the value `[A-Za-z0-9_-]{1,128}` (what Let's Encrypt hands certbot); anything else is **400** `{ error }`, nothing runs. **501** when the dns feature is not enabled here |
@@ -110,7 +110,8 @@ hearth fleet status [<node>...]        every node in fleet.nodes: version, enabl
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
 hearth fleet overview [--json] [--cached | --write]   the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (see "The fleet screen")
 hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a job, one after the other, version before and
-                                       after and what its postinst applied; stops at the first node whose upgrade fails
+                                       after and what it applied (the postinst's apply, then a full hearth apply that installs
+                                       what a feature newly needs); stops at the first node whose upgrade fails
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
 hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
