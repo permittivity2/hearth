@@ -235,6 +235,7 @@ sub check ($self) {
     }
     my $cfg = eval { $self->config->load };
     push @problems, 'dns needs a database: the db feature here, or a database: block pointing at the suite\'s cluster (hearth import carries it)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    if (my $dbm = eval { $self->db_module }) { push @problems, $dbm->role_doctor('pdns', file => password_file()) }   # a database elsewhere: does the role open it?
     push @notes, 'no public_ip set and no global IPv4 address found' unless $self->public_ips;
     # pdns running but not answering for the zone is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
@@ -303,24 +304,23 @@ sub prepare ($self) {
     my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) }
     else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
-    # the pdns role and schema on the local cluster (a remote database: do it by hand)
+    # the pdns role and schema, on the suite's database wherever it is (Hearth::DB, "for other modules";
+    # docs/db.md "Roles of the features on a shared database"): the role with this node's password, or the
+    # proof that the password opens it; the schema as the superuser, when this node reaches one
     my $db = $self->db_module;
-    if (defined $db->local_port) {
+    push @changed, $db->ensure_role('pdns', password => $pw, new => $new_pw, file => $pwf, sql => "ALTER ROLE pdns SET search_path = pdns;\n");
+    my ($su, $why) = $db->superuser_access;
+    if ($su) {
         my $s = Hearth::DB::Client::settings($cfg);
-        if (!$db->role_exists('pdns')) {
-            $db->superuser_sql("CREATE ROLE pdns LOGIN PASSWORD '$pw';\nALTER ROLE pdns SET search_path = pdns;\n") unless $self->dry_run;
-            push @changed, 'created database role pdns';
-        }
-        elsif ($new_pw) { $db->superuser_sql("ALTER ROLE pdns WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the pdns role password' }
         my $has = $db->superuser_value("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'pdns' AND table_name = 'domains'", $s->{name});
         if (!$has) {
             my $file = $self->schema_file;
             die "dns: the PowerDNS schema file $file is missing (is pdns-backend-pgsql installed?)\n" unless -f $file;
             $db->superuser_sql("CREATE SCHEMA IF NOT EXISTS pdns AUTHORIZATION pdns;\nSET ROLE pdns;\nSET search_path TO pdns;\n" . slurp($file), $s->{name}) unless $self->dry_run;
-            push @changed, 'created the pdns schema in the suite database';
+            push @changed, 'created the pdns schema in the suite database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
         }
     }
-    else { push @changed, 'remote database: the pdns role and schema must exist already' }
+    else { push @changed, "remote database: the pdns schema must exist already (the node that made the pdns role made it); not checked from here: $why" }
     # pdns reads its config as pdns
     my $dir = $self->pdns_dir . '/pdns.d';
     make_path($dir) unless -d $dir || $self->dry_run;

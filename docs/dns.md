@@ -54,7 +54,9 @@ distribution's `schema.pgsql.sql`, and `/etc/powerdns/pdns.d/hearth.conf` (gpgsq
 addresses, AXFR off, no DNSSEC yet). A changed configuration restarts pdns; record changes are live at
 once (the backend reads the database).
 
-With a remote database the role and schema must exist already; hearth tells you.
+With the database on another node the role and schema are made there too, as the cluster's superuser with the
+password `hearth import` brings (`docs/db.md`, "Roles of the features on a shared database"). `dns.password` is the
+same on every dns node: one whose file does not open the existing role is told to import it, never to overwrite it.
 
 ## Verbs
 

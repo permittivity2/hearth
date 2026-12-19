@@ -166,7 +166,10 @@ the fleet plane that keepalived moves to another mail node when the holder goes 
 What every mail node must share travels by `hearth export | hearth import`: the mail role's password
 (`/etc/hearth/secrets/mail.password`), the DKIM keys and which selector signs, `fleet.edges`, the suite
 database. A DKIM rotation done on one node reaches the others the same way (export | import, then
-`hearth fleet apply`). Antispam (rspamd, redis) stays per node.
+`hearth fleet apply`). Antispam (rspamd, redis) stays per node. The `mail` role itself is made on the suite's
+database wherever it is (on another node: as the cluster's superuser, with the password the import brings), its
+grants with it; a node whose `mail.password` does not open the existing role is told to import it, never to
+overwrite it (`docs/db.md`, "Roles of the features on a shared database").
 
 **Adding a mail node:**
 

@@ -11,6 +11,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::BadIPs;
+use Hearth::DB;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
@@ -38,11 +39,13 @@ my $runner = sub (@cmd) {
     if ($line eq 'nft list table inet badips')          { return ($st{table} ? 0 : 1, '', '') }
     return (0, '', '');
 };
-{ package FakeDB; sub new ($c, %o) { bless { local => 1, roles => {}, sql => [], tables => 0, %o }, $c }
+{ package FakeDB; our @ISA = ('Hearth::DB');     # the real ensure_role / superuser_access / role_doctor run over these fakes of the cluster
+  sub new ($c, %o) { bless { local => 1, roles => {}, sql => [], tables => 0, fcfg => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf"), %o }, $c }
   sub local_port ($s) { $s->{local} ? 5432 : undef }
   sub role_exists ($s, $r) { $s->{roles}{$r} ? 1 : 0 }
   sub superuser_sql ($s, $sql, $db = 'postgres') { push @{ $s->{sql} }, [ $db, $sql ]; $s->{roles}{badips} = 1 if $sql =~ /CREATE ROLE badips/; $s->{tables} = 1 if $sql =~ /CREATE SCHEMA/; return 1 }
-  sub superuser_value ($s, $q, $db = 'postgres') { return $s->{tables} } }
+  sub superuser_value ($s, $q, $db = 'postgres') { return $s->{tables} }
+  sub role_connect_error ($s, $role, $pw, $db = undef) { return $s->{connect_error} } }
 { package FakeNode; sub hostname { 'ct57' } }
 require Hearth::CLI;
 my $err = '';
@@ -122,12 +125,31 @@ like "@c", qr/updated \Q$d\E\/badips\.d\/94-role\.conf/, 'role rewritten'; like 
 ok !-f "$d/badips.d/96-hearth-db.conf", 'really'; is scalar @{ $fakedb->{sql} }, 2, 'no more sql';
 @c = bi()->prepare; like "@c", qr/wrote .*96-hearth-db\.conf/, 'back to block: db file again (the secret is reused)';
 is slurp("$d/secrets/badips.password") =~ s/\n\z//r, $pw, 'same password';
-# the database on another node: the secret must come from there
-unlink "$d/secrets/badips.password"; $fakedb = FakeDB->new(local => 0);
-eval { bi()->prepare }; like $@, qr/the database is on another node; bring .*badips\.password over/, 'remote database without the secret';
-spew_atomic("$d/secrets/badips.password", "fromnode1", 0600);
-@c = bi()->prepare; like "@c", qr/updated .*96-hearth-db\.conf/, 'remote database with the secret: just the file'; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = fromnode1/, 'carried password';
-is scalar @{ $fakedb->{sql} }, 0, 'no sql on a remote database';
+# the database on another node and no superuser password here: this node's secret must open the role there (every node
+# that uses the role carries the same one, by export | import); a password made here that does not is the error, with the fix
+unlink "$d/secrets/badips.password"; $fakedb = FakeDB->new(local => 0, roles => { badips => 1 }, tables => 1, connect_error => 'FATAL: password authentication failed for user "badips"');
+eval { bi()->prepare }; like $@, qr/^the badips role cannot connect to the database on 10\.50\.0\.5:5432 \(FATAL: password authentication failed for user "badips"\); this node cannot make or fix it: no password for the superuser of the database on 10\.50\.0\.5 here: hearth import from a node of the suite brings \Q$d\E\/secrets\/db\.superuser\.password$/, 'remote database, a password of its own, no superuser: the import is the fix';
+is scalar @{ $fakedb->{sql} }, 0, 'no sql without the superuser';
+spew_atomic("$d/secrets/badips.password", "fromnode1", 0600); delete $fakedb->{connect_error};
+@c = bi()->prepare; like "@c", qr/updated .*96-hearth-db\.conf/, 'remote database with the secret that opens the role: just the file'; like slurp("$d/badips.d/96-hearth-db.conf"), qr/db_password = fromnode1/, 'carried password';
+like "@c", qr/remote database: the badips schema must exist already \(the node that made the badips role made it\); not checked from here: no password for the superuser/, 'the schema is not checked from here, and why';
+is scalar @{ $fakedb->{sql} }, 0, 'no sql on a remote database without its superuser';
+# with the cluster's superuser password (hearth import brought it): the role and schema are made there, as on a local cluster
+spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
+$fakedb = FakeDB->new(local => 0);
+@c = bi()->prepare;
+like "@c", qr/created database role badips on 10\.50\.0\.5.*created the badips schema in the suite database on 10\.50\.0\.5/, 'made through the superuser on the other node' or diag explain \@c;
+like $fakedb->{sql}[0][1], qr/^CREATE ROLE badips LOGIN PASSWORD 'fromnode1';\nALTER ROLE badips SET search_path = badips;\n$/, 'the same SQL as locally, this node\'s password';
+# the role exists there with another password: refused, never ALTERed; the doctor says so, and is quiet once it connects
+$fakedb->{connect_error} = 'FATAL: password authentication failed for user "badips"';
+unlink "$d/secrets/badips.password";
+eval { bi()->prepare }; like $@, qr/^the badips role exists on 10\.50\.0\.5 with another password than \Q$d\E\/secrets\/badips\.password has: hearth import from a node that has it/, 'another password: the fix, not a blind ALTER ROLE';
+ok !(grep { $_->[1] =~ /ALTER ROLE badips WITH/ } @{ $fakedb->{sql} }), 'no ALTER ROLE on a database this node does not host';
+like join("\n", @{ bi()->check->{problems} }), qr/^the badips role cannot connect to the database on 10\.50\.0\.5:5432 \(FATAL: password authentication failed for user "badips"\): sudo hearth apply makes the role, or says that it exists with another password$/m, 'doctor: the role cannot connect, apply is the fix';
+delete $fakedb->{connect_error};
+is_deeply [ grep { /badips role/ } @{ bi()->check->{problems} } ], [], 'doctor: quiet when it connects';
+is_deeply [ grep { /badips role/ } @{ bi(is_root => 0)->check->{problems} } ], [], 'doctor: quiet for an unprivileged hearth status (the check is root\'s)';
+unlink "$d/secrets/db.superuser.password"; spew_atomic("$d/secrets/badips.password", "fromnode1", 0600);
 $fakedb = FakeDB->new(roles => { badips => 1 }, tables => 1);
 
 # ---- reconcile: restart on change, when the daemon runs

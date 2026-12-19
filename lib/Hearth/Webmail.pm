@@ -168,6 +168,7 @@ sub check ($self) {
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'webmail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    if (my $dbm = eval { $self->{db} // $self->cli->module('db') }) { push @problems, $dbm->role_doctor('roundcube', file => $self->password_file) }   # a database elsewhere: does the role open it?
     # php-fpm running but Roundcube not answering is a problem a unit check misses
     if (my ($u) = $self->units) {
         my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', $u);
@@ -2340,14 +2341,17 @@ sub prepare ($self) {
         }
         # else: no OAuth tables yet (an older identity schema) -- check() says so, Roundcube keeps its own form
     }
+    # the roundcube role, database and schema, on the suite's cluster wherever it is (Hearth::DB, "for other
+    # modules"; docs/db.md "Roles of the features on a shared database"): the role with this node's password
+    # (the same on every webmail node: export | import), the rest as the superuser when this node reaches one
     my $db = $self->{db} // $self->cli->module('db');
-    if (defined $db->local_port) {
-        if (!$db->role_exists('roundcube')) { $db->superuser_sql("CREATE ROLE roundcube LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'created database role roundcube' }
-        elsif ($new_pw) { $db->superuser_sql("ALTER ROLE roundcube WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the roundcube role password' }
+    push @changed, $db->ensure_role('roundcube', password => $pw, new => $new_pw, file => $pwf);
+    my ($su, $why) = $db->superuser_access;
+    if ($su) {
         my $has_db = ($db->superuser_value("SELECT count(*) FROM pg_database WHERE datname = 'roundcube'") // 0) + 0;
         unless ($has_db) {
             $db->superuser_sql("CREATE DATABASE roundcube OWNER roundcube TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';\n") unless $self->dry_run;
-            push @changed, 'created database roundcube';
+            push @changed, 'created database roundcube' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
         }
         my $has_schema = ($db->superuser_value("SELECT count(*) FROM information_schema.tables WHERE table_name = 'users' AND table_schema = 'public'", 'roundcube') // 0) + 0;
         unless ($has_schema) {
@@ -2357,7 +2361,7 @@ sub prepare ($self) {
             push @changed, "loaded the Roundcube schema into database roundcube";
         }
     }
-    else { push @changed, 'remote database: the roundcube role, database and schema must exist already' }
+    else { push @changed, "remote database: the roundcube database and schema must exist already (the node that made the roundcube role made them); not checked from here: $why" }
     push @changed, $self->sso_plugin_apply(defined $oauth), $self->write_conf($pw, $des, $oauth);
     # Settings > Password: through identity.set_password(), which the identity feature's migration brings;
     # the roundcube role may call it and nothing else
@@ -2366,7 +2370,7 @@ sub prepare ($self) {
         push @changed, 'roundcube-plugins is not installed yet (sudo hearth apply installs it): until then passwords change on the account page, not in Roundcube';
     }
     elsif ($self->password_plugin) {
-        if (defined $db->local_port) {
+        if ($su) {
             my $s = Hearth::DB::Client::settings($cfg);
             my $has = ($db->superuser_value("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'identity' AND p.proname = 'set_password'", $s->{name}) // 0) + 0;
             if (!$has) { push @changed, 'identity.set_password() is not in the database yet (the identity feature migrates it on apply): Roundcube cannot change passwords until then' }
@@ -2375,7 +2379,7 @@ sub prepare ($self) {
                 push @changed, 'let the roundcube role call identity.set_password()';
             }
         }
-        else { push @changed, 'remote database: the roundcube role must be allowed to EXECUTE identity.set_password(text, text) there (hearth grants it on the node that runs the database)' }
+        else { push @changed, 'remote database: the roundcube role must be allowed to EXECUTE identity.set_password(text, text) there (the node that made the role granted it); not checked from here' }
         my $ptext = $self->password_plugin_conf($pw);
         if (!-f $pconf || slurp($pconf) ne $ptext) {
             unless ($self->dry_run) {

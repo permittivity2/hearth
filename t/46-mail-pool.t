@@ -15,6 +15,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Mail;
+use Hearth::DB;
 use Hearth::Storage ();
 use Hearth::VIP ();
 
@@ -49,7 +50,9 @@ our ($FSTYPE, $MOUNTPOINT) = ('ext4', '/');            # what findmnt would say 
 }
 {
     package FakeDBModule;
-    sub new { bless { roles => { mail => 1 }, sql => [], port => 5432 }, shift }
+    our @ISA = ('Hearth::DB');     # the real ensure_role / role_doctor run over these fakes of the cluster
+    sub new { bless { roles => { mail => 1 }, sql => [], port => 5432, fcfg => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, shift }
+    sub role_connect_error ($self, $role, $pw, $db = undef) { return $self->{connect_error} }
     sub local_port ($self) { return $self->{port} }
     sub role_exists ($self, $r) { return $self->{roles}{$r} ? 1 : 0 }
     sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; '' }

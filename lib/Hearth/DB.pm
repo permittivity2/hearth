@@ -2,6 +2,7 @@ package Hearth::DB;
 use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path);
+use DBI ();
 use Hearth::Util qw(run_cmd table read_secret write_secret errmsg bool slurp spew_atomic);
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
@@ -34,6 +35,7 @@ sub init ($self, %o) {
     $self->{runner}  = $o{runner};      # injectable command runner (tests)
     $self->{connect} = $o{connect};     # injectable sub ($cfg) -> dbh (tests)
     $self->{http}    = $o{http};        # injectable sub ($port, $path) -> { status, content } (tests; Patroni's and etcd's REST)
+    $self->{role_connect} = $o{role_connect};   # injectable sub ($role, $pw, $dbname) -> error text or undef (tests; role_connect_error)
 }
 
 sub verbs ($self) {
@@ -263,6 +265,7 @@ sub data ($self) {
         push @d, Hearth::DB::Cluster::data($self);
     }
     push @d, { what => "the hearth role's password", path => password_file() } if -f password_file();
+    push @d, { what => "the cluster's superuser password", path => superuser_password_file() } if $self->manager eq 'systemd' && -f superuser_password_file();
     return @d;
 }
 
@@ -307,6 +310,7 @@ sub reconcile ($self) {
     my $pwf = password_file();
     my ($pw, $new_pw, @pwc) = $self->_ensure_password;
     push @changed, @pwc;
+    push @changed, $self->_ensure_superuser_password($online->{port});
     my ($have_role, @rc) = $self->_ensure_role_and_db($online->{port}, $pw, $new_pw);
     push @changed, @rc;
     my $db = $self->db_cfg;
@@ -353,6 +357,21 @@ sub connect_local ($self) {
     my $cfg = $self->config->load;
     my $local = { %$cfg, database => { %{ $cfg->{database} // {} }, host => '127.0.0.1' } };
     return $self->{connect} ? $self->{connect}->($local) : Hearth::DB::Client->connect($local);
+}
+
+# The cluster's superuser gets a password, kept in db.superuser.password, as a Patroni cluster has from its
+# setup: a node of the suite whose database: block points here acts as the superuser with it over the network
+# (the features' roles and schemas, "for other modules" below); hearth export | hearth import carries it. The
+# socket keeps peer authentication, nothing on this node needs the password. Once: the file's presence says so.
+sub _ensure_superuser_password ($self, $port) {
+    my $f = superuser_password_file();
+    return () if -f $f;
+    my $pw = _random(32);
+    unless ($self->dry_run) {
+        $self->_superuser_sql($port, "ALTER ROLE postgres WITH PASSWORD '$pw';\n");
+        write_secret($f, $pw);
+    }
+    return ("wrote $f (the cluster's superuser password: a node whose database: block points here provisions its roles with it; hearth export | hearth import carries it)");
 }
 
 # the hearth role's password: read, or made and written; returns ($pw, $new, @changed)
@@ -402,7 +421,20 @@ sub _migrate ($self, $port, $pw, $new_pw, $have_role, $connect) {
     return @changed;
 }
 
-# ---- for other modules: the local cluster's superuser, when there is one ------------
+# ---- for other modules: the database's superuser, wherever the database is ----------------------
+#
+# A feature with a role of its own (pdns, badips, mail, roundcube) provisions it through here. The
+# superuser is reached one of two ways (superuser_access):
+#   local   an online cluster on this node (on a Patroni member: the leader): `runuser -u postgres psql`
+#           over the socket, as always
+#   remote  the configured database over the network as postgres, with the cluster's superuser password
+#           from /etc/hearth/secrets/db.superuser.password -- which a Patroni member wrote at its setup, a
+#           systemd-managed cluster writes on its first reconcile, and `hearth import` brings to every
+#           other node of the suite. psql gets it in the environment of that one child: never on a
+#           command line, never in a message.
+# Neither possible: the reason says what brings it (docs/db.md, "Roles of the features on a shared database").
+
+sub superuser_password_file { return secrets_dir() . '/' . Hearth::DB::Cluster::SUPERUSER_SECRET }
 
 # the online local cluster's port, or undef (remote database, not up); on a Patroni member: postgres
 # running under Patroni here (a replica answers reads; writes are the leader's, superuser_sql insists)
@@ -417,24 +449,118 @@ sub local_port ($self) {
     return $online ? $online->{port} : undef;
 }
 
-# run SQL as the postgres superuser on the local cluster (SQL on stdin, never argv)
+sub _local_host ($h) { return ($h // '127.0.0.1') =~ /^(?:127\.|localhost$|::1$)/ ? 1 : 0 }
+
+# How this node reaches the database as the superuser, in list context: ({ via => 'local', port }, undef),
+# ({ via => 'remote', host, port, password_file }, undef), or (undef, the reason with the fix).
+sub superuser_access ($self) {
+    my $port = $self->local_port;
+    if (defined $port) {
+        return ({ via => 'local', port => $port }, undef) unless $self->patroni && !Hearth::DB::Cluster::is_leader($self);
+        # a replica: the leader is behind the vip, reached like any other node of the suite reaches it
+        return (undef, 'this node is a replica of the Patroni cluster: run this on the leader (hearth db status names it)') unless defined Hearth::DB::Cluster::vip($self);
+    }
+    my $cfg = eval { $self->config->load };
+    my $db = $cfg ? $cfg->{database} : undef;
+    return (undef, 'no database: block here (hearth enable db provisions a cluster; hearth import points this node at the suite\'s)') unless ref $db eq 'HASH' && %$db;
+    my $s = Hearth::DB::Client::settings($cfg);
+    return (undef, "no postgresql cluster is online here (database.host is $s->{host})") if _local_host($s->{host}) && !defined $port;
+    my $f = superuser_password_file();
+    return (undef, "no password for the superuser of the database on $s->{host} here: hearth import from a node of the suite brings $f") unless -f $f;
+    return ({ via => 'remote', host => $s->{host}, port => $s->{port}, password_file => $f }, undef);
+}
+
+# psql as the superuser, local or remote: @$pre before the connection, @$post after it (-f -, -c ...)
+sub _psql ($self, $su, $pre, $db, $post, $opt = {}) {
+    return $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', @$pre, '-p', $su->{port}, '-d', $db, @$post, $opt) if $su->{via} eq 'local';
+    local $ENV{PGPASSWORD} = read_secret($su->{password_file});      # this child's environment only
+    my ($rc, $out, $err) = $self->runner->('psql', '-X', @$pre, '-h', $su->{host}, '-p', $su->{port}, '-U', 'postgres', '-d', $db, @$post, $opt);
+    $err = 'psql is not installed here: apt install postgresql-client (hearth apply installs it with the feature)' if $rc == 127;
+    return ($rc, $out, $err);
+}
+
+# a password in an error message (CREATE ROLE ... PASSWORD '...' echoed back by psql) is never shown
+sub _no_passwords ($text) { return ($text // '') =~ s/(PASSWORD\s+)'[^']*'/$1'...'/gr }
+
+# run SQL as the postgres superuser (SQL on stdin, never argv); dies with the reason when the superuser is out of reach
 sub superuser_sql ($self, $sql, $db = 'postgres') {
-    my $port = $self->local_port // die "no local postgresql cluster to run superuser SQL on (remote database: do this by hand)\n";
-    die "this node is a replica of the Patroni cluster: run this on the leader (hearth db status names it)\n" if $self->patroni && !Hearth::DB::Cluster::is_leader($self);
-    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', $db, '-f', '-', { stdin => $sql });
-    die "superuser SQL failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    my ($su, $why) = $self->superuser_access;
+    die "cannot run SQL as the database superuser: $why\n" unless $su;
+    my ($rc, $out, $err) = $self->_psql($su, [ '-q', '-v', 'ON_ERROR_STOP=1' ], $db, [ '-f', '-' ], { stdin => $sql });
+    die "superuser SQL failed: " . _no_passwords(errmsg($err || $out)) . "\n" if $rc != 0;
     return $out;
 }
 
-# one value from a superuser query (-At), or undef
+# one value from a superuser query (-At), or undef when the superuser is out of reach
 sub superuser_value ($self, $query, $db = 'postgres') {
-    my $port = $self->local_port // return undef;
-    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', $db, '-c', $query);
+    my ($su) = $self->superuser_access;
+    return undef unless $su;
+    my ($rc, $out, $err) = $self->_psql($su, ['-At'], $db, [ '-c', $query ]);
     die "superuser query failed: " . errmsg($err || $out) . "\n" if $rc != 0;
     return $out =~ s/\s+\z//r;
 }
 
 sub role_exists ($self, $role) { return ($self->superuser_value("SELECT count(*) FROM pg_roles WHERE rolname = '$role'") // 0) + 0 }
+
+# can $role open the configured database (or $dbname) from here with $pw? undef when it can, else the error
+sub role_connect_error ($self, $role, $pw, $dbname = undef) {
+    return $self->{role_connect}->($role, $pw, $dbname) if $self->{role_connect};
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    my $dbh = eval { DBI->connect(Hearth::DB::Client::dsn({ %$s, name => $dbname // $s->{name} }), $role, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1 }) };
+    return undef if $dbh;
+    return Hearth::DB::Client::clean_error($@ || $DBI::errstr // 'unknown error');
+}
+
+# A feature's own role on the suite's database (docs/db.md, "Roles of the features on a shared database"):
+#   $db->ensure_role('pdns', password => $pw, new => $new_pw, file => $pwf, sql => "ALTER ROLE pdns SET search_path = pdns;\n")
+# Made with this node's password when it is missing, wherever the database is. When it exists already, the
+# rule: the node that hosts the cluster sets passwords; every other node carries the same secret file
+# (hearth export | hearth import). So on a local cluster a password file just made here is set on the role
+# (the other nodes import from here, as before); on a database elsewhere the role's password is never
+# changed -- the nodes that use the role have it, this one must get it the same way -- the file is tried
+# against the role instead, and a file that does not open it is the error, with the fix. Without the
+# superuser (no cluster here, no superuser password) the role must exist and open with the file.
+# Returns @changed; dies with the fix.
+sub ensure_role ($self, $role, %o) {
+    my $pw = $o{password} // die "ensure_role: no password\n";
+    my $file = $o{file} // 'this node\'s secret file';
+    my ($su, $why) = $self->superuser_access;
+    my $s = Hearth::DB::Client::settings($self->config->load);
+    unless ($su) {
+        my $err = $self->role_connect_error($role, $pw, $o{database}) // return ();
+        die "the $role role cannot connect to the database on $s->{host}:$s->{port} ($err); this node cannot make or fix it: $why\n";
+    }
+    unless ($self->role_exists($role)) {
+        $self->superuser_sql("CREATE ROLE $role LOGIN PASSWORD '$pw';\n" . ($o{sql} // '')) unless $self->dry_run;
+        return ("created database role $role" . ($su->{via} eq 'remote' ? " on $s->{host}" : ''));
+    }
+    if ($su->{via} eq 'local') {
+        return () unless $o{new};
+        $self->superuser_sql("ALTER ROLE $role WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run;
+        return ("set the $role role password");
+    }
+    my $err = $self->role_connect_error($role, $pw, $o{database}) // return ();
+    die "the $role role exists on $s->{host} with another password than $file has: hearth import from a node that has it (every node that uses the role carries the same password, docs/db.md)\n"
+        if $err =~ /password authentication failed/;
+    die "the $role role exists on $s->{host} but cannot connect from here: $err\n";
+}
+
+# the feature's doctor line for its role on a database this node does not host: does the role open it with the
+# file? Nothing on the node of the cluster (the db feature's doctor speaks there) or when the secret is not readable.
+sub role_doctor ($self, $role, %o) {
+    my $file = $o{file} // return ();
+    return () unless -r $file;
+    my $cfg = eval { $self->config->load } or return ();
+    return () unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    my $s = Hearth::DB::Client::settings($cfg);
+    return () if _local_host($s->{host}) || defined $self->local_port;
+    my $pw = eval { read_secret($file) } // return ();
+    my $err = $self->role_connect_error($role, $pw, $o{database}) // return ();
+    my $line = "the $role role cannot connect to the database on $s->{host}:$s->{port} ($err)";
+    return ($line) unless $err =~ /password authentication failed/;
+    my ($su, $why) = $self->superuser_access;
+    return ($line . ($su ? ': sudo hearth apply makes the role, or says that it exists with another password' : "; this node cannot make it: $why, then sudo hearth apply"));
+}
 
 # (role exists?, database exists?) on the local cluster
 sub _exists ($self, $port) {
@@ -447,7 +573,7 @@ sub _exists ($self, $port) {
 
 sub _superuser_sql ($self, $port, $sql) {
     my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => $sql });
-    die "creating the hearth role/database failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    die "superuser SQL on the local cluster failed: " . _no_passwords(errmsg($err || $out)) . "\n" if $rc != 0;
     return 1;
 }
 
@@ -502,11 +628,12 @@ sub cmd_status ($self, @args) {
 sub cmd_psql ($self, @args) {
     my %o;
     if (@args && $args[0] eq '--superuser') { shift @args; $o{superuser} = 1 }
-    if ($o{superuser}) {
-        my $c = $self->clusters;
-        my ($online) = grep { $_->{status} =~ /online/ } @$c;
-        die "no online postgresql cluster on this machine\n" unless $online;
-        exec 'runuser', '-u', 'postgres', '--', 'psql', '-p', $online->{port}, @args or die "cannot run runuser/psql: $!\n";
+    if ($o{superuser}) {                          # the local cluster over the socket, or the configured database as postgres
+        my ($su, $why) = $self->superuser_access;
+        die "$why\n" unless $su;
+        exec 'runuser', '-u', 'postgres', '--', 'psql', '-p', $su->{port}, @args or die "cannot run runuser/psql: $!\n" if $su->{via} eq 'local';
+        $ENV{PGPASSWORD} = read_secret($su->{password_file});
+        exec 'psql', '-h', $su->{host}, '-p', $su->{port}, '-U', 'postgres', '-d', 'postgres', @args or die "cannot run psql: $!\n";
     }
     my $s = Hearth::DB::Client::settings($self->config->load);
     local $ENV{PGPASSWORD} = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;

@@ -49,7 +49,7 @@ my %ip = (out => "2: eth0    inet 198.51.100.11/22 brd 198.51.103.255 scope glob
 my $lsclusters = '';
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
-    push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
+    push @cmds, { argv => [@cmd], stdin => $opt->{stdin}, pgpassword => $ENV{PGPASSWORD} };
     return (0, $ip{out}, '') if $cmd[0] eq 'ip';
     return (0, $lsclusters, '') if $cmd[0] eq 'pg_lsclusters';
     return (0, "Package: postgresql\nDepends: postgresql-18, debconf (>= 0.5) | debconf-2.0\n", '') if $cmd[0] eq 'apt-cache';
@@ -310,7 +310,15 @@ rest_leader();
 {
     rest_replica(2048);
     like exception(sub { mod()->cmd_migrate }), qr/this node is not the cluster's leader: run the migrations on the leader/, 'migrate refuses on a replica';
-    like exception(sub { mod()->superuser_sql('SELECT 1') }), qr/this node is a replica of the Patroni cluster: run this on the leader/, 'superuser SQL refuses on a replica';
+    # superuser SQL from a replica reaches the leader as every other node of the suite does: through the vip, as postgres,
+    # the cluster's superuser password in psql's environment (a feature on a replica member provisions its role that way)
+    @cmds = (); delete $ENV{PGPASSWORD};
+    mod()->superuser_sql('SELECT 1');
+    my ($sucmd) = grep { $_->{argv}[0] eq 'psql' } @cmds;
+    is_deeply $sucmd->{argv}, [ 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', '203.0.113.30', '-p', 5432, '-U', 'postgres', '-d', 'postgres', '-f', '-' ], 'superuser SQL on a replica goes through the vip as postgres' or diag explain \@cmds;
+    is $sucmd->{pgpassword}, slurp("$d/secrets/db.superuser.password") =~ s/\s+$//r, 'the superuser password in that child\'s environment'; ok !exists $ENV{PGPASSWORD}, 'and not in ours afterwards';
+    ok !(grep { $_->{argv}[0] eq 'runuser' } @cmds), 'nothing over the local socket (a replica is read-only)';
+    like exception(sub { mod(cluster => { %cluster, vip => undef })->superuser_sql('SELECT 1') }), qr/this node is a replica of the Patroni cluster: run this on the leader/, 'without a vip a replica refuses superuser SQL (the leader has no fixed address)';
     $out = '';
     mod()->cmd_init;
     like $out, qr/this node is not the cluster's leader: the role's password and the migrations are the leader's/, 'init on a replica says so';
@@ -437,11 +445,13 @@ rest_leader();
     isnt system($^X, $script) >> 8, 0, 'no argument: usage';
 }
 
-# ---- THE POOL-OF-ONE INVARIANT: manager systemd writes what it always wrote, and nothing of the above
+# ---- THE POOL-OF-ONE INVARIANT: manager systemd writes what it always wrote, and nothing of the above -- with one
+# addition since the features' roles are provisioned over the network (docs/db.md, "Roles of the features on a shared
+# database"): the cluster's superuser password, kept in db.superuser.password as a Patroni member keeps it
 {
     %rest = (); %have = (role => 0, db => 0); @cmds = ();
     $fake = FakeDBH->new;                                      # a fresh database: the migrations are pending again
-    unlink "$d/secrets/db.password", "$d/config.d/database.yml";
+    unlink "$d/secrets/db.password", "$d/secrets/db.superuser.password", "$d/config.d/database.yml";
     my $c = Hearth::Config->new(conf_path => "$d/hearth.conf");
     my $one = Hearth::DB->new(cli => cli_stub($c), name => 'db', config => $c, fcfg => { enabled => 1 }, runner => $runner, connect => $connect, http => sub { die "the systemd manager must never ask Patroni's REST API\n" });
     my $snapshot = sub { my %f; File::Find::find({ no_chdir => 1, wanted => sub { $f{$_} = -f $_ ? slurp($_) : 'dir' } }, $d); return \%f };
@@ -458,17 +468,23 @@ rest_leader();
     $lsclusters = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n";
     my @c = $one->reconcile;
     my $pwf = "$d/secrets/db.password";
-    is_deeply \@c, [ "wrote $pwf", 'created role hearth', 'granted the role pg_read_all_data (dumps read every schema)', 'created database hearth', 'database: block written (config.d/database.yml)', 'migrated demo to 001' ], 'systemd: reconcile reports exactly what it did before (plus the read-all grant since 0.62.1)';
+    my $suf = "$d/secrets/db.superuser.password";
+    is_deeply \@c, [ "wrote $pwf", "wrote $suf (the cluster's superuser password: a node whose database: block points here provisions its roles with it; hearth export | hearth import carries it)",
+                     'created role hearth', 'granted the role pg_read_all_data (dumps read every schema)', 'created database hearth', 'database: block written (config.d/database.yml)', 'migrated demo to 001' ],
+              'systemd: reconcile reports exactly what it did before (plus the read-all grant since 0.62.1 and the superuser password since 0.64)';
+    my ($supw) = grep { ($_->{stdin} // '') =~ /ALTER ROLE postgres/ } @cmds;
+    is $supw->{stdin}, 'ALTER ROLE postgres WITH PASSWORD \'' . (slurp($suf) =~ s/\s+$//r) . "';\n", 'systemd: the superuser password set over the socket, on stdin';
+    is_deeply [ @{ $supw->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'systemd: via runuser like everything else here';
     my @t = localtime; my $today = sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3];
     is slurp("$d/config.d/database.yml"), "# $d/config.d/database.yml -- written by hearth on $today.\n"
       . "# The suite's database connection. `hearth db init` wrote it for the local cluster;\n# point it at a remote cluster or pgbouncer by hand if that is where the data lives.\n"
       . "# Comments in this file are not preserved.\n---\ndatabase:\n  host: 127.0.0.1\n  name: hearth\n  password_file: $pwf\n  port: 5432\n  user: hearth\n", 'systemd: database.yml byte for byte as before';
     is $connects[-1]{host}, '127.0.0.1', 'systemd: connects to the local cluster as before';
-    my ($psql) = grep { $_->{argv}[0] eq 'runuser' && defined $_->{stdin} } @cmds;
+    my ($psql) = grep { $_->{argv}[0] eq 'runuser' && ($_->{stdin} // '') =~ /CREATE ROLE hearth/ } @cmds;
     is_deeply $psql->{argv}, [ 'runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', 5432, '-d', 'postgres', '-f', '-' ], 'systemd: the superuser psql command as before';
     like $psql->{stdin}, qr/^CREATE ROLE hearth LOGIN;\nALTER ROLE hearth WITH LOGIN PASSWORD '[A-Za-z0-9]{32}';\nGRANT pg_read_all_data TO hearth;\nCREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8' LC_CTYPE 'C\.UTF-8';\n$/, 'systemd: the SQL as before, plus the read-all grant';
     my $after = $snapshot->();
-    is_deeply [ sort grep { !exists $before->{$_} } keys %$after ], [ "$d/config.d/database.yml", $pwf ], 'systemd: reconcile made exactly the two files it always made';
+    is_deeply [ sort grep { !exists $before->{$_} } keys %$after ], [ "$d/config.d/database.yml", $pwf, $suf ], 'systemd: reconcile made exactly the two files it always made, plus the superuser password';
     is_deeply [ $one->reconcile ], [], 'systemd: a second reconcile changes nothing';
     is $one->status_text, 'pg 18/main :5432 online', 'systemd: the status text as before';
     like notes(Hearth::DB->new(cli => cli_stub($c), name => 'db', config => $c, fcfg => { enabled => 1, cluster => { %cluster } }, runner => $runner, http => sub { die })), qr//, 'systemd with a stray cluster block: only the check speaks (a problem), nothing runs';
