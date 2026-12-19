@@ -52,6 +52,7 @@ is $b->{hearth_export}, 1, 'marker'; is $b->{base_domain}, 'home.test', 'base_do
 is_deeply $b->{database}, { host => '203.0.113.9', port => 5432, name => 'hearth', user => 'hearth' }, 'the database with the listen address, never 127.0.0.1';
 is_deeply $b->{secrets}, { 'db.password' => 'db-secret-1', 'mail.password' => 'mail-secret-1' }, 'the suite role passwords; never the backup passphrase';
 ok((grep { $_ eq 'login.secret' } @{ +Hearth::Join::SECRETS }), 'the login secret is one of the secrets that travel (a pool of login nodes signs alike)');
+ok((grep { $_ eq 'webmail.oauth_secret' } @{ +Hearth::Join::SECRETS }), 'the Roundcube OAuth client secret is a suite secret (one client for every webmail node)');
 is_deeply [ sort grep { /^(?:dns|badips|mail|webmail)\.password$/ } @{ +Hearth::Join::SECRETS } ], [qw(badips.password dns.password mail.password webmail.password)],
     'the features\' role passwords travel: every node that uses a role carries the same one (docs/db.md, "Roles of the features on a shared database")';
 ok((grep { $_ eq 'db.superuser.password' } @{ +Hearth::Join::SECRETS }), 'the cluster\'s superuser password travels: a node elsewhere provisions its roles with it');

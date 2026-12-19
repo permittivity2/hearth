@@ -26,7 +26,7 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 #
 # The bundle carries secrets: pipe it, never keep it.
 
-use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key badips.password login.secret)];
+use constant SECRETS => [qw(db.password db.superuser.password db.replication.password mail.password dns.password webmail.password webmail.des_key webmail.oauth_secret badips.password login.secret)];   # webmail.oauth_secret: one Roundcube client for the suite -- a second webmail node with a secret of its own re-registers the client and breaks the first
 
 sub new ($class, %o) { return bless { cli => $o{cli}, runner => $o{runner}, move => $o{move} }, $class }
 sub cli ($self) { $self->{cli} }

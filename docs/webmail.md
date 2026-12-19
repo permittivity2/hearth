@@ -118,7 +118,7 @@ service (`login.<base_domain>/oauth/authorize`); someone already signed in anywh
 straight back into the inbox, a stranger sees the suite's sign-in form once and is then signed in
 everywhere. Under the hood Roundcube is an OAuth2 client of the login service (`identity.oauth_clients`,
 client `roundcube`, registered by this feature at every apply with the redirect URI Roundcube builds,
-secret in `/etc/hearth/secrets/webmail.oauth_secret`), trades the code for tokens at the login's own
+secret in `/etc/hearth/secrets/webmail.oauth_secret`, one for the suite: `hearth export | import` carries it to every webmail node, since a node with a secret of its own would re-register the client and break the others), trades the code for tokens at the login's own
 address (the loopback when the login runs here), and signs in to IMAP and submission with XOAUTH2; Dovecot
 asks the login whether the token is live (`docs/mail.md`, "XOAUTH2"). Tokens hang off the suite session:
 signing out at `login.<base_domain>/logout` ends them, and Roundcube's next IMAP step fails and sends the
