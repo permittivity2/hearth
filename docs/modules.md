@@ -84,6 +84,20 @@ enabled feature names -- together with the auto-installed packages in their depe
 else depends on, lifts hearth's masks, forgets the feature in the state and takes `features.<name>` out
 of the feature's drop-in.
 
+**What forget never removes.** A feature lists what it needs, and some of that is the system's whatever the
+feature (`openssl` on the certificates feature): installing it is harmless, removing it is not -- `apt-get purge
+openssl` takes ca-certificates and ssl-cert with it, PostgreSQL through ssl-cert, and the https apt repo is out
+of reach. So `hearth forget` removes only what is the feature's own. A package is kept, and the reason printed
+(`kept openssl: Priority: important (apt's index)`), when it is Essential, when dpkg or apt's index gives it
+Priority required, important or standard, when hearthd itself depends on it, when it is on a short list of
+base-system packages by name (openssl, ca-certificates, ssl-cert, perl, apt, dpkg, systemd, the netplan and
+network packages, openssh, sudo, curl, rsync, wget, gnupg, python3 and their libraries -- `@NEVER_REMOVE` in
+`Hearth::Node`), or when another enabled feature lists it. Before anything goes, apt is asked what the removal
+would take along (`apt-get -s`): a package whose removal would take a protected one stays as well, the protected
+one named (`kept nginx: removing it would take libnginx-mod-http-dav-ext (another enabled feature uses it)`).
+A protected package found among the auto-installed dependencies that would otherwise go is marked manual
+(`apt-mark manual`), so a later `apt autoremove` leaves it too.
+
 ## Config ownership
 
 A module's settings live under `features.<name>` like everyone else's. When a verb has to **write**
