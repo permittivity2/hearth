@@ -1,3 +1,55 @@
+hearthd (0.69.0) unstable; urgency=medium
+
+  [ webmail ]
+  * Webmail no longer needs the mail feature on the same node:
+    features.webmail.mail_host names the mail server (a mail pool's vip) and
+    Roundcube speaks IMAPS and submission to it with a verified certificate
+    (features.webmail.mail_name for the peer name, the Hearth CA when the
+    suite uses it). On a mail pool it talks to the vip by itself. The doctor
+    probes 993 and names the mail host.
+  * The Roundcube OAuth client secret is a suite secret (hearth export |
+    import carries it): each webmail node had made its own and re-registered
+    the one client, so only the last node could finish the sign-in.
+
+  [ mail ]
+  * Dovecot offers XOAUTH2 when the login runs anywhere in the suite (its
+    OAuth tables are in the identity schema), asking login.<base_domain>;
+    before, only with the login on the same node or features.mail.oauth_url
+    set -- on a mail pool behind a web pool the suite sign-in into webmail
+    ended at Roundcube's own form.
+
+  [ edge ]
+  * The route refresh re-applies the firewall when the ports it implies
+    change: a mail pool appearing opened 25/587/143/993 only at the next
+    apply.
+  * Behind edges (fleet.edges set) a node's public ports open only to the
+    edges, the trusted and the admin networks; features.firewall.public:
+    true keeps them open to all. The edge's own ports stay public.
+
+  [ fleet ]
+  * hearth fleet key allows this node's key from its own fleet address, so
+    a master sees itself without a hand-run allow.
+
+  [ dns ]
+  * hearth dns status: the zone summary (records, their sources, the last
+    refresh, nameservers, public addresses).
+
+  [ certificates ]
+  * A staging certificate says it is trusted by neither browsers nor the
+    fleet; the doctor notes it while it is in place.
+
+  [ metrics ]
+  * The https probes trust both the system CAs and the Hearth CA, so a fleet
+    with sites on either chain verifies.
+
+  [ backupserver ]
+  * The hearth-backups account's authorized keys live on local disk
+    (AuthorizedKeysFile under /var/lib/hearth), and on a shared repositories
+    root the per-node directories are made as the account: a container's
+    root cannot write a share it does not own. The doctor says when the
+    share is not writable by the account.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 09:15:01 -0600
 hearthd (0.68.0) unstable; urgency=medium
 
   [ backup ]
