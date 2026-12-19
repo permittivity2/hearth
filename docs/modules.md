@@ -107,6 +107,10 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   as `/_hearth/metrics/<name>/` on the default server.
 - `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`); `{ port, proto, from => [nets] }`
   opens a port to some addresses only (the db feature's 5432 to its `allow` list, the fleet listener's 8470 to the masters).
+- `firewall_forward()` -- what the firewall forwards for it (default: nothing): `{ in => <interface>, out => <interface>,
+  net => <source network>, masquerade => 0|1, what, comment, nat_comment }` entries; packets from `net` coming in on `in`
+  may leave through `out`, masqueraded to this node's address there when asked (`docs/firewall.md`). The edge's gateway
+  is the one asker (`docs/edge.md`): the fleet's data network out of the public interface, NATed.
 - `tls_names()` / `tls_changed()` -- the names the certificates feature puts into the node certificate for this module
   (the web feature's sites, the mail host, the fleet listener's `<hostname>.<base_domain>`), and what to do when a new
   certificate is in place (reload nginx, restart the listener).

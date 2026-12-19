@@ -6,6 +6,8 @@ use IO::Socket::IP;
 use JSON::PP;
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_hostname valid_ipv4);
 use Hearth::Exporters ();
+use Hearth::Node ();
+use Hearth::VIP ();
 
 # Feature module `edge`: the fleet's front door. An edge is the machine with the
 # public address; the features live on other nodes. It passes traffic on without
@@ -44,6 +46,17 @@ use Hearth::Exporters ();
 #           drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here (a list: the pool)
 #         mail: 198.51.100.11                  # 25, 587, 143, 993 (a list: the mail pool)
 #         dns: [198.51.100.11, 198.51.100.12]     # 53 tcp and udp, spread over them
+#       gateway: 198.51.100.254             # the fleet's default route: floats between the edges (a vip, Hearth::VIP);
+#                                           # the holder forwards the data network out of its public interface, NATed
+#
+# The gateway (docs/edge.md, "Gateway"): the nodes have no public address and reach the internet through
+# the edges. `gateway` is the edge feature's floating address -- keepalived floats it between the edges that
+# set it, exactly like features.mail.vip for the mail pool -- and every edge that sets it is ready to forward:
+# net.ipv4.ip_forward = 1 (a file in /etc/sysctl.d, set live at apply) and, through the firewall feature's
+# forward and postrouting chains (firewall_forward() below), the data network accepted from its interface out
+# of the interface that carries this node's default route, masqueraded to this node's address there. Only the
+# holder has the address, so only it gets the traffic. The nodes set their default route to the gateway and
+# their outbound leaves as the holder's public address.
 #
 # nginx: the stream half (443, mail, dns) is a top-level block, so it lives where
 # Debian's nginx.conf includes top-level files: modules-enabled/70-hearth-edge.conf;
@@ -62,8 +75,11 @@ sub stream_file ($self) { return $self->nginx_dir . '/modules-enabled/70-hearth-
 sub http_file   ($self) { return $self->nginx_dir . '/conf.d/hearth-edge.conf' }
 sub runner     ($self) { return $self->{runner} // \&run_cmd }
 sub log_dir    ($self) { return $self->{log_dir} // '/var/log/nginx' }
+sub sysctl_file ($self) { return $self->{sysctl_file} // ($ENV{HEARTH_SYSCTL_D} // '/etc/sysctl.d') . '/90-hearth-edge-gateway.conf' }
+sub node       ($self) { return $self->{node} //= Hearth::Node->new(runner => $self->runner) }     # this machine's interfaces and routes
+sub is_root    ($self) { return $self->{is_root} // ($> == 0) }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir node_ips) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir node_ips node is_root sysctl_file) }
 
 # where to listen: features.edge.listen, else every global IPv4 address of this machine -- never the
 # wildcard, which would collide with systemd-resolved's stub on 127.0.0.53:53 and a local MTA on 127.0.0.1:25
@@ -102,6 +118,9 @@ sub nodes ($self) {
     return _list(ref $f eq 'HASH' ? $f->{nodes} : undef);
 }
 sub hand_routes ($self) { my $r = $self->fcfg->{routes}; return ref $r eq 'HASH' ? $r : {} }
+# the gateway: features.edge.gateway as set (whatever it is), and as an address (undef when not set or not one)
+sub gateway_raw ($self) { my $g = $self->fcfg->{gateway}; return defined $g && !ref $g && length $g ? "$g" : undef }
+sub gateway     ($self) { return Hearth::VIP::of($self) }
 
 sub check ($self) {
     my (@problems, @notes);
@@ -127,6 +146,7 @@ sub check ($self) {
     push @problems, 'no address to listen on: set features.edge.listen' unless $self->listen_addrs;
     push @problems, 'the web feature is enabled on this machine too: both want :443 (an edge is its own machine)'
         if $self->config->is_enabled('web');
+    push @problems, $self->gateway_problems;
     my $routes = $self->routes;
     push @notes, 'no routes yet: nothing to pass on (set fleet.nodes or features.edge.routes)' unless $routes->{sites} && %{ $routes->{sites} } || @{ $routes->{mail} } || @{ $routes->{dns} };
     push @notes, "$_" for @{ $routes->{notes} };
@@ -135,6 +155,90 @@ sub check ($self) {
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 sub _addr_ok ($a) { return defined $a && !ref $a && valid_ipv4($a) }
+
+# ---- the gateway: the fleet's default route, floated between the edges ----------------------
+#
+# features.edge.gateway is this feature's vip (Hearth::VIP reads it under that key): the nodes of the fleet
+# route their outbound through it, so the holder forwards their traffic to the internet and masquerades it
+# to its own public address. Where it sits here: the interface carrying this node's address on the gateway's
+# network (the data plane, as Hearth::VIP::place finds it) in, the interface carrying this node's IPv4 default
+# route (the public side) out. Every edge that sets the key renders the same; only the holder has the address.
+
+# { address, iface, net, own, public_iface, public_address, held } when the gateway can be forwarded from this
+# node, else undef (the vip checks and gateway_problems say why); computed once per command
+sub gateway_info ($self) {
+    return $self->{gateway_info} if exists $self->{gateway_info};
+    my $gw = $self->gateway // return ($self->{gateway_info} = undef);
+    my @ifaces = $self->node->ipv4_interfaces;
+    my %vips = map { $_->{address} => 1 } Hearth::VIP::wanted(eval { $self->config->load } // {});
+    my $p = Hearth::VIP::place($gw, \@ifaces, { %vips, $gw => 1 }) or return ($self->{gateway_info} = undef);
+    my $route = $self->node->ipv4_default_route or return ($self->{gateway_info} = undef);
+    my ($pub) = map { $_->{address} } grep { $_->{iface} eq $route->{iface} && !$_->{secondary} && !$vips{ $_->{address} } } @ifaces;
+    return $self->{gateway_info} = { address => $gw, iface => $p->{iface}, net => Hearth::VIP::network($p->{address}, $p->{prefix}), own => $p->{address},
+                                     public_iface => $route->{iface}, public_address => $pub, held => (Hearth::VIP::held($self) ? 1 : 0) };
+}
+
+# what the firewall feature forwards for the edge (Hearth::Firewall::forward_rules, docs/firewall.md): the data
+# network, in on its interface and out of the public one, masqueraded; nothing without a gateway, nothing else
+sub firewall_forward ($self) {
+    my $g = $self->gateway_info or return ();
+    return ({ in => $g->{iface}, out => $g->{public_iface}, net => $g->{net}, masquerade => 1, what => 'gateway',
+              comment => "gateway: the fleet's outbound", nat_comment => "gateway: leaves as this edge's public address" });
+}
+
+# the config problems only the edge knows (the vip work says when the address is not one, or on none of this
+# node's networks), then -- when the gateway can be rendered here -- what the machine does with it: forwarding
+# on, the firewall's nat chain live, a default route to send it out of
+sub gateway_problems ($self) {
+    return () unless defined $self->gateway_raw;
+    my @p;
+    push @p, 'edge.gateway needs the firewall feature: its forward chain carries the NAT rules' unless $self->config->is_enabled('firewall');
+    return @p unless defined $self->gateway && !@p;
+    my $route = $self->node->ipv4_default_route;
+    push @p, "gateway: this node has no IPv4 default route (ip -4 route show default): nothing to send the fleet's outbound out of" unless $route;
+    my $fwd = $self->node->sysctl('net.ipv4.ip_forward') // '';
+    push @p, "gateway: net.ipv4.ip_forward is " . (length $fwd ? $fwd : 'unreadable') . ' (hearth apply)' unless $fwd eq '1';
+    if ($self->is_root && $self->gateway_info) {
+        my ($rc) = $self->runner->('nft', 'list', 'chain', 'inet', 'hearth', 'postrouting');
+        push @p, 'gateway: the live firewall has no nat chain for it (nft list chain inet hearth postrouting): hearth apply' if $rc != 0;
+    }
+    return @p;
+}
+
+# ip_forward: the file in /etc/sysctl.d for the next boot, `sysctl -w` for now (systemd-sysctl reads the directory
+# at boot; both work in an unprivileged container, where the setting is the container's own). Without a gateway
+# -- the key gone, or the feature off (disabled, forget: $want 0 whatever the drop-in still says) -- a file of
+# ours goes and forwarding is switched off again; no file, no gateway: not a command.
+sub _sysctl_text { return "# Managed by hearth (edge feature) -- do not edit; remove features.edge.gateway and run `hearth apply`.\n"
+                        . "# This edge is a gateway for the fleet (docs/edge.md): it forwards the nodes' outbound traffic to the internet.\n"
+                        . "net.ipv4.ip_forward = 1\n" }
+sub _sysctl_ours ($text) { return ($text // '') =~ /^# Managed by hearth \(edge feature\)/m ? 1 : 0 }
+sub gateway_sysctl ($self, $want = defined $self->gateway) {
+    my @changed;
+    my $f = $self->sysctl_file;
+    my $have = -f $f ? slurp($f) : undef;
+    return () unless $want || defined $have;                  # the common case: no gateway, no file -- nothing read, nothing run
+    my $live = $self->node->sysctl('net.ipv4.ip_forward') // '';
+    if ($want) {
+        if (!defined $have || $have ne _sysctl_text()) {
+            die "$f exists and is not hearth's (edit it away first)\n" if defined $have && !_sysctl_ours($have);
+            unless ($self->dry_run) { make_path($f =~ s{/[^/]+$}{}r); spew_atomic($f, _sysctl_text(), 0644) }
+            push @changed, (defined $have ? 'rewrote' : 'wrote') . " $f (net.ipv4.ip_forward = 1)";
+        }
+        if ($live ne '1') { $self->_sysctl_set(1); push @changed, 'set net.ipv4.ip_forward=1 (the gateway forwards)' }
+    }
+    elsif (defined $have && _sysctl_ours($have)) {
+        unlink $f or die "cannot remove $f: $!\n" unless $self->dry_run;
+        push @changed, "removed $f (no gateway here)";
+        if ($live eq '1') { $self->_sysctl_set(0); push @changed, 'set net.ipv4.ip_forward=0' }
+    }
+    return @changed;
+}
+sub _sysctl_set ($self, $v) {
+    return if $self->dry_run;
+    my ($rc, $out, $err) = $self->runner->('sysctl', '-q', '-w', "net.ipv4.ip_forward=$v");
+    die "sysctl -w net.ipv4.ip_forward=$v failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+}
 
 # ---- discovery -----------------------------------------------------------------------------
 
@@ -468,7 +572,7 @@ sub prepare ($self) {
     push @changed, map { "asked $_: new answers" } $self->ask_nodes if $self->discover && $self->nodes;
     my @w = $self->write_files;
     $self->{files_changed} = 1 if @w;
-    return (@changed, @w, Hearth::Exporters::nginx_exporter_dropin($self));
+    return (@changed, @w, Hearth::Exporters::nginx_exporter_dropin($self), $self->gateway_sysctl);
 }
 
 sub reconcile ($self) {
@@ -504,9 +608,9 @@ sub _remove_files ($self) {
     }
     return @changed;
 }
-sub disabled ($self) { return $self->_remove_files }
+sub disabled ($self) { return ($self->_remove_files, $self->gateway_sysctl(0)) }     # the feature off: no gateway here either
 sub forget ($self) {
-    my @c = $self->_remove_files;
+    my @c = ($self->_remove_files, $self->gateway_sysctl(0));
     if (-f $self->state_file) { unlink $self->state_file unless $self->dry_run; push @c, 'removed ' . $self->state_file }
     return @c;
 }
@@ -536,6 +640,7 @@ sub status_text ($self) {
     push @p, "$n site" . ($n == 1 ? '' : 's') . ' by name' . ($k ? " ($k at a vip)" : '') if $n;
     push @p, 'mail -> ' . join('/', @{ $r->{mail} }) . ($r->{mail_vip} ? " (143/993 at the vip $r->{mail_vip})" : '') if @{ $r->{mail} };
     push @p, 'dns -> ' . join('/', @{ $r->{dns} }) if @{ $r->{dns} };
+    push @p, 'gateway ' . $self->gateway . (Hearth::VIP::held($self) ? ' held here' : ' held elsewhere') if defined $self->gateway;
     my $text = @p ? join(', ', @p) : 'no routes';
     my $st = $self->state;
     $text .= '; nodes asked ' . _ago($st->{asked_at}) if $self->nodes;
@@ -566,12 +671,17 @@ sub cmd_status ($self, @args) {
     my $r = $self->routes;
     my $st = $self->state;
     my @down = $self->down_backends($r);
+    my $g = defined $self->gateway ? ($self->gateway_info // { address => $self->gateway, held => (Hearth::VIP::held($self) ? 1 : 0) }) : undef;
     if ($o->{json}) {
         $self->json({ routes => { sites => $r->{sites}, site_vip => { map { $_ => $r->{site_vip}{$_}{address} } keys %{ $r->{site_vip} } }, mail => $r->{mail}, mail_vip => $r->{mail_vip}, dns => $r->{dns} }, notes => $r->{notes}, asked_at => $st->{asked_at},
-                      nodes => $st->{nodes}, down => \@down, files => { stream => $self->stream_file, http => $self->http_file } });
+                      nodes => $st->{nodes}, down => \@down, files => { stream => $self->stream_file, http => $self->http_file }, gateway => $g });
         return 0;
     }
     $self->say('edge: ' . $self->status_text);
+    if ($g) {
+        $self->say("  gateway $g->{address} " . ($g->{held} ? 'held here: the fleet\'s outbound leaves as ' . ($g->{public_address} // 'this node\'s address') . ($g->{public_iface} ? " ($g->{public_iface})" : '')
+                                                              : 'held elsewhere' . ($g->{public_iface} ? " (this edge would send it out of $g->{public_iface}" . ($g->{public_address} ? " as $g->{public_address}" : '') . ')' : '')));
+    }
     for my $node (sort keys %{ $st->{nodes} }) {
         my $n = $st->{nodes}{$node};
         my %vip = map { $_->{feature} => $_ } @{ $n->{vips} // [] };

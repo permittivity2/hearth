@@ -48,6 +48,7 @@ features:
         drive.example.com: 198.51.100.12   # 443 by name and 80 by Host go here
       mail: 198.51.100.11                  # or a list: the first that answers, the rest backups
       dns: [198.51.100.11, 198.51.100.12]
+    gateway: 198.51.100.254                # the fleet's default route: floats between the edges (below)
 fleet:
   nodes: [198.51.100.11, 198.51.100.12]  # whom to ask, and the fleet's own tools
   edges: [198.51.100.1]                  # this edge's fleet address: the nodes then listen for it (see below)
@@ -126,6 +127,63 @@ including its vips with the names at them and whether that node holds each.
   protocol, `docs/mail.md`), and the edge uses those ports, with the client's address, for every
   mail port the mail nodes all take it on. The fleet's planes are trusted by the firewall and bad-ips,
   so an edge is never banned by a node.
+
+## Gateway -- the fleet's way out
+
+The nodes have no public address: they sit on the fleet's data network and reach the internet -- apt, Let's
+Encrypt's directory, outbound mail -- through the edges, so that every packet the fleet sends leaves from an edge's
+public address. `features.edge.gateway: <IPv4>` on every edge is the address the nodes route through:
+
+```yaml
+features:
+  edge:
+    enabled: true
+    gateway: 198.51.100.254     # the same line on every edge; the nodes' default route
+```
+
+- **It is the edge feature's floating address** (`docs/redundancy.md`): keepalived floats it between the edges that
+  set it, exactly as `features.mail.vip` is floated between the mail nodes -- the key is `gateway`, the machinery the
+  same (the router id its last octet, the interface the one carrying this node's address on its network, nginx
+  tracked, `hearth status` and the doctor report it as `edge: gateway ...`, the fleet screen lists it, the firewall
+  lets VRRP in on that network). It lives on the data plane, never on a public address.
+- **Every edge that sets it is ready to forward**, holder or not; only the holder has the address, so only it gets
+  the traffic, and a failover moves the fleet's way out with the address. `hearth apply` writes
+  `/etc/sysctl.d/90-hearth-edge-gateway.conf` (`net.ipv4.ip_forward = 1`, read at boot) and sets it live
+  (`sysctl -w`; both work in an unprivileged container, where the setting is the container's own). The key removed,
+  or the feature off (`hearth disable edge`, `hearth forget edge`): the file goes and forwarding is switched off.
+- **The firewall feature renders the forwarding and the NAT** (`docs/firewall.md`): the edge asks it to
+  (`firewall_forward()`, `docs/modules.md`), so **`edge.gateway` needs the firewall feature** on the edge -- a
+  problem in `hearth status` until it is on. The data interface and network are where the gateway sits (as the vip
+  work places it); the public interface is the one carrying this node's IPv4 default route (`ip -4 route show
+  default`):
+  ```
+  chain forward {
+      type filter hook forward priority filter; policy drop;
+      ct state invalid drop
+      ct state established,related accept
+      iifname "eth1" oifname "eth0" ip saddr 198.51.100.0/24 accept    # gateway: the fleet's outbound
+  }
+  chain postrouting {
+      type nat hook postrouting priority srcnat; policy accept;
+      oifname "eth0" ip saddr 198.51.100.0/24 masquerade    # gateway: leaves as this edge's public address
+  }
+  ```
+  Nothing new is opened inbound; nothing else is masqueraded -- only the data network, only out of the public
+  interface. Without a gateway the forward chain stays the one-line drop it always was.
+- **The nodes** set their default route to the gateway address in their own network configuration (netplan on
+  Ubuntu; Hearth does not touch a node's routes), and their outbound then leaves as the holder's public address. Mail
+  the fleet sends arrives from an edge's address, so the public SPF record covers it with `ip4:` of the edges'
+  addresses -- or with `mx`, when the MX names resolve to the edges.
+
+`hearth edge status` says who holds it and where the fleet's traffic leaves: `gateway 198.51.100.254 held here: the
+fleet's outbound leaves as 203.0.113.11 (eth0)`, or `gateway 198.51.100.254 held elsewhere`; `--json` carries
+`gateway` (address, the interfaces and networks, `held`). The doctor, with a gateway set: the address is one and is
+on a network of this node (the vip checks, worded `edge: gateway ...`), the firewall feature is on,
+`net.ipv4.ip_forward` is 1 (`gateway: net.ipv4.ip_forward is 0 (hearth apply)`), the live table has the nat chain
+(`nft list chain inet hearth postrouting`, root), and this node has an IPv4 default route to send it out of. The
+firewall's summary says `gateway for 198.51.100.0/24 in eth1 out eth0 (nat)` while it renders the rules. An edge's
+gateway shows in the other nodes' answers and on the fleet screen as the vip `edge <address>` with no site names,
+and changes no route of another edge.
 
 ## Watching the fleet from the edge
 

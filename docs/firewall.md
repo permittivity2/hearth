@@ -5,7 +5,8 @@ on: the web feature's 80/443, the mail feature's 25/587/143/993, the dns feature
 the db feature's 5432 **only from its `allow` networks**. Daemons that listen on the loopback (the
 login service, rspamd) open nothing. ssh is allowed from `admin_nets` -- or from anywhere until you
 set it, which `hearth status` notes. Output and the established side of every connection are always
-allowed; nothing is forwarded.
+allowed; nothing is forwarded unless an enabled feature's module asks for it (the edge as the fleet's
+gateway, below).
 
 ```yaml
 features:
@@ -27,6 +28,29 @@ When a feature on this node carries a `vip:` (`docs/redundancy.md`), the ruleset
 features whose vips sit there (`vrrp on eth4 from 198.51.100.0/22` in the summary). Nothing without a vip.
 The firewall re-derives its rules on every apply, partial ones included, so `hearth enable web` with a vip
 set opens VRRP in the same run.
+
+## Forwarding: the edge's gateway
+The forward chain is a drop with no rules -- until a module asks for forwarding (`firewall_forward()`,
+`docs/modules.md`). The one asker is the edge with `features.edge.gateway` set (`docs/edge.md`, "Gateway"): the
+fleet's data network, in on the interface that carries it, out of the interface that carries this node's default
+route, masqueraded to this node's address there, so the fleet's outbound leaves as the edge's public address:
+
+```
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state invalid drop
+        ct state established,related accept
+        iifname "eth1" oifname "eth0" ip saddr 198.51.100.0/24 accept    # gateway: the fleet's outbound
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "eth0" ip saddr 198.51.100.0/24 masquerade    # gateway: leaves as this edge's public address
+    }
+```
+
+The replies come back as established. Nothing is opened inbound for this, nothing else is masqueraded, and the
+`inet` table takes the nat chain (one table still). The summary says `gateway for 198.51.100.0/24 in eth1 out eth0
+(nat)`; `hearth firewall status` lists it as `forward:`. Without a gateway the chain stays the one-liner it was.
 
 ## Its own table
 The rules live in `table inet hearth`, written to `/etc/nftables.conf` in the atomic form
@@ -54,7 +78,8 @@ anything is loaded, and `hearth firewall test` runs `nft -c` on it.
 ## A module's say
 A feature module can replace its manifest's `ports:` with `firewall_ports()`, returning
 `{ port, proto, from }` entries -- the db feature restricts 5432 to `features.db.allow`, the mail
-feature drops 587 when `submission: false`, the dns feature adds udp.
+feature drops 587 when `submission: false`, the dns feature adds udp. `firewall_forward()` asks for
+forwarding: `{ in, out, net, masquerade }` entries (above), the edge's gateway being the one so far.
 
 ## Verbs
 ```

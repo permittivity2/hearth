@@ -2,7 +2,9 @@
 # config's own on top, every route a pool (an nginx upstream, even of one node: the
 # pool-of-one invariant), the two nginx files (stream half by name and port, :80 by Host),
 # nginx -t with rollback, the reload, the stock default site, the firewall ports, the
-# config checks, disable/forget, and the verbs.
+# config checks, disable/forget, the verbs -- and the gateway (features.edge.gateway: the fleet's
+# default route as the edge's floating address, forwarding on, the forward and nat rules the firewall
+# renders for it, the status line, the doctor's checks).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -15,7 +17,8 @@ use Hearth::Edge;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
-mkdir "$d/$_" for qw(config.d features nginx nginx/modules-enabled nginx/conf.d nginx/sites-available nginx/sites-enabled state);
+mkdir "$d/$_" for qw(config.d features nginx nginx/modules-enabled nginx/conf.d nginx/sites-available nginx/sites-enabled state vip proc proc/sys proc/sys/net proc/sys/net/ipv4);
+spew_atomic("$d/proc/sys/net/ipv4/ip_forward", "0\n");
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.50.2.11, 10.50.2.12]\n");
 spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(edge web mail dns firewall);
 spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n");
@@ -23,6 +26,7 @@ spew_atomic("$d/nginx/sites-available/default", "server { listen 80 default_serv
 symlink "$d/nginx/sites-available/default", "$d/nginx/sites-enabled/default";
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_PROC} = "$d/proc"; $ENV{HEARTH_VIP_DIR} = "$d/vip";
 
 # the manifest
 require Hearth::Features;
@@ -33,11 +37,16 @@ is_deeply $m->{units}, ['nginx.service', 'hearth-edge-refresh.timer'], 'nginx an
 
 # fakes: the nodes' answers, nginx -t, systemctl, TCP probes
 our %answers;
-my (@cmds, %nginx, %up);
+our ($ip_addr, $ip_route) = ('', '');      # what `ip` says about this machine: its addresses, its default route
+my (@cmds, %nginx, %up, %nft);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, [@cmd];
     my $line = "@cmd";
+    return (0, $ip_addr, '') if $line eq 'ip -4 -o addr show scope global';
+    return (0, $ip_route, '') if $line eq 'ip -4 route show default';
+    if ($line =~ /^sysctl -q -w net\.ipv4\.ip_forward=(\d)$/) { spew_atomic("$d/proc/sys/net/ipv4/ip_forward", "$1\n"); return (0, '', '') }
+    return ($nft{postrouting} ? (0, "table inet hearth {\n\tchain postrouting {\n\t}\n}\n", '') : (1, '', "Error: No such file or directory\n")) if $line eq 'nft list chain inet hearth postrouting';
     return ($nginx{bad} ? (1, '', "nginx: [emerg] unknown directive \"junk\" in /etc/nginx/x.conf:3\nnginx: configuration file /etc/nginx/nginx.conf test failed\n") : (0, '', "nginx: configuration file /etc/nginx/nginx.conf test is successful\n")) if $line eq 'nginx -t';
     return ($nginx{active} ? (0, "active\n", '') : (3, "inactive\n", '')) if $line =~ /is-active -- nginx\.service$/;
     if ($line =~ /reload -- nginx\.service$/) { $nginx{reloads}++; return (0, '', '') }
@@ -59,8 +68,9 @@ sub edge (%o) {
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
     return Hearth::Edge->new(cli => cli($cfg), name => 'edge', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner,
                              nginx_dir => "$d/nginx", state_file => "$d/state/routes.json", fleet => FakeFleet->new, log_dir => "$d/log",
-                             connect => sub ($hp) { $up{$hp} // 1 }, node_ips => ['203.0.113.2', '10.0.0.2'], %o);
+                             connect => sub ($hp) { $up{$hp} // 1 }, node_ips => ['203.0.113.2', '10.0.0.2'], sysctl_file => "$d/sysctl.d/90-hearth-edge-gateway.conf", is_root => 0, %o);
 }
+sub ip_forward () { my $v = slurp("$d/proc/sys/net/ipv4/ip_forward"); chomp $v; return $v }
 # what nginx would do with a rendered file: every upstream's servers, and what each map key points at
 sub pools ($text) {
     my %up; while ($text =~ /upstream (\S+) \{\n(.*?)\n\s*\}/sg) { my ($name, $body) = ($1, $2); $up{$name} = [ $body =~ /^\s*server (.+);$/mg ] }
@@ -406,6 +416,22 @@ $answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home
 $answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test', 'www.home.test', 'login.home.test'], mail => 1, dns => 1);
 $e = edge(); $e->ask_nodes;
 
+# ---- an edge node's own vip -- the gateway (features.edge.gateway, hosts none) -- changes no route: a vip with no
+# hosts is not a site's, and only the mail feature's vip is read for a port
+{
+    my $before = edge(); my $rb = $before->routes; my $sb = $before->render_stream; my $hb = $before->render_http;
+    $answers{$_}{vips} = [ { feature => 'edge', address => '198.51.100.254', held => ($_ eq '10.50.2.11' ? JSON::PP::true : JSON::PP::false), hosts => [] } ] for '10.50.2.11', '10.50.2.12';
+    $e = edge(); is_deeply [ $e->ask_nodes ], ['10.50.2.11', '10.50.2.12'], 'the gateway vip is a new answer from both';
+    is_deeply $e->state->{nodes}{'10.50.2.11'}{vips}, [ { feature => 'edge', address => '198.51.100.254', held => 1, hosts => [] } ], 'kept as a vip with no hosts';
+    $r = $e->routes;
+    is_deeply [ @$r{qw(sites site_vip mail mail_vip dns)} ], [ @$rb{qw(sites site_vip mail mail_vip dns)} ], 'not one route changed: the sites, their vips, mail, the mail vip, dns are as before';
+    is_deeply $r->{site_vip}, {}, 'no site went to the gateway'; is $r->{mail_vip}, undef, 'the mail vip is still none (an edge vip is not a mail vip)';
+    is $e->render_stream, $sb, 'the stream file is byte for byte the same'; is $e->render_http, $hb, 'the http file too';
+    unlike $e->render_stream, qr/198\.51\.100\.254/, 'the gateway address appears nowhere in a route';
+    ($rc, $out) = run_verb($e, 'status'); like $out, qr/^  10\.50\.2\.11 \(node-a\): .*vip edge 198\.51\.100\.254, held here, mail, dns$/m, 'status shows the node reports it, as it does every vip';
+    delete $answers{$_}{vips} for '10.50.2.11', '10.50.2.12'; edge()->ask_nodes;
+}
+
 # ---- the config's own routes win
 $e = edge(fcfg => { routes => { sites => { 'login.home.test' => '10.50.2.20', 'Extra.Home.Test' => '10.50.2.21' }, mail => ['10.50.2.30', '10.50.2.31'], dns => '10.50.2.40' } });
 $r = $e->routes;
@@ -454,6 +480,106 @@ like join("\n", @{ $e->routes->{notes} }), qr/mail is enabled on this machine: i
 unlike $e->render_stream, qr/:(25|53)/, 'no mail or dns listeners';
 is_deeply [ sort map { "$_->{port}/$_->{proto}" } $e->firewall_ports ], [sort qw(80/tcp 443/tcp)], 'firewall: web ports only';
 unlink "$d/config.d/mail.yml", "$d/config.d/dns.yml";
+
+# ---- the gateway: features.edge.gateway is the edge's floating address (Hearth::VIP reads it under that key); an edge
+# that sets it forwards the data network out of its public interface, NATed -- the firewall renders the rules it asks for
+# (firewall_forward), the sysctl file and `sysctl -w` switch forwarding on, the status line says who holds it
+my $gw = '198.51.100.254';
+my $sysctl = "$d/sysctl.d/90-hearth-edge-gateway.conf";
+# the pool of one, as before: no gateway -- nothing of this exists and no command ran for it
+ok !(grep { "@$_" =~ /^(sysctl|ip -4 route|nft)\b/ } @cmds), 'without a gateway: not one sysctl, ip route or nft command so far';
+ok !-e $sysctl, 'no sysctl file';
+$e = edge();
+is $e->gateway, undef, 'no gateway'; is $e->gateway_info, undef, 'nothing to forward'; is_deeply [ $e->firewall_forward ], [], 'the firewall is asked for nothing';
+is_deeply [ $e->gateway_sysctl ], [], 'gateway_sysctl: nothing to do, nothing read';
+is Hearth::VIP::raw_vip('edge', { gateway => $gw, vip => '192.0.2.1' }), $gw, 'Hearth::VIP reads the edge\'s vip from `gateway`';
+is Hearth::VIP::of(edge(fcfg => { gateway => $gw })), $gw, 'of(): the gateway is the edge\'s vip';
+is Hearth::VIP::key('edge'), 'gateway', 'and calls it that';
+# the config: not an address (the vip work says so, under the key\'s name), the firewall feature missing
+$e = edge(fcfg => { gateway => 'junk' });
+is $e->gateway_raw, 'junk', 'raw'; is $e->gateway, undef, 'not an address: no gateway'; is_deeply [ $e->firewall_forward ], [], 'nothing asked of the firewall';
+is_deeply [ Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => 'junk' } } }, []) ], [ "edge: gateway 'junk' is not an IPv4 address" ], 'the vip check says it, as gateway (hearth status and the doctor run it)';
+like join("\n", @{ $e->check->{problems} }), qr/^edge\.gateway needs the firewall feature: its forward chain carries the NAT rules$/m, 'the firewall feature is needed';
+unlike join("\n", @{ $e->check->{problems} }), qr/not an IPv4 address/, 'check() does not repeat what the vip check says';
+$e = edge(fcfg => { gateway => $gw });
+like join("\n", @{ $e->check->{problems} }), qr/edge\.gateway needs the firewall feature/, 'a good address, no firewall: still the one problem';
+unlike join("\n", @{ $e->check->{problems} }), qr/default route|ip_forward/, 'and nothing about the machine until the config is right';
+spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: true\n");
+# where it sits: in on the interface carrying the gateway\'s network, out of the interface carrying the default route
+$ip_addr = "2: eth0    inet 203.0.113.11/24 brd 203.0.113.255 scope global eth0\\       valid_lft forever preferred_lft forever\n"
+         . "3: eth1    inet 198.51.100.1/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n";
+$ip_route = "default via 203.0.113.1 dev eth0 proto static\n";
+$e = edge(fcfg => { gateway => $gw });
+is_deeply $e->gateway_info, { address => $gw, iface => 'eth1', net => '198.51.100.0/24', own => '198.51.100.1', public_iface => 'eth0', public_address => '203.0.113.11', held => 0 }, 'placed: the data network in, the public interface out' or diag explain $e->gateway_info;
+is_deeply [ $e->firewall_forward ], [ { in => 'eth1', out => 'eth0', net => '198.51.100.0/24', masquerade => 1, what => 'gateway', comment => "gateway: the fleet's outbound", nat_comment => "gateway: leaves as this edge's public address" } ], 'what the firewall renders: forward the data network out, masqueraded';
+is_deeply [ Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => $gw } } }, [ edge()->node->ipv4_interfaces ]) ], [], 'the vip check is happy with it';
+# off every network of this node: the vip work says so, nothing is rendered
+{
+    my $off = edge(fcfg => { gateway => '192.0.2.254' });
+    is $off->gateway_info, undef, 'a gateway on none of this node\'s networks cannot be forwarded from here'; is_deeply [ $off->firewall_forward ], [], 'no rules';
+    like((Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => '192.0.2.254' } } }, [ $off->node->ipv4_interfaces ]))[0], qr/^edge: gateway 192\.0\.2\.254 is on none of this node's networks \(203\.0\.113\.0\/24, 198\.51\.100\.0\/24\) -- it cannot be floated here$/, 'said by the vip check, under the key\'s name');
+}
+# no default route: nothing to send it out of
+{
+    local $ip_route = '';
+    my $nr = edge(fcfg => { gateway => $gw });
+    is $nr->gateway_info, undef, 'no default route: nothing to forward to'; is_deeply [ $nr->firewall_forward ], [], 'no rules';
+    like join("\n", @{ $nr->check->{problems} }), qr/^gateway: this node has no IPv4 default route \(ip -4 route show default\): nothing to send the fleet's outbound out of$/m, 'the doctor says so';
+}
+# the machine\'s side, as the doctor sees it: forwarding off, the nat chain not live
+@cmds = ();
+my $cp = join "\n", @{ edge(fcfg => { gateway => $gw }, is_root => 1)->check->{problems} };
+like $cp, qr/^gateway: net\.ipv4\.ip_forward is 0 \(hearth apply\)$/m, 'ip_forward 0: a problem';
+like $cp, qr/^gateway: the live firewall has no nat chain for it \(nft list chain inet hearth postrouting\): hearth apply$/m, 'no postrouting chain: a problem (root looked)';
+unlike $cp, qr/default route|needs the firewall/, 'nothing else';
+@cmds = ();
+$cp = join "\n", @{ edge(fcfg => { gateway => $gw }, is_root => 0)->check->{problems} };
+like $cp, qr/ip_forward is 0/, 'unprivileged: ip_forward is still read (/proc)'; unlike $cp, qr/nat chain/, 'but the table is not probed'; ok !(grep { $_->[0] eq 'nft' } @cmds), 'no nft without root';
+# apply: the sysctl file, and forwarding switched on now
+@cmds = ();
+$e = edge(fcfg => { gateway => $gw });
+@ch = $e->prepare;
+like join("\n", @ch), qr/^wrote \Q$sysctl\E \(net\.ipv4\.ip_forward = 1\)\nset net\.ipv4\.ip_forward=1 \(the gateway forwards\)$/m, 'the file written, the setting made live' or diag explain \@ch;
+ok -f $sysctl, 'the file'; like slurp($sysctl), qr/^# Managed by hearth \(edge feature\).*\nnet\.ipv4\.ip_forward = 1\n\z/s, 'says so, and whose it is';
+is_deeply [ grep { $_->[0] eq 'sysctl' } @cmds ], [ [qw(sysctl -q -w net.ipv4.ip_forward=1)] ], 'sysctl -w once'; is ip_forward(), '1', 'forwarding on';
+@cmds = (); is_deeply [ grep { /sysctl|ip_forward/ } edge(fcfg => { gateway => $gw })->prepare ], [], 'a second apply: nothing'; ok !(grep { $_->[0] eq 'sysctl' } @cmds), 'and no sysctl command';
+$nft{postrouting} = 1;
+is_deeply edge(fcfg => { gateway => $gw }, is_root => 1)->check->{problems}, [], 'forwarding on, the chain live, a route, the firewall feature: no problems';
+# status: who holds it, and where the fleet\'s traffic leaves
+$e = edge(fcfg => { gateway => $gw });
+like $e->status_text, qr/, gateway 198\.51\.100\.254 held elsewhere; nodes asked/, 'status text: the gateway, held elsewhere';
+($rc, $out) = run_verb($e, 'status');
+like $out, qr/^  gateway 198\.51\.100\.254 held elsewhere \(this edge would send it out of eth0 as 203\.0\.113\.11\)$/m, 'the status line, not holding it' or diag $out;
+($rc, $out) = run_verb($e, 'status', '--json'); $j = JSON::PP->new->decode($out);
+is_deeply $j->{gateway}, { address => $gw, iface => 'eth1', net => '198.51.100.0/24', own => '198.51.100.1', public_iface => 'eth0', public_address => '203.0.113.11', held => 0 }, 'json: the gateway';
+spew_atomic("$d/vip/edge", "MASTER since now\n");        # keepalived\'s notify says this node holds it
+$e = edge(fcfg => { gateway => $gw });
+is $e->gateway_info->{held}, 1, 'held here (Hearth::VIP::held)';
+like $e->status_text, qr/gateway 198\.51\.100\.254 held here/, 'status text: held here';
+($rc, $out) = run_verb($e, 'status');
+like $out, qr/^  gateway 198\.51\.100\.254 held here: the fleet's outbound leaves as 203\.0\.113\.11 \(eth0\)$/m, 'the status line, holding it' or diag $out;
+unlink "$d/vip/edge";
+# the key removed: the file goes, forwarding is switched off; then nothing again
+@cmds = ();
+@ch = edge()->prepare;
+like join("\n", @ch), qr/^removed \Q$sysctl\E \(no gateway here\)\nset net\.ipv4\.ip_forward=0$/m, 'torn down' or diag explain \@ch;
+ok !-e $sysctl, 'file gone'; is ip_forward(), '0', 'forwarding off'; is_deeply [ grep { $_->[0] eq 'sysctl' } @cmds ], [ [qw(sysctl -q -w net.ipv4.ip_forward=0)] ], 'one sysctl -w';
+@cmds = (); is_deeply [ grep { /sysctl|ip_forward/ } edge()->prepare ], [], 'again: nothing'; ok !(grep { $_->[0] eq 'sysctl' } @cmds), 'no command';
+# the feature off (disable, forget) with the key still in the drop-in: torn down all the same
+edge(fcfg => { gateway => $gw })->prepare; ok -f $sysctl && ip_forward() eq '1', 'set up again';
+@ch = edge(fcfg => { gateway => $gw })->disabled;
+like join("\n", @ch), qr/removed \Q$sysctl\E \(no gateway here\)\nset net\.ipv4\.ip_forward=0/, 'disabled: the gateway goes with the feature'; ok !-e $sysctl && ip_forward() eq '0', 'gone, off';
+edge(fcfg => { gateway => $gw })->prepare;
+like join("\n", edge(fcfg => { gateway => $gw })->forget), qr/removed \Q$sysctl\E/, 'forget too'; ok !-e $sysctl, 'gone';
+edge()->prepare;    # nginx back as before
+# a file of another origin in our place is never overwritten
+spew_atomic($sysctl, "net.ipv4.ip_forward = 1\n");
+eval { edge(fcfg => { gateway => $gw })->prepare }; like $@, qr/\Q$sysctl\E exists and is not hearth's/, 'a foreign sysctl file is refused';
+unlink $sysctl; is_deeply [ edge()->gateway_sysctl ], [], 'a foreign file is not ours to remove either';
+# dry run: says, changes nothing
+{ my $dr = edge(fcfg => { gateway => $gw }); $dr->{cli}{opt}{'dry-run'} = 1; @cmds = ();
+  like join("\n", $dr->gateway_sysctl), qr/^wrote \Q$sysctl\E/, 'dry run says'; ok !-e $sysctl, 'writes nothing'; ok !(grep { $_->[0] eq 'sysctl' } @cmds), 'runs nothing'; }
+unlink "$d/config.d/firewall.yml"; ($ip_addr, $ip_route) = ('', ''); %nft = ();
 
 # ---- nginx -t rejects: the previous files come back, apply fails
 $e = edge(fcfg => { routes => { sites => { 'new.home.test' => '10.50.2.50' } } });

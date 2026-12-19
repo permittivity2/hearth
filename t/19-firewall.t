@@ -2,7 +2,8 @@
 # features (manifest ports, or a module's firewall_ports), its own table so other
 # tables survive a reload, takeover of a foreign /etc/nftables.conf (kept aside,
 # ruleset flushed once), reconcile idempotence, nft -c before writing, disable
-# putting things back, config checks, the ssh warning, the verbs.
+# putting things back, config checks, the ssh warning, the verbs -- and what a module asks to
+# have forwarded (firewall_forward: the edge's gateway), rendered as the forward and nat chains.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -16,10 +17,10 @@ my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
 mkdir "$d/$_" for qw(config.d features nftables.d);
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
-spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(firewall web mail dns db login antispam webmail);
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(firewall web mail dns db login antispam webmail edge);
 spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: true\n");
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
-$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+$ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_VIP_DIR} = "$d/vip";
 
 my $conf = "$d/nftables.conf";
 my (@cmds, %nft);
@@ -183,6 +184,55 @@ $nft{bad} = 1; ($rc, $out, $x) = run_verb($f, 'test'); like $x, qr/does not pars
 %nft = (loaded => 1); ($rc, $out) = run_verb($f, 'live'); like $out, qr/^table inet hearth \{\n\tchain input/, 'live prints the kernel table';
 %nft = (loaded => 0); ($rc, $out, $x) = run_verb($f, 'live'); like $x, qr/table inet hearth is not loaded \(hearth apply\)/, 'live when missing';
 ($rc, $out, $x) = run_verb($f, 'rules', 'extra'); like $x, qr/^usage: hearth firewall rules/, 'usage';
+
+# ---- forwarding: nothing unless a module asks (firewall_forward); the edge's gateway asks for the data network
+# out of the public interface, masqueraded -- the forward chain gets rules, a nat chain appears
+my @fwd = ({ in => 'eth1', out => 'eth0', net => '198.51.100.0/24', masquerade => 1, feature => 'edge', what => 'gateway',
+             comment => "gateway: the fleet's outbound", nat_comment => "gateway: leaves as this edge's public address" });
+my $gw = fw(ports => [], fcfg => { admin_nets => ['203.0.113.0/24'] }, forwards => \@fwd);
+$r = $gw->render;
+like $r, qr/^    chain forward \{\n        type filter hook forward priority filter; policy drop;\n        ct state invalid drop\n        ct state established,related accept\n        iifname "eth1" oifname "eth0" ip saddr 198\.51\.100\.0\/24 accept    # gateway: the fleet's outbound\n    \}$/m, 'the forward chain: the data network from its interface out of the public one, the replies back as established' or diag $r;
+like $r, qr/^    chain postrouting \{\n        type nat hook postrouting priority srcnat; policy accept;\n        oifname "eth0" ip saddr 198\.51\.100\.0\/24 masquerade    # gateway: leaves as this edge's public address\n    \}$/m, 'the nat chain: only that network, only out of the public interface, as this node\'s address there';
+like $r, qr/    \}\n    chain forward \{.*\n    \}\n    chain postrouting \{.*\n    \}\n    chain output \{/s, 'input, forward, postrouting, output -- in that order, one table';
+unlike $r, qr/chain forward \{ type filter hook forward priority filter; policy drop; \}/, 'the one-line drop is gone';
+is scalar(() = $r =~ /masquerade/g), 1, 'one masquerade line: nothing else is NATed';
+is $gw->summary, 'ssh from 203.0.113.0/24; nothing else open; gateway for 198.51.100.0/24 in eth1 out eth0 (nat)', 'the summary says gateway';
+unlike fw(ports => [], forwards => [])->render, qr/postrouting|masquerade|oifname/, 'no forwards: no nat, no forward rule (the pool of one)';
+like fw(ports => [], forwards => [])->render, qr/chain forward \{ type filter hook forward priority filter; policy drop; \}/, 'and the one-line drop as ever';
+# a forward without masquerade: no nat chain
+my $plain = fw(ports => [], forwards => [ { in => 'eth1', out => 'eth2', net => '198.51.100.0/24', feature => 'x' } ])->render;
+like $plain, qr/iifname "eth1" oifname "eth2" ip saddr 198\.51\.100\.0\/24 accept    # x$/m, 'forwarded, credited to the feature'; unlike $plain, qr/postrouting|masquerade/, 'no nat chain';
+%nft = (loaded => 1, boot => 1);
+($rc, $out) = run_verb($gw, 'status');
+like $out, qr/^  forward:  198\.51\.100\.0\/24 in eth1 -> out eth0, nat to this node's address there \(edge gateway\)$/m, 'status lists it' or diag $out;
+($rc, $out) = run_verb($gw, 'status', '--json');
+is_deeply JSON::PP->new->decode($out)->{forwards}, [ { in => 'eth1', out => 'eth0', net => '198.51.100.0/24', masquerade => 1, feature => 'edge' } ], 'json: forwards';
+# asked of the real module: the edge feature enabled with a gateway, placed on this machine's interfaces
+{
+    require Hearth::Edge; require Hearth::Node;
+    spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n    gateway: 198.51.100.254\n");
+    my $ip = sub (@cmd) {
+        my $o = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
+        my $line = "@cmd";
+        return (0, "2: eth0    inet 203.0.113.11/24 brd 203.0.113.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.1/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n", '') if $line eq 'ip -4 -o addr show scope global';
+        return (0, "default via 203.0.113.1 dev eth0 proto static\n", '') if $line eq 'ip -4 route show default';
+        return (0, '', '');
+    };
+    my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $c = cli($cfg);
+    $c->{module}{edge} = Hearth::Edge->new(cli => $c, name => 'edge', config => $cfg, fcfg => $cfg->feature('edge'), runner => $ip, nginx_dir => "$d/nginx", state_file => "$d/edge-routes.json", node_ips => ['203.0.113.11'], sysctl_file => "$d/sysctl.conf");
+    my $real = Hearth::Firewall->new(cli => $c, name => 'firewall', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, conf_file => $conf, include_dir => "$d/nftables.d", is_root => 0, ports => [],
+                                     ifaces => [ { iface => 'eth0', address => '203.0.113.11', prefix => 24, secondary => 0 }, { iface => 'eth1', address => '198.51.100.1', prefix => 24, secondary => 0 } ]);
+    is_deeply [ $real->forward_rules ], [ { in => 'eth1', out => 'eth0', net => '198.51.100.0/24', masquerade => 1, feature => 'edge', what => 'gateway', comment => "gateway: the fleet's outbound", nat_comment => "gateway: leaves as this edge's public address" } ], 'the edge module asked, its answer credited to it' or diag explain [ $real->forward_rules ];
+    my $rr = $real->render;
+    like $rr, qr/oifname "eth0" ip saddr 198\.51\.100\.0\/24 masquerade/, 'rendered'; like $rr, qr/iifname "eth1" ip saddr 198\.51\.100\.0\/24 ip daddr 224\.0\.0\.18 ip protocol 112 accept    # vrrp: edge 198\.51\.100\.254/, 'and the gateway\'s VRRP on the data interface, from the vip work';
+    like $real->summary, qr/vrrp on eth1 from 198\.51\.100\.0\/24; gateway for 198\.51\.100\.0\/24 in eth1 out eth0 \(nat\)$/, 'summary: vrrp and the gateway';
+    spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n");
+    $c = cli(Hearth::Config->new(conf_path => "$d/hearth.conf"));
+    $c->{module}{edge} = Hearth::Edge->new(cli => $c, name => 'edge', config => $c->{config}, fcfg => $c->{config}->feature('edge'), runner => $ip, nginx_dir => "$d/nginx", state_file => "$d/edge-routes.json", node_ips => ['203.0.113.11']);
+    is_deeply [ Hearth::Firewall->new(cli => $c, name => 'firewall', config => $c->{config}, fcfg => { enabled => 1 }, runner => $runner, conf_file => $conf, include_dir => "$d/nftables.d", is_root => 0, ports => [])->forward_rules ], [], 'an edge without a gateway asks for nothing';
+    unlink "$d/config.d/edge.yml";
+}
 
 # a node without the feature: the doctor's note about a ruleset Hearth did not write (Hearth::CLI::doctor_data asks)
 is_deeply [ Hearth::Firewall::foreign_ruleset_note('') ], [], 'empty ruleset: nothing';
