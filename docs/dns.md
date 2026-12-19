@@ -10,7 +10,8 @@ What the zone for `base_domain` contains:
   `NS` per nameserver;
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
   (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list);
-- what the other features publish: the mail feature's `MX`, SPF, DKIM and DMARC records, and -- for every
+- what the other features publish -- **on this node and on every other node of the suite** ("Records from the
+  whole fleet", below): the mail feature's `MX`, SPF, DKIM and DMARC records, and -- for every
   account's own domain (`ann.<base_domain>`, `docs/mail.md`) -- a **wildcard** `*.<base_domain>` `MX` and SPF
   `TXT`, one pair for them all. A wildcard never answers for a name that has records of its own (`login`,
   `mail`, a site): `hearth dns test anything.<base_domain> MX` names the mail host, `hearth dns test
@@ -45,6 +46,53 @@ writes: anything else found in them is removed on apply. Zones created by other 
 Delegation is the registrar's job: `hearth registrar ns <base_domain> set ns1.<base_domain> ...` and
 `hearth registrar glue <base_domain> ns1.<base_domain> set <public_ip>` (the registrar feature).
 
+## Records from the whole fleet
+
+The zone follows the features of **every node of the suite**, not only this one. In a fleet the mail feature runs
+on the mail pool and the sites on the web pool, machines without a dns feature; their MX, SPF, DKIM, DMARC and
+site names must reach the zone all the same, and they do by themselves:
+
+- **Every node says what it publishes.** `hearth --json status` on any node carries `dns_records`: the records
+  each enabled feature would put in the zone if the dns feature were local -- the same `dns_records()` the
+  modules have always had (`docs/modules.md`; mail: MX, SPF and their wildcards, DKIM under its selector,
+  DMARC, the `mail.`/`imap.`/`smtp.` names; web: every site under base_domain), each
+  `{ zone, name, type, content, ttl?, feature }`, the name whole (`hearth1._domainkey.example.com`). A record
+  that means "this name, at the public address(es)" is **symbolic**: its content is the word **`@public`**,
+  because only the dns node knows `features.dns.public_ip` -- and it is a list when several edges front the
+  fleet, so the dns node writes one A record per address, exactly as for its own sites. The DKIM TXT carries the
+  mail node's key, so the key that signs is the key that is published.
+  ```json
+  { "zone": "example.com", "name": "example.com", "type": "MX", "content": "10 mail.example.com", "feature": "mail" }
+  { "zone": "example.com", "name": "notes.example.com", "type": "A", "content": "@public", "feature": "web" }
+  ```
+- **The dns node asks.** At every `hearth apply`, and every minute from **`hearth-dns-refresh.timer`**
+  (`hearth dns refresh --quiet`), the dns node asks every node in `fleet.nodes` but itself for its status through
+  the fleet listener (`docs/fleet.md`): it needs a master key the nodes allow, like the edge -- `sudo hearth fleet
+  key` on the dns node, `hearth fleet allow "<its line>" --from <its address>` on every node (or `hearth export |
+  hearth import`, which carries the trust). The last answer per node is kept in
+  `/var/lib/hearth/dns/fleet-records.json`: a node that stops answering **keeps its records in the zone** until it
+  is taken out of `fleet.nodes`, and the doctor says since when it has not answered.
+- **One record set.** The dns node's own modules come first, then the nodes in address order, merged: the same
+  record from several nodes is **one record** (two mail nodes, one MX; two web nodes both serving
+  `notes.<base_domain>`, one A set), and anything only one node says is in (the union). A record of which only one
+  content makes sense -- a DKIM key under its selector, a DMARC or SPF policy, a CNAME -- is kept from the **first
+  source** when the sources disagree, and the disagreement is a doctor note (`records conflict:
+  hearth1._domainkey.example.com TXT: mail-b (203.0.113.11) says ..., mail-a (203.0.113.10) says ... -- keeping
+  mail-a's`). Config records still beat everything for their name and type.
+- **A single node sees nothing new.** With no other node in `fleet.nodes` nothing is asked and nothing changes:
+  the zone is derived from this node's own features as before, and `hearth dns refresh` says so and exits.
+
+`hearth dns records` has a **FROM** column -- which node (and feature) publishes each record: `here (dns)`,
+`here (web)`, `mail-a (mail), mail-b (mail)`, `config`; `--json` carries `from` in full. `hearth status` counts them
+(`serving 1 zone on 203.0.113.9, 40 records (17 from 3 nodes)`), and the doctor notes a node in `fleet.nodes`
+that has never answered (and why: no listener, a key not allowed), one that stopped answering, one running a
+hearthd too old to publish its records, and every conflict.
+
+**A new zone is served at once.** PowerDNS keeps the list of zones it serves (the zone cache, rebuilt every
+`zone-cache-refresh-interval` = 300 s) and answers REFUSED for a name under a zone it has not seen yet; after
+adding a zone hearth runs `pdns_control rediscover` (the backends list their zones again, the cache is rebuilt
+now) and then `pdns_control purge` (the packet and query caches, so a negative answer does not outlive a record).
+
 ## How it runs
 
 Before `pdns.service` starts, hearth creates the `pdns` system user (the package would, but hearth needs
@@ -60,7 +108,9 @@ With a remote database the role and schema must exist already; hearth tells you.
 
 ```
 sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
-sudo hearth dns records [<zone>]      what is in the database for a zone
+sudo hearth dns records [<zone>]      what is in the database for a zone, and which node or feature each record came from (FROM)
+sudo hearth dns refresh [--quiet]     ask every node in fleet.nodes for its records now and rewrite the zones if anything
+                                      changed (--quiet: the timer's form, silent unless a zone was rewritten)
 hearth dns test [<name> [<type>]]     ask this node's pdns (default: SOA of base_domain); exit 1 if it fails
 sudo hearth dns challenge set <name> <value> | clear <name>
                                       publish or remove a DNS-01 proof: the TXT record _acme-challenge.<name> (ttl 60,

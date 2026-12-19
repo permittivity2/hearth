@@ -175,6 +175,15 @@ sub https_redirect ($self) {
 }
 # the names the certificate must cover (for the certificates feature): every site's hosts
 sub tls_names ($self) { my ($sites) = $self->sites; return map { @{ $_->{hosts} } } @$sites }
+# what the dns feature publishes for the sites served here (docs/dns.md): an A record for every host under
+# base_domain, at the public address(es) -- content undef, resolved by the dns node from features.dns.public_ip.
+# Every node answers these in `hearth --json status`, so the dns node of a fleet has the sites of the web pool too.
+sub dns_records ($self) {
+    my $bd = $self->base_domain;
+    my ($sites) = eval { $self->sites };
+    my %seen;
+    return map { { zone => $bd, name => $_, type => 'A', content => undef } } grep { !$seen{$_}++ && ($_ eq $bd || /\.\Q$bd\E$/) } map { @{ $_->{hosts} // [] } } @{ $sites // [] };
+}
 # a web vip claims no site: the sites are multi-active and the edge pools them over every node that serves them
 # (docs/edge.md); a feature whose site is one writer at a time behind its own vip (calendar) claims its hosts itself
 sub vip_hosts ($self) { return () }

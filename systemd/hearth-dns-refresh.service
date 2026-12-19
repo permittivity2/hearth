@@ -1,0 +1,12 @@
+[Unit]
+Description=Hearth dns -- ask the nodes of the fleet for their records and write the zones
+Documentation=man:hearth(8)
+After=network-online.target pdns.service
+
+# What hearth-dns-refresh.timer runs every minute on a dns node: `hearth dns refresh --quiet` asks every
+# other node in fleet.nodes for the records its features publish (their fleet listeners; the master key
+# here signs) and rewrites the zones when anything changed -- a mail node's rotated DKIM key, a web node's
+# new site, a node that joined. Silent while nothing changes; a node with no other node to ask exits 0 at once.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth dns refresh --quiet

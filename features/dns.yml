@@ -1,9 +1,9 @@
 name: dns
-summary: Authoritative DNS (PowerDNS) for base_domain -- the records follow the sites and features on this node
+summary: Authoritative DNS (PowerDNS) for base_domain -- the records follow the sites and features of every node of the fleet
 module: Hearth::DNS
 requires: []
 packages: [pdns-server, pdns-backend-pgsql]
-units: [pdns.service]
+units: [pdns.service, hearth-dns-refresh.timer]
 ports: [53]
 footprint:
   ram_mb: 48

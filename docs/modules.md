@@ -116,6 +116,12 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   certificate is in place (reload nginx, restart the listener).
 - `backup_paths()` -- directories the backup feature archives (the mailboxes, the calendars); on a pool sharing one storage the module returns them on the vip holder only (mail: `Hearth::VIP::held`).
 - `status_extra()` -- extra fields for the feature's row in `hearth status --json` (the web feature adds `hosts`, the names it serves; an edge node asks every node this to learn where the sites are).
+- `dns_records()` -- the records the dns feature publishes for this module: `{ zone, name, type, content, ttl }` entries, `zone` defaulting
+  to base_domain, `name` `'@'` for the apex or relative to the zone (`hearth1._domainkey`) unless already under it, `content` **undef**
+  meaning "at the public address(es)" (the dns node writes one A per `features.dns.public_ip`). Collected from every enabled module into
+  `dns_records` of `hearth --json status` (`Hearth::DNS::Records::collect`; the public address travels as the word `@public`), so the dns
+  node of the fleet writes them for features that run on other nodes (`docs/dns.md`, "Records from the whole fleet"). Mail publishes its
+  MX/SPF/DKIM/DMARC and the mail host's names, web its sites.
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`, `patroni@18-main.service`).

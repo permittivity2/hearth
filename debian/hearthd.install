@@ -35,6 +35,8 @@ systemd/hearth-contacts-purge.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.timer usr/lib/systemd/system
 systemd/hearth-edge-refresh.service usr/lib/systemd/system
 systemd/hearth-edge-refresh.timer usr/lib/systemd/system
+systemd/hearth-dns-refresh.service usr/lib/systemd/system
+systemd/hearth-dns-refresh.timer usr/lib/systemd/system
 systemd/hearth-metrics-refresh.service usr/lib/systemd/system
 systemd/hearth-metrics-refresh.timer usr/lib/systemd/system
 systemd/hearth-mail-blocklink.service usr/lib/systemd/system

@@ -46,13 +46,16 @@ What runs:
   `--selector`). With the dns feature on this node the new record is live the moment it is written (no
   verifier ever asked for that name, so nothing is cached) and the new key signs at once; the old one stays
   published for `dkim_retire_days` for mail still in transit, then hearth drops it on the next apply. With
-  DNS elsewhere, `rotate` makes the key and prints the records to publish, `hearth mail dkim activate`
+  DNS elsewhere -- a dns node of the suite picks the new record up within a minute by itself; a provider outside
+  Hearth needs it pasted -- `rotate` makes the key and prints the records to publish, `hearth mail dkim activate`
   switches once they are visible from this node's resolver (`--force` to skip the look), and `hearth mail
   dkim` keeps showing the retiring record until it is time to remove it there. `hearth mail dkim` shows every
   selector per domain (signing / next / retiring, key age, and whether the record is served by this node's pdns
   or visible from its resolver); `retire` drops the old key early. Several mail nodes for one domain must sign with the same keys: `hearth export | hearth import` carries
   them (and which selector signs) from one node to the next; a rotation done on one node reaches the others the same way.
-- **DNS**: with the dns feature enabled, every mail domain gets `MX 10 mail.<base_domain>`, SPF
+- **DNS**: with the dns feature enabled -- on this node, or on any node of the suite: the records below travel to
+  the dns node by themselves, in its `hearth --json status` answer, and are in the zone within a minute
+  (`docs/dns.md`, "Records from the whole fleet") -- every mail domain gets `MX 10 mail.<base_domain>`, SPF
   (`v=spf1 mx -all`), the same two under a wildcard `*.<domain>` for the accounts' own domains, the DKIM public
   key at `<selector>._domainkey` and a DMARC record (`p=` from `dmarc_policy`, reports to
   `postmaster@<domain>`); `mail.`, `imap.` and `smtp.<base_domain>` (the names on the certificate) get A

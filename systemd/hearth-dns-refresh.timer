@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth dns -- refresh the fleet's records every minute
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the dns feature.
+# A record another node gained (a site, a DKIM key) is in the zone within this long.
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
