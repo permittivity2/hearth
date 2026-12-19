@@ -36,7 +36,7 @@ features:
     root: /srv/hearth/backups      # one directory per node under it; the account's home
     user: hearth-backups           # the account the nodes ssh in as
     keep_free_mb: 2048             # status and doctor warn under this much free space
-    host: 203.0.113.9              # the address in the URLs `add` prints (default: this machine's first global address)
+    host: 203.0.113.9              # the address in the URLs `add` prints (default: this node's fleet address -- its fleet.nodes entry -- else its first global address)
     allow: [203.0.113.0/24]        # who may ssh in for borg (default: every address in fleet.nodes); 22/tcp opens to them in the firewall
     storage: auto                  # local | shared | auto: is root on storage other machines share (below)
 ```

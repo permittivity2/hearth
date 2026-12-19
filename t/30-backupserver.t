@@ -68,7 +68,14 @@ is $s->root, "$d/backups", 'root'; is $s->user, 'hearth-backups', 'default user'
 is bs(fcfg => { root => undef })->root, '/srv/hearth/backups', 'default root';
 is $s->authorized_keys, "$d/backups/.ssh/authorized_keys", 'authorized_keys under the root (the user\'s home)';
 is $s->repo_path('node-a'), "$d/backups/node-a", 'one directory per node';
-is $s->host, '203.0.113.9', 'host: the first global address'; is bs(fcfg => { host => 'backups.home.test' })->host, 'backups.home.test', 'or features.backupserver.host';
+is $s->host, '203.0.113.9', 'host: the first global address when nothing says otherwise';
+{
+    my $m = bs(host_ips => ['203.0.113.9', '198.51.100.42']);
+    no warnings 'redefine';
+    local *Hearth::Config::load = sub { return { fleet => { nodes => ['198.51.100.41', '198.51.100.42'] } } };
+    is $m->host, '198.51.100.42', 'host: this node\'s fleet address when fleet.nodes names it (the data plane, not the admin one)';
+    is $m->url('node-a'), 'ssh://hearth-backups@198.51.100.42/./node-a', 'and the URL add prints uses it';
+} is bs(fcfg => { host => 'backups.home.test' })->host, 'backups.home.test', 'or features.backupserver.host';
 is $s->url('node-a'), 'ssh://hearth-backups@203.0.113.9/./node-a', 'the URL a node puts in features.backup.repository';
 is_deeply [ $s->firewall_ports ], [], 'nothing of its own in the firewall without allow or fleet.nodes';
 is_deeply [ bs(fcfg => { allow => ['203.0.113.0/24', '198.51.100.7/32'] })->firewall_ports ], [ { port => 22, proto => 'tcp', from => ['203.0.113.0/24', '198.51.100.7/32'] } ], 'allow: 22/tcp from those networks (borg over ssh)';
