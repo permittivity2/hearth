@@ -70,7 +70,14 @@ is $s->authorized_keys, "$d/backups/.ssh/authorized_keys", 'authorized_keys unde
 is $s->repo_path('node-a'), "$d/backups/node-a", 'one directory per node';
 is $s->host, '203.0.113.9', 'host: the first global address'; is bs(fcfg => { host => 'backups.home.test' })->host, 'backups.home.test', 'or features.backupserver.host';
 is $s->url('node-a'), 'ssh://hearth-backups@203.0.113.9/./node-a', 'the URL a node puts in features.backup.repository';
-is_deeply [ $s->firewall_ports ], [], 'nothing of its own in the firewall';
+is_deeply [ $s->firewall_ports ], [], 'nothing of its own in the firewall without allow or fleet.nodes';
+is_deeply [ bs(fcfg => { allow => ['203.0.113.0/24', '198.51.100.7/32'] })->firewall_ports ], [ { port => 22, proto => 'tcp', from => ['203.0.113.0/24', '198.51.100.7/32'] } ], 'allow: 22/tcp from those networks (borg over ssh)';
+{
+    my $m = bs();
+    no warnings 'redefine';
+    local *Hearth::Config::load = sub { return { fleet => { nodes => ['203.0.113.11', 'root@203.0.113.12', '203.0.113.11', 'not-an-address'] } } };
+    is_deeply [ $m->firewall_ports ], [ { port => 22, proto => 'tcp', from => ['203.0.113.11/32', '203.0.113.12/32'] } ], 'else every address in fleet.nodes, once, as /32 (a user@ prefix dropped, junk skipped)';
+}
 ok !$s->can('backup_paths'), 'a backup server is not backed up by default';
 is_deeply {}, $s->nodes, 'no nodes yet';
 like join("\n", @{ $s->check->{problems} }), qr/the system user hearth-backups does not exist \(sudo hearth apply\)/, 'no user yet: a problem';
