@@ -21,7 +21,9 @@ is the overview; each feature's own page says what it does as a member of a pool
    thing an admin sets is `vip:` on the features whose clients need one address.
 3. **Floating addresses by keepalived** (VRRP, the stock Ubuntu package): one VRRP instance per vip,
    tracking the service, adverts by multicast on the vip's own network, gratuitous ARP on takeover.
-   A vip lives on the fleet plane, never on a public address: public redundancy is DNS's job.
+   A vip lives on the fleet plane, never on a public address: public redundancy is DNS's job -- one `A` per edge
+   address, or with `features.dns.health_aware` one LUA record per name that answers only with the edges whose
+   port 443 is up (`docs/dns.md`, "Health-aware records").
 4. **Storage: `storage: local | shared | auto`** on every feature with data on disk (mail, drive,
    calendar/contacts, backupserver); default `auto` -- shared when the path sits on a network or cluster
    filesystem (`findmnt`), `shared` or `local` to say so by hand. Shared changes what Hearth writes

@@ -9,7 +9,8 @@ What the zone for `base_domain` contains:
 - `SOA` (primary `ns1.<base_domain>`, contact `hostmaster.<base_domain>`, serial bumped on change) and one
   `NS` per nameserver;
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
-  (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list) -- a site with a
+  (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list; with
+  `health_aware` one LUA record per name that answers with the addresses up, "Health-aware records" below) -- a site with a
   dotted host in another zone the suite serves (`host: www.other.example` with `other.example` in `zones`) gets its `A`
   the same way, in that zone; a host in a zone nobody here serves gets none, and the doctor says so;
 - what the other features publish -- **on this node and on every other node of the suite** ("Records from the
@@ -29,6 +30,10 @@ features:
     public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4);
                                   # a list [203.0.113.5, 203.0.113.6] when several edges front the fleet: an A record each
                                   # (a nameserver name gets one of them, the i-th, like its glue)
+    health_aware: false           # true, with two or more addresses in public_ip: every public name is one LUA record
+                                  # answering with the addresses that answer on health_port ("Health-aware records")
+    health_port: 443              # the port the nameserver probes on every public address
+    health_ttl: 120               # the LUA records' ttl
     listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 on this node; never the
                                   # loopback, so systemd-resolved's stub on 127.0.0.53 is left alone)
     nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1])
@@ -49,6 +54,38 @@ writes: anything else found in them is removed on apply. Zones created by other 
 Delegation is the registrar's job: `hearth registrar ns <base_domain> set ns1.<base_domain> ...` and
 `hearth registrar glue <base_domain> ns1.<base_domain> set <public_ip>` (the registrar feature).
 
+## Health-aware records
+
+With two edges a plain `A` record per address keeps handing out a dead edge until its ttl runs out. **`health_aware:
+true`** (default false: nothing changes for a suite that does not set it) with **two or more addresses in `public_ip`**
+writes every name that means "at the public address(es)" -- the apex, `www`, every site the web feature serves, the mail
+host's names (`mail.`, `imap.`, `smtp.`), a site with a dotted host in another zone served here, whatever a node of the
+fleet publishes as `@public` -- as **one PowerDNS LUA record** instead of a set of `A` records (ttl `health_ttl`, 120):
+
+```
+A "ifportup(443, {'203.0.113.5','203.0.113.6'}, {selector='all', backupSelector='all', minimumFailures=2, interval=20})"
+```
+
+An `A` record whose answer is computed when asked: the nameserver itself opens TCP to **port 443 (`health_port`) on
+every public address every 20 s**, from its own point of view (the edges' public addresses, `docs/edge.md`), takes an
+address out after **two failures in a row** (so a dead edge is gone within about 40 s, not a ttl) and puts it back when
+it answers again; the answer is **every address that is up** (`selector='all'`: clients still spread over the edges),
+and **when none is up, all of them** (`backupSelector='all'`): a name is never without an answer, and a check that
+cannot be trusted changes nothing. To a resolver it is an ordinary `A` answer; `dig <name> A` shows the addresses, and
+`hearth dns records` shows the record as it is stored: type `LUA`, the content above, who publishes the name.
+
+What stays plain: the **nameserver names** (`ns1`, `ns2`): their glue at the registrar is one static address each, and
+the names the delegation rests on must not depend on a check. A config record for a derived name replaces the LUA
+record like any derived record (a config `A` for `www` beats it). MX, SPF, DKIM, DMARC and the other record types are
+untouched -- only an `A` at the public address becomes LUA. With **one** public address, or the switch off, every
+record is plain `A` as before; with one address the doctor notes that `health_aware` does nothing.
+
+pdns answers LUA records only with **`enable-lua-records=yes`**, which hearth writes into `pdns.d/hearth.conf` while
+the switch is on (a config change: pdns restarts). The doctor asks the **running** daemon (`pdns_control
+current-config`) -- the switch set but the daemon without it is a problem, as is the apex not answering as `A` (a LUA
+record pdns does not evaluate is no A record at all: NXDOMAIN for every site, the apex an empty answer). Ubuntu's `pdns-server` is built with Lua (it depends on
+`libluajit`), so nothing more is installed. `hearth dns status` says whether the records are plain or health-aware.
+
 ## Records from the whole fleet
 
 The zone follows the features of **every node of the suite**, not only this one. In a fleet the mail feature runs
@@ -62,7 +99,8 @@ site names must reach the zone all the same, and they do by themselves:
   `{ zone, name, type, content, ttl?, feature }`, the name whole (`hearth1._domainkey.example.com`). A record
   that means "this name, at the public address(es)" is **symbolic**: its content is the word **`@public`**,
   because only the dns node knows `features.dns.public_ip` -- and it is a list when several edges front the
-  fleet, so the dns node writes one A record per address, exactly as for its own sites. The DKIM TXT carries the
+  fleet, so the dns node writes one A record per address (or, `health_aware`, the one LUA record -- "Health-aware
+  records"), exactly as for its own sites. The DKIM TXT carries the
   mail node's key, so the key that signs is the key that is published.
   ```json
   { "zone": "example.com", "name": "example.com", "type": "MX", "content": "10 mail.example.com", "feature": "mail" }
@@ -111,7 +149,7 @@ Before `pdns.service` starts, hearth creates the `pdns` system user (the package
 the config file owned by it first), a `pdns` database role with its own password
 (`/etc/hearth/secrets/dns.password`), the `pdns` schema in the suite's database loaded from the
 distribution's `schema.pgsql.sql`, and `/etc/powerdns/pdns.d/hearth.conf` (gpgsql backend, the listen
-addresses, AXFR off, no DNSSEC yet). A changed configuration restarts pdns; record changes are live at
+addresses, AXFR off, no DNSSEC yet, `enable-lua-records=yes` while `health_aware` is on). A changed configuration restarts pdns; record changes are live at
 once (the backend reads the database).
 
 With the database on another node the role and schema are made there too, as the cluster's superuser with the
@@ -122,7 +160,8 @@ same on every dns node: one whose file does not open the existing role is told t
 
 ```
 hearth dns status [--json]            read-only: the line hearth status shows, the zones, the nameservers, public_ip,
-                                      N records (M from the fleet's nodes), the last refresh and what each node said
+                                      health_aware (plain A, or LUA records and the port probed), N records (M from the
+                                      fleet's nodes), the last refresh and what each node said
 sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
 sudo hearth dns records [<zone>]      what is in the database for a zone, and which node or feature each record came from (FROM)
 sudo hearth dns refresh [--quiet]     ask every node in fleet.nodes for its records now and rewrite the zones if anything

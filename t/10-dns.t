@@ -46,6 +46,7 @@ my $runner = sub (@cmd) {
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     return (0, "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n3: eth1    inet 10.50.0.5/22 scope global eth1\n", '') if "@cmd" =~ /^ip -4/;
     return ($dbm{active} ? 0 : 3, '', '') if "@cmd" =~ /is-active/;
+    return (0, $dbm{current_config} // '', '') if "@cmd" eq 'pdns_control current-config';
     return (0, '', '');
 };
 {
@@ -506,7 +507,7 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
           like $o, qr/^  10\.0\.0\.22 \(web-b\): not answering \(no listener on 10\.0\.0\.22:8470 \(down\)\); \d+ records kept from \d+ s ago$/m, 'a quiet node: its kept records said' or diag $o; }
         ($rc, $out, $err) = run('dns', 'status');
         is $rc, 0, 'hearth dns status through the CLI' or diag $err;
-        like $out, qr/^dns: serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5, \d+ records \(\d+ from 3 nodes\)\n  zones:        home\.test, other\.example\n  nameservers:  ns1\.home\.test\n  public_ip:    203\.0\.113\.5\n  records:      \d+ in the zones, \d+ from 3 nodes of the fleet\n  last refresh: \d+ s ago/, 'the config\'s own view' or diag $out;
+        like $out, qr/^dns: serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5, \d+ records \(\d+ from 3 nodes\)\n  zones:        home\.test, other\.example\n  nameservers:  ns1\.home\.test\n  public_ip:    203\.0\.113\.5\n  health_aware: off \(an A record per public address\)\n  records:      \d+ in the zones, \d+ from 3 nodes of the fleet\n  last refresh: \d+ s ago/, 'the config\'s own view' or diag $out;
         ($rc, $out, $err) = run('dns', 'status', 'extra'); is $rc, 2, 'usage';
     }
     ($rc, $out, $err) = run('dns', 'records');
@@ -612,6 +613,123 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     $want = $fy->desired;
     is_deeply [ sort map { "$_->{name} $_->{type}" } grep { $_->{name} =~ /sub\.home\.test$/ } @{ $want->{'home.test'} } ], [ 'hearth1._domainkey.sub.home.test TXT', 'sub.home.test MX', 'wiki.sub.home.test A' ], 'without the child zone: the same names in base_domain\'s zone (a mail domain under base_domain needs no zone of its own)';
     unlike join("\n", @{ $fy->check->{notes} }), qr/sub\.home\.test/, '... nothing to note about them';
+    unlink "$d/config.d/fleet.yml";
+}
+
+# ---- health-aware records (docs/dns.md, "Health-aware records"): features.dns.health_aware with two or more public
+#      addresses makes every name at the public address(es) -- the apex, the sites, the mail host's names, whatever a node
+#      publishes as @public -- one PowerDNS LUA record (ifportup on health_port, ttl health_ttl); the nameserver names
+#      stay plain A; one address or the switch off: plain A as ever; pdns gets enable-lua-records=yes; the doctor
+#      checks the running daemon's config and that the apex answers as A
+{
+    my $P = Hearth::DNS::Records::PUBLIC;
+    my @two = ('203.0.113.11', '203.0.113.12');
+    my $lua = q{A "ifportup(443, {'203.0.113.11','203.0.113.12'}, {selector='all', backupSelector='all', minimumFailures=2, interval=20})"};
+    my $h = dns(public_ip => [@two], nameservers => [qw(ns1 ns2)], health_aware => 1);
+    is $h->lua_content(@two), $lua, 'the LUA content: ifportup on 443 over every public address in order; all that are up, all when none is; two failures; every 20 s';
+    ok $h->lua_active, 'two addresses and the switch: LUA records in use';
+    ok !dns(public_ip => [@two])->lua_active, 'the switch off (the default): not'; ok !dns(public_ip => '203.0.113.11', health_aware => 1)->lua_active, 'one address: not';
+    ok !dns(public_ip => [@two], health_aware => 'false')->health_aware, 'the word false is off'; ok dns(public_ip => [@two], health_aware => 'yes')->health_aware, 'yes is on';
+    my $want = $h->desired->{'home.test'};
+    my $of = sub ($name, $type) { [ sort map { $_->{content} } grep { $_->{name} eq $name && $_->{type} eq $type } @$want ] };
+    is_deeply $of->('home.test', 'LUA'), [$lua], 'the apex: one LUA record'; is_deeply $of->('home.test', 'A'), [], '... and no plain A';
+    is_deeply $of->('wiki.home.test', 'LUA'), [$lua], 'a site the web feature serves here: LUA'; is_deeply $of->('wiki.home.test', 'A'), [], '... no A';
+    is_deeply $of->('www.home.test', 'LUA'), [$lua], 'www too';
+    is_deeply $of->('ns1.home.test', 'A'), ['203.0.113.11'], 'the nameserver names stay plain A (their glue is static)'; is_deeply $of->('ns2.home.test', 'A'), ['203.0.113.12'], '... one address each, as before';
+    is_deeply $of->('ns1.home.test', 'LUA'), [], '... no LUA record for them';
+    my ($apex) = grep { $_->{name} eq 'home.test' && $_->{type} eq 'LUA' } @$want;
+    is $apex->{ttl}, 120, 'ttl 120 (health_ttl)'; is_deeply [ map { "$_->{who} $_->{feature}" } @{ $apex->{from} } ], [ 'here dns', 'here web' ], 'from: dns (the apex) and the landing site, as the A set was';
+    is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'ext.other.example' && $_->{type} eq 'LUA' } @{ dns(public_ip => [@two], zones => ['other.example'], health_aware => 1)->desired->{'other.example'} } ], [$lua], 'a site with a dotted host in another zone served here: LUA as well';
+    my ($k) = grep { $_->{name} eq 'home.test' && $_->{type} eq 'LUA' } @{ dns(public_ip => [@two], health_aware => 1, health_port => 8443, health_ttl => 60)->desired->{'home.test'} };
+    like $k->{content}, qr/^A "ifportup\(8443, \{'203\.0\.113\.11','203\.0\.113\.12'\}, /, 'health_port'; is $k->{ttl}, 60, 'health_ttl';
+    # off, or one address: plain A as ever
+    my $off = dns(public_ip => [@two])->desired->{'home.test'};
+    is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'home.test' && $_->{type} eq 'A' } @$off ], [@two], 'the switch off: an A per address'; ok !(grep { $_->{type} eq 'LUA' } @$off), '... no LUA record anywhere';
+    my $one = dns(public_ip => '203.0.113.11', health_aware => 1)->desired->{'home.test'};
+    is_deeply [ map { $_->{content} } grep { $_->{name} eq 'home.test' && $_->{type} eq 'A' } @$one ], ['203.0.113.11'], 'one address with the switch on: plain A'; ok !(grep { $_->{type} eq 'LUA' } @$one), '... no LUA record';
+    # a config A record for a name beats the derived LUA record (the name's A by another type)
+    my $ov = dns(public_ip => [@two], health_aware => 1, records => [ { name => 'www', type => 'A', content => '203.0.113.9' } ])->desired->{'home.test'};
+    is_deeply [ map { "$_->{type} $_->{content}" } grep { $_->{name} eq 'www.home.test' } @$ov ], ['A 203.0.113.9'], 'a config A for www replaces the derived LUA record';
+    ok((grep { $_->{name} eq 'wiki.home.test' && $_->{type} eq 'LUA' } @$ov), '... the other names keep theirs');
+    # the fleet's records: a web node's site and the mail node's host names (@public) arrive as LUA; MX, SPF untouched; a
+    # nameserver name a node publishes stays plain
+    my $web = { hearth => '0.70.0', hostname => 'web-d', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                dns_records => [ { zone => 'home.test', name => 'notes.home.test', type => 'A', content => $P, feature => 'web' }, { zone => 'home.test', name => 'ns2.home.test', type => 'A', content => $P, feature => 'web' } ] };
+    my $mail = { hearth => '0.70.0', hostname => 'mail-d', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                 dns_records => [ { zone => 'home.test', name => 'mail.home.test', type => 'A', content => $P, feature => 'mail' }, { zone => 'home.test', name => 'imap.home.test', type => 'A', content => $P, feature => 'mail' },
+                                  { zone => 'home.test', name => 'home.test', type => 'MX', content => '10 mail.home.test', feature => 'mail' }, { zone => 'home.test', name => '*.home.test', type => 'MX', content => '10 mail.home.test', feature => 'mail' },
+                                  { zone => 'home.test', name => 'home.test', type => 'TXT', content => '"v=spf1 mx -all"', feature => 'mail' } ] };
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.24, 10.0.0.14]\n");
+    local $main::fleet_client = FakeFleetClient->new;
+    local %main::status = ('10.0.0.24' => $web, '10.0.0.14' => $mail);
+    my $fh = dns(public_ip => [@two], nameservers => [qw(ns1 ns2)], health_aware => 1, listen => ['10.50.0.5']);
+    is_deeply [ $fh->ask_nodes ], ['10.0.0.24', '10.0.0.14'], 'both nodes answered';
+    $want = $fh->desired->{'home.test'};
+    is_deeply $of->('notes.home.test', 'LUA'), [$lua], 'a web node\'s site (@public) is one LUA record'; is_deeply $of->('notes.home.test', 'A'), [], '... no A';
+    is_deeply $of->('mail.home.test', 'LUA'), [$lua], 'the mail host\'s name from the mail node: LUA'; is_deeply $of->('imap.home.test', 'LUA'), [$lua], 'imap. too';
+    is_deeply $of->('home.test', 'MX'), ['10 mail.home.test'], 'the MX untouched'; is_deeply $of->('*.home.test', 'MX'), ['10 mail.home.test'], 'the wildcard MX untouched'; is_deeply $of->('home.test', 'TXT'), ['"v=spf1 mx -all"'], 'SPF untouched';
+    is_deeply $of->('ns2.home.test', 'A'), [@two], 'a nameserver name a node publishes at @public: plain A per address (and the dns feature\'s own), never LUA'; is_deeply $of->('ns2.home.test', 'LUA'), [], '... indeed';
+    my ($notes) = grep { $_->{name} eq 'notes.home.test' } @$want; is_deeply [ map { $_->{who} } @{ $notes->{from} } ], ['10.0.0.24'], '... from the web node';
+    # into the database as type LUA, content as is; idempotent
+    @cmds = ();
+    my @ch = $fh->reconcile;
+    like "@ch", qr/updated zone home\.test/, 'the zone written with the LUA records' or diag explain \@ch;
+    my ($row) = grep { $_->{name} eq 'notes.home.test' } @{ $dbh->{records} };
+    is_deeply [ @$row{qw(type content ttl prio)} ], [ 'LUA', $lua, 120, 0 ], 'stored as type LUA, the content as is, ttl 120, no priority' or diag explain $row;
+    is scalar(grep { $_->{name} eq 'home.test' && $_->{type} eq 'A' } @{ $dbh->{records} }), 0, 'no plain A for the apex in the database';
+    is_deeply [ dns(public_ip => [@two], nameservers => [qw(ns1 ns2)], health_aware => 1, listen => ['10.50.0.5'])->reconcile ], [], 'stored and desired compare equal: nothing on the second run';
+    # pdns.conf: enable-lua-records=yes while the switch is on (a config change, so pdns restarts)
+    like dns(public_ip => [@two], health_aware => 1, listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/^enable-lua-records=yes$/m, 'pdns.conf: enable-lua-records=yes';
+    unlike dns(public_ip => [@two], listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/lua/, '... not without the switch';
+    like dns(public_ip => '203.0.113.11', health_aware => 1, listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/^enable-lua-records=yes$/m, '... written with one address too (a second needs no further change)';
+    $fakedb->{roles}{pdns} = 1; $fakedb->{schema} = 1;
+    my $pm = dns(public_ip => [@two], health_aware => 1, listen => ['10.50.0.5']);
+    like join(' ', $pm->prepare), qr/updated .*pdns\.d\/hearth\.conf/, 'prepare rewrites the file'; ok $pm->{config_changed}, '... and pdns will restart';
+    like slurp("$d/pdns/pdns.d/hearth.conf"), qr/^enable-lua-records=yes$/m, 'on disk';
+    # hearth dns records / status through the CLI
+    my $dns_conf = slurp("$d/config.d/dns.yml");
+    spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n    public_ip: [203.0.113.11, 203.0.113.12]\n    nameservers: [ns1, ns2]\n    listen: [10.50.0.5]\n    health_aware: true\n");
+    my ($rc, $out, $err) = run('dns', 'records');
+    is $rc, 0, 'hearth dns records' or diag $err;
+    like $out, qr/^notes\.home\.test\s+LUA\s+120\s+A "ifportup\(443, \{'203\.0\.113\.11','203\.0\.113\.12'\}, \{selector='all', backupSelector='all', minimumFailures=2, interval=20\}\)"\s+web-d \(web\)$/m, 'a LUA record: its type, ttl, the content as written, who publishes the name' or diag $out;
+    like $out, qr/^ns1\.home\.test\s+A\s+300\s+203\.0\.113\.11\s+here \(dns\)$/m, 'a nameserver: plain A';
+    unlike $out, qr/^home\.test\s+A\s/m, 'no plain A for the apex';
+    $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'A', ttl => 120, data => '203.0.113.11' }, { name => 'home.test', type => 'A', ttl => 120, data => '203.0.113.12' } ] };
+    ($rc, $out, $err) = run('dns', 'status');
+    like $out, qr/^  health_aware: on: every public name is one LUA record answering with the addresses up on port 443 \(ttl 120\); the nameserver names plain A$/m, 'dns status says so' or diag $out;
+    ($rc, $out, $err) = run('--json', 'dns', 'status');
+    my $j = JSON::PP->new->decode($out);
+    ok $j->{health_aware} && $j->{lua_records}, 'json: health_aware, lua_records'; is_deeply [ @$j{qw(health_port health_ttl)} ], [ 443, 120 ], 'json: the knobs';
+    spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n    public_ip: 203.0.113.11\n    listen: [10.50.0.5]\n    health_aware: true\n");
+    ($rc, $out, $err) = run('dns', 'status');
+    like $out, qr/^  health_aware: on, but one public address: plain A records \(nothing to choose between\)$/m, 'one address: said';
+    like $out, qr/^  note: health_aware does nothing with one public address: the records stay plain A \(public_ip: a list, one address per edge\)$/m, '... and the doctor\'s note under it' or diag $out;
+    spew_atomic("$d/config.d/dns.yml", $dns_conf);
+    ($rc, $out, $err) = run('dns', 'status');
+    like $out, qr/^  health_aware: off \(an A record per public address\)$/m, 'off: said';
+    # the doctor: the knobs checked; one address a note; pdns running without enable-lua-records a problem; the apex not
+    # answering as A a problem (a LUA record pdns does not evaluate is no A record at all: NXDOMAIN for every site)
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1, health_port => 'web', health_ttl => -1)->check->{problems} }), qr/health_port must be a port number \(1-65535\).*health_ttl must be a whole number of seconds/s, 'the knobs checked';
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1, health_port => 70000)->check->{problems} }), qr/health_port must be a port number/, 'a port out of range';
+    $dbm{active} = 0;
+    is_deeply dns(public_ip => '203.0.113.11', health_aware => 1)->check->{problems}, [], 'one address: no problem';
+    like join("\n", @{ dns(public_ip => '203.0.113.11', health_aware => 1)->check->{notes} }), qr/^health_aware does nothing with one public address/m, '... a note';
+    unlike join("\n", @{ dns(public_ip => [@two], health_aware => 1)->check->{notes} }), qr/health_aware/, 'two addresses: no such note';
+    is_deeply dns(public_ip => [@two], health_aware => 1)->check->{problems}, [], 'pdns not running: nothing to check (the unit check says)';
+    $dbm{active} = 1;
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1)->check->{problems} }), qr/^health_aware is set but the running pdns has enable-lua-records off: the public names \(LUA records\) cannot be answered -- hearth apply writes it and restarts pdns$/m, 'running without enable-lua-records: a problem' or diag explain dns(public_ip => [@two], health_aware => 1)->check;
+    ok((grep { "@{ $_->{argv} }" eq 'pdns_control current-config' } @cmds), 'asked of the running daemon (pdns_control current-config), not read off the disk');
+    $dbm{current_config} = "# comments\nenable-lua-records=yes\nlaunch=gpgsql\n";
+    is_deeply dns(public_ip => [@two], health_aware => 1)->check->{problems}, [], 'enable-lua-records on and the apex answering as A: clean' or diag explain dns(public_ip => [@two], health_aware => 1)->check;
+    $dbm{current_config} = "enable-lua-records=no\n";
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1)->check->{problems} }), qr/enable-lua-records off/, 'set to no: the same problem';
+    $dbm{current_config} = "enable-lua-records=yes\n";
+    $probe{res} = { rcode => 'SERVFAIL', aa => 0, answers => [] };
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1)->check->{problems} }), qr/^pdns does not answer home\.test A on 10\.0\.0\.5 \(SERVFAIL\): the health-aware LUA record is not evaluated \(enable-lua-records off, or a pdns built without Lua\)$/m, 'SERVFAIL for the apex A: the LUA record is not evaluated';
+    $probe{res} = { rcode => 'NOERROR', aa => 1, answers => [ { name => 'home.test', type => 'SOA', ttl => 300, data => 'x' } ] };
+    like join("\n", @{ dns(public_ip => [@two], health_aware => 1)->check->{problems} }), qr/^pdns does not answer home\.test A on 10\.0\.0\.5 \(NOERROR\)/m, 'an answer without an A record: the same';
+    unlike join("\n", @{ dns(public_ip => [@two])->check->{problems} }), qr/LUA|lua/, 'the switch off: none of this';
+    $dbm{active} = 0; delete $dbm{current_config};
     unlink "$d/config.d/fleet.yml";
 }
 
