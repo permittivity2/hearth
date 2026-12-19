@@ -36,6 +36,7 @@ $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_
 $ENV{HEARTH_PROMETHEUS_DIR} = "$d/prom"; $ENV{HEARTH_GRAFANA_DIR} = "$d/grafana"; $ENV{HEARTH_METRICS_SHARE} = "$root/share/metrics";
 $ENV{HEARTH_METRICS_STATE} = "$d/state/fleet.json"; $ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";
 $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_CA_DIR} = "$d/ca"; $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+$ENV{HEARTH_SYSTEM_CA} = "$d/system-ca.crt"; spew_atomic("$d/system-ca.crt", "-----BEGIN CERTIFICATE-----\nsystem-root-1\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nsystem-root-2\n-----END CERTIFICATE-----\n");
 
 # ---- the manifest
 require Hearth::Features;
@@ -285,9 +286,34 @@ my $ams = metrics(fcfg => { smtp => 'smtp.example.net:587', smtp_user => 'alerts
 like $ams, qr/smtp_smarthost: 'smtp\.example\.net:587'\n.*\n.*\n  smtp_auth_username: 'alerts\@home\.test'\n  smtp_auth_password_file: '\Q$d\E\/state\/metrics-smtp\.password'\n  smtp_require_tls: true\n/, 'a server with a password: the user, the file, TLS required';
 unlike $ams, qr/^x$/m, 'the password itself is nowhere in the config';
 my $bb = slurp("$d/prom/blackbox.yml");
-like $bb, qr/^modules:\n  https_site:\n    prober: http\n    timeout: 10s\n    http:\n      method: GET\n      valid_status_codes: \[200, 204, 301, 302, 303, 307, 308, 401, 403, 404\]\n      follow_redirects: false\n      fail_if_not_ssl: true\n      preferred_ip_protocol: ip4\n      tls_config:\n        ca_file: \Q$d\E\/prom\/ca\.crt/m, 'the https module: served over TLS is up, the Hearth CA trusted';
+like $bb, qr/^modules:\n  https_site:\n    prober: http\n    timeout: 10s\n    http:\n      method: GET\n      valid_status_codes: \[200, 204, 301, 302, 303, 307, 308, 401, 403, 404\]\n      follow_redirects: false\n      fail_if_not_ssl: true\n      preferred_ip_protocol: ip4\n      tls_config:\n        ca_file: \Q$d\E\/prom\/ca-bundle\.crt    # the system CAs and the Hearth CA/m, 'the https module: served over TLS is up, the bundle trusted';
 like $bb, qr/^  http_site:\n    prober: http\n(?:.*\n){4}      follow_redirects: false\n      preferred_ip_protocol: ip4\n/m, 'and the plain one';
-is slurp("$d/prom/ca.crt"), slurp("$d/ca/ca.crt"), 'the CA copied for the prometheus user';
+# the bundle: the system store first, then the Hearth CA -- a site on Let's Encrypt and one on the Hearth CA verify alike
+my $bundle = slurp("$d/prom/ca-bundle.crt");
+like $bundle, qr/^# Managed by hearth \(metrics feature\)/, 'the bundle is ours';
+like $bundle, qr/system-root-1.*system-root-2.*\n-----BEGIN CERTIFICATE-----\nfake\n/s, 'the system CAs, then the Hearth CA' or diag $bundle;
+is index($bundle, slurp("$d/system-ca.crt")), index($bundle, "# the system CA store") + length("# the system CA store ($d/system-ca.crt)\n"), 'the system store copied whole';
+ok !-e "$d/prom/ca.crt", 'no copy of the Hearth CA alone';
+{   # the old copy of the Hearth CA alone is removed when found; a Hearth CA on a Let's Encrypt node (imported) is in the bundle too
+    spew_atomic("$d/prom/ca.crt", "old\n");
+    like join("\n", metrics()->write_server_files), qr/^removed \Q$d\E\/prom\/ca\.crt$/m, 'the old ca.crt removed'; ok !-e "$d/prom/ca.crt", 'gone';
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    is metrics()->ca_source, "$d/ca/ca.crt", 'the Hearth CA counts whatever the manager: the file is here';
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n");
+    # no Hearth CA at all: the bundle is the system store alone, and the prober still has a ca_file
+    rename "$d/ca/ca.crt", "$d/ca/ca.crt.away";
+    my @c = metrics()->write_server_files;
+    like "@c", qr/rewrote \Q$d\E\/prom\/ca-bundle\.crt/, 'the bundle rewritten without it';
+    unlike slurp("$d/prom/ca-bundle.crt"), qr/fake/, 'the Hearth CA gone from it'; like slurp("$d/prom/ca-bundle.crt"), qr/system-root-2/, 'the system store stays';
+    like slurp("$d/prom/blackbox.yml"), qr/ca_file: \Q$d\E\/prom\/ca-bundle\.crt/, 'the prober still points at the bundle';
+    # no system store either: no bundle, no tls_config (the prober falls back to the system roots it finds itself)
+    rename "$d/system-ca.crt", "$d/system-ca.crt.away";
+    @c = metrics()->write_server_files;
+    like "@c", qr/removed \Q$d\E\/prom\/ca-bundle\.crt/, 'no CA anywhere: the bundle goes'; unlike slurp("$d/prom/blackbox.yml"), qr/tls_config/, 'and the prober has no ca_file';
+    rename "$d/system-ca.crt.away", "$d/system-ca.crt"; rename "$d/ca/ca.crt.away", "$d/ca/ca.crt";
+    metrics()->write_server_files;
+    is slurp("$d/prom/ca-bundle.crt"), $bundle, 'the bundle as before';
+}
 like slurp("$d/etc/prometheus.service.d/hearth-metrics.conf"), qr{^ExecStart=\nExecStart=/usr/bin/prometheus --config\.file=\Q$d\E/prom/prometheus\.yml --storage\.tsdb\.path=\Q$d\E/tsdb --storage\.tsdb\.retention\.time=30d --web\.listen-address=127\.0\.0\.1:9090 --web\.external-url=https://metrics\.home\.test/prometheus/ --web\.route-prefix=/prometheus/\n}m, 'the Prometheus flags';
 like slurp("$d/etc/prometheus-alertmanager.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/alertmanager\.yml .*--web\.listen-address=127\.0\.0\.1:9093 --web\.external-url=https://metrics\.home\.test/alertmanager/ --web\.route-prefix=/alertmanager/ --cluster\.listen-address=\n}m, 'the Alertmanager flags';
 like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/blackbox\.yml --web\.listen-address=127\.0\.0\.1:9115\n}m, 'the prober flags';
