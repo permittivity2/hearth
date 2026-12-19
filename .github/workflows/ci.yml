@@ -139,7 +139,7 @@ jobs:
           sudo hearth enable certificates
           sudo hearth cert status
           sudo hearth cert ca > /tmp/hearth-ca.crt
-          curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ | grep "<h1>example.com</h1>" >/dev/null
+          ok=0; for i in $(seq 1 15); do if curl -fsS --cacert /tmp/hearth-ca.crt --resolve example.com:443:127.0.0.1 https://example.com/ 2>/dev/null | grep "<h1>example.com</h1>" >/dev/null; then ok=1; break; fi; sleep 1; done; test $ok = 1   # nginx binds :443 a moment after the reload
           sudo hearth apply   # webmail re-registers its OAuth callback as https now that the site is
           curl -sS -o /dev/null -D /tmp/wm-headers.txt -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve webmail.example.com:443:127.0.0.1 https://webmail.example.com/ | grep "302 https://login.example.com/oauth/authorize" >/dev/null || { cat /tmp/wm-headers.txt; sudo tail -20 /var/log/roundcube/errors.log; sudo grep -n oauth /etc/roundcube/config.inc.php | sed 's/secret.*/secret.../'; exit 1; }
           # the mail host name in a browser means webmail
