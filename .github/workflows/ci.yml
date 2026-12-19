@@ -126,7 +126,7 @@ jobs:
           sudo hearth backup check
           sudo hearth backupserver status | grep "^ci-node " | grep "just now" >/dev/null
           sudo hearth backupserver check | grep "^ci-node: ok" >/dev/null
-          if sudo env BORG_RSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new" borg list ssh://hearth-backups@127.0.0.1/./other 2>/tmp/bs-other.txt; then echo "another node's repository was reachable"; exit 1; fi
+          if sudo env BORG_RSH="ssh -i /etc/hearth/backup/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" borg list ssh://hearth-backups@127.0.0.1/./other 2>/tmp/bs-other.txt; then echo "another node's repository was reachable"; exit 1; fi
           grep -i "not allowed" /tmp/bs-other.txt >/dev/null
           hearth status
           # webmail for real: roundcube behind nginx on the identity-backed dovecot
