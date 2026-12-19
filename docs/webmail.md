@@ -15,7 +15,8 @@ features:
     password: true         # Settings > Password changes the account's password (through identity)
     dark: true             # dark by default; false: the browser's preference decides
     mail_host: 203.0.113.41   # where IMAP (993) and submission (587) are when the mail feature is not here: the mail
-                              # pool's vip (default: this node's Dovecot and Postfix, when the mail feature runs here)
+                              # pool's vip (default: features.mail.vip when the mail feature here has one, else this
+                              # node's Dovecot and Postfix)
     mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain> for
                                      # IMAP and smtp.<base_domain> for submission when mail_host is an address)
     carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube ("The suite's address
@@ -71,10 +72,11 @@ features:
   holding the mailbox side answers (`docs/mail.md`, "The vip") -- or a host name. Without the mail feature on
   this node it is **required**: `hearth enable webmail` and `hearth apply` refuse with *webmail needs the mail
   feature here, or features.webmail.mail_host naming the mail server (the mail pool's vip)*, and `hearth status`
-  reports the same problem, until it is set. With the mail feature here it is optional and wins when set -- on a
-  mail pool that runs webmail as well, point it at the vip too: only the holder serves the mailboxes, a node's
-  own Dovecot must not. Without it, the mail feature here, the config is what it always was: `tls://localhost:143`
-  and `tls://localhost:587`, the local certificate taken as it is.
+  reports the same problem, until it is set. With the mail feature here it is optional: on a mail pool
+  (`features.mail.vip` set) Roundcube talks to the vip by itself, verified under the same names -- only the
+  holder serves the mailboxes, a node's own Dovecot must not be asked -- and an explicit `mail_host` still wins;
+  on a mail node without a vip the config is what it always was: `tls://localhost:143` and `tls://localhost:587`,
+  the local certificate taken as it is.
 - With `mail_host`, `config.inc.php` gets `imap_host = 'ssl://203.0.113.41:993'` and `smtp_host =
   'tls://203.0.113.41:587'` (Roundcube 1.6 takes the scheme and the port in the host), and the **certificate is
   verified**: `imap_conn_options` and `smtp_conn_options` carry `verify_peer`, `verify_peer_name` and `peer_name`

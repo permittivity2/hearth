@@ -482,6 +482,26 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     wm(mail_host => '203.0.113.41')->prepare;
     like slurp("$d/rc/config.inc.php"), qr/imap_host'\] = 'ssl:\/\/203\.0\.113\.41:993'/, 'mail here and mail_host set: the setting wins';
     is_deeply [ map { $_->{name} } wm(mail_host => '203.0.113.41')->http_sites ], [ 'webmail', 'mail-to-webmail' ], 'the mail.<base_domain> redirect is the mail feature\'s, served where it runs';
+    # a mail pool (the mail feature here with features.mail.vip): the vip is the default -- only the holder serves IMAP, this
+    # node's own Dovecot must not be asked -- verified under the same imap./smtp. names; an explicit mail_host still wins
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    vip: 203.0.113.140\n");
+    %open = ('203.0.113.140:993' => 1);
+    my $mp = wm();
+    is $mp->mail_host, '203.0.113.140', 'mail here with a vip: mail_host defaults to the vip';
+    like "@{[ $mp->prepare ]}", qr/wrote \Q$d\E\/rc\/config\.inc\.php/, 'and the config changes';
+    my $cp = slurp("$d/rc/config.inc.php");
+    like $cp, qr/^\$config\['imap_host'\] = 'ssl:\/\/203\.0\.113\.140:993';$/m, 'imap_host: the vip, implicit TLS on 993';
+    like $cp, qr/^\$config\['smtp_host'\] = 'tls:\/\/203\.0\.113\.140:587';$/m, 'smtp_host: the vip, STARTTLS on 587';
+    like $cp, qr/^\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'imap\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'verified as imap.<base_domain>';
+    like $cp, qr/^\$config\['smtp_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'smtp\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'and as smtp.<base_domain>';
+    unlike $cp, qr/localhost|allow_self_signed/, 'nothing of the loopback';
+    is $mp->status_text, 'answering at http://webmail.home.test/ (php 8.5), mail at 203.0.113.140', 'hearth status names the vip';
+    is_deeply [ grep { /993|mail/ } @{ $mp->check->{notes} }, @{ $mp->check->{problems} } ], [], 'the vip answers on 993: nothing to say';
+    is wm(mail_host => 'mx.other.example')->mail_host, 'mx.other.example', 'an explicit mail_host wins over the vip';
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    vip: not-an-address\n");
+    is wm()->mail_host, undef, 'a vip that is not an address (the mail feature\'s check says so) leaves webmail on the loopback';
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+    is wm()->mail_host, undef, 'no vip: no mail_host';
     # and without the setting, the mail feature here: today's config, to the letter
     wm()->prepare;
     like slurp("$d/rc/config.inc.php"), qr/^\$config\['imap_host'\] = 'tls:\/\/localhost:143';\n\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true\]\];\n\$config\['smtp_host'\] = 'tls:\/\/localhost:587';\n\$config\['smtp_user'\] = '%u';\n\$config\['smtp_pass'\] = '%p';\n\$config\['smtp_conn_options'\] = \['ssl' => \['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true\]\];$/m, 'the mail feature here: the loopback, STARTTLS, the local certificate as it is';

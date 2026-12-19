@@ -25,7 +25,8 @@ use Digest::SHA qw(sha256_hex);
 #       title: Mail                # shown in the browser
 #       dark: true                 # Roundcube dark by default (false: the browser's preference decides)
 #       mail_host: 203.0.113.41    # where IMAP (993) and submission (587) are when the mail feature is not here:
-#                                  # the mail pool's vip (default: this node's Dovecot and Postfix, when mail runs here)
+#                                  # the mail pool's vip (default: features.mail.vip when the mail feature here has
+#                                  # one, else this node's Dovecot and Postfix)
 #       mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain>
 #                                        # for IMAP, smtp.<base_domain> for submission, when mail_host is an address)
 #       carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube (default: the
@@ -176,13 +177,17 @@ sub http_sites ($self) {
 # the certificate verified -- against the Hearth CA when this node has one with the system store beside
 # it, or the system bundle alone -- under features.webmail.mail_name as the peer name: by default the
 # names the mail feature puts on its certificate (imap.<base_domain> for IMAP, smtp.<base_domain> for
-# submission) when mail_host is an address, the host name itself otherwise. The setting wins over the
-# mail feature here (on a mail pool, point webmail at the vip too: only the holder serves the mailboxes).
-# Neither: prepare refuses with NEEDS_MAIL and check says the same. XOAUTH2 needs nothing of this module:
-# Roundcube hands the login's token to Dovecot wherever it is, and Dovecot asks the login (docs/mail.md).
+# submission) when mail_host is an address, the host name itself otherwise. On a mail pool -- the mail
+# feature here with features.mail.vip -- the vip is the default: only the holder serves IMAP, delivery and
+# SASL (docs/mail.md, "The vip"), a node's own Dovecot must not be asked; an explicit mail_host still wins,
+# and a mail node without a vip keeps the loopback. Neither here nor named: prepare refuses with NEEDS_MAIL
+# and check says the same. XOAUTH2 needs nothing of this module: Roundcube hands the login's token to
+# Dovecot wherever it is, and Dovecot asks the login (docs/mail.md).
 use constant NEEDS_MAIL => "webmail needs the mail feature here, or features.webmail.mail_host naming the mail server (the mail pool's vip)";
 sub mail_here   ($self) { return $self->config->is_enabled('mail') ? 1 : 0 }
-sub mail_host   ($self) { my $h = $self->fcfg->{mail_host}; return undef unless defined $h && !ref $h && $h =~ /\S/; return lc($h =~ s/^\s+|\s+$//gr) }
+# the mail pool's vip, when the mail feature here has one (as Hearth::VIP reads it: an IPv4 address, or nothing)
+sub mail_vip    ($self) { return undef unless $self->mail_here; my $f = $self->config->load->{features}{mail}; my $v = ref $f eq 'HASH' ? $f->{vip} : undef; return (defined $v && !ref $v && valid_ipv4($v)) ? $v : undef }
+sub mail_host   ($self) { my $h = $self->fcfg->{mail_host}; return $self->mail_vip unless defined $h && !ref $h && $h =~ /\S/; return lc($h =~ s/^\s+|\s+$//gr) }
 sub mail_name   ($self) { my $n = $self->fcfg->{mail_name}; return undef unless defined $n && !ref $n && $n =~ /\S/; return lc($n =~ s/^\s+|\s+$//gr) }
 sub mail_remote ($self) { return defined $self->mail_host ? 1 : 0 }
 # the name the mail server's certificate must carry, for 'imap' and for 'smtp'
