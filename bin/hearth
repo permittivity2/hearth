@@ -473,10 +473,14 @@ Full reference: F</usr/share/doc/hearthd/mail.md>.
 =head2 backup
 
 Nightly borg backups (B<hearth-backup.timer>): a C<pg_dump> of the suite's
-database, F</etc/hearth> and the mailboxes go to C<features.backup.repository>
+database, F</etc/hearth> and the stores (mailboxes, drive, collections) go to C<features.backup.repository>
 (a local path or C<ssh://>), pruned to C<keep>. The passphrase is made on
 enable in F</etc/hearth/secrets/backup.passphrase>: keep a copy elsewhere.
-Status flags a failed or stale (two days) backup.
+One archive per run, C<E<lt>hostE<gt>-E<lt>stampE<gt>> (the config, the dump and
+what root reads), plus C<E<lt>hostE<gt>-E<lt>storeE<gt>-E<lt>stampE<gt>> (mail,
+drive, calendar) for a store on shared storage that root cannot read, made by
+borg running as the store's owner. Status flags a failed or stale (two days)
+backup and names a store whose archive failed.
 
   hearth backup run | list | check | info | extract | drill | key
 

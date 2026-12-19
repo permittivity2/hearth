@@ -193,7 +193,7 @@ have written: `collection-root/<email>/<name>/.Radicale.props` (the tag and the 
 file per item -- `<uid>.ics`, each a `VCALENDAR` of its own around the one component, with the source's
 `PRODID` and the `VTIMEZONE` blocks the component refers to, alarms kept with their event; or
 `<uid>.vcf`, the card as it was. Owner `radicale`, directories `0750`, files `0640` (what Radicale's own umask
-makes, so the backup reads imported items as the radicale group on a shared directory); Radicale's own lock
+makes; on a shared directory the backup reads the collections as radicale, `docs/backup.md`); Radicale's own lock
 is taken while writing. The display name is `--name`, else the file's `X-WR-CALNAME`, else its base
 name. A collection of the account with that name already (whatever its directory is called) takes the
 items that are not there yet, **by UID**, and the rest are left alone, so the import can be run again; a

@@ -8,20 +8,22 @@ use YAML::XS ();
 use JSON::PP ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret errmsg bool);
 use Hearth::DB::Client;
+use Hearth::Storage;
 
 # Feature module `backup`: borg. Every night (hearth-backup.timer) `hearth backup
 # run` dumps the suite's database, then sends the dump, /etc/hearth (config,
-# secrets, TLS and DKIM keys) and the mailboxes to the repository, prunes to the
-# keep policy and compacts. The repository is a local path or ssh://; the
-# passphrase lives in /etc/hearth/secrets/backup.passphrase (made on enable).
-# Keep a copy of that passphrase somewhere else: without it the backups are noise.
+# secrets, TLS and DKIM keys) and the stores (the mailboxes, the drive, the
+# collections) to the repository, prunes to the keep policy and compacts. The
+# repository is a local path or ssh://; the passphrase lives in
+# /etc/hearth/secrets/backup.passphrase (made on enable). Keep a copy of that
+# passphrase somewhere else: without it the backups are noise.
 #
 #   features:
 #     backup:
 #       enabled: true
 #       repository: /var/backups/hearth/borg       # or ssh://hearth-backups@host/./<node>: a backupserver node (hearth backup key here, hearth backupserver add there)
 #       keep: { daily: 14, weekly: 8, monthly: 12 }
-#       paths: [/srv/wiki]                         # extra paths; /etc/hearth and the mailboxes are always in
+#       paths: [/srv/wiki]                         # extra paths; /etc/hearth and the stores are always in
 #       schedule: "*-*-* 03:00:00"                 # systemd OnCalendar
 #       compression: zstd
 #
@@ -32,11 +34,18 @@ use Hearth::DB::Client;
 # root's own /root/.ssh/id_ed25519: apply and `backup key` copy it over, once, and never
 # touch root's files.
 #
-# Shared storage (docs/redundancy.md): on a share bind-mounted into an unprivileged
-# container, root is a foreign user to the storage server, and the mailboxes (vmail,
-# 2770), the drive (www-data, 2770) and the collections (radicale, 0770) open to their
-# group alone -- so borg create runs with the owning groups of its paths added
-# (storage_groups, as_groups), and the doctor says when a path still cannot be read.
+# One archive per run and per store (docs/backup.md, shared storage). The root archive
+# <host>-<stamp> holds /etc/hearth, the stage with the database dump, the extra paths and
+# every store root reads itself. On a share bind-mounted into an unprivileged container,
+# root is a foreign user to the storage server: the mailboxes (vmail 2770, Dovecot's
+# per-domain directories 2700 under it), the drive (hearth-drive:www-data 2770) and the
+# collections (radicale 0770) open to their owner alone -- a storage server with
+# manage-gids ignores the groups a client sends, and a 2700 directory shuts the group out
+# anyway. Such a store gets an archive of its own, <host>-<store>-<stamp> (mail, drive,
+# calendar), made by borg running as the store's owner (run_as: setpriv to its uid and
+# primary gid) with a per-run copy of the ssh key under /run/hearth/backup/<uid> and borg's
+# cache and config per uid under /var/cache/hearth/backup and /var/lib/hearth/backup.
+# One repository holds every series; prune runs per series, compact once.
 
 sub secrets_dir     { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub passphrase_file { return secrets_dir() . '/backup.passphrase' }
@@ -49,13 +58,18 @@ sub key_file        ($self) { return $self->backup_dir . '/id_ed25519' }
 sub known_hosts     ($self) { return $self->backup_dir . '/known_hosts' }
 sub root_ssh_dir    ($self) { return $self->{root_ssh} // $ENV{HEARTH_ROOT_SSH} // '/root/.ssh' }   # where the key lived before 0.67: read for the copy, never written
 sub old_key_file    ($self) { return $self->root_ssh_dir . '/id_ed25519' }
+sub run_dir         ($self) { return $self->{run_dir} // $ENV{HEARTH_BACKUP_RUN} // '/run/hearth/backup' }           # the owner-run borg's copies of the key, one directory per uid, for one run (tmpfs)
+sub cache_root      ($self) { return $self->{cache_dir} // $ENV{HEARTH_BACKUP_CACHE} // '/var/cache/hearth/backup' }  # borg's files and chunks cache per uid, kept between runs
+sub lib_root        ($self) { return $self->{lib_dir} // $ENV{HEARTH_BACKUP_LIB} // '/var/lib/hearth/backup' }        # borg's config (its security record of the repository) per uid, kept
 sub runner          ($self) { return $self->{runner} // \&run_cmd }
+sub euid            ($self) { return $self->{euid} // $> }                              # a test says 0 to see the uid switch through the runner
+sub hostname        ($self) { return $self->cli ? $self->cli->node->hostname : 'hearth' }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db state_file stage_dir systemd_etc etc_hearth root_ssh now) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db state_file stage_dir systemd_etc etc_hearth root_ssh now run_dir cache_dir lib_dir euid) }
 
 sub verbs ($self) {
     return (
-        { name => 'run',   summary => 'back up now: database dump, config, mailboxes -> repository, then prune', code => 'cmd_run', root => 1 },
+        { name => 'run',   summary => 'back up now: database dump, config and the stores -> repository (a store root cannot read, as its owner), then prune', code => 'cmd_run', root => 1 },
         { name => 'list',  summary => 'the archives in the repository', code => 'cmd_list', root => 1, read => 1 },
         { name => 'check', summary => 'is the last backup recent and did it succeed; borg check of the repository', code => 'cmd_check', root => 1, read => 1 },
         { name => 'info',  summary => 'repository size and the keep policy', code => 'cmd_info', root => 1, read => 1 },
@@ -72,22 +86,31 @@ sub is_remote ($self) { return $self->repository =~ m{^ssh://} ? 1 : 0 }
 sub keep ($self) { my $k = $self->fcfg->{keep}; return { daily => 14, weekly => 8, monthly => 12, %{ ref $k eq 'HASH' ? $k : {} } } }
 sub compression ($self) { return $self->fcfg->{compression} // 'zstd' }
 sub schedule ($self) { return $self->fcfg->{schedule} }
-sub paths ($self) {
-    my @p = ($self->etc_hearth);
-    if (my $cli = $self->cli) {
-        # what the enabled features keep outside the database: the mailboxes, the calendars
-        for my $n (grep { $_ ne $self->name } $cli->features->names) {
-            my $m = eval { $cli->features->get($n) } or next;
-            next unless $m->{module} && $cli->config->is_enabled($n);
-            my $mod = eval { $cli->module($n) } or next;
-            next unless $mod->can('backup_paths');
-            push @p, grep { -d $_ } $mod->backup_paths;
+sub extra_paths ($self) { my $e = $self->fcfg->{paths} // []; return map { "$_" } (ref $e eq 'ARRAY' ? @$e : ($e)) }
+
+# What the enabled features keep outside the database, one store per directory: { name, feature, path, shared }.
+# The name is the feature's (mail, drive, calendar; a feature's second path: <feature>2), shared what the
+# feature's storage setting says (storage: shared, or auto on a network filesystem -- Hearth::Storage).
+sub stores ($self) {
+    my $cli = $self->cli or return ();
+    my @s;
+    for my $n (grep { $_ ne $self->name } $cli->features->names) {
+        my $m = eval { $cli->features->get($n) } or next;
+        next unless $m->{module} && $cli->config->is_enabled($n);
+        my $mod = eval { $cli->module($n) } or next;
+        next unless $mod->can('backup_paths');
+        my $i = 0;
+        for my $p (grep { -d $_ } $mod->backup_paths) {
+            push @s, { name => $n . (++$i > 1 ? $i : ''), feature => $n, path => $p, shared => (Hearth::Storage::shared($mod, $p) ? 1 : 0) };
         }
     }
-    my $extra = $self->fcfg->{paths} // [];
-    push @p, map { "$_" } (ref $extra eq 'ARRAY' ? @$extra : ($extra));
+    return @s;
+}
+
+# everything the run archives, as one list (info, the config check)
+sub paths ($self) {
     my %seen;
-    return grep { !$seen{$_}++ } @p;
+    return grep { !$seen{$_}++ } ($self->etc_hearth, (map { $_->{path} } $self->stores), $self->extra_paths);
 }
 
 sub check ($self) {
@@ -102,7 +125,15 @@ sub check ($self) {
     my $st = $self->state;
     if (!$st->{last_run}) { push @notes, 'no backup has run yet (hearth backup run, or wait for the nightly timer)' }
     else {
-        push @problems, "the last backup failed ($st->{last_run}): $st->{error}" if $st->{status} ne 'ok';
+        # per series: the root archive, and each store archived as its owner -- a failed one is named
+        my $ser = ref $st->{series} eq 'HASH' ? $st->{series} : {};
+        my @failed = grep { ($ser->{$_}{status} // '') ne 'ok' } _series_order(keys %$ser);
+        for my $name (@failed) {
+            my $s = $ser->{$name};
+            push @problems, $name eq 'root' ? "the last backup failed ($st->{last_run}): $s->{error}"
+                                            : "the last backup of the $name store (read as " . ($s->{user} // '?') . ") failed ($st->{last_run}): $s->{error}";
+        }
+        push @problems, "the last backup failed ($st->{last_run}): $st->{error}" if $st->{status} ne 'ok' && !@failed;   # prune, or a run that ended before any archive
         my $age = ($self->{now} ? $self->{now}->() : time) - ($st->{epoch} // 0);
         push @problems, sprintf('the last successful backup is %.0f days old (%s)', $age / 86400, $st->{last_run}) if $st->{status} eq 'ok' && $age > 2 * 86400;
     }
@@ -112,7 +143,11 @@ sub check ($self) {
             ? 'the ssh key for the remote repository is still root\'s own (' . $self->old_key_file . '): sudo hearth apply copies it to ' . $self->key_file . ' (root\'s files stay as they are)'
             : 'no ssh key for the remote repository yet: sudo hearth backup key makes one and prints it for the backup server';
     }
-    push @notes, $self->unreadable_notes if $> == 0;   # only root can tell what the backup (root with the groups) will see
+    if ($self->euid == 0) {   # only root can tell what the backup will see: the stores it reads itself, and those read as their owners
+        my ($p, $n) = $self->owner_checks;
+        push @problems, @$p;
+        push @notes, @$n;
+    }
     push @notes, 'no restore drill yet: hearth backup drill extracts the latest archive and reads the dump back' if $st->{last_run} && !$st->{last_drill};
     push @problems, "the last restore drill failed ($st->{last_drill}): $st->{drill_error}" if ($st->{drill_status} // 'ok') eq 'failed';
     return { problems => \@problems, notes => \@notes };
@@ -128,7 +163,9 @@ sub save_state ($self, %s) {
     my $f = $self->state_file;
     make_path((split m{/(?=[^/]+$)}, $f)[0]);
     local $YAML::XS::Boolean = 'JSON::PP';
-    spew_atomic($f, "# Hearth backup state -- written by `hearth backup run`; not configuration.\n" . YAML::XS::Dump({ %{ $self->state }, %s }));
+    my %all = (%{ $self->state }, %s);
+    delete $all{$_} for grep { !defined $all{$_} } keys %all;    # an error that cleared, a key an older version wrote
+    spew_atomic($f, "# Hearth backup state -- written by `hearth backup run`; not configuration.\n" . YAML::XS::Dump(\%all));
 }
 
 sub status_text ($self) {
@@ -136,27 +173,43 @@ sub status_text ($self) {
     return 'no backup yet' unless $st->{last_run};
     my $age = ($self->{now} ? $self->{now}->() : time) - ($st->{epoch} // 0);
     my $when = $age < 3600 ? int($age / 60) . ' min ago' : $age < 86400 ? int($age / 3600) . ' h ago' : int($age / 86400) . ' d ago';
-    return $st->{status} eq 'ok' ? "last backup $when ($st->{archive})" : "last backup FAILED $when";
+    return "last backup FAILED $when" unless $st->{status} eq 'ok';
+    my @stores = grep { $_ ne 'root' } _series_order(keys %{ ref $st->{series} eq 'HASH' ? $st->{series} : {} });
+    return "last backup $when ($st->{archive}" . (@stores ? ' + ' . join(', ', @stores) : '') . ')';
 }
+
+sub _series_order (@names) { return sort { ($b eq 'root') <=> ($a eq 'root') || $a cmp $b } @names }   # root first, then the stores by name
 
 # ---- borg, with the passphrase in the environment (never on a command line) ---------
 
-# ssh for borg: no prompts, root's key only, the server pinned in hearth's own known_hosts on first contact
-sub borg_rsh ($self) {
-    my @o = ('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' . $self->known_hosts);
-    push @o, '-i', $self->key_file, '-o', 'IdentitiesOnly=yes' if -f $self->key_file;
+# ssh for borg: no prompts, hearth's key only, the server pinned in hearth's own known_hosts on first contact.
+# $dir holds the key and known_hosts: /etc/hearth/backup for root, the per-run copy for a store's owner.
+sub borg_rsh ($self, $dir = $self->backup_dir) {
+    my ($key, $kh) = ("$dir/id_ed25519", "$dir/known_hosts");
+    my @o = ('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh");
+    push @o, '-i', $key, '-o', 'IdentitiesOnly=yes' if -f $key;
     return join ' ', @o;
 }
 
+# borg(@args), or borg({ as => $owner }, @args): the latter runs as a store's owner, with its key copy, its own borg
+# cache and config directories (as_owner makes them) -- the passphrase is inherited through the environment
 sub borg ($self, @args) {
+    my $o = ref $args[0] eq 'HASH' ? shift @args : {};
     local $ENV{BORG_PASSPHRASE} = read_secret(passphrase_file());
+    local $ENV{BORG_RELOCATED_REPO_ACCESS_IS_OK} = 'yes';
+    if (my $as = $o->{as}) {
+        local $ENV{BORG_RSH} = $self->borg_rsh($as->{run_dir});
+        local $ENV{BORG_CACHE_DIR} = $as->{cache_dir};
+        local $ENV{BORG_CONFIG_DIR} = $as->{config_dir};
+        return $self->run_as($as->{uid}, $as->{gid}, [ 'borg', @args ]);
+    }
     local $ENV{BORG_RSH} = $self->borg_rsh;
     $self->ensure_backup_dir if $self->is_remote && !$self->dry_run;   # ssh cannot pin a host into a file whose directory is missing
-    local $ENV{BORG_RELOCATED_REPO_ACCESS_IS_OK} = 'yes';
     return $self->runner->('borg', @args);
 }
 sub borg_ok ($self, @args) {
-    my ($rc, $out, $err) = $self->borg(@args);
+    my $o = ref $args[0] eq 'HASH' ? shift @args : {};
+    my ($rc, $out, $err) = $self->borg($o, @args);
     die "borg $args[0] failed: " . errmsg($err || $out) . "\n" if $rc != 0;
     return ($out, $err);
 }
@@ -196,8 +249,8 @@ sub prepare ($self) {
     return @changed;
 }
 
-# ---- forget: the schedule, the stage, the state and the pinned host key go; the repository, the passphrase
-# and the ssh key the backup server trusts stay (data: --data removes them) --------------------------------
+# ---- forget: the schedule, the stage, the state, the pinned host key and the owners' borg caches go; the
+# repository, the passphrase and the ssh key the backup server trusts stay (data: --data removes them) -----------
 
 sub forget ($self) {
     my @changed;
@@ -206,7 +259,7 @@ sub forget ($self) {
         unless ($self->dry_run) { unlink $drop; rmdir $self->systemd_etc . '/hearth-backup.timer.d'; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
         push @changed, "removed $drop";
     }
-    for my $p ($self->state_file, $self->stage_dir, $self->known_hosts) {
+    for my $p ($self->state_file, $self->stage_dir, $self->known_hosts, $self->run_dir, $self->cache_root, $self->lib_root) {
         next unless -e $p;
         unless ($self->dry_run) { if (-d $p) { remove_tree($p) } else { unlink $p } }
         push @changed, "removed $p";
@@ -256,7 +309,7 @@ sub ensure_key ($self) {
     }
     unless (-f $key) {
         $self->ensure_backup_dir;
-        my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
+        my $host = $self->hostname;
         my ($rc, $out, $err) = $self->runner->('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', "root\@$host (hearth backup)", '-f', $key);
         die 'ssh-keygen failed: ' . errmsg($err || $out) . "\n" if $rc != 0;
         chmod 0600, $key;
@@ -269,7 +322,7 @@ sub cmd_key ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth backup key\n" if @args;
     my $pub = $self->ensure_key;
-    my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
+    my $host = $self->hostname;
     $self->say($pub);
     $self->say_err("On the backup server, with that line on stdin:  sudo hearth backupserver add $host   -- it prints the repository URL;",
                    'then here: features.backup.repository: <that URL> in /etc/hearth/config.d/backup.yml, sudo hearth apply, sudo hearth backup run.');
@@ -293,101 +346,251 @@ sub reconcile ($self) {
     return ('timer reloaded');
 }
 
-# ---- shared storage: the owning groups of what borg reads ---------------------------------
+# ---- the stores: who reads which ------------------------------------------------------------------
 
-# The gids owning the paths (one each, root's own gid 0 left out). Inside an unprivileged container root is an
-# ordinary foreign uid to a storage server, so a share opens to the backup through its group alone: Dovecot
-# makes 0770 directories and 0660 files under the 2770 mailbox root, the drive's daemon 2770/0660 under its
-# www-data root, Radicale 0750/0640 under the radicale-owned collections.
-sub storage_groups ($self, @paths) {
+# Can this process read a store: its root, and the first directory under it (Dovecot's per-domain
+# directories are 2700: the mailbox root may open and the mail below it not). The reason, or nothing.
+sub read_problems ($self, $path) {
+    opendir(my $dh, $path) or return ("$path: $!");
+    my ($sub) = sort grep { !/^\.\.?$/ && -d "$path/$_" } readdir $dh;
+    closedir $dh;
+    return () unless defined $sub;
+    opendir(my $sh, "$path/$sub") or return ("$path/$sub: $!");
+    closedir $sh;
+    return ();
+}
+
+# the store's owner (uid, gid), by stat of its root: the pinned service users (vmail 5000, radicale 5002,
+# hearth-drive 5003 in www-data) -- and the name the uid has on this node, or the number
+sub store_owner ($self, $path) { my @st = stat $path; return @st ? @st[4, 5] : () }
+sub user_of ($self, $uid) { return scalar(getpwuid($uid)) // $uid }
+
+# The run's plan. root: what the root archive takes -- /etc/hearth, every store root reads itself, the extra
+# paths, and @also (the stage). own: the stores root cannot read, each for an archive of its own made as the
+# store's owner ({ name, path, shared, uid, gid, user }; `problem` set when that cannot work: a local repository
+# is root's alone -- borg as another user could not write it -- or the store is root's own and still closed).
+sub plan ($self, @also) {
+    my (@root, @own) = ($self->etc_hearth);
+    for my $s ($self->stores) {
+        my ($why) = $self->read_problems($s->{path});
+        if (!defined $why) { push @root, $s->{path}; next }
+        my ($uid, $gid) = $self->store_owner($s->{path});
+        my $o = { %$s, uid => $uid, gid => $gid, user => $self->user_of($uid) };
+        $o->{problem} = "root cannot read $s->{path} ($why), and the repository is a local path only root can write: a store read as its owner needs an ssh repository (hearth backupserver, docs/backup.md)" if !$self->is_remote;
+        $o->{problem} //= "root cannot read $s->{path} ($why) though root owns it" if $uid == 0;
+        push @own, $o;
+    }
+    push @root, $self->extra_paths, @also;
     my %seen;
-    return grep { defined && $_ != 0 && !$seen{$_}++ } map { (stat $_)[5] } grep { -e } @paths;
+    return { root => [ grep { !$seen{$_}++ } @root ], own => \@own };
 }
 
-# Run $code with those groups added to the process (setgroups, through $)), for that call alone: the forked
-# borg inherits them. Root only -- anyone else (a test, --dry-run as a user) runs the code as is.
-sub as_groups ($self, $gids, $code) {
-    return $code->() unless $> == 0 && @$gids;
-    local $) = join ' ', 0, 0, @$gids;       # the effective gid, then the list: root's own and the owners'
-    return $code->();
+# Run a command (array ref) or code as another user -- the owner of a store root cannot read: that uid, that gid
+# as the primary group and no other (a storage server with manage-gids honours the primary gid alone; the owner's
+# uid is what opens its 2700 directories). A command goes through the runner behind setpriv (util-linux, always
+# installed) and inherits the environment; code runs in a child that dropped to that user and hands the lines it
+# returns back over a pipe. Not root (a test, --dry-run as a user): run as we are, and remember that the switch
+# did not happen ({ran_as_self}).
+sub run_as ($self, $uid, $gid, $what) {
+    if ($self->euid != 0) {
+        $self->{ran_as_self} = 1;
+        return ref $what eq 'CODE' ? $what->() : $self->runner->(@$what);
+    }
+    return $self->runner->('setpriv', '--reuid', $uid, '--regid', $gid, '--clear-groups', '--', @$what) if ref $what eq 'ARRAY';
+    pipe(my $rd, my $wr) or die "pipe: $!\n";
+    my $pid = fork // die "fork: $!\n";
+    if (!$pid) {
+        close $rd;
+        my @lines = eval {
+            $) = "$gid $gid";                                               # the supplementary groups: that one alone
+            POSIX::setgid($gid) or die "setgid $gid: $!\n";
+            POSIX::setuid($uid) or die "setuid $uid: $!\n";
+            die "still uid $> after setuid $uid\n" unless $> == $uid && $< == $uid;
+            $what->();
+        };
+        print {$wr} ($@ ? 'error: ' . errmsg($@) . "\n" : map { "$_\n" } @lines);
+        close $wr;
+        POSIX::_exit(0);                                                    # never the parent's END blocks and destructors
+    }
+    close $wr;
+    my @lines = map { s/\n\z//r } <$rd>;
+    close $rd;
+    waitpid $pid, 0;
+    return @lines;
 }
 
-# The doctor's: a backed-up directory the backup cannot open even with its group -- the share's group or
-# mode is not what the feature expects (docs/backup.md, shared storage). Nothing when every path opens.
-sub unreadable_notes ($self) {
-    my @dirs = grep { -d } $self->paths;
-    my @gids = $self->storage_groups(@dirs);
-    return $self->as_groups(\@gids, sub {
-        my @n;
-        for my $p (@dirs) {
-            next if opendir(my $dh, $p);
-            next unless $!{EACCES};
-            my $g = scalar(getgrgid((stat $p)[5])) // (stat $p)[5];
-            push @n, "cannot read $p (Permission denied) even as its group $g: the backup will fail on it -- on a share, the directory's group and mode are set on the storage side (docs/backup.md, shared storage)";
+# Everything the owner-run borg needs, around one call of $code->($ctx): a fresh 0700 directory of the owner's
+# under /run/hearth/backup with copies of the ssh key and known_hosts (/etc/hearth/backup itself stays root's,
+# 0700), and the owner's own borg cache and config directories, kept between runs (a fresh cache would read
+# every mailbox again each night; the config holds borg's security record of the repository). The run directory
+# goes afterwards, failure or not. $ctx is the store with run_dir, cache_dir, config_dir added.
+sub as_owner ($self, $s, $code) {
+    my ($uid, $gid) = @$s{qw(uid gid)};
+    my $run = $self->run_dir . "/$uid";
+    remove_tree($run) if -e $run;
+    make_path($run);
+    chmod 0700, $run;
+    my @r = eval {
+        if ($self->is_remote) {
+            spew_atomic("$run/id_ed25519", slurp($self->key_file), 0600) if -f $self->key_file;
+            spew_atomic("$run/known_hosts", (-f $self->known_hosts ? slurp($self->known_hosts) : ''), 0600);
         }
-        return @n;
-    });
+        my ($cache, $conf) = ($self->cache_root . "/$uid", $self->lib_root . "/borg-$uid");
+        for my $d ($cache, $conf) { make_path($d) unless -d $d; chmod 0700, $d }
+        $self->_own($_, $uid, $gid) for grep { -e } $run, "$run/id_ed25519", "$run/known_hosts", $cache, $conf;
+        $code->({ %$s, run_dir => $run, cache_dir => $cache, config_dir => $conf });
+    };
+    my $err = $@;
+    remove_tree($run) if -e $run;
+    die $err if $err;
+    return @r;
+}
+sub _own ($self, $path, $uid, $gid) { return 1 unless $> == 0; return chown($uid, $gid, $path) || die "cannot give $path to uid $uid: $!\n" }
+
+# The doctor's (as root): a store that has to be read as its owner -- can the owner read it, its root and one
+# level below (else the share's owner or mode is not what the feature expects: a note); and a store that cannot
+# be archived at all (a local repository: a problem, the night's run will fail on it)
+sub owner_checks ($self) {
+    my (@problems, @notes);
+    for my $s (@{ $self->plan->{own} }) {
+        if ($s->{problem}) { push @problems, "the $s->{name} store cannot be backed up: $s->{problem}"; next }
+        my @bad = $self->run_as($s->{uid}, $s->{gid}, sub { $self->read_problems($s->{path}) });
+        push @notes, map { "cannot read $s->{path} as its owner $s->{user}: $_ -- the night's archive of $s->{name} will fail; on a share the owner and mode are set on the storage side (docs/backup.md, shared storage)" } @bad;
+    }
+    return (\@problems, \@notes);
 }
 
 # ---- the backup itself --------------------------------------------------------------
 
+# the database into the stage, with pg_dump -Fc; returns the report line, or nothing without a database
+sub dump_database ($self, $stage) {
+    my $cfg = $self->config->load;
+    return () unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    my $s = Hearth::DB::Client::settings($cfg);
+    my $dump = "$stage/$s->{name}.pgdump";
+    my $db = $self->{db} // ($self->cli ? eval { $self->cli->module('db') } : undef);
+    if ($db && defined $db->local_port) {
+        # the superuser dumps as postgres, so postgres must be able to write the stage (root can always read it)
+        if ((my $uid = (getpwnam('postgres'))[2]) && $> == 0) { chown $uid, 0, $stage }
+        my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'pg_dump', '-Fc', '-p', $db->local_port, '-f', $dump, $s->{name});
+        die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    }
+    else {
+        local $ENV{PGPASSWORD} = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
+        my ($rc, $out, $err) = $self->runner->('pg_dump', '-Fc', '-h', $s->{host}, '-p', $s->{port}, '-U', $s->{user}, '-f', $dump, $s->{name});
+        die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    }
+    return ("dumped database $s->{name}");
+}
+
+# borg create of one archive, as root or ({ as => $owner }) as a store's owner; returns the deduplicated size
+sub create_archive ($self, $archive, $paths, $as = undef) {
+    my ($out) = $self->borg_ok(($as ? ({ as => $as }) : ()), 'create', '--stats', '--json', '--compression', $self->compression, '--exclude-caches', $self->repository . "::$archive", @$paths);
+    my $stats = eval { JSON::PP->new->decode($out) } // {};
+    return $stats->{archive}{stats}{deduplicated_size};
+}
+
+# the series in the repository: root, and every store ever archived on its own (<host>-<store>-<stamp>)
+sub series ($self, $host) {
+    my ($out) = $self->borg_ok('list', '--json', $self->repository);
+    my $j = eval { JSON::PP->new->decode($out) } // {};
+    my %s = (root => 1);
+    for my $a (@{ $j->{archives} // [] }) { $s{$1} = 1 if ($a->{name} // '') =~ /^\Q$host\E-([a-z][a-z0-9-]*?)-\d{4}-\d\d-\d\dT/ }
+    return _series_order(keys %s);
+}
+# borg's archive glob for a series (sh: rules): the root archives are <host>-<date>T..., a store's <host>-<store>-...
+sub series_glob ($self, $host, $series) { return $series eq 'root' ? "$host-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" : "$host-$series-*" }
+# which series an archive name belongs to: root, a store's name, or undef for a name not of this host's making
+sub series_of ($self, $host, $name) { return $name =~ /^\Q$host\E-(?:([a-z][a-z0-9-]*?)-)?\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d$/ ? ($1 // 'root') : undef }
+
+# prune every series to the keep policy (a series that ended still ages out), then compact once; the series
+sub prune_all ($self, $host) {
+    my $k = $self->keep;
+    my @series = $self->series($host);
+    $self->borg_ok('prune', '--keep-daily', $k->{daily}, '--keep-weekly', $k->{weekly}, '--keep-monthly', $k->{monthly}, '-a', $self->series_glob($host, $_), $self->repository) for @series;
+    $self->borg_ok('compact', $self->repository);
+    return @series;
+}
+
+# The run: the root archive first (the database dump into the stage, then /etc/hearth, the stage and what root
+# reads), then one archive per store root cannot read, as its owner; a failure of one does not stop the others.
+# Then prune per series and compact, when anything was written. Returns (\@report, \@errors) and records the
+# state per series.
 sub run_backup ($self) {
     my $now = $self->{now} ? $self->{now}->() : time;
     my $stamp = strftime('%Y-%m-%dT%H-%M-%S', localtime $now);
-    my $host = $self->cli ? $self->cli->node->hostname : 'hearth';
-    my $archive = "$host-$stamp";
-    my @report;
+    my $host = $self->hostname;
     my $stage = $self->stage_dir;
     make_path($stage);
     chmod 0700, $stage;
-    # 1. the database
-    my $cfg = $self->config->load;
-    if (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
-        my $s = Hearth::DB::Client::settings($cfg);
-        my $dump = "$stage/$s->{name}.pgdump";
-        my $db = $self->{db} // ($self->cli ? eval { $self->cli->module('db') } : undef);
-        if ($db && defined $db->local_port) {
-            # the superuser dumps as postgres, so postgres must be able to write the stage (root can always read it)
-            if ((my $uid = (getpwnam('postgres'))[2]) && $> == 0) { chown $uid, 0, $stage }
-            my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'pg_dump', '-Fc', '-p', $db->local_port, '-f', $dump, $s->{name});
-            die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    my $plan = $self->plan($stage);
+    my (@report, @errors, %series);
+    # 1. the root archive
+    my $root_archive = "$host-$stamp";
+    eval {
+        push @report, $self->dump_database($stage);
+        my $size = $self->create_archive($root_archive, $plan->{root});
+        push @report, "archive $root_archive" . _new($size);
+        $series{root} = { archive => $root_archive, status => 'ok', paths => $plan->{root}, new_bytes => $size };
+        1;
+    } or do {
+        my $e = errmsg($@);
+        $series{root} = { archive => $root_archive, status => 'failed', error => $e, paths => $plan->{root} };
+        push @errors, "root: $e";
+        push @report, "archive $root_archive FAILED: $e";
+    };
+    # 2. the stores read as their owners
+    for my $s (@{ $plan->{own} }) {
+        my $archive = "$host-$s->{name}-$stamp";
+        my %rec = (archive => $archive, path => $s->{path}, user => $s->{user}, uid => $s->{uid}, shared => $s->{shared});
+        my $size = eval {
+            die "$s->{problem}\n" if $s->{problem};
+            my ($n) = $self->as_owner($s, sub ($ctx) { $self->create_archive($archive, [ $s->{path} ], $ctx) });
+            $n;
+        };
+        if (my $x = $@) {
+            my $e = errmsg($x);
+            $series{ $s->{name} } = { %rec, status => 'failed', error => $e };
+            push @errors, "$s->{name}: $e";
+            push @report, "archive $archive as $s->{user} FAILED: $e";
         }
         else {
-            local $ENV{PGPASSWORD} = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
-            my ($rc, $out, $err) = $self->runner->('pg_dump', '-Fc', '-h', $s->{host}, '-p', $s->{port}, '-U', $s->{user}, '-f', $dump, $s->{name});
-            die "pg_dump failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+            $series{ $s->{name} } = { %rec, status => 'ok', new_bytes => $size };
+            push @report, "archive $archive read as $s->{user}" . _new($size) . ($self->{ran_as_self} ? ' (not root: read as myself)' : '');
         }
-        push @report, "dumped database $s->{name}";
     }
-    # 2. the archive, read with the owning groups of its paths (shared storage opens to the group, not to root)
-    my @paths = ($self->paths, $stage);
-    my @gids = $self->storage_groups(@paths);
-    my ($out) = $self->as_groups(\@gids, sub { $self->borg_ok('create', '--stats', '--json', '--compression', $self->compression, '--exclude-caches', $self->repository . "::$archive", @paths) });
-    my $stats = eval { JSON::PP->new->decode($out) } // {};
-    my $size = $stats->{archive}{stats}{deduplicated_size};
-    push @report, "archive $archive" . (defined $size ? ' (' . _human($size) . ' new)' : '');
-    push @report, 'read with the groups ' . join(', ', map { scalar(getgrgid($_)) // $_ } @gids) if @gids;
-    # 3. prune + compact
-    my $k = $self->keep;
-    $self->borg_ok('prune', '--keep-daily', $k->{daily}, '--keep-weekly', $k->{weekly}, '--keep-monthly', $k->{monthly}, $self->repository);
-    $self->borg_ok('compact', $self->repository);
-    push @report, "pruned to $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly";
-    $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, good_epoch => $now, archive => $archive, status => 'ok', error => undef, paths => \@paths, groups => \@gids);
-    return @report;
+    # 3. prune per series + compact, once something was written
+    if (grep { $_->{status} eq 'ok' } values %series) {
+        my $k = $self->keep;
+        my @pruned = eval { $self->prune_all($host) };
+        if (my $x = $@) { my $e = errmsg($x); push @errors, "prune: $e"; push @report, "prune FAILED: $e" }
+        else { push @report, "pruned to $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly (" . join(', ', @pruned) . ')' }
+    }
+    my $ok = !@errors;
+    $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, ($ok ? (good_epoch => $now) : ()), archive => $root_archive,
+                      status => ($ok ? 'ok' : 'failed'), error => ($ok ? undef : join('; ', @errors)), series => \%series, paths => undef, groups => undef);
+    return (\@report, \@errors);
 }
+sub _new ($size) { return defined $size ? ' (' . _human($size) . ' new)' : '' }
 
 sub cmd_run ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth backup run\n" if @args;
-    if ($self->dry_run) { $self->say('backup: would dump the database and archive ' . join(', ', $self->paths) . ' to ' . $self->repository); return 0 }
-    my @r = eval { $self->run_backup };
-    if ($@) {
+    if ($self->dry_run) {
+        my $plan = $self->plan($self->stage_dir);
+        $self->say('backup: would dump the database and archive ' . join(', ', @{ $plan->{root} }) . ' to ' . $self->repository);
+        $self->say("backup: would archive $_->{path} as its owner $_->{user} ($_->{name} store" . ($_->{problem} ? " -- $_->{problem}" : '') . ')') for @{ $plan->{own} };
+        return 0;
+    }
+    my ($report, $errors) = eval { $self->run_backup };
+    if ($@) {   # before or after the archives (the stage, the state): the run as a whole
         my $e = errmsg($@);
         my $now = $self->{now} ? $self->{now}->() : time;
         $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, status => 'failed', error => $e);
         die "backup: $e\n";
     }
-    $self->say(map { "  $_" } @r);
+    $self->say(map { "  $_" } @$report);
+    die 'backup: ' . join('; ', @$errors) . "\n" if @$errors;
     return 0;
 }
 
@@ -396,9 +599,10 @@ sub cmd_list ($self, @args) {
     die "usage: hearth backup list [--json]\n" if @args;
     my ($out) = $self->borg_ok('list', '--json', $self->repository);
     my $j = eval { JSON::PP->new->decode($out) } // {};
-    my @a = @{ $j->{archives} // [] };
+    my $host = $self->hostname;
+    my @a = map { { %$_, store => $self->series_of($host, $_->{name}) } } @{ $j->{archives} // [] };
     if ($self->opt('json')) { $self->json(\@a); return 0 }
-    $self->say(@a ? table([ 'ARCHIVE', 'WHEN' ], map { [ $_->{name}, $_->{time} =~ s/T/ /r =~ s/\.\d+$//r ] } @a) : 'no archives yet (hearth backup run)');
+    $self->say(@a ? table([ 'ARCHIVE', 'STORE', 'WHEN' ], map { [ $_->{name}, $_->{store} // '-', $_->{time} =~ s/T/ /r =~ s/\.\d+$//r ] } @a) : 'no archives yet (hearth backup run)');
     return 0;
 }
 
@@ -419,19 +623,25 @@ sub cmd_info ($self, @args) {
     my ($out) = $self->borg_ok('info', '--json', $self->repository);
     my $j = eval { JSON::PP->new->decode($out) } // {};
     my $k = $self->keep;
+    my $plan = $self->plan;
     my $data = { repository => $self->repository, keep => $k, paths => [ $self->paths ], compression => $self->compression, schedule => ($self->schedule // '*-*-* 03:00:00'),
+                 owner_stores => [ map { { name => $_->{name}, path => $_->{path}, user => $_->{user}, shared => $_->{shared} } } @{ $plan->{own} } ],
                  unique_size_mb => (defined $j->{cache}{stats}{unique_csize} ? sprintf('%.1f', $j->{cache}{stats}{unique_csize} / 1048576) : undef), state => $self->state };
     if ($self->opt('json')) { $self->json($data); return 0 }
     $self->say("repository: $data->{repository}" . (defined $data->{unique_size_mb} ? " ($data->{unique_size_mb} MB stored)" : ''),
-        "paths: " . join(', ', @{ $data->{paths} }), "keep: $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly · compression $data->{compression} · schedule $data->{schedule}",
+        "paths: " . join(', ', @{ $data->{paths} }),
+        (@{ $plan->{own} } ? ('stores read as their owners, each an archive of its own: ' . join(', ', map { "$_->{name} ($_->{user})" } @{ $plan->{own} })) : ()),
+        "keep: $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly · compression $data->{compression} · schedule $data->{schedule}",
         'status: ' . $self->status_text);
     return 0;
 }
 
 # ---- restoring: into a directory, never over the live system ----------------------------
 
+# the newest root archive (<host>-<stamp>): the one with the config and the database dump
 sub latest_archive ($self) {
-    my ($out) = $self->borg_ok('list', '--json', '--last', '1', $self->repository);
+    my $host = $self->hostname;
+    my ($out) = $self->borg_ok('list', '--json', '--last', '1', '-a', $self->series_glob($host, 'root'), $self->repository);
     my $j = eval { JSON::PP->new->decode($out) } // {};
     my $a = ($j->{archives} && @{ $j->{archives} }) ? $j->{archives}[-1]{name} : undef;
     die 'no archives in ' . $self->repository . " yet (hearth backup run)\n" unless defined $a;
@@ -466,7 +676,7 @@ sub cmd_extract ($self, @args) {
     return 0;
 }
 
-# the drill: can the latest archive be read back? Extract it to a scratch directory under
+# the drill: can the latest root archive be read back? Extract it to a scratch directory under
 # the stage, list the database dump with pg_restore, count what came out, clean up.
 sub cmd_drill ($self, @args) {
     $self->getopts(\@args);

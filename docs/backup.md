@@ -4,10 +4,21 @@
 initialises the repository, and ties `hearth-backup.timer` to `hearth.target`: every night at 03:00
 (plus up to 30 minutes of jitter) `hearth backup run` dumps the suite's database, sends the dump,
 `/etc/hearth` (config, secrets, TLS and DKIM keys) and what the enabled features keep outside the database
-(the mailboxes, the calendars and address books -- a feature's `backup_paths()`) to the repository, prunes
-to the keep policy and compacts. On a pool of nodes sharing one storage (a mail pool with `features.mail.vip`,
-`docs/mail.md`), the shared data is archived by the node that holds the pool's vip alone -- one filesystem, one
-copy; the other members archive `/etc/hearth` and the database dump as every node does.
+(the **stores**: the mailboxes, the drive, the calendars and address books -- a feature's `backup_paths()`) to
+the repository, prunes to the keep policy and compacts. On a pool of nodes sharing one storage (a mail pool with
+`features.mail.vip`, `docs/mail.md`), the shared data is archived by the node that holds the pool's vip alone --
+one filesystem, one copy; the other members archive `/etc/hearth` and the database dump as every node does.
+
+**One archive per run, and one per store root cannot read.** The **root archive** `<host>-<stamp>`
+(`node1-2026-12-19T03-04-11`) holds `/etc/hearth`, the stage with the database dump, the extra `paths` and
+every store root reads itself -- on a single node, everything. A store on shared storage that root cannot
+open (below) is archived on its own as `<host>-<store>-<stamp>` -- `node1-mail-2026-12-19T03-04-11`,
+`node1-drive-...`, `node1-calendar-...` (the store is named after its feature) -- by borg running as the
+store's owner. One repository holds every series; `prune` runs per series with borg's archive glob
+(`-a 'node1-mail-*'`, the root series by its date pattern), `compact` once. The state and the doctor know
+each series: a store whose archive failed is a problem that names it (`the last backup of the mail store (read
+as vmail) failed ...`), and the run itself reports one line per archive (`archive node1-mail-2026-... read as
+vmail (12.3 MB new)`); a store that fails does not stop the others, the run ends non-zero if any did.
 
 **Keep a copy of the passphrase somewhere else.** Without it the repository cannot be read.
 
@@ -50,39 +61,58 @@ with "Can't exec pg_dump".
 
 On a pool the data sits on a share bind-mounted into unprivileged containers (`docs/redundancy.md`), and
 there the container's root is an ordinary foreign user to the storage server: `/var/mail/vhosts` (vmail,
-2770), `/srv/hearth/drive` (hearth-drive, group www-data, 2770) and `/var/lib/radicale/collections`
-(radicale) open to their group alone, and a plain `borg create` as root ends in `Permission denied`. So the
-backup looks at who owns each path it archives and runs borg with those groups added for that one call
-(the run's report says "read with the groups vmail, www-data"); group read covers what the services make --
-Dovecot 0770/0660 under the mailbox root, the drive 2770/0660, Radicale 0750/0640 (and `hearth calendar import`
-writes the same 0750/0640, so imported items read too). `hearth doctor` (as
-root) notes a backed-up directory the backup still cannot open, naming it: then the directory's group or
-mode on the storage side is not what the feature expects.
+2770, and Dovecot makes its per-domain directories under it **2700**), `/srv/hearth/drive` (hearth-drive,
+group www-data, 2770) and `/var/lib/radicale/collections` (radicale, 0770) are closed to it, and a plain
+`borg create` as root ends in `Permission denied`. **Groups do not help:** a storage server exporting with
+`manage-gids` (the usual NFS setting) ignores the supplementary groups a client sends and honours only the
+uid and the primary gid of the request, and Dovecot's 2700 domain directories shut even the primary group
+out. The one credential that always reads a store is **its owner's uid** -- that is how the daemon itself
+reads it. So the backup probes each store as root (its root and the first directory below it) and, for a
+store root cannot open, runs `borg create` **as the store's owner**: its uid and primary gid, no other groups
+(`setpriv --reuid <uid> --regid <gid> --clear-groups`), the pinned users of `docs/redundancy.md` -- vmail
+5000, radicale 5002, hearth-drive 5003 with group www-data -- into an archive of that store's own,
+`<host>-<store>-<stamp>`. A store root reads goes into the root archive as always.
+
+What the owner-run borg gets, with no secret on any command line: the passphrase through the environment as
+for root; `BORG_RSH` pointing ssh (`-i`, `IdentitiesOnly=yes`, `UserKnownHostsFile`) at **per-run copies** of
+`/etc/hearth/backup/id_ed25519` and `known_hosts` in a fresh 0700 directory of that user's,
+`/run/hearth/backup/<uid>/` (tmpfs; removed after the run, failure or not -- `/etc/hearth/backup` itself stays
+root's, 0700); and borg's cache and config directories **per uid and kept between runs**:
+`/var/cache/hearth/backup/<uid>` (the files and chunks cache -- a fresh cache every night would re-read every
+mailbox) and `/var/lib/hearth/backup/borg-<uid>` (borg's security record of the repository), both 0700, that
+user's. A store read as its owner needs an **ssh repository**: a local repository is root's alone and borg as
+another user could not write it -- the doctor says so as a problem, and the run records it as that store's
+failure while the root archive is still made. `hearth doctor` (as root) also probes each such store **as its
+owner** (its root and one level below) and notes one that does not open: `cannot read /var/mail/vhosts as its
+owner vmail: ...` -- then the owner or mode on the storage side is not what the feature expects. `hearth backup
+run --dry-run` prints what would be archived as whom.
 
 ## Verbs
 
 ```
-sudo hearth backup run      back up now
-sudo hearth backup list     the archives
-sudo hearth backup check    last run recent and successful? plus `borg check --repository-only`
-sudo hearth backup info     repository size, paths, keep policy, schedule, last run
+sudo hearth backup run      back up now (one line per archive: "archive node1-2026-... (3.1 MB new)", "archive node1-mail-2026-... read as vmail (12.3 MB new)")
+sudo hearth backup list     the archives: ARCHIVE, STORE (root, mail, drive, calendar; `-` for an archive this host did not make), WHEN
+sudo hearth backup check    last run recent and successful, every series? plus `borg check --repository-only`
+sudo hearth backup info     repository size, paths, the stores read as their owners, keep policy, schedule, last run
 sudo hearth backup key      this node's ssh public key for a backup server (hearth backupserver add <this node> there takes it on stdin)
 ```
 
-`hearth status` shows the last backup ("last backup 5 h ago (host-2026-12-07T03-04)") and flags a failed
-run or one older than two days as a problem.
+`hearth status` shows the last backup ("last backup 5 h ago (host-2026-12-07T03-04 + mail)") and flags a
+failed run (any series) or one older than two days as a problem.
 
 ## Restoring
 
 Hearth restores **into a directory**, never over the live system:
 
 ```
-sudo hearth backup extract latest --to /srv/restore          # or an archive name from `hearth backup list`
+sudo hearth backup extract latest --to /srv/restore          # the newest root archive; or any archive name from `hearth backup list`
+sudo hearth backup extract node1-mail-2026-12-19T03-04-11 --to /srv/restore-mail    # a store's archive, by name
 sudo hearth backup drill                                     # the restore drill (below)
 ```
 `extract` puts the archive's files under the directory with their original paths
-(`/srv/restore/etc/hearth/...`, `/srv/restore/var/mail/vhosts/...`, `/srv/restore/var/backups/hearth/stage/hearth.pgdump`).
-From there:
+(`/srv/restore/etc/hearth/...`, `/srv/restore/var/backups/hearth/stage/hearth.pgdump`; a store archive:
+`/srv/restore-mail/var/mail/vhosts/...`). `latest` is the newest **root** archive -- the one with the config
+and the database dump; a store archived on its own is extracted by its name. From there:
 
 - **Config and secrets:** copy what you need from `etc/hearth` back into `/etc/hearth`, then `sudo hearth apply`.
 - **Mailboxes:** stop Dovecot, copy `var/mail/vhosts/<domain>/<user>` into place (owner `vmail`), start it.
@@ -90,7 +120,7 @@ From there:
   (on the database node, with the suite's daemons stopped), then `sudo hearth apply`.
 
 **The drill** -- backups nobody has read back are a hope, not a plan. `hearth backup drill` extracts the
-latest archive into a scratch directory under the stage, runs `pg_restore --list` on the database dump (it
+newest root archive into a scratch directory under the stage, runs `pg_restore --list` on the database dump (it
 must be readable and list its objects), counts the config files, removes the scratch directory, and records
 the result (`hearth backup check` notes a missing or failed drill). Run it after the first backup and now and
 then; it needs free disk for one copy of the archive.
