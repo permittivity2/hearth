@@ -408,7 +408,7 @@ sub cmd_import ($self, @args) {
         if (-f $lockf) { open $lock, '+<', $lockf or die "cannot open $lockf: $!\n"; flock($lock, LOCK_EX) or die "cannot lock $lockf: $!\n" }
         for my $d (collections_dir() . '/collection-root', $udir, $cdir) {
             next if -d $d;
-            mkdir $d, 0750 or die "cannot create $d: $!\n";   # as Radicale makes them (its unit's UMask=0027): the backup reads them as the radicale group on a share
+            mkdir $d, 0750 or die "cannot create $d: $!\n";   # as Radicale makes them (its unit's UMask=0027); on a share the backup reads them as radicale (docs/backup.md)
             $own->($d);
         }
         if ($new) {

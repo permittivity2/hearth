@@ -96,7 +96,8 @@ sub _ask_again ($self, $node, $what, $tries = 15) {
 
 # `hearth fleet upgrade`: the hearthd upgrade on every node as a job, one after the other, each node's
 # version before and after; stops at the first node whose upgrade fails (do not roll a broken upgrade
-# across the fleet). The upgrade applies itself on the node (postinst); its lines are read from the job log.
+# across the fleet). The upgrade applies itself on the node (the postinst, then the job's full hearth apply, which
+# installs what a feature newly needs); the apply lines are read from the job log.
 sub upgrade ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet upgrade <node>...)\n" unless @nodes;

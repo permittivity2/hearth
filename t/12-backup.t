@@ -21,17 +21,30 @@ spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/sysd"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_BACKUP_STATE} = "$d/state/backup.yml"; $ENV{HEARTH_BACKUP_STAGE} = "$d/stage"; $ENV{HEARTH_ETC} = "$d/etc_hearth";
+$ENV{HEARTH_BACKUP_RUN} = "$d/run"; $ENV{HEARTH_BACKUP_CACHE} = "$d/cache"; $ENV{HEARTH_BACKUP_LIB} = "$d/lib";
+spew_atomic("$d/noproc/sys/kernel/hostname", "ct\n");   # the CLI's node is `ct` too (archive names carry the host)
 
+# borg's archive glob (sh: rules) as a regex: *, ?, and [0-9] classes
+sub glob_re ($g) { my $re = ''; for my $c (split //, $g) { $re .= $c eq '*' ? '.*' : $c eq '?' ? '.' : $c =~ /[\[\]0-9-]/ ? $c : quotemeta $c } return qr/^$re$/ }
 my (@cmds, %repo);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
-    push @cmds, { argv => [@cmd], env => { BORG_PASSPHRASE => $ENV{BORG_PASSPHRASE}, PGPASSWORD => $ENV{PGPASSWORD}, BORG_RSH => $ENV{BORG_RSH} } };
+    my %rec = (env => { map { $_ => $ENV{$_} } qw(BORG_PASSPHRASE PGPASSWORD BORG_RSH BORG_CACHE_DIR BORG_CONFIG_DIR) });
+    if ("@cmd" =~ /^setpriv --reuid (\d+) --regid (\d+) --clear-groups -- /) {   # the uid switch of a store's archive: what follows runs as that user
+        $rec{as} = [ $1, $2 ]; splice @cmd, 0, 7;
+        $rec{key_copy} = ($ENV{BORG_RSH} // '') =~ /-i (\S+)/ ? (-f $1 ? sprintf('%04o', (stat $1)[2] & 0777) : 'missing') : 'no -i';   # seen while the run directory exists
+    }
+    $rec{argv} = [@cmd];
+    push @cmds, \%rec;
     if ($cmd[0] eq 'ssh-keygen') { return (0, "ssh-ed25519 AAAAderived root\@ct\n", '') if $cmd[1] eq '-y'; my $f = $cmd[-1]; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n"); return (0, '', '') }
     if ($cmd[0] eq 'borg') {
         return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
         if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
-        if ($cmd[1] eq 'create') { my ($name) = $cmd[-2] =~ /::(.*)$/ ? $1 : (grep { /::/ } @cmd)[0] =~ /::(.*)$/; push @{ $repo{archives} }, $name; return $repo{create_fail} ? (2, '', 'borg: Connection refused') : (0, '{"archive":{"stats":{"deduplicated_size":2097152}}}', '') }
-        if ($cmd[1] eq 'list') { my @a = @{ $repo{archives} // [] }; @a = @a ? ($a[-1]) : () if grep { $_ eq '--last' } @cmd;
+        if ($cmd[1] eq 'create') { my ($name) = (grep { /::/ } @cmd)[0] =~ /::(.*)$/; push @{ $repo{archives} }, $name;
+                                   return ($repo{create_fail} || ($repo{create_fail_for} && $name =~ $repo{create_fail_for})) ? (2, '', 'borg: Connection refused') : (0, '{"archive":{"stats":{"deduplicated_size":2097152}}}', '') }
+        if ($cmd[1] eq 'list') { my @a = @{ $repo{archives} // [] };
+                                 if (my ($i) = grep { $cmd[$_] eq '-a' } 0 .. $#cmd) { my $re = glob_re($cmd[ $i + 1 ]); @a = grep { $_ =~ $re } @a }
+                                 @a = @a ? ($a[-1]) : () if grep { $_ eq '--last' } @cmd;
                                  return (0, '{"archives":[' . join(',', map { qq({"name":"$_","time":"2026-12-07T03:00:00.000000"}) } @a) . ']}', '') }
         if ($cmd[1] eq 'check') { return (0, '', '') }
         if ($cmd[1] eq 'extract') {   # writes into the working directory, like borg
@@ -54,7 +67,7 @@ require Hearth::CLI;
 my $NOW = 1_796_600_000;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
 { package FakeNode; sub hostname { 'ct' } }
-sub bk (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Backup->new(cli => cli($cfg), name => 'backup', config => $cfg, fcfg => { enabled => 1, repository => "$d/repo", %fcfg }, runner => $runner, db => $fakedb, now => sub { $NOW }) }
+sub bk (%fcfg) { my $o = delete $fcfg{_opt} // {}; my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Backup->new(cli => cli($cfg), name => 'backup', config => $cfg, fcfg => { enabled => 1, repository => "$d/repo", %fcfg }, runner => $runner, db => $fakedb, now => sub { $NOW }, %$o) }
 
 # ---- config
 my $b = bk();
@@ -89,15 +102,19 @@ like "@ch", qr/schedule: \*-\*-\* 02:30:00/, 'schedule drop-in'; like slurp("$d/
 
 # ---- run
 @cmds = ();
-my @r = bk(paths => ['/srv/x'])->run_backup;
-like "@r", qr/dumped database hearth.*archive ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \(2\.0 MB new\).*pruned to 14 daily, 8 weekly, 12 monthly/s, 'run report' or diag explain \@r;
+my ($r, $errs) = bk(paths => ['/srv/x'])->run_backup;
+like "@$r", qr/dumped database hearth.*archive ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \(2\.0 MB new\).*pruned to 14 daily, 8 weekly, 12 monthly \(root\)/s, 'run report' or diag explain $r;
+is_deeply $errs, [], 'no errors';
 my @argv = map { "@{ $_->{argv} }" } @cmds;
 like $argv[0], qr/^runuser -u postgres -- pg_dump -Fc -p 5432 -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'database dumped as postgres on the local cluster';
 like $argv[1], qr/^borg create --stats --json --compression zstd --exclude-caches \Q$d\E\/repo::ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \Q$d\E\/etc_hearth \/srv\/x \Q$d\E\/stage$/, 'borg create with config, extras and the stage';
-like $argv[2], qr/^borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 \Q$d\E\/repo$/, 'prune'; like $argv[3], qr/^borg compact \Q$d\E\/repo$/, 'compact';
-ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 3, 'every borg call had the passphrase in its environment');
+is $argv[2], "borg list --json $d/repo", 'the series in the repository are listed';
+is $argv[3], "borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 -a ct-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T* $d/repo", 'prune of the root series alone (borg\'s archive glob)'; like $argv[4], qr/^borg compact \Q$d\E\/repo$/, 'compact';
+ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 4, 'every borg call had the passphrase in its environment');
+ok !(grep { $_->{as} } @cmds), 'nothing ran as another user: root reads every path here';
 my $st = bk()->state;
 is $st->{status}, 'ok', 'state ok'; like $st->{archive}, qr/^ct-\d{4}-\d\d-\d\dT/, 'archive recorded'; is $st->{epoch}, $NOW, 'epoch';
+is $st->{series}{root}{status}, 'ok', 'the root series recorded'; is $st->{series}{root}{archive}, $st->{archive}, 'with its archive'; is_deeply [ keys %{ $st->{series} } ], ['root'], 'the only series';
 is bk()->status_text, 'last backup 0 min ago (' . $st->{archive} . ')', 'status after';
 is_deeply bk()->check->{problems}, [], 'fresh backup: no problem';
 $NOW += 3 * 86400;
@@ -109,32 +126,108 @@ spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.0.0.9\n  port: 64
 @cmds = (); bk()->run_backup;
 like "@{ $cmds[0]{argv} }", qr/^pg_dump -Fc -h 10\.0\.0\.9 -p 6432 -U hearth -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'remote dump'; is $cmds[0]{env}{PGPASSWORD}, 'dbpw', 'PGPASSWORD from the secret file'; unlike "@{ $cmds[0]{argv} }", qr/dbpw/, 'not on argv';
 $fakedb->{port} = 5432;
-# ---- shared storage: borg create runs with the owning groups of its paths added (the share opens to the group, not to a container's root)
+# ---- the stores: what root reads goes into the root archive; a store root cannot read gets an archive of its own,
+# made by borg running as the store's owner (setpriv), with a per-run copy of the key and a borg cache per uid
 {
-    my $gid = (stat "$d/etc_hearth")[5];
-    is_deeply [ bk()->storage_groups("$d/etc_hearth", "$d/stage", "$d/nowhere", "$d/etc_hearth") ], [ $gid ], 'storage_groups: one gid per owner, a missing path skipped, no repeats';
-    is_deeply [ bk()->storage_groups('/') ], [], 'gid 0 is left out (root reads its own)';
-    my @seen;
-    { no warnings 'redefine'; my $orig = \&Hearth::Backup::as_groups; local *Hearth::Backup::as_groups = sub ($self, $gids, $code) { push @seen, [@$gids]; $orig->($self, $gids, $code) };
-      @cmds = (); my @r = bk()->run_backup;
-      like "@r", qr/read with the groups \S+/, 'the report names the groups' or diag explain \@r; }
-    is_deeply \@seen, [[ $gid ]], 'borg create ran inside as_groups with the gids of the paths' or diag explain \@seen;
-    is_deeply bk()->state->{groups}, [ $gid ], 'and the state records them';
-    ok((grep { $_->{argv}[1] eq 'create' } @cmds), 'the create call was made');
-    # as_groups itself: the code's result comes back; without root the groups are left alone (as root, restored)
-    my $before = $);
-    is_deeply [ bk()->as_groups([ 5000, 33 ], sub { (1, 2) }) ], [ 1, 2 ], 'as_groups returns what the code returns';
-    is $), $before, 'the process groups afterwards are as before';
-    is_deeply [ bk()->as_groups([], sub { 'x' }) ], ['x'], 'no gids: the code runs as is';
-    # the doctor's note: a backed-up directory the backup cannot open, by name
-    SKIP: {
-        skip 'running as root: everything is readable', 3 if $> == 0;
-        mkdir "$d/locked"; chmod 0000, "$d/locked";
-        my @n = bk(paths => ["$d/locked"])->unreadable_notes;
-        is scalar @n, 1, 'one note'; like $n[0], qr/^cannot read \Q$d\E\/locked \(Permission denied\) even as its group \S+: the backup will fail on it -- on a share, the directory's group and mode are set on the storage side/, 'names the path and the group';
-        is_deeply [ bk()->unreadable_notes ], [], 'nothing when every path opens';
-        chmod 0700, "$d/locked";
-    }
+    # three fake features with a directory each: a local one root reads, two on shares root cannot open (mail: vmail 5000; drive: hearth-drive 5003 in www-data 33)
+    { package Hearth::FakeStore; our %PATH; sub new ($c, %o) { return bless {%o}, $c } sub fcfg ($s) { return $s->{fcfg} } sub backup_paths ($s) { return ($PATH{ $s->{name} }) } }
+    $INC{'Hearth/FakeStore.pm'} = __FILE__;
+    for my $n (qw(wiki mail drive)) { mkdir "$d/store-$n"; mkdir "$d/store-$n/one"; spew_atomic("$d/features/$n.yml", "name: $n\nsummary: test\nmodule: Hearth::FakeStore\nunits: []\n"); $Hearth::FakeStore::PATH{$n} = "$d/store-$n" }
+    spew_atomic("$d/config.d/stores.yml", "features:\n  wiki: { enabled: true }\n  mail: { enabled: true, storage: shared }\n  drive: { enabled: true, storage: shared }\n");
+    local $Hearth::Storage::RUNNER = sub (@c) { return (0, "ext4\n", '') };   # findmnt, for wiki's storage: auto -> a local filesystem
+    no warnings 'redefine';
+    local *Hearth::Backup::read_problems = sub ($self, $p) { return $p =~ m{/store-(mail|drive)$} ? ("$p: Permission denied") : () };   # root's probe: the shares are closed to it
+    local *Hearth::Backup::store_owner = sub ($self, $p) { return $p =~ /mail/ ? (5000, 5000) : (5003, 33) };
+    local *Hearth::Backup::user_of = sub ($self, $uid) { return { 5000 => 'vmail', 5003 => 'hearth-drive' }->{$uid} // $uid };
+    my %remote = (repository => 'ssh://hearth-backups@203.0.113.9/./ct', _opt => { euid => 0 });
+    spew_atomic("$d/config.d/backup.yml", "features:\n  backup:\n    enabled: true\n    repository: $d/repo\n");   # the verbs want the feature enabled
+    mkdir "$d/etc_hearth/backup"; chmod 0700, "$d/etc_hearth/backup"; spew_atomic("$d/etc_hearth/backup/id_ed25519", "PRIVATE\n", 0600); spew_atomic("$d/etc_hearth/backup/known_hosts", "[203.0.113.9]:22 ssh-ed25519 AAAAserver\n", 0600);
+    # the stores and the plan
+    is_deeply [ map { [ @$_{qw(name path shared)} ] } bk()->stores ], [ [ 'drive', "$d/store-drive", 1 ], [ 'mail', "$d/store-mail", 1 ], [ 'wiki', "$d/store-wiki", 0 ] ], 'stores: one per feature path, named by the feature, shared as its storage says';
+    my $plan = bk(%remote)->plan("$d/stage");
+    is_deeply $plan->{root}, [ "$d/etc_hearth", "$d/store-wiki", "$d/stage" ], 'the root archive: /etc/hearth, the store root reads, the stage';
+    is_deeply [ map { [ @$_{qw(name uid gid user)}, exists $_->{problem} ? 'problem' : 'ok' ] } @{ $plan->{own} } ], [ [ 'drive', 5003, 33, 'hearth-drive', 'ok' ], [ 'mail', 5000, 5000, 'vmail', 'ok' ] ], 'two stores read as their owners: uid and gid by stat, the user by name' or diag explain $plan;
+    like bk(_opt => { euid => 0 })->plan->{own}[0]{problem}, qr/^root cannot read \Q$d\E\/store-drive \(\Q$d\E\/store-drive: Permission denied\), and the repository is a local path only root can write: a store read as its owner needs an ssh repository/, 'a local repository cannot take a store archive as another user: the problem is named';
+    # the run: three archives, the two stores' as their owners, with their own key copy and borg cache
+    $repo{exists} = 1; @cmds = ();
+    my ($r, $errs) = bk(%remote)->run_backup;
+    is_deeply $errs, [], 'no errors' or diag explain $errs;
+    my $stamp = $r->[1] =~ /^archive ct-(\S+)/ ? $1 : '?';
+    is_deeply $r, [ 'dumped database hearth', "archive ct-$stamp (2.0 MB new)", "archive ct-drive-$stamp read as hearth-drive (2.0 MB new)", "archive ct-mail-$stamp read as vmail (2.0 MB new)", 'pruned to 14 daily, 8 weekly, 12 monthly (root, drive, mail)' ], 'the report: one line per archive, the owner named' or diag explain $r;
+    my @creates = grep { $_->{argv}[0] eq 'borg' && $_->{argv}[1] eq 'create' } @cmds;
+    is scalar @creates, 3, 'three borg create calls';
+    ok !$creates[0]{as}, 'the root archive as root'; is join(' ', @{ $creates[0]{argv} }[7 .. $#{ $creates[0]{argv} }]), "ssh://hearth-backups\@203.0.113.9/./ct::ct-$stamp $d/etc_hearth $d/store-wiki $d/stage", 'with /etc/hearth, the readable store and the stage';
+    like $creates[0]{env}{BORG_RSH}, qr/UserKnownHostsFile=\Q$d\E\/etc_hearth\/backup\/known_hosts -i \Q$d\E\/etc_hearth\/backup\/id_ed25519 -o IdentitiesOnly=yes$/, 'root with hearth\'s own key'; ok !defined $creates[0]{env}{BORG_CACHE_DIR}, 'and borg\'s default cache';
+    is_deeply $creates[1]{as}, [ 5003, 33 ], 'the drive archive under setpriv as hearth-drive, primary group www-data'; is_deeply [ @{ $creates[1]{argv} }[1, 7, 8] ], [ 'create', "ssh://hearth-backups\@203.0.113.9/./ct::ct-drive-$stamp", "$d/store-drive" ], 'its archive and its one path';
+    is_deeply $creates[2]{as}, [ 5000, 5000 ], 'the mail archive as vmail'; is $creates[2]{argv}[-1], "$d/store-mail", 'the mailboxes';
+    is $creates[2]{env}{BORG_RSH}, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/run/5000/known_hosts -i $d/run/5000/id_ed25519 -o IdentitiesOnly=yes", 'BORG_RSH: the per-run copies of the key and known_hosts in the owner\'s directory under /run';
+    is $creates[2]{key_copy}, '0600', 'the key copy was there, 0600, while borg ran'; is $creates[2]{env}{BORG_CACHE_DIR}, "$d/cache/5000", 'borg\'s cache per uid'; is $creates[2]{env}{BORG_CONFIG_DIR}, "$d/lib/borg-5000", 'and its config (security) directory per uid';
+    is $creates[2]{env}{BORG_PASSPHRASE}, $pw, 'the passphrase in the environment, inherited through setpriv'; unlike "@{ $creates[2]{argv} }", qr/\Q$pw\E|PRIVATE/, 'no secret on the command line';
+    ok !-e "$d/run/5000" && !-e "$d/run/5003", 'the run directories are gone afterwards'; ok -d "$d/cache/5000" && -d "$d/lib/borg-5000" && -d "$d/cache/5003", 'the caches stay'; is((stat "$d/cache/5000")[2] & 0777, 0700, 'cache 0700'); is((stat "$d/lib/borg-5003")[2] & 0777, 0700, 'config 0700');
+    is_deeply [ map { "@{ $_->{argv} }" } grep { $_->{argv}[1] eq 'prune' } @cmds ],
+        [ map { "borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 -a $_ ssh://hearth-backups\@203.0.113.9/./ct" } 'ct-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*', 'ct-drive-*', 'ct-mail-*' ], 'prune per series, by archive glob';
+    is scalar(grep { $_->{argv}[1] eq 'compact' } @cmds), 1, 'compact once';
+    ok !(grep { $_->{as} && $_->{argv}[1] ne 'create' } @cmds), 'only the creates ran as another user';
+    my $st = bk()->state;
+    is_deeply [ sort keys %{ $st->{series} } ], [qw(drive mail root)], 'state per series'; is $st->{series}{mail}{archive}, "ct-mail-$stamp", 'the store\'s archive'; is $st->{series}{mail}{user}, 'vmail', 'read as'; is $st->{series}{mail}{status}, 'ok', 'ok';
+    is $st->{status}, 'ok', 'the run ok'; is $st->{archive}, "ct-$stamp", 'the root archive is the run\'s'; ok !exists $st->{groups}, 'no groups (0.67.0\'s supplementary groups are gone)';
+    is bk()->status_text, "last backup 0 min ago (ct-$stamp + drive, mail)", 'status names the stores';
+    is_deeply bk()->check->{problems}, [], 'doctor: nothing';
+    # one store fails: the others are made, the run ends non-zero, the state says which, the doctor names it
+    $repo{create_fail_for} = qr/-mail-/; @cmds = ();
+    my $rb = bk(%remote);
+    my ($rc, $out, $err, $x) = bv($rb, 'run');
+    like $x, qr/^backup: mail: borg create failed: borg: Connection refused$/, 'the run fails naming the store' or diag $out;
+    like $out, qr/^  archive ct-\S+ \(2\.0 MB new\)\n  archive ct-drive-\S+ read as hearth-drive \(2\.0 MB new\)\n  archive ct-mail-\S+ as vmail FAILED: borg create failed: borg: Connection refused\n  pruned to/m, 'the report shows the root and drive archives made, mail failed, prune still run' or diag $out;
+    is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 3, 'every archive was attempted';
+    ok !-e "$d/run/5000", 'the failed store\'s run directory is gone too';
+    $st = bk()->state;
+    is $st->{status}, 'failed', 'the run failed'; is $st->{series}{mail}{status}, 'failed', 'mail failed'; is $st->{series}{root}{status}, 'ok', 'root ok'; is $st->{series}{drive}{status}, 'ok', 'drive ok';
+    like $st->{error}, qr/^mail: borg create failed/, 'the error names the store'; is $st->{good_epoch}, $NOW, 'good_epoch kept from the good run';
+    is_deeply bk()->check->{problems}, [ "the last backup of the mail store (read as vmail) failed ($st->{last_run}): borg create failed: borg: Connection refused" ], 'the doctor is BAD and names the store';
+    like bk()->status_text, qr/^last backup FAILED/, 'status';
+    $repo{create_fail_for} = undef;
+    # dry run says what would be read as whom; info lists the owner-read stores
+    { my $dry = bk(%remote); $dry->{cli}{opt}{'dry-run'} = 1; my (undef, $o) = bv($dry, 'run'); like $o, qr/^backup: would dump the database and archive \Q$d\E\/etc_hearth, \Q$d\E\/store-wiki, \Q$d\E\/stage to ssh:.*\nbackup: would archive \Q$d\E\/store-drive as its owner hearth-drive \(drive store\)\nbackup: would archive \Q$d\E\/store-mail as its owner vmail \(mail store\)\n$/, 'dry run' or diag $o }
+    { my (undef, $o) = bv(bk(%remote), 'info'); like $o, qr/^stores read as their owners, each an archive of its own: drive \(hearth-drive\), mail \(vmail\)$/m, 'info names the owner-read stores' or diag $o }
+    # a local repository: the store archives cannot be made as another user -- each store's failure, the root archive still made, the doctor says so before the night
+    @cmds = (); ($r, $errs) = bk(_opt => { euid => 0 })->run_backup;
+    like $errs->[0], qr/^drive: root cannot read .* needs an ssh repository/, 'the problem is the store\'s error'; is scalar @$errs, 2, 'both stores'; is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 1, 'the root archive alone was made';
+    like join("\n", @{ bk(_opt => { euid => 0 })->check->{problems} }), qr/^the drive store cannot be backed up: root cannot read/m, 'the doctor names it as a problem';
+    # series names
+    is bk()->series_of('ct', "ct-mail-$stamp"), 'mail', 'series_of: a store'; is bk()->series_of('ct', "ct-$stamp"), 'root', 'the root'; ok !defined bk()->series_of('ct', "other-$stamp"), 'another host: none';
+    is bk()->series_of('hearth-mail21', "hearth-mail21-mail-$stamp"), 'mail', 'a host with hyphens'; is bk()->series_of('hearth-mail21', "hearth-mail21-$stamp"), 'root', 'its root archive';
+    is bk()->series_glob('ct', 'mail'), 'ct-mail-*', 'the glob of a store series'; is bk()->series_glob('ct', 'root'), 'ct-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*', 'of the root series';
+    # tidy: the fake features go, the key too (the key tests below start without one)
+    unlink "$d/features/$_.yml" for qw(wiki mail drive); unlink "$d/config.d/stores.yml", "$d/etc_hearth/backup/id_ed25519", "$d/etc_hearth/backup/known_hosts"; rmdir "$d/etc_hearth/backup";
+}
+# ---- the probes and the uid switch as they really run (no root here: the switch is a no-op that says so)
+SKIP: {
+    skip 'running as root: everything is readable', 12 if $> == 0;
+    mkdir "$d/probe"; mkdir "$d/probe/example.com"; mkdir "$d/probe/example.com/box";
+    is_deeply [ bk()->read_problems("$d/probe") ], [], 'a readable store: nothing';
+    chmod 0000, "$d/probe/example.com";
+    is_deeply [ bk()->read_problems("$d/probe") ], [ "$d/probe/example.com: Permission denied" ], 'the root opens but the first directory below does not (Dovecot\'s 2700 domain directories): named';
+    chmod 0000, "$d/probe";
+    is_deeply [ bk()->read_problems("$d/probe") ], [ "$d/probe: Permission denied" ], 'the root itself closed: named';
+    # run_as without root: the code runs as we are, a command goes to the runner as it is, and the module remembers
+    my $b = bk();
+    is_deeply [ $b->run_as(5000, 5000, sub { (1, 2) }) ], [ 1, 2 ], 'code: its result'; ok $b->{ran_as_self}, 'remembered';
+    @cmds = (); $b->run_as(5000, 5000, [ 'hostname' ]); is_deeply $cmds[-1]{argv}, ['hostname'], 'a command: no setpriv'; ok !$cmds[-1]{as}, 'no switch';
+    # the doctor's owner probe: a fake store on the closed directory, read "as its owner" (us), the problem named with the owner
+    { package Hearth::FakeStore2; our $PATH; sub new ($c, %o) { return bless {%o}, $c } sub fcfg ($s) { return $s->{fcfg} } sub backup_paths ($s) { return ($PATH) } }
+    $INC{'Hearth/FakeStore2.pm'} = __FILE__; $Hearth::FakeStore2::PATH = "$d/probe";
+    spew_atomic("$d/features/probe.yml", "name: probe\nsummary: test\nmodule: Hearth::FakeStore2\nunits: []\n"); spew_atomic("$d/config.d/probe.yml", "features:\n  probe: { enabled: true, storage: shared }\n");
+    no warnings 'redefine';
+    local *Hearth::Backup::store_owner = sub ($self, $p) { return (5000, 5000) }; local *Hearth::Backup::user_of = sub ($self, $uid) { return 'vmail' };
+    my ($p, $n) = bk(repository => 'ssh://hearth-backups@203.0.113.9/./ct')->owner_checks;
+    is_deeply $p, [], 'no problem (an ssh repository)';
+    is_deeply $n, [ "cannot read $d/probe as its owner vmail: $d/probe: Permission denied -- the night's archive of probe will fail; on a share the owner and mode are set on the storage side (docs/backup.md, shared storage)" ], 'the note names the path, the owner and the reason';
+    ($p, $n) = bk()->owner_checks;
+    like $p->[0], qr/^the probe store cannot be backed up: root cannot read \Q$d\E\/probe \(\Q$d\E\/probe: Permission denied\), and the repository is a local path only root can write/, 'a local repository: a problem'; is_deeply $n, [], 'and no note';
+    chmod 0700, "$d/probe", "$d/probe/example.com";
+    is_deeply [ bk(repository => 'ssh://hearth-backups@203.0.113.9/./ct')->owner_checks ], [ [], [] ], 'readable again: nothing (the store goes into the root archive)';
+    unlink "$d/features/probe.yml", "$d/config.d/probe.yml";
 }
 # a failed run is recorded
 $repo{create_fail} = 1;
@@ -151,8 +244,10 @@ is bk()->state->{status}, 'failed', 'failure recorded'; like join("\n", @{ bk()-
 $repo{create_fail} = 0;
 ($rc, $out, $err) = run('backup', 'run');
 is $rc, 0, 'next run ok' or diag $err; like $out, qr/archive \S+-\d{4}-/, 'report printed';
+push @{ $repo{archives} }, 'elsewhere-2026-12-07T03-00-00';   # as if another host had written into this repository
 ($rc, $out, $err) = run('backup', 'list');
-is $rc, 0, 'list'; like $out, qr/^ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\s+2026-12-07 03:00:00$/m, 'archive row';
+is $rc, 0, 'list'; like $out, qr/^ARCHIVE\s+STORE\s+WHEN$/m, 'the store column'; like $out, qr/^ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\s+root\s+2026-12-07 03:00:00$/m, 'a root archive row';
+like $out, qr/^ct-mail-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\s+mail\s+2026-12-07 03:00:00$/m, 'a store archive row, named by its store'; like $out, qr/^elsewhere-2026-12-07T03-00-00\s+-\s+2026/m, 'an archive not of this host: no store';
 ($rc, $out, $err) = run('backup', 'check');
 is $rc, 0, 'check ok'; like $out, qr/repository: ok \(borg check\)/, 'borg check ran';
 ($rc, $out, $err) = run('backup', 'info');
@@ -164,15 +259,18 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
 {
     sub bv ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
     my $rb = bk();
-    is $rb->latest_archive, $repo{archives}[-1], 'latest archive from borg list --last 1';
+    my $last_root = (grep { /^ct-\d{4}/ } @{ $repo{archives} })[-1];
+    isnt $repo{archives}[-1], $last_root, 'the newest archive in the repository is not a root archive (a store\'s, and one of another host, came after)';
+    is $rb->latest_archive, $last_root, 'latest = the newest root archive (borg list --last 1 with the root glob)';
+    like "@{ $cmds[-1]{argv} }", qr/^borg list --json --last 1 -a ct-\[0-9\]\[0-9\]\[0-9\]\[0-9\]-\[0-9\]\[0-9\]-\[0-9\]\[0-9\]T\* \Q$d\E\/repo$/, 'asked with the glob';
     my ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest');
     like $x, qr/^usage: hearth backup extract/, 'extract needs --to';
     ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', 'relative'); like $x, qr/--to must be an absolute path/, 'absolute path';
     my $to = "$d/restore";
     @cmds = ();
     ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', $to);
-    is $rc, 0, 'extract ok' or diag $x; like $out, qr/^extracted \Q$repo{archives}[-1]\E into \Q$to\E \(3 files, original paths underneath\)\nNothing was put back in place/, 'extract report' or diag $out;
-    my ($ex) = grep { $_->{argv}[1] eq 'extract' } @cmds; like "@{ $ex->{argv} }", qr/^borg extract \Q$d\E\/repo::\Q$repo{archives}[-1]\E$/, 'borg extract of the archive'; ok $ex->{env}{BORG_PASSPHRASE}, 'passphrase in the environment';
+    is $rc, 0, 'extract ok' or diag $x; like $out, qr/^extracted \Q$last_root\E into \Q$to\E \(3 files, original paths underneath\)\nNothing was put back in place/, 'extract report' or diag $out;
+    my ($ex) = grep { $_->{argv}[1] eq 'extract' } @cmds; like "@{ $ex->{argv} }", qr/^borg extract \Q$d\E\/repo::\Q$last_root\E$/, 'borg extract of the archive'; ok $ex->{env}{BORG_PASSPHRASE}, 'passphrase in the environment';
     ok -f "$to$d/etc_hearth/hearth.conf" && -f "$to$d/stage/hearth.pgdump", 'files under the directory with their original paths'; is((stat $to)[2] & 0777, 0700, 'restore directory is private');
     ($rc, $out, $err, $x) = bv($rb, 'extract', 'latest', '--to', $to); like $x, qr/is not empty/, 'refuses a non-empty directory';
     ($rc, $out, $err, $x) = bv($rb, 'extract', 'nope', '--to', "$d/restore2"); like $x, qr/borg extract failed: Archive does not exist/, 'unknown archive';
@@ -181,7 +279,7 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     @cmds = ();
     ($rc, $out, $err, $x) = bv($rb, 'drill');
     is $rc, 0, 'drill ok' or diag $x;
-    like $out, qr/^  archive \Q$repo{archives}[-1]\E\n  3 files extracted into \Q$d\E\/stage\/drill-\d{8}T\d{6}\n  database dump \/.*\/stage\/hearth\.pgdump: readable, 4 objects, \d+ KB\n  2 files under \Q$d\E\/etc_hearth\n  scratch directory removed\ndrill ok: the latest archive extracts and its database dump reads back\n$/, 'drill report' or diag $out;
+    like $out, qr/^  archive \Q$last_root\E\n  3 files extracted into \Q$d\E\/stage\/drill-\d{8}T\d{6}\n  database dump \/.*\/stage\/hearth\.pgdump: readable, 4 objects, \d+ KB\n  2 files under \Q$d\E\/etc_hearth\n  scratch directory removed\ndrill ok: the latest archive extracts and its database dump reads back\n$/, 'drill report' or diag $out;
     ok((grep { $_->{argv}[0] eq 'pg_restore' && $_->{argv}[1] eq '--list' } @cmds), 'pg_restore --list ran');
     ok !grep({ /^drill-/ } do { opendir my $dh, "$d/stage"; readdir $dh }), 'scratch directory gone';
     is $rb->state->{drill_status}, 'ok', 'drill recorded'; unlike join("\n", @{ $rb->check->{notes} }), qr/no restore drill yet/, 'note gone';
@@ -256,7 +354,7 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     my @c = bk()->forget;
     like "@c", qr/removed \Q$d\E\/sysd\/hearth-backup\.timer\.d\/hearth-schedule\.conf removed \Q$d\E\/state\/backup\.yml removed \Q$d\E\/stage/, 'all three' or diag explain \@c;
     ok !-e "$d/sysd/hearth-backup.timer.d" && !-e "$d/state/backup.yml" && !-e "$d/stage", 'gone';
-    like "@c", qr/removed \Q$d\E\/etc_hearth\/backup\/known_hosts$/, 'the pinned host key too'; ok !-e "$d/etc_hearth/backup/known_hosts", 'gone';
+    like "@c", qr/removed \Q$d\E\/etc_hearth\/backup\/known_hosts removed \Q$d\E\/run removed \Q$d\E\/cache removed \Q$d\E\/lib$/, 'the pinned host key, and the owners\' run, cache and config directories too'; ok !-e "$d/etc_hearth/backup/known_hosts", 'gone';
     ok -f "$d/etc_hearth/backup/id_ed25519" && -f "$d/etc_hearth/backup/id_ed25519.pub", 'the ssh key stays: the backup server trusts it (data)';
     ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'systemd told about the drop-in');
     my @data = bk()->data;

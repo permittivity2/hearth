@@ -141,7 +141,7 @@ is $out, "ann\@home.test: calendar \"Family\" at collection-root/ann\@home.test/
 is_deeply JSON::PP->new->decode(slurp("$ann/family/.Radicale.props")), { tag => 'VCALENDAR', 'D:displayname' => 'Family', 'C:supported-calendar-component-set' => 'VEVENT,VTODO,VJOURNAL' }, 'the props Radicale reads';
 opendir my $fh, "$ann/family"; my @files = sort grep { !/^\./ } readdir $fh; closedir $fh;
 is scalar @files, 3, 'one file per item'; like "@files", qr/^ev-1\@old\.ics hearth-[0-9a-f]{32}\.ics todo-1\.ics$/, 'named by UID (a made one for the event without)';
-# the modes Radicale's own umask (0027) gives: group-readable, so the backup reads an imported item as the radicale group on a shared collections directory
+# the modes Radicale's own umask (0027) gives: group-readable; on a shared collections directory the backup reads them as radicale (docs/backup.md)
 my $mode = sub ($p) { sprintf '%04o', (stat $p)[2] & 07777 };
 is $mode->("$ann/family"), '0750', 'collection dir 0750'; is $mode->($ann), '0750', "the account's dir too";
 is $mode->("$ann/family/todo-1.ics"), '0640', 'item files 0640'; is $mode->("$ann/family/.Radicale.props"), '0640', 'the props too';

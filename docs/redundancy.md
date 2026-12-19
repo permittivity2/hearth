@@ -184,5 +184,6 @@ containers the owners are set on the storage side, once, before the feature is e
 container's uid offset (100000 by default) -- the mailboxes `105000:105000 0770`, Radicale's collections
 `105002:105002 0770`, the drive's root `105003:100033 2770` (group www-data, so nginx writes too). The doctor
 says what is missing; the lab's first drive pool answered 500 to every upload until the group was right. The
-same foreign root cannot read the share either, so the backup runs borg with the owning groups of its paths
-added (`docs/backup.md`, shared storage) and the doctor names a backed-up directory it still cannot open.
+same foreign root cannot read the share either (and the storage server, with `manage-gids`, ignores the groups a
+client sends), so the backup archives such a store on its own, with borg running as the store's owner
+(`<host>-mail-<stamp>`, `docs/backup.md`), and the doctor names a store its owner cannot open.

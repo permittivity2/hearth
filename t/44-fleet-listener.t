@@ -230,7 +230,7 @@ ok !(grep { $_->[0] eq 'systemctl' } @cmds), 'a finished job is answered from th
 $t->post_ok('/jobs/upgrade' => signed($pk, 'POST', '/jobs/upgrade'))->status_is(202)->json_is('/what' => 'upgrade');
 my $uid = $t->tx->res->json->{job};
 ($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
-like join(' ', @$sr), qr/-p Environment=DEBIAN_FRONTEND=noninteractive -- \/bin\/sh -c apt-get -q update >\/dev\/null && apt-get -q -y install hearthd$/, 'the upgrade command' or diag "@$sr";
+like join(' ', @$sr), qr/-p Environment=DEBIAN_FRONTEND=noninteractive -- \/bin\/sh -c apt-get -q update >\/dev\/null && apt-get -q -y install hearthd && \Q$d\E\/hearth apply$/, 'the upgrade command: apt, then a full hearth apply (the postinst installs no packages)' or diag "@$sr";
 finish_job($uid, 100);
 $t->get_ok("/jobs/$uid" => signed($pk, 'GET', "/jobs/$uid"))->status_is(200)->json_is('/state' => 'failed')->json_is('/rc' => 100)->json_like('/log' => qr/something failed/);
 ok((grep { "@$_" eq "systemctl --no-ask-password reset-failed -- hearth-job-$uid.service" } @cmds), 'a failed unit is reset');
