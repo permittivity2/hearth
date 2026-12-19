@@ -88,7 +88,8 @@ my %probe;
 sub probe ($server, $name, $type) { return $probe{res} // die "no answer from $server within 2s\n" }
 require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
-sub dns (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::DNS->new(cli => cli($cfg), name => 'dns', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, connect => sub { $dbh }, db => $fakedb, probe => \&probe) }
+sub dns (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::DNS->new(cli => cli($cfg), name => 'dns', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, connect => sub { $dbh }, db => $fakedb, probe => \&probe,
+                                                                                              fleet_client => $main::fleet_client, state_file => "$d/state/dns-fleet-records.json") }
 spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
 spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: /srv/wiki\n      ext:\n        host: ext.other.example\n        root: /srv/ext\n");
 
@@ -226,15 +227,18 @@ spew_atomic("$d/config.d/db.yml", "features:\n  db:\n    enabled: true\n");
 {
     no warnings 'redefine';
     my $orig = \&Hearth::CLI::module;
-    *Hearth::CLI::module = sub ($self, $name) { my $mm = $orig->($self, $name); if ($mm->isa('Hearth::DNS')) { $mm->{runner} = $runner; $mm->{connect} = sub { $dbh }; $mm->{db} = $fakedb; $mm->{probe} = \&probe; $mm->{fleet_client} = $main::fleet_client } $mm };
+    *Hearth::CLI::module = sub ($self, $name) { my $mm = $orig->($self, $name); if ($mm->isa('Hearth::DNS')) { $mm->{runner} = $runner; $mm->{connect} = sub { $dbh }; $mm->{db} = $fakedb; $mm->{probe} = \&probe; $mm->{fleet_client} = $main::fleet_client; $mm->{state_file} = "$d/state/dns-fleet-records.json" } $mm };
 }
 # the fleet client a node without the dns feature delegates through (docs/fleet.md, "DNS-01 through the listener")
 {
     package FakeFleetClient;
     sub new ($class, %o) { return bless { %o, calls => [] }, $class }
+    # a node's `hearth --json status` (what the dns node asks for its records): %main::status, node -> the answer, or { error }
+    sub ask ($self, $node, $what) { push @{ $self->{asked} }, [ $node, $what ]; my $a = $main::status{$node}; return { node => $node, error => "no listener on $node:8470 (sudo hearth enable fleet there, then hearth fleet allow \"<this line>\" --from <this address>)" } unless $a; return { node => $node, error => $a->{error} } if $a->{error}; return { node => $node, exit => 0, %$a } }
     sub dns_challenge ($self, $node, $what, $name, $value = undef) { push @{ $self->{calls} }, [ $node, $what, $name, $value ]; return { node => $node, error => $self->{error} } if $self->{error}; return { node => $node, ok => 1, what => $what, name => $name, record => "_acme-challenge.$name", value => $value, node_name => 'ns.home.test' } }
 }
 our $fleet_client = FakeFleetClient->new;
+our %status;
 sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
 %probe = ();
 is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->status_text, 'not answering on 10.50.0.5', 'status when pdns is down';
@@ -243,8 +247,8 @@ is dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.exa
 my ($rc, $out, $err) = run('dns', 'zones');
 is $rc, 0, 'zones ok' or diag $err; like $out, qr/^home\.test\s+NATIVE\s+\d+\s+\d+\s+hearth$/m, 'zone row'; like $out, qr/^other\.example\s+NATIVE/m, 'other zone row';
 ($rc, $out, $err) = run('dns', 'records');
-like $out, qr/^home\.test\s+SOA\s+300\s+ns1\.home\.test hostmaster\.home\.test \d+ 10800/m, 'SOA row'; like $out, qr/^mail\.home\.test\s+A\s+300\s+203\.0\.113\.6$/m, 'record row';
-like $out, qr/^home\.test\s+MX\s+300\s+10 mail\.home\.test$/m, 'MX shown with its priority again';
+like $out, qr/^home\.test\s+SOA\s+300\s+ns1\.home\.test hostmaster\.home\.test \d+ 10800/m, 'SOA row'; like $out, qr/^mail\.home\.test\s+A\s+300\s+203\.0\.113\.6\s+not derived$/m, "record row; the FROM column says it is not derived (another test module wrote it)";
+like $out, qr/^home\.test\s+MX\s+300\s+10 mail\.home\.test\s+not derived$/m, "MX shown with its priority again";
 ($rc, $out, $err) = run('dns', 'test');
 is $rc, 0, 'test ok'; like $out, qr/^home\.test SOA \@10\.50\.0\.5: NOERROR \(authoritative\)\n  home\.test 300 SOA ns1\.home\.test/, 'test output';
 $probe{res} = { rcode => 'NXDOMAIN', aa => 1, answers => [] };
@@ -361,6 +365,177 @@ is Hearth::DNS::_qualify('WWW', 'home.test'), 'www.home.test', 'lower-cased';
 my $dk = dns(public_ip => '203.0.113.5', records => [ { name => 'sel._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=x"' } ])->desired;
 ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ $dk->{'home.test'} }), 'a dotted config record name lands inside the zone');
 
+# ---- records from the whole fleet (docs/dns.md): every node's `hearth --json status` carries dns_records (the
+#      public address symbolic); the dns node asks fleet.nodes, keeps the answers, merges them into the zones --
+#      the union, the first source for a record of which only one content makes sense -- and says who said what
+{
+    require Hearth::DNS::Records; require Hearth::Features;
+    my $P = Hearth::DNS::Records::PUBLIC;
+    is $P, '@public', 'the public address travels as the word @public';
+    # normalize: names whole, the public address symbolic, anything that is not a record dropped
+    is_deeply Hearth::DNS::Records::normalize({ name => '@', type => 'mx', content => '10 mail.home.test' }, zone => 'home.test', feature => 'mail'),
+        { zone => 'home.test', name => 'home.test', type => 'MX', content => '10 mail.home.test', feature => 'mail' }, 'normalize: @ is the apex, the type upper-cased, the feature kept';
+    is_deeply Hearth::DNS::Records::normalize({ zone => 'Other.Example', name => 'hearth1._domainkey', type => 'TXT', content => undef, ttl => 60 }, zone => 'home.test'),
+        { zone => 'other.example', name => 'hearth1._domainkey.other.example', type => 'TXT', content => $P, ttl => 60 }, 'normalize: a dotted relative name lands in its zone; content undef is the public address';
+    is Hearth::DNS::Records::normalize({ name => '*', type => 'MX', content => '10 mail.home.test' }, zone => 'home.test')->{name}, '*.home.test', 'a wildcard';
+    is Hearth::DNS::Records::normalize({ name => 'Mail.Home.Test.', type => 'A', content => ' 203.0.113.9 ' }, zone => 'home.test')->{content}, '203.0.113.9', 'content trimmed, a trailing dot means as written';
+    is Hearth::DNS::Records::normalize($_->[0], zone => $_->[1]), undef, "not a record: $_->[2]"
+        for [ 'junk', 'home.test', 'a string' ], [ { name => 'x', type => 'A', content => '' }, 'home.test', 'empty content' ], [ { name => 'x', type => 'bad type', content => 'y' }, 'home.test', 'a bad type' ],
+            [ { name => 'bad name', type => 'A', content => 'x' }, 'home.test', 'a bad name' ], [ { name => 'x', type => 'A', content => ['y'] }, 'home.test', 'content not a string' ], [ { name => '@', type => 'A', content => 'x' }, undef, 'no zone' ];
+
+    # collect: what this node's enabled modules publish (web is on here: its sites under base_domain)
+    my @mine = Hearth::DNS::Records::collect(cli(Hearth::Config->new(conf_path => "$d/hearth.conf")));
+    is_deeply [ sort map { "$_->{name} $_->{type} $_->{content} $_->{feature}" } @mine ], [ "home.test A $P web", "wiki.home.test A $P web", "www.home.test A $P web" ],
+        'collect: the web sites under base_domain at the public address, symbolic (ext.other.example is under another zone)';
+    is_deeply [ sort map { "$_->{name} $_->{content}" } grep { $_->{type} eq 'A' } @{ dns(public_ip => ['203.0.113.5', '203.0.113.6'])->desired->{'home.test'} } ],
+        [ 'home.test 203.0.113.5', 'home.test 203.0.113.6', 'ns1.home.test 203.0.113.5', 'wiki.home.test 203.0.113.5', 'wiki.home.test 203.0.113.6', 'www.home.test 203.0.113.5', 'www.home.test 203.0.113.6' ],
+        'desired: apex and every site at both public addresses (the sites through the web feature\'s dns_records), the nameserver at one';
+    # `hearth --json status` carries them: what the listener serves to the dns node
+    my ($rc, $out, $err) = run('--json', 'status');
+    my $j = JSON::PP->new->decode($out);
+    is_deeply [ sort map { "$_->{name} $_->{type} $_->{content} $_->{feature}" } @{ $j->{dns_records} } ], [ "home.test A $P web", "wiki.home.test A $P web", "www.home.test A $P web" ], 'hearth --json status: dns_records, the same set' or diag $out;
+
+    # merge: the union, every source named; a record of which only one content makes sense from the first source
+    my $rec = sub ($zone, $feature, @e) { map { Hearth::DNS::Records::normalize($_, zone => $zone, feature => $feature) } @e };
+    my @common = ({ name => '@', type => 'MX', content => '10 mail.home.test' }, { name => '@', type => 'TXT', content => '"v=spf1 mx -all"' }, { name => 'mail.home.test', type => 'A', content => undef },
+                  { name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=none; rua=mailto:postmaster@home.test"' });
+    my @a = $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYA"' });
+    my @b = $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYB"' }, { name => 'extra', type => 'A', content => '203.0.113.77' });
+    my @w1 = $rec->('home.test', 'web', { name => 'notes', type => 'A', content => undef }, { name => 'login', type => 'A', content => undef });
+    my @w2 = $rec->('home.test', 'web', { name => 'notes', type => 'A', content => undef }, { name => 'drive', type => 'A', content => undef });
+    my ($recs, $conflicts) = Hearth::DNS::Records::merge({ who => 'here', records => [] }, { who => '10.0.0.11', hostname => 'mail-a', records => \@a }, { who => '10.0.0.12', hostname => 'mail-b', records => \@b },
+                                                          { who => '10.0.0.21', hostname => 'web-a', records => \@w1 }, { who => '10.0.0.22', hostname => 'web-b', records => \@w2 });
+    my %r = map { ("$_->{name} $_->{type}" => $_) } @$recs;
+    is scalar(grep { $_->{name} eq 'home.test' && $_->{type} eq 'MX' } @$recs), 1, 'the same MX from two mail nodes is one record';
+    is_deeply [ map { $_->{who} } @{ $r{'home.test MX'}{from} } ], ['10.0.0.11', '10.0.0.12'], '... from both';
+    is_deeply [ map { $_->{who} } @{ $r{'notes.home.test A'}{from} } ], ['10.0.0.21', '10.0.0.22'], 'a site two web nodes serve: one A set, from both';
+    is_deeply [ map { $_->{who} } @{ $r{'drive.home.test A'}{from} } ], ['10.0.0.22'], 'a site one node serves: from it';
+    is_deeply [ map { $_->{who} } @{ $r{'extra.home.test A'}{from} } ], ['10.0.0.12'], 'the union: what only one node says is in';
+    is $r{'hearth1._domainkey.home.test TXT'}{content}, '"v=DKIM1; k=rsa; p=KEYA"', 'two DKIM keys for one selector: the first node by address wins';
+    is scalar(grep { $_->{name} eq 'hearth1._domainkey.home.test' } @$recs), 1, '... one record';
+    is_deeply $conflicts, [ 'hearth1._domainkey.home.test TXT: mail-b (10.0.0.12) says "v=DKIM1; k=rsa; p=KEYB", mail-a (10.0.0.11) says "v=DKIM1; k=rsa; p=KEYA" -- keeping mail-a (10.0.0.11)\'s (the first source)' ], 'the conflict noted' or diag explain $conflicts;
+    is scalar(grep { $_->{name} eq '_dmarc.home.test' } @$recs), 1, 'the same DMARC from both: one record, no conflict';
+    is Hearth::DNS::Records::from_text(@{ $r{'home.test MX'}{from} }), 'mail-a (mail), mail-b (mail)', 'from_text: hostnames and features';
+    my ($own) = Hearth::DNS::Records::merge({ who => 'here', records => [ $rec->('home.test', 'web', { name => 'notes', type => 'A', content => undef }) ] }, { who => '10.0.0.21', hostname => 'web-a', records => \@w1 });
+    is_deeply [ map { Hearth::DNS::Records::from_text(@{ $_->{from} }) } @$own ], [ 'here (web), web-a (web)', 'web-a (web)' ], 'this node first: the site both serve names here first, then the node; the node\'s own site after';
+
+    # the dns node asks fleet.nodes (itself left out), keeps the answers, writes the zone with them
+    my $mail_a = { hearth => '0.64.0', hostname => 'mail-a', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                   dns_records => [ map { { %$_, feature => 'mail' } } $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYA"' }, { zone => 'other.example', name => '@', type => 'MX', content => '10 mail.home.test' }, { zone => 'nowhere.example', name => '@', type => 'MX', content => '10 mail.home.test' }) ] };
+    my $mail_b = { hearth => '0.64.0', hostname => 'mail-b', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                   dns_records => [ map { { %$_, feature => 'mail' } } $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYB"' }) ] };
+    my $web_b  = { hearth => '0.64.0', hostname => 'web-b', base_domain => 'home.test', ok => JSON::PP::true, features => [], dns_records => [ map { { %$_, feature => 'web' } } @w2 ] };
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.11, 10.0.0.12, 10.0.0.22]\n");    # 10.0.0.5 is this node (what `ip` says)
+    local $main::fleet_client = FakeFleetClient->new;
+    local %main::status = ('10.0.0.11' => $mail_a, '10.0.0.22' => $web_b);
+    my $fm = dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example']);
+    is_deeply [ $fm->fleet_nodes ], ['10.0.0.11', '10.0.0.12', '10.0.0.22'], 'fleet.nodes without this node\'s own address';
+    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.11 has not been asked for its records yet \(hearth apply, or hearth dns refresh\)$/m, 'before the first ask: noted';
+    my @asked = $fm->ask_nodes;
+    is_deeply \@asked, ['10.0.0.11', '10.0.0.22'], 'the nodes that answered are new; the one that did not is not';
+    is_deeply [ sort map { "@$_" } @{ $fleet_client->{asked} } ], [ '10.0.0.11 status', '10.0.0.12 status', '10.0.0.22 status' ], 'every node asked for its status, through the fleet client';
+    ok -f "$d/state/dns-fleet-records.json", 'the answers are kept';
+    my $st = JSON::PP->new->decode(slurp("$d/state/dns-fleet-records.json"));
+    like $st->{nodes}{'10.0.0.12'}{error}, qr/^no listener on 10\.0\.0\.12:8470/, 'the silent node: its error kept'; ok !$st->{nodes}{'10.0.0.12'}{asked_at}, '... it never answered';
+    is $st->{nodes}{'10.0.0.11'}{hostname}, 'mail-a', 'the hostname kept'; is scalar @{ $st->{nodes}{'10.0.0.11'}{records} }, 7, 'its records kept, normalized';
+    my $want = $fm->desired;
+    my %by = map { ("$_->{name} $_->{type} $_->{content}" => $_) } @{ $want->{'home.test'} };
+    ok $by{'home.test MX 10 mail.home.test'}, 'the mail node\'s MX is in the zone'; is_deeply [ map { $_->{who} } @{ $by{'home.test MX 10 mail.home.test'}{from} } ], ['10.0.0.11'], '... from the mail node';
+    is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'mail.home.test' && $_->{type} eq 'A' } @{ $want->{'home.test'} } ], ['203.0.113.5', '203.0.113.6'], 'the mail host at both public addresses: the symbol resolved on the dns node';
+    is_deeply [ sort map { $_->{content} } grep { $_->{name} eq 'notes.home.test' && $_->{type} eq 'A' } @{ $want->{'home.test'} } ], ['203.0.113.5', '203.0.113.6'], 'the web node\'s site too';
+    ok $by{'hearth1._domainkey.home.test TXT "v=DKIM1; k=rsa; p=KEYA"'}, 'the DKIM key travelled (the mail node\'s key, not one of this node)';
+    ok $by{'_dmarc.home.test TXT "v=DMARC1; p=none; rua=mailto:postmaster@home.test"'}, 'DMARC too'; ok $by{'home.test TXT "v=spf1 mx -all"'}, 'and SPF';
+    ok((grep { $_->{name} eq 'other.example' && $_->{type} eq 'MX' } @{ $want->{'other.example'} }), 'a record for another zone served here lands in that zone');
+    ok !(grep { $_->{name} =~ /nowhere/ } map { @$_ } values %$want), 'a record for a zone not served here is dropped';
+    is $by{'home.test A 203.0.113.5'}{from}[0]{feature}, 'dns', 'the apex A is this node\'s own (dns), the web nodes\' claim added to it'; is_deeply [ map { "$_->{who} $_->{feature}" } @{ $by{'home.test A 203.0.113.5'}{from} } ], [ 'here dns', 'here web' ], '... here only (dns, and the landing site): no node claims the apex';
+    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.12 has never answered \(no listener on 10\.0\.0\.12:8470 .*\): its records are not in the zone$/m, 'the doctor: a node that never answered' or diag explain $fm->check;
+    unlike join("\n", @{ $fm->check->{notes} }), qr/conflict/, 'no conflict yet';
+    # the second mail node comes up with the same records and another DKIM key for the selector
+    $main::status{'10.0.0.12'} = $mail_b;
+    @asked = $fm->ask_nodes;
+    is_deeply \@asked, ['10.0.0.12'], 'only the node that is new';
+    $want = $fm->desired;
+    is scalar(grep { $_->{name} eq 'home.test' && $_->{type} eq 'MX' } @{ $want->{'home.test'} }), 1, 'one MX from two mail nodes';
+    is_deeply [ map { $_->{who} } @{ (grep { $_->{name} eq 'home.test' && $_->{type} eq 'MX' } @{ $want->{'home.test'} })[0]{from} } ], ['10.0.0.11', '10.0.0.12'], '... from both';
+    is_deeply [ map { $_->{content} } grep { $_->{name} eq 'hearth1._domainkey.home.test' } @{ $want->{'home.test'} } ], ['"v=DKIM1; k=rsa; p=KEYA"'], 'one DKIM key: the first node by address';
+    like join("\n", @{ $fm->check->{notes} }), qr/^records conflict: hearth1\._domainkey\.home\.test TXT: mail-b \(10\.0\.0\.12\) says "v=DKIM1; k=rsa; p=KEYB", mail-a \(10\.0\.0\.11\) says "v=DKIM1; k=rsa; p=KEYA" -- keeping mail-a \(10\.0\.0\.11\)'s \(the first source\)$/m, 'the doctor notes the conflict';
+    # the zone written: apply (reconcile asks first), then nothing changes on a second run
+    @cmds = ();
+    my @ch = $fm->reconcile;
+    like "@ch", qr/updated zone home\.test/, 'reconcile: the zone rewritten with the fleet\'s records' or diag explain \@ch;
+    ok((grep { $_->{name} eq 'notes.home.test' && $_->{content} eq '203.0.113.6' } @{ $dbh->{records} }), 'the web node\'s site is in the database') or diag explain $dbh->{records};
+    ok((grep { $_->{type} eq 'MX' && $_->{content} eq 'mail.home.test' && $_->{domain_id} } @{ $dbh->{records} }), 'the MX is');
+    ok((grep { "@{ $_->{argv} }" eq 'pdns_control purge' } @cmds), 'caches purged'); ok !(grep { "@{ $_->{argv} }" eq 'pdns_control rediscover' } @cmds), 'no new zone: no rediscover';
+    is_deeply [ dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example'])->reconcile ], [], 'nothing on the second run (the nodes say what they said)';
+    # a new zone: pdns is told to look for zones again (its zone cache would answer REFUSED for 5 minutes)
+    @cmds = ();
+    @ch = dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example', 'third.example'])->reconcile;
+    like "@ch", qr/added zone third\.example/, 'a zone added';
+    is_deeply [ map { "@{ $_->{argv} }" } grep { $_->{argv}[0] eq 'pdns_control' } @cmds ], [ 'pdns_control rediscover', 'pdns_control purge' ], 'pdns_control rediscover (the zone cache), then purge (the packet and query caches)';
+    # the status line counts, and the records verb says who
+    like $fm->status_text, qr/^serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5\/203\.0\.113\.6, (\d+) records \((\d+) from 3 nodes\)$/, 'status: N records, M from the fleet\'s 3 nodes' or diag $fm->status_text;
+    my $c = $fm->record_counts;
+    is $c->{nodes}, 3, 'three nodes have records in the zones'; cmp_ok $c->{fleet}, '>=', 10, 'the fleet brought records'; cmp_ok $c->{total}, '>', $c->{fleet}, 'this node\'s own are the rest';
+    ($rc, $out, $err) = run('dns', 'records');
+    is $rc, 0, 'records' or diag $err;
+    like $out, qr/^NAME\s+TYPE\s+TTL\s+CONTENT\s+FROM$/m, 'a FROM column';
+    like $out, qr/^notes\.home\.test\s+A\s+300\s+203\.0\.113\.5\s+web-b \(web\)$/m, 'a site: the web node that serves it' or diag $out;
+    like $out, qr/^home\.test\s+MX\s+300\s+10 mail\.home\.test\s+mail-a \(mail\), mail-b \(mail\)$/m, 'the MX: both mail nodes';
+    like $out, qr/^home\.test\s+SOA\s+300\s+ns1\.home\.test .* here \(dns\)$/m, 'the SOA: this node'; like $out, qr/^wiki\.home\.test\s+A\s+300\s+203\.0\.113\.5\s+here \(web\)$/m, 'this node\'s own site: here';
+    ($rc, $out, $err) = run('--json', 'dns', 'records');
+    my ($mx) = grep { $_->{type} eq 'MX' } @{ JSON::PP->new->decode($out) };
+    is_deeply $mx->{from}, [ { who => '10.0.0.11', hostname => 'mail-a', feature => 'mail' }, { who => '10.0.0.12', hostname => 'mail-b', feature => 'mail' } ], '--json: from, in full';
+    # the refresh verb: the timer's form is silent while nothing changes; a node that gained a site is in the zone
+    ($rc, $out, $err) = run('dns', 'refresh', '--quiet');
+    is $rc, 0, 'refresh --quiet'; like $out, qr/^the nodes say what they said before\n  updated zone home\.test /, '... the zone follows the config (one public_ip in config.d: the module above had two): said, even quiet' or diag $out;
+    ($rc, $out, $err) = run('dns', 'refresh', '--quiet');
+    is $out, '', '... and says nothing while nothing changed' or diag $out;
+    push @{ $main::status{'10.0.0.22'}{dns_records} }, { zone => 'home.test', name => 'search.home.test', type => 'A', content => '@public', feature => 'web' };
+    ($rc, $out, $err) = run('dns', 'refresh', '--quiet');
+    is $out, "new records from 10.0.0.22\n  updated zone home.test (" . (() = grep { $_->{domain_id} == (grep { $_->{name} eq 'home.test' } values %{ $dbh->{domains} })[0]{id} } @{ $dbh->{records} }) . " records, serial " . (split ' ', (grep { $_->{type} eq 'SOA' && $_->{name} eq 'home.test' } @{ $dbh->{records} })[0]{content})[2] . ")\n", 'a node gained a site: said even under --quiet (the journal keeps a rewritten zone), no status line' or diag $out;
+    ok((grep { $_->{name} eq 'search.home.test' && $_->{content} eq '203.0.113.5' } @{ $dbh->{records} }), 'the new site is in the database (this module\'s public_ip from the config: one address)');
+    ($rc, $out, $err) = run('dns', 'refresh');
+    like $out, qr/^the nodes say what they said before\ndns: serving/m, 'without --quiet: always a word';
+    ($rc, $out, $err) = run('--dry-run', 'dns', 'refresh');
+    like $out, qr/^would ask 10\.0\.0\.11, 10\.0\.0\.12, 10\.0\.0\.22 for their records/, 'dry run asks nothing'; is scalar(grep { $_->[0] eq '10.0.0.11' } @{ $fleet_client->{asked} }), 9, '... indeed (nine rounds so far)';
+    ($rc, $out, $err) = run('dns', 'refresh', '--bogus');
+    is $rc, 2, 'usage checked';
+    # a node that stops answering keeps its records; the doctor says since when
+    $main::status{'10.0.0.22'} = { error => 'no listener on 10.0.0.22:8470 (down)' };
+    $fm = dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example']);     # a fresh module: the state as the refreshes left it on disk
+    is_deeply [ $fm->ask_nodes ], [], 'nothing new from a node that went away';
+    $want = $fm->desired;
+    ok((grep { $_->{name} eq 'search.home.test' } @{ $want->{'home.test'} }), 'its records stay in the zone');
+    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.22 did not answer \(no listener on 10\.0\.0\.22:8470 \(down\)\); using the records it gave \d+ s ago$/m, 'the doctor says so, and since when';
+    # an older hearthd answers no records: noted
+    $main::status{'10.0.0.22'} = { hearth => '0.60.0', hostname => 'web-b', base_domain => 'home.test', ok => JSON::PP::true, features => [] };
+    $fm->ask_nodes;
+    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.22 runs hearthd 0\.60\.0, which does not publish its records \(upgrade it\)$/m, 'an older node: noted';
+    ok !(grep { $_->{name} eq 'search.home.test' } @{ $fm->desired->{'home.test'} }), '... and its records are gone from the zone (it has none)';
+    # a node taken out of fleet.nodes is forgotten with its records; the conflict goes with it
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.11]\n");
+    my $fm2 = dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example']);
+    $fm2->ask_nodes;
+    is_deeply [ sort keys %{ $fm2->state->{nodes} } ], ['10.0.0.11'], 'the others forgotten';
+    is_deeply [ $fm2->conflicts ], [], 'no conflict left'; unlike join("\n", @{ $fm2->check->{notes} }), qr/10\.0\.0\.12|10\.0\.0\.22|conflict/, 'nothing said of them';
+    ok !(grep { $_->{name} eq 'notes.home.test' } @{ $fm2->desired->{'home.test'} }), 'the web node\'s sites are out of the zone';
+    # the one-node suite: no other node in fleet.nodes -- nothing asked, nothing written, the status as before
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5]\n");
+    my $one = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'], zones => ['other.example']);
+    is_deeply [ $one->fleet_nodes ], [], 'only itself: nobody to ask';
+    my $n = scalar @{ $fleet_client->{asked} };
+    is_deeply [ $one->ask_nodes ], [], 'ask_nodes: nothing'; is scalar @{ $fleet_client->{asked} }, $n, '... and nobody asked';
+    is $one->status_text, 'serving 2 zones on 10.50.0.5, public_ip 203.0.113.5', 'the status line as before';
+    ($rc, $out, $err) = run('dns', 'refresh');
+    is $rc, 0, 'refresh'; like $out, qr/^nothing to ask: fleet\.nodes names no other node/, 'says why'; ($rc, $out) = run('dns', 'refresh', '--quiet'); is $out, '', 'silent for the timer';
+    unlink "$d/config.d/fleet.yml";
+    # the units and the manifest
+    is_deeply Hearth::Features->new(dir => "$root/features")->get('dns')->{units}, [ 'pdns.service', 'hearth-dns-refresh.timer' ], 'the refresh timer is one of the feature\'s units';
+    like slurp("$root/systemd/hearth-dns-refresh.service"), qr/^ExecStart=\/usr\/bin\/hearth dns refresh --quiet$/m, 'the service runs the quiet refresh';
+    like slurp("$root/systemd/hearth-dns-refresh.timer"), qr/^OnUnitActiveSec=1min$/m, 'every minute';
+    like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-dns-refresh\.service usr\/lib\/systemd\/system\nsystemd\/hearth-dns-refresh\.timer usr\/lib\/systemd\/system$/m, 'both installed';
+}
+
 # ---- forget: the pdns file and pending challenges go; zones and the role are the database's
 {
     local $ENV{HEARTH_DNS_CHALLENGES} = "$d/state/dns-challenges.yml";
@@ -368,8 +543,8 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     spew_atomic("$d/state/dns-challenges.yml", "a: 1\n");
     spew_atomic("$d/secrets/dns.password", "pw\n", 0600);
     my @c = dns()->forget;
-    like "@c", qr/removed \Q$d\E\/pdns\/pdns\.d\/hearth\.conf removed \Q$d\E\/state\/dns-challenges\.yml/, 'both removed' or diag explain \@c;
-    ok !-e "$d/pdns/pdns.d/hearth.conf" && !-e "$d/state/dns-challenges.yml", 'gone';
+    like "@c", qr/removed \Q$d\E\/pdns\/pdns\.d\/hearth\.conf removed \Q$d\E\/state\/dns-challenges\.yml removed \Q$d\E\/state\/dns-fleet-records\.json/, 'all three removed (the other nodes\' answers too)' or diag explain \@c;
+    ok !-e "$d/pdns/pdns.d/hearth.conf" && !-e "$d/state/dns-challenges.yml" && !-e "$d/state/dns-fleet-records.json", 'gone';
     my @data = dns()->data;
     is_deeply [ map { $_->{path} // 'db' } @data ], [ "$d/secrets/dns.password", 'db' ], 'the password is data, the zones are the database\'s';
     like $data[1]{what}, qr/schema pdns/, 'named';

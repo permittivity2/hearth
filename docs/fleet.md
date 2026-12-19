@@ -133,7 +133,9 @@ be written or started. `allow`, `deny`, `key`, `trust`, `forget`, `dns-challenge
 need root (the key and the state are root's). `status` and `doctor` sign too: run them as root.
 
 **Who else asks.** The **edge** asks every node in `fleet.nodes` (or `features.edge.nodes`) for its sites at
-every apply and refresh; the **metrics server** asks every other node in `fleet.nodes` for its features every
+every apply and refresh; the **dns node** asks every other node in `fleet.nodes` for the records its features publish
+(`dns_records` in the status answer: the mail pool's MX, SPF, DKIM and DMARC, the web pool's sites; `docs/dns.md`,
+"Records from the whole fleet") at every apply and every minute; the **metrics server** asks every other node in `fleet.nodes` for its features every
 ten minutes; the **monitor** runs `hearth fleet doctor` on its timer. Each of those nodes has its own master
 key (`hearth fleet key` there) that every node it asks allows from its address. A node that does not answer
 is reported with the reason (`hearth edge status`, `hearth metrics targets --refresh`, the monitor's mail).
@@ -170,7 +172,9 @@ same request by hand, for trying the path.
 **Who must allow whom.** The asking node signs with **its** master key (`hearth fleet key` there), so the
 dns node allows it like any master: on the dns node, `hearth fleet allow "<the asking node's line>" --from
 <its fleet address>`. An edge usually has that already (it asks the nodes for their sites). Nothing else:
-the dns node needs no key of its own for this, and the asking node's own listener is not involved.
+the dns node needs no key of its own for this, and the asking node's own listener is not involved. (The dns node
+does hold a key of its own for the other direction -- asking the nodes for the records their features publish,
+`docs/dns.md`; that is the edge's arrangement, not this one.)
 
 What the asking node says when it cannot: `no listener on <node>:8470 ...`, `<node> refused: unknown key --
 on <node>: hearth fleet allow ...`, `<node>: this node runs no dns feature: fleet.dns must name one that

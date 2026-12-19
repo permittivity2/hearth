@@ -7,12 +7,16 @@ use YAML::XS ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
 use Hearth::DB::Client;
 use Hearth::DNS::Probe;
+use Hearth::DNS::Records ();
 use Hearth::Exporters ();
+use JSON::PP ();
 
 # Feature module `dns`: PowerDNS, authoritative for base_domain (and any zones
 # you list), with the generic PostgreSQL backend on the suite's database. The
 # records are not edited by hand: they are derived from base_domain, the
-# nameservers, this node's public address, the web feature's sites, and the
+# nameservers, this node's public address, what the features publish (the web
+# feature's sites, the mail feature's MX/SPF/DKIM/DMARC) -- on this node and on
+# every other node of the fleet, asked through their fleet listeners -- and the
 # extra records in the config, and written on every `hearth apply`.
 #
 #   features:
@@ -36,6 +40,15 @@ use Hearth::Exporters ();
 # (pdns, password in /etc/hearth/secrets/dns.password, schema pdns in the
 # suite's database). Hearth owns the zones it writes: records it did not
 # derive are removed from those zones.
+#
+# Records from the whole fleet (docs/dns.md): the mail pool and the web pool run on other nodes, so
+# their records cannot come from this node's modules. Every node answers `dns_records` in its
+# `hearth --json status` (Hearth::DNS::Records::collect, the public address symbolic); this node asks
+# every node in fleet.nodes through the fleet client -- at every apply, and every minute from
+# hearth-dns-refresh.timer (`hearth dns refresh --quiet`) -- keeps the last answer per node in
+# /var/lib/hearth/dns/fleet-records.json (a node that stops answering keeps its records until it
+# leaves fleet.nodes), and merges them into the zones with its own (Hearth::DNS::Records::merge).
+# It needs a master key the nodes allow, like the edge (hearth fleet key; docs/fleet.md).
 
 my @TYPES = qw(A AAAA CNAME MX TXT SRV NS PTR CAA);
 
@@ -47,13 +60,14 @@ sub secrets_dir  { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/dns.password' }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe fleet_client) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe fleet_client state_file) }
 sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 53, proto => 'tcp' }) }   # the firewall feature: DNS is udp and tcp
 
 sub verbs ($self) {
     return (
         { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1, read => 1 },
-        { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database)', code => 'cmd_records', root => 1, read => 1 },
+        { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database), and which node or feature each came from', code => 'cmd_records', root => 1, read => 1 },
+        { name => 'refresh', args => '[--quiet]', summary => 'ask every node in fleet.nodes for its records now and rewrite the zones if anything changed (--quiet: say so only then; what hearth-dns-refresh.timer runs)', code => 'cmd_refresh', root => 1 },
         { name => 'test', args => '[<name> [<type>]]', summary => 'ask this node\'s pdns a question (default: SOA of base_domain)', code => 'cmd_test', read => 1 },
         { name => 'challenge', args => 'set <name> <value> | clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) -- what the certbot hook calls; without the dns feature here, through the listener of the node fleet.dns names', code => 'cmd_challenge', root => 1 },
     );
@@ -109,7 +123,8 @@ sub zones ($self) {
     return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $z eq 'ARRAY' ? @$z : ($z)));
 }
 
-# the web feature's host names, when it is enabled
+# the web feature's host names, when it is enabled (every host, whatever the zone; the zone gets the ones
+# under it through the web feature's dns_records, like every module's)
 sub site_hosts ($self) {
     my $cli = $self->cli or return ();
     return () unless $cli->config->is_enabled('web') && $cli->features->exists('web');
@@ -118,6 +133,75 @@ sub site_hosts ($self) {
     return () unless $sites;
     return map { @{ $_->{hosts} } } @$sites;
 }
+
+# ---- the other nodes' records (docs/dns.md, "Records from the whole fleet") --------------------
+#
+# Asked of every node in fleet.nodes but this one, through the fleet client (their listeners; the
+# master key here is what signs). The last answer per node is kept in the state file, so a node
+# that is down keeps its records in the zone and the doctor says since when; a node taken out of
+# fleet.nodes is forgotten with its records at the next ask.
+sub state_file ($self) { return $self->{state_file} // $ENV{HEARTH_DNS_STATE} // '/var/lib/hearth/dns/fleet-records.json' }
+sub fleet_client ($self) { return $self->{fleet_client} //= do { require Hearth::Fleet::Client; Hearth::Fleet::Client->for_cli($self->{cli}) } }
+
+# the nodes to ask: fleet.nodes without this node's own addresses (its own modules are read directly)
+sub fleet_nodes ($self) {
+    my $f = $self->config->load->{fleet};
+    my $n = ref $f eq 'HASH' ? $f->{nodes} : undef;
+    my %own = map { $_ => 1 } $self->node_ips;
+    my %seen;
+    return grep { !$own{$_} && !$seen{$_}++ } map { s/^[^@]+@//r } grep { defined && !ref && length } (ref $n eq 'ARRAY' ? @$n : ($n));
+}
+sub state ($self) {
+    return $self->{state} //= do {
+        my $f = $self->state_file;
+        my $j = -f $f ? eval { JSON::PP->new->decode(slurp($f)) } : undef;
+        ref $j eq 'HASH' && ref $j->{nodes} eq 'HASH' ? $j : { nodes => {} };
+    };
+}
+sub _write_state ($self) {
+    return if $self->dry_run;
+    my $f = $self->state_file;
+    make_path($f =~ s{/[^/]+$}{}r);
+    spew_atomic($f, JSON::PP->new->canonical->pretty->encode($self->state), 0644);
+}
+
+# ask every node for its records; a node that does not answer keeps its last answer. Returns the nodes
+# whose records changed (or that answered for the first time).
+sub ask_nodes ($self) {
+    my @nodes = $self->fleet_nodes or return ();
+    my $st = $self->state;
+    my @changed;
+    for my $node (@nodes) {
+        my $ans = $self->fleet_client->ask($node, 'status');
+        my $old = $st->{nodes}{$node};
+        if ($ans->{error}) {
+            $st->{nodes}{$node} = { %{ $old // {} }, error => $ans->{error}, failed_at => time };
+            next;
+        }
+        my $bd = (defined $ans->{base_domain} && !ref $ans->{base_domain}) ? lc $ans->{base_domain} : undef;
+        my @recs = map { Hearth::DNS::Records::normalize($_, zone => $bd) // () } @{ ref $ans->{dns_records} eq 'ARRAY' ? $ans->{dns_records} : [] };
+        my $new = { hearth => $ans->{hearth}, hostname => $ans->{hostname}, base_domain => $bd, records => \@recs, asked_at => time,
+                    (exists $ans->{dns_records} ? () : (older => 1)) };     # a hearthd from before the records travelled
+        push @changed, $node if !$old || !defined $old->{asked_at} || _sig($new) ne _sig($old);
+        $st->{nodes}{$node} = $new;
+    }
+    delete $st->{nodes}{$_} for grep { my $n = $_; !grep { $_ eq $n } @nodes } keys %{ $st->{nodes} };
+    $st->{asked_at} = time;
+    $self->_write_state;
+    delete $self->{conflicts};
+    return @changed;
+}
+sub _sig ($n) { return JSON::PP->new->canonical->encode({ records => $n->{records} // [], base_domain => $n->{base_domain} }) }
+
+# the sources the zones are merged from, in order of precedence: this node's own modules, then every node that
+# has answered, by address (the first wins a record of which only one content makes sense)
+sub sources ($self) {
+    my $st = $self->state;
+    return ({ who => 'here', records => [ Hearth::DNS::Records::collect($self->cli) ] },
+            map { { who => $_, hostname => $st->{nodes}{$_}{hostname}, records => $st->{nodes}{$_}{records} // [] } } grep { $st->{nodes}{$_}{asked_at} } sort keys %{ $st->{nodes} });
+}
+# the disagreements the last merge found (desired computes them); one line each, for the doctor
+sub conflicts ($self) { eval { $self->desired } unless $self->{conflicts}; return @{ $self->{conflicts} // [] } }
 
 # ---- DNS-01 challenges (the certificates feature, through hearth-certbot-hook) ------------
 #
@@ -139,49 +223,45 @@ sub save_challenges ($self, $c) {
     spew_atomic($f, "# Hearth: pending DNS-01 challenges -- written by `hearth dns challenge`; not configuration.\n" . YAML::XS::Dump($c));
 }
 
-# { zone => [ { name, type, content, ttl } ... ] }  -- SOA serial is 0 here; the sync picks it
+# { zone => [ { name, type, content, ttl, from } ... ] }  -- SOA serial is 0 here; the sync picks it. `from` names
+# who publishes the record: [ { who => 'here' | <node address> | 'config', hostname?, feature? } ] (hearth dns records)
 sub desired ($self) {
     my $bd  = $self->base_domain;
     my @ips = $self->public_ips or die "dns: no public_ip and no global IPv4 address on this node\n";
     my $ip  = $ips[0];
     my $ttl = $self->ttl;
     my @ns  = $self->nameservers;
+    my $own = [ { who => 'here', feature => 'dns' } ];
     my %z;
     for my $zone ($self->zones) {
-        my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl });
-        push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl } } @ns;
+        my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl, from => $own });
+        push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl, from => $own } } @ns;
         if ($zone eq $bd) {
-            push @r, map { { name => $bd, type => 'A', content => $_, ttl => $ttl } } @ips;
+            push @r, map { { name => $bd, type => 'A', content => $_, ttl => $ttl, from => $own } } @ips;
             # a nameserver name gets one address (its glue at the registrar is one address too): the i-th edge
             my $i = 0;
-            push @r, map { { name => $_, type => 'A', content => $ips[ $i++ % @ips ], ttl => $ttl } } grep { $_ ne $bd && _under($_, $bd) } @ns;
-            for my $h (grep { _under($_, $bd) } $self->site_hosts) { push @r, map { { name => $h, type => 'A', content => $_, ttl => $ttl } } @ips }
+            push @r, map { { name => $_, type => 'A', content => $ips[ $i++ % @ips ], ttl => $ttl, from => $own } } grep { $_ ne $bd && _under($_, $bd) } @ns;
         }
         $z{$zone} = \@r;
     }
-    # records other enabled modules publish (mail: MX, SPF, the mail host's A);
-    # content undef means "this node's public_ip"
-    if (my $cli = $self->cli) {
-        for my $n (grep { $_ ne 'dns' } $cli->features->names) {
-            my $m = eval { $cli->features->get($n) } or next;
-            next unless $m->{module} && $cli->config->is_enabled($n);
-            my $mod = eval { $cli->module($n) } or next;
-            next unless $mod->can('dns_records');
-            for my $e ($mod->dns_records) {
-                my $zone = lc($e->{zone} // $bd);
-                next unless $z{$zone};
-                my $name = lc($e->{name} // '@');
-                $name = _qualify($name, $zone);
-                push @{ $z{$zone} }, map { { name => $name, type => uc $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl) } } (defined $e->{content} ? ($e->{content}) : @ips);
-            }
-        }
+    # what the features publish: this node's own modules (web: its sites' A records; mail: MX, SPF, DKIM, DMARC,
+    # the mail host's names), then every other node of the fleet from its last answer (docs/dns.md, "Records
+    # from the whole fleet"), merged -- the same record from several nodes once, a record of which only one
+    # content makes sense kept from the first source, the disagreements noted for the doctor. The public
+    # address is symbolic until here: one A record per public_ip, exactly as for this node's own sites.
+    my ($recs, $conflicts) = Hearth::DNS::Records::merge($self->sources);
+    $self->{conflicts} = $conflicts;
+    for my $e (@$recs) {
+        next unless $z{ $e->{zone} };
+        push @{ $z{ $e->{zone} } }, map { { name => $e->{name}, type => $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl), from => $e->{from} } }
+            ($e->{content} eq Hearth::DNS::Records::PUBLIC ? @ips : ($e->{content}));
     }
     # pending DNS-01 proofs: TXT at _acme-challenge.<name>, short-lived
     my $ch = $self->challenges;
     for my $name (sort keys %$ch) {
         my ($zone) = sort { length $b <=> length $a } grep { _under(lc $name, $_) } keys %z;
         next unless $zone;
-        push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60 } } @{ $ch->{$name} };
+        push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60, from => [ { who => 'here', feature => 'challenge' } ] } } @{ $ch->{$name} };
     }
     # the config's records: a config record for a name+type replaces whatever
     # hearth derived for it (your www A beats the derived one); several config
@@ -195,21 +275,42 @@ sub desired ($self) {
         my $name = lc($e->{name} // '@');
         $name = _qualify($name, $zone);
         my $type = uc($e->{type} // '');
-        push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl) };
+        push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl), from => [ { who => 'config' } ] };
         $override{$zone}{"$name|$type"} = 1;
     }
     for my $zone (keys %z) {
         my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
-        my %seen;
-        $z{$zone} = [ grep { !$seen{"$_->{name}|$_->{type}|$_->{content}"}++ } @all ];
+        my (%seen, @kept);
+        for my $r (@all) {         # one record once; every source that publishes it stays named
+            if (my $have = $seen{"$r->{name}|$r->{type}|$r->{content}"}) {
+                my %has = map { ($_->{who} // '') . '|' . ($_->{feature} // '') => 1 } @{ $have->{from} };
+                $have->{from} = [ @{ $have->{from} }, grep { !$has{ ($_->{who} // '') . '|' . ($_->{feature} // '') } } @{ $r->{from} // [] } ];
+                next;
+            }
+            push @kept, ($seen{"$r->{name}|$r->{type}|$r->{content}"} = { %$r, from => [ @{ $r->{from} // [] } ] });
+        }
+        $z{$zone} = \@kept;
     }
     return \%z;
 }
-sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
-
+sub _under ($host, $zone) { return Hearth::DNS::Records::under($host, $zone) }
 # a record name from config or a module: '@' is the apex, a trailing dot means as written, a name already
 # under the zone is left alone, anything else is relative -- dots and all, so 'hearth1._domainkey' lands in the zone
-sub _qualify ($name, $zone) { $name = lc $name; return $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : _under($name, $zone) ? $name : "$name.$zone" }
+sub _qualify ($name, $zone) { return Hearth::DNS::Records::qualify($name, $zone) }
+
+# how many records the zones hold, and how many of them (and from how many nodes) came from the fleet
+sub record_counts ($self, $want = undef) {
+    $want //= eval { $self->desired } or return undef;
+    my (%nodes, $total, $fleet);
+    for my $r (map { @$_ } values %$want) {
+        $total++;
+        my @n = grep { ($_->{who} // '') !~ /^(here|config)$/ } @{ $r->{from} // [] };
+        next unless @n;
+        $fleet++;
+        $nodes{ $_->{who} } = 1 for @n;
+    }
+    return { total => $total // 0, fleet => $fleet // 0, nodes => scalar keys %nodes };
+}
 
 sub check ($self) {
     my (@problems, @notes);
@@ -237,6 +338,19 @@ sub check ($self) {
     push @problems, 'dns needs a database: the db feature here, or a database: block pointing at the suite\'s cluster (hearth import carries it)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     if (my $dbm = eval { $self->db_module }) { push @problems, $dbm->role_doctor('pdns', file => password_file()) }   # a database elsewhere: does the role open it?
     push @notes, 'no public_ip set and no global IPv4 address found' unless $self->public_ips;
+    # the other nodes' records: a node that has never answered (no key allowed there yet, no listener), one that
+    # stopped answering (its last records stay in the zone), one too old to publish them, and the disagreements
+    if (my @nodes = $self->fleet_nodes) {
+        my $st = $self->state;
+        for my $node (@nodes) {
+            my $n = $st->{nodes}{$node};
+            if (!$n) { push @notes, "$node has not been asked for its records yet (hearth apply, or hearth dns refresh)"; next }
+            push @notes, "$node has never answered (" . (($n->{error} // '?') =~ s/\s+/ /gr) . '): its records are not in the zone' if $n->{error} && !$n->{asked_at};
+            push @notes, "$node did not answer (" . ($n->{error} =~ s/\s+/ /gr) . '); using the records it gave ' . _ago($n->{asked_at}) if $n->{error} && $n->{asked_at};
+            push @notes, "$node runs hearthd " . ($n->{hearth} // '?') . ', which does not publish its records (upgrade it)' if $n->{older} && !$n->{error};
+        }
+        push @notes, "records conflict: $_" for $self->conflicts;
+    }
     # pdns running but not answering for the zone is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
     if ($arc == 0 && $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
@@ -364,7 +478,7 @@ sub connect ($self) {
 
 sub forget ($self) {
     my @changed;
-    for my $f ($self->pdns_dir . '/pdns.d/hearth.conf', $self->challenges_file) {
+    for my $f ($self->pdns_dir . '/pdns.d/hearth.conf', $self->challenges_file, $self->state_file) {
         next unless -e $f;
         unlink $f unless $self->dry_run;
         push @changed, "removed $f";
@@ -377,9 +491,18 @@ sub data ($self) {
             { what => 'the zones and their records (schema pdns) and the pdns role', db => 1 });
 }
 
+# at apply: the other nodes asked for their records first (a node that does not answer keeps its last
+# answer), then the zones written from everything known
 sub reconcile ($self) {
+    my @changed = map { "asked $_: new records" } $self->ask_nodes;
+    return (@changed, $self->sync_zones);
+}
+
+# the zones and records into the database from what is known now (no node asked): what `hearth apply`,
+# `hearth dns refresh` and `hearth dns challenge` end with
+sub sync_zones ($self) {
     my @changed;
-    my $zones_changed = 0;
+    my ($zones_changed, $zones_added) = (0, 0);
     my $dbh = $self->connect;
     my $want = $self->desired;
     for my $zone (sort keys %$want) {
@@ -387,6 +510,7 @@ sub reconcile ($self) {
         if (!defined $id) {
             ($id) = $dbh->selectrow_array("INSERT INTO domains (name, type) VALUES (?, 'NATIVE') RETURNING id", undef, $zone) unless $self->dry_run;
             push @changed, "added zone $zone";
+            $zones_added++;
         }
         my $cur = $dbh->selectall_arrayref('SELECT name, type, content, ttl, prio FROM records WHERE domain_id = ?', { Slice => {} }, $id) // [];
         my ($old_serial) = map { (split ' ', $_->{content})[2] } grep { $_->{type} eq 'SOA' } @$cur;
@@ -413,9 +537,16 @@ sub reconcile ($self) {
         push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar @{ $want->{$zone} }, $serial);
         $zones_changed++;
     }
-    # pdns keeps a negative answer for a minute: a record just written must be visible now (a DKIM
-    # record checked a moment before it was published, a new site's name)
-    $self->runner->('pdns_control', 'purge') if $zones_changed && !$self->dry_run;
+    if ($zones_changed && !$self->dry_run) {
+        # a zone that was not there a moment ago: pdns keeps the list of zones it serves (the zone cache,
+        # rebuilt every zone-cache-refresh-interval, 300 s) and answers REFUSED for a name under a zone it
+        # has not seen -- `pdns_control rediscover` has the backends list their zones again and the cache
+        # rebuilt now. Then the packet and query caches: pdns keeps a negative answer for a minute, and a
+        # record just written must be visible now (a DKIM record checked a moment before it was published,
+        # a new site's name)
+        $self->runner->('pdns_control', 'rediscover') if $zones_added;
+        $self->runner->('pdns_control', 'purge');
+    }
     if ($self->{config_changed} && !$self->dry_run) {
         my ($rc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
         if ($rc == 0) { $self->_run('systemctl', '--no-ask-password', 'restart', '--', 'pdns.service'); push @changed, 'restarted pdns (new configuration)' }
@@ -447,8 +578,16 @@ sub status_text ($self) {
     return 'no address to listen on' unless $addr;
     my $r = eval { $self->probe($addr, $self->base_domain, 'SOA') };
     return "not answering on $addr" unless $r;
-    return $r->{aa} && @{ $r->{answers} } ? sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $where)
-                                           : "answering on $addr but not authoritative for " . $self->base_domain . " yet";
+    return "answering on $addr but not authoritative for " . $self->base_domain . ' yet' unless $r->{aa} && @{ $r->{answers} };
+    my $text = sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $where);
+    # with other nodes to ask: how many records the zones hold, and how many of them came from the fleet
+    if ($self->fleet_nodes && (my $c = $self->record_counts)) { $text .= ", $c->{total} records ($c->{fleet} from $c->{nodes} node" . ($c->{nodes} == 1 ? '' : 's') . ')' }
+    return $text;
+}
+sub _ago ($t) {
+    return 'never' unless $t;
+    my $s = time - $t;
+    return $s < 90 ? "$s s ago" : $s < 5400 ? int($s / 60) . ' min ago' : $s < 172800 ? int($s / 3600) . ' h ago' : int($s / 86400) . ' days ago';
 }
 
 sub probe ($self, $server, $name, $type) {
@@ -487,8 +626,33 @@ sub cmd_records ($self, @args) {
     my $rows = $dbh->selectall_arrayref('SELECT r.name, r.type, r.ttl, r.content, r.prio FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = ? ORDER BY r.name, r.type, r.prio, r.content', { Slice => {} }, $zone);
     $_->{content} = _display_form($_) for @$rows;
     delete $_->{prio} for @$rows;
+    # where each came from: the derived set says (matched in the stored form; the SOA by name, its serial differs)
+    my $want = eval { $self->desired };
+    my %from;
+    for my $r (@{ $want->{$zone} // [] }) { my ($p, $c) = _store_form($r); $from{ $r->{type} eq 'SOA' ? "$r->{name}|SOA" : "$r->{name}|$r->{type}|$p|$c" } //= $r->{from} }
+    for my $r (@$rows) { my ($p, $c) = _store_form($r); $r->{from} = $from{ $r->{type} eq 'SOA' ? "$r->{name}|SOA" : "$r->{name}|$r->{type}|$p|$c" } // [] }
     if ($self->opt('json')) { $self->json($rows); return 0 }
-    $self->say(@$rows ? table([ 'NAME', 'TYPE', 'TTL', 'CONTENT' ], map { [ $_->{name}, $_->{type}, $_->{ttl}, $_->{content} ] } @$rows) : "no records for $zone");
+    $self->say(@$rows ? table([ 'NAME', 'TYPE', 'TTL', 'CONTENT', 'FROM' ], map { [ $_->{name}, $_->{type}, $_->{ttl}, $_->{content}, Hearth::DNS::Records::from_text(@{ $_->{from} }) || 'not derived' ] } @$rows) : "no records for $zone");
+    return 0;
+}
+
+# --quiet is the timer's form (hearth-dns-refresh.timer, every minute): a mail node that rotated its DKIM key,
+# a web node that gained a site, a node that joined the fleet is in the zone within that long without anyone's
+# hand, and the journal stays empty while nothing changes -- when a zone was rewritten, the lines that say so
+# are printed even so (--quiet is the CLI's own switch, which silences say; the journal should keep a changed
+# zone). Nothing is asked and nothing written when fleet.nodes names no other node: this node's own records
+# are hearth apply's business.
+sub cmd_refresh ($self, @args) {
+    my $quiet = $self->opt('quiet') || grep { $_ eq '--quiet' } @args;
+    die "usage: hearth dns refresh [--quiet]\n" if grep { $_ ne '--quiet' } @args;
+    my @nodes = $self->fleet_nodes;
+    unless (@nodes) { $self->say('nothing to ask: fleet.nodes names no other node (this node\'s own records are written by hearth apply)'); return 0 }
+    if ($self->dry_run) { $self->say('would ask ' . join(', ', @nodes) . ' for their records and rewrite the zones if anything changed'); return 0 }
+    my @asked = $self->ask_nodes;
+    my @w = $self->sync_zones;
+    my @lines = ((@asked ? 'new records from ' . join(', ', @asked) : 'the nodes say what they said before'), map { "  $_" } @w);
+    if ($quiet) { print { $self->{cli}{out} } map { "$_\n" } @lines if @w; return 0 }
+    $self->say(@lines, 'dns: ' . $self->status_text);
     return 0;
 }
 
@@ -522,7 +686,6 @@ sub _challenge_args ($self, @args) {
 # the dns nodes this one asks for its proofs, fleet.dns (a node without the dns feature), in order; none when unset
 sub fleet_dns_nodes ($self) { return Hearth::Util::fleet_dns_nodes($self->config->load) }
 sub fleet_dns ($self) { my @n = $self->fleet_dns_nodes; return @n ? $n[0] : undef }
-sub fleet_client ($self) { return $self->{fleet_client} //= do { require Hearth::Fleet::Client; Hearth::Fleet::Client->for_cli($self->{cli}) } }
 
 # the proof published on (or removed from) a dns node fleet.dns names, through its listener: the nodes are tried in
 # order and the first that takes it is it (every dns node serves the same zones from the suite database); one line
@@ -551,7 +714,7 @@ sub cmd_challenge ($self, @args) {
     if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }
     else { delete $c->{$name} }
     $self->save_challenges($c);
-    my @changed = $self->reconcile;
+    my @changed = $self->sync_zones;                    # no node asked: certbot is waiting, and the proof is this node's
     $self->runner->('pdns_control', 'purge');          # the packet and query caches: the proof must be visible now
     $self->say(($verb eq 'set' ? "published _acme-challenge.$name TXT" : "removed the _acme-challenge.$name records"), @changed);
     return 0;
