@@ -157,6 +157,38 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         is_deeply $cfg->{fleet}{masters}, [], 'gone from the config';
         ($rc, $out, $err) = run('fleet', 'allow');
         like $out, qr/^no master may ask this node yet/, 'the empty list says what to do';
+
+        # ---- a master in its own fleet.nodes allows itself: hearth fleet key, on a node whose fleet address (10.0.0.5,
+        # FakeNode) is in the list -- the key may ask this node from that address without the allow line run by hand
+        my $own = sub (%opt) { Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {%opt}, node => bless({}, 'FakeNode') }, 'Hearth::CLI')) };
+        my $key_out = sub ($fl, @a) { my $o = ''; open my $fh, '>', \$o; $fl->{cli}{out} = $fh; my $r = eval { $fl->cmd_key(@a) }; my $x = $@; close $fh; return ($r, $o, $x) };
+        my ($r, $o, $x) = $key_out->($own->());
+        is $r, 0, 'key ok' or diag $x;
+        like $o, qr/^  allowed here from 10\.0\.0\.5 \(this node is in fleet\.nodes, so it asks itself too\) \(\Q$d\E\/config\.d\/fleet-masters\.yml\)$/m, 'the key is allowed here from this node\'s fleet address' or diag $o;
+        (my $own_line = $line) =~ s/ localhost$/ ct/;        # the same key, labelled with the FakeNode's hostname
+        $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf")->load;
+        is_deeply $cfg->{fleet}{masters}, [ { key => $own_line, from => ['10.0.0.5'] } ], 'in fleet.masters' or diag explain $cfg->{fleet};
+        ($r, $o) = $key_out->($own->());
+        unlike $o, qr/allowed here/, 'again: already allowed, nothing said'; like $o, qr/^the master key is /, 'the key as before';
+        # an entry with other addresses is widened, not replaced; one that covers the address is left alone
+        run('fleet', 'allow', $line, '--from', '10.0.1.0/24');
+        ($r, $o) = $key_out->($own->());
+        like $o, qr/allowed here from 10\.0\.0\.5/, 'widened';
+        is_deeply +Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{masters}, [ { key => $own_line, from => ['10.0.1.0/24', '10.0.0.5'] } ], 'the other address kept (the entry is the same key)';
+        run('fleet', 'allow', $line, '--from', '10.0.0.0/24');
+        ($r, $o) = $key_out->($own->());
+        unlike $o, qr/allowed here/, 'a network that covers the address: nothing to add';
+        is_deeply +Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{masters}, [ { key => $line, from => ['10.0.0.0/24'] } ], 'untouched';
+        # dry run says, writes nothing; this node not in fleet.nodes: nothing
+        run('fleet', 'deny', 'localhost');
+        ($r, $o) = $key_out->($own->('dry-run' => 1));
+        like $o, qr/^  would allow here from 10\.0\.0\.5 \(this node is in fleet\.nodes\)$/m, 'dry run says' or diag $o;
+        is_deeply +Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{masters} // [], [], 'and writes nothing';
+        spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.6, 10.0.0.7]\n");
+        ($r, $o) = $key_out->($own->());
+        unlike $o, qr/allow(ed)? here/, 'this node not in fleet.nodes: it asks itself nowhere, nothing allowed';
+        is_deeply +Hearth::Config->new(conf_path => "$d/hearth.conf")->load->{fleet}{masters} // [], [], 'still nothing';
+        spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.7]\n");
     }
 }
 

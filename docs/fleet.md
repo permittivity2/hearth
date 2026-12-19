@@ -128,7 +128,8 @@ hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a jo
                                        roll-out stops at the first node whose upgrade itself fails (the summary names the
                                        failed nodes and what was left untouched; exit 1)
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
-hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command
+hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command;
+                                       allows the key here when this node's fleet address is in fleet.nodes (it asks itself too)
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
 hearth fleet allow                     the masters this node answers to, and when each last asked
 hearth fleet deny <label|key>          stop answering a master
