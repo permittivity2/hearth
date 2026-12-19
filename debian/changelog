@@ -1,3 +1,15 @@
+hearthd (0.70.0) unstable; urgency=medium
+
+  [ join ]
+  * hearth export | hearth import carries the suite's look: every file under
+    /etc/hearth/theme (the skin: logo, tab icon, stylesheet, templates; text
+    as text, anything else base64, up to 2 MB) and the theme: block, written
+    on the joining node where it has none of its own. A node joined without
+    them showed the stock NEED LOGO placeholder on every page; import adds
+    and replaces, it never removes. docs/deploying.md: put the logo on the
+    master before the others join.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 11:42:49 -0600
 hearthd (0.69.1) unstable; urgency=medium
 
   [ webmail ]
