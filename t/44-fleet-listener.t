@@ -260,9 +260,9 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $apex), $apex)->status_is(200, 'base_domain itself is under base_domain');
     # refused before anything runs: a name outside base_domain, not a name, a bad value, no body
     @cmds = ();
-    for my $bad ([ { name => 'www.elsewhere.test', value => 'v' }, qr/^'www\.elsewhere\.test' is not under this node's base_domain home\.test$/ ],
-                 [ { name => 'nothome.test', value => 'v' }, qr/is not under this node's base_domain/ ],
-                 [ { name => 'home.test.evil.example', value => 'v' }, qr/is not under this node's base_domain/ ],
+    for my $bad ([ { name => 'www.elsewhere.test', value => 'v' }, qr/^'www\.elsewhere\.test' is not under a zone this node serves \(home\.test\)$/ ],
+                 [ { name => 'nothome.test', value => 'v' }, qr/is not under a zone this node serves/ ],
+                 [ { name => 'home.test.evil.example', value => 'v' }, qr/is not under a zone this node serves/ ],
                  [ { name => 'bad name.home.test', value => 'v' }, qr/is not a DNS name/ ],
                  [ { name => '-x.home.test', value => 'v' }, qr/is not a DNS name/ ],
                  [ { name => ('a' x 64) . '.home.test', value => 'v' }, qr/is not a DNS name/ ],
@@ -277,7 +277,7 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     }
     $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', 'not json'), 'not json')->status_is(400)->json_like('/error' => qr/must be a JSON object/);
     $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', '[1]'), '[1]')->status_is(400, 'a JSON list is no body');
-    $t->post_ok('/dns/challenge/clear' => signed($pk, 'POST', '/dns/challenge/clear', $enc->encode({ name => 'x.elsewhere.test' })), $enc->encode({ name => 'x.elsewhere.test' }))->status_is(400)->json_like('/error' => qr/not under this node's base_domain/);
+    $t->post_ok('/dns/challenge/clear' => signed($pk, 'POST', '/dns/challenge/clear', $enc->encode({ name => 'x.elsewhere.test' })), $enc->encode({ name => 'x.elsewhere.test' }))->status_is(400)->json_like('/error' => qr/not under a zone this node serves/);
     ok !@cmds, 'nothing ran for any of them';
     like $audit[-1], qr/POST \/dns\/challenge\/clear bad request \d+ms name=x\.elsewhere\.test status=400$/, 'a refusal is logged with the name as sent' or diag $audit[-1];
     # unsigned: 401 before the body is read; the body is part of the signature
@@ -293,6 +293,29 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
         $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $body), $body)->status_is(500)->json_like('/error' => qr/^hearth dns challenge set exited 1: challenge: 'x' is not under a zone hearth serves here$/);
         like $audit[-1], qr/POST \/dns\/challenge error \d+ms name=edge\.home\.test status=500$/, 'the failure is logged';
         $app->runner($saved);
+    }
+    # the zones this node serves besides base_domain (features.dns.zones): a proof for a name under any of them -- a pool
+    # node's certificate carries the sites and mail domains of other zones -- and a name under none refused as before
+    {
+        $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true, zones => ['Other.Test', 'home.test'] } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+        is_deeply [ $app->zones ], ['home.test', 'other.test'], 'the zones as the listener reads them: base_domain first, lower-cased, once';
+        $t->get_ok('/dns/challenge' => signed($pk, 'GET', '/dns/challenge'))->status_is(200)->json_is('/zones' => ['home.test', 'other.test'])->json_is('/base_domain' => 'home.test');
+        @cmds = ();
+        for my $ok ('www.other.test', 'Other.Test.', 'mail.other.test', 'deep.er.other.test', 'x.home.test') {
+            my $b = $enc->encode({ name => $ok, value => 'v' });
+            $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $b), $b)->status_is(200, "$ok: under a zone served here")->json_is('/name' => lc($ok =~ s/\.$//r));
+        }
+        is_deeply [ map { $_->[4] } @cmds ], [ 'www.other.test', 'other.test', 'mail.other.test', 'deep.er.other.test', 'x.home.test' ], 'hearth dns challenge set ran for each, the name as checked';
+        @cmds = ();
+        for my $bad ('www.elsewhere.test', 'other.test.evil.example', 'notother.test') {
+            my $b = $enc->encode({ name => $bad, value => 'v' });
+            $t->post_ok('/dns/challenge' => signed($pk, 'POST', '/dns/challenge', $b), $b)->status_is(400)->json_is('/error' => "'$bad' is not under a zone this node serves (home.test, other.test)");
+        }
+        ok !@cmds, 'nothing ran for a name under none of them';
+        my $clear = $enc->encode({ name => 'www.other.test' });
+        $t->post_ok('/dns/challenge/clear' => signed($pk, 'POST', '/dns/challenge/clear', $clear), $clear)->status_is(200)->json_is('/record' => '_acme-challenge.www.other.test');
+        $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true, zones => 'other.test' } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+        is_deeply [ $app->zones ], ['home.test', 'other.test'], 'zones as one string: the same';
     }
     $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
@@ -617,7 +640,7 @@ SKIP: {
     };
     END { kill 'TERM', $_ for @kids }
     my @masters = ({ key => $line, from => ['127.0.0.1'] });
-    $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1 } });     # node1 runs the dns feature
+    $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1, zones => ['other.test'] } });     # node1 runs the dns feature, for home.test and other.test
     $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
     my $cnow = time;
     my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
@@ -750,8 +773,11 @@ SKIP: {
         ok $r->{ok}, 'clear' or diag $r->{error}; is $r->{what}, 'clear';
         my $w = $dc->dns_answers('127.0.0.1');
         ok $w->{ok}, 'dns_answers: node1 publishes proofs' or diag $w->{error}; is $w->{base_domain}, 'home.test', '... for home.test'; is $w->{name}, 'node1.home.test', '... its name';
+        is_deeply $w->{zones}, ['home.test', 'other.test'], '... and the zones it publishes proofs for (base_domain and features.dns.zones)';
+        $r = $dc->dns_challenge('127.0.0.1', 'set', 'www.other.test', 'v');
+        ok $r->{ok}, 'a name under another zone the dns node serves: taken' or diag $r->{error}; is $r->{record}, '_acme-challenge.www.other.test', '... the record';
         $r = $dc->dns_challenge('127.0.0.1', 'set', 'www.elsewhere.test', 'v');
-        is $r->{error}, "127.0.0.1 refused the challenge: 'www.elsewhere.test' is not under this node's base_domain home.test", 'a name of another zone: the dns node\'s refusal, one line';
+        is $r->{error}, "127.0.0.1 refused the challenge: 'www.elsewhere.test' is not under a zone this node serves (home.test, other.test)", 'a name of a zone it does not serve: the dns node\'s refusal, one line';
         like(eval { $dc->dns_challenge('127.0.0.1', 'set', 'x.home.test'); 1 } ? '' : $@, qr/set needs a value/, 'checked before the wire');
         # the untrusted key: the same line as every other verb, with what to do
         my $dc2 = Hearth::Fleet::Client->new(%copts, key_file => "$d/keys/other.key", port => $ports[0], pins_file => "$d/state/nodes-dns.yml");

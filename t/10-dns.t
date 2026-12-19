@@ -124,7 +124,9 @@ like "@{ dns(public_ip => ['203.0.113.5', 'x'])->check->{problems} }", qr/public
 like "@{ dns(public_ip => [])->check->{problems} }", qr/public_ip: a list needs at least one address/, 'an empty list is refused';
 is scalar(grep { $_->{name} eq 'www.home.test' } @{ $want->{'home.test'} }), 1, 'and replaces it';
 ok !(grep { $_->{name} eq 'ext.other.example' } @{ $want->{'home.test'} }), 'a site under another zone is not in base_domain';
-is_deeply [ map { "$_->{type}" } @{ $want->{'other.example'} } ], [qw(SOA NS NS A)], 'the other zone: SOA, NS, the config record (no derived A for the apex)';
+is_deeply [ map { "$_->{name} $_->{type} $_->{content}" } @{ $want->{'other.example'} } ],
+    [ 'other.example SOA ns1.home.test hostmaster.home.test 0 10800 3600 604800 3600', 'other.example NS ns1.home.test', 'other.example NS ns2.home.test', 'ext.other.example A 203.0.113.5', 'other.example A 203.0.113.7' ],
+    'the other zone: SOA, NS, the site with a dotted host under it at public_ip (derived like a site under base_domain), the config record (no derived A for the apex)';
 
 # checks
 my $c = dns(public_ip => 'nope', listen => ['127.0.0.1', 'x'], nameservers => ['bad host'], zones => ['-bad'], ttl => 'soon',
@@ -385,15 +387,15 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
 
     # collect: what this node's enabled modules publish (web is on here: its sites under base_domain)
     my @mine = Hearth::DNS::Records::collect(cli(Hearth::Config->new(conf_path => "$d/hearth.conf")));
-    is_deeply [ sort map { "$_->{name} $_->{type} $_->{content} $_->{feature}" } @mine ], [ "home.test A $P web", "wiki.home.test A $P web", "www.home.test A $P web" ],
-        'collect: the web sites under base_domain at the public address, symbolic (ext.other.example is under another zone)';
+    is_deeply [ sort map { "$_->{zone} $_->{name} $_->{type} $_->{content} $_->{feature}" } @mine ], [ "home.test home.test A $P web", "home.test wiki.home.test A $P web", "home.test www.home.test A $P web", "other.example ext.other.example A $P web" ],
+        'collect: every web site at the public address, symbolic; a dotted host outside base_domain under its parent domain (the dns node files it by name)';
     is_deeply [ sort map { "$_->{name} $_->{content}" } grep { $_->{type} eq 'A' } @{ dns(public_ip => ['203.0.113.5', '203.0.113.6'])->desired->{'home.test'} } ],
         [ 'home.test 203.0.113.5', 'home.test 203.0.113.6', 'ns1.home.test 203.0.113.5', 'wiki.home.test 203.0.113.5', 'wiki.home.test 203.0.113.6', 'www.home.test 203.0.113.5', 'www.home.test 203.0.113.6' ],
         'desired: apex and every site at both public addresses (the sites through the web feature\'s dns_records), the nameserver at one';
     # `hearth --json status` carries them: what the listener serves to the dns node
     my ($rc, $out, $err) = run('--json', 'status');
     my $j = JSON::PP->new->decode($out);
-    is_deeply [ sort map { "$_->{name} $_->{type} $_->{content} $_->{feature}" } @{ $j->{dns_records} } ], [ "home.test A $P web", "wiki.home.test A $P web", "www.home.test A $P web" ], 'hearth --json status: dns_records, the same set' or diag $out;
+    is_deeply [ sort map { "$_->{name} $_->{type} $_->{content} $_->{feature}" } @{ $j->{dns_records} } ], [ "ext.other.example A $P web", "home.test A $P web", "wiki.home.test A $P web", "www.home.test A $P web" ], 'hearth --json status: dns_records, the same set' or diag $out;
 
     # merge: the union, every source named; a record of which only one content makes sense from the first source
     my $rec = sub ($zone, $feature, @e) { map { Hearth::DNS::Records::normalize($_, zone => $zone, feature => $feature) } @e };
@@ -447,6 +449,7 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     ok $by{'_dmarc.home.test TXT "v=DMARC1; p=none; rua=mailto:postmaster@home.test"'}, 'DMARC too'; ok $by{'home.test TXT "v=spf1 mx -all"'}, 'and SPF';
     ok((grep { $_->{name} eq 'other.example' && $_->{type} eq 'MX' } @{ $want->{'other.example'} }), 'a record for another zone served here lands in that zone');
     ok !(grep { $_->{name} =~ /nowhere/ } map { @$_ } values %$want), 'a record for a zone not served here is dropped';
+    like join("\n", @{ $fm->check->{notes} }), qr/^mail-a \(mail\) publishes records under no zone served here, left out: nowhere\.example MX -- add the zone to features\.dns\.zones, or publish them at the nameserver that serves it$/m, '... and the doctor says so, naming the publisher' or diag explain $fm->check->{notes};
     is $by{'home.test A 203.0.113.5'}{from}[0]{feature}, 'dns', 'the apex A is this node\'s own (dns), the web nodes\' claim added to it'; is_deeply [ map { "$_->{who} $_->{feature}" } @{ $by{'home.test A 203.0.113.5'}{from} } ], [ 'here dns', 'here web' ], '... here only (dns, and the landing site): no node claims the apex';
     like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.12 has never answered \(no listener on 10\.0\.0\.12:8470 .*\): its records are not in the zone$/m, 'the doctor: a node that never answered' or diag explain $fm->check;
     unlike join("\n", @{ $fm->check->{notes} }), qr/conflict/, 'no conflict yet';
@@ -566,6 +569,50 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     like slurp("$root/systemd/hearth-dns-refresh.service"), qr/^ExecStart=\/usr\/bin\/hearth dns refresh --quiet$/m, 'the service runs the quiet refresh';
     like slurp("$root/systemd/hearth-dns-refresh.timer"), qr/^OnUnitActiveSec=1min$/m, 'every minute';
     like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-dns-refresh\.service usr\/lib\/systemd\/system\nsystemd\/hearth-dns-refresh\.timer usr\/lib\/systemd\/system$/m, 'both installed';
+}
+
+# ---- a record is filed by its NAME, under the longest zone served here it falls under (docs/dns.md): a web node's site
+#      with a dotted host in another zone the suite serves, a child zone, a mail domain that is no zone of its own, a
+#      zone nobody here serves (left out, the doctor says so)
+{
+    require Hearth::DNS::Records;
+    is_deeply [ Hearth::DNS::Records::zones('Home.test', ['Other.Example', 'home.test', 'other.example']) ], ['home.test', 'other.example'], 'zones: base_domain first, lower-cased, each once';
+    is_deeply [ Hearth::DNS::Records::zones('home.test', 'one.example') ], ['home.test', 'one.example'], '... one zone as a string'; is_deeply [ Hearth::DNS::Records::zones('home.test') ], ['home.test'], '... none configured';
+    is Hearth::DNS::Records::zone_for('www.sub.home.test', 'home.test', 'other.example', 'sub.home.test'), 'sub.home.test', 'zone_for: the longest zone the name is under';
+    is Hearth::DNS::Records::zone_for('home.test', 'home.test'), 'home.test', '... the apex is in its zone'; is Hearth::DNS::Records::zone_for('nothome.test', 'home.test'), undef, '... a label is not a suffix match';
+    is Hearth::DNS::Records::home('wiki.home.test', 'home.test'), 'home.test', 'home: under base_domain';
+    is Hearth::DNS::Records::home('www.thedude.example', 'home.test'), 'thedude.example', '... a dotted host elsewhere: its parent domain'; is Hearth::DNS::Records::home('thedude.example', 'home.test'), 'thedude.example', '... an apex: itself';
+    is Hearth::DNS::Records::home('a.b.thedude.example', 'home.test'), 'b.thedude.example', '... a deep name: one label off (the dns node files it by name anyway)';
+    my $P = Hearth::DNS::Records::PUBLIC;
+    my $web = { hearth => '0.70.0', hostname => 'web-c', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                dns_records => [ { zone => 'thedude.example', name => 'www.thedude.example', type => 'A', content => $P, feature => 'web' },
+                                 { zone => 'b.thedude.example', name => 'a.b.thedude.example', type => 'A', content => $P, feature => 'web' },
+                                 { zone => 'home.test', name => 'wiki.sub.home.test', type => 'A', content => $P, feature => 'web' },
+                                 { zone => 'elsewhere.example', name => 'www.elsewhere.example', type => 'A', content => $P, feature => 'web' } ] };
+    my $mail = { hearth => '0.70.0', hostname => 'mail-c', base_domain => 'home.test', ok => JSON::PP::true, features => [],
+                 dns_records => [ { zone => 'sub.home.test', name => 'sub.home.test', type => 'MX', content => '10 mail.home.test', feature => 'mail' },
+                                  { zone => 'sub.home.test', name => 'hearth1._domainkey.sub.home.test', type => 'TXT', content => '"v=DKIM1; k=rsa; p=K"', feature => 'mail' } ] };
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.23, 10.0.0.13]\n");
+    local $main::fleet_client = FakeFleetClient->new;
+    local %main::status = ('10.0.0.23' => $web, '10.0.0.13' => $mail);
+    my $fz = dns(public_ip => ['203.0.113.5', '203.0.113.6'], listen => ['10.50.0.5'], zones => ['other.example', 'thedude.example', 'sub.home.test']);
+    is_deeply [ $fz->ask_nodes ], ['10.0.0.23', '10.0.0.13'], 'both nodes answered (in fleet.nodes order)';
+    my $want = $fz->desired;
+    my $in = sub ($zone, $name, $type) { [ sort map { $_->{content} } grep { $_->{name} eq $name && $_->{type} eq $type } @{ $want->{$zone} // [] } ] };
+    is_deeply $in->('thedude.example', 'www.thedude.example', 'A'), ['203.0.113.5', '203.0.113.6'], 'a web node\'s site with a dotted host in another zone served here: an A per public address, like a site under base_domain';
+    is_deeply $in->('thedude.example', 'a.b.thedude.example', 'A'), ['203.0.113.5', '203.0.113.6'], 'a deeper name: filed by name under the zone, whatever the web node guessed';
+    is_deeply $in->('sub.home.test', 'wiki.sub.home.test', 'A'), ['203.0.113.5', '203.0.113.6'], 'a name under a child zone served here goes to the child (the parent\'s copy would be hidden by the delegation)';
+    is_deeply $in->('home.test', 'wiki.sub.home.test', 'A'), [], '... not to base_domain, though the web node said so';
+    is_deeply $in->('sub.home.test', 'sub.home.test', 'MX'), ['10 mail.home.test'], 'a mail domain that is a zone here: its MX at its apex';
+    is_deeply $in->('sub.home.test', 'hearth1._domainkey.sub.home.test', 'TXT'), ['"v=DKIM1; k=rsa; p=K"'], '... and its DKIM key';
+    ok !(grep { $_->{name} =~ /elsewhere/ } map { @$_ } values %$want), 'a site in a zone nobody here serves is left out';
+    like join("\n", @{ $fz->check->{notes} }), qr/^web-c \(web\) publishes records under no zone served here, left out: www\.elsewhere\.example A -- add the zone to features\.dns\.zones, or publish them at the nameserver that serves it$/m, '... and the doctor names it and its publisher' or diag explain $fz->check->{notes};
+    # the mail domain under base_domain that is no zone of its own: its records land in base_domain's zone
+    my $fy = dns(public_ip => ['203.0.113.5'], listen => ['10.50.0.5'], zones => ['other.example', 'thedude.example']);
+    $want = $fy->desired;
+    is_deeply [ sort map { "$_->{name} $_->{type}" } grep { $_->{name} =~ /sub\.home\.test$/ } @{ $want->{'home.test'} } ], [ 'hearth1._domainkey.sub.home.test TXT', 'sub.home.test MX', 'wiki.sub.home.test A' ], 'without the child zone: the same names in base_domain\'s zone (a mail domain under base_domain needs no zone of its own)';
+    unlike join("\n", @{ $fy->check->{notes} }), qr/sub\.home\.test/, '... nothing to note about them';
+    unlink "$d/config.d/fleet.yml";
 }
 
 # ---- forget: the pdns file and pending challenges go; zones and the role are the database's

@@ -96,6 +96,8 @@ is_deeply [ grep { $_->{type} eq 'MX' } @dr ], [ map { my $z = $_; map { { zone 
 is_deeply [ map { "$_->{zone} $_->{name}" } grep { $_->{type} eq 'TXT' && $_->{content} eq '"v=spf1 mx -all"' } @dr ], [ 'home.test @', 'home.test *', 'other.example @', 'other.example *' ], 'SPF for every mail domain and its wildcard (mx: the wildcard MX answers for the own domains)';
 ok !(grep { $_->{name} eq '*' && $_->{type} !~ /^(MX|TXT)$/ } @dr), 'no other wildcard records: an A would make every typo a host';
 is_deeply [ grep { $_->{type} eq 'A' } @dr ], [ map { { zone => 'home.test', name => "$_.home.test", type => 'A', content => undef } } qw(mail imap smtp) ], 'A records for the mail, imap and smtp names, at public_ip (undef)';
+is_deeply [ grep { $_->{type} eq 'A' } mail(hostname => 'mx.other.example')->dns_records ], [ { zone => 'other.example', name => 'mx.other.example', type => 'A', content => undef }, map { { zone => 'home.test', name => "$_.home.test", type => 'A', content => undef } } qw(imap smtp) ],
+    'a mail host of another name: its A travels under its parent domain (the dns node files it by name in a zone it serves); imap and smtp stay under base_domain';
 # ...and the dns feature picks them up
 spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
 {

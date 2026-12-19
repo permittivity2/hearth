@@ -370,9 +370,9 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     is $rc, 2, 'usage'; like $err, qr/^usage: hearth fleet dns-challenge <node> set <name> <value> \| <node> clear <name>$/m, 'the usage line';
     ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'clear');
     is $rc, 2, 'usage (clear)';
-    { local $fake->{dns_error} = "10.0.0.9 refused the challenge: 'edge.home.test' is not under this node's base_domain other.test";
+    { local $fake->{dns_error} = "10.0.0.9 refused the challenge: 'edge.home.test' is not under a zone this node serves (other.test)";
       ($rc, $out, $err) = run('fleet', 'dns-challenge', '10.0.0.9', 'set', 'edge.home.test', 'v');
-      is $rc, 1, 'the dns node\'s refusal fails the verb'; like $err, qr/^hearth: 10\.0\.0\.9 refused the challenge: 'edge\.home\.test' is not under this node's base_domain other\.test$/m, 'with its words' }
+      is $rc, 1, 'the dns node\'s refusal fails the verb'; like $err, qr/^hearth: 10\.0\.0\.9 refused the challenge: 'edge\.home\.test' is not under a zone this node serves \(other\.test\)$/m, 'with its words' }
     # fleet nodes: the dns node is listed with the rest, before any contact
     $fake->{health} = { '10.0.0.5' => { ok => 1, hearthd => '0.57.0', name => 'node5.home.test' }, '10.0.0.9' => { ok => 1, hearthd => '0.57.0', name => 'ns5.home.test' } };
     ($rc, $out, $err) = run('fleet', 'nodes');

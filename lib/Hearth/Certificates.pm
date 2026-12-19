@@ -6,6 +6,7 @@ use File::Temp ();
 use Time::Piece ();
 use POSIX ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
+use Hearth::DNS::Records ();
 
 # Feature module `certificates` (on the command line: hearth cert): one certificate
 # for every name this node serves -- base_domain, the web feature's sites, the mail
@@ -366,6 +367,7 @@ sub check ($self) {
     my $due = $self->have_cert ? $self->reason_to_issue : 'no certificate yet';
     if ($m eq 'letsencrypt') {
         my @nodes = $self->fleet_dns_nodes;
+        my ($zones_of, @zones);      # who publishes the proofs, and the zones it serves: every name must be under one of them
         if (!$self->dns_here && !@nodes) { push @problems, NEEDS_DNS }
         elsif (!$self->dns_here) {
             # the dns node the proofs go through: none answering, or the one that does refusing this node, matters when a certificate is due
@@ -380,8 +382,16 @@ sub check ($self) {
                 $wrong = defined $a->{refused} ? "fleet.dns $node: its listener refuses this node's key ($a->{refused}) -- on $node: hearth fleet allow \"<this node's line>\" --from <this node's address>"
                        : $a->{no_dns}          ? "fleet.dns $node runs no dns feature: it must name a node that does"
                                                : "fleet.dns $node: cannot ask it to publish a proof: $a->{error}" if $a->{error};
+                ($zones_of, @zones) = ("the dns node $node serves", @{ $a->{zones} // [] }) unless $a->{error};
             }
             push @{ $due ? \@problems : \@notes }, $wrong if $wrong;
+        }
+        else { ($zones_of, @zones) = ('the dns feature here serves', eval { $self->cli->module('dns')->zones }) }
+        # a name under none of the zones: the proof is a TXT record in its zone, and the dns node refuses to plant one elsewhere
+        if (@zones) {
+            my @outside = grep { my $n = $_; !grep { Hearth::DNS::Records::under($n, $_) } @zones } $self->names;
+            push @{ $due ? \@problems : \@notes }, "$zones_of " . join(', ', @zones) . '; no DNS-01 proof can be published for ' . join(', ', @outside)
+                . ' -- add its zone to features.dns.zones on the dns node, or take the name off the certificate (the site, features.certificates.names)' if @outside;
         }
         push @problems, "email '" . $self->email . "' is not an address" unless $self->email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
         push @notes, 'Let\'s Encrypt staging is on (features.certificates.staging): the next certificate is ' . STAGING_WORDS if $self->staging && !$self->staging_in_place;

@@ -8,6 +8,7 @@ use Hearth;
 use Hearth::Apply ();
 use Hearth::Config;
 use Hearth::Fleet::Sign ();
+use Hearth::DNS::Records ();
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 
 # The fleet listener: what a Hearth node answers to the fleet's masters, over HTTPS on
@@ -27,11 +28,12 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #   POST /jobs/apply       signed: start `hearth apply` as a transient systemd unit, answer { job } at once
 #   POST /jobs/upgrade     signed: the same for the apt upgrade of hearthd
 #   GET  /jobs/<id>        signed: { job, what, state: running|done|failed, rc, started, finished, log }
-#   GET  /dns/challenge    signed: does this node publish DNS-01 proofs? { ok, base_domain } -- 501 when the dns
-#                          feature is not enabled here (the asking node's doctor tells the two apart)
+#   GET  /dns/challenge    signed: does this node publish DNS-01 proofs? { ok, base_domain, zones } -- 501 when the
+#                          dns feature is not enabled here (the asking node's doctor tells the two apart)
 #   POST /dns/challenge    signed, { name, value }: `hearth dns challenge set <name> <value>` -- the TXT record
 #                          _acme-challenge.<name> for a node of the suite that runs no dns feature (fleet.dns there,
-#                          docs/fleet.md "DNS-01 through the listener"); the name must be under this node's base_domain
+#                          docs/fleet.md "DNS-01 through the listener"); the name must be under a zone this node
+#                          serves: base_domain or one of features.dns.zones (a site or mail domain of another zone)
 #   POST /dns/challenge/clear  signed, { name }: `hearth dns challenge clear <name>`
 #
 # A job is a unit of its own (systemd-run), not a child of this process: an upgrade of
@@ -79,6 +81,8 @@ sub _config_stamp ($self) {
     return join ',', map { my @s = Time::HiRes::stat($_); @s ? "$_=$s[1]:$s[7]:$s[9]" : () } @f;   # inode (spew_atomic renames a new file in), size, mtime to the microsecond: two writes within one second are both seen
 }
 sub base_domain ($self) { return lc($self->hearth->{base_domain} // 'example.com') }
+# the zones the dns feature serves here: base_domain and features.dns.zones, as Hearth::DNS reads them
+sub zones ($self) { my $f = $self->hearth->{features}; return Hearth::DNS::Records::zones($self->base_domain, (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH') ? $f->{dns}{zones} : undef) }
 
 # this node's name: the first label of the hostname under base_domain
 sub node_name ($self, @set) {
@@ -193,14 +197,15 @@ sub forget_cached ($self) { %{ $self->cache } = (); return 1 }   # a job started
 sub dns_enabled ($self) { my $f = $self->hearth->{features}; return (ref $f eq 'HASH' && ref $f->{dns} eq 'HASH' && Hearth::Util::bool($f->{dns}{enabled})) ? 1 : 0 }
 use constant NO_DNS_HERE => 'this node runs no dns feature: fleet.dns must name one that does';
 
-# a challenge name as the request sent it: lower-cased, one trailing dot allowed, a DNS name under this node's
-# base_domain (a master may not plant records in another zone); ($name) or (undef, $why)
+# a challenge name as the request sent it: lower-cased, one trailing dot allowed, a DNS name under a zone this node
+# serves -- base_domain or one of features.dns.zones (a master may not plant records in a zone that is not the
+# suite's); ($name) or (undef, $why)
 sub challenge_name ($self, $name) {
     return (undef, 'name is missing') unless defined $name && !ref $name && length $name;
     $name = lc($name =~ s/\.$//r);
     return (undef, "'$name' is not a DNS name") unless Hearth::Util::valid_hostname($name);
-    my $bd = $self->base_domain;
-    return (undef, "'$name' is not under this node's base_domain $bd") unless $name eq $bd || $name =~ /\.\Q$bd\E$/;
+    my @zones = $self->zones;
+    return (undef, "'$name' is not under a zone this node serves (" . join(', ', @zones) . ')') unless Hearth::DNS::Records::zone_for($name, @zones);
     return ($name);
 }
 # the validation string Let's Encrypt wants in the TXT record: base64url, 43 characters in practice
@@ -409,7 +414,7 @@ sub dns_answers ($c) {
         return $c->render(json => { error => Hearth::Fleet::App::NO_DNS_HERE, dns => JSON::PP::false }, status => 501);
     }
     $c->_done('ok');
-    return $c->render(json => { ok => JSON::PP::true, dns => JSON::PP::true, base_domain => $app->base_domain, node => $app->node_name });
+    return $c->render(json => { ok => JSON::PP::true, dns => JSON::PP::true, base_domain => $app->base_domain, zones => [ $app->zones ], node => $app->node_name });
 }
 
 # POST /dns/challenge { name, value } and POST /dns/challenge/clear { name }: the proof published or removed here

@@ -252,6 +252,15 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     is_deeply $via->check->{problems}, [], 'check: nothing wrong when the dns node answers and takes this node' or diag explain $via->check;
     $via->dns_available; $via->check;
     is_deeply \@probed, ['198.51.100.9'], 'probed once for the run'; is_deeply \@asked, ['198.51.100.9'], 'asked once for the run';
+    # a name on the certificate under none of the zones the dns node serves (it says which): the proof could not be published -- said here, before certbot fails
+    %fleet_ask = (ok => 1, base_domain => 'home.test', zones => ['home.test', 'other.example'], name => 'ns.home.test');
+    my $outside = certs(manager => 'letsencrypt', email => 'ops@home.test', names => ['www.other.example', 'www.elsewhere.example', 'elsewhere.example']);
+    like join("\n", @{ $outside->check->{problems} }), qr/^the dns node 198\.51\.100\.9 serves home\.test, other\.example; no DNS-01 proof can be published for www\.elsewhere\.example, elsewhere\.example -- add its zone to features\.dns\.zones on the dns node, or take the name off the certificate \(the site, features\.certificates\.names\)$/m, 'a name under none of the dns node\'s zones: a problem while a certificate is due' or diag explain $outside->check;
+    %fleet_ask = (ok => 1, base_domain => 'home.test', zones => ['home.test', 'other.example', 'elsewhere.example'], name => 'ns.home.test');
+    is_deeply certs(manager => 'letsencrypt', email => 'ops@home.test', names => ['www.other.example', 'www.elsewhere.example'])->check->{problems}, [], 'every name under a zone it serves: nothing to say';
+    %fleet_ask = (ok => 1, base_domain => 'home.test', name => 'ns.home.test');
+    is_deeply certs(manager => 'letsencrypt', email => 'ops@home.test', names => ['www.other.example'])->check->{problems}, [], 'a dns node that does not say its zones: nothing claimed';
+    %fleet_ask = (ok => 1, base_domain => 'home.test', name => 'ns.home.test');
     @cmds = (); @told = ();
     my @ch = $via->prepare;
     like "@ch", qr/Let's Encrypt issued a certificate for \d+ names \(no certificate yet\)/, 'issued: certbot ran with the hook (which delegates on this node)' or diag explain \@ch;
@@ -338,6 +347,8 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     @probed = @asked = ();
     my $both = certs(manager => 'letsencrypt', email => 'ops@home.test');
     ok $both->dns_here && $both->dns_available, 'the dns feature here answers'; is_deeply $both->check->{problems}, [], 'nothing wrong'; is_deeply [ @probed, @asked ], [], 'the dns node is not probed';
+    my $here = certs(manager => 'letsencrypt', email => 'ops@home.test', names => ['www.elsewhere.example']);
+    like join("\n", @{ $here->check->{problems} }, @{ $here->check->{notes} }), qr/^the dns feature here serves home\.test; no DNS-01 proof can be published for www\.elsewhere\.example -- add its zone to features\.dns\.zones/m, 'with the dns feature here: its zones, the same finding' or diag explain $here->check;
     unlink "$d/config.d/dns.yml", "$d/config.d/fleet.yml";
     unlink "$d/tls/node.key";
 }

@@ -28,6 +28,13 @@ features:
 A feature may bring a site that *yields*: it steps aside without complaint for a site of yours on the same
 name (the webmail feature's `mail.<base_domain>` redirect is one).
 
+Every host goes on the node certificate and gets an `A` record from the dns feature at the suite's public address(es)
+(`docs/dns.md`) -- a bare word under `base_domain`, a dotted host in **another zone the suite serves**
+(`features.dns.zones` on the dns node: `www.other.example` with `zones: [other.example]`) in that zone, wherever in the
+fleet the web node and the dns node are. A dotted host in a zone the suite does not serve gets no record from Hearth
+(its DNS is yours to keep elsewhere; the dns node's doctor notes it) -- the certificate still covers it, and with Let's
+Encrypt that needs the zone served here (`docs/certificates.md`).
+
 ## The shared look
 
 Every site hearth writes serves `/_theme/` (open, no sign-in): the stylesheet, logo, tab icon and shell
