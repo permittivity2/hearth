@@ -111,11 +111,12 @@ sub stamp_applied ($self) {
 # packages go (and what only they pulled in), with its module's config files; hearth's
 # masks and ties come off; the state forgets it (the CLI then takes features.<name>
 # out of the drop-in). Its data -- mailboxes, a repository, keys, the database --
-# stays unless data => 1. Returns { changed, warnings, errors, kept }; after an error
-# nothing is forgotten, so the command can simply be run again.
+# stays unless data => 1. Returns { changed, warnings, errors, kept, kept_packages } -- kept_packages
+# the packages left installed with the reason each ({ package, reason }); after an error nothing
+# is forgotten, so the command can simply be run again.
 sub forget ($self, $name, %o) {
     my $cfg  = $self->{config}->load;
-    my %r    = (changed => [], warnings => [], errors => [], kept => []);
+    my %r    = (changed => [], warnings => [], errors => [], kept => [], kept_packages => []);
     my $m    = $self->{features}->get($name);
     my $fcfg = $cfg->{features}{$name};
     die "$name is enabled; `sudo hearth disable $name` first\n" if $fcfg && bool($fcfg->{enabled});
@@ -140,17 +141,23 @@ sub forget ($self, $name, %o) {
         push @{ $r{kept} }, grep { !$o{data} || $_->{db} } $mod->data;   # with --data only the database's things are left
     }
 
-    # 3. packages: the feature's, minus any another enabled feature names, plus what only they pulled in
-    my %keep   = map { $_ => 1 } map { $self->{features}->packages_for($_, $cfg->{features}{$_}) } @enabled;
+    # 3. packages: the feature's, minus any another enabled feature names, minus the system's own (openssl,
+    #    ca-certificates, anything Essential or of a system priority, hearthd's Depends: Hearth::Node::removal_plan
+    #    keeps those, and whatever apt would take them along with), plus what only they pulled in
+    my %keep   = map { $_ => 'another enabled feature uses it' } map { $self->{features}->packages_for($_, $cfg->{features}{$_}) } @enabled;
     my @all    = $self->{features}->packages_for($name, $fcfg // {});
     my @shared = grep { $keep{$_} } @all;
     push @{ $r{warnings} }, "$name: kept " . join(', ', @shared) . ' (another enabled feature uses ' . (@shared == 1 ? 'it' : 'them') . ')' if @shared;
     if (my @pkgs = grep { !$keep{$_} && $self->{node}->pkg_installed($_) } @all) {
-        my @with = $self->{node}->dependents_to_drop(@pkgs);
-        my @gone = eval { $self->{node}->apt_remove(packages => [ @pkgs, @with ], purge => $o{data}) };
+        my $plan = eval { $self->{node}->removal_plan(packages => \@pkgs, keep => \%keep, purge => $o{data}) };
         if ($@) { push @{ $r{errors} }, "$name: " . errmsg($@); return \%r }
-        push @{ $r{changed} }, "$name: " . ($o{data} ? 'purged' : 'removed') . " @gone";
-        $self->{systemd}->daemon_reload;                   # their unit files are gone
+        push @{ $r{kept_packages} }, @{ $plan->{kept} };
+        if (my @go = @{ $plan->{remove} }) {
+            my @gone = eval { $self->{node}->apt_remove(packages => \@go, purge => $o{data}) };
+            if ($@) { push @{ $r{errors} }, "$name: " . errmsg($@); return \%r }
+            push @{ $r{changed} }, "$name: " . ($o{data} ? 'purged' : 'removed') . " @gone";
+            $self->{systemd}->daemon_reload;               # their unit files are gone
+        }
     }
 
     # 4. hearth's masks come off: a mask outlives its unit file, and the admin may run the daemon themselves one day

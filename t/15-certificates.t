@@ -417,4 +417,46 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     ok !-d "$d/ca" && !-d "$d/tls" && !-d "$d/le", 'gone';
 }
 
+# ---- `hearth enable certificates fleetish` on one line: the certificate issued for the first carries the
+# name the second adds (the listener's <node>.<base_domain>) by the end of the command -- the catch-up
+# reconcile after the second feature's apply reissues; it did not while the CLI kept the module object of
+# the first apply, which remembered prepare() had run ("prepared") and looked no further
+{
+    my $e = tempdir(CLEANUP => 1);
+    mkdir "$e/$_" for qw(config.d features etc tls ca le proc proc/sys proc/sys/kernel);
+    spew_atomic("$e/hearth.conf", "base_domain: home.test\ninclude: $e/config.d/\n");
+    spew_atomic("$e/features/certificates.yml", slurp("$root/features/certificates.yml"));
+    spew_atomic("$e/features/fleetish.yml", "name: fleetish\nsummary: f\nmodule: Hearth::Module::Fleetish\nrequires: [certificates]\nunits: []\n");
+    spew_atomic("$e/proc/sys/kernel/hostname", "Node7.lan\n");
+    { package Hearth::Module::Fleetish; use parent 'Hearth::Module'; our @restarts;
+      sub tls_names ($self) { return (Hearth::Util::node_label($self->cli->node->hostname) . '.' . lc $self->config->load->{base_domain}) }
+      sub tls_changed ($self) { push @restarts, 'fleetish'; return ('restarted fleetish (new certificate)') } }
+    $INC{'Hearth/Module/Fleetish.pm'} = 1;
+    local @ENV{qw(HEARTH_CONF HEARTH_FEATURES_DIR HEARTH_STATE HEARTH_SYSTEMD_ETC HEARTH_LOCK HEARTH_TLS_DIR HEARTH_CA_DIR HEARTH_LETSENCRYPT_DIR)}
+        = ("$e/hearth.conf", "$e/features", "$e/state.yml", "$e/etc", "$e/lock", "$e/tls", "$e/ca", "$e/le");
+    # the box: every package installed, every unit loaded and running; openssl is real
+    my @sys;
+    my $box = sub (@cmd) {
+        return run_cmd(@cmd) if $cmd[0] eq 'openssl';
+        push @sys, "@cmd";
+        return (0, "installed 3.0", '') if $cmd[0] eq 'dpkg-query';
+        return (0, "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\n", '') if $cmd[0] eq 'systemctl' && grep { $_ eq 'show' } @cmd;
+        return (0, '', '');
+    };
+    require Hearth::Node; require Hearth::Systemd; require Hearth::State;
+    my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $er, '>', \$err;
+    my $cli = Hearth::CLI->new(out => $o, err => $er);
+    $cli->{node} = Hearth::Node->new(runner => $box, proc => "$e/proc"); $cli->{systemd} = Hearth::Systemd->new(runner => $box, etc_dir => "$e/etc"); $cli->{state} = Hearth::State->new(path => "$e/state.yml");
+    @Hearth::Module::Fleetish::restarts = ();
+    my $rc = $cli->cmd_enable('certificates', 'fleetish');
+    close $o; close $er;
+    is $rc, 0, 'enable certificates fleetish: ok' or diag $err;
+    like $out, qr/^certificates: enabled .*\n  certificates: made the Hearth CA.*issued a certificate for 1 name \(no certificate yet/m, 'certificates first: its own apply issues for base_domain' or diag $out;
+    like $out, qr/^fleetish: enabled .*\n(?:.*\n)*?  certificates: issued a certificate for 2 names \(new name: node7\.home\.test.*fleetish: restarted fleetish \(new certificate\)/m, 'then fleetish: the catch-up reissues with the node name and the listener restarts' or diag $out;
+    my $cert = Hearth::Certificates->new(cli => $cli, name => 'certificates', command => 'cert', config => $cli->config, fcfg => { enabled => 1 });
+    is_deeply $cert->cert_info("$e/tls/node.crt")->{names}, [ 'home.test', 'node7.home.test' ], 'the certificate in place carries the node name at the end of the one command';
+    is_deeply \@Hearth::Module::Fleetish::restarts, ['fleetish'], 'told once, after its names were on';
+    is $cert->reason_to_issue, undef, 'and nothing is left for the next apply';
+}
+
 done_testing;

@@ -201,38 +201,154 @@ sub reverse_depends ($self, @pkgs) {
 # php8.5-fpm -> ...) goes. apt's own autoremove is not asked: it keeps a server package
 # its metapackage pulled in (postgresql-common lists them in APT::NeverAutoRemove) and
 # would also sweep up unrelated leftovers.
-sub dependents_to_drop ($self, @pkgs) {
-    return () unless @pkgs;
+sub dependents_to_drop ($self, @pkgs) { my ($drop) = $self->_dependents({}, @pkgs); return @$drop }
+
+# the same with the system's packages (protection(), below) and those in %$keep held back from the
+# start -- so what they need stays with them: (\@drop, { package => why it stays })
+sub _dependents ($self, $keep, @pkgs) {
+    return ([], {}) unless @pkgs;
     my %going = map { $_ => 1 } @pkgs;
     my $auto  = $self->auto_packages;
     my %cand  = map { $_ => 1 } grep { $auto->{$_} } keys %{ $self->depends_closure(@pkgs) };
-    return () unless %cand;
+    return ([], {}) unless %cand;
+    my $prot  = $self->protection(sort keys %cand);
+    my %held  = map { $_ => ($keep->{$_} // $prot->{$_}) } grep { $keep->{$_} // $prot->{$_} } keys %cand;
     my $rd = $self->reverse_depends(sort keys %cand);
-    my (%keep, $changed);
+    my %keepit = map { $_ => 1 } keys %held;
+    my $changed;
     do {
         $changed = 0;
-        for my $p (grep { !$keep{$_} } sort keys %cand) {
-            next unless grep { !$going{$_} && (!$cand{$_} || $keep{$_}) } @{ $rd->{$p} // [] };
-            $keep{$p} = 1; $changed = 1;
+        for my $p (grep { !$keepit{$_} } sort keys %cand) {
+            next unless grep { !$going{$_} && (!$cand{$_} || $keepit{$_}) } @{ $rd->{$p} // [] };
+            $keepit{$p} = 1; $changed = 1;
         }
     } while $changed;
-    return sort grep { !$keep{$_} } keys %cand;
+    return ([ sort grep { !$keepit{$_} } keys %cand ], \%held);
+}
+
+# ---- what forget never takes: the system's packages --------------------------------------
+#
+# A feature lists what it needs, and some of that is the system's whatever the feature: openssl,
+# ca-certificates, ssl-cert on a stock image. Installing it is harmless (apt marks it manual);
+# removing it is not -- `apt-get purge openssl` takes ca-certificates and ssl-cert with it, and
+# PostgreSQL through ssl-cert, and the https apt repo is out of reach. So a package is never
+# removed by forget when it is Essential, when dpkg or apt's index gives it Priority
+# required/important/standard (Ubuntu's archive calls openssl important where its own control
+# file says optional, so both are asked), when hearthd itself depends on it, or when it is on
+# the short list below: the base system by name, whatever the priorities say.
+our @NEVER_REMOVE = qw(
+    openssl ca-certificates ssl-cert perl perl-base apt dpkg systemd systemd-sysv udev dbus init
+    netplan.io netplan-generator systemd-networkd systemd-resolved iproute2 netbase
+    openssh-server openssh-client sudo curl rsync wget gnupg python3 hearthd);
+our @NEVER_REMOVE_RE = (qr/^perl-modules-/, qr/^libperl\d/, qr/^libsystemd/, qr/^libnetplan/, qr/^python3-netplan$/,
+                        qr/^libapt-pkg/, qr/^libc6$/, qr/^libssl\d/, qr/^ubuntu-(?:minimal|standard|server)/);
+my %SYSTEM_PRIORITY = map { $_ => 1 } qw(required important standard);
+my $NEVER_WHY = 'the base system\'s (hearth never removes it)';
+
+# every installed package dpkg calls Essential or gives a system priority, and hearthd's own
+# Depends: { package => why it is protected }, read once
+sub protected_packages ($self) {
+    return $self->{protected} //= do {
+        my %p;
+        my ($rc, $out) = $self->{runner}->('dpkg-query', '-W', '-f=${Package}\t${Priority}\t${Essential}\n');
+        if ($rc == 0) {
+            for my $l (split /\n/, $out // '') {
+                my ($pkg, $prio, $ess) = split /\t/, $l;
+                next unless defined $pkg && length $pkg;
+                if    (($ess // '') eq 'yes')           { $p{$pkg} = 'Essential' }
+                elsif ($SYSTEM_PRIORITY{ $prio // '' }) { $p{$pkg} = "Priority: $prio" }
+            }
+        }
+        ($rc, $out) = $self->{runner}->('dpkg-query', '-W', '-f=${Depends}\n${Pre-Depends}\n', '--', 'hearthd');
+        if ($rc == 0) {
+            for my $dep (split /\s*[,|]\s*/, $out // '') {
+                my ($pkg) = $dep =~ /^\s*([a-z0-9][a-z0-9.+-]*)/ or next;     # 'perl (>= 5.36)', 'perl:any'
+                $p{$pkg} //= 'hearthd depends on it';
+            }
+        }
+        \%p;
+    };
+}
+
+# why each of @pkgs is protected, for those that are: { package => reason }. The installed facts
+# above first, then apt's index (its Priority is the archive's), then the list by name.
+sub protection ($self, @pkgs) {
+    my $p = $self->protected_packages;
+    my %r = map { $_ => $p->{$_} } grep { defined $p->{$_} } @pkgs;
+    if (my @ask = grep { !$r{$_} } @pkgs) {
+        my ($rc, $out) = $self->{runner}->('apt-cache', 'show', '--', @ask);
+        my $cur;
+        for my $l (split /\n/, $out // '') {
+            if    ($l =~ /^Package:\s*(\S+)/) { $cur = $1 }
+            elsif (defined $cur && $l =~ /^Priority:\s*(\S+)/ && $SYSTEM_PRIORITY{$1}) { $r{$cur} //= "Priority: $1 (apt's index)" }
+        }
+    }
+    my %never = map { $_ => 1 } @NEVER_REMOVE;
+    for my $pkg (grep { !$r{$_} } @pkgs) { $r{$pkg} = $NEVER_WHY if $never{$pkg} || grep { $pkg =~ $_ } @NEVER_REMOVE_RE }
+    return \%r;
+}
+
+# The plan for taking a feature's packages off: which of @{$o{packages}} go, which stay and why.
+# One stays when it is protected (above) or in %{$o{keep}} (another enabled feature's: the reason
+# is the value); then apt is asked what removing the rest would take (`apt-get -s`: openssl takes
+# ca-certificates and ssl-cert along, nginx takes the modules another feature uses), and a package
+# whose removal takes a protected one stays too, the protected one named. What goes is joined by
+# what only it pulled in (_dependents), the protected among those held back and marked manual so a
+# later autoremove leaves them as well. Returns { remove => [...], kept => [ { package, reason } ] }.
+sub removal_plan ($self, %o) {
+    my @pkgs = @{ $o{packages} // [] };
+    my %keep = %{ $o{keep} // {} };
+    my (@kept, @cand, %seen);
+    my $prot = $self->protection(@pkgs);
+    for my $p (grep { !$seen{$_}++ } @pkgs) {
+        if (my $why = $keep{$p} // $prot->{$p}) { push @kept, { package => $p, reason => $why } } else { push @cand, $p }
+    }
+    while (@cand) {
+        my %is_cand = map { $_ => 1 } @cand;
+        my @along = grep { !$is_cand{$_} } $self->apt_remove(packages => \@cand, purge => $o{purge}, simulate => 1);
+        my $pa = $self->protection(@along);
+        my %bad = map { $_ => ($keep{$_} // $pa->{$_}) } grep { $keep{$_} // $pa->{$_} } @along;
+        last unless %bad;
+        my %culprit;
+        for my $c (@cand) {                            # which of ours takes it: each asked alone
+            my ($b) = grep { $bad{$_} } $self->apt_remove(packages => [$c], purge => $o{purge}, simulate => 1);
+            $culprit{$c} = $b if defined $b;
+        }
+        %culprit = map { $_ => (sort keys %bad)[0] } @cand unless %culprit;    # only together: all stay
+        push @kept, map { { package => $_, reason => "removing it would take $culprit{$_} ($bad{$culprit{$_}})" } } grep { $culprit{$_} } @cand;
+        @cand = grep { !$culprit{$_} } @cand;
+    }
+    my ($with, $held) = $self->_dependents(\%keep, @cand);
+    for my $p (sort keys %$held) {
+        my $marked = $self->apt_mark_manual($p);
+        push @kept, { package => $p, reason => $held->{$p} . ($marked ? '; marked manual so autoremove leaves it' : '') };
+    }
+    return { remove => [ @cand, @$with ], kept => \@kept };
+}
+
+# a package apt pulled in as a dependency is told it is wanted for its own sake (nothing in a dry run)
+sub apt_mark_manual ($self, $pkg) {
+    $self->{log}->("apt-mark manual $pkg");
+    return 1 if $self->{dry_run};
+    my ($rc, $out, $err) = $self->{runner}->('apt-mark', 'manual', '--', $pkg);
+    return $rc == 0 ? 1 : 0;
 }
 
 # apt-get remove (purge with purge => 1) of the given packages; apt takes their
 # dependents with them. Returns the names apt removed, parsed from its output -- in a
-# dry run those it says it would (apt-get -s).
+# dry run, or with simulate => 1, those it says it would (apt-get -s).
 sub apt_remove ($self, %o) {
     my @pkgs = @{ $o{packages} // [] };
     return () unless @pkgs;
     my $verb = $o{purge} ? 'purge' : 'remove';
-    $self->{log}->("apt-get $verb @pkgs");
+    my $sim  = $o{simulate} || $self->{dry_run};
+    $self->{log}->("apt-get $verb @pkgs") unless $o{simulate};
     local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
-    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', ($self->{dry_run} ? ('-s') : ()), $verb, '--', @pkgs);
+    my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', ($sim ? ('-s') : ()), $verb, '--', @pkgs);
     croak "apt-get $verb @pkgs failed (exit $rc):\n" . _tail($err || $out) unless $rc == 0;
     my %seen;
     my @gone = grep { !$seen{$_}++ } map { s/:[a-z0-9-]+$//r }
-        ($self->{dry_run} ? ($out =~ /^(?:Remv|Purg) (\S+)/mg) : ($out =~ /^(?:Removing|Purging configuration files for) (\S+)/mg));
+        ($sim ? ($out =~ /^(?:Remv|Purg) (\S+)/mg) : ($out =~ /^(?:Removing|Purging configuration files for) (\S+)/mg));
     return @gone ? @gone : @pkgs;
 }
 

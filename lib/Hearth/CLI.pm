@@ -122,6 +122,12 @@ sub need_root ($self, $what) {
     die "root: hearth $what needs root: sudo hearth $what\n";
 }
 
+# the config as the files now say, after enable|disable|forget wrote a drop-in -- and the feature modules
+# with it: each was built with the config of its time and its fcfg copied from it, and one remembers what
+# it did this run (certificates: prepared => nothing more to issue), which is wrong for the next feature
+# of `hearth enable a b c` -- its names were not on the certificate issued for a (docs/certificates.md)
+sub reread_config ($self) { delete $self->{config}; delete $self->{module}; return }
+
 sub apply_obj ($self, %o) {
     return Hearth::Apply->new(
         config => $self->config, features => $self->features, systemd => $self->systemd,
@@ -181,7 +187,7 @@ sub cmd_enable ($self, $name = undef, @rest) {
     my $path = $self->config->set_feature($name, enabled => 1) unless $self->{opt}{'dry-run'};
     my $scope = $self->apply_scope($name);
     $self->say(($self->{opt}{'dry-run'} ? "$name: would enable" : $was ? "$name: already enabled; re-applying" : "$name: enabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
-    delete $self->{config};                              # re-read with the new drop-in
+    $self->reread_config;                                # the new drop-in, and modules built on the old one
     my $rc = $self->report($self->apply_obj(only => $scope)->run);
     $self->say($self->feature_line($name));
     return $rc;
@@ -195,7 +201,7 @@ sub cmd_disable ($self, $name = undef, @rest) {
     my $path = $self->config->set_feature($name, enabled => 0) unless $self->{opt}{'dry-run'};
     my $scope = $self->apply_scope($name);
     $self->say(($self->{opt}{'dry-run'} ? "$name: would disable" : "$name: disabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
-    delete $self->{config};
+    $self->reread_config;
     my $rc = $self->report($self->apply_obj(only => $scope)->run);
     $self->say($self->feature_line($name));
     return $rc;
@@ -211,11 +217,12 @@ sub cmd_forget ($self, $name = undef, @rest) {
     my $r = $self->apply_obj(only => [$name])->forget($name, data => $data);
     if (!$dry && !@{ $r->{errors} }) {
         if (my $gone = $self->config->forget_feature($name)) { push @{ $r->{changed} }, "$name: removed $gone" }
-        delete $self->{config};
+        $self->reread_config;
         push @{ $r->{warnings} }, "$name: features.$name is also set in $_ -- hearth keeps asserting it off until that goes" for $self->config->where_set($name);
     }
     $self->say(@{ $r->{errors} } ? "$name: not forgotten" : $dry ? "$name: would forget" . ($data ? ' (with its data)' : '') : "$name: forgotten" . ($data ? ' (with its data)' : ''));
     my $rc = $self->report($r);
+    $self->say("  kept $_->{package}: $_->{reason}") for @{ $r->{kept_packages} // [] };   # the system's packages the feature listed (never removed)
     my @paths = grep { defined $_->{path} } @{ $r->{kept} };
     my @other = grep { !defined $_->{path} } @{ $r->{kept} };
     if (@paths) {
@@ -664,7 +671,7 @@ sub feature_row ($self, $name, $cfg = undef) {
 }
 
 sub feature_line ($self, $name) {
-    delete $self->{config};
+    $self->reread_config;
     my $r = $self->feature_row($name);
     return sprintf '%s: %s  %s%s', $name, $r->{state},
         _units_text($r, '(no units)'),

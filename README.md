@@ -28,7 +28,8 @@ sudo hearth fleet status    # every node in fleet.nodes, through its fleet liste
                             #  too; sudo hearth fleet key makes the root-only key the nodes allow -- no ssh between nodes)
 sudo hearth disable web     # stops + masks it — "off" is asserted, not just unconfigured
 sudo hearth forget web      # takes a disabled feature off the machine: its packages (and what only they
-                            #  pulled in), the config hearth wrote for it; its data stays unless --data
+                            #  pulled in; never the system's own, openssl or ca-certificates say), the config
+                            #  hearth wrote for it; its data stays unless --data
 ```
 
 Config lives in `/etc/hearth/hearth.conf` (set `base_domain`) plus one drop-in per feature in

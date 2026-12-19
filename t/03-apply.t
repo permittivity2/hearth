@@ -28,7 +28,8 @@ default_manager: systemd
 EOT
 
 # ---- the fake world ----
-my (%unit, %pkg, @cmds, %auto, %deps, %via, @removed);
+my (%unit, %pkg, @cmds, %auto, %deps, %via, @removed, %prio, %archprio, @manual);
+my $hearthd_depends = 'perl:any, perl (>= 5.36), libdbi-perl, libdbd-pg-perl, systemd, apt';   # what dpkg says of the installed hearthd
 my $runner = sub (@cmd) {
     push @cmds, join ' ', @cmd;
     my $prog = shift @cmd;
@@ -56,10 +57,22 @@ my $runner = sub (@cmd) {
         }
         return (0, '', '');
     }
-    if ($prog eq 'dpkg-query') { my $p = $cmd[-1]; return $pkg{$p} ? (0, "installed $pkg{$p}", '') : (1, '', 'no packages found') }
-    if ($prog eq 'apt-mark') { return (0, join('', map { "$_\n" } sort grep { $pkg{$_} && $auto{$_} } keys %pkg), '') }
+    if ($prog eq 'dpkg-query') {
+        my ($fmt) = grep { /^-f=/ } @cmd;
+        # every installed package with its priority and Essential flag (optional/no unless %prio says); hearthd's Depends
+        return (0, join('', map { "$_\t" . ($prio{$_}[0] // 'optional') . "\t" . ($prio{$_}[1] // 'no') . "\n" } sort keys %pkg), '') if $fmt =~ /Priority/;
+        return $cmd[-1] eq 'hearthd' ? (0, "$hearthd_depends\n\n", '') : (1, '', 'no packages found') if $fmt =~ /Depends/;
+        my $p = $cmd[-1]; return $pkg{$p} ? (0, "installed $pkg{$p}", '') : (1, '', 'no packages found');
+    }
+    if ($prog eq 'apt-mark') {
+        if ($cmd[0] eq 'manual') { my @p = @cmd[ (grep { $cmd[$_] eq '--' } 0 .. $#cmd)[0] + 1 .. $#cmd ]; push @manual, @p; delete $auto{$_} for @p; return (0, '', '') }
+        return (0, join('', map { "$_\n" } sort grep { $pkg{$_} && $auto{$_} } keys %pkg), '');
+    }
     if ($prog eq 'apt-cache') {   # a dependency tree we control, installed packages only
         my @p = @cmd[ (grep { $cmd[$_] eq '--' } 0 .. $#cmd)[0] + 1 .. $#cmd ];
+        if ($cmd[0] eq 'show') {   # the archive's record: its Priority is the override's (Ubuntu calls openssl important)
+            return (0, join('', map { "Package: $_\nPriority: $archprio{$_}\n\n" } grep { $archprio{$_} } @p), '');
+        }
         if ($cmd[0] eq 'depends') {
             my (%seen, @out); my @q = @p;
             while (defined(my $x = shift @q)) { next if $seen{$x}++; push @out, $x; for my $dd (@{ $deps{$x} // [] }) { next unless $pkg{$dd}; push @out, "  Depends: $dd"; push @q, $dd } }
@@ -360,6 +373,77 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
     ok !-e "$d/box", 'gone';
     is_deeply [ map { $_->{what} } @{ $r->{kept} } ], ['the keeper schema'], 'only the database entry is left to mention';
     unlink "$d/features/keeper.yml"; unlink "$d/config.d/keeper.yml";
+}
+
+# 11. forget never takes the system's packages: a feature listing openssl keeps it (apt's index calls it
+#     important where dpkg's control file says optional) -- and with it what purging it would have taken
+#     (ca-certificates, ssl-cert); a package another enabled feature lists is never taken along either;
+#     Essential, a system priority, hearthd's own Depends and the list by name; a protected package among
+#     the dependents is held and marked manual
+{
+    # the stock image: openssl manual, ca-certificates and ssl-cert depend on it; certbot pulled in python3-acme
+    spew_atomic("$d/features/tls.yml", "name: tls\nsummary: t\npackages: [openssl, certbot]\nunits: []\n");
+    %deps = (certbot => ['python3-acme', 'python3'], 'ca-certificates' => ['openssl'], 'ssl-cert' => ['openssl']);
+    $pkg{$_} = '1.0' for qw(openssl certbot python3-acme python3 ca-certificates ssl-cert);
+    %auto = ('python3-acme' => 1);
+    %prio = ('ca-certificates' => ['standard', 'no'], python3 => ['important', 'no']);
+    %archprio = (openssl => 'important', certbot => 'optional');
+    $cfg->set_feature('tls', enabled => 0);
+    # dry run first: the plan is made with simulations only
+    @cmds = (); @removed = (); @manual = ();
+    $r = Hearth::Apply->new(config => $cfg, features => Hearth::Features->new(dir => "$d/features"), systemd => Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc", dry_run => 1),
+        node => Hearth::Node->new(runner => $runner, dry_run => 1), state => Hearth::State->new(path => "$d/state/state.yml", dry_run => 1))->forget('tls', data => 1);
+    is_deeply $r->{errors}, [], 'dry run: no errors' or diag explain $r;
+    like "@{$r->{changed}}", qr/tls: purged certbot python3-acme/, 'dry run: certbot and its own dependency would go';
+    is_deeply $r->{kept_packages}, [ { package => 'openssl', reason => "Priority: important (apt's index)" } ], 'dry run: openssl kept, with the reason' or diag explain $r->{kept_packages};
+    ok !(grep { /^apt-get -q -y (?:purge|remove) / } @cmds), 'dry run: simulations only' or diag explain \@cmds;
+    ok $pkg{certbot} && !@removed, 'nothing removed';
+    # the real thing
+    @cmds = (); @removed = (); @manual = ();
+    ($cfg, $sd, $apply) = world(only => ['tls']); $r = $apply->forget('tls', data => 1);
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    is_deeply \@removed, [qw(certbot python3-acme)], 'certbot and what only it pulled in go; openssl stays, and so does everything that needs it' or diag explain \@removed;
+    ok $pkg{openssl} && $pkg{'ca-certificates'} && $pkg{'ssl-cert'} && $pkg{python3}, 'openssl, ca-certificates, ssl-cert and python3 still installed';
+    is_deeply $r->{kept_packages}, [ { package => 'openssl', reason => "Priority: important (apt's index)" } ], 'openssl kept, with the reason' or diag explain $r->{kept_packages};
+    like "@{$r->{changed}}", qr/tls: purged certbot python3-acme/, 'what went is reported';
+    ok((grep { $_ eq 'apt-get -q -y purge -- certbot python3-acme' } @cmds), 'the purge names only those') or diag explain \@cmds;
+    ok !(grep { /^apt-get -q -y purge -- .*openssl/ } @cmds), 'openssl never on a real purge line';
+    is_deeply \@manual, [], 'nothing to mark: openssl was manual already';
+    unlink "$d/features/tls.yml", "$d/config.d/tls.yml";
+
+    # a package another enabled feature lists is never taken along: purging nginx would take the dav module
+    spew_atomic("$d/features/dav.yml", "name: dav\nsummary: d\npackages: [libnginx-mod-http-dav-ext]\nunits: []\n");
+    %deps = (%deps, 'libnginx-mod-http-dav-ext' => ['nginx'], nginx => ['nginx-common']);
+    $pkg{$_} = '1.0' for qw(nginx nginx-common libnginx-mod-http-dav-ext); $auto{'nginx-common'} = 1;
+    $cfg->set_feature('dav', enabled => 1); $cfg->set_feature('web', enabled => 0);
+    @cmds = (); @removed = ();
+    ($cfg, $sd, $apply) = world(only => ['web']); $r = $apply->forget('web');
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    is_deeply \@removed, [], 'nothing removed';
+    is_deeply $r->{kept_packages}, [ { package => 'nginx', reason => 'removing it would take libnginx-mod-http-dav-ext (another enabled feature uses it)' } ], 'nginx kept: apt would take the module another feature uses' or diag explain $r->{kept_packages};
+    ok((grep { $_ eq 'apt-get -q -y -s remove -- nginx' } @cmds), 'apt was asked what the removal takes (a simulation)') or diag explain \@cmds;
+    ok !(grep { /^apt-get -q -y remove/ } @cmds), 'no real remove';
+    $cfg->set_feature('dav', enabled => 0); unlink "$d/features/dav.yml", "$d/config.d/dav.yml";
+
+    # Essential, hearthd's own Depends, the list by name; a protected package among the dependents is held and marked manual
+    spew_atomic("$d/features/sys.yml", "name: sys\nsummary: s\npackages: [perl-base, libdbd-pg-perl, rsync, pgtool]\nunits: []\n");
+    %deps = (%deps, pgtool => ['libgdbm6', 'ssl-cert', 'libpgtool']);
+    $pkg{$_} = '1.0' for qw(perl-base libdbd-pg-perl rsync pgtool libgdbm6 libpgtool);
+    %auto = (libgdbm6 => 1, 'ssl-cert' => 1, libpgtool => 1);
+    %prio = (%prio, 'perl-base' => ['required', 'yes'], libgdbm6 => ['important', 'no']);
+    $cfg->set_feature('sys', enabled => 0);
+    @cmds = (); @removed = (); @manual = ();
+    ($cfg, $sd, $apply) = world(only => ['sys']); $r = $apply->forget('sys');
+    is_deeply $r->{errors}, [], 'no errors' or diag explain $r;
+    is_deeply \@removed, [qw(libpgtool pgtool)], "the feature's own tool and its private library go" or diag explain \@removed;
+    is_deeply [ map { "$_->{package}: $_->{reason}" } @{ $r->{kept_packages} } ], [
+        'perl-base: Essential', 'libdbd-pg-perl: hearthd depends on it', "rsync: the base system's (hearth never removes it)",
+        'libgdbm6: Priority: important; marked manual so autoremove leaves it', "ssl-cert: the base system's (hearth never removes it); marked manual so autoremove leaves it",
+    ], 'each kept package with its reason' or diag explain $r->{kept_packages};
+    is_deeply [ sort @manual ], [qw(libgdbm6 ssl-cert)], 'the protected dependents marked manual'; ok !$auto{libgdbm6} && !$auto{'ssl-cert'}, 'and no longer auto';
+    ok $pkg{'ssl-cert'} && $pkg{openssl} && $pkg{libgdbm6} && $pkg{'perl-base'} && $pkg{rsync} && $pkg{'libdbd-pg-perl'}, 'all of them still installed';
+    ok((grep { $_ eq 'apt-get -q -y remove -- pgtool libpgtool' } @cmds), 'the remove names only those') or diag explain \@cmds;
+    unlink "$d/features/sys.yml", "$d/config.d/sys.yml"; %prio = (); %archprio = ();
 }
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
