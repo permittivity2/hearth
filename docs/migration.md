@@ -53,6 +53,10 @@ already, it asks the nodes for their sites). `docs/fleet.md`, "DNS-01 through th
 The exporter knows the old system; Hearth does not. For the `homelab-*` fleet Hearth replaces, `contrib/homelab-export.pl`
 in the repository (not shipped in the package) reads that fleet's database and writes the formats above: `accounts
 --domain`, `notes --email`, `calendar --email --out`, `drive --email --out` (the folder tree, from the flat store),
-`dkim --domain --kek-config` (decrypts the signer's key with its key-encryption key), `domains`. Run it on a node of the
+`dkim --domain --kek-config` (decrypts the signer's key with its key-encryption key), `domains`, `zone --domain [--json]`
+(the domain's records as that fleet's PowerDNS holds them -- its own `powerdns` database -- in `features.dns.records`
+form, SOA and NS left out: the mirror a Hearth dns node serves before a nameserver moves, and what the diff against it
+is read with) and `roundcube-contacts --email` (the account's Roundcube address book as one vCard 3.0 file, its groups
+as labels, for `hearth contacts import`, which puts it in the suite's address book). Run it on a node of the
 old fleet, read-only, and pipe or copy the output to the Hearth node. Another system gets another exporter; the
 formats are the contract.

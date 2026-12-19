@@ -13,6 +13,8 @@
 #   homelab-export.pl drive    --email ann@example.com --out ./drive/ [--storage /var/lib/homelab/drive-storage]   # hearth drive import <email> ./drive
 #   homelab-export.pl dkim     --domain example.com --kek-config /etc/homelab/services/domain-admin.yml > key.pem   # hearth mail dkim import
 #   homelab-export.pl domains                                                     # what the old fleet serves (kind, owner, mail, dns)
+#   homelab-export.pl zone     --domain example.com [--json]         > zone.yml       # paste under features.dns.records (the DNS mirror); --json: one record per line
+#   homelab-export.pl roundcube-contacts --email ann@example.com    > contacts.vcf   # hearth contacts import ann@example.com contacts.vcf
 #
 # Roles: site_admin -> admin, user -> user, anything else dropped. Aliases: domainadmin.mail_aliases
 # whose destination is the account become its aliases (active = false -> paused; `@domain` is a
@@ -24,6 +26,13 @@
 # (docs/mail.md), so a catch-all for exactly that domain is left out (nothing to import), one whose
 # label differs from the account's local part (cleaned, or de-duplicated with a number) stays a
 # catch-all alias, and a blocked address under either becomes a paused alias as any other block.
+# Zone: the old fleet's PowerDNS keeps its own database (`powerdns`, the standard gpgsql schema in public), so `zone`
+# connects there by default; every record but SOA and NS (Hearth derives them) comes out as features.dns.records takes
+# it, the name relative to the zone ('@' the apex), TXT content quoted as PowerDNS holds it, sorted by name, type,
+# content; a disabled record is left out and said on stderr; a type Hearth's dns feature does not take is a comment.
+# Roundcube contacts: the `roundcube` schema of the homelab database, the user matched by username = the email (case
+# aside); each live contact's stored vCard as it is, its groups as CATEGORIES (Hearth's labels), a UID made from the
+# row when the card has none -- one vCard 3.0 stream for hearth contacts import.
 use v5.36;
 use JSON::PP;
 use Getopt::Long qw(GetOptionsFromArray);
@@ -36,7 +45,8 @@ my $J = JSON::PP->new->canonical->utf8;      # the database hands back character
 sub usage () {
     die "usage: homelab-export.pl accounts --domain D [--forward-owner EMAIL] | notes --email E | calendar --email E --out DIR\n"
       . "       | drive --email E --out DIR [--storage PATH] [--copy] | dkim --domain D --kek-config FILE [--selector S] | domains\n"
-      . "       common: --dsn dbi:Pg:dbname=homelab (default; PGUSER/PGPASSWORD from the environment)\n";
+      . "       | zone --domain D [--json] | roundcube-contacts --email E\n"
+      . "       common: --dsn dbi:Pg:dbname=homelab (default; zone: dbi:Pg:dbname=powerdns, PowerDNS's own database; PGUSER/PGPASSWORD from the environment)\n";
 }
 
 sub connect_db ($dsn) {
@@ -245,18 +255,131 @@ sub export_domains ($dbh, %o) {
     return ([ map { my $r = $_; $J->encode({ domain => $r->{domain}, kind => $r->{kind}, owner => $r->{owner}, map { $_ => ($r->{$_} ? JSON::PP::true : JSON::PP::false) } qw(mail_enabled dns_managed active) }) } @$rows ], []);
 }
 
+# ---- zone: a domain's records as the old fleet's PowerDNS holds them ------------------------------------
+
+# PowerDNS keeps its own database on the old fleet (`powerdns`, the standard gpgsql schema in its public
+# schema: domains(id, name), records(domain_id, name, type, content, ttl, prio, disabled)), not the homelab one:
+# the verb connects to dbi:Pg:dbname=powerdns unless --dsn says otherwise. Out come the records in the form
+# features.dns.records takes (docs/dns.md): { zone, name, type, content, ttl }, the name relative to the zone
+# ('@' the apex, '*' a wildcard, 'sel1._domainkey'), the content as PowerDNS stores it (TXT quoted), sorted
+# by name, type, content so two dumps diff. SOA and NS are left out (Hearth derives them), a disabled record
+# too (said on stderr); a record of a type Hearth's dns feature does not take (LUA, TLSA, ...) is a YAML
+# comment, for a hand decision -- with --json every record is a line.
+my @HEARTH_DNS_TYPES = qw(A AAAA CNAME MX TXT SRV PTR CAA);
+
+sub _yq ($s) { my $t = "$s"; $t =~ s/'/''/g; return "'$t'" }      # a YAML single-quoted scalar: anything goes but the quote, doubled
+
+sub export_zone ($dbh, %o) {
+    my $domain = lc($o{domain} // '') =~ s/\.$//r or die "zone: --domain is required\n";
+    my $rows = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain);
+SELECT lower(r.name) AS name, upper(r.type) AS type, r.content, r.ttl, r.prio, r.disabled
+  FROM records r JOIN domains d ON d.id = r.domain_id
+ WHERE lower(rtrim(d.name, '.')) = ? AND r.type IS NOT NULL
+ ORDER BY lower(r.name), upper(r.type), r.content
+SQL
+    die "zone: no records for $domain in this PowerDNS (not a zone there? the database is dbi:Pg:dbname=powerdns, not homelab)\n" unless @$rows;
+    my (@recs, @notes, %left_out);
+    for my $r (sort { ($a->{name} ne $domain) <=> ($b->{name} ne $domain) || $a->{name} cmp $b->{name} || $a->{type} cmp $b->{type} || ($a->{content} // '') cmp ($b->{content} // '') } @$rows) {
+        my $content = $r->{content} // '';
+        if ($r->{disabled}) { push @notes, "disabled record left out: $r->{name} $r->{type} $content"; next }
+        if ($r->{type} eq 'SOA' || $r->{type} eq 'NS') { $left_out{ $r->{type} }++; next }
+        my $name = $r->{name} eq $domain ? '@' : $r->{name} =~ /\.\Q$domain\E$/ ? $r->{name} =~ s/\.\Q$domain\E$//r : undef;
+        if (!defined $name) { push @notes, "record outside its zone left out: $r->{name} $r->{type} $content"; next }
+        # PowerDNS before 4.0 kept the priority of MX and SRV in its own column; since then it is the first word of the content
+        if (($r->{type} eq 'MX' || $r->{type} eq 'SRV') && ($r->{prio} // 0) > 0) { $content = "$r->{prio} $content"; push @notes, "$r->{name} $r->{type}: the priority $r->{prio} came from the prio column (PowerDNS before 4.0); put in front of the content" }
+        push @recs, { zone => $domain, name => $name, type => $r->{type}, content => $content, (defined $r->{ttl} ? (ttl => $r->{ttl}) : ()) };
+    }
+    my %takes = map { $_ => 1 } @HEARTH_DNS_TYPES;
+    my @odd = grep { !$takes{ $_->{type} } } @recs;
+    push @notes, "$_->{type} record " . ($_->{name} eq '@' ? $domain : "$_->{name}.$domain") . ": not a type Hearth's dns feature takes (@HEARTH_DNS_TYPES); " . ($o{json} ? 'in the output all the same' : 'a comment in the output') . ', decide by hand' for @odd;
+    my @lines;
+    if ($o{json}) { @lines = map { $J->encode($_) } @recs }
+    else {
+        push @lines, sprintf('# %s: %d record%s as the old fleet\'s PowerDNS holds them%s; SOA and NS left out (Hearth derives them). Paste under features.dns.records.',
+                             $domain, scalar @recs, @recs == 1 ? '' : 's', @odd ? ' (' . scalar(@odd) . ' as comments: types Hearth does not take)' : '');
+        for my $r (@recs) {
+            my $l = "- { zone: $r->{zone}, name: " . _yq($r->{name}) . ", type: $r->{type}, content: " . _yq($r->{content}) . (defined $r->{ttl} ? ", ttl: $r->{ttl}" : '') . ' }';
+            push @lines, $takes{ $r->{type} } ? $l : "# $l   # $r->{type}: not a type Hearth's dns feature takes; decide by hand";
+        }
+    }
+    return (\@lines, \@notes);
+}
+
+# ---- roundcube-contacts: the account's Roundcube address book as vCard 3.0 ---------------------------------
+
+# Roundcube's own tables live in the `roundcube` schema of the homelab database (users, contacts,
+# contactgroups, contactgroupmembers, the vendor's own layout). The user is the row whose username is the
+# email (the old fleet logged people in by it; case aside; several rows -- one per mail_host -- are put
+# together). Every live contact (del = 0) comes out as the vCard Roundcube stores for it, unfolded and
+# folded again, its groups added to CATEGORIES (Hearth's labels, docs/contacts.md), a UID made from the row
+# when the card has none (so a repeated import adds nothing); a contact without a stored vCard gets one
+# from its name and addresses. One vCard 3.0 stream, for `hearth contacts import <email> <file.vcf>`.
+sub _vcard_unescape ($s) { my $t = $s; $t =~ s/\\([\\,;nN])/$1 eq 'n' || $1 eq 'N' ? "\n" : $1/ge; return $t }
+
+sub export_roundcube_contacts ($dbh, %o) {
+    my $email = lc($o{email} // '') or die "roundcube-contacts: --email is required\n";
+    my $users = $dbh->selectall_arrayref('SELECT user_id, username, mail_host FROM roundcube.users WHERE lower(username) = ? ORDER BY user_id', { Slice => {} }, $email);
+    die "roundcube-contacts: no Roundcube user $email (roundcube.users.username, case aside)\n" unless @$users;
+    my @ids = map { $_->{user_id} } @$users;
+    my @notes;
+    push @notes, "$email has " . scalar(@$users) . ' Roundcube user rows (mail_host ' . join(', ', map { $_->{mail_host} // '?' } @$users) . '); their address books are put together' if @$users > 1;
+    my $contacts = $dbh->selectall_arrayref('SELECT contact_id, name, email, firstname, surname, vcard FROM roundcube.contacts WHERE user_id = ANY(?) AND del = 0 ORDER BY contact_id', { Slice => {} }, \@ids);
+    my $members = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, \@ids);
+SELECT m.contact_id, g.name
+  FROM roundcube.contactgroupmembers m JOIN roundcube.contactgroups g ON g.contactgroup_id = m.contactgroup_id
+ WHERE g.user_id = ANY(?) AND g.del = 0
+ ORDER BY m.contact_id, g.name
+SQL
+    my %groups;
+    push @{ $groups{ $_->{contact_id} } }, $_->{name} for grep { defined $_->{name} && $_->{name} =~ /\S/ } @$members;
+    my (@cards, %labels);
+    for my $c (@$contacts) {
+        my $v = $c->{vcard} // '';
+        if ($v !~ /BEGIN:VCARD/i) {
+            push @notes, "contact $c->{contact_id} (" . ($c->{name} // '') . ") has no vCard stored; one was made from its name and addresses";
+            my $fn = $c->{name} // ''; $fn = join(' ', grep { length } $c->{firstname} // '', $c->{surname} // '') unless length $fn;
+            $v = join "\n", 'BEGIN:VCARD', 'VERSION:3.0', 'FN:' . _ical_text($fn), 'N:' . _ical_text($c->{surname} // '') . ';' . _ical_text($c->{firstname} // '') . ';;;',
+                            (map { "EMAIL;TYPE=INTERNET:$_" } grep { length } map { s/^\s+|\s+$//gr } split /,/, $c->{email} // ''), 'END:VCARD';
+        }
+        $v =~ s/^\x{FEFF}//; $v =~ s/\r\n?/\n/g; $v =~ s/\n[ \t]//g;                     # one line per property
+        my @l = grep { /\S/ } split /\n/, $v;
+        shift @l while @l && $l[0] !~ /^BEGIN:VCARD\s*$/i;
+        pop @l while @l && $l[-1] !~ /^END:VCARD\s*$/i;
+        @l = @l >= 2 ? @l[1 .. $#l - 1] : ();                                               # the properties
+        my (@cats, %seen_cat);
+        for my $line (grep { /^(?:[^:;]*\.)?CATEGORIES[;:]/i } @l) {
+            push @cats, grep { length && !$seen_cat{ lc $_ }++ } map { _vcard_unescape($_) =~ s/^\s+|\s+$//gr } split /(?<!\\),/, ($line =~ s/^[^:]*://r);
+        }
+        push @cats, grep { !$seen_cat{ lc $_ }++ } @{ $groups{ $c->{contact_id} } // [] };
+        @l = grep { !/^(?:[^:;]*\.)?CATEGORIES[;:]/i } @l;
+        unshift @l, 'VERSION:3.0' unless grep { /^VERSION:/i } @l;
+        push @l, "UID:roundcube-$c->{contact_id}" unless grep { /^(?:[^:;]*\.)?UID[;:]/i } @l;
+        push @l, 'CATEGORIES:' . join(',', map { _ical_text($_) } @cats) if @cats;
+        $labels{$_}++ for @cats;
+        push @cards, join('', map { _fold($_) . "\r\n" } 'BEGIN:VCARD', @l, 'END:VCARD');
+    }
+    return (\@cards, \@notes, { contacts => scalar @cards, labels => scalar keys %labels });
+}
+
 # ---- main --------------------------------------------------------------------------------------------
 
 sub main (@argv) {
-    my %o = (dsn => 'dbi:Pg:dbname=homelab');
-    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}) or usage();
+    my %o;
+    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'json', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}) or usage();
     my $what = shift @argv // usage();
     usage() if @argv;
+    $o{dsn} //= $what eq 'zone' ? 'dbi:Pg:dbname=powerdns' : 'dbi:Pg:dbname=homelab';     # PowerDNS keeps its own database on the old fleet
     my $dbh = connect_db($o{dsn});
     my ($result, $notes);
     if    ($what eq 'accounts') { ($result, $notes) = export_accounts($dbh, %o); print "$_\n" for @$result }
     elsif ($what eq 'notes')    { ($result, $notes) = export_notes($dbh, %o);    print "$_\n" for @$result }
     elsif ($what eq 'domains')  { ($result, $notes) = export_domains($dbh, %o);  print "$_\n" for @$result }
+    elsif ($what eq 'zone')     { ($result, $notes) = export_zone($dbh, %o); binmode STDOUT, ':encoding(UTF-8)' unless $o{json}; print "$_\n" for @$result }
+    elsif ($what eq 'roundcube-contacts') {
+        my $n; ($result, $notes, $n) = export_roundcube_contacts($dbh, %o);
+        binmode STDOUT, ':encoding(UTF-8)'; print @$result;
+        print STDERR "$n->{contacts} contacts, $n->{labels} labels: hearth contacts import $o{email} <this file>\n";
+    }
     elsif ($what eq 'calendar') {
         my $out = $o{out} or die "calendar: --out DIR is required\n";
         ($result, $notes) = export_calendar($dbh, %o);
