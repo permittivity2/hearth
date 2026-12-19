@@ -24,6 +24,11 @@ use JSON::PP ();
 #       enabled: true
 #       public_ip: 203.0.113.5        # what the world reaches this node at (default: the first global IPv4);
 #                                     # a list when several edges front the fleet: an A record each
+#       health_aware: false           # true, with two or more public addresses: every public name is one LUA
+#                                     # record answering with the addresses that answer on health_port (443),
+#                                     # the nameserver names plain A as ever (docs/dns.md, "Health-aware records")
+#       health_port: 443              # the port the nameserver probes on every public address
+#       health_ttl: 120               # the LUA records' ttl
 #       listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 here; never the loopback,
 #                                     # so systemd-resolved's stub on 127.0.0.53 is left alone)
 #       nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1]); point them at public_ip at
@@ -106,6 +111,30 @@ sub public_ips ($self) {
     return defined $ip ? ($ip) : ();
 }
 sub public_ip ($self) { my ($ip) = $self->public_ips; return $ip }
+
+# ---- health-aware records (docs/dns.md, "Health-aware records") ------------------------------------
+#
+# A plain A record per public address hands a dead edge out until its ttl runs out. With features.dns.health_aware
+# and two or more public addresses, every name that means "at the public address(es)" -- the apex, the sites, the mail
+# host's names, whatever a node publishes with content @public -- is one PowerDNS LUA record instead:
+#   A "ifportup(443, {'203.0.113.11','203.0.113.12'}, {selector='all', backupSelector='all', minimumFailures=2, interval=20})"
+# pdns probes every address on the port every 20 s from its own point of view, takes an address out after two
+# failures, answers with all that are up -- and with all of them when none is (backupSelector='all'), so a name is
+# never without an answer. The nameserver names stay plain A: their glue at the registrar is static. One public
+# address, or health_aware off: plain A, as before. pdns needs enable-lua-records=yes (pdns_conf_text writes it).
+sub health_aware ($self) { return bool($self->fcfg->{health_aware}) }
+sub health_port  ($self) { return $self->fcfg->{health_port} // 443 }
+sub health_ttl   ($self) { return $self->fcfg->{health_ttl} // 120 }
+# LUA records are in use: health_aware, and more than one public address to choose between
+sub lua_active ($self) { my @ips = $self->public_ips; return ($self->health_aware && @ips > 1) ? 1 : 0 }
+sub lua_content ($self, @ips) {
+    return sprintf q{A "ifportup(%d, {%s}, {selector='all', backupSelector='all', minimumFailures=2, interval=20})"}, $self->health_port, join(',', map { "'$_'" } @ips);
+}
+# the records a public name gets: one A per address, or (lua_active) the one LUA record
+sub public_records ($self, $name, $ttl, $from, @ips) {
+    return ({ name => $name, type => 'LUA', content => $self->lua_content(@ips), ttl => $self->health_ttl, from => $from }) if $self->health_aware && @ips > 1;
+    return map { { name => $name, type => 'A', content => $_, ttl => $ttl, from => $from } } @ips;
+}
 
 sub listen_addrs ($self) {
     my $l = $self->fcfg->{listen};
@@ -238,7 +267,7 @@ sub desired ($self) {
         my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl, from => $own });
         push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl, from => $own } } @ns;
         if ($zone eq $bd) {
-            push @r, map { { name => $bd, type => 'A', content => $_, ttl => $ttl, from => $own } } @ips;
+            push @r, $self->public_records($bd, $ttl, $own, @ips);     # the apex: an A per address, or the health-aware LUA record
             # a nameserver name gets one address (its glue at the registrar is one address too): the i-th edge
             my $i = 0;
             push @r, map { { name => $_, type => 'A', content => $ips[ $i++ % @ips ], ttl => $ttl, from => $own } } grep { $_ ne $bd && _under($_, $bd) } @ns;
@@ -249,18 +278,24 @@ sub desired ($self) {
     # the mail host's names), then every other node of the fleet from its last answer (docs/dns.md, "Records
     # from the whole fleet"), merged -- the same record from several nodes once, a record of which only one
     # content makes sense kept from the first source, the disagreements noted for the doctor. The public
-    # address is symbolic until here: one A record per public_ip, exactly as for this node's own sites.
+    # address is symbolic until here: one A record per public_ip, exactly as for this node's own sites -- or,
+    # health_aware with several addresses, the one LUA record (public_records); a nameserver name stays plain.
     # Each record is filed by its NAME, under the longest zone served here that the name falls under -- the zone
     # the publishing node wrote is its guess (a web node does not know features.dns.zones; a mail domain under
     # base_domain may be no zone of its own); a name under none of the zones is left out and the doctor says so
     my ($recs, $conflicts) = Hearth::DNS::Records::merge($self->sources);
     $self->{conflicts} = $conflicts;
     my %unplaced;
+    my %ns_host = map { $_ => 1 } @ns;
     for my $e (@$recs) {
         my $zone = Hearth::DNS::Records::zone_for($e->{name}, keys %z);
         unless ($zone) { push @{ $unplaced{ Hearth::DNS::Records::from_text(@{ $e->{from} // [] }) || '?' } }, "$e->{name} $e->{type}"; next }
-        push @{ $z{$zone} }, map { { name => $e->{name}, type => $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl), from => $e->{from} } }
-            ($e->{content} eq Hearth::DNS::Records::PUBLIC ? @ips : ($e->{content}));
+        if ($e->{content} eq Hearth::DNS::Records::PUBLIC) {
+            push @{ $z{$zone} }, ($e->{type} eq 'A' && !$ns_host{ $e->{name} }) ? $self->public_records($e->{name}, ($e->{ttl} // $ttl), $e->{from}, @ips)
+                                                                              : map { { name => $e->{name}, type => $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl), from => $e->{from} } } @ips;
+            next;
+        }
+        push @{ $z{$zone} }, { name => $e->{name}, type => $e->{type}, content => $e->{content}, ttl => ($e->{ttl} // $ttl), from => $e->{from} };
     }
     $self->{unplaced} = [ map { my %seen; "$_ publishes records under no zone served here, left out: " . join(', ', grep { !$seen{$_}++ } @{ $unplaced{$_} }) . ' -- add the zone to features.dns.zones, or publish them at the nameserver that serves it' } sort keys %unplaced ];
     # pending DNS-01 proofs: TXT at _acme-challenge.<name>, short-lived
@@ -270,8 +305,8 @@ sub desired ($self) {
         push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60, from => [ { who => 'here', feature => 'challenge' } ] } } @{ $ch->{$name} };
     }
     # the config's records: a config record for a name+type replaces whatever
-    # hearth derived for it (your www A beats the derived one); several config
-    # records of one name+type (two MX) all stay
+    # hearth derived for it (your www A beats the derived one -- and the derived health-aware LUA record,
+    # which is the name's A by another type); several config records of one name+type (two MX) all stay
     my $extra = $self->fcfg->{records} // [];
     my (%cfg_recs, %override);
     for my $e (ref $extra eq 'ARRAY' ? @$extra : ()) {
@@ -285,7 +320,7 @@ sub desired ($self) {
         $override{$zone}{"$name|$type"} = 1;
     }
     for my $zone (keys %z) {
-        my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
+        my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} && !($_->{type} eq 'LUA' && $override{$zone}{"$_->{name}|A"}) } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
         my (%seen, @kept);
         for my $r (@all) {         # one record once; every source that publishes it stays named
             if (my $have = $seen{"$r->{name}|$r->{type}|$r->{content}"}) {
@@ -328,6 +363,8 @@ sub check ($self) {
     push @problems, "nameserver '$_' is not a host name" for grep { !valid_hostname($_) } $self->nameservers;
     push @problems, "zone '$_' is not a domain name" for grep { !valid_hostname($_) } $self->zones;
     push @problems, 'ttl must be a whole number of seconds' if defined $f->{ttl} && $f->{ttl} !~ /^\d+$/;
+    push @problems, 'health_port must be a port number (1-65535)' if defined $f->{health_port} && ($f->{health_port} !~ /^\d+$/ || $f->{health_port} < 1 || $f->{health_port} > 65535);
+    push @problems, 'health_ttl must be a whole number of seconds' if defined $f->{health_ttl} && $f->{health_ttl} !~ /^\d+$/;
     my $extra = $f->{records} // [];
     if (ref $extra ne 'ARRAY') { push @problems, 'records must be a list of { name, type, content }' }
     else {
@@ -368,6 +405,26 @@ sub check ($self) {
         push @problems, "pdns is running but does not answer for $bd" . ($server ? " on $server" : '') . ($perr ? ': ' . errmsg($perr) : '')
             unless $r && ($r->{rcode} // '') eq 'NOERROR' && @{ $r->{answers} // [] };
     }
+    # health_aware (docs/dns.md, "Health-aware records"): with one public address there is nothing to choose between; with
+    # several, the running pdns must have enable-lua-records on (pdns_control current-config: what the daemon runs with,
+    # not what is on disk) and the apex must answer as A -- a LUA record pdns does not evaluate is no A record at all: NXDOMAIN for every site
+    if ($self->health_aware) {
+        my @ips = $self->public_ips;
+        push @notes, 'health_aware does nothing with one public address: the records stay plain A (public_ip: a list, one address per edge)' if @ips == 1;
+        if (@ips > 1 && $arc == 0) {
+            my ($crc, $cout) = $self->runner->('pdns_control', 'current-config');
+            push @problems, 'health_aware is set but the running pdns has enable-lua-records off: the public names (LUA records) cannot be answered -- hearth apply writes it and restarts pdns'
+                if $crc == 0 && ($cout // '') !~ /^enable-lua-records=yes\s*$/m;
+            my ($server) = $self->listen_addrs;
+            my $bd = $self->base_domain;
+            if ($server) {
+                my $r = eval { $self->probe($server, $bd, 'A') };
+                my $perr = $@;
+                push @problems, "pdns does not answer $bd A on $server (" . ($r ? ($r->{rcode} // '?') : errmsg($perr)) . '): the health-aware LUA record is not evaluated (enable-lua-records off, or a pdns built without Lua)'
+                    unless $r && ($r->{rcode} // '') eq 'NOERROR' && grep { ($_->{type} // '') eq 'A' } @{ $r->{answers} // [] };
+            }
+        }
+    }
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes }, address => { pdns => $self->webserver_address // '127.0.0.1' });
 }
 
@@ -382,7 +439,10 @@ sub db_module ($self) {
 sub pdns_conf_text ($self, $pw) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $listen = join ',', $self->listen_addrs;
-    return <<"EOT" . $self->pdns_metrics_text;
+    # health_aware: the LUA records (public_records) are answered only with enable-lua-records on; written whenever the
+    # switch is on, so a second public address needs no further change here
+    my $lua = $self->health_aware ? "# health_aware: the public names are LUA records (ifportup), docs/dns.md\nenable-lua-records=yes\n" : '';
+    return <<"EOT" . $lua . $self->pdns_metrics_text;
 # Managed by hearth (dns feature) -- do not edit; change features.dns and run `hearth apply`.
 launch=gpgsql
 gpgsql-host=$s->{host}
@@ -628,6 +688,8 @@ sub cmd_status ($self, @args) {
     my %node = map { my $n = $st->{nodes}{$_}; ($_ => { hostname => $n->{hostname}, asked_at => $n->{asked_at}, error => $n->{error}, records => scalar @{ $n->{records} // [] } }) } grep { $st->{nodes}{$_} } @nodes;
     if ($o->{json} || $self->opt('json')) {
         $self->json({ status => $text, zones => \@zones, nameservers => \@ns, public_ip => \@pub, records => $counts, fleet_nodes => \@nodes, last_refresh => (@nodes ? $st->{asked_at} : undef),
+                      health_aware => ($self->health_aware ? JSON::PP::true : JSON::PP::false), lua_records => ($self->lua_active ? JSON::PP::true : JSON::PP::false),
+                      ($self->health_aware ? (health_port => $self->health_port + 0, health_ttl => $self->health_ttl + 0) : ()),
                       nodes => \%node, problems => $c->{problems}, notes => $c->{notes} });
         return @{ $c->{problems} } ? 1 : 0;
     }
@@ -635,6 +697,9 @@ sub cmd_status ($self, @args) {
                '  zones:        ' . join(', ', @zones),
                '  nameservers:  ' . join(', ', @ns),
                '  public_ip:    ' . (@pub ? join(', ', @pub) : 'none (set features.dns.public_ip)'),
+               '  health_aware: ' . (!$self->health_aware ? 'off (an A record per public address)'
+                                     : @pub > 1 ? 'on: every public name is one LUA record answering with the addresses up on port ' . $self->health_port . ' (ttl ' . $self->health_ttl . '); the nameserver names plain A'
+                                                : 'on, but one public address: plain A records (nothing to choose between)'),
                '  records:      ' . ($counts ? "$counts->{total} in the zones" . (@nodes ? ", $counts->{fleet} from $counts->{nodes} node" . ($counts->{nodes} == 1 ? '' : 's') . ' of the fleet' : ' (this node\'s own features; fleet.nodes names no other node)') : 'cannot be derived'),
                '  last refresh: ' . (@nodes ? _ago($st->{asked_at}) . ' (' . join(', ', @nodes) . ' asked; hearth dns refresh asks now)' : 'nothing to ask: fleet.nodes names no other node'));
     for my $n (grep { $node{$_} } @nodes) {

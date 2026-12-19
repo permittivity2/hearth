@@ -18,7 +18,9 @@ serves a name, or a second mail node, joins the pool at the next refresh without
 
 No site certificate, no login, no data live on an edge: it can be rebuilt from its config in a minute,
 and there can be several (one public address each, one A record each -- the DNS feature's
-`public_ip`). nginx does the work, with its stream module (`libnginx-mod-stream`). The one certificate an
+`public_ip`; with `features.dns.health_aware` the edges' public addresses are what the nameserver probes on 443, and a
+dead edge leaves the answers within about 40 s, `docs/dns.md` "Health-aware records"). nginx does the work, with its
+stream module (`libnginx-mod-stream`). The one certificate an
 edge holds is its own node certificate for the fleet listener; on a Let's Encrypt suite it gets a real one
 without a DNS of its own by naming a dns node in `fleet.dns` (`docs/fleet.md`, "DNS-01 through the listener").
 
