@@ -1,9 +1,10 @@
 # webmail -- Roundcube at webmail.<base_domain>
 
-`hearth enable webmail` (needs `mail` and `web`) installs Roundcube and PHP-FPM and serves Roundcube behind
-nginx at `webmail.<base_domain>`. Sign in with an account (the address, or just the part before the @):
-Roundcube talks to this machine's Dovecot (IMAP over STARTTLS on 143) and sends through Postfix's
-submission port with the same credentials.
+`hearth enable webmail` (needs `web`, and the mail feature here or `mail_host` below) installs Roundcube and
+PHP-FPM and serves Roundcube behind nginx at `webmail.<base_domain>`. Sign in with an account (the address, or
+just the part before the @): Roundcube talks to this machine's Dovecot (IMAP over STARTTLS on 143) and sends
+through Postfix's submission port with the same credentials -- or, on a node without the mail feature, to the
+mail server `features.webmail.mail_host` names, the mail pool's vip ("Webmail on the web pool" below).
 
 ```yaml
 features:
@@ -13,6 +14,10 @@ features:
     title: Mail            # shown in the browser
     password: true         # Settings > Password changes the account's password (through identity)
     dark: true             # dark by default; false: the browser's preference decides
+    mail_host: 203.0.113.41   # where IMAP (993) and submission (587) are when the mail feature is not here: the mail
+                              # pool's vip (default: this node's Dovecot and Postfix, when the mail feature runs here)
+    mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain> for
+                                     # IMAP and smtp.<base_domain> for submission when mail_host is an address)
     carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube ("The suite's address
                                      # book" below); default: the calendar feature's listen when it runs here
 ```
@@ -31,7 +36,9 @@ How it is set up:
   works out from the distribution before installing, so hearth gates the right unit.
 - The nginx site is a PHP site of the web feature: static files from `/var/lib/roundcube/public_html`,
   `.php` through the php-fpm socket, Roundcube's internal directories denied.
-- Until the certificates feature, Roundcube accepts the mail feature's self-signed certificate.
+- With the mail feature here, Roundcube talks to Dovecot and Postfix on the loopback and accepts whatever
+  certificate they serve (the mail feature's self-signed one until the certificates feature). With `mail_host`
+  the mail server's certificate is verified ("Webmail on the web pool", below).
 - **Settings > Password** changes the account's password where it lives, in the identity schema -- the same
   credential the login service, IMAP and submission check. Roundcube's `password` plugin (package
   `roundcube-plugins`) hashes the new password the way hearth does (SHA-512 crypt, 100000 rounds) and calls
@@ -44,6 +51,53 @@ How it is set up:
   its user row, and by cascade its preferences, identities, Roundcube's own address book and the caches (the
   suite's address-book cache among them). Through the roundcube role over the network, as Roundcube itself
   connects, so it works where the database is on another node; the plan lists it as `webmail: Roundcube rows`.
+
+## Webmail on the web pool
+
+Roundcube keeps nothing on the node but its config: its state is the `roundcube` database on the suite's
+cluster, its sign-in is the login service's, and the mail it shows is wherever Dovecot is. So on a split suite
+-- a mail pool behind `features.mail.vip`, a web pool with the login and the other apps (`docs/redundancy.md`)
+-- it belongs on the web pool, talking IMAP and submission to the mail pool. Two settings, on every webmail node:
+
+```yaml
+features:
+  webmail:
+    enabled: true
+    mail_host: 203.0.113.41       # the mail pool's vip: IMAP over TLS on 993, submission with STARTTLS on 587
+    mail_name: mail.example.com   # optional: the name on the mail pool's certificate (the default is below)
+```
+
+- **`mail_host`** is where IMAP and submission are: an IPv4 address -- the mail pool's vip, which the node
+  holding the mailbox side answers (`docs/mail.md`, "The vip") -- or a host name. Without the mail feature on
+  this node it is **required**: `hearth enable webmail` and `hearth apply` refuse with *webmail needs the mail
+  feature here, or features.webmail.mail_host naming the mail server (the mail pool's vip)*, and `hearth status`
+  reports the same problem, until it is set. With the mail feature here it is optional and wins when set -- on a
+  mail pool that runs webmail as well, point it at the vip too: only the holder serves the mailboxes, a node's
+  own Dovecot must not. Without it, the mail feature here, the config is what it always was: `tls://localhost:143`
+  and `tls://localhost:587`, the local certificate taken as it is.
+- With `mail_host`, `config.inc.php` gets `imap_host = 'ssl://203.0.113.41:993'` and `smtp_host =
+  'tls://203.0.113.41:587'` (Roundcube 1.6 takes the scheme and the port in the host), and the **certificate is
+  verified**: `imap_conn_options` and `smtp_conn_options` carry `verify_peer`, `verify_peer_name` and `peer_name`
+  -- **`mail_name`** when set; otherwise the names the mail feature puts on its certificate, `imap.<base_domain>`
+  for IMAP and `smtp.<base_domain>` for submission, when `mail_host` is an address, and the host name itself when
+  it is a name -- and `cafile` the system bundle (`/etc/ssl/certs/ca-certificates.crt`), so a mail pool with a
+  Let's Encrypt certificate verifies. When this node carries the Hearth CA (`/etc/hearth/tls/ca.crt`, the
+  certificates feature's copy, or `/etc/hearth/ca/ca.crt` from `hearth cert ca import`), `cafile` is that and
+  `capath` the system store (`/etc/ssl/certs`): PHP takes one `cafile`, and naming either leaves OpenSSL's default
+  paths out, so the store comes along as a directory -- a mail pool signed by the Hearth CA verifies, and so does
+  a public one. The options are PHP's stream-context options (`php.net/manual/en/context.ssl.php`), which is
+  what Roundcube hands them to.
+- **XOAUTH2 across nodes needs nothing more.** Roundcube hands the login's token to Dovecot, wherever it is, and
+  Dovecot asks the login service whether it is live (`docs/mail.md`, "XOAUTH2") -- on a mail pool without the
+  login feature, `features.mail.oauth_url` on the mail nodes says where the login runs. Settings > Password
+  writes through the identity schema over the suite database, from any node.
+- **The `mail.<base_domain>` redirect** ("The mail host name in a browser", below) is the mail feature's name, so
+  it is served where the mail feature runs, not on a web node. The edge routes `webmail.<base_domain>` to every
+  node that serves it (`docs/edge.md`): webmail on the web pool and still on the mail pool both answer.
+- **The doctor** probes the mail server on 993 (a TCP connect, no credentials) and notes *the mail server
+  203.0.113.41 does not answer on 993 (IMAP over TLS)* when it does not; `hearth status` names the mail host
+  (*mail at 203.0.113.41*), and `hearth webmail status` says whether 993 answers and which names the certificate
+  must carry. Nothing opens in the firewall: webmail makes connections, it takes none but the web feature's.
 
 ## The mail host name in a browser
 
@@ -208,6 +262,6 @@ off with `oauth: false`, and with it this source.
 ## Verbs
 
 ```
-sudo hearth webmail status     answering behind nginx? which PHP
+sudo hearth webmail status     answering behind nginx? which PHP; where the mail is, does it answer
 hearth webmail url             http://webmail.<base_domain>/
 ```
