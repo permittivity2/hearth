@@ -69,6 +69,17 @@ sub manager     ($self) { return $self->fcfg->{manager} // 'internal' }
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub email       ($self) { return $self->fcfg->{email} // ('hostmaster@' . $self->base_domain) }
 sub staging     ($self) { return bool($self->fcfg->{staging} // 0) }
+# Let's Encrypt's staging CA signs test certificates nobody trusts: not a browser, and not the fleet either -- the
+# other nodes' masters verify this node's listener against the public CAs, so a node on a staging certificate is
+# UNREACHABLE to every master until a production one is in place (seen live: the dns node, five minutes). Said
+# wherever staging shows: the apply line that issues, hearth cert status, the doctor while such a certificate is here.
+use constant STAGING_WORDS => "staging: trusted by neither browsers nor the fleet -- the fleet's masters cannot ask this node until production";
+# is the certificate in place a staging one? Let's Encrypt's staging issuers all carry "(STAGING)" in their names
+sub staging_in_place ($self) {
+    return 0 unless $self->have_cert;
+    my $info = $self->cert_info($self->cert_file) or return 0;
+    return ($info->{issuer} // '') =~ /\(STAGING\)/ ? 1 : 0;
+}
 sub days        ($self) { return $self->fcfg->{days} // 365 }
 sub renew_days  ($self) { return $self->fcfg->{renew_days} // 30 }
 sub extra_names ($self) { my $n = $self->fcfg->{names} // []; return map { lc } (ref $n eq 'ARRAY' ? @$n : ($n)) }
@@ -308,7 +319,7 @@ sub issue_if_needed ($self, %o) {
     else {
         $self->issue_letsencrypt(force => $o{force});
         $self->deploy_letsencrypt;
-        push @changed, "Let's Encrypt issued a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)";
+        push @changed, "Let's Encrypt issued a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)" . ($self->staging ? ' (' . STAGING_WORDS . ')' : '');
     }
     push @changed, $self->notify;
     return @changed;
@@ -373,8 +384,9 @@ sub check ($self) {
             push @{ $due ? \@problems : \@notes }, $wrong if $wrong;
         }
         push @problems, "email '" . $self->email . "' is not an address" unless $self->email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-        push @notes, "Let's Encrypt staging: the certificate is not trusted by browsers (features.certificates.staging)" if $self->staging;
+        push @notes, 'Let\'s Encrypt staging is on (features.certificates.staging): the next certificate is ' . STAGING_WORDS if $self->staging && !$self->staging_in_place;
     }
+    push @notes, 'a Let\'s Encrypt staging certificate is in place (' . STAGING_WORDS . ')' . ($self->staging ? '' : ' -- staging is off now: hearth cert renew --force issues a production one') if $self->staging_in_place;
     if (!$self->have_cert) { push @notes, 'no certificate yet (hearth apply issues one)' }
     else {
         my $info = $self->cert_info($self->cert_file);
@@ -400,13 +412,13 @@ sub cmd_status ($self, @args) {
     die "usage: hearth cert status [--json]\n" if grep { $_ ne '--json' } @args;
     my $info = $self->have_cert ? $self->cert_info($self->cert_file) : undef;
     my $left = $self->days_left($info);
-    my $data = { manager => $self->manager, names => [ $self->names ], due => $self->reason_to_issue,
+    my $data = { manager => $self->manager, names => [ $self->names ], due => $self->reason_to_issue, staging => (($self->staging || $self->staging_in_place) ? JSON::PP::true : JSON::PP::false),
                  ca => ($self->manager eq 'internal' && -f $self->ca_cert ? $self->ca_cert : undef), ca_fingerprint => ($self->manager eq 'internal' ? $self->ca_fingerprint : undef),
                  dns => ($self->manager eq 'letsencrypt' ? ($self->dns_here ? 'here' : defined $self->fleet_dns ? 'through ' . $self->fleet_dns : undef) : undef),
                  certificate => ($info ? { file => $self->cert_file, chain => $self->chain_file, key => $self->key_file, names => $info->{names}, subject => $info->{subject},
                                            issuer => $info->{issuer}, not_after => $info->{not_after_text}, days_left => (defined $left ? int($left) : undef) } : undef) };
     if ($self->opt('json') || grep { $_ eq '--json' } @args) { $self->json($data); return 0 }
-    $self->say('certificates: ' . $self->manager . ($self->manager eq 'letsencrypt' && $self->staging ? ' (staging)' : ''),
+    $self->say('certificates: ' . $self->manager . (($self->manager eq 'letsencrypt' && $self->staging) || $self->staging_in_place ? ' (' . STAGING_WORDS . ')' : ''),
                '  names:        ' . join(' ', @{ $data->{names} }));
     $self->say('  dns-01:       ' . ($data->{dns} eq 'here' ? 'answered by the dns feature on this node' : 'published through the listener of ' . $self->fleet_dns . ' (fleet.dns)')) if $data->{dns};
     if ($info) {

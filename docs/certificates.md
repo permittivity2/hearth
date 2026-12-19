@@ -48,7 +48,10 @@ features:
     email: hostmaster@example.com   # the Let's Encrypt account (default hostmaster@<base_domain>)
     staging: false                  # true: Let's Encrypt's staging CA (test certificates, no rate limits)
 ```
-The proof is DNS: the zone must be `base_domain`'s *public* zone, delegated to the suite's PowerDNS (the
+A staging certificate is trusted by neither browsers nor the fleet -- the other nodes' masters verify this node's
+listener against the public CAs, so they report it `UNREACHABLE` until a production one is in place (`staging:
+false`, then `hearth cert renew --force`); the apply line that issues, `hearth cert status` and the doctor say so
+while it is. The proof is DNS: the zone must be `base_domain`'s *public* zone, delegated to the suite's PowerDNS (the
 **dns feature**). Then no port has to be open for the proof: certbot calls
 `/usr/libexec/hearth/hearth-certbot-hook`, which runs `hearth dns challenge set <name> <token>`; the
 dns feature publishes the `_acme-challenge.<name>` TXT record (ttl 60, PowerDNS caches purged) and
