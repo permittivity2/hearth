@@ -1,3 +1,29 @@
+hearthd (0.64.0) unstable; urgency=medium
+
+  [ db ]
+  * The features' roles on a database elsewhere: Hearth::DB reaches the
+    superuser wherever the database is -- the local cluster over the socket
+    as before, or the configured database over the network as postgres with
+    db.superuser.password in psql's environment (never on a command line).
+    A systemd-managed cluster writes that password on its first reconcile; a
+    Patroni replica goes through the vip; `hearth db psql --superuser` works
+    on a remote node too. docs/db.md, "Roles of the features on a shared
+    database".
+  * One rule for a role's password: every node that uses it carries the same
+    secret (export | import brings it); the node hosting the cluster sets it,
+    a node elsewhere never ALTERs -- it tries its file and stops with "exists
+    with another password: hearth import from a node that has it".
+
+  [ dns, badips, mail, webmail ]
+  * The role and its schema (the grants; the roundcube database) are made on
+    a remote database through the superuser instead of "must exist already"
+    and a failure at runtime -- seen on the first suite whose database was a
+    Patroni trio from day one: pdns could not sign in. The doctor tries the
+    role against the database and names the fix; postgresql-client is among
+    the packages (psql).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 18 Dec 2026 23:08:49 -0600
+
 hearthd (0.63.0) unstable; urgency=medium
 
   [ edge ]
