@@ -2,6 +2,7 @@ package Hearth::BackupServer;
 use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path remove_tree);
+use File::Basename qw(dirname);
 use POSIX qw(strftime);
 use YAML::XS ();
 use Digest::SHA ();
@@ -12,8 +13,8 @@ use Hearth::Storage;
 use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg valid_hostname valid_ipv4);
 
 # Feature module `backupserver`: the machine the fleet's backups go to. One system
-# account the nodes ssh in as, one borg repository per node under `root`, and an
-# authorized_keys that hearth writes whole from its own record of the nodes
+# account the nodes ssh in as, one borg repository per node under `root` (the account's
+# home), and an authorized_keys that hearth writes whole from its own record of the nodes
 # (/etc/hearth/backupserver/nodes.yml -- in the config backup). Every key line is
 #
 #   command="borg serve --restrict-to-repository <root>/<node>",restrict <key> <node>
@@ -22,12 +23,24 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg valid_hostname valid_
 # forwarding, no pty, and an attacker who takes a node cannot read or delete another
 # node's backups. The nodes do the rest as before (`hearth backup` inits the
 # repository and pushes to it; the passphrase stays on the node -- this machine
-# cannot read what it stores). sshd is the system's; hearth does not manage it.
+# cannot read what it stores).
+#
+# The account's ssh side lives on this node's local disk, never under its home: the keys
+# file is /var/lib/hearth/backupserver/authorized_keys (root's, 0644 in a 0755 directory --
+# sshd reads it, the account need not own it) and one sshd drop-in,
+# /etc/ssh/sshd_config.d/hearth-backupserver.conf, points sshd at it for this account
+# (Match User <user> / AuthorizedKeysFile). sshd is otherwise the system's; it is reloaded
+# when the drop-in changes, after `sshd -t`. Why: the home may be a share (storage: shared),
+# bind-mounted into an unprivileged container, where this node's root is an ordinary foreign
+# user to the storage server and cannot make the account's .ssh at all. On such a root hearth's
+# root writes nothing: the repository directories are made and removed as the account
+# (runuser), whose keys run borg as the account anyway; the owner on the storage side is the
+# account's pinned uid (5004) plus the container's offset, and the doctor says so when it is not.
 #
 #   features:
 #     backupserver:
 #       enabled: true
-#       root: /srv/hearth/backups      # one directory per node under it
+#       root: /srv/hearth/backups      # one directory per node under it; the account's home
 #       user: hearth-backups           # the account the nodes ssh in as (made on enable, no password)
 #       keep_free_mb: 2048             # status/doctor warn under this much free space
 #       host: 203.0.113.9              # the address in the URLs `add` prints (default: this node's fleet address, else its first global one)
@@ -39,6 +52,7 @@ use Hearth::Util qw(run_cmd table slurp spew_atomic errmsg valid_hostname valid_
 # transaction), never with `borg info`: that needs the passphrase, which is the node's.
 
 my $MARK = '# Managed by hearth (backupserver feature) -- do not edit; `hearth backupserver add|remove <node>` changes it.';
+my $MARK_SSHD = '# Managed by hearth (backupserver feature) -- do not edit; `hearth disable backupserver` removes it.';
 my $KEY  = qr/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519\@openssh\.com|sk-ecdsa-sha2-nistp256\@openssh\.com) ([A-Za-z0-9+\/]+={0,3})(?:\s+(\S.*))?$/;
 my $NODE = qr/^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/;
 my $STALE = 2 * 86400;
@@ -48,13 +62,18 @@ sub user         ($self) { return $self->fcfg->{user} // 'hearth-backups' }
 sub keep_free_mb ($self) { return $self->fcfg->{keep_free_mb} // 2048 }
 sub nodes_file   ($self) { return $self->{nodes_file} // $ENV{HEARTH_BACKUPSERVER_NODES} // '/etc/hearth/backupserver/nodes.yml' }
 sub sshd_config  ($self) { return $self->{sshd_config} // $ENV{HEARTH_SSHD_CONFIG} // '/etc/ssh/sshd_config' }
-sub ssh_dir      ($self) { return $self->root . '/.ssh' }
-sub authorized_keys ($self) { return $self->ssh_dir . '/authorized_keys' }
+sub sshd_dropin  ($self) { return $self->sshd_config . '.d/hearth-backupserver.conf' }
+# the account's keys, on this node's disk (root's: sshd reads them; the home may be a share root cannot write)
+sub keys_dir     ($self) { return $self->{keys_dir} // $ENV{HEARTH_BACKUPSERVER_KEYS_DIR} // '/var/lib/hearth/backupserver' }
+sub authorized_keys ($self) { return $self->keys_dir . '/authorized_keys' }
+# where the keys lived until 0.68: the account's own ~/.ssh under the root -- read for the migration, never written
+sub old_ssh_dir  ($self) { return $self->root . '/.ssh' }
+sub old_authorized_keys ($self) { return $self->old_ssh_dir . '/authorized_keys' }
 sub repo_path    ($self, $node) { return $self->root . "/$node" }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 sub now          ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nodes_file sshd_config now getpw getgr stdin host_ips) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nodes_file sshd_config keys_dir now getpw getgr stdin host_ips) }
 
 sub verbs ($self) {
     return (
@@ -102,6 +121,42 @@ sub read_key_stdin ($self) {
     return _parse_key($line);
 }
 
+# ---- the storage under the root -----------------------------------------------------------------
+
+# is the root on storage other machines share (Hearth::Storage: the setting, else what is mounted there)?
+sub shared ($self) { return $self->{shared} //= Hearth::Storage::shared($self, $self->root) ? 1 : 0 }
+sub fstype ($self) { return $self->{fstype} //= Hearth::Storage::fstype($self->root) // 'storage: shared' }
+# the status line's word about it; nothing for the pool of one
+sub storage_text ($self) { return $self->shared ? 'repositories on a share (' . $self->fstype . '), the account\'s keys local' : undef }
+
+# can the account write $path, by its owner and mode? Trying is no test: inside a container root is an
+# ordinary foreign user to the storage server, and the owner of a share is what the storage side set.
+sub account_can_write ($self, $path) {
+    my ($uid, $gid) = $self->ids or return undef;
+    my @st = stat $path or return undef;
+    my $m = $st[2] & 0777;
+    return 1 if $st[4] == $uid && $m & 0200;
+    return 1 if $st[5] == $gid && $m & 0020;
+    return ($m & 0002) ? 1 : 0;
+}
+# the doctor's line when the root is a share the account cannot write, else nothing
+sub share_owner_problem ($self) {
+    my $root = $self->root;
+    return () unless $self->shared && -d $root && $self->user_exists;
+    my $ok = $self->account_can_write($root);
+    return () if !defined $ok || $ok;
+    my ($uid) = $self->ids;
+    my @st = stat $root;
+    my $who = scalar getpwuid $st[4];
+    my $u = $self->user;
+    my $pin = Hearth::Storage::pinned_uid($u);
+    my $fix = (defined $pin && $uid != $pin && $st[4] == $pin)
+        ? "the share is owned by the pinned uid $pin but $u is uid $uid on this node: usermod -u $pin $u here (docs/redundancy.md)"
+        : "set its owner on the storage side to uid $uid (+ the container's offset, 100000 by default)";
+    return ("the repositories root $root is a share the account $u cannot write (owned by uid $st[4]" . (defined $who ? " ($who here)" : '')
+            . sprintf(', mode %04o', $st[2] & 07777) . "; $u is uid $uid here): $fix");
+}
+
 # ---- what sshd must find ----------------------------------------------------------------------
 
 sub render_authorized_keys ($self) {
@@ -112,8 +167,17 @@ sub render_authorized_keys ($self) {
 }
 # the root is the backups user's (0750): `hearth status` without sudo sees none of what is under it
 sub root_readable ($self) { my $r = $self->root; return -d $r ? ((-r $r && -x $r) ? 1 : 0) : 1 }
-# undef when this process cannot read it
-sub authorized_keys_current ($self) { my $f = $self->authorized_keys; return undef unless $self->root_readable; return -f $f && -r $f && slurp($f) eq $self->render_authorized_keys ? 1 : 0 }
+# undef when this process cannot read it (root's, 0644: everyone can, unless someone changed that)
+sub authorized_keys_current ($self) { my $f = $self->authorized_keys; return undef if -e $f && !-r $f; return -f $f && slurp($f) eq $self->render_authorized_keys ? 1 : 0 }
+
+# the sshd drop-in: this account's keys are read from the local file, not from ~/.ssh under the root
+sub render_sshd_dropin ($self) {
+    return "$MARK_SSHD\n"
+         . '# The ' . $self->user . " account's keys live on this node's disk, not under its home: the home is the repositories\n"
+         . "# root, which may be a share a container's root cannot write (docs/backupserver.md).\n"
+         . 'Match User ' . $self->user . "\n    AuthorizedKeysFile " . $self->authorized_keys . "\n";
+}
+sub sshd_dropin_current ($self) { my $f = $self->sshd_dropin; return -f $f && -r $f && slurp($f) eq $self->render_sshd_dropin ? 1 : 0 }
 
 sub ids ($self) {
     my @pw = $self->{getpw} ? $self->{getpw}->($self->user) : getpwnam($self->user);
@@ -126,10 +190,16 @@ sub _own ($self, @paths) {
     my ($uid, $gid) = $self->ids or return;
     chown $uid, $gid, @paths;
 }
+# a directory of the account's, made by root: local storage only (on a share root is a foreign user)
 sub _dir ($self, $path, $mode) {
     make_path($path) unless -d $path;
     chmod $mode, $path;
     $self->_own($path);
+}
+# the same thing as the account, for a share: the forced command runs borg as the account anyway
+sub _as_user ($self, @cmd) {
+    my ($rc, $out, $err) = $self->runner->('runuser', '-u', $self->user, '--', @cmd);
+    return $rc == 0 ? undef : errmsg($err || $out);
 }
 
 # $drift: a difference found at apply time means someone edited the file (said so); add/remove expect one
@@ -139,25 +209,85 @@ sub write_authorized_keys ($self, $drift = 0) {
     my $old = -f $f ? slurp($f) : undef;
     return () if defined $old && $old eq $want;
     unless ($self->dry_run) {
-        $self->_dir($self->root, 0750);
-        $self->_dir($self->ssh_dir, 0700);
-        spew_atomic($f, $want, 0600);
-        $self->_own($f);
+        my $dir = $self->keys_dir;
+        make_path($dir) unless -d $dir;
+        chmod 0755, $dir;                       # root's: sshd reads the file (StrictModes wants root or the account as owner, nothing group-writable)
+        spew_atomic($f, $want, 0644);
     }
     my $n = keys %{ $self->nodes };
     return ((defined $old ? 'rewrote' : 'wrote') . " $f for $n node" . ($n == 1 ? '' : 's') . (defined $old && $old !~ /^\Q$MARK\E/m ? ' (it was not hearth\'s)' : defined $old && $drift ? ' (it had drifted)' : ''));
 }
 
+sub write_sshd_dropin ($self) {
+    my $f = $self->sshd_dropin;
+    my $want = $self->render_sshd_dropin;
+    my $have = -f $f ? slurp($f) : undef;
+    return () if defined $have && $have eq $want;
+    my @c = ((defined $have ? 'updated' : 'wrote') . " $f (sshd reads " . $self->authorized_keys . ' for ' . $self->user . ')');
+    unless ($self->dry_run) {
+        make_path(dirname($f)) unless -d dirname($f);
+        spew_atomic($f, $want, 0644);
+        push @c, $self->reload_sshd;
+    }
+    return @c;
+}
+sub remove_sshd_dropin ($self) {
+    my $f = $self->sshd_dropin;
+    return () unless -f $f;
+    my @c = ("removed the sshd drop-in $f");
+    unless ($self->dry_run) {
+        unlink $f or die "cannot remove $f: $!\n";
+        push @c, $self->reload_sshd;
+    }
+    return @c;
+}
+# sshd reads its configuration at start and on a reload only -- and a reload on a bad configuration takes the
+# listener down (sshd re-executes itself), so `sshd -t` first; a failure is said, never fatal
+sub reload_sshd ($self) {
+    my ($rc, $out, $err) = $self->runner->('sshd', '-t');
+    return ('sshd -t failed (' . errmsg($err || $out) . '): sshd was not reloaded, so the AuthorizedKeysFile change waits for its next start -- fix the configuration, then systemctl reload ssh') if $rc != 0;
+    ($rc, $out, $err) = $self->runner->('systemctl', '--no-ask-password', 'try-reload-or-restart', '--', 'ssh.service');
+    return $rc == 0 ? ('reloaded sshd') : ('could not reload sshd: ' . errmsg($err || $out));
+}
+
+# Until 0.68 the keys were the account's own ~/.ssh/authorized_keys under the root. The drop-in makes that file
+# inert; the one hearth wrote goes (and its .ssh when empty), said once. One that is not hearth's is left alone.
+sub retire_old_authorized_keys ($self) {
+    my $f = $self->old_authorized_keys;
+    return () unless -f $f && (eval { slurp($f) } // '') =~ /^\Q$MARK\E/m;
+    unless ($self->dry_run) {
+        unlink $f or return ("could not remove the old $f ($!): remove it by hand -- the keys are read from " . $self->authorized_keys . ' now');
+        rmdir $self->old_ssh_dir;
+    }
+    return ("removed the old $f (the account's keys live at " . $self->authorized_keys . ' now, on local disk: docs/backupserver.md)');
+}
+
 sub ensure_repo ($self, $node) {
     my $p = $self->repo_path($node);
     return () if -d $p;
-    $self->_dir($p, 0700) unless $self->dry_run;
-    return ("made the repository directory $p");
+    my $shared = $self->shared;
+    unless ($self->dry_run) {
+        if ($shared) {          # the root is a share: made as the account, which owns it there (root may be nobody to the storage server)
+            my $e = $self->_as_user('mkdir', '-m', '700', '--', $p);
+            if (defined $e) { my ($why) = $self->share_owner_problem; die "cannot make the repository directory $p as " . $self->user . ": $e -- " . ($why // "is the share's owner the account's uid (docs/backupserver.md)?") . "\n" }
+        }
+        else { $self->_dir($p, 0700) }
+    }
+    return ("made the repository directory $p" . ($shared ? ' (as ' . $self->user . ': the root is a share)' : ''));
+}
+sub remove_repo ($self, $node) {
+    my $p = $self->repo_path($node);
+    return unless -d $p;
+    if ($self->shared) { my $e = $self->_as_user('rm', '-rf', '--', $p); die "cannot remove $p as " . $self->user . ": $e\n" if defined $e }
+    else { remove_tree($p); die "cannot remove $p\n" if -d $p }
+    return;
 }
 
 # A root that is to be shared but has nothing mounted at it stops the apply: the repositories
 # must not land on the root filesystem. The account owns the repositories, so on shared storage
 # it has one uid on every node: Hearth::Storage makes it with its pinned uid when that is free.
+# Root touches nothing under a shared root (the owner is the storage side's); the keys and the
+# sshd drop-in are this node's own files.
 sub prepare ($self) {
     my @changed;
     if (my $p = Hearth::Storage::mount_problem($self, $self->root)) { die "$p\n" }
@@ -168,26 +298,39 @@ sub prepare ($self) {
         my ($u) = map { /^created user \S+ \((.*)\)$/ ? $1 : () } @made;      # "uid 5004", or why it is dynamic
         push @changed, (grep { /^created group/ } @made), 'made the system user ' . $self->user . ' (' . ($u ? "$u; " : '') . 'no password; the nodes\' keys sign in)';
     }
-    unless (-d $self->root) {
-        $self->_dir($self->root, 0750) unless $self->dry_run;
-        push @changed, 'made ' . $self->root;
+    my $root = $self->root;
+    if (!-d $root) {
+        $self->_dir($root, 0750) unless $self->dry_run;     # never a share: one that is to be shared with nothing mounted died above
+        push @changed, "made $root";
     }
+    elsif (!$self->shared) { $self->_dir($root, 0750) unless $self->dry_run }      # local: the account's, 0750; a share's owner is set on the storage side
     push @changed, $self->ensure_repo($_) for sort keys %{ $self->nodes };
     push @changed, $self->write_authorized_keys(1);
+    push @changed, $self->write_sshd_dropin;
+    push @changed, $self->retire_old_authorized_keys;
     return @changed;
 }
 
 # ---- off, forget ------------------------------------------------------------------------------
 
 sub disabled ($self) {
+    my @c;
     my $f = $self->authorized_keys;
-    return () unless -f $f;
-    unlink $f unless $self->dry_run;
-    return ("removed $f (nothing can push until the feature is enabled again; the repositories and the nodes record stay)");
+    if (-f $f) {
+        unlink $f unless $self->dry_run;
+        push @c, "removed $f (nothing can push until the feature is enabled again; the repositories and the nodes record stay)";
+    }
+    push @c, $self->remove_sshd_dropin;
+    my $o = $self->old_authorized_keys;      # one of hearth's from 0.68 or before, still under the root
+    if (-f $o && (eval { slurp($o) } // '') =~ /^\Q$MARK\E/m) {
+        unless ($self->dry_run) { unlink $o; rmdir $self->old_ssh_dir }
+        push @c, "removed the old $o";
+    }
+    return @c;
 }
 sub forget ($self) {
     my @c = $self->disabled;
-    if (-d $self->ssh_dir) { rmdir $self->ssh_dir unless $self->dry_run }
+    unless ($self->dry_run) { rmdir $self->keys_dir if -d $self->keys_dir; rmdir $self->old_ssh_dir if -d $self->old_ssh_dir }
     for my $f ($self->nodes_file) {
         next unless -e $f;
         unless ($self->dry_run) { unlink $f; rmdir($f =~ s{/[^/]+$}{}r) }
@@ -197,7 +340,12 @@ sub forget ($self) {
 }
 sub data ($self) { return -d $self->root ? ({ what => 'the nodes\' repositories', path => $self->root }) : () }
 sub forget_data ($self) {
-    my @c = $self->SUPER::forget_data;
+    my @c;
+    if ($self->shared && -d $self->root) {      # a share: what is under it goes as the account (root is a foreign user there); the mount stays
+        unless ($self->dry_run) { my $e = $self->_as_user('find', $self->root, '-mindepth', '1', '-delete'); die 'cannot remove the repositories under ' . $self->root . ' as ' . $self->user . ": $e\n" if defined $e }
+        push @c, 'removed the nodes\' repositories under ' . $self->root . ' (as ' . $self->user . '; the share itself stays mounted)';
+    }
+    else { push @c, $self->SUPER::forget_data }
     if ($self->user_exists) {
         unless ($self->dry_run) { my ($rc, $out, $err) = $self->runner->('userdel', $self->user); die 'userdel ' . $self->user . ' failed: ' . errmsg($err || $out) . "\n" if $rc != 0 }
         push @c, 'removed the system user ' . $self->user;
@@ -265,13 +413,15 @@ sub host ($self) {
 }
 sub url ($self, $node) { return 'ssh://' . $self->user . '@' . $self->host . "/./$node" }
 
-# sshd settings that would keep the nodes out, read from the file (cheap, offline)
+# sshd settings that would keep the nodes out, read from the files (cheap, offline): the main file and its .d;
+# what is inside a Match block is skipped (hearth's own drop-in is one)
 sub sshd_problems ($self) {
     my $f = $self->sshd_config;
     return () unless -f $f;
+    my $dd = "$f.d";
     my @files = ($f);
-    if (opendir my $dh, "$f.d") { push @files, map { "$f.d/$_" } sort grep { /\.conf$/ } readdir $dh; closedir $dh }
-    my (%opt, $in_match);
+    if (opendir my $dh, $dd) { push @files, map { "$dd/$_" } sort grep { /\.conf$/ } readdir $dh; closedir $dh }
+    my (%opt, @inc, $in_match);
     for my $file (@files) {
         $in_match = 0;
         for my $line (split /\n/, eval { slurp($file) } // '') {
@@ -279,6 +429,7 @@ sub sshd_problems ($self) {
             my ($k, $v) = (lc $1, $2);
             if ($k eq 'match') { $in_match = 1; next }
             next if $in_match;
+            push @inc, map { m{^/} ? $_ : dirname($f) . "/$_" } split ' ', $v if $k eq 'include' && $file eq $f;
             push @{ $opt{$k} }, $v;
         }
     }
@@ -288,6 +439,9 @@ sub sshd_problems ($self) {
     push @p, "sshd: AllowUsers in $f does not include $u" if @{ $opt{allowusers} // [] } && !grep { grep { $_ eq $u || $_ eq "$u\@*" } split ' ' } @{ $opt{allowusers} };
     push @p, "sshd: AllowGroups in $f does not include $u" if @{ $opt{allowgroups} // [] } && !grep { grep { $_ eq $u } split ' ' } @{ $opt{allowgroups} };
     push @p, "sshd: DenyUsers in $f names $u" if grep { grep { $_ eq $u } split ' ' } @{ $opt{denyusers} // [] };
+    # the drop-in that names the account's keys file is read only through an Include of its directory
+    push @p, "sshd: $f does not Include $dd/*.conf, so hearth's drop-in there (AuthorizedKeysFile for $u) is not read -- add 'Include $dd/*.conf' at its top"
+        unless grep { $_ eq $self->sshd_dropin || m{^\Q$dd\E/\*(?:\.conf)?$} } @inc;
     return @p;
 }
 
@@ -304,11 +458,14 @@ sub check ($self) {
     push @problems, "host '" . $self->fcfg->{host} . "' is not an address or host name" if defined $self->fcfg->{host} && !valid_ipv4($self->fcfg->{host}) && !valid_hostname($self->fcfg->{host});
     push @problems, 'the system user ' . $self->user . ' does not exist (sudo hearth apply)' unless $self->user_exists;
     push @problems, $self->authorized_keys . ' is not what the nodes record says (sudo hearth apply rewrites it)' if defined $self->authorized_keys_current && !$self->authorized_keys_current;
+    push @problems, 'the sshd drop-in ' . $self->sshd_dropin . ' (AuthorizedKeysFile for ' . $self->user . ') is ' . (-f $self->sshd_dropin ? 'not what hearth writes' : 'missing') . ' (sudo hearth apply writes it)' unless $self->sshd_dropin_current;
     push @problems, $self->sshd_problems;
-    # sshd serves the repositories (no unit of Hearth's to hang a RequiresMountsFor= on): this check is the guard
-    my %s = Hearth::Storage::check($self, $root, $self->user);
+    # sshd serves the repositories (no unit of Hearth's to hang a RequiresMountsFor= on): this check is the guard.
+    # The owner of a shared root is this module's story (below), not Storage::check's: a container's root cannot chown a share
+    my %s = Hearth::Storage::check($self, $root, undef);
     push @problems, @{ $s{problems} };
     push @notes, @{ $s{notes} };
+    push @problems, $self->share_owner_problem;
     my $free = $self->free_mb;
     push @problems, sprintf('%s MB free under %s, under keep_free_mb (%s)', $free, $root, $self->keep_free_mb) if defined $free && $self->keep_free_mb =~ /^\d+$/ && $free < $self->keep_free_mb;
     my $n = $self->nodes;
@@ -331,13 +488,15 @@ sub _ago ($self, $t) {
 
 sub status_text ($self) {
     my @i = $self->infos;
-    return 'no nodes yet (hearth backupserver add <node>)' unless @i;
+    my $st = $self->storage_text;
+    my $tail = defined $st ? "; $st" : '';
+    return 'no nodes yet (hearth backupserver add <node>)' . $tail unless @i;
     my $total = 0; $total += $_->{size_mb} // 0 for @i;
     my ($newest) = sort { $b <=> $a } grep { defined } map { $_->{changed} } @i;
     my $free = $self->free_mb;
-    return scalar(@i) . ' node' . (@i == 1 ? '' : 's') . (defined $free ? ', ' . _size($free) . ' free' : '') . ' (sizes and ages need root: sudo hearth status)' unless $self->can_see;
+    return scalar(@i) . ' node' . (@i == 1 ? '' : 's') . (defined $free ? ', ' . _size($free) . ' free' : '') . ' (sizes and ages need root: sudo hearth status)' . $tail unless $self->can_see;
     return scalar(@i) . ' node' . (@i == 1 ? '' : 's') . ', ' . _size($total) . (defined $free ? ', ' . _size($free) . ' free' : '')
-        . '; ' . ($newest ? 'newest backup ' . $self->_ago($newest) : 'no backup yet');
+        . '; ' . ($newest ? 'newest backup ' . $self->_ago($newest) : 'no backup yet') . $tail;
 }
 
 # ---- verbs ------------------------------------------------------------------------------------------
@@ -351,6 +510,7 @@ sub cmd_status ($self, @args) {
     my @i = $self->infos;
     if ($self->_json_opt($o)) {
         $self->json({ root => $self->root, user => $self->user, host => $self->host, free_mb => $self->free_mb, keep_free_mb => $self->keep_free_mb,
+                      storage => ($self->shared ? 'shared' : 'local'), fstype => ($self->shared ? $self->fstype : undef), authorized_keys => $self->authorized_keys,
                       nodes => [ map { { %$_, url => $self->url($_->{node}), added => $self->nodes->{ $_->{node} }{added}, fingerprint => fingerprint($self->nodes->{ $_->{node} }{key}) } } @i ],
                       problems => $c->{problems}, notes => $c->{notes} });
         return @{ $c->{problems} } ? 1 : 0;
@@ -386,8 +546,9 @@ sub cmd_add ($self, @args) {
     my $had = $n->{$node};
     if ($self->dry_run) { $self->say(($had ? "would replace the key of $node" : "would add $node") . ' and write ' . $self->authorized_keys); return 0 }
     $n->{$node} = { key => $key, added => ($had ? $had->{added} : strftime('%Y-%m-%d %H:%M', localtime $self->now)) };
+    my @c = $self->ensure_repo($node);          # before the record: when a share refuses the directory, nothing is left behind
     $self->_save_nodes;
-    my @c = ($self->ensure_repo($node), $self->write_authorized_keys);
+    push @c, $self->write_authorized_keys;
     my $url = $self->url($node);
     if ($self->opt('json')) { $self->json({ node => $node, repository => $self->repo_path($node), url => $url, fingerprint => fingerprint($key), replaced => ($had ? JSON::PP::true : JSON::PP::false) }); return 0 }
     $self->say("$node: " . ($had ? 'key replaced (' . fingerprint($key) . '; the repository is kept)' : 'added (' . fingerprint($key) . ')'), (map { "  $_" } @c),
@@ -408,7 +569,7 @@ sub cmd_remove ($self, @args) {
     delete $n->{$node};
     $self->_save_nodes;
     my @c = ("$node: key removed, it can no longer push", map { "  $_" } $self->write_authorized_keys);
-    if ($data) { if (-d $p) { remove_tree($p); die "cannot remove $p\n" if -d $p } push @c, "  removed its repository $p" }
+    if ($data) { $self->remove_repo($node); push @c, "  removed its repository $p" . ($self->shared ? ' (as ' . $self->user . ': the root is a share)' : '') }
     elsif (-d $p) { push @c, "  its repository is kept at $p (hearth backupserver remove $node --data would have removed it)"; }
     $self->say(@c);
     return 0;
