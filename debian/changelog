@@ -1,3 +1,28 @@
+hearthd (0.67.0) unstable; urgency=medium
+
+  [ backup ]
+  * The feature installs postgresql-client: a node whose database is elsewhere
+    (a database: block) dumps it with pg_dump itself, and had none -- the
+    nightly backup of every such node failed "Can't exec pg_dump".
+  * Shared storage: borg create runs with the owning groups of the paths it
+    reads (vmail, www-data, radicale) added to root's. Inside an unprivileged
+    container root is a foreign user to the storage server, so a mailbox,
+    drive or collections share bind-mounted in was "Permission denied" to the
+    backup while its daemon wrote it fine. The doctor says when a path still
+    does not open even as its group.
+  * The ssh identity for a remote repository lives in /etc/hearth/backup
+    (id_ed25519, next to known_hosts), not in root's ~/.ssh: the fleet
+    listener runs with ProtectHome and reported "root has no ssh key" on every
+    node while the backups ran. A node wired before: apply and `hearth backup
+    key` copy root's key there once; root's own files are never changed.
+    `hearth forget backup --data` removes the key with the rest.
+
+  [ calendar ]
+  * `hearth calendar import` writes collections 0750 and items 0640 (what
+    Radicale itself does), so imported items on a shared collections directory
+    are readable by the backup's group too.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 07:06:15 -0600
 hearthd (0.66.0) unstable; urgency=medium
 
   [ backupserver ]
