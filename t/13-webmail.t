@@ -198,6 +198,28 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $js, qr/^\/\/ Managed by hearth \(webmail feature\)/, 'js, marked ours';
     like $js, qr/rcmail\.addEventListener\('init'.*\$\('#logo'\).*\$\('#hearth-account-menu'\).*<button type="button" class="hearth-logo-btn">.*'data-popup': 'hearth-account-menu'.*rcmail\.gettext\('hearth_sso\.account'\).*rcmail\.env\.hearth_email.*logo\.wrap\(btn\).*UI\.popup_init\(btn\.get\(0\)\)/s, 'the logo wrapped in a button that opens the menu through the skin\'s popup_init';
     like $js, qr/if \(!wired && rcmail\.env\.hearth_account_url\) \{.*window\.location\.href = rcmail\.env\.hearth_account_url;/s, 'fallback without the skin\'s popups: the logo goes to the account page';
+    # the database cannot be asked right now (a handle another step killed, the server away): nothing flips --
+    # the plugin and the sign-in through the suite stay, prepare says so; a dead store is replaced on the next ask
+    $id->{table} = undef;
+    is_deeply [ $m->reconcile ], [], 'reconcile with the database away: nothing changes';
+    ok -f "$d/plugins/hearth_sso/hearth_sso.php", 'the plugin stays';
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['oauth_provider'\] = 'generic';$/m, 'and the config keeps the sign-in through the suite';
+    my $m_away = wm(); $m_away->{identity} = $id;
+    my @away = $m_away->prepare;
+    like "@away", qr/the database could not be asked about the login's OAuth tables: Roundcube keeps signing in through the suite as before/, 'prepare says the database could not be asked' or diag explain \@away;
+    ok -f "$d/plugins/hearth_sso/hearth_sso.php", 'and keeps the plugin';
+    unlike "@away", qr/removed .*hearth_sso/, 'nothing removed';
+    $id->{table} = 1;
+    {
+        package DeadIdentity; sub new { bless { table => 1 }, shift } sub alive { 0 } sub oauth_table_ok { 1 }
+    }
+    my $m_dead = wm(); $m_dead->{identity} = DeadIdentity->new;
+    my $fresh = FakeIdentity->new;
+    no warnings 'redefine';
+    local *Hearth::DB::Client::connect = sub { 'a new handle' };
+    local *Hearth::Identity::Store::new = sub { $fresh };
+    is $m_dead->identity, $fresh, 'a store whose handle is dead is replaced by a fresh connection';
+    is $m_dead->oauth_tables, 1, 'and the question is answered through it';
     unlike $js, qr/\$\('<a\b|'<a\s|<a href/, 'never an anchor (the skin hides them in the rail header)';
     my $css = slurp("$d/plugins/hearth_sso/hearth_sso.css");
     like $css, qr/^\/\* Managed by hearth \(webmail feature\)/, 'css, marked ours';

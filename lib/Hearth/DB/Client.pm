@@ -61,7 +61,10 @@ sub connect ($class, $cfg, %o) {
     my $s = settings($cfg);
     my $pw = defined $s->{password_file} ? read_secret($s->{password_file}) : undef;
     my $dbh = eval {
-        DBI->connect(dsn($s), $s->{user}, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1, pg_enable_utf8 => 1, %{ $o{attr} // {} } });
+        # AutoInactiveDestroy: hearth forks for every command it runs (Hearth::Util::run_cmd) and a child that
+        # ends as Perl instead of exec'ing (a missing binary, a failed dup) would otherwise close the parent's
+        # connection on its way out -- seen as "no connection to the server" later in the same apply.
+        DBI->connect(dsn($s), $s->{user}, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1, pg_enable_utf8 => 1, %{ $o{attr} // {} } });
     };
     die "cannot connect to the database $s->{name} on $s->{host}:$s->{port} as $s->{user}: " . clean_error($@ || $DBI::errstr // 'unknown error') . "\n" unless $dbh;
     $dbh->do('SET client_min_messages TO warning');     # no NOTICE chatter from IF NOT EXISTS and friends

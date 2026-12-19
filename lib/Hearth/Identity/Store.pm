@@ -239,7 +239,15 @@ sub purge_sessions ($self) {
 # ---- OAuth2: the login service is the provider, Roundcube the first client (schema 007) ----
 # Clients are registered by the feature that needs one (webmail at prepare); codes live minutes and are
 # taken once; tokens are bound to the session that issued them and die with it.
-sub oauth_table_ok ($self) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('identity.oauth_clients') IS NOT NULL") }; return $ok ? 1 : 0 }
+# 1: the tables exist, 0: they do not (an older identity schema), undef: the database could not be asked (the
+# handle is dead, the server away) -- a caller must not take undef for 0 and undo something on it.
+sub oauth_table_ok ($self) {
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('identity.oauth_clients') IS NOT NULL") };
+    return undef if $@;
+    return $ok ? 1 : 0;
+}
+# is the handle still connected (a fresh store is made when not)
+sub alive ($self) { return eval { $self->{dbh}->ping } ? 1 : 0 }
 sub oauth_client ($self, $id) {
     return $self->{dbh}->selectrow_hashref('SELECT client_id, name, secret_hash, redirect_uri, created_at FROM identity.oauth_clients WHERE client_id = ?', undef, $id);
 }

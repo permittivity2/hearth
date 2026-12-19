@@ -40,7 +40,13 @@ sub des_key_file ($self) { return $self->secrets_dir . '/webmail.des_key' }
 sub oauth_secret_file ($self) { return $self->secrets_dir . '/webmail.oauth_secret' }
 sub oauth_client_id    ($self) { return 'roundcube' }
 sub oauth_wanted       ($self) { return !exists $self->fcfg->{oauth} || bool($self->fcfg->{oauth}) }
-sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->config->load)) }
+sub identity ($self) {
+    delete $self->{identity} if $self->{identity} && $self->{identity}->can('alive') && !$self->{identity}->alive;   # a handle another step killed: connect again
+    return $self->{identity} //= Hearth::Identity::Store->new(dbh => Hearth::DB::Client->connect($self->config->load));
+}
+# the OAuth decision for the plugin and the config: 1 (the login's tables are there), 0 (not there: Roundcube's form),
+# undef (the database could not be asked right now: keep what is in place rather than flip it)
+sub oauth_tables ($self) { my $id = eval { $self->identity }; return undef unless $id; return eval { $id->oauth_table_ok } }
 # the login's address for the browser (https when the certificates feature is on) and for Roundcube itself
 # (the local daemon when the login runs here, else the same public address)
 sub web_tls ($self) { my $w = eval { $self->cli->module('web') }; return $w && $w->tls ? 1 : 0 }
@@ -162,8 +168,7 @@ sub check ($self) {
     push @notes, 'no php-fpm found yet (installed on enable)' unless $self->php_version;
     if ($self->oauth_wanted) {
         # only when the database answers (an unprivileged `hearth status` cannot read the password): no tables = the form
-        my $id = eval { $self->identity };
-        my $ok = $id ? eval { $id->oauth_table_ok } : undef;
+        my $ok = $self->oauth_tables;
         push @notes, 'Roundcube signs in with its own form: the identity schema has no OAuth tables yet (hearth apply where identity runs, then here)' if defined $ok && !$ok;
     }
     my $cfg = eval { $self->config->load };
@@ -2329,8 +2334,9 @@ sub prepare ($self) {
         my $sf = $self->oauth_secret_file;
         my $secret;
         if (-f $sf) { $secret = read_secret($sf) } else { $secret = _random(48); write_secret($sf, $secret) unless $self->dry_run; push @changed, "wrote $sf (the OAuth client secret)" }
-        my $id = eval { $self->identity };
-        if ($id && eval { $id->oauth_table_ok }) {
+        my $tables = $self->oauth_tables;
+        if ($tables) {
+            my $id = $self->identity;
             my $have = $id->oauth_client($self->oauth_client_id);
             my $want = { name => $self->title, secret_hash => sha256_hex($secret), redirect_uri => $self->oauth_redirect_uri };
             if (!$have || grep { ($have->{$_} // '') ne $want->{$_} } keys %$want) {
@@ -2338,6 +2344,10 @@ sub prepare ($self) {
                 push @changed, ($have ? 'updated' : 'registered') . ' Roundcube as an OAuth client of the login service (sign in once for the suite)';
             }
             $oauth = $secret;
+        }
+        elsif (!defined $tables && $self->sso_plugin_ready) {
+            $oauth = $secret;   # the database could not be asked: the plugin stays as it is (check() reports the database)
+            push @changed, 'the database could not be asked about the login\'s OAuth tables: Roundcube keeps signing in through the suite as before';
         }
         # else: no OAuth tables yet (an older identity schema) -- check() says so, Roundcube keeps its own form
     }
@@ -2429,8 +2439,8 @@ sub reconcile ($self) {
     return () unless -f $pwf && -f $desf;   # never prepared here: prepare's turn
     my $oauth;
     if ($self->oauth_wanted && -f $sf) {
-        my $id = eval { $self->identity };
-        $oauth = read_secret($sf) if $id && eval { $id->oauth_table_ok };
+        my $tables = $self->oauth_tables;
+        $oauth = read_secret($sf) if $tables || (!defined $tables && $self->sso_plugin_ready);   # unknown right now: no flip
     }
     return ($self->sso_plugin_apply(defined $oauth), $self->write_conf(read_secret($pwf), read_secret($desf), $oauth));
 }

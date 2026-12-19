@@ -506,7 +506,7 @@ sub role_exists ($self, $role) { return ($self->superuser_value("SELECT count(*)
 sub role_connect_error ($self, $role, $pw, $dbname = undef) {
     return $self->{role_connect}->($role, $pw, $dbname) if $self->{role_connect};
     my $s = Hearth::DB::Client::settings($self->config->load);
-    my $dbh = eval { DBI->connect(Hearth::DB::Client::dsn({ %$s, name => $dbname // $s->{name} }), $role, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1 }) };
+    my $dbh = eval { DBI->connect(Hearth::DB::Client::dsn({ %$s, name => $dbname // $s->{name} }), $role, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1 }) };
     return undef if $dbh;
     return Hearth::DB::Client::clean_error($@ || $DBI::errstr // 'unknown error');
 }

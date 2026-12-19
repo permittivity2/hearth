@@ -365,7 +365,7 @@ sub counts ($self) {
     require Hearth::DB::Client; require DBI;
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $host = $self->hostname;
-    my $dbh = eval { DBI->connect(Hearth::DB::Client::dsn($s), 'badips', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1 }) } or return undef;
+    my $dbh = eval { DBI->connect(Hearth::DB::Client::dsn($s), 'badips', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1 }) } or return undef;
     my $r = eval { $dbh->selectrow_arrayref(
         'SELECT count(*), count(*) FILTER (WHERE originating_server = ?) FROM badips.jailed_ips WHERE expires_at > extract(epoch FROM now())', undef, $host) };
     $dbh->disconnect;
@@ -439,7 +439,7 @@ sub exempt_dbh ($self) {
     die "the shared list needs $pwf (root reads it)\n" unless -r $pwf;
     require Hearth::DB::Client; require DBI;
     my $s = Hearth::DB::Client::settings($self->config->load);
-    return DBI->connect(Hearth::DB::Client::dsn($s), 'badips', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+    return DBI->connect(Hearth::DB::Client::dsn($s), 'badips', read_secret($pwf), { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1 });
 }
 sub _by { return $ENV{SUDO_USER} || (getpwuid($<))[0] || "uid $<" }     # what bad_ips itself records
 sub _when ($t) { return strftime('%Y-%m-%d %H:%M', localtime $t) }
