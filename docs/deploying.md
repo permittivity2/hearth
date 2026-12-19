@@ -1,0 +1,93 @@
+# deploying -- a suite behind two edges, from zero
+
+This is the order that worked for a thirteen-node suite built in one night and proven on the internet the
+next morning (nameservers, Let's Encrypt, mail both ways with Gmail, every failover). Each feature's own page
+has the details; this page is the sequence and the lessons. One server is simpler: `hearth enable` the
+features you want and skip everything about pools, edges and planes (`docs/redundancy.md`, "the pool of
+one").
+
+## The shape
+
+```
+ internet ──► 203.0.113.11  edge01 ── 10.11.0.1  ─┐   gateway vip 10.11.0.254 (keepalived; the holder NATs the
+          ──► 203.0.113.12  edge02 ── 10.11.0.2  ─┤   data plane out of its own public address: mail, apt and
+                                                  │   Let's Encrypt leave as .11 or .12)
+   db11-13      Patroni trio, vip 10.11.0.230     │   every node: default route 10.11.0.254, public resolvers
+   mail21-23    mail pool, vip 10.11.0.241, mailboxes on a shared directory
+   web31-33     web pool (login, notes, drive, calendar, contacts, search, webmail), vips .240 web / .242 calendar
+   ops41        dns, metrics server, monitor, the fleet master
+   backup42     backupserver, local disk
+```
+
+Three networks per node: an **admin** one carrying ssh only (no default route, nothing of Hearth listens there),
+the **data plane** (everything Hearth does, the default route through the gateway vip), and for the edges alone a
+**public** one. Isolation is then a fact you can check: `ip route` on a node shows one default via the gateway,
+`ss -ltn` nothing on the admin address, and a packet to another network leaves through the edge to the internet.
+
+## The order
+
+1. **A template.** Stock OS image, ssh, a sudo user, the Hearth apt source. Nothing else -- no mail transport,
+   no site agent, no proxy of another fleet. Every node is a clone of it with its two (or three) addresses.
+2. **The edges first**, because they are the fleet's internet. Config before enabling anything:
+   `base_domain`, `fleet.nodes` (every data-plane address, the node's own included -- that address is what
+   Hearth binds listeners and exporters to), `fleet.edges`, `fleet.dns`, `fleet.metrics`,
+   `features.edge.listen: [<public address>]`, `features.edge.gateway: 10.11.0.254`,
+   `features.firewall.admin_nets`, `trusted_nets: [10.11.0.0/24]`. Then, in this order,
+   `hearth enable firewall certificates fleet edge badips metrics`: fleet needs certificates, and a node
+   with no database block shares the CA with `hearth cert ca export | import` right after `certificates`
+   (the first edge makes the CA, the second imports it). Check the gateway from a scratch node: `curl
+   https://api.ipify.org` says .11; stop keepalived on edge01, it says .12 within seconds.
+3. **The database trio**: `features.db.manager: patroni` with `cluster {name, vip, members}`; `hearth enable
+   firewall certificates fleet db` on each (CA import after certificates). The vip follows the leader.
+4. **The master node** (`ops41` here): `hearth export` from a db node `| hearth import` brings the database
+   block, then `identity web login dns metrics monitor` with `features.metrics.server: true`, `features.dns.listen:
+   [<its data address>]` (PowerDNS would otherwise take the first address, the admin one), `public_ip: [.11, .12]`,
+   `nameservers: [ns1, ns2]`. `hearth fleet key` makes its master key -- since 0.69 it allows itself; before,
+   `hearth fleet allow "<its line>" --from <its address>` by hand, or it shows UNREACHABLE "unknown key" to
+   itself. From now on **every other node joins with `hearth export` from this node `| hearth import`**: that
+   carries the database block, the secrets, the CA and the trust of every master.
+5. **The zone and the delegation.** Glue records `ns1`/`ns2 -> .11/.12` at the registrar, then the delegation
+   switch (`hearth registrar`, or the registrar's panel). The TLD serves it within a minute; **your own
+   desktop's resolver keeps the old answer for its TTL** -- check with `dig @1.1.1.1` or from outside. The
+   zone itself is derived: every node reports the records its features need (`hearth --json status`), the
+   dns node merges them every minute (`docs/dns.md`).
+6. **Let's Encrypt**, only after the delegation: `features.certificates.manager: letsencrypt` with
+   `staging: true` on the dns node first (`hearth cert issue`), then `staging: false`; every other node
+   proves DNS-01 through the dns node's listener (`fleet.dns`) -- it needs a master key of its own
+   (`hearth fleet key`) and that key allowed on the dns node. **One node at a time: every certificate proves
+   the apex, and two nodes publishing `_acme-challenge` at once fail each other.** A node the fleet asks must
+   not stay on staging: that CA is trusted by nobody and the node drops out of the fleet until production.
+7. **The pools.** Mail: `features.mail.vip`, mailboxes on a shared directory the admin provides (owners set on
+   the storage side: the pinned uid + the container's offset, the mailbox root `2770`), `identity mail antispam
+   metrics backup` with `hearth enable firewall certificates fleet` first. Web: `identity web login notes drive
+   calendar contacts search`, `features.web.vip`, `features.calendar.vip`, the drive and the collections on
+   shared directories, `features.login.smtp: <mail vip>:25`. Webmail on the web pool with
+   `features.webmail.mail_host: <mail vip>` (0.69; before, with the mail feature on the same node). Every
+   node's `fleet.nodes` lists the whole fleet, so the edges learn their routes from everyone.
+8. **Backups.** The backupserver on **local disk** (its account's `.ssh` cannot be made by a container's root
+   on a share), `hearth enable backup` everywhere, `hearth backup key | hearth backupserver add <node>` on the
+   server, the printed URL into `features.backup.repository`, `hearth apply`. Shared stores are archived as
+   their owners, one archive per store (`docs/backup.md`, "Shared storage"): storage servers with
+   `manage-gids` ignore a client's groups, and Dovecot keeps its domain directory `2700`.
+9. **Prove it from outside**, with hosts that are not on your networks: `dig NS` at the TLD servers, `dig
+   SOA @<each public address>`, https with a trusted chain through each edge (`curl --resolve`), 993 and
+   25-STARTTLS chains, mail to and from a big provider (headers: the source address, `spf=pass dkim=pass
+   dmarc=pass`), a sign-in. Then the failovers: hard-stop the db leader, the mail vip holder, two web
+   nodes, the calendar holder's radicale, each edge in turn -- and read the times from keepalived's and
+   Patroni's journals, not from your polling.
+
+## Lessons the first build taught (all fixed in the version named)
+
+- A feature's database role was never made on a remote database -- 0.64.0 provisions over the network.
+- The dns node published only its own names -- 0.65.0 merges every node's records.
+- The backupserver opened no port and printed URLs with the admin address -- 0.66.0.
+- `pg_dump` missing where the database is remote; `borg` as root cannot read a share; the fleet listener runs
+  with `ProtectHome` and reported root's ssh key missing -- 0.67.0 / 0.68.0 (the key under
+  `/etc/hearth/backup`, stores archived as their owners).
+- A forked child closed the parent's database handle and webmail's sign-in plugin flipped off every apply --
+  0.67.1 (fork-safe handles).
+- The package upgrade's apply installs nothing (`--boot`): a feature whose packages grew stayed without them --
+  0.68.0 ends the upgrade job with a full apply.
+- Nine masters refreshing the fleet every minute drove the hypervisor to load 14 -- 0.68.0 caches the
+  listener's answers 30 s and refreshes the overview only where it is read.
+- A node on a staging certificate was unreachable for every master for five minutes -- 0.69 says so.

@@ -141,6 +141,7 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   VRRP password -- the firewall accepts VRRP on the vip's network instead. The holder is marked in `/run/hearth/vip/`
   so a job that must run once per pool runs on it; `hearth status` says who holds what, the fleet screen carries it.
   Shared storage per feature (`storage: local|shared|auto`), what a pool shares by `export | import`. `docs/redundancy.md`.
+- **Deploying a suite behind two edges from zero** -- the order that worked for thirteen nodes, and the lessons. `docs/deploying.md`.
 - **Edge:** `hearth enable edge` makes a machine the fleet's front door: nginx passes 443 on by name (TLS stays
   with the node that serves the site), 80 by host, the mail ports and DNS by port, to the nodes that serve them.
   Where things are, the edge asks the nodes (`hearth status --json` through their fleet listeners) at every apply
