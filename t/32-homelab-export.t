@@ -1,5 +1,5 @@
 # contrib/homelab-export.pl: the exporter for the homelab-* fleet, against a fake database handle --
-# the accounts, notes, calendar, drive and dkim shapes Hearth's importers take.
+# the accounts, notes, calendar, drive, dkim, zone (PowerDNS) and Roundcube-contacts shapes Hearth's importers take.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -121,5 +121,99 @@ SKIP: {
 my $domdbh = FakeDBH->new('domainadmin.domains' => [ { domain => 'home.test', kind => 'standard', owner => undef, mail_enabled => 1, dns_managed => 1, active => 1 } ]);
 ($lines) = main::export_domains($domdbh);
 is_deeply JSON::PP->new->decode($lines->[0]), { domain => 'home.test', kind => 'standard', owner => undef, mail_enabled => JSON::PP::true, dns_managed => JSON::PP::true, active => JSON::PP::true }, 'a domain line';
+
+# zone: the records as the old fleet's PowerDNS holds them (its own database: domains + records in public), in
+# features.dns.records form -- relative names, '@' the apex, TXT quoted as stored, sorted; SOA/NS and disabled rows out
+my $pdns = [
+    { name => 'home.test', type => 'SOA', content => 'ns1.home.test hostmaster.home.test 2024 10800 3600 604800 300', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'NS', content => 'ns1.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'NS', content => 'ns2.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'mail.home.test', type => 'A', content => '203.0.113.6', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'TXT', content => '"v=spf1 mx -all"', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'A', content => '203.0.113.5', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'MX', content => '10 mail.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'home.test', type => 'CAA', content => '0 issue "letsencrypt.org"', ttl => 3600, prio => 0, disabled => 0 },
+    { name => '_dmarc.home.test', type => 'TXT', content => '"v=DMARC1; p=quarantine; rua=mailto:dmarc@home.test"', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'sel1._domainkey.home.test', type => 'TXT', content => '"v=DKIM1; k=rsa; p=abc" "def"', ttl => 300, prio => 0, disabled => 0 },
+    { name => '*.home.test', type => 'MX', content => '10 mail.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'www.home.test', type => 'CNAME', content => 'home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'old.home.test', type => 'A', content => '203.0.113.9', ttl => 300, prio => 0, disabled => 1 },
+    { name => '_sip._tcp.home.test', type => 'SRV', content => '10 5 5060 sip.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'legacy.home.test', type => 'MX', content => 'mail.home.test', ttl => 300, prio => 20, disabled => 0 },
+    { name => 'health.home.test', type => 'LUA', content => q{A "ifportup(443, {'203.0.113.5'})"}, ttl => 120, prio => 0, disabled => 0 },
+    { name => 'mail.home.test', type => 'AAAA', content => '2001:db8::6', ttl => undef, prio => 0, disabled => 0 },
+    { name => "quoted.home.test", type => 'TXT', content => '"a \'quoted\' word"', ttl => 300, prio => 0, disabled => 0 },
+];
+my $zdbh = FakeDBH->new(records => $pdns);
+my ($zl, $zn) = main::export_zone($zdbh, domain => 'Home.test.');
+like $zdbh->{asked}[0][0], qr/FROM records r JOIN domains d/, 'PowerDNS\'s own tables, unqualified (its own database, public schema)'; is $zdbh->{asked}[0][1], 'home.test', 'the zone, lower-cased, no trailing dot';
+like $zl->[0], qr/^# home\.test: 14 records as the old fleet's PowerDNS holds them \(1 as comments: types Hearth does not take\); SOA and NS left out \(Hearth derives them\)\. Paste under features\.dns\.records\.$/, 'the comment line says what is in and what is out';
+is_deeply [ @$zl[1 .. $#$zl] ], [
+    q{- { zone: home.test, name: '@', type: A, content: '203.0.113.5', ttl: 300 }},
+    q{- { zone: home.test, name: '@', type: CAA, content: '0 issue "letsencrypt.org"', ttl: 3600 }},
+    q{- { zone: home.test, name: '@', type: MX, content: '10 mail.home.test', ttl: 300 }},
+    q{- { zone: home.test, name: '@', type: TXT, content: '"v=spf1 mx -all"', ttl: 300 }},
+    q{- { zone: home.test, name: '*', type: MX, content: '10 mail.home.test', ttl: 300 }},
+    q{- { zone: home.test, name: '_dmarc', type: TXT, content: '"v=DMARC1; p=quarantine; rua=mailto:dmarc@home.test"', ttl: 300 }},
+    q{- { zone: home.test, name: '_sip._tcp', type: SRV, content: '10 5 5060 sip.home.test', ttl: 300 }},
+    q{# - { zone: home.test, name: 'health', type: LUA, content: 'A "ifportup(443, {''203.0.113.5''})"', ttl: 120 }   # LUA: not a type Hearth's dns feature takes; decide by hand},
+    q{- { zone: home.test, name: 'legacy', type: MX, content: '20 mail.home.test', ttl: 300 }},
+    q{- { zone: home.test, name: 'mail', type: A, content: '203.0.113.6', ttl: 300 }},
+    q{- { zone: home.test, name: 'mail', type: AAAA, content: '2001:db8::6' }},
+    q{- { zone: home.test, name: 'quoted', type: TXT, content: '"a ''quoted'' word"', ttl: 300 }},
+    q{- { zone: home.test, name: 'sel1._domainkey', type: TXT, content: '"v=DKIM1; k=rsa; p=abc" "def"', ttl: 300 }},
+    q{- { zone: home.test, name: 'www', type: CNAME, content: 'home.test', ttl: 300 }},
+], 'the apex first, then by name, type, content; relative names; TXT quoted as stored; a quote doubled; a LUA record a comment; no ttl when none; the old prio column put in front';
+is_deeply $zn, [ 'legacy.home.test MX: the priority 20 came from the prio column (PowerDNS before 4.0); put in front of the content',
+                 'disabled record left out: old.home.test A 203.0.113.9',
+                 "LUA record health.home.test: not a type Hearth's dns feature takes (A AAAA CNAME MX TXT SRV PTR CAA); a comment in the output, decide by hand" ], 'the notes in record order: prio, disabled, then a type for a hand decision';
+# what Hearth makes of the YAML: every pasted record is a record of the zone, named as PowerDNS had it
+require YAML::XS; require Hearth::DNS::Records;
+my $pasted = YAML::XS::Load(join "\n", grep { !/^#/ } @$zl);
+is scalar(@$pasted), 13, 'thirteen records pasted (the LUA comment left out)';
+is_deeply [ map { Hearth::DNS::Records::normalize($_, zone => 'home.test')->{name} } @$pasted ],
+    [ 'home.test', 'home.test', 'home.test', 'home.test', '*.home.test', '_dmarc.home.test', '_sip._tcp.home.test', 'legacy.home.test', 'mail.home.test', 'mail.home.test', 'quoted.home.test', 'sel1._domainkey.home.test', 'www.home.test' ], 'Hearth qualifies every name back to what PowerDNS held'
+    or diag explain $pasted;
+is $pasted->[3]{content}, '"v=spf1 mx -all"', 'the TXT content survives the YAML quoting';
+($zl, $zn) = main::export_zone($zdbh, domain => 'home.test', json => 1);
+is scalar(@$zl), 14, '--json: one line per record, the LUA one too';
+is_deeply JSON::PP->new->decode($zl->[0]), { zone => 'home.test', name => '@', type => 'A', content => '203.0.113.5', ttl => 300 }, 'a JSON record';
+is_deeply JSON::PP->new->decode($zl->[7]), { zone => 'home.test', name => 'health', type => 'LUA', content => q{A "ifportup(443, {'203.0.113.5'})"}, ttl => 120 }, 'the LUA record is a line';
+like $zn->[2], qr/in the output all the same/, 'and the note says so';
+like(eval { main::export_zone(FakeDBH->new(records => []), domain => 'nothere.test'); 1 } ? '' : $@, qr/no records for nothere\.test in this PowerDNS/, 'an unknown zone fails plainly');
+
+# roundcube-contacts: the stored vCards, groups as CATEGORIES, a UID for a card without one, a card from the columns
+my $rc_users = [ { user_id => 5, username => 'Ann@home.test', mail_host => 'localhost' }, { user_id => 9, username => 'ann@home.test', mail_host => 'imap.home.test' } ];
+my $rc_contacts = [
+    { contact_id => 11, name => 'Bob Builder', email => 'bob@example.org', firstname => 'Bob', surname => 'Builder',
+      vcard => "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob Builder\r\nN:Builder;Bob;;;\r\nEMAIL;TYPE=INTERNET:bob\@example.org\r\nUID:rc-11\r\nEND:VCARD\r\n" },
+    { contact_id => 12, name => 'Dee', email => 'dee@example.org', firstname => 'Dee', surname => '',
+      vcard => "BEGIN:VCARD\nVERSION:3.0\nFN:Dee\nN:;Dee;;;\nCATEGORIES:Old,Friends\nNOTE:" . ('x' x 60) . "\n " . ('x' x 60) . "\nEMAIL:dee\@example.org\nEND:VCARD" },     # LF, a folded line, labels already
+    { contact_id => 13, name => 'Cat', email => 'cat@example.org, cat2@example.org', firstname => 'Cat', surname => '', vcard => undef },
+    { contact_id => 14, name => 'Uma Ünal', email => 'uma@example.org', firstname => 'Uma', surname => 'Ünal',
+      vcard => "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Uma \x{dc}nal\r\nN:\x{dc}nal;Uma;;;\r\nUID:rc-14\r\nEND:VCARD\r\n" },
+];
+my $rc_members = [ { contact_id => 11, name => 'Friends' }, { contact_id => 11, name => 'Work, inc' }, { contact_id => 12, name => 'friends' }, { contact_id => 14, name => 'Starred' } ];
+my $rdbh = FakeDBH->new('roundcube.users' => $rc_users, 'roundcube.contacts' => $rc_contacts, 'roundcube.contactgroupmembers' => $rc_members);
+my ($cards, $rn, $rcount) = main::export_roundcube_contacts($rdbh, email => 'ANN@home.test');
+is $rdbh->{asked}[0][1], 'ann@home.test', 'the user by lower-cased username'; like $rdbh->{asked}[0][0], qr/lower\(username\) = \?/, 'case aside';
+is_deeply $rdbh->{asked}[1][1], [5, 9], 'both user rows\' contacts'; like $rdbh->{asked}[1][0], qr/del = 0/, 'deleted contacts left out';
+like $rdbh->{asked}[2][0], qr/roundcube\.contactgroupmembers m JOIN roundcube\.contactgroups g/, 'the groups through their members'; like $rdbh->{asked}[2][0], qr/g\.del = 0/, 'deleted groups left out';
+is_deeply $rcount, { contacts => 4, labels => 4 }, 'four cards, four labels (Friends once, case aside)';
+is_deeply $rn, [ 'ann@home.test has 2 Roundcube user rows (mail_host localhost, imap.home.test); their address books are put together',
+                 'contact 13 (Cat) has no vCard stored; one was made from its name and addresses' ], 'the notes';
+ok !(grep { /(?<!\r)\n/ } @$cards), 'CRLF throughout'; ok !(grep { length > 75 } map { split /\r\n/ } @$cards), 'folded under 75';
+like $cards->[0], qr/^BEGIN:VCARD\r\nVERSION:3\.0\r\nFN:Bob Builder\r\nN:Builder;Bob;;;\r\nEMAIL;TYPE=INTERNET:bob\@example\.org\r\nUID:rc-11\r\nCATEGORIES:Friends,Work\\, inc\r\nEND:VCARD\r\n$/, 'the stored card as it is, the groups as CATEGORIES (a comma escaped)';
+require Hearth::Contacts::VCard;
+my @parsed = Hearth::Contacts::VCard::parse_vcards(join '', @$cards);
+is scalar(@parsed), 4, 'Hearth\'s parser reads four cards';
+is_deeply [ $parsed[0]->categories ], [ 'Friends', 'Work, inc' ], 'the labels as Hearth reads them';
+is_deeply [ $parsed[1]->categories ], [ 'Old', 'Friends' ], 'labels already on the card kept, the group added once (case aside)';
+is $parsed[1]->uid, 'roundcube-12', 'a card without a UID gets one from the row';
+is $parsed[1]->value('NOTE'), 'x' x 120, 'the long line unfolded and folded again'; is $parsed[1]->value('EMAIL'), 'dee@example.org', 'a line that was folded in the store';
+is $parsed[2]->value('FN'), 'Cat', 'the card made from the columns'; is_deeply [ map { $_->{value} } $parsed[2]->all('EMAIL') ], [ 'cat@example.org', 'cat2@example.org' ], 'its addresses'; is $parsed[2]->uid, 'roundcube-13', 'and its UID';
+is $parsed[3]->value('FN'), "Uma \x{dc}nal", 'characters as characters (main encodes stdout)'; ok $parsed[3]->starred, 'Roundcube\'s Starred group is Hearth\'s star';
+like(eval { main::export_roundcube_contacts(FakeDBH->new('roundcube.users' => []), email => 'x@home.test'); 1 } ? '' : $@, qr/no Roundcube user x\@home\.test/, 'no user fails plainly');
+
 
 done_testing;
