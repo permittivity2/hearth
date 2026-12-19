@@ -48,10 +48,12 @@ the identifier B<hearth-fleet>.
 
 Routes: C</healthz> (unsigned: the hearthd version and this node's name),
 C</status>, C</doctor>, C</features> (signed: C<hearth --json E<lt>verbE<gt>>, hearth's
-exit code in C<X-Hearth-Exit>), C<POST /jobs/apply> and C<POST /jobs/upgrade>
-(signed: a transient systemd unit C<hearth-job-E<lt>idE<gt>>, answered with the job id
-at once; one at a time), C</jobs/E<lt>idE<gt>> (signed: state, exit code and log).
-Nothing else.
+exit code in C<X-Hearth-Exit>; the answer is kept for C<features.fleet.cache_seconds>,
+default 30, and served to every master asking within that window with its age in
+C<X-Hearth-Age> -- a job or a C<hearth apply> on this node empties it), C<POST /jobs/apply>
+and C<POST /jobs/upgrade> (signed: a transient systemd unit C<hearth-job-E<lt>idE<gt>>,
+answered with the job id at once; one at a time), C</jobs/E<lt>idE<gt>> (signed: state,
+exit code and log). Nothing else.
 
 =head1 FILES
 

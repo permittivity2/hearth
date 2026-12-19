@@ -30,6 +30,9 @@ use Hearth::Util qw(slurp valid_ipv4 node_label);
 #                                #  that is this node's, else the address on the metrics node's network,
 #                                #  else the first global IPv4)
 #       port: 8470
+#       cache_seconds: 30        # a status/doctor answer is served to every master asking within this window (0: never)
+#       overview: true           # refresh the fleet overview here (default: where the login feature or the metrics
+#                                #  server is; a master key alone does not make a node ask the fleet every minute)
 #   fleet:
 #     masters:                   # who may ask (hearth fleet allow writes this file: config.d/fleet-masters.yml)
 #       - key: hearth-key ed25519 <base64> node1
@@ -43,11 +46,22 @@ sub verbs        ($self) { return () }        # the verbs are `hearth fleet ...`
 sub http_sites   ($self) { return () }        # no site: the masters speak to the listener itself
 
 # the overview timer (hearth fleet overview --write every minute, docs/fleet.md "The fleet screen") runs on a
-# node that asks the fleet: a master key here and fleet.nodes set; elsewhere the unit is not the feature's
+# node that asks the fleet -- a master key here and fleet.nodes set -- AND reads the overview: the login feature
+# (the admin page) or the metrics server (fleet.prom) here, or features.fleet.overview: true (false turns it off
+# even there). Elsewhere the unit is not the feature's, and reconcile() stops one left from an earlier rule: a
+# node that holds a key only to prove DNS-01 through the dns node must not ask the whole fleet every minute.
 use constant REFRESH_TIMER => 'hearth-fleet-refresh.timer';
-sub units ($self) { return $self->is_master ? (REFRESH_TIMER) : () }
+sub units ($self) { return $self->refreshes_overview ? (REFRESH_TIMER) : () }
 sub is_master ($self) { my $f = $self->config->load->{fleet}; return (-f $self->master_key_file && ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY' && @{ $f->{nodes} }) ? 1 : 0 }
+# ($yes, $why): is the overview read on this node (Hearth::Fleet::Overview::consumed_here, the feature's own config first)
+sub overview_consumed ($self) {
+    my $cfg = $self->config->load;
+    my %c = %$cfg; $c{features} = { %{ $cfg->{features} // {} }, fleet => { %{ $cfg->{features}{fleet} // {} }, %{ $self->fcfg // {} } } };
+    return Hearth::Fleet::Overview::consumed_here(\%c);
+}
+sub refreshes_overview ($self) { return ($self->is_master && ($self->overview_consumed)[0]) ? 1 : 0 }
 sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
+sub cache_seconds ($self) { return $self->fcfg->{cache_seconds} }    # how long the listener serves a kept status/doctor answer (App.pm; default 30, 0 off)
 
 sub fleet_dir { return $ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet' }
 sub state_dir { return $ENV{HEARTH_FLEET_STATE} // '/var/lib/hearth/fleet' }
@@ -80,6 +94,23 @@ sub tls_changed ($self) {
     return ('would restart hearth-fleet (new certificate)') if $self->dry_run;
     $self->_run('systemctl', '--no-ask-password', 'restart', '--', $self->unit);
     return ('restarted hearth-fleet (new certificate)');
+}
+
+# the refresh timer tied here under an earlier rule (a master key alone) or a feature since turned off (login
+# disabled, the metrics server moved): stopped and untied -- the apply step only knows the units a module lists
+sub reconcile ($self) { return ($self->_refresh_timer_off, $self->SUPER::reconcile) }
+sub _refresh_timer_off ($self) {
+    return () if $self->refreshes_overview;
+    my $cli = $self->cli;
+    my $sd = $cli && $cli->can('systemd') ? eval { $cli->systemd } : undef;
+    my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', REFRESH_TIMER);
+    my $tied = $sd && ($sd->has_want(REFRESH_TIMER) || -e $sd->dropin_path(REFRESH_TIMER));
+    return () unless $arc == 0 || $tied;
+    my (undef, $why) = $self->is_master ? $self->overview_consumed : (undef, -f $self->master_key_file ? 'fleet.nodes is not set' : 'no master key here');
+    return ('would stop ' . REFRESH_TIMER . " (the fleet overview is not refreshed here: $why)") if $self->dry_run;
+    $self->_run('systemctl', '--no-ask-password', 'stop', '--', REFRESH_TIMER) if $arc == 0;
+    if ($sd) { $sd->remove_want(REFRESH_TIMER); $sd->remove_dropin(REFRESH_TIMER) }     # the apply step reloads systemd at its end
+    return ('stopped ' . REFRESH_TIMER . " (the fleet overview is not refreshed here: $why)");
 }
 
 # ---- who may ask -----------------------------------------------------------------------------
@@ -145,6 +176,7 @@ sub check ($self) {
     my (@problems, @notes);
     push @problems, "address must be an IPv4 address (got '" . $self->address . "')" unless valid_ipv4($self->address);
     push @problems, "port must be a number (got '" . $self->port . "')" unless $self->port =~ /^\d+$/;
+    push @problems, "cache_seconds must be a whole number of seconds (got '" . $self->cache_seconds . "'; the listener uses 30)" if defined $self->cache_seconds && (ref $self->cache_seconds || $self->cache_seconds !~ /^\d+$/);
     my $name = $self->node_name;
     if (!-f $self->cert_file || !-f $self->key_file) { push @notes, 'no certificate yet (hearth apply issues one)' }
     else {
@@ -175,7 +207,7 @@ sub check ($self) {
             }
         }
     }
-    if ($self->is_master) {
+    if ($self->refreshes_overview) {
         # the overview the admin page shows: written every minute by the timer; old means the timer is not running it
         my $ov = Hearth::Fleet::Overview::read($self->overview_file);
         if (!$ov) { push @notes, 'no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)' }

@@ -364,4 +364,26 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 
+# the applied stamp: every apply touches /run/hearth/applied at its end (the fleet listener drops its cached
+# answers when it changes); a box without the directory has no stamp and no error; a dry run touches nothing
+{
+    require Time::HiRes;
+    local $ENV{HEARTH_APPLIED_STAMP} = "$d/run/applied";
+    my ($cfg, $sd, $apply) = world();
+    $apply->run;
+    ok !-e "$d/run/applied", 'no /run/hearth here: no stamp, no error';
+    mkdir "$d/run";
+    $apply->run;
+    ok -f "$d/run/applied", 'the stamp is touched at the end of an apply';
+    my $t1 = (Time::HiRes::stat("$d/run/applied"))[9];
+    select undef, undef, undef, 0.02;
+    $apply->run;
+    ok((Time::HiRes::stat("$d/run/applied"))[9] > $t1, 'and again at the next apply (the mtime moves)');
+    my $t2 = (Time::HiRes::stat("$d/run/applied"))[9];
+    select undef, undef, undef, 0.02;
+    Hearth::Apply->new(config => $cfg, features => Hearth::Features->new(dir => "$d/features"), systemd => Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc", dry_run => 1),
+        node => Hearth::Node->new(runner => $runner, dry_run => 1), state => Hearth::State->new(path => "$d/state/s3.yml", dry_run => 1))->run;
+    is((Time::HiRes::stat("$d/run/applied"))[9], $t2, 'a dry run leaves the stamp alone');
+}
+
 done_testing;

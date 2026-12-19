@@ -38,7 +38,10 @@ use Hearth::Util qw(slurp spew_atomic errmsg);
 # base_domain rule: `hearth fleet trust <node> <name>` pins a name by hand (by_hand: 1) for a
 # node of another suite this one asks (an edge in front of two suites). Errors are one line
 # that says what to do: no listener there, refused with the listener's reason, a clock out
-# of step, a certificate of another suite.
+# of step, a certificate of another suite. A connect that fails for a moment (the handshake
+# not answered while the listener was busy, a reset) is tried again, 1 s then 2 s later,
+# before the node is called unreachable. A status or doctor answer the node served from its
+# cache (docs/fleet.md) carries its age: ask() returns it as `age` (seconds; 0 when fresh).
 
 use constant PORT => 8470;
 
@@ -52,6 +55,8 @@ sub new ($class, %o) {
         port        => $o{port} // PORT,
         timeout     => $o{timeout} // 10,
         now         => $o{now} // sub { time },
+        retries     => $o{retries} // 2,                   # a connect that failed for a moment is tried again this often (1 s, then 2 s later)
+        sleep       => $o{sleep} // sub ($s) { sleep $s },
     }, $class;
 }
 
@@ -143,9 +148,9 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
     my $port = $self->port;
     my $pk;
     unless ($o{unsigned}) { $pk = eval { $self->key } or return { error => errmsg($@) } }
-    my ($sock, $err) = $self->_connect($host, $port, verify => 1);
+    my ($sock, $err) = $self->_connect_patiently($host, $port, verify => 1);
     return { error => $err } unless $sock;
-    my @names = _san_names($sock);
+    my @names = $self->_peer_names($sock);
     my $pin = $self->pin($host);
     if ($pin && !grep { $_ eq $pin->{name} } @names) {
         close $sock;
@@ -180,6 +185,24 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
 # the one line for a node without a listener: what to do there, and then here
 sub no_listener ($host, $port) { return "no listener on $host:$port (sudo hearth enable fleet there, then hearth fleet allow \"<this line>\" --from <this address>)" }
 
+# a connect that failed for a moment -- the TLS handshake not answered in time (the listener was busy running a
+# status for another master: "SSL wants a read first", EAGAIN), the connection reset -- is tried again, 1 s then
+# 2 s later, before the node is called unreachable. Refused, no route, no answer at all: no second try. Nothing
+# has been sent at this point, so a POST is as safe to retry as a GET. ($sock) or (undef, $why)
+sub _transient ($err) { return ($err // '') =~ /wants a (?:read|write)|temporarily unavailable|connection reset|ECONNRESET|EAGAIN/i ? 1 : 0 }
+sub _connect_patiently ($self, $host, $port, %o) {
+    my $tries = ($self->{retries} // 0) + 1;
+    my ($sock, $err, $n) = (undef, undef, 0);
+    for my $try (1 .. $tries) {
+        $n = $try;
+        ($sock, $err) = $self->_connect($host, $port, %o);
+        return ($sock) if $sock;
+        last if $try == $tries || !_transient($err);
+        $self->{sleep}->($try);     # 1 s, then 2 s
+    }
+    return (undef, $n > 1 && _transient($err) ? "$err (tried $n times)" : $err);     # a final error after a transient one stands as it is
+}
+
 # a TLS connection to the node, chain verified (or not: a liveness probe); the host name is not checked
 # against the address -- the certificate's names are read and judged by the caller. ($sock) or (undef, $why)
 sub _connect ($self, $host, $port, %o) {
@@ -203,10 +226,14 @@ sub _connect ($self, $host, $port, %o) {
     return (undef, no_listener($host, $port)) if $refused || "$e $os" =~ /Connection refused|ECONNREFUSED/i;
     return (undef, "no answer from $host:$port in $t s (is fleet enabled there, and its firewall open to this node?)") if $timeout || "$e $os" =~ /timed? ?out/i;
     return (undef, "no route to $host ($e)") if "$e $os" =~ /No route|unreachable|Name or service/i;
+    # the TCP connect went through and the TLS handshake did not finish within the timeout: a listener that is
+    # there but busy (it runs one hearth status at a time) -- said as such, and tried again by the caller
+    return (undef, "cannot connect to $host:$port: the listener did not finish the TLS handshake in $t s -- busy? ($e" . ($os && $e !~ /\Q$os\E/ ? "; $os" : '') . ')') if $e =~ /wants a (?:read|write)/i;
     return (undef, "cannot connect to $host:$port: $e" . ($os && $e !~ /\Q$os\E/ ? " ($os)" : ''));
 }
 
 # the DNS names in the peer certificate's subjectAltName, lower-cased
+sub _peer_names ($self, $sock) { return _san_names($sock) }
 sub _san_names ($sock) {
     my @alt = eval { $sock->peer_certificate('subjectAltNames') };
     my @dns;
@@ -263,7 +290,8 @@ sub ask ($self, $node, $what) {
     return { node => $node, error => $r->{error} } if $r->{error};
     return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ((ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef) // $r->{reason}) } unless $r->{status} == 200 && defined $r->{json};
     my $j = $r->{json};
-    return { node => $node, exit => $r->{exit}, text => $r->{content}, (ref $j eq 'HASH' ? %$j : (features => $j)) };
+    my $age = $r->{headers}{'x-hearth-age'};     # how long ago the node ran the verb: 0 fresh, else served from its cache
+    return { node => $node, exit => $r->{exit}, text => $r->{content}, (defined $age && $age =~ /^\d+$/ ? (age => $age + 0) : ()), (ref $j eq 'HASH' ? %$j : (features => $j)) };
 }
 
 sub start_job ($self, $node, $what) {

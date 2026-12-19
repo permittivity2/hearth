@@ -81,6 +81,7 @@ $app->node_name('node1.home.test');
 $app->runner($runner);
 $app->now(sub { $now });
 $app->audit_to(sub ($l) { push @audit, $l });
+$app->cache_seconds(0);      # every ask runs hearth here; the cache has its own section below
 
 # one signed request: the four headers for this method and path (a fresh nonce unless given)
 sub signed ($key, $method, $path, $body = '', %o) { return { Hearth::Fleet::Sign::sign($key, $method, $path, $body, $o{time} // $now, $o{nonce}) } }
@@ -137,6 +138,97 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $app->runner(sub (@c) { return (0, "not json\n", '') });
     $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(500)->json_like('/error' => qr/^no JSON from hearth status/);
     $app->runner($saved);
+}
+
+# ---- the answers kept: N masters asking within the window cost one run of hearth; a job here or a hearth apply
+# here (the stamp) empties it; cache_seconds from the config, 0 turns it off ---------------------------------------
+{
+    my $runs = sub { scalar grep { $_->[0] eq "$d/hearth" } @cmds };
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => $other_line, from => ['127.0.0.1'] } ] } });
+    $app->cache_seconds(undef);          # the config's: nothing set, so the default
+    is $app->cache_seconds, 30, 'cache_seconds: 30 by default';
+    $app->applied_stamp("$d/applied");
+    $app->forget_cached;
+    @cmds = ();
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0')->header_is('X-Hearth-Exit' => '0')->json_is('/hostname' => 'node1');
+    my $body = $t->tx->res->body;
+    is $runs->(), 1, 'the first ask runs hearth';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 GET \/status ok exit=0 \d+ms$/, 'a fresh answer is logged as before' or diag $audit[-1];
+    $now += 10;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '10')->header_is('X-Hearth-Exit' => '0');
+    is $t->tx->res->body, $body, 'the same body 10 s later'; is $runs->(), 1, '... without running hearth again';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 GET \/status ok exit=0 \d+ms age=10$/, 'the audit line carries the age' or diag $audit[-1];
+    $t->get_ok('/status' => signed($other, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '10');
+    is $runs->(), 1, 'another master within the window gets the same answer: nine masters cost one run';
+    # the doctor is its own entry, with its own exit code
+    $t->get_ok('/doctor' => signed($pk, 'GET', '/doctor'))->status_is(200)->header_is('X-Hearth-Exit' => '1')->header_is('X-Hearth-Age' => '0')->json_is('/healthy' => JSON::PP::false);
+    is $runs->(), 2, 'doctor ran once';
+    $now += 5;
+    $t->get_ok('/doctor' => signed($pk, 'GET', '/doctor'))->status_is(200)->header_is('X-Hearth-Exit' => '1')->header_is('X-Hearth-Age' => '5');
+    is $runs->(), 2, '... and is served from its own entry, exit code and all';
+    # a variant is its own entry (the signature covers the path alone)
+    $t->get_ok('/status?feature=web' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 3, 'a query makes another entry: a variant never gets another\'s answer';
+    # past the window hearth runs again
+    $now += 15;      # the status entry is 30 s old now
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 4, 'after the window hearth runs again';
+    $now += 29;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '29', 'kept to the last second');
+    is $runs->(), 4;
+    # a job starting or ending here empties it
+    $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202);
+    my $cj = $t->tx->res->json->{job};
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 5, 'a job starting empties the cache';
+    $now += 3;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '3');
+    is $runs->(), 5, '... and the answer is kept again while it runs';
+    finish_job($cj);
+    $t->get_ok("/jobs/$cj" => signed($pk, 'GET', "/jobs/$cj"))->status_is(200)->json_is('/state' => 'done');
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 6, 'a job seen ending empties it';
+    # hearth apply here: the stamp it touches
+    $now += 2;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '2');
+    is $runs->(), 6;
+    spew_atomic("$d/applied", '');
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 7, 'hearth apply here (the stamp touched) empties it';
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200);
+    is $runs->(), 7, '... and the answer is kept again';
+    spew_atomic("$d/applied", '');     # within the same second: the mtime is read to the microsecond
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 8, 'a second apply within the same second is seen too';
+    # an error is not kept
+    {
+        my $saved = $app->runner;
+        $app->runner(sub (@c) { return (3, '', "hearth: boom\n") });
+        $t->get_ok('/doctor' => signed($pk, 'GET', '/doctor'))->status_is(500);
+        $app->runner($saved);
+        @cmds = ();
+        $t->get_ok('/doctor' => signed($pk, 'GET', '/doctor'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+        is $runs->(), 1, 'after an error the next ask runs hearth';
+    }
+    # cache_seconds from the config: 0 runs every time; junk is the default; a number is that
+    $app->hearth({ base_domain => 'home.test', features => { fleet => { enabled => JSON::PP::true, cache_seconds => 0 } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+    is $app->cache_seconds, 0, 'cache_seconds: 0 from the config';
+    @cmds = ();
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 2, 'with cache_seconds 0 every ask runs hearth';
+    $app->hearth({ base_domain => 'home.test', features => { fleet => { enabled => JSON::PP::true, cache_seconds => 'soon' } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+    is $app->cache_seconds, 30, 'a value that is not a number of seconds: the default (the doctor says so)';
+    $app->hearth({ base_domain => 'home.test', features => { fleet => { enabled => JSON::PP::true, cache_seconds => 5 } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
+    is $app->cache_seconds, 5, 'a number is that';
+    $app->forget_cached; @cmds = ();
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    $now += 5;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    is $runs->(), 2, '5 s later the 5 s window is over';
+    # back to the flow above
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
+    $app->cache_seconds(0); $app->forget_cached;
 }
 
 # ---- DNS-01 proofs for a node without the dns feature: POST /dns/challenge, /dns/challenge/clear, GET /dns/challenge
@@ -253,7 +345,7 @@ $t->get_ok('/jobs/20250101-000000-abcdef' => signed($pk, 'GET', '/jobs/20250101-
 $t->get_ok('/jobs/../etc' => signed($pk, 'GET', '/jobs/../etc'))->status_is(404, 'an id that is not one is no path');
 # pruning: a day later the finished jobs are gone, the record of one still running stays
 $now += 86401;
-is $app->prune_jobs, 4, 'four finished jobs pruned';
+is $app->prune_jobs, 5, 'five finished jobs pruned (four here, one from the cache section)';
 ok !-e "$d/jobs/$id.json" && !-e "$d/jobs/$id.log", 'record and log gone';
 $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202, 'and a new job starts');
 my $live = $t->tx->res->json->{job};
@@ -298,7 +390,11 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     { package FakeNode; sub hostname { 'Node-One' } sub ipv4_addresses { ('203.0.113.1', '198.51.100.8') } }
     my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
     my (@runs, $probe);
-    my $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => sub (@c) { push @runs, [@c]; (0, '', '') }, probe => sub ($m) { $probe });
+    my $timer_active = 0;     # what the fake systemctl says of hearth-fleet-refresh.timer
+    my $runner = sub (@c) { push @runs, [@c]; return ($c[0] eq 'systemctl' && $c[2] eq 'is-active' ? ($timer_active ? 0 : 3) : 0, '', '') };
+    require Hearth::Systemd;
+    $cli->{systemd} = Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc");     # the CLI's, with the fake systemctl
+    my $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => $runner, probe => sub ($m) { $probe });
     is $mod->address, '198.51.100.8', 'the fleet address: the fleet.nodes entry that is ours';
     is $mod->listen, 'https://198.51.100.8:8470', 'where it listens';
     is $mod->listen_url, "https://198.51.100.8:8470?cert=$d/tls/node-fullchain.crt&key=$d/tls/node.key", 'the daemon\'s listen URL with the node certificate';
@@ -326,9 +422,49 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     spew_atomic("$d/fleetstate/seen.json", JSON::PP->new->encode({ $b64 => { label => 'master', from => '198.51.100.7', at => 1 } }));
     is_deeply [ $mod->units ], [], 'no master key: the overview timer is not this node\'s';
     spew_atomic("$d/fleetdir/master.key", "x\n");
-    # a master now (a key, and fleet.nodes in the config): the overview timer is the feature's, and the overview it writes is checked
     local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleetstate/overview.json";
-    is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'a key and fleet.nodes: hearth-fleet-refresh.timer is tied with the feature';
+    # a master now (a key, and fleet.nodes in the config) -- but the timer follows only where the overview is read
+    is_deeply [ $mod->units ], [], 'a key and fleet.nodes, nothing here reads the overview: the timer is not tied';
+    is_deeply [ $mod->overview_consumed ], [ 0, 'nothing here reads it: no login feature, not the metrics server' ], '... and why';
+    is_deeply $mod->check->{notes}, [], 'no note about an overview where none is refreshed';
+    # ... a timer tied here under the earlier rule (a key alone) is stopped and untied by reconcile
+    my $sd = $cli->systemd;
+    $sd->add_want('hearth-fleet-refresh.timer'); $sd->add_dropin('hearth-fleet-refresh.timer'); $sd->{reload_needed} = 0;
+    $timer_active = 1; @runs = ();
+    $probe = { up => 1, answers => 1, hearthd => $Hearth::VERSION, node => 'node-one.home.test', names => ['home.test', 'node-one.home.test'] };
+    is_deeply [ $mod->reconcile ], ['stopped hearth-fleet-refresh.timer (the fleet overview is not refreshed here: nothing here reads it: no login feature, not the metrics server)'], 'reconcile stops a timer left from the key-alone rule';
+    ok((grep { "@$_" eq 'systemctl --no-ask-password stop -- hearth-fleet-refresh.timer' } @runs), '... with systemctl stop');
+    ok !$sd->has_want('hearth-fleet-refresh.timer') && !-e $sd->dropin_path('hearth-fleet-refresh.timer'), '... and unties it (the want and the drop-in gone)';
+    ok $sd->{reload_needed}, '... systemd is reloaded at the end of the apply';
+    $timer_active = 0; @runs = ();
+    is_deeply [ $mod->reconcile ], [], 'nothing to do the next time';
+    ok !(grep { $_->[2] eq 'stop' } @runs), '... no stop';
+    { local $cli->{opt}{'dry-run'} = 1; $timer_active = 1; like join('|', $mod->reconcile), qr/^would stop hearth-fleet-refresh\.timer \(the fleet overview is not refreshed here/, 'dry run says so'; $timer_active = 0 }
+    # the four cases: the login feature here, the metrics server here, overview: true by hand, overview: false over the login
+    spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n");
+    is_deeply [ $mod->units ], [], 'the metrics feature as a client (an edge): not tied';
+    spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\n    server: true\n");
+    is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'the metrics server here: tied (fleet.prom)';
+    is_deeply [ $mod->overview_consumed ], [ 1, 'this node is the metrics server: fleet.prom' ];
+    unlink "$d/config.d/metrics.yml";
+    my $by_hand = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, overview => 1 }, runner => $runner, probe => sub ($m) { $probe });
+    is_deeply [ $by_hand->units ], ['hearth-fleet-refresh.timer'], 'features.fleet.overview: true: tied whatever else is here';
+    is_deeply [ $by_hand->overview_consumed ], [ 1, 'features.fleet.overview: true' ];
+    is_deeply [ $by_hand->reconcile ], [], 'reconcile stops nothing where the timer belongs';
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+    is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'the login feature enabled here: tied (the admin page shows the grid)';
+    is_deeply [ $mod->overview_consumed ], [ 1, 'the login feature is enabled here: the admin page shows the grid' ];
+    my $off = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, overview => 0 }, runner => $runner, probe => sub ($m) { $probe });
+    is_deeply [ $off->units ], [], 'features.fleet.overview: false: not tied even with the login feature here';
+    is_deeply [ $off->overview_consumed ], [ 0, 'features.fleet.overview: false' ];
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n  fleet:\n    overview: false\n");
+    my $cli_off = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
+    is_deeply [ Hearth::Fleet::Listener->new(cli => $cli_off, name => 'fleet', config => $cli_off->config, fcfg => $cli_off->config->feature('fleet'), runner => $runner, probe => sub ($m) { $probe })->units ], [], 'overview: false from a drop-in (a YAML false) reads as false';
+    spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+    # cache_seconds is checked
+    like join('|', @{ Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, cache_seconds => 'soon' }, runner => $runner, probe => sub ($m) { $probe })->check->{problems} }),
+        qr/cache_seconds must be a whole number of seconds \(got 'soon'; the listener uses 30\)/, 'a cache_seconds that is not a number is a problem';
+    # a master that refreshes the overview (the login feature is here): the overview it writes is checked
     $c = $mod->check;
     is_deeply $c->{problems}, ['fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'healthy but for the bad entry';
     is_deeply $c->{notes}, ['no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)'], 'a master without an overview yet: a note';
@@ -385,6 +521,46 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is_deeply \@probed, [], '... and nothing was probed in either case';
     unlink "$d/config.d/dns.yml";
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+}
+
+# ---- the client tries a connect again when it failed for a moment (the listener busy: the TLS handshake not
+# answered, "SSL wants a read first"; a reset), 1 s then 2 s later; refused or no route is final at once --------
+{
+    package FlakyClient; our @ISA = ('Hearth::Fleet::Client');
+    our (@fail, $connects);     # the error each connect gives, in turn; none left: a connection
+    sub _connect ($self, $host, $port, %o) { $connects++; my $e = shift @fail; return defined $e ? (undef, $e) : (bless {}, 'FakeSock') }
+    sub _peer_names ($self, $sock) { return ('node1.home.test') }
+    sub _exchange ($self, $sock, $host, $port, $method, $path, $body, $sig) {
+        return { status => 200, reason => 'OK', headers => { 'x-hearth-node' => 'node1.home.test', 'x-hearth-exit' => '0', 'x-hearth-age' => '12' }, content => '{"hostname":"node1","ok":true}', json => { hostname => 'node1', ok => 1 }, exit => 0 };
+    }
+    package main;
+    my @slept;
+    my $fc = FlakyClient->new(key_file => "$d/keys/master.key", base_domain => 'home.test', pins_file => "$d/state/nodes-flaky.yml", sleep => sub ($s) { push @slept, $s });
+    my $busy = 'cannot connect to 203.0.113.9:8470: the listener did not finish the TLS handshake in 10 s -- busy? (SSL wants a read first; Resource temporarily unavailable)';
+    @FlakyClient::fail = ($busy); $FlakyClient::connects = 0;
+    my $a = $fc->ask('203.0.113.9', 'status');
+    ok !$a->{error}, 'a want-read on the first connect, an answer on the second' or diag $a->{error};
+    is $a->{hostname}, 'node1', 'the answer'; is $FlakyClient::connects, 2, 'two connects'; is_deeply \@slept, [1], 'one pause of 1 s between them';
+    is $a->{age}, 12, 'the age of an answer the node served from its cache rides along';
+    is $fc->pin('203.0.113.9')->{name}, 'node1.home.test', 'the name pinned as usual';
+    @slept = (); $FlakyClient::connects = 0;
+    @FlakyClient::fail = ('cannot connect to 203.0.113.9:8470: x (Resource temporarily unavailable)', 'cannot connect to 203.0.113.9:8470: Connection reset by peer', 'cannot connect to 203.0.113.9:8470: SSL wants a write first');
+    $a = $fc->ask('203.0.113.9', 'status');
+    is $a->{error}, 'cannot connect to 203.0.113.9:8470: SSL wants a write first (tried 3 times)', 'three failures: the last error, and how often it was tried';
+    is $FlakyClient::connects, 3; is_deeply \@slept, [1, 2], '1 s, then 2 s';
+    @slept = (); $FlakyClient::connects = 0; @FlakyClient::fail = ('no listener on 203.0.113.9:8470 (sudo hearth enable fleet there)');
+    $a = $fc->ask('203.0.113.9', 'status');
+    is $a->{error}, 'no listener on 203.0.113.9:8470 (sudo hearth enable fleet there)', 'refused: final at once'; is $FlakyClient::connects, 1; is_deeply \@slept, [], 'no pause';
+    @FlakyClient::fail = ('no answer from 203.0.113.9:8470 in 10 s (is fleet enabled there, and its firewall open to this node?)'); $FlakyClient::connects = 0;
+    like $fc->ask('203.0.113.9', 'status')->{error}, qr/^no answer from/, 'a timeout: final at once'; is $FlakyClient::connects, 1;
+    @FlakyClient::fail = ($busy, 'no route to 203.0.113.9 (x)'); $FlakyClient::connects = 0; @slept = ();
+    is $fc->ask('203.0.113.9', 'status')->{error}, 'no route to 203.0.113.9 (x)', 'a final error after a transient one is reported as it is (no count)'; is_deeply \@slept, [1];
+    my $none = FlakyClient->new(key_file => "$d/keys/master.key", base_domain => 'home.test', pins_file => "$d/state/nodes-flaky.yml", sleep => sub ($s) { push @slept, $s }, retries => 0);
+    @FlakyClient::fail = ($busy); $FlakyClient::connects = 0; @slept = ();
+    is $none->ask('203.0.113.9', 'status')->{error}, $busy, 'retries => 0: one try, the error as it is'; is $FlakyClient::connects, 1;
+    # a POST is tried again too: nothing had been sent
+    @FlakyClient::fail = ($busy); $FlakyClient::connects = 0;
+    ok !$fc->request('203.0.113.9', 'POST', '/jobs/apply', '{}')->{error}, 'a POST that could not connect is tried again (nothing was sent)'; is $FlakyClient::connects, 2;
 }
 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
@@ -561,6 +737,8 @@ SKIP: {
         $clock += 2; $cc->trust('127.0.0.1', 'node1.home.test');
         is $CountingClient::saves, 3, 'trust always writes';
     }
+    like slurp("$d/audit-node1.log"), qr/GET \/status ok exit=0 \d+ms age=\d+$/m, 'the node served the repeated status asks from its cache (the audit says the age)';
+    ok((grep { /GET \/status ok exit=0 \d+ms$/ } split /\n/, slurp("$d/audit-node1.log")), '... after running it once');
     # DNS-01 proofs through the listener (docs/fleet.md): node1 runs the dns feature, node2 does not
     {
         my $dc = Hearth::Fleet::Client->new(%copts, port => $ports[0], pins_file => "$d/state/nodes-dns.yml");

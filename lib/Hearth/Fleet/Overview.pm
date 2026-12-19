@@ -35,6 +35,21 @@ use constant STALE_AFTER => 180;                                                
 
 sub file { return $ENV{HEARTH_FLEET_OVERVIEW} // '/var/lib/hearth/fleet-overview.json' }
 
+# Is the overview read on this node -- does hearth-fleet-refresh.timer belong here (on a master)? Only where
+# something consumes the file: the login feature (the admin page's fleet grid) or the metrics server (fleet.prom);
+# features.fleet.overview: true|false says so by hand either way. A master key alone -- a node that only proves
+# DNS-01 through the dns node -- does not make a node ask the whole fleet every minute. ($yes, $why)
+sub consumed_here ($cfg) {
+    my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' ? $cfg->{features} : {};
+    my $fleet = ref $f->{fleet} eq 'HASH' ? $f->{fleet} : {};
+    if (defined $fleet->{overview}) {      # a YAML false may load as '' -- bool() reads it as false either way
+        return Hearth::Util::bool($fleet->{overview}) ? (1, 'features.fleet.overview: true') : (0, 'features.fleet.overview: false');
+    }
+    return (1, 'the login feature is enabled here: the admin page shows the grid') if ref $f->{login} eq 'HASH' && Hearth::Util::bool($f->{login}{enabled});
+    return (1, 'this node is the metrics server: fleet.prom') if ref $f->{metrics} eq 'HASH' && Hearth::Util::bool($f->{metrics}{enabled}) && Hearth::Util::bool($f->{metrics}{server});
+    return (0, 'nothing here reads it: no login feature, not the metrics server');
+}
+
 # ---- the merge ---------------------------------------------------------------------------------
 
 sub build (%o) {

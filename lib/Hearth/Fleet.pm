@@ -51,7 +51,7 @@ sub verbs ($self) {
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
         { name => 'overview', args => '[--json] [--cached | --write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: the file the timer wrote; --write: write it, what hearth-fleet-refresh.timer runs)', read => 1 },
-        { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (stops at a failure)', root => 1 },
+        { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
         { name => 'key', args => '[--json]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow', root => 1 },
         { name => 'allow', args => '"<hearth-key line>" --from <addr>[,<addr>...]', summary => 'let that master ask this node from those addresses (and open the firewall to them)', root => 1 },
@@ -95,9 +95,11 @@ sub _ask_again ($self, $node, $what, $tries = 15) {
 }
 
 # `hearth fleet upgrade`: the hearthd upgrade on every node as a job, one after the other, each node's
-# version before and after; stops at the first node whose upgrade fails (do not roll a broken upgrade
-# across the fleet). The upgrade applies itself on the node (the postinst, then the job's full hearth apply, which
-# installs what a feature newly needs); the apply lines are read from the job log.
+# version before and after. A node that cannot be reached -- before, or when its job is to start (the row
+# says why) -- is reported and the next one is upgraded; the roll-out stops at the first node whose upgrade
+# itself FAILED (do not roll a broken upgrade across the fleet), and the summary says what was left untouched.
+# The upgrade applies itself on the node (the postinst, then the job's full hearth apply, which installs what a
+# feature newly needs); the apply lines are read from the job log.
 sub upgrade ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet upgrade <node>...)\n" unless @nodes;
@@ -105,8 +107,12 @@ sub upgrade ($self, @nodes) {
     for my $node (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($node);
         my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, { node => $host, error => $before->{error} }; next }
+        if ($before->{error}) { push @rows, { node => $host, error => $before->{error}, unreachable => 1 }; next }
         my $j = $self->client->run($node, 'upgrade', $self->{sleep} ? (sleep => $self->{sleep}) : ());
+        if ($j->{error} && !$j->{job}) {      # the job never started: the listener went away between the two asks
+            push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, error => "the upgrade was not started: $j->{error}", unreachable => 1 };
+            next;
+        }
         if ($j->{error} || ($j->{state} // '') ne 'done') {
             push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, job => $j->{job},
                           error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) };
@@ -135,10 +141,10 @@ sub apply_all ($self, @nodes) {
     for my $node (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($node);
         my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, { node => $host, error => $before->{error} }; next }
+        if ($before->{error}) { push @rows, { node => $host, error => $before->{error}, unreachable => 1 }; next }
         my $j = $self->client->run($node, 'apply', $self->{sleep} ? (sleep => $self->{sleep}) : ());
         my $ok = !$j->{error} && ($j->{state} // '') eq 'done';
-        push @rows, { node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job},
+        push @rows, { node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job}, ($j->{error} && !$j->{job} ? (unreachable => 1) : ()),
                       error => ($ok ? undef : $j->{error} // ('hearth apply exited ' . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : ''))) };
     }
     return @rows;
@@ -312,9 +318,19 @@ sub cmd_key ($self, @args) {
                'On every node this one is to ask (fleet.nodes), as root:', '', "  hearth fleet allow \"$line\" --from $addr", '',
                'Then, here: hearth fleet ask <node> status; hearth fleet nodes; hearth fleet overview (the admin page shows the same grid).');
     $self->say(map { "  $_" } @changed);
+    $self->say($self->overview_hint);
     return 0;
 }
+# one line on whether hearth-fleet-refresh.timer runs here (docs/fleet.md, "The fleet screen"): a master refreshes
+# the overview every minute only where it is read -- the login feature or the metrics server, or overview: true
+sub overview_hint ($self) {
+    return 'fleet.nodes is not set: this node asks no nodes yet (set it, then hearth apply).' unless $self->nodes;
+    my ($yes, $why) = Hearth::Fleet::Overview::consumed_here($self->{cli}->config->load);
+    return $yes ? "The fleet overview is refreshed here every minute by hearth-fleet-refresh.timer ($why)."
+                : "The fleet overview is not refreshed here ($why); hearth fleet overview asks by hand, features.fleet.overview: true ties the timer here too.";
+}
 # the fleet feature applied here, when it is on: hearth-fleet-refresh.timer is tied on a node with a key and fleet.nodes
+# that reads the overview (the login feature, the metrics server, features.fleet.overview: true), untied elsewhere
 sub _apply_fleet ($self) {
     my $cli = $self->{cli};
     return () unless eval { $cli->config->is_enabled('fleet') && $cli->features->exists('fleet') } && $cli->can('apply_obj');

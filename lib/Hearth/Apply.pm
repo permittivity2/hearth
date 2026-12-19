@@ -1,6 +1,7 @@
 package Hearth::Apply;
 use v5.36;
 use Carp qw(croak);
+use File::Basename qw(dirname);
 use Hearth::Util qw(bool errmsg);
 
 # The reconcile step. For every feature hearth knows (every manifest):
@@ -90,7 +91,20 @@ sub run ($self) {
     }
     eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
     $self->{state}->save;
+    $self->stamp_applied;
     return \%r;
+}
+
+# the stamp every apply touches at its end (/run/hearth/applied, made by systemd-tmpfiles at boot): the fleet
+# listener serves a kept status or doctor answer only while the stamp is as it was when the answer was made, so
+# an apply here -- by hand, by a fleet job, by the postinst of an upgrade -- is seen by the next asker. Nothing
+# depends on it: a box without the directory (the tests, a build box) simply has no stamp. Not in a dry run.
+sub applied_stamp { return $ENV{HEARTH_APPLIED_STAMP} // '/run/hearth/applied' }
+sub stamp_applied ($self) {
+    return 0 if $self->{systemd}->dry_run;
+    my $f = applied_stamp();
+    return 0 unless -d dirname($f) && -w dirname($f);
+    return eval { open(my $fh, '>', $f) or die; close $fh; 1 } ? 1 : 0;
 }
 
 # `hearth forget <feature>`: a feature that is off is taken off the machine. Its
