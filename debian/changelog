@@ -1,3 +1,34 @@
+hearthd (0.68.0) unstable; urgency=medium
+
+  [ backup ]
+  * A shared store is archived as its owner, one archive per store: the
+    mailboxes as vmail, the drive as hearth-drive, the collections as
+    radicale (<host>-<store>-<stamp> beside the root archive <host>-<stamp>),
+    with a per-run copy of the ssh key in a root-made 0700 directory under
+    /run/hearth and borg caches per owner under /var/cache/hearth/backup.
+    Groups never worked: a storage server with manage-gids ignores the
+    supplementary groups a client sends, and Dovecot keeps its domain
+    directory 2700. Prune runs per series; the doctor names a store its
+    owner cannot read, and a store that cannot be archived at all (a local
+    repository, root-only) is a problem before the night, not a failed run.
+
+  [ fleet ]
+  * The listener answers /status and /doctor from a 30 s cache
+    (features.fleet.cache_seconds): several masters asking in the same
+    minute cost one run, not one each. Nine masters' minute-ly refreshes had
+    driven a hypervisor to load 14.
+  * hearth-fleet-refresh.timer runs only where the overview is read: a node
+    with the login feature, the metrics server, or features.fleet.overview
+    set. A master key alone (a node that proves DNS-01 through the dns node)
+    no longer makes a node refresh the fleet every minute.
+  * The client retries a TLS want-read instead of calling a node unreachable;
+    hearth fleet upgrade and apply go on past a node that cannot be reached
+    and report it at the end.
+  * The upgrade job ends with a full hearth apply: the postinst's boot-mode
+    apply installs no packages, so a feature whose packages grew stayed
+    without them until someone ran hearth apply by hand.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 08:28:29 -0600
 hearthd (0.67.1) unstable; urgency=medium
 
   [ db ]
