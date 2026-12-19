@@ -111,8 +111,20 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         like $out, qr/^made the master key \Q$d\E\/fleet\/master\.key \(root only\); its public line:\n\n  (hearth-key ed25519 [A-Za-z0-9+\/]{43}= localhost)\n\nOn every node this one is to ask \(fleet\.nodes\), as root:\n\n  hearth fleet allow "\1" --from \S+\n/, 'fleet key output: the line and the allow command' or diag $out;
         ok -f "$d/fleet/master.key", 'the key file'; is((stat "$d/fleet/master.key")[2] & 0777, 0600, 'is 0600'); ok !-e "$d/fleet/id_ed25519", 'no ssh key made';
         my ($line) = $out =~ /^  (hearth-key \S+ \S+ \S+)$/m;
+        like $out, qr/^The fleet overview is not refreshed here \(nothing here reads it: no login feature, not the metrics server\); hearth fleet overview asks by hand, features\.fleet\.overview: true ties the timer here too\.$/m, 'key: says the overview timer does not follow here (nothing reads the overview)' or diag $out;
         ($rc, $out, $err) = run('fleet', 'key');
         like $out, qr/^the master key is .*; its public line:\n\n  \Q$line\E\n/, 'second call: the same key' or diag $out;
+        spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
+        ($rc, $out, $err) = run('fleet', 'key');
+        like $out, qr/^The fleet overview is refreshed here every minute by hearth-fleet-refresh\.timer \(the login feature is enabled here: the admin page shows the grid\)\.$/m, 'with the login feature here: the timer follows' or diag $out;
+        spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n  fleet:\n    overview: false\n");
+        ($rc, $out, $err) = run('fleet', 'key');
+        like $out, qr/^The fleet overview is not refreshed here \(features\.fleet\.overview: false\)/m, 'overview: false turns it off even there' or diag $out;
+        unlink "$d/config.d/login.yml";
+        spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+        ($rc, $out, $err) = run('fleet', 'key');
+        like $out, qr/^fleet\.nodes is not set: this node asks no nodes yet \(set it, then hearth apply\)\.$/m, 'no fleet.nodes: says so' or diag $out;
+        spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.7]\n");
         ($rc, $out, $err) = run('fleet', 'key', 'extra');
         is $rc, 2, 'fleet key takes no arguments';
         # allow / deny: fleet.masters in config.d/fleet-masters.yml
@@ -179,6 +191,15 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     @rows = $fu->upgrade;
     is scalar @rows, 2, 'an unreachable node is reported and the next one upgraded'; like $rows[0]{error}, qr/^no listener on 10\.0\.0\.5:8470/, 'its row'; is $rows[1]{now}, '0.25.0', 'the other node upgraded';
     $fake->{answers}{'10.0.0.5'} = { status => $status->('10.0.0.5') };
+    # the listener answered the status but the job could not be started (the connect failed, nothing ran there):
+    # reported like an unreachable node, the next one is upgraded -- only a job that ran and FAILED stops the roll-out
+    {
+        %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0');
+        local $fake->{jobs}{'10.0.0.5'}{upgrade} = { job => undef, error => 'cannot connect to 10.0.0.5:8470: the listener did not finish the TLS handshake in 10 s -- busy? (SSL wants a read first) (tried 3 times)' };
+        my @r = $fu->upgrade;
+        is scalar @r, 2, 'the loop went on'; like $r[0]{error}, qr/^the upgrade was not started: cannot connect to 10\.0\.0\.5:8470: .* \(tried 3 times\)$/, 'the first node: why' or diag explain \@r;
+        ok $r[0]{unreachable}, '... marked unreachable'; is $r[1]{now}, '0.25.0', 'the second node upgraded';
+    }
     # a listener away right after the upgrade (hearthd restarted it): status is asked again
     {
         my $n = 0;
@@ -206,7 +227,20 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         like $out, qr/^2 nodes, all ok$/m, 'summary';
         %fail = ('10.0.0.6' => 1); %ver = ('10.0.0.5' => '0.25.0', '10.0.0.6' => '0.24.0');
         ($rc, $out, $err) = run('fleet', 'upgrade');
-        is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: upgrade failed: exit 100: Reading package lists\.\.\. \| E: Unable to locate package hearthd\n1 of 2 nodes not ok$/m, 'failure reported';
+        is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: upgrade failed: exit 100: Reading package lists\.\.\. \| E: Unable to locate package hearthd\n1 of 2 nodes not ok: host-6$/m, 'failure reported, the summary names the node';
+        # the first node's upgrade fails: the roll-out stops there, and the summary names what was left untouched
+        %fail = ('10.0.0.5' => 1); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0');
+        ($rc, $out, $err) = run('fleet', 'upgrade');
+        is $rc, 1; like $out, qr/^host-5: FAILED: upgrade failed: exit 100: .*\n1 of 1 node not ok: host-5 -- stopped there, the rest untouched: 10\.0\.0\.6$/m, 'stopped at a failed upgrade: the rest named' or diag $out;
+        is $ver{'10.0.0.6'}, '0.24.0', '... and not touched';
+        # a node that cannot be reached is reported, the rest upgraded; the summary names it, nothing is "untouched"
+        {
+            %fail = (); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0');
+            local $fake->{answers}{'10.0.0.5'} = { error => 'cannot connect to 10.0.0.5:8470: the listener did not finish the TLS handshake in 10 s -- busy? (SSL wants a read first) (tried 3 times)' };
+            ($rc, $out, $err) = run('fleet', 'upgrade');
+            is $rc, 1, 'an unreachable node: exit 1'; like $out, qr/^10\.0\.0\.5: FAILED: cannot connect to 10\.0\.0\.5:8470: .*\nhost-6: 0\.24\.0 -> 0\.25\.0\n.*\n1 of 2 nodes not ok: 10\.0\.0\.5$/m, 'reported, the next node upgraded, the summary names it' or diag $out;
+            unlike $out, qr/stopped there/, 'nothing was left untouched';
+        }
         %fail = ();
         ($rc, $out, $err) = run('fleet', 'apply');
         is $rc, 0, 'fleet apply ok'; like $out, qr/^host-5: applied\n  nothing to change\nhost-6: applied\n  nothing to change\n2 nodes, all ok$/m, 'apply report' or diag $out;

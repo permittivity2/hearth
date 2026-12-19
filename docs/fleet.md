@@ -91,6 +91,19 @@ the job must outlive it. Its output goes to `/var/lib/hearth/fleet/jobs/<id>.log
 `<id>.json` once seen, so a reboot later does not lose it; finished jobs are pruned after a day. One
 `apply` or `upgrade` runs at a time.
 
+**The listener answers from a 30 s cache: N masters asking cost one run.** `hearth --json status` and
+`doctor` take a node a few seconds of CPU each, and on a real suite many nodes ask them -- the fleet screen's
+timer, the edges' route refresh, the dns node's records refresh, the metrics server's targets, the monitor --
+so the listener keeps each verb's answer for **`features.fleet.cache_seconds`** (default **30**; `0` turns it
+off) and serves it to every asker within that window: the same JSON body, the same exit code, and
+**`X-Hearth-Age`** says how many seconds old it is (`0` when it just ran; `hearth fleet ask` and the client's
+`ask()` carry it as `age`). The cache is per request path and query, so a variant never gets another's answer.
+It is emptied when a job (`apply`, `upgrade`) starts or ends here, and whenever **`hearth apply` runs on the
+node** -- every apply touches the stamp `/run/hearth/applied` at its end, and a kept answer is served only
+while the stamp is as it was when the answer was made -- so a change on the node is seen by the next asker.
+Before this, a 13-node suite with nine masters ran up to twenty status/doctor commands a minute on every node
+and the hypervisor sat at load 12; with it, one a minute.
+
 Every signed call and every refusal is one line in the journal under the identifier **hearth-fleet**
 (`journalctl -t hearth-fleet`, or `hearth logs fleet`): the master's label, the peer address, the verb, the
 result, the milliseconds -- `key=node1 from=203.0.113.9 GET /status ok exit=0 1840ms`,
@@ -110,7 +123,9 @@ hearth fleet status [<node>...]        every node in fleet.nodes: version, enabl
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
 hearth fleet overview [--json] [--cached | --write]   the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (see "The fleet screen")
 hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a job, one after the other, version before and
-                                       after and what its postinst applied; stops at the first node whose upgrade fails
+                                       after and what its postinst applied; a node that cannot be reached is reported and
+                                       skipped, the roll-out stops at the first node whose upgrade itself fails (the summary
+                                       names the failed nodes and what was left untouched; exit 1)
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
 hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
@@ -139,6 +154,9 @@ every apply and refresh; the **dns node** asks every other node in `fleet.nodes`
 ten minutes; the **monitor** runs `hearth fleet doctor` on its timer. Each of those nodes has its own master
 key (`hearth fleet key` there) that every node it asks allows from its address. A node that does not answer
 is reported with the reason (`hearth edge status`, `hearth metrics targets --refresh`, the monitor's mail).
+A connect that fails for a moment -- the listener was busy and did not answer the TLS handshake in time
+(`SSL wants a read first`), the connection reset -- is tried again 1 s and then 2 s later before the node
+is called unreachable (`... (tried 3 times)`); refused, no route or no answer at all are final at once.
 
 ## DNS-01 through the listener
 
@@ -219,9 +237,15 @@ overview` prints the same vip lines under the terminal grid.
 The daemon asks nothing of any node: it **reads a file** a root timer writes.
 
 - **`hearth-fleet-refresh.timer`**, every minute (`OnBootSec=1min`), runs `hearth fleet overview --write --quiet`
-  on a node that asks the fleet -- a master key here and `fleet.nodes` set. The fleet feature ties the timer
-  to hearth.target on such a node (`hearth fleet key` applies the feature at once; `fleet.nodes` set by hand
-  takes effect at the next `hearth apply`). Anywhere else the unit exits 0 with one line.
+  on a node that asks the fleet -- a master key here and `fleet.nodes` set -- **and reads the overview**: the
+  **login** feature is enabled here (the admin page shows the grid), or this node is the **metrics server**
+  (`features.metrics.server`: `fleet.prom`), or **`features.fleet.overview: true`** says so by hand;
+  `features.fleet.overview: false` turns it off even there. The fleet feature ties the timer to hearth.target
+  on such a node and stops and unties it elsewhere (`hearth fleet key` applies the feature at once and says
+  which it is; `fleet.nodes` or a feature switched by hand takes effect at the next `hearth apply`). A master
+  key alone -- a node that holds one only to prove DNS-01 through the dns node (below) -- does not make a node
+  ask the whole fleet every minute. `hearth fleet overview` by hand works on any master; anywhere else the
+  unit exits 0 with one line.
 - The run asks every node for `status` and `doctor` through its listener, **in parallel** (forked children,
   ten at a time: a dead node costs its timeout once, about 6 s), merges both with the pins (certificate
   name, version, last contact) and writes **`/var/lib/hearth/fleet-overview.json`**, 0640 `root:hearth`, whole
@@ -265,6 +289,9 @@ features:
     address: 203.0.113.10      # where to listen; default: the fleet address (the fleet.nodes entry that is this
                                #  node's, else the address on the metrics node's network, else the first global IPv4)
     port: 8470
+    cache_seconds: 30          # a status/doctor answer is served to every master asking within this window (0: never)
+    overview: true             # refresh the fleet overview here (default: where the login feature or the metrics
+                               #  server is; false turns the timer off even there)
 fleet:
   nodes: [203.0.113.9, 203.0.113.10]      # the nodes `hearth fleet nodes|status|doctor` go through
   dns: 203.0.113.9                         # a node without the dns feature: the dns node whose listener publishes
@@ -292,8 +319,8 @@ hand, or is in the exporter's own masters and travels that way.
 
 `hearth status` shows `answering on 203.0.113.10:8470, 2 masters`; `hearth doctor` checks that the
 listener answers on its address, that the certificate carries the node's name, and reports a malformed
-`fleet.masters` entry as a problem; on a master, an overview over five minutes old is a problem too (the
-refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
+`fleet.masters` entry as a problem, and a `cache_seconds` that is not a number; on a master that refreshes
+the overview, an overview over five minutes old is a problem too (the refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
 master that has never asked, no master key on this node (only needed to ask others), no overview yet, and with
 `fleet.dns` set whether each dns node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
 `fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
@@ -320,6 +347,7 @@ so the grid files them under the feature.
 | `/var/lib/hearth/fleet/seen.json` | which master asked last, and when (the doctor's note, `hearth fleet allow`) |
 | `/var/lib/hearth/fleet/jobs/` | job records and logs, a day |
 | `/var/lib/hearth/fleet-overview.json` | the fleet overview the admin page shows (`hearth fleet overview --write`, the timer; 0640 root:hearth) |
+| `/run/hearth/applied` | touched by every `hearth apply` at its end: the listener drops its cached status/doctor answers when it changes |
 | `/var/lib/prometheus/node-exporter/fleet.prom` | the same as numbers for the metrics server, when the metrics feature is on here |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
 

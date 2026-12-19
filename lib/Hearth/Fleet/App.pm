@@ -5,6 +5,7 @@ use POSIX ();
 use Time::HiRes ();
 use File::Path qw(make_path);
 use Hearth;
+use Hearth::Apply ();
 use Hearth::Config;
 use Hearth::Fleet::Sign ();
 use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
@@ -19,7 +20,10 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #   GET  /status           signed: `hearth --json status`, the JSON as hearth printed it
 #   GET  /doctor           signed: `hearth --json doctor`
 #   GET  /features         signed: `hearth --json features`
-#                          (hearth's exit code rides in X-Hearth-Exit: 1 is still JSON)
+#                          (hearth's exit code rides in X-Hearth-Exit: 1 is still JSON; the answer is kept for
+#                          features.fleet.cache_seconds, default 30, and served to every asker in that window
+#                          with its age in X-Hearth-Age -- nine masters asking a minute cost one run, not nine;
+#                          a job ending here or a `hearth apply` run here (the stamp /run/hearth/applied) empties it)
 #   POST /jobs/apply       signed: start `hearth apply` as a transient systemd unit, answer { job } at once
 #   POST /jobs/upgrade     signed: the same for the apt upgrade of hearthd
 #   GET  /jobs/<id>        signed: { job, what, state: running|done|failed, rc, started, finished, log }
@@ -149,6 +153,38 @@ sub run_hearth ($self, $verb) {
     return ($rc, $out);
 }
 
+# ---- the answers kept: N masters asking within the window cost one run of hearth ------------------------
+
+has applied_stamp => sub { Hearth::Apply::applied_stamp() };   # /run/hearth/applied, touched by every hearth apply here
+has cache => sub { {} };                                   # path?query -> { at, applied, rc, json } (the verbs' answers)
+use constant CACHE_DEFAULT => 30;
+
+# features.fleet.cache_seconds: how long a verb's answer is served to every asker (default 30; 0: every ask runs
+# hearth). Pinned in tests; a value that is not a whole number counts as the default (the doctor says so).
+sub cache_seconds ($self, @set) {
+    if (@set) { $self->{cache_pinned} = $set[0]; return $self }
+    return $self->{cache_pinned} if defined $self->{cache_pinned};
+    my $f = $self->hearth->{features};
+    my $v = ref $f eq 'HASH' && ref $f->{fleet} eq 'HASH' ? $f->{fleet}{cache_seconds} : undef;
+    return defined $v && !ref $v && $v =~ /^\d+$/ ? $v + 0 : CACHE_DEFAULT;
+}
+# when hearth apply last ran here (the stamp's mtime, to the microsecond), or 0 without one
+sub applied_at ($self) { my @s = Time::HiRes::stat($self->applied_stamp); return @s ? $s[9] : 0 }
+# a kept answer for this request, still good: { rc, json, age }; undef when there is none, it is too old, a
+# hearth apply ran here since, or the cache is off
+sub cached ($self, $key) {
+    my $ttl = $self->cache_seconds or return undef;
+    my $e = $self->cache->{$key} or return undef;
+    my $age = $self->now->() - $e->{at};
+    if ($age < 0 || $age >= $ttl || $e->{applied} != $self->applied_at) { delete $self->cache->{$key}; return undef }
+    return { rc => $e->{rc}, json => $e->{json}, age => $age };
+}
+sub keep ($self, $key, $rc, $json) {
+    return unless $self->cache_seconds;
+    $self->cache->{$key} = { at => $self->now->(), applied => $self->applied_at, rc => $rc, json => $json };
+}
+sub forget_cached ($self) { %{ $self->cache } = (); return 1 }   # a job started or ended here: the next ask runs hearth
+
 # ---- DNS-01 proofs for a node without the dns feature ------------------------------------------------------
 
 # the dns feature is enabled on this node (the config as the listener reads it)
@@ -217,6 +253,7 @@ sub start_job ($self, $what) {
     die 'systemd-run failed: ' . errmsg($err || $out || "exit $rc") . "\n" if $rc != 0;
     my $m = { job => $id, what => $what, started => $now, unit => $self->job_unit($id), state => 'running' };
     $self->write_meta($m);
+    $self->forget_cached;      # apply or the upgrade is changing the node: the kept status is not it any more
     return $m;
 }
 
@@ -252,7 +289,7 @@ sub job_state ($self, $id) {
             $self->runner->('systemctl', '--no-ask-password', 'reset-failed', '--', $u) if $active eq 'failed';
         }
         else { $m->{state} = 'running' }   # activating, active/running, deactivating
-        $self->write_meta($m) if $m->{finished};
+        if ($m->{finished}) { $self->write_meta($m); $self->forget_cached }
     }
     my $log = -f $self->job_log_file($id) ? slurp($self->job_log_file($id)) : '';
     $log = substr($log, -LOG_MAX) if length $log > LOG_MAX;
@@ -312,13 +349,25 @@ sub _done ($c, $result, %more) {
     $c->app->audit(sprintf 'key=%s from=%s %s %s %dms%s', $c->stash('master')->{label}, $c->_peer, $c->_what, $result, $c->_ms, join('', map { " $_=$more{$_}" } sort keys %more));
 }
 
+# the verbs: hearth's answer, from the cache when one asker just had it (the same body and exit code; X-Hearth-Age
+# says how old), else run and kept. The key is the request's path and query, so a variant never gets another's answer.
 sub verb ($c) {
-    my ($rc, $json, $err) = $c->app->run_hearth($c->stash('verb'));
+    my $app = $c->app;
+    my $key = $c->req->url->path->to_string . '?' . ($c->req->url->query->to_string // '');
+    if (my $hit = $app->cached($key)) {
+        $c->res->headers->header('X-Hearth-Exit' => $hit->{rc});
+        $c->res->headers->header('X-Hearth-Age' => $hit->{age});
+        $c->_done("ok exit=$hit->{rc}", age => $hit->{age});
+        return $c->render(data => $hit->{json}, format => 'json');
+    }
+    my ($rc, $json, $err) = $app->run_hearth($c->stash('verb'));
     if (defined $err) {
         $c->_done('error', status => 500);
         return $c->render(json => { error => $err }, status => 500);
     }
+    $app->keep($key, $rc, $json);
     $c->res->headers->header('X-Hearth-Exit' => $rc);
+    $c->res->headers->header('X-Hearth-Age' => 0);
     $c->_done("ok exit=$rc");
     return $c->render(data => $json, format => 'json');
 }

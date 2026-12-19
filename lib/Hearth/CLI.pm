@@ -371,7 +371,10 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
             else { $self->say("$name: applied" . ($r->{ok} ? '' : ' with errors')); $self->say(map { '  ' . ($_ =~ s/^\s+//r) } grep { /\S/ } split /\n/, $r->{out} // '') }
         }
         my $n = scalar @rows;
-        $self->say($bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok' . ($what eq 'upgrade' && $bad && @rows < (@nodes || $fleet->nodes) ? ' -- stopped there, the rest untouched' : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok');
+        my @failed = map { $_->{hostname} // $_->{node} } grep { $_->{error} || !$_->{ok} } @rows;
+        my @all = map { Hearth::Fleet::Client::host_of($_) } (@nodes ? @nodes : $fleet->nodes);
+        my @left = ($what eq 'upgrade' && $bad && @rows < @all) ? @all[ scalar(@rows) .. $#all ] : ();    # the roll-out stopped at a failed upgrade
+        $self->say($bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok: ' . join(', ', @failed) . (@left ? ' -- stopped there, the rest untouched: ' . join(', ', @left) : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok');
         return $bad ? 1 : 0;
     }
     my @a = $what eq 'status' ? $fleet->status(@nodes) : $fleet->doctor(@nodes);
