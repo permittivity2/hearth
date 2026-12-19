@@ -19,7 +19,22 @@ features:
         proto: tcp                   # default tcp
         from: [203.0.113.0/24]       # default anywhere
     icmp: true                       # answer ping (default true)
+    public: false                    # behind edges (fleet.edges): true opens the routed ports to everyone again (below)
 ```
+
+## Behind the edges
+With `fleet.edges` set (`docs/edge.md`) the internet reaches a node through the edges alone, so the ports an edge
+routes to a node -- **80, 443, 25, 587, 143, 993, 53 tcp and udp**, the list the edge module keeps -- are opened on
+the node **only from the edges, `trusted_nets` and `admin_nets`**, not from anywhere: one line per protocol,
+`ip saddr { 198.51.100.1/32, 198.51.100.2/32, 198.51.100.0/24 } tcp dport { 25, 80, 143, 443, 587, 993 } accept  #
+behind the edges: mail, web`. A port a feature already restricts (the db's 5432, the PROXY-protocol listeners, the
+fleet listener, the exporters) keeps its own `from`; a port the edge never routes is as before. The summary says
+`open to the edges only: 25, 53, 53/udp, 80, 443`, `hearth firewall status` shows `from the edges (...) and the
+trusted/admin networks`, and the doctor notes in one line which ports are limited. `features.firewall.public: true`
+keeps the old behaviour (every port open to everyone, for a node that is reached directly as well). The **edge
+feature's own ports stay public** -- it is the front door; its module marks them `public => 1` and the firewall never
+limits such an entry -- so an edge that is a member of the suite (and therefore has `fleet.edges` in its config too)
+answers the world as before. A suite without `fleet.edges` sees no change.
 
 ## VRRP for a floating address
 When a feature on this node carries a `vip:` (`docs/redundancy.md`), the ruleset accepts VRRP (IP protocol
@@ -77,8 +92,9 @@ anything is loaded, and `hearth firewall test` runs `nft -c` on it.
 
 ## A module's say
 A feature module can replace its manifest's `ports:` with `firewall_ports()`, returning
-`{ port, proto, from }` entries -- the db feature restricts 5432 to `features.db.allow`, the mail
-feature drops 587 when `submission: false`, the dns feature adds udp. `firewall_forward()` asks for
+`{ port, proto, from, public }` entries -- the db feature restricts 5432 to `features.db.allow`, the mail
+feature drops 587 when `submission: false`, the dns feature adds udp, the edge marks its ports `public => 1`
+so they are never limited to the edges (above). `firewall_forward()` asks for
 forwarding: `{ in, out, net, masquerade }` entries (above), the edge's gateway being the one so far.
 
 ## Verbs

@@ -618,12 +618,18 @@ sub forget ($self) {
 
 # ---- the firewall, status ------------------------------------------------------------------
 
+# Every port an edge can route to a node: 80 and 443, the mail ports, 53 tcp and udp. The firewall feature on a
+# node behind edges (fleet.edges) opens exactly these to the edges, the trusted and the admin networks alone
+# (Hearth::Firewall, docs/firewall.md "Behind the edges") -- one list, read from here.
+sub routed_ports () { return ((map { { port => $_, proto => 'tcp' } } 80, 443, @MAIL_PORTS), { port => 53, proto => 'tcp' }, { port => 53, proto => 'udp' }) }
+# the firewall feature here: the ports that have a route, public (public => 1) -- the edge is the front door, so the
+# firewall never limits them to the edges even when fleet.edges names this node among them
 sub firewall_ports ($self) {
     my $r = $self->routes;
     my @p;
-    push @p, map { { port => $_, proto => 'tcp' } } (80, 443) if %{ $r->{sites} };
-    push @p, map { { port => $_, proto => 'tcp' } } @MAIL_PORTS if @{ $r->{mail} };
-    push @p, { port => 53, proto => 'tcp' }, { port => 53, proto => 'udp' } if @{ $r->{dns} };
+    push @p, map { { port => $_, proto => 'tcp', public => 1 } } (80, 443) if %{ $r->{sites} };
+    push @p, map { { port => $_, proto => 'tcp', public => 1 } } @MAIL_PORTS if @{ $r->{mail} };
+    push @p, { port => 53, proto => 'tcp', public => 1 }, { port => 53, proto => 'udp', public => 1 } if @{ $r->{dns} };
     return @p;
 }
 

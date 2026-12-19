@@ -127,6 +127,12 @@ including its vips with the names at them and whether that node holds each.
   protocol, `docs/mail.md`), and the edge uses those ports, with the client's address, for every
   mail port the mail nodes all take it on. The fleet's planes are trusted by the firewall and bad-ips,
   so an edge is never banned by a node.
+- **A node behind edges opens its public ports to the edges alone.** With `fleet.edges` set, the firewall
+  feature on a node opens the ports the edge routes (80, 443, 25, 587, 143, 993, 53 tcp and udp -- the list
+  this module keeps) only from the edges, `features.firewall.trusted_nets` and `admin_nets`, never from
+  anywhere; nothing reaches a node's 443 but through the front door (`docs/firewall.md`, "Behind the
+  edges"). `features.firewall.public: true` keeps a node open to everyone. The edge's own ports are marked
+  public and stay so, also on an edge that is a member of the suite and carries `fleet.edges` itself.
 
 ## Gateway -- the fleet's way out
 
