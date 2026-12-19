@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Webmail;
+use Hearth::DB;
 use Hearth::Web;
 
 my $root = "$FindBin::Bin/..";
@@ -33,9 +34,11 @@ my $runner = sub (@cmd) {
 };
 {
     package FakeDBModule;
-    sub new { bless { roles => {}, dbs => {}, sql => [], port => 5432 }, shift }
+    our @ISA = ('Hearth::DB');     # the real ensure_role / superuser_access / role_doctor run over these fakes of the cluster
+    sub new { bless { roles => {}, dbs => {}, sql => [], port => 5432, fcfg => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, shift }
     sub local_port ($self) { $self->{port} }
     sub role_exists ($self, $r) { $self->{roles}{$r} ? 1 : 0 }
+    sub role_connect_error ($self, $role, $pw, $db = undef) { push @{ $self->{tried} }, [ $role, $pw ]; return $self->{connect_error} }
     sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{roundcube} = 1 if $sql =~ /CREATE ROLE roundcube/; $self->{dbs}{roundcube} = 1 if $sql =~ /CREATE DATABASE roundcube/; $self->{schema} = 1 if $sql =~ /CREATE TABLE users/; $self->{granted} = 1 if $sql =~ /GRANT EXECUTE ON FUNCTION identity\.set_password/; '' }
     sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /pg_database WHERE datname = 'roundcube'/ ? ($self->{dbs}{roundcube} ? 1 : 0) : $q =~ /table_name = 'users'/ ? ($self->{schema} ? 1 : 0) : $q =~ /pg_proc/ ? ($self->{no_fn} ? 0 : 1) : $q =~ /has_function_privilege/ ? ($self->{granted} ? 't' : 'f') : '' }
 }
@@ -371,6 +374,31 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     like $php, qr/\$own = '\@' \. str_replace\('\@', '\.', \$me\);/, 'the own domain is the address with the @ made a dot (Hearth::Util::own_domain)';
     like $php, qr/\$args\['abort'\] = true;\n\s+\$args\['message'\] = \$this->gettext\(\['name' => 'identitydomain'/, 'anything else aborts the save with the label';
     like Hearth::Webmail::sso_plugin_labels(), qr/^\$labels\['identitydomain'\] = 'An identity here can only use your own address or an address at your own domain, @\$domain \(anything@\$domain reaches your mailbox\)\.';$/m, 'the label, with the domain filled in';
+}
+
+# ---- the database on another node (docs/db.md, "Roles of the features on a shared database"): the roundcube role, its
+# database and schema made there through the cluster's superuser password when this node has it; never re-passworded from here
+{
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  port: 5432\n  name: hearth\n  user: hearth\n");
+    my $pw = slurp("$d/secrets/webmail.password") =~ s/\s+$//r;
+    $fakedb->{port} = undef; $fakedb->{roles} = {}; $fakedb->{dbs} = {}; $fakedb->{schema} = 0; $fakedb->{granted} = 0; $fakedb->{sql} = []; $fakedb->{tried} = [];
+    my @c = wm()->prepare;
+    like "@c", qr/remote database: the roundcube database and schema must exist already \(the node that made the roundcube role made them\); not checked from here: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import/, 'no superuser at hand: the role is tried (it opens), the rest is not checked' or diag explain \@c;
+    like "@c", qr/remote database: the roundcube role must be allowed to EXECUTE identity\.set_password\(text, text\) there \(the node that made the role granted it\); not checked from here/, 'the set_password grant neither';
+    is_deeply $fakedb->{tried}[-1], [ 'roundcube', $pw ], 'tried with this node\'s password'; is scalar @{ $fakedb->{sql} }, 0, 'no SQL';
+    spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
+    @c = wm()->prepare;
+    like "@c", qr/created database role roundcube on 203\.0\.113\.30.*created database roundcube on 203\.0\.113\.30.*loaded the Roundcube schema into database roundcube.*let the roundcube role call identity\.set_password\(\)/s, 'with it: role, database, schema and the grant are made there' or diag explain \@c;
+    like $fakedb->{sql}[0][1], qr/^CREATE ROLE roundcube LOGIN PASSWORD '\Q$pw\E';\n$/, 'with this node\'s password'; is $fakedb->{sql}[2][0], 'roundcube', 'the schema into its database there';
+    $fakedb->{connect_error} = 'FATAL: password authentication failed for user "roundcube"';
+    unlink "$d/secrets/webmail.password";
+    eval { wm()->prepare }; like $@, qr/^the roundcube role exists on 203\.0\.113\.30 with another password than \Q$d\E\/secrets\/webmail\.password has: hearth import from a node that has it/, 'another password there: refused with the fix, never ALTERed';
+    ok !(grep { $_->[1] =~ /ALTER ROLE roundcube/ } @{ $fakedb->{sql} }), 'no ALTER ROLE on a database this node does not host';
+    like join("\n", @{ wm()->check->{problems} }), qr/^the roundcube role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "roundcube"\): sudo hearth apply makes the role, or says that it exists with another password$/m, 'doctor: the role cannot connect';
+    delete $fakedb->{connect_error};
+    is_deeply [ grep { /roundcube role/ } @{ wm()->check->{problems} } ], [], 'doctor: quiet when it connects';
+    spew_atomic("$d/secrets/webmail.password", "$pw\n", 0600); unlink "$d/secrets/db.superuser.password"; $fakedb->{port} = 5432;
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
 }
 
 done_testing;

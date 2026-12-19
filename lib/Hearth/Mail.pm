@@ -291,6 +291,7 @@ sub check ($self) {
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    if (my $dbm = eval { $self->db_module }) { push @problems, $dbm->role_doctor('mail', file => password_file()) }   # a database elsewhere: does the role open it?
     push @notes, 'TLS uses a self-signed certificate until the certificates feature replaces it (sudo hearth enable certificates)' if ($self->tls_files)[2] eq 'self-signed' && -f ($self->tls_files)[0];
     # daemons that run but do not answer are a problem a unit check misses
     if ($self->_active('postfix.service')) { my $b = $self->banner(25); push @problems, 'postfix is running but smtp (25) does not answer' unless defined $b && $b =~ /^220/ }
@@ -739,14 +740,14 @@ sub prepare ($self) {
     my $pwf = password_file();
     my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) } else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
+    # on the suite's database wherever it is (Hearth::DB, "for other modules"; docs/db.md "Roles of the features on a
+    # shared database"): the role with this node's password (the same on every mail node: export | import), the
+    # mail schema as the suite's role, the grants as the superuser when this node reaches one
     my $db = $self->db_module;
-    if (defined $db->local_port) {
+    push @changed, $db->ensure_role('mail', password => $pw, new => $new_pw, file => $pwf);
+    my ($su, $why) = $db->superuser_access;
+    if ($su) {
         my $s = Hearth::DB::Client::settings($cfg);
-        if (!$db->role_exists('mail')) {
-            $db->superuser_sql("CREATE ROLE mail LOGIN PASSWORD '$pw';\n") unless $self->dry_run;
-            push @changed, 'created database role mail';
-        }
-        elsif ($new_pw) { $db->superuser_sql("ALTER ROLE mail WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the mail role password' }
         push @changed, $self->ensure_schema unless $self->dry_run;
         my $grants = "GRANT USAGE ON SCHEMA identity TO mail;\nGRANT SELECT (account_id, email, display_name, status) ON identity.accounts TO mail;\nGRANT SELECT (account_id, kind, secret_hash) ON identity.credentials TO mail;\nGRANT SELECT (alias_id, address, account_id, forward_to, enabled) ON identity.aliases TO mail;\n"
                   . ($self->quota_table_ok ? "GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail.quotas TO mail;\n" : '');
@@ -764,7 +765,7 @@ sub prepare ($self) {
     }
     else {
         push @changed, $self->ensure_schema unless $self->dry_run;
-        push @changed, 'remote database: the mail role (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must exist already';
+        push @changed, "remote database: the mail role's grants (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must be in place already (the node that made the role granted them); not checked from here: $why";
     }
     push @changed, $self->_prepare_blocklink_user if $self->block_link_on;
     # a certificate from day one (self-signed until the certificates feature)

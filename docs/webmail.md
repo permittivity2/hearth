@@ -23,7 +23,10 @@ How it is set up:
   those questions first ("no") and provisions things itself: a `roundcube` role and database on the suite's
   cluster, the schema from the distribution's dbconfig data, `/etc/roundcube/config.inc.php` written in full
   (database DSN, IMAP/SMTP hosts, `des_key` session secret from `/etc/hearth/secrets/webmail.des_key`,
-  `username_domain = base_domain`, installer off).
+  `username_domain = base_domain`, installer off). With the database on another node the role, database and
+  schema are made there as the cluster's superuser (the password `hearth import` brings); every webmail node
+  carries the same `webmail.password`, and one whose file does not open the existing role is told to import
+  it, never to overwrite it (`docs/db.md`, "Roles of the features on a shared database").
 - PHP runs in php-fpm; its unit name carries the PHP version (`php8.5-fpm.service`), which the module
   works out from the distribution before installing, so hearth gates the right unit.
 - The nginx site is a PHP site of the web feature: static files from `/var/lib/roundcube/public_html`,
@@ -34,8 +37,8 @@ How it is set up:
   `roundcube-plugins`) hashes the new password the way hearth does (SHA-512 crypt, 100000 rounds) and calls
   `identity.set_password(email, hash)`, a function the identity feature ships: it runs as the schema's owner,
   writes the credential and the audit row, and refuses anything but an active account and a real hash. The
-  `roundcube` role may execute that function and nothing else in identity (hearth grants it on the node that
-  runs the database). The current password is required; at least 10 characters, like the account page.
+  `roundcube` role may execute that function and nothing else in identity (hearth grants it as the cluster's
+  superuser, wherever the database is). The current password is required; at least 10 characters, like the account page.
   `/etc/roundcube/plugins/password/config.inc.php` is hearth's. `password: false` turns it off.
 - **`hearth account deprovision <email> --purge`** removes the account's rows from the `roundcube` database too:
   its user row, and by cascade its preferences, identities, Roundcube's own address book and the caches (the

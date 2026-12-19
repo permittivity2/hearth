@@ -63,11 +63,12 @@ sub connect ($class, $cfg, %o) {
     my $dbh = eval {
         DBI->connect(dsn($s), $s->{user}, $pw, { RaiseError => 1, PrintError => 0, AutoCommit => 1, pg_enable_utf8 => 1, %{ $o{attr} // {} } });
     };
-    die "cannot connect to the database $s->{name} on $s->{host}:$s->{port} as $s->{user}: " . _clean($@ || $DBI::errstr // 'unknown error') . "\n" unless $dbh;
+    die "cannot connect to the database $s->{name} on $s->{host}:$s->{port} as $s->{user}: " . clean_error($@ || $DBI::errstr // 'unknown error') . "\n" unless $dbh;
     $dbh->do('SET client_min_messages TO warning');     # no NOTICE chatter from IF NOT EXISTS and friends
     return $dbh;
 }
 
-sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBI connect\([^)]*\) failed: //; return $e }
+# a DBI error as one line, without the DSN and the file/line
+sub clean_error ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBI connect\([^)]*\) failed: //; return $e }
 
 1;

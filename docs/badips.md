@@ -33,9 +33,10 @@ Under `/usr/local/etc/badips.d/`, root:badips 0640, alongside the package's own 
   host, and `never_block` / `never_block_v6`.
 - `96-hearth-db.conf` -- the suite database as the `badips` login (password in
   `/etc/hearth/secrets/badips.password`; the role and the `badips` schema -- bad-ips's own
-  `schema.sql` -- are created on the node that runs the database). Not written for `role: off`.
-  On a node whose database is elsewhere, bring the secret over first (`hearth export | hearth
-  import` carries it).
+  `schema.sql` -- are created on the suite's database wherever it is, as the cluster's superuser when
+  it is on another node). Not written for `role: off`. Every node that bans carries the same
+  `badips.password` (`hearth export | hearth import`): one whose file does not open the existing role
+  is told to import it, never to overwrite it (`docs/db.md`, "Roles of the features on a shared database").
 - `97-hearth-rules.conf` -- when the web feature is on: the shipped nginx rules pointed at its logs
   (the landing site is nginx's default server, so its log is the catch-all).
 

@@ -263,26 +263,25 @@ sub prepare ($self) {
         my $new_pw;
         if (-f $pwf) { $pw = read_secret($pwf) }
         else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
+        # the badips role and schema, on the suite's database wherever it is (Hearth::DB, "for other modules";
+        # docs/db.md "Roles of the features on a shared database"): the role with this node's password -- the
+        # same on every node that uses it, so a node without the superuser proves its file opens the role
+        # rather than guessing --, the schema as the superuser when this node reaches one
         my $db = $self->db_module;
-        if (defined $db->local_port) {
+        push @changed, $db->ensure_role('badips', password => $pw, new => $new_pw, file => $pwf, sql => "ALTER ROLE badips SET search_path = badips;\n");
+        my ($su, $why) = $db->superuser_access;
+        if ($su) {
             require Hearth::DB::Client;
             my $s = Hearth::DB::Client::settings($cfg);
-            if (!$db->role_exists('badips')) {
-                $db->superuser_sql("CREATE ROLE badips LOGIN PASSWORD '$pw';\nALTER ROLE badips SET search_path = badips;\n") unless $self->dry_run;
-                push @changed, 'created database role badips';
-            }
-            elsif ($new_pw) { $db->superuser_sql("ALTER ROLE badips WITH LOGIN PASSWORD '$pw';\n") unless $self->dry_run; push @changed, 'set the badips role password' }
             my $has = $db->superuser_value("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'badips' AND table_name = 'jailed_ips'", $s->{name});
             if (!$has) {
                 my $file = $self->schema_file;
                 die "badips: the bad-ips schema file $file is missing (is bad-ips installed?)\n" unless -f $file;
                 $db->superuser_sql("CREATE SCHEMA IF NOT EXISTS badips AUTHORIZATION badips;\nSET ROLE badips;\nSET search_path TO badips;\n" . slurp($file), $s->{name}) unless $self->dry_run;
-                push @changed, 'created the badips schema in the suite database';
+                push @changed, 'created the badips schema in the suite database' . ($su->{via} eq 'remote' ? " on $su->{host}" : '');
             }
         }
-        elsif ($new_pw) {
-            die "badips: the database is on another node; bring $pwf over from the node that runs it (hearth export | hearth import carries it) -- the badips role and schema exist once badips is enabled there\n";
-        }
+        else { push @changed, "remote database: the badips schema must exist already (the node that made the badips role made it); not checked from here: $why" }
     }
     push @changed, $self->_put($self->role_file, $self->role_text);
     push @changed, $self->ensure_textfile_dir;
@@ -380,6 +379,7 @@ sub check ($self) {
     push @problems, "never_block: '$_' is not a network" for grep { !_valid_net($_) } _list($self->fcfg->{never_block}), _list($self->fcfg->{never_block_v6});
     push @problems, "metrics_interval must be 5-3600 seconds (got '" . $self->metrics_interval . "')" unless $self->metrics_interval =~ /^\d+$/ && $self->metrics_interval >= 5 && $self->metrics_interval <= 3600;
     return { problems => \@problems, notes => \@notes } if @problems || !$self->is_root;
+    if ($self->uses_list && (my $dbm = eval { $self->db_module })) { push @problems, $dbm->role_doctor('badips', file => password_file()) }   # a database elsewhere: does the role open it?
     push @problems, $self->conf_main . ' exists: standalone mode would shadow the role (remove it)' if -f $self->conf_main;
     my ($rc, $out, $err) = $self->test_config;
     push @problems, 'bad_ips --test-config refuses the configuration: ' . _first_error($err, $out) if $rc != 0;

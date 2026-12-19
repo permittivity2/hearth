@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::DNS;
+use Hearth::DB;
 use Hearth::DNS::Probe;
 
 my $root = "$FindBin::Bin/..";
@@ -49,11 +50,13 @@ my $runner = sub (@cmd) {
 };
 {
     package FakeDBModule;
-    sub new { bless { roles => {}, sql => [], values => {}, port => 5432 }, shift }
+    our @ISA = ('Hearth::DB');     # the real ensure_role / superuser_access / role_doctor run over these fakes of the cluster
+    sub new { bless { roles => {}, sql => [], values => {}, port => 5432, fcfg => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, shift }
     sub local_port ($self) { return $self->{port} }
     sub role_exists ($self, $r) { return $self->{roles}{$r} ? 1 : 0 }
     sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{pdns} = 1 if $sql =~ /CREATE ROLE pdns/; $self->{schema} = 1 if $sql =~ /CREATE SCHEMA IF NOT EXISTS pdns/; return '' }
     sub superuser_value ($self, $q, $db = 'postgres') { return $q =~ /table_name = 'domains'/ ? ($self->{schema} ? 1 : 0) : '' }
+    sub role_connect_error ($self, $role, $pw, $db = undef) { push @{ $self->{tried} }, [ $role, $pw ]; return $self->{connect_error} }
 }
 {   # an in-memory pdns database: domains + records
     package FakePdnsDBH;
@@ -152,8 +155,33 @@ my $pm2 = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5']);
 @ch = grep { !/created (group|user) pdns/ } $pm2->prepare;   # no real pdns account on this machine: those two repeat
 is_deeply \@ch, [], 'second prepare: nothing (but the account lines)' or diag explain \@ch;
 ok !$pm2->{config_changed}, 'no restart needed';
+# no cluster here and no superuser at hand: the role is tried with this node's password (it opens), the schema is not checked
 $fakedb->{port} = undef;
-like join(' ', dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->prepare), qr/remote database: the pdns role and schema must exist already/, 'remote database: hands off';
+like join(' ', dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->prepare), qr/remote database: the pdns schema must exist already \(the node that made the pdns role made it\); not checked from here: no postgresql cluster is online here \(database\.host is 127\.0\.0\.1\)/, 'remote database without the superuser: hands off, says why';
+is_deeply $fakedb->{tried}[-1], [ 'pdns', $pw ], 'the role was tried with this node\'s password';
+{   # the database on another node and this node holding the cluster's superuser password (hearth import brought it):
+    # the role and schema are made there, the same way as on a local cluster
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  port: 5432\n  name: hearth\n  user: hearth\n");
+    spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
+    $fakedb->{roles} = {}; $fakedb->{schema} = 0; $fakedb->{sql} = [];
+    my @c = dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->prepare;
+    like "@c", qr/created database role pdns on 203\.0\.113\.30.*created the pdns schema in the suite database on 203\.0\.113\.30/, 'role and schema made on the remote database' or diag explain \@c;
+    like $fakedb->{sql}[0][1], qr/^CREATE ROLE pdns LOGIN PASSWORD '\Q$pw\E';\nALTER ROLE pdns SET search_path = pdns;\n$/, 'the same SQL as locally, with this node\'s password';
+    is $fakedb->{sql}[1][0], 'hearth', 'the schema into the suite database there';
+    # the role exists there with another password (another node made it; its dns.password is not here): refused, never ALTERed
+    $fakedb->{connect_error} = 'FATAL: password authentication failed for user "pdns"';
+    unlink "$d/secrets/dns.password";
+    eval { dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->prepare };
+    like $@, qr/^the pdns role exists on 203\.0\.113\.30 with another password than \Q$d\E\/secrets\/dns\.password has: hearth import from a node that has it/, 'another password: the fix, not a blind ALTER ROLE';
+    ok !(grep { $_->[1] =~ /ALTER ROLE pdns WITH LOGIN PASSWORD/ } @{ $fakedb->{sql} }), 'no ALTER ROLE on a database this node does not host';
+    # the doctor says so too (root reads the secret), and is quiet once the role connects
+    like join("\n", @{ dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->check->{problems} }), qr/^the pdns role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "pdns"\): sudo hearth apply makes the role, or says that it exists with another password$/m, 'doctor: the role cannot connect, apply is the fix';
+    delete $fakedb->{connect_error};
+    is_deeply [ grep { /pdns role/ } @{ dns(public_ip => '203.0.113.5', listen => ['10.50.0.5'])->check->{problems} } ], [], 'doctor: quiet when it connects';
+    spew_atomic("$d/secrets/dns.password", "$pw\n", 0600);
+    unlink "$d/secrets/db.superuser.password";
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+}
 $fakedb->{port} = 5432;
 
 # reconcile: zones + records into the database, serial bumps, idempotence

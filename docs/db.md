@@ -2,7 +2,8 @@
 
 `hearth enable db` installs PostgreSQL, gates its unit under `hearth.target`, and -- once the
 cluster is online -- provisions what the suite needs: a `hearth` role with a random password
-(stored in `/etc/hearth/secrets/db.password`, root-only), a `hearth` database, the
+(stored in `/etc/hearth/secrets/db.password`, root-only), a password for the cluster's superuser
+(`/etc/hearth/secrets/db.superuser.password`; "Roles of the features on a shared database", below), a `hearth` database, the
 `schema_migrations` bookkeeping table, and every module's pending schema migrations. It then
 writes the connection block every other module uses:
 
@@ -145,12 +146,52 @@ by hand (`etcdctl member add` first); Hearth re-renders the files and does not r
 A node that ran a systemd-managed cluster and is to join a Patroni cluster moves its data by dump and
 restore (`pg_dumpall` before, restore on the leader after): Patroni creates the cluster itself.
 
+## Roles of the features on a shared database
+
+Four features bring a database role of their own, each with a password of its own in
+`/etc/hearth/secrets`: `pdns` (dns, `dns.password`), `badips` (badips, `badips.password`), `mail` (mail,
+`mail.password`) and `roundcube` (webmail, `webmail.password`, with a `roundcube` database of its own). On
+the node that runs the cluster they are made over the socket, as the `hearth` role is. On a node whose
+`database:` points elsewhere -- a Patroni cluster behind its vip, or another node's db feature -- hearth
+acts as the cluster's superuser **over the network**: `psql -h <host> -U postgres`, the password from
+`/etc/hearth/secrets/db.superuser.password` in that one child's environment, never on a command line and
+never in a message. A Patroni member has that file from its setup; a systemd-managed cluster writes it on
+its first reconcile (`ALTER ROLE postgres PASSWORD`; the socket keeps peer authentication, nothing on the
+node itself needs it); **`hearth export | hearth import` carries it** to every other node of the suite, and
+the cluster's `pg_hba` admits the fleet network (`features.db.allow` on a single node) with scram. `psql`
+comes with each of the four features (`postgresql-client` is among their packages).
+
+**The rule for a role's password: it is the suite's, not the node's.** Every node that uses a role carries
+the same secret file -- `export | import` carries the four -- and only the node that hosts the cluster sets
+passwords: there a file that was just made sets the role's password (as always), and the other nodes import
+from it. A node that does not host the cluster **never changes a role's password**. When the role exists
+already it tries its file against the role instead, and a file that does not open it stops the apply:
+`the badips role exists on 203.0.113.30 with another password than /etc/hearth/secrets/badips.password has:
+hearth import from a node that has it` (two edges that each made a `badips.password` of their own were the
+case in point: the second now says so instead of locking the first out). When the role is missing it is
+made there with this node's file, as it would be locally.
+
+Without the superuser's password a node can still tell: the role must exist and open with the file, else the
+apply stops with `the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password
+authentication failed for user "pdns"); this node cannot make or fix it: no password for the superuser of the
+database on 203.0.113.30 here: hearth import from a node of the suite brings
+/etc/hearth/secrets/db.superuser.password`; the schema, grants or database are then said to be the business
+of the node that made the role (`remote database: ... must exist already ...; not checked from here`). The
+doctor of each of the four features (`hearth status`, `hearth doctor`, the monitor) tries its role against a
+database elsewhere: `the pdns role cannot connect to the database on <host>:5432 (<postgres' words>)`, with
+`: sudo hearth apply makes the role, or says that it exists with another password` when the superuser's
+password is here and `; this node cannot make it: hearth import ..., then sudo hearth apply` when it is not.
+On the node of the cluster the db feature's own doctor speaks instead.
+
+`sudo hearth db psql --superuser` opens the same connection by hand: the local cluster over the socket, or
+the configured database as postgres over the network.
+
 ## Verbs
 
 ```
 sudo hearth db status            clusters on this machine + a live connection probe (exit 1 if it fails)
 sudo hearth db psql [args]       psql as the suite's role (password from the secret file, never on argv)
-sudo hearth db psql --superuser  psql as postgres on the local cluster
+sudo hearth db psql --superuser  psql as postgres: the local cluster, or the configured database over the network
 sudo hearth db init              what enable does: role, database, config block, migrations (idempotent)
 sudo hearth db migrate [module]  apply pending schema migrations
 ```

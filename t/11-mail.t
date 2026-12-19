@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Mail;
+use Hearth::DB;
 use Hearth::DNS;
 
 my $root = "$FindBin::Bin/..";
@@ -66,11 +67,13 @@ my $runner = sub (@cmd) {
 };
 {
     package FakeDBModule;
-    sub new { bless { roles => {}, sql => [], port => 5432 }, shift }
+    our @ISA = ('Hearth::DB');     # the real ensure_role / superuser_access / role_doctor run over these fakes of the cluster
+    sub new { bless { roles => {}, sql => [], port => 5432, fcfg => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, shift }
     sub local_port ($self) { return $self->{port} }
     sub role_exists ($self, $r) { return $self->{roles}{$r} ? 1 : 0 }
     sub superuser_sql ($self, $sql, $db = 'postgres') { push @{ $self->{sql} }, [ $db, $sql ]; $self->{roles}{mail} = 1 if $sql =~ /CREATE ROLE mail/; '' }
     sub superuser_value ($self, @) { '' }
+    sub role_connect_error ($self, $role, $pw, $db = undef) { push @{ $self->{tried} }, [ $role, $pw ]; return $self->{connect_error} }
 }
 my $fakedb = FakeDBModule->new;
 my %banner;
@@ -584,6 +587,31 @@ for my $v ('2.3', '2.4') {
     ok !$pc{'_svc.10025'} && !$pc{'_svc.10587'}, 'master.cf clean'; ok $pc{_sub}, 'submission itself stays';
     unlike $nm->dovecot_conf('pw'), qr/haproxy/, 'dovecot: no edge listeners';
     unlink "$d/config.d/mail.yml" unless $had_mail_yml;
+}
+
+# ---- the database on another node (docs/db.md, "Roles of the features on a shared database"): the mail role made
+# there through the cluster's superuser password when this node has it, its grants too; never re-passworded from here
+{
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  port: 5432\n  name: hearth\n  user: hearth\n");
+    my $pw = slurp("$d/secrets/mail.password") =~ s/\s+$//r;
+    $fakedb->{port} = undef; $fakedb->{roles} = {}; $fakedb->{sql} = []; $fakedb->{tried} = [];
+    my @c = mail()->prepare;
+    like "@c", qr/remote database: the mail role's grants \(SELECT on identity\.accounts, identity\.credentials, identity\.aliases, mail\.quotas\) must be in place already \(the node that made the role granted them\); not checked from here: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import/, 'no superuser at hand: the role is tried (it opens), the grants are not checked' or diag explain \@c;
+    is_deeply $fakedb->{tried}[-1], [ 'mail', $pw ], 'tried with this node\'s password'; is scalar @{ $fakedb->{sql} }, 0, 'no SQL';
+    spew_atomic("$d/secrets/db.superuser.password", "su-secret\n", 0600);
+    @c = mail()->prepare;
+    like "@c", qr/created database role mail on 203\.0\.113\.30/, 'with it: the role is made there' or diag explain \@c;
+    like $fakedb->{sql}[0][1], qr/^CREATE ROLE mail LOGIN PASSWORD '\Q$pw\E';\n$/, 'with this node\'s password'; like $fakedb->{sql}[1][1], qr/^GRANT USAGE ON SCHEMA identity TO mail;/, 'and the grants, as on a local cluster';
+    is $fakedb->{sql}[1][0], 'hearth', 'in the suite database';
+    $fakedb->{connect_error} = 'FATAL: password authentication failed for user "mail"';
+    unlink "$d/secrets/mail.password";
+    eval { mail()->prepare }; like $@, qr/^the mail role exists on 203\.0\.113\.30 with another password than \Q$d\E\/secrets\/mail\.password has: hearth import from a node that has it/, 'another password there: refused with the fix, never ALTERed';
+    ok !(grep { $_->[1] =~ /ALTER ROLE mail/ } @{ $fakedb->{sql} }), 'no ALTER ROLE on a database this node does not host';
+    like join("\n", @{ mail()->check->{problems} }), qr/^the mail role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "mail"\): sudo hearth apply makes the role, or says that it exists with another password$/m, 'doctor: the role cannot connect';
+    delete $fakedb->{connect_error};
+    is_deeply [ grep { /mail role/ } @{ mail()->check->{problems} } ], [], 'doctor: quiet when it connects';
+    spew_atomic("$d/secrets/mail.password", "$pw\n", 0600); unlink "$d/secrets/db.superuser.password"; $fakedb->{port} = 5432;
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
 }
 
 done_testing;

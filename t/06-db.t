@@ -101,14 +101,23 @@ unlink "$d/schema/demo/002_dup.sql";
 my @cmds;
 my %pg = (lsclusters => "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n");
 my %have = (role => 0, db => 0, reads => 0);
+my (%remote, %local_roles);                    # the remote superuser path (psql over the network); roles on the local cluster
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
-    push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
+    push @cmds, { argv => [@cmd], stdin => $opt->{stdin}, pgpassword => $ENV{PGPASSWORD} };
     return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
     return (0, '', '') if $cmd[0] eq 'systemctl' || $cmd[0] eq 'pg_dropcluster';
+    if ($cmd[0] eq 'psql') {
+        my $q = $cmd[-1] // '';
+        return (0, ($remote{roles}{$1} ? "1\n" : "0\n"), '') if $q =~ /rolname = '(\w+)'/;
+        $remote{roles}{$1} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE (\w+)/;
+        return ($remote{rc} // 0, '', $remote{err} // '');
+    }
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
         return (0, "$have{role}|$have{db}|$have{reads}\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
+        return (0, ($local_roles{$1} ? "1\n" : "0\n"), '') if $q =~ /rolname = '(\w+)'/;
+        $local_roles{$1} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE (\w+) LOGIN PASSWORD/;
         $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE/;
         $have{db}   = 1 if ($opt->{stdin} // '') =~ /CREATE DATABASE/;
         $have{reads} = 1 if ($opt->{stdin} // '') =~ /GRANT pg_read_all_data TO hearth/;
@@ -135,8 +144,16 @@ like "@ch", qr/migrated demo to 002/, 'migrations applied on reconcile';
 is((stat "$d/secrets/db.password")[2] & 0777, 0600, 'password file 0600');
 my $pw = slurp("$d/secrets/db.password") =~ s/\s+$//r;
 like $pw, qr/^[A-Za-z0-9]{32}$/, 'random password shape';
-my ($psql) = grep { $_->{argv}[0] eq 'runuser' && defined $_->{stdin} } @cmds;   # the SQL run, not the existence query
+my ($psql) = grep { $_->{argv}[0] eq 'runuser' && ($_->{stdin} // '') =~ /CREATE ROLE hearth/ } @cmds;   # the SQL run, not the existence query
 ok $psql, 'psql run as postgres';
+# the cluster's superuser gets a password too, kept like a Patroni member's: a node elsewhere provisions its roles with it
+like "@ch", qr/wrote \Q$d\E\/secrets\/db\.superuser\.password \(the cluster's superuser password: a node whose database: block points here provisions its roles with it; hearth export \| hearth import carries it\)/, 'the superuser password written and explained';
+my $supw = slurp("$d/secrets/db.superuser.password") =~ s/\s+$//r;
+like $supw, qr/^[A-Za-z0-9]{32}$/, 'random superuser password'; is((stat "$d/secrets/db.superuser.password")[2] & 0777, 0600, 'superuser password file 0600');
+my ($sucmd) = grep { ($_->{stdin} // '') =~ /ALTER ROLE postgres/ } @cmds;
+is $sucmd->{stdin}, "ALTER ROLE postgres WITH PASSWORD '$supw';\n", 'set on the postgres role over the socket, the password on stdin';
+is_deeply [ @{ $sucmd->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser'; unlike "@{ $sucmd->{argv} }", qr/\Q$supw\E/, 'never on the command line';
+ok !defined $sucmd->{pgpassword}, 'the local path never sets PGPASSWORD';
 is_deeply [ @{ $psql->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser';
 unlike "@{ $psql->{argv} }", qr/\Q$pw\E/, 'password NOT on the command line';
 like $psql->{stdin}, qr/ALTER ROLE hearth WITH LOGIN PASSWORD '\Q$pw\E'/, 'password on stdin';
@@ -263,7 +280,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like "@c", qr/removed \Q$d\E\/pgetc\/18\/main\/conf\.d\/hearth\.conf removed hearth's lines from \Q$d\E\/pgetc\/18\/main\/pg_hba\.conf config\.d\/database\.yml still points at 127\.0\.0\.1/, 'file, hba block, a word about database.yml' or diag explain \@c;
     ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'file gone'; is slurp("$d/pgetc/18/main/pg_hba.conf"), "local all all peer\n", 'only hearth\'s lines left the hba';
     my @data = $fm->data;
-    is_deeply [ map { $_->{path} } @data ], [ '/var/lib/postgresql/18/main', "$d/secrets/db.password" ], 'the cluster, then the password';
+    is_deeply [ map { $_->{path} } @data ], [ '/var/lib/postgresql/18/main', "$d/secrets/db.password", "$d/secrets/db.superuser.password" ], 'the cluster, then the passwords (the role\'s, the superuser\'s)';
     like $data[0]{what}, qr/the suite's whole database, every feature's schema/, 'the cluster is explained';
     @cmds = ();
     my @fd = $fm->forget_data;
@@ -272,6 +289,82 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     ok !-e "$d/secrets/db.password", 'password gone';
     like join("\n", map { $_->{what} } Hearth::DB->new(cli => cli_stub($cfg2), name => 'db', config => $cfg2, fcfg => { enabled => 0, manager => 'patroni' }, runner => $runner)->data), qr/this member's copy of the PostgreSQL cluster 18\/main \(the other members keep theirs\)/, 'under patroni the cluster is one member\'s copy';
     spew_atomic("$d/secrets/db.password", "pw\n", 0600);
+}
+
+# ---- the superuser of a database elsewhere (docs/db.md, "Roles of the features on a shared database"): psql over the
+# network as postgres with the cluster's superuser password in that child's environment -- never on a command line --,
+# the features' roles made with this node's password, never re-passworded on a database this node does not host
+{
+    local $pg{lsclusters} = '';                                                   # no cluster here
+    delete $ENV{PGPASSWORD};
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  port: 5432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/db.password\n");
+    my $cfgr = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my ($suf, $rolef) = ("$d/secrets/db.superuser.password", "$d/secrets/dns.password");
+    unlink $suf;
+    my (%role_err, @tried);
+    my $rm = Hearth::DB->new(cli => cli_stub($cfgr), name => 'db', config => $cfgr, fcfg => {}, runner => $runner,
+                             role_connect => sub ($role, $pw, $db) { push @tried, [ $role, $pw, $db ]; return $role_err{$role} });
+    my ($su, $why) = $rm->superuser_access;
+    ok !$su, 'no superuser without the secret';
+    is $why, "no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the suite brings $suf", 'the reason names the fix';
+    like exception(sub { $rm->superuser_sql('SELECT 1') }), qr/^cannot run SQL as the database superuser: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import/, 'superuser SQL dies with it';
+    is $rm->superuser_value('SELECT 1'), undef, 'superuser_value: undef'; is $rm->role_exists('pdns'), 0, 'role_exists: 0';
+    spew_atomic($suf, "su-secret\n", 0600);
+    ($su, $why) = $rm->superuser_access;
+    is_deeply $su, { via => 'remote', host => '203.0.113.30', port => 5432, password_file => $suf }, 'with the secret: the configured database as postgres';
+    @cmds = (); %remote = ();
+    $rm->superuser_sql("CREATE SCHEMA x;\n", 'hearth');
+    is_deeply $cmds[-1]{argv}, [ 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', '203.0.113.30', '-p', 5432, '-U', 'postgres', '-d', 'hearth', '-f', '-' ], 'psql over the network as postgres, the SQL on stdin';
+    is $cmds[-1]{pgpassword}, 'su-secret', 'the superuser password in that child\'s environment';
+    unlike "@{ $cmds[-1]{argv} }", qr/su-secret/, 'never on the command line'; ok !exists $ENV{PGPASSWORD}, 'and gone from ours afterwards';
+    is $rm->superuser_value("SELECT count(*) FROM pg_roles WHERE rolname = 'pdns'"), '0', 'a value the same way';
+    is_deeply [ @{ $cmds[-1]{argv} }[0 .. 10] ], [ 'psql', '-X', '-At', '-h', '203.0.113.30', '-p', 5432, '-U', 'postgres', '-d', 'postgres' ], 'the value query over the network';
+    { local $remote{rc} = 127; like exception(sub { $rm->superuser_sql('SELECT 1') }), qr/^superuser SQL failed: psql is not installed here: apt install postgresql-client/, 'psql missing on this node: says which package' }
+    { local $remote{rc} = 3; local $remote{err} = "ERROR: syntax error at or near \"x\"\nLINE 1: CREATE ROLE x LOGIN PASSWORD 'hunter2'\n";
+      like exception(sub { $rm->superuser_sql("CREATE ROLE x LOGIN PASSWORD 'hunter2';\n") }), qr/PASSWORD '\.\.\.'/, 'a password psql echoes back in an error is blanked'; }
+    # ensure_role: made with this node's password when it is missing there
+    @cmds = ();
+    is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef, sql => "ALTER ROLE pdns SET search_path = pdns;\n") ], ['created database role pdns on 203.0.113.30'], 'remote: the role is made';
+    is $cmds[-1]{stdin}, "CREATE ROLE pdns LOGIN PASSWORD 'rolepw';\nALTER ROLE pdns SET search_path = pdns;\n", 'the password on stdin, the extra SQL after it';
+    # exists and this node's file opens it: nothing -- a file just made here included (never ALTER ROLE on a database elsewhere)
+    @cmds = (); @tried = ();
+    is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], [], 'remote: exists and opens: nothing to do';
+    ok !(grep { ($_->{stdin} // '') =~ /ALTER ROLE/ } @cmds), 'no ALTER ROLE on a database this node does not host';
+    is_deeply \@tried, [ [ 'pdns', 'rolepw', undef ] ], 'the file was tried against the role instead';
+    # exists with another password (another node made it; its secret is not here): refused, with the fix
+    $role_err{pdns} = 'FATAL: password authentication failed for user "pdns"';
+    like exception(sub { $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) }), qr/^the pdns role exists on 203\.0\.113\.30 with another password than \Q$rolef\E has: hearth import from a node that has it \(every node that uses the role carries the same password, docs\/db\.md\)$/, 'remote: another password is refused, with the fix';
+    ok !(grep { ($_->{stdin} // '') =~ /ALTER ROLE/ } @cmds), 'still no ALTER ROLE';
+    $role_err{pdns} = 'no pg_hba.conf entry for host "203.0.113.9", user "pdns"';
+    like exception(sub { $rm->ensure_role('pdns', password => 'rolepw', file => $rolef) }), qr/^the pdns role exists on 203\.0\.113\.30 but cannot connect from here: no pg_hba\.conf entry/, 'remote: any other refusal is reported as it is';
+    # the doctor's line, for the feature's check()
+    spew_atomic($rolef, "rolepw\n", 0600);
+    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ 'the pdns role cannot connect to the database on 203.0.113.30:5432 (no pg_hba.conf entry for host "203.0.113.9", user "pdns")' ], 'doctor: the role cannot connect, as it is';
+    $role_err{pdns} = 'FATAL: password authentication failed for user "pdns"';
+    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ 'the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password authentication failed for user "pdns"): sudo hearth apply makes the role, or says that it exists with another password' ], 'doctor: with the superuser at hand, apply is the fix';
+    unlink $suf;
+    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [ "the pdns role cannot connect to the database on 203.0.113.30:5432 (FATAL: password authentication failed for user \"pdns\"); this node cannot make it: no password for the superuser of the database on 203.0.113.30 here: hearth import from a node of the suite brings $suf, then sudo hearth apply" ], 'doctor: without it, the import first';
+    delete $role_err{pdns};
+    is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [], 'doctor: quiet when the role connects';
+    is_deeply [ $rm->role_doctor('pdns', file => "$d/secrets/none") ], [], 'doctor: quiet without a readable secret (an unprivileged hearth status)';
+    # no superuser at all: the role must exist and open with the file
+    is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', file => $rolef) ], [], 'no superuser, the role opens: fine';
+    $role_err{pdns} = 'FATAL: password authentication failed for user "pdns"';
+    like exception(sub { $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) }), qr/^the pdns role cannot connect to the database on 203\.0\.113\.30:5432 \(FATAL: password authentication failed for user "pdns"\); this node cannot make or fix it: no password for the superuser of the database on 203\.0\.113\.30 here: hearth import from a node of the suite brings \Q$suf\E$/, 'no superuser, the role does not open: the import is the fix';
+    delete $role_err{pdns};
+    # the local path is as it was: a cluster here wins, runuser over the socket, a new file sets the password of a role that exists
+    { local $pg{lsclusters} = "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/x.log\n";
+      my ($l) = $rm->superuser_access; is_deeply $l, { via => 'local', port => 5432 }, 'a cluster here: local access';
+      @cmds = (); %local_roles = ();
+      is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], ['created database role pdns'], 'local: made';
+      is_deeply [ @{ $cmds[-1]{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser as before'; ok !defined $cmds[-1]{pgpassword}, 'no PGPASSWORD on the local path';
+      is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], ['set the pdns role password'], 'local: a new file sets the password of a role that exists (the other nodes import from here)';
+      like $cmds[-1]{stdin}, qr/^ALTER ROLE pdns WITH LOGIN PASSWORD 'rolepw';\n$/, 'by ALTER ROLE on stdin';
+      is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', file => $rolef) ], [], 'local: exists, the file is not new: nothing';
+      is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [], 'doctor: nothing on the node of the cluster (its own doctor speaks)';
+    }
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+    unlink $rolef;
 }
 
 done_testing;
