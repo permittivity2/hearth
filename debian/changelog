@@ -1,3 +1,31 @@
+hearthd (0.63.0) unstable; urgency=medium
+
+  [ edge ]
+  * features.edge.gateway: the fleet's default route as the edge feature's
+    floating address, floated between the edges by keepalived like the mail
+    pool's vip. Every edge that sets it turns forwarding on (a file in
+    /etc/sysctl.d, sysctl -w at apply) and asks the firewall for the data
+    network in on its interface and out of the public one, masqueraded: the
+    fleet's outbound (mail, apt, Let's Encrypt) leaves as the holder's public
+    address, and the nodes never need a route of their own to the internet.
+    `hearth edge status` says who holds it and as what address it leaves; the
+    doctor says when the firewall feature is off, ip_forward is 0, the nat
+    chain is not live or there is no default route. Proved on two edges: the
+    holder stopped, the other took the address in 3 s and a node's egress
+    changed with it.
+
+  [ firewall ]
+  * A module may ask for forwarding (firewall_forward()): the forward chain
+    gets its accept lines and a postrouting nat chain masquerades what it
+    asks for. Nothing asks, nothing changes: the forward chain stays a bare
+    drop and the ruleset is byte-identical to before.
+
+  [ vip ]
+  * The edge's vip key is `gateway`; its messages say gateway where the
+    others say vip.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 18 Dec 2026 22:19:30 -0600
+
 hearthd (0.62.1) unstable; urgency=medium
 
   [ db ]
