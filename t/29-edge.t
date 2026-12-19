@@ -612,6 +612,53 @@ like $out, qr/^the nodes say what they said before\nedge: /m, 'nothing new';
 is $rc, 0, 'quiet refresh ok'; is $out, '', 'quiet: nothing changed, nothing said';
 ($rc, $out, my $err) = run_verb(edge(), 'refresh', '--loud'); like $err, qr/usage: hearth edge refresh \[--quiet\]/, 'an unknown option is refused';
 
+# ---- a refresh whose routes change the port set re-renders the firewall (the timer learns routes nobody applied: the
+# firewall feature's rules from the last apply would leave the new ports closed). The firewall module is asked to
+# reconcile -- here a fake counting the calls; the port set the firewall last rendered is kept in the state.
+package FakeFirewall { sub new ($c) { bless { renders => 0 }, $c } sub reconcile ($self) { $self->{renders}++; return $self->{quiet} ? () : ('updated /etc/nftables.conf (open 25, 80, 443)', 'loaded the ruleset') } }
+my $fw = FakeFirewall->new;
+%answers = ('10.50.2.11' => node_answer(hostname => 'node-a', hosts => ['home.test']), '10.50.2.12' => node_answer(hostname => 'node-b', hosts => ['drive.home.test']));
+edge(firewall => $fw)->prepare;
+is $fw->{renders}, 0, 'an apply records the port set and asks the firewall for nothing (it renders after the edge in the same run)';
+is_deeply edge()->state->{firewall_ports}, ['80/tcp', '443/tcp'], 'the set the firewall rendered with, in the state';
+is_deeply [ edge(firewall => $fw)->firewall_follow ], [], 'the same set: nothing to follow'; is $fw->{renders}, 0, 'no render';
+# a mail pool appears: four ports more
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test'], mail => 1);
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh');
+is $rc, 0, 'refresh ok';
+like $out, qr/^  the routes changed the ports the firewall opens \(added 25\/tcp, 143\/tcp, 587\/tcp, 993\/tcp\): firewall updated \/etc\/nftables\.conf \(open 25, 80, 443\), loaded the ruleset$/m, 'the refresh says the firewall was re-rendered, and for which ports' or diag $out;
+is $fw->{renders}, 1, 'one firewall render';
+is_deeply edge()->state->{firewall_ports}, [qw(25/tcp 80/tcp 143/tcp 443/tcp 587/tcp 993/tcp)], 'the state follows';
+# the same set again, and a route change that keeps the set: no render
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh');
+unlike $out, qr/firewall/, 'nothing new: the firewall is not mentioned'; is $fw->{renders}, 1, 'and not rendered';
+$answers{'10.50.2.12'} = node_answer(hostname => 'node-b', hosts => ['drive.home.test', 'notes.home.test']);
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh');
+like $out, qr/new answers from 10\.50\.2\.12/, 'a new site'; unlike $out, qr/firewall/, 'the port set is the same: the firewall is left alone'; is $fw->{renders}, 1, 'still one render';
+# quiet (the timer): the firewall line is a change, so it is said
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test'], mail => 1, dns => 1);
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh', '--quiet');
+like $out, qr/the routes changed the ports the firewall opens \(added 53\/tcp, 53\/udp\)/, '--quiet still says it'; is $fw->{renders}, 2, 'rendered again';
+# ports gone: rendered too; a firewall that has nothing to change is said so
+$fw->{quiet} = 1;
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test']);
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh');
+like $out, qr/the routes changed the ports the firewall opens \(removed 25\/tcp, 53\/tcp, 53\/udp, 143\/tcp, 587\/tcp, 993\/tcp\): the firewall is already as it should be$/m, 'ports removed: the firewall asked, nothing to change said so' or diag $out;
+is $fw->{renders}, 3, 'rendered'; delete $fw->{quiet};
+# no record yet (a state from before this): the firewall is asked once, idempotently
+{ my $st = JSON::PP->new->decode(slurp("$d/state/routes.json")); delete $st->{firewall_ports}; spew_atomic("$d/state/routes.json", JSON::PP->new->encode($st)); }
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh');
+like $out, qr/the routes changed the ports the firewall opens \(added 80\/tcp, 443\/tcp\)/, 'no record: everything counts as added, the firewall asked'; is $fw->{renders}, 4, 'once';
+($rc, $out) = run_verb(edge(firewall => $fw), 'refresh'); is $fw->{renders}, 4, 'recorded: not again';
+# without the firewall feature here only the record is kept, nothing said; with it enabled the real module is the one asked
+$answers{'10.50.2.11'} = node_answer(hostname => 'node-a', hosts => ['home.test'], mail => 1);
+is edge()->firewall, undef, 'no firewall feature: nothing to ask';
+($rc, $out) = run_verb(edge(), 'refresh');
+unlike $out, qr/firewall/, 'nothing said'; is_deeply edge()->state->{firewall_ports}, [qw(25/tcp 80/tcp 143/tcp 443/tcp 587/tcp 993/tcp)], 'but the set is recorded';
+spew_atomic("$d/config.d/firewall.yml", "features:\n  firewall:\n    enabled: true\n");
+isa_ok edge()->firewall, 'Hearth::Firewall', 'the firewall feature enabled: its module';
+unlink "$d/config.d/firewall.yml";
+
 # ---- disable puts nginx back; forget drops the kept answers too
 $e = edge();
 @ch = $e->disabled;

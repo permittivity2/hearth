@@ -203,7 +203,10 @@ sudo hearth edge test                nginx -t
 
 **`hearth-edge-refresh.timer`** runs `hearth edge refresh --quiet` every 5 minutes (and 2 minutes after boot), so a
 node that gained a site -- a feature enabled there -- is routed within that long without anyone's hand; a node that
-does not answer keeps its last answer.
+does not answer keeps its last answer. A refresh whose routes change the set of ports the edge listens on (a mail pool
+appearing brings 25/587/143/993, a dns node 53) re-renders and loads the firewall feature's rules in the same run and
+says so (`the routes changed the ports the firewall opens (added 25/tcp, ...)`); the ports no longer wait for the next
+`hearth apply`.
 
 `hearth edge status` probes every backend -- every member of every pool, the mail vip for 143/993 -- and exits 1
 when one does not answer (a pool keeps answering through its other members meanwhile; the stream log shows which);
