@@ -55,7 +55,14 @@ middle click is the browser's: a new tab), so a tile opens in a new tab like any
 
 `hearth apply` merges the layers into `/var/lib/hearth/theme/`; nginx serves that directory at `/_theme/`
 on every site (`/_theme/theme.css`, `/_theme/logo.svg`, ...), and the daemons read their page parts from
-it. The files are the same on every node that serves pages: put the skin on each (or ship it in a package).
+it. The files are the same on every node that serves pages, and **`hearth export | hearth import` carries them**:
+the bundle takes every file under `/etc/hearth/theme/` (any skin, text as text, a png as base64; up to 2 MB in
+all -- a bigger skin is a package) and the `theme:` block, and import writes the files to the same paths (root,
+0644, directories 0755) and the block as `/etc/hearth/config.d/theme.yml` when the node has no `theme:` of its
+own anywhere. So put the logo on the first node before the others join, and they join with it; a node that
+joined before the logo gets it from the next `export | import` (then `hearth apply` there). Import adds and
+replaces, it never removes: a file a node has that the bundle lacks stays until you remove it by hand. A skin
+under `/usr/share/hearth/theme/<name>/` travels as a package instead and is never in the bundle.
 
 ## For an app's templates
 

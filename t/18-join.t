@@ -37,7 +37,7 @@ run_cmd('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_cur
 sub cli_for ($conf, $features) { my $cfg = Hearth::Config->new(conf_path => $conf); return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, features => Hearth::Features->new(dir => $features), node => bless({}, 'FakeNode') }, 'Hearth::CLI' }
 sub with_env ($dir, $code) {
     local $ENV{HEARTH_CONF} = "$dir/hearth.conf"; local $ENV{HEARTH_FEATURES_DIR} = "$dir/features"; local $ENV{HEARTH_SECRETS_DIR} = "$dir/secrets";
-    local $ENV{HEARTH_CA_DIR} = "$dir/ca"; local $ENV{HEARTH_TLS_DIR} = "$dir/tls"; local $ENV{HEARTH_DKIM_DIR} = "$dir/dkim"; local $ENV{HEARTH_STATE} = "$dir/state.yml"; local $ENV{HEARTH_SYSTEMD_ETC} = "$dir/etc"; local $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+    local $ENV{HEARTH_THEME_ETC} = "$dir/theme"; local $ENV{HEARTH_CA_DIR} = "$dir/ca"; local $ENV{HEARTH_TLS_DIR} = "$dir/tls"; local $ENV{HEARTH_DKIM_DIR} = "$dir/dkim"; local $ENV{HEARTH_STATE} = "$dir/state.yml"; local $ENV{HEARTH_SYSTEMD_ETC} = "$dir/etc"; local $ENV{HEARTH_NO_ROOT_CHECK} = 1;
     return $code->();
 }
 
@@ -206,6 +206,59 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     { no warnings 'redefine'; local *Hearth::CLI::run = \&Hearth::CLI::run; }
     my $imp = with_env($n, sub { my $cli = cli_for("$n/hearth.conf", "$n/features"); $cli->{in} = $fh; my ($o2, $e2) = ('', ''); open my $oh, '>', \$o2; $cli->{out} = $oh; my $r = $cli->cmd_import; close $oh; [ $r, $o2 ] });
     is $imp->[0], 0, 'cmd_import ok'; like $imp->[1], qr/nothing to change: this node already has the suite\x27s identity/, 'idempotent through the CLI';
+}
+
+# ---- the look travels: every file under /etc/hearth/theme (text as text, a png as base64) and the theme: block;
+# import adds and replaces, never removes, and leaves a node's own theme block alone
+{
+    ok !exists $b->{theme_files} && !exists $b->{theme}, 'a node with no skin files and no theme block exports neither';
+    my $logo = qq{<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 40"><text x="4" y="28">Home \xc2\xb7 Test</text></svg>\n};   # bytes: a UTF-8 middle dot
+    my $png = join '', map { chr } 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0xff, 0xfe, 0x01, 0x80, 0x7f;
+    mkdir "$a/theme"; mkdir "$a/theme/default"; mkdir "$a/theme/blue";
+    spew_atomic("$a/theme/default/logo.svg", $logo); spew_atomic("$a/theme/default/pic.png", $png); spew_atomic("$a/theme/blue/theme.css", ":root { --surface: #123; }\n");
+    spew_atomic("$a/theme/default/.logo.svg.swp", "an editor's leftover\n");
+    spew_atomic("$a/config.d/theme.yml", "theme:\n  skin: blue\n  product: Home Suite\n  footer: \"Run by us - https://us.example/\"\n");
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    my $tb = YAML::XS::Load($bundle);
+    is_deeply [ sort keys %{ $tb->{theme_files} } ], [qw(blue/theme.css default/logo.svg default/pic.png)], 'every file under the theme directory by relative path; the dotfile left out';
+    my $want = $logo; utf8::decode($want);
+    is $tb->{theme_files}{'default/logo.svg'}{text}, $want, 'text travels as text'; ok !exists $tb->{theme_files}{'default/logo.svg'}{base64}, 'not as base64';
+    is $tb->{theme_files}{'default/pic.png'}{base64}, MIME::Base64::encode_base64($png, ''), 'binary travels as base64'; ok !exists $tb->{theme_files}{'default/pic.png'}{text}, 'not as text';
+    like $bundle, qr/Home \xc2\xb7 Test/, 'the character is in the bundle once (no double encoding)';
+    is_deeply $tb->{theme}, { skin => 'blue', product => 'Home Suite', footer => 'Run by us - https://us.example/' }, 'the theme: block';
+    # b has nothing of its own: the files and the block
+    my @tch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) });
+    is_deeply \@tch, [ "wrote $n/theme/blue/theme.css", "wrote $n/theme/default/logo.svg", "wrote $n/theme/default/pic.png", "theme: footer, product, skin written to $n/config.d/theme.yml" ], 'import writes the files and the theme block' or diag explain \@tch;
+    is slurp("$n/theme/default/logo.svg"), $logo, 'the logo, byte for byte'; is slurp("$n/theme/default/pic.png"), $png, 'the png, byte for byte'; is slurp("$n/theme/blue/theme.css"), ":root { --surface: #123; }\n", 'the skin\'s stylesheet';
+    is((stat "$n/theme/default/logo.svg")[2] & 0777, 0644, 'files 0644'); is((stat "$n/theme/default")[2] & 0777, 0755, 'directories 0755'); ok !-e "$n/theme/default/.logo.svg.swp", 'the dotfile stayed home';
+    my $tcfg = with_env($n, sub { Hearth::Config->new(conf_path => "$n/hearth.conf")->load });
+    is_deeply $tcfg->{theme}, { skin => 'blue', product => 'Home Suite', footer => 'Run by us - https://us.example/' }, 'the theme block is config on b now (config.d/theme.yml)';
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) }) ], [], 'again: nothing (same files, block present)';
+    # a changed logo on a replaces b's; a file b has that the bundle lacks stays
+    spew_atomic("$n/theme/default/favicon.svg", "<svg/>\n");
+    spew_atomic("$a/theme/default/logo.svg", "<svg>v2</svg>\n");
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) }) ], [ "replaced $n/theme/default/logo.svg" ], 'a changed file is replaced, nothing else touched';
+    is slurp("$n/theme/default/logo.svg"), "<svg>v2</svg>\n", 'new content'; ok -f "$n/theme/default/favicon.svg", 'a file of b\'s own stays: import adds and replaces, never removes';
+    # a node with a theme block of its own keeps it; the files come anyway
+    my $o = tempdir(CLEANUP => 1);
+    mkdir "$o/$_" for qw(config.d features secrets ca tls etc);
+    spew_atomic("$o/hearth.conf", "base_domain: home.test\ninclude: $o/config.d/\ntheme:\n  product: Our Name\n");
+    spew_atomic("$o/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates db);
+    my @och = with_env($o, sub { Hearth::Join->new(cli => cli_for("$o/hearth.conf", "$o/features"))->import_bundle($bundle) });
+    is scalar(grep { m{^wrote \Q$o\E/theme/} } @och), 3, 'the three files written there too'; ok !(grep { /^theme: / } @och), 'the theme block is not written over one of its own' or diag explain \@och;
+    ok !-e "$o/config.d/theme.yml", 'no theme.yml'; is with_env($o, sub { Hearth::Config->new(conf_path => "$o/hearth.conf")->load })->{theme}{product}, 'Our Name', 'its own block kept';
+    # a path in a bundle that climbs or hides is left out
+    my $junk = YAML::XS::Load($bundle);
+    $junk->{theme_files} = { '../evil' => { text => 'x' }, '.hidden/x' => { text => 'x' }, 'default/../../x' => { text => 'x' }, '/abs' => { text => 'x' }, 'default/.x' => { text => 'x' }, 'ok/fine.css' => { text => 'y' }, 'default/nothing' => { size => 3 } };
+    my @jch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle(YAML::XS::Dump($junk)) });
+    is_deeply \@jch, [ "wrote $n/theme/ok/fine.css" ], 'only a plain relative path with content is written' or diag explain \@jch;
+    # over the cap: refused, with the way out
+    spew_atomic("$a/theme/default/big.bin", "\0" x (2 * 1024 * 1024 + 1));
+    my $te = with_env($a, sub { eval { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }; $@ });
+    like $te, qr{^export: the skin under \Q$a\E/theme is 2\.0 MB; the bundle carries up to 2 MB -- a skin that size is shipped as a package}, 'a skin over 2 MB is refused';
+    unlink "$a/theme/default/big.bin";
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
 
 done_testing;

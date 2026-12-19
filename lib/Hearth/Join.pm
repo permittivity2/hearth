@@ -5,6 +5,9 @@ use YAML::XS ();
 use Hearth;
 use File::Path qw(make_path);
 use Hearth::Fleet::Sign ();
+use Hearth::Theme ();
+use MIME::Base64 qw(encode_base64 decode_base64);
+use File::Basename qw(dirname);
 use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 
 # Joining a node to the suite:
@@ -15,14 +18,16 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 # base_domain, how to reach the database (the exporter's own listen address, never
 # 127.0.0.1), the suite's role passwords, the Hearth CA, the DKIM keys (every mail
 # node of a domain must sign with the same ones) and which selector signs, the fleet
-# block (nodes, edges, metrics, the masters the exporting node answers to) and the
-# exporting node's own master key line with its address (fleet.master). `hearth
-# import` on another node reads it on stdin and writes the config drop-ins, secrets
-# and keys, imports the CA (reissuing its certificate when the certificates feature
-# is on), and allows the masters -- the exporter first of all, so a node trusts its
-# master from the moment it joins (docs/fleet.md) -- after which `hearth enable
-# identity login mail fleet ...` there joins the same accounts, mail, CA and fleet.
-# Idempotent: a second import changes nothing.
+# block (nodes, edges, metrics, the masters the exporting node answers to), the
+# exporting node's own master key line with its address (fleet.master), and the
+# suite's look: every file under /etc/hearth/theme (the skin, docs/theme.md) and the
+# theme: block. `hearth import` on another node reads it on stdin and writes the
+# config drop-ins, secrets, keys and skin files, imports the CA (reissuing its
+# certificate when the certificates feature is on), and allows the masters -- the
+# exporter first of all, so a node trusts its master from the moment it joins
+# (docs/fleet.md) -- after which `hearth enable identity login mail fleet ...` there
+# joins the same accounts, mail, CA, fleet and look. Idempotent: a second import
+# changes nothing; import adds and replaces, it never removes a file or a setting.
 #
 # The bundle carries secrets: pipe it, never keep it.
 
@@ -52,6 +57,33 @@ sub dkim_keys {
     closedir $dh;
     return \%k;
 }
+
+# the skin: every file under /etc/hearth/theme, as a joining node needs it (one that joined without
+# them shows the stock NEED LOGO placeholder); { 'default/logo.svg' => bytes, ... }. Names starting with a
+# dot and anything that is not a regular file are left out -- Hearth::Theme does not read them either.
+sub theme_dir { return Hearth::Theme::etc_dir() }
+use constant THEME_MAX => 2 * 1024 * 1024;   # a skin bigger than this is a package, not a bundle
+sub theme_files {
+    my $dir = theme_dir();
+    my %f;
+    return \%f unless -d $dir;
+    my @todo = ('');
+    while (defined(my $rel = shift @todo)) {
+        my $p = length $rel ? "$dir/$rel" : $dir;
+        opendir(my $dh, $p) or next;
+        for my $e (sort grep { !/^\./ } readdir $dh) {
+            my $r = length $rel ? "$rel/$e" : $e;
+            if (-d "$p/$e") { push @todo, $r } elsif (-f _) { $f{$r} = slurp("$p/$e") }
+        }
+        closedir $dh;
+    }
+    return \%f;
+}
+# text travels as text in the bundle (UTF-8, no control characters but tab and newlines: svg, css, js,
+# templates), anything else -- a png, say -- as base64
+sub _is_text ($bytes) { return 0 if $bytes =~ /[^\t\n\r\x20-\x7e\x80-\xff]/; my $c = $bytes; return utf8::decode($c) ? 1 : 0 }
+# a path in the bundle this node will write under its theme directory: relative, plain names, no dot segments
+sub _theme_path_ok ($rel) { return defined $rel && $rel =~ m{^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*$} ? 1 : 0 }
 
 sub bundle ($self) {
     my $cli = $self->cli;
@@ -90,6 +122,13 @@ sub bundle ($self) {
         my %mail = map { $_ => $m->{$_} } grep { defined $m->{$_} } @{ +DKIM_KEYS };
         $out{mail} = \%mail if %mail;
     }
+    my $theme = theme_files();                           # the look is the suite's: the skin and the theme: block travel
+    if (%$theme) {
+        my $total = 0; $total += length $theme->{$_} for keys %$theme;
+        die sprintf("export: the skin under %s is %.1f MB; the bundle carries up to %d MB -- a skin that size is shipped as a package (/usr/share/hearth/theme/<name>, docs/theme.md)\n", theme_dir(), $total / 1048576, THEME_MAX / 1048576) if $total > THEME_MAX;
+        $out{theme_files} = { map { my $b = $theme->{$_}; $_ => (_is_text($b) ? do { utf8::decode($b); +{ text => $b } } : { base64 => encode_base64($b, '') }) } sort keys %$theme };
+    }
+    $out{theme} = $cfg->{theme} if ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} };
     my $host_name = eval { $cli->node->hostname } // 'this node';
     local $YAML::XS::Boolean = 'JSON::PP';
     return "# hearth export -- the suite's identity for another node; `sudo hearth import` reads it on stdin.\n"
@@ -196,6 +235,29 @@ sub import_bundle ($self, $text) {
             next if $fl->allows($m->{key}, \@from);
             push @changed, $fl->allow_master($m->{key} =~ s/^\s+|\s+$//gr, \@from);
         }
+    }
+    if (ref $b->{theme_files} eq 'HASH') {              # the skin: the same files on every node that serves pages (docs/theme.md)
+        my $dir = theme_dir();
+        for my $rel (sort keys %{ $b->{theme_files} }) {
+            next unless _theme_path_ok($rel);
+            my $f = $b->{theme_files}{$rel};
+            next unless ref $f eq 'HASH';
+            my $bytes;
+            if    (defined $f->{text})   { $bytes = $f->{text}; utf8::encode($bytes) if utf8::is_utf8($bytes) }
+            elsif (defined $f->{base64}) { $bytes = decode_base64($f->{base64}) }
+            else { next }
+            my $p = "$dir/$rel";
+            my $had = -f $p;
+            next if $had && slurp($p) eq $bytes;
+            chmod 0755, make_path(dirname($p));                # the directories it makes, 0755 whatever the umask
+            spew_atomic($p, $bytes, 0644);
+            push @changed, ($had ? 'replaced' : 'wrote') . " $p";
+        }
+    }
+    # the theme: block (skin, product, footer, sites) is the suite's; written where this node has none of its own
+    if (ref $b->{theme} eq 'HASH' && %{ $b->{theme} } && !(ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} })) {
+        my $path = $cli->config->update_dropin('theme', sub ($doc) { $doc->{theme} = $b->{theme} }, "# The suite's look (hearth import): theme.skin, product, footer, sites -- docs/theme.md.\n");
+        push @changed, 'theme: ' . join(', ', sort keys %{ $b->{theme} }) . " written to $path";
     }
     return @changed;
 }
