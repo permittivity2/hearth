@@ -54,7 +54,9 @@ uid **5004** where that is free; the doctor says when the root is owned by anoth
 servers on one shared root is then a matter of the nodes' `features.backup.repository` URLs: one receiving machine
 at a time per repository, as borg wants.
 
-borg arrives over ssh as the node's root, so the firewall feature opens **22/tcp to the nodes that back up here**:
+borg arrives over ssh as the node's root (with hearth's own key, `/etc/hearth/backup/id_ed25519` since 0.67; a
+node wired with root's `~/.ssh` key before copies it there on its next apply and keeps working), so the firewall
+feature opens **22/tcp to the nodes that back up here**:
 the networks in `allow` when set, else every address in `fleet.nodes` -- on top of its own ssh rule for the admin
 networks. Without either, nothing extra: the admin networks reach ssh already (a one-node suite).
 
@@ -63,7 +65,7 @@ networks. Without either, nothing extra: the admin networks reach ssh already (a
 On the node (backup enabled there; `sudo hearth enable backup` if not):
 
 ```
-sudo hearth backup key                     # root's ssh public key, made if missing; one line on stdout
+sudo hearth backup key                     # the node's ssh public key (/etc/hearth/backup/id_ed25519), made if missing; one line on stdout
 ```
 
 Here, with that line on stdin:

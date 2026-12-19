@@ -4,6 +4,7 @@
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
+use File::Path qw(remove_tree);
 use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
@@ -25,7 +26,7 @@ my (@cmds, %repo);
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], env => { BORG_PASSPHRASE => $ENV{BORG_PASSPHRASE}, PGPASSWORD => $ENV{PGPASSWORD}, BORG_RSH => $ENV{BORG_RSH} } };
-    if ($cmd[0] eq 'ssh-keygen') { my $f = $cmd[-1]; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n"); return (0, '', '') }
+    if ($cmd[0] eq 'ssh-keygen') { return (0, "ssh-ed25519 AAAAderived root\@ct\n", '') if $cmd[1] eq '-y'; my $f = $cmd[-1]; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n"); return (0, '', '') }
     if ($cmd[0] eq 'borg') {
         return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
         if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
@@ -108,6 +109,33 @@ spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.0.0.9\n  port: 64
 @cmds = (); bk()->run_backup;
 like "@{ $cmds[0]{argv} }", qr/^pg_dump -Fc -h 10\.0\.0\.9 -p 6432 -U hearth -f \Q$d\E\/stage\/hearth\.pgdump hearth$/, 'remote dump'; is $cmds[0]{env}{PGPASSWORD}, 'dbpw', 'PGPASSWORD from the secret file'; unlike "@{ $cmds[0]{argv} }", qr/dbpw/, 'not on argv';
 $fakedb->{port} = 5432;
+# ---- shared storage: borg create runs with the owning groups of its paths added (the share opens to the group, not to a container's root)
+{
+    my $gid = (stat "$d/etc_hearth")[5];
+    is_deeply [ bk()->storage_groups("$d/etc_hearth", "$d/stage", "$d/nowhere", "$d/etc_hearth") ], [ $gid ], 'storage_groups: one gid per owner, a missing path skipped, no repeats';
+    is_deeply [ bk()->storage_groups('/') ], [], 'gid 0 is left out (root reads its own)';
+    my @seen;
+    { no warnings 'redefine'; my $orig = \&Hearth::Backup::as_groups; local *Hearth::Backup::as_groups = sub ($self, $gids, $code) { push @seen, [@$gids]; $orig->($self, $gids, $code) };
+      @cmds = (); my @r = bk()->run_backup;
+      like "@r", qr/read with the groups \S+/, 'the report names the groups' or diag explain \@r; }
+    is_deeply \@seen, [[ $gid ]], 'borg create ran inside as_groups with the gids of the paths' or diag explain \@seen;
+    is_deeply bk()->state->{groups}, [ $gid ], 'and the state records them';
+    ok((grep { $_->{argv}[1] eq 'create' } @cmds), 'the create call was made');
+    # as_groups itself: the code's result comes back; without root the groups are left alone (as root, restored)
+    my $before = $);
+    is_deeply [ bk()->as_groups([ 5000, 33 ], sub { (1, 2) }) ], [ 1, 2 ], 'as_groups returns what the code returns';
+    is $), $before, 'the process groups afterwards are as before';
+    is_deeply [ bk()->as_groups([], sub { 'x' }) ], ['x'], 'no gids: the code runs as is';
+    # the doctor's note: a backed-up directory the backup cannot open, by name
+    SKIP: {
+        skip 'running as root: everything is readable', 3 if $> == 0;
+        mkdir "$d/locked"; chmod 0000, "$d/locked";
+        my @n = bk(paths => ["$d/locked"])->unreadable_notes;
+        is scalar @n, 1, 'one note'; like $n[0], qr/^cannot read \Q$d\E\/locked \(Permission denied\) even as its group \S+: the backup will fail on it -- on a share, the directory's group and mode are set on the storage side/, 'names the path and the group';
+        is_deeply [ bk()->unreadable_notes ], [], 'nothing when every path opens';
+        chmod 0700, "$d/locked";
+    }
+}
 # a failed run is recorded
 $repo{create_fail} = 1;
 sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
@@ -166,50 +194,79 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     { my $dry = bk(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = bv($dry, 'drill'); like $out, qr/^would extract .* and read the database dump back/, 'dry run' }
 }
 
-# ---- a backup server: root's key for it, and the ssh options that pin the server
+# ---- a backup server: the node's key for it (hearth's own, under /etc/hearth/backup), and the ssh options that pin the server
 {
-    local $ENV{HEARTH_ROOT_SSH} = "$d/root_ssh";
+    local $ENV{HEARTH_ROOT_SSH} = "$d/root_ssh";   # root's ~/.ssh, where the key lived before 0.67
+    my $key = "$d/etc_hearth/backup/id_ed25519";
     my $rb = bk(repository => 'ssh://hearth-backups@203.0.113.9/./ct');
-    is $rb->key_file, "$d/root_ssh/id_ed25519", 'root\'s key'; is $rb->known_hosts, "$d/etc_hearth/backup/known_hosts", 'hearth\'s own known_hosts, inside the config backup';
+    is $rb->key_file, $key, 'the key is hearth\'s own, next to known_hosts (the fleet listener cannot see root\'s home)'; is $rb->known_hosts, "$d/etc_hearth/backup/known_hosts", 'hearth\'s own known_hosts, inside the config backup';
+    is $rb->old_key_file, "$d/root_ssh/id_ed25519", 'root\'s key, the old place';
     is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts", 'BORG_RSH: no prompts, the server pinned on first contact, a changed key refused';
-    like join("\n", @{ $rb->check->{notes} }), qr/root has no ssh key for the remote repository yet: sudo hearth backup key makes one/, 'no key yet: noted';
+    like join("\n", @{ $rb->check->{notes} }), qr/no ssh key for the remote repository yet: sudo hearth backup key makes one/, 'no key yet: noted';
     $repo{exists} = 0;
-    eval { $rb->prepare }; like $@, qr/^the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct is remote and root has no ssh key yet: sudo hearth backup key makes one and prints it for the backup server \(hearth backupserver add <this node> there\), then sudo hearth apply$/, 'prepare stops with the directions, not a borg error';
+    eval { $rb->prepare }; like $@, qr/^the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct is remote and this node has no ssh key for it yet: sudo hearth backup key makes one and prints it for the backup server \(hearth backupserver add <this node> there\), then sudo hearth apply$/, 'prepare stops with the directions, not a borg error';
     ok !grep({ $_->{argv}[1] eq 'init' } @cmds), 'no init attempted';
     $repo{exists} = 1;
     @cmds = ();
     my ($rc, $out, $err, $x) = bv($rb, 'key');
     is $rc, 0, 'key' or diag $x; is $out, "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n", 'the public key alone on stdout (it pipes into hearth backupserver add)';
     like $err, qr/^On the backup server, with that line on stdin:  sudo hearth backupserver add ct   -- it prints the repository URL;\nthen here: features\.backup\.repository: <that URL> in \/etc\/hearth\/config\.d\/backup\.yml, sudo hearth apply, sudo hearth backup run\.\n$/, 'the directions on stderr, naming this host';
-    is_deeply [ map { $_->{argv} } grep { $_->{argv}[0] eq 'ssh-keygen' } @cmds ], [[ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'root@ct (hearth backup)', '-f', "$d/root_ssh/id_ed25519" ]], 'ssh-keygen: ed25519, no passphrase, root\'s path';
-    is((stat "$d/root_ssh")[2] & 0777, 0700, '.ssh made 0700'); is((stat "$d/root_ssh/id_ed25519")[2] & 0777, 0600, 'key 0600');
+    is_deeply [ map { $_->{argv} } grep { $_->{argv}[0] eq 'ssh-keygen' } @cmds ], [[ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'root@ct (hearth backup)', '-f', $key ]], 'ssh-keygen: ed25519, no passphrase, hearth\'s path';
+    is((stat "$d/etc_hearth/backup")[2] & 0777, 0700, 'the directory is root-only'); is((stat $key)[2] & 0777, 0600, 'key 0600'); ok !-e "$d/root_ssh", 'root\'s ~/.ssh untouched (not even made)';
     @cmds = ();
     ($rc, $out) = bv($rb, 'key'); is $out, "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n", 'second time: the same key'; ok !grep({ $_->{argv}[0] eq 'ssh-keygen' } @cmds), 'not made again';
-    is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts -i $d/root_ssh/id_ed25519 -o IdentitiesOnly=yes", 'with the key: that key only';
-    unlike join("\n", @{ $rb->check->{notes} }), qr/root has no ssh key/, 'note gone';
+    is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts -i $key -o IdentitiesOnly=yes", 'with the key: that key only';
+    unlike join("\n", @{ $rb->check->{notes} }), qr/no ssh key/, 'note gone';
     @cmds = (); $rb->borg('info', '--json', $rb->repository);
     is $cmds[0]{env}{BORG_RSH}, $rb->borg_rsh, 'borg gets it in BORG_RSH'; ok -d "$d/etc_hearth/backup", 'the known_hosts directory exists for ssh to write into'; is((stat "$d/etc_hearth/backup")[2] & 0777, 0700, 'root-only');
     is_deeply [ bk()->prepare ], [], 'a local repository: prepare unchanged';
+
+    # a node wired before 0.67 has root's key: apply copies it (never moves or edits it), says so once, and the server needs nothing
+    unlink $key, "$key.pub";
+    mkdir "$d/root_ssh"; chmod 0700, "$d/root_ssh";
+    spew_atomic("$d/root_ssh/id_ed25519", "ROOTS PRIVATE\n", 0600); spew_atomic("$d/root_ssh/id_ed25519.pub", "ssh-ed25519 AAAAroots root\@ct\n");
+    like join("\n", @{ $rb->check->{notes} }), qr/^the ssh key for the remote repository is still root's own \(\Q$d\E\/root_ssh\/id_ed25519\): sudo hearth apply copies it to \Q$key\E \(root's files stay as they are\)$/m, 'the doctor says what apply will do';
+    { my $dry = bk(repository => 'ssh://hearth-backups@203.0.113.9/./ct'); $dry->{cli}{opt}{'dry-run'} = 1;
+      is_deeply [ $dry->migrate_key ], ["would copy root's ssh key $d/root_ssh/id_ed25519 to $key (root's files untouched)"], 'dry run says'; ok !-e $key, 'and copies nothing' }
+    @cmds = ();
+    my @ch = $rb->prepare;
+    is_deeply \@ch, ["copied root's ssh key $d/root_ssh/id_ed25519 to $key (root's files untouched; the backup server knows this key already)"], 'apply copies the key and says so' or diag explain \@ch;
+    is slurp($key), "ROOTS PRIVATE\n", 'the same private key'; is((stat $key)[2] & 0777, 0600, 'mode 0600'); is slurp("$key.pub"), "ssh-ed25519 AAAAroots root\@ct\n", 'and its public half';
+    is slurp("$d/root_ssh/id_ed25519"), "ROOTS PRIVATE\n", 'root\'s private key still there'; ok -f "$d/root_ssh/id_ed25519.pub", 'and its .pub'; ok !grep({ $_->{argv}[0] eq 'ssh-keygen' } @cmds), 'no key made';
+    is_deeply [ $rb->prepare ], [], 'the next apply: nothing to say';
+    is $rb->borg_rsh, "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$d/etc_hearth/backup/known_hosts -i $key -o IdentitiesOnly=yes", 'borg uses the copy';
+    unlike join("\n", @{ $rb->check->{notes} }), qr/ssh key/, 'no note about the key any more';
+    # hearth backup key copies too, and derives the .pub when root has none
+    unlink $key, "$key.pub", "$d/root_ssh/id_ed25519.pub";
+    @cmds = ();
+    ($rc, $out, $err, $x) = bv($rb, 'key');
+    is $rc, 0, 'key after the copy' or diag $x; is $out, "ssh-ed25519 AAAAderived root\@ct\n", 'the public key, derived from the private with ssh-keygen -y';
+    like $err, qr/^copied root's ssh key \Q$d\E\/root_ssh\/id_ed25519 to \Q$key\E \(root's files untouched; the backup server knows this key already\)\nOn the backup server/, 'says so on stderr, then the directions';
+    is slurp($key), "ROOTS PRIVATE\n", 'the copy'; is_deeply [ map { $_->{argv} } grep { $_->{argv}[0] eq 'ssh-keygen' } @cmds ], [[ 'ssh-keygen', '-y', '-f', $key ]], 'ssh-keygen -y on the copy, nothing made';
+    ok !-e "$d/root_ssh/id_ed25519.pub", 'root\'s directory not written to';
+    remove_tree("$d/root_ssh");
 }
 
 # ---- forget: the schedule, the stage and the state go; the repository and its passphrase are data
 {
     bk(schedule => '*-*-* 02:30:00')->prepare;
-    ok -f "$d/sysd/hearth-backup.timer.d/hearth-schedule.conf" && -f "$d/state/backup.yml" && -d "$d/stage", 'things to forget';
+    spew_atomic("$d/etc_hearth/backup/known_hosts", "[203.0.113.9]:22 ssh-ed25519 AAAAserver\n", 0600);
+    ok -f "$d/sysd/hearth-backup.timer.d/hearth-schedule.conf" && -f "$d/state/backup.yml" && -d "$d/stage" && -f "$d/etc_hearth/backup/id_ed25519", 'things to forget, and the key';
     @cmds = ();
     my @c = bk()->forget;
     like "@c", qr/removed \Q$d\E\/sysd\/hearth-backup\.timer\.d\/hearth-schedule\.conf removed \Q$d\E\/state\/backup\.yml removed \Q$d\E\/stage/, 'all three' or diag explain \@c;
     ok !-e "$d/sysd/hearth-backup.timer.d" && !-e "$d/state/backup.yml" && !-e "$d/stage", 'gone';
-    like "@c", qr/removed \Q$d\E\/etc_hearth\/backup$/, 'hearth\'s known_hosts directory too'; ok !-e "$d/etc_hearth/backup", 'gone';
+    like "@c", qr/removed \Q$d\E\/etc_hearth\/backup\/known_hosts$/, 'the pinned host key too'; ok !-e "$d/etc_hearth/backup/known_hosts", 'gone';
+    ok -f "$d/etc_hearth/backup/id_ed25519" && -f "$d/etc_hearth/backup/id_ed25519.pub", 'the ssh key stays: the backup server trusts it (data)';
     ok((grep { "@{$_->{argv}}" eq 'systemctl --no-ask-password daemon-reload' } @cmds), 'systemd told about the drop-in');
     my @data = bk()->data;
-    is_deeply [ map { $_->{path} } @data ], [ "$d/repo", "$d/secrets/backup.passphrase" ], 'repository, then the passphrase';
-    like $data[1]{what}, qr/without it the repository cannot be read/, 'the passphrase is explained';
+    is_deeply [ map { $_->{path} } @data ], [ "$d/repo", "$d/secrets/backup.passphrase", "$d/etc_hearth/backup/id_ed25519" ], 'repository, the passphrase, the key';
+    like $data[1]{what}, qr/without it the repository cannot be read/, 'the passphrase is explained'; like $data[2]{what}, qr/the ssh key the backup server trusts/, 'and the key';
     my ($remote) = bk(repository => 'ssh://b@h:22/./x')->data;
     like $remote->{what}, qr/^the remote repository ssh:\/\/b\@h:22\/\.\/x \(not on this machine: not touched\)/, 'a remote repository is only mentioned'; ok !defined $remote->{path}, 'and never removed';
     is_deeply [ bk()->forget ], [], 'idempotent';
-    like "@{[ bk()->forget_data ]}", qr/removed the borg repository \(\Q$d\E\/repo\).*removed the repository passphrase/, '--data: repository, then passphrase';
-    ok !-d "$d/repo" && !-e "$d/secrets/backup.passphrase", 'gone';
+    like "@{[ bk()->forget_data ]}", qr/removed the borg repository \(\Q$d\E\/repo\).*removed the repository passphrase.*removed the ssh key the backup server trusts/, '--data: repository, passphrase, key';
+    ok !-d "$d/repo" && !-e "$d/secrets/backup.passphrase", 'gone'; ok !-e "$d/etc_hearth/backup/id_ed25519" && !-e "$d/etc_hearth/backup/id_ed25519.pub" && !-d "$d/etc_hearth/backup", 'the key, its public half and the empty directory too';
 }
 
 done_testing;

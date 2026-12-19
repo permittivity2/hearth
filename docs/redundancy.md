@@ -183,4 +183,6 @@ server and cannot change the owner of a directory it does not own. So on a netwo
 containers the owners are set on the storage side, once, before the feature is enabled: the pinned uid plus the
 container's uid offset (100000 by default) -- the mailboxes `105000:105000 0770`, Radicale's collections
 `105002:105002 0770`, the drive's root `105003:100033 2770` (group www-data, so nginx writes too). The doctor
-says what is missing; the lab's first drive pool answered 500 to every upload until the group was right.
+says what is missing; the lab's first drive pool answered 500 to every upload until the group was right. The
+same foreign root cannot read the share either, so the backup runs borg with the owning groups of its paths
+added (`docs/backup.md`, shared storage) and the doctor names a backed-up directory it still cannot open.

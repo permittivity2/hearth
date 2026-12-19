@@ -481,8 +481,8 @@ Status flags a failed or stale (two days) backup.
   hearth backup run | list | check | info | extract | drill | key
 
 C<hearth backup extract> and C<drill> restore into a directory, never over the
-live system. C<hearth backup key> prints root's ssh public key (made if missing)
-for a backup server to take. Full reference: F</usr/share/doc/hearthd/backup.md>.
+live system. C<hearth backup key> prints the node's ssh public key (made if missing,
+F</etc/hearth/backup/id_ed25519>) for a backup server to take. Full reference: F</usr/share/doc/hearthd/backup.md>.
 
 =head2 backupserver
 
