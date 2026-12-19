@@ -1,3 +1,18 @@
+hearthd (0.67.1) unstable; urgency=medium
+
+  [ db ]
+  * Every database handle is fork-safe (DBI AutoInactiveDestroy): hearth
+    forks for each command it runs, and a child that ended as Perl closed the
+    parent's connection -- later steps of the same apply found it dead.
+
+  [ webmail ]
+  * A dead handle no longer reads as "the login has no OAuth tables": on a
+    split suite every apply wrote the hearth_sso plugin and removed it again,
+    leaving Roundcube's own form instead of the suite's sign-in. The question
+    is now tri-state, a dead store is re-opened, and "could not ask" keeps
+    the plugin and the config as they are (prepare says so).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 07:51:03 -0600
 hearthd (0.67.0) unstable; urgency=medium
 
   [ backup ]
