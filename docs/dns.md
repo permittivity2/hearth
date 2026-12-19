@@ -109,6 +109,8 @@ same on every dns node: one whose file does not open the existing role is told t
 ## Verbs
 
 ```
+hearth dns status [--json]            read-only: the line hearth status shows, the zones, the nameservers, public_ip,
+                                      N records (M from the fleet's nodes), the last refresh and what each node said
 sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
 sudo hearth dns records [<zone>]      what is in the database for a zone, and which node or feature each record came from (FROM)
 sudo hearth dns refresh [--quiet]     ask every node in fleet.nodes for its records now and rewrite the zones if anything
