@@ -569,7 +569,7 @@ jobs:
           cleared=$(hearth dns test _acme-challenge.probe.example.com TXT || true)                                              # gone (the mail feature's wildcard SPF TXT may still answer the name)
           test "$(echo "$cleared" | grep -c abc123 || true)" = 0
           outside=$(sudo hearth fleet dns-challenge "$ip" set probe.example.net abc123 2>&1) && exit 1 || true                   # another zone: refused by the listener
-          echo "$outside" | grep "refused the challenge: 'probe.example.net' is not under this node's base_domain example.com" >/dev/null
+          echo "$outside" | grep "refused the challenge: 'probe.example.net' is not under a zone this node serves (example.com)" >/dev/null
           sudo journalctl -t hearth-fleet --no-pager | grep "POST /dns/challenge bad request" | grep "name=probe.example.net status=400" >/dev/null
           badvalue=$(sudo hearth fleet dns-challenge "$ip" set probe.example.com 'not;a;value' 2>&1) && exit 1 || true
           echo "$badvalue" | grep "the value must be 1 to 128 characters" >/dev/null
