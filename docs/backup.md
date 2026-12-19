@@ -24,17 +24,40 @@ features:
 
 **A remote repository is where backups belong:** a local path on the same disk protects against mistakes, not
 against losing the machine. Another Hearth node with the **backupserver** feature receives them with no hand
-work (`docs/backupserver.md`): `sudo hearth backup key` here prints root's ssh public key (made if missing);
-`sudo hearth backupserver add <this node>` there, with that line on stdin, prints the URL for `repository:`;
-then `sudo hearth apply` initialises it and `sudo hearth backup run` fills it. borg goes over ssh as root
-with that key and hearth's own `/etc/hearth/backup/known_hosts` (`BORG_RSH` carries `-o BatchMode=yes -o
-StrictHostKeyChecking=accept-new`): the first contact pins the server's host key, a changed key is refused.
-Any other ssh target works too: it needs borg installed and root's key in the account's `authorized_keys`.
+work (`docs/backupserver.md`): `sudo hearth backup key` here prints the node's ssh public key (made if
+missing); `sudo hearth backupserver add <this node>` there, with that line on stdin, prints the URL for
+`repository:`; then `sudo hearth apply` initialises it and `sudo hearth backup run` fills it. borg goes over
+ssh as root with hearth's own identity, `/etc/hearth/backup/id_ed25519` (root-owned, 0600, used with `-i` and
+`IdentitiesOnly=yes`), and hearth's own `/etc/hearth/backup/known_hosts` (`BORG_RSH` carries `-o BatchMode=yes
+-o StrictHostKeyChecking=accept-new`): the first contact pins the server's host key, a changed key is refused.
+Both live under `/etc/hearth` on purpose: they are in the config backup, and the fleet listener that answers
+`hearth fleet status|doctor` cannot see root's home (`ProtectHome=yes`) -- a key in `/root/.ssh` made every
+node's row say "no ssh key" while the nightly backup worked. **Nodes wired before 0.67** used root's own
+`/root/.ssh/id_ed25519`: the next `hearth apply` (or `hearth backup key`) copies it and its `.pub` to the new
+place and says so once; root's files are copied, never moved or edited, and the backup server needs nothing --
+it knows that key already. Any other ssh target works too: it needs borg installed and the node's key in the
+account's `authorized_keys`. Hearth never edits a person's `~/.ssh/authorized_keys`.
 
 The passphrase reaches borg through its environment, never a command line. The database is dumped with
 `pg_dump -Fc` as the postgres superuser on a local cluster, or over the network with the suite's
 credentials for a remote one (the suite's role is a member of `pg_read_all_data` since 0.62.1, so the dump
 reads the schemas other roles own -- `pdns`, `badips` -- too; before, a remote dump failed on them).
+`postgresql-client` comes with the feature, so a node without PostgreSQL of its own (the suite's database
+on a Patroni trio, reached through a `database:` block) dumps it too; before, the nightly run failed there
+with "Can't exec pg_dump".
+
+## Shared storage
+
+On a pool the data sits on a share bind-mounted into unprivileged containers (`docs/redundancy.md`), and
+there the container's root is an ordinary foreign user to the storage server: `/var/mail/vhosts` (vmail,
+2770), `/srv/hearth/drive` (hearth-drive, group www-data, 2770) and `/var/lib/radicale/collections`
+(radicale) open to their group alone, and a plain `borg create` as root ends in `Permission denied`. So the
+backup looks at who owns each path it archives and runs borg with those groups added for that one call
+(the run's report says "read with the groups vmail, www-data"); group read covers what the services make --
+Dovecot 0770/0660 under the mailbox root, the drive 2770/0660, Radicale 0750/0640 (and `hearth calendar import`
+writes the same 0750/0640, so imported items read too). `hearth doctor` (as
+root) notes a backed-up directory the backup still cannot open, naming it: then the directory's group or
+mode on the storage side is not what the feature expects.
 
 ## Verbs
 
@@ -43,7 +66,7 @@ sudo hearth backup run      back up now
 sudo hearth backup list     the archives
 sudo hearth backup check    last run recent and successful? plus `borg check --repository-only`
 sudo hearth backup info     repository size, paths, keep policy, schedule, last run
-sudo hearth backup key      root's ssh public key for a backup server (hearth backupserver add <this node> there takes it on stdin)
+sudo hearth backup key      this node's ssh public key for a backup server (hearth backupserver add <this node> there takes it on stdin)
 ```
 
 `hearth status` shows the last backup ("last backup 5 h ago (host-2026-12-07T03-04)") and flags a failed

@@ -408,12 +408,12 @@ sub cmd_import ($self, @args) {
         if (-f $lockf) { open $lock, '+<', $lockf or die "cannot open $lockf: $!\n"; flock($lock, LOCK_EX) or die "cannot lock $lockf: $!\n" }
         for my $d (collections_dir() . '/collection-root', $udir, $cdir) {
             next if -d $d;
-            mkdir $d, 0700 or die "cannot create $d: $!\n";
+            mkdir $d, 0750 or die "cannot create $d: $!\n";   # as Radicale makes them (its unit's UMask=0027): the backup reads them as the radicale group on a share
             $own->($d);
         }
         if ($new) {
             my %props = (tag => $kind, 'D:displayname' => $name, ($kind eq 'VCALENDAR' ? ('C:supported-calendar-component-set' => 'VEVENT,VTODO,VJOURNAL') : ()));
-            spew_atomic("$cdir/.Radicale.props", JSON::PP->new->canonical->utf8->encode(\%props), 0600);
+            spew_atomic("$cdir/.Radicale.props", JSON::PP->new->canonical->utf8->encode(\%props), 0640);
             $own->("$cdir/.Radicale.props");
         }
         for my $it (@add) {
@@ -425,7 +425,7 @@ sub cmd_import ($self, @args) {
             my $text = join('', map { fold($_) . "\r\n" } @lines);
             utf8::encode($text);
             my $path = "$cdir/" . _item_file($it->{uid}, $ext);
-            spew_atomic($path, $text, 0600);
+            spew_atomic($path, $text, 0640);
             $own->($path);
         }
         close $lock if $lock;
