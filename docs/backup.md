@@ -54,7 +54,8 @@ there the container's root is an ordinary foreign user to the storage server: `/
 (radicale) open to their group alone, and a plain `borg create` as root ends in `Permission denied`. So the
 backup looks at who owns each path it archives and runs borg with those groups added for that one call
 (the run's report says "read with the groups vmail, www-data"); group read covers what the services make --
-Dovecot 0770/0660 under the mailbox root, the drive 2770/0660, Radicale 0750/0640. `hearth doctor` (as
+Dovecot 0770/0660 under the mailbox root, the drive 2770/0660, Radicale 0750/0640 (and `hearth calendar import`
+writes the same 0750/0640, so imported items read too). `hearth doctor` (as
 root) notes a backed-up directory the backup still cannot open, naming it: then the directory's group or
 mode on the storage side is not what the feature expects.
 

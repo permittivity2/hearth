@@ -141,7 +141,10 @@ is $out, "ann\@home.test: calendar \"Family\" at collection-root/ann\@home.test/
 is_deeply JSON::PP->new->decode(slurp("$ann/family/.Radicale.props")), { tag => 'VCALENDAR', 'D:displayname' => 'Family', 'C:supported-calendar-component-set' => 'VEVENT,VTODO,VJOURNAL' }, 'the props Radicale reads';
 opendir my $fh, "$ann/family"; my @files = sort grep { !/^\./ } readdir $fh; closedir $fh;
 is scalar @files, 3, 'one file per item'; like "@files", qr/^ev-1\@old\.ics hearth-[0-9a-f]{32}\.ics todo-1\.ics$/, 'named by UID (a made one for the event without)';
-is((stat "$ann/family")[2] & 07777, 0700, 'dir 0700'); is((stat "$ann/family/todo-1.ics")[2] & 0777, 0600, 'files 0600'); is((stat $ann)[2] & 07777, 0700, "the account's dir too");
+# the modes Radicale's own umask (0027) gives: group-readable, so the backup reads an imported item as the radicale group on a shared collections directory
+my $mode = sub ($p) { sprintf '%04o', (stat $p)[2] & 07777 };
+is $mode->("$ann/family"), '0750', 'collection dir 0750'; is $mode->($ann), '0750', "the account's dir too";
+is $mode->("$ann/family/todo-1.ics"), '0640', 'item files 0640'; is $mode->("$ann/family/.Radicale.props"), '0640', 'the props too';
 my $ev = slurp("$ann/family/ev-1\@old.ics");
 like $ev, qr/^BEGIN:VCALENDAR\r\nVERSION:2\.0\r\nPRODID:-\/\/Old System\/\/EN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe\/Paris\r\n/, 'each item a VCALENDAR of its own, the source PRODID, the time zone it uses';
 unlike $ev, qr/Chicago/, 'not the one it does not'; like $ev, qr/BEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n$/, 'the alarm inside, CRLF throughout';
