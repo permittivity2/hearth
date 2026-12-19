@@ -27,6 +27,28 @@ sub name_ok ($n) { return defined $n && !ref $n && length $n <= 253 && $n =~ /^(
 
 sub under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
 
+# the zones a dns node serves, from its config: base_domain first, then features.dns.zones (a list or one name),
+# lower-cased, each once -- the one list the dns feature, its fleet listener (a DNS-01 proof for a name under any
+# of them) and the doctor agree on
+sub zones ($bd, $more = undef) {
+    my %seen;
+    return grep { length && !$seen{$_}++ } map { lc } (($bd // ''), (ref $more eq 'ARRAY' ? @$more : defined $more ? ($more) : ()));
+}
+# the zone a name is filed under: the longest of the zones it falls under (a name under a child zone served here
+# belongs to the child, where the parent's copy would be hidden by the delegation), or undef under none of them
+sub zone_for ($name, @zones) { my ($z) = sort { length $b <=> length $a } grep { under($name, $_) } @zones; return $z }
+# the zone a module gives a host that may lie outside base_domain (a site with a dotted host, a mail host of its own
+# name): base_domain when the host is under it; else the host's parent domain (one label off, as long as two labels
+# are left), else the host itself. A guess that only has to be a zone the name is under -- the dns node files every
+# record by its name (zone_for), so a host in any zone the suite serves lands in it, and a host in none is left out
+# with a doctor note
+sub home ($host, $bd) {
+    $host = lc $host; $bd = lc $bd;
+    return $bd if under($host, $bd);
+    my $parent = $host =~ s/^[^.]+\.//r;
+    return ($parent ne $host && $parent =~ /\./) ? $parent : $host;
+}
+
 # a record name from config or a module: '@' is the apex, a trailing dot means as written, a name already
 # under the zone is left alone, anything else is relative -- dots and all, so 'hearth1._domainkey' lands in the zone
 sub qualify ($name, $zone) { $name = lc $name; return $name eq '@' ? $zone : $name =~ /\.$/ ? $name =~ s/\.$//r : under($name, $zone) ? $name : "$name.$zone" }

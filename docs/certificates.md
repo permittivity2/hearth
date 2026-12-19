@@ -65,6 +65,13 @@ removes it afterwards (`clear`). Who answers that verb depends on the node:
   status` shows `dns-01: published through the listener of <node>` (the first that answers); the doctor checks
   the dns nodes before a certificate is due and complains only when none answers.
 
+Every name on the certificate must be under a zone the dns node serves -- `base_domain` or one of its
+`features.dns.zones` (a site with a dotted host, `www.other.example`; a mail domain of its own): the proof is a TXT record
+in that zone, and the dns node (its listener, or `hearth dns challenge` on the node itself) refuses to plant one anywhere
+else. The listener says which zones it serves when asked, and the doctor names a certificate name under none of them
+before certbot fails on it (`the dns node 203.0.113.9 serves example.com, other.example; no DNS-01 proof can be published
+for www.elsewhere.example -- add its zone to features.dns.zones on the dns node, or take the name off the certificate`).
+
 Without either, `hearth apply` says so: *letsencrypt needs the dns feature on this node, or fleet.dns naming
 a node that runs it*. Certificates are ECDSA. certbot's own timer stays masked; renewal goes through
 Hearth's (below), which runs `certbot renew` and copies the result into place (`hearth cert deploy`). With

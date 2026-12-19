@@ -275,6 +275,11 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     $wt = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
     is_deeply $wt->tls, { crt => "$d/tls/node-fullchain.crt", key => "$d/tls/node.key" }, 'TLS files found';
     is_deeply [ $wt->tls_names ], [ 'home.test', 'www.home.test', 'app.home.test', 'shop.home.test' ], 'the names every site answers to (the shop module is on)';
+    # what the dns feature publishes (docs/dns.md): an A at the public address(es) for every host -- one under base_domain in that
+    # zone; a dotted host elsewhere under its parent domain, a guess the dns node replaces by the zone it serves for the name
+    is_deeply [ map { "$_->{zone} $_->{name} $_->{type} " . ($_->{content} // 'public') } web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, apex => { host => 'other.example', root => '/srv/apex' }, deep => { host => 'a.b.other.example', root => '/srv/deep' } })->dns_records ],
+        [ 'home.test home.test A public', 'home.test www.home.test A public', 'other.example other.example A public', 'b.other.example a.b.other.example A public', 'other.example www.other.example A public', 'home.test shop.home.test A public' ],
+        'dns_records: every host at the public address; a dotted host outside base_domain under its parent domain, an apex as its own';
     my ($s) = $wt->sites; my %b = map { $_->{name} => $_ } @$s;
     my $r = $wt->render($b{landing});
     like $r, qr/listen 80 default_server;\n\s+listen \[::\]:80 default_server;\n\s+listen 443 ssl default_server;\n\s+listen \[::\]:443 ssl default_server;\n\s+ssl_certificate \Q$d\E\/tls\/node-fullchain\.crt;\n\s+ssl_certificate_key \Q$d\E\/tls\/node\.key;\n\s+ssl_protocols TLSv1\.2 TLSv1\.3;/, 'landing on 80 and 443 with the node certificate' or diag $r;

@@ -121,7 +121,9 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   meaning "at the public address(es)" (the dns node writes one A per `features.dns.public_ip`). Collected from every enabled module into
   `dns_records` of `hearth --json status` (`Hearth::DNS::Records::collect`; the public address travels as the word `@public`), so the dns
   node of the fleet writes them for features that run on other nodes (`docs/dns.md`, "Records from the whole fleet"). Mail publishes its
-  MX/SPF/DKIM/DMARC and the mail host's names, web its sites.
+  MX/SPF/DKIM/DMARC and the mail host's names, web its sites. The dns node files each record **by its name** under the longest zone it
+  serves, so `zone` only has to be a zone the name is under: for a host outside base_domain give `Hearth::DNS::Records::home($host, $bd)`
+  (its parent domain), as web and mail do; a name under no zone the dns node serves is left out with a doctor note there.
 - `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
   `hearth account deprovision` (`docs/identity.md`).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`, `patroni@18-main.service`).

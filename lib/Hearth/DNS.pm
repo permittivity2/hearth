@@ -118,11 +118,8 @@ sub nameservers ($self) {
     return map { my $n = lc $_; $n =~ /\./ ? $n : "$n.$bd" } (ref $ns eq 'ARRAY' ? @$ns : ($ns));
 }
 
-sub zones ($self) {
-    my $z = $self->fcfg->{zones} // [];
-    my %seen;
-    return grep { !$seen{$_}++ } ($self->base_domain, map { lc } (ref $z eq 'ARRAY' ? @$z : ($z)));
-}
+# base_domain and features.dns.zones (Hearth::DNS::Records::zones: the list the fleet listener reads the same way)
+sub zones ($self) { return Hearth::DNS::Records::zones($self->base_domain, $self->fcfg->{zones}) }
 
 # the web feature's host names, when it is enabled (every host, whatever the zone; the zone gets the ones
 # under it through the web feature's dns_records, like every module's)
@@ -189,7 +186,7 @@ sub ask_nodes ($self) {
     delete $st->{nodes}{$_} for grep { my $n = $_; !grep { $_ eq $n } @nodes } keys %{ $st->{nodes} };
     $st->{asked_at} = time;
     $self->_write_state;
-    delete $self->{conflicts};
+    delete @$self{qw(conflicts unplaced)};
     return @changed;
 }
 sub _sig ($n) { return JSON::PP->new->canonical->encode({ records => $n->{records} // [], base_domain => $n->{base_domain} }) }
@@ -203,6 +200,9 @@ sub sources ($self) {
 }
 # the disagreements the last merge found (desired computes them); one line each, for the doctor
 sub conflicts ($self) { eval { $self->desired } unless $self->{conflicts}; return @{ $self->{conflicts} // [] } }
+# the records the features publish for names under no zone served here (desired leaves them out); one line per
+# publisher, for the doctor: a mail domain or a site whose DNS is elsewhere, or a zone missing from features.dns.zones
+sub unplaced ($self) { eval { $self->desired } unless $self->{unplaced}; return @{ $self->{unplaced} // [] } }
 
 # ---- DNS-01 challenges (the certificates feature, through hearth-certbot-hook) ------------
 #
@@ -250,18 +250,23 @@ sub desired ($self) {
     # from the whole fleet"), merged -- the same record from several nodes once, a record of which only one
     # content makes sense kept from the first source, the disagreements noted for the doctor. The public
     # address is symbolic until here: one A record per public_ip, exactly as for this node's own sites.
+    # Each record is filed by its NAME, under the longest zone served here that the name falls under -- the zone
+    # the publishing node wrote is its guess (a web node does not know features.dns.zones; a mail domain under
+    # base_domain may be no zone of its own); a name under none of the zones is left out and the doctor says so
     my ($recs, $conflicts) = Hearth::DNS::Records::merge($self->sources);
     $self->{conflicts} = $conflicts;
+    my %unplaced;
     for my $e (@$recs) {
-        next unless $z{ $e->{zone} };
-        push @{ $z{ $e->{zone} } }, map { { name => $e->{name}, type => $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl), from => $e->{from} } }
+        my $zone = Hearth::DNS::Records::zone_for($e->{name}, keys %z);
+        unless ($zone) { push @{ $unplaced{ Hearth::DNS::Records::from_text(@{ $e->{from} // [] }) || '?' } }, "$e->{name} $e->{type}"; next }
+        push @{ $z{$zone} }, map { { name => $e->{name}, type => $e->{type}, content => $_, ttl => ($e->{ttl} // $ttl), from => $e->{from} } }
             ($e->{content} eq Hearth::DNS::Records::PUBLIC ? @ips : ($e->{content}));
     }
+    $self->{unplaced} = [ map { my %seen; "$_ publishes records under no zone served here, left out: " . join(', ', grep { !$seen{$_}++ } @{ $unplaced{$_} }) . ' -- add the zone to features.dns.zones, or publish them at the nameserver that serves it' } sort keys %unplaced ];
     # pending DNS-01 proofs: TXT at _acme-challenge.<name>, short-lived
     my $ch = $self->challenges;
     for my $name (sort keys %$ch) {
-        my ($zone) = sort { length $b <=> length $a } grep { _under(lc $name, $_) } keys %z;
-        next unless $zone;
+        my $zone = Hearth::DNS::Records::zone_for(lc $name, keys %z) or next;
         push @{ $z{$zone} }, map { { name => '_acme-challenge.' . lc $name, type => 'TXT', content => "\"$_\"", ttl => 60, from => [ { who => 'here', feature => 'challenge' } ] } } @{ $ch->{$name} };
     }
     # the config's records: a config record for a name+type replaces whatever
@@ -352,6 +357,7 @@ sub check ($self) {
         }
         push @notes, "records conflict: $_" for $self->conflicts;
     }
+    push @notes, $self->unplaced;     # a feature here or on another node publishing for a name under no zone served here
     # pdns running but not answering for the zone is a problem a unit check misses
     my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'pdns.service');
     if ($arc == 0 && $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) {
@@ -749,7 +755,7 @@ sub challenge_remote ($self, @args) {
 
 sub cmd_challenge ($self, @args) {
     my ($verb, $name, $value) = $self->_challenge_args(@args);
-    die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless grep { _under($name, $_) } $self->zones;
+    die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless Hearth::DNS::Records::zone_for($name, $self->zones);
     my $c = $self->challenges;
     if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }
     else { delete $c->{$name} }

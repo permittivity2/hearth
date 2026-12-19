@@ -367,7 +367,9 @@ sub dns_challenge ($self, $node, $what, $name, $value = undef) {
 }
 
 # GET /dns/challenge: will the dns node publish proofs for this one? Tells a refused key (401) from a node
-# without the dns feature (501) from one that answers: { node, ok, base_domain, name } or { node, error, refused?, no_dns? }
+# without the dns feature (501) from one that answers: { node, ok, base_domain, zones, name } or { node, error, refused?,
+# no_dns? } -- zones: every zone it publishes proofs for (base_domain and its features.dns.zones; a hearthd from before
+# they travelled says base_domain alone)
 sub dns_answers ($self, $node) {
     my $r = $self->request($node, 'GET', '/dns/challenge');
     return { node => $node, error => $r->{error}, (defined $r->{refused} ? (refused => $r->{refused}) : ()) } if $r->{error};
@@ -375,7 +377,9 @@ sub dns_answers ($self, $node) {
     my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
     return { node => $node, no_dns => 1, error => _no_dns_line($host, $said // 'this node runs no dns feature: fleet.dns must name one that does') } if $r->{status} == 501;
     return { node => $node, error => "$host answered HTTP $r->{status}: " . ($said // $r->{reason}) } unless $r->{status} == 200 && ref $r->{json} eq 'HASH';
-    return { node => $node, ok => 1, base_domain => $r->{json}{base_domain}, name => $r->{name} // $r->{json}{node} };
+    my $j = $r->{json};
+    my @zones = grep { defined && !ref && length } (ref $j->{zones} eq 'ARRAY' ? @{ $j->{zones} } : defined $j->{base_domain} ? ($j->{base_domain}) : ());
+    return { node => $node, ok => 1, base_domain => $j->{base_domain}, zones => [ map { lc } @zones ], name => $r->{name} // $j->{node} };
 }
 
 # unsigned: is a listener there, and whose

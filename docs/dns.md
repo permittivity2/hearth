@@ -9,7 +9,9 @@ What the zone for `base_domain` contains:
 - `SOA` (primary `ns1.<base_domain>`, contact `hostmaster.<base_domain>`, serial bumped on change) and one
   `NS` per nameserver;
 - `A` records for the apex, every nameserver under the zone, and **every host the web feature serves**
-  (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list);
+  (`www`, `login`, your sites), all pointing at `public_ip` (every address of it, when it is a list) -- a site with a
+  dotted host in another zone the suite serves (`host: www.other.example` with `other.example` in `zones`) gets its `A`
+  the same way, in that zone; a host in a zone nobody here serves gets none, and the doctor says so;
 - what the other features publish -- **on this node and on every other node of the suite** ("Records from the
   whole fleet", below): the mail feature's `MX`, SPF, DKIM and DMARC records, and -- for every
   account's own domain (`ann.<base_domain>`, `docs/mail.md`) -- a **wildcard** `*.<base_domain>` `MX` and SPF
@@ -32,7 +34,8 @@ features:
     nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1])
     hostmaster: hostmaster        # SOA contact, hostmaster@base_domain
     ttl: 300
-    zones: [other.example]        # more zones: SOA + NS, plus the records you list for them
+    zones: [other.example]        # more zones: SOA + NS, the records the features publish for names under them (a site's
+                                  # host, a mail domain's MX/SPF/DKIM/DMARC), and the records you list for them
     records:
       - { name: mail, type: A, content: 203.0.113.6 }           # mail.<base_domain>
       - { name: '@', type: MX, content: '10 mail.example.com.' }
@@ -79,6 +82,15 @@ site names must reach the zone all the same, and they do by themselves:
   source** when the sources disagree, and the disagreement is a doctor note (`records conflict:
   hearth1._domainkey.example.com TXT: mail-b (203.0.113.11) says ..., mail-a (203.0.113.10) says ... -- keeping
   mail-a's`). Config records still beat everything for their name and type.
+- **Each record is filed by its name**, under the longest zone served here (`base_domain`, `zones`) that the name
+  falls under. The `zone` a node wrote is only its guess -- a web node does not know this node's `zones`, so a site
+  with a dotted host travels under its parent domain (`www.other.example` as `{ zone: other.example }`); a mail domain
+  under base_domain (`sub.example.com` in `features.mail.domains`) is no zone of its own and its MX, SPF, DKIM and DMARC
+  land in `example.com`'s zone; a name under a child zone served here (`zones: [sub.example.com]`) goes to the child,
+  where the parent's copy would be hidden by the delegation. A record whose name is under **no** zone served here is
+  **left out**, and the doctor notes it with its publisher (`web-a (web) publishes records under no zone served here,
+  left out: www.elsewhere.example A -- add the zone to features.dns.zones, or publish them at the nameserver that
+  serves it`): a site or mail domain whose DNS is elsewhere, or a zone missing from `zones`.
 - **A single node sees nothing new.** With no other node in `fleet.nodes` nothing is asked and nothing changes:
   the zone is derived from this node's own features as before, and `hearth dns refresh` says so and exits.
 
@@ -127,8 +139,10 @@ done. The pending proofs live in `/var/lib/hearth/dns-challenges.yml` and are de
 every other record (the name must be under a zone served here). A node of the suite **without** the dns feature
 (the edge) runs the same verb: it sends the proof to a dns node `fleet.dns` names (one address, or a list tried in
 order: the first that takes it), through that node's fleet listener, and the dns node publishes it with this verb
-(`docs/fleet.md`, "DNS-01 through the listener" -- the dns node allows the asking node's key). Several dns nodes
-serve the same zones from the suite database, so any of them publishing is enough.
+(`docs/fleet.md`, "DNS-01 through the listener" -- the dns node allows the asking node's key). The listener takes a
+name under **any zone the dns node serves** -- `base_domain` or one of `zones` (a pool node's certificate carries the
+sites and mail domains of other zones) -- and refuses a name under none of them before anything runs. Several dns
+nodes serve the same zones from the suite database, so any of them publishing is enough.
 
 `hearth status` probes pdns for the SOA of base_domain: "serving 1 zone on 203.0.113.9".
 

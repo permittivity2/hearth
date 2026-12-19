@@ -6,6 +6,7 @@ use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
+use Hearth::DNS::Records ();
 use Hearth;
 use Hearth::DB::Client;
 use Hearth::DB::Schema;
@@ -336,7 +337,9 @@ sub dns_records ($self) {
     }
     my %seen;
     for my $h (grep { !$seen{$_}++ } $self->tls_names) {                  # mail., imap., smtp. -- the names the certificate carries
-        push @r, { zone => $self->base_domain, name => $h, type => 'A', content => undef } if _under($h, $self->base_domain);   # content undef = public_ip
+        # content undef = public_ip; a mail host of another name (hostname: mx.other.example) travels under its parent domain, and the
+        # dns node files it by name under a zone it serves (Hearth::DNS::Records::home)
+        push @r, { zone => Hearth::DNS::Records::home($h, $self->base_domain), name => $h, type => 'A', content => undef };
     }
     for my $zone ($self->domains) {
         push @r, { zone => $zone, name => '_dmarc', type => 'TXT', content => '"v=DMARC1; p=' . $self->dmarc_policy . "; rua=mailto:postmaster\@$zone\"" };
@@ -397,8 +400,6 @@ sub dkim_tables ($self) {
     }
     return (join("\n", @key) . "\n", join("\n", @sign) . "\n", "127.0.0.1\n::1\nlocalhost\n");
 }
-sub _under ($host, $zone) { return $host eq $zone || $host =~ /\.\Q$zone\E$/ }
-
 # ---- rendered files --------------------------------------------------------------
 
 sub pgsql_cf ($self, $pw, $query) {
