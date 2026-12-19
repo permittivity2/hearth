@@ -1,3 +1,32 @@
+hearthd (0.65.0) unstable; urgency=medium
+
+  [ dns ]
+  * The zone carries every node's records: the dns node asks every other
+    node in fleet.nodes (through the fleet client, at apply and every minute
+    from hearth-dns-refresh.timer / `hearth dns refresh`) for the records
+    its features publish and merges them with its own -- the mail pool's
+    MX/SPF/DKIM/DMARC and the web pool's sites reach the zone by themselves;
+    the same record from several nodes once, a DKIM key/DMARC/SPF/CNAME from
+    the first source with the disagreement a doctor note; the answers kept
+    in /var/lib/hearth/dns/fleet-records.json.
+  * `hearth dns records` says where each record came from (FROM); `hearth
+    status` counts the records from the fleet; the doctor notes a node that
+    never or no longer answers, or runs a hearthd too old to publish.
+  * A new zone is served at once: `pdns_control rediscover` (PowerDNS's zone
+    cache kept a fresh zone REFUSED for five minutes) before `purge`.
+
+  [ mail ]
+  * The mail records travel to the dns node in `hearth --json status`
+    (dns_records): nothing to paste when DNS is another Hearth node; a
+    rotated DKIM key is published within a minute.
+
+  [ fleet ]
+  * Every node answers dns_records in its status (the public address
+    symbolic as @public); the web feature publishes its sites through the
+    same dns_records() hook as mail.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 18 Dec 2026 23:33:42 -0600
+
 hearthd (0.64.0) unstable; urgency=medium
 
   [ db ]
