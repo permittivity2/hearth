@@ -52,7 +52,7 @@ sub postfix_queue ($self) { return $self->{postfix_queue} // $ENV{HEARTH_POSTFIX
 sub grants_state_file ($self) { return $self->{grants_state} // $ENV{HEARTH_MAIL_GRANTS_STATE} // '/var/lib/hearth/mail-grants.sql' }
 sub runner        ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate dns now dns_probe resolver resolv_conf) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db tls_dir postfix_dir dovecot_dir postfix_queue probe connect migrate dns now dns_probe resolver resolv_conf oauth_tables) }
 
 sub verbs ($self) {
     return (
@@ -124,14 +124,27 @@ sub status_extra ($self) { my %e = $self->edge_ports; return { (%e ? (edge_ports
 
 # XOAUTH2: Roundcube (and any client the login service issued a token to) signs in to IMAP and
 # submission with the token; Dovecot asks the login service whether it is live (passdb oauth2,
-# introspection as a bearer). On when the login feature runs here or features.mail.oauth_url says
-# where it runs; features.mail.oauth: false turns it off.
+# introspection as a bearer). On when the login feature runs here, or features.mail.oauth_url says where
+# it runs, or the login's tables are in the identity schema (it runs elsewhere in the suite: login.<base_domain>);
+# features.mail.oauth: false turns it off.
 sub oauth_url ($self) {
     my $u = $self->fcfg->{oauth_url};
     return $u =~ s{/+$}{}r if defined $u && length $u;
-    return undef unless $self->config->is_enabled('login');
-    my $f = $self->config->load->{features}{login};
-    return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r;
+    if ($self->config->is_enabled('login')) {
+        my $f = $self->config->load->{features}{login};
+        return ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8081') =~ s{/+$}{}r;
+    }
+    # the login elsewhere in the suite (a mail pool behind a web pool): the node that runs it made the OAuth tables in
+    # the identity schema, so Dovecot asks the suite's login at its public name -- https when this node has certificates
+    return ($self->config->is_enabled('certificates') ? 'https' : 'http') . '://login.' . $self->base_domain if $self->login_tables;
+    return undef;
+}
+# are the login's OAuth tables in the identity schema (1/0; a test sets {oauth_tables}); asked once per run
+sub login_tables ($self) {
+    return $self->{oauth_tables} if exists $self->{oauth_tables};
+    require Hearth::Identity::Store;
+    my $ok = eval { Hearth::Identity::Store->new(dbh => $self->dbh)->oauth_table_ok };
+    return $self->{oauth_tables} = $ok ? 1 : 0;
 }
 sub oauth_on ($self) { return 0 if exists $self->fcfg->{oauth} && !bool($self->fcfg->{oauth}); return defined $self->oauth_url ? 1 : 0 }
 # the 2.3 settings file (passdb oauth2 reads its settings from a file of their own)

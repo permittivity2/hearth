@@ -91,7 +91,7 @@ features:
   what Roundcube hands them to.
 - **XOAUTH2 across nodes needs nothing more.** Roundcube hands the login's token to Dovecot, wherever it is, and
   Dovecot asks the login service whether it is live (`docs/mail.md`, "XOAUTH2") -- on a mail pool without the
-  login feature, `features.mail.oauth_url` on the mail nodes says where the login runs. Settings > Password
+  login feature, the mail nodes find it by themselves (the login's tables in the identity schema -> `login.<base_domain>`; `features.mail.oauth_url` to say otherwise). Settings > Password
   writes through the identity schema over the suite database, from any node.
 - **The `mail.<base_domain>` redirect** ("The mail host name in a browser", below) is the mail feature's name, so
   it is served where the mail feature runs, not on a web node. The edge routes `webmail.<base_domain>` to every

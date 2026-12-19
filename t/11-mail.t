@@ -79,7 +79,7 @@ my $fakedb = FakeDBModule->new;
 my %banner;
 require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
-sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, probe => sub ($port) { $banner{$port} }) }
+sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, oauth_tables => 0, probe => sub ($port) { $banner{$port} }) }
 
 # ---- config views + checks
 my $m = mail();
@@ -395,7 +395,7 @@ our $dns_probe = sub ($server, $name, $type) {
     my ($sel, $zone) = $name =~ /^([^.]+)\._domainkey\.(.*)$/;
     return { rcode => 'NOERROR', answers => [ $vis{"$zone/$sel"} ? { name => $name, type => 'TXT', ttl => 300, data => Hearth::Mail::_txt_chunks('v=DKIM1; k=rsa; p=' . pubkey($zone, $sel)) } : () ] };
 };
-sub mk (%o) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => $cfg->feature('mail'), runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, probe => sub ($port) { $banner{$port} }, now => sub { $NOW }, dns_probe => $dns_probe, resolver => '192.0.2.53', %o) }
+sub mk (%o) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => $cfg->feature('mail'), runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, oauth_tables => 0, probe => sub ($port) { $banner{$port} }, now => sub { $NOW }, dns_probe => $dns_probe, resolver => '192.0.2.53', %o) }
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $x, $err) }
 {
     require File::Path; File::Path::remove_tree("$d/dkim"); unlink "$d/opendkim.conf";
@@ -515,6 +515,19 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     ok !-f "$d/dkim/home.test/late.private", 'nothing written';
     mk(dns => undef)->config->update_feature('mail', sub ($f) { delete $f->{dkim_next} });
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    mailbox_root: $d/vhosts\n");
+}
+
+# ---- XOAUTH2 with the login elsewhere in the suite: the login's tables in the identity schema -> the suite's login name
+{
+    unlink "$d/config.d/login.yml";
+    my $em = mail(); $em->{oauth_tables} = 1;
+    ok $em->oauth_on, 'login elsewhere (its OAuth tables exist): XOAUTH2 on';
+    is $em->oauth_url, 'http://login.home.test', 'Dovecot asks the suite login at its public name (http: no certificates here)';
+    like $em->dovecot_conf('pw'), qr/introspection_url = http:\/\/login\.home\.test\/oauth\/introspect/, 'the introspection URL in the config';
+    my $nm = mail(); $nm->{oauth_tables} = 0;
+    ok !$nm->oauth_on, 'no login anywhere (no OAuth tables): XOAUTH2 off'; is $nm->oauth_url, undef, 'no URL';
+    my $hm = mail(oauth_url => 'https://sso.example.net/'); $hm->{oauth_tables} = 0;
+    is $hm->oauth_url, 'https://sso.example.net', 'features.mail.oauth_url wins, trailing slash dropped';
 }
 
 # ---- XOAUTH2: with the login here, Dovecot asks it about tokens (both Dovecot versions)

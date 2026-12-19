@@ -16,7 +16,7 @@ one").
    mail21-23    mail pool, vip 10.11.0.241, mailboxes on a shared directory
    web31-33     web pool (login, notes, drive, calendar, contacts, search, webmail), vips .240 web / .242 calendar
    ops41        dns, metrics server, monitor, the fleet master
-   backup42     backupserver, local disk
+   backup42     backupserver (repositories local or on a share; its keys always local)
 ```
 
 Three networks per node: an **admin** one carrying ssh only (no default route, nothing of Hearth listens there),
@@ -64,8 +64,8 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    shared directories, `features.login.smtp: <mail vip>:25`. Webmail on the web pool with
    `features.webmail.mail_host: <mail vip>` (0.69; before, with the mail feature on the same node). Every
    node's `fleet.nodes` lists the whole fleet, so the edges learn their routes from everyone.
-8. **Backups.** The backupserver on **local disk** (its account's `.ssh` cannot be made by a container's root
-   on a share), `hearth enable backup` everywhere, `hearth backup key | hearth backupserver add <node>` on the
+8. **Backups.** The backupserver's repositories on local disk or on a share owned by its pinned account on the
+   storage side (its authorized keys and sshd drop-in are always local, 0.69.0), `hearth enable backup` everywhere, `hearth backup key | hearth backupserver add <node>` on the
    server, the printed URL into `features.backup.repository`, `hearth apply`. Shared stores are archived as
    their owners, one archive per store (`docs/backup.md`, "Shared storage"): storage servers with
    `manage-gids` ignore a client's groups, and Dovecot keeps its domain directory `2700`.

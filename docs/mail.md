@@ -74,7 +74,7 @@ still be blocked on the account page by typing it.
 
 ## XOAUTH2: tokens from the login service
 
-When the login feature runs on this node (or `features.mail.oauth_url` names where it runs), Dovecot also
+When the login feature runs on this node, or elsewhere in the suite (its OAuth tables are in the identity schema: Dovecot then asks `login.<base_domain>`), or `features.mail.oauth_url` names where it runs, Dovecot also
 takes the XOAUTH2 and OAUTHBEARER mechanisms: a client that holds an access token from the login service
 (Roundcube after its sign-in through the login) presents it instead of a password, and Dovecot asks
 `<login>/oauth/introspect` whether it is live (`passdb oauth2`; Dovecot 2.3 reads its settings from
