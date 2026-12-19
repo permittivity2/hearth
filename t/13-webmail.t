@@ -225,6 +225,16 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     local *Hearth::Identity::Store::new = sub { $fresh };
     is $m_dead->identity, $fresh, 'a store whose handle is dead is replaced by a fresh connection';
     is $m_dead->oauth_tables, 1, 'and the question is answered through it';
+    # the mail.<bd> -> webmail redirect site follows Roundcube to a node without the mail feature
+    {
+        unlink "$d/config.d/mail.yml";
+        my $rm = wm(mail_host => '203.0.113.41');
+        my ($site) = grep { $_->{name} eq 'mail-to-webmail' } $rm->http_sites;
+        ok $site, 'mail elsewhere: the mail-to-webmail site is written here too' or diag explain [ $rm->http_sites ];
+        is $site->{host}, 'mail.home.test', 'for mail.<base_domain>';
+        is $site->{redirect}, $rm->url, 'redirecting to webmail';
+        spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");   # mail back here for what follows
+    }
     unlike $js, qr/\$\('<a\b|'<a\s|<a href/, 'never an anchor (the skin hides them in the rail header)';
     my $css = slurp("$d/plugins/hearth_sso/hearth_sso.css");
     like $css, qr/^\/\* Managed by hearth \(webmail feature\)/, 'css, marked ours';

@@ -157,7 +157,7 @@ sub php_socket ($self) { my $v = $self->php_version // '?'; return "/run/php/php
 # feature runs here under another name than webmail's, that name redirects to webmail. The site yields
 # to one of yours on the same name (features.web.sites).
 sub mail_site_host ($self) {
-    return undef unless $self->mail_here;
+    return undef unless $self->mail_here || defined $self->mail_host;   # the mail server's browser name belongs to webmail wherever Roundcube runs
     my $f = $self->config->load->{features}{mail};
     my $h = lc((ref $f eq 'HASH' ? $f->{hostname} : undef) // 'mail');
     return $h =~ /\./ ? $h : "$h." . $self->base_domain;

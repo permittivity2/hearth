@@ -55,6 +55,9 @@ How it is set up:
 
 ## Webmail on the web pool
 
+The `mail.<base_domain>` -> webmail redirect site comes along: with `mail_host` set it is written on this node too, so
+a mail pool without the web feature keeps its browser name answering.
+
 Roundcube keeps nothing on the node but its config: its state is the `roundcube` database on the suite's
 cluster, its sign-in is the login service's, and the mail it shows is wherever Dovecot is. So on a split suite
 -- a mail pool behind `features.mail.vip`, a web pool with the login and the other apps (`docs/redundancy.md`)
