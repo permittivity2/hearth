@@ -167,6 +167,8 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
 
 - **mail** -- postfix multi-active behind the edge, dovecot active/passive on `features.mail.vip`, shared
   mailbox storage: `docs/mail.md`.
+- **webmail** -- stateless but for the `roundcube` database, so it lives on the web pool, with
+  `features.webmail.mail_host` the mail pool's vip for IMAP and submission: `docs/webmail.md`, "Webmail on the web pool".
 - **drive** -- multi-active on shared storage, the purge on the vip holder: `docs/drive.md`.
 - **calendar / contacts** -- Radicale active/passive on `features.calendar.vip`: `docs/calendar.md`.
 - **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`: `docs/db.md`.

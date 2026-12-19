@@ -2,14 +2,16 @@ package Hearth::Webmail;
 use v5.36;
 use parent 'Hearth::Module';
 use File::Path qw(make_path);
-use Hearth::Util qw(run_cmd slurp spew_atomic read_secret write_secret errmsg bool);
+use Hearth::Util qw(run_cmd slurp spew_atomic read_secret write_secret errmsg bool valid_ipv4 valid_hostname);
 use Hearth::DB::Client;
 use Hearth::Identity::Store;
 use Hearth::Theme;
 use Digest::SHA qw(sha256_hex);
 
 # Feature module `webmail`: Roundcube behind nginx at webmail.<base_domain>,
-# talking to this machine's Dovecot and Postfix (the mail feature). Users sign
+# talking to this machine's Dovecot and Postfix (the mail feature) -- or, on a node
+# without the mail feature, to the mail server features.webmail.mail_host names: a mail
+# pool's vip, so that Roundcube lives on the web pool (docs/redundancy.md). Users sign
 # in with their account (the address, or just the user part). Roundcube keeps
 # its own database (role and database `roundcube`, schema from the
 # distribution's dbconfig data) -- hearth provisions it instead of debconf.
@@ -22,6 +24,11 @@ use Digest::SHA qw(sha256_hex);
 #       host: webmail              # under base_domain
 #       title: Mail                # shown in the browser
 #       dark: true                 # Roundcube dark by default (false: the browser's preference decides)
+#       mail_host: 203.0.113.41    # where IMAP (993) and submission (587) are when the mail feature is not here:
+#                                  # the mail pool's vip (default: features.mail.vip when the mail feature here has
+#                                  # one, else this node's Dovecot and Postfix)
+#       mail_name: mail.example.com      # the name the mail server's certificate carries (default: imap.<base_domain>
+#                                        # for IMAP, smtp.<base_domain> for submission, when mail_host is an address)
 #       carddav: http://127.0.0.1:5232   # Radicale, for the suite's address book in Roundcube (default: the
 #                                        # calendar feature's listen when calendar runs here; false: off)
 #
@@ -84,11 +91,11 @@ sub temp_dir ($self) { return $self->var_dir . '/lib/roundcube/temp' }
 sub schema_sql ($self) { return $self->{schema_sql} // $ENV{HEARTH_ROUNDCUBE_SCHEMA} // '/usr/share/dbconfig-common/data/roundcube/install/pgsql' }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version plugins_dir roundcube_dbh) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner db roundcube_dir schema_sql php_version plugins_dir roundcube_dbh probe) }
 
 sub verbs ($self) {
     return (
-        { name => 'status', summary => 'is the webmail answering behind nginx, which PHP, which Roundcube', code => 'cmd_status', root => 1, read => 1 },
+        { name => 'status', summary => 'is the webmail answering behind nginx, which PHP, which Roundcube, where the mail is', code => 'cmd_status', root => 1, read => 1 },
         { name => 'url', summary => 'where to open it', code => 'cmd_url', read => 1 },
     );
 }
@@ -149,17 +156,75 @@ sub php_socket ($self) { my $v = $self->php_version // '?'; return "/run/php/php
 # The mail feature's host name (mail.<base_domain>) typed into a browser means webmail: when the mail
 # feature runs here under another name than webmail's, that name redirects to webmail. The site yields
 # to one of yours on the same name (features.web.sites).
-sub mail_host ($self) {
-    return undef unless $self->config->is_enabled('mail');
+sub mail_site_host ($self) {
+    return undef unless $self->mail_here;
     my $f = $self->config->load->{features}{mail};
     my $h = lc((ref $f eq 'HASH' ? $f->{hostname} : undef) // 'mail');
     return $h =~ /\./ ? $h : "$h." . $self->base_domain;
 }
 sub http_sites ($self) {
     my @s = ({ name => 'webmail', host => $self->host, root => public_html(), php => $self->php_socket, auth => 0 });
-    my $mh = $self->mail_host;
+    my $mh = $self->mail_site_host;
     push @s, { name => 'mail-to-webmail', host => $mh, redirect => $self->url, yield => 1 } if $mh && $mh ne $self->host;
     return @s;
+}
+
+# ---- where the mail is (docs/webmail.md, "Webmail on the web pool") -------------------------------------
+# IMAP and submission are on this node when the mail feature runs here -- Roundcube talks to Dovecot and
+# Postfix on the loopback, STARTTLS on 143 and 587, the mail feature's certificate taken as it is -- or on
+# the server features.webmail.mail_host names: the mail pool's vip as a rule (docs/redundancy.md), so that
+# Roundcube lives on the web pool. There it is IMAP over TLS on 993 and submission with STARTTLS on 587,
+# the certificate verified -- against the Hearth CA when this node has one with the system store beside
+# it, or the system bundle alone -- under features.webmail.mail_name as the peer name: by default the
+# names the mail feature puts on its certificate (imap.<base_domain> for IMAP, smtp.<base_domain> for
+# submission) when mail_host is an address, the host name itself otherwise. On a mail pool -- the mail
+# feature here with features.mail.vip -- the vip is the default: only the holder serves IMAP, delivery and
+# SASL (docs/mail.md, "The vip"), a node's own Dovecot must not be asked; an explicit mail_host still wins,
+# and a mail node without a vip keeps the loopback. Neither here nor named: prepare refuses with NEEDS_MAIL
+# and check says the same. XOAUTH2 needs nothing of this module: Roundcube hands the login's token to
+# Dovecot wherever it is, and Dovecot asks the login (docs/mail.md).
+use constant NEEDS_MAIL => "webmail needs the mail feature here, or features.webmail.mail_host naming the mail server (the mail pool's vip)";
+sub mail_here   ($self) { return $self->config->is_enabled('mail') ? 1 : 0 }
+# the mail pool's vip, when the mail feature here has one (as Hearth::VIP reads it: an IPv4 address, or nothing)
+sub mail_vip    ($self) { return undef unless $self->mail_here; my $f = $self->config->load->{features}{mail}; my $v = ref $f eq 'HASH' ? $f->{vip} : undef; return (defined $v && !ref $v && valid_ipv4($v)) ? $v : undef }
+sub mail_host   ($self) { my $h = $self->fcfg->{mail_host}; return $self->mail_vip unless defined $h && !ref $h && $h =~ /\S/; return lc($h =~ s/^\s+|\s+$//gr) }
+sub mail_name   ($self) { my $n = $self->fcfg->{mail_name}; return undef unless defined $n && !ref $n && $n =~ /\S/; return lc($n =~ s/^\s+|\s+$//gr) }
+sub mail_remote ($self) { return defined $self->mail_host ? 1 : 0 }
+# the name the mail server's certificate must carry, for 'imap' and for 'smtp'
+sub mail_peer_name ($self, $service) {
+    my $name = $self->mail_name;
+    return $name if defined $name;
+    my $h = $self->mail_host;
+    return valid_ipv4($h) ? "$service." . $self->base_domain : $h;
+}
+# what verifies the mail server's certificate: the Hearth CA when this node has one (the certificates
+# feature's copy, or what `hearth cert ca import` brought) with the system store beside it as a directory --
+# PHP takes one cafile, and naming either leaves OpenSSL's default paths out -- or the system bundle alone
+sub hearth_ca_file ($self) { my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt'); return $ca }
+sub system_ca_bundle { return '/etc/ssl/certs/ca-certificates.crt' }
+sub system_ca_dir    { return '/etc/ssl/certs' }
+sub mail_conn_options ($self, $service) {
+    my $ca = $self->hearth_ca_file;
+    my $trust = defined $ca ? "'cafile' => " . _php_q($ca) . ", 'capath' => " . _php_q(system_ca_dir()) : "'cafile' => " . _php_q(system_ca_bundle());
+    return "['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => " . _php_q($self->mail_peer_name($service)) . ", $trust]]";
+}
+# the lines of config.inc.php that say where the mail is: imap_host, its options, smtp_host, its options
+# (Roundcube 1.6 takes the scheme and the port in the host: ssl:// implicit TLS, tls:// STARTTLS)
+sub mail_settings ($self) {
+    if (defined(my $h = $self->mail_host)) {
+        return ("ssl://$h:993", $self->mail_conn_options('imap'), "tls://$h:587", $self->mail_conn_options('smtp'));
+    }
+    die NEEDS_MAIL . "\n" unless $self->mail_here;
+    my $lax = "['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]]";
+    return ('tls://localhost:143', $lax, 'tls://localhost:587', $lax);
+}
+# does the mail server take a connection on the port? a TCP connect, no credentials (the doctor's note)
+sub mail_port_open ($self, $host, $port) {
+    return $self->{probe}->($host, $port) ? 1 : 0 if $self->{probe};
+    require IO::Socket::INET;
+    my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port, Proto => 'tcp', Timeout => 3) or return 0;
+    close $sock;
+    return 1;
 }
 
 sub check ($self) {
@@ -173,6 +238,14 @@ sub check ($self) {
     }
     my $cfg = eval { $self->config->load };
     push @notes, 'webmail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    # where the mail is: the mail feature here, or features.webmail.mail_host -- which must take a connection
+    if (defined(my $mh = $self->mail_host)) {
+        my $mn = $self->mail_name;
+        push @problems, "mail_name '$mn' is not a host name" if defined $mn && !valid_hostname($mn);
+        if (!valid_ipv4($mh) && !valid_hostname($mh)) { push @problems, "mail_host '$mh' is not an IPv4 address or a host name" }
+        elsif (!$self->mail_port_open($mh, 993)) { push @notes, "the mail server $mh does not answer on 993 (IMAP over TLS): no mailbox opens in Roundcube until it does -- is the mail pool up and its vip held, does its firewall let this node in?" }
+    }
+    elsif (!$self->mail_here) { push @problems, NEEDS_MAIL }
     if (my $dbm = eval { $self->{db} // $self->cli->module('db') }) { push @problems, $dbm->role_doctor('roundcube', file => $self->password_file) }   # a database elsewhere: does the role open it?
     # php-fpm running but Roundcube not answering is a problem a unit check misses
     if (my ($u) = $self->units) {
@@ -200,6 +273,7 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $bd = $self->base_domain;
     my $title = $self->title =~ s/'/\\'/gr;
+    my ($imap_host, $imap_opts, $smtp_host, $smtp_opts) = $self->mail_settings;   # this node's Dovecot and Postfix, or mail_host
     # the suite's address book, with the plugin: where Radicale is (hearth_contacts.php reads the account's cards
     # there), its name in the list, and Roundcube's autocomplete asked to draw on it next to its own address book
     my $dav = $self->carddav_url;
@@ -226,12 +300,12 @@ sub roundcube_conf ($self, $pw, $des, $oauth = undef) {
 // Managed by hearth (webmail feature) -- do not edit; change features.webmail and run `hearth apply`.
 \$config = [];
 \$config['db_dsnw'] = 'pgsql://roundcube:$pw\@$s->{host}:$s->{port}/roundcube';
-\$config['imap_host'] = 'tls://localhost:143';
-\$config['imap_conn_options'] = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]];
-\$config['smtp_host'] = 'tls://localhost:587';
+\$config['imap_host'] = '$imap_host';
+\$config['imap_conn_options'] = $imap_opts;
+\$config['smtp_host'] = '$smtp_host';
 \$config['smtp_user'] = '%u';
 \$config['smtp_pass'] = '%p';
-\$config['smtp_conn_options'] = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]];
+\$config['smtp_conn_options'] = $smtp_opts;
 \$config['username_domain'] = '$bd';
 \$config['mail_domain'] = '$bd';
 \$config['product_name'] = '$title';
@@ -2323,6 +2397,7 @@ sub prepare ($self) {
     my @changed;
     my $cfg = $self->config->load;
     die "webmail: no database configured yet (hearth enable db)\n" unless ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
+    die NEEDS_MAIL . "\n" unless $self->mail_remote || $self->mail_here;   # before anything is made: where the mail is
     my ($pwf, $desf) = ($self->password_file, $self->des_key_file);
     my ($pw, $new_pw);
     if (-f $pwf) { $pw = read_secret($pwf) } else { $pw = _random(32); write_secret($pwf, $pw) unless $self->dry_run; push @changed, "wrote $pwf"; $new_pw = 1 }
@@ -2463,16 +2538,24 @@ sub health ($self) {
 
 sub status_text ($self) {
     my $h = $self->health;
-    return $h->{up} ? 'answering at ' . $self->url . ($h->{via_login} ? ', signs in through the login service' : '') . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})";
+    my $mh = $self->mail_host;   # the mail elsewhere is named; the mail feature here goes without saying
+    return ($h->{up} ? 'answering at ' . $self->url . ($h->{via_login} ? ', signs in through the login service' : '') . (defined $self->php_version ? ' (php ' . $self->php_version . ')' : '') : "not answering ($h->{error})")
+         . (defined $mh ? ", mail at $mh" : '');
 }
 
 sub cmd_status ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth webmail status [--json]\n" if @args;
     my $h = $self->health;
-    my $data = { host => $self->host, php => $self->php_version, php_socket => $self->php_socket, up => ($h->{up} ? 1 : 0), error => $h->{error} };
+    my $mh = $self->mail_host;
+    my $imaps = defined $mh ? ($self->mail_port_open($mh, 993) ? 1 : 0) : undef;
+    my $data = { host => $self->host, php => $self->php_version, php_socket => $self->php_socket, up => ($h->{up} ? 1 : 0), error => $h->{error},
+                 mail_host => ($mh // ($self->mail_here ? 'localhost' : undef)), mail_here => ($self->mail_here ? 1 : 0), mail_imaps => $imaps,
+                 (defined $mh ? (mail_peer_names => { imap => $self->mail_peer_name('imap'), smtp => $self->mail_peer_name('smtp') }) : ()) };
     if ($self->opt('json')) { $self->json($data); return $h->{up} ? 0 : 1 }
-    $self->say("webmail: " . ($h->{up} ? 'answering' : "not answering ($h->{error})") . " at " . $self->url, '  php-fpm: ' . ($self->php_version // '?') . ' (' . $self->php_socket . ')');
+    $self->say("webmail: " . ($h->{up} ? 'answering' : "not answering ($h->{error})") . " at " . $self->url, '  php-fpm: ' . ($self->php_version // '?') . ' (' . $self->php_socket . ')',
+        '  mail:    ' . (defined $mh ? "$mh (imaps 993 " . ($imaps ? 'answering' : 'NOT answering') . ', submission 587; its certificate must say ' . $self->mail_peer_name('imap') . ' / ' . $self->mail_peer_name('smtp') . ')'
+                        : $self->mail_here ? 'the mail feature on this node (imap 143, submission 587)' : 'NOT configured -- ' . NEEDS_MAIL));
     return $h->{up} ? 0 : 1;
 }
 

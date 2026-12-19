@@ -1,7 +1,8 @@
 name: webmail
-summary: Webmail (Roundcube) at webmail.<base_domain> -- sign in with the account, mail from the local Dovecot
+summary: Webmail (Roundcube) at webmail.<base_domain> -- sign in with the account; the mail from the mail feature here, or from features.webmail.mail_host (the mail pool's vip)
 module: Hearth::Webmail
-requires: [mail, web]
+# and the mail feature here or features.webmail.mail_host naming the mail server: the module checks (docs/webmail.md, "Webmail on the web pool")
+requires: [web]
 packages: [roundcube, roundcube-core, roundcube-pgsql, roundcube-plugins, php-fpm, php-zip, postgresql-client]   # psql: the roundcube role, database and schema on a cluster elsewhere, as the superuser (docs/db.md)
 ports: []
 footprint:

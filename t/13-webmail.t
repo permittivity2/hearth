@@ -11,6 +11,7 @@ use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Webmail;
 use Hearth::DB;
 use Hearth::Web;
+use Hearth::Features;
 
 my $root = "$FindBin::Bin/..";
 my $d = tempdir(CLEANUP => 1);
@@ -46,7 +47,8 @@ my $fakedb = FakeDBModule->new;
 my %http;
 require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
-sub wm (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $m = Hearth::Webmail->new(cli => cli($cfg), name => 'webmail', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, db => $fakedb); $m->{http} = sub ($host) { $http{res} // { success => 0, status => 502, reason => 'Bad Gateway' } }; $m }
+my %open;   # "host:port" => 1 when the fake mail server answers there (the doctor's 993 probe with mail_host)
+sub wm (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $m = Hearth::Webmail->new(cli => cli($cfg), name => 'webmail', config => $cfg, fcfg => { enabled => 1, %fcfg }, runner => $runner, db => $fakedb); $m->{http} = sub ($host) { $http{res} // { success => 0, status => 502, reason => 'Bad Gateway' } }; $m->init(probe => sub ($host, $port) { $open{"$host:$port"} ? 1 : 0 }); $m }
 
 my $m = wm();
 is $m->host, 'webmail.home.test', 'host under base_domain'; is wm(host => 'mail.other.example')->host, 'mail.other.example', 'dotted host as is';
@@ -60,6 +62,9 @@ is [ wm()->http_sites ]->[1]{host}, 'mx.other.example', 'whatever name the mail 
 is scalar(my @one = wm(host => 'mx.other.example')->http_sites), 1, 'none when webmail lives on that name itself';
 unlink "$d/config.d/mail.yml";
 is scalar(my @again = wm()->http_sites), 1, 'none without the mail feature here';
+# the mail feature is here for the rest of the file: Roundcube talks to this node's Dovecot and Postfix on the
+# loopback, as it always did (webmail on a node without the mail feature: the last block)
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
 like join("\n", @{ $m->check->{problems} }), qr/php8\.5-fpm\.service is running but webmail does not answer: HTTP 502/, 'php-fpm up but Roundcube not answering is a problem';
 $http{res} = { success => 1, status => 200, reason => 'OK', content => 'Roundcube Webmail rcversion:10611' };
 is_deeply $m->check->{problems}, [], 'good config';
@@ -421,6 +426,87 @@ is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'up';
     is_deeply [ grep { /roundcube role/ } @{ wm()->check->{problems} } ], [], 'doctor: quiet when it connects';
     spew_atomic("$d/secrets/webmail.password", "$pw\n", 0600); unlink "$d/secrets/db.superuser.password"; $fakedb->{port} = 5432;
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+}
+
+# ---- webmail on a node without the mail feature (docs/webmail.md, "Webmail on the web pool"): features.webmail.mail_host
+# names the mail server -- the mail pool's vip -- and the config points Roundcube there with the certificate verified
+{
+    is_deeply Hearth::Features->new(dir => "$d/features")->get('webmail')->{requires}, ['web'], 'the manifest requires web alone: where the mail is, the module checks';
+    my $needs = "webmail needs the mail feature here, or features.webmail.mail_host naming the mail server (the mail pool's vip)";
+    unlink "$d/config.d/mail.yml";
+    my $before = scalar @{ $fakedb->{sql} };
+    like join("\n", @{ wm()->check->{problems} }), qr/^\Q$needs\E$/m, 'no mail here and no mail_host: a problem';
+    eval { wm()->prepare }; is $@, "$needs\n", 'prepare refuses with the same words (hearth enable webmail and hearth apply show them)';
+    is scalar @{ $fakedb->{sql} }, $before, 'and did nothing first';
+    eval { wm()->reconcile }; is $@, "$needs\n", 'reconcile too (the mail feature disabled under a prepared webmail)';
+    # the vip named: IMAP over TLS on 993, submission with STARTTLS on 587, the certificate verified against the system
+    # bundle under the names the mail feature puts on its certificate
+    %open = ('203.0.113.41:993' => 1);
+    my $mv = wm(mail_host => '203.0.113.41');
+    is_deeply [ grep { !/roundcube role/ } @{ $mv->check->{problems} } ], [], 'mail_host set: no problem';
+    is_deeply [ grep { /993/ } @{ $mv->check->{notes} } ], [], 'and the mail server answers on 993: no note';
+    like "@{[ $mv->prepare ]}", qr/wrote \Q$d\E\/rc\/config\.inc\.php/, 'the config changes';
+    my $cv = slurp("$d/rc/config.inc.php");
+    like $cv, qr/^\$config\['imap_host'\] = 'ssl:\/\/203\.0\.113\.41:993';$/m, 'imap_host: the vip, implicit TLS on 993 (Roundcube 1.6: the scheme and the port in the host)';
+    like $cv, qr/^\$config\['smtp_host'\] = 'tls:\/\/203\.0\.113\.41:587';$/m, 'smtp_host: the vip, STARTTLS on 587';
+    like $cv, qr/^\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'imap\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'IMAP: the certificate verified as imap.<base_domain> against the system bundle';
+    like $cv, qr/^\$config\['smtp_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'smtp\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'submission: as smtp.<base_domain>';
+    unlike $cv, qr/allow_self_signed|localhost/, 'nothing of the loopback, nothing self-signed';
+    like $cv, qr/^\$config\['smtp_user'\] = '%u';\n\$config\['smtp_pass'\] = '%p';$/m, 'the rest as before';
+    is $mv->status_text, 'answering at http://webmail.home.test/ (php 8.5), mail at 203.0.113.41', 'hearth status names the mail host';
+    { open my $fh, '>', \my $out; $mv->{cli}{out} = $fh; $mv->cmd_status; close $fh;
+      like $out, qr/^  mail:    203\.0\.113\.41 \(imaps 993 answering, submission 587; its certificate must say imap\.home\.test \/ smtp\.home\.test\)$/m, 'hearth webmail status: the mail server, 993 probed, the names the certificate must carry'; }
+    # mail_name: the one name on the certificate, for both
+    wm(mail_host => '203.0.113.41', mail_name => 'Mail.Other.Example')->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/imap_conn_options'\] = \[.*'peer_name' => 'mail\.other\.example'.*smtp_conn_options'\] = \[.*'peer_name' => 'mail\.other\.example'/s, 'mail_name is the peer name for IMAP and submission, lower-cased';
+    # a host name as mail_host is its own peer name
+    %open = ('mx.other.example:993' => 1);
+    wm(mail_host => 'mx.other.example')->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/imap_host'\] = 'ssl:\/\/mx\.other\.example:993'.*'peer_name' => 'mx\.other\.example'.*smtp_host'\] = 'tls:\/\/mx\.other\.example:587'.*'peer_name' => 'mx\.other\.example'/s, 'a host name: the connection name is the peer name';
+    # the Hearth CA on this node: trusted next to the system store (PHP takes one cafile, and naming one leaves OpenSSL's
+    # default paths out, so the store comes along as capath)
+    { mkdir "$d/tls"; spew_atomic("$d/tls/ca.crt", "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"); local $ENV{HEARTH_TLS_DIR} = "$d/tls";
+      wm(mail_host => 'mx.other.example')->prepare;
+      like slurp("$d/rc/config.inc.php"), qr/^\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'mx\.other\.example', 'cafile' => '\Q$d\E\/tls\/ca\.crt', 'capath' => '\/etc\/ssl\/certs'\]\];$/m, 'the Hearth CA as cafile, the system store as capath';
+      unlink "$d/tls/ca.crt"; }
+    # the doctor: the mail server must take a connection on 993 -- a note when it does not; a bad value is a problem
+    %open = ();
+    like join("\n", @{ wm(mail_host => '203.0.113.41')->check->{notes} }), qr/^the mail server 203\.0\.113\.41 does not answer on 993 \(IMAP over TLS\): no mailbox opens in Roundcube until it does -- is the mail pool up and its vip held, does its firewall let this node in\?$/m, 'noted when 993 does not answer';
+    like join("\n", @{ wm(mail_host => 'not a host')->check->{problems} }), qr/^mail_host 'not a host' is not an IPv4 address or a host name$/m, 'a bad mail_host is a problem';
+    like join("\n", @{ wm(mail_host => '203.0.113.41', mail_name => 'no spaces here')->check->{problems} }), qr/^mail_name 'no spaces here' is not a host name$/m, 'a bad mail_name too';
+    is_deeply [ grep { /993/ } @{ wm(mail_host => 'not a host')->check->{notes} } ], [], 'a bad mail_host is not probed';
+    { open my $fh, '>', \my $out; my $md = wm(mail_host => '203.0.113.41'); $md->{cli}{out} = $fh; $md->cmd_status; close $fh;
+      like $out, qr/^  mail:    203\.0\.113\.41 \(imaps 993 NOT answering, submission 587;/m, 'hearth webmail status says when 993 does not answer'; }
+    # the mail feature here as well: the setting wins (a mail pool that runs webmail points it at the vip; only the holder serves the mailboxes)
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+    wm(mail_host => '203.0.113.41')->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/imap_host'\] = 'ssl:\/\/203\.0\.113\.41:993'/, 'mail here and mail_host set: the setting wins';
+    is_deeply [ map { $_->{name} } wm(mail_host => '203.0.113.41')->http_sites ], [ 'webmail', 'mail-to-webmail' ], 'the mail.<base_domain> redirect is the mail feature\'s, served where it runs';
+    # a mail pool (the mail feature here with features.mail.vip): the vip is the default -- only the holder serves IMAP, this
+    # node's own Dovecot must not be asked -- verified under the same imap./smtp. names; an explicit mail_host still wins
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    vip: 203.0.113.140\n");
+    %open = ('203.0.113.140:993' => 1);
+    my $mp = wm();
+    is $mp->mail_host, '203.0.113.140', 'mail here with a vip: mail_host defaults to the vip';
+    like "@{[ $mp->prepare ]}", qr/wrote \Q$d\E\/rc\/config\.inc\.php/, 'and the config changes';
+    my $cp = slurp("$d/rc/config.inc.php");
+    like $cp, qr/^\$config\['imap_host'\] = 'ssl:\/\/203\.0\.113\.140:993';$/m, 'imap_host: the vip, implicit TLS on 993';
+    like $cp, qr/^\$config\['smtp_host'\] = 'tls:\/\/203\.0\.113\.140:587';$/m, 'smtp_host: the vip, STARTTLS on 587';
+    like $cp, qr/^\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'imap\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'verified as imap.<base_domain>';
+    like $cp, qr/^\$config\['smtp_conn_options'\] = \['ssl' => \['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'smtp\.home\.test', 'cafile' => '\/etc\/ssl\/certs\/ca-certificates\.crt'\]\];$/m, 'and as smtp.<base_domain>';
+    unlike $cp, qr/localhost|allow_self_signed/, 'nothing of the loopback';
+    is $mp->status_text, 'answering at http://webmail.home.test/ (php 8.5), mail at 203.0.113.140', 'hearth status names the vip';
+    is_deeply [ grep { /993|mail/ } @{ $mp->check->{notes} }, @{ $mp->check->{problems} } ], [], 'the vip answers on 993: nothing to say';
+    is wm(mail_host => 'mx.other.example')->mail_host, 'mx.other.example', 'an explicit mail_host wins over the vip';
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n    vip: not-an-address\n");
+    is wm()->mail_host, undef, 'a vip that is not an address (the mail feature\'s check says so) leaves webmail on the loopback';
+    spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+    is wm()->mail_host, undef, 'no vip: no mail_host';
+    # and without the setting, the mail feature here: today's config, to the letter
+    wm()->prepare;
+    like slurp("$d/rc/config.inc.php"), qr/^\$config\['imap_host'\] = 'tls:\/\/localhost:143';\n\$config\['imap_conn_options'\] = \['ssl' => \['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true\]\];\n\$config\['smtp_host'\] = 'tls:\/\/localhost:587';\n\$config\['smtp_user'\] = '%u';\n\$config\['smtp_pass'\] = '%p';\n\$config\['smtp_conn_options'\] = \['ssl' => \['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true\]\];$/m, 'the mail feature here: the loopback, STARTTLS, the local certificate as it is';
+    is wm()->status_text, 'answering at http://webmail.home.test/ (php 8.5)', 'and hearth status says nothing of the mail host';
+    is_deeply [ grep { /mail/ } @{ wm()->check->{problems} } ], [], 'no problem either';
 }
 
 done_testing;
