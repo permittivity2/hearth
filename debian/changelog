@@ -1,3 +1,40 @@
+hearthd (0.71.0) unstable; urgency=medium
+
+  [ dns ]
+  * features.dns.health_aware: every public host is published as a PowerDNS
+    LUA record -- A "ifportup(443, {<every public_ip>}, ...)" -- answering
+    only with the edges whose port 443 is up (all of them when none is);
+    the nameserver names stay plain A. enable-lua-records in pdns.conf, the
+    doctor checks the running daemon evaluates them. Off by default.
+  * Fleet records are filed by name under the longest zone this node serves;
+    a record under no served zone is left out with a doctor note naming
+    the publisher. A mail domain under base_domain lands in its zone.
+  * DNS-01 through the listener (fleet.dns) accepts a name under any zone
+    the dns node serves, not only base_domain; the certificates doctor
+    reports a name no served zone can prove before certbot fails on it.
+
+  [ web, mail ]
+  * A site with a dotted host in one of the suite's other zones gets its A
+    record derived like a base_domain host; so does a dotted mail hostname.
+
+  [ contrib ]
+  * homelab-export.pl: zone --domain (the old PowerDNS zone as
+    features.dns.records lines, SOA/NS left out, LUA rows as comments) and
+    roundcube-contacts --email (one vCard stream for hearth contacts import).
+
+  [ apply ]
+  * hearth forget never purges a package the system needs: anything
+    Essential or of Priority required/important/standard (dpkg and apt's
+    index both asked), hearthd's own Depends, a short never-list (openssl,
+    ca-certificates, ssl-cert, perl, apt, systemd, netplan, openssh, ...),
+    nor a package whose removal would take one of those or another enabled
+    feature's package along; what is kept is printed with the reason.
+    `forget certificates --data` had purged openssl, ca-certificates and
+    PostgreSQL on a node.
+  * hearth enable with several features on one line reissues the
+    certificate once the later features' names are known, in the same
+    command (the module cache follows the config).
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 17:32:49 -0600
 hearthd (0.70.0) unstable; urgency=medium
 
   [ join ]
