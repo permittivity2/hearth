@@ -57,7 +57,8 @@ my $runner = sub (@cmd) {
             my @names = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-d' } 0 .. $#cmd;
             @names = @{ $certbot{names} // ['home.test'] } unless @names;   # renew keeps the names
             $certbot{names} = [@names];
-            run_cmd('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '90', '-subj', "/CN=$names[0]",
+            my $staging = (grep { $_ eq '--staging' } @cmd) ? "/O=(STAGING) Let's Encrypt" : '';     # a staging issuer carries (STAGING) in its name, as the real ones do
+            run_cmd('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '90', '-subj', "$staging/CN=$names[0]",
                     '-addext', 'subjectAltName=' . join(',', map { "DNS:$_" } @names), '-keyout', "$d/le/live/hearth/privkey.pem", '-out', "$d/le/live/hearth/cert.pem");
             spew_atomic("$d/le/live/hearth/fullchain.pem", slurp("$d/le/live/hearth/cert.pem") . "# fake intermediate\n");
         }
@@ -172,9 +173,34 @@ spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
 unlink "$d/tls/$_" for qw(node.key node.crt node-fullchain.crt);
 my $le = certs(manager => 'letsencrypt', staging => 1, email => 'ops@home.test');
 is_deeply $le->check->{problems}, [], 'letsencrypt config ok with dns on'; like join("\n", @{ $le->check->{notes} }), qr/staging/, 'staging noted';
+my $STAGING = "staging: trusted by neither browsers nor the fleet -- the fleet's masters cannot ask this node until production";
+like join("\n", @{ $le->check->{notes} }), qr/^Let's Encrypt staging is on \(features\.certificates\.staging\): the next certificate is \Q$STAGING\E$/m, 'before a certificate: the config note says what staging means';
+ok !$le->staging_in_place, 'no certificate yet: none in place';
 @cmds = (); @told = ();
 @ch = $le->prepare;
 like "@ch", qr/Let's Encrypt issued a certificate for 5 names \(no certificate yet\)/, 'issued through certbot' or diag explain \@ch;
+is $ch[0], "Let's Encrypt issued a certificate for 5 names (no certificate yet) ($STAGING)", 'the apply line says the certificate is a staging one, and what that means for the fleet' or diag explain \@ch;
+ok $le->staging_in_place, 'the certificate in place is a staging one (its issuer says so)';
+like join("\n", @{ $le->check->{notes} }), qr/^a Let's Encrypt staging certificate is in place \(\Q$STAGING\E\)$/m, 'the doctor notes it while it is in place' or diag explain $le->check;
+is scalar(grep { /staging/ } @{ $le->check->{notes} }), 1, 'one note, not the config one as well';
+{
+    my (@saved_cmds, @saved_told) = (); @saved_cmds = @cmds; @saved_told = @told;      # the checks below this block read what prepare did
+    my ($src, $sout) = run_verb($le, 'status');
+    like $sout, qr/^certificates: letsencrypt \(\Q$STAGING\E\)\n/, 'hearth cert status says so' or diag $sout;
+    ($src, $sout) = run_verb($le, 'status', '--json'); like $sout, qr/"staging" : true/, 'json: staging';
+    # staging switched off while the staging certificate is still in place: the doctor says how to get a production one
+    my $off = certs(manager => 'letsencrypt', email => 'ops\@home.test');
+    ok $off->staging_in_place, 'still in place'; is $off->reason_to_issue, undef, 'not due by itself';
+    like join("\n", @{ $off->check->{notes} }), qr/^a Let's Encrypt staging certificate is in place \(\Q$STAGING\E\) -- staging is off now: hearth cert renew --force issues a production one$/m, 'the way out named' or diag explain $off->check;
+    ($src, $sout) = run_verb($off, 'status'); like $sout, qr/^certificates: letsencrypt \(\Q$STAGING\E\)\n/, 'status says it too while the certificate is the staging one';
+    @cmds = (); ($src, $sout) = run_verb($off, 'renew', '--force');
+    unlike "@{ (grep { $_->[0] eq 'certbot' } @cmds)[0] }", qr/--staging/, 'renew --force without staging: a production certificate asked for';
+    ok !$off->staging_in_place, 'and in place'; unlike join("\n", @{ $off->check->{notes} }), qr/staging/, 'no note any more';
+    ($src, $sout) = run_verb($off, 'status'); like $sout, qr/^certificates: letsencrypt\n/, 'status plain again';
+    # back to the staging one for the tests below, the fakes' records as prepare left them
+    $le->issue_if_needed(force => 1); ok $le->staging_in_place, 'staging again';
+    @cmds = @saved_cmds; @told = @saved_told;
+}
 my ($cb) = grep { $_->[0] eq 'certbot' } @cmds;
 like "@$cb", qr/^certbot certonly --non-interactive --agree-tos --email ops\@home\.test --cert-name hearth --manual --preferred-challenges dns --manual-auth-hook \/usr\/libexec\/hearth\/hearth-certbot-hook auth --manual-cleanup-hook \/usr\/libexec\/hearth\/hearth-certbot-hook cleanup --key-type ecdsa --renew-with-new-domains --staging -d home\.test -d mail\.home\.test -d shop\.home\.test -d shop2\.home\.test -d new\.home\.test$/, 'the certbot command line' or diag "@$cb";
 ok !grep({ "@$_" =~ /^openssl/ } @cmds), 'openssl not faked';

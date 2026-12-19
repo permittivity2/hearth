@@ -59,7 +59,7 @@ node's fleet address if nothing set it before.
 | `/etc/prometheus/hearth/rules/*.yml` | the shipped rules (below), copied from `/usr/share/hearth/metrics/rules/`; your own files may sit beside them |
 | `/etc/prometheus/hearth/alertmanager.yml`, `.tmpl` | the mail receiver and the wording |
 | `/etc/prometheus/hearth/blackbox.yml` | the prober's modules (`https_site`, `http_site`) |
-| `/etc/prometheus/hearth/ca.crt` | a copy of the Hearth CA when the certificates feature signs with one: the prober trusts it for the sites (no scrape needs it: every exporter is read over plain http on the fleet plane) |
+| `/etc/prometheus/hearth/ca-bundle.crt` | the system CA store (`/etc/ssl/certs/ca-certificates.crt`) plus the Hearth CA when this node has one: the prober (and Alertmanager, for a TLS mail server) trusts both, so a site on Let's Encrypt and one on the Hearth CA verify alike in a mixed fleet or during a roll-over (no scrape needs it: every exporter is read over plain http on the fleet plane) |
 | `/etc/systemd/system/<unit>.d/hearth-metrics.conf` | each daemon's flags (loopback listeners, the external URLs under the site, the data paths); the packages' `/etc/default/*` stay stock conffiles |
 | `/etc/grafana/provisioning/{datasources,dashboards}/hearth.yaml` | the Prometheus data source (uid `hearth-prometheus`) and the dashboards folder |
 | `/var/lib/hearth/metrics/fleet.json` | the nodes' last answers |

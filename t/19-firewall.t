@@ -234,6 +234,76 @@ is_deeply JSON::PP->new->decode($out)->{forwards}, [ { in => 'eth1', out => 'eth
     unlink "$d/config.d/edge.yml";
 }
 
+# ---- behind the edges (fleet.edges): the ports the edge routes to a node open only to the edges, the trusted and the
+# admin networks; a suite without fleet.edges, and public: true, are as before; the edge's own ports (public => 1) stay public
+{
+    my @p = ({ port => '80', proto => 'tcp', feature => 'web' }, { port => '443', proto => 'tcp', feature => 'web' }, { port => '53', proto => 'udp', feature => 'dns' }, { port => '53', proto => 'tcp', feature => 'dns' },
+             { port => '25', proto => 'tcp', feature => 'mail' }, { port => '8443', proto => 'tcp', from => ['198.51.100.1/32'], feature => 'web' }, { port => '5432', proto => 'tcp', from => ['10.50.0.0/22'], feature => 'db' },
+             { port => '8470', proto => 'tcp', from => ['10.50.0.9/32'], feature => 'fleet' });
+    my %nets = (admin_nets => ['10.20.0.0/22'], trusted_nets => ['10.50.0.0/22']);
+    # without fleet.edges: everything as before
+    my $plain = fw(ports => \@p, fcfg => \%nets);
+    ok !$plain->behind_edges, 'no fleet.edges: not behind edges';
+    like $plain->render, qr/^        tcp dport \{ 25, 53, 80, 443 \} accept    # dns, mail, web$/m, 'the routed ports from anywhere';
+    is_deeply [ $plain->limited_ports ], [], 'nothing limited'; unlike join("\n", @{ $plain->check->{notes} }), qr/edges/, 'no note';
+    # with fleet.edges
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  edges: [198.51.100.1, 198.51.100.2]\n");
+    my $b = fw(ports => \@p, fcfg => \%nets);
+    ok $b->behind_edges, 'behind the edges'; is_deeply [ $b->edges ], ['198.51.100.1/32', '198.51.100.2/32'], 'the edges as /32s';
+    my $r = $b->render;
+    like $r, qr/^        ip saddr \{ 198\.51\.100\.1\/32, 198\.51\.100\.2\/32, 10\.50\.0\.0\/22, 10\.20\.0\.0\/22 \} tcp dport \{ 25, 53, 80, 443 \} accept    # behind the edges: dns, mail, web$/m, 'the routed tcp ports: one line, from the edges, the trusted and the admin networks' or diag $r;
+    like $r, qr/^        ip saddr \{ 198\.51\.100\.1\/32, 198\.51\.100\.2\/32, 10\.50\.0\.0\/22, 10\.20\.0\.0\/22 \} udp dport 53 accept    # behind the edges: dns$/m, '53/udp likewise';
+    unlike $r, qr/^        (tcp|udp) dport (?!68 accept    # DHCP)[^\n]*accept/m, 'not one port from anywhere (the DHCP client reply aside)' or diag $r;
+    like $r, qr/^        ip saddr \{ 10\.50\.0\.0\/22 \} tcp dport 5432 accept    # db$/m, 'a port with its own from is as it was';
+    like $r, qr/^        ip saddr \{ 198\.51\.100\.1\/32 \} tcp dport 8443 accept    # web$/m, 'the edge listener too';
+    is_deeply [ sort map { "$_->{port}/$_->{proto}" } $b->limited_ports ], [sort qw(25/tcp 53/tcp 53/udp 80/tcp 443/tcp)], 'the limited set';
+    is $b->summary, 'ssh from 10.20.0.0/22; open to the edges only: 25, 53, 53/udp, 80, 443; 8443 from 198.51.100.1/32; 5432 from 10.50.0.0/22; 8470 from 10.50.0.9/32', 'the summary says so';
+    like join("\n", @{ $b->check->{notes} }), qr/^behind the edges \(fleet\.edges\): 25, 53, 53\/udp, 80, 443 open only to the edges \(198\.51\.100\.1, 198\.51\.100\.2\) and the trusted\/admin networks -- features\.firewall\.public: true opens them to everyone$/m, 'the doctor\'s one note' or diag explain $b->check;
+    is scalar(grep { /edges/ } @{ $b->check->{notes} }), 1, 'one note';
+    %nft = (loaded => 1, boot => 1);
+    my ($rc, $out) = run_verb($b, 'status');
+    like $out, qr/^  web:      80\/tcp from the edges \(198\.51\.100\.1, 198\.51\.100\.2\) and the trusted\/admin networks$/m, 'status: from the edges' or diag $out;
+    like $out, qr/^  db:       5432\/tcp from 10\.50\.0\.0\/22$/m, 'a restricted port as before';
+    ($rc, $out) = run_verb($b, 'status', '--json');
+    is scalar(grep { $_->{limited} } @{ JSON::PP->new->decode($out)->{ports} }), 5, 'json: the limited entries marked';
+    # no trusted or admin nets: the edges alone
+    my $only = fw(ports => \@p, fcfg => {});
+    like $only->render, qr/^        ip saddr \{ 198\.51\.100\.1\/32, 198\.51\.100\.2\/32 \} tcp dport \{ 25, 53, 80, 443 \} accept    # behind the edges: dns, mail, web$/m, 'the edges alone';
+    like join("\n", @{ $only->check->{notes} }), qr/open only to the edges \(198\.51\.100\.1, 198\.51\.100\.2\) -- features/, 'the note without the networks';
+    is $only->summary, 'ssh from anywhere; open to the edges only: 25, 53, 53/udp, 80, 443; 8443 from 198.51.100.1/32; 5432 from 10.50.0.0/22; 8470 from 10.50.0.9/32', 'summary: no "nothing else open" beside it';
+    # public: true keeps the old behaviour
+    my $pub = fw(ports => \@p, fcfg => { %nets, public => 1 });
+    ok !$pub->behind_edges, 'public: true: not limited';
+    like $pub->render, qr/^        tcp dport \{ 25, 53, 80, 443 \} accept    # dns, mail, web$/m, 'everything from anywhere again';
+    is_deeply [ $pub->limited_ports ], [], 'nothing limited'; unlike join("\n", @{ $pub->check->{notes} }), qr/edges/, 'no note';
+    # the edge's own ports are marked public and stay so (it is the front door); a port outside the routed set is not limited either
+    my $edge = fw(ports => [ { port => '80', proto => 'tcp', feature => 'edge', public => 1 }, { port => '443', proto => 'tcp', feature => 'edge', public => 1 }, { port => '53', proto => 'udp', feature => 'edge', public => 1 },
+                             { port => '53', proto => 'udp', feature => 'dns' }, { port => '8080', proto => 'tcp', feature => 'x' } ], fcfg => \%nets);
+    like $edge->render, qr/^        tcp dport \{ 80, 443, 8080 \} accept    # edge, x$/m, 'the edge\'s 80/443 from anywhere, and a port the edge never routes';
+    like $edge->render, qr/^        udp dport 53 accept    # edge$/m, 'and its 53';
+    like $edge->render, qr/^        ip saddr \{ [^}]+ \} udp dport 53 accept    # behind the edges: dns$/m, 'a dns feature beside it: its 53/udp limited (the edge\'s own line opens the port anyway)';
+    # asked of the real modules: the edge module marks its ports public, the web feature's are limited, the mail feature's
+    # PROXY ports keep their own from (the edges)
+    {
+        require Hearth::Edge;
+        spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n    routes:\n      sites: { www.home.test: 10.50.0.7 }\n");
+        my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+        my $c = cli($cfg);
+        $c->{module}{edge} = Hearth::Edge->new(cli => $c, name => 'edge', config => $cfg, fcfg => $cfg->feature('edge'), runner => sub { (0, '', '') }, nginx_dir => "$d/nginx", state_file => "$d/edge-routes.json", node_ips => ['203.0.113.11']);
+        my $real = Hearth::Firewall->new(cli => $c, name => 'firewall', config => $cfg, fcfg => { enabled => 1, %nets }, runner => $runner, conf_file => $conf, include_dir => "$d/nftables.d", is_root => 0);
+        my %got = map { ("$_->{feature} $_->{port}/$_->{proto}" => ($_->{limited} ? 'limited' : $_->{public} ? 'public' : ($_->{from} && @{ $_->{from} }) ? 'from ' . join(',', @{ $_->{from} }) : 'anywhere')) } $real->all_ports;
+        is $got{'edge 80/tcp'}, 'public', 'the edge\'s 80 public'; is $got{'edge 443/tcp'}, 'public', 'and 443';
+        is $got{'web 80/tcp'}, 'limited', 'the web feature\'s 80 limited'; is $got{'web 443/tcp'}, 'limited', 'and 443';
+        is $got{'mail 25/tcp'}, 'limited', 'mail 25 limited'; is $got{'mail 10025/tcp'}, 'from 198.51.100.1/32,198.51.100.2/32', 'the PROXY port from the edges as the mail module says';
+        is $got{'dns 53/udp'}, 'limited', 'dns 53/udp limited';
+        ok !(grep { $_ eq 'anywhere' } values %got), 'nothing from anywhere on this node' or diag explain \%got;
+        like $real->render, qr/^        tcp dport \{ 80, 443 \} accept    # edge$/m, 'rendered: the edge\'s ports public';
+        like $real->render, qr/tcp dport \{ 25, 53, 80, 143, 443, 993 \} accept    # behind the edges: dns, mail, web$/m, 'the others limited' or diag $real->render;
+        unlink "$d/config.d/edge.yml";
+    }
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
+}
+
 # a node without the feature: the doctor's note about a ruleset Hearth did not write (Hearth::CLI::doctor_data asks)
 is_deeply [ Hearth::Firewall::foreign_ruleset_note('') ], [], 'empty ruleset: nothing';
 is_deeply [ Hearth::Firewall::foreign_ruleset_note("table inet badips {\n\tset badipv4 {\n\t\ttype ipv4_addr\n\t\tflags interval,timeout\n\t}\n}\n") ], [], 'a table that only holds a set (bad-ips): nothing filters, nothing said';

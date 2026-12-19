@@ -127,6 +127,12 @@ including its vips with the names at them and whether that node holds each.
   protocol, `docs/mail.md`), and the edge uses those ports, with the client's address, for every
   mail port the mail nodes all take it on. The fleet's planes are trusted by the firewall and bad-ips,
   so an edge is never banned by a node.
+- **A node behind edges opens its public ports to the edges alone.** With `fleet.edges` set, the firewall
+  feature on a node opens the ports the edge routes (80, 443, 25, 587, 143, 993, 53 tcp and udp -- the list
+  this module keeps) only from the edges, `features.firewall.trusted_nets` and `admin_nets`, never from
+  anywhere; nothing reaches a node's 443 but through the front door (`docs/firewall.md`, "Behind the
+  edges"). `features.firewall.public: true` keeps a node open to everyone. The edge's own ports are marked
+  public and stay so, also on an edge that is a member of the suite and carries `fleet.edges` itself.
 
 ## Gateway -- the fleet's way out
 
@@ -203,7 +209,10 @@ sudo hearth edge test                nginx -t
 
 **`hearth-edge-refresh.timer`** runs `hearth edge refresh --quiet` every 5 minutes (and 2 minutes after boot), so a
 node that gained a site -- a feature enabled there -- is routed within that long without anyone's hand; a node that
-does not answer keeps its last answer.
+does not answer keeps its last answer. A refresh whose routes change the set of ports the edge listens on (a mail pool
+appearing brings 25/587/143/993, a dns node 53) re-renders and loads the firewall feature's rules in the same run and
+says so (`the routes changed the ports the firewall opens (added 25/tcp, ...)`); the ports no longer wait for the next
+`hearth apply`.
 
 `hearth edge status` probes every backend -- every member of every pool, the mail vip for 143/993 -- and exits 1
 when one does not answer (a pool keeps answering through its other members meanwhile; the stream log shows which);

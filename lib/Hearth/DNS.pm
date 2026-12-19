@@ -65,6 +65,7 @@ sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 5
 
 sub verbs ($self) {
     return (
+        { name => 'status', args => '[--json]', summary => 'what hearth status shows for dns, and the zones: records (how many from the fleet\'s nodes), the last refresh, the nameservers, public_ip -- read-only', code => 'cmd_status', read => 1 },
         { name => 'zones', summary => 'the zones hearth serves here, with their serial and record count', code => 'cmd_zones', root => 1, read => 1 },
         { name => 'records', args => '[<zone>]', summary => 'the records hearth derived (what is in the database), and which node or feature each came from', code => 'cmd_records', root => 1, read => 1 },
         { name => 'refresh', args => '[--quiet]', summary => 'ask every node in fleet.nodes for its records now and rewrite the zones if anything changed (--quiet: say so only then; what hearth-dns-refresh.timer runs)', code => 'cmd_refresh', root => 1 },
@@ -601,6 +602,45 @@ sub answer_here ($self, $name, $type) {
 }
 
 # ---- verbs --------------------------------------------------------------------------------------
+
+# Read-only: the line `hearth status` shows for dns (status_text: what pdns answers, the zones, the record counts),
+# then the zones themselves -- how many records the derived set holds and how many of them the fleet's nodes brought
+# (record_counts), when the nodes were last asked (the state hearth-dns-refresh.timer keeps) and what each said, the
+# nameservers and public_ip -- and the doctor's problems and notes (check). Nothing is asked, nothing written, no
+# database connection: the zone summary comes from the derived set, so it needs no root.
+sub cmd_status ($self, @args) {
+    my $o = $self->getopts(\@args, 'json');
+    die "usage: hearth dns status [--json]\n" if @args;
+    my $text = $self->status_text;
+    my $c = $self->check;
+    my @zones = $self->zones;
+    my @ns = $self->nameservers;
+    my @pub = $self->public_ips;
+    my $counts = $self->record_counts;
+    my $st = $self->state;
+    my @nodes = $self->fleet_nodes;
+    my %node = map { my $n = $st->{nodes}{$_}; ($_ => { hostname => $n->{hostname}, asked_at => $n->{asked_at}, error => $n->{error}, records => scalar @{ $n->{records} // [] } }) } grep { $st->{nodes}{$_} } @nodes;
+    if ($o->{json} || $self->opt('json')) {
+        $self->json({ status => $text, zones => \@zones, nameservers => \@ns, public_ip => \@pub, records => $counts, fleet_nodes => \@nodes, last_refresh => (@nodes ? $st->{asked_at} : undef),
+                      nodes => \%node, problems => $c->{problems}, notes => $c->{notes} });
+        return @{ $c->{problems} } ? 1 : 0;
+    }
+    $self->say("dns: $text",
+               '  zones:        ' . join(', ', @zones),
+               '  nameservers:  ' . join(', ', @ns),
+               '  public_ip:    ' . (@pub ? join(', ', @pub) : 'none (set features.dns.public_ip)'),
+               '  records:      ' . ($counts ? "$counts->{total} in the zones" . (@nodes ? ", $counts->{fleet} from $counts->{nodes} node" . ($counts->{nodes} == 1 ? '' : 's') . ' of the fleet' : ' (this node\'s own features; fleet.nodes names no other node)') : 'cannot be derived'),
+               '  last refresh: ' . (@nodes ? _ago($st->{asked_at}) . ' (' . join(', ', @nodes) . ' asked; hearth dns refresh asks now)' : 'nothing to ask: fleet.nodes names no other node'));
+    for my $n (grep { $node{$_} } @nodes) {
+        my $x = $node{$n};
+        $self->say(sprintf '  %s%s: %s', $n, ($x->{hostname} ? " ($x->{hostname})" : ''),
+                   $x->{error} ? 'not answering (' . ($x->{error} =~ s/\s+/ /gr) . ')' . ($x->{asked_at} ? "; $x->{records} records kept from " . _ago($x->{asked_at}) : '; never answered')
+                               : "$x->{records} records, answered " . _ago($x->{asked_at}));
+    }
+    $self->say("  problem: $_") for @{ $c->{problems} };
+    $self->say("  note: $_") for @{ $c->{notes} };
+    return @{ $c->{problems} } ? 1 : 0;
+}
 
 sub cmd_zones ($self, @args) {
     $self->getopts(\@args);

@@ -46,7 +46,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_ipv4 valid
 #     metrics: 198.51.100.11            # the metrics node's fleet address (set by the server when it is enabled)
 #
 # Files on the server: /etc/prometheus/hearth/{prometheus.yml,alertmanager.yml,alertmanager.tmpl,
-# blackbox.yml,targets/<job>.json,rules/*.yml,ca.crt}, Grafana's provisioning
+# blackbox.yml,targets/<job>.json,rules/*.yml,ca-bundle.crt}, Grafana's provisioning
 # (/etc/grafana/provisioning/{datasources,dashboards}/hearth.yaml, the dashboards from
 # /usr/share/hearth/metrics/dashboards/), a hearth-metrics.conf drop-in on each daemon's unit (the
 # flags; the packages' /etc/default files stay stock conffiles) and the nodes' last answers in
@@ -65,7 +65,9 @@ my %PORT = (prometheus => 9090, alertmanager => 9093, blackbox => 9115, grafana 
 sub prom_dir     ($self) { return $self->{prom_dir} // $ENV{HEARTH_PROMETHEUS_DIR} // '/etc/prometheus/hearth' }
 sub targets_dir  ($self) { return $self->prom_dir . '/targets' }
 sub rules_dir    ($self) { return $self->prom_dir . '/rules' }
-sub ca_copy      ($self) { return $self->prom_dir . '/ca.crt' }
+sub ca_copy      ($self) { return $self->prom_dir . '/ca.crt' }               # until 0.68: the Hearth CA alone (removed when the bundle is written)
+sub ca_bundle    ($self) { return $self->prom_dir . '/ca-bundle.crt' }         # the system CAs plus the Hearth CA: a site on either chain verifies
+sub system_ca    ($self) { return $self->{system_ca} // $ENV{HEARTH_SYSTEM_CA} // '/etc/ssl/certs/ca-certificates.crt' }
 sub grafana_etc  ($self) { return $self->{grafana_etc} // $ENV{HEARTH_GRAFANA_DIR} // '/etc/grafana' }
 sub share_dir    ($self) { return $self->{share_dir} // $ENV{HEARTH_METRICS_SHARE} // '/usr/share/hearth/metrics' }
 sub systemd_etc  ($self) { return $self->{systemd_etc} // $ENV{HEARTH_SYSTEMD_ETC} // '/etc/systemd/system' }
@@ -77,7 +79,7 @@ sub secrets_dir  ($self) { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secre
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 sub now          ($self) { return $self->{now} ? $self->{now}->() : time }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner http prom_dir grafana_etc share_dir systemd_etc state_file textfile_dir tsdb_dir grafana_data fleet now node_ips getgr stat) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner http prom_dir grafana_etc share_dir systemd_etc state_file textfile_dir tsdb_dir grafana_data fleet now node_ips getgr stat system_ca) }
 
 # hearth enable|disable metrics applies every feature, not this one alone: the exporters of the
 # other features come and go with this switch (Hearth::Config::metrics_on)
@@ -126,14 +128,25 @@ sub web ($self) { my $cli = $self->cli or return undef; return $cli->config->is_
 sub site_scheme ($self) { my $w = $self->web; return ($w && $w->tls) ? 'https' : 'http' }
 sub site_host   ($self) { return 'metrics.' . $self->base_domain }
 sub url ($self) { return $self->site_scheme . '://' . $self->site_host . '/' }
-# the Hearth CA, when the certificates feature signs with one: the prober trusts it for the sites (and Alertmanager
-# for a TLS mail server). The scrapes themselves never need it: every exporter is read over plain http on the
-# fleet plane, the daemons through nginx's /_hearth/metrics/<site>/ on :80.
+# The Hearth CA, when this node has one (the certificates feature's ca.crt: its own when it signs with it, the
+# suite's by import on a node that is itself on Let's Encrypt). The prober and Alertmanager (a TLS mail server) get
+# it in a bundle with the system CAs (ca_bundle, below): in a mixed fleet -- or during a roll-over from the
+# Hearth CA to Let's Encrypt -- half the sites are on one chain and half on the other, and a prober trusting one
+# alone failed the other half. The scrapes themselves never need it: every exporter is read over plain http on
+# the fleet plane, the daemons through nginx's /_hearth/metrics/<site>/ on :80.
 sub ca_source ($self) {
     my $cli = $self->cli or return undef;
     return undef unless $cli->config->is_enabled('certificates');
     my $c = eval { $cli->module('certificates') } or return undef;
-    return ($c->manager eq 'internal' && -f $c->ca_cert) ? $c->ca_cert : undef;
+    return -f $c->ca_cert ? $c->ca_cert : undef;
+}
+# the bundle's text: the system store, then the Hearth CA when there is one; undef when neither is here
+sub render_ca_bundle ($self) {
+    my @parts;
+    push @parts, "# the system CA store (" . $self->system_ca . ")\n" . slurp($self->system_ca) if -f $self->system_ca;
+    if (my $ca = $self->ca_source) { push @parts, "# the Hearth CA ($ca): the certificates feature signs the fleet's sites with it\n" . slurp($ca) }
+    return undef unless @parts;
+    return "$MARK\n# The CAs the prober and Alertmanager trust: a site on the public chain or on the Hearth CA verifies alike.\n" . join('', map { /\n\z/ ? $_ : "$_\n" } @parts);
 }
 
 # this node's addresses, and the one the fleet knows it by: the fleet.nodes entry that is ours, else
@@ -480,7 +493,7 @@ EOT
 sub render_alertmanager ($self) {
     my ($to, $from, $smtp, $hello) = ($self->mail_to, $self->mail_from, $self->smtp, $self->hostname);
     my $user = $self->smtp_user;
-    my $ca = -f $self->ca_copy ? $self->ca_copy : undef;
+    my $ca = -f $self->ca_bundle ? $self->ca_bundle : undef;
     my $auth = defined $user ? "  smtp_auth_username: '$user'\n  smtp_auth_password_file: '" . $self->smtp_password_file . "'\n  smtp_require_tls: true\n" . ($ca ? "  smtp_tls_config:\n    ca_file: $ca\n" : '')
                              : "  smtp_require_tls: false    # the suite's own mail server on the fleet plane, as the monitor mails: no password, no TLS\n";
     my $tmpl = $self->prom_dir . '/alertmanager.tmpl';
@@ -536,7 +549,7 @@ EOT
 # (behind the login) or a 404 all prove that; no TLS, a bad certificate, a timeout or a 5xx fail the probe.
 # http_site is the same for a node without TLS yet (probes_extra over http use it too).
 sub render_blackbox ($self) {
-    my $ca = -f $self->ca_copy ? "      tls_config:\n        ca_file: " . $self->ca_copy . "    # the Hearth CA: the certificates feature signs the fleet's sites with it\n" : '';
+    my $ca = -f $self->ca_bundle ? "      tls_config:\n        ca_file: " . $self->ca_bundle . "    # the system CAs and the Hearth CA: a site on either chain verifies\n" : '';
     return <<"EOT";
 $MARK
 modules:
@@ -758,9 +771,11 @@ sub write_targets ($self, $view = undef) {
 sub write_server_files ($self) {
     my (@changed, %touched);
     my $dir = $self->prom_dir;
-    my $ca = $self->ca_source;
-    if ($ca) { if (my $c = $self->_put($self->ca_copy, slurp($ca))) { push @changed, $c; $touched{prometheus} = $touched{blackbox} = $touched{alertmanager} = 1 } }
-    elsif (my $c = $self->_rm($self->ca_copy)) { push @changed, $c; $touched{prometheus} = $touched{blackbox} = $touched{alertmanager} = 1 }
+    # the CA bundle the prober and Alertmanager trust: the system store plus the Hearth CA (ca_source); the old copy of
+    # the Hearth CA alone goes
+    if (my $bundle = $self->render_ca_bundle) { if (my $c = $self->_put($self->ca_bundle, $bundle)) { push @changed, $c; $touched{blackbox} = $touched{alertmanager} = 1 } }
+    elsif (my $c = $self->_rm($self->ca_bundle)) { push @changed, $c; $touched{blackbox} = $touched{alertmanager} = 1 }
+    if (my $c = $self->_rm($self->ca_copy)) { push @changed, $c; $touched{blackbox} = $touched{alertmanager} = 1 }
     my %had;
     my $write = sub ($svc, $path, $text, $mode = 0644, $group = undef) {
         $had{$path} = -f $path ? slurp($path) : undef;
@@ -885,7 +900,7 @@ sub reconcile ($self) {
 sub forget ($self) {
     my @changed;
     push @changed, $self->_rm($self->dropin_path($_)) for values %UNIT_OF;
-    for my $f (qw(prometheus.yml alertmanager.yml alertmanager.tmpl blackbox.yml ca.crt)) { push @changed, $self->_rm($self->prom_dir . "/$f") }
+    for my $f (qw(prometheus.yml alertmanager.yml alertmanager.tmpl blackbox.yml ca.crt ca-bundle.crt)) { push @changed, $self->_rm($self->prom_dir . "/$f") }
     for my $d ($self->targets_dir, $self->rules_dir) {
         next unless -d $d;
         if (opendir my $dh, $d) { for my $f (grep { !/^\./ } readdir $dh) { push @changed, $self->_rm("$d/$f") if $f =~ /\.json$/ || (eval { slurp("$d/$f") } // '') =~ /^\Q$MARK\E/ } closedir $dh }

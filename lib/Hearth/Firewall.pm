@@ -29,6 +29,13 @@ use Hearth::VIP ();
 #           proto: tcp                   # default tcp
 #           from: [203.0.113.0/24]       # default anywhere
 #       icmp: true                       # answer ping (default true)
+#       public: false                    # behind edges (fleet.edges): true opens the routed ports to everyone again (below)
+#
+# Behind the edges (fleet.edges set, docs/edge.md): the internet reaches a node through them alone, so the ports an
+# edge routes to a node (Hearth::Edge::routed_ports: 80, 443, 25, 587, 143, 993, 53 tcp and udp) are opened on the
+# node from the edges, trusted_nets and admin_nets only, not from anywhere -- a feature port of that set without a
+# `from` of its own. features.firewall.public: true keeps them open to everyone; a port a module marks public => 1
+# (the edge feature's own: it is the front door) is never limited. Nothing changes without fleet.edges.
 #
 # /etc/nftables.conf is hearth's once the feature is enabled (the file it replaces
 # is kept as /etc/nftables.conf.before-hearth); nftables.service loads it at boot,
@@ -122,7 +129,27 @@ sub feature_ports ($self) {
     }
     return @p;
 }
-sub all_ports ($self) { return ($self->feature_ports, $self->metrics_ports, $self->open_entries) }
+sub all_ports ($self) { return ($self->limit_to_edges($self->feature_ports), $self->metrics_ports, $self->open_entries) }
+
+# ---- behind the edges ------------------------------------------------------------------------
+# the edges as networks (an address is a /32), whether the routed ports are limited to them here, and the limiting
+# itself: an entry of the routed set without a `from` and not marked public gets from => the edges, trusted_nets and
+# admin_nets, and limited => 1 (the render groups them, the summary and the doctor name them)
+sub edges  ($self) { return map { m{/} ? $_ : "$_/32" } $self->config->edges }
+sub public ($self) { return bool($self->fcfg->{public} // 0) }
+sub behind_edges ($self) { return ($self->edges && !$self->public) ? 1 : 0 }
+sub _routed ($self) { return $self->{routed} //= do { require Hearth::Edge; +{ map { ("$_->{port}/$_->{proto}" => 1) } Hearth::Edge::routed_ports() } } }
+sub limit_to_edges ($self, @ports) {
+    return @ports unless $self->behind_edges;
+    my %seen; my @from = grep { !$seen{$_}++ } ($self->edges, $self->trusted_nets, $self->admin_nets);
+    my $routed = $self->_routed;
+    return map { ($_->{from} && @{ $_->{from} }) || $_->{public} || !$routed->{"$_->{port}/$_->{proto}"} ? $_ : { %$_, from => [@from], limited => 1 } } @ports;
+}
+sub limited_ports ($self) { return grep { $_->{limited} } $self->all_ports }
+sub _port_text ($p) { return "$p->{port}" . ($p->{proto} eq 'udp' ? '/udp' : '') }
+sub _limited_from_text ($self) {
+    return 'the edges (' . join(', ', $self->config->edges) . ')' . (($self->trusted_nets || $self->admin_nets) ? ' and the trusted/admin networks' : '');
+}
 
 # The exporters (docs/metrics-exposed.md): every enabled feature's manifest `metrics` ports, and the node
 # exporter's 9100, open to the metrics node alone -- one source, the manifests, no list here. Nothing at
@@ -222,9 +249,11 @@ sub render ($self) {
         }
     }
     else { push @l, '        tcp dport 22 accept    # admin_nets not set: ssh from anywhere' }
-    # ports from anywhere: one set per protocol; restricted ports: one line per entry
-    my (%any, %who, @restricted);
+    # ports from anywhere: one set per protocol; the ports limited to the edges: one set per protocol from their
+    # networks; restricted ports: one line per entry
+    my (%any, %who, @restricted, %lim, %lim_who, @lim_from);
     for my $p ($self->all_ports) {
+        if ($p->{limited}) { $lim{$p->{proto}}{$p->{port}} = 1; $lim_who{$p->{proto}}{$p->{feature}} = 1; @lim_from = @{ $p->{from} }; next }
         if ($p->{from} && @{ $p->{from} }) { push @restricted, $p; next }
         $any{$p->{proto}}{$p->{port}} = 1;
         $who{$p->{proto}}{$p->{feature}} = 1;
@@ -232,6 +261,15 @@ sub render ($self) {
     for my $proto (sort keys %any) {
         my @ports = sort { _port_num($a) <=> _port_num($b) } keys %{ $any{$proto} };
         push @l, sprintf('        %s dport %s accept    # %s', $proto, @ports == 1 ? $ports[0] : _nft_set(\@ports), join(', ', sort keys %{ $who{$proto} }));
+    }
+    for my $proto (sort keys %lim) {
+        my @ports = sort { _port_num($a) <=> _port_num($b) } keys %{ $lim{$proto} };
+        for my $fam ([ ipv4 => 'ip' ], [ ipv6 => 'ip6' ]) {
+            my ($f, $kw) = @$fam;
+            my @n = grep { _family($_) eq $f } @lim_from;
+            next unless @n;
+            push @l, sprintf('        %s saddr %s %s dport %s accept    # behind the edges: %s', $kw, _nft_set(\@n), $proto, @ports == 1 ? $ports[0] : _nft_set(\@ports), join(', ', sort keys %{ $lim_who{$proto} }));
+        }
     }
     for my $p (sort { _port_num($a->{port}) <=> _port_num($b->{port}) || $a->{proto} cmp $b->{proto} } @restricted) {
         for my $fam ([ ipv4 => 'ip' ], [ ipv6 => 'ip6' ]) {
@@ -267,15 +305,19 @@ sub render ($self) {
 # one line: ssh from where, what is open
 sub summary ($self) {
     my @admin = $self->admin_nets;
-    my (%any, @restricted);
+    my (%any, %lim, @restricted);
     for my $p ($self->all_ports) {
+        if ($p->{limited}) { $lim{ _port_text($p) } = 1; next }
         if ($p->{from} && @{ $p->{from} }) { push @restricted, $p; next }
-        $any{ $p->{port} . ($p->{proto} eq 'udp' ? '/udp' : '') } = 1;
+        $any{ _port_text($p) } = 1;
     }
-    my @open = sort { _port_num($a) <=> _port_num($b) || $a cmp $b } keys %any;
+    my $sorted = sub (@k) { return sort { _port_num($a) <=> _port_num($b) || $a cmp $b } @k };
+    my @open = $sorted->(keys %any);
+    my @lim = $sorted->(keys %lim);
     return join('; ', 'ssh from ' . (@admin ? join(', ', @admin) : 'anywhere'),
-                      (@open ? 'open ' . join(', ', @open) : 'nothing else open'),
-                      (map { "$_->{port}" . ($_->{proto} eq 'udp' ? '/udp' : '') . ' from ' . join(', ', @{ $_->{from} }) } @restricted),
+                      (@open ? 'open ' . join(', ', @open) : @lim ? () : 'nothing else open'),
+                      (@lim ? 'open to the edges only: ' . join(', ', @lim) : ()),
+                      (map { _port_text($_) . ' from ' . join(', ', @{ $_->{from} }) } @restricted),
                       (map { "vrrp on $_->{iface} from $_->{net}" } $self->vip_rules),
                       (map { _forward_text($_) } $self->forward_rules));
 }
@@ -310,6 +352,10 @@ sub check ($self) {
         push @problems, "open: from '$_' is not a network" for grep { !_valid_net($_) } _list($e->{from});
     }
     push @notes, 'ssh is open to the world: set features.firewall.admin_nets' unless $self->admin_nets;
+    if (!@problems && (my @lim = $self->limited_ports)) {
+        my %seen; my @ports = sort { _port_num($a) <=> _port_num($b) || $a cmp $b } grep { !$seen{$_}++ } map { _port_text($_) } @lim;
+        push @notes, 'behind the edges (fleet.edges): ' . join(', ', @ports) . ' open only to ' . $self->_limited_from_text . ' -- features.firewall.public: true opens them to everyone';
+    }
     if (!@problems && $self->is_root) {
         push @problems, 'the ruleset is not loaded (hearth apply)' unless $self->table_loaded;
         my $f = $self->conf_file;
@@ -427,7 +473,7 @@ sub cmd_status ($self, @args) {
     $self->say('  trusted:  ' . join(', ', $self->trusted_nets)) if $self->trusted_nets;
     $self->say('  ping:     ' . ($self->icmp ? 'answered' : 'dropped'));
     for my $p (sort { _port_num($a->{port}) <=> _port_num($b->{port}) || $a->{proto} cmp $b->{proto} } @ports) {
-        $self->say(sprintf('  %-9s %s/%s from %s', $p->{feature} . ':', $p->{port}, $p->{proto}, ($p->{from} && @{ $p->{from} }) ? join(', ', @{ $p->{from} }) : 'anywhere'));
+        $self->say(sprintf('  %-9s %s/%s from %s', $p->{feature} . ':', $p->{port}, $p->{proto}, $p->{limited} ? $self->_limited_from_text : ($p->{from} && @{ $p->{from} }) ? join(', ', @{ $p->{from} }) : 'anywhere'));
     }
     $self->say('  (nothing opened by the enabled features)') unless @ports;
     $self->say(sprintf('  forward:  %s in %s -> out %s%s (%s%s)', $_->{net}, $_->{in}, $_->{out}, ($_->{masquerade} ? ', nat to this node\'s address there' : ''), $_->{feature}, ($_->{what} ? " $_->{what}" : ''))) for @fwd;

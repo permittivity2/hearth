@@ -79,7 +79,7 @@ sub sysctl_file ($self) { return $self->{sysctl_file} // ($ENV{HEARTH_SYSCTL_D} 
 sub node       ($self) { return $self->{node} //= Hearth::Node->new(runner => $self->runner) }     # this machine's interfaces and routes
 sub is_root    ($self) { return $self->{is_root} // ($> == 0) }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir node_ips node is_root sysctl_file) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner nginx_dir state_file fleet connect log_dir node_ips node is_root sysctl_file firewall) }
 
 # where to listen: features.edge.listen, else every global IPv4 address of this machine -- never the
 # wildcard, which would collide with systemd-resolved's stub on 127.0.0.53:53 and a local MTA on 127.0.0.1:25
@@ -572,6 +572,7 @@ sub prepare ($self) {
     push @changed, map { "asked $_: new answers" } $self->ask_nodes if $self->discover && $self->nodes;
     my @w = $self->write_files;
     $self->{files_changed} = 1 if @w;
+    $self->firewall_follow(record_only => 1);        # the firewall feature renders after the edge in this same apply
     return (@changed, @w, Hearth::Exporters::nginx_exporter_dropin($self), $self->gateway_sysctl);
 }
 
@@ -617,13 +618,55 @@ sub forget ($self) {
 
 # ---- the firewall, status ------------------------------------------------------------------
 
+# Every port an edge can route to a node: 80 and 443, the mail ports, 53 tcp and udp. The firewall feature on a
+# node behind edges (fleet.edges) opens exactly these to the edges, the trusted and the admin networks alone
+# (Hearth::Firewall, docs/firewall.md "Behind the edges") -- one list, read from here.
+sub routed_ports () { return ((map { { port => $_, proto => 'tcp' } } 80, 443, @MAIL_PORTS), { port => 53, proto => 'tcp' }, { port => 53, proto => 'udp' }) }
+# the firewall feature here: the ports that have a route, public (public => 1) -- the edge is the front door, so the
+# firewall never limits them to the edges even when fleet.edges names this node among them
 sub firewall_ports ($self) {
     my $r = $self->routes;
     my @p;
-    push @p, map { { port => $_, proto => 'tcp' } } (80, 443) if %{ $r->{sites} };
-    push @p, map { { port => $_, proto => 'tcp' } } @MAIL_PORTS if @{ $r->{mail} };
-    push @p, { port => 53, proto => 'tcp' }, { port => 53, proto => 'udp' } if @{ $r->{dns} };
+    push @p, map { { port => $_, proto => 'tcp', public => 1 } } (80, 443) if %{ $r->{sites} };
+    push @p, map { { port => $_, proto => 'tcp', public => 1 } } @MAIL_PORTS if @{ $r->{mail} };
+    push @p, { port => 53, proto => 'tcp', public => 1 }, { port => 53, proto => 'udp', public => 1 } if @{ $r->{dns} };
     return @p;
+}
+
+# The firewall opens on an edge exactly the ports that have a route (firewall_ports, above) -- and the refresh
+# timer learns routes nobody applied: a mail pool appearing brings 25/587/143/993, a dns node 53. Rules derived
+# at the last apply leave the new ports closed from the internet until someone re-applies, so the edge keeps
+# the port set its routes implied when the firewall last rendered (`firewall_ports` in routes.json: an apply
+# records it, the firewall feature renders right after the edge in the same run) and a refresh whose routes
+# change the set re-renders and loads the firewall itself -- through the firewall module's own reconcile (its
+# text, nft -c, nft -f: nothing of nftables lives here). No record yet (a state from before this) counts as
+# changed: the reconcile is idempotent. Without the firewall feature here only the record is kept.
+sub firewall ($self) {
+    return $self->{firewall} if exists $self->{firewall};
+    my $cli = $self->cli or return undef;
+    return undef unless eval { $cli->config->is_enabled('firewall') && $cli->features->exists('firewall') };
+    return eval { $cli->module('firewall') };
+}
+sub _port_key ($p) { return "$p->{port}/$p->{proto}" }
+sub _port_num ($k) { return ($k =~ /^(\d+)/)[0] // 0 }
+sub _ports_text (@k) { return join ', ', sort { _port_num($a) <=> _port_num($b) || $a cmp $b } @k }
+sub firewall_follow ($self, %o) {
+    my %now = map { (_port_key($_) => 1) } $self->firewall_ports;
+    my $st = $self->state;
+    my $had = ref $st->{firewall_ports} eq 'ARRAY' ? $st->{firewall_ports} : undef;
+    my %had = map { $_ => 1 } @{ $had // [] };
+    my @added = grep { !$had{$_} } keys %now;
+    my @gone  = grep { !$now{$_} } keys %had;
+    return () if $had && !@added && !@gone;
+    my @changed;
+    if (!$o{record_only} && (my $fw = $self->firewall)) {
+        my @fw = $fw->reconcile;
+        push @changed, 'the routes changed the ports the firewall opens (' . join('; ', (@added ? 'added ' . _ports_text(@added) : ()), (@gone ? 'removed ' . _ports_text(@gone) : ()), (!$had && !@added && !@gone ? 'checked' : ())) . '): '
+                     . (@fw ? 'firewall ' . join(', ', @fw) : 'the firewall is already as it should be');
+    }
+    $st->{firewall_ports} = [ sort { _port_num($a) <=> _port_num($b) || $a cmp $b } keys %now ];
+    $self->_write_state;
+    return @changed;
 }
 
 sub _ago ($t) {
@@ -716,7 +759,7 @@ sub cmd_refresh ($self, @args) {
     my @changed = $self->ask_nodes;
     my @w = $self->write_files;
     $self->{files_changed} = 1 if @w;
-    push @w, $self->reconcile;
+    push @w, $self->reconcile, $self->firewall_follow;      # new ports from new routes: the firewall follows now, not at the next apply
     return 0 if $quiet && !@w;
     $self->say(@changed ? 'new answers from ' . join(', ', @changed) : 'the nodes say what they said before');
     $self->say("  $_") for @w;

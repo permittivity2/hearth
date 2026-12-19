@@ -476,6 +476,36 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     like $fm->status_text, qr/^serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5\/203\.0\.113\.6, (\d+) records \((\d+) from 3 nodes\)$/, 'status: N records, M from the fleet\'s 3 nodes' or diag $fm->status_text;
     my $c = $fm->record_counts;
     is $c->{nodes}, 3, 'three nodes have records in the zones'; cmp_ok $c->{fleet}, '>=', 10, 'the fleet brought records'; cmp_ok $c->{total}, '>', $c->{fleet}, 'this node\'s own are the rest';
+    # hearth dns status: the status line, the zones, the nameservers, public_ip, the counts and the last refresh -- read-only
+    {
+        my $capture = sub ($m, @a) { my $o = ''; open my $fh, '>', \$o; $m->{cli}{out} = $fh; my $r = eval { $m->cmd_status(@a) }; my $x = $@; close $fh; $m->{cli}{out} = \*STDOUT; return ($r, $o, $x) };
+        my $n_cmds = scalar @cmds; my $n_asked = scalar @{ $fleet_client->{asked} };
+        my ($r, $o, $x) = $capture->($fm);
+        is $r, 0, 'status exits 0' or diag $x;
+        like $o, qr/^dns: serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5\/203\.0\.113\.6, $c->{total} records \($c->{fleet} from 3 nodes\)\n/, 'the line hearth status shows' or diag $o;
+        like $o, qr/^  zones:        home\.test, other\.example$/m, 'the zones';
+        like $o, qr/^  nameservers:  ns1\.home\.test$/m, 'the nameservers (the default)';
+        like $o, qr/^  public_ip:    203\.0\.113\.5, 203\.0\.113\.6$/m, 'public_ip, both';
+        like $o, qr/^  records:      $c->{total} in the zones, $c->{fleet} from 3 nodes of the fleet$/m, 'the zone summary';
+        like $o, qr/^  last refresh: \d+ s ago \(10\.0\.0\.11, 10\.0\.0\.12, 10\.0\.0\.22 asked; hearth dns refresh asks now\)$/m, 'the last refresh and who is asked' or diag $o;
+        like $o, qr/^  10\.0\.0\.11 \(mail-a\): 7 records, answered \d+ s ago$/m, 'a node that answered: its records';
+        like $o, qr/^  10\.0\.0\.12 \(mail-b\): \d+ records, answered/m, 'the second mail node';
+        like $o, qr/^  note: records conflict: hearth1\._domainkey\.home\.test TXT/m, 'the doctor\'s notes under it';
+        is scalar @{ $fleet_client->{asked} }, $n_asked, 'nobody asked'; ok !(grep { "@{ $_->{argv} }" =~ /pdns_control|psql/ } @cmds[$n_cmds .. $#cmds]), 'nothing written, no pdns_control';
+        ($r, $o) = $capture->($fm, '--json');
+        my $j = JSON::PP->new->decode($o);
+        is_deeply [ @$j{qw(zones nameservers public_ip)} ], [ ['home.test', 'other.example'], ['ns1.home.test'], ['203.0.113.5', '203.0.113.6'] ], 'json: zones, nameservers, public_ip';
+        is_deeply $j->{records}, $c, 'json: the counts'; ok $j->{last_refresh} > 0, 'json: the refresh stamp'; is $j->{nodes}{'10.0.0.22'}{hostname}, 'web-b', 'json: the nodes';
+        # a node that went quiet (as ask_nodes would leave the state): said with what is kept; then through the CLI, with
+        # the config's single public_ip
+        { local $fm->state->{nodes}{'10.0.0.22'}{error} = 'no listener on 10.0.0.22:8470 (down)';
+          ($r, $o) = $capture->($fm);
+          like $o, qr/^  10\.0\.0\.22 \(web-b\): not answering \(no listener on 10\.0\.0\.22:8470 \(down\)\); \d+ records kept from \d+ s ago$/m, 'a quiet node: its kept records said' or diag $o; }
+        ($rc, $out, $err) = run('dns', 'status');
+        is $rc, 0, 'hearth dns status through the CLI' or diag $err;
+        like $out, qr/^dns: serving 2 zones on 10\.50\.0\.5, public_ip 203\.0\.113\.5, \d+ records \(\d+ from 3 nodes\)\n  zones:        home\.test, other\.example\n  nameservers:  ns1\.home\.test\n  public_ip:    203\.0\.113\.5\n  records:      \d+ in the zones, \d+ from 3 nodes of the fleet\n  last refresh: \d+ s ago/, 'the config\'s own view' or diag $out;
+        ($rc, $out, $err) = run('dns', 'status', 'extra'); is $rc, 2, 'usage';
+    }
     ($rc, $out, $err) = run('dns', 'records');
     is $rc, 0, 'records' or diag $err;
     like $out, qr/^NAME\s+TYPE\s+TTL\s+CONTENT\s+FROM$/m, 'a FROM column';
@@ -526,6 +556,8 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     my $n = scalar @{ $fleet_client->{asked} };
     is_deeply [ $one->ask_nodes ], [], 'ask_nodes: nothing'; is scalar @{ $fleet_client->{asked} }, $n, '... and nobody asked';
     is $one->status_text, 'serving 2 zones on 10.50.0.5, public_ip 203.0.113.5', 'the status line as before';
+    { my $o = ''; open my $fh, '>', \$o; $one->{cli}{out} = $fh; $one->cmd_status; close $fh; $one->{cli}{out} = \*STDOUT;
+      like $o, qr/^  records:      \d+ in the zones \(this node's own features; fleet\.nodes names no other node\)\n  last refresh: nothing to ask: fleet\.nodes names no other node$/m, 'dns status on a node alone: no fleet to speak of' or diag $o; }
     ($rc, $out, $err) = run('dns', 'refresh');
     is $rc, 0, 'refresh'; like $out, qr/^nothing to ask: fleet\.nodes names no other node/, 'says why'; ($rc, $out) = run('dns', 'refresh', '--quiet'); is $out, '', 'silent for the timer';
     unlink "$d/config.d/fleet.yml";

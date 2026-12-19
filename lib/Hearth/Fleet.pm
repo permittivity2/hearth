@@ -313,6 +313,7 @@ sub cmd_key ($self, @args) {
     else { $line = Hearth::Fleet::Sign::keygen($file, $self->label); $made = 1 }
     my $addr = $self->own_address // '<this node\'s fleet address>';
     my @changed = $made ? $self->_apply_fleet : ();     # a master now: the overview timer follows (when fleet.nodes is set)
+    push @changed, $self->allow_self($line);            # a master in its own fleet.nodes asks itself too: allowed here
     if ($self->opt('json')) { $self->json({ key => $line, file => $file, created => ($made ? JSON::PP::true : JSON::PP::false), from => $addr, changed => \@changed }); return 0 }
     $self->say(($made ? 'made the master key ' : 'the master key is ') . "$file (root only); its public line:", '', "  $line", '',
                'On every node this one is to ask (fleet.nodes), as root:', '', "  hearth fleet allow \"$line\" --from $addr", '',
@@ -356,9 +357,26 @@ sub cmd_allow ($self, @args) {
     return 0;
 }
 
+# A master is usually a node of its own fleet: its fleet address is in fleet.nodes, so `hearth fleet status`
+# asks this node too -- and got `UNREACHABLE: unknown key` until someone ran the allow line here by hand
+# (seen live). `hearth fleet key` therefore allows the key it made (or printed) here from that address when
+# the address is in fleet.nodes. Idempotent: nothing when the key may already ask from it; an entry with other
+# addresses is widened, not replaced. hearth export carries fleet.masters, so a joining node trusts it as well.
+sub allow_self ($self, $line) {
+    my $addr = $self->own_address // return ();
+    return () unless grep { ($_ =~ s/^[^@]+@//r) eq $addr } $self->nodes;
+    my $p = Hearth::Fleet::Sign::parse_line($line) or return ();
+    my ($good) = $self->masters;
+    my ($have) = grep { $_->{key} eq $p->{key} } @$good;
+    return () if $have && Hearth::Fleet::Sign::address_allowed($addr, $have->{from});
+    return ("would allow here from $addr (this node is in fleet.nodes)") if $self->dry_run;
+    return $self->allow_master($line, [ ($have ? @{ $have->{from} } : ()), $addr ], "allowed here from $addr (this node is in fleet.nodes, so it asks itself too)");
+}
+
 # the trust written: the master's line and its addresses into config.d/fleet-masters.yml (an entry for the
-# same key is replaced), the firewall following at once; the changed lines. `hearth import` uses it too.
-sub allow_master ($self, $line, $from) {
+# same key is replaced), the firewall following at once; the changed lines (the first worded as $said when
+# given). `hearth import` uses it too.
+sub allow_master ($self, $line, $from, $said = undef) {
     my $p = Hearth::Fleet::Sign::parse_line($line) or die "that is not a fleet key line; `hearth fleet key` on the master prints one (hearth-key ed25519 <base64> <label>)\n";
     my @from = @$from;
     my $path = $self->{cli}->config->update_dropin('fleet-masters', sub ($doc) {
@@ -370,7 +388,7 @@ sub allow_master ($self, $line, $from) {
         $doc->{fleet}{masters} = $m;
     }, "# The masters this node answers to (hearth fleet allow / deny): each one's public key line and the\n# address(es) it asks from. The listener re-reads this when it changes; the firewall opens 8470 to them.\n");
     delete $self->{cli}{config};
-    return ("allowed $p->{label} from @from ($path)", $self->_apply_firewall);
+    return (($said // "allowed $p->{label} from @from") . " ($path)", $self->_apply_firewall);
 }
 # is this master already allowed from exactly these addresses (hearth import: nothing to change)
 sub allows ($self, $line, $from) {
