@@ -465,7 +465,7 @@ sub connect ($self) {
         if ($self->{connect}) { $self->{connect}->($self->config->load) }
         else {
             my $s = Hearth::DB::Client::settings($self->config->load);
-            my $dbh = DBI->connect(Hearth::DB::Client::dsn($s), 'pdns', read_secret(password_file()), { RaiseError => 1, PrintError => 0, AutoCommit => 1 })
+            my $dbh = DBI->connect(Hearth::DB::Client::dsn($s), 'pdns', read_secret(password_file()), { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1 })
                 or die "dns: cannot connect to the database as pdns: " . ($DBI::errstr // '?') . "\n";
             $dbh->do('SET search_path TO pdns');
             $dbh->do('SET client_min_messages TO warning');
