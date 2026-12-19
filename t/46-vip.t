@@ -69,6 +69,9 @@ is Hearth::VIP::of(mod('web')), undef, 'of: none set';
 is Hearth::VIP::of(mod('web', vip => 'nope')), undef, 'of: not an address -> none';
 is Hearth::VIP::of(mod('db', cluster => { vip => '203.0.113.130' })), '203.0.113.130', 'of: the db feature reads cluster.vip';
 is Hearth::VIP::of(mod('db', vip => '203.0.113.130')), undef, 'of: features.db.vip is not where the db vip lives';
+is Hearth::VIP::of(mod('edge', gateway => '198.51.100.254')), '198.51.100.254', 'of: the edge feature reads `gateway` -- the fleet\'s default route floats between the edges like any vip (docs/edge.md)';
+is Hearth::VIP::of(mod('edge', vip => '198.51.100.254')), undef, 'of: features.edge.vip is not where the edge\'s lives';
+is Hearth::VIP::key('edge'), 'gateway', 'key: the edge\'s is called gateway'; is Hearth::VIP::key('db'), 'vip', 'key: everyone else\'s is a vip (the db\'s under cluster)';
 is Hearth::VIP::held(mod('web')), 1, 'held: the pool of one holds everything';
 is Hearth::VIP::held(mod('web', vip => '203.0.113.240')), 0, 'held: a vip and no flag -> not here';
 is Hearth::VIP::holder_file('web'), "$d/vip/web", 'the holder flag';
@@ -79,6 +82,7 @@ my $cfg_two = { features => { web => { enabled => 1, vip => '203.0.113.240' }, d
 is_deeply [ Hearth::VIP::wanted($cfg_two) ], [ { feature => 'db', address => '203.0.113.130' }, { feature => 'web', address => '203.0.113.240' } ],
     'wanted: enabled features with a valid vip, by feature name (a disabled feature\'s and a bad value are not)';
 is_deeply [ Hearth::VIP::wanted({}) ], [], 'wanted: nothing';
+is_deeply [ Hearth::VIP::wanted({ features => { edge => { enabled => 1, gateway => '198.51.100.254', vip => '203.0.113.9' } } }) ], [ { feature => 'edge', address => '198.51.100.254' } ], 'wanted: an edge\'s gateway, and only that';
 # vip_hosts: the site names reached at the vip (what the edge sends there, docs/edge.md) -- the module's tls_names when
 # it has them, else its http_sites' hosts made whole with base_domain, else none; the web feature's vip claims none
 {
@@ -109,6 +113,11 @@ like $p[1], qr/^web: vip 203\.0\.113\.240 shares its last octet \(the VRRP route
 @p = Hearth::VIP::check({ features => { web => { enabled => 1, vip => '203.0.113.5' } } }, \@eth);
 like $p[0], qr/^web: vip 203\.0\.113\.5 is this node's own address; a floating address is one no node owns$/, 'the node\'s own address is not a vip';
 is_deeply [ Hearth::VIP::check({ features => { web => { enabled => 1, vip => '203.0.113.240' } } }, \@held) ], [], 'the vip held here (a secondary) is fine';
+# the edge's gateway: the same checks, worded with its key
+is_deeply [ Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => 'junk' } } }, \@eth) ], [ "edge: gateway 'junk' is not an IPv4 address" ], 'edge: not an address, said as gateway';
+like((Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => '192.0.2.254' } } }, \@eth))[0], qr/^edge: gateway 192\.0\.2\.254 is on none of this node's networks/, 'edge: off every network, as gateway');
+like((Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => '198.51.100.77' } } }, \@eth))[0], qr/^edge: gateway 198\.51\.100\.77 is this node's own address/, 'edge: the node\'s own address');
+is_deeply [ Hearth::VIP::check({ features => { edge => { enabled => 1, gateway => '198.51.100.254' } } }, \@eth) ], [], 'edge: a gateway on the data network is fine';
 
 # ---- the track scripts ---------------------------------------------------------------------------
 is_deeply Hearth::VIP::default_track(['nginx.service', 'other.service']), { script => '/usr/bin/systemctl is-active --quiet nginx.service', interval => 2, fall => 2, rise => 2, weight => 0 }, 'the default: the first unit, asked of systemd';
@@ -179,6 +188,17 @@ unlike $conf, qr/vrrp_script hearth_demo/, 'no track for a feature with nothing 
 like $demo_inst, qr/nopreempt/, 'no track: nopreempt as ever';
 unlike $conf, qr/auth|unicast/, 'no VRRP authentication, no peer list';
 is Hearth::VIP::render(), '', 'nothing wanted: no file';
+# the edge's gateway renders as every vip does: its instance, the router id its last octet, on the data interface
+{
+    my @gi = Hearth::VIP::instances({ features => { edge => { enabled => 1, gateway => '198.51.100.254' } } }, \@eth, sub { Hearth::VIP::default_track(['nginx.service', 'hearth-edge-refresh.timer']) });
+    is_deeply [ map { [ @$_{qw(feature address iface prefix own router_id priority)} ] } @gi ], [ [ 'edge', '198.51.100.254', 'eth1', 22, '198.51.100.77', 254, 127 ] ], 'the gateway placed on the interface carrying its network, id 254';
+    my $gc = Hearth::VIP::render(@gi);
+    like $gc, qr/vrrp_instance hearth_edge \{\n    state BACKUP\n    interface eth1\n    virtual_router_id 254\n    priority 127\n    advert_int 1\n    nopreempt\n/, 'an ordinary instance: nopreempt, the holder keeps it until it fails';
+    like $gc, qr/198\.51\.100\.254\/22 dev eth1/, 'the address with the prefix of this node\'s on that network';
+    like $gc, qr/vrrp_script hearth_edge \{\n    script "\/usr\/bin\/systemctl is-active --quiet nginx\.service"/, 'tracking the edge\'s first unit, nginx (the default track)';
+    like $gc, qr/notify_master "\Q$NOTIFY\E edge MASTER"/, 'the notify writes the edge\'s flag (Hearth::VIP::held for the edge)';
+    is Hearth::VIP::summary(@gi), 'edge 198.51.100.254 on eth1', 'summary';
+}
 is Hearth::VIP::render({ feature => 'web', address => '192.0.2.1', problem => 'x' }), '', 'a vip with a problem is not rendered';
 is Hearth::VIP::summary(@inst), 'db 198.51.100.130 on eth1, demo 203.0.113.7 on eth0, web 203.0.113.240 on eth0', 'summary';
 ok((grep { $_->{problem} } Hearth::VIP::instances({ features => { web => { enabled => 1, vip => '192.0.2.1' } } }, \@eth)), 'an instance that cannot be placed carries its problem');
@@ -239,6 +259,11 @@ is_deeply [ $fw->vip_rules ], [ { iface => 'eth0', net => '203.0.113.0/24', feat
 is scalar(() = $fw->render =~ /ip protocol 112 accept/g), 1, 'one VRRP line';
 spew_atomic("$d/config.d/db.yml", "features:\n  db:\n    enabled: true\n    cluster: { vip: 192.0.2.130 }\n");
 is_deeply [ fw()->vip_rules ], [ { iface => 'eth0', net => '203.0.113.0/24', features => ['web 203.0.113.240'] } ], 'a vip that cannot be placed here opens nothing';
+# the edge's gateway on the data network: VRRP let in there, credited to it
+spew_atomic("$d/config.d/edge.yml", "features:\n  edge:\n    enabled: true\n    gateway: 198.51.100.254\n");
+is_deeply [ fw()->vip_rules ], [ { iface => 'eth1', net => '198.51.100.0/22', features => ['edge 198.51.100.254'] }, { iface => 'eth0', net => '203.0.113.0/24', features => ['web 203.0.113.240'] } ], 'the gateway: VRRP on the data interface, from the data network (by feature: edge before web)';
+like fw()->render, qr/^        iifname "eth1" ip saddr 198\.51\.100\.0\/22 ip daddr 224\.0\.0\.18 ip protocol 112 accept    # vrrp: edge 198\.51\.100\.254$/m, 'the line';
+unlink "$d/config.d/edge.yml";
 unlink "$d/config.d/db.yml", "$d/config.d/firewall.yml";
 
 # ---- the apply step against a fake world -------------------------------------------------------

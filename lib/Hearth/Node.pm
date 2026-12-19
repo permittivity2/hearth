@@ -45,6 +45,28 @@ sub ipv4_interfaces ($self) {
     return @a;
 }
 
+# the interface carrying this node's IPv4 default route, as `ip -4 route show default` says: { iface, via }, or
+# undef when there is none (the edge's gateway sends the fleet's outbound out of it; several defaults: the first,
+# which is the one with the lowest metric)
+sub ipv4_default_route ($self) {
+    my ($rc, $out) = $self->{runner}->('ip', '-4', 'route', 'show', 'default');
+    return undef if $rc != 0;
+    for my $l (split /\n/, $out // '') {
+        next unless $l =~ /^default\b/;
+        my ($dev) = $l =~ /\bdev\s+(\S+)/ or next;          # copies: the next match would clobber $1
+        my ($via) = $l =~ /\bvia\s+(\d+\.\d+\.\d+\.\d+)/;
+        return { iface => $dev, via => $via };
+    }
+    return undef;
+}
+
+# a kernel setting as /proc/sys has it (net.ipv4.ip_forward -> /proc/sys/net/ipv4/ip_forward), or undef
+sub sysctl ($self, $key) {
+    my $v = eval { slurp("$self->{proc}/sys/" . ($key =~ tr{.}{/}r)) } // return undef;
+    chomp $v;
+    return $v;
+}
+
 # run a command through the node's runner (tests inject one): ($rc, $out, $err)
 sub run ($self, @cmd) { return $self->{runner}->(@cmd) }
 

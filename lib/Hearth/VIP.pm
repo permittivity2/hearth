@@ -6,8 +6,9 @@ use File::Temp qw(tempfile);
 use Hearth::Util qw(valid_ipv4 bool slurp spew_atomic errmsg);
 
 # A floating address for a pool (docs/redundancy.md). A feature whose clients need one
-# address names it in its own config as `vip: <IPv4>` (features.mail.vip; features.db.cluster.vip
-# is the one exception, read by Hearth::DB); keepalived (VRRP) floats it among the nodes of the
+# address names it in its own config as `vip: <IPv4>` (features.mail.vip; two exceptions: features.db.cluster.vip,
+# read by Hearth::DB, and features.edge.gateway -- the fleet's default route, which the edges float between
+# them, docs/edge.md); keepalived (VRRP) floats it among the nodes of the
 # fleet that run the feature. A single node is a pool of one: no vip, everything stays local,
 # and every "do I hold it" question answers yes -- so a timer that must run on one node only
 # asks held() and needs no other case.
@@ -51,11 +52,16 @@ sub state_file  ($name) { return dir() . "/$name.state" }          # the last st
 sub conf_file { return $ENV{HEARTH_KEEPALIVED_CONF} // '/etc/keepalived/keepalived.conf' }
 sub saved_file { return conf_file() . '.before-hearth' }
 
-# the configured value, whatever it is (check() says when it is not an address)
+# the configured value, whatever it is (check() says when it is not an address): the db feature's is cluster.vip,
+# the edge's is `gateway` (the address the fleet's nodes route through: it floats like any vip and is one)
 sub raw_vip ($name, $c) {
     return undef unless ref $c eq 'HASH';
-    return $name eq 'db' ? (ref $c->{cluster} eq 'HASH' ? $c->{cluster}{vip} : undef) : $c->{vip};
+    return $name eq 'db'   ? (ref $c->{cluster} eq 'HASH' ? $c->{cluster}{vip} : undef)
+         : $name eq 'edge' ? $c->{gateway}
+         : $c->{vip};
 }
+# the word the feature's config uses for it, for the messages about it
+sub key ($name) { return $name eq 'edge' ? 'gateway' : 'vip' }
 
 sub of ($mod) {
     my $v = raw_vip($mod->name, $mod->fcfg);
@@ -116,14 +122,15 @@ sub instances ($cfg, $ifaces, $track_for = undef) {
     for my $w (@w) {
         my ($name, $vip) = @$w{qw(feature address)};
         my $id = router_id($vip);
+        my $k  = key($name);
         my %e = (feature => $name, address => $vip);
-        if ($id == 0 || $id == 255) { push @out, { %e, problem => "$name: vip $vip: the last octet is the VRRP router id and must be 1..254" }; next }
-        if (@{ $by_id{$id} } > 1) { push @out, { %e, problem => "$name: vip $vip shares its last octet (the VRRP router id $id) with the " . join(' and ', grep { $_ ne $name } @{ $by_id{$id} }) . ' vip' }; next }
-        if (grep { $_->{address} eq $vip && !$_->{secondary} } @$ifaces) { push @out, { %e, problem => "$name: vip $vip is this node's own address; a floating address is one no node owns" }; next }
+        if ($id == 0 || $id == 255) { push @out, { %e, problem => "$name: $k $vip: the last octet is the VRRP router id and must be 1..254" }; next }
+        if (@{ $by_id{$id} } > 1) { push @out, { %e, problem => "$name: $k $vip shares its last octet (the VRRP router id $id) with the " . join(' and ', grep { $_ ne $name } @{ $by_id{$id} }) . ' vip' }; next }
+        if (grep { $_->{address} eq $vip && !$_->{secondary} } @$ifaces) { push @out, { %e, problem => "$name: $k $vip is this node's own address; a floating address is one no node owns" }; next }
         my $p = place($vip, $ifaces, \%vips);
         unless ($p) {
             my @nets = map { network($_->{address}, $_->{prefix}) } grep { !$vips{ $_->{address} } } @$ifaces;
-            push @out, { %e, problem => "$name: vip $vip is on none of this node's networks (" . (join(', ', @nets) || 'no IPv4 address found') . ') -- it cannot be floated here' };
+            push @out, { %e, problem => "$name: $k $vip is on none of this node's networks (" . (join(', ', @nets) || 'no IPv4 address found') . ') -- it cannot be floated here' };
             next;
         }
         my $t = $track_for ? normalise_track($track_for->($name), $name) : undef;
@@ -137,7 +144,7 @@ sub instances ($cfg, $ifaces, $track_for = undef) {
 # configured, so a node without one never runs `ip` for this.
 sub check ($cfg, $ifaces) {
     my @c = _configured($cfg) or return ();
-    my @p = map { "$_->{feature}: vip '$_->{address}' is not an IPv4 address" } grep { !valid_ipv4($_->{address}) } @c;
+    my @p = map { "$_->{feature}: " . key($_->{feature}) . " '$_->{address}' is not an IPv4 address" } grep { !valid_ipv4($_->{address}) } @c;
     my @i = ref $ifaces eq 'CODE' ? @{ $ifaces->() // [] } : @{ $ifaces // [] };
     push @p, map { $_->{problem} } grep { $_->{problem} } instances($cfg, \@i);
     return @p;
@@ -212,7 +219,7 @@ sub apply ($apply, $cfg, $r) {
         };
         @inst = instances($cfg, \@ifaces, $track_for);
         push @{ $r->{errors} }, map { "vip: $_->{problem}" } grep { $_->{problem} } @inst;
-        push @{ $r->{errors} }, map { "vip: $_->{feature}: vip '$_->{address}' is not an IPv4 address" } grep { !valid_ipv4($_->{address}) } _configured($cfg);
+        push @{ $r->{errors} }, map { "vip: $_->{feature}: " . key($_->{feature}) . " '$_->{address}' is not an IPv4 address" } grep { !valid_ipv4($_->{address}) } _configured($cfg);
         @inst = grep { !$_->{problem} } @inst;
     }
     unless (@inst) {
@@ -320,7 +327,7 @@ sub status ($cfg, %o) {
 sub doctor ($cfg, %o) {
     my (@ok, @bad);
     for my $v (status($cfg, %o)) {
-        my $who = "$v->{feature}: vip $v->{address}";
+        my $who = "$v->{feature}: " . key($v->{feature}) . " $v->{address}";
         if (!$v->{active}) { push @bad, "$who: keepalived.service is not running (hearth apply)" }
         elsif ($v->{held} != $v->{on}) { push @bad, "$who: the holder flag and the interface disagree (flag: " . ($v->{held} ? 'MASTER' : 'none') . ', address on this node: ' . ($v->{on} ? 'yes' : 'no') . ') -- systemctl restart keepalived' }
         else { push @ok, "$who " . ($v->{held} ? 'held here' : 'held elsewhere') }

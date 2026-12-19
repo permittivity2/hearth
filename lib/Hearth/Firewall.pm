@@ -12,7 +12,10 @@ use Hearth::VIP ();
 # on is open (web 80/443, mail 25/587/143/993, dns 53, the db feature's 5432
 # only from its `allow` networks), ssh only from admin_nets, everything from
 # trusted_nets, more ports from `open`. Output and the established side of every
-# connection are always allowed. The rules live in their own table (`inet
+# connection are always allowed. Nothing is forwarded unless an enabled
+# feature's module asks for it (firewall_forward(): the edge as the fleet's
+# gateway forwards the data network out of the public interface, masqueraded
+# to this node's public address). The rules live in their own table (`inet
 # hearth`), so a reload never touches another table: bad-ips keeps its sets
 # under /etc/nftables.d/, which this ruleset includes.
 #
@@ -39,7 +42,7 @@ sub runner      ($self) { return $self->{runner} // \&run_cmd }
 sub ssh_client  ($self) { return $self->{ssh_client} // (split ' ', $ENV{SSH_CLIENT} // $ENV{SSH_CONNECTION} // '')[0] }
 sub is_root     ($self) { return $self->{is_root} // ($> == 0) }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_file include_dir ssh_client ports is_root ifaces) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner conf_file include_dir ssh_client ports is_root ifaces forwards) }
 # the ruleset derives from every enabled feature, so a partial apply (hearth enable mail, a vip set on web)
 # re-derives it too: idempotent, nft runs only when the text changed
 sub reconcile_after_others { 1 }
@@ -160,6 +163,28 @@ sub vip_rules ($self) {
     return @r;
 }
 
+# What the enabled features forward (a module's firewall_forward(), docs/modules.md): each
+# { in => <interface>, out => <interface>, net => <source network>, masquerade => 0|1, feature, what, comment,
+# nat_comment }. Packets from `net` coming in on `in` may leave through `out`; with masquerade they leave as
+# this node's address on `out`. The edge's gateway is the one asker (docs/edge.md). Nothing without one: the
+# forward chain stays a drop with no rules, as it always was.
+sub forward_rules ($self) {
+    return @{ $self->{forwards} } if $self->{forwards};
+    my $cli = $self->cli or return ();
+    my @f;
+    for my $n (grep { $_ ne $self->name } $cli->features->names) {
+        next unless $cli->config->is_enabled($n);
+        my $m = eval { $cli->features->get($n) } or next;
+        next unless $m->{module};
+        my $mod = eval { $cli->module($n) } or next;
+        next unless $mod->can('firewall_forward');
+        push @f, map { { masquerade => 0, %$_, feature => $n } }
+                 grep { ref $_ eq 'HASH' && $_->{in} && $_->{out} && $_->{net} } eval { $mod->firewall_forward };
+    }
+    return @f;
+}
+sub _forward_text ($f) { return ($f->{what} // $f->{feature}) . " for $f->{net} in $f->{in} out $f->{out}" . ($f->{masquerade} ? ' (nat)' : '') }
+
 sub _port_num ($p) { return ($p =~ /^(\d+)/)[0] // 0 }
 sub _nft_set ($list) { return '{ ' . join(', ', @$list) . ' }' }
 
@@ -220,9 +245,21 @@ sub render ($self) {
         push @l, sprintf('        iifname "%s" ip saddr %s ip daddr 224.0.0.18 ip protocol 112 accept    # vrrp: %s', $v->{iface}, $v->{net}, join(', ', @{ $v->{features} }));
         push @l, sprintf('        iifname "%s" ip protocol igmp accept    # multicast membership (vrrp)', $v->{iface});
     }
-    push @l, '    }',
-             '    chain forward { type filter hook forward priority filter; policy drop; }',
-             '    chain output { type filter hook output priority filter; policy accept; }',
+    push @l, '    }';
+    # forwarding: only what a module asked for (the edge's gateway); the replies to it come back established
+    if (my @fwd = $self->forward_rules) {
+        push @l, '    chain forward {', '        type filter hook forward priority filter; policy drop;',
+                 '        ct state invalid drop', '        ct state established,related accept';
+        push @l, sprintf('        iifname "%s" oifname "%s" ip saddr %s accept    # %s', $_->{in}, $_->{out}, $_->{net}, $_->{comment} // $_->{feature}) for @fwd;
+        push @l, '    }';
+        if (my @nat = grep { $_->{masquerade} } @fwd) {
+            push @l, '    chain postrouting {', '        type nat hook postrouting priority srcnat; policy accept;';
+            push @l, sprintf('        oifname "%s" ip saddr %s masquerade    # %s', $_->{out}, $_->{net}, $_->{nat_comment} // $_->{feature}) for @nat;
+            push @l, '    }';
+        }
+    }
+    else { push @l, '    chain forward { type filter hook forward priority filter; policy drop; }' }
+    push @l, '    chain output { type filter hook output priority filter; policy accept; }',
              '}', '', "include \"$inc/*\"", '';
     return join "\n", @l;
 }
@@ -239,7 +276,8 @@ sub summary ($self) {
     return join('; ', 'ssh from ' . (@admin ? join(', ', @admin) : 'anywhere'),
                       (@open ? 'open ' . join(', ', @open) : 'nothing else open'),
                       (map { "$_->{port}" . ($_->{proto} eq 'udp' ? '/udp' : '') . ' from ' . join(', ', @{ $_->{from} }) } @restricted),
-                      (map { "vrrp on $_->{iface} from $_->{net}" } $self->vip_rules));
+                      (map { "vrrp on $_->{iface} from $_->{net}" } $self->vip_rules),
+                      (map { _forward_text($_) } $self->forward_rules));
 }
 
 # ---- nft --------------------------------------------------------------------------------
@@ -378,8 +416,10 @@ sub cmd_status ($self, @args) {
     my $loaded = $root ? $self->table_loaded : undef;
     my @admin = $self->admin_nets;
     my @ports = $self->all_ports;
+    my @fwd = $self->forward_rules;
     if ($self->opt('json') || $o->{json}) {
-        $self->json({ loaded => $loaded, file => $self->conf_file, ssh_from => (@admin ? \@admin : 'anywhere'), trusted => [ $self->trusted_nets ], icmp => ($self->icmp ? 1 : 0), ports => \@ports });
+        $self->json({ loaded => $loaded, file => $self->conf_file, ssh_from => (@admin ? \@admin : 'anywhere'), trusted => [ $self->trusted_nets ], icmp => ($self->icmp ? 1 : 0), ports => \@ports,
+                      forwards => [ map { { in => $_->{in}, out => $_->{out}, net => $_->{net}, masquerade => ($_->{masquerade} ? 1 : 0), feature => $_->{feature} } } @fwd ] });
         return $loaded // 1 ? 0 : 1;
     }
     $self->say('firewall: ' . (defined $loaded ? ($loaded ? 'loaded' : 'NOT loaded (hearth apply)') : 'table state needs root') . ' -- ' . $self->conf_file);
@@ -390,6 +430,7 @@ sub cmd_status ($self, @args) {
         $self->say(sprintf('  %-9s %s/%s from %s', $p->{feature} . ':', $p->{port}, $p->{proto}, ($p->{from} && @{ $p->{from} }) ? join(', ', @{ $p->{from} }) : 'anywhere'));
     }
     $self->say('  (nothing opened by the enabled features)') unless @ports;
+    $self->say(sprintf('  forward:  %s in %s -> out %s%s (%s%s)', $_->{net}, $_->{in}, $_->{out}, ($_->{masquerade} ? ', nat to this node\'s address there' : ''), $_->{feature}, ($_->{what} ? " $_->{what}" : ''))) for @fwd;
     return (defined $loaded && !$loaded) ? 1 : 0;
 }
 

@@ -39,7 +39,9 @@ is the overview; each feature's own page says what it does as a member of a pool
 
 ### The config
 
-Any enabled feature may carry `vip: <IPv4>` in its own block; the db feature's is `cluster.vip`:
+Any enabled feature may carry `vip: <IPv4>` in its own block; the db feature's is `cluster.vip`, and the
+edge's is `gateway` -- the fleet's default route, which the edges float between them (`docs/edge.md`,
+"Gateway"); its messages say `gateway` where the others say `vip`:
 
 ```yaml
 features:
@@ -47,6 +49,7 @@ features:
   mail:     { enabled: true, vip: 203.0.113.140, storage: auto }
   calendar: { enabled: true, vip: 203.0.113.141 }
   db:       { enabled: true, manager: patroni, cluster: { name: main, vip: 203.0.113.130 } }
+  edge:     { enabled: true, gateway: 203.0.113.254 }
 ```
 
 The same line on every member; nothing else to coordinate. `hearth status` and `hearth doctor` report
@@ -167,7 +170,8 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
 - **drive** -- multi-active on shared storage, the purge on the vip holder: `docs/drive.md`.
 - **calendar / contacts** -- Radicale active/passive on `features.calendar.vip`: `docs/calendar.md`.
 - **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`: `docs/db.md`.
-- **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP, a vip's sites at the vip: `docs/edge.md`.
+- **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP, a vip's sites at the vip;
+  `gateway`, the fleet's default route, floated between the edges, the holder forwarding and NATing: `docs/edge.md`.
 - **fleet** -- what a node reports about its vips, and the fleet screen: `docs/fleet.md`.
 
 The fleet screen (`login.<base_domain>/admin/fleet`) shows every vip the nodes report in its **Floating addresses**
