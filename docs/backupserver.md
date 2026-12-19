@@ -6,11 +6,17 @@ repository per node lives under `/srv/hearth/backups/<node>`. The nodes push wit
 as before (`docs/backup.md`); this is the receiving half that used to be done by hand ("root's key
 must be accepted; borg installed").
 
-sshd is the system's: hearth writes the account's `authorized_keys` and nothing else.
+sshd is the system's. Hearth writes two files for it, both on this node's own disk: the account's keys,
+`/var/lib/hearth/backupserver/authorized_keys` (root's, 0644 -- sshd reads it, the account need not own it),
+and one drop-in, `/etc/ssh/sshd_config.d/hearth-backupserver.conf`, that tells sshd to read that file for this
+account (`Match User hearth-backups` / `AuthorizedKeysFile ...`) instead of `~/.ssh/authorized_keys`. The
+account's home is the repositories root, which may be a share (below); nothing of ssh's lives under it. When the
+drop-in changes, hearth runs `sshd -t` and reloads sshd (`ssh.service`); a configuration `sshd -t` rejects is
+reported and sshd is left alone (a reload on it would take the listener down).
 
 ## One key, one repository
 
-`authorized_keys` is written whole by hearth from its record of the nodes
+The keys file is written whole by hearth from its record of the nodes
 (`/etc/hearth/backupserver/nodes.yml`, so it is in the config backup), one line per node:
 
 ```
@@ -24,8 +30,8 @@ nothing else: an attacker who takes a node can spoil that node's own backups, bu
 delete another node's. The passphrase that encrypts a repository stays on the node that owns it (keep
 a copy elsewhere, as `docs/backup.md` says): this machine stores what it cannot read.
 
-An edited `authorized_keys` is a problem for `hearth status` and `hearth doctor`; `hearth apply`
-rewrites it from the record.
+An edited keys file or drop-in is a problem for `hearth status` and `hearth doctor`; `hearth apply`
+rewrites them from the record.
 
 ## Config
 
@@ -44,15 +50,35 @@ features:
 Put `root` on the disk meant for backups (a mounted volume, another pool). It must be the real path,
 not a symlink: borg compares the repository path literally with the one in `authorized_keys`.
 
+## The root on a share
+
 `storage: local | shared | auto` (default `auto`) says whether `root` is on storage other machines share
 (`Hearth::Storage`, `docs/redundancy.md`): `auto` looks at what is mounted there (a network or cluster filesystem
-counts), `shared` forces it, `local` forces it off. sshd serves the repositories -- there is no unit of Hearth's to
-hang a `RequiresMountsFor=` on -- so the guard is the doctor's: `storage: shared` with nothing mounted at `root` is a
-problem (*is to be shared but sits on the root filesystem*), and `hearth apply` refuses to make the root there; on
-shared storage the account must own the repositories with one uid on every machine (`hearth-backups` is made with
-uid **5004** where that is free; the doctor says when the root is owned by another, with the fix). A pool of backup
-servers on one shared root is then a matter of the nodes' `features.backup.repository` URLs: one receiving machine
-at a time per repository, as borg wants.
+counts), `shared` forces it, `local` forces it off. `hearth status` then says *repositories on a share (nfs4), the
+account's keys local*. sshd serves the repositories -- there is no unit of Hearth's to hang a `RequiresMountsFor=`
+on -- so the guard is the doctor's: `storage: shared` with nothing mounted at `root` is a problem (*is to be shared
+but sits on the root filesystem*), and `hearth apply` refuses to make the root there.
+
+What is where: **on the share**, the repositories and nothing else, owned by the account (`hearth-backups` is made
+with uid **5004** where that is free, so it has one uid on every machine). **On this node's disk**, the rest: the
+account's keys file and the sshd drop-in (above) and the nodes record under `/etc/hearth`. Hearth's root writes
+nothing under a shared root. Inside an unprivileged container root is an ordinary foreign user to the storage
+server and can neither create nor chown anything in a directory it does not own -- which is why the keys do not
+live in the account's home: `mkdir <root>/.ssh` as root died there. So `hearth backupserver add` makes the
+repository directory as the account (`runuser -u hearth-backups -- mkdir`), `remove --data` and `forget --data`
+remove as the account, and borg itself runs as the account anyway (the forced command). **The owner to set**,
+once, on the storage side before enabling: uid 5004 plus the container's uid offset (100000 by default) --
+`105004:105004`, mode `0750`. While the account cannot write the root, the doctor says so in one line (*the
+repositories root /srv/hearth/backups is a share the account hearth-backups cannot write (owned by uid 0 (root
+here), mode 0755; hearth-backups is uid 5004 here): set its owner on the storage side to uid 5004 (+ the
+container's offset, 100000 by default)*) and `add` refuses with the same line instead of leaving a half-made node;
+when the share is owned by 5004 but this node's account got another uid, the line says to `usermod` it here. A pool
+of backup servers on one shared root is then a matter of the nodes' `features.backup.repository` URLs: one receiving
+machine at a time per repository, as borg wants.
+
+Until 0.68 the keys were the account's own `<root>/.ssh/authorized_keys`. The first `hearth apply` after the upgrade
+writes the local file and the drop-in, reloads sshd and removes the old file (when it was hearth's; one hearth did not
+write is left where it is, unread), and says so once.
 
 borg arrives over ssh as the node's root (with hearth's own key, `/etc/hearth/backup/id_ed25519` since 0.67; a
 node wired with root's `~/.ssh` key before copies it there on its next apply and keeps working), so the firewall
@@ -108,8 +134,10 @@ sudo hearth backupserver check                  borg check --repository-only on 
 ```
 
 `hearth status` shows "2 nodes, 3.0 GB, 20.0 GB free; newest backup 5 h ago". For `hearth doctor`,
-free space under `keep_free_mb` and a drifted `authorized_keys` are problems, and so are sshd
-settings that would keep the nodes out (`AllowUsers` without the account, `PubkeyAuthentication no`);
+free space under `keep_free_mb`, a drifted keys file and a missing or edited drop-in are problems, and so are sshd
+settings that would keep the nodes out (`AllowUsers` without the account, `PubkeyAuthentication no`, an
+`sshd_config` that does not `Include sshd_config.d/*.conf` -- without it the drop-in is never read) and a shared
+root the account cannot write (above);
 a node whose repository has not changed in two days is a note ("no backup from node-a for 3 days" --
 the node's own doctor says why its backup failed).
 
@@ -143,7 +171,7 @@ say at midday); borg repositories are plain files.
 
 ## Off, forget
 
-`hearth disable backupserver` removes `authorized_keys`: nothing can push; the repositories and the record
-stay, and enabling again writes it back. `hearth forget backupserver` also removes the record
-(`/etc/hearth/backupserver/`); the repositories stay under `root` unless `--data`, which removes them and
-the account.
+`hearth disable backupserver` removes the keys file and the sshd drop-in (sshd reloaded): nothing can push; the
+repositories and the record stay, and enabling again writes both back. `hearth forget backupserver` also removes
+the record (`/etc/hearth/backupserver/`) and `/var/lib/hearth/backupserver/`; the repositories stay under `root`
+unless `--data`, which removes them (as the account on a share, where the mount itself stays) and the account.
