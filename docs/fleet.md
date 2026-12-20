@@ -379,7 +379,9 @@ so the grid files them under the feature.
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
 
 `hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview file (`--data` removes them) and never touches the master key;
-the overview row in the database is the db feature's (`hearth forget db --data` drops the whole database).
+the overview row in the database is the db feature's (`hearth forget db --data` drops the whole database). A
+`hearth-fleet-refresh.timer` that `hearth disable fleet` masked on a master is unmasked by forget whether or not a key
+is still here (the state remembers which feature masked it).
 
 ## This version
 
