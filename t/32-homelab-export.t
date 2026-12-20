@@ -123,11 +123,17 @@ my $domdbh = FakeDBH->new('domainadmin.domains' => [ { domain => 'home.test', ki
 is_deeply JSON::PP->new->decode($lines->[0]), { domain => 'home.test', kind => 'standard', owner => undef, mail_enabled => JSON::PP::true, dns_managed => JSON::PP::true, active => JSON::PP::true }, 'a domain line';
 
 # zone: the records as the old fleet's PowerDNS holds them (its own database: domains + records in public), in
-# features.dns.records form -- relative names, '@' the apex, TXT quoted as stored, sorted; SOA/NS and disabled rows out
+# features.dns.records form -- relative names, '@' the apex, TXT quoted as stored, sorted; the SOA and disabled rows out;
+# NS rows stay (a delegation inside the zone, an apex naming other nameservers than the suite's, their glue) except
+# the apex NS rows naming the suite's nameservers when --base-domain says which suite (Hearth derives those)
 my $pdns = [
     { name => 'home.test', type => 'SOA', content => 'ns1.home.test hostmaster.home.test 2024 10800 3600 604800 300', ttl => 300, prio => 0, disabled => 0 },
     { name => 'home.test', type => 'NS', content => 'ns1.home.test', ttl => 300, prio => 0, disabled => 0 },
     { name => 'home.test', type => 'NS', content => 'ns2.home.test', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'ns1.home.test', type => 'A', content => '203.0.113.5', ttl => 300, prio => 0, disabled => 0 },           # the apex nameservers' glue
+    { name => 'ns2.home.test', type => 'A', content => '203.0.113.6', ttl => 300, prio => 0, disabled => 0 },
+    { name => 'sub.home.test', type => 'NS', content => 'ns1.sub.home.test', ttl => 300, prio => 0, disabled => 0 },    # a delegation inside the zone ...
+    { name => 'ns1.sub.home.test', type => 'A', content => '203.0.113.20', ttl => 300, prio => 0, disabled => 0 },      # ... and its glue
     { name => 'mail.home.test', type => 'A', content => '203.0.113.6', ttl => 300, prio => 0, disabled => 0 },
     { name => 'home.test', type => 'TXT', content => '"v=spf1 mx -all"', ttl => 300, prio => 0, disabled => 0 },
     { name => 'home.test', type => 'A', content => '203.0.113.5', ttl => 300, prio => 0, disabled => 0 },
@@ -145,13 +151,16 @@ my $pdns = [
     { name => "quoted.home.test", type => 'TXT', content => '"a \'quoted\' word"', ttl => 300, prio => 0, disabled => 0 },
 ];
 my $zdbh = FakeDBH->new(records => $pdns);
-my ($zl, $zn) = main::export_zone($zdbh, domain => 'Home.test.');
+my ($zl, $zn) = main::export_zone($zdbh, domain => 'Home.test.', base_domain => 'Home.test.');
 like $zdbh->{asked}[0][0], qr/FROM records r JOIN domains d/, 'PowerDNS\'s own tables, unqualified (its own database, public schema)'; is $zdbh->{asked}[0][1], 'home.test', 'the zone, lower-cased, no trailing dot';
-like $zl->[0], qr/^# home\.test: 14 records as the old fleet's PowerDNS holds them \(1 as comments: types Hearth does not take\); SOA and NS left out \(Hearth derives them\)\. Paste under features\.dns\.records\.$/, 'the comment line says what is in and what is out';
-is_deeply [ @$zl[1 .. $#$zl] ], [
+like $zl->[0], qr/^# home\.test: 18 records as the old fleet's PowerDNS holds them \(1 as comments: types Hearth does not take\); SOA left out \(Hearth derives it\); the apex NS rows naming the suite's nameservers left out \(ns1\.home\.test, ns2\.home\.test; Hearth derives them\)\. Paste under features\.dns\.records\.$/,
+    'the comment line says what is in and what is out: the SOA, and the apex NS rows naming the suite\'s nameservers (--base-domain is the zone itself)';
+my @apex = (
     q{- { zone: home.test, name: '@', type: A, content: '203.0.113.5', ttl: 300 }},
     q{- { zone: home.test, name: '@', type: CAA, content: '0 issue "letsencrypt.org"', ttl: 3600 }},
     q{- { zone: home.test, name: '@', type: MX, content: '10 mail.home.test', ttl: 300 }},
+);
+my @rest = (
     q{- { zone: home.test, name: '@', type: TXT, content: '"v=spf1 mx -all"', ttl: 300 }},
     q{- { zone: home.test, name: '*', type: MX, content: '10 mail.home.test', ttl: 300 }},
     q{- { zone: home.test, name: '_dmarc', type: TXT, content: '"v=DMARC1; p=quarantine; rua=mailto:dmarc@home.test"', ttl: 300 }},
@@ -160,26 +169,49 @@ is_deeply [ @$zl[1 .. $#$zl] ], [
     q{- { zone: home.test, name: 'legacy', type: MX, content: '20 mail.home.test', ttl: 300 }},
     q{- { zone: home.test, name: 'mail', type: A, content: '203.0.113.6', ttl: 300 }},
     q{- { zone: home.test, name: 'mail', type: AAAA, content: '2001:db8::6' }},
+    q{- { zone: home.test, name: 'ns1', type: A, content: '203.0.113.5', ttl: 300 }},
+    q{- { zone: home.test, name: 'ns1.sub', type: A, content: '203.0.113.20', ttl: 300 }},
+    q{- { zone: home.test, name: 'ns2', type: A, content: '203.0.113.6', ttl: 300 }},
     q{- { zone: home.test, name: 'quoted', type: TXT, content: '"a ''quoted'' word"', ttl: 300 }},
     q{- { zone: home.test, name: 'sel1._domainkey', type: TXT, content: '"v=DKIM1; k=rsa; p=abc" "def"', ttl: 300 }},
+    q{- { zone: home.test, name: 'sub', type: NS, content: 'ns1.sub.home.test', ttl: 300 }},
     q{- { zone: home.test, name: 'www', type: CNAME, content: 'home.test', ttl: 300 }},
-], 'the apex first, then by name, type, content; relative names; TXT quoted as stored; a quote doubled; a LUA record a comment; no ttl when none; the old prio column put in front';
+);
+is_deeply [ @$zl[1 .. $#$zl] ], [ @apex, @rest ],
+    'the apex first, then by name, type, content; relative names; TXT quoted as stored; a quote doubled; a LUA record a comment; no ttl when none; the old prio column put in front; the glue A rows and the delegation NS kept, the apex NS rows (the suite\'s) not';
 is_deeply $zn, [ 'legacy.home.test MX: the priority 20 came from the prio column (PowerDNS before 4.0); put in front of the content',
                  'disabled record left out: old.home.test A 203.0.113.9',
-                 "LUA record health.home.test: not a type Hearth's dns feature takes (A AAAA CNAME MX TXT SRV PTR CAA); a comment in the output, decide by hand" ], 'the notes in record order: prio, disabled, then a type for a hand decision';
+                 "LUA record health.home.test: not a type Hearth's dns feature takes (A AAAA CNAME MX TXT SRV NS PTR CAA); a comment in the output, decide by hand" ], 'the notes in record order: prio, disabled, then a type for a hand decision';
 # what Hearth makes of the YAML: every pasted record is a record of the zone, named as PowerDNS had it
 require YAML::XS; require Hearth::DNS::Records;
 my $pasted = YAML::XS::Load(join "\n", grep { !/^#/ } @$zl);
-is scalar(@$pasted), 13, 'thirteen records pasted (the LUA comment left out)';
+is scalar(@$pasted), 17, 'seventeen records pasted (the LUA comment left out)';
 is_deeply [ map { Hearth::DNS::Records::normalize($_, zone => 'home.test')->{name} } @$pasted ],
-    [ 'home.test', 'home.test', 'home.test', 'home.test', '*.home.test', '_dmarc.home.test', '_sip._tcp.home.test', 'legacy.home.test', 'mail.home.test', 'mail.home.test', 'quoted.home.test', 'sel1._domainkey.home.test', 'www.home.test' ], 'Hearth qualifies every name back to what PowerDNS held'
+    [ 'home.test', 'home.test', 'home.test', 'home.test', '*.home.test', '_dmarc.home.test', '_sip._tcp.home.test', 'legacy.home.test', 'mail.home.test', 'mail.home.test', 'ns1.home.test', 'ns1.sub.home.test', 'ns2.home.test', 'quoted.home.test', 'sel1._domainkey.home.test', 'sub.home.test', 'www.home.test' ], 'Hearth qualifies every name back to what PowerDNS held'
     or diag explain $pasted;
 is $pasted->[3]{content}, '"v=spf1 mx -all"', 'the TXT content survives the YAML quoting';
+is $pasted->[15]{type}, 'NS', 'the delegation is an NS record Hearth\'s dns feature takes';
+# the zone mirrored into a suite with another base domain: its apex NS rows name other nameservers than the suite's and stay
+# (pasted, they displace the apex NS Hearth derives); the delegation and the glue as before
+my @apex_ns = ( q{- { zone: home.test, name: '@', type: NS, content: 'ns1.home.test', ttl: 300 }}, q{- { zone: home.test, name: '@', type: NS, content: 'ns2.home.test', ttl: 300 }} );
+($zl, $zn) = main::export_zone($zdbh, domain => 'home.test', base_domain => 'suite.example');
+like $zl->[0], qr/^# home\.test: 20 records as the old fleet's PowerDNS holds them \(1 as comments: types Hearth does not take\); SOA left out \(Hearth derives it\); every NS row kept \(no apex NS row names a nameserver of suite\.example\)\. Paste under features\.dns\.records\.$/,
+    'another suite\'s base domain: the header says every NS row stays, and why';
+is_deeply [ @$zl[1 .. $#$zl] ], [ @apex, @apex_ns, @rest ], 'the apex NS rows are in, after the MX (by type), with the rest as before';
+is scalar(@$zn), 3, 'no note about them';
+# without --base-domain the verb cannot tell the suite's nameservers apart: every NS row stays and the header says so
+($zl, $zn) = main::export_zone($zdbh, domain => 'home.test');
+like $zl->[0], qr/^# home\.test: 20 records as the old fleet's PowerDNS holds them \(1 as comments: types Hearth does not take\); SOA left out \(Hearth derives it\); every NS row kept \(no --base-domain: with it the apex NS rows naming the suite's nameservers, ns1\.<base> ns2\.<base>, are left out -- Hearth derives them\)\. Paste under features\.dns\.records\.$/,
+    'no --base-domain: every NS row kept, the header says so and how to leave the suite\'s out';
+is_deeply [ @$zl[1 .. $#$zl] ], [ @apex, @apex_ns, @rest ], 'the same records';
+is scalar(@$zn), 3, 'no note in the YAML output (the header said it)';
 ($zl, $zn) = main::export_zone($zdbh, domain => 'home.test', json => 1);
-is scalar(@$zl), 14, '--json: one line per record, the LUA one too';
+is scalar(@$zl), 20, '--json: one line per record, the LUA one and the NS rows too';
 is_deeply JSON::PP->new->decode($zl->[0]), { zone => 'home.test', name => '@', type => 'A', content => '203.0.113.5', ttl => 300 }, 'a JSON record';
-is_deeply JSON::PP->new->decode($zl->[7]), { zone => 'home.test', name => 'health', type => 'LUA', content => q{A "ifportup(443, {'203.0.113.5'})"}, ttl => 120 }, 'the LUA record is a line';
+is_deeply JSON::PP->new->decode($zl->[9]), { zone => 'home.test', name => 'health', type => 'LUA', content => q{A "ifportup(443, {'203.0.113.5'})"}, ttl => 120 }, 'the LUA record is a line';
 like $zn->[2], qr/in the output all the same/, 'and the note says so';
+is $zn->[3], "2 apex NS rows in the output: no --base-domain, so the ones naming the suite's nameservers (Hearth derives them) could not be told apart", '--json has no header: a note says the apex NS rows are in and why';
+is scalar(@{ (main::export_zone($zdbh, domain => 'home.test', json => 1, base_domain => 'home.test'))[0] }), 18, '--json --base-domain: the suite\'s apex NS rows left out';
 like(eval { main::export_zone(FakeDBH->new(records => []), domain => 'nothere.test'); 1 } ? '' : $@, qr/no records for nothere\.test in this PowerDNS/, 'an unknown zone fails plainly');
 
 # roundcube-contacts: the stored vCards, groups as CATEGORIES, a UID for a card without one, a card from the columns
