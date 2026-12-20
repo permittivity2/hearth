@@ -9,7 +9,11 @@ use constant DEFAULT_PATH => '/var/lib/hearth/state.yml';
 # What hearth has done on this machine, so "off" is asserted only for features
 # it has ever managed (or the config names), never for a daemon the admin runs
 # for their own reasons. `masked` is mirrored to a plain-text file beside it so
-# the package's postrm can unmask everything on purge without Perl.
+# the package's postrm can unmask everything on purge without Perl. A mask's value
+# is the feature it was put on for (1 when unknown): `hearth forget <feature>` lifts
+# every mask recorded for the feature, not only the units its module lists at that
+# moment -- a module lists some units only under a condition (the fleet's refresh
+# timer while a key exists), and a mask put on while it held must not outlive it.
 
 sub new ($class, %opt) {
     my $path = $opt{path} // $ENV{HEARTH_STATE} // DEFAULT_PATH;
@@ -30,9 +34,11 @@ sub managed ($self, $name)      { return exists $self->load->{managed}{$name} }
 sub managed_names ($self)       { return sort keys %{ $self->load->{managed} } }
 sub manage ($self, $name)       { $self->load->{managed}{$name} //= { since => _now() }; $self->{dirty} = 1; 1 }
 sub forget ($self, $name)       { delete $self->load->{managed}{$name}; $self->{dirty} = 1; 1 }
-sub note_masked ($self, @u)     { $self->load->{masked}{$_} = 1 for @u; $self->{dirty} = 1; 1 }
+sub note_masked ($self, @u)     { $self->load->{masked}{$_} //= 1 for @u; $self->{dirty} = 1; 1 }
+sub note_masked_for ($self, $name, @u) { $self->load->{masked}{$_} = $name for @u; $self->{dirty} = 1; 1 }
 sub note_unmasked ($self, @u)   { delete $self->load->{masked}{$_} for @u; $self->{dirty} = 1; 1 }
 sub masked_units ($self)        { return sort keys %{ $self->load->{masked} } }
+sub masked_units_for ($self, $name) { my $m = $self->load->{masked}; return sort grep { ($m->{$_} // '') eq $name } keys %$m }
 
 sub save ($self) {
     return 1 unless $self->{dirty};

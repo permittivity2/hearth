@@ -47,13 +47,16 @@ my (@cmds, %masked, %active, %have);
 my %ip = (out => "2: eth0    inet 198.51.100.11/22 brd 198.51.103.255 scope global eth0\\       valid_lft forever preferred_lft forever\n"
                . "3: eth1    inet 203.0.113.11/24 brd 203.0.113.255 scope global eth1\\       valid_lft forever preferred_lft forever\n");
 my $lsclusters = '';
+my ($active_since, $journal, $su_answers) = (0, '', 1);   # systemd's monotonic stamp of the patroni unit (us), Patroni's journal, does the superuser open the socket
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin}, pgpassword => $ENV{PGPASSWORD} };
     return (0, $ip{out}, '') if $cmd[0] eq 'ip';
     return (0, $lsclusters, '') if $cmd[0] eq 'pg_lsclusters';
+    return (0, $journal, '') if $cmd[0] eq 'journalctl';
     return (0, "Package: postgresql\nDepends: postgresql-18, debconf (>= 0.5) | debconf-2.0\n", '') if $cmd[0] eq 'apt-cache';
     if ($cmd[0] eq 'systemctl') {
+        if (grep { $_ eq 'ActiveEnterTimestampMonotonic' } @cmd) { return (0, "$active_since\n", '') }
         if (grep { $_ eq 'show' } @cmd) { my $u = $cmd[-1]; return (0, "LoadState=" . ($masked{$u} ? 'masked' : 'loaded') . "\nActiveState=" . ($active{$u} // 'inactive') . "\nSubState=dead\nUnitFileState=\nFragmentPath=/usr/lib/systemd/system/$u\n", '') }
         if (grep { $_ eq 'mask' } @cmd)   { $masked{$_} = 1 for grep { /\.service$/ } @cmd; return (0, '', '') }
         if (grep { $_ eq 'unmask' } @cmd) { delete $masked{$_} for grep { /\.service$/ } @cmd; return (0, '', '') }
@@ -63,6 +66,7 @@ my $runner = sub (@cmd) {
     return (0, '', '') if $cmd[0] eq 'pg_dropcluster';
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
+        return (0, ($su_answers ? "1\n" : ''), '') if $q eq 'SELECT 1';
         return (0, "$have{role}|$have{db}|" . ($have{reads} // 0) . "\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
         return (0, ($have{prometheus} ? "1\n" : "0\n"), '') if $q =~ /rolname = 'prometheus'/;
         $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE hearth/;
@@ -369,6 +373,78 @@ rest_leader();
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.11\n  port: 5432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/db.password\n");
     like notes(mod()), qr/database\.host is 203\.0\.113\.11 and not the cluster's vip 203\.0\.113\.30: sudo hearth db init points it there/, 'database.host not the vip: a note';
     mod()->reconcile;
+    rest_leader();
+}
+
+# ---- the doctor and the status on the race of a fresh trio: the role's password that is not the file's, a replica
+#      that never finishes its clone (docs/db.md, "Reading the cluster")
+{
+    my $pwf = "$d/secrets/db.password";
+    my $auth = sub ($cfg) { die "cannot connect to the database hearth on 203.0.113.30:5432 as hearth: FATAL: password authentication failed for user \"hearth\"\n" };
+    my $fix = "the hearth role's password in the database is not the one in $pwf: hearth apply resets it (the members were enabled with secrets of their own? join them with hearth export | hearth import)";
+    # the leader: the problem names the fix (the plain "cannot connect" would say nothing of it)
+    rest_leader(); @cmds = ();
+    my $m = mod(); $m->{connect} = $auth;
+    is problems($m), $fix, 'leader, the role cannot authenticate while the superuser gets in: the password in the database is not the file\'s' or diag problems($m);
+    is notes($m), '', 'and no note';
+    ok((grep { "@{ $_->{argv} }" eq 'runuser -u postgres -- psql -X -At -p 5432 -d postgres -c SELECT 1' } @cmds), 'the superuser asked over the socket (root, no password)') or diag explain \@cmds;
+    $out = ''; $m = mod(); $m->{connect} = $auth; $m->cmd_status;                 # a fresh module: its output handle opens on $out as it is now
+    like $out, qr/database: hearth\@203\.0\.113\.30:5432\/hearth -- NOT CONNECTED: .*password authentication failed for user "hearth"\n  \Q$fix\E\n/, 'db status says it under the probe line' or diag $out;
+    $out = ''; $m = mod(); $m->{connect} = $auth; $m->{cli}{opt}{json} = 1; $m->cmd_status;
+    is JSON::PP->new->decode($out)->{role_password}, $fix, 'status --json carries it';
+    # not when the superuser cannot get in either (the cluster is not answering), nor for another error
+    $su_answers = 0; $m = mod(); $m->{connect} = $auth;
+    like problems($m), qr/^cannot connect to the database as the suite role: cannot connect to the database hearth on 203\.0\.113\.30:5432 as hearth: FATAL: password authentication failed for user "hearth"$/, 'superuser out too: the plain problem';
+    $su_answers = 1; $m = mod(); $m->{connect} = sub ($cfg) { die "cannot connect to the database hearth on 203.0.113.30:5432 as hearth: connection refused\n" };
+    like problems($m), qr/^cannot connect to the database as the suite role: .*connection refused$/, 'another error: the plain problem';
+    is notes($m), '', 'no note for it';
+    # a replica cannot reset it: the plain problem, and a note pointing at the leader
+    rest_replica(); $m = mod(); $m->{connect} = $auth;
+    like problems($m), qr/^cannot connect to the database as the suite role: .*password authentication failed for user "hearth"$/, 'replica: the plain problem stays';
+    is notes($m), "the hearth role's password in the database is not the one in $pwf: hearth apply on the leader (db2) resets it (the members were enabled with secrets of their own? join them with hearth export | hearth import)", 'replica: the note points at the leader';
+    $out = ''; $m = mod(); $m->{connect} = $auth; $m->cmd_status;
+    like $out, qr/NOT CONNECTED: .*\n  the hearth role's password in the database is not the one in \Q$pwf\E: hearth apply on the leader \(db2\) resets it/, 'db status on the replica says so too';
+    rest_leader();
+
+    # a replica stuck at "creating replica": the clone fails every loop (the leader refuses the replicator's password)
+    my $clone_journal = "2026-12-19 10:33:01,001 INFO: trying to bootstrap from leader 'db2'\n"
+                      . "2026-12-19 10:33:01,420 ERROR: Error creating replica using method pg_clonecluster: /usr/share/patroni/pg_clonecluster_patroni exited with code=1\n"
+                      . "2026-12-19 10:33:01,421 ERROR: failed to bootstrap from leader 'db2'\n"
+                      . "2026-12-19 10:33:01,422 INFO: Removing data directory: $d/pgdata/18/main\n";
+    my $hint = "the replication password must be the leader's: hearth export from the leader | hearth import here, then hearth apply";
+    sub stuck_replica ($state = 'creating replica') { rest_replica(); $rest{'8008 /patroni'}{content}{state} = $state; $rest{'8008 /cluster'}{content}{members}[1]{state} = $state }
+    stuck_replica(); $journal = $clone_journal; $active_since = 0;              # systemd does not say since when: long enough
+    @cmds = ();
+    is problems(mod()), "postgres is creating replica under patroni (journalctl -u patroni\@18-main.service: 2026-12-19 10:33:01,421 ERROR: failed to bootstrap from leader 'db2') -- $hint",
+        'stuck at creating replica: the last ERROR line of the journal and the fix' or diag problems(mod());
+    ok((grep { "@{ $_->{argv} }" eq 'journalctl -u patroni@18-main.service -n 30 --no-pager -o cat' } @cmds), 'the journal read through the runner') or diag explain \@cmds;
+    # the two minutes: a clone that started a moment ago is not stuck; one from 20 minutes ago is
+    spew_atomic("$d/proc/uptime", "100000.00 200000.00\n");
+    $active_since = 99_950 * 1_000_000; @cmds = ();
+    is problems(mod()), 'postgres is creating replica under patroni', 'the unit active for 50 s: a clone takes a while, the journal is not read';
+    ok !(grep { $_->{argv}[0] eq 'journalctl' } @cmds), 'journalctl not run';
+    $active_since = 98_800 * 1_000_000;
+    like problems(mod()), qr/^postgres is creating replica under patroni for 20 min \(journalctl -u patroni\@18-main\.service: .*ERROR: failed to bootstrap from leader 'db2'\) -- \Q$hint\E$/, 'active for 20 min: stuck, with the age';
+    # hearth db status: after the member table
+    $out = ''; mod()->cmd_status;
+    like $out, qr/db1\s+203\.0\.113\.11\s+replica\s+creating replica\s+2\s+0 B\nthis node has been creating replica for 20 min: the last error in journalctl -u patroni\@18-main\.service\n  2026-12-19 10:33:01,421 ERROR: failed to bootstrap from leader 'db2'\n  \Q$hint\E\n/, 'status: the member row, then the last error and the fix' or diag $out;
+    $out = ''; my $j = mod(); $j->{cli}{opt}{json} = 1; $j->cmd_status;
+    my $js = JSON::PP->new->decode($out);
+    is_deeply [ @{ $js->{stuck} }{qw(state clone error)} ], [ 'creating replica', 1, "2026-12-19 10:33:01,421 ERROR: failed to bootstrap from leader 'db2'" ], 'status --json: the diagnosis';
+    # another error is shown without the replication hint; no ERROR line: said so; stopped and start failed count too, running does not
+    $journal = "2026-12-19 10:40:00,000 INFO: no action. I am a secondary\n2026-12-19 10:40:10,000 ERROR: postmaster is not running: Permission denied: '$d/pgdata/18/main'\n";
+    stuck_replica('start failed');
+    is problems(mod()), "postgres is start failed under patroni for 20 min (journalctl -u patroni\@18-main.service: 2026-12-19 10:40:10,000 ERROR: postmaster is not running: Permission denied: '$d/pgdata/18/main')", 'start failed: the error, no replication hint';
+    $journal = "2026-12-19 10:40:00,000 INFO: no action. I am a secondary\n";
+    stuck_replica('stopped');
+    is problems(mod()), 'postgres is stopped under patroni for 20 min (no ERROR line in journalctl -u patroni@18-main.service)', 'stopped with a quiet journal: said so';
+    $out = ''; mod()->cmd_status;
+    like $out, qr/\nthis node has been stopped for 20 min: no ERROR line in journalctl -u patroni\@18-main\.service\n/, 'status: the same';
+    rest_replica(); $journal = $clone_journal;
+    is problems(mod()), '', 'a running replica: the journal is nobody\'s business';
+    $out = ''; mod()->cmd_status;
+    unlike $out, qr/this node has been/, 'status: nothing of it';
+    $active_since = 0; $journal = ''; unlink "$d/proc/uptime";
     rest_leader();
 }
 

@@ -81,8 +81,10 @@ without a `path`, so it is mentioned and never touched.
 `hearth forget` itself handles the generic part: it asserts the feature off, runs `disabled()` then
 `forget()` (then `forget_data()` with `--data`), removes the feature's packages -- except any another
 enabled feature names -- together with the auto-installed packages in their dependency tree that nothing
-else depends on, lifts hearth's masks, forgets the feature in the state and takes `features.<name>` out
-of the feature's drop-in.
+else depends on, lifts hearth's masks -- on the units the module lists now and on every unit the state recorded
+as masked for the feature when it was disabled, so a unit a module lists only under a condition (the fleet's
+refresh timer while a master key exists) is unmasked even when the condition is gone by then --, forgets the
+feature in the state and takes `features.<name>` out of the feature's drop-in.
 
 **What forget never removes.** A feature lists what it needs, and some of that is the system's whatever the
 feature (`openssl` on the certificates feature): installing it is harmless, removing it is not -- `apt-get purge

@@ -375,6 +375,43 @@ is Hearth::Node::version_certified('9', []), undef, 'nothing certified';
     unlink "$d/features/keeper.yml"; unlink "$d/config.d/keeper.yml";
 }
 
+# 10b. forget lifts every mask recorded for the feature, not only the units its module lists at that moment: a
+#      module lists a unit only under a condition (the fleet's refresh timer while a key exists) -- disable
+#      masked it while the condition held, and forget runs after it is gone
+{
+    spew_atomic("$d/features/shrinky.yml", "name: shrinky\nsummary: s\nmodule: Hearth::Module::Shrinky\nunits: [shrinky.service]\n");
+    { package Hearth::Module::Shrinky; use parent 'Hearth::Module'; our $key = 1;
+      sub units ($self) { return $key ? ('shrinky-refresh.timer') : () } }
+    $INC{'Hearth/Module/Shrinky.pm'} = 1;
+    my $shrinky = Hearth::Module::Shrinky->new(name => 'shrinky', config => $cfg, fcfg => { enabled => 0 });
+    $unit{'shrinky.service'}       = { LoadState => 'loaded', ActiveState => 'active' };
+    $unit{'shrinky-refresh.timer'} = { LoadState => 'loaded', ActiveState => 'active' };
+    $cfg->set_feature('shrinky', enabled => 0);
+    ($cfg, $sd, $apply) = world(only => ['shrinky'], modules => sub ($n) { $shrinky }); $r = $apply->run;
+    is_deeply $r->{errors}, [], 'disable: no errors' or diag explain $r;
+    like "@{$r->{changed}}", qr/masked shrinky\.service.*masked shrinky-refresh\.timer/, 'disable masks the unit the module lists while its condition holds' or diag explain $r;
+    like slurp("$d/state/state.yml"), qr/^\s+shrinky-refresh\.timer: shrinky$/m, 'the mask is recorded for the feature';
+    $Hearth::Module::Shrinky::key = 0;                     # the condition is gone: the module lists the timer no more
+    ($cfg, $sd, $apply) = world(only => ['shrinky'], modules => sub ($n) { $shrinky }); $r = $apply->forget('shrinky');
+    is_deeply $r->{errors}, [], 'forget: no errors' or diag explain $r;
+    like "@{$r->{changed}}", qr/unmasked shrinky\.service/, 'the listed unit unmasked';
+    like "@{$r->{changed}}", qr/unmasked shrinky-refresh\.timer/, 'and the one the module no longer lists, from the record' or diag explain $r;
+    isnt $unit{'shrinky-refresh.timer'}{LoadState}, 'masked', 'the timer is not masked any more';
+    unlike slurp("$d/state/masked-units"), qr/shrinky/, 'no mask note left';
+    unlike slurp("$d/state/state.yml"), qr/shrinky/, 'the state forgot the feature';
+    # a record of a unit someone unmasked by hand in between goes with the feature; a mask of another feature's is left
+    $unit{'shrinky-refresh.timer'} = { LoadState => 'loaded', ActiveState => 'inactive' };
+    $unit{'other.service'}         = { LoadState => 'masked', ActiveState => 'inactive', UnitFileState => 'masked' };
+    my $st = Hearth::State->new(path => "$d/state/state.yml"); $st->manage('shrinky'); $st->note_masked_for('shrinky', 'shrinky-refresh.timer'); $st->note_masked_for('other', 'other.service'); $st->save;
+    ($cfg, $sd, $apply) = world(only => ['shrinky'], modules => sub ($n) { $shrinky }); $r = $apply->forget('shrinky');
+    is_deeply [ @{ $r->{errors} }, grep { /unmasked/ } @{ $r->{changed} } ], [], 'nothing to unmask' or diag explain $r;
+    unlike slurp("$d/state/masked-units"), qr/shrinky/, 'the stale record is gone';
+    like slurp("$d/state/masked-units"), qr/^other\.service$/m, "another feature's mask stays recorded";
+    is $unit{'other.service'}{LoadState}, 'masked', 'and masked';
+    $st = Hearth::State->new(path => "$d/state/state.yml"); $st->note_unmasked('other.service'); $st->save; delete $unit{'other.service'};
+    unlink "$d/features/shrinky.yml", "$d/config.d/shrinky.yml";
+}
+
 # 11. forget never takes the system's packages: a feature listing openssl keeps it (apt's index calls it
 #     important where dpkg's control file says optional) -- and with it what purging it would have taken
 #     (ca-certificates, ssl-cert); a package another enabled feature lists is never taken along either;

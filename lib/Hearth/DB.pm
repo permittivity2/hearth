@@ -122,9 +122,39 @@ sub check ($self) {
         my ($dp, $dn) = Hearth::DB::Cluster::doctor($self);
         push @problems, @$dp;
         push @notes, @$dn;
-        if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) { eval { $self->connect->selectrow_array('SELECT 1'); 1 } or push @problems, 'cannot connect to the database as the suite role: ' . errmsg($@) }
+        if (defined $db && !@problems && Hearth::DB::Client::secret_readable($cfg)) {
+            unless (eval { $self->connect->selectrow_array('SELECT 1'); 1 }) {
+                my $err = errmsg($@);
+                my ($p, $n) = $self->role_password_mismatch($err);        # the leader names the fix; a replica points at the leader
+                push @problems, $p // "cannot connect to the database as the suite role: $err";
+                push @notes, $n if defined $n;
+            }
+        }
     }
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
+}
+
+# The suite's role cannot authenticate while the superuser opens this node's postgres over the socket: the role's
+# password in the database is not the file's. How it happens on a Patroni cluster: the members enabled with secrets
+# of their own, one won the bootstrap and set the role's password from its file, the secrets aligned by export|import
+# afterwards -- the role kept the first one; every node then says "password authentication failed for user hearth"
+# and the login is down, and only the leader's apply (_migrate) puts it right. Returns (problem, note): the problem
+# on the leader, the note on a replica (its problem stays the plain "cannot connect"), nothing when it is not this.
+sub role_password_mismatch ($self, $err) {
+    return () unless $self->patroni && ($err // '') =~ /password authentication failed/ && $self->_superuser_answers;
+    my $what = "the hearth role's password in the database is not the one in " . password_file();
+    my $why  = '(the members were enabled with secrets of their own? join them with hearth export | hearth import)';
+    return ("$what: hearth apply resets it $why", undef) if Hearth::DB::Cluster::is_leader($self);
+    my $st = Hearth::DB::Cluster::cluster_state($self);
+    return (undef, "$what: hearth apply on the leader" . ($st && defined $st->{leader} ? " ($st->{leader})" : '') . " resets it $why");
+}
+
+# does the superuser open this node's postgres over the socket? Then the cluster is up and answering, and a role
+# that cannot authenticate has the wrong password rather than a dead database
+sub _superuser_answers ($self) {
+    my $port = $self->local_port // return 0;
+    my ($rc, $out) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c', 'SELECT 1');
+    return ($rc == 0 && ($out // '') =~ /^\s*1\s*$/) ? 1 : 0;
 }
 
 # ---- the postgres exporter (docs/metrics-exposed.md) ------------------------------------------------
@@ -602,8 +632,13 @@ sub cmd_status ($self, @args) {
         else { $perr = errmsg($@) }
     }
     my $cluster = $self->patroni ? Hearth::DB::Cluster::cluster_state($self) : undef;
+    # this member sitting at "creating replica"/"stopped": what Patroni's journal says about it (Hearth::DB::Cluster)
+    my $stuck = $cluster ? Hearth::DB::Cluster::stuck_diagnosis($self, { state => $cluster->{state} }) : undef;
+    # the probe failed to authenticate while the superuser gets in: the role's password is not the file's
+    my ($mismatch, $mismatch_note) = $perr ? $self->role_password_mismatch($perr) : ();
     if ($self->opt('json')) {
-        $self->json({ manager => $self->manager, clusters => $c, database => $db, probe => $probe, probe_error => $perr, ($self->patroni ? (cluster => $cluster) : ()) });
+        $self->json({ manager => $self->manager, clusters => $c, database => $db, probe => $probe, probe_error => $perr,
+                      ($self->patroni ? (cluster => $cluster, stuck => $stuck, role_password => $mismatch // $mismatch_note) : ()) });
         return $perr ? 1 : 0;
     }
     $self->say("manager: " . $self->manager);
@@ -612,6 +647,12 @@ sub cmd_status ($self, @args) {
             $self->say("cluster $cluster->{scope}: this node is " . ($cluster->{role} // 'unknown') . ($cluster->{leader} ? ", the leader is $cluster->{leader}" : ', there is no leader'));
             $self->say(table([ 'MEMBER', 'ADDRESS', 'ROLE', 'STATE', 'TL', 'LAG' ],
                 map { [ $_->{name} // '?', $_->{address} // '?', $_->{role} // '?', $_->{state} // '?', $_->{timeline} // '-', defined $_->{lag} ? Hearth::DB::Cluster::lag_text($_->{lag}) : '-' ] } @{ $cluster->{members} }));
+            if ($stuck) {
+                $self->say("this node has been $stuck->{state}" . (defined $stuck->{age} ? ' for ' . Hearth::DB::Cluster::age_text($stuck->{age}) : '') . ': '
+                         . (defined $stuck->{error} ? "the last error in journalctl -u $stuck->{unit}" : "no ERROR line in journalctl -u $stuck->{unit}"));
+                $self->say("  $stuck->{error}") if defined $stuck->{error};
+                $self->say('  ' . Hearth::DB::Cluster::CLONE_HINT) if $stuck->{clone};
+            }
         }
         else { $self->say('cluster: patroni is not answering on this node (journalctl -u ' . join(' -u ', Hearth::DB::Cluster::units($self)) . ')') }
     }
@@ -620,6 +661,7 @@ sub cmd_status ($self, @args) {
     if ($db) {
         $self->say(sprintf 'database: %s@%s:%s/%s -- %s', $db->{user} // 'hearth', $db->{host} // '127.0.0.1', $db->{port} // 5432, $db->{name} // 'hearth',
             $probe ? "connected ($probe)" : "NOT CONNECTED: $perr");
+        $self->say("  $_") for grep { defined } $mismatch, $mismatch_note;
     }
     else { $self->say('database: not configured yet (sudo hearth apply provisions it once a cluster is online)') }
     return $perr ? 1 : 0;

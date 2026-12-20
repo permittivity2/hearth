@@ -53,6 +53,9 @@ use constant PG_PORT          => 5432;
 use constant LAG_LIMIT        => 16 * 1024 * 1024;        # bytes behind the leader before the doctor speaks
 use constant POST_INIT        => '/usr/libexec/hearth/hearth-db-post-init';
 use constant MAX_MEMBERS      => 7;
+use constant STUCK_AFTER      => 120;                     # seconds at "creating replica"/"stopped" before the journal is read: a clone takes a while
+use constant JOURNAL_LINES    => 30;                      # of Patroni's journal, for the last ERROR line
+use constant CLONE_HINT       => "the replication password must be the leader's: hearth export from the leader | hearth import here, then hearth apply";
 
 sub patroni_etc   { return $ENV{HEARTH_PATRONI_ETC} // '/etc/patroni' }
 sub etcd_env_file { return $ENV{HEARTH_ETCD_DEFAULT} // '/etc/default/etcd' }
@@ -216,7 +219,10 @@ sub doctor ($mod) {
     unless ($me) { push @p, 'patroni is not answering on 127.0.0.1:8008: journalctl -u ' . (defined $ver ? patroni_unit($mod, $ver) : 'patroni@*'); return (\@p, \@n) }
     my $st = cluster_state($mod);
     push @p, 'the cluster has no leader' if $st && !defined $st->{leader};
-    if (($me->{state} // '') ne 'running') { push @p, 'postgres is ' . ($me->{state} // 'in an unknown state') . ' under patroni' }
+    if (($me->{state} // '') ne 'running') {
+        my $why = stuck_diagnosis($mod, $me, $ver);          # sitting there: what the journal says, and the fix when it is the clone
+        push @p, 'postgres is ' . ($me->{state} // 'in an unknown state') . ' under patroni' . ($why ? stuck_text($why) : '');
+    }
     elsif (($me->{role} // '') =~ /replica|standby/) {
         my $lag = own_lag($mod, $me);
         push @p, 'this replica is ' . lag_text($lag) . ' behind the leader' if !defined $lag || $lag !~ /^\d+$/ || $lag > LAG_LIMIT;
@@ -225,6 +231,40 @@ sub doctor ($mod) {
     my $v = vip($mod);
     push @n, "database.host is " . ($db->{host} // '127.0.0.1') . " and not the cluster's vip $v: sudo hearth db init points it there" if defined $v && ref $db eq 'HASH' && ($db->{host} // '127.0.0.1') ne $v;
     return (\@p, \@n);
+}
+
+# A member whose Patroni state goes nowhere -- "creating replica" (a clone that fails every loop and is retried, as
+# when the replication password here is not the leader's: the leader refuses the clone's connection), "stopped",
+# "start failed" -- for longer than a bootstrap takes (STUCK_AFTER since the unit started; an unknown age counts as
+# long): the last ERROR line of Patroni's journal says why. Returns { state, age, unit, error, clone } or undef;
+# `error` undef when the journal has none, `clone` when it is a clone/bootstrap failure (CLONE_HINT is the fix).
+# `hearth db status` prints it after the member table, the doctor appends it to its problem.
+sub stuck_diagnosis ($mod, $me, $ver = pg_version($mod)) {
+    my $state = $me->{state} // '';
+    return undef unless defined $ver && $state =~ /^(?:creating replica|stopped|start failed|restart failed|crashed)$/;
+    my $unit = patroni_unit($mod, $ver);
+    my $age  = unit_age($mod, $unit);
+    return undef if defined $age && $age < STUCK_AFTER;
+    my ($rc, $out) = $mod->runner->('journalctl', '-u', $unit, '-n', JOURNAL_LINES, '--no-pager', '-o', 'cat');
+    my ($err) = reverse grep { /\bERROR:/ } split /\n/, ($rc == 0 ? $out // '' : '');
+    return { state => $state, age => $age, unit => $unit, error => $err,
+             clone => (defined $err && $err =~ /creating replica|bootstrap|pg_clonecluster|pg_basebackup/i) ? 1 : 0 };
+}
+# how long the unit has been active, in seconds (systemd's monotonic stamp against /proc/uptime); undef when systemd does not say
+sub unit_age ($mod, $unit) {
+    my ($rc, $out) = $mod->runner->('systemctl', '--no-ask-password', 'show', '-p', 'ActiveEnterTimestampMonotonic', '--value', '--', $unit);
+    return undef unless $rc == 0 && ($out // '') =~ /^\s*(\d+)\s*$/ && $1 > 0;
+    my $since = $1 / 1_000_000;
+    my $up = eval { $mod->cli->node->uptime_seconds } // return undef;
+    return $up > $since ? $up - $since : 0;
+}
+sub age_text ($s) { return !defined $s ? 'a while' : $s < 120 ? int($s) . ' s' : $s < 7200 ? int($s / 60) . ' min' : sprintf('%.1f h', $s / 3600) }
+# the doctor's tail for a stuck member
+sub stuck_text ($why) {
+    my $t = defined $why->{age} ? ' for ' . age_text($why->{age}) : '';
+    $t .= defined $why->{error} ? " (journalctl -u $why->{unit}: $why->{error})" : " (no ERROR line in journalctl -u $why->{unit})";
+    $t .= ' -- ' . CLONE_HINT if $why->{clone};
+    return $t;
 }
 
 # ---- what Hearth writes ----------------------------------------------------------------------------
@@ -423,7 +463,7 @@ sub mask_instance ($mod, $ver) {
     my $sd = $mod->cli->systemd;
     return () if $sd->is_masked($u);
     $sd->mask($u);
-    eval { $mod->cli->state->note_masked($u) } unless $mod->dry_run;
+    eval { $mod->cli->state->note_masked_for($mod->name, $u) } unless $mod->dry_run;
     return ("masked $u (Patroni starts postgres here, nobody else)");
 }
 

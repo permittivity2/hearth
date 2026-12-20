@@ -131,7 +131,17 @@ etcdctl endpoint health; etcdctl member list             the DCS
 
 The doctor (`hearth status`, `hearth doctor`, the monitor) says: etcd not healthy on this node;
 Patroni not answering; postgres not running under it; the cluster has no leader; this replica more
-than 16 MB (or an unknown amount) behind; `database.host` not the vip (a note). The postgres exporter
+than 16 MB (or an unknown amount) behind; `database.host` not the vip (a note). Two more from the race of a
+fresh trio: on the **leader**, when the probe as `hearth` fails to authenticate while the superuser opens the
+socket, *the hearth role's password in the database is not the one in /etc/hearth/secrets/db.password: hearth
+apply resets it* (members enabled with secrets of their own, aligned by `export | import` afterwards, look like
+this: the role kept the first password and every node's `hearth db status` says `NOT CONNECTED: password
+authentication failed`) -- a replica reports the plain failure and a note pointing at the leader; and a member
+sitting at `creating replica`, `stopped` or `start failed` for more than two minutes gets the last `ERROR` line
+of Patroni's journal appended (`journalctl -u patroni@18-main.service`), with the fix when it is the clone that
+fails every loop: *the replication password must be the leader's: hearth export from the leader | hearth import
+here, then hearth apply*. `hearth db status` prints both: the role's password under the probe line, the stuck
+member's last error (and the fix) under the member table. The postgres exporter
 works as on a single node: the `prometheus` role comes from post_init, the DSN is over the socket.
 
 ### Where the data is, and what forget does

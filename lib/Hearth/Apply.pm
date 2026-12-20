@@ -160,10 +160,16 @@ sub forget ($self, $name, %o) {
         }
     }
 
-    # 4. hearth's masks come off: a mask outlives its unit file, and the admin may run the daemon themselves one day
+    # 4. hearth's masks come off: a mask outlives its unit file, and the admin may run the daemon themselves one day.
+    #    The units the module lists now and the manager's mask list -- and every unit the state records as masked
+    #    for this feature: a module lists some units only under a condition (the fleet's refresh timer while a
+    #    key exists), disable masked them while it held, and without the record forget would leave them masked
     my %ours = map { $_ => 1 } $self->{state}->masked_units;
-    for my $u (@$units, @$mask) {
-        my $kind = $self->{systemd}->mask_kind($u) or next;
+    my @recorded = $self->{state}->masked_units_for($name);
+    my %seen;
+    for my $u (grep { !$seen{$_}++ } @$units, @$mask, @recorded) {
+        my $kind = $self->{systemd}->mask_kind($u);
+        unless ($kind) { $self->{state}->note_unmasked($u) if grep { $_ eq $u } @recorded; next }   # unmasked by hand since: the record goes with the feature
         if    ($kind eq 'runtime') { $self->{systemd}->unmask_runtime($u) }
         elsif ($ours{$u})          { $self->{systemd}->unmask($u); $self->{state}->note_unmasked($u) }
         else                       { next }                # masked by someone else: theirs
@@ -286,7 +292,7 @@ sub _ensure_on ($self, $name, $m, $pkgs, $units, $mask, $manager, $r) {
     for my $u (@$mask) {                                # e.g. the Debian postgresql unit under Patroni:
         next if $sd->is_masked($u);                     # held masked, before any install so no postinst starts it
         $sd->mask($u);
-        $self->{state}->note_masked($u);
+        $self->{state}->note_masked_for($name, $u);
         push @changed, "masked $u";
     }
 
@@ -391,7 +397,7 @@ sub _ensure_off ($self, $name, $units, $mask, $r) {
         }
         if ($st->{LoadState} ne 'masked' && $st->{LoadState} ne 'not-found') {
             $sd->mask($u);
-            $self->{state}->note_masked($u);
+            $self->{state}->note_masked_for($name, $u);
             push @changed, "masked $u";
         }
         push @changed, "untied $u" if $sd->remove_want($u) | $sd->remove_dropin($u);
