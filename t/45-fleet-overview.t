@@ -104,7 +104,7 @@ is $t[3], "node7 (10.0.0.7)  UNREACHABLE: $NO_LISTENER", 'the unreachable row is
 is $t[4], '', 'a blank line'; like $t[5], qr/^  node5: login: /, 'then the words'; unlike join("\n", @t), qr/node7: UNREACHABLE/, 'the unreachable row is not repeated below';
 is $t[-1], '3 nodes, 2 reachable, 3 features with problems', 'the summary line' or diag $t[-1];
 like((Hearth::Fleet::Overview::text($ov, now => 2010, cached => 1))[-1], qr/^3 nodes, 2 reachable, 3 features with problems \(asked 10 s ago, \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)$/, '--cached says when');
-like((Hearth::Fleet::Overview::text($ov, now => 2000 + 600, cached => 1))[-1], qr/asked 10 min ago, .* -- STALE: is hearth-fleet-refresh\.timer running\?\)$/, 'and that it is stale');
+like((Hearth::Fleet::Overview::text($ov, now => 2000 + 600, cached => 1))[-1], qr/asked 10 min ago, .* -- STALE: is hearth-fleet-refresh\.timer running on the masters\?\)$/, 'and that it is stale');
 
 # ---- fleet.prom
 my $prom = Hearth::Fleet::Overview::prom_text($ov);
@@ -194,7 +194,79 @@ is JSON::PP->new->decode($out)->{summary}{reachable}, 2, '--cached --json';
 is $rc, 2, '--cached with --write is a usage error';
 unlink "$d/state/overview.json";
 ($rc, $out, $err) = run('fleet', 'overview', '--cached');
-is $rc, 1; like $err, qr/^hearth: no fleet overview here yet \(.*overview\.json\): this node asks no nodes, or hearth-fleet-refresh\.timer has not run -- sudo hearth fleet overview asks now$/m, 'no file: what to do' or diag $err;
+is $rc, 1; like $err, qr/^hearth: no fleet overview yet: no master of this suite has refreshed it \(hearth-fleet-refresh\.timer on a master writes it every minute; sudo hearth fleet overview --write there asks now\) -- no database block here: the file \Q$d\E\/state\/overview\.json alone/m, 'no file, no database: what to do' or diag $err;
+
+# ---- the suite's database carries the overview (Hearth::Fleet::Store, through store/load): a fake store
+{
+    package FakeFleetStore;
+    sub new { bless { row => undef, fail => undef, saves => 0 }, shift }
+    sub dbh ($self) { $self }
+    sub save ($self, $json, $by, $at) { die $self->{fail} if $self->{fail}; $self->{row} = { json => $json, by_host => $by, written_at => $at }; $self->{saves}++; 1 }
+    sub row ($self) { die $self->{fail} if $self->{fail}; return $self->{row} }
+}
+my $fs = FakeFleetStore->new;
+my $r = Hearth::Fleet::Overview::store({ %$ov }, store => $fs, path => "$d/state/overview.json", now => 2005, by => 'node5');
+is_deeply $r, { file => "$d/state/overview.json", database => 1, error => undef }, 'store: the file and the database' or diag explain $r;
+is $fs->{row}{by_host}, 'node5', 'the row says who'; is $fs->{row}{written_at}, 2005, 'and when';
+my $row_ov = JSON::PP->new->decode($fs->{row}{json}); is $row_ov->{written_by}, 'node5'; is $row_ov->{written_at}, 2005, 'the JSON carries written_by and written_at'; ok !exists $row_ov->{source}, 'and no source (that is the reader\'s)';
+is Hearth::Fleet::Overview::read("$d/state/overview.json")->{written_by}, 'node5', 'the file too';
+my ($l, $info) = Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2100);
+is $l->{source}, 'database', 'load: the database row while fresh'; is_deeply $info, { database => 1, db_error => undef, db_row => 1, db_at => 2005, file => 1, file_at => 2005 }, 'what was found' or diag explain $info;
+is Hearth::Fleet::Overview::source_line($l, 2040), "fleet overview from node5, 40 s ago (the suite's database)", 'the first line of a kept grid: whose, how old, whence';
+is((Hearth::Fleet::Overview::text($l, now => 2040, cached => 1))[0], "fleet overview from node5, 40 s ago (the suite's database)", 'the terminal grid starts with it');
+Hearth::Fleet::Overview::write({ %$ov, written_by => 'node6', written_at => 2500, generated_at => 2500 }, "$d/state/overview.json");
+$l = Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2600);
+is $l->{source}, 'file', 'a row older than three refreshes and a fresher file: the file'; is $l->{written_by}, 'node6';
+like Hearth::Fleet::Overview::source_line($l, 2600), qr/^fleet overview from node6, 1 min ago \(the file \Q$d\E\/state\/overview\.json\)$/, 'says so';
+Hearth::Fleet::Overview::write({ %$ov, written_by => 'node6', written_at => 1500, generated_at => 1500 }, "$d/state/overview.json");
+is(Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2600)->{source}, 'database', 'both old: the fresher of the two, the row');
+$fs->{row} = undef;
+($l, $info) = Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2600);
+is $l->{source}, 'file', 'no row yet: the file'; is $info->{db_row}, 0;
+unlink "$d/state/overview.json";
+($l, $info) = Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2600);
+is $l, undef, 'nothing anywhere';
+is Hearth::Fleet::Overview::nothing_line($info), 'no fleet overview yet: no master of this suite has refreshed it (hearth-fleet-refresh.timer on a master writes it every minute; sudo hearth fleet overview --write there asks now)', 'the words, with a database';
+$fs->{fail} = "DBD::Pg::st execute failed: ERROR:  relation \"fleet.overview\" does not exist at /x line 1.\n";
+Hearth::Fleet::Overview::write({ %$ov }, "$d/state/overview.json");
+($l, $info) = Hearth::Fleet::Overview::load(store => $fs, path => "$d/state/overview.json", now => 2600);
+is $l->{source}, 'file', 'the database failing: the file';
+is $info->{db_error}, 'ERROR: relation "fleet.overview" does not exist -- the fleet schema is not in the suite\'s database yet: sudo hearth apply (or hearth db migrate fleet) on a node with a database block', 'the error in one line, with what to do';
+like Hearth::Fleet::Overview::nothing_line($info), qr/ -- the suite's database: ERROR: relation "fleet\.overview" does not exist/, 'nothing_line carries it';
+$r = Hearth::Fleet::Overview::store({ %$ov }, store => $fs, path => "$d/state/overview.json", now => 2605);
+is $r->{database}, 0, 'store with the database failing: the file is still written'; like $r->{error}, qr/^ERROR: relation "fleet\.overview" does not exist -- the fleet schema/, 'and the error comes back'; ok -f "$d/state/overview.json";
+$fs->{fail} = undef;
+$r = Hearth::Fleet::Overview::store({ %$ov }, store => undef, path => "$d/state/overview.json", now => 2605);
+is_deeply $r, { file => "$d/state/overview.json", database => 0, error => undef }, 'no database at all (an edge): the file alone, nothing wrong';
+# through the CLI: --write with a database block (the store a fake), then a node that asks no nodes reads what was kept
+{
+    no warnings qw(redefine once);
+    require Hearth::Fleet::Store;
+    *Hearth::Fleet::Store::for_config = sub ($class, $cfg) { return (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) ? $fs : undef };
+}
+spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  name: hearth\n  user: hearth\n");
+unlink "$d/state/overview.json"; $fs->{row} = undef;
+($rc, $out, $err) = run('fleet', 'overview', '--write');
+is $rc, 0; like $out, qr/^wrote \Q$d\E\/state\/overview\.json\nwrote the suite's database \(fleet\.overview\)\n/m, '--write: the file and the database' or diag $out; is $err, '', 'nothing wrong';
+is $fs->{row}{by_host}, JSON::PP->new->decode($fs->{row}{json})->{from}{hostname}, 'the row is by the node that asked';
+$fs->{fail} = "DBD::Pg::st execute failed: ERROR:  relation \"fleet.overview\" does not exist\n";
+($rc, $out, $err) = run('fleet', 'overview', '--write', '--quiet');
+is $rc, 0, 'the database failing does not fail the timer\'s run'; like $err, qr/^warning: the fleet overview did not reach the suite's database: ERROR: relation "fleet\.overview" does not exist -- the fleet schema/, '--quiet or not, the journal hears why' or diag $err;
+$fs->{fail} = undef;
+unlink "$d/fleet/master.key";
+($rc, $out, $err) = run('fleet', 'overview');
+is $rc, 1, 'a node that asks no nodes reads what the masters kept: exit 1, something is wrong in the fleet' or diag $err;
+like $out, qr/^fleet overview from \S+, \d+ s ago \(the suite's database\)\n\nNODE\s+HEARTHD/, 'the first line says whose and whence, then the grid' or diag $out;
+like $out, qr/^node5 \(10\.0\.0\.5\)\s+0\.56\.1\s+-\s+ok \(leader\)\s+PROBLEM\s+DOWN\s+ok\s+-$/m, 'the same grid';
+($rc, $out, $err) = run('--json', 'fleet', 'overview');
+$j = JSON::PP->new->decode($out); is $j->{source}, 'database', '--json says where it came from'; ok $j->{written_at}, 'and when';
+$fs->{row} = undef;
+($rc, $out, $err) = run('fleet', 'overview');
+is $rc, 1; like $out, qr/^fleet overview from \S+, \d+ s ago \(the file \Q$d\E\/state\/overview\.json\)$/m, 'no row: the file here' or diag $out;
+unlink "$d/state/overview.json";
+($rc, $out, $err) = run('fleet', 'overview');
+is $rc, 1; like $err, qr/^hearth: no fleet overview yet: no master of this suite has refreshed it \(.*\); this node asks no nodes itself: no master key here \(sudo hearth fleet key makes one\)/, 'nothing kept and not a master: both said' or diag $err;
+spew_atomic("$d/fleet/master.key", "x\n"); unlink "$d/config.d/database.yml";
 # help and completion name the verb
 ($rc, $out, $err) = run('fleet', 'help');
 like $out, qr/^  overview \[--json\] \[--cached \| --write\]\s+the fleet grid/m, 'hearth fleet help lists it' or diag $out;

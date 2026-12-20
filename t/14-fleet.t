@@ -116,7 +116,7 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         like $out, qr/^the master key is .*; its public line:\n\n  \Q$line\E\n/, 'second call: the same key' or diag $out;
         spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
         ($rc, $out, $err) = run('fleet', 'key');
-        like $out, qr/^The fleet overview is refreshed here every minute by hearth-fleet-refresh\.timer \(the login feature is enabled here: the admin page shows the grid\)\.$/m, 'with the login feature here: the timer follows' or diag $out;
+        like $out, qr/^The fleet overview is refreshed here every minute by hearth-fleet-refresh\.timer \(the login feature is enabled here: the admin page shows the grid, and the suite\'s database carries it to every login node\)\.$/m, 'with the login feature here: the timer follows' or diag $out;
         spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n  fleet:\n    overview: false\n");
         ($rc, $out, $err) = run('fleet', 'key');
         like $out, qr/^The fleet overview is not refreshed here \(features\.fleet\.overview: false\)/m, 'overview: false turns it off even there' or diag $out;

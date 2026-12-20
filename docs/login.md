@@ -172,8 +172,10 @@ For accounts with the `admin` role (the account page links to it, and so do the 
 and the Admin entries of the account menu on every page, which a plain user never sees). Its first section is
 **the fleet**: every node this one asks and every feature on it, ok/problem/down, compact, with a link to the
 full screen at **`/admin/fleet`** (the Fleet tile; `docs/fleet.md`, "The fleet screen") -- read from the
-overview the fleet feature's timer writes, never asked of a node inside a request; without it the section says
-what to run. `/admin/fleet.json` serves the same structure. Then every account with status, roles and
+overview the masters' timer keeps in the suite's database (else the file here, when this node is a master too),
+never asked of a node inside a request; the grid says whose it is and how old ("from node-a, 40 s ago"), and
+without one the section says so plainly and what makes a master. `/admin/fleet.json` serves the same
+structure. Then every account with status, roles and
 creation date; add an account (email, name, password, admin role) or invite someone (no password: they set
 one through a mailed link, or a link shown to you); disable or enable one (its sessions end); set someone's
 password (their sessions end) or mail them a reset link; grant or revoke the admin role. You cannot disable

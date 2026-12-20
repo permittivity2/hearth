@@ -551,7 +551,8 @@ usage: hearth <command> [options]
   doctor                 every check in one place (exit 1 if anything is wrong)
   fleet [status|doctor] [<node>...]   the same, for every node in fleet.nodes, through its fleet listener
   fleet overview [--json|--cached]   the fleet grid: every node, every feature, ok/PROBLEM/down (what the admin page shows;
-                         --write is what hearth-fleet-refresh.timer runs every minute on a master)
+                         --write is what hearth-fleet-refresh.timer runs every minute on a master: it keeps the
+                         overview in the suite's database and in a file; --cached, or a node that asks no nodes, reads that)
   fleet upgrade [<node>...]   the hearthd upgrade on every node as a job, one after the other (stops at a failure)
   fleet apply [<node>...]     hearth apply on every node as a job
   fleet key              this node's master key (made once, root only); prints the line the nodes allow
