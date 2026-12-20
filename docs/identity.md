@@ -41,6 +41,7 @@ not exist yet, **with their password hashes as they are**, so nobody has to rese
    {"address":"shop@example.com","enabled":false},
    {"address":"@example.com"},
    {"address":"old@example.com","forward_to":"ann@elsewhere.example"}]}
+{"email":"bob@example.com","aliases":[{"address":"@other.example"},{"address":"leak@other.example","enabled":false}]}
 ```
 
 Hash kinds taken: sha512-crypt (`$6$`), sha256-crypt (`$5$`), bcrypt (`$2y$`), yescrypt (`$y$`) -- all
@@ -50,9 +51,14 @@ hands it the right prefix). `roles` defaults to `[user]`, `status` to `active` (
 account), `aliases` are added when missing (`enabled: false` = paused, `@domain` = catch-all,
 `forward_to` = delivered elsewhere). Addresses at the account's own domain (`anything@ann.example.com` for
 `ann@example.com`, `docs/mail.md`) need no alias at all -- only the blocked ones come in, as paused aliases.
-Without `password_hash` the account has no password (send an invitation). An account that exists is left alone, its missing aliases still added, so an import can be
-repeated. A line with a fault is reported and skipped (exit 1 at the end); `--dry-run` tells what would
-happen. Writing the exporter for the old system is that system's job; this is the format it writes.
+`"password_hash": null` makes an account with no password (send an invitation). An account that exists is left alone, its missing aliases still added, so an import can be
+repeated. A line **without a `password_hash` key at all** is aliases only: the account must be here already (`exists
+(aliases only)`, its missing aliases added and counted as usual); if it is not, that line is a fault (`no such account here
+and no password_hash: import the account first`) and the others go on. An exporter writes such lines for what sits
+under one domain but belongs to an account of another -- a catch-all domain routed into a mailbox of the main one, and
+the blocked addresses under it (`docs/migration.md`). A line with a fault is reported and skipped (exit 1 at the end);
+`--dry-run` tells what would happen, in the same words with "would". Writing the exporter for the old system is that
+system's job; this is the format it writes.
 
 ## Deprovisioning
 

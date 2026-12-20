@@ -6,7 +6,7 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 
 | what | verb | takes |
 |---|---|---|
-| accounts, roles, status, password hashes, aliases, blocked addresses | `hearth account import [--dry-run] < accounts.jsonl` | one JSON object per line (`docs/identity.md`, "Importing accounts"); hashes in sha512-crypt, sha256-crypt, bcrypt, yescrypt or argon2 form stay as they are. The old system's per-user masking domains need no rows: every Hearth account owns `<local>.<domain>` by rule (`docs/mail.md`); one whose old label differs from the local part comes in as a catch-all alias, and the blocked addresses under them as paused aliases |
+| accounts, roles, status, password hashes, aliases, blocked addresses | `hearth account import [--dry-run] < accounts.jsonl` | one JSON object per line (`docs/identity.md`, "Importing accounts"); hashes in sha512-crypt, sha256-crypt, bcrypt, yescrypt or argon2 form stay as they are. The old system's per-user masking domains need no rows: every Hearth account owns `<local>.<domain>` by rule (`docs/mail.md`); one whose old label differs from the local part comes in as a catch-all alias, and the blocked addresses under them as paused aliases. A line without `password_hash` is aliases only, for an account that is here already (a catch-all domain routed into a mailbox of another domain, and the blocks under it) |
 | the DKIM key a domain signs with | `hearth mail dkim import <domain> <selector> [--sign] < key.pem` | the PEM private key; the record DNS already publishes keeps matching (`docs/mail.md`) |
 | files | `hearth drive import <email> <dir>` | a directory tree, copied into the account's folder (`docs/drive.md`) |
 | notes | `hearth notes import <email> < notes.jsonl` | one JSON object per line: title, body, notebook, pinned, created_at, updated_at (`docs/notes.md`) |
@@ -15,7 +15,9 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 
 ## Order for one domain
 
-1. Export accounts, import them on the Hearth node (`--dry-run` first), so every later import finds its account.
+1. Export accounts, import them on the Hearth node (`--dry-run` first), so every later import finds its account. **The
+   accounts' home domain first:** a domain with no accounts of its own exports only alias-only lines, which need the
+   owning accounts to be there.
 2. Import the DKIM key the domain signs with (`hearth mail dkim import ... --sign` once mail is about to move; until then it waits as the next key).
 3. Files, notes, calendars per account.
 4. Mailboxes: a full copy ahead of time, a short freeze, the delta, then the DNS/edge change that sends mail here.
@@ -52,7 +54,12 @@ already, it asks the nodes for their sites). `docs/fleet.md`, "DNS-01 through th
 
 The exporter knows the old system; Hearth does not. For the `homelab-*` fleet Hearth replaces, `contrib/homelab-export.pl`
 in the repository (not shipped in the package) reads that fleet's database and writes the formats above: `accounts
---domain`, `notes --email`, `calendar --email --out`, `drive --email --out` (the folder tree, from the flat store),
+--domain` (the domain's accounts with their aliases and blocks -- and, as alias-only lines after them, what sits under the
+domain but belongs to an account of another domain: that fleet keeps every account at one domain and routes its other
+domains into them by a catch-all `@other.example -> ann@home.example`, with the blocked recipients under them owned by
+the same account; a domain with no accounts of its own exports only such lines, so import the accounts' home domain
+first. A forward to an address that is no account is attached to `--forward-owner`, an account of any domain, else
+reported), `notes --email`, `calendar --email --out`, `drive --email --out` (the folder tree, from the flat store),
 `dkim --domain --kek-config` (decrypts the signer's key with its key-encryption key), `domains`, `zone --domain
 [--base-domain] [--json]` (the domain's records as that fleet's PowerDNS holds them -- its own `powerdns` database -- in
 `features.dns.records` form: the mirror a Hearth dns node serves before a nameserver moves, and what the diff against it

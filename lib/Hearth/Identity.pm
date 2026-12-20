@@ -408,6 +408,9 @@ sub _email_ok ($e) { return defined $e && $e =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? 1
 # The hash is stored as it is (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2*): the login and
 # Dovecot check whatever kind it is, so nobody resets a password. An account that exists is left as it
 # is (its missing aliases are still added); a bad line is reported and skipped; exit 1 if any was.
+# A line without a password_hash key (null is one) is aliases only, for an account that is here already --
+# what an exporter writes for the aliases under one domain that belong to an account of another; the
+# account missing is a fault of that line.
 sub cmd_import ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth account import [--dry-run] < accounts.jsonl\n" if @args;
@@ -415,6 +418,7 @@ sub cmd_import ($self, @args) {
     my $store = $self->store;
     my %known = map { $_->{role} => 1 } $store->known_roles;
     my %n = (created => 0, existed => 0, aliases => 0, bad => 0);
+    my %would;     # --dry-run: the accounts the lines above would have created
     my $line = 0;
     while (my $raw = <STDIN>) {
         $line++;
@@ -440,8 +444,15 @@ sub cmd_import ($self, @args) {
         my $have = $store->find($email);
         my $roles = ref $r->{roles} eq 'ARRAY' ? $r->{roles} : ['user'];
         my $status = $r->{status} // 'active';
-        if ($have) { $n{existed}++; $self->say("$email: exists, left as it is") }
-        elsif ($dry) { $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '')) }
+        if (!exists $r->{password_hash}) {
+            # no password_hash key at all (null is one): an alias-only line -- aliases for an account that is here already
+            # (an exporter writes one for what sits under a domain but belongs to an account of another domain)
+            if ($have) { $n{existed}++; $self->say("$email: exists (aliases only)") }
+            elsif ($dry && $would{$email}) { $n{existed}++; $self->say("$email: would exist by then (created above; aliases only)") }
+            else { $n{bad}++; $self->say_err("line $line: $email: no such account here and no password_hash: import the account first (an account without a password takes \"password_hash\": null)"); next }
+        }
+        elsif ($have) { $n{existed}++; $self->say("$email: exists, left as it is") }
+        elsif ($dry) { $would{$email} = 1; $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '')) }
         else {
             my $id = eval { $store->create(email => $email, display_name => (defined $r->{name} && length $r->{name} ? $r->{name} : undef), secret_hash => $r->{password_hash}, roles => $roles) };
             if (!defined $id) { $n{bad}++; $self->say_err("line $line: $email: " . errmsg($@)); next }
