@@ -408,4 +408,83 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ $w->data ], [], 'nothing left to keep';
 }
 
+# ---- a static site's listings and headers (autoindex, headers), and the landing's one name (landing_redirect)
+{
+    my $ws = web(sites => { repo => { root => '/srv/repo', autoindex => ['/pool/', '/apt/', '/apt/'] }, all => { root => '/srv/all', autoindex => 1 },
+                            assets => { root => '/srv/assets', headers => { '/theme/' => { 'Cache-Control' => 'public, max-age=10' }, '/' => { 'X-Robots-Tag' => 'noindex' } } },
+                            both => { root => '/srv/both', autoindex => ['/dl/'], headers => { '/dl/' => { 'Cache-Control' => 'no-store' } } }, plain => { root => '/srv/plain' } });
+    my ($s, $p) = $ws->sites;
+    is_deeply $p, [], 'valid autoindex and headers' or diag explain $p;
+    my %b = map { $_->{name} => $_ } @$s;
+    is_deeply $b{repo}{autoindex_paths}, ['/pool/', '/apt/'], 'the listed paths, each once'; ok !$b{repo}{autoindex}, 'not the whole site';
+    ok $b{all}{autoindex} && !$b{all}{autoindex_paths}, 'autoindex: true is the whole site';
+    my $r = $ws->render($b{repo});
+    like $r, qr/    location \/ \{\n        try_files \$uri \$uri\/ =404;\n        location \/apt\/ \{\n            autoindex on;\n        \}\n        location \/pool\/ \{\n            autoindex on;\n        \}\n    \}\n/, 'a listing per path: a location nested in location / (it inherits try_files and the login check), sorted' or diag $r;
+    unlike $r, qr/^    autoindex on;/m, 'nothing at server level';
+    like $ws->render($b{all}), qr/    index index\.html index\.htm;\n    autoindex on;\n    location \/ \{\n        try_files \$uri \$uri\/ =404;\n    \}\n/, 'autoindex: true -- autoindex on for the whole server' or diag $ws->render($b{all});
+    $r = $ws->render($b{assets});
+    like $r, qr/    location \/ \{\n        try_files \$uri \$uri\/ =404;\n        add_header X-Content-Type-Options nosniff always;\n        add_header X-Frame-Options SAMEORIGIN always;\n        add_header Referrer-Policy strict-origin-when-cross-origin always;\n        add_header X-Robots-Tag "noindex";\n        location \/theme\/ \{\n            add_header X-Content-Type-Options nosniff always;\n            add_header X-Frame-Options SAMEORIGIN always;\n            add_header Referrer-Policy strict-origin-when-cross-origin always;\n            add_header Cache-Control "public, max-age=10";\n        \}\n    \}\n/,
+        'headers: "/" sets location / itself, a path its nested location; the safety headers are said again wherever one is set (nginx drops the inherited ones)' or diag $r;
+    like $r, qr/    error_log  \/var\/log\/nginx\/hearth-assets\.error\.log;\n    add_header X-Content-Type-Options nosniff always;/, 'and the server-level ones stay';
+    like $ws->render($b{both}), qr/        location \/dl\/ \{\n            autoindex on;\n            add_header X-Content-Type-Options nosniff always;\n(?:.*\n){2}            add_header Cache-Control "no-store";\n        \}\n/, 'a path in both lists gets one location' or diag $ws->render($b{both});
+    unlike $ws->render($b{plain}), qr/autoindex|location \/[a-z]/, 'a plain site has none of it';
+    # bad values are config problems (the doctor's, through sites())
+    my $bad = sub (%site) { my (undef, $p) = web(sites => { x => { root => '/srv/x', %site } })->sites; return "@$p" };
+    like $bad->(autoindex => 'maybe'), qr/site x: autoindex must be true, false or a list of paths like \[\/apt\/\]/, 'autoindex: a word that is not a boolean';
+    like $bad->(autoindex => { apt => 1 }), qr/site x: autoindex must be true, false or a list/, 'autoindex: a mapping';
+    like $bad->(autoindex => ['apt']), qr/site x: autoindex: 'apt' is not a path \(a path starts with \/ and has no spaces or quotes\)/, 'autoindex: a relative path';
+    like $bad->(autoindex => ['/a b/']), qr/site x: autoindex: '\/a b\/' is not a path/, 'autoindex: a space';
+    like $bad->(autoindex => ['/$x/']), qr/site x: autoindex: '\/\$x\/' is not a path/, 'autoindex: a variable';
+    is $bad->(autoindex => 0), '', 'autoindex: false is fine'; is $bad->(autoindex => []), '', 'an empty list too';
+    like $bad->(headers => 'nope'), qr/site x: headers must be a mapping: path -> \{ Header-Name: value \}/, 'headers: not a mapping';
+    like $bad->(headers => { theme => { 'X-A' => 'b' } }), qr/site x: headers: 'theme' is not a path/, 'headers: a relative path';
+    like $bad->(headers => { '/' => 'no-store' }), qr/site x: headers \/ must be a mapping Header-Name: value/, 'headers: a path without a mapping';
+    like $bad->(headers => { '/' => { 'Cache Control' => 'x' } }), qr/site x: headers \/: 'Cache Control' is not a header name/, 'headers: a bad header name';
+    like $bad->(headers => { '/' => { 'X-A' => 'say "hi"' } }), qr/site x: headers \/: X-A must be one line without quotes or backslashes/, 'headers: a quote in the value';
+    like $bad->(headers => { '/' => { 'X-A' => "a\nb" } }), qr/X-A must be one line/, 'headers: a newline'; like $bad->(headers => { '/' => { 'X-A' => ['x'] } }), qr/X-A must be one line/, 'headers: a list for a value';
+    my (undef, $pp) = web(sites => { app => { proxy => 'http://127.0.0.1:3000', headers => { '/' => { 'X-A' => 'b' } } }, go => { redirect => 'https://x.example', autoindex => 1 } })->sites;
+    like "@$pp", qr/site app: autoindex and headers are for a static site \(root:\)/, 'headers on a proxied site'; like "@$pp", qr/site go: autoindex and headers are for a static site/, 'autoindex on a redirect site';
+    like join("\n", @{ web(sites => { x => { root => '/srv/x', autoindex => 'maybe' } })->check->{problems} }), qr/site x: autoindex must be/, 'the doctor sees it';
+
+    # landing_redirect: www -- the apex only says "go to www" (the same path); the hosts, the certificate's names
+    # and the DNS records stay; the name that serves the page is the default server
+    my $wl = web(landing_redirect => 'www');
+    ($s, $p) = $wl->sites; is_deeply $p, [], 'landing_redirect: www is fine' or diag explain $p;
+    is_deeply $s->[0]{hosts}, ['home.test', 'www.home.test'], 'the landing keeps both hosts'; is_deeply $s->[0]{name_redirect}, { from => 'home.test', to => 'www.home.test' }, 'and knows which way to send';
+    is_deeply [ $wl->tls_names ], [ 'home.test', 'www.home.test', 'shop.home.test' ], 'certificate names unchanged';
+    is_deeply [ map { $_->{name} } $wl->dns_records ], [ 'home.test', 'www.home.test', 'shop.home.test' ], 'DNS records unchanged';
+    $r = $wl->render($s->[0]);
+    like $r, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name home\.test;\n    access_log \/var\/log\/nginx\/hearth-landing\.access\.log;\n    error_log  \/var\/log\/nginx\/hearth-landing\.error\.log;\n    return 301 \$scheme:\/\/www\.home\.test\$request_uri;\n\}\nserver \{\n    listen 80 default_server;\n    listen \[::\]:80 default_server;\n    server_name www\.home\.test;\n/m,
+        'the apex answers a 301 to www with the path (plain HTTP stays plain); www serves the page as the default server' or diag $r;
+    is scalar(() = $r =~ /server_name/g), 2, 'two server blocks'; is scalar(() = $r =~ /default_server/g), 2, 'only the page is the default';
+    like $r, qr/server_name www\.home\.test;\n(?:.*\n)*?    root \Q$d\E\/www\/landing;/, 'the page from the landing root';
+    my $wa = web(landing_redirect => 'apex'); ($s) = $wa->sites;
+    like $wa->render($s->[0]), qr/    server_name www\.home\.test;\n(?:.*\n){2}    return 301 \$scheme:\/\/home\.test\$request_uri;\n\}\nserver \{\n(?:.*\n){2}    server_name home\.test;\n/, 'landing_redirect: apex sends www to the apex' or diag $wa->render($s->[0]);
+    unlike web()->render((web()->sites)[0][0]), qr/return 301/, 'off by default: both names serve';
+    like web()->render((web()->sites)[0][0]), qr/server_name home\.test www\.home\.test;/, '... under both names';
+    for my $off (0, 'false', 'none', 'off') { my ($so, $po) = web(landing_redirect => $off)->sites; is_deeply $po, [], "landing_redirect: $off is off"; ok !$so->[0]{name_redirect}, "... no redirect" }
+    my (undef, $pl) = web(landing_redirect => 'both')->sites; like "@$pl", qr/^landing_redirect must be www, apex or off \(got 'both'\)$/, 'a bad value is a problem';
+    (undef, $pl) = web(landing_redirect => 1)->sites; like "@$pl", qr/landing_redirect must be www, apex or off \(got '1'\)/, 'true is not a value: say which name';
+    (undef, $pl) = web(landing_redirect => 'www', landing => 0)->sites; like "@$pl", qr/^landing_redirect: there is no landing to redirect \(landing: false\)$/, 'no landing to redirect';
+    like join("\n", @{ web(landing_redirect => 'both')->check->{problems} }), qr/landing_redirect must be/, 'the doctor sees it';
+    # hearth web sites says which way
+    spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    landing_redirect: www\n");
+    my ($rc, $out, $err) = run('web', 'sites');
+    is $rc, 0, 'sites ok' or diag $err; like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\S+\/www\/landing \(home\.test -> www\.home\.test\)\s+landing/m, 'the landing row shows the redirect' or diag $out;
+    # with TLS and the https redirect: the apex goes straight to https://www, one hop, on :80 and :443 alike;
+    # www's :80 goes to https as every site's does; HSTS rides inside a location with headers too
+    mkdir "$d/tls"; local $ENV{HEARTH_TLS_DIR} = "$d/tls";
+    spew_atomic("$d/tls/node-fullchain.crt", "cert\n"); spew_atomic("$d/tls/node.key", "key\n");
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    $wl = web(landing_redirect => 'www', sites => { assets => { root => '/srv/assets', headers => { '/theme/' => { 'Cache-Control' => 'public, max-age=10' } } } }); ($s) = $wl->sites; %b = map { $_->{name} => $_ } @$s;
+    $r = $wl->render($b{landing});
+    like $r, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    listen 443 ssl;\n    listen \[::\]:443 ssl;\n    ssl_certificate \Q$d\E\/tls\/node-fullchain\.crt;\n(?:.*\n)*?    server_name home\.test;\n(?:.*\n){2}    return 301 https:\/\/www\.home\.test\$request_uri;\n\}\nserver \{\n    listen 80 default_server;\n    listen \[::\]:80 default_server;\n    server_name www\.home\.test;\n    return 301 https:\/\/\$host\$request_uri;\n\}\nserver \{\n    listen 443 ssl default_server;\n    listen \[::\]:443 ssl default_server;\n/m,
+        'TLS + https redirect: the apex goes straight to https://www on :80 and :443; www\'s :80 goes to https; the page on :443 is the default' or diag $r;
+    is scalar(() = $r =~ /default_server/g), 4, 'the apex block is never the default';
+    like $wl->render($b{assets}), qr/        location \/theme\/ \{\n(?:.*\n){3}            add_header Strict-Transport-Security "max-age=15552000" always;\n            add_header Cache-Control "public, max-age=10";\n        \}\n/, 'HSTS said again inside a location with headers' or diag $wl->render($b{assets});
+    unlink "$d/config.d/certificates.yml";
+    spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: relative\n");
+}
+
+
 done_testing;
