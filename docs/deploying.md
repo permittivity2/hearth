@@ -65,7 +65,12 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    (`hearth fleet key`) and that key allowed on the dns node. **One node at a time: every certificate proves
    the apex, and two nodes publishing `_acme-challenge` at once fail each other.** A node the fleet asks must
    not stay on staging: that CA is trusted by nobody and the node drops out of the fleet until production.
-7. **The pools.** Mail: `features.mail.vip`, mailboxes on a shared directory the admin provides (owners set on
+7. **The pools.** **The second member of any pool joins from the first member** (`hearth export` on it `| hearth
+   import` on the newcomer), not from the master: a feature that makes a role password on its first enable (mail,
+   webmail, badips, the replication password of db) keeps it on that node, and the master's bundle does not have it;
+   a second member enabled from the master's bundle makes its own and fails with "the <role> role exists ... with
+   another password" -- the fix is the same import from the first member, then `hearth apply`. The edges too: the
+   second edge's badips role. Mail: `features.mail.vip`, mailboxes on a shared directory the admin provides (owners set on
    the storage side: the pinned uid + the container's offset, the mailbox root `2770`), `identity mail antispam
    metrics backup` with `hearth enable firewall certificates fleet` first. Web: `identity web login notes drive
    calendar contacts search`, `features.web.vip`, `features.calendar.vip`, the drive and the collections on
