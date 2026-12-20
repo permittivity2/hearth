@@ -38,7 +38,12 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    (the first edge makes the CA, the second imports it). Check the gateway from a scratch node: `curl
    https://api.ipify.org` says .11; stop keepalived on edge01, it says .12 within seconds.
 3. **The database trio**: `features.db.manager: patroni` with `cluster {name, vip, members}`; `hearth enable
-   firewall certificates fleet db` on each (CA import after certificates). The vip follows the leader.
+   firewall certificates fleet db` on the **first** member (CA import after certificates), wait for `hearth db status`
+   to say it is the leader, then the second and third join with **`hearth export` from the first `| hearth import`**
+   before their `enable db`: the bundle carries the role passwords, the replication password among them. Three
+   members enabled with secrets of their own race for the lock, and the two losers fail to clone the winner forever
+   ("password authentication failed for user replicator" in the leader's log; `pg_clonecluster_patroni exited with
+   code=1` in theirs) -- the fix is the same export | import, then `hearth apply`. The vip follows the leader.
 4. **The master node** (`ops41` here): `hearth export` from a db node `| hearth import` brings the database
    block, then `identity web login dns metrics monitor` with `features.metrics.server: true`, `features.dns.listen:
    [<its data address>]` (PowerDNS would otherwise take the first address, the admin one), `public_ip: [.11, .12]`,
