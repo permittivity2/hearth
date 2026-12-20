@@ -497,6 +497,13 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     is mk(dns => undef)->dkim_next, 'old-k1', 'waiting as the next key';
     { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'old-k1') }
     like $x, qr/old-k1\.private exists \(--force replaces it\)/, 'no silent overwrite';
+    {   # the CLI parses --force before the verb sees its arguments: the verb must get it from there
+        my $pem2 = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEB\n-----END RSA PRIVATE KEY-----\n";
+        my $f = mk(dns => undef); local $f->{cli}{opt}{force} = 1;
+        open my $in, '<', \$pem2; local *STDIN = $in; ($rc, $out, $x) = run_verb($f, 'dkim', 'import', 'home.test', 'old-k1');
+        is $rc, 0, 'the global --force reaches the verb' or diag $x;
+        is slurp("$d/dkim/home.test/old-k1.private"), $pem2, 'replaced in place';
+    }
     { open my $in, '<', \"junk\n"; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'home.test', 'k2') }
     like $x, qr/no key on stdin/, 'not a PEM';
     { open my $in, '<', \$pem; local *STDIN = $in; ($rc, $out, $x) = run_verb(mk(dns => undef), 'dkim', 'import', 'nope.example', 'k2') }

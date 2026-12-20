@@ -147,6 +147,9 @@ sub getopts ($self, $args, @spec) {
     local $SIG{__WARN__} = sub { die "usage: hearth " . $self->command . ": $_[0]" };
     GetOptionsFromArray($args, \%o, @spec);
     if (my ($bad) = grep { /^--?[^-]/ } @$args) { die "usage: hearth " . $self->command . ": unknown option '$bad'\n" }
+    # the CLI parses --force (-f) before the verb sees its arguments (hearth enable's RAM check); a verb that
+    # takes --force of its own gets it from there, wherever on the line it was typed
+    $o{force} //= 1 if $self->opt('force') && grep { /^force(?:\||=|!|$)/ } @spec;
     return \%o;
 }
 
