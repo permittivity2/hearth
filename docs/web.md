@@ -12,10 +12,21 @@ features:
     landing: true           # a landing page at <base_domain> and www.<base_domain> (default true)
     default_server: true    # it answers for unknown hosts too and replaces nginx's stock "default"
                             # site (default true)
+    landing_redirect: www   # the landing answers example.com only with a 301 to www.example.com (same
+                            # path); `apex` the other way round; default off: both names serve the page
     sites:
       wiki:                 # -> /etc/nginx/sites-available/hearth-wiki.conf
         host: wiki          # a bare word is a name under base_domain (wiki.example.com);
         root: /srv/wiki     # a dotted name is used as is. Static files ...
+      repo:
+        host: repo
+        root: /srv/repo
+        autoindex: [/apt/]  # a directory listing under /apt/, files elsewhere (true: the whole site lists)
+      assets:
+        host: assets
+        root: /srv/assets
+        headers:            # response headers per path ("/" for the whole site); static sites only
+          /theme/: { Cache-Control: "public, max-age=10" }
       app:
         host: app.example.net
         proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
@@ -27,6 +38,18 @@ features:
 
 A feature may bring a site that *yields*: it steps aside without complaint for a site of yours on the same
 name (the webmail feature's `mail.<base_domain>` redirect is one).
+
+## Listings and headers on a static site
+
+`autoindex: true` makes a static site list every directory without an index file; `autoindex: [/apt/, /pool/]`
+lists only under those paths (a package repository next to a plain site). `headers:` maps a path to the response
+headers added there, `"/"` for the whole site; each path becomes a location nested in the site's `location /`, so it
+keeps the site's `try_files` and its login check (`auth:`). Headers are added to successful answers and redirects,
+not to error pages. **Mind nginx's rule:** a location with `add_header` lines of its own inherits none from above --
+so Hearth says its safety headers (below) again inside every such location, and a path with headers of its own does
+*not* get the ones set for `"/"`: list them there again if you want them. Both keys are for `root:` sites; a proxied
+or redirected site has no locations to shape, and saying either there is a config problem. A path starts with `/`
+and is plain (letters, digits, `.`, `_`, `~`, `-`, `/`); a header value is one line without quotes or backslashes.
 
 Every host goes on the node certificate and gets an `A` record from the dns feature at the suite's public address(es)
 (`docs/dns.md`) -- a bare word under `base_domain`, a dotted host in **another zone the suite serves**
@@ -74,6 +97,15 @@ Needs `hearth enable login`.
 The landing page lives in `/var/www/hearth/landing/index.html`; hearth writes it once and keeps your
 edits. Other features bring their own sites when they are enabled (a module's `http_sites()`), and
 `hearth web sites` shows where each came from.
+
+**One name for the landing.** By default `<base_domain>` and `www.<base_domain>` both serve the page.
+`landing_redirect: www` makes the apex answer only with a `301` to `https://www.<base_domain>` plus the same
+path (plain `http://` while plain HTTP serves the site, i.e. without TLS or with `https_redirect: false`), on
+plain HTTP and TLS alike -- one hop, never via the https redirect; `landing_redirect: apex` sends `www` to the
+apex instead. The landing keeps both names: the certificate and the DNS records do not change, and the name that
+serves the page stays the default server for unknown hosts (and the daemons' metrics paths). A site of yours
+cannot take the apex -- the landing must stay the default server -- so this is how the apex gets a redirect.
+`landing_redirect` with `landing: false` is a config problem (nothing to redirect).
 
 ## TLS
 With the **certificates feature** enabled and its node certificate in place (`/etc/hearth/tls/node-fullchain.crt`),

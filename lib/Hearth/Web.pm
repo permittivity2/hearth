@@ -18,10 +18,15 @@ use Hearth::Exporters ();
 #       landing: true           # a landing site at <base_domain> and www.<base_domain> (default true)
 #       default_server: true    # the landing answers for unknown hosts too and replaces nginx's
 #                               # stock "default" site (default true)
+#       landing_redirect: www   # the landing answers <base_domain> with a 301 to www.<base_domain> (apex:
+#                               # the other way round; default off: both names serve the page)
 #       sites:
 #         wiki:                 # -> hearth-wiki.conf
 #           host: wiki          # a bare word is a name under base_domain; a dotted name is used as is
 #           root: /srv/wiki     # static files ...
+#           autoindex: [/apt/]  # a directory listing under these paths (true: the whole site)
+#           headers:            # response headers per path ("/" for the whole site), static sites only
+#             /theme/: { Cache-Control: "public, max-age=10" }
 #         app:
 #           host: app.example.net
 #           proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
@@ -66,10 +71,16 @@ sub sites ($self) {
     my (@s, @problems);
     my $landing = !exists $f->{landing} || bool($f->{landing});
     my $default = !exists $f->{default_server} || bool($f->{default_server});
+    # landing_redirect: www -- the apex answers only with a 301 to www.<base_domain> (apex: the other way round);
+    # off (the default), both names serve the page. The hosts stay the same: certificate and DNS do not change.
+    my $lr = _landing_redirect($f->{landing_redirect});
+    push @problems, "landing_redirect must be www, apex or off (got '$f->{landing_redirect}')" unless defined $lr;
+    push @problems, "landing_redirect: there is no landing to redirect (landing: false)" if $lr && !$landing;
     if ($landing) {
         my $bd = $self->base_domain;
         push @s, { name => 'landing', hosts => [ $bd, "www.$bd" ], kind => 'root', root => $self->www_dir . '/landing',
-                   default => ($default ? 1 : 0), source => 'landing' };
+                   default => ($default ? 1 : 0), source => 'landing',
+                   ($lr ? (name_redirect => ($lr eq 'www' ? { from => $bd, to => "www.$bd" } : { from => "www.$bd", to => $bd })) : ()) };
     }
     my $sites = $f->{sites};
     if (defined $sites && ref $sites ne 'HASH') { push @problems, 'sites must be a mapping: name -> { host, root | proxy }' }
@@ -87,10 +98,30 @@ sub sites ($self) {
         if ($kind eq 'root' && $c->{root} !~ m{^/}) { push @problems, "site $name: root must be an absolute path"; next }
         if ($kind eq 'proxy' && $c->{proxy} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: proxy must be a URL like http://127.0.0.1:3000"; next }
         if ($kind eq 'redirect' && $c->{redirect} !~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$}) { push @problems, "site $name: redirect must be a URL like https://webmail.example.com"; next }
-        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|redirect|auth)$/ }
+        for my $k (sort keys %$c) { push @problems, "site $name: unknown key '$k'" unless $k =~ /^(host|root|proxy|redirect|auth|autoindex|headers)$/ }
         my $auth = _auth($c->{auth});
         if (!defined $auth) { push @problems, "site $name: auth must be true, false or basic (got '$c->{auth}')"; next }
-        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => $auth };
+        # autoindex and headers shape the static site's locations; a proxied or redirected site has none to shape
+        if ($kind ne 'root' && grep { defined $c->{$_} } qw(autoindex headers)) { push @problems, "site $name: autoindex and headers are for a static site (root:)"; next }
+        my ($autoindex, $ai_paths) = _autoindex($c->{autoindex});
+        if (!defined $autoindex) { push @problems, "site $name: autoindex must be true, false or a list of paths like [/apt/]"; next }
+        push @problems, "site $name: autoindex: '$_' is not a path (a path starts with / and has no spaces or quotes)" for grep { !_valid_path($_) } @$ai_paths;
+        my $headers = $c->{headers};
+        if (defined $headers) {
+            if (ref $headers ne 'HASH') { push @problems, "site $name: headers must be a mapping: path -> { Header-Name: value }"; next }
+            for my $path (sort keys %$headers) {
+                push @problems, "site $name: headers: '$path' is not a path (a path starts with / and has no spaces or quotes)" unless _valid_path($path);
+                my $h = $headers->{$path};
+                if (ref $h ne 'HASH') { push @problems, "site $name: headers $path must be a mapping Header-Name: value"; next }
+                for my $hn (sort keys %$h) {
+                    push @problems, "site $name: headers $path: '$hn' is not a header name" unless $hn =~ /^[A-Za-z][A-Za-z0-9-]*$/;
+                    my $v = $h->{$hn};
+                    push @problems, "site $name: headers $path: $hn must be one line without quotes or backslashes" if !defined $v || ref $v || $v =~ /["\\\x00-\x1f\x7f]/;
+                }
+            }
+        }
+        push @s, { name => $name, hosts => \@hosts, kind => $kind, $kind => $c->{$kind}, default => 0, source => 'config', auth => $auth,
+                   ($autoindex ? (autoindex => 1) : ()), (@$ai_paths ? (autoindex_paths => $ai_paths) : ()), (defined $headers ? (headers => $headers) : ()) };
     }
     # sites other enabled modules bring
     if (my $cli = $self->cli) {
@@ -146,6 +177,24 @@ sub _auth ($v) {
     return bool($v) ? 1 : 0 if ref $v || $v =~ /^\s*(1|0|true|false|yes|no|on|off)\s*$/i;
     return undef;
 }
+# landing_redirect: 'www' | 'apex' -- which name the landing lives at (the other one redirects there); 0 -- off
+# (unset, false, none); undef: not a value
+sub _landing_redirect ($v) {
+    return 0 unless defined $v;
+    return lc $v if !ref $v && $v =~ /^\s*(www|apex)\s*$/i;
+    return 0 if ref $v ? !bool($v) : $v =~ /^\s*(0|false|no|off|none)\s*$/i;
+    return undef;
+}
+# autoindex: true -- the whole site lists directories (1, []); a list of paths -- those paths do (0, [paths]);
+# false or unset -- nothing (0, []); (undef) -- not a value. The paths come back as given, each once (rendered sorted).
+sub _autoindex ($v) {
+    return (0, []) unless defined $v;
+    if (ref $v eq 'ARRAY') { my %seen; return (0, [ grep { defined && !$seen{$_}++ } @$v ]) }
+    return (bool($v) ? 1 : 0, []) if ref $v ? ref $v ne q(HASH) : $v =~ /^\s*(1|0|true|false|yes|no|on|off)\s*$/i;   # a boolean object, or the words
+    return (undef, []);
+}
+# a path for a location block: absolute, plain characters only (no spaces, quotes, braces or variables)
+sub _valid_path ($p) { return defined $p && !ref $p && $p =~ m{^/[A-Za-z0-9._~/-]*$} ? 1 : 0 }
 
 # where the login service listens / signs people in (for sites with auth: true)
 sub login_listen ($self) {
@@ -262,6 +311,26 @@ EOT
 EOT
     my $try = $site->{php} ? '$uri $uri/ /index.php?$query_string' : '$uri $uri/ =404';
     my $index = $site->{php} ? 'index.php index.html' : 'index.html index.htm';
+    my $tls = $site->{tls};
+    # the same few safety headers on every site (proxied answers included); HSTS once plain HTTP only redirects
+    my @safety = ('add_header X-Content-Type-Options nosniff always;', 'add_header X-Frame-Options SAMEORIGIN always;', 'add_header Referrer-Policy strict-origin-when-cross-origin always;');
+    push @safety, 'add_header Strict-Transport-Security "max-age=15552000" always;' if $tls && $site->{https_redirect};
+    # a static site's paths (autoindex: [paths], headers: { path => {...} }) are locations nested in location /,
+    # so they inherit its try_files and the login check. nginx's add_header rule: a location with headers of its
+    # own gets none from above, so the safety headers are said again wherever a header of the site's is set.
+    # "/" sets location / itself: a directory listing or headers for the whole site.
+    my $autoindex_all = $site->{autoindex} ? "    autoindex on;\n" : '';
+    my %path;
+    $path{$_}{autoindex} = 1 for @{ $site->{autoindex_paths} // [] };
+    $path{$_}{headers} = $site->{headers}{$_} for keys %{ $site->{headers} // {} };
+    my $path_lines = sub ($p, $ind) {
+        my $t = $path{$p};
+        my @l = ($t->{autoindex} && !$site->{autoindex} ? ('autoindex on;') : ());
+        if (my $h = $t->{headers}) { push @l, @safety, map { qq(add_header $_ "$h->{$_}";) } sort keys %$h }
+        return join '', map { "$ind$_\n" } @l;
+    };
+    my $root_lines = exists $path{'/'} ? $path_lines->('/', '        ') : '';
+    my $nested = join '', map { "        location $_ {\n" . $path_lines->($_, '            ') . "        }\n" } grep { $_ ne '/' } sort keys %path;
     # a redirect site: one answer, on plain HTTP and TLS alike
     my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
@@ -279,22 +348,20 @@ $extra
 EOT
 $metrics$auth_pre    root $site->{root};
     index $index;
-    location / {
+$autoindex_all    location / {
 $auth_in        try_files $try;
-    }
+$root_lines$nested    }
 $php$extra
 EOT
-    my $tls = $site->{tls};
     my $listen = "    listen 80$default;\n    listen [::]:80$default;\n";
     my ($ssl, $redirect) = ('', '');
-    # the same few safety headers on every site (proxied answers included); HSTS once plain HTTP only redirects
-    my $headers = "    add_header X-Content-Type-Options nosniff always;\n    add_header X-Frame-Options SAMEORIGIN always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n";
+    my $headers = join '', map { "    $_\n" } @safety[0..2];
     # the shared look (stylesheet, logo, shell script) on every site, open to all, from the merged theme
     $headers .= "    location ^~ /_theme/ { alias " . Hearth::Theme::built_dir() . "/; expires 5m; access_log off; }\n";
     # a redirect to a path stays a path: behind an edge the request arrives on :8443, and an absolute
     # Location built from that listener would send the browser to a port only the edge may reach
     $headers .= "    absolute_redirect off;\n";
-    $headers .= "    add_header Strict-Transport-Security \"max-age=15552000\" always;\n" if $tls && $site->{https_redirect};
+    $headers .= "    $safety[3]\n" if @safety > 3;
     if ($tls) {
         my @edges = $self->edges;
         my $port = $self->edge_port;
@@ -308,6 +375,16 @@ EOT
             $redirect = "server {\n$listen    server_name $server_name;\n" . ($metrics ? "$metrics    location / {\n        return 301 https://\$host\$request_uri;\n    }\n" : "    return 301 https://\$host\$request_uri;\n") . "}\n";
             $listen = '';
         }
+    }
+    # the landing with landing_redirect: one of its two names only answers "go to the other" (the same path), on
+    # plain HTTP and TLS alike -- straight to https when plain HTTP otherwise only redirects there, one hop not two.
+    # The default server (unknown hosts, the daemons' metrics paths) stays the block that serves the page.
+    if (my $nr = $site->{name_redirect}) {
+        $server_name = $nr->{to};
+        $redirect =~ s/^(    server_name) .*;$/$1 $nr->{to};/m;
+        my $scheme = $tls && $site->{https_redirect} ? 'https' : '$scheme';
+        my $plain = "    listen 80;\n    listen [::]:80;\n" . ($ssl =~ s/ default_server;/;/gr);
+        $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log /var/log/nginx/hearth-$name.access.log;\n    error_log  /var/log/nginx/hearth-$name.error.log;\n    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
     }
     return <<"EOT";
 # Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name
@@ -592,7 +669,7 @@ sub cmd_sites ($self, @args) {
     } } @$sites;
     if ($self->opt('json')) { $self->json({ sites => \@rows, problems => $problems }); return @$problems ? 1 : 0 }
     $self->say(table([ 'SITE', 'HOSTS', 'SERVES', 'FROM', 'STATE' ],
-        map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), $_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{kind} eq 'redirect' ? "redirect $_->{redirect}" : $_->{root}, $_->{source},
+        map { [ $_->{name} . ($_->{default} ? ' (default)' : ''), join(' ', @{ $_->{hosts} }), ($_->{kind} eq 'proxy' ? "proxy $_->{proxy}" : $_->{kind} eq 'redirect' ? "redirect $_->{redirect}" : $_->{root}) . ($_->{name_redirect} ? " ($_->{name_redirect}{from} -> $_->{name_redirect}{to})" : ''), $_->{source},
                 $_->{written} && $_->{enabled} ? 'in place' : $_->{written} ? 'written, not enabled' : 'not written (hearth apply)' ] } @rows)) if @rows;
     $self->say('no sites') unless @rows;
     $self->say_err("problem: $_") for @$problems;
