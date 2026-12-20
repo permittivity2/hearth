@@ -49,11 +49,15 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    [<its data address>]` (PowerDNS would otherwise take the first address, the admin one), `public_ip: [.11, .12]`,
    `nameservers: [ns1, ns2]`. `hearth fleet key` makes its master key -- since 0.69 it allows itself; before,
    `hearth fleet allow "<its line>" --from <its address>` by hand, or it shows UNREACHABLE "unknown key" to
-   itself. **Put the logo on this node now** -- `install -D -m 644 logo.svg /etc/hearth/theme/default/logo.svg`
-   (and a `theme:` block if you want one, `docs/theme.md`) -- because from now on **every other node joins with
-   `hearth export` from this node `| hearth import`**: that carries the database block, the secrets, the CA, the
-   trust of every master and the skin (every file under `/etc/hearth/theme/`, so the bundle is that much bigger),
-   and a node that joins without the logo shows the stock NEED LOGO placeholder until the next `export | import`.
+   itself. **Put the logo -- and the landing page, if you have one -- on this node now** -- `install -D -m 644
+   logo.svg /etc/hearth/theme/default/logo.svg` (and a `theme:` block if you want one, `docs/theme.md`); the
+   landing page's files (`index.html`, `css/`, images) under `/etc/hearth/theme/landing/` (`docs/web.md`, "The
+   landing page") -- because from now on **every other node joins with `hearth export` from this node `| hearth
+   import`**: that carries the database block, the secrets, the CA, the trust of every master and the look (every
+   file under `/etc/hearth/theme/`, the skin and the landing page, up to 8 MB -- so the bundle is that much bigger),
+   and a node that joins without them shows the stock NEED LOGO placeholder and the stock landing page until the next
+   `export | import` (then `hearth apply` there). Never edit the landing page in `/var/www/hearth/landing/` on a node:
+   that is one node's copy, and the fleet's web nodes would serve different pages.
 5. **The zone and the delegation.** Glue records `ns1`/`ns2 -> .11/.12` at the registrar, then the delegation
    switch (`hearth registrar`, or the registrar's panel). The TLD serves it within a minute; **your own
    desktop's resolver keeps the old answer for its TTL** -- check with `dig @1.1.1.1` or from outside. The

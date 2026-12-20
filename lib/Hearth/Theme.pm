@@ -13,6 +13,8 @@ use Hearth::Util qw(slurp spew_atomic bool);
 #   /etc/hearth/theme/default/logo.svg       a file here replaces the stock one of the same name
 #   /etc/hearth/theme/<skin>/...             a skin of its own (theme.skin names it); anything it
 #                                            leaves out comes from "default"
+#   /etc/hearth/theme/landing/...            not a skin: the landing page's files (Hearth::Web), kept
+#                                            here so `hearth export | import` carries them with the skin
 #   theme:                                   in /etc/hearth/hearth.conf
 #     skin: default                          # /etc/hearth/theme/<skin>/ over /usr/share/hearth/theme/<skin>/
 #     product: Hearth                        # the name the pages carry (default: base_domain)
@@ -48,7 +50,8 @@ sub check ($self) {
     my @problems;
     my $skin = $self->skin;
     push @problems, "theme.skin '$skin' is not a name (lower-case letters, digits, dashes)" unless $skin =~ /^[a-z][a-z0-9-]*$/;
-    push @problems, "theme.skin '$skin': no such skin (" . etc_dir() . "/$skin or " . stock_dir() . "/$skin)" if $skin =~ /^[a-z][a-z0-9-]*$/ && $skin ne 'default' && !grep { -d } $self->skin_dirs($skin);
+    push @problems, "theme.skin 'landing': " . etc_dir() . "/landing holds the landing page's files (docs/web.md), it is not a skin" if $skin eq 'landing';
+    push @problems, "theme.skin '$skin': no such skin (" . etc_dir() . "/$skin or " . stock_dir() . "/$skin)" if $skin =~ /^[a-z][a-z0-9-]*$/ && $skin ne 'default' && $skin ne 'landing' && !grep { -d } $self->skin_dirs($skin);
     my $s = $self->settings;
     push @problems, 'theme.sites must be a list of { href, label, icon }' if exists $s->{sites} && (ref $s->{sites} ne 'ARRAY' || grep { ref $_ ne 'HASH' || !defined $_->{href} || !defined $_->{label} } @{ $s->{sites} });
     for my $k (sort keys %$s) { push @problems, "theme: unknown key '$k'" unless $k =~ /^(skin|product|footer|sites)$/ }

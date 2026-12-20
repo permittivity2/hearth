@@ -1,7 +1,8 @@
 package Hearth::Web;
 use v5.36;
 use parent 'Hearth::Module';
-use File::Path qw(make_path);
+use File::Path qw(make_path remove_tree);
+use File::Basename qw(dirname);
 use Hearth;
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 use Hearth::DNS::Records ();
@@ -31,6 +32,15 @@ use Hearth::Exporters ();
 #           host: app.example.net
 #           proxy: http://127.0.0.1:3000   # ... or a reverse proxy to a local service
 #
+# The landing page's files are the suite's, like the skin: the admin's own page (index.html, css/,
+# images/, anything) goes under /etc/hearth/theme/landing/, and `hearth apply` builds the served root
+# /var/lib/hearth/landing/ from it over the stock page (the stock page alone when the directory is
+# absent) -- the same way the skin is merged into /var/lib/hearth/theme/. Under /etc/hearth/theme the
+# files travel with `hearth export | hearth import` (Hearth::Join), so every web node of a suite serves
+# the same page. Earlier versions had the page edited in place in /var/www/hearth/landing/ on each node: a
+# node with files of its own there (anything but the stock page hearth wrote) and nothing under
+# /etc/hearth/theme/landing/ still serves them from there, and the doctor says to move them.
+#
 # Other feature modules can bring their own sites: a module method http_sites()
 # returning { name, host, root|proxy } entries (a login service, a web app).
 # TLS: when the certificates feature is enabled and has issued the node
@@ -41,17 +51,19 @@ use Hearth::Exporters ();
 sub reconcile_after_others { 1 }     # re-collect sites when another feature was enabled or disabled
 
 sub nginx_dir ($self) { return $self->{nginx_dir} // $ENV{HEARTH_NGINX_DIR} // '/etc/nginx' }
-sub www_dir   ($self) { return $self->{www_dir}   // $ENV{HEARTH_WWW_DIR}   // '/var/www/hearth' }
+sub www_dir   ($self) { return $self->{www_dir}   // $ENV{HEARTH_WWW_DIR}   // '/var/www/hearth' }     # the landing's old home (the fallback)
+sub landing_dir ($self) { return $self->{landing_dir} // $ENV{HEARTH_LANDING_DIR} // '/var/lib/hearth/landing' }   # the served root, built by apply
+sub landing_etc ($self) { return Hearth::Theme::etc_dir() . '/landing' }                                          # the admin's files, carried by export | import
 sub runner    ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_dir www_dir runner http) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(nginx_dir www_dir landing_dir runner http) }
 
 sub verbs ($self) {
     return (
         { name => 'sites', summary => 'the sites hearth manages here and whether each is in place', code => 'cmd_sites', read => 1 },
         { name => 'render', args => '<name>', summary => 'print the nginx config hearth writes for a site', code => 'cmd_render', read => 1 },
         { name => 'test', summary => 'nginx -t', code => 'cmd_test', root => 1, read => 1 },
-        { name => 'theme', summary => 'the skin in use and where each of its files comes from', code => 'cmd_theme', read => 1 },
+        { name => 'theme', summary => 'the skin in use and where each of its files comes from; where the landing page comes from', code => 'cmd_theme', read => 1 },
     );
 }
 
@@ -78,7 +90,7 @@ sub sites ($self) {
     push @problems, "landing_redirect: there is no landing to redirect (landing: false)" if $lr && !$landing;
     if ($landing) {
         my $bd = $self->base_domain;
-        push @s, { name => 'landing', hosts => [ $bd, "www.$bd" ], kind => 'root', root => $self->www_dir . '/landing',
+        push @s, { name => 'landing', hosts => [ $bd, "www.$bd" ], kind => 'root', root => $self->landing_source->{root},
                    default => ($default ? 1 : 0), source => 'landing',
                    ($lr ? (name_redirect => ($lr eq 'www' ? { from => $bd, to => "www.$bd" } : { from => "www.$bd", to => $bd })) : ()) };
     }
@@ -407,8 +419,11 @@ sub metrics_locations ($self, $site) {
     return join '', map { "    location ^~ " . Hearth::Exporters::web_path($_->{name}) . " {\n$allow        deny all;\n        access_log off;\n        proxy_pass $_->{upstream}/metrics;\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n    }\n" } @apps;
 }
 
+# the stock landing page; STOCK_MARK is the sentence that tells it from a page of the admin's (unchanged since 0.5.0,
+# so an index.html an older hearthd wrote into /var/www/hearth/landing is known for what it is)
+use constant STOCK_MARK => 'This machine is run by <strong>Hearth</strong>.';
 sub landing_html ($self) {
-    my $bd = $self->base_domain;
+    my ($bd, $etc, $mark) = ($self->base_domain, $self->landing_etc, STOCK_MARK);
     return <<"EOT";
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -416,11 +431,81 @@ sub landing_html ($self) {
 <style>body{font:18px/1.5 system-ui,sans-serif;max-width:40em;margin:12vh auto;padding:0 1em;color:#222}h1{font-weight:600}small{color:#666}</style>
 </head><body>
 <h1>$bd</h1>
-<p>This machine is run by <strong>Hearth</strong>. Nothing is published here yet.</p>
-<p><small>Replace this page: edit index.html in the landing site's directory, or turn the landing site off with
-<code>features.web.landing: false</code>.</small></p>
+<p>$mark Nothing is published here yet.</p>
+<p><small>Replace this page: put your own files (index.html, css, images, ...) in <code>$etc/</code> and run
+<code>hearth apply</code> -- they travel to the other nodes with <code>hearth export | hearth import</code> -- or turn
+the landing site off with <code>features.web.landing: false</code>.</small></p>
 </body></html>
 EOT
+}
+
+# every regular file under $dir by relative path: { 'css/x.css' => "$dir/css/x.css" }; dotfiles and anything that is
+# not a plain file or directory are left out (what Hearth::Join carries, no more)
+sub _tree ($dir) {
+    my %f;
+    return \%f unless -d $dir;
+    my @todo = ('');
+    while (defined(my $rel = shift @todo)) {
+        my $p = length $rel ? "$dir/$rel" : $dir;
+        opendir(my $dh, $p) or next;
+        for my $e (sort grep { !/^\./ } readdir $dh) {
+            my $r = length $rel ? "$rel/$e" : $e;
+            if (-d "$p/$e") { push @todo, $r } elsif (-f _) { $f{$r} = "$p/$e" }
+        }
+        closedir $dh;
+    }
+    return \%f;
+}
+
+# Where the landing page comes from and the root nginx serves:
+#   theme  the admin's files under /etc/hearth/theme/landing (over the stock page), built into landing_dir
+#   stock  nothing of the admin's anywhere: the stock page, built into landing_dir
+#   www    the fallback: files of the admin's in /var/www/hearth/landing (the old place -- anything there but
+#          the stock page hearth wrote) and none under /etc/hearth/theme/landing: served from there, as before
+# { source, root, from (the directory the files come from, theme and www), files (how many of the admin's),
+#   www_stale (theme wins, but the old directory still holds files of the admin's: they are not served) }
+sub landing_source ($self) {
+    my ($etc, $www) = ($self->landing_etc, $self->www_dir . '/landing');
+    my $theme = _tree($etc);
+    my $old = _tree($www);
+    my $mark = STOCK_MARK;
+    my @own = grep { $_ ne 'index.html' || slurp($old->{$_}) !~ /\Q$mark\E/ } sort keys %$old;   # the admin's, not hearth's page
+    return { source => 'theme', root => $self->landing_dir, from => $etc, files => scalar(keys %$theme), www_stale => (@own ? 1 : 0) } if %$theme;
+    return { source => 'www', root => $www, from => $www, files => scalar(@own), www_stale => 0 } if @own;
+    return { source => 'stock', root => $self->landing_dir, from => undef, files => 0, www_stale => 0 };
+}
+
+# build the served landing root from the stock page and the admin's files (theme and stock sources; the www fallback
+# is served in place). Like Hearth::Theme::build: nothing when the directory already holds exactly these files,
+# else a new tree swapped in whole, files 0644 and directories 0755 whatever the umask (nginx reads them as www-data).
+sub build_landing ($self) {
+    my $src = $self->landing_source;
+    return () if $src->{source} eq 'www';
+    my $dir = $self->landing_dir;
+    my $stock = $self->landing_html;
+    my %want = ('index.html' => \$stock);                                          # a reference: the text itself
+    my $theme = _tree($self->landing_etc);
+    $want{$_} = $theme->{$_} for keys %$theme;                                     # a path: the admin's file
+    my $bytes = sub ($v) { ref $v ? $$v : slurp($v) };
+    my $have = _tree($dir);
+    my $same = keys %$have == keys %want && !grep { !$have->{$_} || slurp($have->{$_}) ne $bytes->($want{$_}) } keys %want;
+    return () if $same;
+    my $what = $src->{source} eq 'theme' ? "$src->{files} file" . ($src->{files} == 1 ? '' : 's') . " from $src->{from} over the stock page" : 'the stock page';
+    return ("would build the landing page ($what) in $dir") if $self->dry_run;
+    my $new = "$dir.new";
+    remove_tree($new) if -d $new;
+    chmod 0755, make_path($new);
+    for my $rel (sort keys %want) {
+        my $d = dirname("$new/$rel");
+        chmod 0755, make_path($d) unless -d $d;
+        spew_atomic("$new/$rel", $bytes->($want{$rel}), 0644);
+    }
+    my $old = "$dir.old";
+    remove_tree($old) if -d $old;
+    rename $dir, $old if -d $dir;
+    rename $new, $dir or die "rename $new -> $dir: $!\n";
+    remove_tree($old) if -d $old;
+    return ("built the landing page ($what) in $dir");
 }
 
 # ---- reconcile ----------------------------------------------------------------------
@@ -437,13 +522,9 @@ sub reconcile ($self) {
     die "nginx is not installed here ($avail missing)\n" unless -d $avail;
     make_path($enabled) unless -d $enabled;
     my (%backup, $touched);
-    # the landing site's files, once (your edits are kept)
-    for my $s (grep { $_->{source} eq 'landing' } @$sites) {
-        if (!-f "$s->{root}/index.html") {
-            unless ($self->dry_run) { make_path($s->{root}, { mode => 0755 }); spew_atomic("$s->{root}/index.html", $self->landing_html) }
-            push @changed, "wrote the landing page ($s->{root}/index.html)";
-        }
-    }
+    # the landing page: the stock page with the admin's files from /etc/hearth/theme/landing over it, built into the
+    # served root (landing_source; a node still serving its own files from /var/www/hearth/landing is left as it is)
+    push @changed, $self->build_landing if grep { $_->{source} eq 'landing' } @$sites;
     my %want = map { ("hearth-$_->{name}.conf" => $_) } @$sites;
     for my $file (sort keys %want) {
         my $text = $self->render($want{$file});
@@ -518,6 +599,10 @@ sub forget ($self) {
         symlink "$avail/default", "$enabled/default" unless $self->dry_run;
         push @changed, "put nginx's stock default site back";
     }
+    if (-d $self->landing_dir) {                      # built from the stock page and /etc/hearth/theme/landing: apply makes it again
+        remove_tree($self->landing_dir) unless $self->dry_run;
+        push @changed, 'removed the built landing page (' . $self->landing_dir . ')';
+    }
     push @changed, Hearth::Exporters::remove_nginx_bits($self);
     return @changed;
 }
@@ -535,7 +620,8 @@ sub firewall_ports ($self) {
             (@edges && $self->tls ? ({ port => $self->edge_port, proto => 'tcp', from => [ map { /\// ? $_ : "$_/32" } @edges ] }) : ()));
 }
 
-# the landing page is the admin's once written (edits are kept), so it is data
+# the landing's old home: whatever the admin put there is theirs, so it is data (the built root is derived and forget
+# removes it; the files under /etc/hearth/theme/landing are config, like the skin's, and stay)
 sub data ($self) { return -d $self->www_dir ? ({ what => 'the landing site files', path => $self->www_dir }) : () }
 
 sub _reload_nginx ($self) {
@@ -632,6 +718,12 @@ sub check ($self) {
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
         push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
     }
+    # the landing's files on this node only (the old place), or left behind there once moved
+    if (grep { $_->{source} eq 'landing' } @$sites) {
+        my $ls = $self->landing_source;
+        push @notes, "the landing's files live in $ls->{from} on this node only: move them to " . $self->landing_etc . ' so hearth export | import carries them' if $ls->{source} eq 'www';
+        push @notes, 'the landing page comes from ' . $self->landing_etc . '; the files left in ' . $self->www_dir . '/landing are not served any more (remove them)' if $ls->{www_stale};
+    }
     # the daemons' metrics paths are served by the default server; with no hearth site as the default the metrics
     # node's scrapes by address land in whatever answers unknown hosts here, and find nothing
     if (my @m = grep { defined $_->{metrics} } @$sites) {
@@ -683,12 +775,22 @@ sub cmd_theme ($self, @args) {
     my @problems = $t->check;
     my $rows = $t->origins;
     my $built = Hearth::Theme::built_dir();
-    if ($self->opt('json')) { $self->json({ skin => $t->skin, product => $t->product, built => $built, files => [ map { { name => $_->[0], from => $_->[1] } } @$rows ], problems => \@problems }); return @problems ? 1 : 0 }
+    my $ls = $self->landing_source;
+    if ($self->opt('json')) { $self->json({ skin => $t->skin, product => $t->product, built => $built, files => [ map { { name => $_->[0], from => $_->[1] } } @$rows ], landing => $ls, problems => \@problems }); return @problems ? 1 : 0 }
     $self->say('skin: ' . $t->skin . '   product: ' . $t->product . '   served from ' . $built . (-d $built ? '' : ' (not built yet: hearth apply)'));
     $self->say(table([ 'FILE', 'FROM' ], map { [ $_->[0], $_->[1] ] } @$rows));
     $self->say('change the look: put a file of the same name in ' . Hearth::Theme::etc_dir() . '/' . $t->skin . '/ and run hearth apply (docs/theme.md)');
+    $self->say('landing: ' . $self->landing_text($ls));
     $self->say_err("problem: $_") for @problems;
     return @problems ? 1 : 0;
+}
+
+# one line on where the landing page comes from, for `hearth web theme`
+sub landing_text ($self, $ls = $self->landing_source) {
+    my $built = $self->landing_dir . (-d $self->landing_dir ? '' : ' (not built yet: hearth apply)');
+    return "$ls->{files} file" . ($ls->{files} == 1 ? '' : 's') . " from $ls->{from}/ over the stock page, served from $built" . ($ls->{www_stale} ? ' (the files left in ' . $self->www_dir . '/landing are not served: remove them)' : '') if $ls->{source} eq 'theme';
+    return "$ls->{from}/, this node's own files (move them to " . $self->landing_etc . '/ so hearth export | import carries them)' if $ls->{source} eq 'www';
+    return "the stock page, served from $built (your own page: files in " . $self->landing_etc . '/, then hearth apply)';
 }
 
 sub cmd_render ($self, @args) {

@@ -94,9 +94,36 @@ Needs `hearth enable login`.
         auth: true
 ```
 
-The landing page lives in `/var/www/hearth/landing/index.html`; hearth writes it once and keeps your
-edits. Other features bring their own sites when they are enabled (a module's `http_sites()`), and
+Other features bring their own sites when they are enabled (a module's `http_sites()`), and
 `hearth web sites` shows where each came from.
+
+## The landing page
+
+The page at `<base_domain>` and `www.<base_domain>` is the suite's, like the skin, and lives beside it: put your
+files -- `index.html`, a `css/` directory, images, whatever the page needs -- under **`/etc/hearth/theme/landing/`**
+and run `hearth apply`. It builds the served root `/var/lib/hearth/landing/` from them over the stock page (the stock
+page alone while the directory is absent; a `css/x.css` on its own joins the stock `index.html`), the way the skin is
+merged into `/var/lib/hearth/theme/`: the whole tree is rebuilt when a file changes, so a file you remove is gone
+from the site too, and nothing needs a reload (nginx reads the files as they are). Because the files are under
+`/etc/hearth/theme/`, **`hearth export | hearth import` carries them** with the skin (`docs/theme.md`: text as text,
+images as base64, 8 MB in all), so every web node of a suite serves the same page -- put the page on the first node
+before the others join, or `export | import` again and `hearth apply` on each node that joined earlier. A page bigger
+than that is a static site of its own (`features.web.sites`, `root:`).
+
+```sh
+sudo install -D -m 644 index.html /etc/hearth/theme/landing/index.html
+sudo install -D -m 644 site.css   /etc/hearth/theme/landing/css/site.css
+sudo hearth apply
+hearth web theme              # "landing: 2 files from /etc/hearth/theme/landing/ over the stock page, served from ..."
+```
+
+Earlier versions had the page edited in place in `/var/www/hearth/landing/` on each node, and that stays as a fallback for
+a while: a node with files of its own there (anything but the stock page hearth wrote) and nothing under
+`/etc/hearth/theme/landing/` keeps serving them from there, and `hearth doctor` says *the landing's files live in
+/var/www/hearth/landing on this node only: move them to /etc/hearth/theme/landing so hearth export | import carries
+them*. Once they are moved the theme directory wins and the doctor notes what is left behind in the old place until
+you remove it. `hearth web theme` names the source either way; `hearth forget web` removes the built root (apply
+makes it again) and keeps `/var/www/hearth` as data unless `--data`.
 
 **One name for the landing.** By default `<base_domain>` and `www.<base_domain>` both serve the page.
 `landing_redirect: www` makes the apex answer only with a `301` to `https://www.<base_domain>` plus the same
@@ -119,6 +146,7 @@ every device trusts it yet). The sign-in link of sites behind the login becomes 
 ```
 hearth web sites            every site hearth manages here: hosts, what it serves, source, state
 hearth web render <name>    the nginx config hearth writes for a site
+hearth web theme            the skin and where each of its files comes from; where the landing page comes from
 sudo hearth web test        nginx -t
 ```
 

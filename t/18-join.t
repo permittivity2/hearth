@@ -253,11 +253,34 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     $junk->{theme_files} = { '../evil' => { text => 'x' }, '.hidden/x' => { text => 'x' }, 'default/../../x' => { text => 'x' }, '/abs' => { text => 'x' }, 'default/.x' => { text => 'x' }, 'ok/fine.css' => { text => 'y' }, 'default/nothing' => { size => 3 } };
     my @jch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle(YAML::XS::Dump($junk)) });
     is_deeply \@jch, [ "wrote $n/theme/ok/fine.css" ], 'only a plain relative path with content is written' or diag explain \@jch;
-    # over the cap: refused, with the way out
-    spew_atomic("$a/theme/default/big.bin", "\0" x (2 * 1024 * 1024 + 1));
+    # the landing page's files live beside the skins (/etc/hearth/theme/landing, docs/web.md) and travel the same way:
+    # text as text, an image as base64, nested directories kept; b serves the same page after hearth apply
+    mkdir "$a/theme/landing"; mkdir "$a/theme/landing/css"; mkdir "$a/theme/landing/images";
+    spew_atomic("$a/theme/landing/index.html", "<!doctype html><h1>Example landing</h1>\n"); spew_atomic("$a/theme/landing/css/x.css", "body{color:red}\n"); spew_atomic("$a/theme/landing/images/hero.png", $png);
+    $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
+    my $lb = YAML::XS::Load($bundle);
+    is_deeply [ sort grep { m{^landing/} } keys %{ $lb->{theme_files} } ], [qw(landing/css/x.css landing/images/hero.png landing/index.html)], 'the landing\'s files are in the bundle, nested paths kept';
+    is $lb->{theme_files}{'landing/index.html'}{text}, "<!doctype html><h1>Example landing</h1>\n", 'the page as text'; is $lb->{theme_files}{'landing/images/hero.png'}{base64}, MIME::Base64::encode_base64($png, ''), 'the image as base64';
+    my @lch = with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) });
+    is_deeply \@lch, [ "wrote $n/theme/landing/css/x.css", "wrote $n/theme/landing/images/hero.png", "wrote $n/theme/landing/index.html" ], 'import writes them under b\'s theme directory' or diag explain \@lch;
+    is slurp("$n/theme/landing/index.html"), "<!doctype html><h1>Example landing</h1>\n", 'the page'; is slurp("$n/theme/landing/css/x.css"), "body{color:red}\n", 'the stylesheet'; is slurp("$n/theme/landing/images/hero.png"), $png, 'the image, byte for byte';
+    is((stat "$n/theme/landing/css")[2] & 0777, 0755, 'directories 0755');
+    is_deeply [ with_env($n, sub { Hearth::Join->new(cli => cli_for("$n/hearth.conf", "$n/features"))->import_bundle($bundle) }) ], [], 'again: nothing';
+    # and the web feature on b serves them: the landing root is built from the imported files (Hearth::Web::landing_source)
+    {
+        require Hearth::Web;
+        local $ENV{HEARTH_THEME_ETC} = "$n/theme"; local $ENV{HEARTH_LANDING_DIR} = "$n/landing"; local $ENV{HEARTH_WWW_DIR} = "$n/www";
+        my $cfg = Hearth::Config->new(conf_path => "$n/hearth.conf");
+        my $w = Hearth::Web->new(cli => cli_for("$n/hearth.conf", "$n/features"), name => 'web', config => $cfg, fcfg => { enabled => 1 });
+        is_deeply $w->landing_source, { source => 'theme', root => "$n/landing", from => "$n/theme/landing", files => 3, www_stale => 0 }, 'b\'s landing comes from the imported files';
+        like "@{[ $w->build_landing ]}", qr/^built the landing page \(3 files from \Q$n\E\/theme\/landing over the stock page\) in \Q$n\E\/landing$/, 'and apply builds the served root from them';
+        is slurp("$n/landing/index.html"), "<!doctype html><h1>Example landing</h1>\n", 'the same page as on a'; is slurp("$n/landing/images/hero.png"), $png, 'image included';
+    }
+    # over the cap: refused, with the way out (8 MB: a landing page with images may be bigger than a skin)
+    spew_atomic("$a/theme/landing/images/big.bin", "\0" x (8 * 1024 * 1024 + 1));
     my $te = with_env($a, sub { eval { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle }; $@ });
-    like $te, qr{^export: the skin under \Q$a\E/theme is 2\.0 MB; the bundle carries up to 2 MB -- a skin that size is shipped as a package}, 'a skin over 2 MB is refused';
-    unlink "$a/theme/default/big.bin";
+    like $te, qr{^export: the files under \Q$a\E/theme \(the skin and the landing page\) are 8\.0 MB; the bundle carries up to 8 MB -- a skin that size is shipped as a package \(/usr/share/hearth/theme/<name>, docs/theme\.md\), a landing page that size is a static site of its own \(features\.web\.sites, docs/web\.md\)}, 'files over 8 MB in all are refused';
+    unlink "$a/theme/landing/images/big.bin";
     $bundle = with_env($a, sub { Hearth::Join->new(cli => cli_for("$a/hearth.conf", "$a/features"))->bundle });
 }
 
