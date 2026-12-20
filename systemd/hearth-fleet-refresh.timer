@@ -3,9 +3,11 @@ Description=Hearth fleet -- refresh the fleet overview every minute
 Documentation=man:hearth(8)
 
 # No [Install] section: hearth ties the timer to hearth.target with the fleet feature on a node that has a
-# master key and fleet.nodes AND reads the overview -- the login feature (the admin page) or the metrics
-# server (fleet.prom) is here, or features.fleet.overview: true says so. A master key alone (a node that only
-# proves DNS-01 through the dns node) does not make a node ask the whole fleet every minute.
+# master key and fleet.nodes AND reads the overview -- this node is the metrics server (fleet.prom) or runs
+# the login feature (the admin page), or features.fleet.overview: true says so. What it writes goes into the
+# suite's database too, so a login node that is not a master anyway shows the masters' overview without a
+# key or a timer of its own. A master key alone (a node that only proves DNS-01 through the dns node) does
+# not make a node ask the whole fleet every minute.
 [Timer]
 OnBootSec=1min
 OnUnitActiveSec=1min

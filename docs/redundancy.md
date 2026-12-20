@@ -180,7 +180,9 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
 
 The fleet screen (`login.<base_domain>/admin/fleet`) shows every vip the nodes report in its **Floating addresses**
 block -- the feature, the address, the holder (nobody or two holders in red) and the pool -- and `hearth fleet
-overview` prints the same lines; `hearth status` on a node says whether it holds its vips.
+overview` prints the same lines; `hearth status` on a node says whether it holds its vips. The overview itself is
+suite state: a master's refresh keeps it in the suite's database (`fleet.overview`), so every login node of a pool
+shows the same grid behind the edge's round robin without a master key or a file of its own (`docs/fleet.md`).
 
 **Owners on a bind-mounted share.** Inside an unprivileged container, root is an ordinary uid on the storage
 server and cannot change the owner of a directory it does not own. So on a network share bind-mounted into

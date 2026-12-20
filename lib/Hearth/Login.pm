@@ -1,6 +1,8 @@
 package Hearth::Login;
 use v5.36;
 use parent 'Hearth::Daemon';
+use POSIX ();
+use Hearth::Fleet::Overview ();
 use Hearth::Util qw(write_secret random_token);
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
@@ -69,7 +71,20 @@ sub check ($self) {
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days);
     push @{ $r->{problems} }, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
     push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
+    push @{ $r->{notes} }, $self->overview_note;
     return $r;
+}
+
+# The fleet screen reads the overview the masters keep (the suite's database, else the file here: docs/fleet.md, "The
+# fleet screen"). None, or none for five minutes, is a note here, not a problem: the thing to look at is the masters'
+# hearth-fleet-refresh.timer, and the fleet feature's own doctor says so where this node is one.
+sub overview_note ($self) {
+    my $cfg = eval { $self->config->load } // {};
+    my $ov = eval { scalar Hearth::Fleet::Overview::load(cfg => $cfg, path => Hearth::Fleet::Overview::file()) };
+    return ('no fleet overview yet: no master of this suite has refreshed it (the admin page shows the grid once one has; hearth fleet key and fleet.nodes on a node make it a master)') unless $ov;
+    my $age = Hearth::Fleet::Overview::age($ov) // 0;
+    return () unless $age > Hearth::Fleet::Overview::OLD_AFTER;
+    return ('no master has refreshed the fleet overview since ' . POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at})) . ' (' . Hearth::Fleet::Overview::ago($age) . ', last by ' . ($ov->{written_by} || $ov->{from}{hostname} || 'unknown') . '): check hearth-fleet-refresh.timer on the masters');
 }
 
 1;

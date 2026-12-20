@@ -297,10 +297,10 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     my $file = "$dir/fleet-overview.json";
     $_->app->fleet_overview_file($file) for $t, $tb, $t5;
     # no file yet: the page says what to do (the admin's words), the JSON is a 404 with the same
-    $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">This node asks no nodes yet &mdash; on it: <code>sudo hearth fleet key<\/code>, <code>fleet\.nodes<\/code> in the config; the overview is refreshed every minute by <code>hearth-fleet-refresh\.timer<\/code>\./, 'no overview: the words that say what to do')
+    $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it\. A master &mdash; a node with a key from <code>sudo hearth fleet key<\/code> and <code>fleet\.nodes<\/code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh\.timer<\/code> in the suite's database, and every login node shows it from there\./, 'no overview: the words that say what to do')
       ->element_exists_not('#fleet table', 'and no grid');
-    $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/asks no nodes yet/);
-    $t->get_ok('/admin')->status_is(200)->content_like(qr/<p class="banner banner--info">This node asks no nodes yet/, 'the compact grid on the admin page says the same');
+    $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/^no fleet overview yet: no master of this suite has refreshed it \(on a master/);
+    $t->get_ok('/admin')->status_is(200)->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it/, 'the compact grid on the admin page says the same');
     # the overview: two nodes answering (one with a feature down and one with a problem), one unreachable
     require Hearth::Fleet::Overview;
     my $T = JSON::PP::true; my $F = JSON::PP::false;
@@ -331,7 +331,7 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
       ->text_is('#fleet .fleet__stats .stat:nth-child(1) .stat__value' => '3')->text_is('#fleet .fleet__stats .stat--bad:nth-child(2) .stat__value' => '2 of 3')->text_is('#fleet .fleet__stats .stat:nth-child(3) .stat__value' => '2', 'the headline numbers: nodes, reachable, features with problems')
       ->content_like(qr/<li><b>node-a<\/b>: mail: DOWN -- dovecot\.service FAILED; dovecot\.service is not running<\/li>/)->content_like(qr/<li><b>node-c<\/b>: UNREACHABLE: no listener on 198\.51\.100\.3:8470/, 'the words under the table')
       ->element_count_is('#fleet .fleet__cards .fleet__card', 3, 'one card per node for a phone')->element_count_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip', 4)->text_is('#fleet .fleet__cards .fleet__card:nth-child(1) .fleet__chip--down' => 'mail: down')
-      ->element_exists('#fleet[data-src="/admin/fleet?fragment=1"]')->text_like('#fleet .fleet__age' => qr/^updated 2\d s ago$/, 'the age line')->element_exists_not('#fleet .banner--warn', 'fresh: no stale banner');
+      ->element_exists('#fleet[data-src="/admin/fleet?fragment=1"]')->text_like('#fleet .fleet__age' => qr/^from node-a, 2\d s ago$/, 'the age line: whose it is')->element_exists('#fleet .fleet__age[title="read from the file on this node"]', 'and where it was read from')->element_exists_not('#fleet .banner--warn', 'fresh: no stale banner');
     # the fragment the page fetches every 30 s: the grid alone, no layout
     # the second block: each node and its hearthd; who is behind
     # the third block: the floating addresses -- which feature, where it is, who holds it, who is in the pool
@@ -355,11 +355,28 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     $t->get_ok('/admin')->status_is(200)->element_exists('#fleet table.fleet__grid')->element_exists_not('#fleet .fleet__problems')->text_is('#fleet .panel__head a.btn' => 'Fleet page')->element_exists_not('#fleet tbody tr:nth-child(1) td.fleet__host small', 'compact: the host cell is the name alone')->element_exists('#fleet tbody tr:nth-child(3) td.fleet__host small', 'except for an unreachable node, whose last-seen matters');
     # stale: older than three minutes
     Hearth::Fleet::Overview::write({ %$ov, generated_at => time - 600 }, $file);
-    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/<p class="banner banner--warn">This overview is 10 min old: <code>hearth-fleet-refresh\.timer<\/code> on node-a is not refreshing it \(<code>journalctl -u hearth-fleet-refresh<\/code>\)\.<\/p>/, 'stale is said')->element_exists('#fleet .fleet__age.is-stale');
+    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/<p class="banner banner--warn">This overview is 10 min old: no master has refreshed it since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(the last was node-a\) &mdash; check <code>hearth-fleet-refresh\.timer<\/code> on the masters \(<code>journalctl -u hearth-fleet-refresh<\/code>\)\.<\/p>/, 'stale is said: since when, and whose it was')->element_exists('#fleet .fleet__age.is-stale');
     $t->get_ok('/admin/fleet.json')->json_is('/stale' => JSON::PP::true);
     # a plain user: 403; a stranger: to the form and back
     $tb->get_ok('/admin/fleet')->status_is(403)->content_like(qr/for accounts with the admin role/); $tb->get_ok('/admin/fleet.json')->status_is(403);
     $t5->get_ok('/admin/fleet')->status_is(302)->header_is(Location => '/login?next=%2Fadmin%2Ffleet'); $t5->get_ok('/admin/fleet.json')->status_is(302);
+    # the suite's database carries the overview (Hearth::Fleet::Store through the login's own handle; a fake here): a
+    # fresh row wins over the file, an old one loses to a fresher file, and the page says whose it is and whence
+    {
+        package FakeFleetStore; sub new { bless { row => $_[1] }, $_[0] } sub dbh ($self) { $self } sub row ($self) { return $self->{row} }
+    }
+    my $dbov = { %$ov, generated_at => time - 5, from => { %{ $ov->{from} }, hostname => 'node-b' }, written_by => 'node-b', written_at => time - 5 };
+    $t->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode($dbov), by_host => 'node-b', written_at => time - 5 }));
+    $t->get_ok('/admin/fleet')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'a fresh row in the suite\'s database: shown, and whose it is')
+      ->element_exists('#fleet .fleet__age[title="read from the suite\'s database"]', 'and whence')->element_exists_not('#fleet .banner--warn', 'fresh');
+    $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'database')->json_is('/written_by' => 'node-b')->json_is('/stale' => JSON::PP::false);
+    $t->get_ok('/admin')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'the compact grid on the admin page reads the same');
+    $t->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode({ %$dbov, generated_at => time - 900, written_at => time - 900 }), by_host => 'node-b', written_at => time - 900 }));
+    $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'file', 'a row older than three refreshes: the fresher file wins')->json_is('/stale' => JSON::PP::true, '... stale itself here');
+    $t->app->fleet_store(FakeFleetStore->new(undef));
+    unlink $file;
+    $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/No fleet overview yet: no master of this suite has refreshed it/, 'no row, no file: the words');
+    $t->app->fleet_store(undef);
     $_->app->fleet_overview_file("$dir/none.json") for $t, $tb, $t5;
 }
 # disable / enable bob (his session goes), set his password, roles
@@ -452,6 +469,17 @@ $mod->{wait_tries} = 2;   # tests must not wait 10 s for a daemon that is not th
 is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => 'http://127.0.0.1:8081', metrics => 'http://127.0.0.1:8081' }, { name => 'account', host => 'account', proxy => 'http://127.0.0.1:8081', extra => "    location = / { return 302 /account; }\n" } ], 'brings the login site (and says where /metrics goes) and the account site, where / is the account page';
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
+{
+    # the fleet screen's overview: none, or none for five minutes, is a note here -- the masters' timer is the thing to look at
+    local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";
+    like join("\n", @{ $mod->check->{notes} }), qr/^no fleet overview yet: no master of this suite has refreshed it \(the admin page shows the grid once one has; hearth fleet key and fleet\.nodes on a node make it a master\)$/m, 'no overview anywhere: a note';
+    require Hearth::Fleet::Overview;
+    Hearth::Fleet::Overview::write({ features => [], nodes => [], summary => {}, generated_at => time - 20, written_by => 'node-a' }, "$d/fleet-overview.json");
+    unlike join("\n", @{ $mod->check->{notes} }), qr/fleet overview/, 'a fresh one: nothing to say';
+    Hearth::Fleet::Overview::write({ features => [], nodes => [], summary => {}, generated_at => time - 900, written_by => 'node-a' }, "$d/fleet-overview.json");
+    like join("\n", @{ $mod->check->{notes} }), qr/^no master has refreshed the fleet overview since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(15 min ago, last by node-a\): check hearth-fleet-refresh\.timer on the masters$/m, 'one over five minutes old: the note names the masters\' timer';
+    is_deeply [ grep { /fleet overview/ } @{ $mod->check->{problems} } ], [], '... a note, never a problem of this node';
+}
 SKIP: {
     skip 'the hearth group exists on this machine', 3 if getgrnam('hearth');
     my @ch = $mod->prepare;

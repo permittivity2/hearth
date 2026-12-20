@@ -28,7 +28,9 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #                                 apply and the hearthd upgrade as jobs there, followed to their end
 #   overview                      the fleet grid -- every node, every feature, ok/PROBLEM/down -- from both answers
 #                                 of every node at once (Hearth::Fleet::Overview); --write is what
-#                                 hearth-fleet-refresh.timer runs every minute on a master, for the admin page
+#                                 hearth-fleet-refresh.timer runs every minute on a master: it keeps the overview
+#                                 in the suite's database (fleet.overview) and in a file here, for the admin page
+#                                 of every login node; a node that asks no nodes reads what the masters kept
 #   nodes|ask|run|job             one node: its listener, a verb, a job
 #   key|allow|deny                this node's master key; who may ask this node
 #   trust|forget                  the certificate name pinned for a node: asserted by hand (a node of another
@@ -50,7 +52,7 @@ sub verbs ($self) {
     return (
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
-        { name => 'overview', args => '[--json] [--cached | --write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: the file the timer wrote; --write: write it, what hearth-fleet-refresh.timer runs)', read => 1 },
+        { name => 'overview', args => '[--json] [--cached | --write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
         { name => 'key', args => '[--json]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow', root => 1 },
@@ -221,13 +223,16 @@ sub gather_overview ($self, %o) {
                                           from => { hostname => (eval { $cli->node->hostname } // ''), address => $self->own_address, hearth => $Hearth::VERSION });
 }
 
-# the file for the admin page (0640 root:hearth), and fleet.prom when this node is the metrics SERVER
-# (features.metrics.server) and the node exporter's textfile directory exists -- the server scrapes its own
-# textfile; a client that also asked the fleet (an edge) must not write one, or the server would scrape the same
-# nodes twice. A fleet.prom left by an earlier version on a node that is not the server goes. The paths written.
+# the overview kept where its readers are (Hearth::Fleet::Overview::store): the row in the suite's database when this
+# node has a database block, and the file for the admin page (0640 root:hearth); plus fleet.prom when this node is
+# the metrics SERVER (features.metrics.server) and the node exporter's textfile directory exists -- the server
+# scrapes its own textfile; a client that also asked the fleet (an edge) must not write one, or the server would
+# scrape the same nodes twice. A fleet.prom left by an earlier version on a node that is not the server goes.
+# Returns (\@written -- the paths and "the suite's database", $error -- why the database did not take it, or undef)
 sub write_overview ($self, $ov) {
-    my @w = (Hearth::Fleet::Overview::write($ov));
     my $cfg = eval { $self->{cli}->config->load } // {};
+    my $r = Hearth::Fleet::Overview::store($ov, cfg => $cfg);
+    my @w = ($r->{file}, ($r->{database} ? ("the suite's database (fleet.overview)") : ()));
     my $m = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{metrics} eq 'HASH' ? $cfg->{features}{metrics} : {};
     my $server = Hearth::Util::bool($m->{enabled}) && Hearth::Util::bool($m->{server});
     my $dir = Hearth::Exporters::textfile_dir();
@@ -237,41 +242,59 @@ sub write_overview ($self, $ov) {
         push @w, $f;
     }
     elsif (-f $f) { unlink $f; $self->say("removed $f (not the metrics server)") unless $self->opt('quiet') }
-    return @w;
+    return (\@w, $r->{error});
+}
+
+# the overview as last kept -- the suite's database first, the file here second (Hearth::Fleet::Overview::load);
+# ($ov, $info) as load gives them
+sub load_overview ($self) {
+    my $cfg = eval { $self->{cli}->config->load } // {};
+    return Hearth::Fleet::Overview::load(cfg => $cfg, path => $self->overview_file);
 }
 
 # `hearth fleet overview [--json] [--cached | --write [--quiet]]`
 sub cmd_overview ($self, @args) {
     my $o = $self->getopts(\@args, 'cached', 'write', 'quiet');
     die "usage: hearth fleet overview [--json] [--cached | --write [--quiet]]\n" if @args || ($o->{cached} && $o->{write});
-    my $ov;
-    if ($o->{cached}) {
-        $ov = Hearth::Fleet::Overview::read($self->overview_file)
-            or die 'no fleet overview here yet (' . $self->overview_file . "): this node asks no nodes, or hearth-fleet-refresh.timer has not run -- sudo hearth fleet overview asks now\n";
-    }
-    else {
+    my ($ov, $kept);
+    if ($o->{write}) {
         $self->{cli}->need_root('fleet overview');
         unless ($self->is_master) {
             # the timer's unit runs this on every node with the fleet feature: where nothing is to be asked, one line and exit 0
-            my $why = -f $self->master_key_file ? 'fleet.nodes is not set in the config' : 'no master key here (sudo hearth fleet key makes one)';
-            if ($o->{write}) { $self->say("this node asks no nodes: $why -- the fleet overview is made on a node that does"); return 0 }
-            die "this node asks no nodes: $why (docs/fleet.md, \"The fleet screen\")\n";
+            $self->say('this node asks no nodes: ' . $self->not_master_why . ' -- the fleet overview is made on a node that does');
+            return 0;
         }
         $ov = $self->gather_overview;
-        if ($o->{write}) {
-            my @w = $self->write_overview($ov);
-            if ($self->opt('json')) { $self->json({ written => \@w, summary => $ov->{summary} }); return 0 }
-            unless ($o->{quiet}) {
-                $self->say("wrote $_") for @w;
-                $self->say(sprintf('  %d node%s, %d reachable, %d feature%s with problems', $ov->{summary}{nodes}, $ov->{summary}{nodes} == 1 ? '' : 's', $ov->{summary}{reachable}, $ov->{summary}{problems}, $ov->{summary}{problems} == 1 ? '' : 's'));
-            }
-            return 0;     # the timer's run is not a doctor: what is wrong is on the page, not in a failed unit
+        my ($w, $err) = $self->write_overview($ov);
+        if ($self->opt('json')) { $self->json({ written => $w, summary => $ov->{summary}, (defined $err ? (error => $err) : ()) }); return 0 }
+        unless ($o->{quiet}) {
+            $self->say("wrote $_") for @$w;
+            $self->say(sprintf('  %d node%s, %d reachable, %d feature%s with problems', $ov->{summary}{nodes}, $ov->{summary}{nodes} == 1 ? '' : 's', $ov->{summary}{reachable}, $ov->{summary}{problems}, $ov->{summary}{problems} == 1 ? '' : 's'));
+        }
+        $self->say_err("warning: the fleet overview did not reach the suite's database: $err") if defined $err;     # --quiet too: the journal must say
+        return 0;     # the timer's run is not a doctor: what is wrong is on the page, not in a failed unit
+    }
+    if (!$o->{cached} && $self->is_master) {
+        $self->{cli}->need_root('fleet overview');
+        $ov = $self->gather_overview;
+    }
+    else {
+        # --cached, or a node that asks no nodes (a login node behind the edge): what the masters kept -- the suite's
+        # database first, the file here second; as root, since both are root's (the hearth group's) to read
+        my $info;
+        ($ov, $info) = $self->load_overview;
+        $kept = 1;
+        unless ($ov) {
+            my $line = Hearth::Fleet::Overview::nothing_line($info);
+            $line .= ($o->{cached} ? '' : '; this node asks no nodes itself: ' . $self->not_master_why) . ($> ? ' -- run it as root: the database password and the file are root\'s' : '');
+            die "$line\n";
         }
     }
     if ($self->opt('json')) { $self->json($ov); return Hearth::Fleet::Overview::trouble($ov) }
-    $self->say(Hearth::Fleet::Overview::text($ov, cached => $o->{cached}));
+    $self->say(Hearth::Fleet::Overview::text($ov, cached => $kept));
     return Hearth::Fleet::Overview::trouble($ov);
 }
+sub not_master_why ($self) { return -f $self->master_key_file ? 'fleet.nodes is not set in the config' : 'no master key here (sudo hearth fleet key makes one)' }
 
 # rows for the status table: node, hearth version, enabled features, problems
 sub status_rows ($self, @answers) {

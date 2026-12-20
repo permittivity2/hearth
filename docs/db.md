@@ -204,6 +204,11 @@ version, name, applied_at)`. Never edit an applied file -- add the next number. 
 and `hearth db migrate` apply what is pending; a failure stops at the last good version and names
 the file. Modules are applied with `identity` first, then the rest in name order: every other schema
 may reference `identity.accounts` (the §K rule), so on a fresh database it has to be there already.
+The schemas today: `identity` (accounts, roles, credentials, sessions, aliases, tokens, OAuth clients),
+`mail` (quotas, block links), `notes`, `drive` (quotas, shares, grants) -- what belongs to an account
+cascades from it -- and `fleet` (the one row of the fleet overview, `docs/fleet.md`: suite state, nobody's).
+A module on a node without the db feature (pointed at a remote cluster) applies its own pending
+migrations on `hearth apply` too, so a node that joins the suite later brings what it needs.
 
 ## Footprint
 

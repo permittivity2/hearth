@@ -50,10 +50,13 @@ use Hearth::Util ();
 #
 # The fleet screen (docs/fleet.md, "The fleet screen"), for the admin role like the rest of /admin:
 #   GET  /admin/fleet            every node of the fleet and every feature on it, ok/problem/down, from the overview
-#                                hearth-fleet-refresh.timer writes every minute (/var/lib/hearth/fleet-overview.json,
-#                                root:hearth 0640 -- this daemon only reads it, nothing is asked of any node here);
+#                                hearth-fleet-refresh.timer writes every minute on a master of the suite -- read here
+#                                from the suite's database (the row fleet.overview, through the login's own handle),
+#                                else from the file /var/lib/hearth/fleet-overview.json (root:hearth 0640) when this
+#                                node is a master too; nothing is asked of any node here (Hearth::Fleet::Overview::load);
 #                                ?fragment=1 answers the grid alone, which the page fetches every 30 s to repaint
-#   GET  /admin/fleet.json       the overview as written, plus age_seconds and stale (older than three minutes)
+#   GET  /admin/fleet.json       the overview as written (written_by, written_at, source), plus age_seconds and stale
+#                                (older than three minutes)
 #
 # The click-to-block link the mail feature's milter puts into inbound mail (mail.block_links,
 # features.mail.block_link; the table is read straight through the login's handle, mail may
@@ -97,7 +100,17 @@ has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{logi
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
-has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master
+has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master (the fallback here)
+# the fleet overview in the suite's database, read through the login's own handle (Hearth::Fleet::Store on the store's
+# dbh, following it when the store reconnects); a fake in tests, or undef set by hand for none
+sub fleet_store ($self, @set) {
+    if (@set) { $self->{fleet_store} = $set[0]; $self->{fleet_store_set} = 1; return $self }
+    return $self->{fleet_store} if $self->{fleet_store_set};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef } or return undef;
+    return $self->{fleet_store} if $self->{fleet_store} && $self->{fleet_store}->dbh == $dbh;
+    require Hearth::Fleet::Store;
+    return $self->{fleet_store} = Hearth::Fleet::Store->new(dbh => $dbh);
+}
 # the cookie-signing secret every login node of the suite shares (docs/login.md): /etc/hearth/secrets/login.secret,
 # made by `hearth enable login`, carried by hearth export | import, readable by the hearth group. Without it (a daemon
 # run by hand, the tests) a random one -- good for this process alone.
@@ -351,10 +364,11 @@ sub admin ($c, %o) {
     return $c->render('admin', status => ($o{error} ? 400 : 200));
 }
 
-# ---- the fleet screen: the overview the fleet feature's timer wrote, read, never asked for here ----------------
+# ---- the fleet screen: the overview the masters' timer keeps, read, never asked for here --------------------------
 
-# the structure as last written (Hearth::Fleet::Overview::read), or undef when this node asks no nodes
-sub fleet_overview ($c) { return Hearth::Fleet::Overview::read($c->app->fleet_overview_file) }
+# the structure as last kept (Hearth::Fleet::Overview::load: the suite's database while fresh, else the fresher of it
+# and the file here), or undef when no master of the suite has refreshed it yet; the database handle is the login's own
+sub fleet_overview ($c) { return scalar Hearth::Fleet::Overview::load(store => $c->app->fleet_store, path => $c->app->fleet_overview_file) }
 
 sub admin_fleet ($c) {
     my $s = $c->current;
@@ -368,7 +382,7 @@ sub admin_fleet ($c) {
 sub admin_fleet_json ($c) {
     $c->res->headers->cache_control('no-store');
     my $ov = $c->fleet_overview
-        or return $c->render(json => { error => 'no fleet overview on this node: it asks no nodes yet (sudo hearth fleet key; fleet.nodes in the config; hearth-fleet-refresh.timer writes the overview every minute)' }, status => 404);
+        or return $c->render(json => { error => 'no fleet overview yet: no master of this suite has refreshed it (on a master -- sudo hearth fleet key, fleet.nodes in the config -- hearth-fleet-refresh.timer keeps it every minute in the suite\'s database, where every login node reads it)' }, status => 404);
     my $now = time;
     return $c->render(json => { %$ov, age_seconds => Hearth::Fleet::Overview::age($ov, $now), stale => (Hearth::Fleet::Overview::stale($ov, $now) ? \1 : \0) });
 }
@@ -1151,7 +1165,7 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 % layout 'hearth', title => 'Fleet', app_name => 'Admin', menu_email => $s->{email}, links => [ { href => '/admin', label => 'Accounts' } ];
 <div class="wide">
 <h1>The fleet</h1>
-<p class="lead">Every node this one asks, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code>; this page repaints itself every 30 seconds.</p>
+<p class="lead">Every node of the fleet, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code> on a master of the suite and read here from the suite's database; this page repaints itself every 30 seconds.</p>
 %= include 'fleet_grid', compact => 0
 </div>
 
@@ -1175,16 +1189,17 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 <a class="btn btn-sm" href="/admin/fleet">Fleet page</a>
 % }
 % if ($ov) {
-<span class="fleet__age<%= $stale ? ' is-stale' : '' %>">updated <%= Hearth::Fleet::Overview::ago($age) %></span>
+%   my $by = $ov->{written_by} || $ov->{from}{hostname} || '';
+<span class="fleet__age<%= $stale ? ' is-stale' : '' %>" title="<%= ($ov->{source} // 'file') eq 'database' ? "read from the suite's database" : 'read from the file on this node' %>"><%= $by ? "from $by, " : 'updated ' %><%= Hearth::Fleet::Overview::ago($age) %></span>
 % }
 </div>
 <div class="panel__body">
 % if (!$ov) {
-<p class="banner banner--info">This node asks no nodes yet &mdash; on it: <code>sudo hearth fleet key</code>, <code>fleet.nodes</code> in the config; the overview is refreshed every minute by <code>hearth-fleet-refresh.timer</code>.</p>
+<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it. A master &mdash; a node with a key from <code>sudo hearth fleet key</code> and <code>fleet.nodes</code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh.timer</code> in the suite's database, and every login node shows it from there.</p>
 % } else {
 %   my $s = $ov->{summary};
 %   if ($stale) {
-<p class="banner banner--warn">This overview is <%= Hearth::Fleet::Overview::ago($age) =~ s/ ago$//r %> old: <code>hearth-fleet-refresh.timer</code> on <%= $ov->{from}{hostname} // 'this node' %> is not refreshing it (<code>journalctl -u hearth-fleet-refresh</code>).</p>
+<p class="banner banner--warn">This overview is <%= Hearth::Fleet::Overview::ago($age) =~ s/ ago$//r %> old: no master has refreshed it since <%= POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime($ov->{generated_at})) %> (the last was <%= $ov->{written_by} || $ov->{from}{hostname} || 'unknown' %>) &mdash; check <code>hearth-fleet-refresh.timer</code> on the masters (<code>journalctl -u hearth-fleet-refresh</code>).</p>
 %   }
 <div class="stat-grid fleet__stats">
   <div class="stat"><div class="stat__label">Nodes</div><div class="stat__value"><%= $s->{nodes} %></div></div>

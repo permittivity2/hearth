@@ -8,6 +8,7 @@ use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
+use Hearth::DB::Client ();
 use Hearth::Util qw(slurp valid_ipv4 node_label);
 
 # Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
@@ -46,10 +47,12 @@ sub verbs        ($self) { return () }        # the verbs are `hearth fleet ...`
 sub http_sites   ($self) { return () }        # no site: the masters speak to the listener itself
 
 # the overview timer (hearth fleet overview --write every minute, docs/fleet.md "The fleet screen") runs on a
-# node that asks the fleet -- a master key here and fleet.nodes set -- AND reads the overview: the login feature
-# (the admin page) or the metrics server (fleet.prom) here, or features.fleet.overview: true (false turns it off
-# even there). Elsewhere the unit is not the feature's, and reconcile() stops one left from an earlier rule: a
-# node that holds a key only to prove DNS-01 through the dns node must not ask the whole fleet every minute.
+# node that asks the fleet -- a master key here and fleet.nodes set -- AND reads the overview: this node is the
+# metrics server (fleet.prom) or the login feature runs here (the admin page), or features.fleet.overview: true
+# (false turns it off even there). What it writes goes into the suite's database as well as a file here, so a
+# login node that is not a master anyway reads the masters' overview from the database and needs no key and no
+# timer of its own. Elsewhere the unit is not the feature's, and reconcile() stops one left from an earlier rule:
+# a node that holds a key only to prove DNS-01 through the dns node must not ask the whole fleet every minute.
 use constant REFRESH_TIMER => 'hearth-fleet-refresh.timer';
 sub units ($self) { return $self->refreshes_overview ? (REFRESH_TIMER) : () }
 sub is_master ($self) { my $f = $self->config->load->{fleet}; return (-f $self->master_key_file && ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY' && @{ $f->{nodes} }) ? 1 : 0 }
@@ -61,6 +64,27 @@ sub overview_consumed ($self) {
 }
 sub refreshes_overview ($self) { return ($self->is_master && ($self->overview_consumed)[0]) ? 1 : 0 }
 sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
+# does this node have a database block (the suite's database carries the overview; an edge or the backup server has none)
+sub has_database ($self) { my $cfg = $self->config->load; return (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) ? 1 : 0 }
+
+# the fleet schema (fleet.overview, schema/fleet/) where this node has a database block: its pending migrations are
+# applied on every apply, like the other modules' (docs/db.md) -- so the table is there before the first refresh,
+# on the db node (whose own apply migrates every module) and on a node pointed at a remote cluster alike. No
+# database block: nothing to do. A database that cannot be reached is not this feature's error: nothing is said
+# here, the doctor says so when it matters (a refreshing master). In tests, `migrate => sub` stands in.
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    return () unless $self->has_database;
+    my @out = eval {
+        require Hearth::DB::Schema;
+        my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($self->config->load));
+        if ($self->dry_run) { my @p = $schema->pending('fleet'); return @p ? ('would migrate fleet to ' . sprintf('%03d', $p[-1]{version})) : () }
+        $schema->ensure;
+        my @d = $schema->apply('fleet');
+        @d ? ('migrated fleet to ' . sprintf('%03d', $d[-1]{version})) : ();
+    };
+    return @out;
+}
 sub cache_seconds ($self) { return $self->fcfg->{cache_seconds} }    # how long the listener serves a kept status/doctor answer (App.pm; default 30, 0 off)
 
 sub fleet_dir { return $ENV{HEARTH_FLEET_DIR} // '/etc/hearth/fleet' }
@@ -71,7 +95,7 @@ sub key_file  ($self) { return tls_dir() . '/node.key' }
 sub master_key_file ($self) { return fleet_dir() . '/master.key' }
 sub seen_file ($self) { return $ENV{HEARTH_FLEET_SEEN} // (state_dir() . '/seen.json') }
 
-sub init ($self, %o) { $self->SUPER::init(%o); $self->{node_ips} = $o{node_ips}; $self->{probe} = $o{probe}; $self->{node_probe} = $o{node_probe} }
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{node_ips} = $o{node_ips}; $self->{probe} = $o{probe}; $self->{node_probe} = $o{node_probe}; $self->{migrate} = $o{migrate} }
 
 # ---- where it listens ----------------------------------------------------------------------
 
@@ -132,7 +156,8 @@ sub firewall_ports ($self) {
 
 # ---- lifecycle -------------------------------------------------------------------------------
 
-# root-only directories: the key's, the state's (pinned names, job logs, who asked)
+# root-only directories: the key's, the state's (pinned names, job logs, who asked); and the fleet schema in the
+# suite's database where this node has one (migrate, above)
 sub prepare ($self) {
     my @changed;
     for my $d (fleet_dir(), state_dir(), state_dir() . '/jobs') {
@@ -140,6 +165,7 @@ sub prepare ($self) {
         unless ($self->dry_run) { make_path($d, { mode => 0700 }); chmod 0700, $d }
         push @changed, "made $d (root only)";
     }
+    push @changed, $self->migrate;
     return @changed;
 }
 
@@ -208,10 +234,17 @@ sub check ($self) {
         }
     }
     if ($self->refreshes_overview) {
-        # the overview the admin page shows: written every minute by the timer; old means the timer is not running it
-        my $ov = Hearth::Fleet::Overview::read($self->overview_file);
+        # the overview this master keeps every minute (the suite's database and the file here): none yet is a note;
+        # old means the timer is not running it; with a database block, the database not taking it is a problem --
+        # the login nodes that are not masters would show nothing (or something old) while the file here looks fine
+        my ($ov, $info) = Hearth::Fleet::Overview::load(cfg => $self->config->load, path => $self->overview_file);
         if (!$ov) { push @notes, 'no fleet overview yet (hearth-fleet-refresh.timer writes it within a minute; sudo hearth fleet overview --write now)' }
-        elsif ((my $age = Hearth::Fleet::Overview::age($ov)) > 300) { push @problems, 'the fleet overview is ' . Hearth::Fleet::Overview::ago($age) . ' old -- hearth-fleet-refresh.timer is not refreshing it (journalctl -u hearth-fleet-refresh)' }
+        elsif ((my $age = Hearth::Fleet::Overview::age($ov)) > Hearth::Fleet::Overview::OLD_AFTER) { push @problems, 'the fleet overview is ' . Hearth::Fleet::Overview::ago($age) . ' old -- hearth-fleet-refresh.timer is not refreshing it (journalctl -u hearth-fleet-refresh)' }
+        if ($info->{db_error}) { push @problems, "the fleet overview does not reach the suite's database: $info->{db_error}" }
+        elsif ($info->{database} && $info->{file} && (!$info->{db_row} || $info->{file_at} - ($info->{db_at} // 0) > Hearth::Fleet::Overview::OLD_AFTER)) {
+            push @problems, 'the fleet overview is in the file here but ' . ($info->{db_row} ? 'the suite\'s database has one ' . Hearth::Fleet::Overview::ago($info->{file_at} - $info->{db_at}) =~ s/ ago$//r . ' older' : 'not in the suite\'s database')
+                          . ' -- the refresh is not writing it there (journalctl -u hearth-fleet-refresh); the other login nodes read the database';
+        }
     }
     return { problems => \@problems, notes => \@notes };
 }
@@ -225,7 +258,8 @@ sub status_text ($self) {
 
 sub data ($self) {
     return ((-d state_dir() ? { what => 'the pinned node names, the job logs and who asked', path => state_dir() } : ()),
-            (-f $self->overview_file ? { what => 'the fleet overview the admin page shows', path => $self->overview_file } : ()));
+            (-f $self->overview_file ? { what => 'the fleet overview the admin page shows', path => $self->overview_file } : ()),
+            ($self->has_database ? { what => 'the fleet overview in the suite\'s database (schema fleet)', db => 1 } : ()));
 }
 
 1;

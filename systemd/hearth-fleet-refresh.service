@@ -4,10 +4,11 @@ Documentation=man:hearth(8)
 After=network-online.target hearth-fleet.service
 
 # What hearth-fleet-refresh.timer runs every minute on a node that asks the fleet (a master key and
-# fleet.nodes) and reads the overview (the login feature or the metrics server here, or
+# fleet.nodes) and reads the overview (the metrics server or the login feature here, or
 # features.fleet.overview: true): `hearth fleet overview --write` asks every node through its listener
-# (each answers from its 30 s cache when another master just asked) and writes
-# /var/lib/hearth/fleet-overview.json (0640 root:hearth) for the admin page, and fleet.prom on the
+# (each answers from its 30 s cache when another master just asked) and keeps the overview in the
+# suite's database (the row fleet.overview, read by every login node's admin page) and in
+# /var/lib/hearth/fleet-overview.json here (0640 root:hearth, the fallback), and fleet.prom on the
 # metrics server. Elsewhere it exits 0 with one line.
 [Service]
 Type=oneshot

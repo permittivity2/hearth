@@ -476,7 +476,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is_deeply [ $by_hand->reconcile ], [], 'reconcile stops nothing where the timer belongs';
     spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
     is_deeply [ $mod->units ], ['hearth-fleet-refresh.timer'], 'the login feature enabled here: tied (the admin page shows the grid)';
-    is_deeply [ $mod->overview_consumed ], [ 1, 'the login feature is enabled here: the admin page shows the grid' ];
+    is_deeply [ $mod->overview_consumed ], [ 1, 'the login feature is enabled here: the admin page shows the grid, and the suite\'s database carries it to every login node' ];
     my $off = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, overview => 0 }, runner => $runner, probe => sub ($m) { $probe });
     is_deeply [ $off->units ], [], 'features.fleet.overview: false: not tied even with the login feature here';
     is_deeply [ $off->overview_consumed ], [ 0, 'features.fleet.overview: false' ];
@@ -502,6 +502,28 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     is $mod->status_text, 'answering on 198.51.100.8:8470, 1 master', 'status text with the masters';
     { local $ENV{HEARTH_FLEET_INSIDE} = 1; is_deeply $mod->health, { up => 1, answers => 1, hearthd => $Hearth::VERSION, inside => 1 }, 'inside the listener: answering, no probe' }
     is_deeply [ $mod->data ], [ { what => 'the pinned node names, the job logs and who asked', path => "$d/fleetstate" }, { what => 'the fleet overview the admin page shows', path => "$d/fleetstate/overview.json" } ], 'what forget keeps: the state, and the overview';
+    # the suite's database: with a database block here the fleet schema is migrated on prepare (a stand-in), the
+    # overview row is data forget names, and the doctor says when the refresh does not reach the database
+    our $fleet_db_fail;
+    {
+        package FakeFleetStore44; sub new { bless {}, $_[0] } sub dbh ($self) { $self } sub row ($self) { die $main::fleet_db_fail if $main::fleet_db_fail; return undef }
+        no warnings qw(redefine once);
+        require Hearth::Fleet::Store;
+        *Hearth::Fleet::Store::for_config = sub ($class, $cfg) { return (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} }) ? FakeFleetStore44->new : undef };
+    }
+    is $mod->has_database, 0, 'no database block: the file alone'; is_deeply [ $mod->migrate ], [], '... and no migration';
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.30\n  name: hearth\n  user: hearth\n");
+    is $mod->has_database, 1, 'a database block';
+    my $with_db = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => $runner, probe => sub ($m) { $probe }, migrate => sub ($self) { ('migrated fleet to 001') });
+    is_deeply [ $with_db->prepare ], ['migrated fleet to 001'], 'prepare migrates the fleet schema (the directories are there already)';
+    is_deeply [ grep { $_->{db} } $with_db->data ], [ { what => 'the fleet overview in the suite\'s database (schema fleet)', db => 1 } ], 'the overview row is data forget names (hearth forget db --data drops it)';
+    $fleet_db_fail = "DBD::Pg::st execute failed: ERROR:  relation \"fleet.overview\" does not exist\n";
+    $c = $with_db->check;
+    like join('|', @{ $c->{problems} }), qr/the fleet overview does not reach the suite's database: ERROR: relation "fleet\.overview" does not exist -- the fleet schema is not in the suite's database yet: sudo hearth apply \(or hearth db migrate fleet\) on a node with a database block/, 'the table missing: a problem with what to do' or diag explain $c;
+    $fleet_db_fail = undef;
+    $c = $with_db->check;
+    like join('|', @{ $c->{problems} }), qr/the fleet overview is in the file here but not in the suite's database -- the refresh is not writing it there \(journalctl -u hearth-fleet-refresh\); the other login nodes read the database/, 'a file here and no row: the refresh is not reaching the database' or diag explain $c;
+    unlink "$d/config.d/database.yml";
     # reconcile (Hearth::Daemon's): an old daemon is restarted
     @runs = ();
     $probe = { up => 1, answers => 1, hearthd => '0.1.0', names => [] };

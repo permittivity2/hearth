@@ -236,23 +236,44 @@ answered; who is behind) and **Floating addresses** (when any node reports a vip
 the address, which node holds it -- `nobody` or `split: a, b` in red -- and the members of the pool). `hearth fleet
 overview` prints the same vip lines under the terminal grid.
 
-The daemon asks nothing of any node: it **reads a file** a root timer writes.
+The daemon asks nothing of any node: it **reads what the masters keep** -- the overview is suite state, so a
+master's refresh writes it **into the suite's database** (the one row `fleet.overview`, schema `fleet`,
+`schema/fleet/001_overview.sql`) as well as into a file on the master. Every login node shares that database,
+so a login node behind an edge's round robin shows the same grid on every request **without a master key, a
+timer or a file of its own**; the page says whose overview it is and how old ("from node-a, 40 s ago").
 
 - **`hearth-fleet-refresh.timer`**, every minute (`OnBootSec=1min`), runs `hearth fleet overview --write --quiet`
-  on a node that asks the fleet -- a master key here and `fleet.nodes` set -- **and reads the overview**: the
-  **login** feature is enabled here (the admin page shows the grid), or this node is the **metrics server**
-  (`features.metrics.server`: `fleet.prom`), or **`features.fleet.overview: true`** says so by hand;
-  `features.fleet.overview: false` turns it off even there. The fleet feature ties the timer to hearth.target
-  on such a node and stops and unties it elsewhere (`hearth fleet key` applies the feature at once and says
-  which it is; `fleet.nodes` or a feature switched by hand takes effect at the next `hearth apply`). A master
-  key alone -- a node that holds one only to prove DNS-01 through the dns node (below) -- does not make a node
-  ask the whole fleet every minute. `hearth fleet overview` by hand works on any master; anywhere else the
-  unit exits 0 with one line.
+  on a node that asks the fleet -- a master key here and `fleet.nodes` set -- **and reads the overview**:
+  **`features.fleet.overview: true`** says so by hand (`false` turns it off whatever else is here); else this
+  node is the **metrics server** (`features.metrics.server`: it writes `fleet.prom`); else the **login** feature
+  runs here -- only when the node is a master anyway: the database carries the overview to a login node, so
+  nobody makes a login node a master for the fleet screen's sake. The fleet feature ties the timer to
+  hearth.target on such a node and stops and unties it elsewhere (`hearth fleet key` applies the feature at
+  once and says which it is; `fleet.nodes` or a feature switched by hand takes effect at the next `hearth
+  apply`). A master key alone -- a node that holds one only to prove DNS-01 through the dns node (below) --
+  does not make a node ask the whole fleet every minute. `hearth fleet overview` by hand works on any master;
+  anywhere else the unit exits 0 with one line.
 - The run asks every node for `status` and `doctor` through its listener, **in parallel** (forked children,
   ten at a time: a dead node costs its timeout once, about 6 s), merges both with the pins (certificate
-  name, version, last contact) and writes **`/var/lib/hearth/fleet-overview.json`**, 0640 `root:hearth`, whole
-  and renamed into place. The login daemon (user `hearth-login`, group `hearth`) reads it. The doctor notes
-  a master without an overview yet and flags one over five minutes old.
+  name, version, last contact), stamps the structure with `written_by` (the master's hostname) and
+  `written_at`, and keeps it in two places: the row **`fleet.overview`** in the suite's database (when the
+  node has a `database:` block -- a node without one, an edge or the backup server, writes the file alone, no
+  error) and **`/var/lib/hearth/fleet-overview.json`**, 0640 `root:hearth`, whole and renamed into place. The
+  database never fails the timer's run: when it does not take the overview (the table not there yet, the
+  cluster away) the file is still written and the journal says why.
+- **A reader** -- the login daemon through its own database handle, `hearth fleet overview` on a node that
+  asks no nodes, `--cached` anywhere -- takes the database row while it is **fresh** (not older than three
+  minutes, three refreshes); otherwise the fresher of the row and the file here; a node without a database
+  block has the file alone. The page and the terminal grid say which it was and whose ("from node-a, 40 s ago
+  (the suite's database)"); with nothing anywhere they say so plainly: *no fleet overview yet: no master of
+  this suite has refreshed it*.
+- **The doctor**: on a refreshing master, no overview yet is a note, one over five minutes old a problem, and
+  the database not taking it a problem that says what to do (`hearth apply`, or `hearth db migrate fleet`,
+  on a node with a database block, when the schema is missing). On a login node that is not a master, an
+  overview missing or older than five minutes is a note -- *no master has refreshed the fleet overview since
+  ...: check hearth-fleet-refresh.timer on the masters* -- never a problem of that node. The fleet schema is
+  migrated like every module's: by the db feature's apply on the database node, and by the fleet feature's
+  apply on a node pointed at a remote cluster, so the table is there before the first refresh.
 - With the metrics feature on here, it also writes **`fleet.prom`** into the node exporter's textfile
   directory: `hearth_fleet_node_up{fleet_node,hostname,hearthd} 0|1`, `hearth_fleet_feature_state{fleet_node,hostname,
   fleet_feature} 0|1|2|3` (off, ok, problem, down) and `hearth_fleet_overview_seconds`. The metrics server scrapes
@@ -263,8 +284,10 @@ The daemon asks nothing of any node: it **reads a file** a root timer writes.
 hearth fleet overview              the grid in the terminal, from a fresh ask (exit 1 when anything is wrong)
 hearth fleet overview --json       the structure: generated_at, from, features (the columns), nodes (one row each,
                                    features => { <name> => { state, problems, notes } }, warnings, problems, counts), summary
-hearth fleet overview --cached     the file the timer wrote, and when it was asked (stale after three minutes)
-hearth fleet overview --write      ask and write the file (and fleet.prom); what the timer runs; exit 0 always
+hearth fleet overview --cached     what the masters last kept -- the suite's database, else the file here -- with
+                                   whose it is and when it was asked (stale after three minutes); the same on a
+                                   node that asks no nodes, without the flag
+hearth fleet overview --write      ask and keep it (the database, the file, fleet.prom); what the timer runs; exit 0 always
 ```
 
 ```
@@ -279,8 +302,9 @@ node-c (203.0.113.11)    UNREACHABLE: no listener on 203.0.113.11:8470 (sudo hea
 3 nodes, 2 reachable, 2 features with problems
 ```
 
-`GET /admin/fleet.json` (the admin role, like the page) serves the structure with `age_seconds` and `stale`;
-`hearth fleet overview --json` prints it from a fresh ask. The MCP server offers `fleet overview` as a read.
+`GET /admin/fleet.json` (the admin role, like the page) serves the structure with `written_by`, `written_at`,
+`source` (`database` or `file`), `age_seconds` and `stale`; `hearth fleet overview --json` prints it from a
+fresh ask on a master, from what was kept elsewhere. The MCP server offers `fleet overview` as a read.
 
 ## The config
 
@@ -292,7 +316,7 @@ features:
                                #  node's, else the address on the metrics node's network, else the first global IPv4)
     port: 8470
     cache_seconds: 30          # a status/doctor answer is served to every master asking within this window (0: never)
-    overview: true             # refresh the fleet overview here (default: where the login feature or the metrics
+    overview: true             # refresh the fleet overview here (default: where the metrics server or the login feature
                                #  server is; false turns the timer off even there)
 fleet:
   nodes: [203.0.113.9, 203.0.113.10]      # the nodes `hearth fleet nodes|status|doctor` go through
@@ -322,7 +346,8 @@ hand, or is in the exporter's own masters and travels that way.
 `hearth status` shows `answering on 203.0.113.10:8470, 2 masters`; `hearth doctor` checks that the
 listener answers on its address, that the certificate carries the node's name, and reports a malformed
 `fleet.masters` entry as a problem, and a `cache_seconds` that is not a number; on a master that refreshes
-the overview, an overview over five minutes old is a problem too (the refresh timer is not running it). Notes (not problems): no master allowed yet (and how to allow one), a
+the overview, an overview over five minutes old is a problem too (the refresh timer is not running it), and so is the
+suite's database not taking it (the words say what to do). Notes (not problems): no master allowed yet (and how to allow one), a
 master that has never asked, no master key on this node (only needed to ask others), no overview yet, and with
 `fleet.dns` set whether each dns node's listener answers (`fleet.dns 203.0.113.9: listener answering (ns.example.com)`;
 `fleet.dns` naming this node while the dns feature is off here is a problem). `hearth fleet nodes` lists the
@@ -348,12 +373,13 @@ so the grid files them under the feature.
 | `/var/lib/hearth/fleet/nodes.yml` | the certificate name pinned for each node asked from here (`by_hand: 1` when `hearth fleet trust` wrote it) |
 | `/var/lib/hearth/fleet/seen.json` | which master asked last, and when (the doctor's note, `hearth fleet allow`) |
 | `/var/lib/hearth/fleet/jobs/` | job records and logs, a day |
-| `/var/lib/hearth/fleet-overview.json` | the fleet overview the admin page shows (`hearth fleet overview --write`, the timer; 0640 root:hearth) |
+| `/var/lib/hearth/fleet-overview.json` | the fleet overview as this master last kept it (`hearth fleet overview --write`, the timer; 0640 root:hearth) -- the fallback; the suite's database row `fleet.overview` is what every login node reads |
 | `/run/hearth/applied` | touched by every `hearth apply` at its end: the listener drops its cached status/doctor answers when it changes |
 | `/var/lib/prometheus/node-exporter/fleet.prom` | the same as numbers for the metrics server, when the metrics feature is on here |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
 
-`hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview (`--data` removes them) and never touches the master key.
+`hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview file (`--data` removes them) and never touches the master key;
+the overview row in the database is the db feature's (`hearth forget db --data` drops the whole database).
 
 ## This version
 
