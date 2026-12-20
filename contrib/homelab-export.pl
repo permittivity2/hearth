@@ -103,6 +103,9 @@ SQL
         # the account's own domain in Hearth is its address with the @ made a dot: a catch-all for exactly that is the rule
         # there already; one with another label (ann.smith -> ann-smith, a de-duplicating number) is kept as a catch-all alias
         if ($a->{source} eq '@' . ($owner =~ s/\@/./r)) { next }
+        # an identity row (ann@home.test -> ann@home.test) punched through the old fleet's base-domain catch-all; Hearth maps an
+        # account's own address to itself before any catch-all, so there is nothing to import
+        if ($a->{source} eq $a->{destination}) { next }
         push @{ $alias_of{$owner} }, { address => $a->{source}, ($a->{destination} ne $owner ? (forward_to => $a->{destination}) : ()), ($a->{active} ? () : (enabled => JSON::PP::false)) };
     }
     for my $b (@$blocks) {

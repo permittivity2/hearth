@@ -35,6 +35,7 @@ my $aliases = [
     { source => '@ann.home.test', destination => 'ann@home.test', active => 1 },        # her per-user masking domain: Hearth's rule already, nothing to import
     { source => '@bobby.home.test', destination => 'bob@home.test', active => 1 },      # a label that is not the local part (de-duplicated there): kept as a catch-all
     { source => 'shared@home.test', destination => 'dan@other.test', active => 1 },    # an alias at this domain owned by an account of another
+    { source => 'ann@home.test', destination => 'ann@home.test', active => 1 },        # an identity row (the old fleet's way past a base-domain catch-all): nothing to import
 ];
 my $blocks = [
     { recipient => 'junk@home.test', user_email => 'ann@home.test', action => 'REJECT' },
