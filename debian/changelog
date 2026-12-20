@@ -1,3 +1,39 @@
+hearthd (0.72.0) unstable; urgency=medium
+
+  [ fleet ]
+  * The fleet overview is suite state: every refreshing master writes it
+    to the suite's database (fleet.overview) beside the file, and every
+    login node reads it from there -- the fleet screen behind an edge's
+    round robin no longer needs a master key on the node that answers.
+    "from <node>, N s ago" on the page; a note when no master refreshes.
+
+  [ db ]
+  * The doctor on a Patroni leader says when the hearth role's password
+    in the database is not the one in the secrets file (hearth apply
+    resets it); a replica stuck creating itself for two minutes shows
+    Patroni's last error and the remedy (join from the leader).
+
+  [ dns ]
+  * A config CNAME displaces every derived record of its name (an apex
+    CNAME is refused; the zone's SOA and NS stay); a CNAME beside other
+    records at one name is a config problem.
+
+  [ apply ]
+  * hearth forget unmasks every unit it recorded as masked for the
+    feature, not only the ones the module lists at that moment (a master's
+    fleet refresh timer stayed masked after disable + forget).
+
+  [ contrib ]
+  * homelab-export.pl zone keeps NS rows (other zones' own nameservers,
+    delegations) and their glue; --base-domain leaves out the apex NS rows
+    Hearth derives.
+
+  [ docs ]
+  * deploying: the second and third Patroni members, and the second
+    member of any pool (mail, webmail, badips), join from the first
+    member -- the role passwords live where they were made.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 18:54:14 -0600
 hearthd (0.71.0) unstable; urgency=medium
 
   [ dns ]
