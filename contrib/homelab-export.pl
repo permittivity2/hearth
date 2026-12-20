@@ -17,10 +17,16 @@
 #   homelab-export.pl roundcube-contacts --email ann@example.com    > contacts.vcf   # hearth contacts import ann@example.com contacts.vcf
 #
 # Roles: site_admin -> admin, user -> user, anything else dropped. Aliases: domainadmin.mail_aliases
-# whose destination is the account become its aliases (active = false -> paused; `@domain` is a
+# whose destination is an account become its aliases (active = false -> paused; `@domain` is a
 # catch-all); a destination that is no account is a forward and is attached to the account named by
 # --forward-owner, else reported. Blocked recipients (domainadmin.recipient_access, action REJECT,
 # user_email set) become paused aliases of that account; the ones without an owner are reported.
+# The accounts are the domain's; the owners may be anyone's: the old fleet keeps all its accounts at one
+# domain and routes the others into them (a catch-all `@other.example -> ann@home.example` and the blocks
+# under other.example, owned by ann). What is under --domain but belongs to an account of another domain
+# comes out as an alias-only line per owner after the accounts -- {"email": owner, "aliases": [...]}, no
+# password_hash -- which `hearth account import` adds to the account that is there already (import the
+# owner's own domain first); a domain with no accounts of its own exports only such lines.
 # The old fleet's per-user masking domains (`@<label>.<domain>` catch-all rows, post-cutover #75) and
 # the blocks under them come along too: in Hearth every account owns `<local>.<domain>` by rule
 # (docs/mail.md), so a catch-all for exactly that domain is left out (nothing to import), one whose
@@ -62,13 +68,14 @@ my %ROLE = (site_admin => 'admin', user => 'user');
 
 sub export_accounts ($dbh, %o) {
     my $domain = lc($o{domain} // '') or die "accounts: --domain is required\n";
-    my $users = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $domain);
+    # every account of the old fleet, not only the domain's: an alias or a block under this domain may belong
+    # to an account of another domain (a catch-all domain with no accounts of its own, routed into one mailbox)
+    my $users = $dbh->selectall_arrayref(<<'SQL', { Slice => {} });
 SELECT u.id, lower(u.email) AS email, u.password_hash, u.active, u.created_at,
        coalesce(array_to_string(array_agg(r.name ORDER BY r.name) FILTER (WHERE r.name IS NOT NULL), ','), '') AS roles
   FROM api.users u
   LEFT JOIN api.user_roles ur ON ur.user_id = u.id
   LEFT JOIN api.roles r ON r.id = ur.role_id
- WHERE lower(split_part(u.email, '@', 2)) = ?
  GROUP BY u.id
  ORDER BY lower(u.email)
 SQL
@@ -85,12 +92,14 @@ SELECT lower(recipient) AS recipient, lower(user_email) AS user_email, action
  WHERE lower(split_part(recipient, '@', 2)) = ? OR lower(split_part(recipient, '@', 2)) LIKE '%' || ?
  ORDER BY lower(recipient)
 SQL
-    my %by_email = map { $_->{email} => $_ } @$users;
+    my %by_email = map { $_->{email} => $_ } @$users;                                        # every account
+    my @here = grep { (split /\@/, $_->{email})[1] eq $domain } @$users;                   # the domain's own
+    my $forward_owner = defined $o{forward_owner} ? lc $o{forward_owner} : undef;
+    die "accounts: --forward-owner $forward_owner is no account of the old fleet\n" if defined $forward_owner && !$by_email{$forward_owner};
     my (%alias_of, @notes);
     for my $a (@$aliases) {
-        my $owner = $by_email{ $a->{destination} } ? $a->{destination}
-                  : ($o{forward_owner} && $by_email{ lc $o{forward_owner} }) ? lc $o{forward_owner} : undef;
-        if (!$owner) { push @notes, "alias $a->{source} -> $a->{destination}: the destination is no account of $domain and no --forward-owner was given; skipped"; next }
+        my $owner = $by_email{ $a->{destination} } ? $a->{destination} : $forward_owner;
+        if (!$owner) { push @notes, "alias $a->{source} -> $a->{destination}: the destination is no account and no --forward-owner was given; skipped"; next }
         # the account's own domain in Hearth is its address with the @ made a dot: a catch-all for exactly that is the rule
         # there already; one with another label (ann.smith -> ann-smith, a de-duplicating number) is kept as a catch-all alias
         if ($a->{source} eq '@' . ($owner =~ s/\@/./r)) { next }
@@ -98,12 +107,13 @@ SQL
     }
     for my $b (@$blocks) {
         next unless uc($b->{action} // '') =~ /^(REJECT|DISCARD)/;
-        if (!$b->{user_email} || !$by_email{ $b->{user_email} }) { push @notes, "blocked recipient $b->{recipient}: no owning account recorded; skipped (block it by hand: hearth account alias add + disable)"; next }
+        if (!$b->{user_email}) { push @notes, "blocked recipient $b->{recipient}: no owning account recorded; skipped (block it by hand: hearth account alias add + disable)"; next }
+        if (!$by_email{ $b->{user_email} }) { push @notes, "blocked recipient $b->{recipient}: its owner $b->{user_email} is no account; skipped (block it by hand: hearth account alias add + disable)"; next }
         next if grep { $_->{address} eq $b->{recipient} } @{ $alias_of{ $b->{user_email} } // [] };
         push @{ $alias_of{ $b->{user_email} } }, { address => $b->{recipient}, enabled => JSON::PP::false };
     }
-    my @lines;
-    for my $u (@$users) {
+    my (@lines, @info);
+    for my $u (@here) {
         my @roles = grep { defined } map { $ROLE{$_} } split /,/, $u->{roles};
         my %seen; @roles = grep { !$seen{$_}++ } @roles;
         push @lines, $J->encode({
@@ -112,7 +122,16 @@ SQL
             (@{ $alias_of{ $u->{email} } // [] } ? (aliases => $alias_of{ $u->{email} }) : ()),
         });
     }
-    return (\@lines, \@notes);
+    # what is under this domain but belongs to an account of another: an alias-only line per owner (no password_hash --
+    # hearth account import adds the aliases to the account, which must be there already: import its own domain first)
+    my %here = map { $_->{email} => 1 } @here;
+    for my $owner (sort grep { !$here{$_} } keys %alias_of) {
+        push @lines, $J->encode({ email => $owner, aliases => $alias_of{$owner} });
+        my $n = @{ $alias_of{$owner} };
+        push @info, "$owner (an account of " . (split /\@/, $owner)[1] . "): $n alias" . ($n == 1 ? '' : 'es') . " under $domain -- an alias-only line; import that account's own domain first";
+    }
+    push @info, "no account has $domain as its own domain" . (@lines ? '' : ' and nothing under it belongs to one: nothing to import') unless @here;
+    return (\@lines, \@notes, \@info);
 }
 
 # ---- notes -----------------------------------------------------------------------------------------
@@ -387,7 +406,7 @@ sub main (@argv) {
     $o{dsn} //= $what eq 'zone' ? 'dbi:Pg:dbname=powerdns' : 'dbi:Pg:dbname=homelab';     # PowerDNS keeps its own database on the old fleet
     my $dbh = connect_db($o{dsn});
     my ($result, $notes);
-    if    ($what eq 'accounts') { ($result, $notes) = export_accounts($dbh, %o); print "$_\n" for @$result }
+    if    ($what eq 'accounts') { my $info; ($result, $notes, $info) = export_accounts($dbh, %o); print "$_\n" for @$result; print STDERR "$_\n" for @$info }
     elsif ($what eq 'notes')    { ($result, $notes) = export_notes($dbh, %o);    print "$_\n" for @$result }
     elsif ($what eq 'domains')  { ($result, $notes) = export_domains($dbh, %o);  print "$_\n" for @$result }
     elsif ($what eq 'zone')     { ($result, $notes) = export_zone($dbh, %o); binmode STDOUT, ':encoding(UTF-8)' unless $o{json}; print "$_\n" for @$result }

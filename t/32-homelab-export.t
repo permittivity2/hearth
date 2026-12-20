@@ -25,6 +25,7 @@ my $users = [
     { id => 1, email => 'ann@home.test', password_hash => '$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA', active => 1, created_at => '2024-01-02 03:04:05+00', roles => 'site_admin,user' },
     { id => 2, email => 'bob@home.test', password_hash => '$6$rounds=5000$x$y', active => 0, created_at => '2024-02-02 03:04:05+00', roles => 'user,system_agent' },
     { id => 3, email => 'cat@home.test', password_hash => '$2y$10$abc', active => 1, created_at => '2024-03-02 03:04:05+00', roles => '' },
+    { id => 4, email => 'dan@other.test', password_hash => '$6$rounds=5000$d$d', active => 1, created_at => '2024-04-02 03:04:05+00', roles => 'user' },   # an account of another domain
 ];
 my $aliases = [
     { source => 'shop@home.test', destination => 'ann@home.test', active => 1 },
@@ -33,6 +34,7 @@ my $aliases = [
     { source => 'out@home.test', destination => 'ann@elsewhere.example', active => 1 },
     { source => '@ann.home.test', destination => 'ann@home.test', active => 1 },        # her per-user masking domain: Hearth's rule already, nothing to import
     { source => '@bobby.home.test', destination => 'bob@home.test', active => 1 },      # a label that is not the local part (de-duplicated there): kept as a catch-all
+    { source => 'shared@home.test', destination => 'dan@other.test', active => 1 },    # an alias at this domain owned by an account of another
 ];
 my $blocks = [
     { recipient => 'junk@home.test', user_email => 'ann@home.test', action => 'REJECT' },
@@ -40,10 +42,11 @@ my $blocks = [
     { recipient => 'nobody@home.test', user_email => undef, action => 'REJECT' },
     { recipient => 'ok@home.test', user_email => 'ann@home.test', action => 'OK' },
     { recipient => 'leak@ann.home.test', user_email => 'ann@home.test', action => 'REJECT' },   # a blocked address at her masking domain
+    { recipient => 'dansjunk@home.test', user_email => 'dan@other.test', action => 'REJECT' },  # a block at this domain owned by the account of another
 ];
 my $dbh = FakeDBH->new('api.users' => $users, 'domainadmin.mail_aliases' => $aliases, 'domainadmin.recipient_access' => $blocks);
-my ($lines, $notes) = main::export_accounts($dbh, domain => 'home.test');
-is scalar(@$lines), 3, 'three accounts';
+my ($lines, $notes, $info) = main::export_accounts($dbh, domain => 'home.test');
+is scalar(@$lines), 4, 'three accounts of the domain, and one alias-only line';
 my @a = map { JSON::PP->new->decode($_) } @$lines;
 is $a[0]{email}, 'ann@home.test', 'email'; is_deeply $a[0]{roles}, ['admin', 'user'], 'site_admin -> admin'; is $a[0]{status}, 'active', 'active';
 is $a[0]{password_hash}, '$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA', 'hash as it is';
@@ -53,14 +56,50 @@ is $a[1]{status}, 'disabled', 'inactive -> disabled'; is_deeply $a[1]{roles}, ['
 is_deeply $a[1]{aliases}, [ { address => '@home.test' }, { address => '@bobby.home.test' } ], 'the catch-alls: the domain\'s, and his masking domain whose label is not his local part';
 like $dbh->{asked}[1][0], qr/LIKE '%' \|\| \?/, 'aliases under the domain are asked for too'; is $dbh->{asked}[1][2], '.home.test', 'by suffix';
 is_deeply $a[2]{roles}, ['user'], 'no roles -> user'; ok !exists $a[2]{aliases}, 'no aliases key when none';
+is_deeply $a[3], { email => 'dan@other.test', aliases => [ { address => 'shared@home.test' }, { address => 'dansjunk@home.test', enabled => JSON::PP::false } ] },
+    'the alias-only line: the owner of another domain, his alias and his block at this one, no password_hash/roles/status -- after the accounts';
+ok !(grep { $_->{email} eq 'dan@other.test' && exists $_->{password_hash} } @a), 'the other domain\'s account is not exported as an account here';
 is scalar(@$notes), 2, 'two notes';
-like $notes->[0], qr/alias out\@home\.test -> ann\@elsewhere\.example: the destination is no account of home\.test and no --forward-owner/, 'a forward without an owner is noted';
-like $notes->[1], qr/blocked recipient nobody\@home\.test: no owning account/, 'an ownerless block is noted';
+like $notes->[0], qr/^alias out\@home\.test -> ann\@elsewhere\.example: the destination is no account and no --forward-owner was given; skipped$/, 'a forward without an owner is noted';
+like $notes->[1], qr/^blocked recipient nobody\@home\.test: no owning account recorded/, 'an ownerless block is noted';
+is_deeply $info, [ 'dan@other.test (an account of other.test): 2 aliases under home.test -- an alias-only line; import that account\'s own domain first' ], 'the alias-only line is said on stderr';
 ($lines, $notes) = main::export_accounts($dbh, domain => 'home.test', forward_owner => 'ann@home.test');
 @a = map { JSON::PP->new->decode($_) } @$lines;
 ok((grep { $_->{address} eq 'out@home.test' && $_->{forward_to} eq 'ann@elsewhere.example' } @{ $a[0]{aliases} }), 'with --forward-owner the forward is hers');
 is scalar(@$notes), 1, 'one note left';
-like $dbh->{asked}[0][0], qr/FROM api\.users/, 'users queried'; is $dbh->{asked}[0][1], 'home.test', 'by domain';
+like $dbh->{asked}[0][0], qr/FROM api\.users/, 'users queried'; is scalar(@{ $dbh->{asked}[0] }), 1, 'every account of the old fleet, not only the domain\'s (no bind)';
+unlike $dbh->{asked}[0][0], qr/split_part\(u\.email/, 'not narrowed to the domain';
+like(eval { main::export_accounts($dbh, domain => 'home.test', forward_owner => 'Nobody@nowhere.test'); 1 } ? '' : $@, qr/^accounts: --forward-owner nobody\@nowhere\.test is no account of the old fleet$/, 'a --forward-owner that is no account fails plainly (not silently ignored)');
+
+# a domain with no accounts of its own: a catch-all into an account of the first domain, blocked recipients it owns, an
+# ownerless one, a block whose recorded owner is no account, a forward to an outside address
+my $other_aliases = [
+    { source => '@other.example', destination => 'ann@home.test', active => 1 },
+    { source => 'out@other.example', destination => 'pat@elsewhere.example', active => 1 },
+];
+my $other_blocks = [
+    { recipient => 'blink1@other.example', user_email => 'ann@home.test', action => 'REJECT' },
+    { recipient => 'blink2@other.example', user_email => 'ann@home.test', action => 'REJECT' },
+    { recipient => 'orphan@other.example', user_email => undef, action => 'REJECT' },
+    { recipient => 'ghost@other.example', user_email => 'gone@home.test', action => 'REJECT' },
+];
+my $odbh = FakeDBH->new('api.users' => $users, 'domainadmin.mail_aliases' => $other_aliases, 'domainadmin.recipient_access' => $other_blocks);
+($lines, $notes, $info) = main::export_accounts($odbh, domain => 'other.example');
+is scalar(@$lines), 1, 'one line: the alias-only line of the owner';
+is_deeply JSON::PP->new->decode($lines->[0]), { email => 'ann@home.test', aliases => [ { address => '@other.example' }, { address => 'blink1@other.example', enabled => JSON::PP::false }, { address => 'blink2@other.example', enabled => JSON::PP::false } ] },
+    'the catch-all into her account and her blocks there, as her aliases; no account fields';
+is_deeply $notes, [ 'alias out@other.example -> pat@elsewhere.example: the destination is no account and no --forward-owner was given; skipped',
+                    'blocked recipient orphan@other.example: no owning account recorded; skipped (block it by hand: hearth account alias add + disable)',
+                    'blocked recipient ghost@other.example: its owner gone@home.test is no account; skipped (block it by hand: hearth account alias add + disable)' ],
+    'the forward without an owner, the ownerless block and the block whose owner is no account are noted';
+is_deeply $info, [ 'ann@home.test (an account of home.test): 3 aliases under other.example -- an alias-only line; import that account\'s own domain first',
+                   'no account has other.example as its own domain' ], 'said: whose the aliases are, and that the domain has no accounts';
+($lines, $notes) = main::export_accounts($odbh, domain => 'other.example', forward_owner => 'ann@home.test');
+is_deeply JSON::PP->new->decode($lines->[0])->{aliases}[1], { address => 'out@other.example', forward_to => 'pat@elsewhere.example' }, 'with --forward-owner (an account of another domain) the forward is hers too, in the alias-only line';
+is scalar(@$notes), 2, 'the forward note gone';
+($lines, $notes, $info) = main::export_accounts(FakeDBH->new('api.users' => $users, 'domainadmin.mail_aliases' => [], 'domainadmin.recipient_access' => []), domain => 'empty.example');
+is_deeply $lines, [], 'nothing under a domain nobody uses';
+is_deeply $info, [ 'no account has empty.example as its own domain and nothing under it belongs to one: nothing to import' ], 'and it says so';
 
 # notes
 my $ndbh = FakeDBH->new('notes.notes' => [ { title => 'Plan', body => "# Plan\nmore", format => 'markdown', pinned => 1, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-02 10:00:00+00', notebook => 'Work' } ]);
