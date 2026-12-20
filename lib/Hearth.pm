@@ -1,7 +1,7 @@
 package Hearth;
 use v5.36;
 
-our $VERSION = '0.73.0';
+our $VERSION = '0.74.0';
 
 =head1 NAME
 

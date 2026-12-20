@@ -1,3 +1,13 @@
+hearthd (0.74.0) unstable; urgency=medium
+
+  [ web ]
+  * A static site takes autoindex (true, or a list of paths: a directory
+    listing for an apt repository) and headers per path (Cache-Control on
+    /theme/, say); the safety headers are kept inside such a location.
+  * features.web.landing_redirect: www | apex sends the other name of the
+    landing to it with a 301 (the old fleet's apex -> www); off by default.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sat, 19 Dec 2026 21:28:35 -0600
 hearthd (0.73.0) unstable; urgency=medium
 
   [ identity ]
