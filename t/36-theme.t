@@ -77,6 +77,9 @@ like "@{[ $b->build ]}", qr/skin blue\): 8 files/, 'built with the skin\'s extra
 is slurp("$d/built/theme.css"), ":root{--x:blue}\n", 'the skin\'s stylesheet'; is slurp("$d/built/logo.svg"), "<svg>mine</svg>\n", 'the installation\'s default logo still'; ok -f "$d/built/extra.css", 'the extra file served too';
 like join("\n", Hearth::Theme->new(config => { theme => { skin => 'Nope!' } })->check), qr/theme\.skin 'nope!' is not a name/, 'a bad skin name';
 like join("\n", Hearth::Theme->new(config => { theme => { skin => 'red' } })->check), qr/theme\.skin 'red': no such skin/, 'a missing skin';
+make_path("$d/etc/landing"); spew_atomic("$d/etc/landing/index.html", "<h1>landing</h1>\n");
+is_deeply [ Hearth::Theme->new(config => { theme => { skin => 'landing' } })->check ], [ "theme.skin 'landing': $d/etc/landing holds the landing page's files (docs/web.md), it is not a skin" ], 'the landing page\'s directory beside the skins is not a skin';
+is_deeply [ $t->check ], [], 'and it bothers the default skin not at all';
 like join("\n", Hearth::Theme->new(config => { theme => { sites => [ 'x' ], colour => 1 } })->check), qr/theme\.sites must be a list.*\ntheme: unknown key 'colour'/s, 'sites and keys checked';
 is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { theme => { sites => [ { href => '//b.example/', label => 'B' }, { href => '//a.example/', label => 'A', icon => 'notes' } ] } })->sites } ], [ 'A', 'B' ], 'theme.sites replaces the derived tiles';
 is_deeply [ $t->build ], ["built the theme (skin default): 7 files in $d/built"], 'back to default: rebuilt';

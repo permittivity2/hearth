@@ -21,7 +21,7 @@ symlink "$d/nginx/sites-available/default", "$d/nginx/sites-enabled/default";
 spew_atomic("$d/nginx/sites-available/mine.conf", "server { listen 8080; }\n");   # the user's own file: never touched
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
-$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_THEME_DIR} = "$d/theme"; $ENV{HEARTH_THEME_ETC} = "$d/theme-etc";
+$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_LANDING_DIR} = "$d/landing"; $ENV{HEARTH_THEME_DIR} = "$d/theme"; $ENV{HEARTH_THEME_ETC} = "$d/theme-etc";
 
 {
     package Hearth::Module::Shop;
@@ -83,7 +83,7 @@ my %by = map { $_->{name} => $_ } @$sites;
 my $t = $w->render($by{landing});
 like $t, qr/^# Managed by hearth \(web feature\)/m, 'managed header (no version: an upgrade must not rewrite every site)';
 like $t, qr/listen 80 default_server;\n\s+listen \[::\]:80 default_server;\n\s+server_name home\.test www\.home\.test;/, 'landing server block';
-like $t, qr{root \Q$d\E/www/landing;}, 'landing root';
+like $t, qr{root \Q$d\E/landing;}, 'landing root: the built directory (the stock page, nothing of the admin\'s yet)';
 $t = $w->render($by{app});
 like $t, qr/listen 80;\n\s+listen \[::\]:80;\n\s+server_name app\.home\.test;/, 'proxy site has no default_server';
 like $t, qr/proxy_pass http:\/\/127\.0\.0\.1:3000;/, 'proxy_pass'; like $t, qr/proxy_set_header X-Forwarded-Proto \$scheme;/, 'forwarded headers';
@@ -139,8 +139,10 @@ like $t, qr/root \/srv\/wiki;\n\s+index index\.html index\.htm;\n\s+location \/ 
 # ---- reconcile into the temp tree
 @cmds = ();
 my @ch = $w->reconcile;
-like "@ch", qr/wrote the landing page/, 'landing page written';
-ok -f "$d/www/landing/index.html", 'index.html exists'; like slurp("$d/www/landing/index.html"), qr/<h1>home\.test<\/h1>/, 'landing names the base_domain';
+like "@ch", qr/built the landing page \(the stock page\) in \Q$d\E\/landing/, 'landing page built';
+ok -f "$d/landing/index.html", 'index.html exists'; like slurp("$d/landing/index.html"), qr/<h1>home\.test<\/h1>/, 'landing names the base_domain';
+like slurp("$d/landing/index.html"), qr{put your own files \(index\.html, css, images, \.\.\.\) in <code>\Q$d\E/theme-etc/landing/</code>}, 'and says where the admin\'s page goes';
+ok !-e "$d/www/landing", 'nothing is written to the old place any more';
 like "@ch", qr/wrote site landing \(home\.test, www\.home\.test\)/, 'landing site written';
 like "@ch", qr/wrote site app \(app\.home\.test\)/, 'app written'; like "@ch", qr/wrote site wiki/, 'wiki written';
 like "@ch", qr/disabled nginx's stock default site/, 'stock default removed';
@@ -204,10 +206,57 @@ is_deeply [ grep { /nginx -t|reload/ } @cmds ], [ 'nginx -t', 'systemctl --no-as
 @cmds = ();
 is_deeply [ $w->reconcile ], [], 'second reconcile: nothing' or diag explain [ $w->reconcile ];
 is_deeply \@cmds, [], 'no nginx -t or reload when nothing changed';
-# user edits the landing page: kept
-spew_atomic("$d/www/landing/index.html", "<h1>mine</h1>\n");
-$w->reconcile;
-is slurp("$d/www/landing/index.html"), "<h1>mine</h1>\n", 'edited landing page kept';
+# ---- the admin's landing page: files under /etc/hearth/theme/landing (what export | import carries), merged over the
+# stock page into the served root; the old place /var/www/hearth/landing is a fallback for a node that still has its
+# own files there, and the doctor says to move them
+{
+    my $etc = "$d/theme-etc/landing";
+    is_deeply $w->landing_source, { source => 'stock', root => "$d/landing", from => undef, files => 0, www_stale => 0 }, 'nothing of the admin\'s: the stock page';
+    like $w->landing_text, qr/^the stock page, served from \Q$d\E\/landing \(your own page: files in \Q$etc\E\/, then hearth apply\)$/, 'hearth web theme says so';
+    # only a stylesheet: the stock index.html stays, the stylesheet joins it
+    spew_atomic("$etc/css/x.css", "body{color:red}\n");
+    my @c = $w->reconcile;
+    is_deeply \@c, [ "built the landing page (1 file from $etc over the stock page) in $d/landing" ], 'rebuilt with the admin\'s file (no site file changed: nginx reads the files as they are, no reload)' or diag explain \@c;
+    is slurp("$d/landing/css/x.css"), "body{color:red}\n", 'the stylesheet is served'; like slurp("$d/landing/index.html"), qr/<h1>home\.test<\/h1>/, 'over the stock page';
+    is((stat "$d/landing/css/x.css")[2] & 0777, 0644, 'files 0644'); is((stat "$d/landing/css")[2] & 0777, 0755, 'directories 0755');
+    # the admin's own index.html replaces the stock one; a dotfile is left out; a second reconcile changes nothing
+    spew_atomic("$etc/index.html", "<h1>Example landing</h1>\n"); spew_atomic("$etc/.index.html.swp", "editor\n");
+    @c = $w->reconcile;
+    is_deeply \@c, [ "built the landing page (2 files from $etc over the stock page) in $d/landing" ], 'rebuilt with both' or diag explain \@c;
+    is slurp("$d/landing/index.html"), "<h1>Example landing</h1>\n", 'the admin\'s page'; ok !-e "$d/landing/.index.html.swp", 'the dotfile stayed home';
+    is_deeply $w->landing_source, { source => 'theme', root => "$d/landing", from => $etc, files => 2, www_stale => 0 }, 'the source: the theme directory';
+    like $w->landing_text, qr/^2 files from \Q$etc\E\/ over the stock page, served from \Q$d\E\/landing$/, 'hearth web theme names it';
+    like $w->render(($w->sites)[0][0]), qr{root \Q$d\E/landing;}, 'the site serves the built root';
+    is_deeply [ $w->reconcile ], [], 'again: nothing';
+    is_deeply [ grep { /landing/ } map { @{ $_->{notes} } } $w->check ], [], 'nothing for the doctor to say';
+    # a removed file goes (the tree is rebuilt whole), a changed one is replaced
+    unlink "$etc/css/x.css"; rmdir "$etc/css"; spew_atomic("$etc/index.html", "<h1>Example landing v2</h1>\n");
+    like "@{[ $w->reconcile ]}", qr/built the landing page \(1 file from/, 'rebuilt'; ok !-e "$d/landing/css", 'the removed file is gone'; like slurp("$d/landing/index.html"), qr/v2/, 'the new text';
+    # dry run: said, not done
+    { local $w->{cli}{opt}{'dry-run'} = 1; spew_atomic("$etc/index.html", "<h1>v3</h1>\n"); like "@{[ $w->reconcile ]}", qr/^would build the landing page \(1 file from \Q$etc\E over the stock page\) in \Q$d\E\/landing/, 'dry run'; like slurp("$d/landing/index.html"), qr/v2/, 'nothing written' }
+    $w->reconcile;
+    # the fallback: the admin's files in the old place and nothing under the theme directory -> served from there, noted
+    unlink "$etc/index.html", "$etc/.index.html.swp"; rmdir $etc;
+    spew_atomic("$d/www/landing/index.html", "<h1>mine</h1>\n");
+    is_deeply $w->landing_source, { source => 'www', root => "$d/www/landing", from => "$d/www/landing", files => 1, www_stale => 0 }, 'files of the admin\'s in /var/www/hearth/landing: the fallback';
+    @c = $w->reconcile;
+    is_deeply \@c, [ 'updated site landing (home.test, www.home.test)', 'reloaded nginx' ], 'the site points at the old place again, nothing built' or diag explain \@c;
+    like slurp("$d/nginx/sites-available/hearth-landing.conf"), qr{root \Q$d\E/www/landing;}, 'the old root'; is slurp("$d/www/landing/index.html"), "<h1>mine</h1>\n", 'the admin\'s file untouched';
+    is_deeply [ grep { /landing/ } map { @{ $_->{notes} } } $w->check ], [ "the landing's files live in $d/www/landing on this node only: move them to $etc so hearth export | import carries them" ], 'the doctor says to move them';
+    like $w->landing_text, qr/^\Q$d\E\/www\/landing\/, this node's own files \(move them to \Q$etc\E\/ so hearth export \| import carries them\)$/, 'hearth web theme too';
+    # the stock page an older hearthd wrote there is not the admin's: no fallback, no note
+    spew_atomic("$d/www/landing/index.html", $w->landing_html);
+    is $w->landing_source->{source}, 'stock', 'hearth\'s own stock page in the old place counts for nothing';
+    is_deeply [ grep { /landing/ } map { @{ $_->{notes} } } $w->check ], [], 'and nothing is said';
+    # moved (copied) to the theme directory: the theme wins, the leftovers in the old place are noted
+    spew_atomic("$d/www/landing/index.html", "<h1>mine</h1>\n"); spew_atomic("$etc/index.html", "<h1>mine</h1>\n");
+    is_deeply $w->landing_source, { source => 'theme', root => "$d/landing", from => $etc, files => 1, www_stale => 1 }, 'the theme directory wins';
+    is_deeply [ grep { /landing/ } map { @{ $_->{notes} } } $w->check ], [ "the landing page comes from $etc; the files left in $d/www/landing are not served any more (remove them)" ], 'the doctor notes the leftovers';
+    like $w->landing_text, qr/\(the files left in \Q$d\E\/www\/landing are not served: remove them\)$/, 'hearth web theme too';
+    $w->reconcile;
+    unlink "$d/www/landing/index.html", "$etc/index.html"; rmdir "$d/www/landing"; rmdir $etc;
+    $w->reconcile;
+}
 # a site disappears from the config: its files go
 my $w2 = web(sites => { app => { proxy => 'http://127.0.0.1:3000' } });
 @cmds = ();
@@ -245,7 +294,7 @@ sub run (@argv) {
 }
 my ($rc, $out, $err) = run('web', 'sites');
 is $rc, 0, 'sites ok' or diag $err;
-like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\S+\/www\/landing\s+landing\s+in place/m, 'landing row';
+like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\Q$d\E\/landing\s+landing\s+in place/m, 'landing row';
 like $out, qr/^shop\s+shop\.home\.test\s+proxy http:\/\/127\.0\.0\.1:4000\s+shop\s+not written/m, 'a module\'s site appears with its source';
 like $out, qr/^wiki\s+wiki\.home\.test\s+\/srv\/wiki\s+config\s+not written/m, 'config site row';
 ($rc, $out, $err) = run('web', 'render', 'shop');
@@ -402,7 +451,9 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     ok !-e "$d/nginx/sites-available/hearth-landing.conf" && !-e "$d/nginx/sites-enabled/hearth-landing.conf", 'site files gone';
     ok -l "$d/nginx/sites-enabled/default", 'default site back';
     ok -f "$d/nginx/sites-available/mine.conf", "the admin's own file untouched";
-    is_deeply [ map { $_->{path} } $w->data ], ["$d/www"], 'the landing files are data';
+    like "@c", qr/removed the built landing page \(\Q$d\E\/landing\)/, 'the built landing root goes (apply makes it again)'; ok !-d "$d/landing", 'gone';
+    mkdir "$d/www"; spew_atomic("$d/www/landing/index.html", "<h1>mine</h1>\n");   # a node that still served its own files from the old place
+    is_deeply [ map { $_->{path} } $w->data ], ["$d/www"], 'the landing files in the old place are data';
     is_deeply [ $w->forget ], [], 'idempotent';
     like "@{[ $w->forget_data ]}", qr/removed the landing site files \(\Q$d\E\/www\)/, '--data removes them'; ok !-d "$d/www", 'www gone';
     is_deeply [ $w->data ], [], 'nothing left to keep';
@@ -457,7 +508,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     like $r, qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name home\.test;\n    access_log \/var\/log\/nginx\/hearth-landing\.access\.log;\n    error_log  \/var\/log\/nginx\/hearth-landing\.error\.log;\n    return 301 \$scheme:\/\/www\.home\.test\$request_uri;\n\}\nserver \{\n    listen 80 default_server;\n    listen \[::\]:80 default_server;\n    server_name www\.home\.test;\n/m,
         'the apex answers a 301 to www with the path (plain HTTP stays plain); www serves the page as the default server' or diag $r;
     is scalar(() = $r =~ /server_name/g), 2, 'two server blocks'; is scalar(() = $r =~ /default_server/g), 2, 'only the page is the default';
-    like $r, qr/server_name www\.home\.test;\n(?:.*\n)*?    root \Q$d\E\/www\/landing;/, 'the page from the landing root';
+    like $r, qr/server_name www\.home\.test;\n(?:.*\n)*?    root \Q$d\E\/landing;/, 'the page from the landing root';
     my $wa = web(landing_redirect => 'apex'); ($s) = $wa->sites;
     like $wa->render($s->[0]), qr/    server_name www\.home\.test;\n(?:.*\n){2}    return 301 \$scheme:\/\/home\.test\$request_uri;\n\}\nserver \{\n(?:.*\n){2}    server_name home\.test;\n/, 'landing_redirect: apex sends www to the apex' or diag $wa->render($s->[0]);
     unlike web()->render((web()->sites)[0][0]), qr/return 301/, 'off by default: both names serve';
@@ -470,7 +521,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     # hearth web sites says which way
     spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    landing_redirect: www\n");
     my ($rc, $out, $err) = run('web', 'sites');
-    is $rc, 0, 'sites ok' or diag $err; like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\S+\/www\/landing \(home\.test -> www\.home\.test\)\s+landing/m, 'the landing row shows the redirect' or diag $out;
+    is $rc, 0, 'sites ok' or diag $err; like $out, qr/^landing \(default\)\s+home\.test www\.home\.test\s+\Q$d\E\/landing \(home\.test -> www\.home\.test\)\s+landing/m, 'the landing row shows the redirect' or diag $out;
     # with TLS and the https redirect: the apex goes straight to https://www, one hop, on :80 and :443 alike;
     # www's :80 goes to https as every site's does; HSTS rides inside a location with headers too
     mkdir "$d/tls"; local $ENV{HEARTH_TLS_DIR} = "$d/tls";

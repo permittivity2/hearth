@@ -56,13 +56,16 @@ middle click is the browser's: a new tab), so a tile opens in a new tab like any
 `hearth apply` merges the layers into `/var/lib/hearth/theme/`; nginx serves that directory at `/_theme/`
 on every site (`/_theme/theme.css`, `/_theme/logo.svg`, ...), and the daemons read their page parts from
 it. The files are the same on every node that serves pages, and **`hearth export | hearth import` carries them**:
-the bundle takes every file under `/etc/hearth/theme/` (any skin, text as text, a png as base64; up to 2 MB in
-all -- a bigger skin is a package) and the `theme:` block, and import writes the files to the same paths (root,
-0644, directories 0755) and the block as `/etc/hearth/config.d/theme.yml` when the node has no `theme:` of its
-own anywhere. So put the logo on the first node before the others join, and they join with it; a node that
-joined before the logo gets it from the next `export | import` (then `hearth apply` there). Import adds and
-replaces, it never removes: a file a node has that the bundle lacks stays until you remove it by hand. A skin
-under `/usr/share/hearth/theme/<name>/` travels as a package instead and is never in the bundle.
+the bundle takes every file under `/etc/hearth/theme/` (any skin, and the landing page's files under
+`/etc/hearth/theme/landing/` -- `docs/web.md`, "The landing page"; text as text, a png as base64; **up to 8 MB in
+all** -- a bigger skin is a package, a landing page that size a static site of its own) and the `theme:` block, and
+import writes the files to the same paths (root, 0644, directories 0755) and the block as
+`/etc/hearth/config.d/theme.yml` when the node has no `theme:` of its own anywhere. So put the logo -- and the landing
+page, if you have one -- on the first node before the others join, and they join with it; a node that joined before
+gets them from the next `export | import` (then `hearth apply` there). Import adds and replaces, it never removes: a
+file a node has that the bundle lacks stays until you remove it by hand. A skin under
+`/usr/share/hearth/theme/<name>/` travels as a package instead and is never in the bundle. The `landing` directory is
+not a skin (`theme.skin: landing` is a config problem); `/etc/hearth/theme/` holds the skins and it, nothing else.
 
 ## For an app's templates
 

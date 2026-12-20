@@ -20,8 +20,8 @@ use Hearth::Util qw(read_secret write_secret slurp spew_atomic errmsg run_cmd);
 # node of a domain must sign with the same ones) and which selector signs, the fleet
 # block (nodes, edges, metrics, the masters the exporting node answers to), the
 # exporting node's own master key line with its address (fleet.master), and the
-# suite's look: every file under /etc/hearth/theme (the skin, docs/theme.md) and the
-# theme: block. `hearth import` on another node reads it on stdin and writes the
+# suite's look: every file under /etc/hearth/theme (the skin, docs/theme.md, and the
+# landing page's files under landing/, docs/web.md) and the theme: block. `hearth import` on another node reads it on stdin and writes the
 # config drop-ins, secrets, keys and skin files, imports the CA (reissuing its
 # certificate when the certificates feature is on), and allows the masters -- the
 # exporter first of all, so a node trusts its master from the moment it joins
@@ -58,11 +58,12 @@ sub dkim_keys {
     return \%k;
 }
 
-# the skin: every file under /etc/hearth/theme, as a joining node needs it (one that joined without
-# them shows the stock NEED LOGO placeholder); { 'default/logo.svg' => bytes, ... }. Names starting with a
-# dot and anything that is not a regular file are left out -- Hearth::Theme does not read them either.
+# the look: every file under /etc/hearth/theme, as a joining node needs it -- the skin (one that joined without
+# it shows the stock NEED LOGO placeholder) and the landing page's files under landing/ (Hearth::Web serves the
+# same page on every web node); { 'default/logo.svg' => bytes, 'landing/index.html' => bytes, ... }. Names
+# starting with a dot and anything that is not a regular file are left out -- Hearth::Theme does not read them either.
 sub theme_dir { return Hearth::Theme::etc_dir() }
-use constant THEME_MAX => 2 * 1024 * 1024;   # a skin bigger than this is a package, not a bundle
+use constant THEME_MAX => 8 * 1024 * 1024;   # a skin bigger than this is a package, a landing that size a static site of its own, not a bundle
 sub theme_files {
     my $dir = theme_dir();
     my %f;
@@ -122,10 +123,10 @@ sub bundle ($self) {
         my %mail = map { $_ => $m->{$_} } grep { defined $m->{$_} } @{ +DKIM_KEYS };
         $out{mail} = \%mail if %mail;
     }
-    my $theme = theme_files();                           # the look is the suite's: the skin and the theme: block travel
+    my $theme = theme_files();                           # the look is the suite's: the skin, the landing page and the theme: block travel
     if (%$theme) {
         my $total = 0; $total += length $theme->{$_} for keys %$theme;
-        die sprintf("export: the skin under %s is %.1f MB; the bundle carries up to %d MB -- a skin that size is shipped as a package (/usr/share/hearth/theme/<name>, docs/theme.md)\n", theme_dir(), $total / 1048576, THEME_MAX / 1048576) if $total > THEME_MAX;
+        die sprintf("export: the files under %s (the skin and the landing page) are %.1f MB; the bundle carries up to %d MB -- a skin that size is shipped as a package (/usr/share/hearth/theme/<name>, docs/theme.md), a landing page that size is a static site of its own (features.web.sites, docs/web.md)\n", theme_dir(), $total / 1048576, THEME_MAX / 1048576) if $total > THEME_MAX;
         $out{theme_files} = { map { my $b = $theme->{$_}; $_ => (_is_text($b) ? do { utf8::decode($b); +{ text => $b } } : { base64 => encode_base64($b, '') }) } sort keys %$theme };
     }
     $out{theme} = $cfg->{theme} if ref $cfg->{theme} eq 'HASH' && %{ $cfg->{theme} };

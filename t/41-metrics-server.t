@@ -35,7 +35,7 @@ $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1; $ENV{HEARTH_PROC} = "$d/proc";
 $ENV{HEARTH_PROMETHEUS_DIR} = "$d/prom"; $ENV{HEARTH_GRAFANA_DIR} = "$d/grafana"; $ENV{HEARTH_METRICS_SHARE} = "$root/share/metrics";
 $ENV{HEARTH_METRICS_STATE} = "$d/state/fleet.json"; $ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";
-$ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_CA_DIR} = "$d/ca"; $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+$ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_CA_DIR} = "$d/ca"; $ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_LANDING_DIR} = "$d/landing";
 $ENV{HEARTH_SYSTEM_CA} = "$d/system-ca.crt"; spew_atomic("$d/system-ca.crt", "-----BEGIN CERTIFICATE-----\nsystem-root-1\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nsystem-root-2\n-----END CERTIFICATE-----\n");
 
 # ---- the manifest

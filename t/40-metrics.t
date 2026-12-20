@@ -22,7 +22,7 @@ spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n")
 spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(web mail db dns antispam login notes firewall edge badips monitor backup certificates);
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
-$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_THEME_DIR} = "$d/theme"; $ENV{HEARTH_THEME_ETC} = "$d/theme-etc";
+$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_LANDING_DIR} = "$d/landing"; $ENV{HEARTH_THEME_DIR} = "$d/theme"; $ENV{HEARTH_THEME_ETC} = "$d/theme-etc";
 $ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile"; $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_ETC} = "$d/hearth-etc";
 $ENV{HEARTH_MONITOR_STATE} = "$d/state/monitor.yml"; $ENV{HEARTH_BACKUP_STATE} = "$d/state/backup.yml";
 

@@ -321,13 +321,17 @@ F</usr/share/doc/hearthd/identity.md>.
 nginx with its sites generated from the config and B<base_domain>:
 C<features.web.sites.E<lt>nameE<gt>> with C<host> (a bare word means a name
 under base_domain), and C<root> (static files) or C<proxy> (a local service).
-A landing site answers at base_domain and for unknown hosts unless turned off.
+A landing site answers at base_domain and for unknown hosts unless turned off;
+your own page goes under F</etc/hearth/theme/landing/> (carried by C<hearth
+export | hearth import> with the skin) and C<hearth apply> builds the served
+root from it over the stock page.
 Files are F</etc/nginx/sites-available/hearth-E<lt>nameE<gt>.conf>; others
 are never touched; every change is tested with C<nginx -t> and rolled back if
 rejected. Plain HTTP for now.
 
   hearth web sites
   hearth web render <name>
+  hearth web theme
   hearth web test
 
 Full reference: F</usr/share/doc/hearthd/web.md>.

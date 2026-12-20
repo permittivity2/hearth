@@ -22,7 +22,7 @@ spew_atomic("$d/schema/schema.pgsql.sql", "CREATE TABLE domains (id serial, name
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_PDNS_DIR} = "$d/pdns"; $ENV{HEARTH_PDNS_SCHEMA} = "$d/schema/schema.pgsql.sql";
-$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www";
+$ENV{HEARTH_NGINX_DIR} = "$d/nginx"; $ENV{HEARTH_WWW_DIR} = "$d/www"; $ENV{HEARTH_LANDING_DIR} = "$d/landing";
 
 # ---- the probe: build a query, parse a crafted answer with a compression pointer
 my ($id, $q) = Hearth::DNS::Probe::build('www.home.test', 'A', 1234);
