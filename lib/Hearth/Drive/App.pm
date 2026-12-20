@@ -27,7 +27,7 @@ use Hearth::Util qw(parse_size size_text);
 #   GET  /d/<path>            download a file (?inline=1 to show it)   (the placeholder is *rel: 'path' is Mojolicious' own)
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
 #   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
-#   POST /upload              dir + file(s)            POST /mkdir    dir + name
+#   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
 #   POST /rename              path + name              POST /delete   path... (to the trash: <folder>/.Trash/)
 #   POST /move                path... + to (a folder; '' or '/' is the top): each by one rename, whole or not at all
 #   POST /zip                 path... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
@@ -47,7 +47,7 @@ use Hearth::Util qw(parse_size size_text);
 #                             take the folder over its quota (nginx turns that into 507)
 # POSTs must come from a page of ours (Origin or Referer under base_domain). A POST sent with
 # "Accept: application/json" (the page's own script) is answered in JSON instead of a redirect:
-# /upload { ok, uploaded, skipped }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
+# /upload { ok, uploaded, folders, skipped, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
 # people, summary, notice } (ok false when nothing changed: no account with that address, say).
 # /delete, /move and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
 # row belongs to the bar's form, so the ticked paths post together, script or no script); with several,
@@ -442,28 +442,61 @@ sub upload ($c) {
     my ($rel, $dir) = $c->resolve($c->param('dir'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless -d $dir;
+    # tree=1 comes from the page's script with a dropped (or picked) folder: every file's name carries its
+    # path inside the drop ("Trip/Day 1/a.jpg"), folders may come alone (folder=Trip/Empty), and the script
+    # sends a big folder in several requests and tells the sum itself -- so no flash notice for these.
+    my $tree = $c->param('tree') ? 1 : 0;
     my @ups = @{ $c->req->every_upload('file') };
-    return $c->bad('Nothing was uploaded.') unless @ups;
+    my @folders = $tree ? grep { length } @{ $c->every_param('folder') } : ();
+    return $c->bad('Nothing was uploaded.') unless @ups || @folders;
     my $max = $c->app->max_file_mb * 1048576;
     my $id = $c->current->{account_id};
     my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
-    my ($n, @skipped) = (0);
+    my ($n, $made, @skipped, %placed, %under) = (0, 0);
+    # the directory (bytes) for a path inside $dir, every folder of it made on the way; undef when a
+    # part of it will not do (recorded once in @skipped, the files under it counted in %under)
+    my $place = sub ($path) {
+        return $placed{$path} if exists $placed{$path};
+        my ($d, $so_far) = ($dir, '');
+        for my $part (split m{/+}, $path) {
+            $so_far .= (length $so_far ? '/' : '') . $part;
+            if (exists $placed{$so_far} && !defined $placed{$so_far}) { return $placed{$path} = undef }
+            if (!_name_ok($part)) { push @skipped, $so_far; $under{$so_far} = 0; return $placed{$so_far} = $placed{$path} = undef }
+            $d .= '/' . encode('UTF-8', $part);
+            if (!-d $d) {
+                if (-e $d) { push @skipped, "$so_far (a file stands where the folder would go)"; return $placed{$so_far} = $placed{$path} = undef }
+                mkdir $d, 0770 or do { push @skipped, "$so_far (cannot create the folder)"; return $placed{$so_far} = $placed{$path} = undef };   # setgid inherited from the parent
+                $made++;
+            }
+            $placed{$so_far} = $d;
+        }
+        return $placed{$path} = $d;
+    };
+    my $bad_parent = sub ($path) { my @p = split m{/+}, $path; while (@p) { my $k = join '/', @p; return $k if exists $under{$k}; pop @p } return undef };
+    $place->($_) for @folders;
     for my $u (@ups) {
         my $name = $u->filename // '';
-        $name =~ s{.*[/\\]}{};
-        if (!_name_ok($name)) { push @skipped, ($name || 'a file') . ' (not a usable name)'; next }
-        if ($u->size > $max) { push @skipped, "$name (bigger than " . $c->app->max_file_mb . ' MB)'; next }
-        my $file = "$dir/" . encode('UTF-8', $name);
+        my $sub = '';
+        if ($tree) { ($sub, $name) = $name =~ m{^(?:(.*)/)?([^/]*)\z}s; $sub //= '' }
+        else       { $name =~ s{.*[/\\]}{} }
+        my $into = length $sub ? $place->($sub) : $dir;
+        if (!defined $into) { my $k = $bad_parent->($sub); $under{$k}++ if defined $k; next }
+        my $shown = length $sub ? "$sub/$name" : $name;
+        if (!_name_ok($name)) { push @skipped, ($shown || 'a file') . ' (not a usable name)'; next }
+        if ($u->size > $max) { push @skipped, "$shown (bigger than " . $c->app->max_file_mb . ' MB)'; next }
+        my $file = "$into/" . encode('UTF-8', $name);
         my $was = -f $file ? -s _ : undef;
-        if ($limit && $used - ($was // 0) + $u->size > $limit) { push @skipped, "$name (over your quota of " . size_text($limit / 1048576) . ')'; next }
+        if ($limit && $used - ($was // 0) + $u->size > $limit) { push @skipped, "$shown (over your quota of " . size_text($limit / 1048576) . ')'; next }
         $u->move_to($file);
         chmod 0660, $file;
         $used += $u->size - ($was // 0);
         $c->app->add_usage($id, $u->size - ($was // 0), defined $was ? 0 : 1);
         $n++;
     }
-    $c->flash(notice => ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '')) if $n || @skipped;
-    return $c->_done($rel, uploaded => $n, skipped => \@skipped);
+    for (@skipped) { next unless exists $under{$_}; my $k = $under{$_}; $_ .= ' (not a usable name' . ($k ? ", $k file" . ($k == 1 ? '' : 's') . ' in it' : '') . ')' }
+    my $notice = ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . ($made ? ($made == 1 ? ' 1 folder created.' : " $made folders created.") : '') . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '');
+    $c->flash(notice => $notice) if ($n || $made || @skipped) && !$tree;
+    return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice);
 }
 
 sub mkdir ($c) {
@@ -899,7 +932,8 @@ __DATA__
 .upload__input { max-width: 240px; font-size: var(--app-sm); }
 .upload__pick { display: none; }
 .js .upload__pick { display: inline-flex; }
-.js .upload__input, .js .upload__go { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
+.js .upload__input, .js .upload__go, .upload__dirinput { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
+.upload__pickdir[hidden] { display: none; }
 .upload__progress { width: 100%; }
 .upload__progress[hidden] { display: none; }
 /* the listing's columns: n name, s size, sh shared, m when, t type, f from, a actions */
@@ -1001,32 +1035,126 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       .catch(function () { location.href = t.href; });
   });
 
-  /* --- uploads: the file picker sends at once; files dropped on the page go to this folder, on a folder in the tree to that one --- */
-  function upload(files, dir) {
+  /* --- uploads: the file picker sends at once; files dropped on the page go to this folder, on a folder in
+     the tree to that one. A dropped (or picked) folder is walked and its files sent with their paths inside
+     it, in requests of at most the biggest single upload each; the server makes the folders. --- */
+  var MAX_MB = parseInt(main.dataset.maxMb, 10) || 2048, BATCH_FILES = 200;
+  var bar = document.querySelector('.upload__progress'), fill = bar ? bar.querySelector('.progress__bar') : null;
+  try { var said = sessionStorage.getItem('hearth-drive-notice'); if (said) { sessionStorage.removeItem('hearth-drive-notice'); toast(said, /^0 files/.test(said) ? 'error' : 'ok'); } } catch (e) { /* no storage: no notice */ }
+  function post(fd, before, total) {   /* one request; resolves with the JSON answer, rejects with a message */
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/upload');
+      xhr.setRequestHeader('Accept', 'application/json');
+      xhr.upload.onprogress = function (ev) { if (fill && ev.lengthComputable && total) fill.style.width = Math.min(100, Math.round((before + ev.loaded) * 100 / total)) + '%'; };
+      xhr.onload = function () {
+        if (xhr.status === 200) { try { resolve(JSON.parse(xhr.responseText)); } catch (e) { resolve({}); } return; }
+        var msg = (xhr.responseText || '').trim();
+        reject(xhr.status >= 400 && msg && msg.length < 300 && msg[0] !== '<' && msg[0] !== '{' ? msg : '');
+      };
+      xhr.onerror = function () { reject('The upload did not go through. Try again.'); };
+      xhr.send(fd);
+    });
+  }
+  function upload(files, dir) {   /* plain files: one request, the server's notice waits for the folder */
     if (!files || !files.length) return;
     var fd = new FormData(); fd.append('dir', dir);
-    for (var i = 0; i < files.length; i++) fd.append('file', files[i], files[i].name);
-    var bar = document.querySelector('.upload__progress'), fill = bar ? bar.querySelector('.progress__bar') : null;
+    var total = 0;
+    for (var i = 0; i < files.length; i++) { fd.append('file', files[i], files[i].name); total += files[i].size; }
     if (bar) { bar.hidden = false; fill.style.width = '0%'; }
     toast(files.length === 1 ? 'Uploading ' + files[0].name : 'Uploading ' + files.length + ' files');
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', '/upload');
-    xhr.setRequestHeader('Accept', 'application/json');
-    xhr.upload.onprogress = function (ev) { if (fill && ev.lengthComputable) fill.style.width = Math.round(ev.loaded * 100 / ev.total) + '%'; };
-    xhr.onload = function () {
-      if (xhr.status === 200) { location.href = relUrl(dir); return; }
+    post(fd, 0, total).then(function () { location.href = relUrl(dir); }, function (msg) { if (bar) bar.hidden = true; if (msg) toast(msg, 'error'); else location.href = relUrl(dir); });
+  }
+  function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+  function uploadTree(tree, dir) {   /* tree = { files: [{ file, path }], folders: [path], hidden: n } */
+    var files = tree.files.filter(function (f) { return f.file.size <= MAX_MB * 1048576; });
+    var tooBig = tree.files.length - files.length, total = 0;
+    files.forEach(function (f) { total += f.file.size; });
+    if (!files.length && !tree.folders.length) { toast(tooBig ? plural(tooBig, 'file') + ' bigger than ' + MAX_MB + ' MB: not uploaded.' : 'Nothing to upload in that folder.', 'error'); return; }
+    var batches = [], cur = null, curBytes = 0;
+    files.forEach(function (f) {
+      if (!cur || cur.length >= BATCH_FILES || curBytes + f.file.size > MAX_MB * 1048576) { cur = []; curBytes = 0; batches.push(cur); }
+      cur.push(f); curBytes += f.file.size;
+    });
+    if (!batches.length) batches.push([]);
+    if (bar) { bar.hidden = false; fill.style.width = '0%'; }
+    toast('Uploading ' + plural(files.length, 'file') + (tree.folders.length ? ' in ' + plural(tree.folders.length, 'folder') : ''));
+    var sum = { uploaded: 0, folders: 0, skipped: [] }, sent = 0;
+    var chain = Promise.resolve();
+    batches.forEach(function (b, i) {
+      chain = chain.then(function () {
+        var fd = new FormData(); fd.append('dir', dir); fd.append('tree', '1');
+        if (i === 0) tree.folders.forEach(function (p) { fd.append('folder', p); });
+        var bytes = 0;
+        b.forEach(function (f) { fd.append('file', f.file, f.path); bytes += f.file.size; });
+        return post(fd, sent, total).then(function (d) {
+          sent += bytes;
+          sum.uploaded += d.uploaded || 0; sum.folders += d.folders || 0; if (d.skipped) sum.skipped = sum.skipped.concat(d.skipped);
+        });
+      });
+    });
+    chain.then(function () {
+      var parts = [plural(sum.uploaded, 'file') + ' uploaded.'];
+      if (sum.folders) parts.push(plural(sum.folders, 'folder') + ' created.');
+      if (tooBig) sum.skipped.push(plural(tooBig, 'file') + ' bigger than ' + MAX_MB + ' MB');
+      if (tree.hidden) sum.skipped.push(plural(tree.hidden, 'hidden item'));
+      if (sum.skipped.length) parts.push('Skipped: ' + sum.skipped.slice(0, 12).join(', ') + (sum.skipped.length > 12 ? ' and ' + (sum.skipped.length - 12) + ' more' : ''));
+      try { sessionStorage.setItem('hearth-drive-notice', parts.join(' ')); } catch (e) { /* the folder will show what arrived */ }
+      location.href = relUrl(dir);
+    }, function (msg) {
       if (bar) bar.hidden = true;
-      var msg = (xhr.responseText || '').trim();
-      if (xhr.status >= 400 && msg && msg.length < 300 && msg[0] !== '<' && msg[0] !== '{') toast(msg, 'error'); else location.href = relUrl(dir);
-    };
-    xhr.onerror = function () { if (bar) bar.hidden = true; toast('The upload did not go through. Try again.', 'error'); };
-    xhr.send(fd);
+      var so_far = sum.uploaded ? ' ' + plural(sum.uploaded, 'file') + ' arrived before that; the folder shows them.' : '';
+      toast((msg || 'The upload stopped part way.') + so_far, 'error');
+    });
+  }
+  /* the dropped items as a tree: entries are read in the drop handler itself (they are gone after it) */
+  function entriesOf(dt) {
+    var out = [];
+    if (!dt.items || !dt.items.length || !dt.items[0].webkitGetAsEntry) return null;
+    for (var i = 0; i < dt.items.length; i++) { var e = dt.items[i].kind === 'file' ? dt.items[i].webkitGetAsEntry() : null; if (e) out.push(e); }
+    return out;
+  }
+  function walk(entries) {
+    var tree = { files: [], folders: [], hidden: 0 };
+    function readAll(reader) {   /* readEntries gives at most 100 at a time */
+      return new Promise(function (resolve) {
+        var all = [];
+        (function more() { reader.readEntries(function (ents) { if (!ents.length) { resolve(all); return; } all.push.apply(all, ents); more(); }, function () { resolve(all); }); })();
+      });
+    }
+    function one(entry, prefix) {
+      if (entry.name.charAt(0) === '.') { tree.hidden++; return Promise.resolve(); }
+      if (entry.isFile) return new Promise(function (resolve) { entry.file(function (f) { tree.files.push({ file: f, path: prefix + entry.name }); resolve(); }, function () { resolve(); }); });
+      if (!entry.isDirectory) return Promise.resolve();
+      var path = prefix + entry.name;
+      tree.folders.push(path);
+      return readAll(entry.createReader()).then(function (ents) {
+        return ents.reduce(function (p, e) { return p.then(function () { return one(e, path + '/'); }); }, Promise.resolve());
+      });
+    }
+    return entries.reduce(function (p, e) { return p.then(function () { return one(e, ''); }); }, Promise.resolve()).then(function () { return tree; });
   }
   var form = document.querySelector('form.upload');
   if (form) {
     var input = form.querySelector('.upload__input'), pick = form.querySelector('.upload__pick');
     if (pick) pick.addEventListener('click', function () { input.click(); });
     input.addEventListener('change', function () { if (input.files.length) upload(input.files, form.elements.dir.value); });
+    var dirInput = document.querySelector('.upload__dirinput'), pickDir = document.querySelector('.upload__pickdir');
+    if (dirInput && pickDir && 'webkitdirectory' in dirInput) {
+      pickDir.hidden = false;
+      pickDir.addEventListener('click', function () { dirInput.click(); });
+      dirInput.addEventListener('change', function () {   /* the picker gives files with their path inside the chosen folder; no empty folders */
+        var tree = { files: [], folders: [], hidden: 0 }, seen = {};
+        for (var i = 0; i < dirInput.files.length; i++) {
+          var f = dirInput.files[i], path = f.webkitRelativePath || f.name, parts = path.split('/');
+          if (parts.some(function (p) { return p.charAt(0) === '.'; })) { tree.hidden++; continue; }
+          for (var k = 1; k < parts.length; k++) { var d = parts.slice(0, k).join('/'); if (!seen[d]) { seen[d] = 1; tree.folders.push(d); } }
+          tree.files.push({ file: f, path: path });
+        }
+        dirInput.value = '';
+        uploadTree(tree, form.elements.dir.value);
+      });
+    }
   }
   function dropTarget(e) {
     var t = e.target.closest('.tree--lazy .tree__row, .tree__root');
@@ -1050,8 +1178,14 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     clearDrop(null);
     if (!hasFiles(e)) return;
     e.preventDefault();
-    if (!t || !e.dataTransfer.files.length) return;
-    upload(e.dataTransfer.files, t === main ? main.dataset.dir : t.dataset.rel);
+    if (!t) return;
+    var dir = t === main ? main.dataset.dir : t.dataset.rel;
+    var entries = entriesOf(e.dataTransfer);
+    if (entries === null) { if (e.dataTransfer.files.length) upload(e.dataTransfer.files, dir); return; }   /* no entry API: files only, as before */
+    if (!entries.length) return;
+    var plain = entries.every(function (en) { return en.isFile; });
+    if (plain && e.dataTransfer.files.length === entries.length) { upload(e.dataTransfer.files, dir); return; }
+    walk(entries).then(function (tree) { uploadTree(tree, dir); }, function () { toast('Could not read what was dropped.', 'error'); });
   });
 
   /* --- the Shared column: share with a person, make and revoke links, all in the row, no page load --- */
@@ -1195,7 +1329,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
     </div>
   </div>
 </nav>
-<main class="app__main drive-main"<%== defined(stash('rel')) ? ' data-dir="' . Mojo::Util::xml_escape(stash('rel')) . '"' : '' %>>
+<main class="app__main drive-main" data-max-mb="<%= app->max_file_mb %>"<%== defined(stash('rel')) ? ' data-dir="' . Mojo::Util::xml_escape(stash('rel')) . '"' : '' %>>
 <div class="drive-top">
   <label for="nav" class="btn btn-ghost sidenav-btn">Folders</label>
   <form class="drive-search" method="get" action="/search" role="search"><input class="form-input" type="search" name="q" placeholder="Search in Drive" aria-label="Search in Drive" value="<%= stash('q') // '' %>" maxlength="200"><button type="submit" class="btn btn-ghost" aria-label="Search"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></button></form>
@@ -1219,7 +1353,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 %= include '_css'
 </head><body class="app drive">
 <%= theme_header app => 'Drive', email => '', home => (length(stash('token') // '') ? '/s/' . stash('token') : '/') %>
-<div class="app__body"><main class="app__main drive-main">
+<div class="app__body"><main class="app__main drive-main" data-max-mb="<%= app->max_file_mb %>">
 <%= content %>
 </main></div>
 <%= theme_footer %>
@@ -1300,6 +1434,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   <h1><%= $name %></h1>
   <div class="drive-actions">
     <form class="upload" method="post" action="/upload" enctype="multipart/form-data"><input type="hidden" name="dir" value="<%= $rel %>"><input class="upload__input" type="file" name="file" multiple required aria-label="Files to upload"><button type="submit" class="btn btn-primary upload__go">Upload</button><button type="button" class="btn btn-primary upload__pick">Upload</button></form>
+    <input class="upload__dirinput" type="file" webkitdirectory multiple aria-label="A folder to upload" tabindex="-1"><button type="button" class="btn upload__pickdir" hidden>Upload folder</button>
     <details class="pop pop--right"><summary class="btn">New folder</summary><form class="pop__panel" method="post" action="/mkdir"><input type="hidden" name="dir" value="<%= $rel %>"><input class="form-input" type="text" name="name" placeholder="Folder name" aria-label="Folder name" required maxlength="255"><button type="submit" class="btn btn-sm">Create</button></form></details>
   </div>
 </div>
@@ -1309,7 +1444,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div>Upload something, drop files here, or <a href="/sync">sync it to a device</a> and put files there.</div>
 % }
-<p class="drive-foot">Files up to <%= app->max_file_mb %> MB each · drop files on this page to upload them here, or on a folder in the tree to put them there.</p>
+<p class="drive-foot">Files up to <%= app->max_file_mb %> MB each · drop files or folders on this page to upload them here, or on a folder in the tree to put them there.</p>
 
 @@ search.html.ep
 % layout 'drive', title => (length $q ? "Search: $q" : 'Search');

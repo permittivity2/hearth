@@ -587,7 +587,7 @@ ok $dom->at('.tree--lazy .tree__row.is-active[data-rel="Work/Reports"] a.tree__n
 ok $dom->at('.tree--lazy .tree__row[data-rel="Work"] a.tree__toggle[aria-expanded="true"]'), 'its parent\'s arrow is open'; ok $dom->at('.tree--lazy .tree__row[data-rel="Work/Reports"] a.tree__toggle[aria-expanded="true"]'), 'so is its own';
 ok $dom->at('.tree--lazy .tree__row[data-rel="Work/Reports/2026"] span.tree__toggle.is-leaf'), '2026 has no sub-folder';
 ok !$dom->at('.tree__root.is-active'), 'My Drive is not the current one';
-like $bb->tx->res->text, qr{<main class="app__main drive-main" data-dir="Work/Reports">}, 'the drop zone knows its folder';
+like $bb->tx->res->text, qr{<main class="app__main drive-main" data-max-mb="1" data-dir="Work/Reports">}, 'the drop zone knows its folder';
 like $bb->tx->res->text, qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Work">Work</a><span class="breadcrumb__sep">/</span><a href="/f/Work/Reports" aria-current="page">Reports</a></nav>\s*<div class="drive-head">\s*<h1>Reports</h1>}, 'crumbs, and the folder\'s name as the heading';
 $bb->get_ok('/api/tree?dir=')->status_is(200)->json_is('/dir' => '')->json_is('/folders/0' => { name => 'apple', rel => 'apple', children => Mojo::JSON->false })->json_is('/folders/1' => { name => 'Work', rel => 'Work', children => Mojo::JSON->true })->json_is('/folders/2/name' => 'Zoo')->json_hasnt('/folders/3')->header_is('Cache-Control' => 'no-store');
 $bb->get_ok('/api/tree?dir=Work')->status_is(200)->json_is('/folders' => [ { name => 'archive', rel => 'Work/archive', children => Mojo::JSON->false }, { name => 'Reports', rel => 'Work/Reports', children => Mojo::JSON->true } ], 'alphabetical regardless of case; files left out');
@@ -639,7 +639,7 @@ $bb->post_ok('/upload' => \%origin => form => { dir => "Caf\x{e9}", file => { co
 $bb->get_ok('/')->status_is(200); $dom = $bb->tx->res->dom;
 is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->text, "Caf\x{e9}", 'shown as written, not as bytes'; is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->attr('href'), '/f/Caf%C3%A9', 'linked encoded';
 is $dom->at(".tree--lazy .tree__row[data-rel=\"Caf\x{e9}\"] .tree__name span")->text, "Caf\x{e9}", 'in the tree too';
-$bb->get_ok('/f/Caf%C3%A9')->status_is(200)->text_is('h1' => "Caf\x{e9}")->content_like(qr{<main class="app__main drive-main" data-dir="Caf\x{e9}">}); is $bb->tx->res->dom->at('table.files tbody td.n a.name')->text, "men\x{fc}.txt"; is $bb->tx->res->dom->at('table.files tbody td.n a.name')->attr('href'), '/d/Caf%C3%A9/men%C3%BC.txt';
+$bb->get_ok('/f/Caf%C3%A9')->status_is(200)->text_is('h1' => "Caf\x{e9}")->content_like(qr{<main class="app__main drive-main" data-max-mb="1" data-dir="Caf\x{e9}">}); is $bb->tx->res->dom->at('table.files tbody td.n a.name')->text, "men\x{fc}.txt"; is $bb->tx->res->dom->at('table.files tbody td.n a.name')->attr('href'), '/d/Caf%C3%A9/men%C3%BC.txt';
 $bb->get_ok('/d/Caf%C3%A9/men%C3%BC.txt')->status_is(200)->content_is('m');
 $bb->get_ok('/api/tree?dir=')->json_is('/folders/1/name' => "Caf\x{e9}")->json_is('/folders/1/rel' => "Caf\x{e9}");
 $bb->get_ok('/search?q=caf%C3%A9')->status_is(200); is $bb->tx->res->dom->at('table.files tbody td.n a.name')->text, "Caf\x{e9}", 'found by its name';
@@ -749,6 +749,26 @@ my (@pieces, $whole) = (); while (defined(my $p = $zz->next_chunk)) { push @piec
 ok @pieces >= 5, 'in pieces (' . scalar(@pieces) . ')'; ok !(grep { $_ > 1400 } @pieces), 'none bigger than a read plus the headers around it (' . join(',', @pieces) . ')';
 is_deeply [ sort keys %{ zip_entries($whole) } ], [ 'Batch/', 'Batch/Empty/', 'Batch/Sub/', 'Batch/Sub/b.txt', 'Batch/Sub/deep.txt', 'Batch/a.txt', 'Batch/b.txt', 'Batch/c.jpg' ], 'and whole'; is zip_entries($whole)->{'Batch/c.jpg'}{method}, 8, 'deflated unless told what to store';
 is_deeply [ Hearth::Drive::Zip->new(items => [])->plan ], [ 0, 0 ], 'nothing planned'; ok !defined Hearth::Drive::Zip->new(items => [])->next_chunk, 'nothing in, nothing out';
+
+# ---- a dropped folder (the page's script, tree=1): every file's name carries its path inside the drop, folders may
+# come alone (empty ones), the server makes them on the way; a part that will not do skips what is under it, named
+# once; no flash notice (the script sends a big folder in several requests and tells the sum itself)
+$bb->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Drop' })->status_is(302);
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1, folder => [ 'Trip', 'Trip/Empty' ], file => [
+    { content => 'a', filename => 'Trip/Day 1/a.jpg' }, { content => 'b', filename => 'Trip/b.txt' }, { content => 'c', filename => 'Trip/.cache/c' }, { content => 'cc', filename => 'Trip/.cache/deep/cc' },
+    { content => 'd', filename => 'Trip/../d' }, { content => 'e', filename => 'Trip/Day 1/.DS_Store' }, { content => 'top', filename => 'loose.txt' } ] })
+  ->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/uploaded' => 3)->json_is('/folders' => 3)
+  ->json_is('/skipped' => [ 'Trip/.cache (not a usable name, 2 files in it)', 'Trip/.. (not a usable name, 1 file in it)', 'Trip/Day 1/.DS_Store (not a usable name)' ])
+  ->json_is('/notice' => '3 files uploaded. 3 folders created. Skipped: Trip/.cache (not a usable name, 2 files in it), Trip/.. (not a usable name, 1 file in it), Trip/Day 1/.DS_Store (not a usable name)');
+ok -f "$d/root/2/Drop/Trip/Day 1/a.jpg" && -f "$d/root/2/Drop/Trip/b.txt" && -f "$d/root/2/Drop/loose.txt", 'the files, in the folders of the drop'; ok -d "$d/root/2/Drop/Trip/Empty", 'an empty folder is made too';
+ok !-e "$d/root/2/Drop/Trip/.cache" && !-e "$d/root/2/Drop/d" && !-e "$d/root/2/d" && !-e "$d/root/2/Drop/Trip/Day 1/.DS_Store", 'nothing hidden, nothing outside the folder';
+is((stat "$d/root/2/Drop/Trip/Day 1")[2] & 0777, 0770, 'a made folder: 0770, like mkdir');
+$bb->get_ok('/f/Drop')->status_is(200)->content_unlike(qr/files? uploaded\./, 'no notice in the flash: the script tells the sum')->content_like(qr{<main class="app__main drive-main" data-max-mb="1" data-dir="Drop">}, 'the biggest single upload, for the script to size its requests')
+  ->content_like(qr{<input class="upload__dirinput" type="file" webkitdirectory multiple aria-label="A folder to upload" tabindex="-1"><button type="button" class="btn upload__pickdir" hidden>Upload folder</button>}, 'a folder picker, shown by the script when the browser has one');
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1, file => { content => 'x', filename => 'Trip/b.txt/under.txt' } })->status_is(200)->json_is('/uploaded' => 0)->json_is('/skipped' => [ 'Trip/b.txt (a file stands where the folder would go)' ]);
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1, folder => [ 'Alone', 'Alone/In', '' ] })->status_is(200)->json_is('/uploaded' => 0)->json_is('/folders' => 2)->json_is('/skipped' => [])->json_is('/notice' => '0 files uploaded. 2 folders created.'); ok -d "$d/root/2/Drop/Alone/In", 'folders alone';
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1 })->status_is(400)->content_like(qr/Nothing was uploaded/);
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', file => { content => 'y', filename => 'Trip/Day 1/plain.txt' } })->status_is(200)->json_is('/uploaded' => 1); ok -f "$d/root/2/Drop/plain.txt", 'without tree=1 a path in the name is reduced to the name, as before';
 
 # ---- storage (Hearth::Storage): the pool of one is untouched; shared storage adds a RequiresMountsFor= drop-in and the doctor's view
 {

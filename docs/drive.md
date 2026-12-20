@@ -74,6 +74,15 @@ fills the window:
   go into the folder being looked at, files dropped on a folder in the tree go into that one. Without
   scripts the picker and its Upload button are a plain form. The notice afterwards ("3 files uploaded.
   Skipped: ...") is the same either way.
+- **Folders** can be dropped too (or picked with **Upload folder**, next to Upload, in a browser that
+  has a folder picker): the page walks the folder, makes the same folders in the drive (empty ones
+  too) and uploads every file into its place -- in requests of at most `max_file_mb` each, one
+  progress bar for the lot, and one notice at the end ("212 files uploaded. 9 folders created.").
+  Hidden files and folders (a name starting with a dot) and files over `max_file_mb` are left out and
+  counted in the notice. On the wire this is `POST /upload` with `tree=1`: every file's name carries
+  its path inside the drop (`Trip/Day 1/a.jpg`), `folder=<path>` names a folder to make on its own, and
+  a part of a path that will not do (`..`, a dot-name, a file standing where the folder would go) skips
+  what is under it and is named once in `skipped`.
 - **On a phone** the tree is behind a **Folders** button (no script needed: it is a checkbox), the
   Uploaded and Type columns go, the row menus and share panels open in place, and everything to tap is
   40 px tall.

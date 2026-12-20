@@ -1,3 +1,18 @@
+hearthd (0.76.0) unstable; urgency=medium
+
+  [ drive ]
+  * A folder dropped on the page (or on a folder in the tree) is
+    uploaded whole: the page walks it, the drive gets the same folders
+    (empty ones too) and every file in its place. Big folders go in
+    several requests of at most max_file_mb each, one progress bar and
+    one notice for the lot; hidden items and files over the limit are
+    left out and counted. Before, a dropped folder became one empty
+    file. A folder picker (Upload folder) stands next to Upload where
+    the browser has one.
+  * POST /upload takes tree=1 (names carry their path inside the drop,
+    folder=<path> makes a folder alone) and answers the folders made.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Sun, 20 Dec 2026 00:25:32 -0600
 hearthd (0.75.0) unstable; urgency=medium
 
   [ web ]
