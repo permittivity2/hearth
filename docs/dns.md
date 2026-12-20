@@ -47,7 +47,9 @@ features:
       - { zone: other.example, name: '@', type: A, content: 203.0.113.5 }
 ```
 
-A config record for a derived name (say `www`) replaces the derived one. Hearth owns the zones it
+A config record for a derived name (say `www`) replaces the derived one. A config `CNAME` displaces every derived
+record of its name whatever the type (a name with a CNAME can hold nothing else -- the zone's SOA and NS stay even so),
+and the doctor names a config that puts a CNAME beside another record at one name, or at a zone's apex. Hearth owns the zones it
 writes: anything else found in them is removed on apply. Zones created by other means are listed by
 `hearth dns zones` but left alone.
 

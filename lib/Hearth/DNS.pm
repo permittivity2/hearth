@@ -306,9 +306,13 @@ sub desired ($self) {
     }
     # the config's records: a config record for a name+type replaces whatever
     # hearth derived for it (your www A beats the derived one -- and the derived health-aware LUA record,
-    # which is the name's A by another type); several config records of one name+type (two MX) all stay
+    # which is the name's A by another type); several config records of one name+type (two MX) all stay.
+    # A config CNAME displaces every derived record of its name, whatever the type: a name with a CNAME can
+    # hold nothing else (CNAME beside other data is no valid DNS, and pdns answers such a name inconsistently).
+    # The zone's own SOA and NS stay even so -- without them pdns serves nothing; a CNAME at the apex is a
+    # problem check() names
     my $extra = $self->fcfg->{records} // [];
-    my (%cfg_recs, %override);
+    my (%cfg_recs, %override, %cname_at);
     for my $e (ref $extra eq 'ARRAY' ? @$extra : ()) {
         next unless ref $e eq 'HASH';
         my $zone = lc($e->{zone} // $bd);
@@ -318,9 +322,11 @@ sub desired ($self) {
         my $type = uc($e->{type} // '');
         push @{ $cfg_recs{$zone} }, { name => $name, type => $type, content => "$e->{content}", ttl => ($e->{ttl} // $ttl), from => [ { who => 'config' } ] };
         $override{$zone}{"$name|$type"} = 1;
+        $cname_at{$zone}{$name} = 1 if $type eq 'CNAME';
     }
     for my $zone (keys %z) {
-        my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} && !($_->{type} eq 'LUA' && $override{$zone}{"$_->{name}|A"}) } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
+        my @all = ((grep { !$override{$zone}{"$_->{name}|$_->{type}"} && !($_->{type} eq 'LUA' && $override{$zone}{"$_->{name}|A"})
+                           && !($cname_at{$zone}{ $_->{name} } && $_->{type} ne 'SOA' && $_->{type} ne 'NS') } @{ $z{$zone} }), @{ $cfg_recs{$zone} // [] });
         my (%seen, @kept);
         for my $r (@all) {         # one record once; every source that publishes it stays named
             if (my $have = $seen{"$r->{name}|$r->{type}|$r->{content}"}) {
@@ -375,6 +381,22 @@ sub check ($self) {
             push @problems, "record $i: type '" . ($e->{type} // '') . "' is not one of @TYPES" unless grep { $_ eq uc($e->{type} // '') } @TYPES;
             push @problems, "record $i: content is missing" unless defined $e->{content} && length $e->{content};
             push @problems, "record $i: zone '$e->{zone}' is not served here (add it to zones)" if defined $e->{zone} && !grep { $_ eq lc $e->{zone} } $self->zones;
+        }
+        # a CNAME must be the only record at its name: the config putting one beside another record (or a second CNAME) at
+        # one name is a zone pdns cannot answer consistently -- and at a zone's apex it sits beside the SOA and NS, which stay
+        my (%at, @names);
+        for my $e (grep { ref $_ eq 'HASH' } @$extra) {
+            my $zone = lc($e->{zone} // $self->base_domain);
+            my $name = _qualify(lc($e->{name} // '@'), $zone);
+            push @names, [ $zone, $name ] unless $at{"$zone|$name"};
+            push @{ $at{"$zone|$name"} }, uc($e->{type} // '');
+        }
+        for my $n (@names) {
+            my ($zone, $name) = @$n;
+            my @types = @{ $at{"$zone|$name"} };
+            next unless grep { $_ eq 'CNAME' } @types;
+            push @problems, "records: $name has a CNAME and other records in the config (@{[ join ', ', @types ]}): a CNAME must be the only record at its name" if @types > 1;
+            push @problems, "records: a CNAME at $name, the apex of $zone, is not valid DNS (the apex holds the SOA and NS, which stay)" if $name eq $zone;
         }
     }
     my $cfg = eval { $self->config->load };

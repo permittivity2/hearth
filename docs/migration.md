@@ -53,11 +53,14 @@ already, it asks the nodes for their sites). `docs/fleet.md`, "DNS-01 through th
 The exporter knows the old system; Hearth does not. For the `homelab-*` fleet Hearth replaces, `contrib/homelab-export.pl`
 in the repository (not shipped in the package) reads that fleet's database and writes the formats above: `accounts
 --domain`, `notes --email`, `calendar --email --out`, `drive --email --out` (the folder tree, from the flat store),
-`dkim --domain --kek-config` (decrypts the signer's key with its key-encryption key), `domains`, `zone --domain [--json]`
-(the domain's records as that fleet's PowerDNS holds them -- its own `powerdns` database -- in `features.dns.records`
-form, SOA and NS left out: the mirror a Hearth dns node serves before a nameserver moves, and what the diff against it
-is read with; the old zone's `LUA` `ifportup` records come out as comments -- they are what `features.dns.health_aware:
-true` derives, `docs/dns.md`) and `roundcube-contacts --email` (the account's Roundcube address book as one vCard 3.0 file, its groups
+`dkim --domain --kek-config` (decrypts the signer's key with its key-encryption key), `domains`, `zone --domain
+[--base-domain] [--json]` (the domain's records as that fleet's PowerDNS holds them -- its own `powerdns` database -- in
+`features.dns.records` form: the mirror a Hearth dns node serves before a nameserver moves, and what the diff against it
+is read with. The SOA is left out, Hearth derives it; so are, with `--base-domain`, the apex NS rows that name the
+suite's own nameservers (`ns1.<base>`, `ns2.<base>`), which Hearth derives too -- every other NS row stays, with its glue
+A/AAAA rows: an apex that names other nameservers (pasted, it displaces the derived apex NS) and a delegation inside the
+zone; without `--base-domain` every NS row stays and the header comment says so. The old zone's `LUA` `ifportup` records
+come out as comments -- they are what `features.dns.health_aware: true` derives, `docs/dns.md`) and `roundcube-contacts --email` (the account's Roundcube address book as one vCard 3.0 file, its groups
 as labels, for `hearth contacts import`, which puts it in the suite's address book). Run it on a node of the
 old fleet, read-only, and pipe or copy the output to the Hearth node. Another system gets another exporter; the
 formats are the contract.

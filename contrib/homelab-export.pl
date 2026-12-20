@@ -13,7 +13,7 @@
 #   homelab-export.pl drive    --email ann@example.com --out ./drive/ [--storage /var/lib/homelab/drive-storage]   # hearth drive import <email> ./drive
 #   homelab-export.pl dkim     --domain example.com --kek-config /etc/homelab/services/domain-admin.yml > key.pem   # hearth mail dkim import
 #   homelab-export.pl domains                                                     # what the old fleet serves (kind, owner, mail, dns)
-#   homelab-export.pl zone     --domain example.com [--json]         > zone.yml       # paste under features.dns.records (the DNS mirror); --json: one record per line
+#   homelab-export.pl zone     --domain example.com [--base-domain example.com] [--json] > zone.yml   # paste under features.dns.records (the DNS mirror); --json: one record per line
 #   homelab-export.pl roundcube-contacts --email ann@example.com    > contacts.vcf   # hearth contacts import ann@example.com contacts.vcf
 #
 # Roles: site_admin -> admin, user -> user, anything else dropped. Aliases: domainadmin.mail_aliases
@@ -27,9 +27,11 @@
 # label differs from the account's local part (cleaned, or de-duplicated with a number) stays a
 # catch-all alias, and a blocked address under either becomes a paused alias as any other block.
 # Zone: the old fleet's PowerDNS keeps its own database (`powerdns`, the standard gpgsql schema in public), so `zone`
-# connects there by default; every record but SOA and NS (Hearth derives them) comes out as features.dns.records takes
+# connects there by default; every record but the SOA (Hearth derives it) comes out as features.dns.records takes
 # it, the name relative to the zone ('@' the apex), TXT content quoted as PowerDNS holds it, sorted by name, type,
 # content; a disabled record is left out and said on stderr; a type Hearth's dns feature does not take is a comment.
+# NS rows stay -- an apex that names other nameservers than the suite's, a delegation inside the zone, their glue --
+# except, with --base-domain B, the apex NS rows naming the suite's own nameservers (ns1.B, ns2.B): Hearth derives those.
 # Roundcube contacts: the `roundcube` schema of the homelab database, the user matched by username = the email (case
 # aside); each live contact's stored vCard as it is, its groups as CATEGORIES (Hearth's labels), a UID made from the
 # row when the card has none -- one vCard 3.0 stream for hearth contacts import.
@@ -45,7 +47,7 @@ my $J = JSON::PP->new->canonical->utf8;      # the database hands back character
 sub usage () {
     die "usage: homelab-export.pl accounts --domain D [--forward-owner EMAIL] | notes --email E | calendar --email E --out DIR\n"
       . "       | drive --email E --out DIR [--storage PATH] [--copy] | dkim --domain D --kek-config FILE [--selector S] | domains\n"
-      . "       | zone --domain D [--json] | roundcube-contacts --email E\n"
+      . "       | zone --domain D [--base-domain B] [--json] | roundcube-contacts --email E\n"
       . "       common: --dsn dbi:Pg:dbname=homelab (default; zone: dbi:Pg:dbname=powerdns, PowerDNS's own database; PGUSER/PGPASSWORD from the environment)\n";
 }
 
@@ -262,10 +264,16 @@ sub export_domains ($dbh, %o) {
 # the verb connects to dbi:Pg:dbname=powerdns unless --dsn says otherwise. Out come the records in the form
 # features.dns.records takes (docs/dns.md): { zone, name, type, content, ttl }, the name relative to the zone
 # ('@' the apex, '*' a wildcard, 'sel1._domainkey'), the content as PowerDNS stores it (TXT quoted), sorted
-# by name, type, content so two dumps diff. SOA and NS are left out (Hearth derives them), a disabled record
-# too (said on stderr); a record of a type Hearth's dns feature does not take (LUA, TLSA, ...) is a YAML
+# by name, type, content so two dumps diff. The SOA is left out (Hearth derives it), a disabled record too
+# (said on stderr); a record of a type Hearth's dns feature does not take (LUA, TLSA, ...) is a YAML
 # comment, for a hand decision -- with --json every record is a line.
-my @HEARTH_DNS_TYPES = qw(A AAAA CNAME MX TXT SRV PTR CAA);
+# NS rows: Hearth derives only the zone's apex NS, naming the suite's nameservers (features.dns.nameservers,
+# ns1.<base_domain> ...). So with --base-domain B an apex NS row whose content is ns<N>.B is left out; every
+# other NS row stays -- an apex that names other nameservers (pasted, it displaces the derived apex NS: a config
+# record for a name+type replaces the derived ones), a delegation inside the zone (sub NS ns1.sub...) -- and the
+# glue A/AAAA rows under them are ordinary rows of the zone, kept as any other. Without --base-domain the verb
+# cannot tell the suite's nameservers apart: every NS row stays and the header comment says so.
+my @HEARTH_DNS_TYPES = qw(A AAAA CNAME MX TXT SRV NS PTR CAA);
 
 sub _yq ($s) { my $t = "$s"; $t =~ s/'/''/g; return "'$t'" }      # a YAML single-quoted scalar: anything goes but the quote, doubled
 
@@ -278,11 +286,14 @@ SELECT lower(r.name) AS name, upper(r.type) AS type, r.content, r.ttl, r.prio, r
  ORDER BY lower(r.name), upper(r.type), r.content
 SQL
     die "zone: no records for $domain in this PowerDNS (not a zone there? the database is dbi:Pg:dbname=powerdns, not homelab)\n" unless @$rows;
-    my (@recs, @notes, %left_out);
+    my $base = defined $o{base_domain} ? lc($o{base_domain}) =~ s/\.$//r : undef;
+    my (@recs, @notes, @ns_out);
     for my $r (sort { ($a->{name} ne $domain) <=> ($b->{name} ne $domain) || $a->{name} cmp $b->{name} || $a->{type} cmp $b->{type} || ($a->{content} // '') cmp ($b->{content} // '') } @$rows) {
         my $content = $r->{content} // '';
         if ($r->{disabled}) { push @notes, "disabled record left out: $r->{name} $r->{type} $content"; next }
-        if ($r->{type} eq 'SOA' || $r->{type} eq 'NS') { $left_out{ $r->{type} }++; next }
+        next if $r->{type} eq 'SOA';
+        # the apex NS rows naming the suite's nameservers are Hearth's to derive; every other NS row stays
+        if ($r->{type} eq 'NS' && $r->{name} eq $domain && defined $base && lc($content) =~ s/\.$//r =~ /^ns\d*\.\Q$base\E$/) { push @ns_out, $content; next }
         my $name = $r->{name} eq $domain ? '@' : $r->{name} =~ /\.\Q$domain\E$/ ? $r->{name} =~ s/\.\Q$domain\E$//r : undef;
         if (!defined $name) { push @notes, "record outside its zone left out: $r->{name} $r->{type} $content"; next }
         # PowerDNS before 4.0 kept the priority of MX and SRV in its own column; since then it is the first word of the content
@@ -292,11 +303,16 @@ SQL
     my %takes = map { $_ => 1 } @HEARTH_DNS_TYPES;
     my @odd = grep { !$takes{ $_->{type} } } @recs;
     push @notes, "$_->{type} record " . ($_->{name} eq '@' ? $domain : "$_->{name}.$domain") . ": not a type Hearth's dns feature takes (@HEARTH_DNS_TYPES); " . ($o{json} ? 'in the output all the same' : 'a comment in the output') . ', decide by hand' for @odd;
+    my $apex_ns = grep { $_->{type} eq 'NS' && $_->{name} eq '@' } @recs;
+    my $ns_said = @ns_out ? 'the apex NS rows naming the suite\'s nameservers left out (' . join(', ', @ns_out) . '; Hearth derives them)'
+                : defined $base ? "every NS row kept (no apex NS row names a nameserver of $base)"
+                : 'every NS row kept (no --base-domain: with it the apex NS rows naming the suite\'s nameservers, ns1.<base> ns2.<base>, are left out -- Hearth derives them)';
+    push @notes, "$apex_ns apex NS row" . ($apex_ns == 1 ? '' : 's') . " in the output: no --base-domain, so the ones naming the suite's nameservers (Hearth derives them) could not be told apart" if $o{json} && !defined $base && $apex_ns;
     my @lines;
     if ($o{json}) { @lines = map { $J->encode($_) } @recs }
     else {
-        push @lines, sprintf('# %s: %d record%s as the old fleet\'s PowerDNS holds them%s; SOA and NS left out (Hearth derives them). Paste under features.dns.records.',
-                             $domain, scalar @recs, @recs == 1 ? '' : 's', @odd ? ' (' . scalar(@odd) . ' as comments: types Hearth does not take)' : '');
+        push @lines, sprintf('# %s: %d record%s as the old fleet\'s PowerDNS holds them%s; SOA left out (Hearth derives it); %s. Paste under features.dns.records.',
+                             $domain, scalar @recs, @recs == 1 ? '' : 's', @odd ? ' (' . scalar(@odd) . ' as comments: types Hearth does not take)' : '', $ns_said);
         for my $r (@recs) {
             my $l = "- { zone: $r->{zone}, name: " . _yq($r->{name}) . ", type: $r->{type}, content: " . _yq($r->{content}) . (defined $r->{ttl} ? ", ttl: $r->{ttl}" : '') . ' }';
             push @lines, $takes{ $r->{type} } ? $l : "# $l   # $r->{type}: not a type Hearth's dns feature takes; decide by hand";
@@ -365,7 +381,7 @@ SQL
 
 sub main (@argv) {
     my %o;
-    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'json', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}) or usage();
+    GetOptionsFromArray(\@argv, \%o, 'dsn=s', 'json', 'domain=s', 'email=s', 'out=s', 'storage=s', 'copy', 'selector=s', 'kek-config=s' => \$o{kek_config}, 'forward-owner=s' => \$o{forward_owner}, 'base-domain=s' => \$o{base_domain}) or usage();
     my $what = shift @argv // usage();
     usage() if @argv;
     $o{dsn} //= $what eq 'zone' ? 'dbi:Pg:dbname=powerdns' : 'dbi:Pg:dbname=homelab';     # PowerDNS keeps its own database on the old fleet

@@ -124,6 +124,25 @@ is dns(public_ip => ['203.0.113.5', '203.0.113.6'])->public_ip, '203.0.113.5', '
 like "@{ dns(public_ip => ['203.0.113.5', 'x'])->check->{problems} }", qr/public_ip 'x' is not an IPv4 address/, 'each address checked';
 like "@{ dns(public_ip => [])->check->{problems} }", qr/public_ip: a list needs at least one address/, 'an empty list is refused';
 is scalar(grep { $_->{name} eq 'www.home.test' } @{ $want->{'home.test'} }), 1, 'and replaces it';
+# a config CNAME displaces every derived record of its name, whatever the type (a name with a CNAME holds nothing else);
+# a config record of another type still displaces only the derived record of its own name+type
+{
+    my $at = sub ($zone, $name) { [ sort map { "$_->{type} $_->{content}" } grep { $_->{name} eq $name } @{ $zone->{'home.test'} } ] };
+    is_deeply $at->(dns(public_ip => '203.0.113.5', records => [ { name => 'www', type => 'CNAME', content => 'home.test.' } ])->desired, 'www.home.test'), ['CNAME home.test.'],
+        'a config CNAME for www displaces the derived A: the CNAME alone at the name';
+    is_deeply $at->(dns(public_ip => '203.0.113.5', nameservers => [qw(ns1 ns2)], records => [ { name => '@', type => 'A', content => '203.0.113.9' } ])->desired, 'home.test'),
+        [ 'A 203.0.113.9', 'NS ns1.home.test', 'NS ns2.home.test', 'SOA ns1.home.test hostmaster.home.test 0 10800 3600 604800 3600' ], 'a config A displaces only the derived A of its name: the apex keeps its SOA and NS';
+    my $bad = dns(public_ip => '203.0.113.5', records => [ { name => 'www', type => 'CNAME', content => 'home.test.' }, { name => 'www', type => 'TXT', content => '"x"' }, { name => 'mail', type => 'A', content => '203.0.113.6' } ])->check;
+    is_deeply [ grep { /CNAME/ } @{ $bad->{problems} } ], [ 'records: www.home.test has a CNAME and other records in the config (CNAME, TXT): a CNAME must be the only record at its name' ],
+        'a config CNAME beside another config record at one name: a problem naming it' or diag explain $bad;
+    like "@{ dns(public_ip => '203.0.113.5', records => [ { name => 'www', type => 'CNAME', content => 'home.test.' }, { name => 'WWW', type => 'cname', content => 'other.example.' } ])->check->{problems} }",
+        qr/www\.home\.test has a CNAME and other records in the config \(CNAME, CNAME\)/, 'two CNAMEs at one name (case aside) too';
+    ok !(grep { /CNAME/ } @{ dns(public_ip => '203.0.113.5', records => [ { name => 'www', type => 'CNAME', content => 'home.test.' }, { name => 'mail', type => 'A', content => '203.0.113.6' } ])->check->{problems} }), 'a CNAME alone at its name: no problem';
+    # at the apex: the derived A goes, the SOA and NS stay (the zone cannot be served without them), and the doctor names the CNAME
+    my $m = dns(public_ip => '203.0.113.5', records => [ { name => '@', type => 'CNAME', content => 'other.example.' } ]);
+    is_deeply [ sort map { $_->{type} } grep { $_->{name} eq 'home.test' } @{ $m->desired->{'home.test'} } ], [qw(CNAME NS SOA)], 'a config CNAME at the apex displaces the apex A but not the SOA and NS';
+    like "@{ $m->check->{problems} }", qr/records: a CNAME at home\.test, the apex of home\.test, is not valid DNS/, '... and is a problem';
+}
 ok !(grep { $_->{name} eq 'ext.other.example' } @{ $want->{'home.test'} }), 'a site under another zone is not in base_domain';
 is_deeply [ map { "$_->{name} $_->{type} $_->{content}" } @{ $want->{'other.example'} } ],
     [ 'other.example SOA ns1.home.test hostmaster.home.test 0 10800 3600 604800 3600', 'other.example NS ns1.home.test', 'other.example NS ns2.home.test', 'ext.other.example A 203.0.113.5', 'other.example A 203.0.113.7' ],
@@ -651,6 +670,10 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     my $ov = dns(public_ip => [@two], health_aware => 1, records => [ { name => 'www', type => 'A', content => '203.0.113.9' } ])->desired->{'home.test'};
     is_deeply [ map { "$_->{type} $_->{content}" } grep { $_->{name} eq 'www.home.test' } @$ov ], ['A 203.0.113.9'], 'a config A for www replaces the derived LUA record';
     ok((grep { $_->{name} eq 'wiki.home.test' && $_->{type} eq 'LUA' } @$ov), '... the other names keep theirs');
+    # a config CNAME displaces the derived LUA record as it does a derived A: the name holds the CNAME alone
+    my $cv = dns(public_ip => [@two], health_aware => 1, records => [ { name => 'www', type => 'CNAME', content => 'home.test.' } ])->desired->{'home.test'};
+    is_deeply [ map { "$_->{type} $_->{content}" } grep { $_->{name} eq 'www.home.test' } @$cv ], ['CNAME home.test.'], 'a config CNAME for www displaces the derived LUA record: the CNAME alone at the name';
+    ok((grep { $_->{name} eq 'wiki.home.test' && $_->{type} eq 'LUA' } @$cv), '... the other names keep theirs');
     # the fleet's records: a web node's site and the mail node's host names (@public) arrive as LUA; MX, SPF untouched; a
     # nameserver name a node publishes stays plain
     my $web = { hearth => '0.70.0', hostname => 'web-d', base_domain => 'home.test', ok => JSON::PP::true, features => [],
