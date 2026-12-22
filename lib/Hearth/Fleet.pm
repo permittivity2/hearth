@@ -52,7 +52,7 @@ sub verbs ($self) {
     return (
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
-        { name => 'overview', args => '[--json] [--cached | --write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
+        { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
         { name => 'key', args => '[--json]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow', root => 1 },

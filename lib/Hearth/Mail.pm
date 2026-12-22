@@ -76,8 +76,7 @@ sub verbs ($self) {
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'import <domain> <selector> [--sign] [--force]', summary => 'a key another system signed with (PEM on stdin), so mail keeps matching the record DNS already publishes; --sign uses it at once', code => 'cmd_dkim', root => 1 },
-        { name => 'index', args => '[--account <email> | --all] [--status]', summary => 'full-text search: build or refresh the Dovecot index for one account or all (the sweep), or show how far it is; only on the node that holds the mail vip', code => 'cmd_index', root => 1 },
-        { name => 'index', args => 'optimize', summary => 'compact the full-text indexes (what hearth-mail-fts-optimize.timer runs weekly)', code => 'cmd_index', root => 1 },
+        { name => 'index', args => '[--account <email>] [--all] [--status] | optimize', summary => 'full-text search: build or refresh the Dovecot index for one account or all (the sweep), or show how far it is; only on the node that holds the mail vip; `index optimize` compacts the indexes (what hearth-mail-fts-optimize.timer runs weekly)', code => 'cmd_index', root => 1 },
         { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
     );
 }

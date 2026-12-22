@@ -18,4 +18,35 @@ File::Find::find({ no_chdir => 1, wanted => sub {
 } }, @dirs);
 
 ok(!@hits, 'no brand, domain or fleet literal in shipped code') or diag(@hits);
+# ---- the MCP tool names of every module's verbs are unique: hearth mcp builds its tool list from the verbs and dies on a
+# duplicate ("two tools would be named mail_index", 0.85.0: an args string with ` | ` INSIDE brackets, `[--account <email> |
+# --all]`, is split into two variants with no literal word, so one verb made two tools of one name). The entries are read from
+# the source and named by the same code hearth mcp uses.
+{
+    require Hearth::MCP::Tools;
+    my $namer = bless { allow => {}, writes => 0 }, 'Hearth::MCP::Tools';
+    my $root = "$FindBin::Bin/..";
+    # the feature's command word (features/<f>.yml `command:`, else the feature's name): the override table keys on it
+    my %command;
+    for my $yml (glob("$root/features/*.yml")) {
+        my $y = do { local (@ARGV, $/) = ($yml); <> };
+        my ($f) = $yml =~ m{/([^/]+)\.yml$};
+        my ($mod) = $y =~ /^module:\s*(\S+)/m or next;
+        my ($cmd) = $y =~ /^command:\s*(\S+)/m;
+        $command{$mod} = $cmd // $f;
+    }
+    for my $pm (sort glob("$root/lib/Hearth/*.pm")) {
+        my $src = do { local (@ARGV, $/) = ($pm); <> };
+        next unless $src =~ /\nsub verbs\s*\(\$self\)\s*\{(.*?)\n\}/s;
+        my $body = $1;
+        my ($mod) = $src =~ /^package\s+(\S+);/m;
+        my $cmd = $command{ $mod // '' } // 'x';
+        my (%seen, @dup);
+        while ($body =~ /\{\s*name\s*=>\s*'([a-z][a-z0-9-]*)'(?:\s*,\s*args\s*=>\s*'((?:[^'\\]|\\.)*)')?/g) {
+            my ($name, $args) = ($1, $2);
+            for my $t ($namer->_tools_for($cmd, { name => $name, args => $args, summary => '' })) { push @dup, $t->{name} if $seen{ $t->{name} }++ }
+        }
+        is_deeply \@dup, [], "$pm: every verb variant has its own MCP tool name" or diag "duplicates: @dup";
+    }
+}
 done_testing;
