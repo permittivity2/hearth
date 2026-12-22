@@ -475,6 +475,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is_deeply [ $c->timer_dropin ], [], 'idempotent'; ok $c->{reload}, 'a daemon-reload is asked for';
     @cmds = (); my $c2 = certs(); $c2->timer_dropin; $c2->{prepared} = 1; unlink $f; $c2->timer_dropin; @cmds = ();
     $c2->{reload} = 1; is_deeply [ $c2->reconcile ], ['timer reloaded'], 'reconcile reloads systemd'; ok((grep { "@$_" =~ /daemon-reload/ } @cmds), 'daemon-reload');
+    is_deeply [ $c->forget ], [ "removed $f" ], 'forget removes the schedule'; ok !-e $f, 'gone'; is_deeply [ $c->forget ], [], 'and has nothing else to do'; $c->timer_dropin;
     my $node = certs(fcfg => { scope => 'node' });
     is_deeply [ $node->timer_dropin ], [ 'hearth-certificates.timer back to daily (scope node)' ], 'back to scope node: the drop-in goes'; ok !-e $f, 'removed'; is_deeply [ $node->timer_dropin ], [], 'and nothing else changes';
 }

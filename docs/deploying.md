@@ -69,7 +69,7 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    (`hearth fleet key`) and that key allowed on the dns node. **One node at a time: every certificate proves
    the apex, and two nodes publishing `_acme-challenge` at once fail each other.** A node the fleet asks must
    not stay on staging: that CA is trusted by nobody and the node drops out of the fleet until production.
-   **A suite of more than a handful of nodes: `scope: suite`** (`docs/certificates.md`, "Suite scope: bundles")
+   **A suite of more than a handful of nodes: `scope: suite`** (`docs/certificates.md`, "Suite scope: bundles") -- every node on a hearthd that knows it first (a wildcard certificate carries no node name, and older masters refuse it) --
    -- the dns nodes order a few wildcard bundles (`suite`, `domains-1`, ...) and every other node pulls them over the
    listener, instead of every node proving its own names. Set it on the first dns node and `hearth apply` (it orders), carry the
    Let's Encrypt account to the other dns nodes with `hearth export | hearth import` before their first order, then

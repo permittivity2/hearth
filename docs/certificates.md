@@ -263,6 +263,13 @@ is nowhere to get a certificate).
 
 ### Rolling it out
 
+0. **Every node of the suite first runs a hearthd that knows the suite scope** (`hearth fleet upgrade`). The suite
+   bundle has no name of the node in it, only `*.<base_domain>`: a hearthd from before reads a node's own name off its
+   certificate to pin it, and **refuses a listener that shows a wildcard** ("the certificate carries no name of this
+   node") -- the dns node that switches first would be unreachable to every master that was not upgraded yet. It is also
+   what makes a node's own check ("the certificate does not carry this node's name") accept the wildcard. (Seen on the
+   estate, 2026-12-22: the first dns node flipped before the others were upgraded, and the edges lost its routes until
+   they were.)
 1. Every dns node needs the database (it has one), `libnet-dns-perl` (the letsencrypt manager's package list brings it)
    and the **same `features.dns.zones`**; every other node needs `fleet.dns` naming the dns nodes and its key allowed on
    them (it is, for DNS-01 already).

@@ -407,7 +407,15 @@ sub reconcile ($self) {
     return (@c, $self->suite_scope ? $self->suite_round : $self->issue_if_needed);
 }
 
-# ---- forget: nothing to undo (the timer is hearth's own); the CA, the certificates, certbot's data stay
+# ---- forget: the timer is hearth's own, only the 30-minute schedule of scope suite is a file of ours to remove; the CA, the
+# certificates, the bundles and certbot's data stay
+
+sub forget ($self) {
+    my $f = $self->timer_dropin_path;
+    return () unless -f $f;
+    unless ($self->dry_run) { unlink $f; rmdir $f =~ s{/[^/]+$}{}r; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
+    return ("removed $f");
+}
 
 sub data ($self) {
     my @d;
