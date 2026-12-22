@@ -1,3 +1,22 @@
+hearthd (0.81.0) unstable; urgency=medium
+
+  [ drive ]
+  * Large folders are paged: features.drive.page_rows (200) rows a page,
+    Previous/Next, "1-200 of 30,371", Show all up to 2,000 entries. A folder
+    of 30,000 files had been one page of tens of megabytes whose scripts
+    never got to run: a click on a name downloaded, select-all did nothing.
+  * One share popup and one row menu per page, filled for the row that
+    opens them (a 200-row page: 848 KB -> 266 KB); GET /share?path= is the
+    same panel as a page, for a browser without scripts.
+  * The quick view steps through the whole folder ("3 of 6,934") by a light
+    list, GET /api/list?path= (files, kinds, sizes; 20,000 cap), not only
+    the rows on the page; #view= reaches a file on another page.
+  * The select-all box has three states: empty, the line (this page's
+    rows), the check mark (every entry of the folder) -- each with a hover
+    title saying so, the bar repeating it; trash, move, zip and share take
+    all=1 for the whole folder. docs/drive.md "Large folders".
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 09:26:49 -0600
 hearthd (0.80.1) unstable; urgency=medium
 
   [ backup ]
