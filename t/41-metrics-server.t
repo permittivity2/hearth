@@ -512,11 +512,11 @@ for my $f (qw(fleet sites hearth)) {
     for my $r (map { @{ $_->{rules} } } @{ $y->{groups} }) { ok defined $r->{alert} && defined $r->{expr} && ($r->{alert} eq 'Watchdog' || defined $r->{for}) && defined $r->{annotations}{summary}, "rule $r->{alert}: alert, expr, for, summary" }
 }
 my %alerts = map { $_->{alert} => 1 } map { @{ $_->{rules} } } map { @{ YAML::XS::Load(slurp("$root/share/metrics/rules/$_.yml"))->{groups} } } qw(fleet sites hearth);
-is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthDoctorUnhealthy HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskFillsSoon RootDiskGrowingFast Watchdog)], 'the rule set';
+is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthCertBundleExpiring HearthCertDomainSetAside HearthCertNodeStale HearthDoctorUnhealthy HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskFillsSoon RootDiskGrowingFast Watchdog)], 'the rule set';
 opendir my $dh, "$root/share/metrics/dashboards" or die;
 my @dash = sort grep { /\.json$/ } readdir $dh;
 closedir $dh;
-is_deeply \@dash, [qw(badips.json daemons.json db-overview.json dns-overview.json fleet-host-health.json fleet-overview.json mail-flow.json web-nginx.json)], 'the eight dashboards';
+is_deeply \@dash, [qw(badips.json certificates.json daemons.json db-overview.json dns-overview.json fleet-host-health.json fleet-overview.json mail-flow.json web-nginx.json)], 'the nine dashboards';
 for my $f (@dash) {
     my $text = slurp("$root/share/metrics/dashboards/$f");
     my $j = eval { JSON::PP->new->decode($text) };

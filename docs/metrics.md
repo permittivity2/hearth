@@ -147,6 +147,9 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 | `HearthBackupStale` | the last good backup on a node is older than 36 h | warning |
 | `HearthVersionSkew` | more than one hearthd version across the fleet for an hour | warning |
 | `HearthMonitorSilent` | the monitor on a node has not run the doctor for an hour | warning |
+| `HearthCertBundleExpiring` | a certificate bundle installed on a node ends in under 14 days, for an hour (`hearth_cert_bundle_not_after_seconds`) | warning |
+| `HearthCertNodeStale` | a node holds an older certificate of a bundle than the suite's newest for 2 h | warning |
+| `HearthCertDomainSetAside` | a domain has been set aside from its certificate bundle for 24 h | warning |
 | `FleetNodeUnreachable` | a node has not answered its fleet listener for 5 min (from the fleet screen's numbers, `hearth_fleet_node_up`) | critical |
 | `FleetFeatureNotWell` | a feature on a node is in problem or down on the fleet screen for 15 min (`hearth_fleet_feature_state`) | warning |
 | `Watchdog` | always; routed nowhere: its presence proves Prometheus reaches Alertmanager | -- |
@@ -159,7 +162,7 @@ every node and every feature on it as a grid -- off, ok, problem, down -- nodes 
 problems, and both over time, from `fleet.prom` on the node that asks the fleet; the admin page at
 `login.<base_domain>/admin/fleet` shows the same with the words, `docs/fleet.md`), **Fleet host health**,
 **Mail flow** (Postfix and Dovecot), **Database** (PostgreSQL), **DNS** (PowerDNS), **Web and edge** (nginx),
-**Hearth daemons** (requests, errors, latency, in flight, uptime per app) and **bad-ips**. Only Grafana's
+**Hearth daemons** (requests, errors, latency, in flight, uptime per app), **Certificates** (every domain, its bundle, when the certificate ends, which nodes run the newest one; from `certificates.prom`, `docs/certificates.md` "On the metrics page") and **bad-ips**. Only Grafana's
 built-in panels (stat, timeseries, table, state timeline), no plugins.
 
 ## Verbs, doctor, status

@@ -117,6 +117,7 @@ hearth cert renew [--force]    reissue if due (what the timer runs)
 hearth cert renew --bundle <name> [--force]   suite scope: order or pull one bundle
 hearth cert bundles [--json]   suite scope: the bundles, their domains, expiry, who ordered, installed here
 hearth cert pull               suite scope: fetch the suite's bundles from the dns nodes and install them
+hearth cert metrics            write certificates.prom (the metrics page's numbers) now
 hearth cert account [export|import]   suite scope: the one Let's Encrypt account, as text on stdout / from stdin
 hearth cert ca                 print the Hearth CA certificate (internal)
 hearth cert deploy             letsencrypt: copy certbot's current certificate into place and reload
@@ -260,6 +261,35 @@ newest for more than two hours**, or not installed although the suite has it; th
 suite bundle; the **domains set aside**, named with their reasons (a note); a host this node serves that **no installed
 bundle covers** (a note); and under suite scope a node with **neither the dns feature nor `fleet.dns`** (a problem: there
 is nowhere to get a certificate).
+
+### On the metrics page
+
+Every node with the metrics feature's node exporter writes **`certificates.prom`** into its textfile directory (whole,
+renamed into place) after every pull, order and issue, and with each run of the monitor; `hearth cert metrics` writes it
+now and `hearth forget certificates` removes it. Nothing secret is in it: names, dates, counts, states. The metrics
+server's **Certificates** dashboard (`metrics.<base_domain>`, folder Hearth) reads it, and so do three alerts.
+
+| Metric | Where | Meaning |
+|---|---|---|
+| `hearth_cert_scope{scope}` | every node | 1; `node` or `suite` |
+| `hearth_cert_bundle_not_after_seconds{bundle,kind}` | every node | when the installed certificate ends (unix time); scope node: `bundle="node"`, `kind="node"` |
+| `hearth_cert_bundle_current{bundle}` | every node | 1 = installed is the suite's newest, 0 = behind; always 1 under scope node; absent while the node has not learned the newest (a pull keeps the last listing in `bundles/.newest.json`) |
+| `hearth_cert_names{bundle}` | every node | names the installed certificate covers |
+| `hearth_cert_domain_info{domain,bundle,state}` | nodes that see the suite database | 1 per domain; state `in`, `pending` (assigned, not in the certificate yet), `set_aside`, `dropped` (leaves at the next renewal) |
+| `hearth_cert_domain_set_aside_info{domain,bundle,reason}` | same | 1 per set-aside domain; the reason cut to 120 characters |
+| `hearth_cert_bundle_info{bundle,kind,issued_by}` | same | 1 per bundle |
+| `hearth_cert_bundle_domains{bundle}`, `hearth_cert_pending_additions{bundle}` | same | domains assigned (not counting the leaving ones) / waiting for the next order |
+| `hearth_cert_set_aside_domains` | same | all set-aside domains |
+| `hearth_cert_bundle_issued_at_seconds{bundle}` | same | when the newest certificate was issued |
+
+The dashboard shows four counters (bundles ending within 14 days, nodes behind, domains set aside, domains waiting), a
+table of **every domain** (its bundle -- the group --, state, when the bundle ends, days left, and the public probe's
+earliest expiry on the domain's probed sites, `probe_ssl_earliest_cert_expiry`, matched by the last two labels of the
+probed host), a row per **bundle** (names, domains, who ordered it, issued, expires, days left, nodes current of nodes
+total), a table of **every node** (installed bundle, current or behind, days left), the set-aside domains with their
+reason, the domains waiting, and the days left per bundle over time. Under scope node the same page shows each node's own
+certificate as bundle `node`. The alerts: `HearthCertBundleExpiring` (under 14 days for an hour), `HearthCertNodeStale`
+(behind the suite's newest for 2 h), `HearthCertDomainSetAside` (a domain set aside for a day); `docs/metrics.md`.
 
 ### Rolling it out
 
