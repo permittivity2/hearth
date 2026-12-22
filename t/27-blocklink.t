@@ -274,7 +274,7 @@ my $runner = sub (@cmd) {
 };
 require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
-sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg }, runner => $runner, connect => sub { $dbh }, migrate => sub { () }, probe => sub ($port) { $banner{$port} }) }
+sub mail (%fcfg) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", fts => 0, %fcfg }, runner => $runner, connect => sub { $dbh }, migrate => sub { () }, probe => sub ($port) { $banner{$port} }) }
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
 {
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n  identity:\n    enabled: true\n  login:\n    enabled: true\n");

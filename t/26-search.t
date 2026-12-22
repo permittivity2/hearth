@@ -318,10 +318,11 @@ is Hearth::Search::Sources::_utf7('Sent &- Items &AOk-t&AOk-'), "Sent & Items \x
     my $c = { base_domain => 'home.test', features => { search => {}, mail => { enabled => 1, vip => '10.0.0.241' } } };
     my $m = Hearth::Search::Sources::mail_settings($c);
     is $m->{host}, '10.0.0.241', 'the mail feature\'s vip is the default'; is $m->{name}, 'imap.home.test', 'an address: imap.<base_domain> is the certificate name';
-    is $m->{webmail_url}, 'https://webmail.home.test'; is $m->{body_max}, 5000;
+    is $m->{webmail_url}, 'https://webmail.home.test'; is $m->{body_max}, 5000; is $m->{fts}, 1, 'mail_fts defaults on';
     is Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => {}, mail => { vip => '10.0.0.241' } } }), undef, 'mail not enabled here: no mail source';
     is Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => {}, mail => { enabled => 1 } } }), undef, 'enabled without a vip: none';
     $m = Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => { mail_host => 'Mail.Pool.Test', mail_body_max => 100, webmail_url => 'https://wm.test/' } } });
+    is Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => { mail_host => 'm.test', mail_fts => 0 } } })->{fts}, 0, 'mail_fts: false is the old cap';
     is $m->{host}, 'mail.pool.test', 'named host'; is $m->{name}, 'mail.pool.test', 'a host name is its own certificate name'; is $m->{webmail_url}, 'https://wm.test'; is $m->{body_max}, 100;
     $m = Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => { mail_host => '10.1.1.1', mail_name => 'IMAP.other.test' }, mail => { enabled => 1, vip => '10.0.0.241' } } });
     is $m->{host}, '10.1.1.1', 'an explicit mail_host wins over the vip'; is $m->{name}, 'imap.other.test';
@@ -374,7 +375,14 @@ is_deeply [ map { $_->{title} } @{ $mr->{hits} } ], [ 'Pie time =', 'Re: pumpkin
 is_deeply $mr->{hits}[0], { kind => 'mail', title => 'Pie time =', snippet => "From Ann <ann\@home.test> \x{b7} To tester\@home.test", when => Hearth::Search::Sources::_stamp(Time::Local::timegm(5, 4, 3, 22, 11, 2026)), folder => 'INBOX', size => 2048,
                             url => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show' }, 'a hit, and the link into Roundcube';
 is $mr->{hits}[1]{url}, 'https://webmail.home.test/?_task=mail&_mbox=Sent%20Items&_uid=7&_action=show', 'the folder name is escaped';
-like $mr->{note}, qr/^Big is large: searched by subject, sender and recipients only, not the text$/, 'the section says a folder was searched by headers only';
+like $mr->{note}, qr/^searched 5 folders in \d+\.\d s\. Big is large: searched by subject, sender and recipients only, not the text$/, 'the section says a folder was searched by headers only, and the time taken';
+is $mr->{folders}, 5, 'the folders searched are counted'; ok defined $mr->{seconds}, 'and the time kept';
+{   # mail_fts: the server has a full-text index: the text of every folder, whatever its size
+    my $fi = FakeImap->new(%$imap, log => []);
+    my $fr = Hearth::Search::Sources->new(mail => { %$mail_cfg, fts => 1 }, imap => sub (%x) { $fi }, token => sub ($acct) { ('tok123', sub { }) })->all($acct, 'pumpkin pie')->{mail};
+    is scalar(grep { /^find/ && /BODY/ } @{ $fi->{log} }), scalar(grep { /^find/ } @{ $fi->{log} }), 'fts: the body is searched in every folder, the big one too'; is scalar(grep { /^find/ && !/BODY/ } @{ $fi->{log} }), 0, 'no headers-only search';
+    like $fr->{note}, qr/^searched 5 folders in \d+\.\d s, through the full-text index$/, 'the section names the index and the time'; unlike $fr->{note}, qr/large/, 'no cap note';
+}
 # without SORT: SEARCH, newest = highest UID; a range goes in as SINCE/BEFORE
 $imap = FakeImap->new(%$imap, log => [], sort => 0, found => { INBOX => [ 12, 11 ] });
 $mr = mail_src(imap => $imap, range => { from => '2026-12-01', to => '2026-12-31' })->mail($acct, 'pie');

@@ -88,7 +88,7 @@ require Hearth::CLI;
 sub cli ($cfg) { return bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg }, 'Hearth::CLI' }
 sub mail (%fcfg) {
     my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
-    return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", %fcfg },
+    return Hearth::Mail->new(cli => cli($cfg), name => 'mail', config => $cfg, fcfg => { enabled => 1, mailbox_root => "$d/vhosts", fts => 0, %fcfg },
                              runner => $runner, connect => sub { $fdbh }, migrate => sub { () }, db => $fakedb, oauth_tables => 0, probe => sub ($port) { $banner{$port} });
 }
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $x, $err) }
@@ -262,6 +262,25 @@ is mail()->storage_text, 'local', 'and says so';
     my @rm; no warnings 'redefine'; local *Hearth::Storage::requires_mounts = sub ($unit, $path, $wanted) { push @rm, "$unit $wanted"; return () };
     mail()->forget;
     is_deeply \@rm, [ 'dovecot.service 0', 'postfix.service 0' ], 'forget: the drop-ins asked off'; ok !-e "$d/state/mail-storage", 'forget: the memory is gone';
+}
+
+# ---- full-text search on shared storage: the indexes (and so the Xapian index) beside the mail, or kept local ----
+{
+    local $FSTYPE = 'nfs4'; local $MOUNTPOINT = "$d/vhosts";
+    my $m = mail(fts => 1);
+    ok $m->fts_shared_index, 'fts on shared storage: the index goes beside the mail';
+    like $m->dovecot_conf('pw'), qr/^mail_index_path = \Q$d\E\/vhosts\/\.indexes\/%\{user\|domain\}\/%\{user\|username\}\nmmap_disable = yes\nmail_fsync = always\nlock_method = fcntl/m, 'mail_index_path under <mailbox_root>/.indexes, still no mmap and fsync always';
+    like $m->dovecot_conf('pw'), qr/beside the mail/, 'and the config says why';
+    is $m->fts_dir('Ann@Home.Test'), "$d/vhosts/.indexes/home.test/ann", 'the account index dir';
+    my $l = mail(fts => 1, fts_index => 'local');
+    ok !$l->fts_shared_index, 'fts_index: local keeps them on the node';
+    like $l->dovecot_conf('pw'), qr/^mail_index_path = \Q$d\E\/indexes\//m, 'the old local path'; is $l->fts_dir('ann@home.test'), "$d/indexes/home.test/ann", 'its dir';
+    ok !mail(fts => 0)->fts_shared_index, 'fts off: never';
+    my @vm; my $base = $m->{runner}; $m->{runner} = sub (@c) { if ($c[0] eq 'runuser') { push @vm, "@c[0..6]"; return $c[4] eq 'test' ? (1, '', '') : (0, '', '') } return $base->(@c) };
+    File::Path::rmtree("$d/vhosts/.indexes");
+    my @ch = $m->_prepare_storage("$d/vhosts");
+    like $vm[0], qr/^runuser -u vmail -- test -d/, 'vmail looks (a container root may not see the share)';
+    ok -d "$d/vhosts/.indexes", 'prepare makes the shared index directory'; like "@ch", qr/created \Q$d\E\/vhosts\/\.indexes/, 'and says so';
 }
 
 done_testing;

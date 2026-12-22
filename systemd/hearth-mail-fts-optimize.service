@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth mail -- compact the full-text indexes
+Documentation=man:hearth(8)
+After=dovecot.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/hearth mail index optimize

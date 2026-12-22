@@ -116,6 +116,13 @@ sub packages_for ($self, $name, $fcfg = {}) {
         my (undef, undef, $mgr) = $self->units_for($name, $fcfg);
         push @p, @{ $m->{managers}{$mgr}{packages} // [] };
     }
+    # packages a config switch asks for: `optional_packages: { <key>: { default: true|false, packages: [...] } }`
+    # -- the package comes with features.<name>.<key> true (false: it is not wanted, and goes with the feature's purge)
+    for my $k (sort keys %{ $m->{optional_packages} // {} }) {
+        my $o = $m->{optional_packages}{$k};
+        my $on = exists $fcfg->{$k} ? Hearth::Util::bool($fcfg->{$k}) : Hearth::Util::bool($o->{default});
+        push @p, @{ $o->{packages} // [] } if $on;
+    }
     push @p, $self->metrics_packages($name) if $self->metrics_on;       # the exporters come and go with the switch
     my %seen;
     return grep { !$seen{$_}++ } @p;

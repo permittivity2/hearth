@@ -37,6 +37,13 @@ use Hearth::VIP ();
 #       storage: auto                  # local | shared | auto: is mailbox_root shared storage (several mail nodes)? auto looks
 #                                      # at the filesystem (Hearth::Storage); shared changes what Dovecot writes (below)
 #       vip: 203.0.113.140             # the mail pool's floating address (Hearth::VIP): IMAP, LMTP delivery and SASL there
+#       fts: true                      # full-text search with Dovecot's own index (fts-xapian): IMAP SEARCH BODY/TEXT is answered
+#                                      # from the index, not by reading every message (docs/mail.md, "Full-text search"); false = none
+#       fts_index: auto                # shared | local | auto: where the mailbox indexes (and so the Xapian index) live; auto =
+#                                      # beside the mail (<mailbox_root>/.indexes) while the mail is on shared storage, so the pool
+#                                      # shares them and the backup carries them; local keeps /var/lib/dovecot/indexes on this node
+#       fts_lowmemory: 200             # MB Xapian may hold before it commits to disk while indexing (the mail nodes are small)
+#       fts_maxthreads: 2              # indexing threads (0 = the hardware's)
 #
 # TLS: a self-signed certificate for mail.<base_domain> is made on enable so
 # STARTTLS/IMAPS work from day one; the certificates feature will replace it.
@@ -69,6 +76,8 @@ sub verbs ($self) {
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'import <domain> <selector> [--sign] [--force]', summary => 'a key another system signed with (PEM on stdin), so mail keeps matching the record DNS already publishes; --sign uses it at once', code => 'cmd_dkim', root => 1 },
+        { name => 'index', args => '[--account <email> | --all] [--status]', summary => 'full-text search: build or refresh the Dovecot index for one account or all (the sweep), or show how far it is; only on the node that holds the mail vip', code => 'cmd_index', root => 1 },
+        { name => 'index', args => 'optimize', summary => 'compact the full-text indexes (what hearth-mail-fts-optimize.timer runs weekly)', code => 'cmd_index', root => 1 },
         { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
     );
 }
@@ -264,8 +273,9 @@ sub postfix_endpoints_block ($self) {
 # rendered -- not even a blank line -- when the storage is local.
 sub shared_storage_block ($self, $is24) {
     return '' unless $self->storage_shared;
-    my $idx = index_root();
-    return "\n# shared storage (features.mail.storage): the maildirs are the same on every node of the pool, so the indexes\n# stay on this node, nothing is mmapped, every write is fsynced, locks are fcntl\n"
+    my $idx = $self->fts_shared_index ? $self->mailbox_root . '/.indexes' : index_root();
+    my $where = $self->fts_shared_index ? "beside the mail (fts_index: the pool shares them, the backup carries them)" : "stay on this node";
+    return "\n# shared storage (features.mail.storage): the maildirs are the same on every node of the pool, so the indexes\n# $where, nothing is mmapped, every write is fsynced, locks are fcntl\n"
          . ($is24 ? "mail_index_path = $idx/%{user|domain}/%{user|username}\n" : '')
          . "mmap_disable = yes\nmail_fsync = always\nlock_method = fcntl";
 }
@@ -297,7 +307,7 @@ sub blocklink_timer { return 'hearth-mail-blocklink-purge.timer' }
 sub blocklink_port  { return 8893 }
 sub blocklink_user  { return 'hearth-mail' }
 # the milter's unit and the purge timer run only while the link is on
-sub units ($self) { return $self->milter_on ? (blocklink_unit(), blocklink_timer()) : () }
+sub units ($self) { return ($self->milter_on ? (blocklink_unit(), blocklink_timer()) : (), $self->fts ? (fts_timer()) : ()) }
 # the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 0
 sub quota_mb ($self) {
     my $q = $self->fcfg->{quota} // '2G';
@@ -337,6 +347,17 @@ sub check ($self) {
     push @problems, "dkim_retiring.selector '" . $self->dkim_retiring->{selector} . "' must be letters, digits and dashes" if $self->dkim_retiring && $self->dkim_retiring->{selector} !~ /^[a-z0-9][a-z0-9-]*$/;
     push @problems, "dkim_retire_days must be a whole number of days (got '" . $self->dkim_retire_days . "')" unless $self->dkim_retire_days =~ /^\d+$/;
     push @notes, 'a new DKIM key (' . $self->dkim_next . ') is waiting: publish its record (hearth mail dkim shows it), then hearth mail dkim activate' if $self->dkim && defined $self->dkim_next;
+    push @problems, "fts_index must be auto, shared or local (got '" . $self->fts_index_mode . "')" unless $self->fts_index_mode =~ /^(auto|shared|local)$/;
+    push @problems, "fts_lowmemory must be a whole number of MB (got '" . $self->fts_lowmemory . "')" unless $self->fts_lowmemory =~ /^\d+$/;
+    push @problems, "fts_maxthreads must be 0 or a number of threads (got '" . $self->fts_maxthreads . "')" unless $self->fts_maxthreads =~ /^\d+$/;
+    if (bool($self->fcfg->{fts} // 1) && !$self->dovecot_is_24) { push @notes, 'features.mail.fts needs Dovecot 2.4 (this node runs ' . $self->dovecot_version . '): no full-text index' }
+    if ($self->fts) {
+        if (!-e fts_module()) { push @problems, 'fts is on but the Dovecot plugin is missing (' . fts_module() . '): sudo hearth apply installs dovecot-fts-xapian' }
+        my $sf = $self->fts_state_file;
+        my $st = -f $sf ? slurp($sf) : '';
+        if ($st =~ /^failed\s+(\d+)\s+(.*)/m) { push @problems, "the last full-text sweep failed (" . scalar(localtime $1) . "): $2 -- hearth mail index --all" }
+        elsif ($st !~ /^done\b/m) { push @notes, 'full-text search is on but the sweep has not run here: the node that holds the mail vip runs sudo hearth mail index --all once' if $self->vip_held }
+    }
     push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
     push @problems, "block_link must be off, header, body or both (got '" . $self->block_link . "')" unless $self->block_link =~ /^(off|header|body|both)$/;
     push @problems, "block_link_url must be an http(s) URL (got '" . $self->block_link_url . "')" unless $self->block_link_url =~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$};
@@ -593,6 +614,68 @@ EOT
     return "service imap-login {\n  inet_listener imap {\n    port = 143\n  }\n  inet_listener imaps {\n    port = 993\n  }\n$edge}\n$trusted";
 }
 
+# ---- full-text search (docs/mail.md, "Full-text search") ----------------------------------------
+# Dovecot's own index, not a second copy of the mail in a database: the stock fts-xapian plugin
+# (dovecot-fts-xapian, loaded beside quota) keeps a Xapian index per mailbox next to Dovecot's other
+# indexes; fts_autoindex indexes at delivery, fts_search_add_missing makes a search index what is missing
+# first, so IMAP SEARCH BODY/TEXT -- the search page's mail source, Roundcube's search -- stops reading
+# every message. Trash and Junk are left out. Dovecot 2.4 only (Ubuntu 26.04 and Debian 13 ship it).
+# Where the index lives: mail_index_path is one path for every index of a mailbox. On shared storage the
+# mailbox side is active/passive behind the vip (one node reads and writes at a time), so the indexes may
+# sit beside the mail -- <mailbox_root>/.indexes/<domain>/<user>, a dot directory next to the domain
+# directories, never inside a maildir (maildir++ would show .indexes as a folder) -- and a failover finds
+# them where the old holder left them, and the backup of the mail carries them. fts_index: local keeps them
+# on this node (a failover then rebuilds lazily, one slow first search per folder).
+sub fts ($self) { return (!exists $self->fcfg->{fts} || bool($self->fcfg->{fts})) && $self->dovecot_is_24 ? 1 : 0 }
+# rendered only once the plugin is on disk: another feature's re-render (antispam's) can run before this feature's
+# packages are installed, and Dovecot refuses a config naming a plugin it does not have
+sub fts_active ($self) { return $self->fts && -e fts_module() ? 1 : 0 }
+sub fts_index_mode ($self) { return lc($self->fcfg->{fts_index} // 'auto') }
+sub fts_shared_index ($self) {
+    return 0 unless $self->fts && $self->storage_shared;
+    my $m = $self->fts_index_mode;
+    return $m eq 'local' ? 0 : 1;
+}
+sub fts_timer  { return 'hearth-mail-fts-optimize.timer' }
+sub fts_module { return ($ENV{HEARTH_DOVECOT_MODULES} // '/usr/lib/dovecot/modules') . '/lib21_fts_xapian_plugin.so' }
+sub fts_state_file ($self) { return $self->{fts_state} // $ENV{HEARTH_MAIL_FTS_STATE} // '/var/lib/hearth/mail-fts-sweep' }
+sub fts_lowmemory ($self) { return $self->fcfg->{fts_lowmemory} // 200 }
+sub fts_maxthreads ($self) { return $self->fcfg->{fts_maxthreads} // 2 }
+# the Xapian index directory of one mailbox's INBOX tree: mail_index_path/xapian-indexes (per mailbox below it)
+sub fts_dir ($self, $email) {
+    my ($u, $d) = split /@/, lc $email;
+    return $self->fts_shared_index ? $self->mailbox_root . "/.indexes/$d/$u"
+         : $self->storage_shared    ? index_root() . "/$d/$u"
+         :                            $self->mailbox_root . "/$d/$u";
+}
+sub fts_block ($self) {
+    return '' unless $self->fts_active;
+    my ($lm, $mt) = ($self->fts_lowmemory, $self->fts_maxthreads);
+    return <<"EOT";
+# full-text search (features.mail.fts): the fts-xapian plugin (in mail_plugins above), indexed at delivery, a search indexes what is missing
+fts_driver = xapian
+fts_autoindex = yes
+fts_search_add_missing = yes
+fts xapian {
+  partial = 3
+  verbose = 0
+  lowmemory = $lm
+  maxthreads = $mt
+}
+language en {
+  default = yes
+}
+namespace inbox {
+  mailbox Trash {
+    fts_autoindex = no
+  }
+  mailbox Junk {
+    fts_autoindex = no
+  }
+}
+EOT
+}
+
 sub dovecot_conf ($self, $pw) {
     return $self->dovecot_conf_23 unless $self->dovecot_is_24;
     my $s = Hearth::DB::Client::settings($self->config->load);
@@ -630,7 +713,7 @@ mail_inbox_path = $root/%{user|domain}/%{user|username}${\ $self->shared_storage
 # quotas: features.mail.quota for everyone, mail.quotas (hearth mail quota) for one account
 mail_plugins {
   quota = yes
-}
+@{[ $self->fts_active ? "  fts = yes\n  fts_xapian = yes\n" : '' ]}}
 protocol imap {
   mail_plugins {
     imap_quota = yes
@@ -639,7 +722,7 @@ protocol imap {
 quota_storage_size = $qsize
 quota "User quota" {
 }
-# The distribution's 20-lmtp.conf strips the domain for LMTP lookups
+${\ $self->fts_block }# The distribution's 20-lmtp.conf strips the domain for LMTP lookups
 # (%{user | username | lower}); our accounts are full addresses.
 protocol lmtp {
   auth_username_format = %{user | lower}
@@ -969,6 +1052,16 @@ sub _prepare_storage ($self, $root) {
             push @changed, "created $idx (dovecot's indexes stay on this node)";
         }
     }
+    if ($self->fts_shared_index) {
+        my $idx = "$root/.indexes";
+        # an unprivileged container's root cannot see into a share it does not own (the NAS directory belongs to vmail,
+        # group-writable only): vmail looks and makes it
+        my ($have) = $self->runner->('runuser', '-u', 'vmail', '--', 'test', '-d', $idx);
+        if ($have != 0 && !-d $idx) {
+            unless ($self->dry_run) { eval { make_path($idx, { error => \my $e }); die if $e && @$e; chmod 0700, $idx; 1 } or $self->_run('runuser', '-u', 'vmail', '--', 'mkdir', '-p', '-m', '0700', '--', $idx) }
+            push @changed, "created $idx (the full-text and mailbox indexes live beside the mail, shared by the pool)";
+        }
+    }
     push @changed, map { Hearth::Storage::requires_mounts($_, $root, $shared) } qw(dovecot.service postfix.service) unless $self->dry_run;
     my $sf = $self->storage_state_file;
     if ($shared && !$self->storage_was_shared) {
@@ -1082,6 +1175,12 @@ sub reconcile ($self) {
             push @changed, $verb eq 'restart' ? 'restarted postfix (listening addresses changed)' : 'reloaded postfix';
         }
         push @changed, $self->_reconcile_blocklink;
+        unless ($self->fts) {
+            for my $u (grep { $self->_active($_) } fts_timer()) {
+                $self->_run('systemctl', '--no-ask-password', 'disable', '--now', '--', $u);
+                push @changed, "stopped $u (fts is off)";
+            }
+        }
     }
     return @changed;
 }
@@ -1458,6 +1557,65 @@ sub cmd_blocklink ($self, $action = '', @args) {
     my $n = $store->purge;
     $self->say("mail: dropped $n block link" . ($n == 1 ? '' : 's') . ' older than ' . $store->days . ' days');
     return 0;
+}
+
+# ---- full-text search: the sweep (docs/mail.md, "Full-text search") ---------------------------------
+# hearth mail index --all | --account <email>   doveadm index -u <user> '*' per account, one at a time, as root;
+#                                               progress as counts only (never a subject or an address beyond the account)
+# hearth mail index --status                    per account: messages, mailboxes, the size of the index on disk
+# hearth mail index optimize                    doveadm fts optimize -u <user> per account (the weekly timer)
+# The mailbox side is active/passive behind the vip: only the node that holds it sweeps, the others say who does.
+sub cmd_index ($self, @args) {
+    my $o = $self->getopts(\@args, 'account=s', 'all', 'status');
+    my $action = @args && $args[0] eq 'optimize' ? shift @args : '';
+    die "usage: hearth mail index [--account <email> | --all] [--status]   |   hearth mail index optimize\n" if @args || ($o->{all} && defined $o->{account}) || (!$action && !$o->{status} && !$o->{all} && !defined $o->{account});
+    die "mail: full-text search is off (features.mail.fts) or Dovecot is older than 2.4\n" unless $self->fts;
+    my @accounts = defined $o->{account} ? (lc $o->{account}) : $self->index_accounts;
+    if (defined $o->{account}) { die "mail: '$o->{account}' is not an email address\n" unless $o->{account} =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ }
+    if ($action || !$o->{status}) {
+        if (defined(my $vip = $self->vip)) {
+            unless ($self->vip_held) { $self->say("mail: this node does not hold the mail vip $vip; the node that does indexes (it reads and writes the mailboxes' indexes)"); return 0 }
+        }
+    }
+    if ($o->{status}) {
+        $self->say(sprintf '%-40s %9s %9s %10s', 'account', 'messages', 'folders', 'index KB');
+        my ($tm, $tk) = (0, 0);
+        for my $a (@accounts) {
+            my ($rc, $out) = $self->runner->('doveadm', '-f', 'tab', 'mailbox', 'status', '-u', $a, 'messages', '*');
+            my ($m, $f) = (0, 0);
+            if ($rc == 0) { for (split /\n/, $out) { next if /^mailbox\b/; if (/(\d+)\s*$/) { $m += $1; $f++ } } }
+            my ($drc, $dout) = $self->runner->('runuser', '-u', 'vmail', '--', 'du', '-sk', '--', $self->fts_dir($a) . ($self->fts_shared_index ? '' : '/xapian-indexes'));
+            my ($kb) = $drc == 0 && $dout =~ /^(\d+)/ ? $1 : 0;
+            ($tm += $m, $tk += $kb);
+            $self->say(sprintf '%-40s %9d %9d %10d', $a, $m, $f, $kb);
+        }
+        $self->say(sprintf '%-40s %9d %9s %10d', 'total (' . scalar(@accounts) . ' accounts)', $tm, '', $tk);
+        my $sf = $self->fts_state_file;
+        $self->say('last sweep: ' . (-f $sf ? (slurp($sf) =~ s/\s+$//r) : 'never'));
+        return 0;
+    }
+    if ($self->dry_run) { $self->say('mail: would ' . ($action ? 'optimize' : 'index') . ' ' . scalar(@accounts) . ' account' . (@accounts == 1 ? '' : 's')); return 0 }
+    my ($ok, $bad, $t0) = (0, 0, time);
+    my $total = @accounts;
+    for my $i (0 .. $#accounts) {
+        my $a = $accounts[$i];
+        my $t = time;
+        my @cmd = $action ? ('doveadm', 'fts', 'optimize', '-u', $a) : ('doveadm', 'index', '-u', $a, '*');
+        my ($rc, $out, $err) = $self->runner->(@cmd);
+        if ($rc == 0) { $ok++ } else { $bad++ }
+        $self->say(sprintf 'mail: %s %d/%d %s in %d s%s', ($action ? 'optimize' : 'index'), $i + 1, $total, $a, time - $t, $rc == 0 ? '' : ' FAILED: ' . substr(errmsg($err || $out), 0, 200));
+    }
+    $self->say("mail: " . ($action ? 'optimized' : 'indexed') . " $ok account" . ($ok == 1 ? '' : 's') . ($bad ? ", $bad failed" : '') . ' in ' . (time - $t0) . ' s');
+    unless ($action || defined $o->{account}) {
+        my $sf = $self->fts_state_file;
+        make_path((split m{/(?=[^/]+$)}, $sf)[0]);
+        spew_atomic($sf, $bad ? "failed " . time . " $bad of $total accounts did not index (journalctl -u dovecot)\n" : "done " . time . " $total accounts\n", 0644);
+    }
+    return $bad ? 1 : 0;
+}
+sub index_accounts ($self) {
+    my $rows = $self->dbh->selectcol_arrayref(q{SELECT lower(email) FROM identity.accounts WHERE status = 'active' ORDER BY 1});
+    return @{ $rows // [] };
 }
 
 sub cmd_queue ($self, @args) {

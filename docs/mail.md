@@ -22,6 +22,7 @@ features:
     calendar_links: true           # "Add this to your calendar" for accounts that switched it on, or {url, ttl_days, excerpt_chars} (docs/calendar.md)
     storage: auto                  # local | shared | auto: is mailbox_root shared storage? (several mail nodes, below)
     vip: 198.51.100.140            # the mail pool's floating address: IMAP, delivery and SASL fail over together (below)
+    fts: true                      # full-text search with the Dovecot fts-xapian index (default; "Full-text search" below); fts_index: auto|shared|local, fts_lowmemory, fts_maxthreads
 ```
 
 What runs:
@@ -200,6 +201,8 @@ sudo hearth mail dkim rotate [--selector NAME]   a new key (signs at once with t
 sudo hearth mail dkim activate [--force]         sign with the new key once its record is visible
 sudo hearth mail dkim retire                     drop the old key now
 sudo hearth mail blocklink purge                 drop click-to-block links older than 90 days (the timer's verb)
+sudo hearth mail index --all | --account <email> | --status    the full-text sweep and how far it is (the vip holder only)
+sudo hearth mail index optimize                  compact the full-text indexes (the weekly timer's verb)
 ```
 
 ## Every account's own domain
@@ -338,6 +341,62 @@ if they exist, never calls an AI, and leaves signed mail's body alone.
 Turn it on: `block_link: both` under `features.mail` in `/etc/hearth/config.d/mail.yml`, then
 `sudo hearth apply` (the user, the unit, Postfix's milter list and the schema follow). Turn it off the same
 way: the unit and the timer are stopped, the milter leaves Postfix's list.
+
+## Full-text search
+
+IMAP `SEARCH BODY`/`TEXT` -- the search page's mail source (`docs/search.md`), Roundcube's search box, any client's -- is
+answered from an index instead of by reading every message. The index is Dovecot's own, not a second copy of the mail in a
+database: the stock **fts-xapian** plugin (package `dovecot-fts-xapian`, Dovecot 2.4; flatcurve's backend module is not
+shipped on Ubuntu 26.04, only its `doveadm` half). `features.mail.fts: true` is the default; `false` renders nothing of it and
+leaves the package out (the next `hearth apply` stops the timer; the index files stay where they are).
+
+What Hearth renders (Dovecot 2.4):
+
+```
+mail_plugins { quota = yes  fts = yes  fts_xapian = yes }
+fts_driver = xapian
+fts_autoindex = yes              # a message is indexed when it is delivered
+fts_search_add_missing = yes     # a search first indexes what is missing, so it is never wrong, only slow once
+fts xapian { partial = 3  verbose = 0  lowmemory = 200  maxthreads = 2 }
+language en { default = yes }    # Dovecot 2.4 insists on it; fts-xapian ignores it
+namespace inbox { mailbox Trash { fts_autoindex = no }  mailbox Junk { fts_autoindex = no } }
+```
+
+`fts_autoindex_max_recent_msgs = 999` (the package's own) keeps a burst of arrivals from queueing an index run each.
+Memory: indexing is the only heavy moment. `lowmemory` is the MB Xapian holds before it commits to disk (the plugin's own
+default is 300) and `maxthreads` the indexing threads; both are `features.mail.fts_lowmemory` / `fts_maxthreads`, set low
+for the 1.5 GB mail nodes. A Xapian index is roughly 10-20 % of the mail's size.
+
+**Where the index lives.** `mail_index_path` is one path for every index of a mailbox, the Xapian one included. On shared
+storage the mailbox side is active/passive behind the vip -- one node reads and writes at a time -- so the indexes are kept
+**beside the mail**: `<mailbox_root>/.indexes/<domain>/<user>` (a dot directory next to the domain directories; never inside
+a maildir, where maildir++ would show it as a folder). The pool shares them: after a failover the new holder finds the index
+where the old one left it, and the backup of the mail carries it. The NFS-safe settings are unchanged (`mmap_disable`,
+`mail_fsync = always`, fcntl locks). `features.mail.fts_index: local` keeps the old place (`/var/lib/dovecot/indexes` on the
+node; a failover then rebuilds lazily, one slow first search per folder); `auto` (default) is `shared` while the mail is on
+shared storage and the box's own mail directory otherwise. Changing the place makes Dovecot rebuild its indexes from the
+maildirs once (the UIDs and flags live in the maildir). An unprivileged container's root cannot see inside a share it does
+not own, so Hearth makes and checks `.indexes` as `vmail`.
+
+**The sweep.** New mail is indexed as it arrives; the mail that was there before the plugin needs one pass:
+
+```
+sudo hearth mail index --all                 # doveadm index -u <user> '*', every active account, one at a time
+sudo hearth mail index --account ann@example.com
+sudo hearth mail index --status              # per account: messages, folders, the index's size on disk
+```
+
+Only the node that holds the mail vip runs it (the others name the vip and do nothing). The journal and the terminal get
+counts and seconds per account (`index 3/40 <account> in 12 s`), never a subject. A finished `--all` is recorded in
+`/var/lib/hearth/mail-fts-sweep`; the doctor says "the sweep has not run here" (a note, on the holder) until then, and
+a **problem** when the last one failed or when `fts` is on but the plugin is not installed. Xapian indexes a few MB/s, so a
+big mailbox takes minutes to an hour; it only slows the node. Measured on a 1.5 GB estate node: 5000 messages (10 MB) in
+16 s, 88 MB of memory, about two thirds of one CPU; a search of the finished index answers in 30 ms. Until the sweep has
+been through a big mailbox a search waits for the indexing it triggers (`fts_search_timeout`, 30 s, then Dovecot says
+"Timeout while waiting for indexing to finish" and the search page shows that folder's error): run the sweep first.
+
+**Optimize.** `hearth-mail-fts-optimize.timer` (Sunday night, nice and idle I/O) runs `hearth mail index optimize`
+(`doveadm fts optimize -u <user>` per account) on the vip holder.
 
 ## Quotas
 Every mailbox has a limit: `features.mail.quota` (default `2G`; `0` = unlimited) for everyone, and
