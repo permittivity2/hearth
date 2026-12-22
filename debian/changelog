@@ -1,3 +1,39 @@
+hearthd (0.78.0) unstable; urgency=medium
+
+  [ backup ]
+  * A shared store is archived by one member of the pool a night: the store
+    carries the claim (<store>/.hearth-backup, written as its owner); a
+    member that finds another's finish inside 20 h, or start inside 4 h,
+    skips it and records that (skipped, not failed). Three drive nodes had
+    each archived the same 36 GB share and filled the backup server.
+    features.backup.shared_once. docs/backup.md.
+
+  [ metrics ]
+  * The node exporter in a container no longer reads the hypervisor: zfs,
+    diskstats, mdadm, hwmon, thermal_zone, edac, nvme, rapl, cpufreq, dmi,
+    btrfs and xfs are off there; the systemd collector covers Hearth's units
+    and the enabled features' alone (243k series, 190k of them these, on a
+    32-node fleet).
+  * features.metrics.retention_size (default auto: half the data directory's
+    filesystem) caps Prometheus's disk beside the time retention.
+  * RootDiskGrowingFast fires only while free space keeps falling (the hour
+    AND the last quarter hour), never on one large write; new
+    RootDiskFillsSoon: full within three days at the pace of the last six
+    hours, and already past half.
+
+  [ node ]
+  * The journal is capped: /usr/lib/systemd/journald.conf.d/hearth.conf
+    (256 MB in 32 MB files, two months; 64 MB in /run), applied on upgrade.
+  * apt keeps no downloaded packages after Hearth's installs and fleet
+    upgrades; a full apply cleans a cache that still holds any.
+
+  [ drive ]
+  * Quick view: a double click on an image, video, PDF or text file opens it
+    in an overlay (arrows, swipes, Escape or the backdrop closes, #view=
+    reopens); rows select like a desktop file manager (click, shift, ctrl);
+    ?inline=1 serves viewable kinds inline only. docs/drive.md.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 07:16:31 -0600
 hearthd (0.77.0) unstable; urgency=medium
 
   [ ai ]
