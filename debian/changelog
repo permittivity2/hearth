@@ -1,3 +1,12 @@
+hearthd (0.82.1) unstable; urgency=medium
+
+  [ certificates ]
+  * The pre-flight's delegation lookup no longer lets the resolver append the
+    box's search domain to a bare TLD ("com" became "com.<search>", NXDOMAIN,
+    and every other domain was set aside on the first production run): names
+    go out with a trailing dot, defnames and dnsrch off.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 14:14:52 -0600
 hearthd (0.82.0) unstable; urgency=medium
 
   [ certificates ]
