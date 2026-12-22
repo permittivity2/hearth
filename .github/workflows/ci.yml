@@ -442,7 +442,7 @@ jobs:
           # mcp: the server on stdin/stdout answers the handshake, offers the enabled verbs as tools, runs one; writes are not offered by default; the call is in the journal
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hearth_status","arguments":{}}}' | sudo hearth mcp > /tmp/mcp.out
           test "$(wc -l < /tmp/mcp.out)" = 3                                                               # three answers, none for the notification, nothing else on stdout
-          grep '"protocolVersion":"2025-06-18"' /tmp/mcp.out >/dev/null
+          grep '"protocolVersion":"2025-06-18"' /tmp/mcp.out >/dev/null || { echo "== mcp answered:"; cat /tmp/mcp.out; sudo hearth logs mcp | tail -20; exit 1; }
           grep '"name":"drive_grants"' /tmp/mcp.out >/dev/null; grep '"name":"hearth_doctor"' /tmp/mcp.out >/dev/null
           grep '"base_domain":"example.com"' /tmp/mcp.out | grep '"hostname"' >/dev/null                        # the status, as structured content in the tools/call answer
           if grep -q '"name":"drive_ungrant"' /tmp/mcp.out; then echo "a write tool offered by default"; exit 1; fi
