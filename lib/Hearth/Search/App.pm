@@ -2,6 +2,8 @@ package Hearth::Search::App;
 use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
 use Hearth::Search::Sources;
+use Hearth::Search::AI;
+use Mojo::Util ();
 
 # The search page: one box, every app the node runs, the signed-in account's
 # own things -- asked live (Hearth::Search::Sources), nothing indexed or copied.
@@ -11,6 +13,12 @@ use Hearth::Search::Sources;
 #   GET  /healthz           {"ok":true,"hearthd":"0.40.0","db":"ok","sources":["notes","files","calendar","contacts"]}
 #   GET  /?q=words[&in=notes&in=files...]  the page
 #   GET  /api/search?q=words[&in=...]      the same as JSON (cookie or Authorization: Bearer)
+#   GET  /?q=words&ask=1                   Ask mode (features.search.ai.enabled): the question goes to the AI
+#                                          service -- after the person agreed to the notice -- which names the
+#                                          sources and the words to search for; the sources are asked live as
+#                                          always and the answer is shown above the results (docs/search.md)
+#   POST /ai/consent                       agree to (granted=1, notice_sha256=<what the page showed>) or withdraw
+#                                          from (granted=0) the notice; stored in search.ai_consent
 #
 # Which sources exist here comes from the config: notes when its table is in the
 # database, files when the drive feature is enabled on this node (its root is
@@ -39,6 +47,18 @@ sub sources ($self, $scheme = 'https', @set) {
     );
 }
 
+# Ask mode: Hearth::Search::AI on the suite's AI service (Hearth::AI::Client) and the database's
+# consent table; a test sets a fake with ->ai($fake). Built for each request: the config is current.
+sub ai ($self, @set) {
+    if (@set) { $self->{ai} = $set[0]; return $self }
+    return $self->{ai} if $self->{ai};
+    my $cfg = $self->fcfg->{ai};
+    $cfg = {} unless ref $cfg eq 'HASH';
+    my $client = eval { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $self->hearth) };
+    my $on = Hearth::Search::AI->new(config => $cfg)->enabled;
+    return Hearth::Search::AI->new(client => $client, config => $cfg, store => ($on ? Hearth::Search::AI::Store->new(dbh => $self->identity->dbh) : undef));
+}
+
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     my $r = $self->routes;
@@ -46,6 +66,7 @@ sub startup ($self) {
     my $me = $r->under('/')->to('main#signed_in');
     $me->get('/')->to('main#index');
     $me->get('/api/search')->to('main#api');
+    $me->under('/')->to('main#same_origin')->post('/ai/consent')->to('main#ai_consent');
 }
 
 package Hearth::Search::App::Controller::Main;
@@ -56,8 +77,8 @@ my %LABEL = (notes => 'Notes', files => 'Files', calendar => 'Calendar', contact
 
 sub healthz ($c) { my @k = eval { $c->app->sources('https')->kinds }; return $c->health(1, sources => \@k) }
 
-# the question, the sources asked, the answers
-sub ask ($c) {
+# the question, the sources asked, the answers (search => 0: only the question and the sources)
+sub ask ($c, %o) {
     my $q = $c->param('q') // '';
     $q =~ s/\s+/ /g; $q =~ s/^\s+|\s+$//g;
     $q = substr($q, 0, 200) if length $q > 200;
@@ -65,14 +86,42 @@ sub ask ($c) {
     my @avail = $src->kinds;
     my %want = map { $_ => 1 } grep { $LABEL{$_} } @{ $c->every_param('in') };
     my @kinds = %want ? grep { $want{$_} } @avail : @avail;
-    my $results = length $q ? $src->all($c->current, $q, @kinds) : {};
-    return ($q, \@avail, \@kinds, $results);
+    my $results = (length $q && ($o{search} // 1)) ? $src->all($c->current, $q, @kinds) : {};
+    return ($q, \@avail, \@kinds, $results, $src);
 }
 sub index ($c) {
-    my ($q, $avail, $kinds, $results) = $c->ask;
+    my ($q, $avail, $kinds, $results, $src) = $c->ask(search => 0);
+    my $me = $c->current;
+    # Ask mode: nothing leaves the node unless the box is ticked, the person agreed, the cap allows
+    my $ai = $c->app->ai;
+    my $st = $ai->status($me->{account_id});
+    my $asked = ($st->{enabled} && $c->param('ask') && length $q) ? 1 : 0;
+    my $answer;
+    if ($asked) {
+        $answer = $st->{configured} ? ($st->{consented} ? $ai->ask($me, $q, $src, @$kinds) : { state => 'not_consented' }) : { state => 'not_configured' };
+        $c->app->log->warn("ask: $answer->{state}: $answer->{error}") if ($answer->{state} // '') eq 'error';
+    }
+    if ($answer && $answer->{results}) { $results = $answer->{results} }
+    else { $results = length $q ? $src->all($me, $q, @$kinds) : {} }
     my $total = 0; $total += $_->{total} for values %$results;
-    $c->stash(q => $q, avail => $avail, kinds => $kinds, results => $results, total => $total, labels => \%LABEL, order => [ grep { exists $results->{$_} } qw(notes files calendar contacts) ]);
+    $c->stash(q => $q, avail => $avail, kinds => $kinds, results => $results, total => $total, labels => \%LABEL, order => [ grep { exists $results->{$_} } qw(notes files calendar contacts) ],
+              ai => $st, answer => $answer, asked => $asked, notice => Hearth::Search::AI::notice_text(), notice_sha => Hearth::Search::AI::notice_sha256(), stale => ($c->param('ai_notice') // '') eq 'stale' ? 1 : 0);
     return $c->render('index');
+}
+# agree to the notice the page showed (its sha256 must be the current one), or withdraw
+sub ai_consent ($c) {
+    my $me = $c->current;
+    my $ai = $c->app->ai;
+    return $c->redirect_to('/') unless $ai->enabled;
+    my $q = $c->param('q') // ''; $q = substr($q, 0, 200);
+    my $go = sub ($ask) { return '/?' . join '&', grep { length } (length $q ? 'q=' . Mojo::Util::url_escape($q) : ''), ($ask ? 'ask=1' : '') };
+    if ($c->param('granted')) {
+        return $c->redirect_to('/?ai_notice=stale') unless lc($c->param('notice_sha256') // '') eq Hearth::Search::AI::notice_sha256();
+        eval { $ai->store->agree($me->{account_id}, Hearth::Search::AI::consent_tag()) } or do { $c->app->log->error("ask: could not record consent: $@"); return $c->render(text => "Could not record your agreement.\n", status => 503) };
+        return $c->redirect_to($go->(length $q ? 1 : 0));
+    }
+    eval { $ai->store->withdraw($me->{account_id}) };
+    return $c->redirect_to($go->(0));
 }
 sub api ($c) {
     my ($q, $avail, $kinds, $results) = $c->ask;
@@ -98,6 +147,11 @@ ul.hits{list-style:none}ul.hits li{padding:var(--space-3) 0;border-bottom:1px so
 ul.hits .t a{color:var(--text-primary);font-weight:var(--weight-medium)}ul.hits .t a:hover{color:var(--silver-bright);text-decoration:underline}ul.hits .t small{color:var(--text-muted)}
 ul.hits .s{color:var(--text-secondary);font-size:var(--app-sm)}ul.hits .s b{color:var(--silver-bright);background:var(--black-tertiary);font-weight:var(--weight-semibold);padding:0 2px;border-radius:var(--radius-sm)}
 ul.hits .m{color:var(--text-muted);font-size:var(--app-xs)}
+.ask-box{margin:var(--space-4) 0;padding:var(--space-4);border:1px solid var(--border);border-radius:var(--radius-md);background:var(--black-tertiary)}
+.ask-box h2{margin:0 0 var(--space-2);border:none;padding:0}.ask-box p{margin:var(--space-2) 0}.ask-box .fine{color:var(--text-muted);font-size:var(--app-xs)}
+.ask-box pre.notice{white-space:pre-wrap;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);margin:var(--space-2) 0}
+.ask-box ol.sources{margin:var(--space-2) 0 0 var(--space-5);font-size:var(--app-sm)}
+form.inline{display:inline;margin:0}.linkbtn{background:none;border:none;color:var(--text-muted);cursor:pointer;text-decoration:underline;font:inherit;font-size:var(--app-xs);padding:0}
 p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-sm)}
 .app__main .btn{min-height:40px}
 </style></head><body class="app">
@@ -106,6 +160,9 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 <div class="app__body"><main class="app__main"><div class="search-wrap">
 <form class="q" method="get" action="/" role="search"><input class="form-input" type="search" name="q" placeholder="Notes, files, calendar, contacts" value="<%= $q %>" autofocus aria-label="Search"><button type="submit" class="btn btn-primary">Search</button>
 <div class="in">
+% if ($ai->{enabled}) {
+<label class="check"><input type="checkbox" name="ask" value="1"<%== $asked ? ' checked' : '' %>> <b>Ask</b> (an AI answers from what is found)</label>
+% }
 % for my $k (@$avail) {
 <label class="check"><input type="checkbox" name="in" value="<%= $k %>"<%== (grep { $_ eq $k } @$kinds) ? ' checked' : '' %>> <%= $labels->{$k} %></label>
 % }
@@ -117,6 +174,39 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 
 @@ index.html.ep
 % layout 'search', title => (length $q ? "$q" : 'Search');
+% if ($stale) {
+<p class="err">The notice changed while you were reading it. Read it again and agree to the new wording.</p>
+% }
+% if ($asked) {
+%   my $s = $answer->{state} // '';
+%   if ($s eq 'not_configured') {
+<div class="ask-box ask-off"><p>Ask is not available: no AI service is set up for this suite. The search below works as always.</p></div>
+%   } elsif ($s eq 'not_consented') {
+<div class="ask-box ask-consent"><h2>Before Ask answers</h2>
+<pre class="notice"><%= $notice %></pre>
+<form method="post" action="/ai/consent"><input type="hidden" name="granted" value="1"><input type="hidden" name="notice_sha256" value="<%= $notice_sha %>"><input type="hidden" name="q" value="<%= $q %>"><button type="submit" class="btn btn-primary">Agree and ask</button></form>
+<p class="fine">Nothing has been sent. The search below is the normal one.</p></div>
+%   } elsif ($s eq 'capped') {
+<div class="ask-box ask-capped"><p>You have used today's <%= $answer->{cap} %> Ask questions. The search below works as always; Ask is back tomorrow.</p></div>
+%   } elsif ($s eq 'busy') {
+<div class="ask-box ask-busy"><p>The AI service has reached its limit for today. The search below works as always.</p></div>
+%   } elsif ($s eq 'off_topic') {
+<div class="ask-box ask-off"><p>Ask answers questions about your own notes, files, calendar and contacts. The search below is for your words as typed.</p></div>
+%   } elsif ($s eq 'error' || $s eq 'disabled') {
+<div class="ask-box ask-error"><p>Ask could not answer just now<%= $answer->{error} ? ': ' . $answer->{error} : '' %>. The search below works as always.</p></div>
+%   } elsif ($s eq 'answered') {
+<div class="ask-box ask-answer"><h2>Answer</h2>
+<p class="answer"><%= length $answer->{answer} ? $answer->{answer} : 'The AI gave no answer.' %></p>
+%     if (@{ $answer->{cited} }) {
+<p class="fine">From:</p><ol class="sources">
+%       for my $h (@{ $answer->{cited} }) {
+  <li value="<%= $h->{n} %>"><% if ($h->{url}) { %><a href="<%= $h->{url} %>"><%= $h->{title} %></a><% } else { %><%= $h->{title} %><% } %> <small>(<%= $labels->{ $h->{source} } %>)</small></li>
+%       }
+</ol>
+%     }
+<p class="fine">An AI wrote this from the results below; check the sources. Searched for: <%= join ', ', @{ $answer->{queries} } %> in <%= join ', ', map { lc $labels->{$_} } @{ $answer->{kinds} } %>.</p></div>
+%   }
+% }
 % if (!length $q) {
 <p class="none">Everything of yours, in one box: <%= join ', ', map { lc $labels->{$_} } @$avail %>. Nothing is indexed or copied; each app is asked when you search.</p>
 % } elsif (!@$order) {
@@ -146,4 +236,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 </ul>
 %     }
 %   }
+% }
+% if ($ai->{consented}) {
+<div class="fine" style="margin-top:var(--space-6)"><form class="inline" method="post" action="/ai/consent"><input type="hidden" name="granted" value="0"><input type="hidden" name="q" value="<%= $q %>"><button type="submit" class="linkbtn">Withdraw my agreement to Ask</button></form></div>
 % }

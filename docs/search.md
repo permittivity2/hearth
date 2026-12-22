@@ -30,8 +30,51 @@ features:
 ```
 GET  /?q=words[&in=notes&in=files...]   the page
 GET  /api/search?q=words[&in=...]       the same as JSON, for the cookie or `Authorization: Bearer <session id>`
+GET  /?q=words&ask=1                    Ask mode (above)
+POST /ai/consent                        granted=1 + notice_sha256 (the one the page showed) agrees, granted=0 withdraws
 GET  /healthz                           {"ok":true,"hearthd":"...","db":"ok","sources":["notes","files","calendar","contacts"]}
 ```
+
+## Ask mode
+
+An optional box next to the search: you ask in words ("when is dinner with Mom?") and an AI answers
+from what your own search finds, shown above the results with the notes, files, events and contacts it
+relied on linked. It is off until `features.search.ai.enabled` is true and the suite has an AI service
+(the `ai` feature, found through `fleet.ai`; see `docs/ai.md`). Without one the box says so plainly and
+the search works as always.
+
+```
+features:
+  search:
+    ai:
+      enabled: true
+      model: claude-opus-5-5          # writes the answer
+      gate_model: claude-haiku-5-5    # decides which sources and which words
+      per_account_per_day: 100        # questions one account may ask a day
+```
+
+**What happens, in order.** (1) *Consent*: the first time, the page shows a notice (what is sent, to whom)
+and an Agree button; nothing is sent before. The agreement is stored in `search.ai_consent`
+(`account_id`, the consent tag, `agreed_at`); the tag is `search:` plus the sha256 of the notice text, and
+every call to the AI service carries it (`X-Hearth-Consent`). A changed notice changes the tag, so everyone
+is asked again; a person withdraws with the link at the foot of the page (the row is deleted). (2) *The cap*:
+`per_account_per_day` questions a day per account (`search.ai_usage`); past it the page says so and the
+normal search still runs. (3) *The gate* (`gate_model`): from the question alone, whether it is about the
+person's things at all, which sources to search and up to three short keyword queries. (4) *The search*: the
+live sources as above, as the signed-in account, with those queries -- nothing is indexed or copied for Ask.
+(5) *The answer* (`model`): the question and the top results (up to 10 per source: source, title, date, a
+short excerpt, numbered) go to the model, which returns a few plain sentences and the numbers of the results
+it relied on.
+
+**What is sent.** The question, and the titles, dates and excerpts of that account's own results -- never
+another account's, never the links, never the account's address (the AI service gets an opaque key). The page
+shows which words were searched for. **What is shown.** The model's words appear as plain text only (markup,
+links and control characters are removed); its sources are numbers of results the server itself sent, so
+anything else it names is dropped. A model cannot put a link on the page. **Budgets.** The per-account cap
+here, and the AI service's own per-client daily budget (`docs/ai.md`); a refusal from either is a plain line
+on the page. A question the gate finds off-topic costs one small call and sends no data of yours.
+
+Mail is not part of Ask (it is not part of search); notes, files (names), calendar and contacts are.
 
 ## The verbs
 

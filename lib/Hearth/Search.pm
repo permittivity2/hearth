@@ -2,6 +2,7 @@ package Hearth::Search;
 use v5.36;
 use parent 'Hearth::Daemon';
 use Hearth::DB::Client;
+use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Util qw(table);
 
@@ -21,10 +22,17 @@ use Hearth::Util qw(table);
 #       enabled: true
 #       listen: http://127.0.0.1:8084   # where the daemon listens (loopback; nginx proxies to it)
 #
+# Ask mode (docs/search.md) keeps its consents and the day's count in the suite's database:
+# schema/search/*.sql, applied before the daemon starts and again on every apply.
+#
+#   features:
+#     search:
+#       ai: { enabled: true, model: claude-opus-5-5, gate_model: claude-haiku-5-5, per_account_per_day: 100 }
+#
 #   hearth search status | url
 #   hearth search probe <email> <words>   ask every source as that account: counts and errors, never the hits
 
-sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{sources} = $o{sources} }
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{sources} = $o{sources}; $self->{migrate} = $o{migrate} }
 sub default_port   ($self) { return 8084 }
 sub site_auth      ($self) { return 1 }
 sub service_groups ($self) { return ('www-data') }
@@ -51,12 +59,36 @@ sub sources_here ($self) {
     return @s;
 }
 
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    if ($self->dry_run) { my @p = $schema->pending('search'); return @p ? ('would migrate search to ' . sprintf('%03d', $p[-1]{version})) : () }
+    $schema->ensure;
+    my @d = $schema->apply('search');
+    return @d ? ('migrated search to ' . sprintf('%03d', $d[-1]{version})) : ();
+}
+sub prepare ($self) {
+    my @changed = $self->SUPER::prepare;
+    my @m = eval { $self->migrate };       # no database yet: reconcile tries again, after the units
+    $self->{migrated} = 1 unless $@;
+    push @changed, @m;
+    return @changed;
+}
+sub reconcile ($self) { return ((delete $self->{migrated} ? () : $self->migrate), $self->SUPER::reconcile) }
+
 sub check ($self) {
     my $r = $self->SUPER::check;
+    my $ai = $self->fcfg->{ai};
+    if (ref $ai eq 'HASH') {
+        push @{ $r->{problems} }, 'features.search.ai.per_account_per_day must be a whole number' if defined $ai->{per_account_per_day} && $ai->{per_account_per_day} !~ /^\d+$/;
+    }
     my @s = eval { $self->sources_here };
     push @{ $r->{notes} }, 'nothing to search here yet: enable notes, drive or calendar' unless @s;
     return $r;
 }
+
+# forget: the consents and counts are the database's
+sub data ($self) { return ({ what => 'the Ask consents and daily counts (schema search)', db => 1 }) }
 
 sub status_text ($self) {
     my $t = $self->SUPER::status_text;
