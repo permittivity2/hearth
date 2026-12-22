@@ -10,6 +10,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth;
 use Hearth::Util qw(spew_atomic);
 use Hearth::Search::Sources;
+use Hearth::Search::AI;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;
@@ -157,6 +158,99 @@ my $t2 = fresh(); $t2->get_ok('/api/search?q=x' => { Authorization => 'Bearer ' 
 ok $ids->{touched}{ 'a' x 48 }, 'sessions are touched';
 my $long = fresh(as => 'a' x 48); $long->get_ok('/?q=' . ('x' x 300))->status_is(200); is length $fake->{asked}[-1][1], 200, 'a question is at most 200 characters';
 
+
+# ---- Ask mode: a fake AI client and store; consent first, the gate chooses, the answer cites
+{
+    package FakeClient;
+    sub new ($class, %o) { bless { configured => 1, reqs => [], opts => [], %o }, $class }
+    sub configured ($self) { $self->{configured} }
+    sub messages ($self, $req, %o) {
+        push @{ $self->{reqs} }, $req; push @{ $self->{opts} }, {%o};
+        die "the AI service is unreachable\n" if $self->{die};
+        my $gate = $req->{model} eq 'claude-haiku-5-5';
+        my $text = $gate ? $self->{gate} : $self->{answer};
+        return { status => ($gate ? ($self->{gate_status} // 200) : ($self->{answer_status} // 200)), json => { content => [ { type => 'text', text => $text } ] }, body => '', headers => {} };
+    }
+    package FakeStore;
+    sub new { bless { tag => {}, used => {} }, shift }
+    sub consented ($self, $id, $tag) { return (($self->{tag}{$id} // '') eq $tag) ? 1 : 0 }
+    sub agree ($self, $id, $tag) { $self->{tag}{$id} = $tag; 1 }
+    sub withdraw ($self, $id) { delete $self->{tag}{$id}; 1 }
+    sub take ($self, $id, $cap) { return 0 if ($self->{used}{$id} // 0) >= $cap; $self->{used}{$id}++; 1 }
+}
+my $tag = Hearth::Search::AI::consent_tag();
+like $tag, qr/^search:[0-9a-f]{64}$/, 'the consent tag is the sha256 of the notice, in the characters the service allows'; is length($tag) <= 120, 1;
+is Hearth::Search::AI::notice_sha256(), substr($tag, 7), 'the page and the tag agree'; like Hearth::Search::AI::notice_text(), qr/sends your data to an AI service/, 'the notice says what happens';
+my $fclient = FakeClient->new(
+    gate   => 'Sure: {"on_topic": true, "sources": ["notes", "mail", "files"], "queries": ["butter", "<b>milk</b>"]}',
+    answer => '```json{"answer": "Your shopping note <script>x()</script> lists butter, see [it](https://evil.example/x).", "cited": [1, 99, 1, "x"]}```');
+my $fstore = FakeStore->new;
+sub ai_for (%o) { return Hearth::Search::AI->new(client => $o{client} // $fclient, store => $o{store} // $fstore, config => { enabled => 1, per_account_per_day => 2, %{ $o{config} // {} } }) }
+sub asking (%o) {
+    my $t = fresh(as => 'a' x 48);
+    $t->app->ai($o{ai} // ai_for(%o));
+    return $t;
+}
+# without the config: no Ask box, ?ask=1 changes nothing
+$a->get_ok('/?q=butter&ask=1')->status_is(200)->element_count_is('input[name=ask]', 0)->content_unlike(qr/<div class="ask-box/);
+# enabled, not consented: the notice and an Agree button, nothing sent
+my $k = asking();
+$k->get_ok('/')->element_count_is('input[name=ask]', 1)->content_unlike(qr/<div class="ask-box/, 'no question, no notice');
+$k->get_ok('/?q=butter&ask=1')->status_is(200)->element_exists('.ask-consent form[action="/ai/consent"] input[name=notice_sha256]')->content_like(qr/sends your data to an AI service/)->content_like(qr/Nothing has been sent/)->content_like(qr/23 results/, 'the normal search is shown');
+is scalar @{ $fclient->{reqs} }, 0, 'nothing is sent before the person agrees';
+# a stale notice is refused; agreeing records the tag and goes back to the question
+$k->post_ok('/ai/consent' => { Origin => 'http://search.home.test' } => form => { granted => 1, notice_sha256 => 'a' x 64, q => 'butter' })->status_is(302)->header_like(Location => qr{ai_notice=stale});
+ok !$fstore->consented(1, $tag), 'not recorded';
+$k->post_ok('/ai/consent' => { Origin => 'https://evil.test' } => form => { granted => 1, notice_sha256 => Hearth::Search::AI::notice_sha256() })->status_is(403, 'a post from elsewhere is refused');
+$k->post_ok('/ai/consent' => { Origin => 'http://search.home.test' } => form => { granted => 1, notice_sha256 => Hearth::Search::AI::notice_sha256(), q => 'butter & milk' })->status_is(302)->header_is(Location => '/?q=butter%20%26%20milk&ask=1');
+ok $fstore->consented(1, $tag), 'agreement recorded for the account';
+# agreed: gate -> live sources -> answer, shown above the results with the cited source linked
+$k->get_ok('/?q=where+is+my+butter&ask=1')->status_is(200)->element_exists('.ask-answer .answer')
+    ->text_like('.ask-answer .answer' => qr/^Your shopping note x\(\) lists butter, see it\.$/)
+    ->element_exists('.ask-answer ol.sources li a[href="https://notes.home.test/n/7"]')->element_count_is('.ask-answer ol.sources li', 1, 'an unknown or repeated number is dropped')
+    ->content_unlike(qr/<script>x|evil\.example/)->content_like(qr/Searched for: butter, milk in notes, files/)->content_like(qr/Withdraw my agreement/);
+is_deeply [ map { $_->{model} } @{ $fclient->{reqs} } ], [ 'claude-haiku-5-5', 'claude-opus-5-5' ], 'the gate model, then the answer model';
+is_deeply $fclient->{opts}[0]{client}, 'search'; is $fclient->{opts}[0]{consent}, $tag, 'every call carries the consent tag'; like $fclient->{opts}[0]{account}, qr/^search:[0-9a-f]{24}$/, 'an opaque account key, no address';
+unlike Mojo::JSON::encode_json($fclient->{reqs}), qr/ann\@home\.test/, 'the address is not sent';
+like $fclient->{reqs}[1]{messages}[0]{content}, qr/\[1\] notes \| Shopping \| 2026-12-09 10:11 \| milk butter\n\[2\] files \| butter\.jpg/, 'the results sent are numbered and tag-free';
+unlike $fclient->{reqs}[1]{messages}[0]{content}, qr/https:\/\/|<b>/, 'no links and no markup go to the model';
+is_deeply $fake->{asked}[-1], [ 'ann@home.test', 'milk', [qw(notes files)] ], 'the gate\'s queries ran on the live sources, the mail source it invented was dropped';
+is $fclient->{reqs}[0]{system}[0]{cache_control}{type}, 'ephemeral', 'the fixed instructions are cacheable';
+is Hearth::Search::AI::canonical({ b => 1, a => [ { d => 1, c => 2 } ] }), '{"a":[{"c":2,"d":1}],"b":1}', 'canonical JSON';
+# the cap: two a day (the first Ask above was the first; this is the second; the third is refused)
+$k->get_ok('/?q=butter&ask=1')->status_is(200)->element_exists('.ask-answer');
+my $before = @{ $fclient->{reqs} };
+$k->get_ok('/?q=butter&ask=1')->status_is(200)->element_exists('.ask-capped')->content_like(qr/used today's 2 Ask questions/)->content_like(qr/23 results/, 'search still works');
+is scalar @{ $fclient->{reqs} }, $before, 'a refused question sends nothing';
+# off topic, a failing service, the service's own limit, not configured
+my $off = FakeClient->new(gate => '{"on_topic": false, "sources": [], "queries": []}', answer => '');
+asking(client => $off, store => FakeStore->new)->tap(sub ($t) { $t->app->ai->store->agree(1, $tag) })->get_ok('/?q=capital+of+france&ask=1')->status_is(200)->element_exists('.ask-off')->content_like(qr/Ask answers questions about your own/);
+is scalar @{ $off->{reqs} }, 1, 'an off-topic question costs the gate call only';
+my $dead = FakeClient->new(die => 1); my $ds = FakeStore->new; $ds->agree(1, $tag);
+asking(client => $dead, store => $ds)->get_ok('/?q=butter&ask=1')->status_is(200)->element_exists('.ask-error')->content_like(qr/Ask could not answer just now: the AI service is unreachable/)->content_like(qr/23 results/);
+my $lim = FakeClient->new(gate_status => 429, gate => '{}'); my $ls = FakeStore->new; $ls->agree(1, $tag);
+asking(client => $lim, store => $ls)->get_ok('/?q=butter&ask=1')->element_exists('.ask-busy');
+my $nc = FakeClient->new(configured => 0);
+my $ncs = FakeStore->new; $ncs->agree(1, $tag);
+asking(client => $nc, store => $ncs)->get_ok('/?q=butter&ask=1')->status_is(200)->element_exists('.ask-off')->content_like(qr/no AI service is set up/)->content_like(qr/23 results/);
+is scalar @{ $nc->{reqs} }, 0;
+# withdrawing
+$k->post_ok('/ai/consent' => { Origin => 'http://search.home.test' } => form => { granted => 0 })->status_is(302);
+ok !$fstore->consented(1, $tag), 'withdrawn';
+# the answer model's text is only ever text
+is Hearth::Search::AI::clean_text("a <i>b</i>\x00 c\n\n d https://x.test/y"), 'a b c d', 'markup, control characters and links are gone';
+like Hearth::Search::AI::clean_text('x' x 5000), qr/^x{1197}\.\.\.$/, 'cut to length';
+# the store's SQL
+{
+    package SqlDbh; sub new { bless { sql => [], ret => [] }, shift }
+    sub selectrow_array ($s, $sql, $a, @b) { push @{ $s->{sql} }, [ $sql, @b ]; return @{ shift @{ $s->{ret} } // [] } }
+    sub do ($s, $sql, $a, @b) { push @{ $s->{sql} }, [ $sql, @b ]; 1 }
+}
+my $sd = SqlDbh->new; my $st = Hearth::Search::AI::Store->new(dbh => $sd);
+$sd->{ret} = [ [$tag], ['search:old'] ]; is $st->consented(5, $tag), 1; is $st->consented(5, $tag), 0, 'an older notice is not consent';
+$st->agree(5, $tag); like $sd->{sql}[-1][0], qr/INSERT INTO search\.ai_consent .* ON CONFLICT \(account_id\) DO UPDATE/;
+$sd->{ret} = [ [1], [] ]; is $st->take(5, 3), 1; is $st->take(5, 3), 0, 'the cap holds (no row returned)'; like $sd->{sql}[-1][0], qr/WHERE search\.ai_usage\.asks < \?/; is $st->take(5, 0), 0, 'a cap of 0 refuses';
+
 # ---- the CLI-side module
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600); $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
 my (%health);
@@ -176,7 +270,7 @@ is_deeply [ $m->sources_here ], [qw(notes files calendar contacts)], 'what is he
 is_deeply $m->check->{notes}, [], 'something to search: no note';
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };
 is $m->status_text, 'answering on 127.0.0.1:8084; asks notes, files, calendar, contacts', 'status text names the sources';
-is_deeply [ $m->data ], [], 'no data of its own';
+is_deeply [ $m->data ], [ { what => 'the Ask consents and daily counts (schema search)', db => 1 } ], 'the consents are the database\'s';
 my ($rc, $out, $x) = run_verb($m, 'probe', 'ann@home.test', 'butter', 'now'); is $rc, 0, 'probe ok' or diag $x;
 like $out, qr/^SOURCE\s+ANSWERS\s+ERROR\nnotes\s+1\nfiles\s+22\n$/, 'counts, never the hits'; unlike $out, qr/Shopping|butter\.jpg/;
 is_deeply $fake->{asked}[-1], [ 'ann@home.test', 'butter now', [] ], 'every source';

@@ -8,6 +8,16 @@ ports: [8084]
 footprint:
   ram_mb: 48
   disk_mb: 10
+# Ask mode (docs/search.md, "Ask mode"): an AI answers a question from what the live search finds. Off
+# unless set in /etc/hearth/hearth.conf; needs the suite's AI service (the `ai` feature somewhere, listed
+# in fleet.ai). Nothing is sent before the person agrees to the notice on the page.
+#   features:
+#     search:
+#       ai:
+#         enabled: true
+#         model: claude-opus-5-5          # writes the answer
+#         gate_model: claude-haiku-5-5    # decides which sources to search and for what
+#         per_account_per_day: 100        # questions one account may ask a day
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
   - { job: hearth, via: web, site: search }
