@@ -1,3 +1,13 @@
+hearthd (0.80.1) unstable; urgency=medium
+
+  [ backup ]
+  * The claim on a shared store holds 44 hours, not 20: the member that
+    archived it last night keeps it tonight whatever the timers' jitter
+    says, so the store's history stays in one repository (each member has
+    its own; a different winner each night was a full copy in each).
+    Another member takes over only after the usual one missed a night.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 08:47:38 -0600
 hearthd (0.80.0) unstable; urgency=medium
 
   [ calendar ]
