@@ -1,0 +1,32 @@
+[Unit]
+Description=Hearth AI service (the suite's one Anthropic client, over the fleet's HTTPS)
+Documentation=man:hearth-ai(8)
+After=network-online.target postgresql.service
+Wants=network-online.target
+# the node certificate is the certificates feature's; without it there is nothing to listen with
+ConditionPathExists=/etc/hearth/tls/node-fullchain.crt
+
+# No [Install] section: hearth ties this unit to hearth.target when the ai feature is
+# enabled (hearth enable ai) and masks it when it is not.
+#
+# The node's private key is root-only (0600): systemd hands the daemon a copy of it as a
+# credential (a private tmpfs file readable by this user alone), so the daemon runs as an
+# ordinary user and never needs read access to /etc/hearth/tls.
+[Service]
+Type=simple
+User=hearth-ai
+Group=hearth
+LoadCredential=tls.key:/etc/hearth/tls/node.key
+ExecStart=/usr/bin/hearth-ai daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_INACTIVITY_TIMEOUT=210
+SyslogIdentifier=hearth-ai
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

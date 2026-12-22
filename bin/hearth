@@ -437,6 +437,24 @@ Needs identity, login and web.
 
 Full reference: F</usr/share/doc/hearthd/search.md>.
 
+=head2 ai
+
+The suite's one Anthropic client (B<hearth-ai.service>, user hearth-ai): other
+features send the Messages API request they would have sent to Anthropic to it
+over the fleet's HTTPS (this node's fleet address, port 8475, the node
+certificate) with the suite's token, and get Anthropic's answer back untouched.
+It holds the API key, a daily budget per client and the accounting table
+C<ai.requests> (no prompt or answer is stored). Callers find it in
+C<fleet.ai: [E<lt>fleet addressE<gt>, ...]>.
+
+  hearth ai status                        listening, upstream reachable, key set, today's counts
+  hearth ai usage [--days N] [--json]     per client per day: requests, tokens, cache reads, searches
+  hearth ai key                           set the API key (read from stdin, never an argument)
+  hearth ai token [--show]                the suite's token, printed only with --show
+  hearth ai ping                          ask the service from here, as a client would
+
+Full reference: F</usr/share/doc/hearthd/ai.md>.
+
 =head2 dns
 
 PowerDNS, authoritative for base_domain (and C<features.dns.zones>), with the

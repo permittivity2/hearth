@@ -1,0 +1,53 @@
+#!/usr/bin/perl
+# hearth-ai -- Hearth's AI service (a Mojolicious application).
+# `hearth-ai daemon` listens on https://<fleet address>:8475 with the node certificate
+# (features.ai.address/port; /etc/hearth/tls/node-fullchain.crt and node.key -- the key
+# through systemd's credential when the unit passes one); hearth-ai.service runs it as hearth-ai.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+
+$ENV{MOJO_INACTIVITY_TIMEOUT} //= 210;       # a connection waits on Anthropic in silence for up to 180 s
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    require Hearth::Config;
+    require Hearth::AI;
+    my $cfg = eval { Hearth::Config->new } or die "hearth-ai: cannot read the configuration: " . ($@ =~ s/\s+$//r) . "\n";
+    my $mod = eval { Hearth::AI->new(config => $cfg, fcfg => $cfg->feature('ai')) }
+        or die "hearth-ai: cannot read the configuration: " . ($@ =~ s/\s+$//r) . "\n";
+    my $cred = ($ENV{CREDENTIALS_DIRECTORY} // '') . '/tls.key';
+    push @ARGV, '-l', $mod->listen_url(-f $cred ? $cred : undef);
+}
+Mojolicious::Commands->start_app('Hearth::AI::App');
+
+__END__
+
+=head1 NAME
+
+hearth-ai - Hearth's AI service
+
+=head1 SYNOPSIS
+
+  hearth-ai daemon [-l https://203.0.113.9:8475?cert=...&key=...]
+  hearth-ai routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: the one place in a suite that talks to Anthropic.
+It is normally run by B<hearth-ai.service> as the user B<hearth-ai> (group hearth),
+listening on this node's fleet address, port 8475, with the node certificate. A
+feature that wants a model's answer sends the Messages API request it would have sent
+to Anthropic to C<POST /v1/messages> with the suite's token; the service adds the API
+key, holds each client to a daily budget, records the call in the database table
+C<ai.requests> and returns Anthropic's answer, status and bytes untouched. Enable it
+with C<hearth enable ai>; set the key with C<hearth ai key>.
+
+Routes: C<POST /v1/messages>, C<GET /v1/usage>, C<GET /v1/ping> (all with
+C<Authorization: Bearer E<lt>ai.tokenE<gt>>), C</healthz>.
+
+=head1 SEE ALSO
+
+hearth(8), F</usr/share/doc/hearthd/ai.md>
+
+=cut

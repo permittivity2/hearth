@@ -479,6 +479,8 @@ sub doctor_data ($self) {
     push @ok, @{ $v{ok} }; push @bad, @{ $v{problems} }, Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
     require Hearth::Fleet;
     push @note, Hearth::Fleet::config_warnings($cfg);
+    require Hearth::AI;
+    push @note, Hearth::AI::config_warnings($cfg);
     # a firewall Hearth did not write: the OS's own rules, which Hearth knows nothing about
     if (!$self->config->is_enabled('firewall') && $> == 0 && -x '/usr/sbin/nft') {
         require Hearth::Firewall;

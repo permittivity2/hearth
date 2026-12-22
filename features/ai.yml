@@ -1,0 +1,15 @@
+name: ai
+summary: The suite's one Anthropic client -- other features send their Messages API requests here over the fleet's HTTPS (port 8475), with budgets and an accounting table
+module: Hearth::AI
+requires: []
+packages: [libmojolicious-perl]
+units: [hearth-ai.service]
+ports: [8475]
+footprint:
+  ram_mb: 48
+  disk_mb: 10
+# The daemon listens on the node's fleet address with the node certificate (the certificates feature
+# issues it; hearth enable certificates), reads the suite's database (ai.requests) and the two suite
+# secrets ai.anthropic.key (hearth ai key) and ai.token (made on the first apply; hearth export | hearth
+# import carries both). The firewall opens 8475 to features.firewall.trusted_nets only. Callers find it in
+# fleet.ai: [<fleet address>, ...] (docs/ai.md).
