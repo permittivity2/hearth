@@ -111,8 +111,11 @@ sub migrate ($self) {
     if ($c->dry_run) { my @p = $schema->pending('certificates'); return @p ? ('would migrate certificates to ' . sprintf('%03d', $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply('certificates');
+    # an issuer's own proofs go through the dns schema (the hook runs `hearth dns challenge` in a process of its own, which uses
+    # the table only when it is there): migrated before the first order, not at the dns feature's turn of the same apply
+    my @n = $self->issuer ? $schema->apply('dns') : ();
     delete $self->{store_obj} if @d;
-    return @d ? ('migrated certificates to ' . sprintf('%03d', $d[-1]{version})) : ();
+    return ((@d ? ('migrated certificates to ' . sprintf('%03d', $d[-1]{version})) : ()), (@n ? ('migrated dns to ' . sprintf('%03d', $n[-1]{version})) : ()));
 }
 
 # ---- what is wanted -------------------------------------------------------------------------------
