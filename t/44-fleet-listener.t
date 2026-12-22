@@ -652,7 +652,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
 SKIP: {
     my ($orc) = run_cmd('openssl', 'version');
-    skip 'openssl is not installed', 70 if $orc != 0;
+    skip 'openssl is not installed', 75 if $orc != 0;
     # a CA and two node certificates: node1.home.test and node2.home.test (a rebuilt node)
     my $ssl = "$d/ssl"; mkdir $ssl;
     sub ossl (@a) { my ($rc, $out, $err) = run_cmd('openssl', @a); die "openssl @a: $err" if $rc != 0; return $out }
@@ -675,6 +675,7 @@ SKIP: {
             $ENV{HEARTH_FLEET_JOBS} = "$d/jobs-$node"; mkdir $ENV{HEARTH_FLEET_JOBS};
             $ENV{HEARTH_FLEET_SEEN} = "$d/state/seen-$node.json";
             $ENV{HEARTH_FLEET_AUDIT} = "$d/audit-$node.log";
+            $ENV{HEARTH_TLS_DIR} = "$d/tls";
             my %shows;
             my $kid_runner = sub (@c) {
                 pop @c if ref $c[-1];
@@ -719,6 +720,16 @@ SKIP: {
     is $a->{exit}, 1, 'doctor: exit 1 rides along'; ok !$a->{healthy}, 'and its JSON';
     $a = $c->ask('ops@127.0.0.1', 'features');
     is_deeply $a->{features}, [], 'features (a list); a user@ prefix from the ssh days is dropped';
+    # the suite's certificate bundles through the real listener (docs/certificates.md): the list, one bundle with its key, a refusal, the refresh
+    mkdir "$d/tls/bundles"; mkdir "$d/tls/bundles/suite";
+    spew_atomic("$d/tls/bundles/suite/meta.json", '{"name":"suite","names":["home.test","*.home.test"],"fingerprint":"cafe","issued_at":1,"not_after":2}'); spew_atomic("$d/tls/bundles/suite/fullchain.crt", "CHAIN\n"); spew_atomic("$d/tls/bundles/suite/key", "KEY\n", 0600);
+    my $bl = $c->cert_bundles('127.0.0.1');
+    ok $bl->{ok} && $bl->{bundles}[0]{name} eq 'suite' && $bl->{bundles}[0]{fingerprint} eq 'cafe', 'cert_bundles: the list of what the node holds' or diag explain $bl;
+    my $bg = $c->cert_bundle('127.0.0.1', 'suite');
+    ok $bg->{ok} && $bg->{fullchain} eq "CHAIN\n" && $bg->{key} eq "KEY\n" && $bg->{names}[1] eq '*.home.test', 'cert_bundle: the chain and the key' or diag explain $bg;
+    like $c->cert_bundle('127.0.0.1', 'domains-3')->{error}, qr/holds no bundle domains-3/, 'a bundle the node does not hold: said';
+    like $c->cert_refresh('127.0.0.1')->{ignored}, qr/does not run the suite scope/, 'cert_refresh: a node that does not run the suite scope ignores it';
+    ok eval { $c->cert_bundle('127.0.0.1', '../etc'); 0 } || $@ =~ /not a bundle name/, 'a name that is no bundle name is refused before anything is sent';
     my $h = $c->healthz('127.0.0.1');
     is $h->{name}, 'node1.home.test', 'healthz: unsigned, the pinned name'; is $h->{hearthd}, $Hearth::VERSION, '... the version'; is_deeply $h->{names}, ['home.test', 'node1.home.test'], '... the certificate\'s names';
     # a job, followed to its end

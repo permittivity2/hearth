@@ -609,6 +609,19 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     @shop_names = ('shop.home.test');
 }
 
+# ---- the certbot hook: an order of many names waits for the proofs to settle after the last one only
+{
+    my $bin = "$d/hookbin"; mkdir $bin;
+    spew_atomic("$bin/hearth", "#!/bin/sh\necho \"\$@\" >> $d/hook.log\n", 0755);
+    local $ENV{HEARTH_BIN} = "$bin/hearth"; local $ENV{CERTBOT_DOMAIN} = 'alpha.example'; local $ENV{CERTBOT_VALIDATION} = 'tok'; local $ENV{HEARTH_CHALLENGE_SETTLE} = 2;
+    my $took = sub (%env) { local @ENV{keys %env} = values %env; my $t0 = time; my ($hrc) = run_cmd($^X, "$root/bin/hearth-certbot-hook", 'auth'); die "hook failed" if $hrc; return time - $t0 };
+    cmp_ok $took->(CERTBOT_REMAINING_CHALLENGES => 5), '>=', 2, 'without the suite scope\'s mark: every proof waits, as ever';
+    cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1, CERTBOT_REMAINING_CHALLENGES => 5), '<', 2, 'with it: a proof with more to come does not wait';
+    cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1, CERTBOT_REMAINING_CHALLENGES => 0), '>=', 2, '... the last one does';
+    cmp_ok $took->(HEARTH_CHALLENGE_SETTLE_LAST => 1), '>=', 2, '... and so does one certbot did not count (an older certbot)';
+    like slurp("$d/hook.log"), qr/^(?:dns challenge set alpha\.example tok\n){4}$/, 'each proof published through hearth';
+}
+
 # ---- scope node is untouched --------------------------------------------------------------------------------------------------------------------------------------------------------------------
 {
     unlink "$d/etc/hearth-certificates.timer.d/hearth-schedule.conf";
