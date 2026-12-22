@@ -13,3 +13,9 @@ certified:
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
   - { job: hearth, via: web, site: calendar }
+# The calendar's AI (docs/calendar.md, "AI") is configured in /etc/hearth/config.d/, not here:
+#   features:
+#     calendar:
+#       ai: {enabled: true, model: claude-sonnet-5-5, research_model: claude-opus-5-5}
+# it needs the suite's AI service (fleet.ai, docs/ai.md) and the account's agreement to the notice; the schema
+# calendar (calendar.ai_consent) is migrated by hearth apply.

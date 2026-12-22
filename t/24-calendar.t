@@ -12,6 +12,7 @@ use Hearth::Config;
 use Hearth::CLI;
 use Hearth::Calendar;
 use Hearth::Storage;
+use Hearth::DB::Schema;
 
 $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 my $d = tempdir(CLEANUP => 1);
@@ -24,7 +25,7 @@ my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg },
 my (@cmds, $active, $health);
 my $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; push @cmds, join ' ', @cmd; return ($cmd[-1] eq 'radicale.service' && $cmd[-2] eq '--' && "@cmd" =~ /is-active/) ? ($active ? 0 : 3, '', '') : (0, '', '') };
 my $http = sub ($url) { return $health // { success => 0, status => 599, reason => 'Internal Exception', content => 'Connection refused' } };
-sub cal (%o) { my $m = Hearth::Calendar->new(cli => $cli, name => 'calendar', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http); $m->{wait_tries} = 1; return $m }
+sub cal (%o) { my $m = Hearth::Calendar->new(cli => $cli, name => 'calendar', config => $cfg, fcfg => { enabled => 1, %{ $o{fcfg} // {} } }, runner => $runner, http => $http, migrate => ($o{migrate} // sub { () })); $m->{wait_tries} = 1; return $m }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 
 my $m = cal();
@@ -46,7 +47,7 @@ is $site->{name}, 'calendar'; is $site->{host}, 'calendar'; is $site->{proxy}, '
 like $site->{extra}, qr/location = \/\.well-known\/caldav \{ return 301 \/; \}\n.*carddav.*\n\s+client_max_body_size 50m;/, 'the well-known redirects and a body size for big address books';
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/collections"], 'the collections are backed up';
-is_deeply [ $m->data ], [ { what => 'the calendars and address books', path => "$d/collections" } ], 'forget keeps them unless --data';
+is_deeply [ $m->data ], [ { what => 'the calendars and address books', path => "$d/collections" }, { what => 'the calendar\'s AI consent (schema calendar)', db => 1 } ], 'forget keeps them unless --data';
 like $m->render_config, qr/^\[server\]\nhosts = 127\.0\.0\.1:5232\n/m, 'config: listen';
 like $m->render_config, qr/\[auth\]\n.*\ntype = http_x_remote_user\n\n/, 'config: the account comes from nginx (no lc_username: Radicale 3.1 does not know it)';
 like $m->render_config, qr/\[rights\]\ntype = owner_only/, 'config: owner only'; like $m->render_config, qr/filesystem_folder = \Q$d\E\/collections/, 'config: storage';
@@ -231,6 +232,30 @@ is_deeply [ $m->forget ], [], 'a config hearth did not write stays';
         like "@pch", qr/created group radicale.*created user radicale/, 'made the group and the user';
         like "@cmds", qr/groupadd --system (?:--gid 5002 )?radicale.*useradd --system (?:--uid 5002 )?--gid radicale --home-dir \/var\/lib\/radicale --no-create-home --shell \/usr\/sbin\/nologin --comment Radicale CalDAV server radicale/s, 'as the package would, with the pinned ids when they are free';
     }
+}
+
+
+# the schema (calendar.ai_consent) and the AI's config: migrated on prepare and reconcile; a database that is not there is not an apply's failure
+{
+    my @mig;
+    my $m = cal(migrate => sub { push @mig, 'x'; return ('migrated calendar to 001') });
+    like join(' ', $m->prepare), qr/migrated calendar to 001/, 'prepare applies the schema'; is scalar @mig, 1;
+    my @r = $m->reconcile; is scalar @mig, 1, 'reconcile does not migrate twice after a good prepare'; unlike "@r", qr/migrated/;
+    $m->reconcile; is scalar @mig, 2, 'but the next apply asks again (a newer hearthd brings migrations)';
+    my $down = cal(migrate => sub { die "no database configured\n" });
+    my @c = eval { $down->prepare }; is $@, '', 'no database: prepare does not die'; unlike "@c", qr/migrated/;
+    is_deeply $down->check->{problems}, [], 'AI off: the missing schema is nobody\'s problem';
+    ok !cal()->ai_enabled, 'the AI is off by default';
+    my $ai = cal(fcfg => { ai => { enabled => 1 } }, migrate => sub { die "no database configured\n" });
+    ok $ai->ai_enabled, 'features.calendar.ai.enabled'; ok !cal(fcfg => { ai => { enabled => 'false' } })->ai_enabled, 'false is off';
+    $ai->prepare;
+    like join(' ', @{ $ai->check->{problems} }), qr/AI is on but its schema is not migrated \(no database configured/, 'AI on, schema missing: a problem';
+    like join(' ', @{ $ai->check->{notes} }), qr/no AI service is set up for this node \(fleet\.ai/, 'AI on, no fleet.ai: a note, the page says so';
+    like join(' ', @{ cal(fcfg => { ai => { enabled => 1, model => 'bad model!' } })->check->{problems} }), qr/ai\.model must be a model name/, 'a model name is checked';
+    is_deeply [ grep { /model/ } @{ cal(fcfg => { ai => { enabled => 1, model => 'claude-sonnet-5-5', research_model => 'claude-opus-5-5' } })->check->{problems} } ], [], 'real names pass';
+    my $sch = Hearth::DB::Schema->new(dbh => undef, dir => "$FindBin::Bin/../schema");
+    is_deeply [ map { $_->{name} } $sch->available('calendar') ], ['ai_consent'], 'the calendar schema ships a migration';
+    like slurp("$FindBin::Bin/../schema/calendar/001_ai_consent.sql"), qr/account_id\s+bigint\s+NOT NULL REFERENCES identity\.accounts \(account_id\) ON DELETE CASCADE/, 'owned by the account: cascade';
 }
 
 done_testing;

@@ -2,6 +2,8 @@ package Hearth::Calendar::App;
 use Mojo::Base 'Hearth::App', -signatures;
 use Hearth;
 use Hearth::Calendar::DAV;
+use Hearth::Calendar::AI;
+use Hearth::Calendar::AI::Consent;
 use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
 # The calendar's web view: a month (a week, a day) of the signed-in account's calendars, and a
@@ -25,6 +27,12 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #                                       adds an EXDATE to the master -- both a PUT of the whole file with If-Match
 #   POST /app/e/<calendar>/<file>/delete   DELETE (If-Match)
 #   POST /app/calendars/new             name=...  MKCALENDAR, for an account without a calendar yet
+#   The calendar's AI (features.calendar.ai, docs/calendar.md "AI"), all POSTs, JSON out; nothing is sent to the AI service
+#   before the account agreed to today's notice (calendar.ai_consent):
+#   POST /app/ai/consent                sha=<the notice's sha256> records the agreement (action=withdraw takes it back)
+#   POST /app/ai/propose                text=...  the proposed event's fields, for the new-event form
+#   POST /app/ai/research               about=, query=, text=  facts from the web about a proposal ("find out more")
+#   POST /app/ai/relate                 query=...  the account's events related to it by meaning (for the search's Ask mode)
 # Times are shown and typed in features.calendar.timezone (default: the machine's zone); a new
 # event is written with that TZID, an edited one keeps the zone it had. A recurring event is
 # shown on each of its days (Hearth::Calendar::RRule: the common rules; a rule it does not expand
@@ -41,6 +49,21 @@ sub dav ($self, @set) {
     return $self->{dav} if $self->{dav} && ($self->{dav_pinned} || $self->{dav}->base eq $self->radicale);
     return $self->{dav} = Hearth::Calendar::DAV->new(base => $self->radicale);
 }
+
+# The calendar's AI: a Hearth::Calendar::AI on Hearth::AI::Client (the fleet's AI service, docs/ai.md). Built from the
+# config when first asked and kept for config_ttl; a test sets one with ->ai($obj). No client module, or no fleet.ai: not configured.
+sub ai_config ($self) { my $a = $self->fcfg->{ai}; return ref $a eq 'HASH' ? $a : {} }
+sub ai_enabled ($self) { my $v = $self->ai_config->{enabled}; return (defined $v && $v && "$v" !~ /^(?:false|no|off|0)$/i) ? 1 : 0 }
+sub ai ($self, @set) {
+    if (@set) { $self->{ai} = $set[0]; $self->{ai_pinned} = 1; return $self }
+    return $self->{ai} if $self->{ai} && ($self->{ai_pinned} || ($self->{ai_at} // 0) > time - 60);
+    my $c = $self->ai_config;
+    my $client = eval { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $self->hearth) };
+    $self->{ai_at} = time;
+    return $self->{ai} = Hearth::Calendar::AI->new(client => $client, log => $self->log,
+        (map { defined $c->{$_} && $c->{$_} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? ($_ => $c->{$_}) : () } qw(model research_model)));
+}
+sub consent ($self) { return $self->store_for('calendar_ai', 'Hearth::Calendar::AI::Consent') }
 
 my @PALETTE = ('#2F6DB5', '#2E8B57', '#C0392B', '#8E44AD', '#D35400', '#16A085', '#7F8C8D', '#B7950B');
 my @MONTHS = qw(January February March April May June July August September October November December);
@@ -75,6 +98,10 @@ sub startup ($self) {
     $act->post('/e/#cal/#file')->to('main#save');
     $act->post('/e/#cal/#file/delete')->to('main#remove');
     $act->post('/calendars/new')->to('main#mkcalendar');
+    $act->post('/ai/consent')->to('main#ai_consent');
+    $act->post('/ai/propose')->to('main#ai_propose');
+    $act->post('/ai/research')->to('main#ai_research');
+    $act->post('/ai/relate')->to('main#ai_relate');
 }
 
 package Hearth::Calendar::App::Controller::Main;
@@ -230,7 +257,7 @@ sub _month_param ($c) {
     my ($y, $m) = ($c->param('m') // '') =~ /^(\d{4})-(\d\d)$/ && $2 >= 1 && $2 <= 12 ? ($1 + 0, $2 + 0) : @$t[0, 1];
     return ($y, $m);
 }
-sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today) }
+sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today, ai_on => $c->app->ai_enabled, ai => undef) }
 sub _no_calendar ($c) {
     $c->_common;
     $c->stash(suggest => 'Calendar');
@@ -338,6 +365,7 @@ sub _editor ($c, %s) {
     my $t = $c->today;
     $c->stash(is_new => 1, cal => undef, title => '', allday => 0, start_date => $c->ymd(@$t), start_time => '09:00', end_date => '', end_time => '10:00', location => '', notes => '',
               repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals, %s);
+    $c->stash(ai => $c->_ai_panel) if $c->stash('is_new') && $c->app->ai_enabled;
 }
 sub new_form ($c) {
     return $c->_page(sub {
@@ -607,6 +635,97 @@ sub mkcalendar ($c) {
     return $c->redirect_to('/app/');
 }
 
+# ---- the calendar's AI ------------------------------------------------------------------------------
+# What the new-event form shows: nothing when the AI is off; a plain line when this server has no AI service or the
+# database (the consent's) does not answer; the notice with Agree until the account agreed to today's words; else the box.
+sub _ai_panel ($c) {
+    my $ai = $c->app->ai;
+    return { mode => 'unconfigured' } unless $ai->configured;
+    my $id = $c->current->{account_id};
+    return { mode => 'unavailable' } unless defined $id && $id =~ /^\d+$/;
+    my $st = eval { $c->app->consent->state($id) } or return { mode => 'unavailable' };
+    return { mode => 'ready' } if $st->{agreed};
+    return { mode => 'consent', notice => Hearth::Calendar::AI::Consent::notice_body(), sha => Hearth::Calendar::AI::Consent::notice_sha256() };
+}
+sub _ai_fail ($c, $status, $msg, %more) { $c->res->headers->cache_control('no-store'); $c->render(json => { ok => \0, error => $msg, %more }, status => $status); return }
+# the checks every AI call passes first: on, an account, a service, today's consent; returns ($ai, $account_id) or answers
+sub _ai_ready ($c, $need_consent = 1) {
+    return $c->_ai_fail(404, 'the calendar\'s AI is not turned on (features.calendar.ai.enabled)') unless $c->app->ai_enabled;
+    my $id = $c->current->{account_id};
+    return $c->_ai_fail(403, 'no account for this request') unless defined $id && $id =~ /^\d+$/;
+    my $ai = $c->app->ai;
+    return $c->_ai_fail(503, 'AI proposals are not set up on this server') unless $need_consent ? $ai->configured : 1;
+    if ($need_consent) {
+        my $st = eval { $c->app->consent->state($id) } or return $c->_ai_fail(503, 'the database did not answer; try again in a moment');
+        return $c->_ai_fail(403, 'agree to the notice first', consent_required => \1) unless $st->{agreed};
+    }
+    return ($ai, $id);
+}
+sub ai_consent ($c) {
+    my ($ai, $id) = $c->_ai_ready(0) or return;
+    my $store = eval { $c->app->consent } or return $c->_ai_fail(503, 'the database did not answer; try again in a moment');
+    my $withdraw = ($c->param('action') // '') eq 'withdraw';
+    my $ok = eval { $withdraw ? $store->withdraw($id) : $store->record($id, $c->param('sha') // '') };
+    return $c->_ai_fail(503, 'the database did not answer; try again in a moment') if $@;
+    return $c->_ai_fail(400, 'the notice has changed: reload the page and read it again') unless $ok;
+    my $back = ($c->param('back') // '') =~ m{^/app/[^\s]*$} ? $c->param('back') : undef;
+    if (defined $back) { $c->flash(notice => $withdraw ? 'The AI is off for you: nothing more will be sent.' : 'You agreed to the notice. The box below is ready.'); return $c->redirect_to($back) }
+    return $c->render(json => { ok => \1, agreed => ($withdraw ? \0 : \1) });
+}
+sub ai_propose ($c) {
+    my ($ai, $id) = $c->_ai_ready or return;
+    my $text = _trim($c->param('text'));
+    return $c->_ai_fail(400, 'Paste some text first.') unless length $text;
+    $c->render_later;
+    $ai->propose_p(text => $text, zone => $c->tz, now => time, account_key => $id)->then(sub ($r) {
+        return $c->_ai_fail(502, $r->{error}) unless $r->{ok};
+        my $p = $r->{proposal};
+        my $moved = (!$p->{all_day} && defined $p->{timezone} && $p->{timezone} ne $c->tz && $p->{start}) ? $p->{timezone} : undef;
+        $c->res->headers->cache_control('no-store');
+        $c->render(json => { ok => \1, event => $p->{event}, why => $p->{why}, kind => $p->{kind}, confidence => $p->{confidence}, note => $p->{note},
+                             fields => Hearth::Calendar::AI::to_form($p, $c->tz), research => $p->{research}, truncated => (length $text > 12000 ? \1 : \0),
+                             (defined $moved ? (converted_from => $moved) : ()) });
+    })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
+}
+sub ai_research ($c) {
+    my ($ai, $id) = $c->_ai_ready or return;
+    my ($about, $query) = (_trim($c->param('about')), _trim($c->param('query')));
+    return $c->_ai_fail(400, 'Say what to look into.') unless length $about || length $query;
+    $c->render_later;
+    $ai->research_p(text => _trim($c->param('text')), about => $about, query => $query, zone => $c->tz, now => time, account_key => $id)->then(sub ($r) {
+        return $c->_ai_fail(502, $r->{error}) unless $r->{ok};
+        $c->res->headers->cache_control('no-store');
+        $c->render(json => { ok => \1, summary => $r->{summary}, facts => $r->{facts}, searches => $r->{searches} });
+    })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
+}
+# internal, for the search's Ask mode: the account's own events from a while back to a year ahead, the AI picks the ones
+# related to the question by meaning; the answer is the events themselves (title, when, where, link), never an id of the model's own
+sub ai_relate ($c) {
+    my ($ai, $id) = $c->_ai_ready or return;
+    my $json = eval { $c->req->json } // {};
+    my $query = _trim($c->param('query') // (ref $json eq 'HASH' ? $json->{query} : undef));
+    return $c->_ai_fail(400, 'Say what to look for.') unless length $query;
+    my $cals = eval { $c->cals } or return $c->_ai_fail(503, 'The calendar server did not answer: ' . _clean($@));
+    my $t = days_from_ymd(@{ $c->today }[0 .. 2]);
+    my ($entries) = $c->entries($cals, $t - 90, $t + 400);
+    my (@cand, %by, %seen);
+    for my $e (sort { abs($a->{day} - $t) <=> abs($b->{day} - $t) || $a->{day} <=> $b->{day} } grep { !$_->{cont} } @$entries) {
+        my $key = join "\0", $e->{cal}{slug}, $e->{file}, $e->{rid} // '', $e->{day};
+        next if $seen{$key}++;
+        my $n = @cand + 1;
+        my $when = sprintf('%04d-%02d-%02d', ymd_from_days($e->{day})) . ($e->{allday} ? '' : " $e->{time}");
+        push @cand, { id => $n, when => $when, title => $e->{title}, location => $e->{location} };
+        $by{$n} = { title => $e->{title}, when => $when, location => $e->{location}, calendar => $e->{cal}{name}, url => $c->event_url($e) };
+        last if @cand >= 300;
+    }
+    $c->render_later;
+    $ai->relate_p(query => $query, candidates => \@cand, zone => $c->tz, now => time, account_key => $id)->then(sub ($r) {
+        return $c->_ai_fail(502, $r->{error}) unless $r->{ok};
+        $c->res->headers->cache_control('no-store');
+        $c->render(json => { ok => \1, matches => [ map { { %{ $by{ $_->{id} } }, why => $_->{why} } } grep { $by{ $_->{id} } } @{ $r->{matches} } ], considered => scalar @cand });
+    })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
+}
+
 1;
 
 package Hearth::Calendar::App;   # the templates below belong to the app class, not the controller
@@ -651,6 +770,8 @@ form.ev .check{min-height:40px;margin-bottom:var(--space-3)}form.ev .form-textar
 nav.scope{display:inline-flex;max-width:100%;border:1px solid var(--border);border-radius:var(--radius-md);padding:2px;margin-bottom:var(--space-4);background:var(--black-secondary)}
 nav.scope a{display:inline-flex;align-items:center;min-height:36px;padding:0 var(--space-3);border-radius:var(--radius-sm);color:var(--text-secondary);font-size:var(--app-sm);white-space:nowrap}
 nav.scope a:hover{background:var(--surface-hover);color:var(--silver-bright)}nav.scope a.on{background:var(--surface);color:var(--silver-bright);box-shadow:inset 0 -2px 0 var(--silver-medium)}
+section.ai{max-width:36rem;margin-bottom:var(--space-5)}section.ai h3{margin-bottom:var(--space-2)}pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);border-left:3px solid var(--border);padding:var(--space-2) var(--space-3);margin:var(--space-3) 0}
+ul.ai-facts{list-style:none;padding:0;margin:var(--space-2) 0}ul.ai-facts li{padding:var(--space-1) 0;overflow-wrap:anywhere}
 p.hint{color:var(--text-secondary)}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 @media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}}
 @media (max-width:640px){nav.scope{display:flex}nav.scope a{flex:1 1 0;justify-content:center;white-space:normal;text-align:center}}
@@ -682,6 +803,9 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 </form>
 % for my $e (@$errors) {
 <p class="banner banner--error error"><%= $e %></p>
+% }
+% if ($ai_on) {
+<p class="hint"><a href="/app/new#propose">Propose an event from text</a></p>
 % }
 <p class="hint">All times in <%= $tz %>. Phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password.</p>
 </aside>
@@ -789,6 +913,9 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % } elsif (!$is_new && $recurring) {
 <p class="banner banner--info notice">This event repeats. A change here changes the whole series.<% if ($instance || $excluded) { %> <%= join ' and ', ($instance ? "$instance occurrence" . ($instance == 1 ? '' : 's') . ' changed' : ()), ($excluded ? "$excluded deleted" : ()) %> one by one <%= $instance + $excluded == 1 ? 'keeps' : 'keep' %> that, unless the start or the repeat changes here: then the series is whole again.<% } %></p>
 % }
+% if ($ai) {
+%= include '_ai'
+% }
 <form class="ev" method="post" action="<%= $is_new ? '/app/new' : '/app/e/' . Mojo::Util::url_escape($cal->{slug}) . '/' . Mojo::Util::url_escape($file) %>" id="event">
 <input type="hidden" name="back" value="<%= $back %>">
 % if (!$is_new) {
@@ -852,6 +979,76 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 })();
 </script>
 </main>
+
+@@ _ai.html.ep
+%# "Propose from text": a pasted text becomes the fields of the form below; nothing is sent before the person agreed to the notice
+<section class="ai" id="propose" aria-labelledby="ai-h">
+<h3 id="ai-h">Propose from text</h3>
+% if ($ai->{mode} eq 'unconfigured') {
+<p class="hint ai-off">The AI is not set up on this server, so there is no proposing from text here. Add the event below by hand.</p>
+% } elsif ($ai->{mode} eq 'unavailable') {
+<p class="hint ai-off">The AI is not available right now (the database that keeps your agreement did not answer). Add the event below by hand.</p>
+% } elsif ($ai->{mode} eq 'consent') {
+<p class="hint">Paste an email, a message or a note and the AI proposes the event for you to check and save. Before the first use, please read what it sends and to whom.</p>
+<pre class="ai-notice"><%= $ai->{notice} %></pre>
+<form method="post" action="/app/ai/consent" class="ai-agree"><input type="hidden" name="sha" value="<%= $ai->{sha} %>"><input type="hidden" name="back" value="/app/new#propose">
+<button type="submit" class="btn btn-primary">Agree</button></form>
+% } else {
+<p class="hint">Paste an email, a message or a note. The AI proposes the event; the form below fills in, you check it and press Add. Nothing is saved until you do.</p>
+<div class="form-row"><label class="form-label" for="ai-text">The text</label><textarea class="form-textarea" id="ai-text" maxlength="12000" placeholder="Dentist, Tuesday at 3 pm, 12 Main Street ..."></textarea></div>
+<div class="bar"><button type="button" class="btn" id="ai-go">Propose</button><span id="ai-status" class="hint" role="status"></span><span class="sp"></span>
+<form method="post" action="/app/ai/consent"><input type="hidden" name="action" value="withdraw"><input type="hidden" name="back" value="/app/new"><button type="submit" class="btn btn-ghost btn-sm" title="Stop sending text to the AI">Turn the AI off</button></form></div>
+<div id="ai-out" hidden><p id="ai-why" class="hint"></p><button type="button" class="btn btn-sm" id="ai-more" hidden>Find out more</button><ul id="ai-facts" class="ai-facts"></ul></div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var go = $('ai-go'); if (!go) return;
+  function post(url, data) {
+    return fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(data).toString() })
+      .then(function (r) { return r.json().then(function (j) { return j; }, function () { return { ok: false, error: 'The answer was not usable.' }; }); });
+  }
+  function put(name, v) { var f = document.querySelector('form#event [name=' + name + ']'); if (f) f.value = v == null ? '' : v; }
+  var research = null;
+  go.addEventListener('click', function () {
+    var text = $('ai-text').value.trim(); if (!text) { $('ai-status').textContent = 'Paste some text first.'; return; }
+    go.disabled = true; $('ai-status').textContent = 'Reading ...'; $('ai-out').hidden = true; $('ai-facts').textContent = ''; $('ai-more').hidden = true;
+    post('/app/ai/propose', { text: text }).then(function (j) {
+      go.disabled = false;
+      if (!j.ok) { $('ai-status').textContent = j.error || 'No answer.'; if (j.consent_required) location.reload(); return; }
+      var f = j.fields || {};
+      ['title', 'start_date', 'start_time', 'end_date', 'end_time', 'location', 'notes'].forEach(function (k) { put(k, f[k]); });
+      var all = $('allday'); if (all) { all.checked = !!f.allday; all.dispatchEvent(new Event('change')); }
+      var why = (j.event === false ? 'This does not look like an event. ' : 'Proposed; check every field. ') + (j.why || '') + (j.note ? ' ' + j.note : '')
+        + (j.converted_from ? ' Times were given in ' + j.converted_from + ' and are shown in yours.' : '') + (j.confidence ? ' (confidence: ' + j.confidence + ')' : '') + (j.truncated ? ' Only the first part of a long text was read.' : '');
+      $('ai-status').textContent = ''; $('ai-why').textContent = why; $('ai-out').hidden = false;
+      research = j.research && j.research.worth_it ? { about: j.research.about, query: j.research.query, text: text } : null;
+      $('ai-more').hidden = !research;
+    }, function () { go.disabled = false; $('ai-status').textContent = 'The server did not answer.'; });
+  });
+  $('ai-more').addEventListener('click', function () {
+    if (!research) return; var b = $('ai-more'); b.disabled = true; $('ai-status').textContent = 'Looking it up on the web ...';
+    post('/app/ai/research', research).then(function (j) {
+      b.disabled = false; $('ai-status').textContent = '';
+      var ul = $('ai-facts'); ul.textContent = '';
+      if (!j.ok) { $('ai-status').textContent = j.error || 'No answer.'; return; }
+      var s = document.createElement('li'); s.textContent = j.summary || ''; ul.appendChild(s);
+      (j.facts || []).forEach(function (x) {
+        var li = document.createElement('li'); var t = document.createElement('span'); t.textContent = x.label + ': ' + x.value + ' ';
+        li.appendChild(t);
+        if (x.source && /^https?:\/\//i.test(x.source)) { var a = document.createElement('a'); a.href = x.source; a.rel = 'noopener noreferrer'; a.target = '_blank'; a.textContent = '(source)'; li.appendChild(a); li.appendChild(document.createTextNode(' ')); }
+        var u = document.createElement('button'); u.type = 'button'; u.className = 'btn btn-sm'; u.textContent = 'Use';
+        u.addEventListener('click', function () {
+          var el = document.querySelector('form#event [name=' + (x.field === 'location' ? 'location' : x.field === 'title' ? 'title' : 'notes') + ']');
+          if (!el) return; el.value = x.field === 'description' && el.value ? el.value + '\n' + x.label + ': ' + x.value : x.value; u.disabled = true;
+        });
+        li.appendChild(u); ul.appendChild(li);
+      });
+    }, function () { b.disabled = false; $('ai-status').textContent = 'The server did not answer.'; });
+  });
+})();
+</script>
+% }
+</section>
 
 @@ nocal.html.ep
 % layout 'calendar', title => 'Calendar';
