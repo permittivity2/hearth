@@ -1,3 +1,15 @@
+hearthd (0.85.1) unstable; urgency=medium
+
+  [ mail ]
+  * Every DKIM private key is made readable by opendkim on apply
+    (root:opendkim 0640), and the doctor names a key opendkim cannot read:
+    keys imported onto a fresh node before the opendkim group existed were
+    root:root, and that node signed nothing while it held the mail vip.
+  * The Dovecot version is remembered only when dovecot answered: asked
+    before the package was installed, the 2.4 guess stuck and a 2.3 box got
+    the 2.4 configuration rendered on its first apply.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 16:33:27 -0600
 hearthd (0.85.0) unstable; urgency=medium
 
   [ mail ]
