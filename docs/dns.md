@@ -145,6 +145,23 @@ hearthd too old to publish its records, and every conflict.
 adding a zone hearth runs `pdns_control rediscover` (the backends list their zones again, the cache is rebuilt
 now) and then `pdns_control purge` (the packet and query caches, so a negative answer does not outlive a record).
 
+## DNS-01 proofs in the database
+
+Let's Encrypt's DNS-01 proof is a TXT record `_acme-challenge.<name>` that certbot's hook publishes with `hearth dns
+challenge set <name> <value>` (on a node without the dns feature, through a dns node's listener: docs/fleet.md). They
+used to live in a state file on the dns node that took the request, which every **other** dns node's zone refresh
+(every minute) did not know -- it rewrote the zone from its own view and erased the proof while certbot waited. They are
+now rows in the suite's database (`dns.challenges`: `name`, `value`, `set_by`, `set_at`; schema/dns/001_challenges.sql,
+migrated by `hearth apply` on a dns node), and the zone derivation of **every** dns node reads them: a proof set through
+one node is in the zones of all, whichever refresh writes next.
+
+Several values per name coexist (the wildcard and the apex of one domain are two TXT values at one name; an order of a
+suite bundle sets 80 of them), `challenge clear <name>` removes every value of the name, and a row older than an hour is
+purged by the next read -- an order that died leaves nothing behind. A node with no database block, or whose database
+has no `dns` schema yet, keeps the proofs in `/var/lib/hearth/dns-challenges.yml` as before. The TTL of a proof record
+stays 60 seconds. This is what makes the suite scope of the certificates feature (docs/certificates.md, "Suite scope:
+bundles") safe with three dns nodes.
+
 ## How it runs
 
 Before `pdns.service` starts, hearth creates the `pdns` system user (the package would, but hearth needs

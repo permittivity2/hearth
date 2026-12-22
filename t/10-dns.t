@@ -361,6 +361,47 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     spew_atomic("$d/config.d/dns.yml", $dns_conf);
 }
 
+# ---- DNS-01 challenges in the suite's database (schema dns): any dns node's refresh includes them
+sub dnsx (%o) { my $m = dns(); $m->{$_} = $o{$_} for keys %o; return $m }
+{
+    package FakeChallengeStore;
+    sub new { bless { rows => [], ok => 1 }, shift }
+    sub table_ok ($self) { $self->{ok} }
+    sub set ($self, $n, $v, $by = '') { push @{ $self->{rows} }, { name => $n, value => $v, by => $by } unless grep { $_->{name} eq $n && $_->{value} eq $v } @{ $self->{rows} }; 1 }
+    sub clear ($self, $n) { $self->{rows} = [ grep { $_->{name} ne $n } @{ $self->{rows} } ]; 1 }
+    sub all ($self) { my %c; push @{ $c{ $_->{name} } }, $_->{value} for @{ $self->{rows} }; \%c }
+}
+{
+    local $ENV{HEARTH_DNS_CHALLENGES} = "$d/challenges-db.yml";
+    my $store = FakeChallengeStore->new;
+    my $node_a = dnsx(challenge_store => $store);
+    my $node_b = dnsx(challenge_store => $store);          # another dns node: its own object, the same database
+    is_deeply $node_a->challenges, {}, 'the database: no challenges';
+    run_with_store($store, 'dns', 'challenge', 'set', 'Home.test.', 'tok-a');
+    run_with_store($store, 'dns', 'challenge', 'set', 'home.test', 'tok-b');
+    is_deeply $store->all, { 'home.test' => [ 'tok-a', 'tok-b' ] }, 'a wildcard and the apex: two values at one name, in the database' or diag explain $store->all;
+    ok !-e "$d/challenges-db.yml", 'no state file when the database takes the proofs';
+    my @txt = grep { $_->{type} eq 'TXT' && $_->{name} =~ /^_acme-challenge\./ } @{ $node_b->desired->{'home.test'} };
+    is_deeply [ map { $_->{content} } @txt ], [ '"tok-a"', '"tok-b"' ], 'another dns node derives the same proofs (its refresh does not erase them)' or diag explain \@txt;
+    $node_b->sync_zones;
+    ok((grep { $_->{type} eq 'TXT' && $_->{content} eq '"tok-b"' } @{ $dbh->{records} }), 'and its zone refresh writes them');
+    run_with_store($store, 'dns', 'challenge', 'clear', 'home.test');
+    is_deeply $store->all, {}, 'cleared in the database';
+    # the table is not there yet (the dns schema not migrated): the file serves, as before
+    $store->{ok} = 0;
+    run_with_store($store, 'dns', 'challenge', 'set', 'home.test', 'tok-f');
+    ok -e "$d/challenges-db.yml", 'without the table: the state file'; is_deeply dnsx(challenge_store => $store)->challenges, { 'home.test' => ['tok-f'] }, 'and read from it';
+    unlink "$d/challenges-db.yml"; $store->{ok} = 1;
+    # the migration: the dns schema, as the suite role
+    my @mig;
+    my @c = dnsx(migrate => sub { push @mig, 1; ("migrated dns to 001") })->reconcile;
+    is $c[0], 'migrated dns to 001', 'apply migrates the dns schema first'; is scalar @mig, 1, 'once';
+}
+sub run_with_store ($store, @argv) {
+    no warnings 'redefine';
+    local *Hearth::DNS::Challenges::for_config = sub { $store };
+    return run(@argv);
+}
 
 # ---- liveness: pdns running but not answering for the zone is a problem
 {

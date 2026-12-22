@@ -537,5 +537,49 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: relative\n");
 }
 
+# ---- scope suite of the certificates feature (docs/certificates.md "Suite scope: bundles"): the node certificate is the
+# suite bundle, and a site of another domain is served with the bundle that holds its host
+{
+    spew_atomic("$d/features/certificates.yml", slurp("$root/features/certificates.yml"));
+    mkdir "$d/tls"; mkdir "$d/tls/bundles";
+    local $ENV{HEARTH_TLS_DIR} = "$d/tls"; local $ENV{HEARTH_LETSENCRYPT_DIR} = "$d/le";
+    spew_atomic("$d/tls/node-fullchain.crt", "cert\n"); spew_atomic("$d/tls/node.key", "key\n");
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n    scope: suite\n");
+    spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      ext:\n        host: www.other.example\n        root: /srv/ext\n      wiki:\n        root: /srv/wiki\n");
+    my $bundle = sub ($name, @names) {
+        mkdir "$d/tls/bundles/$name";
+        spew_atomic("$d/tls/bundles/$name/meta.json", JSON::PP->new->encode({ name => $name, names => [@names], fingerprint => "fp-$name" }));
+        spew_atomic("$d/tls/bundles/$name/fullchain.crt", "chain-$name\n"); spew_atomic("$d/tls/bundles/$name/key", "key-$name\n", 0600);
+    };
+    $bundle->('suite', 'home.test', '*.home.test');
+    my $ws = web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, wiki => { root => '/srv/wiki' } });
+    my ($s) = $ws->sites; my %b = map { $_->{name} => $_ } @$s;
+    is_deeply $b{ext}{tls}, { crt => "$d/tls/node-fullchain.crt", key => "$d/tls/node.key" }, 'a host no bundle holds yet: the node certificate, as before';
+    $bundle->('domains-1', 'other.example', '*.other.example');
+    ($s) = web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, wiki => { root => '/srv/wiki' } })->sites; %b = map { $_->{name} => $_ } @$s;
+    is_deeply $b{ext}{tls}, { crt => "$d/tls/bundles/domains-1/fullchain.crt", key => "$d/tls/bundles/domains-1/key" }, 'the site of another domain: its bundle';
+    is_deeply $b{wiki}{tls}, { crt => "$d/tls/node-fullchain.crt", key => "$d/tls/node.key" }, 'a site under base_domain: the node certificate (the suite bundle by its link), the path it always had';
+    is_deeply $b{landing}{tls}, $b{wiki}{tls}, 'and the landing';
+    my $wr = web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, wiki => { root => '/srv/wiki' } });
+    my $r = $wr->render($b{ext});
+    like $r, qr/ssl_certificate \Q$d\E\/tls\/bundles\/domains-1\/fullchain\.crt;\n\s+ssl_certificate_key \Q$d\E\/tls\/bundles\/domains-1\/key;/, 'rendered with it' or diag $r;
+    like $wr->render($b{wiki}), qr/ssl_certificate \Q$d\E\/tls\/node-fullchain\.crt;\n\s+ssl_certificate_key \Q$d\E\/tls\/node\.key;/, 'the others as ever';
+    # one site, hosts in two bundles: the first host's, and the doctor says so
+    my $mixed = web(sites => { mixed => { host => [ 'www.other.example', 'wiki2.home.test' ], root => '/srv/m' } });
+    like join("\n", @{ $mixed->check->{notes} }), qr/site mixed: its hosts are in different bundles \(domains-1, suite\): it is served with the first host's -- split the site by domain/, 'a site over two bundles is a note';
+    # a new bundle comes (the certificates feature tells web): the sites are rendered again, nginx reloaded
+    my $wc = web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, wiki => { root => '/srv/wiki' } });
+    spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      ext:\n        host: www.other.example\n        root: /srv/ext\n      wiki:\n        root: /srv/wiki\n");
+    $wc->reconcile;
+    like slurp("$d/nginx/sites-available/hearth-ext.conf"), qr/bundles\/domains-1\/fullchain\.crt/, 'reconcile writes the site with the bundle';
+    system 'rm', '-rf', "$d/tls/bundles/domains-1"; $bundle->('domains-2', 'other.example', '*.other.example');     # the issuer moved it
+    @cmds = ();
+    my @c = web(sites => { ext => { host => 'www.other.example', root => '/srv/ext' }, wiki => { root => '/srv/wiki' } })->tls_changed;
+    like "@c", qr/updated site ext/, 'tls_changed under scope suite renders the sites again'; like slurp("$d/nginx/sites-available/hearth-ext.conf"), qr/bundles\/domains-2\/fullchain\.crt/, 'with the new bundle';
+    ok((grep { /reload/ } @cmds), 'and nginx is reloaded');
+    { my $wa = web(sites => { wiki => { root => '/srv/wiki' } }); $wa->{reconcile_ahead} = 1; like "@{[ $wa->tls_changed ]}", qr/nginx reloads when the web feature is applied/, 'inside an apply that reconciles web later: it waits for its turn, as ever'; }
+    unlink "$d/config.d/certificates.yml";
+    system 'rm', '-rf', "$d/tls/bundles";
+}
 
 done_testing;

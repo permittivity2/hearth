@@ -13,7 +13,7 @@ managers:
     units: [hearth-certificates.timer]
     note: a CA made on this node signs one certificate for every name hearth serves here; install it on your devices (hearth cert ca)
   letsencrypt:
-    packages: [openssl, certbot]
+    packages: [openssl, certbot, libnet-dns-perl]
     units: [hearth-certificates.timer]
     mask: [certbot.timer]
     note: certbot, with DNS-01 challenges the dns feature answers; renewal runs from hearth-certificates.timer, certbot's own timer stays masked

@@ -51,7 +51,7 @@ my $runner = sub (@cmd) {
         my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @cmd;
         return (1, '', "Failed to start transient service unit: Unit $u.service already exists.\n") if $unit{"$u.service"};
         $unit{"$u.service"} = { state => 'running', rc => 0, log => $log };
-        open my $fh, '>>', $log; print {$fh} "job started\n"; close $fh;
+        if (defined $log) { open my $fh, '>>', $log; print {$fh} "job started\n"; close $fh }
         return (0, '', '');
     }
     if ($cmd[0] eq 'systemctl') {
@@ -320,6 +320,47 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
     $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
 
+# ---- the suite's certificate bundles: GET /cert/bundles, GET /cert/bundle/<name>, POST /cert/refresh ---------
+{
+    $app->tls_dir("$d/tls");
+    my $masters = [ { key => $line, from => ['127.0.0.1'] } ];
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => $masters } });
+    $t->get_ok('/cert/bundles')->status_is(401)->json_is('/error' => 'refused: unsigned request');
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/scope' => 'node')->json_is('/bundles' => [], 'a node with no bundles: an empty list');
+    $t->get_ok('/cert/bundle/suite' => signed($pk, 'GET', '/cert/bundle/suite'))->status_is(404)->json_like('/error' => qr/holds no bundle suite/);
+    my $meta = { name => 'suite', names => [ 'home.test', '*.home.test' ], fingerprint => 'ab12', not_before => $T0 - 100, not_after => $T0 + 86400 * 80, issued_by => 'dns1', issued_at => $T0 - 100, installed_at => $T0 - 90 };
+    my $enc = JSON::PP->new->canonical;
+    for my $n ('suite', 'domains-1') {
+        mkdir "$d/tls/bundles" unless -d "$d/tls/bundles"; mkdir "$d/tls/bundles/$n";
+        spew_atomic("$d/tls/bundles/$n/meta.json", $enc->encode({ %$meta, name => $n }));
+        spew_atomic("$d/tls/bundles/$n/fullchain.crt", "-----BEGIN CERTIFICATE-----\nCHAIN-$n\n-----END CERTIFICATE-----\n");
+        spew_atomic("$d/tls/bundles/$n/key", "-----BEGIN PRIVATE KEY-----\nKEY-$n\n-----END PRIVATE KEY-----\n", 0600);
+    }
+    mkdir "$d/tls/bundles/domains-2"; mkdir "$d/tls/bundles/junk";
+    spew_atomic("$d/tls/bundles/domains-2/meta.json", $enc->encode({ name => 'domains-2' }));        # no key: not a bundle this node can give
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->status_is(200)->json_is('/bundles/0/name' => 'suite')->json_is('/bundles/1/name' => 'domains-1')->json_is('/bundles/0/fingerprint' => 'ab12')
+      ->json_is('/bundles/0/names' => [ 'home.test', '*.home.test' ])->json_hasnt('/bundles/2')->json_hasnt('/bundles/0/key', 'the list carries no key');
+    $t->get_ok('/cert/bundle/domains-1' => signed($pk, 'GET', '/cert/bundle/domains-1'))->status_is(200)->json_is('/name' => 'domains-1')->json_like('/fullchain' => qr/CHAIN-domains-1/)->json_like('/key' => qr/KEY-domains-1/)
+      ->json_is('/issued_by' => 'dns1')->header_is('Cache-Control' => 'no-store');
+    ok !(grep { /KEY-|PRIVATE/ } @audit), 'no key in the audit lines';
+    like $audit[-1], qr/GET \/cert\/bundle\/domains-1 ok \d+ms bundle=domains-1$/, 'the bundle is named in the log line' or diag $audit[-1];
+    $t->get_ok('/cert/bundle/domains-2' => signed($pk, 'GET', '/cert/bundle/domains-2'))->status_is(404, 'a meta without a key is no bundle');
+    $t->get_ok('/cert/bundle/junk' => signed($pk, 'GET', '/cert/bundle/junk'))->status_is(404)->json_is('/error' => 'no such path');
+    $t->get_ok('/cert/bundle/..%2fnode' => signed($pk, 'GET', '/cert/bundle/..%2fnode'))->status_is(404, 'a name that is no bundle name is no path');
+    $t->get_ok('/cert/bundle/suite')->status_is(401, 'the key is signed for too');
+    # the refresh: nothing to do where scope is not suite, a pull in a unit of its own where it is
+    @cmds = ();
+    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(200)->json_like('/ignored' => qr/does not run the suite scope/);
+    ok !(grep { $_->[0] eq 'systemd-run' } @cmds), 'scope node: nothing started';
+    $app->hearth({ base_domain => 'home.test', features => { certificates => { enabled => JSON::PP::true, manager => 'letsencrypt', scope => 'suite' } }, fleet => { masters => $masters } });
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->json_is('/scope' => 'suite');
+    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(202)->json_is('/ok' => JSON::PP::true)->json_like('/unit' => qr/^hearth-cert-pull-[0-9a-f]{6}$/);
+    my ($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
+    like join(' ', @$sr), qr/^systemd-run --quiet --unit hearth-cert-pull-[0-9a-f]{6} --description Hearth: pull the suite's certificate bundles --no-block --collect --service-type exec -- \Q$d\E\/hearth cert pull$/, 'a transient unit running hearth cert pull' or diag "@$sr";
+    like $audit[-1], qr/POST \/cert\/refresh ok \d+ms unit=hearth-cert-pull-/, 'logged';
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
+}
+
 # ---- jobs: a transient unit, one at a time, its state and log -------------------------------------------
 @cmds = ();
 $t->post_ok('/jobs/apply' => signed($pk, 'POST', '/jobs/apply'))->status_is(202)->json_is('/what' => 'apply')->json_is('/state' => 'running')->json_like('/job' => qr/^\d{8}-\d{6}-[0-9a-f]{6}$/);
@@ -441,6 +482,10 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     $probe = { up => 1, answers => 1, hearthd => $Hearth::VERSION, node => 'node-one.home.test', names => ['home.test', 'www.home.test'] };
     $c = $mod->check;
     is_deeply $c->{problems}, ["the certificate does not carry this node's name node-one.home.test (hearth cert renew)", 'fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'the certificate without the node name';
+    $probe->{names} = ['home.test', '*.home.test'];
+    is_deeply $mod->check->{problems}, ["fleet.masters: entry 2: key is not a 'hearth-key ed25519 <base64> <label>' line"], 'a wildcard certificate (the suite bundle) carries the node\'s name: *.home.test covers node-one.home.test';
+    $probe->{names} = ['home.test', '*.sub.home.test'];
+    like $mod->check->{problems}[0], qr/does not carry this node's name node-one\.home\.test/, 'a wildcard of another domain does not';
     $probe->{names} = ['home.test', 'node-one.home.test'];
     spew_atomic("$d/fleetstate/seen.json", JSON::PP->new->encode({ $b64 => { label => 'master', from => '198.51.100.7', at => 1 } }));
     is_deeply [ $mod->units ], [], 'no master key: the overview timer is not this node\'s';
@@ -611,20 +656,20 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
 SKIP: {
     my ($orc) = run_cmd('openssl', 'version');
-    skip 'openssl is not installed', 70 if $orc != 0;
+    skip 'openssl is not installed', 80 if $orc != 0;
     # a CA and two node certificates: node1.home.test and node2.home.test (a rebuilt node)
     my $ssl = "$d/ssl"; mkdir $ssl;
     sub ossl (@a) { my ($rc, $out, $err) = run_cmd('openssl', @a); die "openssl @a: $err" if $rc != 0; return $out }
     ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/ca.key", '-out', "$ssl/ca.crt", '-subj', '/CN=Test Fleet CA', '-days', '2');
     ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/other-ca.key", '-out', "$ssl/other-ca.crt", '-subj', '/CN=Another CA', '-days', '2');
-    for my $n (qw(node1 node2)) {
-        spew_atomic("$ssl/$n.ext", "basicConstraints=CA:FALSE\nsubjectAltName=DNS:home.test,DNS:$n.home.test\n");
+    for my $n (qw(node1 node2 wild)) {
+        spew_atomic("$ssl/$n.ext", "basicConstraints=CA:FALSE\nsubjectAltName=" . ($n eq 'wild' ? 'DNS:*.home.test' : "DNS:home.test,DNS:$n.home.test") . "\n");
         ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', "$ssl/$n.key");
         ossl('req', '-new', '-key', "$ssl/$n.key", '-subj', '/CN=home.test', '-out', "$ssl/$n.csr");
         ossl('x509', '-req', '-in', "$ssl/$n.csr", '-CA', "$ssl/ca.crt", '-CAkey', "$ssl/ca.key", '-CAcreateserial', '-days', '1', '-sha256', '-extfile', "$ssl/$n.ext", '-out', "$ssl/$n.crt");
         spew_atomic("$ssl/$n-fullchain.crt", slurp("$ssl/$n.crt") . slurp("$ssl/ca.crt"));
     }
-    my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 3;
+    my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 4;
     my @kids;
     # a listener in a child: the app with a fake machine, the certificate of $node, trusting $line from 127.0.0.1
     my $serve = sub ($node, $port, $masters, $features = {}) {
@@ -634,6 +679,7 @@ SKIP: {
             $ENV{HEARTH_FLEET_JOBS} = "$d/jobs-$node"; mkdir $ENV{HEARTH_FLEET_JOBS};
             $ENV{HEARTH_FLEET_SEEN} = "$d/state/seen-$node.json";
             $ENV{HEARTH_FLEET_AUDIT} = "$d/audit-$node.log";
+            $ENV{HEARTH_TLS_DIR} = "$d/tls";
             my %shows;
             my $kid_runner = sub (@c) {
                 pop @c if ref $c[-1];
@@ -664,6 +710,7 @@ SKIP: {
     my @masters = ({ key => $line, from => ['127.0.0.1'] });
     $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1, zones => ['other.test'] } });     # node1 runs the dns feature, for home.test and other.test
     $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
+    $serve->('wild', $ports[3], \@masters);     # the suite scope's certificate: *.home.test, no name of its own
     my $cnow = time;
     my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
     my $c = Hearth::Fleet::Client->new(%copts, port => $ports[0]);
@@ -678,6 +725,16 @@ SKIP: {
     is $a->{exit}, 1, 'doctor: exit 1 rides along'; ok !$a->{healthy}, 'and its JSON';
     $a = $c->ask('ops@127.0.0.1', 'features');
     is_deeply $a->{features}, [], 'features (a list); a user@ prefix from the ssh days is dropped';
+    # the suite's certificate bundles through the real listener (docs/certificates.md): the list, one bundle with its key, a refusal, the refresh
+    mkdir "$d/tls/bundles"; mkdir "$d/tls/bundles/suite";
+    spew_atomic("$d/tls/bundles/suite/meta.json", '{"name":"suite","names":["home.test","*.home.test"],"fingerprint":"cafe","issued_at":1,"not_after":2}'); spew_atomic("$d/tls/bundles/suite/fullchain.crt", "CHAIN\n"); spew_atomic("$d/tls/bundles/suite/key", "KEY\n", 0600);
+    my $bl = $c->cert_bundles('127.0.0.1');
+    ok $bl->{ok} && $bl->{bundles}[0]{name} eq 'suite' && $bl->{bundles}[0]{fingerprint} eq 'cafe', 'cert_bundles: the list of what the node holds' or diag explain $bl;
+    my $bg = $c->cert_bundle('127.0.0.1', 'suite');
+    ok $bg->{ok} && $bg->{fullchain} eq "CHAIN\n" && $bg->{key} eq "KEY\n" && $bg->{names}[1] eq '*.home.test', 'cert_bundle: the chain and the key' or diag explain $bg;
+    like $c->cert_bundle('127.0.0.1', 'domains-3')->{error}, qr/holds no bundle domains-3/, 'a bundle the node does not hold: said';
+    like $c->cert_refresh('127.0.0.1')->{ignored}, qr/does not run the suite scope/, 'cert_refresh: a node that does not run the suite scope ignores it';
+    ok eval { $c->cert_bundle('127.0.0.1', '../etc'); 0 } || $@ =~ /not a bundle name/, 'a name that is no bundle name is refused before anything is sent';
     my $h = $c->healthz('127.0.0.1');
     is $h->{name}, 'node1.home.test', 'healthz: unsigned, the pinned name'; is $h->{hearthd}, $Hearth::VERSION, '... the version'; is_deeply $h->{names}, ['home.test', 'node1.home.test'], '... the certificate\'s names';
     # a job, followed to its end
@@ -727,6 +784,12 @@ SKIP: {
     ok $c4->forget('127.0.0.1'), 'forget clears the pin'; ok !$c4->forget('127.0.0.1'), 'twice: nothing to clear';
     $a = $c4->ask('127.0.0.1', 'status');
     ok !$a->{error}, 'after forget the new name is accepted' or diag $a->{error}; is $c4->pin('127.0.0.1')->{name}, 'node2.home.test', 'and pinned';
+    # a wildcard certificate (the suite bundle of docs/certificates.md) carries the node's name: *.home.test covers wild.home.test
+    my $cw = Hearth::Fleet::Client->new(%copts, port => $ports[3], pins_file => "$d/state/nodes-wild.yml");
+    $a = $cw->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'a wildcard certificate: the node is reached' or diag $a->{error}; is $cw->pin('127.0.0.1')->{name}, 'wild.home.test', 'and pinned under the name it calls itself';
+    $a = $cw->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'a second ask, against the pin: the wildcard still covers the pinned name' or diag $a->{error};
     # no listener; the wrong CA; a certificate without a name under base_domain
     my $c5 = Hearth::Fleet::Client->new(%copts, port => $ports[2]);
     $a = $c5->ask('127.0.0.1', 'status');

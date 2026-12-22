@@ -106,6 +106,8 @@ sub bundle ($self) {
     $out{secrets} = \%s;
     my $ca = eval { $cli->module('certificates') };
     $out{ca} = { key => slurp($ca->ca_key), cert => slurp($ca->ca_cert) } if $ca && $ca->manager eq 'internal' && -f $ca->ca_key && -f $ca->ca_cert;
+    # scope suite: the Let's Encrypt account is the suite's, one for every dns node that orders (docs/certificates.md); an issuer carries it, as a tar in base64
+    if ($ca && $ca->can('suite_scope') && $ca->suite_scope && $ca->suite->issuer) { my $acme = eval { $ca->account_blob }; $out{acme_account} = $acme if defined $acme }
     my %fleet = ref $cfg->{fleet} eq 'HASH' ? %{ $cfg->{fleet} } : ();
     delete @fleet{qw(user ssh master)};                   # fleet.user/fleet.ssh: the ssh days, nothing reads them
     require Hearth::Fleet;
@@ -191,6 +193,9 @@ sub import_bundle ($self, $text) {
     if (ref $b->{ca} eq 'HASH' && $b->{ca}{key} && $b->{ca}{cert}) {
         my $ca = $cli->module('certificates');
         push @changed, $ca->import_ca($b->{ca}{key}, $b->{ca}{cert});
+    }
+    if (defined $b->{acme_account} && !ref $b->{acme_account} && length $b->{acme_account}) {      # the suite's one Let's Encrypt account, for a dns node that will order
+        push @changed, $cli->module('certificates')->import_account($b->{acme_account});
     }
     if (ref $b->{dkim} eq 'HASH') {                      # the mail nodes of a domain sign with the same keys
         my $dir = dkim_dir();

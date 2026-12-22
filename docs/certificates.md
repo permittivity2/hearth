@@ -102,6 +102,9 @@ features:
     names: [extra.example.net]   # names besides the derived ones (they must point at this node)
     days: 365                    # internal: validity of the node certificate
     renew_days: 30               # reissue this many days before expiry
+    scope: node                  # node (a certificate of its own) | suite (bundles from the dns nodes; letsencrypt only -- below)
+    bundle_domains: 40           # suite: domains per customer bundle (two names each, 80 of Let's Encrypt's 100)
+    batch_minutes: 60            # suite: a new domain waits this long for company before its bundle is reissued
 fleet:
   dns: 203.0.113.9               # letsencrypt on a node without the dns feature: the dns node that publishes its proofs
 ```
@@ -111,6 +114,10 @@ fleet:
 hearth cert status [--json]    the names, the certificate, who signed it, when it expires, what is due
 hearth cert issue              a new certificate now
 hearth cert renew [--force]    reissue if due (what the timer runs)
+hearth cert renew --bundle <name> [--force]   suite scope: order or pull one bundle
+hearth cert bundles [--json]   suite scope: the bundles, their domains, expiry, who ordered, installed here
+hearth cert pull               suite scope: fetch the suite's bundles from the dns nodes and install them
+hearth cert account [export|import]   suite scope: the one Let's Encrypt account, as text on stdout / from stdin
 hearth cert ca                 print the Hearth CA certificate (internal)
 hearth cert deploy             letsencrypt: copy certbot's current certificate into place and reload
 ```
@@ -133,3 +140,149 @@ previous CA aside as `/etc/hearth/ca/ca-<stamp>.{crt,key}`, installs the new one
 certificate with it and reloads nginx, Postfix and Dovecot. `hearth cert status` shows the CA's sha256
 fingerprint, so you can see that every node agrees. New nodes: import before enabling the web and mail
 features, or right after -- it is the same command either way.
+
+## Suite scope: bundles
+
+With one certificate per node, a suite of 32 nodes orders 32 certificates, each name set changes with the
+features on the node (three orders per `hearth enable`), and Let's Encrypt's limits -- 50 certificates a week
+per registered domain, 300 new orders per three hours per account -- are the fleet's problem. **`scope: suite`**
+turns it around: no node orders for itself. The dns nodes order a few **bundles** of wildcard certificates for
+the whole suite; every other node pulls them.
+
+```yaml
+features:
+  certificates:
+    enabled: true
+    manager: letsencrypt        # suite scope is Let's Encrypt's (wildcards need DNS-01)
+    scope: suite                # node (default: a certificate of its own, everything above) | suite
+    bundle_domains: 40          # domains in a customer bundle: 80 names, Let's Encrypt allows 100
+    batch_minutes: 60           # a new domain waits this long for company before its bundle is reissued
+    renew_days: 30
+fleet:
+  dns: [203.0.113.9, 203.0.113.10]   # the dns nodes -- every node but a dns node pulls from them
+```
+
+### The bundles
+
+| bundle | covers | changes when |
+|---|---|---|
+| `suite` | `<base_domain>` and `*.<base_domain>`: every app name, every node's own name, `mail.`/`imap.`/`smtp.` | almost never -- never because a customer domain came or went |
+| `domains-1`, `domains-2`, ... | the other domains of the suite, **apex and wildcard each**, at most `bundle_domains` (40) domains per bundle | a domain is added; at renewal |
+
+What is wanted is **derived at every round** from the config of the moment -- no list to maintain. On the
+issuing node: base_domain; the zones in `features.dns.zones`; `features.mail.domains`; the hosts the features here
+say they serve (`tls_names`) and `features.certificates.names`, each mapped to the zone that holds it. A host under
+base_domain that the wildcard does not reach (`a.b.<base_domain>`, two labels deep) joins the `suite` bundle by
+name; a host under no zone the dns node serves is a doctor note, not an order.
+
+The one lasting state is **which bundle a domain belongs to**, in the suite's database
+(`certificates.bundle_domains`, schema `certificates`): a domain keeps its bundle for life; a new domain fills the
+emptiest bundle that has room; the 41st opens `domains-2`. The first run fills them one after the other (40, 40,
+20 for 100 domains), and a run again moves nobody.
+
+**Churn.** Additions are batched: a bundle is reissued once for the domains that arrived in the last
+`batch_minutes`, and at most once per `batch_minutes` -- except a bundle that has no certificate yet, which is
+ordered at once. A removal does nothing by itself: the domain is marked dropped, stays in the certificate (an extra
+name is harmless) and falls off at the bundle's next renewal; wanted again before that, it is simply back.
+After a failed order the next try waits three hours (`hearth cert renew --force` tries now).
+
+### The pre-flight: one bad name fails the whole order
+
+Let's Encrypt fails an order if **one** name fails validation -- one domain that was moved at the registrar would
+leave the other 39 without renewal. So the issuer pre-flights every domain before it asks: this suite's dns serves
+the zone, and the **delegation** the registry gives (Net::DNS, `libnet-dns-perl`: the parent zone's own servers are
+asked for the NS set) names our nameservers, all of them. A domain that fails is **set aside**: left out of the order,
+named in `hearth cert status` and the doctor with its reason, and tried again at every round -- when it passes it
+is an addition like any other. The domains of a bundle are pre-flighted again before every order, so one that
+stopped passing since the last is found out before it costs a validation.
+
+### Who orders: the dns nodes
+
+A node orders only when it runs the dns feature (it holds the zones; the fleet already trusts its key
+everywhere, and every node's key is allowed on it for DNS-01). Several dns nodes share the work through the database:
+`certificates.bundles` has a row per bundle, and a node **claims** it (`renewing_since`, `renewing_by`; one
+statement, `FOR UPDATE SKIP LOCKED` -- a row another node holds is skipped, not waited for); a claim older than 90
+minutes is a node that died and is taken over. A failed order releases the claim and keeps the reason
+(`last_error`), shown by `hearth cert bundles` and the doctor. The private **key is never in the database**: it
+lives on the issuing node's disk and travels only over the fleet listener's TLS.
+
+The orders use certbot as before (`--cert-name hearth-<bundle>`, the manual DNS-01 hooks), with two differences:
+the proofs go into the suite's database (`dns.challenges`, docs/dns.md) so that a zone refresh on **any** dns node
+includes them, and the hook waits for the proofs to settle after the **last** one only -- 80 names are not 80 waits.
+
+**One Let's Encrypt account per suite.** The dns nodes share it: `hearth export | hearth import` carries
+`/etc/letsencrypt/accounts` (a tar in base64, from a dns node that has one), `hearth cert account export | import`
+does it by hand. A second dns node that registered an account of its own is a second account at Let's Encrypt
+(ten per address per three hours); import the first one before the second node's first order. Importing moves
+another account aside as `accounts.<stamp>` -- certbot refuses two accounts for one server.
+
+### Everyone else: pull
+
+Every node's `hearth-certificates.timer` runs `hearth cert renew` **every 30 minutes** under suite scope (a drop-in,
+`*:0/30` with five minutes of spread; the daily one when the scope goes back to `node`). On a node that does not
+order it asks the first dns node of `fleet.dns` that answers -- signed with its own key, through the listener -- for
+`GET /cert/bundles` (names, fingerprints, dates) and fetches what is newer with `GET /cert/bundle/<name>` (the chain
+**and the key**; docs/fleet.md). Nothing is installed that does not check: the key must belong to the certificate,
+the names must be the ones the list promised, it must not have expired. A node wants the `suite` bundle always, and
+the customer bundles when it runs web, mail, webmail or dns (a dns node holds them all, to give them to the others).
+After an order the issuer also pushes `POST /cert/refresh` to every node of `fleet.nodes`, which then pulls at once;
+the timer is the safety net.
+
+What a pull installs, in `/etc/hearth/tls/bundles/<name>/`: `fullchain.crt`, `cert.crt`, `key`, `postfix.pem`
+(the key and then the chain in one file -- what Postfix's SNI map wants) and `meta.json`. The key and `postfix.pem` are
+**0600 root:root**: nginx, Postfix and Dovecot read their keys as root at start, as they always have of `node.key`.
+
+**`node.crt`, `node-fullchain.crt` and `node.key` become symlinks to the `suite` bundle**, so every consumer that
+knows nothing of bundles -- the fleet listener, the AI daemon, the metrics exporters, nginx's default server -- works
+unchanged. Two consumers learn bundles:
+
+- **web** serves each site with the bundle that holds the site's host (`ssl_certificate` per server block); a site
+  under base_domain keeps the path it always had (the link). A new bundle re-renders the sites and reloads nginx.
+  A site whose hosts are in two bundles is served with the first host's; the doctor says to split it.
+- **mail** gives Postfix a `tls_server_sni_maps` file (`/etc/postfix/hearth-sni`, one `mail.<domain>` per line of the
+  other mail domains) and Dovecot a `local_name mail.<domain> { ... }` block each; the default certificate stays the
+  suite bundle.
+
+### Verbs and the doctor
+
+```
+hearth cert status             the role (issuer or puller), the node certificate, every bundle, what is set aside
+hearth cert bundles            the bundles: domains, names, expiry, who ordered it, whether it is installed here
+hearth cert renew              on a dns node: order what is due, then pull; elsewhere: pull (what the timer runs)
+hearth cert renew --bundle domains-1 --force     order that bundle now, due or not
+hearth cert pull               fetch and install, now
+hearth cert account export | import              the Let's Encrypt account
+```
+
+The doctor reports: a bundle **due and not renewed** (a problem when its last order failed, a note otherwise; expired
+is a problem); an order **stuck** (a claim older than 90 minutes); a bundle installed here **older than the suite's
+newest for more than two hours**, or not installed although the suite has it; the node certificate **not a link** to the
+suite bundle; the **domains set aside**, named with their reasons (a note); a host this node serves that **no installed
+bundle covers** (a note); and under suite scope a node with **neither the dns feature nor `fleet.dns`** (a problem: there
+is nowhere to get a certificate).
+
+### Rolling it out
+
+0. **Every node of the suite first runs a hearthd that knows the suite scope** (`hearth fleet upgrade`). The suite
+   bundle has no name of the node in it, only `*.<base_domain>`: a hearthd from before reads a node's own name off its
+   certificate to pin it, and **refuses a listener that shows a wildcard** ("the certificate carries no name of this
+   node") -- the dns node that switches first would be unreachable to every master that was not upgraded yet. It is also
+   what makes a node's own check ("the certificate does not carry this node's name") accept the wildcard. (Seen on the
+   estate, 2026-12-22: the first dns node flipped before the others were upgraded, and the edges lost its routes until
+   they were.)
+1. Every dns node needs the database (it has one), `libnet-dns-perl` (the letsencrypt manager's package list brings it)
+   and the **same `features.dns.zones`**; every other node needs `fleet.dns` naming the dns nodes and its key allowed on
+   them (it is, for DNS-01 already).
+2. On the first dns node: `scope: suite` in the certificates config, `sudo hearth apply`. It migrates the schemas,
+   assigns the domains, pre-flights them, orders `suite` and `domains-1` (certbot, a few minutes), installs them,
+   links `node.*` and tells every node of `fleet.nodes` to pull. `hearth cert status` shows the bundles.
+3. `hearth export` on that node now carries the Let's Encrypt account: import it on the other dns nodes **before**
+   their first order (or run `hearth cert account export | import`), then give them `scope: suite` too. They pull what
+   the first holds and order nothing until something is due.
+4. Every other node: `scope: suite`, `sudo hearth apply` (or wait for the push). `hearth cert status` there shows the
+   installed bundles and the links; web and mail are told and reload. Check from outside: `openssl s_client -connect
+   <node>:443 -servername <site>` shows the wildcard certificate and a trusted chain.
+5. The per-node lineages (`/etc/letsencrypt/live/hearth`) are not used any more; they renew nothing. Remove them
+   once the suite has run a renewal.
+
+The Hearth CA (`manager: internal`) and `scope: node` are untouched by all of this.

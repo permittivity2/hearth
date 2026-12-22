@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -58,6 +58,17 @@ sub metrics_node ($cfg) {
     my $f = ref $cfg eq 'HASH' ? $cfg->{fleet} : undef;
     my $m = ref $f eq 'HASH' ? $f->{metrics} : undef;
     return defined $m && !ref $m && $m =~ /\S/ ? ($m =~ s/^\s+|\s+$//gr) : undef;
+}
+
+# does a certificate's list of DNS names (its subjectAltName, lower-cased) cover a host: the name itself, or a wildcard *.x whose one label
+# is the host's -- what a bundle of the suite scope carries (docs/certificates.md): the node's own name is under *.base_domain
+sub cert_covers ($names, $host) {
+    $host = lc($host // '');
+    for my $n (@{ $names // [] }) {
+        return 1 if $n eq $host;
+        return 1 if $n =~ /^\*\.(.+)$/ && $host =~ /^[^.]+\.\Q$1\E$/;
+    }
+    return 0;
 }
 
 # fleet.dns: the dns node(s) a node without the dns feature asks to publish its DNS-01 proofs, through

@@ -35,6 +35,12 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #                          docs/fleet.md "DNS-01 through the listener"); the name must be under a zone this node
 #                          serves: base_domain or one of features.dns.zones (a site or mail domain of another zone)
 #   POST /dns/challenge/clear  signed, { name }: `hearth dns challenge clear <name>`
+#   GET  /cert/bundles     signed: the suite's certificate bundles this node holds (scope suite; docs/certificates.md):
+#                          { bundles: [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] }
+#   GET  /cert/bundle/<name>  signed: one bundle with its certificate chain AND private key (PEM) -- for a node of this suite
+#                          that pulls it; the key never goes into the audit line, and travels only inside this listener's TLS
+#   POST /cert/refresh     signed: an issuer says a bundle changed -- `hearth cert pull` runs here at once (a transient unit, the
+#                          listener restarts with the new certificate); 202, or 200 { ignored } where scope is not suite
 #
 # A job is a unit of its own (systemd-run), not a child of this process: an upgrade of
 # hearthd restarts this listener, and the job must outlive it. One apply or upgrade runs
@@ -54,6 +60,7 @@ use constant LOG_MAX   => 262144;    # bytes of a job's log returned (the tail)
 has hearth_bin => sub { $ENV{HEARTH_BIN} // '/usr/bin/hearth' };
 has jobs_dir   => sub { $ENV{HEARTH_FLEET_JOBS} // '/var/lib/hearth/fleet/jobs' };
 has seen_file  => sub { $ENV{HEARTH_FLEET_SEEN} // '/var/lib/hearth/fleet/seen.json' };
+has tls_dir    => sub { $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' };           # where the certificates feature keeps bundles/<name>/
 has runner     => sub { \&run_cmd };                       # every external command: hearth, systemd-run, systemctl
 has nonces     => sub { Hearth::Fleet::Sign::Nonces->new };
 has now        => sub { sub { time } };
@@ -103,6 +110,7 @@ sub startup ($self) {
     $self->hook(after_dispatch => sub ($c) { $c->res->headers->header('X-Hearth-Node' => $self->node_name); $c->res->headers->cache_control('no-store') });
     my $r = $self->routes;
     $r->add_type(job => qr/[0-9]{8}-[0-9]{6}-[0-9a-f]{6}/);
+    $r->add_type(bundle => qr/suite|domains-[1-9][0-9]*/);
     $r->get('/healthz')->to('main#healthz');
     my $signed = $r->under('/')->to('main#signed');
     $signed->get('/status')->to('main#verb', verb => 'status');
@@ -114,6 +122,9 @@ sub startup ($self) {
     $signed->get('/dns/challenge')->to('main#dns_answers');
     $signed->post('/dns/challenge')->to('main#dns_challenge', what => 'set');
     $signed->post('/dns/challenge/clear')->to('main#dns_challenge', what => 'clear');
+    $signed->get('/cert/bundles')->to('main#cert_bundles');
+    $signed->get('/cert/bundle/<name:bundle>')->to('main#cert_bundle');
+    $signed->post('/cert/refresh')->to('main#cert_refresh');
     $signed->any('/*whatever' => { whatever => '' })->to('main#unknown');
     eval { $self->prune_jobs; 1 } or $self->log->warn('cannot prune old jobs: ' . errmsg($@));
 }
@@ -220,6 +231,38 @@ sub run_challenge ($self, $what, $name, $value = undef) {
     my ($rc, $out, $err) = $self->runner->($self->hearth_bin, 'dns', 'challenge', $what, $name, ($what eq 'set' ? ($value) : ()));
     return (0, "hearth dns challenge $what exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0;
     return (1, $out // '');
+}
+
+# ---- the suite's certificate bundles (docs/certificates.md "Suite scope: bundles") ----------------------------------
+
+# the certificates feature runs the suite scope here: features.certificates enabled, letsencrypt, scope suite
+sub cert_suite ($self) {
+    my $f = $self->hearth->{features};
+    my $c = ref $f eq 'HASH' && ref $f->{certificates} eq 'HASH' ? $f->{certificates} : {};
+    return (Hearth::Util::bool($c->{enabled}) && ($c->{manager} // 'internal') eq 'letsencrypt' && lc($c->{scope} // 'node') eq 'suite') ? 1 : 0;
+}
+# an installed bundle's meta (names, fingerprint, dates, who ordered it), or undef: the certificates feature writes
+# <tls_dir>/bundles/<name>/meta.json when it installs one
+sub bundle_meta ($self, $name) {
+    my $f = $self->tls_dir . "/bundles/$name/meta.json";
+    return undef unless -f $f && -f $self->tls_dir . "/bundles/$name/key";
+    my $m = eval { JSON::PP->new->decode(slurp($f)) };
+    return ref $m eq 'HASH' ? $m : undef;
+}
+sub bundles_held ($self) {
+    opendir my $dh, $self->tls_dir . '/bundles' or return ();
+    my @n = sort { ($a eq 'suite' ? 0 : 1) <=> ($b eq 'suite' ? 0 : 1) || $a cmp $b } grep { /^(?:suite|domains-[1-9][0-9]*)$/ } readdir $dh;
+    closedir $dh;
+    return grep { $_ } map { $self->bundle_meta($_) } @n;
+}
+# the pull as a transient unit of its own: it ends by restarting this listener (the node certificate may be new), which a
+# child of this process would not survive. A second refresh while one runs makes a second unit; the pull holds a lock.
+sub start_pull ($self) {
+    my $unit = 'hearth-cert-pull-' . random_token(6, 'hex');
+    my ($rc, $out, $err) = $self->runner->('systemd-run', '--quiet', '--unit', $unit, '--description', 'Hearth: pull the suite\'s certificate bundles', '--no-block', '--collect',
+        '--service-type', 'exec', '--', $self->hearth_bin, 'cert', 'pull');
+    die 'systemd-run failed: ' . errmsg($err || $out || "exit $rc") . "\n" if $rc != 0;
+    return $unit;
 }
 
 # ---- jobs ----------------------------------------------------------------------------------------------
@@ -445,6 +488,52 @@ sub dns_challenge ($c) {
     $c->_done('ok', name => $name, ($what eq 'set' ? (value => $value) : ()));     # the value is not a secret: it is published in DNS
     return $c->render(json => { ok => JSON::PP::true, what => $what, name => $name, record => "_acme-challenge.$name", ($what eq 'set' ? (value => $value) : ()),
                                 node => $app->node_name, output => [ grep { length } split /\n/, $text ] });
+}
+
+# GET /cert/bundles: what this node holds -- a puller compares the fingerprints with its own
+sub cert_bundles ($c) {
+    my $app = $c->app;
+    my @b = map { my $m = $_; +{ map { $_ => $m->{$_} } grep { exists $m->{$_} } qw(name names fingerprint not_before not_after issued_by issued_at) } } $app->bundles_held;
+    $c->_done('ok', bundles => scalar @b);
+    return $c->render(json => { ok => JSON::PP::true, node => $app->node_name, scope => ($app->cert_suite ? 'suite' : 'node'), bundles => \@b });
+}
+
+# GET /cert/bundle/<name>: the certificate chain and the private key of one bundle -- the audit line names the bundle, never
+# the key. A node of this suite asks (signed with a key fleet.masters allows from its own address).
+sub cert_bundle ($c) {
+    my $app = $c->app;
+    my $name = $c->stash('name');
+    my $m = $app->bundle_meta($name);
+    unless ($m) {
+        $c->_done('no such bundle', status => 404, bundle => $name);
+        return $c->render(json => { error => "this node holds no bundle $name" }, status => 404);
+    }
+    my $d = $app->tls_dir . "/bundles/$name";
+    my ($chain, $key) = eval { (Hearth::Util::slurp("$d/fullchain.crt"), Hearth::Util::slurp("$d/key")) };
+    unless (defined $chain && defined $key) {
+        $c->_done('error', status => 500, bundle => $name);
+        return $c->render(json => { error => "bundle $name cannot be read here" }, status => 500);
+    }
+    $c->_done('ok', bundle => $name);
+    return $c->render(json => { ok => JSON::PP::true, node => $app->node_name, name => $name, fullchain => $chain, key => $key,
+                                map { $_ => $m->{$_} } grep { exists $m->{$_} } qw(names fingerprint not_before not_after issued_by issued_at) });
+}
+
+# POST /cert/refresh: an issuer ordered a bundle -- pull now
+sub cert_refresh ($c) {
+    my $app = $c->app;
+    unless ($app->cert_suite) {
+        $c->_done('ignored', note => 'scope-not-suite');
+        return $c->render(json => { ok => JSON::PP::true, ignored => 'this node does not run the suite scope of the certificates feature', node => $app->node_name });
+    }
+    my $unit = eval { $app->start_pull };
+    unless ($unit) {
+        my $e = errmsg($@);
+        $c->_done('error', status => 500);
+        return $c->render(json => { error => "cannot start the pull: $e" }, status => 500);
+    }
+    $c->_done('ok', unit => $unit);
+    return $c->render(json => { ok => JSON::PP::true, unit => $unit, node => $app->node_name }, status => 202);
 }
 
 sub unknown ($c) {
