@@ -593,7 +593,7 @@ sub suite_status ($self, @args) {
     $self->say('certificates: letsencrypt, scope suite' . (($self->staging || $self->staging_in_place) ? ' (' . STAGING_WORDS . ')' : ''),
                '  role:         ' . ($suite->issuer ? 'issuer: the dns feature is here, the bundles are ordered here and published to the suite' : 'pulls the bundles from ' . (join(', ', $suite->pull_nodes) || 'no dns node (fleet.dns is not set)')));
     if ($info) {
-        $self->say('  certificate:  ' . $self->cert_file . ' (the suite bundle; chain ' . $self->chain_file . ')', "  issuer:       $info->{issuer}",
+        $self->say('  certificate:  ' . $self->cert_file . (-l $self->cert_file ? ' (the suite bundle; chain ' : ' (not linked to the suite bundle yet; chain ') . $self->chain_file . ')', "  issuer:       $info->{issuer}",
                    '  expires:      ' . ($info->{not_after_text} // '?') . (defined $left ? sprintf(' (%d days)', $left) : ''), '  covers:       ' . join(' ', @{ $info->{names} }));
     }
     else { $self->say('  certificate:  none yet (hearth cert pull, or hearth apply)') }

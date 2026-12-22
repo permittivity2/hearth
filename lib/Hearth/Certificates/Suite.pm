@@ -457,7 +457,8 @@ sub link_node_files ($self) {
 sub renew ($self, %o) {
     my $c = $self->certs;
     die "certificates: this node does not issue (the dns feature is not enabled here): hearth cert pull fetches the suite's certificates\n" unless $self->issuer;
-    my $st = $self->need_store;
+    my $st = $c->dry_run ? $self->store : $self->need_store;
+    return ('would migrate the certificates schema, then order the suite bundle and the customer bundles (nothing is ordered before the schema is there)') unless $st;
     die "certificates: no bundle '$o{bundle}' (suite, domains-1, ...)\n" if defined $o{bundle} && !$self->bundle_names_ok($o{bundle});
     my $dry = $c->dry_run;
     my @c;
