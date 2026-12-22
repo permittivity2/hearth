@@ -24,6 +24,9 @@ use Hearth::Util qw(slurp spew_atomic errmsg);
 #   my $p = $c->dns_challenge($node, 'set', 'www.example.com', $validation);   # a DNS-01 proof published on the dns node
 #   $c->dns_challenge($node, 'clear', 'www.example.com');                        # ... and removed (docs/fleet.md, "DNS-01 through the listener")
 #   my $w = $c->dns_answers($node);                        # { node, ok, base_domain } or { node, error, refused | no_dns }
+#   my $l = $c->cert_bundles($node);                      # the suite's bundles a dns node holds: { node, ok, bundles } (docs/certificates.md)
+#   my $b = $c->cert_bundle($node, 'suite');           # one bundle, certificate chain and key: { node, ok, name, names, fullchain, key, ... }
+#   $c->cert_refresh($node);                               # tell a node a bundle changed: it pulls now
 #
 # Every request is signed with /etc/hearth/fleet/master.key (Hearth::Fleet::Sign). The
 # connection verifies the node's certificate chain against the Hearth CA when there is one
@@ -380,6 +383,37 @@ sub dns_answers ($self, $node) {
     my $j = $r->{json};
     my @zones = grep { defined && !ref && length } (ref $j->{zones} eq 'ARRAY' ? @{ $j->{zones} } : defined $j->{base_domain} ? ($j->{base_domain}) : ());
     return { node => $node, ok => 1, base_domain => $j->{base_domain}, zones => [ map { lc } @zones ], name => $r->{name} // $j->{node} };
+}
+
+# ---- the suite's certificate bundles (docs/certificates.md "Suite scope: bundles") -------------------------------
+
+# GET /cert/bundles on a dns node: { node, ok, bundles => [ { name, names, fingerprint, not_before, not_after, issued_by, issued_at } ] } or { node, error }
+sub cert_bundles ($self, $node) {
+    my $r = $self->request($node, 'GET', '/cert/bundles');
+    return { node => $node, error => $r->{error} } if $r->{error};
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ($said // $r->{reason}) . ' (a hearthd older than the suite scope?)' } unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && ref $r->{json}{bundles} eq 'ARRAY';
+    return { node => $node, ok => 1, bundles => $r->{json}{bundles}, scope => $r->{json}{scope}, name => $r->{name} };
+}
+
+# GET /cert/bundle/<name>: the chain and the key of one bundle -- { node, ok, name, names, fullchain, key, fingerprint, issued_by, issued_at, ... } or { node, error }
+sub cert_bundle ($self, $node, $name) {
+    die "cert_bundle: '$name' is not a bundle name\n" unless ($name // '') =~ /^(?:suite|domains-[1-9][0-9]*)$/;
+    my $r = $self->request($node, 'GET', "/cert/bundle/$name");
+    return { node => $node, error => $r->{error} } if $r->{error};
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    return { node => $node, error => host_of($node) . ': ' . ($said // "holds no bundle $name") } if $r->{status} == 404;
+    return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ($said // $r->{reason}) } unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && defined $r->{json}{fullchain} && defined $r->{json}{key};
+    return { node => $node, %{ $r->{json} } };
+}
+
+# POST /cert/refresh: tell a node a bundle changed -- it pulls now. { node, ok } or { node, error }
+sub cert_refresh ($self, $node) {
+    my $r = $self->request($node, 'POST', '/cert/refresh', '{}');
+    return { node => $node, error => $r->{error} } if $r->{error};
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    return { node => $node, error => host_of($node) . " answered HTTP $r->{status}: " . ($said // $r->{reason}) } unless $r->{status} == 200 || $r->{status} == 202;
+    return { node => $node, ok => 1, ignored => (ref $r->{json} eq 'HASH' ? $r->{json}{ignored} : undef) };
 }
 
 # unsigned: is a listener there, and whose

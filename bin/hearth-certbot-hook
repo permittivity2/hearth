@@ -14,7 +14,10 @@ if ($mode eq 'auth') {
     system($hearth, 'dns', 'challenge', 'set', $domain, $validation) == 0 or die "hearth dns challenge set failed\n";
     # PowerDNS answers from the database at once; its caches are purged by the
     # challenge verb. A short pause for good measure before Let's Encrypt looks.
-    sleep($ENV{HEARTH_CHALLENGE_SETTLE} // 20);
+    # an order of many names (a bundle of wildcard pairs, docs/certificates.md) sets HEARTH_CHALLENGE_SETTLE_LAST: certbot says
+    # how many proofs are still to come (CERTBOT_REMAINING_CHALLENGES), and only the last one waits -- 80 names are not 80 waits
+    my $more = $ENV{HEARTH_CHALLENGE_SETTLE_LAST} && ($ENV{CERTBOT_REMAINING_CHALLENGES} // 0) > 0;
+    sleep($ENV{HEARTH_CHALLENGE_SETTLE} // 20) unless $more;
 }
 else {
     system($hearth, 'dns', 'challenge', 'clear', $domain) == 0 or die "hearth dns challenge clear failed\n";

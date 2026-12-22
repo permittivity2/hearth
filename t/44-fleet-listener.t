@@ -51,7 +51,7 @@ my $runner = sub (@cmd) {
         my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @cmd;
         return (1, '', "Failed to start transient service unit: Unit $u.service already exists.\n") if $unit{"$u.service"};
         $unit{"$u.service"} = { state => 'running', rc => 0, log => $log };
-        open my $fh, '>>', $log; print {$fh} "job started\n"; close $fh;
+        if (defined $log) { open my $fh, '>>', $log; print {$fh} "job started\n"; close $fh }
         return (0, '', '');
     }
     if ($cmd[0] eq 'systemctl') {
@@ -317,6 +317,47 @@ ok((grep { /^key=master from=127\.0\.0\.1 GET \/nonsense no such path \d+ms$/ } 
         $app->hearth({ base_domain => 'home.test', features => { dns => { enabled => JSON::PP::true, zones => 'other.test' } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
         is_deeply [ $app->zones ], ['home.test', 'other.test'], 'zones as one string: the same';
     }
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
+}
+
+# ---- the suite's certificate bundles: GET /cert/bundles, GET /cert/bundle/<name>, POST /cert/refresh ---------
+{
+    $app->tls_dir("$d/tls");
+    my $masters = [ { key => $line, from => ['127.0.0.1'] } ];
+    $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => $masters } });
+    $t->get_ok('/cert/bundles')->status_is(401)->json_is('/error' => 'refused: unsigned request');
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->status_is(200)->json_is('/ok' => JSON::PP::true)->json_is('/scope' => 'node')->json_is('/bundles' => [], 'a node with no bundles: an empty list');
+    $t->get_ok('/cert/bundle/suite' => signed($pk, 'GET', '/cert/bundle/suite'))->status_is(404)->json_like('/error' => qr/holds no bundle suite/);
+    my $meta = { name => 'suite', names => [ 'home.test', '*.home.test' ], fingerprint => 'ab12', not_before => $T0 - 100, not_after => $T0 + 86400 * 80, issued_by => 'dns1', issued_at => $T0 - 100, installed_at => $T0 - 90 };
+    my $enc = JSON::PP->new->canonical;
+    for my $n ('suite', 'domains-1') {
+        mkdir "$d/tls/bundles" unless -d "$d/tls/bundles"; mkdir "$d/tls/bundles/$n";
+        spew_atomic("$d/tls/bundles/$n/meta.json", $enc->encode({ %$meta, name => $n }));
+        spew_atomic("$d/tls/bundles/$n/fullchain.crt", "-----BEGIN CERTIFICATE-----\nCHAIN-$n\n-----END CERTIFICATE-----\n");
+        spew_atomic("$d/tls/bundles/$n/key", "-----BEGIN PRIVATE KEY-----\nKEY-$n\n-----END PRIVATE KEY-----\n", 0600);
+    }
+    mkdir "$d/tls/bundles/domains-2"; mkdir "$d/tls/bundles/junk";
+    spew_atomic("$d/tls/bundles/domains-2/meta.json", $enc->encode({ name => 'domains-2' }));        # no key: not a bundle this node can give
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->status_is(200)->json_is('/bundles/0/name' => 'suite')->json_is('/bundles/1/name' => 'domains-1')->json_is('/bundles/0/fingerprint' => 'ab12')
+      ->json_is('/bundles/0/names' => [ 'home.test', '*.home.test' ])->json_hasnt('/bundles/2')->json_hasnt('/bundles/0/key', 'the list carries no key');
+    $t->get_ok('/cert/bundle/domains-1' => signed($pk, 'GET', '/cert/bundle/domains-1'))->status_is(200)->json_is('/name' => 'domains-1')->json_like('/fullchain' => qr/CHAIN-domains-1/)->json_like('/key' => qr/KEY-domains-1/)
+      ->json_is('/issued_by' => 'dns1')->header_is('Cache-Control' => 'no-store');
+    ok !(grep { /KEY-|PRIVATE/ } @audit), 'no key in the audit lines';
+    like $audit[-1], qr/GET \/cert\/bundle\/domains-1 ok \d+ms bundle=domains-1$/, 'the bundle is named in the log line' or diag $audit[-1];
+    $t->get_ok('/cert/bundle/domains-2' => signed($pk, 'GET', '/cert/bundle/domains-2'))->status_is(404, 'a meta without a key is no bundle');
+    $t->get_ok('/cert/bundle/junk' => signed($pk, 'GET', '/cert/bundle/junk'))->status_is(404)->json_is('/error' => 'no such path');
+    $t->get_ok('/cert/bundle/..%2fnode' => signed($pk, 'GET', '/cert/bundle/..%2fnode'))->status_is(404, 'a name that is no bundle name is no path');
+    $t->get_ok('/cert/bundle/suite')->status_is(401, 'the key is signed for too');
+    # the refresh: nothing to do where scope is not suite, a pull in a unit of its own where it is
+    @cmds = ();
+    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(200)->json_like('/ignored' => qr/does not run the suite scope/);
+    ok !(grep { $_->[0] eq 'systemd-run' } @cmds), 'scope node: nothing started';
+    $app->hearth({ base_domain => 'home.test', features => { certificates => { enabled => JSON::PP::true, manager => 'letsencrypt', scope => 'suite' } }, fleet => { masters => $masters } });
+    $t->get_ok('/cert/bundles' => signed($pk, 'GET', '/cert/bundles'))->json_is('/scope' => 'suite');
+    $t->post_ok('/cert/refresh' => signed($pk, 'POST', '/cert/refresh', '{}'), '{}')->status_is(202)->json_is('/ok' => JSON::PP::true)->json_like('/unit' => qr/^hearth-cert-pull-[0-9a-f]{6}$/);
+    my ($sr) = grep { $_->[0] eq 'systemd-run' } @cmds;
+    like join(' ', @$sr), qr/^systemd-run --quiet --unit hearth-cert-pull-[0-9a-f]{6} --description Hearth: pull the suite's certificate bundles --no-block --collect --service-type exec -- \Q$d\E\/hearth cert pull$/, 'a transient unit running hearth cert pull' or diag "@$sr";
+    like $audit[-1], qr/POST \/cert\/refresh ok \d+ms unit=hearth-cert-pull-/, 'logged';
     $app->hearth({ base_domain => 'home.test', features => {}, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] }, { key => 'junk', from => ['127.0.0.1'] } ] } });
 }
 
