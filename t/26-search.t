@@ -571,7 +571,7 @@ is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like j
     like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
     is_deeply [ @$fo{qw(kind title snippet url)} ], [ 'folder', "Caf\x{e9}", 'in the top folder', 'https://drive.home.test/f/Caf%C3%A9' ], 'a folder, its name escaped as UTF-8'; ok !defined $fo->{size};
     # the range goes along as epochs
-    my $rs = $ds->(); $rs->range({ from => '2026-11-01', to => '2026-12-01' }); $mint = 0; $rs->all($acct, 'x', 'files'); like $req[-1]{url}, qr/&taken_from=\d+&taken_to=\d+$/, 'the date range as taken_from/taken_to (a photo's own date, else the file's)';
+    my $rs = $ds->(); $rs->range({ from => '2026-11-01', to => '2026-12-01' }); $mint = 0; $rs->all($acct, 'x', 'files'); like $req[-1]{url}, qr/&taken_from=\d+&taken_to=\d+$/, 'the date range as taken_from/taken_to (the photo day, else the file day)';
     # mail and files in one request share one token
     ($mint, $gone, @req) = (0, 0);
     my $imap2 = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 0 });
