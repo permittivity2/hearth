@@ -102,6 +102,39 @@ sub tls_files ($self) {
     return ("$tls/node-fullchain.crt", "$tls/node.key", 'certificates') if $cli && $cli->config->is_enabled('certificates') && -f "$tls/node-fullchain.crt" && -f "$tls/node.key";
     return ("$tls/mail.crt", "$tls/mail.key", 'self-signed');
 }
+# the certificates of the other domains, under scope suite of the certificates feature (docs/certificates.md "Suite scope: bundles"):
+# the node certificate is the suite bundle -- base_domain and *.base_domain -- and a mail domain of another domain has its
+# own bundle, which Postfix (tls_server_sni_maps) and Dovecot (local_name) serve to a client that asks for mail.<domain>.
+# [ { host, domain, bundle, crt, key, postfix } ] -- none under scope node, or while no bundle holds the name yet
+sub certs_suite ($self) {
+    my $cli = $self->cli or return undef;
+    return undef unless $cli->config->is_enabled('certificates');
+    my $m = eval { $cli->module('certificates') } or return undef;
+    return $m->can('suite_scope') && $m->suite_scope ? $m : undef;
+}
+sub sni_certs ($self) {
+    my $certs = $self->certs_suite or return ();
+    my $bd = $self->base_domain;
+    my @e;
+    for my $d (grep { $_ ne $bd } $self->domains) {
+        my $f = $certs->files_for("mail.$d") or next;
+        next if $f->{bundle} eq 'suite';
+        push @e, { host => "mail.$d", domain => $d, bundle => $f->{bundle}, crt => $f->{crt}, key => $f->{key}, postfix => $f->{postfix} };
+    }
+    return @e;
+}
+sub sni_file ($self) { return $self->postfix_dir . '/hearth-sni' }
+# Postfix's map: one line per name, the file holding the key and then the chain (the certificates feature writes postfix.pem)
+sub postfix_sni_text ($self) {
+    return "# Managed by hearth (mail feature, certificates scope suite) -- do not edit.\n# tls_server_sni_maps: the certificate Postfix shows a client that asks for this name.\n"
+         . join('', map { "$_->{host} $_->{postfix}\n" } $self->sni_certs);
+}
+# Dovecot's: a local_name block per name with its own certificate (2.4 and 2.3 spell the settings differently)
+sub dovecot_sni_block ($self, $is24) {
+    return join '', map { my $e = $_; $is24
+        ? "local_name $e->{host} {\n  ssl_server_cert_file = $e->{crt}\n  ssl_server_key_file = $e->{key}\n}\n"
+        : "local_name $e->{host} {\n  ssl_cert = <$e->{crt}\n  ssl_key = <$e->{key}\n}\n" } $self->sni_certs;
+}
 # the names the certificate must cover (for the certificates feature)
 sub tls_names ($self) { return ($self->mail_host, 'imap.' . $self->base_domain, 'smtp.' . $self->base_domain) }
 # the firewall feature: smtp in, submission when on, imap and imaps; the edge listeners only from the edges;
@@ -533,7 +566,7 @@ plugin {
 ssl = yes
 ssl_cert = <$crt
 ssl_key = <$key
-auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
+${\ $self->dovecot_sni_block(0) }auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
 ${\ $self->postfix_endpoints_block }
 ${\ $self->imap_login_block }
 protocol lmtp {
@@ -617,7 +650,7 @@ first_valid_uid = 100
 ssl = yes
 ssl_server_cert_file = $crt
 ssl_server_key_file = $key
-auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
+${\ $self->dovecot_sni_block(1) }auth_mechanisms = plain login@{[ $self->oauth_on ? ' xoauth2 oauthbearer' : '' ]}
 ${\ $self->postfix_endpoints_block }
 ${\ $self->imap_login_block }
 EOT
@@ -643,6 +676,7 @@ sub postfix_settings ($self) {
         smtpd_sasl_type => 'dovecot', smtpd_sasl_path => (defined $vip ? "inet:$vip:" . sasl_port() : 'private/auth'), smtpd_sasl_auth_enable => 'no',
         smtpd_tls_auth_only => 'yes', smtpd_sasl_security_options => 'noanonymous',
         smtpd_tls_cert_file => $crt, smtpd_tls_key_file => $key,
+        ($self->certs_suite || -f $self->sni_file ? (tls_server_sni_maps => ($self->sni_certs ? 'texthash:' . $self->sni_file : '')) : ()),     # scope suite: the other domains' certificates
         smtpd_tls_security_level => 'may', smtp_tls_security_level => 'may',
         smtpd_tls_protocols => '>=TLSv1.2', smtpd_tls_mandatory_protocols => '>=TLSv1.2',
         smtpd_helo_required => 'yes', disable_vrfy_command => 'yes',
@@ -853,6 +887,10 @@ sub prepare ($self) {
     if ($self->_write_if_changed($dcf, $self->pgsql_cf($pw, $self->domain_query), 0640, 'postfix')) { push @changed, "wrote $dcf"; $self->{postfix_changed} = 1 }
     my $scf = $self->postfix_dir . '/hearth-sender.cf';
     if ($self->_write_if_changed($scf, $self->pgsql_cf($pw, $self->sender_query), 0640, 'postfix')) { push @changed, "wrote $scf"; $self->{postfix_changed} = 1 }
+    if ($self->certs_suite || -f $self->sni_file) {     # the other domains' certificates (scope suite); an empty map when none is installed yet
+        my $sni = $self->sni_file;
+        if ($self->_write_if_changed($sni, $self->postfix_sni_text, 0644, 'postfix')) { push @changed, "wrote $sni (" . scalar($self->sni_certs) . ' certificate' . ($self->sni_certs == 1 ? '' : 's') . ' by name)'; $self->{postfix_changed} = 1 }
+    }
     my $set = $self->postfix_settings;
     my @diff;
     for my $k (sort keys %$set) {
@@ -1003,7 +1041,7 @@ sub _write_if_changed ($self, $path, $text, $mode, $group) {
 sub forget ($self) {
     my @changed;
     my $dkim = $self->dkim_dir;
-    for my $f ((map { $self->postfix_dir . "/hearth-$_.cf" } qw(mailbox alias blocked domain sender)),
+    for my $f ((map { $self->postfix_dir . "/hearth-$_.cf" } qw(mailbox alias blocked domain sender)), $self->sni_file,
                $self->dovecot_dir . '/conf.d/90-hearth.conf', $self->dovecot_dir . '/hearth-sql.conf.ext',
                (map { "$dkim/$_" } qw(KeyTable SigningTable TrustedHosts)), $self->grants_state_file, $self->storage_state_file) {
         next unless -e $f;

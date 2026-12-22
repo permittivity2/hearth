@@ -161,7 +161,7 @@ sub sites ($self) {
         push @problems, "site $_->{name}: auth needs the login feature (sudo hearth enable login)" for grep { !$login_on } @auth;
         for (@auth) { $_->{login_url} = $self->login_url; $_->{login_listen} = $self->login_listen }
     }
-    if (my $tls = $self->tls) { my $redirect = $self->https_redirect; for (@s) { $_->{tls} = $tls; $_->{https_redirect} = $redirect } }
+    if (my $tls = $self->tls) { my $redirect = $self->https_redirect; for (@s) { $_->{tls} = $self->tls_for($_, $tls); $_->{https_redirect} = $redirect } }
     my %seen;
     for my $site (@s) { push @problems, "two sites are named '$site->{name}'" if $seen{ $site->{name} }++ }
     my %host;
@@ -228,6 +228,23 @@ sub tls ($self) {
     return undef unless $cli->config->is_enabled('certificates');
     my ($crt, $key) = ($self->tls_dir . '/node-fullchain.crt', $self->tls_dir . '/node.key');
     return (-f $crt && -f $key) ? { crt => $crt, key => $key } : undef;
+}
+# the certificate a site is served with: the node certificate -- under scope suite of the certificates feature, the bundle that holds
+# the site's host when that is not the suite bundle (a site of another domain; docs/certificates.md "Suite scope: bundles"). The
+# suite bundle is what node.crt links to, so those sites keep the paths they always had.
+sub certs_suite ($self) {
+    my $cli = $self->cli or return undef;
+    return undef unless $cli->config->is_enabled('certificates');
+    my $m = eval { $cli->module('certificates') } or return undef;
+    return $m->can('suite_scope') && $m->suite_scope ? $m : undef;
+}
+sub tls_for ($self, $site, $tls) {
+    my $certs = $self->certs_suite or return $tls;
+    for my $h (@{ $site->{hosts} }) {
+        my $f = $certs->files_for($h) or next;
+        return $f->{bundle} eq 'suite' ? $tls : { crt => $f->{crt}, key => $f->{key} };
+    }
+    return $tls;
 }
 sub https_redirect ($self) {
     my $f = $self->fcfg;
@@ -688,9 +705,12 @@ sub _nginx_emerg ($self) {
 # that reconciles this module later (apply says so with reconcile_ahead), the reload waits for that
 # turn: the sites may change too, and nginx is reloaded once, not twice a second apart.
 sub tls_changed ($self) {
-    return $self->_reload_nginx unless $self->{reconcile_ahead};
+    return $self->_reload_nginx unless $self->{reconcile_ahead} || $self->certs_suite;
     $self->{reload_pending} = 1;
-    return ('the certificate changed: nginx reloads when the web feature is applied');
+    return ('the certificate changed: nginx reloads when the web feature is applied') if $self->{reconcile_ahead};
+    # scope suite: a bundle may have come that holds a site's host, and the site then names that bundle's files -- the
+    # sites are rendered again (reconcile reloads nginx, for the pending change too)
+    return $self->reconcile;
 }
 
 # PIDs of the nginx worker processes (from /proc; HEARTH_PROC points tests elsewhere)
@@ -715,6 +735,12 @@ sub check ($self) {
     push @$problems, $self->theme->check;
     push @$problems, "fleet.edges: '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->edges;
     push @notes, 'fleet.edges is set but this node has no TLS yet (hearth enable certificates): the edge listener needs it' if $self->edges && !$self->tls;
+    if (my $certs = $self->certs_suite) {         # scope suite: one certificate per server block, the first host's bundle
+        for my $s (@$sites) {
+            my %b = map { ((($certs->files_for($_) // {})->{bundle} // '(none)') => 1) } @{ $s->{hosts} };
+            push @notes, "site $s->{name}: its hosts are in different bundles (" . join(', ', sort keys %b) . '): it is served with the first host\'s -- split the site by domain' if keys %b > 1;
+        }
+    }
     for my $s (grep { $_->{kind} eq 'root' && $_->{source} ne 'landing' } @$sites) {
         push @notes, "site $s->{name}: root $s->{root} does not exist yet" unless -d $s->{root};
     }

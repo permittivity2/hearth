@@ -69,7 +69,8 @@ sub own_addrs ($self) {
     my $c = $self->certs;
     return @{ $c->{node_ips} } if $c->{node_ips};
     return () unless $c->cli;
-    return eval { $c->cli->node->ipv4_addresses } // ();
+    my @a = eval { $c->cli->node->ipv4_addresses };
+    return @a;
 }
 sub pull_nodes ($self) {
     my %own = map { $_ => 1 } $self->own_addrs;
@@ -116,7 +117,7 @@ sub migrate ($self) {
 
 # ---- what is wanted -------------------------------------------------------------------------------
 
-sub zones ($self) { my $c = $self->certs; return $c->dns_here ? (eval { $c->cli->module('dns')->zones } // ()) : () }
+sub zones ($self) { my $c = $self->certs; return () unless $c->dns_here; my @z = eval { $c->cli->module('dns')->zones }; return @z }
 sub mail_domains ($self) {
     my $f = $self->certs->config->load->{features};
     my $m = ref $f eq 'HASH' && ref $f->{mail} eq 'HASH' ? $f->{mail}{domains} : undef;
