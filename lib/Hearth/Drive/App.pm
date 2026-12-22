@@ -1142,7 +1142,7 @@ html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a s
 .files td.c input, .files th.col-sel input { accent-color: var(--silver-bright); width: 16px; height: 16px; margin: 0; vertical-align: middle; cursor: pointer; }
 .files tbody tr:has(.sel:checked) td { background: rgba(192,192,192,0.07); }   /* a ticked row, no script needed */
 .selbar { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-2) var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-raised); }
-.js .selbar:not(.is-on) { display: none; }
+.js .selbar:not(.is-on) { visibility: hidden; }   /* the bar keeps its place while nothing is ticked: appearing on the first click moved the rows, and the second click of a double click landed on the next row */
 html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a script */
 .selbar__count { flex: 1 1 auto; font-weight: 600; color: var(--text-primary); }
 .selbar__field { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
