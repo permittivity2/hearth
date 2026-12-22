@@ -433,7 +433,7 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/api/search?q=dav" | grep '"title":"dav.txt"' >/dev/null
           curl -fsS -b /tmp/jar -H "Host: search.example.com" "http://127.0.0.1/api/search?q=dentist" | grep '"title":"Dentist appointment"' >/dev/null
           sudo hearth search probe ann@example.test dentist | grep -E "^calendar\s+1" >/dev/null
-          sudo hearth account deprovision ann@example.test --dry-run | grep -E "drive: files|calendar: calendars" >/dev/null
+          sudo hearth account deprovision ann@example.test --dry-run > /tmp/deprov.txt 2>&1; grep -E "drive: files|calendar: calendars" /tmp/deprov.txt >/dev/null || { echo "== deprovision dry run printed:"; cat /tmp/deprov.txt; sudo journalctl -u hearth-drive -u hearth-calendar-web --no-pager -n 20; exit 1; }
           hearth status
           # firewall off: the table goes, the kept file comes back
           sudo hearth disable firewall | grep "deleted table inet hearth" >/dev/null
