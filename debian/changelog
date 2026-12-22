@@ -1,3 +1,15 @@
+hearthd (0.85.2) unstable; urgency=medium
+
+  [ mcp ]
+  * hearth mcp starts again on a master and on a mail node: a verb's args
+    with an alternative inside brackets (`[--cached | --write]` on fleet
+    overview since 0.72.0, `[--account <email> | --all]` on mail index in
+    0.85.0) made two tools of one name and the server died at start. The
+    bracketed alternatives are written without spaces around the bar, and a
+    test names every module's verb variants by the MCP rule, so a duplicate
+    fails prove.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 17:22:46 -0600
 hearthd (0.85.1) unstable; urgency=medium
 
   [ mail ]
