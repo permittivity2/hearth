@@ -1,3 +1,22 @@
+hearthd (0.79.0) unstable; urgency=medium
+
+  [ search ]
+  * A mail source: the person's mailbox searched live over IMAP (TLS, 993)
+    with XOAUTH2 as that person -- the daemon mints a two-minute token of
+    its own OAuth client (hearth-search) and deletes it afterwards; Dovecot
+    asks the login about it as it does for Roundcube. Subject, sender and
+    recipients always, the text too unless a folder is larger than
+    features.search.mail_body_max (5000); Trash and Junk skipped; a hit
+    links to the message in webmail. features.search.mail_host (the mail
+    pool's vip), mail_name, webmail_url. Hearth::Search::IMAP. docs/search.md.
+  * A date range (from, to) on the page and the API: notes by their last
+    change, files by their time, calendar events by their start, mail by its
+    arrival; contacts have no dates. Ask mode gets it too.
+  * A checkbox per source, Mail among them; hearth search probe reports the
+    mail server (TLS, XOAUTH2 offered); the Ask notice names mail subjects,
+    senders and dates as what may be sent -- every consent is asked again.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 07:21:33 -0600
 hearthd (0.78.0) unstable; urgency=medium
 
   [ backup ]
