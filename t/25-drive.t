@@ -837,4 +837,48 @@ like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-drive-purge\.ser
     is_deeply [ grep { /has group/ } @{ mod()->check->{problems} } ], [], 'with the real ids (none on this box): nothing';
 }
 
+# ---- the quick view: the kinds table, the inline route (bytes, headers, ranges), the rows and the overlay, a shared folder's too
+is_deeply [ map { Hearth::Drive::App::viewable($_) } qw(a.jpg A.JPEG b.png c.svg d.heic e.mp4 f.WEBM g.mov h.pdf i.txt j.md k.log l.zip m.html n.js noext .hidden o.docx) ],
+    [ qw(image image image image image video video video pdf text text text), (undef) x 6 ], 'the kinds table: by extension, case-insensitive; the rest is undef';
+is Hearth::Drive::App::view_mime('x.md'), 'text/plain; charset=utf-8', 'markdown is shown as plain text'; is Hearth::Drive::App::view_mime('x.mp4'), 'video/mp4'; is Hearth::Drive::App::view_mime('x.pdf'), 'application/pdf'; is Hearth::Drive::App::view_mime('x.zip'), undef;
+make_path("$d/root/1/QV/sub"); my %qv = ('pic.png' => "\x89PNG\r\n\x1a\nfake", 'clip.mp4' => '0123456789abcdef', 'doc.pdf' => '%PDF-1.4 fake', 'read.md' => "# hi\n", 'note.txt' => "plain\n", 'pack.zip' => 'PK', 'page.html' => '<script>alert(1)</script>', 'vector.svg' => '<svg xmlns="http://www.w3.org/2000/svg"/>');
+for my $n (keys %qv) { open my $fh, '>:raw', "$d/root/1/QV/$n" or die; print $fh $qv{$n}; close $fh }
+$ann->get_ok('/d/QV/pic.png?inline=1')->status_is(200)->content_type_is('image/png')->header_like('Content-Disposition' => qr/^inline; filename="pic\.png"/)->header_is('X-Content-Type-Options' => 'nosniff')->header_like('Content-Security-Policy' => qr/^sandbox;/)->content_is($qv{'pic.png'});
+$ann->get_ok('/d/QV/clip.mp4?inline=1')->status_is(200)->content_type_is('video/mp4')->header_like('Content-Disposition' => qr/^inline/);
+$ann->get_ok('/d/QV/doc.pdf?inline=1')->status_is(200)->content_type_is('application/pdf')->header_like('Content-Disposition' => qr/^inline/)->header_is('Content-Security-Policy' => undef);
+$ann->get_ok('/d/QV/read.md?inline=1')->status_is(200)->header_like('Content-Type' => qr{^text/plain; ?charset=utf-8}i)->header_like('Content-Disposition' => qr/^inline/);
+$ann->get_ok('/d/QV/note.txt?inline=1')->status_is(200)->header_like('Content-Type' => qr{^text/plain})->header_like('Content-Disposition' => qr/^inline/);
+$ann->get_ok('/d/QV/vector.svg?inline=1')->status_is(200)->content_type_is('image/svg+xml')->header_like('Content-Security-Policy' => qr/^sandbox;/, 'an svg shown on its own address runs no script');
+$ann->get_ok('/d/QV/pack.zip?inline=1')->status_is(200)->header_like('Content-Disposition' => qr/^attachment/, 'a kind we do not show is a download even when inline is asked');
+$ann->get_ok('/d/QV/page.html?inline=1')->status_is(200)->header_like('Content-Disposition' => qr/^attachment/, 'html is never served inline from the drive');
+$ann->get_ok('/d/QV/pic.png')->status_is(200)->header_like('Content-Disposition' => qr/^attachment/, 'without inline: a download, as before');
+$ann->get_ok('/d/QV/missing.png?inline=1')->status_is(404); $ann->get_ok('/d/QV?inline=1')->status_is(404, 'a folder is no file'); $ann->get_ok('/d/QV/../../2/x.png?inline=1')->status_is(400);
+$ann->get_ok('/d/QV/clip.mp4?inline=1' => { Range => 'bytes=0-3' })->status_is(206)->header_is('Content-Range' => 'bytes 0-3/16')->header_is('Content-Length' => 4)->content_is('0123')->header_is('Accept-Ranges' => 'bytes');
+$ann->get_ok('/d/QV/clip.mp4?inline=1' => { Range => 'bytes=12-' })->status_is(206)->content_is('cdef');
+$bob->get_ok('/d/QV/pic.png?inline=1')->status_is(404, "bob's own drive has no such file");
+# the rows carry the kind and the name, the script's selectors, and the page has the overlay and the script
+$ann->get_ok('/f/QV')->status_is(200);
+my $qd = $ann->tx->res->dom;
+my %kind = map { ($_->attr('data-name') // $_->at('td.n a.name')->all_text) => ($_->attr('data-view') // '-') } $qd->find('table.files[data-quick] tbody tr')->each;
+is_deeply \%kind, { sub => '-', 'clip.mp4' => 'video', 'doc.pdf' => 'pdf', 'pack.zip' => '-', 'page.html' => '-', 'pic.png' => 'image', 'read.md' => 'text', 'note.txt' => 'text', 'vector.svg' => 'image' }, 'each row says what it is (a folder, a zip, a page: nothing)';
+ok $qd->at('div#qv.qv[hidden][role="dialog"] .qv__stage'), 'the overlay is in the page, hidden'; ok $qd->at('#qv .qv__bar .qv__name') && $qd->at('#qv a.qv__dl') && $qd->at('#qv button.qv__close') && $qd->at('#qv .qv__prev') && $qd->at('#qv .qv__next'), 'name, download, close, both chevrons';
+like $ann->tx->res->text, qr/#view=/, 'the script reopens #view=<name>'; like $ann->tx->res->text, qr/--z-modal/, 'the overlay is on the theme\'s variables';
+is $qd->at('table.files tbody tr[data-name="pic.png"] td.n a.name')->attr('href'), '/d/QV/pic.png', 'the link still downloads (no script: nothing changes)';
+ok $qd->at('table.files tbody tr[data-name="pic.png"] td.a a.menu-item[href="/d/QV/pic.png?inline=1"]'), 'open in a tab is for the viewable kinds'; ok !$qd->at('table.files tbody tr td.a a[href="/d/QV/pack.zip?inline=1"]'), 'not for a zip';
+# a search result is a row too
+$ann->get_ok('/search?q=pic')->status_is(200); ok $ann->tx->res->dom->at('table.files[data-quick] tr[data-view="image"][data-name="pic.png"]'), 'search rows carry the kind'; ok $ann->tx->res->dom->at('#qv'), 'and the page the overlay';
+# a shared folder: the same viewer, read-only, the bytes through the link
+$ann->post_ok('/share' => \%origin => form => { path => 'QV', expires => 7 })->status_is(302); my ($qsh) = grep { $_->{rel} eq 'QV' } values %{ $store->{s} };
+$pub->get_ok("/s/$qsh->{token}")->status_is(200); my $sd = $pub->tx->res->dom;
+ok $sd->at('table.files[data-quick] tr[data-view="image"][data-name="pic.png"]') && $sd->at('table.files[data-quick] tr[data-view="video"]') && !$sd->at('tr[data-name="pack.zip"]'), 'the shared listing has the kinds'; ok $sd->at('div#qv.qv[hidden]'), 'and the overlay'; ok !$sd->at('input.sel'), 'no checkboxes on a public page';
+$pub->get_ok("/s/$qsh->{token}/pic.png?inline=1")->status_is(200)->content_type_is('image/png')->header_like('Content-Disposition' => qr/^inline/)->content_is($qv{'pic.png'});
+$pub->get_ok("/s/$qsh->{token}/clip.mp4?inline=1" => { Range => 'bytes=4-7' })->status_is(206)->content_is('4567');
+$pub->get_ok("/s/$qsh->{token}/pic.png")->status_is(200)->header_like('Content-Disposition' => qr/^attachment/);
+$pub->get_ok("/s/$qsh->{token}/page.html?inline=1")->status_is(200)->header_like('Content-Disposition' => qr/^attachment/);
+$pub->get_ok("/s/$qsh->{token}/../1/notes.txt?inline=1")->status_is(404);
+# shared with a person: Shared with me gets the viewer on the folder's page and the inline bytes
+$ann->post_ok('/grant' => \%origin => form => { path => 'QV', email => 'bob@home.test' })->status_is(302); my ($qg) = grep { $_->{rel} eq 'QV' && $_->{grantee_id} == 2 } values %{ $store->{g} };
+$bob->get_ok("/shared/$qg->{grant_id}")->status_is(200); ok $bob->tx->res->dom->at('table.files[data-quick] tr[data-view="image"][data-name="pic.png"]'), 'a grantee sees the kinds'; ok $bob->tx->res->dom->at('#qv'), 'and has the overlay';
+$bob->get_ok("/shared/$qg->{grant_id}/pic.png?inline=1")->status_is(200)->content_type_is('image/png')->header_like('Content-Disposition' => qr/^inline/);
+
 done_testing;

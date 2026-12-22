@@ -24,7 +24,7 @@ use Hearth::Util qw(parse_size size_text);
 #
 #   GET  /healthz             {"ok":true,"hearthd":"0.38.0","db":"ok","root":"ok"}
 #   GET  /                    the top folder;  GET /f/<path>  a folder
-#   GET  /d/<path>            download a file (?inline=1 to show it)   (the placeholder is *rel: 'path' is Mojolicious' own)
+#   GET  /d/<path>            download a file (?inline=1 shows a viewable kind: the quick view; see viewable())   (the placeholder is *rel: 'path' is Mojolicious' own)
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
 #   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
 #   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
@@ -144,6 +144,30 @@ sub type_word ($name, $is_dir = 0) {
     return $mime =~ m{^image/} ? 'Image' : $mime =~ m{^video/} ? 'Video' : $mime =~ m{^audio/} ? 'Audio' : $mime =~ m{^text/} ? 'Text' : 'File';
 }
 
+# What the quick view can show, from the extension -- the one table (the route, the rows and the viewer's script all
+# follow it): image | video | pdf | text, undef for anything else (that one is only ever downloaded). A text kind is
+# always sent as text/plain (a .md or .log shown inline is never markup); an image or video the browser may not know
+# (heic, mov) is the browser's to try: its error shows the download link.
+my %VIEW = (
+    (map { $_ => [ image => undef ] } qw(jpg jpeg png gif webp svg bmp ico avif heic heif)),
+    (map { $_ => [ video => undef ] } qw(mp4 m4v webm mov ogv)),
+    pdf => [ pdf => 'application/pdf' ],
+    (map { $_ => [ text => 'text/plain; charset=utf-8' ] } qw(txt text md markdown log nfo rst srt vtt csv tsv json yaml yml ini conf)),
+);
+my %VIEW_MIME = (heic => 'image/heic', heif => 'image/heif', avif => 'image/avif', mov => 'video/quicktime', m4v => 'video/mp4', ogv => 'video/ogg', svg => 'image/svg+xml', ico => 'image/x-icon');
+sub viewable ($name) {
+    my ($ext) = lc($name // '') =~ /\.([a-z0-9]+)$/;
+    my $v = defined $ext ? $VIEW{$ext} : undef;
+    return $v ? $v->[0] : undef;
+}
+# the Content-Type of an inline answer for a viewable name (undef: not viewable)
+sub view_mime ($name) {
+    my ($ext) = lc($name // '') =~ /\.([a-z0-9]+)$/;
+    my $v = defined $ext ? $VIEW{$ext} : undef;
+    return undef unless $v;
+    return $v->[1] // $VIEW_MIME{$ext} // $TYPES->type($ext) // 'application/octet-stream';
+}
+
 # The icons are the theme's: Hearth::Theme::icon_svg draws one per type word (theme_icon in the templates;
 # the words above are its names, in any case). The tree's arrow is not a file type and has no icon of its
 # own there; the page's script draws the same glyph for the folders it adds.
@@ -230,6 +254,7 @@ sub startup ($self) {
     $self->helper(rel_url => sub ($c, $rel) { rel_url($rel) });
     $self->helper(folder_url => sub ($c, $rel) { folder_url($rel) });
     $self->helper(type_word => sub ($c, $name, $is_dir = 0) { type_word($name, $is_dir) });
+    $self->helper(viewable => sub ($c, $name) { viewable($name) });
     $self->helper(share_summary => sub ($c, $links, $people = []) { share_summary($links, $people) });
     $self->helper(link_expiry => sub ($c, $l) { link_expiry($l) });
     my $r = $self->routes;
@@ -355,7 +380,7 @@ sub list_dir ($c, $path, $rel) {
         next if -l _;
         my $is_dir = -d _ ? 1 : 0;
         my $dn = Hearth::Drive::App::dname($n);
-        push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => (length $rel ? "$rel/$dn" : $dn), is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir) };
+        push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => (length $rel ? "$rel/$dn" : $dn), is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir), view => ($is_dir ? undef : Hearth::Drive::App::viewable($n)) };
     }
     closedir $dh;
     return [ @dirs, @files ];
@@ -399,7 +424,7 @@ sub search ($c) {
                 push @queue, [ "$dir/$n", $r ] if $is_dir;
                 next if index(lc $n, $needle) < 0;
                 if (@dirs + @files >= SEARCH_CAP) { $more = 1; last WALK }
-                push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => $r, parent => $rel, is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir) };
+                push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => $r, parent => $rel, is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir), view => ($is_dir ? undef : Hearth::Drive::App::viewable($n)) };
             }
             closedir $dh;
         }
@@ -420,10 +445,17 @@ sub api_tree ($c) {
 }
 
 # a file, as a download (or inline) with its type and size
+# Inline only for the kinds the quick view knows (a .html or .js asked for inline is still a download: someone's page
+# never runs on the drive's own address); an inline image, video or text also carries a sandboxing policy so even a
+# direct visit to its address runs nothing. reply->file answers Range requests itself (206, Accept-Ranges), which video needs.
 sub _send ($c, $path, $name, $inline = 0) {
     my $safe = $name =~ s/["\r\n\\]/_/gr;
-    $c->res->headers->content_disposition(($inline ? 'inline' : 'attachment') . qq{; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $name)));
-    $c->res->headers->content_type($c->app->types->file_type($name) // 'application/octet-stream');
+    my $kind = $inline ? Hearth::Drive::App::viewable($name) : undef;
+    my $h = $c->res->headers;
+    $h->content_disposition(($kind ? 'inline' : 'attachment') . qq{; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $name)));
+    $h->content_type($kind ? Hearth::Drive::App::view_mime($name) : ($c->app->types->file_type($name) // 'application/octet-stream'));
+    $h->header('X-Content-Type-Options' => 'nosniff');
+    $h->header('Content-Security-Policy' => q{sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'}) if $kind && $kind ne 'pdf';
     return $c->reply->file($path);
 }
 sub download ($c) {
@@ -839,14 +871,14 @@ sub _serve_shared ($c, $s, $base, %o) {
     if ($s->{kind} eq 'file') {
         return $gone->() if length $sub || !-f $spath;
         $o{count}->() if $o{count};
-        return $c->_send($spath, $srel =~ s{.*/}{}r);
+        return $c->_send($spath, $srel =~ s{.*/}{}r, $c->param('inline'));
     }
     return $gone->() unless -d $spath;
     my ($rel, $path) = length $sub ? $c->resolve("$srel/$sub", home => $home) : ($srel, $spath);
     return $gone->() unless defined $rel && (-e $path && !-l $path);
     my ($real, $rshare) = (Cwd::realpath($path), Cwd::realpath($spath));
     return $gone->() unless defined $real && defined $rshare && ($real eq $rshare || index($real, "$rshare/") == 0);
-    if (-f $path) { $o{count}->() if $o{count}; return $c->_send($path, $rel =~ s{.*/}{}r) }
+    if (-f $path) { $o{count}->() if $o{count}; return $c->_send($path, $rel =~ s{.*/}{}r, $c->param('inline')) }
     return $gone->() unless -d $path;
     my $inside = substr($rel, length $srel) =~ s{^/}{}r;     # where we are inside the share
     my $items = $c->list_dir($path, $inside) // return $gone->();
@@ -1375,12 +1407,12 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   <button type="reset" class="btn btn-ghost btn-sm">Clear</button>
 </form>
 <datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
-<table class="table table--sticky files">
+<table class="table table--sticky files" data-quick>
 <thead><tr><th class="col-sel"><input type="checkbox" class="sel-all" aria-label="Select everything here"></th><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
 % my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // [];
-<tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>">
+<tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '" data-name="' . Mojo::Util::xml_escape($it->{name}) . '"' : '' %>>
   <td class="c"><input type="checkbox" class="sel" name="path" value="<%= $it->{rel} %>" form="sel" aria-label="Select <%= $it->{name} %>"></td>
   <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
@@ -1413,7 +1445,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       <a class="menu-item" href="<%= folder_url($it->{rel}) %>">Open</a>
 % } else {
       <a class="menu-item" href="/d/<%= rel_url($it->{rel}) %>">Download</a>
-% if ($it->{type} =~ /^(Image|PDF|Text|Video|Audio)$/) {
+% if ($it->{view}) {
       <a class="menu-item" href="/d/<%= rel_url($it->{rel}) %>?inline=1" target="_blank" rel="noopener">Open in a new tab</a>
 % }
 % }
@@ -1426,6 +1458,198 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 % }
 </tbody>
 </table>
+
+@@ _view.html.ep
+%# The quick view and the row selection of a listing (a table.files[data-quick]: the drive's own, search results, a shared folder).
+%# Without scripts none of this is there: the name is a link that opens a folder or downloads a file, the checkboxes post to the bar.
+%# With them: a click selects the row (shift: a range, ctrl/cmd: one more), a double click opens it -- a folder goes in, a viewable
+%# file (the row's data-view: image, video, pdf, text; Hearth::Drive::App::viewable) shows here over the dimmed page, any other file
+%# downloads -- and a tap (a touch screen, or Enter on the link) opens at once, the checkboxes being the way to select there.
+<style>
+/* the selection: a ticked row is tinted (the checkbox does it itself with :has; a listing without boxes, a shared folder, uses the class) */
+.files tbody tr.is-selected td { background: rgba(192,192,192,0.07); }
+/* the quick view: an overlay over the dimmed page; the bar on top, the file in the middle, the chevrons at the sides */
+.qv[hidden] { display: none; }
+.qv { position: fixed; inset: 0; z-index: var(--z-modal); display: flex; flex-direction: column; background: color-mix(in srgb, var(--black-primary) 90%, transparent); color: var(--text-primary); }
+html.qv-open { overflow: hidden; }
+.qv__bar { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--space-4); }
+.qv__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-semibold); color: var(--silver-bright); }
+.qv__size, .qv__pos { flex: 0 0 auto; font-size: var(--app-sm); color: var(--text-muted); white-space: nowrap; }
+.qv__gap { flex: 1 1 auto; }
+.qv__stage { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; padding: var(--space-4) var(--space-16); }
+.qv__img, .qv__video { display: block; max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--radius-md); box-shadow: var(--shadow-lg); }
+.qv__pdf { width: min(1100px, 100%); height: 100%; border: 0; border-radius: var(--radius-md); background: var(--surface-raised); }
+.qv__text { width: min(960px, 100%); max-height: 100%; overflow: auto; margin: 0; padding: var(--space-4); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--app-sm); line-height: var(--leading-normal); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); }
+.qv__fail { max-width: min(480px, 100%); padding: var(--space-6); text-align: center; background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); display: flex; flex-direction: column; gap: var(--space-3); align-items: center; }
+.qv__nav { position: absolute; top: 50%; z-index: var(--z-base); transform: translateY(-50%); width: 44px; height: 44px; padding: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--silver-bright); background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-pill); box-shadow: var(--shadow-md); }
+.qv__nav:hover { background: var(--surface-hover); }
+.qv__nav[disabled] { display: none; }
+.qv__prev { left: var(--space-4); } .qv__prev svg { transform: rotate(180deg); }
+.qv__next { right: var(--space-4); }
+@media (max-width: 860px) {
+  /* a phone: the whole screen, the file edge to edge; the arrows are swipes */
+  .qv__stage { padding: 0; }
+  .qv__img, .qv__video, .qv__pdf, .qv__text { border-radius: 0; box-shadow: none; }
+  .qv__nav { display: none; }
+  .qv__size { display: none; }
+}
+</style>
+<div class="qv" id="qv" role="dialog" aria-modal="true" aria-label="Preview" hidden>
+  <div class="qv__bar"><span class="qv__name"></span><span class="qv__size"></span><span class="qv__gap"></span><span class="qv__pos" aria-live="polite"></span><a class="btn btn-sm qv__dl" href="#" download>Download</a><button type="button" class="btn btn-ghost btn-sm qv__close" aria-label="Close preview" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div class="qv__stage"></div>
+  <button type="button" class="qv__nav qv__prev" aria-label="Previous file" title="Previous (left arrow)"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+  <button type="button" class="qv__nav qv__next" aria-label="Next file" title="Next (right arrow)"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+</div>
+<script>
+(function () {
+  'use strict';
+  var table = document.querySelector('table.files[data-quick]'), ov = document.getElementById('qv');
+  if (!table || !ov) return;
+  var tbody = table.querySelector('tbody'); if (!tbody) return;
+  var stage = ov.querySelector('.qv__stage'), nameEl = ov.querySelector('.qv__name'), sizeEl = ov.querySelector('.qv__size'), posEl = ov.querySelector('.qv__pos');
+  var dl = ov.querySelector('.qv__dl'), closeBtn = ov.querySelector('.qv__close'), prevBtn = ov.querySelector('.qv__prev'), nextBtn = ov.querySelector('.qv__next');
+  var coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);   /* a touch screen: a tap opens, the boxes select */
+  var TEXT_BYTES = 262144, SWIPE = 50;
+  var anchor = null, cur = null, seq = 0, opener = null;
+  function node(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function rows() { return Array.prototype.slice.call(tbody.querySelectorAll('tr')); }
+  function linkOf(tr) { return tr.querySelector('td.n a.name'); }
+  function boxOf(tr) { return tr.querySelector('input.sel'); }
+
+  /* --- the selection: a ticked checkbox where a row has one (so the bar's actions see it), else the row's own class --- */
+  function isOn(tr) { var b = boxOf(tr); return b ? b.checked : tr.classList.contains('is-selected'); }
+  function setOn(tr, on) {
+    var b = boxOf(tr);
+    if (b && b.checked !== on) { b.checked = on; b.dispatchEvent(new Event('change', { bubbles: true })); }   /* the bar's count follows */
+    tr.classList.toggle('is-selected', on);
+  }
+  function only(tr) { rows().forEach(function (r) { setOn(r, r === tr); }); anchor = tr; }
+  function pick(tr, e) {
+    var all = rows(), i = all.indexOf(tr), a = anchor ? all.indexOf(anchor) : -1;
+    if (e.shiftKey && a >= 0) {                       /* the range from the last click; with ctrl/cmd it is added to what is there */
+      var lo = Math.min(a, i), hi = Math.max(a, i), keep = e.ctrlKey || e.metaKey;
+      all.forEach(function (r, k) { if (k >= lo && k <= hi) setOn(r, true); else if (!keep) setOn(r, false); });
+    } else if (e.ctrlKey || e.metaKey) { setOn(tr, !isOn(tr)); anchor = tr; }
+    else only(tr);
+  }
+  var OWN = 'a, button, input, summary, details, select, label, form, textarea';   /* a row's own controls do their own thing */
+  tbody.addEventListener('mousedown', function (e) { if (e.shiftKey && !e.target.closest('input')) e.preventDefault(); });   /* no text selected by a shift-click */
+  tbody.addEventListener('click', function (e) {
+    var tr = e.target.closest('tr'); if (!tr || !tbody.contains(tr) || e.defaultPrevented) return;
+    var own = e.target.closest(OWN), link = linkOf(tr);
+    if (own && own.matches('input.sel')) {            /* a box: its own toggle, and shift extends from the last one (as in a mail list) */
+      if (e.shiftKey && anchor && anchor !== tr) { var all = rows(), a = all.indexOf(anchor), i = all.indexOf(tr); all.forEach(function (r, k) { if (k >= Math.min(a, i) && k <= Math.max(a, i)) setOn(r, own.checked); }); }
+      anchor = tr; tr.classList.toggle('is-selected', own.checked); return;
+    }
+    if (own && own !== link) return;
+    if (!own && coarse) return;                       /* a touch screen selects by the boxes only */
+    if (own && (coarse || e.detail === 0)) {          /* a tap, or Enter on the link: open */
+      if (tr.dataset.view) { e.preventDefault(); show(tr); }
+      return;                                         /* a folder or a download goes by the link */
+    }
+    if (own) e.preventDefault();                      /* a mouse click on a name selects; the double click opens */
+    pick(tr, e);
+  });
+  tbody.addEventListener('dblclick', function (e) {
+    var tr = e.target.closest('tr'); if (!tr || !tbody.contains(tr)) return;
+    var own = e.target.closest(OWN), link = linkOf(tr);
+    if (own && own !== link) return;
+    if (tr.dataset.view) show(tr);
+    else if (link) location.href = link.href;         /* a folder opens, any other file downloads, as the link would */
+  });
+  document.addEventListener('change', function (e) {  /* a box ticked or cleared by the bar (select-all, Clear): the row follows */
+    var b = e.target; if (!b.classList || !b.classList.contains('sel')) return;
+    var tr = b.closest('tr'); if (tr) tr.classList.toggle('is-selected', b.checked);
+  });
+
+  /* --- the quick view --- */
+  function viewRows() { return rows().filter(function (r) { return r.dataset.view; }); }
+  function sizeOf(tr) { var s = tr.querySelector('td.s'); return s ? s.textContent.trim() : ''; }
+  function fail(name, href, token) {
+    if (token !== seq) return;
+    stage.textContent = '';
+    var box = node('div', 'qv__fail'), a = node('a', 'btn btn-primary', 'Download'); a.href = href; a.setAttribute('download', name);
+    box.appendChild(node('div', null, 'This browser cannot show ' + name + ' here.')); box.appendChild(a); stage.appendChild(box);
+  }
+  function build(kind, src, name, href, token) {
+    stage.textContent = '';
+    if (kind === 'image') { var img = node('img', 'qv__img'); img.alt = name; img.onerror = function () { fail(name, href, token); }; img.src = src; stage.appendChild(img); }
+    else if (kind === 'video') { var v = node('video', 'qv__video'); v.controls = true; v.autoplay = true; v.setAttribute('playsinline', ''); v.onerror = function () { fail(name, href, token); }; v.src = src; stage.appendChild(v); }
+    else if (kind === 'pdf') { var f = node('iframe', 'qv__pdf'); f.title = name; f.src = src; stage.appendChild(f); }
+    else {                                            /* text: the first bytes, as plain text */
+      var pre = node('pre', 'qv__text'); stage.appendChild(pre);
+      fetch(src, { credentials: 'same-origin', headers: { Range: 'bytes=0-' + (TEXT_BYTES - 1) } })
+        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text().then(function (t) { return [t, r.status === 206 && /\/(\d+)$/.test(r.headers.get('Content-Range') || '') && parseInt(RegExp.$1, 10) > TEXT_BYTES]; }); })
+        .then(function (d) { if (token === seq) pre.textContent = d[0] + (d[1] ? '\n\n[Shown up to ' + (TEXT_BYTES / 1024) + ' KB; download the file for the rest.]' : ''); })
+        .catch(function () { fail(name, href, token); });
+    }
+  }
+  function show(tr) {
+    var kind = tr.dataset.view, link = linkOf(tr); if (!kind || !link) return;
+    var token = ++seq, list = viewRows(), i = list.indexOf(tr);
+    var name = tr.dataset.name || link.textContent.trim(), href = link.getAttribute('href');
+    if (ov.hidden) opener = link;
+    cur = tr;
+    nameEl.textContent = name; nameEl.title = name; sizeEl.textContent = sizeOf(tr);
+    posEl.textContent = list.length > 1 ? (i + 1) + ' of ' + list.length : '';
+    dl.href = href; dl.setAttribute('download', name);
+    prevBtn.disabled = i <= 0; nextBtn.disabled = i < 0 || i >= list.length - 1;
+    ov.hidden = false; document.documentElement.classList.add('qv-open');
+    build(kind, href + (href.indexOf('?') < 0 ? '?' : '&') + 'inline=1', name, href, token);
+    if (!coarse) only(tr);                            /* the list underneath follows (not on a touch screen: opening is not selecting) */
+    if (tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
+    try { history.replaceState(null, '', location.pathname + location.search + '#view=' + encodeURIComponent(name)); } catch (e) { /* the address stays as it was */ }
+    if (list[i + 1] && list[i + 1].dataset.view === 'image') { var n = new Image(); n.src = linkOf(list[i + 1]).getAttribute('href') + '?inline=1'; }   /* the next picture is fetched while this one is looked at */
+    if (!ov.contains(document.activeElement)) closeBtn.focus();
+  }
+  function step(d) {
+    if (!cur) return;
+    var list = viewRows(), i = list.indexOf(cur), j = i + d;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    show(list[j]);
+  }
+  function close() {
+    if (ov.hidden) return;
+    ++seq; ov.hidden = true; stage.textContent = ''; cur = null;   /* an emptied stage stops a playing video */
+    document.documentElement.classList.remove('qv-open');
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* as it was */ }
+    if (opener && opener.focus) opener.focus({ preventScroll: true });
+  }
+  closeBtn.addEventListener('click', close);
+  prevBtn.addEventListener('click', function () { step(-1); });
+  nextBtn.addEventListener('click', function () { step(1); });
+  ov.addEventListener('click', function (e) { if (e.target === ov || e.target === stage) close(); });   /* the dimmed backdrop, not the file */
+  document.addEventListener('keydown', function (e) {
+    if (ov.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !(e.target && /^(VIDEO|AUDIO|INPUT|TEXTAREA)$/.test(e.target.tagName))) { e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1); }
+    else if (e.key === 'Tab') {                       /* the focus stays in the overlay */
+      var f = Array.prototype.slice.call(ov.querySelectorAll('a[href], button')).filter(function (x) { return !x.disabled && !x.hidden; });
+      if (!f.length) return;
+      var k = f.indexOf(document.activeElement);
+      if (e.shiftKey && k <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && k === f.length - 1) { e.preventDefault(); f[0].focus(); }
+    }
+  });
+  var t0 = null;                                      /* a swipe: left for the next file, right for the previous, down closes */
+  ov.addEventListener('touchstart', function (e) { var t = e.changedTouches && e.changedTouches[0]; t0 = t && e.touches.length === 1 && !e.target.closest('video, .qv__text') ? { x: t.clientX, y: t.clientY } : null; }, { passive: true });
+  ov.addEventListener('touchend', function (e) {
+    var t = e.changedTouches && e.changedTouches[0]; if (!t0 || !t) return;
+    var dx = t.clientX - t0.x, dy = t.clientY - t0.y; t0 = null;
+    if (Math.abs(dx) > SWIPE && Math.abs(dx) > 1.5 * Math.abs(dy)) step(dx < 0 ? 1 : -1);
+    else if (dy > 2 * SWIPE && dy > 1.5 * Math.abs(dx)) close();
+  }, { passive: true });
+  function fromHash() {                               /* #view=<name> reopens the file after a reload */
+    var m = /^#view=(.+)$/.exec(location.hash || '');
+    if (!m) { close(); return; }
+    var name; try { name = decodeURIComponent(m[1]); } catch (e) { return; }
+    var tr = viewRows().filter(function (r) { return r.dataset.name === name; })[0];
+    if (tr) show(tr);
+  }
+  window.addEventListener('hashchange', fromHash);
+  fromHash();
+})();
+</script>
 
 @@ browse.html.ep
 % layout 'drive', title => $name;
@@ -1445,6 +1669,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <div class="empty"><div class="empty__title">This folder is empty</div>Upload something, drop files here, or <a href="/sync">sync it to a device</a> and put files there.</div>
 % }
 <p class="drive-foot">Files up to <%= app->max_file_mb %> MB each · drop files or folders on this page to upload them here, or on a folder in the tree to put them there.</p>
+%= include '_view'
 
 @@ search.html.ep
 % layout 'drive', title => (length $q ? "Search: $q" : 'Search');
@@ -1458,6 +1683,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <div class="empty"><div class="empty__title">Type a name above</div>Files and folders whose name contains what you type, anywhere in your drive.</div>
 % } elsif (@$items) {
 %= include '_rows', items => $items, links => $links, people => $people, back => '', path => 1
+%= include '_view'
 <p class="drive-foot"><%= @$items == 1 ? '1 result' : scalar(@$items) . ' results' %><%= $more ? ' (the first ' . scalar(@$items) . '; try a longer name)' : '' %> · <a href="/">back to My Drive</a></p>
 % } else {
 <div class="empty"><div class="empty__title">Nothing called that</div>No file or folder has "<%= $q %>" in its name. <a href="/">Back to My Drive</a>.</div>
@@ -1542,21 +1768,22 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 <h1>Shared with you: <%= length $inside ? $inside =~ s{.*/}{}r : $name %></h1>
 % }
 % if (@$items) {
-<table class="table table--sticky files">
+<table class="table table--sticky files" data-quick>
 <thead><tr><th>Name</th><th class="num">Size</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th></tr></thead>
 <tbody>
 % for my $it (@$items) {
-  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m hide-md"><%= stamp($it->{mtime}) %></td><td class="t hide-md"><%= $it->{type} %></td></tr>
+  <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '" data-name="' . Mojo::Util::xml_escape($it->{name}) . '"' : '' %>><td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{href} %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a></td><td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td><td class="m hide-md"><%= stamp($it->{mtime}) %></td><td class="t hide-md"><%= $it->{type} %></td></tr>
 % }
 </tbody>
 </table>
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div></div>
 % }
+%= include '_view'
 % if ($grant) {
-<p class="drive-foot">Every file here is a download. Only <%= $grant->{owner} %> can change what is here.</p>
+<p class="drive-foot">Double-click a picture, video, PDF or text file to look at it here; any file can be downloaded. Only <%= $grant->{owner} %> can change what is here.</p>
 % } else {
-<p class="drive-foot">Every file here is a download.<% if ($share->{expires_at}) { %> This link works until <%= stamp($share->{expires_at}) %>.<% } %></p>
+<p class="drive-foot">Double-click a picture, video, PDF or text file to look at it here; any file can be downloaded.<% if ($share->{expires_at}) { %> This link works until <%= stamp($share->{expires_at}) %>.<% } %></p>
 % }
 
 @@ shared_list.html.ep
