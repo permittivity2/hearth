@@ -476,9 +476,13 @@ sub owner_checks ($self) {
 # line of JSON written as the store's owner (the same pinned uid on every member), says which host started
 # and when it finished. A member that finds another's finish inside SHARED_WINDOW, or another's start inside
 # SHARED_BUSY with no end, skips the store and records that as its series' state (skipped, not failed). Its
-# own marker never stops it; a marker that says failed stops nobody. features.backup.shared_once: false
-# archives on every member regardless (a pool whose members do NOT share the store would set storage: local).
-use constant { SHARED_WINDOW => 20 * 3600, SHARED_BUSY => 4 * 3600 };
+# own marker never stops it; a marker that says failed stops nobody. The window is longer than a day on
+# purpose: the member that archived the store last night keeps it tonight whatever the timers' jitter says,
+# so the store's history stays in ONE repository (each member has its own: a different winner each night
+# would be a full copy of the store in each of them); another member takes over only after the usual one has
+# missed a night. features.backup.shared_once: false archives on every member regardless (a pool whose
+# members do NOT share the store would set storage: local).
+use constant { SHARED_WINDOW => 44 * 3600, SHARED_BUSY => 4 * 3600 };
 sub shared_once ($self) { my $v = $self->fcfg->{shared_once}; return defined $v ? bool($v) : 1 }
 sub marker_path ($s) { return "$s->{path}/.hearth-backup" }
 sub read_marker ($self, $s) {

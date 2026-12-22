@@ -97,13 +97,15 @@ production suite's first Hearth night: 36.5 + 14.7 + 11.0 GB of one 36 GB store 
 a shared store carries its own claim: `<store>/.hearth-backup`, one line of JSON written **as the store's
 owner** (the pinned uid is the same on every member, so every member can read and write it), saying which
 host started the archive and when it finished. Before archiving a shared store a member reads the claim: another
-host's finish inside the last 20 hours, or another host's start inside the last 4 hours with no end, and this
+host's finish inside the last 44 hours, or another host's start inside the last 4 hours with no end, and this
 member leaves the store alone -- its series is recorded as `skipped` with the reason (`drive store: archived by
 node57 3 h ago (node57-drive-2026-...) -- not archived here`), which the doctor and `hearth backup check` count as
 done, and `hearth backup status` shows as `drive (by node57)`. Its own claim never stops it (a re-run), a claim
-that says `failed` stops nobody, and a claim older than the window means the first member of the next night
-takes over: a dead member costs nothing but the order. The timers' jitter decides who goes first; the same
-member tends to win every night and its repository holds the series. `features.backup.shared_once: false`
+that says `failed` stops nobody, and a claim older than the window (the usual archiver missed a night) means
+the first member of the next night takes over: a dead member costs one night. The window is longer than a day
+on purpose: the member that archived the store last night keeps it tonight whatever the timers' jitter says,
+so the store's history stays in ONE repository -- each member has its own, and a different winner each night
+would mean a full copy of the store in each of them. `features.backup.shared_once: false`
 archives on every member regardless (for a pool whose members do not in fact share the store, `storage: local`
 is the right setting instead). A store with a vip (the mail pool) is offered for backup by the holder alone,
 so the claim is belt and braces there.
