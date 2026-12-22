@@ -8,6 +8,8 @@ use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
+use Hearth::Drive::Index;
+use POSIX ();
 use Hearth::Storage;
 use Hearth::VIP;
 use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
@@ -51,6 +53,9 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #   hearth drive shares [<email>] [--json]   every public link;  hearth drive unshare <token>  take one back
 #   hearth drive grants [<email>] [--json]   what is shared with whom;  hearth drive ungrant <id>  take one back
 #   hearth drive purge                 drop what has sat in the trash longer than trash_days, and expired links (the timer)
+#   hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep over every account's files (the nightly timer):
+#                                      what is new, changed or gone, and what the files say about themselves (camera, date, people,
+#                                      tags, a document's title ...), into drive.items and drive.metadata (docs/drive.md, "Metadata and the index")
 #
 # The quota holds for both doors: the page refuses an upload that would go over, and
 # every WebDAV request is checked by the daemon first (nginx's auth_request goes to
@@ -90,6 +95,7 @@ sub verbs ($self) {
         { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
         { name => 'grants', args => '[<email>] [--json]', summary => 'what is shared with whom: whose, what, with which address, since when', code => 'cmd_grants', root => 1, read => 1 },
         { name => 'ungrant', args => '<id>', summary => 'take back what was shared with a person', code => 'cmd_ungrant', root => 1 },
+        { name => 'index', args => '[--account <email>] [--full] [--status] [--json]', summary => 'sweep the files: index what is new or changed and read what the files say about themselves (what the nightly timer runs); --status shows it', code => 'cmd_index', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s folder: paths and mtimes kept, owner and modes made the daemon\'s; what is there already is left alone', code => 'cmd_import', root => 1 },
     );
@@ -100,6 +106,7 @@ sub dbh ($self) {
 }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 sub store    ($self) { return $self->{store}    //= Hearth::Drive::Store->new(dbh => $self->dbh) }
+sub index_store ($self) { return $self->{index}   //= Hearth::Drive::Index->new(dbh => $self->dbh) }
 
 # the schema (drive.quotas, shares, usage): before the daemon first starts, and on every apply
 sub migrate ($self) {
@@ -271,7 +278,33 @@ sub check ($self) {
             if defined $gid && ($st[5] != $gid || ($st[2] & 07777) != 02770);
     }
     push @{ $r->{notes} }, @{ $s{notes} };
+    my ($bad, $notes) = $self->index_health;
+    push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;
     return $r;
+}
+
+# the file index (hearth drive index): a sweep that failed is a problem, one that has never run or is late is a note.
+# Counts only, never a name. (No database or no schema yet: nothing to say.)
+sub index_health ($self) {
+    my (@bad, @notes);
+    my $st = eval { my $ix = $self->index_store; $ix->ok ? $ix->status : undef } or return ([], []);
+    my %sw = map { $_->{account_id} => $_ } @{ $st->{sweeps} };
+    my $with = 0; my $never = 0;
+    # who has files: the usage total says (root cannot look inside a shared root); never a folder test here
+    my $usage = eval { $self->store->usages } // {};
+    my $accts = eval { $self->identity->list } // [];
+    for my $a (grep { $_->{status} eq 'active' } @$accts) {
+        next unless ($usage->{ $a->{account_id} }{files} // 0) > 0;
+        $with++;
+        my $w = $sw{ $a->{account_id} };
+        if (!$w || !defined $w->{finished}) { $never++; next }
+    }
+    my @failed = grep { defined $_->{finished} && !$_->{ok} } values %sw;
+    push @bad, sprintf('the last file sweep failed for %d account%s (hearth drive index --status; the reason is in the journal of hearth-drive-index.service)', scalar @failed, @failed == 1 ? '' : 's') if @failed;
+    push @notes, sprintf('%d of %d accounts have never had their files indexed (sudo hearth drive index): search answers by walking until then', $never, $with) if $never;
+    my $late = grep { defined $_->{finished} && time - $_->{finished} > Hearth::Drive::Index::FRESH_DAYS * 86400 + 86400 } values %sw;
+    push @notes, sprintf('the file sweep is late for %d account%s (the timer hearth-drive-index.timer runs it nightly)', $late, $late == 1 ? '' : 's') if $late;
+    return (\@bad, \@notes);
 }
 
 # how much each account keeps: files and bytes under its folder (never a name) -- the running
@@ -323,6 +356,110 @@ sub cmd_quota ($self, @args) {
     my $u = $self->usage($a->{account_id});
     $self->say(sprintf('%s: limit %s (%s), used %.1f MB in %d file%s', $email, size_text($own // $self->quota_mb), defined $own ? 'set for this account' : 'the default', $u->{bytes} / 1048576, $u->{files}, $u->{files} == 1 ? '' : 's'));
     return 0;
+}
+
+
+# hearth drive status: the daemon (Hearth::Daemon) and the file index
+sub cmd_status ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth drive status [--json]\n" if @args;
+    my $h = $self->health;
+    my $st = eval { my $ix = $self->index_store; $ix->ok ? $ix->status : undef };
+    if ($self->opt('json')) { $self->json({ %$h, index => $st }); return $h->{up} ? 0 : 1 }
+    $self->say($h->{up} ? sprintf('drive: answering on %s (hearthd %s, db %s)', $self->listen, $h->{hearthd} // '?', $h->{db} // '?')
+                        : "drive: not answering on " . $self->listen . " ($h->{error})");
+    $self->say('  ' . $self->url_label . ' ' . $self->url . '/');
+    if ($st) {
+        my @last = sort { ($b->{finished} // 0) <=> ($a->{finished} // 0) } @{ $st->{sweeps} };
+        $self->say(sprintf('  index: %s file%s in %d account%s, %s read, %s waiting; last sweep %s', _n($st->{files}), $st->{files} == 1 ? '' : 's', $st->{accounts}, $st->{accounts} == 1 ? '' : 's',
+                           _n($st->{extracted}), _n($st->{pending}), @last && defined $last[0]{finished} ? _stamp($last[0]{finished}) . ($last[0]{ok} ? '' : ' (FAILED)') : 'never'));
+    }
+    return $h->{up} ? 0 : 1;
+}
+sub _n ($n) { my $t = reverse int($n // 0); $t =~ s/(\d{3})(?=\d)/$1,/g; return scalar reverse $t }
+
+# ---- the sweep (hearth drive index) --------------------------------------------------------------------------------------------------
+# Every account's folder is read AS ITS OWNER -- the daemon's user, hearth-drive: on shared (NFS, manage-gids) storage root is no
+# one special, and the files' group is not honoured by the server. So the verb connects to the database as root (it holds
+# the credentials), and for each account forks a child that opens its own connection (still root, the password file is
+# root's), then drops to hearth-drive:www-data and sweeps; the parent's connection is not shared (a TLS connection cannot be
+# used by two processes) and holds the advisory lock meanwhile.
+# The result comes back over a pipe as one JSON line. Not root (a test, a lab): the sweep runs here. One sweeper per account at
+# a time across the pool: a session advisory lock on the shared database, so two drive nodes never sweep the same folder.
+sub new_dbh ($self) { return $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
+sub _as_owner ($self, $code) {
+    my ($uid, $gid) = $self->owner_ids;
+    return $code->($self->dbh) if $> != 0 || !defined $uid || !defined $gid || $uid == 0;
+    pipe(my $rd, my $wr) or die "pipe: $!\n";
+    my $pid = fork // die "fork: $!\n";
+    if (!$pid) {
+        close $rd;
+        my $out = eval {
+            my $dbh = $self->new_dbh;                   # its own connection, made while still root (the password file is root's); the parent's is not shared:
+                                                        # a TLS connection cannot be used by two processes
+            $) = "$gid $gid";
+            POSIX::setgid($gid) or die "setgid $gid: $!\n";
+            POSIX::setuid($uid) or die "setuid $uid: $!\n";
+            die "still uid $> after setuid $uid\n" unless $> == $uid && $< == $uid;
+            my $r = $code->($dbh);
+            eval { $dbh->disconnect };
+            $r;
+        };
+        print {$wr} JSON::PP->new->canonical->encode(ref $out eq 'HASH' ? $out : { ok => 0, error => errmsg($@ || 'no answer') }), "\n";
+        close $wr;
+        POSIX::_exit(0);
+    }
+    close $wr;
+    my $line = <$rd>;
+    close $rd;
+    waitpid $pid, 0;
+    my $r = eval { JSON::PP::decode_json($line // '') };
+    return ref $r eq 'HASH' ? $r : { ok => 0, error => 'the sweep ended without an answer' };
+}
+
+sub cmd_index ($self, @args) {
+    my $o = $self->getopts(\@args, 'account=s', 'full', 'status');
+    die "usage: hearth drive index [--account <email>] [--full] [--status] [--json]\n" if @args;
+    my $ix = $self->index_store;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $ix->ok;
+    my @accounts = defined $o->{account} ? ($self->identity->find($o->{account}) // die "no account $o->{account}\n") : grep { $_->{status} ne 'deleted' } @{ $self->identity->list(all => 1) };
+    # (no folder test here: on shared storage root is nobody and cannot even see the account folders -- the owner's child does)
+    if ($o->{status}) {
+        my %sw = map { $_->{account_id} => $_ } @{ $ix->status->{sweeps} };
+        my @rows;
+        for my $a (@accounts) {
+            my $st = $ix->status($a->{account_id});
+            my $w = $sw{ $a->{account_id} };
+            next unless $st->{items} || ($w && defined $w->{finished});
+            push @rows, { email => $a->{email}, account_id => $a->{account_id} + 0, items => $st->{items}, files => $st->{files}, read => $st->{extracted}, waiting => $st->{pending}, gone => $st->{gone},
+                          swept => ($w && defined $w->{finished} ? $w->{finished} + 0 : undef), ok => ($w && defined $w->{finished} ? ($w->{ok} ? \1 : \0) : undef), error => $w ? $w->{error} : undef };
+        }
+        if ($self->opt('json')) { $self->json({ extractor_version => Hearth::Drive::Extract::EXTRACTOR_VERSION, accounts => \@rows }); return 0 }
+        return $self->say('nothing is indexed yet (sudo hearth drive index)') // 0 unless @rows;
+        $self->say(table([ 'ACCOUNT', 'FILES', 'READ', 'WAITING', 'GONE', 'LAST SWEEP' ], map { [ $_->{email}, _n($_->{files}), _n($_->{read}), _n($_->{waiting}), _n($_->{gone}), defined $_->{swept} ? _stamp($_->{swept}) . ($_->{ok} ? '' : ' FAILED') : 'never' ] } @rows));
+        return 0;
+    }
+    unless (Hearth::VIP::held($self)) { $self->say('drive: this node does not hold the drive vip ' . Hearth::VIP::of($self) . '; the node that does sweeps'); return 0 }
+    if ($self->dry_run) { $self->say(sprintf('would sweep %d account%s%s', scalar @accounts, @accounts == 1 ? '' : 's', $o->{full} ? ' (reading every file again)' : '')); return 0 }
+    my ($bad, $none, @rows) = (0, 0);
+    for my $a (@accounts) {
+        my $id = $a->{account_id};
+        my $lock = (0x6472 << 32) + $id;
+        my ($got) = $self->dbh->selectrow_array('SELECT pg_try_advisory_lock(?::bigint)', undef, $lock);
+        unless ($got) { $self->say("$a->{email}: another node is sweeping it"); next }
+        my $home = $self->folder($id);
+        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Index->new(dbh => $dbh)->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") }) }) } // { ok => 0, error => errmsg($@) };
+        $self->dbh->do('SELECT pg_advisory_unlock(?::bigint)', undef, $lock);
+        push @rows, { email => $a->{email}, %$r };
+        if ($r->{ok} && $r->{skipped}) { $none++ }
+        elsif ($r->{ok}) {
+            $self->say(sprintf('%s: %s file%s and folder%s seen, %s new, %s changed, %s gone, %s read%s', $a->{email}, _n($r->{seen}), $r->{seen} == 1 ? '' : 's', $r->{seen} == 1 ? '' : 's', _n($r->{new}), _n($r->{changed}), _n($r->{gone}), _n($r->{extracted}), $r->{pending} ? ", $r->{pending} waiting" : ''));
+        }
+        else { $bad++; $self->say_err("$a->{email}: the sweep failed: " . ($r->{error} // 'unknown')) }
+    }
+    $self->say("$none account" . ($none == 1 ? ' has' : 's have') . ' no folder yet') if $none;
+    if ($self->opt('json')) { $self->json(\@rows) }
+    return $bad ? 1 : 0;
 }
 
 # the running total, counted again now: one account or everyone with a folder

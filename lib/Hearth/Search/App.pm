@@ -95,10 +95,15 @@ sub ask ($c, %o) {
     my $range = Hearth::Search::Sources::parse_range($c->param('from'), $c->param('to'));
     $src->range({ %$range }) if $src->can('range');           # every source (and Ask mode, which calls `all`) is asked within it
     $c->stash(range => $range);
+    # what the files should say about themselves (kind, camera, person, tag): the drive's index answers
+    my %ff = map { my $v = $c->param($_); (defined $v && length $v) ? ($_ => $v) : () } qw(kind camera person tag);
+    $src->file_filters({ %ff }) if $src->can('file_filters');
+    $c->stash(ffilters => $src->can('file_filters') ? { %{ $src->file_filters } } : {});
     my @avail = $src->kinds;
     my %want = map { $_ => 1 } grep { $LABEL{$_} } @{ $c->every_param('in') };
     my @kinds = %want ? grep { $want{$_} } @avail : @avail;
-    my $results = (length $q && ($o{search} // 1)) ? $src->all($c->current, $q, @kinds) : {};
+    @kinds = grep { $_ eq 'files' } @avail if !length $q && %ff;       # filters alone ("photos with Ada") ask only the files
+    my $results = ((length $q || %ff) && ($o{search} // 1)) ? $src->all($c->current, $q, @kinds) : {};
     return ($q, \@avail, \@kinds, $results, $src, $range);
 }
 sub index ($c) {
@@ -108,13 +113,14 @@ sub index ($c) {
     my $ai = $c->app->ai;
     my $st = $ai->status($me->{account_id});
     my $asked = ($st->{enabled} && $c->param('ask') && length $q) ? 1 : 0;
+    my $filtered = %{ $c->stash('ffilters') // {} } ? 1 : 0;
     my $answer;
     if ($asked) {
         $answer = $st->{configured} ? ($st->{consented} ? $ai->ask($me, $q, $src, @$kinds) : { state => 'not_consented' }) : { state => 'not_configured' };
         $c->app->log->warn("ask: $answer->{state}: $answer->{error}") if ($answer->{state} // '') eq 'error';
     }
     if ($answer && $answer->{results}) { $results = $answer->{results} }
-    else { $results = length $q ? $src->all($me, $q, @$kinds) : {} }
+    else { $results = (length $q || $filtered) ? $src->all($me, $q, @$kinds) : {} }
     my $total = 0; $total += $_->{total} for values %$results;
     $c->stash(q => $q, avail => $avail, kinds => $kinds, results => $results, total => $total, labels => \%LABEL, order => [ grep { exists $results->{$_} } @ORDER ], range => $c->stash('range'), range_text => range_text($c->stash('range')),
               ai => $st, answer => $answer, asked => $asked, notice => Hearth::Search::AI::notice_text(), notice_sha => Hearth::Search::AI::notice_sha256(), stale => ($c->param('ai_notice') // '') eq 'stale' ? 1 : 0);
@@ -180,6 +186,10 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 <label class="check"><input type="checkbox" name="in" value="<%= $k %>"<%== (grep { $_ eq $k } @$kinds) ? ' checked' : '' %>> <%= $labels->{$k} %></label>
 % }
 <span class="range"><label>From <input type="date" name="from" value="<%= $range->{from} // '' %>"></label> <label>to <input type="date" name="to" value="<%= $range->{to} // '' %>"></label><% if (grep { $_ eq 'contacts' } @$avail) { %> <small>(not contacts)</small><% } %></span>
+% if (grep { $_ eq 'files' } @$avail) {
+% my $ff = stash('ffilters') // {};
+<span class="range" aria-label="What the files are"><label>Files <select name="kind"><option value="">of any kind</option><% for my $o ([ image => 'photos' ], [ video => 'videos' ], [ audio => 'audio' ], [ pdf => 'PDFs' ], [ doc => 'documents' ], [ archive => 'zip files' ]) { %><option value="<%= $o->[0] %>"<%== ($ff->{kind} // '') eq $o->[0] ? ' selected' : '' %>><%= $o->[1] %></option><% } %></select></label> <label>camera <input type="text" name="camera" value="<%= $ff->{camera} // '' %>" size="10"></label> <label>person <input type="text" name="person" value="<%= $ff->{person} // '' %>" size="10"></label> <label>tag <input type="text" name="tag" value="<%= $ff->{tag} // '' %>" size="10"></label></span>
+% }
 </div></form>
 <%= content %>
 </div></main></div>
@@ -221,12 +231,12 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 <p class="fine">An AI wrote this from the results below; check the sources. Searched for: <%= join ', ', @{ $answer->{queries} } %> in <%= join ', ', map { lc $labels->{$_} } @{ $answer->{kinds} } %>.</p></div>
 %   }
 % }
-% if (!length $q) {
+% if (!length $q && !%{ stash('ffilters') // {} }) {
 <p class="none">Everything of yours, in one box: <%= join ', ', map { lc $labels->{$_} } @$avail %>. Nothing is indexed or copied; each app is asked when you search.</p>
 % } elsif (!@$order) {
 <p class="none">Nothing to search here yet.</p>
 % } else {
-<p class="none"><%= $total == 1 ? '1 result' : "$total results" %> for "<%= $q %>"<%= $range_text %></p>
+<p class="none"><%= $total == 1 ? '1 result' : "$total results" %><%== length $q ? ' for "' . Mojo::Util::xml_escape($q) . '"' : ' for the files you described' %><%= $range_text %></p>
 %   for my $k (@$order) {
 %     my $r = $results->{$k};
 <h2><%= $labels->{$k} %> <small><%= $r->{error} ? '' : $r->{total} . ($r->{more} ? ', the newest ' . scalar(@{ $r->{hits} }) . ' shown' : '') %></small></h2>

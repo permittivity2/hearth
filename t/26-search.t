@@ -571,7 +571,16 @@ is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like j
     like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
     is_deeply [ @$fo{qw(kind title snippet url)} ], [ 'folder', "Caf\x{e9}", 'in the top folder', 'https://drive.home.test/f/Caf%C3%A9' ], 'a folder, its name escaped as UTF-8'; ok !defined $fo->{size};
     # the range goes along as epochs
-    my $rs = $ds->(); $rs->range({ from => '2026-11-01', to => '2026-12-01' }); $mint = 0; $rs->all($acct, 'x', 'files'); like $req[-1]{url}, qr/&since=\d+&until=\d+$/, 'the date range as since/until';
+    # the filters on what the files say: validated, sent along, and filters alone (no words) still ask
+    { my $fs = $ds->(); $fs->file_filters({ kind => 'image', camera => 'acme  x1', person => 'Ada', tag => 'Utah', nonsense => 'x' }); is_deeply $fs->file_filters, { kind => 'image', camera => 'acme x1', person => 'Ada', tag => 'Utah' }, 'the four filters, tidied';
+      $mint = 0; $fs->all($acct, 'lake', 'files'); like $req[-1]{url}, qr/&camera=acme%20x1&kind=image&person=Ada&tag=Utah$/, 'sent to the drive';
+      $fs->file_filters({ kind => 'nonsense', camera => '   ' }); is_deeply $fs->file_filters, {}, 'a kind that is none, and an empty value, are dropped';
+      my $fo = $ds->(); $fo->file_filters({ camera => 'acme' }); my $n0 = @req; $mint = 0; my $ro = $fo->all($acct, '', 'files'); is scalar(@req), $n0 + 1, 'filters without words still ask the drive'; like $req[-1]{url}, qr/q=&limit=20&camera=acme$/; is $mint, 1, 'with a token';
+      my $none = $ds->(); $n0 = @req; $none->all($acct, '', 'files'); is scalar(@req), $n0, 'no words and no filters: nothing asked'; }
+    # a photo hit: the day it was taken, the camera; never a place
+    { my $h = $ds->()->_file_hit({ name => 'a.jpg', rel => 'Trip/a.jpg', is_dir => 0, size => 5, mtime => 1_700_000_000, taken => '2026-08-03 09:37', facts => { 'image.camera_model' => 'X1', 'gps.latitude' => 40.5, 'gps.longitude' => -111.25 } });
+      is $h->{when}, 'taken 2026-08-03', 'a photo says when it was taken'; is $h->{snippet}, "in Trip \x{b7} X1", 'and with what'; unlike join(' ', values %$h), qr/40\.5|111\.25/, 'no coordinates in a hit, whatever the drive sent'; }
+    my $rs = $ds->(); $rs->range({ from => '2026-11-01', to => '2026-12-01' }); $mint = 0; $rs->all($acct, 'x', 'files'); like $req[-1]{url}, qr/&taken_from=\d+&taken_to=\d+$/, 'the date range as taken_from/taken_to (the photo day, else the file day)';
     # mail and files in one request share one token
     ($mint, $gone, @req) = (0, 0);
     my $imap2 = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 0 });

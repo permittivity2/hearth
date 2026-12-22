@@ -134,6 +134,10 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
 
 ## Finding by name (for the search page)
 
+(Once an account has been swept, `/api/find` answers from the index instead of walking and also matches what
+the files say about themselves, with more filters: see "Metadata and the index" below. What follows is the
+walk, which still answers for an account that has never been swept.)
+
 `GET /api/find?q=<words>[&limit=N][&since=<epoch>][&until=<epoch>]` for the signed-in account (the session
 cookie, or `Authorization: Bearer <session id>` as on every `/api` route, or the OAuth access token of the search
 daemon (client `hearth-search`, minted for the person's session, two minutes; no other client's token and no other
@@ -143,6 +147,77 @@ symlinks are not followed, newest first, `limit` hits (default 20, at most 200),
 modification time, and a tree of more than 50 000 entries is searched that far (`truncated`). The search page's
 Files source (`docs/search.md`) asks here as the person, because this daemon owns the folders: a shared root's
 storage server (`manage-gids`) ignores another user's groups (`docs/backup.md`, "Shared storage").
+
+## Metadata and the index
+
+The drive keeps its own index of what each account has, and reads what the files say about themselves: a photo's
+camera and the day it was taken, a video's length, a PDF's title and author, a zip's contents, the people and the
+tags a photo manager wrote into a picture. They are shown on the page, and a search matches them ("turkey" finds
+the photo that is keyworded *turkey*, whatever it is called).
+
+**Where it lives.** Schema `drive` (`005_index`): `drive.items` (one row per file and folder: path, size, mtime,
+the best "when it was made" `content_created_at`, mime type, the extractor version it was read with, `gone_at`),
+`drive.metadata_keys` (the catalogue: label, value kind text/num/at, `sensitive`), `drive.metadata` (one row per
+file and key, exactly one of `value_text`, `value_num`, `value_at`), `drive.people` and `drive.photo_faces` (who is
+in an account's photos, one row per name whatever its capitals, and where), `drive.tags` (the tag tree, one row
+per file and path: `Places|USA|Utah|Moab`) and `drive.sweeps` (the last sweep per account). Everything carries
+`account_id` and cascades from `identity.accounts`, so deprovisioning takes the lot (`hearth account
+check-schema` proves it). The search matches words against a lower-cased line kept with each row (`haystack`): the
+path, then the words of the text facts (keywords, description, camera, lens, a document's title, author and
+subject, artist, album, a zip's members), the tag paths level by level, the people.
+
+**What is read** (`Hearth::Drive::Extract`, pure Perl: Image::ExifTool and Archive::Zip from the stock packages
+`libimage-exiftool-perl` and `libarchive-zip-perl`, installed with the feature; no media toolchain): width and
+height, duration, bitrate; camera make, model, lens, taken, ISO, aperture, exposure, focal length, keywords,
+description; **GPS latitude, longitude and altitude (sensitive)**; a video's codec and frame rate; a song's
+artist, album, title and year; a document's title, author, subject, keywords, pages, words, producer; a zip's
+member count and list. Faces come from the three standards (MWG regions, Microsoft People Tags, IPTC
+PersonInImage), the tag tree from `HierarchicalSubject`. A date without an offset is the camera's wall clock and
+is kept as such. The reading is by extension (a name the table does not know, and plain text, are indexed by name
+only) and defensive: a ten-second alarm, a size ceiling, a cap on every value, no shell, and a file that will not
+parse is a file without metadata, never an error. `EXTRACTOR_VERSION` is bumped when the tag map changes; the next
+sweep then reads again only what is below it.
+
+**Sensitive means the owner's.** A photo's place is shown to its owner in the details pane ("Place: lat, lon", marked
+*only you see this*), is never part of what a search matches or returns, and never reaches Ask mode: the hit lines
+the AI is given are built from the non-sensitive facts only, and the catalogue's flag is checked again there.
+
+**The sweep.** `hearth drive index [--account <email>] [--full] [--status] [--json]`, run nightly by
+`hearth-drive-index.timer` (03:30, a random delay up to 45 minutes, low priority). It walks every account's folder
+*as the folder's owner* (the verb connects to the database as root, then forks a child that becomes `hearth-drive`
+with a connection of its own, made before it drops privileges: on shared storage only the owner reads the folder), upserts what is new or changed
+(size or mtime), marks what left as gone (the row is dropped after 30 days; a file that comes back is not gone),
+reads the facts of what changed and of what is below the current extractor version (`--full`: every file again),
+in batches of 200 per transaction, and records the sweep. One sweeper per account across the pool (a database
+advisory lock). The journal gets counts only: `ann@x: 31,204 files and folders seen, 12 new, 3 changed, 1 gone, 15
+read` -- never the name of a file. `--status` lists, per account, files, how many are read, how many wait, gone, and
+the last sweep. The first sweep of a big photo folder takes a while (about a minute per thousand pictures on NFS);
+it is incremental from then on. A node with a drive `vip` sweeps only while it holds it.
+
+**Between sweeps.** An upload (the page, one file or a dropped folder) is read at once, inline, so a new photo
+shows its facts the moment it is there; the page's rename, move and trash move or drop the rows at once; the
+quick view and the details pane read a file on demand when the index has not. What changes behind the page's back
+(a WebDAV client, an import, the trash's restore) shows at the next sweep -- `hearth drive index --account <email>`
+does it now.
+
+**The page.** *Details* in a row's menu (and the *Details* button or `i` in the quick view) opens a panel on the
+right with the file's name, size, type, modified time and its facts (camera, taken, dimensions, ISO, aperture,
+lens, keywords, place for the owner, people, tags, a document's author and pages ...). The quick view's top bar
+says "taken 2026-08-03 · Camera" for a photo. The same, as JSON: `GET /api/item?path=<rel>` ->
+`{ path, name, is_dir, kind, size, mtime, mime, indexed, taken, bar, rows: [ { label, text, sensitive } ], people,
+tags }` (the signed-in account's own files; a stranger gets 401).
+
+**Search.** `GET /api/find` takes, besides `q`, `limit`, `since` and `until` (the file's modified time): `kind=image|video|audio|pdf|doc|archive`,
+`taken_from` and `taken_to` (epochs: the photo's own date, else the file's modified time), `camera=<words>` (make
+or model), `person=<name>` and `tag=<a tag, or one level of a path>`. With the account swept, the index answers
+(instant on 30,000 files; `indexed: true`, `indexed_at`, and per hit `kind`, `taken`, `taken_epoch`, `facts`),
+minus any file no longer on disk (each hit is checked and a missing one is marked gone). Words are matched as
+before (every word, any case) but against the haystack above, so they also find what a file says. Never swept: the
+walk answers by names and `kind`/`taken_*` (as modified time), says `indexed: false`, and a camera, person or tag
+filter answers nothing with `needs_index: true`. The search page (`docs/search.md`) passes all of these.
+
+**The doctor** notes an account whose files have never been indexed and a sweep that is more than three days old, and
+reports a sweep that failed as a problem (counts, never a name).
 
 ## Viewing
 
@@ -411,7 +486,7 @@ ann@example.com: now using 248.3 MB of 10 GB in 312 files
 ## The verbs
 
 ```
-hearth drive status | url                     is the page's daemon answering; where it is served
+hearth drive status | url                     is the page's daemon answering (and the index: files, read, last sweep); where it is served
 hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash, when counted -- never a name
 hearth drive quota <email> [<size>|default]   one account's limit and use
 hearth drive recount [<email>]                count the folders again
@@ -420,6 +495,7 @@ hearth drive unshare <token>                  take a public link back
 hearth drive grants [<email>] [--json]        what is shared with whom
 hearth drive ungrant <id>                     take back what was shared with a person
 hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
+hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above); --status: what is indexed and read, per account
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
 ```
 
@@ -430,9 +506,9 @@ when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav
 MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
 `create_full_put_path`, `autoindex` for a browser's look) and the public `/s/` location (`auth_request
 off`, the identity headers emptied), every active account's folder on apply (so a client finds something
-to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants). Units:
-`hearth-drive.service`, `hearth-drive-purge.timer`. Packages: `libnginx-mod-http-dav-ext`,
-`libmojolicious-perl`.
+to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants, the file index).
+Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
+`libnginx-mod-http-dav-ext`, `libmojolicious-perl`, `libimage-exiftool-perl`, `libarchive-zip-perl`.
 
 ## Not yet
 

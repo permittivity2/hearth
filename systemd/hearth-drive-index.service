@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth drive -- sweep the files: what is new, changed or gone, and what they say about themselves
+Documentation=man:hearth(8)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth drive index
+Nice=10
+IOSchedulingClass=idle

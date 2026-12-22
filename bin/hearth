@@ -410,7 +410,7 @@ Finder, GNOME Files and phone file managers mount it. The folder is
 C<E<lt>rootE<gt>/E<lt>account idE<gt>/> (F</srv/hearth/drive>), archived by the
 backup feature, removed by C<hearth account deprovision --purge>. What a folder
 uses is a running total (C<drive.usage>); B<hearth-drive-purge.timer> empties
-old trash and expired links daily. Needs identity, login and web.
+old trash and expired links daily, B<hearth-drive-index.timer> sweeps the files nightly (docs/drive.md). Needs identity, login and web.
 
   hearth drive status | url
   hearth drive accounts [--json]          who has files -- counts, sizes, trash, never a name
@@ -418,6 +418,8 @@ old trash and expired links daily. Needs identity, login and web.
   hearth drive recount [<email>]          count the folders again
   hearth drive shares [<email>] [--json]  the public links; unshare <token> takes one back
   hearth drive purge                      drop old trash and expired links (the timer)
+  hearth drive index [--account <email>] [--full] [--status]   the sweep: index the files and read what they say about themselves
+                                          (camera, date, people, tags, a document's title; hearth-drive-index.timer, nightly)
   hearth drive import <email> <dir> [--into <subfolder>] [--replace]
                                           copy a directory tree into the folder: paths and mtimes kept, owner and modes fixed
 
