@@ -60,7 +60,7 @@ has now        => sub { sub { time } };
 has 'audit_to';                                            # a code ref in tests; else syslog (or the HEARTH_FLEET_AUDIT file)
 # the upgrade, then a full `hearth apply`: the postinst applies without installing (apt holds the lock while it runs), so a
 # feature whose package list grew would stay without them until someone applied by hand; dpkg is done when apt-get returns
-has upgrade_command => sub ($self) { [ '/bin/sh', '-c', 'apt-get -q update >/dev/null && apt-get -q -y install hearthd && ' . $self->hearth_bin . ' apply' ] };
+has upgrade_command => sub ($self) { [ '/bin/sh', '-c', 'apt-get -q update >/dev/null && apt-get -q -y -o APT::Keep-Downloaded-Packages=false install hearthd && ' . $self->hearth_bin . ' apply' ] };
 
 # ---- the config: re-read when it changes on disk (hearth fleet allow writes it; no restart) ------------
 

@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -240,6 +240,16 @@ sub http_get (%o) {
     my %h;
     for (split /\r?\n/, $head // '') { $h{lc $1} = $2 if /^([^:\s]+):\s*(.*)$/ }
     return { success => ($status >= 200 && $status < 300 ? 1 : 0), status => $status + 0, reason => $reason, headers => \%h, content => $body // '' };
+}
+
+# the container kind this box runs in ('lxc', 'systemd-nspawn', ...) as systemd records it in /run/systemd/container, or
+# undef on bare metal and in a VM; HEARTH_CONTAINER sets it for tests (an empty value: not a container)
+sub in_container () {
+    return (length $ENV{HEARTH_CONTAINER} ? $ENV{HEARTH_CONTAINER} : undef) if exists $ENV{HEARTH_CONTAINER};
+    return undef unless -f '/run/systemd/container';
+    my $k = eval { slurp('/run/systemd/container') } // '';
+    $k =~ s/\s+//g;
+    return length $k ? $k : undef;
 }
 
 1;

@@ -7,7 +7,9 @@ initialises the repository, and ties `hearth-backup.timer` to `hearth.target`: e
 (the **stores**: the mailboxes, the drive, the calendars and address books -- a feature's `backup_paths()`) to
 the repository, prunes to the keep policy and compacts. On a pool of nodes sharing one storage (a mail pool with
 `features.mail.vip`, `docs/mail.md`), the shared data is archived by the node that holds the pool's vip alone --
-one filesystem, one copy; the other members archive `/etc/hearth` and the database dump as every node does.
+one filesystem, one copy; the other members archive `/etc/hearth` and the database dump as every node does. A
+shared store with no vip to say who is live (the drive pool is multi-active) is archived by **whichever member
+runs first that night**: the store itself carries the claim (below, "One archive a night").
 
 **One archive per run, and one per store root cannot read.** The **root archive** `<host>-<stamp>`
 (`node1-2026-12-19T03-04-11`) holds `/etc/hearth`, the stage with the database dump, the extra `paths` and
@@ -86,6 +88,25 @@ failure while the root archive is still made. `hearth doctor` (as root) also pro
 owner** (its root and one level below) and notes one that does not open: `cannot read /var/mail/vhosts as its
 owner vmail: ...` -- then the owner or mode on the storage side is not what the feature expects. `hearth backup
 run --dry-run` prints what would be archived as whom.
+
+### One archive a night
+
+Three members of a drive pool mount the same share, and left alone each would archive it -- three copies of
+the same files on the backup server every night, and a 64 GB backup server full of them inside a week (the
+production suite's first Hearth night: 36.5 + 14.7 + 11.0 GB of one 36 GB store before the disk ran out). So
+a shared store carries its own claim: `<store>/.hearth-backup`, one line of JSON written **as the store's
+owner** (the pinned uid is the same on every member, so every member can read and write it), saying which
+host started the archive and when it finished. Before archiving a shared store a member reads the claim: another
+host's finish inside the last 20 hours, or another host's start inside the last 4 hours with no end, and this
+member leaves the store alone -- its series is recorded as `skipped` with the reason (`drive store: archived by
+node57 3 h ago (node57-drive-2026-...) -- not archived here`), which the doctor and `hearth backup check` count as
+done, and `hearth backup status` shows as `drive (by node57)`. Its own claim never stops it (a re-run), a claim
+that says `failed` stops nobody, and a claim older than the window means the first member of the next night
+takes over: a dead member costs nothing but the order. The timers' jitter decides who goes first; the same
+member tends to win every night and its repository holds the series. `features.backup.shared_once: false`
+archives on every member regardless (for a pool whose members do not in fact share the store, `storage: local`
+is the right setting instead). A store with a vip (the mail pool) is offered for backup by the holder alone,
+so the claim is belt and braces there.
 
 ## Verbs
 

@@ -31,6 +31,12 @@ case "$1" in
             if systemd-detect-virt -cq >/dev/null 2>&1; then
                 systemctl reset-failed netplan-configure.service systemd-networkd-wait-online.service >/dev/null 2>&1 || true
             fi
+            # The journal ceiling hearthd ships (/usr/lib/systemd/journald.conf.d/hearth.conf) takes effect
+            # when journald next starts: now, on the install or upgrade that brought it (0.78.0). The
+            # journal files stay; journald enforces the ceiling as it comes up.
+            if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.78.0; then
+                systemctl try-restart systemd-journald.service >/dev/null 2>&1 || true
+            fi
             if [ -n "$2" ]; then
                 # Upgrade: render what the new code renders differently (configs,
                 # schema migrations) and restart the daemons that need it -- without

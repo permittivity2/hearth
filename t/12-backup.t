@@ -173,6 +173,28 @@ $fakedb->{port} = 5432;
     is $st->{status}, 'ok', 'the run ok'; is $st->{archive}, "ct-$stamp", 'the root archive is the run\'s'; ok !exists $st->{groups}, 'no groups (0.67.0\'s supplementary groups are gone)';
     is bk()->status_text, "last backup 0 min ago (ct-$stamp + drive, mail)", 'status names the stores';
     is_deeply bk()->check->{problems}, [], 'doctor: nothing';
+    # a shared store carries the night's claim: <store>/.hearth-backup, written as the owner -- another member that
+    # finished inside 20 h, or started inside 4 h without an end, means this node leaves the store alone (skipped, not failed)
+    my $mk = sub ($store, %m) { spew_atomic("$d/store-$store/.hearth-backup", JSON::PP->new->canonical->encode(\%m) . "\n") };
+    my $marker = sub ($store) { JSON::PP->new->decode(slurp("$d/store-$store/.hearth-backup")) };
+    is_deeply $marker->('drive'), { host => 'ct', started => $NOW, finished => $NOW, archive => "ct-drive-$stamp" }, 'the run left its claim in the drive store: host, start, end, archive';
+    is $marker->('mail')->{archive}, "ct-mail-$stamp", 'and in the mail store'; ok !-e "$d/store-wiki/.hearth-backup", 'none in a local store';
+    $mk->('drive', host => 'other', started => $NOW - 7200, finished => $NOW - 3600, archive => 'other-drive-x'); @cmds = ();
+    ($r, $errs) = bk(%remote)->run_backup;
+    is_deeply $errs, [], 'no errors'; is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 2, 'two archives: the drive store was another member\'s tonight';
+    is $r->[2], 'drive store: archived by other 1 h ago (other-drive-x) -- not archived here', 'the report says so' or diag explain $r;
+    $st = bk()->state; is $st->{status}, 'ok', 'the run is ok'; is $st->{series}{drive}{status}, 'skipped', 'the series says skipped'; like $st->{series}{drive}{why}, qr/^archived by other/, 'and why'; ok !defined $st->{series}{drive}{archive}, 'no archive of ours';
+    is_deeply bk()->check->{problems}, [], 'the doctor: nothing wrong with a skipped store'; is bk()->status_text, "last backup 0 min ago (ct-$stamp + drive (by other), mail)", 'status names who has it' or diag bk()->status_text;
+    is_deeply $marker->('drive'), { host => 'other', started => $NOW - 7200, finished => $NOW - 3600, archive => 'other-drive-x' }, 'the other member\'s claim is left as it was';
+    $mk->('drive', host => 'other', started => $NOW - 1800); @cmds = (); ($r) = bk(%remote)->run_backup;
+    is $r->[2], 'drive store: being archived by other (started 30 min ago) -- not archived here', 'another member in the middle of it: skipped too';
+    $mk->('drive', host => 'other', started => $NOW - 30 * 3600, finished => $NOW - 25 * 3600, archive => 'old'); @cmds = (); ($r) = bk(%remote)->run_backup;
+    is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 3, 'a claim older than the window: this node archives'; is $marker->('drive')->{host}, 'ct', 'and takes the claim';
+    $mk->('drive', host => 'other', started => $NOW - 7200, failed => $NOW - 3600, error => 'x'); @cmds = (); bk(%remote)->run_backup;
+    is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 3, 'a failed claim stops nobody';
+    $mk->('drive', host => 'other', started => $NOW - 7200, finished => $NOW - 3600, archive => 'other-drive-x'); @cmds = (); bk(%remote, shared_once => 0)->run_backup;
+    is scalar(grep { $_->{argv}[1] eq 'create' } @cmds), 3, 'shared_once: false archives on every member';
+    unlink "$d/store-drive/.hearth-backup", "$d/store-mail/.hearth-backup"; @cmds = (); bk(%remote)->run_backup;
     # one store fails: the others are made, the run ends non-zero, the state says which, the doctor names it
     $repo{create_fail_for} = qr/-mail-/; @cmds = ();
     my $rb = bk(%remote);

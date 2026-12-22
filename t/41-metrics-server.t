@@ -67,6 +67,7 @@ my $runner = sub (@cmd) {
     return ($promtool_bad ? (1, '', "  FAILED: parsing YAML file: bad\n") : (0, 'SUCCESS\n', '')) if $line =~ /^promtool/;
     return (0, '', '') if $line =~ /^amtool/;
     return (0, "512\t/var/lib/prometheus/metrics2\n", '') if $line =~ /^du -sm/;
+    return (0, "       1B-blocks\n      8589934592\n", '') if $line =~ /^df -B1 --output=size/;
     return (0, '', '');
 };
 my $J = JSON::PP->new->canonical;
@@ -133,7 +134,11 @@ is $c->smtp, 'mail.home.test:25', "through the suite's mail host, as the monitor
 spew_atomic("$d/config.d/monitor.yml", "features:\n  monitor:\n    enabled: true\n    mail_to: ops\@home.test\n");
 is metrics()->mail_to, 'ops@home.test', "the monitor's mail_to when it has one";
 unlink "$d/config.d/monitor.yml";
-like $c->render_dropin('node'), qr{^ExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10\.0\.0\.11:9100 --collector\.textfile\.directory=\Q$d\E/textfile\n}m, 'the node exporter drop-in: the address and the textfile directory';
+like $c->render_dropin('node'), qr{^ExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10\.0\.0\.11:9100 --collector\.textfile\.directory=\Q$d\E/textfile --collector\.systemd --collector\.systemd\.unit-include=\^\(hearth-\[a-z0-9-\]\+\[\.\]\(service\|timer\)\|[^\s]*prometheus-node-exporter\[\.\]service[^\s]*\)\n}m, 'the node exporter drop-in: the address, the textfile directory, the systemd collector for Hearth\'s units and the enabled features\' alone';
+unlike $c->render_dropin('node'), qr/no-collector/, 'on a plain box every collector stays';
+like $c->systemd_units_re, qr/^\^\(hearth-\[a-z0-9-\]\+\[\.\]\(service\|timer\)\|/, 'the unit filter: Hearth\'s units by pattern'; unlike $c->systemd_units_re, qr/[\$%\\]/, 'nothing systemd would expand in an ExecStart line';
+{ local $ENV{HEARTH_CONTAINER} = 'lxc'; like metrics()->render_dropin('node'), qr/ --no-collector\.zfs --no-collector\.diskstats --no-collector\.mdadm --no-collector\.hwmon --no-collector\.thermal_zone --no-collector\.edac --no-collector\.nvme --no-collector\.rapl --no-collector\.cpufreq --no-collector\.dmi --no-collector\.btrfs --no-collector\.xfs\n/, 'in a container the collectors that read the hypervisor through /proc and /sys are off' }
+{ local $ENV{HEARTH_CONTAINER} = ''; unlike metrics()->render_dropin('node'), qr/no-collector/, 'HEARTH_CONTAINER empty: not a container' }
 $active{'prometheus-node-exporter.service'} = 1;
 my $ck = $c->check;
 is_deeply $ck->{problems}, [], 'client: no problems' or diag explain $ck;
@@ -179,6 +184,9 @@ my $s = metrics();
 ok $s->server, 'server: true';
 is_deeply [ $s->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service hearth-metrics-refresh.timer)], 'the server units come from the module';
 is $s->retention, '30d', 'retention 30d by default';
+is $s->retention_size, 'auto', 'retention_size auto by default'; is $s->retention_size_flag, '4096MB', 'auto: half of the data directory\'s filesystem (df)';
+is metrics(fcfg => { retention_size => '2GB' })->retention_size_flag, '2GB', 'a size as given'; ok !defined metrics(fcfg => { retention_size => 'none' })->retention_size_flag, 'none: no size flag';
+like join("\n", @{ metrics(fcfg => { retention_size => 'lots' })->check->{problems} }), qr/retention_size 'lots' is not auto, none or a size like 4GB/, 'a bad retention_size is a problem';
 is $s->site_scheme, 'http', 'no TLS yet: http';
 is $s->url, 'http://metrics.home.test/', 'the site';
 is_deeply [ $s->tls_names ], ['metrics.home.test'], 'the name joins the certificate';
@@ -314,7 +322,7 @@ ok !-e "$d/prom/ca.crt", 'no copy of the Hearth CA alone';
     metrics()->write_server_files;
     is slurp("$d/prom/ca-bundle.crt"), $bundle, 'the bundle as before';
 }
-like slurp("$d/etc/prometheus.service.d/hearth-metrics.conf"), qr{^ExecStart=\nExecStart=/usr/bin/prometheus --config\.file=\Q$d\E/prom/prometheus\.yml --storage\.tsdb\.path=\Q$d\E/tsdb --storage\.tsdb\.retention\.time=30d --web\.listen-address=127\.0\.0\.1:9090 --web\.external-url=https://metrics\.home\.test/prometheus/ --web\.route-prefix=/prometheus/\n}m, 'the Prometheus flags';
+like slurp("$d/etc/prometheus.service.d/hearth-metrics.conf"), qr{^ExecStart=\nExecStart=/usr/bin/prometheus --config\.file=\Q$d\E/prom/prometheus\.yml --storage\.tsdb\.path=\Q$d\E/tsdb --storage\.tsdb\.retention\.time=30d --storage\.tsdb\.retention\.size=4096MB --web\.listen-address=127\.0\.0\.1:9090 --web\.external-url=https://metrics\.home\.test/prometheus/ --web\.route-prefix=/prometheus/\n}m, 'the Prometheus flags';
 like slurp("$d/etc/prometheus-alertmanager.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/alertmanager\.yml .*--web\.listen-address=127\.0\.0\.1:9093 --web\.external-url=https://metrics\.home\.test/alertmanager/ --web\.route-prefix=/alertmanager/ --cluster\.listen-address=\n}m, 'the Alertmanager flags';
 like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/blackbox\.yml --web\.listen-address=127\.0\.0\.1:9115\n}m, 'the prober flags';
 my $gf = slurp("$d/etc/grafana-server.service.d/hearth-metrics.conf");
@@ -504,7 +512,7 @@ for my $f (qw(fleet sites hearth)) {
     for my $r (map { @{ $_->{rules} } } @{ $y->{groups} }) { ok defined $r->{alert} && defined $r->{expr} && ($r->{alert} eq 'Watchdog' || defined $r->{for}) && defined $r->{annotations}{summary}, "rule $r->{alert}: alert, expr, for, summary" }
 }
 my %alerts = map { $_->{alert} => 1 } map { @{ $_->{rules} } } map { @{ YAML::XS::Load(slurp("$root/share/metrics/rules/$_.yml"))->{groups} } } qw(fleet sites hearth);
-is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthDoctorUnhealthy HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskGrowingFast Watchdog)], 'the rule set';
+is_deeply [ sort keys %alerts ], [qw(DatabaseDown ExporterDown FleetFeatureNotWell FleetNodeUnreachable HearthBackupStale HearthDoctorUnhealthy HearthMonitorSilent HearthVersionSkew HostDown MailQueueBacklog PublicCertExpiringSoon PublicProbeExporterDown PublicProbesMissing PublicVhostDown RootDiskFilling RootDiskFillsSoon RootDiskGrowingFast Watchdog)], 'the rule set';
 opendir my $dh, "$root/share/metrics/dashboards" or die;
 my @dash = sort grep { /\.json$/ } readdir $dh;
 closedir $dh;

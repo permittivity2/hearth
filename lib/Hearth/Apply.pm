@@ -90,6 +90,8 @@ sub run ($self) {
         eval { Hearth::VIP::apply($self, $cfg, \%r); 1 } or push @{ $r{errors} }, 'vip: ' . errmsg($@);
     }
     eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
+    # the apt cache, when this apply may install (an upgrade's --no-install runs inside apt: not then)
+    if ($self->{install} && !$self->{only}) { eval { push @{ $r{changed} }, $self->{node}->apt_clean; 1 } or push @{ $r{warnings} }, 'apt clean: ' . errmsg($@) }
     $self->{state}->save;
     $self->stamp_applied;
     return \%r;
@@ -179,6 +181,8 @@ sub forget ($self, $name, %o) {
     # 5. hearth forgets it
     $self->{state}->forget($name);
     eval { $self->{systemd}->reload_if_needed; 1 } or push @{ $r{errors} }, $@ =~ s/\s+$//r;
+    # the apt cache, when this apply may install (an upgrade's --no-install runs inside apt: not then)
+    if ($self->{install} && !$self->{only}) { eval { push @{ $r{changed} }, $self->{node}->apt_clean; 1 } or push @{ $r{warnings} }, 'apt clean: ' . errmsg($@) }
     $self->{state}->save;
     return \%r;
 }

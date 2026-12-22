@@ -33,6 +33,7 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg bool table valid_ipv4 valid
 #       enabled: true
 #       server: true                    # this node runs Prometheus, Alertmanager, the prober and Grafana
 #       retention: 30d                  # how long Prometheus keeps samples (server; 15 s scrapes)
+#       retention_size: auto            # and at most this much disk: auto = half the data directory's filesystem; none; or 4GB
 #       listen: 198.51.100.11           # the node exporter's address (default: this node's fleet address)
 #       mail_to: you@example.com        # alerts go here (default: the monitor's mail_to, else hostmaster@<base_domain>)
 #       mail_from: hearth@example.com   # (default: the monitor's mail_from, else hearth@<base_domain>)
@@ -58,6 +59,8 @@ my @SERVER_PACKAGES = qw(prometheus prometheus-alertmanager prometheus-blackbox-
 my @SERVER_UNITS    = qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service);
 my $REFRESH_TIMER   = 'hearth-metrics-refresh.timer';
 my $NODE_UNIT       = 'prometheus-node-exporter.service';
+# the systemd unit of each role, for status and the systemd collector's filter
+my %UNIT_OF = (node => 'prometheus-node-exporter.service', prometheus => 'prometheus.service', alertmanager => 'prometheus-alertmanager.service', blackbox => 'prometheus-blackbox-exporter.service', grafana => 'grafana-server.service');
 my %PORT = (prometheus => 9090, alertmanager => 9093, blackbox => 9115, grafana => 3000, node => 9100);
 
 # ---- where things are (every path injectable for the tests) ---------------------------------
@@ -105,6 +108,33 @@ sub _list ($v) { return ref $v eq 'ARRAY' ? @$v : (defined $v && length $v) ? ($
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub server      ($self) { return bool($self->fcfg->{server}) }
 sub retention   ($self) { return $self->fcfg->{retention} // '30d' }
+# features.metrics.retention_size: the most disk Prometheus may use for samples, whichever of the two retentions bites first.
+# `auto` (the default): half of the filesystem the data directory is on, so a metrics node on a small root never fills it
+# (30 days of a fleet's samples do not fit an 8 GB root); `none` leaves only the time retention; else a size like 4GB.
+sub retention_size ($self) { my $v = $self->fcfg->{retention_size}; return (defined $v && !ref $v && length $v) ? lc($v =~ s/\s+//gr) : 'auto' }
+sub retention_size_flag ($self) {
+    my $v = $self->retention_size;
+    return undef if $v eq 'none';
+    return uc $v if $v ne 'auto';
+    my $dir = -d $self->tsdb_dir ? $self->tsdb_dir : (-d '/var/lib/prometheus' ? '/var/lib/prometheus' : '/var/lib');
+    my ($rc, $out) = $self->runner->('df', '-B1', '--output=size', '--', $dir);
+    my ($bytes) = ($rc == 0 && defined $out) ? $out =~ /(\d{7,})/ : ();
+    return defined $bytes ? int($bytes / 2 / 1048576) . 'MB' : undef;
+}
+sub in_container ($self) { return Hearth::Util::in_container() ? 1 : 0 }
+# the systemd collector's unit filter (RE2, no $ or % or backslash: systemd's ExecStart would read those): Hearth's own
+# units and the units of the features enabled here, the metrics feature's exporters among them
+sub systemd_units_re ($self) {
+    my %u = map { $_ => 1 } values %UNIT_OF;
+    if (my $cli = $self->cli) {
+        for my $n (eval { $cli->features->names }) {
+            next unless eval { $cli->config->is_enabled($n) };
+            my $m = eval { $cli->features->get($n) } or next;
+            $u{$_} = 1 for grep { /^[A-Za-z0-9\@:_.-]+$/ } @{ ref $m->{units} eq 'ARRAY' ? $m->{units} : [] };
+        }
+    }
+    return '^(hearth-[a-z0-9-]+[.](service|timer)|' . join('|', map { s/\./[.]/gr } sort grep { !/^hearth-/ } keys %u) . ')';
+}
 # fleet.metrics: the node every other node lets scrape (one reader for every feature: Hearth::Util::metrics_node)
 sub metrics_node ($self) { return Hearth::Util::metrics_node($self->config->load) }
 sub fleet_nodes  ($self) { my $f = $self->config->load->{fleet}; return _list(ref $f eq 'HASH' ? $f->{nodes} : undef) }
@@ -172,6 +202,7 @@ sub check ($self) {
     my (@problems, @notes);
     my $f = $self->fcfg;
     push @problems, "retention '" . $self->retention . "' is not a time span like 30d, 12w or 1y" unless $self->retention =~ /^\d+[smhdwy]$/;
+    push @problems, "retention_size '" . $self->retention_size . "' is not auto, none or a size like 4GB" unless $self->retention_size =~ /^(auto|none|\d+(b|kb|mb|gb|tb))$/;
     push @problems, "listen '" . $self->listen . "' is not an IPv4 address" unless valid_ipv4($self->listen);
     push @problems, "targets_extra must be a list of { job, targets: [host:port, ...], labels: {} }" if defined $f->{targets_extra} && grep { !(ref $_ eq 'HASH' && defined $_->{job} && $_->{job} =~ /^[a-z][a-z0-9_-]*$/ && ref $_->{targets} eq 'ARRAY') } _list($f->{targets_extra});
     push @problems, "probes_extra: '$_' is not an http(s) URL" for grep { ref || !m{^https?://} } _list($f->{probes_extra});
@@ -579,11 +610,21 @@ sub render_dropin ($self, $which) {
     my $url = $self->url;
     my $head = "# Managed by hearth (metrics feature) -- do not edit; hearth apply rewrites it. The daemon's flags: the\n# package's /etc/default file is left as it is, this one wins.\n[Service]\n";
     if ($which eq 'node') {
-        return $head . "ExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=" . $self->listen . ":$PORT{node} --collector.textfile.directory=" . $self->textfile_dir . "\n";
+        my @flags = ('--web.listen-address=' . $self->listen . ":$PORT{node}", '--collector.textfile.directory=' . $self->textfile_dir);
+        # the systemd collector for Hearth's own units and the enabled features' alone: every unit on the box is five
+        # series, and a stock box has hundreds of units nobody here reads
+        push @flags, '--collector.systemd', '--collector.systemd.unit-include=' . $self->systemd_units_re;
+        # inside a container these collectors read the HYPERVISOR's kernel state through the shared /proc and /sys:
+        # every pool, dataset and zvol of the host, its sensors, its RAID -- meaningless for this node and, times
+        # the fleet, most of the server's series (a production trio layout: 243k series, 190k of them these)
+        push @flags, map { "--no-collector.$_" } qw(zfs diskstats mdadm hwmon thermal_zone edac nvme rapl cpufreq dmi btrfs xfs) if $self->in_container;
+        return $head . "ExecStart=\nExecStart=/usr/bin/prometheus-node-exporter @flags\n";
     }
     if ($which eq 'prometheus') {
+        my $rs = $self->retention_size_flag;
         return $head . "ExecStart=\nExecStart=/usr/bin/prometheus --config.file=" . $self->prom_dir . "/prometheus.yml --storage.tsdb.path=" . $self->tsdb_dir
-             . " --storage.tsdb.retention.time=" . $self->retention . " --web.listen-address=127.0.0.1:$PORT{prometheus} --web.external-url=${url}prometheus/ --web.route-prefix=/prometheus/\n";
+             . " --storage.tsdb.retention.time=" . $self->retention . (defined $rs ? " --storage.tsdb.retention.size=$rs" : '')
+             . " --web.listen-address=127.0.0.1:$PORT{prometheus} --web.external-url=${url}prometheus/ --web.route-prefix=/prometheus/\n";
     }
     if ($which eq 'alertmanager') {
         return $head . "ExecStart=\nExecStart=/usr/bin/prometheus-alertmanager --config.file=" . $self->prom_dir . "/alertmanager.yml --storage.path=/var/lib/prometheus/alertmanager"
@@ -712,7 +753,6 @@ sub tls_names ($self) { return $self->server ? ($self->site_host) : () }
 # ---- the files on disk ---------------------------------------------------------------------------
 
 sub dropin_path ($self, $unit) { return $self->systemd_etc . "/$unit.d/hearth-metrics.conf" }
-my %UNIT_OF = (node => 'prometheus-node-exporter.service', prometheus => 'prometheus.service', alertmanager => 'prometheus-alertmanager.service', blackbox => 'prometheus-blackbox-exporter.service', grafana => 'grafana-server.service');
 
 # write a file when it differs; returns 'wrote'/'rewrote' or nothing
 sub _put ($self, $path, $text, $mode = 0644, $group = undef) {

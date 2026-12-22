@@ -25,6 +25,7 @@ use Hearth::Storage;
 #       keep: { daily: 14, weekly: 8, monthly: 12 }
 #       paths: [/srv/wiki]                         # extra paths; /etc/hearth and the stores are always in
 #       schedule: "*-*-* 03:00:00"                 # systemd OnCalendar
+#       shared_once: true                           # a shared store is archived by one member of the pool a night (docs/backup.md)
 #       compression: zstd
 #
 # A remote repository is reached as root with hearth's own ssh identity and known_hosts
@@ -125,9 +126,10 @@ sub check ($self) {
     my $st = $self->state;
     if (!$st->{last_run}) { push @notes, 'no backup has run yet (hearth backup run, or wait for the nightly timer)' }
     else {
-        # per series: the root archive, and each store archived as its owner -- a failed one is named
+        # per series: the root archive, and each store archived as its owner -- a failed one is named; a shared
+        # store another member archived that night (skipped) is as good as done
         my $ser = ref $st->{series} eq 'HASH' ? $st->{series} : {};
-        my @failed = grep { ($ser->{$_}{status} // '') ne 'ok' } _series_order(keys %$ser);
+        my @failed = grep { ($ser->{$_}{status} // '') !~ /^(?:ok|skipped)$/ } _series_order(keys %$ser);
         for my $name (@failed) {
             my $s = $ser->{$name};
             push @problems, $name eq 'root' ? "the last backup failed ($st->{last_run}): $s->{error}"
@@ -174,7 +176,8 @@ sub status_text ($self) {
     my $age = ($self->{now} ? $self->{now}->() : time) - ($st->{epoch} // 0);
     my $when = $age < 3600 ? int($age / 60) . ' min ago' : $age < 86400 ? int($age / 3600) . ' h ago' : int($age / 86400) . ' d ago';
     return "last backup FAILED $when" unless $st->{status} eq 'ok';
-    my @stores = grep { $_ ne 'root' } _series_order(keys %{ ref $st->{series} eq 'HASH' ? $st->{series} : {} });
+    my $ser = ref $st->{series} eq 'HASH' ? $st->{series} : {};
+    my @stores = map { ($ser->{$_}{status} // '') eq 'skipped' && ($ser->{$_}{why} // '') =~ /by (\S+)/ ? "$_ (by $1)" : $_ } grep { $_ ne 'root' } _series_order(keys %$ser);
     return "last backup $when ($st->{archive}" . (@stores ? ' + ' . join(', ', @stores) : '') . ')';
 }
 
@@ -392,8 +395,8 @@ sub plan ($self, @also) {
 # returns back over a pipe. Not root (a test, --dry-run as a user): run as we are, and remember that the switch
 # did not happen ({ran_as_self}).
 sub run_as ($self, $uid, $gid, $what) {
-    if ($self->euid != 0) {
-        $self->{ran_as_self} = 1;
+    if ($self->euid != 0 || ($> != 0 && ref $what eq 'CODE')) {   # not root (a test says it is: the command path is faked, the code path cannot switch)
+        $self->{ran_as_self} = 1 if $self->euid != 0;
         return ref $what eq 'CODE' ? $what->() : $self->runner->(@$what);
     }
     return $self->runner->('setpriv', '--reuid', $uid, '--regid', $gid, '--clear-groups', '--', @$what) if ref $what eq 'ARRAY';
@@ -459,6 +462,41 @@ sub owner_checks ($self) {
     }
     return (\@problems, \@notes);
 }
+
+# ---- a shared store on a pool: one archive a night, by whoever runs first ---------------------------------
+# A pool's members mount the same store (docs/redundancy.md); without a vip to say who is live (the drive is
+# multi-active) each member would archive it -- three copies of the same files on the backup server every
+# night, and a backup server full of them. The store itself carries the claim: `<store>/.hearth-backup`, one
+# line of JSON written as the store's owner (the same pinned uid on every member), says which host started
+# and when it finished. A member that finds another's finish inside SHARED_WINDOW, or another's start inside
+# SHARED_BUSY with no end, skips the store and records that as its series' state (skipped, not failed). Its
+# own marker never stops it; a marker that says failed stops nobody. features.backup.shared_once: false
+# archives on every member regardless (a pool whose members do NOT share the store would set storage: local).
+use constant { SHARED_WINDOW => 20 * 3600, SHARED_BUSY => 4 * 3600 };
+sub shared_once ($self) { my $v = $self->fcfg->{shared_once}; return defined $v ? bool($v) : 1 }
+sub marker_path ($s) { return "$s->{path}/.hearth-backup" }
+sub read_marker ($self, $s) {
+    my @lines = $self->run_as($s->{uid}, $s->{gid}, sub { my $p = marker_path($s); return -f $p ? (slurp($p)) : () });
+    return undef unless @lines && $lines[0] !~ /^error: /;
+    my $m = eval { JSON::PP->new->decode(join "\n", @lines) };
+    return ref $m eq 'HASH' ? $m : undef;
+}
+sub write_marker ($self, $s, %m) {
+    my $json = JSON::PP->new->canonical->encode(\%m);
+    my @r = $self->run_as($s->{uid}, $s->{gid}, sub { spew_atomic(marker_path($s), "$json\n", 0644); return ('ok') });
+    die "cannot write the claim " . marker_path($s) . ": " . ($r[0] =~ s/^error: //r) . "\n" if @r && $r[0] =~ /^error: /;
+    return 1;
+}
+# why this node leaves the store alone tonight, or undef: archive it
+sub shared_skip ($self, $s, $now) {
+    return undef unless $s->{shared} && $self->shared_once;
+    my $m = $self->read_marker($s) or return undef;
+    return undef if ($m->{host} // '') eq $self->hostname;
+    return "archived by $m->{host} " . _ago($now - $m->{finished}) . ($m->{archive} ? " ($m->{archive})" : '') if ($m->{finished} // 0) > $now - SHARED_WINDOW;
+    return "being archived by $m->{host} (started " . _ago($now - $m->{started}) . ')' if !$m->{finished} && !$m->{failed} && ($m->{started} // 0) > $now - SHARED_BUSY;
+    return undef;
+}
+sub _ago ($s) { return $s < 3600 ? int($s / 60) . ' min ago' : $s < 86400 ? int($s / 3600) . ' h ago' : int($s / 86400) . ' d ago' }
 
 # ---- the backup itself --------------------------------------------------------------
 
@@ -539,10 +577,16 @@ sub run_backup ($self) {
         push @errors, "root: $e";
         push @report, "archive $root_archive FAILED: $e";
     };
-    # 2. the stores read as their owners
+    # 2. the stores read as their owners -- a shared one only when no other member of the pool has it tonight
     for my $s (@{ $plan->{own} }) {
         my $archive = "$host-$s->{name}-$stamp";
         my %rec = (archive => $archive, path => $s->{path}, user => $s->{user}, uid => $s->{uid}, shared => $s->{shared});
+        if (my $why = ($s->{problem} ? undef : eval { $self->shared_skip($s, $now) })) {
+            $series{ $s->{name} } = { %rec, archive => undef, status => 'skipped', why => $why };
+            push @report, "$s->{name} store: $why -- not archived here";
+            next;
+        }
+        my $claim = (!$s->{problem} && $s->{shared} && $self->shared_once) ? eval { $self->write_marker($s, host => $host, started => $now); 1 } : 0;
         my $size = eval {
             die "$s->{problem}\n" if $s->{problem};
             my ($n) = $self->as_owner($s, sub ($ctx) { $self->create_archive($archive, [ $s->{path} ], $ctx) });
@@ -553,10 +597,12 @@ sub run_backup ($self) {
             $series{ $s->{name} } = { %rec, status => 'failed', error => $e };
             push @errors, "$s->{name}: $e";
             push @report, "archive $archive as $s->{user} FAILED: $e";
+            eval { $self->write_marker($s, host => $host, started => $now, failed => ($self->{now} ? $self->{now}->() : time), error => substr($e, 0, 200)) } if $claim;
         }
         else {
             $series{ $s->{name} } = { %rec, status => 'ok', new_bytes => $size };
             push @report, "archive $archive read as $s->{user}" . _new($size) . ($self->{ran_as_self} ? ' (not root: read as myself)' : '');
+            eval { $self->write_marker($s, host => $host, started => $now, finished => ($self->{now} ? $self->{now}->() : time), archive => $archive) } if $claim;
         }
     }
     # 3. prune per series + compact, once something was written

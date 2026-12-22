@@ -19,6 +19,7 @@ features:
     enabled: true
     server: true                    # this node runs Prometheus, Alertmanager, the prober and Grafana
     retention: 30d                  # how long Prometheus keeps samples (15 s scrapes)
+    retention_size: auto            # and at most this much disk for them: auto = half the data directory's filesystem; none; or 4GB
     listen: 198.51.100.11           # the node exporter's address (default: this node's fleet address)
     mail_to: you@example.com        # alerts go here (default: the monitor's mail_to, else hostmaster@<base_domain>)
     mail_from: hearth@example.com   # (default: the monitor's mail_from, else hearth@<base_domain>)
@@ -81,7 +82,29 @@ name, since a site's name is what they check: those must resolve from the metric
 suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
 
 **Prometheus** listens on `127.0.0.1:9090` under `/prometheus/`, keeps `retention` of samples in
-`/var/lib/prometheus/metrics2`. **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
+`/var/lib/prometheus/metrics2` -- and at most `retention_size` of disk for them, whichever bites first. The
+default `auto` is half of the filesystem the data directory sits on (`df` at apply time), so a metrics node on
+a small root never fills it: thirty days of a 32-node fleet's samples do not fit an 8 GB root. `none` leaves
+the time retention alone; a size (`4GB`, `20GB`) is passed as given.
+
+**What a node exports.** The node exporter runs with the textfile collector (the doctor's and the fleet's
+numbers) and the systemd collector limited to Hearth's own units and the units of the features enabled on
+that node (`--collector.systemd.unit-include`): every unit on a box is five series, and a stock box has
+hundreds nobody here reads. Inside a container (`/run/systemd/container`) the collectors that read the
+hypervisor's kernel through the shared `/proc` and `/sys` are off -- zfs, diskstats, mdadm, hwmon,
+thermal_zone, edac, nvme, rapl, cpufreq, dmi, btrfs, xfs: every pool, dataset, zvol and sensor of the host
+showed up as that node's, and times a fleet of containers that was most of the server's series (a 32-node
+layout: 243,000 series, 190,000 of them these). A VM or bare metal keeps them all.
+
+**The journal and the apt cache.** Two things that filled the old fleet's root disks are capped on every
+Hearth node, metrics or not: hearthd ships `/usr/lib/systemd/journald.conf.d/hearth.conf` (256 MB of
+persistent journal in 32 MB files, two months, 64 MB in `/run`; a box that wants more adds a later-sorting
+drop-in under `/etc/systemd/journald.conf.d/`), and its apt installs tell apt not to keep the downloaded
+packages, with a full `hearth apply` cleaning a cache that still holds any (`cleaned the apt package cache (117
+files, 475 MB)`). The disk alerts (`share/metrics/rules/fleet.yml`) are RootDiskFilling (past 85 % for half
+an hour), RootDiskGrowingFast (more than 100 MB of free space lost in an hour AND still falling over the last
+quarter hour, for half an hour -- a writer that keeps going, not one large write) and RootDiskFillsSoon (at
+the pace of the last six hours the filesystem is full within three days and already past half). **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
 `127.0.0.1:3000`, configured through `GF_*` variables in its unit drop-in: the signed-in suite account from the
 `X-Remote-User` header the login's auth_request sets (trusted from this box only), auto sign-up, no login form
 of its own, no anonymous access, no analytics, update checks or news, cookies Secure when the site is https.

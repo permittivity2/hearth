@@ -147,10 +147,26 @@ sub apt_install ($self, @pkgs) {
     my @lock = ('-o', 'DPkg::Lock::Timeout=600');
     my ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', @lock, 'update');
     $self->{log}->("apt-get update failed (exit $rc); trying the install anyway") unless $rc == 0;
-    ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', '--no-install-recommends', @lock,
+    # Keep-Downloaded-Packages false: the .deb files go once installed (apt-get keeps them by default; half a
+    # gigabyte of old packages on an 8 GB root after a month of upgrades)
+    ($rc, $out, $err) = $self->{runner}->('apt-get', '-q', '-y', '--no-install-recommends', @lock, '-o', 'APT::Keep-Downloaded-Packages=false',
         '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', @pkgs);
     croak "apt-get install @pkgs failed (exit $rc):\n" . (_tail($err || $out) || "(apt-get printed nothing)\n") unless $rc == 0;
     return 1;
+}
+
+# ---- the apt cache: packages already installed need not stay on disk --------------
+# apt-get keeps every .deb it downloaded unless told otherwise (Hearth's installs say so since 0.78.0); a
+# node upgraded for weeks carried half a gigabyte of them on an 8 GB root. Run from apply when the cache
+# holds any: `apt-get clean`, as root, failure ignored (apt busy: the next apply gets it). Returns the change.
+sub apt_archives ($self) { return $self->{apt_archives} // $ENV{HEARTH_APT_ARCHIVES} // '/var/cache/apt/archives' }
+sub apt_clean ($self) {
+    return () unless $> == 0;
+    my @debs = glob($self->apt_archives . '/*.deb') or return ();
+    my $mb = 0; $mb += (-s $_) // 0 for @debs; $mb = int($mb / 1048576);
+    return ("would clean the apt package cache (@{[ scalar @debs ]} files, $mb MB)") if $self->{dry_run};
+    my ($rc) = $self->{runner}->('apt-get', '-q', 'clean');
+    return $rc == 0 ? ("cleaned the apt package cache (@{[ scalar @debs ]} files, $mb MB)") : ();
 }
 
 # ---- removing a feature's packages (hearth forget) ----------------------------

@@ -26,16 +26,35 @@ groups:
           summary: "{{ $labels.host }}: the root filesystem is {{ $value | printf \"%.0f\" }}% full"
           description: "Find what grew: journalctl --disk-usage, du -sh /var/log/* /var/cache/apt, the mail spool."
 
-      # A runaway writer, caught by rate rather than at 85 %: more than 100 MB of free space lost in an hour,
-      # sustained half an hour, is well above normal churn and below every flood seen so far.
+      # A runaway writer, caught by rate rather than at 85 % -- and only a writer that keeps going. Free space
+      # down more than 100 MB over the hour AND still falling over the last quarter hour (25 MB), both for half
+      # an hour: a log or a spool without bound (the old fleet's floods ran 85-190 MB/h for days). One large
+      # write -- a package upgrade, a database compaction, a backup cache -- drops the hour's figure for an hour
+      # and the quarter hour's for fifteen minutes, so it never holds for thirty: no mail about a step.
       - alert: RootDiskGrowingFast
-        expr: (node_filesystem_avail_bytes{job="node",mountpoint="/"} offset 1h) - node_filesystem_avail_bytes{job="node",mountpoint="/"} > 100 * 1024 * 1024
+        expr: |
+          ((node_filesystem_avail_bytes{job="node",mountpoint="/"} offset 1h) - node_filesystem_avail_bytes{job="node",mountpoint="/"} > 100 * 1024 * 1024)
+          and ((node_filesystem_avail_bytes{job="node",mountpoint="/"} offset 15m) - node_filesystem_avail_bytes{job="node",mountpoint="/"} > 25 * 1024 * 1024)
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.host }}: the root filesystem lost {{ $value | humanize1024 }}B of free space in the last hour"
-          description: "Something is writing a log or a spool without bound. On the node: journalctl --disk-usage; du -sh /var/log/* /var/cache/apt."
+          summary: "{{ $labels.host }}: the root filesystem keeps losing free space ({{ $value | humanize1024 }}B in the last hour, still falling)"
+          description: "Something is writing a log or a spool without bound. On the node: journalctl --disk-usage; du -sh /var/log/* /var/cache/apt /var/lib/prometheus."
+
+      # The forecast: at the pace of the last six hours the root filesystem is full inside three days, and it is
+      # already past half. Steady growth no single-hour rule sees (a time-series database with too long a
+      # retention for its disk, a mail store on the root), said while there is time to act.
+      - alert: RootDiskFillsSoon
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{job="node",mountpoint="/"}[6h], 3 * 86400) < 0
+          and (node_filesystem_avail_bytes{job="node",mountpoint="/"} / node_filesystem_size_bytes{job="node",mountpoint="/"}) < 0.5
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: at this pace the root filesystem is full within three days"
+          description: "Free space has fallen steadily for six hours. On the node: df -h /; du -xsh /var/log /var/lib/prometheus /var/cache/apt /srv; hearth metrics status (retention) on a metrics server."
 
       # An exporter the node declares (its feature is enabled there) has not answered for 10 minutes while the node
       # itself has: the daemon behind it, or the exporter, is down. HostDown covers the node job. A Hearth daemon's
