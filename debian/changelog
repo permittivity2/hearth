@@ -1,3 +1,30 @@
+hearthd (0.80.0) unstable; urgency=medium
+
+  [ calendar ]
+  * Mail links, as the old fleet had them: an incoming message to an account
+    that switched them on (calendar settings) gets one line in its footer,
+    "Add this to your calendar: <link>", and an X-Hearth-Calendar header;
+    the link opens a page pre-filled from the text (Hearth::Calendar::
+    MailExtract), or from the AI's proposal with "Propose with AI"; Save
+    makes the event and remembers the link; a reused link offers Open,
+    Update from this email, Add another. Links live 30 days.
+  * Arrival proposals: with the second switch and a third consent notice
+    (calendar:auto), a minute timer (hearth calendar propose-links) scores
+    new links (event words, dates, times; transactional and automated mail
+    and dismissed senders count against) and asks the AI for a proposal of
+    the likely ones; a Suggestions page with Save and Dismiss; a per-account
+    daily cap (features.calendar.ai.auto_per_account_per_day, 50); the
+    doctor notes links the runner gave up on; mail_links{job_state} on
+    /metrics; hearth calendar purge on a daily timer. docs/calendar.md.
+
+  [ mail ]
+  * features.mail.calendar_links on the mail pool turns the milter half on
+    (url, ttl_days, excerpt_chars); off unless set. The row and header are
+    written when a recipient has the switch; signed messages keep their
+    body. The milter fails open: a database it cannot reach costs the link,
+    never the mail. docs/mail.md.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 07:34:16 -0600
 hearthd (0.79.1) unstable; urgency=medium
 
   [ backup ]
