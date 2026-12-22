@@ -14,6 +14,17 @@ sees another's things because every question is scoped to the one asking:
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
 | **Mail** | subject, sender and recipients of the person's messages; the text too in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
 
+**Files, by what they say.** Once an account's files have been swept (`hearth drive index`, nightly; `docs/drive.md`,
+"Metadata and the index"), the Files source is answered from the drive's index and the words also match what the files
+say about themselves: keywords, description, tags (every level of `Places|USA|Utah` finds the photo), people, camera and
+lens, a document's title and author, a zip's contents. Four filters sit under the date range: **Files** *of any kind /
+photos / videos / audio / PDFs / documents / zip files* (`kind=image|video|audio|pdf|doc|archive`), **camera**
+(make or model), **person** and **tag**; they can be used without words ("photos by Acme"). On the files source the date range
+is the day a photo was *taken* (its own date; any other file: modified), and a photo hit says "taken 2026-08-03" and the
+camera. The same parameters on `GET /` and `/api/search`: `kind`, `camera`, `person`, `tag`. An account that has never been
+swept is answered by names alone (the filters that need the facts answer nothing). A photo's place is never part of any of
+this, and Ask mode's prompt is built from the hit lines, which carry no coordinates.
+
 Each source answers on its own; one failing costs the page that section ("Could not ask: ...") and
 nothing else. Up to 20 hits per source are shown, newest first, with "N, the newest 20 shown" when
 there are more. A hit links into the app that has it (the note, the file's download or folder, the
@@ -22,7 +33,7 @@ sources (none ticked = all).
 
 **Date range.** Two date boxes beside the checkboxes, *From* and *to* (`from` and `to`, `YYYY-MM-DD`; either may
 be empty; a bad date is ignored, a *from* after the *to* is swapped). Notes: last changed in the range;
-files: modified in it (from 00:00 of the first day to 23:59:59 of the last, the daemon's local time); calendar:
+files: taken in it (a photo's own date; any other file: modified) (from 00:00 of the first day to 23:59:59 of the last, the daemon's local time); calendar:
 events in it (a CalDAV `time-range` in the VEVENT filter, UTC days); mail: arrived in it (`SINCE`/`BEFORE`).
 Contacts have no date and ignore it ("(not contacts)" on the page). The results line says it: `12 results for
 "x" between 2026-11-01 and 2026-12-01`. Ask mode searches within the same range.
@@ -35,7 +46,7 @@ features:
 ```
 
 ```
-GET  /?q=words[&in=notes&in=files...][&from=YYYY-MM-DD][&to=YYYY-MM-DD]   the page
+GET  /?q=words[&in=notes&in=files...][&from=YYYY-MM-DD][&to=YYYY-MM-DD][&kind=image][&camera=..][&person=..][&tag=..]   the page
 GET  /api/search?q=words[&in=...][&from=..][&to=..]   the same as JSON (the range echoed as `range`), for the cookie or `Authorization: Bearer <session id>`
 GET  /?q=words&ask=1                    Ask mode (above)
 POST /ai/consent                        granted=1 + notice_sha256 (the one the page showed) agrees, granted=0 withdraws

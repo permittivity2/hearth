@@ -274,8 +274,9 @@ sub extract ($path, %o) {
                 # DJI writes its capture mode into the keywords field ('single', 'smart' ...): real settings, wrong field
                 delete $out{'image.keywords'} if defined $out{'image.keywords'} && ($info->{Make} // '') =~ /\bDJI\b/i
                     && $out{'image.keywords'} =~ /\A(?:single|smart|burst|aeb|hdr|hyperlight|timed|interval|pano(?:rama)?|night)\z/i;
-                $out{_faces} = _faces($info);
-                $out{_tags}  = _tags($info);
+                my ($faces, $tags) = (_faces($info), _tags($info));
+                $out{_faces} = $faces if @$faces;
+                $out{_tags}  = $tags if @$tags;
             }
             # a place is both coordinates, in range, or nothing
             delete @out{qw(gps.latitude gps.longitude)} if defined $out{'gps.latitude'} && defined $out{'gps.longitude'} && (abs($out{'gps.latitude'}) > 90 || abs($out{'gps.longitude'}) > 180);
