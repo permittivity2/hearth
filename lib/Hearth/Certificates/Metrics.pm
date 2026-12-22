@@ -18,7 +18,7 @@ use Hearth::Exporters ();
 #   hearth_cert_names{bundle}                      how many names the installed certificate covers
 # Where the suite's database answers (the dns issuers, any node with a database block and the schema):
 #   hearth_cert_domain_info{domain,bundle,state}   1; state in (the certificate covers it) | pending (assigned, not in the certificate yet)
-#                                                  | set_aside | dropped (leaves at the next renewal)
+#                                                  | set_aside | dropped (leaves at the next renewal); base_domain is listed in bundle suite
 #   hearth_cert_domain_set_aside_info{domain,bundle,reason}   1 per set-aside domain, the reason cut to 120 characters
 #   hearth_cert_bundle_info{bundle,kind,issued_by} 1
 #   hearth_cert_bundle_domains{bundle}             domains assigned (dropped ones not counted)
@@ -79,6 +79,7 @@ sub text ($certs) {
 
     if ($st) {
         my @dom = eval { $st->domains };
+        unshift @dom, { domain => $certs->base_domain, bundle => 'suite' } if $sb{suite};     # the base domain is the suite bundle's own: no row in bundle_domains
         my (%members, %pending, $aside);
         push @{ $members{ $_->{bundle} } }, $_ for @dom;
         for my $d (@dom) {

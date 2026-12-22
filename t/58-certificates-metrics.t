@@ -77,6 +77,7 @@ has qr/^hearth_cert_names\{bundle="suite"\} 2$/m, 'names counted';
 has qr/^hearth_cert_bundle_current\{bundle="suite"\} 1$/m, 'suite: installed is the newest';
 has qr/^hearth_cert_bundle_current\{bundle="domains-1"\} 0$/m, 'domains-1: behind the suite\'s newest';
 unlike $t, qr/bundle_current\{bundle="domains-2"\}|not_after_seconds\{bundle="domains-2"/, 'not installed here: no series';
+has qr/^hearth_cert_domain_info\{bundle="suite",domain="home\.test",state="in"\} 1$/m, "the base domain is the suite bundle's domain";
 has qr/^hearth_cert_domain_info\{bundle="domains-1",domain="alpha\.example",state="in"\} 1$/m, 'a covered domain is in';
 has qr/^hearth_cert_domain_info\{bundle="domains-1",domain="beta\.example",state="pending"\} 1$/m, 'an assigned but uncovered domain is pending';
 has qr/^hearth_cert_domain_info\{bundle="domains-1",domain="gone\.example",state="dropped"\} 1$/m, 'dropped';

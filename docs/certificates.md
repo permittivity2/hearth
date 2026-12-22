@@ -275,7 +275,7 @@ server's **Certificates** dashboard (`metrics.<base_domain>`, folder Hearth) rea
 | `hearth_cert_bundle_not_after_seconds{bundle,kind}` | every node | when the installed certificate ends (unix time); scope node: `bundle="node"`, `kind="node"` |
 | `hearth_cert_bundle_current{bundle}` | every node | 1 = installed is the suite's newest, 0 = behind; always 1 under scope node; absent while the node has not learned the newest (a pull keeps the last listing in `bundles/.newest.json`) |
 | `hearth_cert_names{bundle}` | every node | names the installed certificate covers |
-| `hearth_cert_domain_info{domain,bundle,state}` | nodes that see the suite database | 1 per domain; state `in`, `pending` (assigned, not in the certificate yet), `set_aside`, `dropped` (leaves at the next renewal) |
+| `hearth_cert_domain_info{domain,bundle,state}` | nodes that see the suite database | 1 per domain; state `in`, `pending` (assigned, not in the certificate yet), `set_aside`, `dropped` (leaves at the next renewal); `base_domain` is listed in bundle `suite` |
 | `hearth_cert_domain_set_aside_info{domain,bundle,reason}` | same | 1 per set-aside domain; the reason cut to 120 characters |
 | `hearth_cert_bundle_info{bundle,kind,issued_by}` | same | 1 per bundle |
 | `hearth_cert_bundle_domains{bundle}`, `hearth_cert_pending_additions{bundle}` | same | domains assigned (not counting the leaving ones) / waiting for the next order |
