@@ -38,6 +38,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #       root: /srv/hearth/drive          # where the files live (a drop-in lets the daemon write there)
 #       max_file_mb: 2048                # the biggest single upload, either door
 #       max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
+#       page_rows: 200                   # the rows of a folder on one page (a pager and Previous/Next beyond; the quick view still steps through the whole folder)
 #       quota: 0                         # everyone's folder limit (10G, 500M; 0 = unlimited); drive.quotas overrides per account
 #       trash_days: 30                   # what the page deleted is dropped from <folder>/.Trash/ after this many days
 #       storage: auto                    # local | shared | auto: is the root on storage other nodes share (docs/drive.md,
@@ -258,6 +259,7 @@ sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "root must be an absolute path (got '" . $self->root . "')" unless $self->root =~ m{^/};
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb max_zip_mb trash_days);
+    push @{ $r->{problems} }, "page_rows must be a whole number of 1 or more (the rows of a folder on one page; got '$self->fcfg->{page_rows}')" if defined $self->fcfg->{page_rows} && $self->fcfg->{page_rows} !~ /^[1-9]\d*$/;
     my $q = $self->fcfg->{quota};
     push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
     my %s = Hearth::Storage::check($self, $self->root, $self->service_user);

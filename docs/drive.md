@@ -30,6 +30,7 @@ features:
     root: /srv/hearth/drive          # where the files live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
+    page_rows: 200                   # the rows of a folder on one page ("Large folders")
     quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
@@ -56,10 +57,14 @@ fills the window:
   (a folder opens, a file downloads), **Size**, **Shared**, **Uploaded** (the file's time), **Type** (a
   word from the name: Folder, Image, Video, Audio, PDF, Document, Spreadsheet, Presentation, Text,
   Archive, Code, or File), a checkbox per row (below), and a menu per row (Download, *Open in a new tab*
-  for images, PDFs and text, Rename, Move to a folder, Move to trash).
+  for images, PDFs and text, Rename, Move to a folder, Move to trash). The heading carries the folder's
+  count (*Uploads 30,371 items*) and a folder bigger than a page is shown a page at a time ("Large folders").
 - **Shared** says *no*, or who the item is shared with, comma-separated: each person's address, then
   the public links as a count -- *bob@example.com, shop@example.com, 2 links*. Click it and the row's
-  panel opens with two parts. **People**: each address with **Remove**, and a box to type the next
+  panel opens (one panel for the whole page, moved into the row you click and filled then, so a row
+  stays small; without scripts the link is a page, `GET /share?path=<item>`, with the same panel and the
+  item's Rename, Move and Trash under it, and with `Accept: application/json` it answers the panel's
+  `{ ok, people, links, summary }`) with two parts. **People**: each address with **Remove**, and a box to type the next
   address and **Share** (the account's own address or one of its aliases; "No account with that
   address" otherwise, and nothing more). **Links**: each to copy or **Revoke**, with **Add a link** (1,
   7, 30 days or no expiry). The page's script does all four without a page load (`POST /grant`,
@@ -92,6 +97,41 @@ Names on disk are UTF-8 bytes; the page decodes them to show them and encodes th
 JSON. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
 than a redirect.
 
+## Large folders
+
+A folder is shown **a page at a time**: `features.drive.page_rows` rows (default 200; a whole number of 1 or
+more, which `hearth doctor` checks). Under the old one-page-for-everything layout a folder of 30,000 files was a
+page of tens of megabytes and its scripts -- the selection bar, the quick view -- ran seconds late or never, so
+a click downloaded a file instead of selecting it. Now a page of 200 rows with shares is about 250 KB (it was
+over 800 KB, and grew with the folder) and the scripts are there at once.
+
+- **The pager**, above and below the table: *1-200 of 30,371*, **Previous** and **Next** as plain links
+  (`?from=<offset>`, 0-based, folders first as always), and **Show all** (`?show=all`) when the folder has at
+  most 2,000 entries (*Show pages* gets back). `from` past the end is the last page, nonsense is the first.
+  A folder that fits has no pager. It works without scripts. The same goes for a folder shared by link or with
+  a person.
+- **The quick view steps through the whole folder**, not the 200 on the page: the first time the overlay opens,
+  the page fetches `GET /api/list?path=<folder>&viewable=1` -- `{ total, truncated, items: [ { name, rel, kind,
+  size } ] }`, the folder's files in listing order, `kind` one of `image video pdf text` (or null for a file it
+  cannot show; `viewable=1` leaves those out), at most 20,000 items (`truncated: true` beyond, and the position
+  reads *3 of 20,000+*) -- and Previous/Next, the arrow keys and swipes go through that list (*3 of 6,934*). The
+  row underneath follows only when the file is on the current page; a reload (`#view=<name>`) reopens a file on
+  another page from the list. A list that does not come (an error) leaves the page's own rows to step through. A
+  shared folder answers the same on `?list=1` (`rel` inside the share).
+- **Select all** is the box in the table's head, and it cycles on a click: *nothing* -> the line through it,
+  **every row on this page** -> the check mark, **all 30,371 in this folder** -> nothing. Each state says in its
+  hover title (and `aria-label`) what it is and what the next click does (*Selected: the 200 on this page --
+  click for all 30,371 in this folder*), and the bar repeats it in words (*200 on this page selected*, *All
+  30,371 in this folder selected*). Ticking or clearing one box drops back from the whole folder to the page. In
+  the whole-folder state the bar's form carries `all=1&folder=<folder>`, and **Trash**, **Move**, **Download** and
+  **Share** (`/delete`, `/move`, `/zip`, `/grant`) act on every entry of that folder, server-side, whatever page
+  was ticked (the posted `path`s are then ignored; a Download over `max_zip_mb` is refused with the usual word,
+  and the answers carry a `count` instead of every path). A folder that fits on its page has no third state: the
+  box is a plain select-all. Without scripts there is no head box (a plain form cannot tick the rows), and the bar
+  of a paged folder offers *Download all* and *Trash all* as plain submit buttons.
+- **Light rows**: a row's Shared column and its menu are one link each; the one popup of each kind that the page
+  has is moved into the row you click and filled then.
+
 ## Viewing
 
 With the page's script, the list behaves like a desktop file manager and a file opens in a **quick
@@ -102,7 +142,7 @@ view**, an overlay over the dimmed page:
   one. The checkboxes and the bar over the table (Move, Share, Download, Trash) are the same selection:
   a click ticks the row's box, a ticked box shows in the row, and shift on a box extends from the last
   one. A folder shared with you, or by a link, has the same selecting (no boxes, so nothing to act on).
-- **A double click opens.** A folder is entered; a file the quick view knows opens in it; any other
+- **A double click opens** (a pager link is outside the table and is never taken for a row click). A folder is entered; a file the quick view knows opens in it; any other
   file downloads, as its link always did. Enter on a focused name does the same at once.
 - **The quick view** shows an **image** fitted to the window, a **video** in a player with controls, a
   **PDF** in the browser's own viewer and **text** (`.txt`, `.md`, `.log`, `.csv`, `.json`, `.yml` ...)

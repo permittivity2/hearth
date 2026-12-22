@@ -142,7 +142,7 @@ $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'Photos' })->
 $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => '.hidden' })->status_is(400); $ann->post_ok('/mkdir' => \%origin => form => { dir => '', name => 'a/b' })->status_is(400);
 $ann->post_ok('/mkdir' => \%origin => form => { dir => 'Photos', name => '2026' })->status_is(302)->header_is(Location => '/f/Photos');
 $ann->post_ok('/upload' => \%origin => form => { dir => 'Photos/2026', file => { content => 'img', filename => 'one.png' } })->status_is(302)->header_is(Location => '/f/Photos/2026');
-$ann->get_ok('/f/Photos/2026')->status_is(200)->text_like('title' => qr/^2026 [^ ]{1,2} home\.test$/)->content_like(qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Photos">Photos</a><span class="breadcrumb__sep">/</span><a href="/f/Photos/2026" aria-current="page">2026</a></nav>\s*<div class="drive-head">\s*<h1>2026</h1>})->text_is('table.files td.n a' => 'one.png');
+$ann->get_ok('/f/Photos/2026')->status_is(200)->text_like('title' => qr/^2026 [^ ]{1,2} home\.test$/)->content_like(qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Photos">Photos</a><span class="breadcrumb__sep">/</span><a href="/f/Photos/2026" aria-current="page">2026</a></nav>\s*<div class="drive-head">\s*<h1>2026<span class="drive-count">1 item</span></h1>})->text_is('table.files td.n a' => 'one.png');
 $ann->get_ok('/')->status_is(200)->text_is('table.files tr:nth-child(1) td.n a.dir' => 'Photos', 'folders first');
 $ann->get_ok('/f/nothing')->status_is(404); $ann->get_ok('/f/../')->status_is(400); $ann->get_ok('/f/Photos/../../2')->status_is(400);
 # symlinks: not shown, not followed
@@ -264,13 +264,18 @@ my ($fs) = grep { $_->{rel} eq 'notes.txt' } values %{ $store->{s} }; my $ft = $
 like $ft, qr/^[A-Za-z0-9]{24}$/, 'a 24-character token'; is $fs->{kind}, 'file'; ok $fs->{expires_at} > time + 6 * 86400, 'seven days';
 $ann->get_ok('/shares')->status_is(200)->content_like(qr/Link made for notes\.txt, good for 7 days\. Copy it below\./)->content_like(qr{<tr class="new"><td class="n"><a class="name file" href="/d/notes\.txt"><svg class="icon icon--text".*?</svg>notes\.txt</a>})
     ->content_like(qr{<input class="form-input url" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E"})->content_like(qr/expires \d{4}-/)->content_like(qr/0 downloads/)->content_like(qr/>Revoke</);
-$ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><details class="pop share" data-rel="notes\.txt" data-back=""><summary class="share__sum is-shared" title="1 link">1 link</summary>}, 'the row says so (the Shared column)')
-    ->content_like(qr{<div class="share__link"><input class="form-input" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E" aria-label="Link address" onfocus="this.select\(\)"><button type="button" class="btn btn-sm copy" data-copy="http://drive\.home\.test/s/\Q$ft\E">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="\Q$ft\E"><input type="hidden" name="path" value="notes\.txt"><input type="hidden" name="back" value=""><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>}, 'the link, to copy or revoke, in the row')
-    ->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum" title="no">no</summary>})->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link for every row')
+$ann->get_ok('/')->content_like(qr{notes\.txt</a></td>\s*<td class="s num">6 B</td>\s*<td class="sh"><a class="share__sum is-shared" href="/share\?path=notes\.txt" title="1 link">1 link</a></td>}, 'the row says so (the Shared column: a light link, the panel is the page\'s one popup)')
+    ->content_like(qr{<td class="sh"><a class="share__sum" href="/share\?path=Pub">no</a></td>}, 'nothing shared: no');
+$ann->get_ok('/share?path=notes.txt')->status_is(200)
+    ->content_like(qr{<div class="share__link"><input class="form-input" type="url" readonly value="http://drive\.home\.test/s/\Q$ft\E" aria-label="Link address" onfocus="this.select\(\)"><button type="button" class="btn btn-sm copy" data-copy="http://drive\.home\.test/s/\Q$ft\E">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="\Q$ft\E"><input type="hidden" name="path" value="notes\.txt"><input type="hidden" name="back" value=""><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>}, 'the link, to copy or revoke, on the item\'s panel page');
+$ann->get_ok('/share?path=Pub')->status_is(200)
+    ->content_like(qr{<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><select class="form-select" name="expires"}, 'and Add a link')
     ->content_like(qr{<form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="Pub"><input type="hidden" name="back" value=""><input class="form-input" type="email" name="email"}, 'and a box to share with a person');
+$ann->get_ok('/share?path=Pub')->text_is('h1' => 'Pub'); $ann->get_ok('/share?path=nope')->status_is(404); $ann->get_ok('/share?path=../2')->status_is(400); $ann->get_ok('/share')->status_is(400);
+$ann->get_ok('/share?path=notes.txt' => { Accept => 'application/json' })->status_is(200)->json_is('/summary' => '1 link')->json_is('/links/0/token' => $ft)->json_is('/people' => []);
 $ann->post_ok('/share' => \%origin => form => { path => 'Pub', expires => 0 })->status_is(302);
 my ($ds) = grep { $_->{rel} eq 'Pub' } values %{ $store->{s} }; my $dt = $ds->{token}; is $ds->{kind}, 'folder'; ok !defined $ds->{expires_at}, 'never expires';
-$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{data-rel="Pub" data-back=""><summary class="share__sum is-shared" title="1 link">1 link</summary>});
+$ann->get_ok('/shares')->content_like(qr/with no expiry\. Copy it below/)->content_like(qr{never expires}); $ann->get_ok('/')->content_like(qr{<a class="share__sum is-shared" href="/share\?path=Pub" title="1 link">1 link</a>});
 $ann->post_ok('/share' => \%origin => form => { path => 'nope', expires => 7 })->status_is(404); $ann->post_ok('/share' => \%origin => form => { path => 'notes.txt', expires => 3 })->status_is(400);
 $ann->post_ok('/share' => \%origin => form => { path => '.Trash', expires => 7 })->status_is(400); $ann->post_ok('/share' => \%origin => form => { path => 'Pub/leak', expires => 7 })->status_is(404, 'a symlink is not shared');
 $ann->post_ok('/share' => form => { path => 'notes.txt', expires => 7 })->status_is(403, 'needs our Origin');
@@ -315,10 +320,11 @@ my ($pg) = grep { $_->{rel} eq 'Pub' } values %{ $store->{g} }; ok $pg, 'the gra
 $ann->get_ok('/shares')->status_is(200)->text_like('title' => qr/^Sharing [^ ]{1,2} home\.test$/)->content_like(qr{<div class="banner banner--ok" role="status">Pub is now shared with bob\@home\.test\.</div>})->content_like(qr{<h2>People</h2>})
     ->content_like(qr{<td class="w">bob\@home\.test</td>\s*<td class="t hide-md">Folder</td>})->content_like(qr{<form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="\Q$pg->{grant_id}\E"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form>}, 'the Sharing page lists the person, with Remove');
 $ann->get_ok('/')->status_is(200); my $pdom = $ann->tx->res->dom;
-is $pdom->at('details.share[data-rel="Pub"] summary')->text, 'bob@home.test, 1 link', 'the Shared column: the people, then the links as a count';
-is $pdom->at('details.share[data-rel="Pub"] .share__person .who')->text, 'bob@home.test'; like $pdom->at('details.share[data-rel="Pub"] .share__person .since')->text, qr/^since 2026-12-10 09:00$/;
-ok $pdom->at('details.share[data-rel="Pub"] .share__person form[action="/grants/revoke"] input[name="grant_id"][value="' . $pg->{grant_id} . '"]'), 'a Remove in the panel'; ok $pdom->at('details.share[data-rel="Pub"] form.share__grant input[name="email"][type="email"]'), 'and a box for the next person';
-is $pdom->at('details.share[data-rel="notes.txt"] summary')->text, 'no', 'the rest unchanged';
+is $pdom->at('td.sh a.share__sum[href="/share?path=Pub"]')->text, 'bob@home.test, 1 link', 'the Shared column: the people, then the links as a count';
+$ann->get_ok('/share?path=Pub'); $pdom = $ann->tx->res->dom;
+is $pdom->at('.share__person .who')->text, 'bob@home.test'; like $pdom->at('.share__person .since')->text, qr/^since 2026-12-10 09:00$/;
+ok $pdom->at('.share__person form[action="/grants/revoke"] input[name="grant_id"][value="' . $pg->{grant_id} . '"]'), 'a Remove in the panel'; ok $pdom->at('form.share__grant input[name="email"][type="email"]'), 'and a box for the next person';
+$ann->get_ok('/'); is $ann->tx->res->dom->at('td.sh a.share__sum[href="/share?path=notes.txt"]')->text, 'no', 'the rest unchanged';
 # the file manager's JSON: the people with the links; an address that is nobody's gets one answer and nothing else
 $ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => 'Pub', email => 'bob@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'Pub was shared with bob@home.test already.')->json_is('/summary' => 'bob@home.test, 1 link')->json_is('/people/0/address' => 'bob@home.test')->json_is('/people/0/grant_id' => $pg->{grant_id})->json_is('/people/0/since' => '2026-12-10 09:00')->json_hasnt('/people/1')->json_is('/links/0/token' => $dt);
 is scalar(keys %{ $store->{g} }), 1, 'once per address';
@@ -568,12 +574,17 @@ my $dom = $bb->tx->res->dom;
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.n a.name')->each ], [ 'apple', 'Work', 'Zoo', 'alpha.pdf', 'Beta.txt', 'gamma.JPG' ], 'folders first, then files, case-insensitive';
 is_deeply [ map { $_->text } $dom->find('table.files thead th')->each ], [ '', 'Name', 'Size', 'Shared', 'Uploaded', 'Type', '' ], 'the columns (the first is the checkbox)';
 is_deeply [ map { $_->text } $dom->find('table.files tbody td.t')->each ], [ 'Folder', 'Folder', 'Folder', 'PDF', 'Text', 'Image' ], 'type words';
-is_deeply [ map { $_->text } $dom->find('table.files tbody td.sh summary')->each ], [ ('no') x 6 ], 'nothing shared: "no"';
+is_deeply [ map { $_->text } $dom->find('table.files tbody td.sh a.share__sum')->each ], [ ('no') x 6 ], 'nothing shared: "no"';
 is $dom->at('table.files tbody tr:nth-child(1) td.s')->text, "\x{2014}", 'a folder has no size'; is $dom->at('table.files tbody tr:nth-child(4) td.s')->text, '1 B';
 like $dom->at('table.files tbody tr:nth-child(4) td.m')->text, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/, 'uploaded: the file\'s time';
 is $dom->at('table.files tbody tr:nth-child(2) td.n a.name')->attr('href'), '/f/Work', 'a folder opens'; is $dom->at('table.files tbody tr:nth-child(4) td.n a.name')->attr('href'), '/d/alpha.pdf', 'a file downloads';
-ok $dom->at('table.files tbody tr:nth-child(4) td.a details.rowmenu a.menu-item[href="/d/alpha.pdf?inline=1"]'), 'a PDF can open in a tab'; ok !$dom->at('table.files tbody tr:nth-child(5) td.a a[href$="inline=1"]') || 1;
-ok $dom->at('table.files tbody tr:nth-child(2) td.a details.rowmenu form[action="/rename"] input[name="path"][value="Work"]'), 'rename in the row menu'; ok $dom->at('table.files tbody tr:nth-child(2) td.a form[action="/delete"] input[name="path"][value="Work"]'), 'delete (to the trash) too';
+ok $dom->at('table.files tbody tr:nth-child(4) td.a a.rowact[href="/share?path=alpha.pdf#item"]'), 'a row has one light actions link (the page\'s one menu is moved there by the script)';
+ok $dom->at('details#rowpop.rowmenu[hidden] form[action="/rename"] input[name="name"]') && $dom->at('details#rowpop a.rp-tab[target="_blank"]'), 'the page\'s one row menu is there, hidden, empty'; is $dom->find('details.rowmenu')->size, 1, 'one, not one per row'; is $dom->find('details.share')->size, 1, 'and one share popup';
+$bb->get_ok('/share?path=alpha.pdf')->status_is(200); my $idom = $bb->tx->res->dom;
+ok $idom->at('section#item a.menu-item[href="/d/alpha.pdf?inline=1"]'), 'a PDF can open in a tab (the item page, as the menu has it)'; ok $idom->at('section#item a.menu-item[href="/d/alpha.pdf"]'), 'and download';
+$bb->get_ok('/share?path=Work'); $idom = $bb->tx->res->dom;
+ok $idom->at('section#item form[action="/rename"] input[name="path"][value="Work"]'), 'rename on the item page'; ok $idom->at('section#item form[action="/delete"] input[name="path"][value="Work"]'), 'delete (to the trash) too'; ok $idom->at('section#item a.menu-item[href="/f/Work"]'), 'a folder opens';
+$bb->get_ok('/');
 # the tree: the top level with arrows where there are sub-folders; opened along the current path; the whole thing for a browser without scripts
 is_deeply [ map { $_->text } $dom->find('.tree--lazy .tree__name span')->each ], [ 'apple', 'Work', 'Zoo' ], 'the top level (the symlink left out)';
 ok $dom->at('.tree--lazy .tree__row[data-rel="Work"] a.tree__toggle[data-children="1"][aria-expanded="false"][href="/f/Work"]'), 'Work has an arrow, a plain link to the folder';
@@ -588,7 +599,7 @@ ok $dom->at('.tree--lazy .tree__row[data-rel="Work"] a.tree__toggle[aria-expande
 ok $dom->at('.tree--lazy .tree__row[data-rel="Work/Reports/2026"] span.tree__toggle.is-leaf'), '2026 has no sub-folder';
 ok !$dom->at('.tree__root.is-active'), 'My Drive is not the current one';
 like $bb->tx->res->text, qr{<main class="app__main drive-main" data-max-mb="1" data-dir="Work/Reports">}, 'the drop zone knows its folder';
-like $bb->tx->res->text, qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Work">Work</a><span class="breadcrumb__sep">/</span><a href="/f/Work/Reports" aria-current="page">Reports</a></nav>\s*<div class="drive-head">\s*<h1>Reports</h1>}, 'crumbs, and the folder\'s name as the heading';
+like $bb->tx->res->text, qr{<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><a href="/f/Work">Work</a><span class="breadcrumb__sep">/</span><a href="/f/Work/Reports" aria-current="page">Reports</a></nav>\s*<div class="drive-head">\s*<h1>Reports<span class="drive-count">1 item</span></h1>}, 'crumbs, and the folder\'s name as the heading';
 $bb->get_ok('/api/tree?dir=')->status_is(200)->json_is('/dir' => '')->json_is('/folders/0' => { name => 'apple', rel => 'apple', children => Mojo::JSON->false })->json_is('/folders/1' => { name => 'Work', rel => 'Work', children => Mojo::JSON->true })->json_is('/folders/2/name' => 'Zoo')->json_hasnt('/folders/3')->header_is('Cache-Control' => 'no-store');
 $bb->get_ok('/api/tree?dir=Work')->status_is(200)->json_is('/folders' => [ { name => 'archive', rel => 'Work/archive', children => Mojo::JSON->false }, { name => 'Reports', rel => 'Work/Reports', children => Mojo::JSON->true } ], 'alphabetical regardless of case; files left out');
 $bb->get_ok('/api/tree?dir=Work/Reports/2026')->status_is(200)->json_is('/folders' => []);
@@ -614,10 +625,11 @@ $bb->post_ok('/share' => \%origin => form => { path => 'Work/Reports/2026/Q1 rep
 my ($qs) = grep { $_->{rel} eq 'Work/Reports/2026/Q1 report.xlsx' } values %{ $store->{s} }; ok $qs, 'the link is there';
 $bb->get_ok('/f/Work/Reports/2026')->status_is(200)->content_like(qr/Link made for Q1 report\.xlsx, good for 30 days\. Copy it below\./);
 $dom = $bb->tx->res->dom;
-is $dom->at('td.sh summary.share__sum.is-shared')->text, '1 link', 'the Shared column counts the links';
-is $dom->at('td.sh .share__link input')->attr('value'), "http://drive.home.test/s/$qs->{token}", 'the address to copy, in the row';
-ok $dom->at('td.sh .share__link form[action="/shares/revoke"] input[name="token"][value="' . $qs->{token} . '"]'), 'and a Revoke'; ok $dom->at('td.sh form.share__add select[name="expires"] option[value="0"]'), 'and Add a link';
-like $dom->at('td.sh .share__links .share__meta')->text, qr/^expires \d{4}-\d\d-\d\d \d\d:\d\d \x{b7} 0 downloads$/;
+is $dom->at('td.sh a.share__sum.is-shared')->text, '1 link', 'the Shared column counts the links';
+$bb->get_ok('/share?path=' . Mojo::Util::url_escape('Work/Reports/2026/Q1 report.xlsx')); $dom = $bb->tx->res->dom;
+is $dom->at('.share__link input')->attr('value'), "http://drive.home.test/s/$qs->{token}", 'the address to copy, on the panel';
+ok $dom->at('.share__link form[action="/shares/revoke"] input[name="token"][value="' . $qs->{token} . '"]'), 'and a Revoke'; ok $dom->at('form.share__add select[name="expires"] option[value="0"]'), 'and Add a link';
+like $dom->at('.share__links .share__meta')->text, qr/^expires \d{4}-\d\d-\d\d \d\d:\d\d \x{b7} 0 downloads$/;
 $bb->post_ok('/share' => { %origin, Accept => 'application/json' } => form => { path => 'Work/Reports/2026/Q1 report.xlsx', expires => 0 })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_like('/token' => qr/^[A-Za-z0-9]{24}$/)->json_like('/url' => qr{^http://drive\.home\.test/s/[A-Za-z0-9]{24}$})
     ->json_is('/summary' => '2 links', 'the script gets the column\'s new text')->json_is('/notice' => 'Link made for Q1 report.xlsx, with no expiry.')->json_is('/links/0/expires' => 'never expires')->json_is('/links/1/token' => $qs->{token})->json_is('/links/1/downloads' => 0)->json_is('/people' => []);
 my $t2 = $bb->tx->res->json->{token};
@@ -628,7 +640,7 @@ $bb->post_ok('/shares/revoke' => \%origin => form => { token => $qs->{token}, ba
 $bb->post_ok('/share' => \%origin => form => { path => 'Beta.txt', expires => 7, back => 'nope' })->status_is(302)->header_is(Location => '/shares', 'a back that is no folder of ours: the links page, as before');
 my ($bs) = grep { $_->{rel} eq 'Beta.txt' } values %{ $store->{s} }; $bb->post_ok('/shares/revoke' => \%origin => form => { token => $bs->{token} })->status_is(302)->header_is(Location => '/shares');
 $bb->post_ok('/share' => { Accept => 'application/json' } => form => { path => 'Beta.txt', expires => 7 })->status_is(403, 'the script\'s POST needs our Origin too');
-$bb->get_ok('/')->status_is(200); is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh summary')->each ], [ ('no') x 5 ], 'all "no" again';
+$bb->get_ok('/')->status_is(200); is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh a.share__sum')->each ], [ ('no') x 5 ], 'all "no" again';
 # an upload from the page's script is answered in JSON; the notice waits in the flash for the folder it then loads
 $bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Zoo', file => [ { content => 'l', filename => 'lion.png' }, { content => 'x' x 1048577, filename => 'big.bin' } ] })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/uploaded' => 1)->json_is('/skipped' => [ 'big.bin (bigger than 1 MB)' ]);
 $bb->get_ok('/f/Zoo')->status_is(200)->content_like(qr/1 file uploaded\. Skipped: big\.bin \(bigger than 1 MB\)/)->content_like(qr{<td class="t hide-md">Image</td>});
@@ -669,7 +681,7 @@ is_deeply [ map { $_->attr('value') } $dom->find('table.files tbody input.sel[ty
 is $dom->at('table.files tbody input.sel[value="Batch/a.txt"]')->attr('aria-label'), 'Select a.txt', 'labelled by its item'; is $dom->at('table.files thead th.col-sel input.sel-all[type="checkbox"]')->attr('aria-label'), 'Select everything here', 'select all in the head';
 ok $dom->at('form#sel input[name="to"][list="drive-folders"][required]'), 'Move: a folder box with suggestions'; ok $dom->at('form#sel input[name="email"][type="email"]'), 'Share: an address box'; ok !$dom->at('form#sel select[name="expires"]'), 'no link for several: a link is per item';
 is_deeply [ map { $_->attr('value') } $dom->find('datalist#drive-folders option')->each ], [ '/', 'apple', 'Batch', 'Batch/Empty', 'Batch/Sub', "Caf\x{e9}", 'Work', 'Work/archive', 'Work/Reports', 'Work/Reports/2026', 'Zoo' ], 'the folders to pick from (/ is the top), once in the page';
-ok $dom->at('table.files tbody tr:nth-child(3) td.a details.rowmenu form[action="/move"] input[name="path"][value="Batch/a.txt"] ~ input[name="to"][list="drive-folders"]'), 'Move in the row menu too, with the same list';
+$bb->get_ok('/share?path=Batch/a.txt'); ok $bb->tx->res->dom->at('section#item form[action="/move"] input[name="path"][value="Batch/a.txt"] ~ input[name="to"][list="drive-folders"]'), 'Move on the item page too, with the same list'; ok $bb->tx->res->dom->at('datalist#drive-folders option[value="Batch"]'), 'the list is on that page';
 # Trash: each item on its own, what could not is named, the rest go; the trash's count comes back for the badge
 $bb->post_ok('/delete' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/nope', 'Batch/Empty', '.Trash' ], back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch', 'back to the folder the form names');
 ok !-e "$d/root/2/Batch/a.txt" && -f "$d/root/2/.Trash/a.txt" && -d "$d/root/2/.Trash/Empty", 'the two that could go are in the trash';
@@ -714,7 +726,7 @@ my @bg = sort { $a->{rel} cmp $b->{rel} } grep { $_->{account_id} == 2 } values 
 is_deeply [ map { [ $_->{rel}, $_->{kind}, $_->{grantee_id}, $_->{address} ] } @bg ], [ [ 'Batch/Sub', 'folder', 1, 'ann@home.test' ], [ 'Batch/a.txt', 'file', 1, 'ann@home.test' ] ], 'two grants to ann, the address as named';
 $bb->post_ok('/grant' => \%origin => form => { path => [ 'Batch/a.txt', 'Batch/Sub', 'Batch/b.txt' ], email => 'ann@home.test', back => 'Batch' })->status_is(302)->header_is(Location => '/f/Batch');
 $bb->get_ok('/f/Batch')->status_is(200)->content_like(qr{banner--ok" role="status">3 items are now shared with ann\@home\.test \(2 of them already\)\.</div>}, 'without scripts: the banner; what was shared already is no failure');
-is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh summary')->each ], [ 'no', 'ann@home.test', 'ann@home.test', 'ann@home.test', 'no' ], 'the Shared column says so (Empty, Sub, a, b, c)';
+is_deeply [ map { $_->text } $bb->tx->res->dom->find('td.sh a.share__sum')->each ], [ 'no', 'ann@home.test', 'ann@home.test', 'ann@home.test', 'no' ], 'the Shared column says so (Empty, Sub, a, b, c)';
 $bb->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { path => [ 'Batch/a.txt', 'Batch/Sub' ], email => 'ann@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/notice' => '2 items were shared with ann@home.test already.');
 $ann->get_ok('/shared')->status_is(200); is_deeply [ map { $_->text } $ann->tx->res->dom->find('table.shared-list tbody td.n .name')->each ], [ 'b.txt', 'Sub', 'a.txt' ], "ann's Shared with me lists all three, newest first";
 $ann->get_ok("/shared/$bg[0]{grant_id}/deep.txt")->status_is(200)->content_is("deep\n", 'and the folder opens for her');
@@ -864,7 +876,7 @@ is_deeply \%kind, { sub => '-', 'clip.mp4' => 'video', 'doc.pdf' => 'pdf', 'pack
 ok $qd->at('div#qv.qv[hidden][role="dialog"] .qv__stage'), 'the overlay is in the page, hidden'; ok $qd->at('#qv .qv__bar .qv__name') && $qd->at('#qv a.qv__dl') && $qd->at('#qv button.qv__close') && $qd->at('#qv .qv__prev') && $qd->at('#qv .qv__next'), 'name, download, close, both chevrons';
 like $ann->tx->res->text, qr/#view=/, 'the script reopens #view=<name>'; like $ann->tx->res->text, qr/--z-modal/, 'the overlay is on the theme\'s variables';
 is $qd->at('table.files tbody tr[data-name="pic.png"] td.n a.name')->attr('href'), '/d/QV/pic.png', 'the link still downloads (no script: nothing changes)';
-ok $qd->at('table.files tbody tr[data-name="pic.png"] td.a a.menu-item[href="/d/QV/pic.png?inline=1"]'), 'open in a tab is for the viewable kinds'; ok !$qd->at('table.files tbody tr td.a a[href="/d/QV/pack.zip?inline=1"]'), 'not for a zip';
+$ann->get_ok('/share?path=QV/pic.png'); ok $ann->tx->res->dom->at('section#item a.menu-item[href="/d/QV/pic.png?inline=1"]'), 'open in a tab is for the viewable kinds'; $ann->get_ok('/share?path=QV/pack.zip'); ok !$ann->tx->res->dom->at('section#item a[href$="inline=1"]'), 'not for a zip'; $ann->get_ok('/f/QV');
 # a search result is a row too
 $ann->get_ok('/search?q=pic')->status_is(200); ok $ann->tx->res->dom->at('table.files[data-quick] tr[data-view="image"][data-name="pic.png"]'), 'search rows carry the kind'; ok $ann->tx->res->dom->at('#qv'), 'and the page the overlay';
 # a shared folder: the same viewer, read-only, the bytes through the link
@@ -880,5 +892,125 @@ $pub->get_ok("/s/$qsh->{token}/../1/notes.txt?inline=1")->status_is(404);
 $ann->post_ok('/grant' => \%origin => form => { path => 'QV', email => 'bob@home.test' })->status_is(302); my ($qg) = grep { $_->{rel} eq 'QV' && $_->{grantee_id} == 2 } values %{ $store->{g} };
 $bob->get_ok("/shared/$qg->{grant_id}")->status_is(200); ok $bob->tx->res->dom->at('table.files[data-quick] tr[data-view="image"][data-name="pic.png"]'), 'a grantee sees the kinds'; ok $bob->tx->res->dom->at('#qv'), 'and has the overlay';
 $bob->get_ok("/shared/$qg->{grant_id}/pic.png?inline=1")->status_is(200)->content_type_is('image/png')->header_like('Content-Disposition' => qr/^inline/);
+
+# ---- large folders: a page of rows at a time (page_rows), a pager, the quick view's light list, ONE share popup and ONE row menu per
+# page, and the head box's third state (all=1&folder=) that acts on every entry of the folder
+is_deeply [ map { my $w = Hearth::Drive::App::page_window(@$_); [ @$w{qw(from end prev next paged show_all)} ] } [ 450, undef, 200 ], [ 450, 200, 200 ], [ 450, 400, 200 ], [ 450, 99999, 200 ], [ 450, 'x', 200 ], [ 450, -3, 200 ], [ 450, 50, 200 ], [ 0, 7, 200 ], [ 200, 0, 200 ], [ 2000, 0, 200 ], [ 2001, 0, 200 ] ],
+    [ [ 0, 200, undef, 200, 1, 1 ], [ 200, 400, 0, 400, 1, 1 ], [ 400, 450, 200, undef, 1, 1 ], [ 400, 450, 200, undef, 1, 1 ], [ 0, 200, undef, 200, 1, 1 ], [ 0, 200, undef, 200, 1, 1 ], [ 50, 250, 0, 250, 1, 1 ], [ 0, 0, undef, undef, 0, 0 ], [ 0, 200, undef, undef, 0, 0 ], [ 0, 200, undef, 200, 1, 1 ], [ 0, 200, undef, 200, 1, 0 ] ],
+    'the window: from, past the end is the last page, nonsense is the first, Show all up to 2000 entries';
+is Hearth::Drive::App::commas(30371), '30,371'; is Hearth::Drive::App::commas(999), '999'; is Hearth::Drive::App::commas(1000000), '1,000,000';
+like join("\n", @{ mod(fcfg => { page_rows => 0 })->check->{problems} }), qr/^page_rows must be a whole number of 1 or more/, 'page_rows is checked'; like join("\n", @{ mod(fcfg => { page_rows => 'many' })->check->{problems} }), qr/page_rows must be/; is_deeply [ grep { /page_rows/ } @{ mod(fcfg => { page_rows => 50 })->check->{problems} } ], [], 'a number is fine';
+is fresh()->app->page_rows, 200, 'the default page'; is fresh(fcfg => { page_rows => 25 })->app->page_rows, 25; is fresh(fcfg => { page_rows => 'x' })->app->page_rows, 200, 'nonsense: the default';
+{
+    make_path("$d/root/1/Big"); mkdir "$d/root/1/Big/$_" for qw(d1 d2 d3);
+    for my $i (1 .. 447) { open my $fh, '>', sprintf("$d/root/1/Big/img%04d.%s", $i, $i % 100 == 0 ? 'zip' : 'jpg') or die; print $fh 'x'; close $fh }
+    $ann->get_ok('/f/Big')->status_is(200); my $pd = $ann->tx->res->dom;
+    is $pd->find('table.files tbody tr')->size, 200, 'a folder of 450 shows 200 rows'; is $pd->at('nav.pager .pager__range')->text, '1-200 of 450', 'the pager says where';
+    is $pd->find('nav.pager')->size, 2, 'a pager above and below the table'; like $ann->tx->res->text, qr{<h1>Big<span class="drive-count">450 items</span></h1>}, 'the folder\'s count is in the heading';
+    ok $pd->at('nav.pager span.pager__prev.is-disabled'), 'no Previous on the first page'; is $pd->at('nav.pager a.pager__next[rel="next"]')->attr('href'), '/f/Big?from=200', 'Next is a plain link'; is $pd->at('nav.pager a.pager__all')->attr('href'), '/f/Big?show=all', 'Show all, the folder being small enough';
+    is_deeply [ map { $_->text } $pd->find('table.files tbody tr:nth-child(-n+4) td.n a.name')->each ], [ qw(d1 d2 d3 img0001.jpg) ], 'folders first, as always';
+    is $pd->at('table.files')->attr('data-total'), 450, 'the table knows the folder\'s size'; is $pd->at('table.files')->attr('data-list'), '/api/list?path=Big&viewable=1', 'and where the quick view asks for the whole folder'; is $pd->at('table.files')->attr('data-dl'), '/d/'; is $pd->at('table.files')->attr('data-folder'), 'Big';
+    is $pd->at('form#sel input[name="folder"]')->attr('value'), 'Big', 'the bar carries the folder'; ok $pd->at('form#sel input[name="all"][value="1"][disabled]'), 'and an all=1 that is off until the head box says so';
+    ok $pd->at('form#sel .selbar__allrow button[name="all"][value="1"][formaction="/zip"]') && $pd->at('form#sel .selbar__allrow button[name="all"][formaction="/delete"]'), 'without scripts the bar offers the whole folder as plain submit buttons';
+    ok $pd->at('table.files thead input.sel-all'), 'the head box';
+    $ann->get_ok('/f/Big?from=200')->status_is(200); $pd = $ann->tx->res->dom;
+    is $pd->at('nav.pager .pager__range')->text, '201-400 of 450'; is $pd->at('nav.pager a.pager__prev[rel="prev"]')->attr('href'), '/f/Big', 'Previous to the first page is the folder itself'; is $pd->at('nav.pager a.pager__next')->attr('href'), '/f/Big?from=400';
+    is $pd->at('table.files tbody tr:nth-child(1) td.n a.name')->text, 'img0198.jpg', 'page 2 starts where page 1 stopped (3 folders + 197 files before it)'; is $pd->at('table.files tbody tr:nth-last-child(1) td.n a.name')->text, 'img0397.jpg', 'and ends 200 later';
+    $ann->get_ok('/f/Big?from=400'); $pd = $ann->tx->res->dom; is $pd->find('table.files tbody tr')->size, 50, 'the last page is what is left'; is $pd->at('nav.pager .pager__range')->text, '401-450 of 450'; ok $pd->at('nav.pager span.pager__next.is-disabled'), 'no Next on the last'; is $pd->at('nav.pager a.pager__prev')->attr('href'), '/f/Big?from=200';
+    my $last = $pd->at('table.files tbody tr:nth-last-child(1) td.n a.name')->text; is $last, 'img0447.jpg';
+    $ann->get_ok('/f/Big?from=99999'); is $ann->tx->res->dom->at('nav.pager .pager__range')->text, '401-450 of 450', 'out of range: the last page'; $ann->get_ok('/f/Big?from=450'); is $ann->tx->res->dom->at('nav.pager .pager__range')->text, '401-450 of 450';
+    $ann->get_ok('/f/Big?from=abc'); is $ann->tx->res->dom->at('nav.pager .pager__range')->text, '1-200 of 450', 'nonsense: the first'; $ann->get_ok('/f/Big?from=-5'); is $ann->tx->res->dom->at('nav.pager .pager__range')->text, '1-200 of 450';
+    $ann->get_ok('/f/Big?show=all'); $pd = $ann->tx->res->dom; is $pd->find('table.files tbody tr')->size, 450, 'Show all: every row'; is $pd->at('nav.pager .pager__range')->text, 'All 450'; is $pd->at('nav.pager a.pager__pages')->attr('href'), '/f/Big', 'and a way back to pages';
+    $ann->get_ok('/f/Big/d1'); $pd = $ann->tx->res->dom; ok !$pd->at('nav.pager'), 'a folder that fits: no pager'; like $ann->tx->res->text, qr{<div class="empty">}, 'an empty one says so';
+    # a small page_rows, and a folder over the Show all limit: no link, and ?show=all is not obeyed
+    make_path("$d/root/1/Huge"); for my $i (1 .. 2001) { open my $fh, '>', sprintf("$d/root/1/Huge/h%05d.txt", $i) or die; close $fh }
+    my $h = fresh(as => 'a' x 48, fcfg => { page_rows => 500 }); $h->get_ok('/f/Huge?show=all')->status_is(200); $pd = $h->tx->res->dom;
+    is $pd->find('table.files tbody tr')->size, 500, '2,001 entries: Show all is refused, the page stays a page'; ok !$pd->at('nav.pager a.pager__all'), 'no Show all link over 2,000'; is $pd->at('nav.pager .pager__range')->text, '1-500 of 2,001';
+    $h->get_ok('/f/Huge?from=2000'); is $h->tx->res->dom->at('nav.pager .pager__range')->text, '2,001-2,001 of 2,001', 'the last page of one row'; is $h->tx->res->dom->find('table.files tbody tr')->size, 1;
+    my $sm = fresh(as => 'a' x 48, fcfg => { page_rows => 100 }); $sm->get_ok('/f/Big'); is $sm->tx->res->dom->find('table.files tbody tr')->size, 100, 'page_rows sets the page';
+    # the search page is not paged (its own cap) and has no folder-wide state
+    $ann->get_ok('/search?q=img0'); ok !$ann->tx->res->dom->at('nav.pager'), 'search: no pager'; ok !$ann->tx->res->dom->at('form#sel input[name="all"]') && !$ann->tx->res->dom->at('table.files[data-list]'), 'no all=1 and no list there';
+}
+# the light list: the folder's files, listing order, kind and size; viewable=1 keeps what the quick view shows; capped
+$ann->get_ok('/api/list?path=Big')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/total' => 447)->json_is('/truncated' => Mojo::JSON->false)->json_is('/items/0' => { name => 'img0001.jpg', rel => 'Big/img0001.jpg', kind => 'image', size => 1 })->json_is('/items/99/kind' => undef, 'a file of no viewable kind has null')->json_is('/items/99/name' => 'img0100.zip');
+is scalar @{ $ann->tx->res->json->{items} }, 447, 'files only (the three folders are not in it)';
+$ann->get_ok('/api/list?path=Big&viewable=1')->json_is('/total' => 443)->json_is('/items/98/name' => 'img0099.jpg')->json_is('/items/99/name' => 'img0101.jpg', 'viewable=1: the zips are left out');
+$ann->get_ok('/api/list')->status_is(200)->json_has('/total'); $ann->get_ok('/api/list?path=nope')->status_is(404); $ann->get_ok('/api/list?path=../2')->status_is(400); $ann->get_ok('/api/list?path=Big/img0001.jpg')->status_is(404, 'a file is no folder'); $bob->get_ok('/api/list?path=Big')->status_is(404, 'bob has no such folder');
+fresh()->get_ok('/api/list?path=Big')->status_isnt(200, 'signed in only');
+{
+    make_path("$d/root/1/Cap"); for my $i (0 .. 20004) { open my $fh, '>', sprintf("$d/root/1/Cap/c%05d.jpg", $i) or die; close $fh }
+    $ann->get_ok('/api/list?path=Cap&viewable=1')->status_is(200)->json_is('/total' => 20005)->json_is('/truncated' => Mojo::JSON->true, 'over 20,000: truncated')->json_is('/items/19999/name' => 'c19999.jpg')->json_hasnt('/items/20000');
+    is scalar @{ $ann->tx->res->json->{items} }, 20000, 'at most 20,000 items';
+    $ann->get_ok('/f/Cap')->status_is(200); is $ann->tx->res->dom->find('table.files tbody tr')->size, 200, 'twenty thousand files: still a page of 200'; ok !$ann->tx->res->dom->at('nav.pager a.pager__all'), 'no Show all there'; cmp_ok length($ann->tx->res->body), '<', 400_000, 'and a small answer';
+    system 'rm', '-rf', "$d/root/1/Cap"; $store->mark_stale(1);
+}
+# a shared folder pages and lists too: a link, and a person's Shared with me
+{
+    my $lt = $store->create_share(1, 'Big', 'folder', 0);
+    $pub->get_ok("/s/$lt")->status_is(200); my $sd = $pub->tx->res->dom;
+    is $sd->find('table.files tbody tr')->size, 200, 'a shared folder is paged as well'; is $sd->at('nav.pager .pager__range')->text, '1-200 of 450'; is $sd->at('nav.pager a.pager__next')->attr('href'), "/s/$lt?from=200";
+    is $sd->at('table.files')->attr('data-list'), "/s/$lt?list=1&viewable=1", 'the list is asked of the share'; is $sd->at('table.files')->attr('data-dl'), "/s/$lt/";
+    $pub->get_ok("/s/$lt?from=400"); is $pub->tx->res->dom->at('nav.pager .pager__range')->text, '401-450 of 450'; is $pub->tx->res->dom->at('table.files tbody tr:nth-last-child(1) td.n a.name')->attr('href'), "/s/$lt/img0447.jpg";
+    $pub->get_ok("/s/$lt?list=1&viewable=1")->status_is(200)->json_is('/total' => 443)->json_is('/items/0/rel' => 'img0001.jpg', 'a name inside the share')->json_is('/items/0/kind' => 'image');
+    $pub->get_ok("/s/$lt/d1?list=1")->status_is(200)->json_is('/total' => 0);
+    my $gid = $store->create_grant(1, 'Big', 'folder', 2, 'bob@home.test');
+    $bob->get_ok("/shared/$gid?from=200")->status_is(200); is $bob->tx->res->dom->at('nav.pager .pager__range')->text, '201-400 of 450'; is $bob->tx->res->dom->at('table.files')->attr('data-dl'), "/shared/$gid/";
+    $bob->get_ok("/shared/$gid?list=1&viewable=1")->status_is(200)->json_is('/total' => 443); $bob->get_ok("/shared/$gid/img0001.jpg?inline=1")->status_is(200);
+    $store->revoke_share($lt); $store->revoke_grant($gid);
+}
+# the weight of a page: 200 rows, 40 of them shared (a link and a person each), the one share popup and the one row menu
+{
+    make_path("$d/root/1/Probe"); for my $i (1 .. 200) { open my $fh, '>', sprintf("$d/root/1/Probe/img%04d.jpg", $i) or die; print $fh 'x'; close $fh }
+    for my $i (1 .. 40) { $store->create_share(1, sprintf('Probe/img%04d.jpg', $i), 'file', 7); $store->create_grant(1, sprintf('Probe/img%04d.jpg', $i), 'file', 2, 'bob@home.test') }
+    $ann->get_ok('/f/Probe')->status_is(200); my $len = length $ann->tx->res->body; diag "a 200-row page with 40 shared rows: $len bytes (it was 847605 with a share popup and a menu in every row)";
+    cmp_ok $len, '<', 400_000, 'a 200-row page with shares is under 400 KB'; my $pr = $ann->tx->res->dom;
+    is $pr->find('details.share')->size, 1, 'one share popup'; is $pr->find('details.rowmenu')->size, 1, 'one row menu'; is $pr->find('table.files tbody tr')->size, 200;
+    is $pr->at('table.files tbody tr:nth-child(1) td.sh a.share__sum')->text, 'bob@home.test, 1 link', 'the rows keep the summary'; is $pr->at('table.files tbody tr:nth-child(1) td.sh a.share__sum')->attr('href'), '/share?path=Probe/img0001.jpg';
+    ok $pr->at('details#sharepop[hidden] form[action="/grant"] input[name="path"]') && $pr->at('details#sharepop form[action="/share"].share__add') && $pr->at('details#sharepop .share__people') && $pr->at('details#sharepop .if-dir') && $pr->at('details#sharepop .if-file[hidden]'), 'the popup is whole, empty, hidden';
+    like $pr->at('table.files tbody tr:nth-child(1) td.a a.rowact')->attr('href'), qr{^/share\?path=Probe/img0001\.jpg#item$}, 'the actions link is a page without scripts';
+    ok !$pr->at('table.files tbody td.sh form') && !$pr->at('table.files tbody td.a form'), 'no forms in the rows';
+    $ann->get_ok('/share?path=Probe/img0001.jpg')->status_is(200); $pr = $ann->tx->res->dom;
+    is $pr->at('.share__person .who')->text, 'bob@home.test', 'the page of a row, no script needed'; ok $pr->at('.share__link input[type="url"]'), 'with its link'; ok $pr->at('a.menu-item[href="/d/Probe/img0001.jpg?inline=1"]'), 'and its menu';
+    like $ann->tx->res->text, qr/<span class="if-file">download the file<\/span>/, 'a file says download'; $ann->get_ok('/share?path=Big/d1'); like $ann->tx->res->text, qr/see and download what is in the folder/, 'a folder says see and download';
+    $ann->get_ok('/share?path=Probe/img0001.jpg' => { Accept => 'application/json' })->json_is('/summary' => 'bob@home.test, 1 link')->json_is('/people/0/address' => 'bob@home.test')->json_like('/links/0/url' => qr{/s/[A-Za-z0-9]{24}$});
+}
+# the head box's third state: all=1&folder=<rel> acts on every entry of the folder, server-side, whatever the page showed
+{
+    my $mk = sub ($dir, $n) { make_path("$d/root/1/$dir"); for my $i (1 .. $n) { open my $fh, '>', sprintf("$d/root/1/$dir/b%03d.txt", $i) or die; print $fh "n$i"; close $fh } };
+    $mk->('BulkT', 250); $mk->('BulkM', 250); $mk->('BulkG', 7); $mk->('BulkZ', 3); make_path("$d/root/1/BulkDest"); mkdir "$d/root/1/BulkT/sub"; mkdir "$d/root/1/BulkT/.hid";
+    # trash: all 251 entries (250 files and a folder; the dot entry is not an entry), the one path posted is ignored
+    $ann->post_ok('/delete' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkT', back => 'BulkT', path => 'Probe/img0150.jpg' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/count' => 251)->json_is('/done' => [], 'the answer is a count, not 251 paths')->json_like('/notice' => qr/^251 items moved to the trash\.$/);
+    $ann->get_ok('/f/BulkT'); like $ann->tx->res->text, qr/This folder is empty/, 'the folder is empty'; ok -f "$d/root/1/Probe/img0150.jpg", 'the path posted beside all=1 was not touched'; ok -e "$d/root/1/BulkT/.hid", 'a dot entry is not an entry';
+    ok scalar(grep { /^BulkT/ || /^b\d/ } trash_names()) >= 1, 'in the trash';
+    $ann->post_ok('/delete' => \%origin => form => { all => 1, folder => 'BulkT', back => 'BulkT' })->status_is(400, 'nothing in it any more: nothing to do');
+    # all=1 without a folder is only a path post
+    $ann->post_ok('/delete' => \%origin => form => { all => 1, path => 'BulkG/b001.txt', back => 'BulkG' })->status_is(302); ok !-e "$d/root/1/BulkG/b001.txt", 'all without folder: the path alone'; ok -e "$d/root/1/BulkG/b002.txt";
+    # move
+    $ann->post_ok('/move' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkM', to => 'BulkDest', back => 'BulkM' })->status_is(200)->json_is('/count' => 250)->json_like('/notice' => qr/^250 items moved to BulkDest\.$/);
+    ok -f "$d/root/1/BulkDest/b250.txt" && !-e "$d/root/1/BulkM/b001.txt", 'every file went';
+    # share with a person
+    $ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkG', email => 'bob@home.test', back => 'BulkG' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/count' => 6)->json_like('/notice' => qr/^6 items are now shared with bob\@home\.test\.$/);
+    is scalar(grep { $_->{rel} =~ m{^BulkG/} } values %{ $store->{g} }), 6, 'a grant for each'; $ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkZ', email => 'bob@home.test' })->json_is('/count' => 3, 'one entry is still grant_many');
+    $ann->post_ok('/grant' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkG', email => 'nobody@home.test', back => 'BulkG' })->json_is('/ok' => Mojo::JSON->false)->json_is('/notice' => 'No account with that address.');
+    # download: one zip of the lot, named from the folder; over the cap a word
+    $ann->post_ok('/zip' => \%origin => form => { all => 1, folder => 'BulkG', back => 'BulkG' })->status_is(200)->content_type_is('application/zip')->header_like('Content-Disposition' => qr/^attachment; filename="BulkG-\d{4}-\d\d-\d\d\.zip"/);
+    is_deeply [ sort keys %{ zip_entries($ann->tx->res->body) } ], [ map { sprintf 'b%03d.txt', $_ } 2 .. 7 ], 'every file of the folder, as the page lists it (b001 was trashed above)';
+    make_path("$d/root/1/BulkBig"); for my $n (qw(a b)) { open my $fh, '>', "$d/root/1/BulkBig/$n.bin" or die; print $fh 'y' x 700_000; close $fh }
+    my $cp = fresh(as => 'a' x 48, fcfg => { max_zip_mb => 1 });
+    $cp->post_ok('/zip' => \%origin => form => { all => 1, folder => 'BulkBig', back => 'BulkBig' })->status_is(302)->header_is(Location => '/f/BulkBig'); $cp->get_ok('/f/BulkBig')->content_like(qr{banner--error" role="alert">That is 1\.3 MB together; one download is limited to 1 MB\. Tick fewer items\.</div>}, 'the whole folder over the cap: refused with a word');
+    $ann->post_ok('/zip' => \%origin => form => { all => 1, folder => 'nope', back => '' })->status_is(400, 'a folder that is not there'); $ann->post_ok('/delete' => \%origin => form => { all => 1, folder => '../2' })->status_is(400);
+    $bob->post_ok('/delete' => { %origin, Accept => 'application/json' } => form => { all => 1, folder => 'BulkG' })->status_is(400, 'bob\'s drive has no such folder'); ok -e "$d/root/1/BulkG/b002.txt";
+}
+
+# ---- the page's scripts, in a fake DOM under gjs (t/25-drive-js.js): the quick view of a page's rows and of the whole folder's list, the
+# head box's three states, the one share popup and one row menu. Skipped without gjs.
+SKIP: {
+    my ($gjs) = grep { -x $_ } map { "$_/gjs" } split /:/, $ENV{PATH} // '';
+    skip 'gjs is not installed (apt install gjs): the page scripts are not run', 8 unless $gjs;
+    for my $mode (qw(default coarse list trunc listhash listfail select selectsmall)) {
+        my $out = qx{$gjs $FindBin::Bin/25-drive-js.js $FindBin::Bin/../lib/Hearth/Drive/App.pm $mode 2>&1};
+        is $? >> 8, 0, "page script, $mode: " . ($out =~ /(\d+ (?:coarse )?checks, \d+ failed)/ ? $1 : $out) or diag $out;
+    }
+}
 
 done_testing;
