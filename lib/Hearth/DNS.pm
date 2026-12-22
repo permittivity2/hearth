@@ -6,6 +6,7 @@ use DBI;
 use YAML::XS ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname valid_ipv4 errmsg bool);
 use Hearth::DB::Client;
+use Hearth::DNS::Challenges;
 use Hearth::DNS::Probe;
 use Hearth::DNS::Records ();
 use Hearth::Exporters ();
@@ -65,7 +66,7 @@ sub secrets_dir  { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/dns.password' }
 sub runner       ($self) { return $self->{runner} // \&run_cmd }
 
-sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe fleet_client state_file) }
+sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner connect db pdns_dir schema_file node_ips probe fleet_client state_file challenge_store challenges_file migrate) }
 sub firewall_ports ($self) { return ({ port => 53, proto => 'udp' }, { port => 53, proto => 'tcp' }) }   # the firewall feature: DNS is udp and tcp
 
 sub verbs ($self) {
@@ -237,10 +238,21 @@ sub unplaced ($self) { eval { $self->desired } unless $self->{unplaced}; return 
 #
 # `hearth dns challenge set <name> <value>` publishes "<value>" as a TXT record at
 # _acme-challenge.<name> (several values per name coexist); `clear <name>` removes
-# them. They live in a small state file so the derived record set stays the one
-# source of truth: every sync re-reads it.
+# them. They are pending state, never derived, and every sync re-reads them so the derived record set
+# stays the one source of truth. Where they live: in the suite's database (schema dns, table challenges,
+# Hearth::DNS::Challenges) when this node has a database block and the dns schema is migrated -- every dns
+# node's zone refresh then includes a proof another node was asked for, instead of erasing it -- else in a
+# small state file on this node, as before.
 sub challenges_file ($self) { return $self->{challenges_file} // $ENV{HEARTH_DNS_CHALLENGES} // '/var/lib/hearth/dns-challenges.yml' }
+# the database's store, or undef (no database block, or the table is not there yet: the file serves); one per run
+sub challenge_store ($self) {
+    return $self->{challenge_store_obj} if exists $self->{challenge_store_obj};
+    my $st = exists $self->{challenge_store} ? $self->{challenge_store} : eval { Hearth::DNS::Challenges->for_config($self->config->load) };
+    $st = undef if $st && !$st->table_ok;
+    return $self->{challenge_store_obj} = $st;
+}
 sub challenges ($self) {
+    if (my $st = $self->challenge_store) { my $c = eval { $st->all }; return $c if ref $c eq 'HASH' }
     my $f = $self->challenges_file;
     return {} unless -f $f;
     my $c = eval { YAML::XS::Load(slurp($f)) };
@@ -580,10 +592,24 @@ sub data ($self) {
             { what => 'the zones and their records (schema pdns) and the pdns role', db => 1 });
 }
 
+# the dns schema (the pending DNS-01 proofs) migrated on the suite database, as the suite role; a database that cannot
+# be reached now leaves the proofs in the state file here, which still works
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    require Hearth::DB::Schema;
+    my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($self->config->load));
+    if ($self->dry_run) { my @p = $schema->pending("dns"); return @p ? ("would migrate dns to " . sprintf("%03d", $p[-1]{version})) : () }
+    $schema->ensure;
+    my @d = $schema->apply("dns");
+    delete $self->{challenge_store_obj} if @d;
+    return @d ? ("migrated dns to " . sprintf("%03d", $d[-1]{version})) : ();
+}
+
 # at apply: the other nodes asked for their records first (a node that does not answer keeps its last
 # answer), then the zones written from everything known
 sub reconcile ($self) {
-    my @changed = map { "asked $_: new records" } $self->ask_nodes;
+    my @changed = eval { $self->migrate };
+    push @changed, map { "asked $_: new records" } $self->ask_nodes;
     return (@changed, $self->sync_zones);
 }
 
@@ -843,10 +869,15 @@ sub challenge_remote ($self, @args) {
 sub cmd_challenge ($self, @args) {
     my ($verb, $name, $value) = $self->_challenge_args(@args);
     die "challenge: '$name' is not under a zone hearth serves here (" . join(', ', $self->zones) . ")\n" unless Hearth::DNS::Records::zone_for($name, $self->zones);
-    my $c = $self->challenges;
-    if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }
-    else { delete $c->{$name} }
-    $self->save_challenges($c);
+    if (my $st = $self->challenge_store) {              # the suite's database: every dns node sees it, a refresh anywhere keeps it
+        if ($verb eq 'set') { $st->set($name, $value, eval { $self->cli->node->hostname } // '') } else { $st->clear($name) }
+    }
+    else {
+        my $c = $self->challenges;
+        if ($verb eq 'set') { my %seen = map { $_ => 1 } @{ $c->{$name} // [] }; push @{ $c->{$name} }, $value unless $seen{$value} }
+        else { delete $c->{$name} }
+        $self->save_challenges($c);
+    }
     my @changed = $self->sync_zones;                    # no node asked: certbot is waiting, and the proof is this node's
     $self->runner->('pdns_control', 'purge');          # the packet and query caches: the proof must be visible now
     $self->say(($verb eq 'set' ? "published _acme-challenge.$name TXT" : "removed the _acme-challenge.$name records"), @changed);
