@@ -269,7 +269,7 @@ is $rc, 1; like $err, qr/^hearth: no fleet overview yet: no master of this suite
 spew_atomic("$d/fleet/master.key", "x\n"); unlink "$d/config.d/database.yml";
 # help and completion name the verb
 ($rc, $out, $err) = run('fleet', 'help');
-like $out, qr/^  overview \[--json\] \[--cached \| --write\]\s+the fleet grid/m, 'hearth fleet help lists it' or diag $out;
+like $out, qr/^  overview \[--json\] \[--cached\|--write\]\s+the fleet grid/m, 'hearth fleet help lists it' or diag $out;
 like slurp("$FindBin::Bin/../completions/hearth"), qr/fleet\) COMPREPLY=\(\$\(compgen -W "status doctor overview /, 'bash completion knows it';
 ($rc, $out, $err) = run('help');
 like $out, qr/^  fleet overview \[--json\|--cached\]/m, 'hearth help lists it';
