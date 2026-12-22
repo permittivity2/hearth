@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth drive -- sweep the files, nightly
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the drive feature.
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=45min
+Persistent=true

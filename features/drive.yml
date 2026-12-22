@@ -2,8 +2,8 @@ name: drive
 summary: Files at drive.<base_domain> -- one folder per account, a page behind the login and WebDAV for phones and desktops
 module: Hearth::Drive
 requires: [identity, login, web]
-packages: [libmojolicious-perl, libnginx-mod-http-dav-ext]
-units: [hearth-drive.service, hearth-drive-purge.timer]
+packages: [libmojolicious-perl, libnginx-mod-http-dav-ext, libimage-exiftool-perl, libarchive-zip-perl]
+units: [hearth-drive.service, hearth-drive-purge.timer, hearth-drive-index.timer]
 ports: [8083]
 footprint:
   ram_mb: 48

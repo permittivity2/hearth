@@ -400,7 +400,7 @@ sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config =
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare grants ungrant purge import)], 'the verbs';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare grants ungrant index purge import)], 'the verbs';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';
@@ -835,7 +835,7 @@ $bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => {
 my $root = "$FindBin::Bin/..";
 like slurp("$root/systemd/hearth-drive-purge.service"), qr/^ExecStart=\/usr\/bin\/hearth drive purge$/m, 'the purge service runs the verb';
 like slurp("$root/systemd/hearth-drive-purge.timer"), qr/^OnCalendar=daily$/m, 'daily'; unlike slurp("$root/systemd/hearth-drive-purge.timer"), qr/^\[Install\]/m, 'no [Install]: hearth ties it to hearth.target';
-like slurp("$root/features/drive.yml"), qr/^units: \[hearth-drive\.service, hearth-drive-purge\.timer\]$/m, 'the manifest gates the timer with the feature';
+like slurp("$root/features/drive.yml"), qr/^units: \[hearth-drive\.service, hearth-drive-purge\.timer, hearth-drive-index\.timer\]$/m, 'the manifest gates the timer with the feature';
 like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-drive-purge\.service usr\/lib\/systemd\/system\nsystemd\/hearth-drive-purge\.timer usr\/lib\/systemd\/system$/m, 'shipped';
 
 # ---- the root's owner on storage this node cannot change (a bind-mounted share in an unprivileged container):
