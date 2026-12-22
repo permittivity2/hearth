@@ -47,10 +47,14 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #         enabled: true
 #         model: claude-sonnet-5-5          # propose, relate, zone
 #         research_model: claude-opus-5-5   # "find out more" (web search)
+#         auto_per_account_per_day: 50      # the arrival runner's proposals per account per 24 hours (mail links, docs/calendar.md)
 #       vip: 203.0.113.50                   # the pool's floating address (Hearth::VIP): Radicale is one writer at a
 #                                           # time, so only the node that holds it is reached, and it needs shared storage
 #
 #   hearth calendar status | url
+#   hearth calendar propose-links       the arrival runner, once: mail links with no proposal yet for accounts that turned
+#                                       "propose automatically" on (hearth-calendar-propose.timer, every minute)
+#   hearth calendar purge               drop mail links past their days (hearth-calendar-purge.timer, daily)
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
 #   hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system
 
@@ -78,6 +82,8 @@ sub verbs ($self) {
         { name => 'status', summary => 'is Radicale answering, is the web view\'s daemon, where the calendars are served', code => 'cmd_status', root => 1, read => 1 },
         { name => 'url', summary => 'the address to give a phone or a calendar program', code => 'cmd_url', read => 1 },
         { name => 'accounts', args => '[--json]', summary => 'who has calendars and address books, how many items (never the content)', code => 'cmd_accounts', root => 1, read => 1 },
+        { name => 'propose-links', args => '[--dry-run]', summary => 'the arrival runner: ask the AI about mail that came in for accounts that switched "propose automatically" on (what hearth-calendar-propose.timer runs, every minute)', code => 'cmd_propose_links', root => 1 },
+        { name => 'purge', summary => 'drop mail links past their days, and the proposals with them (what hearth-calendar-purge.timer runs, daily)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <file.ics|file.vcf> [--name <display name>] [--dry-run]', summary => 'a calendar (.ics: events, to-dos, journal entries) or an address book (.vcf: cards) from another system becomes a collection of the account; what is there already (by UID) is left alone', code => 'cmd_import', root => 1 },
     );
 }
@@ -303,6 +309,12 @@ sub check ($self) {
         for my $k (qw(model research_model)) { push @problems, "features.calendar.ai.$k must be a model name (letters, digits, . _ -; got '$ai->{$k}')" if defined $ai->{$k} && $ai->{$k} !~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
         push @problems, "the calendar's AI is on but its schema is not migrated ($self->{migrate_error}; hearth apply tries again)" if $self->{migrate_error};
         push @notes, "the calendar's AI is on, but no AI service is set up for this node (fleet.ai, docs/ai.md): the page says so" unless $self->ai_service_known;
+        push @problems, "features.calendar.ai.auto_per_account_per_day must be a whole number (got '$ai->{auto_per_account_per_day}')" if defined $ai->{auto_per_account_per_day} && $ai->{auto_per_account_per_day} !~ /^\d+$/;
+        # the arrival runner: links it gave up on in the last day (the doctor says so; the reason is the service's own line, never the mail)
+        if (!$self->{migrate_error} && $self->ai_service_known) {
+            my ($n, $why) = eval { my $s = $self->links; $s->tables_ok ? $s->failures : (0) };
+            push @notes, "the arrival runner gave up on $n mail link" . ($n == 1 ? '' : 's') . ' in the last day' . (length($why // '') ? " (last: $why)" : '') . ' (hearth calendar propose-links)' if $n;
+        }
     }
     my $w = $self->web->check;
     push @problems, @{ $w->{problems} };
@@ -330,6 +342,39 @@ sub cmd_url ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth calendar url\n" if @args;
     $self->say($self->url . '/');
+    return 0;
+}
+
+# ---- mail links (docs/calendar.md, "Mail links") ---------------------------------------------------------------
+sub links ($self) { return $self->{links} //= do { require Hearth::Calendar::MailLinks; Hearth::Calendar::MailLinks->new(dbh => $self->dbh) } }
+# proposals per account per 24 hours the arrival runner makes (features.calendar.ai.auto_per_account_per_day), default 50
+sub auto_cap ($self) { my $n = $self->ai_config->{auto_per_account_per_day}; return (defined $n && $n =~ /^\d+$/) ? $n + 0 : 50 }
+sub ai_client ($self) { return $self->{ai_client} //= do { require Hearth::AI::Client; Hearth::AI::Client->new(cfg => $self->config->load) } }
+# the arrival runner, once (a systemd timer calls it every minute). Quiet while the AI is off here or no AI service is known.
+sub cmd_propose_links ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth calendar propose-links\n" if @args;
+    return 0 unless $self->ai_enabled && $self->ai_service_known;
+    return 0 if $self->dry_run;
+    require Hearth::Calendar::Runner; require Hearth::Calendar::AI; require Hearth::Mailer;
+    my $c = $self->ai_config;
+    my $cfg = $self->config->load;
+    my $ai = $self->{ai} // Hearth::Calendar::AI->new(client => $self->ai_client, (map { defined $c->{$_} && $c->{$_} =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ ? ($_ => $c->{$_}) : () } qw(model research_model)));
+    my $store = $self->links;
+    return 0 unless $store->tables_ok;
+    my $r = Hearth::Calendar::Runner->new(store => $store, ai => $ai, zone => $self->timezone, cap => $self->auto_cap, own_from => Hearth::Mailer->for_suite($cfg)->from,
+                                          log => sub (@l) { $self->say('calendar: ' . $_) for @l })->run;
+    $self->say(sprintf('calendar: %d link%s claimed, %d proposed, %d skipped by the gate, %d failed%s', $r->{claimed}, $r->{claimed} == 1 ? '' : 's', @$r{qw(proposed skipped failed)},
+                       $r->{released} ? ", $r->{released} released" : '')) if $r->{claimed};
+    return $r->{failed} ? 1 : 0;
+}
+sub cmd_purge ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth calendar purge\n" if @args;
+    my $store = $self->links;
+    unless ($store->tables_ok) { $self->say('calendar: no mail links table here (the schema is not migrated); nothing to drop'); return 0 }
+    my $n = $self->dry_run ? 0 : $store->purge;
+    $self->say("calendar: dropped $n expired mail link" . ($n == 1 ? '' : 's'));
     return 0;
 }
 

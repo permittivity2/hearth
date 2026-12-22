@@ -4,6 +4,8 @@ use Hearth;
 use Hearth::Calendar::DAV;
 use Hearth::Calendar::AI;
 use Hearth::Calendar::AI::Consent;
+use Hearth::Calendar::MailExtract ();
+use Hearth::Calendar::MailLinks ();
 use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 
 # The calendar's web view: a month (a week, a day) of the signed-in account's calendars, and a
@@ -93,6 +95,10 @@ sub startup ($self) {
     $me->get('/day/:date' => [date => qr/\d{4}-\d\d-\d\d/])->to('main#day');
     $me->get('/new')->to('main#new_form');
     $me->get('/e/#cal/#file')->to('main#edit');
+    my $tok = [ token => qr/[0-9a-f]{64}/ ];
+    $me->get('/m/:token' => $tok)->to('main#mail_link');
+    $me->get('/suggestions')->to('main#suggestions');
+    $me->get('/settings')->to('main#settings');
     my $act = $me->under('/')->to('main#same_origin');
     $act->post('/new')->to('main#create');
     $act->post('/e/#cal/#file')->to('main#save');
@@ -102,6 +108,17 @@ sub startup ($self) {
     $act->post('/ai/propose')->to('main#ai_propose');
     $act->post('/ai/research')->to('main#ai_research');
     $act->post('/ai/relate')->to('main#ai_relate');
+    $act->post('/m/:token/propose' => $tok)->to('main#mail_propose');
+    $act->post('/suggestions/:token/save' => $tok)->to('main#suggestion_save');
+    $act->post('/suggestions/:token/dismiss' => $tok)->to('main#suggestion_dismiss');
+    $act->post('/settings')->to('main#settings_save');
+    # the links by job state, with the daemon's own counters at /metrics (Hearth::App::Metrics appends this)
+    $self->{hearth_metrics}{extra} = sub {
+        my $store = eval { $self->store_for('calendar_links', 'Hearth::Calendar::MailLinks') } or return '';
+        my $n = eval { $store->tables_ok ? $store->counts : undef } or return '';
+        return join('', "# HELP hearth_calendar_mail_links Unexpired mail links by arrival-runner state (waiting, running, done, skipped, failed).\n", "# TYPE hearth_calendar_mail_links gauge\n",
+                    map { sprintf("hearth_calendar_mail_links{app=\"calendar\",job_state=\"%s\"} %d\n", $_, $n->{$_} // 0) } qw(waiting running done skipped failed));
+    };
 }
 
 package Hearth::Calendar::App::Controller::Main;
@@ -257,7 +274,7 @@ sub _month_param ($c) {
     my ($y, $m) = ($c->param('m') // '') =~ /^(\d{4})-(\d\d)$/ && $2 >= 1 && $2 <= 12 ? ($1 + 0, $2 + 0) : @$t[0, 1];
     return ($y, $m);
 }
-sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today, ai_on => $c->app->ai_enabled, ai => undef) }
+sub _common ($c) { $c->stash(notice => $c->flash('notice'), error => $c->flash('error'), tz => $c->tz, qs => $c->_qs, today => $c->today, ai_on => $c->app->ai_enabled, ai => undef, sugg_n => scalar($c->_sugg_count)) }
 sub _no_calendar ($c) {
     $c->_common;
     $c->stash(suggest => 'Calendar');
@@ -335,8 +352,10 @@ sub day ($c) {
 # ---- the form --------------------------------------------------------------------------------------
 # the fields, cleaned and checked; dates as [y, m, d], times as [H, M]; error => why not
 sub fields ($c) {
-    my %f = map { $_ => _trim($c->param($_)) } qw(cal title start_date start_time end_date end_time location notes repeat back);
-    $f{allday} = $c->param('allday') ? 1 : 0;
+    return $c->_validate((map { $_ => _trim($c->param($_)) } qw(cal title start_date start_time end_date end_time location notes repeat back)), allday => ($c->param('allday') ? 1 : 0));
+}
+# the same checks for fields from anywhere (a stored proposal's form as well as the posted one): all keys present, text trimmed
+sub _validate ($c, %f) {
     $f{title} =~ s/\s+/ /g;
     $f{location} =~ s/\s+/ /g;
     $f{repeat} = 'none' unless $f{repeat} =~ /^(none|daily|weekly|monthly|yearly|keep)$/;
@@ -364,7 +383,7 @@ sub _editor ($c, %s) {
     $c->_common;
     my $t = $c->today;
     $c->stash(is_new => 1, cal => undef, title => '', allday => 0, start_date => $c->ymd(@$t), start_time => '09:00', end_date => '', end_time => '10:00', location => '', notes => '',
-              repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals, %s);
+              mail_token => undef, mail_link => undef, repeat => 'none', custom_rule => undef, etag => undef, file => undef, recurring => 0, instance => 0, excluded => 0, occ => undef, choice => undef, back => '/app/', conflict => undef, cals => $c->cals, %s);
     $c->stash(ai => $c->_ai_panel) if $c->stash('is_new') && $c->app->ai_enabled;
 }
 sub new_form ($c) {
@@ -398,25 +417,32 @@ sub _prop_lines ($c, %f) {
             (length $f{location} ? 'LOCATION:' . escape($f{location}) : ()), (length $f{notes} ? 'DESCRIPTION:' . escape($f{notes}) : ()),
             ($RULE{ $f{repeat} } ? "RRULE:$RULE{ $f{repeat} }" : ()));
 }
+# a new event as the account: PUT into the calendar (If-None-Match: *); ($r, $uid) on success, (undef, undef, 'why') when Radicale refuses
+sub _put_new ($c, $cal, %f) {
+    my $uid = random_token(32, 'hex');
+    my $now = _stamp();
+    my $ics = _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Hearth//calendar//EN', 'BEGIN:VEVENT', "UID:$uid", "DTSTAMP:$now", "CREATED:$now", "LAST-MODIFIED:$now", 'SEQUENCE:0', $c->_prop_lines(%f), 'END:VEVENT', 'END:VCALENDAR' ]);
+    my $r = eval { $c->app->dav->put($c->me, "$cal->{href}$uid.ics", $ics, create => 1) };
+    return (undef, undef, 'The calendar server refused the event: ' . ($r ? 'that name is taken; try again' : _clean($@))) if !$r || $r->{stale};
+    return ($r, $uid, undef);
+}
 sub create ($c) {
     return $c->_page(sub {
         my %f = $c->fields;
         my $cal = $c->_cal($f{cal});
         $f{error} //= 'Pick one of your calendars.' unless $cal;
-        if ($f{error}) { $c->_editor(%f, cal => $cal, error => $f{error}, repeat => $f{repeat}); return $c->render('edit', status => 400) }
-        my $uid = random_token(32, 'hex');
-        my $now = _stamp();
-        my $ics = _text([ 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Hearth//calendar//EN', 'BEGIN:VEVENT', "UID:$uid", "DTSTAMP:$now", "CREATED:$now", "LAST-MODIFIED:$now", 'SEQUENCE:0', $c->_prop_lines(%f), 'END:VEVENT', 'END:VCALENDAR' ]);
-        my $r = eval { $c->app->dav->put($c->me, "$cal->{href}$uid.ics", $ics, create => 1) };
-        if (!$r || $r->{stale}) { $c->_editor(%f, cal => $cal, error => 'The calendar server refused the event: ' . ($r ? 'that name is taken; try again' : _clean($@))); return $c->render('edit', status => 503) }
+        my $mail = $c->_mail_token;       # the form came from a mail link: the event made is remembered against it
+        if ($f{error}) { $c->_editor(%f, cal => $cal, error => $f{error}, repeat => $f{repeat}, mail_token => $mail); return $c->render('edit', status => 400) }
+        my ($r, $uid, $err) = $c->_put_new($cal, %f);
+        if ($err) { $c->_editor(%f, cal => $cal, error => $err, mail_token => $mail); return $c->render('edit', status => 503) }
+        $c->_mail_event($mail, $cal->{slug}, "$uid.ics", $uid) if $mail;
         $c->flash(notice => 'Added "' . $f{title} . '".');
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
 }
 # the stored event behind /e/<cal>/<file>: the calendar, the item, its master VEVENT (the first, when a client
 # wrote a series oddly) and its overrides -- the VEVENTs with a RECURRENCE-ID, each keyed as the views key them
-sub _item ($c) {
-    my ($slug, $file) = ($c->param('cal'), $c->param('file'));
+sub _item ($c, $slug = $c->param('cal'), $file = $c->param('file')) {
     return (undef, 'No such event.') if $slug =~ /^\.|\// || $file =~ /^\.|\// || !length $slug || !length $file;
     my $cal = $c->_cal($slug) or return (undef, 'No such calendar.');
     my $href = $cal->{href} . Hearth::Calendar::DAV::esc($file);
@@ -576,7 +602,7 @@ sub save ($c) {
         my $one = $all ? undef : $occ;
         my %f = $c->fields;
         my $etag = $c->param('etag') // '';
-        my %keep = (cal => $it->{cal}, file => $it->{file}, etag => $etag, is_new => 0, recurring => ($it->{master}{props}{RRULE} ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded},
+        my %keep = (mail_token => $c->_mail_token, cal => $it->{cal}, file => $it->{file}, etag => $etag, is_new => 0, recurring => ($it->{master}{props}{RRULE} ? 1 : 0), instance => $it->{instances}, excluded => $it->{excluded},
                     custom_rule => ($f{repeat} eq 'keep' ? $it->{master}{props}{RRULE}[0]{value} : undef), $c->_choice($it, $occ, $all, $f{back}));
         if ($f{error}) { $c->_editor(%f, %keep, error => $f{error}); return $c->render('edit', status => 400) }
         my $r = length $etag ? eval { $c->app->dav->put($c->me, $it->{href}, ($one ? $c->_override($it, $one, %f) : $c->_rewrite($it, %f)), etag => $etag) } : { stale => 1 };
@@ -586,6 +612,7 @@ sub save ($c) {
             $c->_editor(%f, %keep, etag => $it->{etag}, conflict => { $c->_fill($it, $one) }, error => 'This event was changed somewhere else after you opened it. Your entries are below, unsaved; the saved version is further down. Save again to keep yours.');
             return $c->render('edit', status => 409);
         }
+        if (my $mail = $c->_mail_token) { $c->_mail_event($mail, $it->{cal}{slug}, $it->{file}, $it->{master}{props}{UID}[0]{value} // $it->{file} =~ s/\.ics$//r) }
         $c->flash(notice => 'Saved "' . $f{title} . '"' . ($one ? " for $keep{occ}{when} only" : '') . '.');
         return $c->redirect_to(length $f{back} ? $f{back} : '/app/?m=' . sprintf('%04d-%02d', @{ $f{start} }[0, 1]));
     });
@@ -679,13 +706,16 @@ sub ai_propose ($c) {
     $c->render_later;
     $ai->propose_p(text => $text, zone => $c->tz, now => time, account_key => $id)->then(sub ($r) {
         return $c->_ai_fail(502, $r->{error}) unless $r->{ok};
-        my $p = $r->{proposal};
-        my $moved = (!$p->{all_day} && defined $p->{timezone} && $p->{timezone} ne $c->tz && $p->{start}) ? $p->{timezone} : undef;
         $c->res->headers->cache_control('no-store');
-        $c->render(json => { ok => \1, event => $p->{event}, why => $p->{why}, kind => $p->{kind}, confidence => $p->{confidence}, note => $p->{note},
-                             fields => Hearth::Calendar::AI::to_form($p, $c->tz), research => $p->{research}, truncated => (length $text > 12000 ? \1 : \0),
-                             (defined $moved ? (converted_from => $moved) : ()) });
+        $c->render(json => $c->_proposal_json($r->{proposal}, length $text));
     })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
+}
+# a proposal as the page's JSON: the form's fields in the account's zone, and what the AI said about them
+sub _proposal_json ($c, $p, $text_len = 0) {
+    my $moved = (!$p->{all_day} && defined $p->{timezone} && $p->{timezone} ne $c->tz && $p->{start}) ? $p->{timezone} : undef;
+    return { ok => \1, event => $p->{event}, why => $p->{why}, kind => $p->{kind}, confidence => $p->{confidence}, note => $p->{note},
+             fields => Hearth::Calendar::AI::to_form($p, $c->tz), research => $p->{research}, truncated => ($text_len > 12000 ? \1 : \0),
+             (defined $moved ? (converted_from => $moved) : ()) };
 }
 sub ai_research ($c) {
     my ($ai, $id) = $c->_ai_ready or return;
@@ -726,6 +756,170 @@ sub ai_relate ($c) {
     })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
 }
 
+
+# ---- mail links (docs/calendar.md, "Mail links") ---------------------------------------------------------------
+# The milter (Hearth::Mail::BlockLink) gives a message with a consenting recipient a row in calendar.mail_links and the line
+# "Add this to your calendar: <calendar url>/app/m/<token>". The token is no credential: the page is for a signed-in visitor
+# whose account is on the link, the row unexpired -- nginx sends a stranger to the login first (the same for a link prescanner),
+# and anyone else is told the link is not valid. Nothing is saved until Save; the AI is asked only when the person presses the
+# button (or, for an account that turned "propose automatically" on, by the runner, Hearth::Calendar::Runner).
+sub mail_links ($c) { return $c->app->store_for('calendar_links', 'Hearth::Calendar::MailLinks') }
+sub my_id ($c) { my $id = $c->current->{account_id}; return (defined $id && $id =~ /^\d+$/) ? $id + 0 : undef }
+my $NOT_VALID = 'This link is not valid. It may have expired (links from mail last a few weeks), or it belongs to another account.';
+# the link token a posted form carries (mail_link), when it is a live link of this account's; else undef
+sub _mail_token ($c) {
+    my $t = $c->param('mail_link') // '';
+    return undef unless $t =~ /^[0-9a-f]{64}$/;
+    my $id = $c->my_id // return undef;
+    return eval { $c->mail_links->link_for($t, $id) } ? $t : undef;
+}
+sub _mail_event ($c, $token, $slug, $file, $uid) { eval { $c->mail_links->record_event($token, $c->my_id, $slug, $file, $uid) }; return }
+# the count the sidebar shows (undef: no AI here, or the tables are not there)
+sub _sugg_count ($c) {
+    return undef unless $c->app->ai_enabled;
+    my $id = $c->my_id // return undef;
+    my $n = eval { $c->mail_links->suggestion_count($id) };
+    return $n;
+}
+# a proposal (stored, or the plain guess) as the new-event form's fields; empty strings left out so the editor's own defaults stay
+sub _mail_form ($c, $row) {
+    my ($tz, $p) = ($c->tz, $row->{proposal});
+    my $f = (ref $p eq 'HASH' && defined $p->{start}) ? Hearth::Calendar::AI::to_form($p, $tz)
+          : Hearth::Calendar::AI::to_form({ %{ Hearth::Calendar::MailExtract::guess(subject => $row->{subject}, text => $row->{excerpt}, zone => $tz, now => time) }, timezone => $tz }, $tz);
+    return map { $_ => $f->{$_} } grep { defined $f->{$_} && length $f->{$_} } keys %$f;
+}
+sub mail_link ($c) {
+    my $id = $c->my_id;
+    my $row = defined $id ? eval { $c->mail_links->link_for($c->param('token'), $id) } : undef;
+    return $c->render(text => "$NOT_VALID\n", status => 404) unless $row;
+    return $c->_page(sub {
+        my $p = $row->{proposal};
+        my $note = (ref $p eq 'HASH' && defined $p->{event} && !$p->{event})
+            ? 'When the mail arrived the AI read it as not an event' . (length($p->{why} // '') ? ": $p->{why}" : '') . '. The form holds its best reading anyway; check it before you Save.'
+            : ref $p eq 'HASH' ? 'Proposed by the AI when the mail arrived; check every field before you Save.' : undef;
+        # what this account made from the link before (events that are gone are not listed)
+        my @made;
+        my $evs = eval { $c->mail_links->events_for($row->{token}, $id) } // [];
+        for my $e (@$evs) {
+            my ($it) = $c->_item($e->{cal_slug}, $e->{file});
+            next unless $it;
+            my $title = _trim(unescape($it->{master}{props}{SUMMARY}[0]{value}));
+            push @made, { title => (length $title ? $title : '(no title)'), cal => $it->{cal}{name}, open => '/app/e/' . Mojo::Util::url_escape($e->{cal_slug}) . '/' . Mojo::Util::url_escape($e->{file}), n => scalar(@made) + 1 };
+        }
+        my %form = $c->_mail_form($row);
+        my %s = (back => '/app/', %form);
+        my $ctx = { token => $row->{token}, subject => $row->{subject} // '', sender => $row->{sender} // '', sent_at => $row->{sent_at} // '', excerpt => substr($row->{excerpt} // '', 0, 2000),
+                    proposed => (ref $p eq 'HASH' ? 1 : 0), note => $note, made => \@made, ai => ($c->app->ai_enabled ? $c->_ai_panel : { mode => 'unconfigured' }) };
+        # "Update from this email": the made event's own form, its fields replaced by the mail's reading
+        if (my $n = $c->param('u')) {
+            my ($e) = $n =~ /^\d+$/ ? (eval { $c->mail_links->events_for($row->{token}, $id) } // [])->[ $n - 1 ] : ();
+            my ($it) = $e ? $c->_item($e->{cal_slug}, $e->{file}) : ();
+            return $c->render(text => "That event is gone.\n", status => 404) unless $it;
+            my %fill = $c->_fill($it);
+            $c->_editor(%fill, %form, (exists $form{allday} ? () : (allday => $fill{allday})), back => '/app/', mail_link => $ctx);
+            $c->stash(ai => undef);
+            return $c->render('edit');
+        }
+        $c->_editor(%s, cal => $c->cals->[0], mail_link => $ctx);
+        $c->stash(ai => undef);       # the box for pasted text is not wanted here: the mail is the text
+        return $c->render('edit');
+    });
+}
+sub mail_propose ($c) {
+    my ($ai, $id) = $c->_ai_ready or return;
+    my $row = eval { $c->mail_links->link_for($c->param('token'), $id) } or return $c->_ai_fail(404, $NOT_VALID);
+    my $dismissed = eval { $c->mail_links->dismissed_from_sender($id, Hearth::Calendar::MailExtract::sender_address($row->{sender})) } // 0;
+    $c->render_later;
+    $ai->propose_p(text => $row->{excerpt}, from => $row->{sender}, date => $row->{sent_at}, subject => $row->{subject}, dismissed_before => $dismissed,
+                   zone => $c->tz, now => time, account_key => $id)->then(sub ($r) {
+        return $c->_ai_fail(502, $r->{error}) unless $r->{ok};
+        $c->res->headers->cache_control('no-store');
+        $c->render(json => $c->_proposal_json($r->{proposal}, length($row->{excerpt} // '')));
+    })->catch(sub ($e) { $c->_ai_fail(502, 'the AI service could not be reached') });
+}
+
+# ---- Suggestions: the proposals the runner made, waiting for Save or Dismiss ---------------------------------
+sub suggestions ($c) {
+    return $c->_page(sub {
+        my $id = $c->my_id;
+        my $list = defined $id ? eval { $c->mail_links->suggestions($id) } : undef;
+        my @items;
+        for my $r (@{ $list // [] }) {
+            my $f = Hearth::Calendar::AI::to_form($r->{proposal}, $c->tz);
+            push @items, { token => $r->{token}, subject => $r->{subject} // '', sender => $r->{sender} // '', title => $f->{title}, kind => $r->{proposal}{kind}, why => $r->{proposal}{why},
+                           confidence => $r->{proposal}{confidence}, when => length $f->{start_date} ? $f->{start_date} . ($f->{allday} ? '' : " $f->{start_time}") : '', where => $f->{location}, dated => (length $f->{start_date} ? 1 : 0) };
+        }
+        $c->_common;
+        $c->stash(items => \@items, unavailable => (defined $list ? 0 : 1), cals => $c->cals, view => 'suggestions');
+        return $c->render('suggestions');
+    });
+}
+# Save: the event as proposed, in the first calendar (the account can still change everything by opening the link); 409 once this account made one
+sub suggestion_save ($c) {
+    return $c->_page(sub {
+        my ($id, $token) = ($c->my_id, $c->param('token'));
+        my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
+        return $c->render(text => "$NOT_VALID\n", status => 404) unless $row && ref $row->{proposal} eq 'HASH';
+        my $made = eval { $c->mail_links->events_for($token, $id) } // [];
+        if (@$made) { $c->flash(error => 'You already made an event from that mail.'); return $c->redirect_to('/app/suggestions') }
+        my $form = Hearth::Calendar::AI::to_form($row->{proposal}, $c->tz);
+        my $cal = $c->cals->[0];
+        my %f = $c->_validate(cal => $cal->{slug}, title => $form->{title}, start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time},
+                              location => $form->{location}, notes => $form->{notes}, repeat => 'none', back => '', allday => $form->{allday});
+        if ($f{error}) { $c->flash(error => "The proposal cannot be saved as it is ($f{error}) Open it to fix it."); return $c->redirect_to('/app/suggestions') }
+        my ($r, $uid, $err) = $c->_put_new($cal, %f);
+        if ($err) { $c->flash(error => $err); return $c->redirect_to('/app/suggestions') }
+        $c->_mail_event($token, $cal->{slug}, "$uid.ics", $uid);
+        $c->flash(notice => 'Added "' . $f{title} . '" to ' . $cal->{name} . '.');
+        return $c->redirect_to('/app/suggestions');
+    });
+}
+sub suggestion_dismiss ($c) {
+    my ($id, $token) = ($c->my_id, $c->param('token'));
+    my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
+    return $c->render(text => "$NOT_VALID\n", status => 404) unless $row;
+    eval { $c->mail_links->dismiss($token, $id, Hearth::Calendar::MailExtract::sender_address($row->{sender})) };
+    $c->flash(notice => 'Dismissed. Mail from that sender is asked about less often the more you dismiss.');
+    return $c->redirect_to('/app/suggestions');
+}
+
+# ---- the switches ---------------------------------------------------------------------------------------
+sub settings ($c) {
+    my $id = $c->my_id;
+    my $s = defined $id ? eval { $c->mail_links->settings($id) } : undef;
+    my $ai = $c->app->ai_enabled && $c->app->ai->configured ? 1 : 0;
+    my $sha = Hearth::Calendar::AI::Consent::notice_sha256('auto');
+    $c->_common;
+    $c->stash(cals => (eval { $c->cals } // []), view => 'settings', unavailable => ($s ? 0 : 1), links_on => ($s && $s->{mail_links_enabled} ? 1 : 0),
+              ai_ok => $ai, auto_on => ($s && $s->{auto_propose} && ($s->{auto_consent} // '') eq $sha ? 1 : 0), auto_notice => Hearth::Calendar::AI::Consent::notice_body('auto'), auto_sha => $sha);
+    return $c->render('settings');
+}
+sub settings_save ($c) {
+    my $id = $c->my_id;
+    return $c->render(text => "No account for this request.\n", status => 403) unless defined $id;
+    my ($links, $auto) = ($c->param('mail_links') ? 1 : 0, $c->param('auto') ? 1 : 0);
+    my $sha = Hearth::Calendar::AI::Consent::notice_sha256('auto');
+    my $ok = eval {
+        my $store = $c->mail_links;
+        my $have = $store->settings($id);
+        if ($links && $auto) {
+            # turning it on needs the words it was shown (a stale page cannot agree to words it never showed); staying on needs nothing new
+            my $current = $have->{auto_propose} && ($have->{auto_consent} // '') eq $sha;
+            die "notice\n" unless $current || ($c->param('auto_sha') // '') eq $sha;
+            die "ai\n" unless $c->app->ai_enabled;
+            $store->set_links($id, 1); $store->set_auto($id, $sha);
+        }
+        else { $store->set_links($id, $links); $store->set_auto($id, undef) }
+        1;
+    };
+    if (!$ok) {
+        my $e = $@ // '';
+        $c->flash(error => $e eq "notice\n" ? 'The notice has changed: read it again and agree.' : $e eq "ai\n" ? 'The calendar\'s AI is not turned on here.' : 'The database did not answer; try again in a moment.');
+        return $c->redirect_to('/app/settings');
+    }
+    $c->flash(notice => 'Saved.');
+    return $c->redirect_to('/app/settings');
+}
 1;
 
 package Hearth::Calendar::App;   # the templates below belong to the app class, not the controller
@@ -770,7 +964,7 @@ form.ev .check{min-height:40px;margin-bottom:var(--space-3)}form.ev .form-textar
 nav.scope{display:inline-flex;max-width:100%;border:1px solid var(--border);border-radius:var(--radius-md);padding:2px;margin-bottom:var(--space-4);background:var(--black-secondary)}
 nav.scope a{display:inline-flex;align-items:center;min-height:36px;padding:0 var(--space-3);border-radius:var(--radius-sm);color:var(--text-secondary);font-size:var(--app-sm);white-space:nowrap}
 nav.scope a:hover{background:var(--surface-hover);color:var(--silver-bright)}nav.scope a.on{background:var(--surface);color:var(--silver-bright);box-shadow:inset 0 -2px 0 var(--silver-medium)}
-section.ai{max-width:36rem;margin-bottom:var(--space-5)}section.ai h3{margin-bottom:var(--space-2)}pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);border-left:3px solid var(--border);padding:var(--space-2) var(--space-3);margin:var(--space-3) 0}
+section.ai,section.maillink{max-width:36rem;margin-bottom:var(--space-5)}section.ai h3,section.maillink h3{margin-bottom:var(--space-2)}section.maillink details pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);margin:var(--space-2) 0}ul.sugg{list-style:none;padding:0;margin:var(--space-3) 0;max-width:44rem}ul.sugg li{padding:var(--space-3);border:1px solid var(--border);border-radius:var(--radius-md);margin-bottom:var(--space-3);overflow-wrap:anywhere}ul.sugg form{display:inline}pre.ai-notice{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:var(--app-sm);color:var(--text-secondary);border-left:3px solid var(--border);padding:var(--space-2) var(--space-3);margin:var(--space-3) 0}
 ul.ai-facts{list-style:none;padding:0;margin:var(--space-2) 0}ul.ai-facts li{padding:var(--space-1) 0;overflow-wrap:anywhere}
 p.hint{color:var(--text-secondary)}code{font-size:var(--app-sm);overflow-wrap:anywhere}
 @media (max-width:860px){aside.cals{flex-wrap:wrap}aside.cals form{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--space-1)}aside.cals .btn{margin:0 0 0 var(--space-2);align-self:center}aside.cals p.hint{flex:1 1 100%;margin:var(--space-2) var(--space-3) 0}aside.cals .banner{flex:1 1 100%}}
@@ -806,7 +1000,9 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % }
 % if ($ai_on) {
 <p class="hint"><a href="/app/new#propose">Propose an event from text</a></p>
+<p class="hint"><a href="/app/suggestions">Suggestions<%= $sugg_n ? " ($sugg_n)" : '' %></a></p>
 % }
+<p class="hint"><a href="/app/settings">Mail links and settings</a></p>
 <p class="hint">All times in <%= $tz %>. Phones: <code>https://<%= $c->req->url->to_abs->host %>/</code> with your email and password.</p>
 </aside>
 
@@ -916,8 +1112,14 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 % if ($ai) {
 %= include '_ai'
 % }
+% if ($mail_link) {
+%= include '_maillink'
+% }
 <form class="ev" method="post" action="<%= $is_new ? '/app/new' : '/app/e/' . Mojo::Util::url_escape($cal->{slug}) . '/' . Mojo::Util::url_escape($file) %>" id="event">
 <input type="hidden" name="back" value="<%= $back %>">
+% if ($mail_link || $mail_token) {
+<input type="hidden" name="mail_link" value="<%= $mail_link ? $mail_link->{token} : $mail_token %>">
+% }
 % if (!$is_new) {
 <input type="hidden" name="etag" value="<%= $etag %>">
 % }
@@ -1049,6 +1251,128 @@ nav.when h2{min-width:0;flex:1 1 100%;order:-1;margin:0 0 var(--space-2)}ul.day 
 </script>
 % }
 </section>
+
+@@ _maillink.html.ep
+%# the mail an "Add this to your calendar" link came from: what it says, what was made from it before, and "Propose with AI"
+<section class="maillink" id="maillink" aria-labelledby="ml-h">
+<h3 id="ml-h">From your mail</h3>
+<p><strong><%= length $mail_link->{subject} ? $mail_link->{subject} : '(no subject)' %></strong><br>
+<small>From <%= $mail_link->{sender} %><%= length $mail_link->{sent_at} ? ', ' . $mail_link->{sent_at} : '' %></small></p>
+% if (length $mail_link->{excerpt}) {
+<details><summary class="hint">The text kept from the mail</summary><pre><%= $mail_link->{excerpt} %></pre></details>
+% }
+% if (@{ $mail_link->{made} }) {
+<div class="panel"><div class="panel__body"><h4>Already in your calendar</h4>
+<ul class="ai-facts">
+%   for my $m (@{ $mail_link->{made} }) {
+<li><strong><%= $m->{title} %></strong> (<%= $m->{cal} %>) <a class="btn btn-sm" href="<%= $m->{open} %>">Open</a> <a class="btn btn-sm" href="/app/m/<%= $mail_link->{token} %>?u=<%= $m->{n} %>">Update from this email</a></li>
+%   }
+</ul>
+<p class="hint">Or add another event from the same mail with the form below.</p></div></div>
+% }
+% if ($mail_link->{note}) {
+<p class="hint"><%= $mail_link->{note} %></p>
+% }
+% my $ai = $mail_link->{ai};
+% if ($ai->{mode} eq 'consent') {
+<p class="hint">The AI can read this mail and propose the event. Before the first use, please read what it sends and to whom.</p>
+<pre class="ai-notice"><%= $ai->{notice} %></pre>
+<form method="post" action="/app/ai/consent" class="ai-agree"><input type="hidden" name="sha" value="<%= $ai->{sha} %>"><input type="hidden" name="back" value="/app/m/<%= $mail_link->{token} %>">
+<button type="submit" class="btn btn-primary">Agree</button></form>
+% } elsif ($ai->{mode} eq 'ready') {
+<div class="bar"><button type="button" class="btn" id="ml-go"><%= $mail_link->{proposed} ? 'Propose again' : 'Propose with AI' %></button><span id="ml-status" class="hint" role="status"></span></div>
+<p id="ml-why" class="hint" hidden></p>
+<script>
+(function () {
+  var go = document.getElementById('ml-go'); if (!go) return;
+  function put(name, v) { var f = document.querySelector('form#event [name=' + name + ']'); if (f) f.value = v == null ? '' : v; }
+  go.addEventListener('click', function () {
+    var st = document.getElementById('ml-status'), why = document.getElementById('ml-why');
+    go.disabled = true; st.textContent = 'Reading ...'; why.hidden = true;
+    fetch('/app/m/<%= $mail_link->{token} %>/propose', { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body: '' })
+      .then(function (r) { return r.json().then(function (j) { return j; }, function () { return { ok: false, error: 'The answer was not usable.' }; }); })
+      .then(function (j) {
+        go.disabled = false;
+        if (!j.ok) { st.textContent = j.error || 'No answer.'; if (j.consent_required) location.reload(); return; }
+        var f = j.fields || {};
+        ['title', 'start_date', 'start_time', 'end_date', 'end_time', 'location', 'notes'].forEach(function (k) { put(k, f[k]); });
+        var all = document.getElementById('allday'); if (all) { all.checked = !!f.allday; all.dispatchEvent(new Event('change')); }
+        st.textContent = '';
+        why.textContent = (j.event === false ? 'This does not look like an event. ' : 'Proposed; check every field. ') + (j.why || '') + (j.note ? ' ' + j.note : '') + (j.converted_from ? ' Times were given in ' + j.converted_from + ' and are shown in yours.' : '') + (j.confidence ? ' (confidence: ' + j.confidence + ')' : '');
+        why.hidden = false;
+      }, function () { go.disabled = false; st.textContent = 'The server did not answer.'; });
+  });
+})();
+</script>
+% } else {
+<p class="hint ai-off">The form below holds a plain reading of the mail; check it before you Save.</p>
+% }
+</section>
+
+@@ suggestions.html.ep
+% layout 'calendar', title => 'Suggestions';
+<main class="app__main">
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<h2>Suggestions</h2>
+<p class="hint">Events the AI found in mail that came in, for accounts that turned on "Propose automatically" in <a href="/app/settings">the settings</a>. Nothing is in your calendar until you press Save.</p>
+% if ($unavailable) {
+<p class="hint ai-off">The suggestions are not available right now (the database did not answer).</p>
+% } elsif (!@$items) {
+<p class="hint">Nothing waiting.</p>
+% } else {
+<ul class="sugg">
+%   for my $s (@$items) {
+<li><strong><%= length $s->{title} ? $s->{title} : '(no title)' %></strong><%= $s->{kind} ? ' (' . $s->{kind} . ')' : '' %><br>
+<%= length $s->{when} ? $s->{when} : 'no date found' %><%= length $s->{where} ? ' at ' . $s->{where} : '' %><br>
+<small>From <%= $s->{sender} %>: <%= $s->{subject} %></small><br><small><%= $s->{why} %></small>
+<div class="bar">
+%     if ($s->{dated}) {
+<form method="post" action="/app/suggestions/<%= $s->{token} %>/save"><button type="submit" class="btn btn-primary btn-sm">Save</button></form>
+%     }
+<a class="btn btn-sm" href="/app/m/<%= $s->{token} %>">Open</a>
+<form method="post" action="/app/suggestions/<%= $s->{token} %>/dismiss"><button type="submit" class="btn btn-ghost btn-sm">Dismiss</button></form></div></li>
+%   }
+</ul>
+% }
+<p><a class="btn btn-ghost" href="/app/">Back to the calendar</a></p>
+</main>
+
+@@ settings.html.ep
+% layout 'calendar', title => 'Mail links';
+<main class="app__main">
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+<h2>Mail links</h2>
+% if ($unavailable) {
+<p class="hint ai-off">The settings are not available right now (the database did not answer).</p>
+% } else {
+<form method="post" action="/app/settings" class="ev">
+<label class="check"><input type="checkbox" name="mail_links" value="1"<%== $links_on ? ' checked' : '' %>> Add an "Add this to your calendar" link to my incoming mail</label>
+<p class="hint">With this on, mail that arrives for you gets a line at the end, "Add this to your calendar", that opens a form here with the event filled in. The mail server keeps a short excerpt of the text for 30 days so the link can work; nothing else of the mail is kept, and nothing is sent anywhere.</p>
+% if ($ai_ok) {
+<label class="check"><input type="checkbox" name="auto" value="1"<%== $auto_on ? ' checked' : '' %>> Propose automatically</label>
+<p class="hint">The AI reads mail that looks like it holds an event, as it arrives, and leaves a suggestion for you (the Suggestions link). It needs the link above.</p>
+%   if (!$auto_on) {
+<pre class="ai-notice"><%= $auto_notice %></pre>
+<input type="hidden" name="auto_sha" value="<%= $auto_sha %>">
+<p class="hint">Ticking "Propose automatically" and pressing Save means you agreed to the notice above.</p>
+%   }
+% } else {
+<p class="hint ai-off">Proposing automatically is not available on this server (the calendar's AI is off or no AI service is set up).</p>
+% }
+<div class="bar"><button type="submit" class="btn btn-primary">Save</button><a class="btn btn-ghost" href="/app/">Back</a></div>
+</form>
+% }
+</main>
 
 @@ nocal.html.ep
 % layout 'calendar', title => 'Calendar';

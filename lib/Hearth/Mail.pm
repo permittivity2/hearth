@@ -31,6 +31,9 @@ use Hearth::VIP ();
 #       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
 #                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
 #       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
+#       calendar_links: {url: https://calendar.<base_domain>, ttl_days: 30, excerpt_chars: 16000}   # off unless set (true takes the
+#                                      # defaults): "Add this to your calendar" in the inbound mail of accounts that switched it on
+#                                      # (docs/calendar.md, "Mail links"); runs in the same milter, with block_link off too
 #       storage: auto                  # local | shared | auto: is mailbox_root shared storage (several mail nodes)? auto looks
 #                                      # at the filesystem (Hearth::Storage); shared changes what Dovecot writes (below)
 #       vip: 203.0.113.140             # the mail pool's floating address (Hearth::VIP): IMAP, LMTP delivery and SASL there
@@ -252,12 +255,16 @@ sub dmarc_policy ($self) { return lc($self->fcfg->{dmarc_policy} // 'none') }
 sub block_link     ($self) { return lc($self->fcfg->{block_link} // 'off') }
 sub block_link_on  ($self) { return $self->block_link =~ /^(header|body|both)$/ ? 1 : 0 }
 sub block_link_url ($self) { my $u = $self->fcfg->{block_link_url} // ('https://login.' . $self->base_domain); $u =~ s{/+$}{}; return $u }
+# the calendar's mail links (the same milter, docs/calendar.md "Mail links"): undef while off, else { url, ttl_days, excerpt_chars }
+sub calendar_links ($self) { require Hearth::Mail::BlockLink; return Hearth::Mail::BlockLink::calendar_settings($self->fcfg, lc($self->base_domain)) }
+# the milter runs for either the block link or the calendar links
+sub milter_on ($self) { return ($self->block_link_on || $self->calendar_links) ? 1 : 0 }
 sub blocklink_unit  { return 'hearth-mail-blocklink.service' }
 sub blocklink_timer { return 'hearth-mail-blocklink-purge.timer' }
 sub blocklink_port  { return 8893 }
 sub blocklink_user  { return 'hearth-mail' }
 # the milter's unit and the purge timer run only while the link is on
-sub units ($self) { return $self->block_link_on ? (blocklink_unit(), blocklink_timer()) : () }
+sub units ($self) { return $self->milter_on ? (blocklink_unit(), blocklink_timer()) : () }
 # the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 0
 sub quota_mb ($self) {
     my $q = $self->fcfg->{quota} // '2G';
@@ -303,6 +310,10 @@ sub check ($self) {
     if ($self->block_link_on && !defined $self->fcfg->{block_link_url} && $self->cli && !eval { $self->cli->config->is_enabled('login') }) {
         push @notes, 'block_link points at ' . $self->block_link_url . ' but the login feature is not enabled here: set block_link_url to the node that runs it';
     }
+    if (my $cl = $self->calendar_links) {
+        push @problems, "calendar_links.url must be an http(s) URL (got '$cl->{url}')" unless $cl->{url} =~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$};
+        push @notes, 'calendar_links is on: it records a link only for accounts that switched it on in the calendar (the calendar feature somewhere in the suite migrates the tables)';
+    }
     my $cfg = eval { $self->config->load };
     push @notes, 'mail needs the database (hearth enable db)' unless $cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} };
     if (my $dbm = eval { $self->db_module }) { push @problems, $dbm->role_doctor('mail', file => password_file()) }   # a database elsewhere: does the role open it?
@@ -316,7 +327,7 @@ sub check ($self) {
             push @problems, 'dovecot is running but the sasl listener (' . sasl_port() . ') does not answer' unless $self->port_open(sasl_port());
         }
     }
-    if ($self->block_link_on && $self->_active(blocklink_unit())) { push @problems, 'the block-link milter is running but does not answer on 127.0.0.1:' . blocklink_port() . ' (hearth logs mail)' unless $self->port_open(blocklink_port()) }
+    if ($self->milter_on && $self->_active(blocklink_unit())) { push @problems, 'the block-link milter is running but does not answer on 127.0.0.1:' . blocklink_port() . ' (hearth logs mail)' unless $self->port_open(blocklink_port()) }
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
 }
 
@@ -645,7 +656,7 @@ sub postfix_settings ($self) {
     # comes last, so opendkim's and rspamd's verification of inbound mail see the body
     # before it changes it (the milter itself skips authenticated submissions)
     my @dkim = $self->dkim ? ('inet:127.0.0.1:8891') : ();
-    my @milters = (@dkim, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')), ($self->block_link_on ? ('inet:127.0.0.1:' . blocklink_port()) : ()));
+    my @milters = (@dkim, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')), ($self->milter_on ? ('inet:127.0.0.1:' . blocklink_port()) : ()));
     if (@milters) {
         $s{smtpd_milters} = join(' ', @milters);
         $s{non_smtpd_milters} = join(' ', @dkim);
@@ -781,7 +792,7 @@ sub prepare ($self) {
         push @changed, $self->ensure_schema unless $self->dry_run;
         push @changed, "remote database: the mail role's grants (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must be in place already (the node that made the role granted them); not checked from here: $why";
     }
-    push @changed, $self->_prepare_blocklink_user if $self->block_link_on;
+    push @changed, $self->_prepare_blocklink_user if $self->milter_on;
     # a certificate from day one (self-signed until the certificates feature)
     my $tls = $self->tls_dir;
     if (!-f "$tls/mail.crt" || !-f "$tls/mail.key") {
@@ -1042,7 +1053,7 @@ sub reconcile ($self) {
 # they left units(), so the apply step no longer knows them
 sub _reconcile_blocklink ($self) {
     my @changed;
-    if ($self->block_link_on) {
+    if ($self->milter_on) {
         return () unless $self->_active(blocklink_unit());
         my $vf = $self->blocklink_version_file;
         my $v = -f $vf ? (slurp($vf) =~ s/\s+$//r) : undef;
@@ -1375,13 +1386,15 @@ sub cmd_status ($self, @args) {
     my ($crt, undef, $kind) = $self->tls_files;
     my ($qrc, $qout) = $self->runner->('postqueue', '-p');
     my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
-    my $bl = $self->block_link_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
+    my $bl = $self->milter_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
     my %e = $self->edge_ports;
     my $vip = $self->vip;
     my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued, (%e ? (edge_ports => \%e) : ()),
                  storage => ($self->storage_shared ? 'shared' : 'local'), storage_mode => $self->storage_mode, vip => $vip, vip_held => (defined $vip ? ($self->vip_held ? JSON::PP::true : JSON::PP::false) : undef),
                  smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef),
                  block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef) };
+    my $cl = $self->calendar_links;
+    $data->{calendar_links} = $cl ? "$cl->{url}/app/m/" : undef;
     if ($self->opt('json')) { $self->json($data); return 0 }
     $self->say("mail for " . join(', ', $self->domains) . " at " . $self->mail_host,
         '  smtp 25:        ' . ($b{25} // 'not answering'), '  submission 587: ' . ($b{587} // ($self->submission ? 'not answering' : 'off')),
@@ -1390,6 +1403,7 @@ sub cmd_status ($self, @args) {
         '  storage:        ' . $self->storage_text . ($self->storage_mode eq 'auto' ? '' : ' (storage: ' . $self->storage_mode . ')'),
         (defined $vip ? ('  vip:            ' . $vip . ($self->vip_held ? ' held here: IMAP, delivery and SASL answer on this node' : ' held by another node') . ' (lmtp ' . lmtp_port() . ', sasl ' . sasl_port() . ')') : ()),
         '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'),
+        $cl ? ('  calendar links: ' . "$cl->{url}/app/m/... for $cl->{ttl_days} days (milter on 127.0.0.1:" . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . ')') : (),
         '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'),
         (%e ? ('  edge listeners: ' . join(', ', map { "$_ -> $e{$_}" . ($self->port_open($e{$_}) ? '' : ' (NOT listening)') } sort { $a <=> $b } keys %e) . ' (PROXY protocol from ' . join(', ', $self->edges) . ')') : ()));
     return (defined $b{25} && defined $b{143} && ($bl // 1)) ? 0 : 1;

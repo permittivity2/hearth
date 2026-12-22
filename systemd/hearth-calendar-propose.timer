@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth calendar -- propose events from arriving mail, every minute
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the calendar feature.
+# The service exits at once while the calendar's AI is off or no account turned "propose automatically" on.
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+RandomizedDelaySec=5s

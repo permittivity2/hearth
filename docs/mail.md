@@ -19,6 +19,7 @@ features:
     dmarc_policy: none             # the published DMARC policy: none | quarantine | reject
     block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias (below)
     block_link_url: https://login.example.com   # where that link points; only needed when the login runs on another node
+    calendar_links: true           # "Add this to your calendar" for accounts that switched it on, or {url, ttl_days, excerpt_chars} (docs/calendar.md)
     storage: auto                  # local | shared | auto: is mailbox_root shared storage? (several mail nodes, below)
     vip: 198.51.100.140            # the mail pool's floating address: IMAP, delivery and SASL fail over together (below)
 ```
@@ -327,6 +328,12 @@ but does not answer. Links are good for 90 days; `hearth-mail-blocklink-purge.ti
 blocklink purge` daily. The link's page lives in the login service and reads `mail.block_links` through the
 shared database, so mail and login may run on different nodes -- set `block_link_url` to where the login
 answers when that is not `login.<base_domain>`.
+
+The same milter carries the calendar's **mail links** (`features.mail.calendar_links`, off by default; `docs/calendar.md`,
+"Mail links"): for a recipient who switched "Add this to your calendar" on, one row in `calendar.mail_links` (token,
+the consenting account ids, Message-ID, Subject, From, Date and a text excerpt, 30 days), an `X-Hearth-Calendar` header
+and a line in the footer beside the block-link one. It works with `block_link: off` too, reads the calendar's tables only
+if they exist, never calls an AI, and leaves signed mail's body alone.
 
 Turn it on: `block_link: both` under `features.mail` in `/etc/hearth/config.d/mail.yml`, then
 `sudo hearth apply` (the user, the unit, Postfix's milter list and the schema follow). Turn it off the same

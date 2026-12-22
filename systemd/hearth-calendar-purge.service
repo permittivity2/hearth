@@ -1,0 +1,7 @@
+[Unit]
+Description=Hearth calendar -- drop mail links past their days
+Documentation=man:hearth(8)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth calendar purge

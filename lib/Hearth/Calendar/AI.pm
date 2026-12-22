@@ -134,7 +134,12 @@ my $NOT_USABLE = 'the AI answer was not usable';
 sub _propose_request ($self, %a) {
     my $zone = _zone($a{zone});
     my $text = substr($a{text} // '', 0, 12000);
-    my $user = "Time zone: $zone\nReference date and time: " . _ref($zone, $a{now}) . "\n\n" . $text;
+    # a mail (the link's page, the arrival runner) comes with its From, Date and Subject; a pasted text has none of them
+    my $mail = (defined $a{from} || defined $a{subject} || defined $a{date})
+        ? 'From: ' . (_str($a{from}, 300) // '') . "\nDate: " . (_str($a{date}, 100) // '') . "\nSubject: " . (_str($a{subject}, 300) // '') . "\n\n" : '';
+    my $n = ($a{dismissed_before} // 0) =~ /^(\d+)$/ ? $1 + 0 : 0;
+    my $hint = $n > 0 ? "Context: the recipient dismissed $n earlier proposal" . ($n == 1 ? '' : 's') . " made from this sender's emails; weigh that, it is not a rule.\n" : '';
+    my $user = "Time zone: $zone\nReference date and time: " . _ref($zone, $a{now}) . "\n$hint\n$mail$text";
     return (_req($self->{model}, $self->{max_tokens}, $SYSTEM, $user), $zone);
 }
 sub _parse_propose ($self, $res, $zone) {
@@ -146,12 +151,17 @@ sub _parse_propose ($self, $res, $zone) {
     return { ok => 1, proposal => _sanitise($p, $zone), model => $body->{model}, usage => $body->{usage} };
 }
 
+# the consent tag a propose call is made under: 'auto' (the arrival runner, its own notice) or 'propose' (a person pressed the button)
+sub _kind ($a) { return ($a->{kind} // '') eq 'auto' ? 'auto' : 'propose' }
+
 # propose(%args) -> { ok => 1, proposal => {...} } or { ok => 0, error => '...' }
 #   text, zone (the account's), now (epoch), account_key (opaque, optional)
+#   a mail also gives from, date, subject (the user message then opens with them) and dismissed_before (how many proposals
+#   from this sender the person dismissed: a hint to weigh, not a rule); kind => 'auto' for the arrival runner's calls
 sub propose ($self, %a) {
     return { ok => 0, error => 'AI proposals are not configured on this server' } unless $self->configured;
     my ($req, $zone) = $self->_propose_request(%a);
-    my $res = eval { $self->_call($req, 'propose', $a{account_key}) } // return _unreachable($@);
+    my $res = eval { $self->_call($req, _kind(\%a), $a{account_key}) } // return _unreachable($@);
     return $self->_parse_propose($res, $zone);
 }
 # the same, without blocking the event loop
@@ -159,7 +169,7 @@ sub propose_p ($self, %a) {
     require Mojo::Promise;
     return Mojo::Promise->resolve({ ok => 0, error => 'AI proposals are not configured on this server' }) unless $self->configured;
     my ($req, $zone) = $self->_propose_request(%a);
-    my $p = eval { $self->_call_p($req, 'propose', $a{account_key}) } or return Mojo::Promise->resolve(_unreachable($@));
+    my $p = eval { $self->_call_p($req, _kind(\%a), $a{account_key}) } or return Mojo::Promise->resolve(_unreachable($@));
     return $p->then(sub ($res) { $self->_parse_propose($res, $zone) })->catch(sub ($e) { _unreachable($e) });
 }
 

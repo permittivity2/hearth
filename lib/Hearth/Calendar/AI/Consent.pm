@@ -14,6 +14,10 @@ use Digest::SHA qw(sha256_hex);
 #                                     page cannot consent to words it never showed), else 0
 #   $c->withdraw($account_id)         the record goes; nothing more is sent (what was sent is not recalled)
 #   Hearth::Calendar::AI::Consent::tag('propose')   'calendar:propose:<first 16 hex of the sha>'
+#
+# A second notice, kind 'auto' (notice_body('auto'), notice_sha256('auto'), tag('auto') = 'calendar:auto:<sha16>'), covers the
+# arrival runner: mail read as it comes in. Its record is calendar.account_settings.auto_consent (Hearth::Calendar::MailLinks
+# set_auto), not this class's table, because it is a setting of its own and a person can hold one agreement without the other.
 
 my $BODY = <<'NOTICE';
 The calendar's AI sends text to Anthropic, a third party.
@@ -37,10 +41,26 @@ You can turn this off at any time from the calendar page. Turning it off stops a
 does not recall what was already sent.
 NOTICE
 
-sub notice_body { return $BODY }
-sub notice_sha256 { return sha256_hex($BODY) }
-# the tag for one kind of call (propose, research, relate, zone): letters, digits and `:` only
-sub tag ($kind = 'propose') { return 'calendar:' . ($kind =~ /^[a-z]{1,20}$/ ? $kind : 'other') . ':' . substr(notice_sha256(), 0, 16) }
+# The third notice, for mail the calendar reads AS IT ARRIVES, before anyone presses anything: the first notice promises the
+# opposite ("nothing is sent until you press"), so this one has its own words and its own record (calendar.account_settings.
+# auto_consent, schema/calendar/002), and the calls it covers carry its own tag, calendar:auto:<sha16>.
+my $AUTO = <<'NOTICE';
+"Propose automatically" sends your incoming mail to Anthropic as it arrives, before you click anything.
+
+With this on, every message delivered to you that LOOKS like it has an event in it (a date, a time, or words like meeting, appointment, game) has its subject, sender, date and the first part of its text sent to Anthropic's API, through this server's own AI service, within about a minute of arriving, to propose an event. The proposal waits for you in the calendar's Suggestions and behind the message's "Add this to your calendar" link; nothing is saved in your calendar until you press Save. Mail that does not look like an event is not sent.
+
+Only mail that arrives after you agree is read. Your personal information is NOT removed first: it is sent as it appears in each such message. We do not tell Anthropic whose mail it is: requests carry an opaque key, not your name or address; the contents themselves may still identify you.
+
+A message addressed to several people of this server is read once, for the first of them who turned this on, and the proposal is shown to each of them who has the link switched on.
+
+You can turn this off at any time in the calendar's settings. Turning it off stops all further sending; it does not recall what was already sent.
+NOTICE
+
+# kind 'auto' is the arrival notice; every other kind (propose, research, relate, zone) is the first one
+sub notice_body ($kind = 'propose') { return $kind eq 'auto' ? $AUTO : $BODY }
+sub notice_sha256 ($kind = 'propose') { return sha256_hex(notice_body($kind)) }
+# the tag for one kind of call (propose, research, relate, zone, auto): letters, digits and `:` only
+sub tag ($kind = 'propose') { return 'calendar:' . ($kind =~ /^[a-z]{1,20}$/ ? $kind : 'other') . ':' . substr(notice_sha256($kind), 0, 16) }
 
 sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
 sub dbh ($self) { return $self->{dbh} }

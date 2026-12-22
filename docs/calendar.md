@@ -112,9 +112,88 @@ stops the daemon serving pages; the blocking forms (`propose`, `research`, `rela
 `hearth` verbs and tests. `hearth doctor` notes the AI being on with no `fleet.ai`, and flags a database where
 `calendar` could not be migrated. `forget calendar` keeps the consent records with the rest of the database.
 
-**Not here yet:** prod's mail-link runner -- a proposal made as each mail arrives, waiting behind the mail's link
-and in a Suggestions list (with its own, third notice, because it sends before a click) -- is the next step; this
-change is the part a person starts by hand.
+The mail-link runner -- a proposal made as each mail arrives, waiting behind the mail's link and in a Suggestions
+list, under its own, third notice because it sends before a click -- is the next section.
+
+## Mail links
+
+"Add this to your calendar" at the end of your incoming mail, a form with the event filled in behind it, and, if
+you want, the AI reading the mail as it arrives. A port of the old fleet's feature of that name. Two switches, both
+**off** for everyone until the person turns them on at `calendar.<base_domain>/app/settings`:
+
+- **Add a link to my incoming mail** (`mail_links_enabled`). The mail feature's milter (`hearth-mail-blocklink`, the
+  same daemon as the click-to-block link, `docs/mail.md`) gives a message with a consenting recipient **one row** in
+  `calendar.mail_links` -- a 64-hex token, the account ids that switched this on, Message-ID, Subject, From, Date and
+  a text excerpt (at most 16000 characters: the first `text/plain` part, else the `text/html` one with its tags
+  stripped, decoded) -- the header `X-Hearth-Calendar: <calendar url>/app/m/<token>` and a line in the footer:
+  `Add this to your calendar: <url>` (a muted `<div>` with the link in an HTML part), next to the block-link line
+  when that is on too. One message, one link, shared by every consenting recipient; a recipient who did not switch it
+  on sees the line (the body is one copy) but cannot open it. A signed or encrypted message gets the header and the
+  row, never a body rewrite. The row is the only part of the mail ever kept, for `ttl_days` (30); `hearth calendar
+  purge` (daily, `hearth-calendar-purge.timer`) drops it, and the proposal with it. No AI is called in the milter,
+  and any failure there delivers the mail untouched.
+- **Propose automatically** (`auto_propose`, needs the link above and the AI). See the notice below.
+
+```
+features:
+  mail:
+    calendar_links:                 # off unless set; `true` takes the defaults
+      url: https://calendar.example.com   # where the link points (default https://calendar.<base_domain>)
+      ttl_days: 30                  # how long a link works
+      excerpt_chars: 16000          # how much of the text is kept
+  calendar:
+    ai:
+      auto_per_account_per_day: 50  # the arrival runner's proposals per account in 24 hours
+```
+
+`calendar_links` is read by the mail feature (the milter runs when `block_link` or `calendar_links` is on); the
+tables are the calendar's (`schema/calendar/002`), in the suite's shared database, so the mail nodes need not run the
+calendar -- the milter looks (`to_regclass`) and does nothing where the schema is not migrated.
+
+**The page.** `calendar.<base_domain>/app/m/<token>` is for a signed-in visitor: nginx sends a stranger to the login
+first (so a link prescanner that GETs every URL never reaches the lookup), and the app answers 404 -- "This link is not
+valid" -- unless the visitor's account is on the link and the link is unexpired. The new-event form opens filled in
+from the plain reading of the mail (`Hearth::Calendar::MailExtract::guess`: the subject without `Re:`/`Fwd:`, a date and
+a time found in the text, a `Location:` line; all day tomorrow when it finds nothing), or from the AI's proposal when
+the runner made one (with the AI's reading said above the form, and "not an event" said too when that was its answer).
+**Propose with AI** (`POST /app/m/<token>/propose`) asks the AI now, behind the first notice like the box for pasted
+text, with the mail's `From`, `Date`, `Subject` and the excerpt (and a hint that the person dismissed N earlier proposals
+from that sender, when they did). Nothing is saved until **Save** (the form posts to `/app/new` as always, carrying the
+link; the event goes into the account's own CalDAV, and `calendar.mail_link_events` remembers which). A link reused after
+that offers *Already in your calendar*: **Open**, **Update from this email** (the made event's own form, its fields
+replaced by the mail's reading) and the form again for **Add another**.
+
+**Suggestions.** `/app/suggestions` (the side link, with a count) lists the proposals the runner made for the account:
+**Save** (the event as proposed, in the first calendar) or **Dismiss**, or **Open** the link's page to edit first.
+A dismissal is remembered with the sender: three from one sender in 60 days and the gate stops sending that sender's
+mail to the AI.
+
+**The arrival runner.** `hearth-calendar-propose.timer` runs `hearth calendar propose-links` every minute on every
+calendar node (it exits at once while the AI is off or no account turned the switch on; the claim is `FOR UPDATE SKIP
+LOCKED`, so a pool of nodes shares the work). Per run it frees jobs `running` for more than 10 minutes, leaves out the
+accounts that used their day, and claims up to ten links that have no proposal, no event made, are under two days old
+and unexpired, and have on them an account with the link and **Propose automatically** on, under today's arrival notice,
+and whose mail arrived *after* it agreed. For each, for the first such account: the **gate** -- a score (an event word,
+a date, a clock time: +2 each; a day word: +1; a transactional subject, an automated sender, three dismissals from this
+sender: -2 each; -99 for the calendar's own reminders and the suite's own `[hearth] N problems` alerts) -- below 2 the
+link is `skipped` and nothing leaves the machine; at 2 or more `Hearth::Calendar::AI::propose` is asked (kind `auto`,
+model `features.calendar.ai.model`) and the answer is kept on the row with the zone and the account it was made for.
+A failure frees the row for the next minute (`failed` at the third attempt); a refused budget frees it without counting
+and ends the run. Cost is bounded three ways: the gate, `auto_per_account_per_day` (default 50 proposals per account per
+24 hours), and the AI service's own per-client budget (`docs/ai.md`). Nothing about a message is logged. One proposal is
+made per link, however many people it went to.
+
+**The third notice.** The first notice promises "nothing is sent until you press one of those buttons", which the
+runner would break; so the arrival has words of its own (`Hearth::Calendar::AI::Consent::notice_body('auto')`): mail
+subjects, senders, dates and the first part of the text of mail that looks like an event are sent to the AI service as
+the mail arrives, only mail that arrives after the agreement, not recalled when turned off. The agreement is the sha256
+of those words in `calendar.account_settings.auto_consent` (a changed word asks everyone again; turning it off forgets
+it), and every call the runner makes carries the tag `calendar:auto:<sha16>` in `X-Hearth-Consent`.
+
+`hearth doctor` notes mail links the runner gave up on in the last day; `/metrics` of the web view carries
+`hearth_calendar_mail_links{job_state="waiting|running|done|skipped|failed"}`, the unexpired links by state.
+Not ported: "Find out more" at arrival (the web-search step) and the per-account entitlement for it; the switches are on the
+calendar's own page, not yet on the account page at `account.<base_domain>`.
 
 ## The root
 
@@ -254,6 +333,8 @@ One server with neither key set behaves exactly as before.
 hearth calendar status [--json]    is Radicale answering, is the web view's daemon; how many accounts have something stored
 hearth calendar url                the address to give a phone (the web view is <that>/app/)
 hearth calendar accounts [--json]  per account: calendars, address books, items, size -- never the content
+hearth calendar propose-links      the arrival runner, once (hearth-calendar-propose.timer, every minute; "Mail links")
+hearth calendar purge              drop mail links past their days (hearth-calendar-purge.timer, daily)
 hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system (below)
 ```
 

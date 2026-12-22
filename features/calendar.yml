@@ -3,7 +3,7 @@ summary: Calendars and contacts that phones sync (CalDAV + CardDAV, Radicale) at
 module: Hearth::Calendar
 requires: [identity, login, web]
 packages: [radicale, libmojolicious-perl]
-units: [radicale.service, hearth-calendar-web.service]
+units: [radicale.service, hearth-calendar-web.service, hearth-calendar-purge.timer, hearth-calendar-propose.timer]
 ports: [8085]
 footprint:
   ram_mb: 80
