@@ -17,18 +17,33 @@ use Hearth::Util qw(parse_size size_text);
 #
 # The page is laid out like a desktop file manager, on the suite's shared look
 # (Hearth::Theme): the folder tree down the left (opened along the current path,
-# the rest fetched when an arrow is clicked), Shared with me, Sharing, Trash and
+# the rest fetched by /api/tree when an arrow is clicked), Shared with me, Sharing, Trash and
 # Storage under it, and the current folder's sub-folders and files on the right --
 # Name, Size, Shared (who the item is shared with: people and public links, made
 # and taken back from the row), Uploaded, Type.
+#
+# A folder is shown a page at a time (features.drive.page_rows, 200): a folder of thirty thousand files is
+# a page of 200 rows and a pager (1-200 of 30,371, Previous/Next as plain links on ?from=, Show all on ?show=all
+# for a folder of at most SHOW_ALL_MAX entries), because a page of every row is tens of megabytes and its
+# scripts (the selection bar, the quick view) would run seconds late or never. The rows are light too: the
+# Shared column and the row menu are one link each, and ONE popup of each kind per page is moved into the row
+# that asked and filled then (without scripts the links go to GET /share?path=, which renders the same panel).
+# The quick view steps through the whole folder, not the page: GET /api/list (a light JSON of the folder's
+# files) is fetched the first time the overlay opens. The select-all box in the head is three-state: the page's
+# rows, then every entry of the folder (the bar's form carries all=1&folder=<rel>), then none; Trash, Move,
+# Download and Share act on all of them server-side.
 #
 #   GET  /healthz             {"ok":true,"hearthd":"0.38.0","db":"ok","root":"ok"}
 #   GET  /                    the top folder;  GET /f/<path>  a folder
 #   GET  /d/<path>            download a file (?inline=1 shows a viewable kind: the quick view; see viewable())   (the placeholder is *rel: 'path' is Mojolicious' own)
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
 #   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
+#   GET  /api/list?path=<path> JSON: a folder's files, listing order: { total, truncated, items: [ { name, rel, kind, size } ] }
+#                             (kind: image|video|pdf|text|null; ?viewable=1 keeps only the kinds the quick view shows; at most
+#                             LIST_CAP items); a shared folder answers the same on ?list=1 (rel inside the share)
+#   GET  /share?path=<path>   the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload
 #   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
-#   POST /rename              path + name              POST /delete   path... (to the trash: <folder>/.Trash/)
+#   POST /rename              path + name              POST /delete   path... (to the trash: <folder>/.Trash/)  [all=1 folder=<rel> instead of path...: every entry of that folder]
 #   POST /move                path... + to (a folder; '' or '/' is the top): each by one rename, whole or not at all
 #   POST /zip                 path... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
 #                             a file alone is sent as itself; a selection over max_zip_mb (2048) is refused with a word
@@ -49,8 +64,9 @@ use Hearth::Util qw(parse_size size_text);
 # "Accept: application/json" (the page's own script) is answered in JSON instead of a redirect:
 # /upload { ok, uploaded, folders, skipped, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
 # people, summary, notice } (ok false when nothing changed: no account with that address, say).
-# /delete, /move and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
-# row belongs to the bar's form, so the ticked paths post together, script or no script); with several,
+# /delete, /move, /zip and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
+# row belongs to the bar's form, so the ticked paths post together, script or no script), or all=1 with
+# folder=<rel> for every entry of that folder (the head box's third state); with several,
 # each item is done or reported on its own and the answer is { ok, done, failed: [ { path, why } ],
 # notice, ... } in JSON, or the notice in the flash and back to the folder.
 # Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner
@@ -70,6 +86,9 @@ sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} 
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub max_zip_mb  ($self) { return $self->fcfg->{max_zip_mb} // 2048 }     # the most a Download of several items may add up to (uploads are capped alike)
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
+sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 200 }   # rows of a folder on one page
+use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may be shown whole (Show all)
+use constant LIST_CAP => 20000;         # the most files /api/list names
 sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
 sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
 sub store ($self, @set) { return $self->store_for('store', 'Hearth::Drive::Store', @set) }
@@ -117,6 +136,24 @@ sub dname ($n) { return decode('UTF-8', $n) // $n }
 # a relative path in a URL: every segment percent-encoded (UTF-8), the slashes kept
 sub rel_url ($rel) { return join '/', map { url_escape(encode('UTF-8', $_), '^A-Za-z0-9\-._~') } split m{/}, ($rel // '') }
 sub folder_url ($rel) { return length($rel // '') ? '/f/' . rel_url($rel) : '/' }
+# a value in a query string (UTF-8, percent-encoded)
+sub qs ($v) { return url_escape(encode('UTF-8', $v // ''), '^A-Za-z0-9\-._~/') }
+# 30371 -> 30,371
+sub commas ($n) { my $t = reverse int($n // 0); $t =~ s/(\d{3})(?=\d)/$1,/g; return scalar reverse $t }
+# the window of a listing of $total entries shown $size at a time from offset $from (anything but a whole number: 0;
+# past the end: the last page): { from, end (one past the last shown), total, size, prev, next (offsets, or undef),
+# paged (more than one page), all (shown whole), show_all (the Show all link is offered) }
+sub page_window ($total, $from, $size, $all = 0) {
+    $size = 200 unless $size && $size > 0;
+    if ($all && $total <= SHOW_ALL_MAX) {
+        return { from => 0, end => $total, total => $total, size => $size, prev => undef, next => undef, paged => ($total > $size ? 1 : 0), all => 1, show_all => 0 };
+    }
+    $from = (defined $from && $from =~ /^\d{1,12}$/) ? $from + 0 : 0;
+    $from = $total ? int(($total - 1) / $size) * $size : 0 if $from >= $total;
+    my $end = $from + $size < $total ? $from + $size : $total;
+    return { from => $from, end => $end, total => $total, size => $size, prev => ($from > 0 ? ($from - $size > 0 ? $from - $size : 0) : undef), next => ($end < $total ? $end : undef),
+             paged => ($total > $size ? 1 : 0), all => 0, show_all => ($total > $size && $total <= SHOW_ALL_MAX ? 1 : 0) };
+}
 
 # a friendly word for what a file is, from its extension (Mojolicious' MIME table for the rest)
 my %TYPE = (
@@ -252,6 +289,8 @@ sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     $self->max_request_size(($self->max_file_mb + 1) * 1048576);
     $self->helper(rel_url => sub ($c, $rel) { rel_url($rel) });
+    $self->helper(qs => sub ($c, $v) { qs($v) });
+    $self->helper(commas => sub ($c, $n) { commas($n) });
     $self->helper(folder_url => sub ($c, $rel) { folder_url($rel) });
     $self->helper(type_word => sub ($c, $name, $is_dir = 0) { type_word($name, $is_dir) });
     $self->helper(viewable => sub ($c, $name) { viewable($name) });
@@ -270,6 +309,8 @@ sub startup ($self) {
     $me->get('/d/*rel')->to('main#download');
     $me->get('/search')->to('main#search');
     $me->get('/api/tree')->to('main#api_tree');
+    $me->get('/api/list')->to('main#api_list');
+    $me->get('/share')->to('main#share_panel');
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
     $me->get('/shares')->to('main#shares');
@@ -395,10 +436,50 @@ sub browse ($c) {
     my ($rel, $path) = $c->resolve($c->stash('rel'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless -d $path;
-    my $items = $c->list_dir($path, $rel) // return $c->render(text => "Cannot read that folder.\n", status => 500);
+    my $all = $c->list_dir($path, $rel) // return $c->render(text => "Cannot read that folder.\n", status => 500);
+    my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
+    my @page = @$all[ $pg->{from} .. $pg->{end} - 1 ];
     $c->frame($rel);
-    $c->stash(crumbs => crumbs($rel), items => $items, links => $c->links_by_rel, people => $c->people_by_rel, name => (length $rel ? $rel =~ s{.*/}{}r : 'My Drive'), back => $rel, q => '');
+    $c->stash(crumbs => crumbs($rel), items => \@page, pg => $pg, pager_base => Hearth::Drive::App::folder_url($rel), total => scalar @$all,
+              list_url => '/api/list?path=' . Hearth::Drive::App::qs($rel) . '&viewable=1', dl_base => '/d/', links => $c->links_by_rel, people => $c->people_by_rel,
+              name => (length $rel ? $rel =~ s{.*/}{}r : 'My Drive'), back => $rel, q => '');
     return $c->render('browse');
+}
+
+# a folder's files for the quick view, light: { total, truncated, items => [ { name, rel, kind, size } ] }, in listing order, at
+# most LIST_CAP items (total is how many there were); viewable => 1 keeps only the kinds the quick view shows
+sub list_json ($items, %o) {
+    my @f = grep { !$_->{is_dir} && (!$o{viewable} || $_->{view}) } @$items;
+    my $total = @f;
+    splice @f, Hearth::Drive::App::LIST_CAP if @f > Hearth::Drive::App::LIST_CAP;
+    return { total => $total, truncated => ($total > @f ? \1 : \0), items => [ map { { name => $_->{name}, rel => $_->{rel}, kind => $_->{view}, size => $_->{size} + 0 } } @f ] };
+}
+sub api_list ($c) {
+    $c->res->headers->cache_control('no-store');
+    my ($rel, $path) = $c->resolve($c->param('path'));
+    return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
+    return $c->render(json => { error => 'no such folder' }, status => 404) unless -d $path;
+    my $items = $c->list_dir($path, $rel) // return $c->render(json => { error => 'cannot read that folder' }, status => 500);
+    return $c->render(json => list_json($items, viewable => $c->param('viewable')));
+}
+
+# the sharing panel of one item as a page (what the row's Shared link and its menu go to without scripts), and as JSON
+# (share_payload) for the page's one popup, filled when it opens. Below the panel: the item's own rename, move and trash.
+sub share_panel ($c) {
+    return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
+    my ($rel, $path) = $c->resolve($c->param('path'));
+    return $c->bad unless defined $rel && length $rel;
+    return $c->missing unless -e $path && !-l $path;
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => $c->share_payload($rel)) if $c->wants_json;
+    my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
+    my $back = $c->param('back');
+    my ($brel, $bpath) = defined $back ? $c->resolve($back) : ();
+    $brel = $rel =~ s{/?[^/]+$}{}r unless defined $brel && -d $bpath;
+    $c->frame($brel);
+    $c->stash(rel => $brel, crumbs => crumbs($brel), item => $rel, name => ($rel =~ s{.*/}{}r), is_dir => (-d $path ? 1 : 0), view => (-d $path ? undef : Hearth::Drive::App::viewable($rel =~ s{.*/}{}r)),
+              back => $brel, links => $links->{$rel} // [], people => $people->{$rel} // [], q => '');
+    return $c->render('share_panel');
 }
 
 # the names under the folder that contain q (case-insensitive), breadth first so the shallow
@@ -581,8 +662,10 @@ sub _each ($c, $paths, $do) {
 # the answer after acting on several: JSON for the page's script ({ ok, done, failed, notice, %more }),
 # else the notice in the flash and back to the folder. ok: at least one item was done.
 sub _many_done ($c, $back, $done, $failed, $said, %more) {
-    my $notice = join ' ', grep { length } $said, (@$failed ? 'Could not: ' . join(', ', map { (length $_->{name} ? $_->{name} : 'the top folder') . " ($_->{why})" } @$failed) . '.' : ());
-    return $c->render(json => { ok => (@$done ? \1 : \0), done => [ map { $_->{rel} } @$done ], failed => [ map { { path => $_->{rel}, why => $_->{why} } } @$failed ], notice => $notice, %more }) if $c->wants_json;
+    my @shown = @$failed > 12 ? @$failed[0 .. 11] : @$failed;
+    my $notice = join ' ', grep { length } $said, (@$failed ? 'Could not: ' . join(', ', map { (length $_->{name} ? $_->{name} : 'the top folder') . " ($_->{why})" } @shown) . (@$failed > @shown ? ' and ' . (@$failed - @shown) . ' more' : '') . '.' : ());
+    # all of a folder: the page reloads, so the answer is the count, not thirty thousand paths
+    return $c->render(json => { ok => (@$done ? \1 : \0), done => ($c->all_mode ? [] : [ map { $_->{rel} } @$done ]), count => scalar(@$done), failed => [ map { { path => $_->{rel}, why => $_->{why} } } @shown ], notice => $notice, %more }) if $c->wants_json;
     $c->flash((@$done ? 'notice' : 'error') => $notice);
     return $c->_back($back);
 }
@@ -597,10 +680,20 @@ sub _back_folder ($c, $paths) {
     return '';
 }
 
+# the items an action is about: the `path`s, or -- all=1 with folder=<rel>, the head box's third state -- every entry of that folder
+# as the page lists it (dot entries and symlinks left out), whatever page it was ticked on
+sub all_mode ($c) { return (($c->param('all') // '') eq '1' && defined $c->param('folder')) ? 1 : 0 }
+sub paths_of ($c) {
+    return @{ $c->every_param('path') } unless $c->all_mode;
+    my ($rel, $path) = $c->resolve($c->param('folder'));
+    return () unless defined $rel && -d $path;
+    return map { $_->{rel} } @{ $c->list_dir($path, $rel) // [] };
+}
+
 # to the trash (still on disk, still counted); the trash page deletes for good. One path answers as it
 # always has (400, 404); several are each reported, and the trash's new count comes back for the badge
 sub delete ($c) {
-    my @paths = @{ $c->every_param('path') };
+    my @paths = $c->paths_of;
     return $c->bad unless @paths;
     my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel) });
     if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
@@ -612,7 +705,7 @@ sub delete ($c) {
 # whole or not at all. A name already there, a folder into itself, an item already there: said, the rest go.
 # Links and grants point at the old path, as after a rename.
 sub move ($c) {
-    my @paths = @{ $c->every_param('path') };
+    my @paths = $c->paths_of;
     return $c->bad unless @paths;
     my $to = ($c->param('to') // '') =~ s/^\s+|\s+$//gr;
     if (!length $to) {                             # the box left empty (Enter in the bar's address box lands here): nothing moves
@@ -641,8 +734,8 @@ sub move ($c) {
 # the folder and the day. Folders go in whole; a selection over max_zip_mb is refused with a word, an item that
 # is not there any more stops it (nothing half sent); one file alone is simply the file.
 sub zip ($c) {
-    my @paths = @{ $c->every_param('path') };
-    my ($drel, $dpath) = $c->resolve($c->param('back'));
+    my @paths = $c->paths_of;
+    my ($drel, $dpath) = $c->resolve($c->all_mode ? $c->param('folder') : $c->param('back'));
     return $c->bad unless defined $drel && -d $dpath;
     my $refuse = sub ($why) { $c->flash(error => $why); return $c->_back($drel) };
     return $refuse->('Nothing was ticked.') unless @paths;
@@ -770,8 +863,8 @@ sub share_revoke ($c) {
 # alias or an account that is not active all get the same answer, so nothing about anyone is given away
 sub grant ($c) {
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
-    my @paths = @{ $c->every_param('path') };
-    return $c->grant_many(\@paths) if @paths > 1;
+    my @paths = $c->paths_of;
+    return $c->grant_many(\@paths) if @paths > 1 || $c->all_mode;
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->bad unless defined $rel && length $rel;
     return $c->missing unless -e $path && !-l $path;
@@ -807,7 +900,7 @@ sub grant_many ($c, $paths) {
              : _count(scalar @$done) . (@$done == 1 ? ' is' : ' are') . " now shared with $who->{address}" . ($already ? " ($already of them already)" : '') . '.';
     my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
     return $c->_many_done($c->_back_folder($paths), $done, $failed, $said,
-                          items => { map { $_->{rel} => $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) } @$done });
+                          items => { map { $_->{rel} => $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) } ($c->all_mode ? () : @$done) });
 }
 sub grant_revoke ($c) {
     my $gid = $c->param('grant_id') // '';
@@ -881,12 +974,17 @@ sub _serve_shared ($c, $s, $base, %o) {
     if (-f $path) { $o{count}->() if $o{count}; return $c->_send($path, $rel =~ s{.*/}{}r, $c->param('inline')) }
     return $gone->() unless -d $path;
     my $inside = substr($rel, length $srel) =~ s{^/}{}r;     # where we are inside the share
-    my $items = $c->list_dir($path, $inside) // return $gone->();
+    my $all = $c->list_dir($path, $inside) // return $gone->();
+    return $c->render(json => list_json($all, viewable => $c->param('viewable'))) if $c->param('list');     # the quick view's list: rel is inside the share
+    my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
+    my $items = [ @$all[ $pg->{from} .. $pg->{end} - 1 ] ];
     $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$items;
+    my $here = length $inside ? "$base/" . Hearth::Drive::App::rel_url($inside) : $base;
     my $crumbs = crumbs($inside);
     $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
     $c->frame(undef) if $o{grant};                           # the grantee's own page around it (the public page has none)
-    $c->stash(share => $s, grant => $o{grant}, base => $base, name => ($srel =~ s{.*/}{}r), inside => $inside, crumbs => $crumbs, items => $items, token => ($o{token} // ''));
+    $c->stash(share => $s, grant => $o{grant}, base => $base, name => ($srel =~ s{.*/}{}r), inside => $inside, crumbs => $crumbs, items => $items, pg => $pg, pager_base => $here, total => scalar @$all,
+                 list_url => "$here?list=1&viewable=1", dl_base => "$base/", token => ($o{token} // ''));
     return $c->render('shared');
 }
 
@@ -980,6 +1078,20 @@ __DATA__
 /* the Shared column: the summary is the row's word on it, the panel the people and the links */
 details.share .pop__panel { min-width: 340px; }   /* the link field with its Copy and Revoke needs more room than the theme's 300px panel */
 .share__sum { color: var(--text-secondary); }
+a.share__sum { text-decoration: none; cursor: pointer; }
+a.share__sum:hover { color: var(--silver-bright); }
+.share__sum[hidden], details.pop[hidden], .rowmenu [hidden], .if-file[hidden], .if-dir[hidden] { display: none !important; }
+/* the row menu's button is three dots drawn by the page (no icon in every row); the page's one menu uses the same */
+.rowact::before { content: "\22EE"; font-size: 18px; line-height: 1; }
+.drive-count { margin-left: var(--space-3); font-size: var(--app-sm); font-weight: normal; color: var(--text-muted); white-space: nowrap; }
+/* the pager above and below a paged listing */
+.pager { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.pager__range { color: var(--text-secondary); margin-right: var(--space-2); }
+.pager .is-disabled { opacity: 0.45; pointer-events: none; }
+.pager__all { margin-left: var(--space-2); }
+.selbar__allrow { flex: 1 0 100%; font-size: var(--app-sm); color: var(--text-secondary); }
+.js .selbar__allrow { display: none; }
+.share-page { display: flex; flex-direction: column; gap: var(--space-2); max-width: 520px; }
 .share__sum.is-shared { color: var(--silver-medium); text-decoration: underline dotted; }
 .share__label { font-size: var(--app-xs); text-transform: uppercase; letter-spacing: var(--tracking-wider); color: var(--text-muted); margin-top: var(--space-1); }
 .share__people, .share__links { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -991,7 +1103,7 @@ details.share .pop__panel { min-width: 340px; }   /* the link field with its Cop
 .share__link { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .share__link .form-input { font-family: var(--font-mono); font-size: var(--app-xs); }
 .share__meta { font-size: var(--app-xs); color: var(--text-muted); }
-.files td.sh summary.share__sum { display: inline-block; max-width: 26em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.files td.sh .share__sum { display: inline-block; max-width: 26em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .shared-by { color: var(--text-muted); font-size: var(--app-sm); margin-top: calc(-1 * var(--space-2)); }
 .files td.gone { color: var(--text-muted); }
 html:not(.js) .copy { display: none; }   /* a Copy button is nothing without a script */
@@ -1023,7 +1135,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   .files td.sh { white-space: normal; }
   .files td.sh > details { display: block; max-width: 100%; }
   .files td.sh > details > summary { display: flex; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 40px; }
-  .files td.sh summary.share__sum { max-width: 100%; }
+  .files td.sh .share__sum { max-width: 100%; }
   .files td.a { white-space: normal; }
   .actions { flex-direction: column; align-items: stretch; }
 }
@@ -1234,6 +1346,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   function renderShare(panel, d) {
     var sum = panel.querySelector('.share__sum'), box = panel.querySelector('.share__links'), ppl = panel.querySelector('.share__people');
     sum.textContent = d.summary; sum.classList.toggle('is-shared', d.links.length > 0 || d.people.length > 0);
+    if (panel._link) { panel._link.textContent = d.summary; panel._link.classList.toggle('is-shared', d.links.length > 0 || d.people.length > 0); }   /* the row's own link, hidden while the popup sits there */
     ppl.textContent = '';
     d.people.forEach(function (p) {
       var row = node('div', 'share__person');
@@ -1257,6 +1370,48 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       box.appendChild(node('div', 'share__meta', l.expires + ' · ' + (l.downloads === 1 ? '1 download' : l.downloads + ' downloads')));
     });
   }
+  /* --- the page's ONE share popup and ONE row menu (hidden, below the table): moved into the row that asked, filled then.
+     Without scripts the row's Shared and actions links are pages (/share?path=) with the same panel. --- */
+  var sharePop = document.getElementById('sharepop'), rowPop = document.getElementById('rowpop');
+  function relOfRow(tr) { var b = tr && tr.querySelector('input.sel'); return b ? b.value : ''; }
+  function dock(pop, a) {   /* the popup sits in the cell of the link that asked; the link it left shows again */
+    if (pop._link && pop._link !== a) pop._link.hidden = false;
+    pop._link = a; pop.open = false; pop.hidden = false; a.hidden = true;
+    a.parentNode.insertBefore(pop, a.nextSibling);
+  }
+  function setAll(pop, name, value) { pop.querySelectorAll('input[name="' + name + '"]').forEach(function (i) { i.value = value; }); }
+  function plain(e) { return !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0); }   /* a modified click is the browser's: the link opens elsewhere */
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('td.sh a.share__sum');
+    if (!a || !sharePop || !plain(e)) return;
+    e.preventDefault();
+    var tr = a.closest('tr'), rel = relOfRow(tr), dir = tr.classList.contains('is-folder');
+    dock(sharePop, a);
+    sharePop.dataset.rel = rel; sharePop.dataset.back = main.dataset.dir || '';
+    var sum = sharePop.querySelector('summary'); sum.textContent = a.textContent; sum.classList.toggle('is-shared', a.classList.contains('is-shared'));
+    setAll(sharePop, 'path', rel); setAll(sharePop, 'back', main.dataset.dir || '');
+    sharePop.querySelectorAll('.if-dir').forEach(function (x) { x.hidden = !dir; });
+    sharePop.querySelectorAll('.if-file').forEach(function (x) { x.hidden = dir; });
+    sharePop.querySelector('.share__people').textContent = ''; sharePop.querySelector('.share__links').textContent = '';
+    sharePop.open = true;
+    fetch('/share?path=' + encodeURIComponent(rel), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) { if (sharePop._link === a) renderShare(sharePop, d); })
+      .catch(function () { location.href = a.href; });
+  });
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('td.a a.rowact');
+    if (!a || !rowPop || !plain(e)) return;
+    e.preventDefault();
+    var tr = a.closest('tr'), rel = relOfRow(tr), name = rel.replace(/.*\//, ''), dir = tr.classList.contains('is-folder'), view = tr.dataset.view;
+    dock(rowPop, a);
+    setAll(rowPop, 'path', rel); setAll(rowPop, 'name', name);
+    var file = '/d/' + rel.split('/').map(encodeURIComponent).join('/');
+    var o = rowPop.querySelector('.rp-open'), dl = rowPop.querySelector('.rp-dl'), tab = rowPop.querySelector('.rp-tab');
+    o.hidden = !dir; dl.hidden = dir; tab.hidden = dir || !view;
+    o.href = relUrl(rel); dl.href = file; tab.href = file + '?inline=1';
+    rowPop.open = true;
+  });
   document.addEventListener('submit', function (e) {
     var f = e.target, panel = f.closest('details.share');
     if (!panel) return;
@@ -1272,22 +1427,45 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
       .catch(function () { f.submit(); });
   });
 
-  /* --- the selection: a checkbox per row belongs to the bar's form (form=sel); the bar shows the count and acts on what is ticked --- */
+  /* --- the selection: a checkbox per row belongs to the bar's form (form=sel); the bar shows the count and acts on what is ticked.
+     The box in the head cycles: nothing -> the rows of THIS page (the line through it) -> every entry of the whole folder when the
+     folder has more than the page (the check mark: the bar's form then carries all=1 + folder=<rel>, and the server acts on the
+     lot) -> nothing. Ticking or clearing a single box drops back from the whole folder to the page. --- */
   var sel = document.getElementById('sel');
   if (sel) {
-    var all = document.querySelector('.sel-all'), count = sel.querySelector('.selbar__count');
+    var all = document.querySelector('.sel-all'), count = sel.querySelector('.selbar__count'), allIn = sel.querySelector('input[name="all"]');
+    var tbl = document.querySelector('table.files'), folderTotal = tbl ? parseInt(tbl.dataset.total, 10) || 0 : 0, wide = false;
+    function fmt(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
     function boxes() { return Array.prototype.slice.call(document.querySelectorAll('input.sel')); }
     function update() {
-      var total = boxes().length, n = boxes().filter(function (b) { return b.checked; }).length;
+      var bx = boxes(), total = bx.length, n = bx.filter(function (b) { return b.checked; }).length;
+      var more = !!allIn && folderTotal > total, P = fmt(total), N = fmt(folderTotal);
+      if (wide && !(total > 0 && n === total)) wide = false;
+      if (allIn) allIn.disabled = !wide;
       sel.classList.toggle('is-on', n > 0);
-      count.textContent = n === 1 ? '1 selected' : n + ' selected';
-      if (all) { all.checked = n > 0 && n === total; all.indeterminate = n > 0 && n < total; }
+      count.textContent = wide ? 'All ' + N + ' in this folder selected' : more && n === total && n > 0 ? P + ' on this page selected' : n === 1 ? '1 selected' : n + ' selected';
+      if (all) {
+        var t;
+        if (more) t = wide ? 'Selected: all ' + N + ' in this folder -- click to clear' : n === 0 ? 'Select the ' + P + ' on this page' : n === total ? 'Selected: the ' + P + ' on this page -- click for all ' + N + ' in this folder' : n + ' selected -- click to select the ' + P + ' on this page';
+        else t = n === 0 ? 'Select everything here' : n === total ? 'Everything here is selected -- click to clear' : n + ' selected -- click to select everything here';
+        all.checked = wide || (!more && n > 0 && n === total);
+        all.indeterminate = !wide && n > 0 && (more || n < total);
+        all.title = t; all.setAttribute('aria-label', t);
+      }
     }
-    document.addEventListener('change', function (e) {
-      if (e.target === all) { boxes().forEach(function (b) { b.checked = all.checked; }); update(); }
-      else if (e.target.classList && e.target.classList.contains('sel')) update();
+    if (all) all.addEventListener('click', function () {
+      var bx = boxes(), total = bx.length, n = bx.filter(function (b) { return b.checked; }).length, more = !!allIn && folderTotal > total;
+      var state = wide ? 2 : n === 0 ? 0 : n === total ? 1 : 3, next;       /* empty, the page, the whole folder, some of the page */
+      if (more) next = state === 0 || state === 3 ? 1 : state === 1 ? 2 : 0;
+      else next = state === 1 || state === 2 ? 0 : 1;
+      wide = next === 2;
+      bx.forEach(function (b) { b.checked = next > 0; var tr = b.closest('tr'); if (tr) tr.classList.toggle('is-selected', next > 0); });
+      update();
     });
-    sel.addEventListener('reset', function () { setTimeout(update, 0); });   /* the boxes are cleared after the event */
+    document.addEventListener('change', function (e) {
+      if (e.target.classList && e.target.classList.contains('sel')) update();
+    });
+    sel.addEventListener('reset', function () { wide = false; setTimeout(update, 0); });   /* the boxes are cleared after the event */
     update();
     /* Enter in a box of the bar means its own button, not the form's first one */
     sel.addEventListener('keydown', function (e) {
@@ -1317,10 +1495,19 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
         .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
         .then(function (d) {
           btn.classList.remove('is-loading');
+          if (wide && d.ok) {                       /* the whole folder: the page is made again, with what the server said as the notice */
+            try { sessionStorage.setItem('hearth-drive-notice', d.notice || ''); } catch (x) { /* the page shows the result anyway */ }
+            location.reload(); return;
+          }
           var done = d.done || (d.ok ? paths : []);
           if (/\/grant$/.test(action)) {
             var items = d.items || {}; if (d.people && paths.length === 1) items[paths[0]] = d;   /* one item: the single answer */
-            Object.keys(items).forEach(function (p) { var tr = rowOf(p), panel = tr && tr.querySelector('details.share'); if (panel) renderShare(panel, items[p]); });
+            Object.keys(items).forEach(function (p) {
+              var tr = rowOf(p), a = tr && tr.querySelector('td.sh a.share__sum');
+              if (!a) return;
+              if (sharePop && sharePop._link === a) renderShare(sharePop, items[p]);     /* the popup is open on that row: it redraws the link too */
+              else { a.textContent = items[p].summary; a.classList.toggle('is-shared', items[p].links.length > 0 || items[p].people.length > 0); }
+            });
             var who = sel.querySelector('input[name=email]'); if (who && d.ok) who.value = '';
           }
           else { done.forEach(function (p) { var tr = rowOf(p); if (tr) tr.remove(); }); if (d.trashed != null) trashBadge(d.trashed); }
@@ -1392,72 +1579,130 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 </body></html>
 
 @@ _rows.html.ep
-%# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ], links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
+%# the listing: items [ { name, rel, is_dir, size, mtime, type, parent? } ] (one page of the folder), links { rel => [...] }, people { rel => [...] }, back (the folder to return to), path => 1 to show where each item is
+%# total: how many entries the folder has (more than the items when the listing is paged); list_url + dl_base: where the quick view asks for the whole folder's files and where a file is served
 %# A checkbox per row belongs (form="sel") to the selection bar's form above the table, so the ticked paths post together: as a
 %# plain form without scripts (the bar is always there then), in place with them (it shows once something is ticked, with the
 %# count). Each button names its endpoint (formaction); Move needs its folder (/ is My Drive), the rest skip that check. A link
 %# is per item, so the bar has no "Add a link". The folder list for Move is one datalist, shared by the bar and the row menus.
+%# The rows are light: the Shared column and the row menu are one link each (to /share?path=, a page without scripts); the page's ONE
+%# share popup and ONE row menu (below the table, hidden) are moved into the row that asked and filled then, by the page's script.
+% my $full = !stash('path') && ($total // 0) > @$items;
 <form id="sel" class="selbar" method="post" action="/delete" aria-label="What to do with the ticked items">
   <input type="hidden" name="back" value="<%= $back %>">
+% unless (stash('path')) {
+  <input type="hidden" name="folder" value="<%= $back %>"><input type="hidden" name="all" value="1" disabled>
+% }
   <span class="selbar__count" aria-live="polite">Tick items to act on several at once.</span>
   <details class="pop"><summary class="btn btn-sm">Move</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move the ticked items to" required maxlength="4096"><button type="submit" class="btn btn-sm selbar__move" formaction="/move">Move</button></div><div class="share__meta">Type a folder's path, or pick one from the list.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
   <details class="pop"><summary class="btn btn-sm">Share</summary><div class="pop__panel"><div class="selbar__field"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share the ticked items with the account at this address" maxlength="254"><button type="submit" class="btn btn-sm selbar__share" formaction="/grant" formnovalidate>Share</button></div><div class="share__meta">They see each item under <em>Shared with me</em>, read-only. A link is made one item at a time, in its Shared column.</div><button type="button" class="btn btn-ghost btn-sm pop__close">Close</button></div></details>
   <button type="submit" class="btn btn-sm" formaction="/zip" formnovalidate>Download</button>
   <button type="submit" class="btn btn-sm btn-danger" formaction="/delete" formnovalidate>Trash</button>
   <button type="reset" class="btn btn-ghost btn-sm">Clear</button>
+% if ($full) {
+  <span class="selbar__allrow">The whole folder, <%= commas($total) %> items: <button type="submit" class="btn btn-sm" name="all" value="1" formaction="/zip" formnovalidate>Download all</button> <button type="submit" class="btn btn-sm btn-danger" name="all" value="1" formaction="/delete" formnovalidate>Trash all</button></span>
+% }
 </form>
 <datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
-<table class="table table--sticky files" data-quick>
-<thead><tr><th class="col-sel"><input type="checkbox" class="sel-all" aria-label="Select everything here"></th><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
+<table class="table table--sticky files" data-quick data-total="<%= $total // scalar @$items %>"<%== defined(stash('list_url')) ? ' data-folder="' . Mojo::Util::xml_escape($back) . '" data-list="' . Mojo::Util::xml_escape(stash('list_url')) . '" data-dl="' . stash('dl_base') . '"' : '' %>>
+<thead><tr><th class="col-sel"><input type="checkbox" class="sel-all" aria-label="Select everything here" title="Select everything here"></th><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
-% my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // [];
+% my $ls = $links->{ $it->{rel} } // []; my $ps = $people->{ $it->{rel} } // []; my $sh = @$ls || @$ps;
 <tr class="<%= $it->{is_dir} ? 'is-folder' : 'is-file' %>"<%== $it->{view} ? ' data-view="' . $it->{view} . '" data-name="' . Mojo::Util::xml_escape($it->{name}) . '"' : '' %>>
   <td class="c"><input type="checkbox" class="sel" name="path" value="<%= $it->{rel} %>" form="sel" aria-label="Select <%= $it->{name} %>"></td>
   <td class="n"><a class="name <%= $it->{is_dir} ? 'dir' : 'file' %>" href="<%= $it->{is_dir} ? folder_url($it->{rel}) : '/d/' . rel_url($it->{rel}) %>"><%= theme_icon($it->{type}, size => 18) %><%= $it->{name} %></a><% if (stash('path')) { %><div class="path">in <a href="<%= folder_url($it->{parent}) %>"><%= length $it->{parent} ? $it->{parent} : 'My Drive' %></a></div><% } %></td>
   <td class="s num"><%= $it->{is_dir} ? '—' : human_size($it->{size}) %></td>
-  <td class="sh"><details class="pop share" data-rel="<%= $it->{rel} %>" data-back="<%= $back %>"><summary class="share__sum<%= @$ls || @$ps ? ' is-shared' : '' %>" title="<%= share_summary($ls, $ps) %>"><%= share_summary($ls, $ps) %></summary>
-    <div class="pop__panel">
-      <div class="share__label">People</div>
-      <div class="share__people">
-% for my $p (@$ps) {
-        <div class="share__person"><span class="who"><%= $p->{address} %></span><span class="since">since <%= stamp($p->{created_at}) %></span><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div>
-% }
-      </div>
-      <form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share with the account at this address" required maxlength="254"><button type="submit" class="btn btn-sm">Share</button></form>
-      <div class="share__meta">They see it under <em>Shared with me</em> on their drive, read-only.</div>
-      <div class="share__label">Links</div>
-      <div class="share__links">
-% for my $l (@$ls) {
-        <div class="share__link"><input class="form-input" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>
-        <div class="share__meta"><%= link_expiry($l) %> · <%= $l->{downloads} == 1 ? '1 download' : "$l->{downloads} downloads" %></div>
-% }
-      </div>
-      <form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input type="hidden" name="back" value="<%= $back %>"><select class="form-select" name="expires" aria-label="How long the link works"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="0">no expiry</option></select><button type="submit" class="btn btn-sm">Add a link</button></form>
-      <div class="share__meta">Anyone with the link can <%= $it->{is_dir} ? 'see and download what is in the folder' : 'download the file' %>, no account needed.</div>
-      <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
-    </div></details></td>
+  <td class="sh"><a class="share__sum<%= $sh ? ' is-shared' : '' %>" href="/share?path=<%= qs($it->{rel}) %>"<%== $sh ? ' title="' . Mojo::Util::xml_escape(share_summary($ls, $ps)) . '"' : '' %>><%= share_summary($ls, $ps) %></a></td>
   <td class="m hide-md"><%= stamp($it->{mtime}) %></td>
   <td class="t hide-md"><%= $it->{type} %></td>
-  <td class="a"><details class="pop pop--right rowmenu"><summary class="btn btn-ghost btn-sm" aria-label="Actions for <%= $it->{name} %>" title="Actions"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></summary>
-    <div class="pop__panel">
-% if ($it->{is_dir}) {
-      <a class="menu-item" href="<%= folder_url($it->{rel}) %>">Open</a>
-% } else {
-      <a class="menu-item" href="/d/<%= rel_url($it->{rel}) %>">Download</a>
-% if ($it->{view}) {
-      <a class="menu-item" href="/d/<%= rel_url($it->{rel}) %>?inline=1" target="_blank" rel="noopener">Open in a new tab</a>
-% }
-% }
-      <form method="post" action="/rename"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input class="form-input" type="text" name="name" value="<%= $it->{name} %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
-      <form method="post" action="/move"><input type="hidden" name="path" value="<%= $it->{rel} %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" aria-label="The folder to move <%= $it->{name} %> to" required maxlength="4096"><button type="submit" class="btn btn-sm">Move</button></form>
-      <form method="post" action="/delete"><input type="hidden" name="path" value="<%= $it->{rel} %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
-      <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
-    </div></details></td>
+  <td class="a"><a class="btn btn-ghost btn-sm rowact" href="/share?path=<%= qs($it->{rel}) %>#item" aria-label="Actions for <%= $it->{name} %>" title="Actions"></a></td>
 </tr>
 % }
 </tbody>
 </table>
+<details class="pop share" id="sharepop" hidden><summary class="share__sum"></summary><div class="pop__panel">
+%= include '_sharepanel', rel => '', back => $back, is_dir => undef, people => [], links => []
+  <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
+</div></details>
+<details class="pop pop--right rowmenu" id="rowpop" hidden><summary class="btn btn-ghost btn-sm rowact" aria-label="Actions" title="Actions"></summary><div class="pop__panel">
+  <a class="menu-item rp-open" href="#">Open</a><a class="menu-item rp-dl" href="#">Download</a><a class="menu-item rp-tab" href="#" target="_blank" rel="noopener">Open in a new tab</a>
+%= include '_itemmenu', rel => '', name => ''
+  <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
+</div></details>
+
+@@ _sharepanel.html.ep
+%# the sharing panel of one item: people, a person to add, links, a link to add. rel/back go in the forms' hidden fields (the page's popup
+%# sets them when it opens); is_dir (undef: not known yet, both sentences are there and the script shows one).
+<div class="share__label">People</div>
+<div class="share__people">
+% for my $p (@$people) {
+  <div class="share__person"><span class="who"><%= $p->{address} %></span><span class="since">since <%= stamp($p->{created_at}) %></span><form method="post" action="/grants/revoke"><input type="hidden" name="grant_id" value="<%= $p->{grant_id} %>"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Remove</button></form></div>
+% }
+</div>
+<form method="post" action="/grant" class="share__grant"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><input class="form-input" type="email" name="email" placeholder="Someone's address" aria-label="Share with the account at this address" required maxlength="254"><button type="submit" class="btn btn-sm">Share</button></form>
+<div class="share__meta">They see it under <em>Shared with me</em> on their drive, read-only.</div>
+<div class="share__label">Links</div>
+<div class="share__links">
+% for my $l (@$links) {
+  <div class="share__link"><input class="form-input" type="url" readonly value="<%= $l->{url} %>" aria-label="Link address" onfocus="this.select()"><button type="button" class="btn btn-sm copy" data-copy="<%= $l->{url} %>">Copy</button><form method="post" action="/shares/revoke"><input type="hidden" name="token" value="<%= $l->{token} %>"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div>
+  <div class="share__meta"><%= link_expiry($l) %> · <%= $l->{downloads} == 1 ? '1 download' : "$l->{downloads} downloads" %></div>
+% }
+</div>
+<form method="post" action="/share" class="share__add"><input type="hidden" name="path" value="<%= $rel %>"><input type="hidden" name="back" value="<%= $back %>"><select class="form-select" name="expires" aria-label="How long the link works"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="0">no expiry</option></select><button type="submit" class="btn btn-sm">Add a link</button></form>
+<div class="share__meta">Anyone with the link can <% if (!defined $is_dir || $is_dir) { %><span class="if-dir">see and download what is in the folder</span><% } %><% if (!defined $is_dir) { %><span class="if-file" hidden>download the file</span><% } elsif (!$is_dir) { %><span class="if-file">download the file</span><% } %>, no account needed.</div>
+
+@@ _itemmenu.html.ep
+%# an item's own rename, move and trash (the row menu's forms; the page's one row menu has them empty and fills them when it opens)
+<form method="post" action="/rename"><input type="hidden" name="path" value="<%= $rel %>"><input class="form-input" type="text" name="name" value="<%= $name %>" required maxlength="255" aria-label="New name"><button type="submit" class="btn btn-sm">Rename</button></form>
+<form method="post" action="/move"><input type="hidden" name="path" value="<%= $rel %>"><input class="form-input" type="text" name="to" list="drive-folders" placeholder="Folder (/ is My Drive)" required maxlength="4096" aria-label="The folder to move it to"><button type="submit" class="btn btn-sm">Move</button></form>
+<form method="post" action="/delete"><input type="hidden" name="path" value="<%= $rel %>"><button type="submit" class="menu-item danger" title="To the trash">Move to trash</button></form>
+
+@@ _pager.html.ep
+%# the pager of a paged listing: "1-200 of 30,371", Previous and Next as plain links (?from=), Show all when the folder is small enough (?show=all)
+% if ($pg->{paged}) {
+<nav class="pager" aria-label="Pages of this folder"><span class="pager__range"><%= $pg->{all} ? 'All ' . commas($pg->{total}) : commas($pg->{from} + 1) . '-' . commas($pg->{end}) . ' of ' . commas($pg->{total}) %></span>
+% if ($pg->{all}) {
+  <a class="btn btn-sm pager__pages" href="<%= $pager_base %>">Show pages</a>
+% } else {
+% if (defined $pg->{prev}) {
+  <a class="btn btn-sm pager__prev" rel="prev" href="<%= $pager_base %><%= $pg->{prev} ? '?from=' . $pg->{prev} : '' %>">&lsaquo; Previous</a>
+% } else {
+  <span class="btn btn-sm pager__prev is-disabled" aria-disabled="true">&lsaquo; Previous</span>
+% }
+% if (defined $pg->{next}) {
+  <a class="btn btn-sm pager__next" rel="next" href="<%= $pager_base %>?from=<%= $pg->{next} %>">Next &rsaquo;</a>
+% } else {
+  <span class="btn btn-sm pager__next is-disabled" aria-disabled="true">Next &rsaquo;</span>
+% }
+% if ($pg->{show_all}) {
+  <a class="pager__all" href="<%= $pager_base %>?show=all">Show all</a>
+% }
+% }
+</nav>
+% }
+
+@@ share_panel.html.ep
+% layout 'drive', title => "Sharing: $name";
+<nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><% for my $cr (@{ $crumbs }) { %><span class="breadcrumb__sep">/</span><a href="<%= folder_url($cr->{rel}) %>"><%= $cr->{name} %></a><% } %><span class="breadcrumb__sep">/</span><span aria-current="page"><%= $name %></span></nav>
+<div class="drive-head"><h1><%= $name %></h1></div>
+<datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
+<section class="share-page" aria-label="Sharing">
+%= include '_sharepanel', rel => $item, back => $back, is_dir => $is_dir, people => $people, links => $links
+</section>
+<section class="share-page" id="item" aria-label="This <%= $is_dir ? 'folder' : 'file' %>">
+  <h2>This <%= $is_dir ? 'folder' : 'file' %></h2>
+% if ($is_dir) {
+  <a class="menu-item" href="<%= folder_url($item) %>">Open</a>
+% } else {
+  <a class="menu-item" href="/d/<%= rel_url($item) %>">Download</a>
+% if ($view) {
+  <a class="menu-item" href="/d/<%= rel_url($item) %>?inline=1" target="_blank" rel="noopener">Open in a new tab</a>
+% }
+% }
+%= include '_itemmenu', rel => $item, name => $name
+</section>
+<p class="drive-foot"><a href="<%= folder_url($back) %>">Back to <%= length $back ? $back =~ s{.*/}{}r : 'My Drive' %></a></p>
 
 @@ _view.html.ep
 %# The quick view and the row selection of a listing (a table.files[data-quick]: the drive's own, search results, a shared folder).
@@ -1544,7 +1789,7 @@ html.qv-open { overflow: hidden; }
     if (own && own !== link) return;
     if (!own && coarse) return;                       /* a touch screen selects by the boxes only */
     if (own && (coarse || e.detail === 0)) {          /* a tap, or Enter on the link: open */
-      if (tr.dataset.view) { e.preventDefault(); show(tr); }
+      if (tr.dataset.view) { e.preventDefault(); show(entryOfRow(tr)); }
       return;                                         /* a folder or a download goes by the link */
     }
     if (own) e.preventDefault();                      /* a mouse click on a name selects; the double click opens */
@@ -1554,7 +1799,7 @@ html.qv-open { overflow: hidden; }
     var tr = e.target.closest('tr'); if (!tr || !tbody.contains(tr)) return;
     var own = e.target.closest(OWN), link = linkOf(tr);
     if (own && own !== link) return;
-    if (tr.dataset.view) show(tr);
+    if (tr.dataset.view) show(entryOfRow(tr));
     else if (link) location.href = link.href;         /* a folder opens, any other file downloads, as the link would */
   });
   document.addEventListener('change', function (e) {  /* a box ticked or cleared by the bar (select-all, Clear): the row follows */
@@ -1565,6 +1810,40 @@ html.qv-open { overflow: hidden; }
   /* --- the quick view --- */
   function viewRows() { return rows().filter(function (r) { return r.dataset.view; }); }
   function sizeOf(tr) { var s = tr.querySelector('td.s'); return s ? s.textContent.trim() : ''; }
+  /* An entry is what the overlay shows: { name, kind, href, size, tr? }. Without a list it is the page's rows; with one (the table has
+     data-list: a folder) the whole folder's viewable files are fetched the first time the overlay opens, once per page, and
+     Previous/Next step through those -- a folder of thousands is browsable end to end, not only the rows on this page. */
+  var listUrl = table.dataset.list || '', dlBase = table.dataset.dl || '/d/', full = null, asked = null, truncated = false;
+  function fmtN(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function humanSize(b) {
+    if (b < 1024) return b + ' B';
+    var u = ['KB', 'MB', 'GB', 'TB'], i = -1;
+    do { b /= 1024; i++; } while (b >= 1024 && i < u.length - 1);
+    return (b >= 10 ? Math.round(b) : Math.round(b * 10) / 10) + ' ' + u[i];
+  }
+  function entryOfRow(tr) { var l = linkOf(tr); return { name: tr.dataset.name || l.textContent.trim(), kind: tr.dataset.view, href: l.getAttribute('href'), size: sizeOf(tr), tr: tr }; }
+  function entries() { return full || viewRows().map(entryOfRow); }
+  function indexOfName(list, name) { for (var i = 0; i < list.length; i++) if (list[i].name === name) return i; return -1; }
+  function rowOfName(name) { return viewRows().filter(function (r) { return r.dataset.name === name; })[0] || null; }
+  function loadList() {
+    if (!listUrl) return Promise.resolve(null);
+    if (asked) return asked;
+    asked = fetch(listUrl, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) {
+        full = (d.items || []).filter(function (i) { return i.kind; }).map(function (i) { return { name: i.name, kind: i.kind, href: dlBase + i.rel.split('/').map(encodeURIComponent).join('/'), size: humanSize(i.size) }; });
+        truncated = !!d.truncated;
+        return full;
+      })
+      .catch(function () { return null; });                /* no list: the page's rows it is */
+    return asked;
+  }
+  function where() {                                    /* "3 of 6,934" and the arrows, from the list in use */
+    var list = entries(), i = cur ? indexOfName(list, cur.name) : -1;
+    posEl.textContent = list.length > 1 ? fmtN(i + 1) + ' of ' + fmtN(list.length) + (full && truncated ? '+' : '') : '';
+    prevBtn.disabled = i <= 0; nextBtn.disabled = i < 0 || i >= list.length - 1;
+    return [list, i];
+  }
   function fail(name, href, token) {
     if (token !== seq) return;
     stage.textContent = '';
@@ -1584,28 +1863,27 @@ html.qv-open { overflow: hidden; }
         .catch(function () { fail(name, href, token); });
     }
   }
-  function show(tr) {
-    var kind = tr.dataset.view, link = linkOf(tr); if (!kind || !link) return;
-    var token = ++seq, list = viewRows(), i = list.indexOf(tr);
-    var name = tr.dataset.name || link.textContent.trim(), href = link.getAttribute('href');
-    if (ov.hidden) opener = link;
-    cur = tr;
-    nameEl.textContent = name; nameEl.title = name; sizeEl.textContent = sizeOf(tr);
-    posEl.textContent = list.length > 1 ? (i + 1) + ' of ' + list.length : '';
+  function show(en) {
+    if (!en || !en.kind) return;
+    var token = ++seq, tr = en.tr || rowOfName(en.name), name = en.name, href = en.href;
+    if (ov.hidden) opener = tr ? linkOf(tr) : null;
+    cur = en;
+    nameEl.textContent = name; nameEl.title = name; sizeEl.textContent = en.size;
+    var w = where(), list = w[0], i = w[1];
     dl.href = href; dl.setAttribute('download', name);
-    prevBtn.disabled = i <= 0; nextBtn.disabled = i < 0 || i >= list.length - 1;
     ov.hidden = false; document.documentElement.classList.add('qv-open');
-    build(kind, href + (href.indexOf('?') < 0 ? '?' : '&') + 'inline=1', name, href, token);
-    if (!coarse) only(tr);                            /* the list underneath follows (not on a touch screen: opening is not selecting) */
-    if (tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
+    build(en.kind, href + (href.indexOf('?') < 0 ? '?' : '&') + 'inline=1', name, href, token);
+    if (!coarse) only(tr);                            /* the list underneath follows when the file is on this page (not on a touch screen: opening is not selecting) */
+    if (tr && tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
     try { history.replaceState(null, '', location.pathname + location.search + '#view=' + encodeURIComponent(name)); } catch (e) { /* the address stays as it was */ }
-    if (list[i + 1] && list[i + 1].dataset.view === 'image') { var n = new Image(); n.src = linkOf(list[i + 1]).getAttribute('href') + '?inline=1'; }   /* the next picture is fetched while this one is looked at */
+    if (list[i + 1] && list[i + 1].kind === 'image') { var n = new Image(); n.src = list[i + 1].href + '?inline=1'; }   /* the next picture is fetched while this one is looked at */
     if (!ov.contains(document.activeElement)) closeBtn.focus();
+    if (!asked) loadList().then(function () { if (cur === en) where(); });   /* the whole folder, once: the position and the arrows catch up */
   }
   function step(d) {
     if (!cur) return;
-    var list = viewRows(), i = list.indexOf(cur), j = i + d;
-    if (i < 0 || j < 0 || j >= list.length) return;
+    var w = where(), list = w[0], j = w[1] + d;
+    if (w[1] < 0 || j < 0 || j >= list.length) return;
     show(list[j]);
   }
   function close() {
@@ -1643,8 +1921,9 @@ html.qv-open { overflow: hidden; }
     var m = /^#view=(.+)$/.exec(location.hash || '');
     if (!m) { close(); return; }
     var name; try { name = decodeURIComponent(m[1]); } catch (e) { return; }
-    var tr = viewRows().filter(function (r) { return r.dataset.name === name; })[0];
-    if (tr) show(tr);
+    var tr = rowOfName(name);
+    if (tr) show(entryOfRow(tr));
+    else if (listUrl) loadList().then(function (l) { var i = l ? indexOfName(l, name) : -1; if (i >= 0 && !cur && /^#view=/.test(location.hash || '')) show(l[i]); });   /* a file on another page */
   }
   window.addEventListener('hashchange', fromHash);
   fromHash();
@@ -1655,7 +1934,7 @@ html.qv-open { overflow: hidden; }
 % layout 'drive', title => $name;
 <nav class="breadcrumb" aria-label="Where you are"><a href="/"<%== @$crumbs ? '' : ' aria-current="page"' %>>Home</a><% for my $i (0 .. $#$crumbs) { my $cr = $crumbs->[$i]; %><span class="breadcrumb__sep">/</span><a href="<%= folder_url($cr->{rel}) %>"<%== $i == $#$crumbs ? ' aria-current="page"' : '' %>><%= $cr->{name} %></a><% } %></nav>
 <div class="drive-head">
-  <h1><%= $name %></h1>
+  <h1><%= $name %><span class="drive-count"><%= $total == 1 ? '1 item' : commas($total) . ' items' %></span></h1>
   <div class="drive-actions">
     <form class="upload" method="post" action="/upload" enctype="multipart/form-data"><input type="hidden" name="dir" value="<%= $rel %>"><input class="upload__input" type="file" name="file" multiple required aria-label="Files to upload"><button type="submit" class="btn btn-primary upload__go">Upload</button><button type="button" class="btn btn-primary upload__pick">Upload</button></form>
     <input class="upload__dirinput" type="file" webkitdirectory multiple aria-label="A folder to upload" tabindex="-1"><button type="button" class="btn upload__pickdir" hidden>Upload folder</button>
@@ -1664,7 +1943,9 @@ html.qv-open { overflow: hidden; }
 </div>
 <div class="upload__progress progress" hidden aria-hidden="true"><div class="progress__bar" style="width:0"></div></div>
 % if (@$items) {
-%= include '_rows', items => $items, links => $links, people => $people, back => $rel
+%= include '_pager', pg => $pg, pager_base => $pager_base
+%= include '_rows', items => $items, links => $links, people => $people, back => $rel, total => $total
+%= include '_pager', pg => $pg, pager_base => $pager_base
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div>Upload something, drop files here, or <a href="/sync">sync it to a device</a> and put files there.</div>
 % }
@@ -1768,7 +2049,8 @@ html.qv-open { overflow: hidden; }
 <h1>Shared with you: <%= length $inside ? $inside =~ s{.*/}{}r : $name %></h1>
 % }
 % if (@$items) {
-<table class="table table--sticky files" data-quick>
+%= include '_pager', pg => $pg, pager_base => $pager_base
+<table class="table table--sticky files" data-quick data-total="<%= $total %>" data-folder="<%= $inside %>" data-list="<%= $list_url %>" data-dl="<%= $dl_base %>">
 <thead><tr><th>Name</th><th class="num">Size</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th></tr></thead>
 <tbody>
 % for my $it (@$items) {
@@ -1776,6 +2058,7 @@ html.qv-open { overflow: hidden; }
 % }
 </tbody>
 </table>
+%= include '_pager', pg => $pg, pager_base => $pager_base
 % } else {
 <div class="empty"><div class="empty__title">This folder is empty</div></div>
 % }
