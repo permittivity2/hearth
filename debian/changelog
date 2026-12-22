@@ -1,3 +1,36 @@
+hearthd (0.82.0) unstable; urgency=medium
+
+  [ certificates ]
+  * features.certificates.scope: suite -- one certificate set for the whole
+    suite instead of one per node: the `suite` bundle (the base domain's
+    apex + wildcard) and `domains-N` bundles of up to 40 other domains (apex
+    + wildcard each; a domain keeps its bundle, additions batch hourly,
+    removals fall off at renewal). The dns nodes order them, by a claim in
+    the suite database, with one ACME account (carried by export | import
+    and hearth cert account export|import); every domain is pre-flighted
+    (zone served, public delegation) and a failing one is set aside and
+    named, never blocking the rest. Every node pulls the bundles over the
+    fleet listener (GET /cert/bundles, GET /cert/bundle/<name>; POST
+    /cert/refresh after an order), installs them under
+    /etc/hearth/tls/bundles/ and links node.crt/node.key to `suite`, so
+    every consumer works unchanged; the timer runs every 30 minutes.
+    Verbs: hearth cert status|bundles|renew [--bundle]|pull|account.
+    scope: node (the default) is untouched. docs/certificates.md.
+  * A wildcard certificate carries a node's name: the fleet client's pin
+    check and the listener's own check accept it (upgrade every node before
+    the first dns node switches to scope suite).
+
+  [ dns ]
+  * DNS-01 proofs live in the suite database (dns.challenges) when there is
+    one: a zone refresh on any dns node includes them, so another dns node
+    no longer erases a proof in flight. Purged after an hour.
+
+  [ web, mail ]
+  * Under scope suite a site is served with the bundle that holds its name;
+    Postfix (tls_server_sni_maps) and Dovecot (local_name) present the right
+    certificate per mail.<domain>, the suite bundle by default.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 12:36:32 -0600
 hearthd (0.81.2) unstable; urgency=medium
 
   [ drive ]
