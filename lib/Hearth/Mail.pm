@@ -516,11 +516,14 @@ sub blocked_query { "SELECT 'REJECT 5.1.1 This address is not accepting mail' FR
 
 # Dovecot's configuration language changed between 2.3 (Debian 12, Ubuntu 24.04)
 # and 2.4 (Debian 13, Ubuntu 26.04): certify, don't pin -- render for the one installed.
+# Only an answer from the installed dovecot is remembered: asked before the package is on the box (a check or the
+# package list during the first apply), the guess of 2.4 must not stick, or a 2.3 box gets the 2.4 config rendered
+# a moment later (the 0.85.0 CI run: "Unknown setting: sql_driver").
 sub dovecot_version ($self) {
-    return $self->{dovecot_version} //= do {
-        my ($rc, $out) = $self->runner->('dovecot', '--version');
-        $rc == 0 && $out =~ /^(\d+\.\d+)/ ? $1 : '2.4';
-    };
+    return $self->{dovecot_version} if defined $self->{dovecot_version};
+    my ($rc, $out) = $self->runner->('dovecot', '--version');
+    return $self->{dovecot_version} = $1 if $rc == 0 && $out =~ /^(\d+\.\d+)/;
+    return '2.4';
 }
 sub dovecot_is_24 ($self) { return ($self->dovecot_version // 2.4) >= 2.4 ? 1 : 0 }
 
