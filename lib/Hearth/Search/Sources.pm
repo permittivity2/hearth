@@ -416,7 +416,7 @@ sub _mail_hit ($self, $s, $folder) {
     my $subject = _trim(_mime($s->{subject}), 200);
     return { kind => 'mail', title => (length $subject ? $subject : '(no subject)'),
              snippet => _trim(join(" \x{b7} ", grep { length } (length $from ? "From $from" : ''), (length $to ? "To $to" : '')), 160),
-             when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, size => $s->{size},
+             when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef),
              url => "$self->{mail}{webmail_url}/?_task=mail&_mbox=" . Mojo::Util::url_escape(Encode::encode('UTF-8', $folder)) . "&_uid=$s->{uid}&_action=show" };
 }
 # for `hearth search probe`: connect only (no one is signed in on the command line), say what the server offers
