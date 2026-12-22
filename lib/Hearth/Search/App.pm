@@ -10,9 +10,10 @@ use Mojo::Util ();
 # Runs as hearth-search behind nginx (search.<base_domain>, a web site with
 # auth); reads the session cookie itself and sends strangers to sign in.
 #
-#   GET  /healthz           {"ok":true,"hearthd":"0.40.0","db":"ok","sources":["notes","files","calendar","contacts"]}
-#   GET  /?q=words[&in=notes&in=files...]  the page
-#   GET  /api/search?q=words[&in=...]      the same as JSON (cookie or Authorization: Bearer)
+#   GET  /healthz           {"ok":true,"hearthd":"0.40.0","db":"ok","sources":["notes","files","calendar","contacts","mail"]}
+#   GET  /?q=words[&in=notes&in=files...][&from=YYYY-MM-DD][&to=YYYY-MM-DD]  the page; from/to: a date range
+#                                          (a bad date is ignored, from after to is swapped; contacts have no date)
+#   GET  /api/search?q=words[&in=...][&from=..&to=..]  the same as JSON, with the range echoed (cookie or Authorization: Bearer)
 #   GET  /?q=words&ask=1                   Ask mode (features.search.ai.enabled): the question goes to the AI
 #                                          service -- after the person agreed to the notice -- which names the
 #                                          sources and the words to search for; the sources are asked live as
@@ -23,8 +24,9 @@ use Mojo::Util ();
 # Which sources exist here comes from the config: notes when its table is in the
 # database, files when the drive feature is enabled on this node (its root is
 # read in group www-data), calendar and contacts when the calendar feature is
-# here. Mail is not searched here: webmail and IMAP clients do that with the
-# person's own sign-in.
+# here, mail when features.search.mail_host names the mail server (by default the mail feature's
+# vip when it runs here): IMAP over TLS as the person, XOAUTH2 with a token minted for the signed-in
+# session and deleted after the search (docs/search.md, "Mail").
 
 has config_ttl => 60;      # which apps are here changes with `hearth enable`: look again every minute
 sub fcfg ($self) { return $self->feature('search') }
@@ -42,6 +44,7 @@ sub sources ($self, $scheme = 'https', @set) {
     my $cal = $self->on('calendar');
     return Hearth::Search::Sources->new(
         dbh => ($notes_ok ? $dbh : undef), urls => \%urls,
+        mail => Hearth::Search::Sources::mail_settings($self->hearth), store => ($dbh ? $self->identity : undef), redirect_uri => "https://search.$bd/",
         drive_root => ($drive ? ($ENV{HEARTH_DRIVE_ROOT} // $drive->{root} // '/srv/hearth/drive') : undef),
         radicale => ($cal ? ($cal->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r : undef),
     );
@@ -73,7 +76,13 @@ package Hearth::Search::App::Controller::Main;
 use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Hearth;
 
-my %LABEL = (notes => 'Notes', files => 'Files', calendar => 'Calendar', contacts => 'Contacts');
+my %LABEL = (notes => 'Notes', files => 'Files', calendar => 'Calendar', contacts => 'Contacts', mail => 'Mail');
+my @ORDER = qw(notes files calendar contacts mail);
+
+# " between A and B" for the results line
+sub range_text ($r) {
+    return $r->{from} && $r->{to} ? " between $r->{from} and $r->{to}" : $r->{from} ? " since $r->{from}" : $r->{to} ? " until $r->{to}" : '';
+}
 
 sub healthz ($c) { my @k = eval { $c->app->sources('https')->kinds }; return $c->health(1, sources => \@k) }
 
@@ -83,11 +92,14 @@ sub ask ($c, %o) {
     $q =~ s/\s+/ /g; $q =~ s/^\s+|\s+$//g;
     $q = substr($q, 0, 200) if length $q > 200;
     my $src = $c->app->sources($c->req->url->to_abs->scheme // 'https');
+    my $range = Hearth::Search::Sources::parse_range($c->param('from'), $c->param('to'));
+    $src->range({ %$range }) if $src->can('range');           # every source (and Ask mode, which calls `all`) is asked within it
+    $c->stash(range => $range);
     my @avail = $src->kinds;
     my %want = map { $_ => 1 } grep { $LABEL{$_} } @{ $c->every_param('in') };
     my @kinds = %want ? grep { $want{$_} } @avail : @avail;
     my $results = (length $q && ($o{search} // 1)) ? $src->all($c->current, $q, @kinds) : {};
-    return ($q, \@avail, \@kinds, $results, $src);
+    return ($q, \@avail, \@kinds, $results, $src, $range);
 }
 sub index ($c) {
     my ($q, $avail, $kinds, $results, $src) = $c->ask(search => 0);
@@ -104,7 +116,7 @@ sub index ($c) {
     if ($answer && $answer->{results}) { $results = $answer->{results} }
     else { $results = length $q ? $src->all($me, $q, @$kinds) : {} }
     my $total = 0; $total += $_->{total} for values %$results;
-    $c->stash(q => $q, avail => $avail, kinds => $kinds, results => $results, total => $total, labels => \%LABEL, order => [ grep { exists $results->{$_} } qw(notes files calendar contacts) ],
+    $c->stash(q => $q, avail => $avail, kinds => $kinds, results => $results, total => $total, labels => \%LABEL, order => [ grep { exists $results->{$_} } @ORDER ], range => $c->stash('range'), range_text => range_text($c->stash('range')),
               ai => $st, answer => $answer, asked => $asked, notice => Hearth::Search::AI::notice_text(), notice_sha => Hearth::Search::AI::notice_sha256(), stale => ($c->param('ai_notice') // '') eq 'stale' ? 1 : 0);
     return $c->render('index');
 }
@@ -124,9 +136,9 @@ sub ai_consent ($c) {
     return $c->redirect_to($go->(0));
 }
 sub api ($c) {
-    my ($q, $avail, $kinds, $results) = $c->ask;
+    my ($q, $avail, $kinds, $results, $src, $range) = $c->ask;
     return $c->render(json => { error => 'q is required' }, status => 400) unless length $q;
-    return $c->render(json => { q => $q, sources => $kinds, results => $results });
+    return $c->render(json => { q => $q, sources => $kinds, range => $range, results => $results });
 }
 
 1;
@@ -142,6 +154,7 @@ __DATA__
 .search-wrap{max-width:52rem}
 form.q{display:flex;gap:var(--space-2);flex-wrap:wrap}form.q .form-input{flex:1 1 14rem;min-width:0;font-size:var(--app-md);padding:var(--space-3) var(--space-4)}
 .in{display:flex;flex-wrap:wrap;gap:0 var(--space-4);width:100%;margin:var(--space-2) 0 var(--space-4);color:var(--text-secondary);font-size:var(--app-sm)}.in .check{min-height:40px}
+.in .range{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1) var(--space-2)}.in .range input{background:var(--black-tertiary);color:var(--text-primary);border:1px solid var(--border);border-radius:var(--radius-sm);padding:var(--space-1) var(--space-2);font:inherit;min-height:40px;max-width:100%;color-scheme:dark}
 h2{margin:var(--space-6) 0 var(--space-2);padding-bottom:var(--space-1);border-bottom:1px solid var(--border)}h2 small{color:var(--text-muted);font-weight:var(--weight-normal);font-size:var(--app-sm)}
 ul.hits{list-style:none}ul.hits li{padding:var(--space-3) 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}ul.hits li:last-child{border-bottom:none}
 ul.hits .t a{color:var(--text-primary);font-weight:var(--weight-medium)}ul.hits .t a:hover{color:var(--silver-bright);text-decoration:underline}ul.hits .t small{color:var(--text-muted)}
@@ -158,7 +171,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 % my $me = current();
 <%= theme_header app => 'Search', email => ($me ? $me->{email} // '' : ''), home => '/' %>
 <div class="app__body"><main class="app__main"><div class="search-wrap">
-<form class="q" method="get" action="/" role="search"><input class="form-input" type="search" name="q" placeholder="Notes, files, calendar, contacts" value="<%= $q %>" autofocus aria-label="Search"><button type="submit" class="btn btn-primary">Search</button>
+<form class="q" method="get" action="/" role="search"><input class="form-input" type="search" name="q" placeholder="Notes, files, calendar, contacts, mail" value="<%= $q %>" autofocus aria-label="Search"><button type="submit" class="btn btn-primary">Search</button>
 <div class="in">
 % if ($ai->{enabled}) {
 <label class="check"><input type="checkbox" name="ask" value="1"<%== $asked ? ' checked' : '' %>> <b>Ask</b> (an AI answers from what is found)</label>
@@ -166,6 +179,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 % for my $k (@$avail) {
 <label class="check"><input type="checkbox" name="in" value="<%= $k %>"<%== (grep { $_ eq $k } @$kinds) ? ' checked' : '' %>> <%= $labels->{$k} %></label>
 % }
+<span class="range"><label>From <input type="date" name="from" value="<%= $range->{from} // '' %>"></label> <label>to <input type="date" name="to" value="<%= $range->{to} // '' %>"></label><% if (grep { $_ eq 'contacts' } @$avail) { %> <small>(not contacts)</small><% } %></span>
 </div></form>
 <%= content %>
 </div></main></div>
@@ -191,7 +205,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 %   } elsif ($s eq 'busy') {
 <div class="ask-box ask-busy"><p>The AI service has reached its limit for today. The search below works as always.</p></div>
 %   } elsif ($s eq 'off_topic') {
-<div class="ask-box ask-off"><p>Ask answers questions about your own notes, files, calendar and contacts. The search below is for your words as typed.</p></div>
+<div class="ask-box ask-off"><p>Ask answers questions about your own notes, files, calendar, contacts and mail. The search below is for your words as typed.</p></div>
 %   } elsif ($s eq 'error' || $s eq 'disabled') {
 <div class="ask-box ask-error"><p>Ask could not answer just now<%= $answer->{error} ? ': ' . $answer->{error} : '' %>. The search below works as always.</p></div>
 %   } elsif ($s eq 'answered') {
@@ -212,10 +226,13 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 % } elsif (!@$order) {
 <p class="none">Nothing to search here yet.</p>
 % } else {
-<p class="none"><%= $total == 1 ? '1 result' : "$total results" %> for "<%= $q %>"</p>
+<p class="none"><%= $total == 1 ? '1 result' : "$total results" %> for "<%= $q %>"<%= $range_text %></p>
 %   for my $k (@$order) {
 %     my $r = $results->{$k};
 <h2><%= $labels->{$k} %> <small><%= $r->{error} ? '' : $r->{total} . ($r->{more} ? ', the newest ' . scalar(@{ $r->{hits} }) . ' shown' : '') %></small></h2>
+%     if (length($r->{note} // '') && !$r->{error}) {
+<p class="none"><%= $r->{note} %>.</p>
+%     }
 %     if ($r->{error}) {
 <p class="err">Could not ask: <%= $r->{error} %></p>
 %     } elsif (!@{ $r->{hits} }) {
@@ -231,7 +248,7 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 %         if (length($h->{snippet} // '')) {
   <div class="s"><% if ($h->{snippet_html}) { %><%== $h->{snippet} %><% } else { %><%= $h->{snippet} %><% } %></div>
 %         }
-  <div class="m"><%= join ' · ', grep { length } $h->{when}, $h->{calendar}, $h->{book}, (defined $h->{size} ? human_size($h->{size}) : '') %></div></li>
+  <div class="m"><%= join ' · ', grep { length } $h->{when}, $h->{folder}, $h->{calendar}, $h->{book}, (defined $h->{size} ? human_size($h->{size}) : '') %></div></li>
 %       }
 </ul>
 %     }

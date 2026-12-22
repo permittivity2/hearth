@@ -1,8 +1,8 @@
 name: search
-summary: One box for everything of yours -- notes, files, calendar, contacts -- at search.<base_domain>, asked live
+summary: One box for everything of yours -- notes, files, calendar, contacts, mail -- at search.<base_domain>, asked live
 module: Hearth::Search
 requires: [identity, login, web]
-packages: [libmojolicious-perl, libxml-libxml-perl]
+packages: [libmojolicious-perl, libxml-libxml-perl, libmail-imapclient-perl, libio-socket-ssl-perl]
 units: [hearth-search.service]
 ports: [8084]
 footprint:
@@ -18,6 +18,14 @@ footprint:
 #         model: claude-opus-5-5          # writes the answer
 #         gate_model: claude-haiku-5-5    # decides which sources to search and for what
 #         per_account_per_day: 100        # questions one account may ask a day
+# Mail (docs/search.md, "Mail"): searched over IMAP as the person, XOAUTH2, on the server named here. Default:
+# features.mail.vip when the mail feature runs on this node; with neither there is no mail source.
+#   features:
+#     search:
+#       mail_host: 10.0.0.241            # an address or host name (the mail pool's vip as a rule)
+#       mail_name: imap.example.com       # the name its certificate carries (default imap.<base_domain> for an address)
+#       webmail_url: https://webmail.example.com   # where a hit links (default https://webmail.<base_domain>)
+#       mail_body_max: 5000               # folders with more messages are searched by headers only
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
   - { job: hearth, via: web, site: search }

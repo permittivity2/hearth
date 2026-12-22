@@ -11,6 +11,8 @@ use Hearth;
 use Hearth::Util qw(spew_atomic);
 use Hearth::Search::Sources;
 use Hearth::Search::AI;
+use Time::Local ();
+use Hearth::Search::IMAP;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;
@@ -251,6 +253,234 @@ $sd->{ret} = [ [$tag], ['search:old'] ]; is $st->consented(5, $tag), 1; is $st->
 $st->agree(5, $tag); like $sd->{sql}[-1][0], qr/INSERT INTO search\.ai_consent .* ON CONFLICT \(account_id\) DO UPDATE/;
 $sd->{ret} = [ [1], [] ]; is $st->take(5, 3), 1; is $st->take(5, 3), 0, 'the cap holds (no row returned)'; like $sd->{sql}[-1][0], qr/WHERE search\.ai_usage\.asks < \?/; is $st->take(5, 0), 0, 'a cap of 0 refuses';
 
+
+# ---- the date range
+is_deeply Hearth::Search::Sources::parse_range('2026-11-01', '2026-12-01'), { from => '2026-11-01', to => '2026-12-01' }, 'a range';
+is_deeply Hearth::Search::Sources::parse_range('2026-12-01', '2026-11-01'), { from => '2026-11-01', to => '2026-12-01' }, 'from after to: swapped';
+is_deeply Hearth::Search::Sources::parse_range('2026-02-30', 'soon'), {}, 'a bad date (no 30 February, not a date) is ignored';
+is_deeply Hearth::Search::Sources::parse_range('', '2026-12-01'), { to => '2026-12-01' }, 'either end may be missing';
+is_deeply Hearth::Search::Sources::parse_range(undef, undef), {};
+{
+    my $db = FakeDbh->new; $db->{rows} = [];
+    my $rs = Hearth::Search::Sources->new(dbh => $db, range => { from => '2026-11-01', to => '2026-12-01' });
+    $rs->notes($ann, 'butter');
+    like $db->{sql}[0][0], qr/\(search @@ websearch_to_tsquery\('simple', \?\) OR title ILIKE \?\) AND updated_at::date BETWEEN \? AND \?\s+ORDER BY/, 'notes: updated_at within the range';
+    is_deeply [ @{ $db->{sql}[0] }[1 .. 9] ], [ 'butter', 'butter', 1, 'butter', '%butter%', '2026-11-01', '2026-12-01', 'butter', 21 ], 'the dates are bound, in place';
+    $rs->range({ from => '2026-11-01' }); $rs->notes($ann, 'b');
+    like $db->{sql}[1][0], qr/ILIKE \?\) AND updated_at::date >= \?\s+ORDER BY/, 'one end: >=';
+    $rs->range({ to => '2026-12-01' }); $rs->notes($ann, 'b');
+    like $db->{sql}[2][0], qr/ILIKE \?\) AND updated_at::date <= \?\s+ORDER BY/, 'the other: <=';
+    $rs->range({}); $rs->notes($ann, 'b');
+    unlike $db->{sql}[3][0], qr/updated_at::date/, 'no range: no clause';
+    is_deeply $rs->range, {}, 'the range is readable';
+    $rs->range({ from => 'x', to => '2026-12-01' }); is_deeply $rs->range, { to => '2026-12-01' }, 'the setter validates';
+}
+{
+    use Time::Local qw(timelocal);
+    utime timelocal(0, 0, 12, 15, 10, 2026), timelocal(0, 0, 12, 15, 10, 2026), "$d/drive/1/Photos/2026/holiday.jpg";     # 2026-11-15
+    utime timelocal(0, 0, 23, 1, 11, 2026), timelocal(0, 0, 23, 1, 11, 2026), "$d/drive/1/Docs/Holiday plans.txt";          # 2026-12-01 23:00
+    my $fs = Hearth::Search::Sources->new(drive_root => "$d/drive", range => { from => '2026-11-01', to => '2026-12-01' });
+    is_deeply [ sort map { $_->{title} } @{ $fs->files($ann, 'holiday')->{hits} } ], [ 'Holiday plans.txt', 'holiday.jpg' ], 'files: both inside (the last day counts to 23:59:59)';
+    is_deeply [ map { $_->{title} } @{ Hearth::Search::Sources->new(drive_root => "$d/drive", range => { from => '2026-11-16' })->files($ann, 'holiday')->{hits} } ], [ 'Holiday plans.txt' ], 'files: from the 16th: the November one is out';
+    is_deeply [ map { $_->{title} } @{ Hearth::Search::Sources->new(drive_root => "$d/drive", range => { to => '2026-11-30' })->files($ann, 'holiday')->{hits} } ], [ 'holiday.jpg' ], 'files: until the 30th: the December one is out';
+}
+{
+    my @sent;
+    my $h = sub ($method, $url, $headers, $body) { push @sent, { method => $method, body => $body }; return $method eq 'PROPFIND' ? $ms->('<D:response><D:href>/ann%40home.test/home/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Home</D:displayname></D:prop></D:propstat></D:response>') : $ms->() };
+    my $cs = Hearth::Search::Sources->new(radicale => 'http://radicale.test', http => $h, range => { from => '2026-11-01', to => '2026-12-01' });
+    $cs->calendar($ann, 'dinner');
+    my ($rep) = grep { $_->{method} eq 'REPORT' } @sent;
+    like $rep->{body}, qr{<C:comp-filter name="VEVENT"><C:time-range start="20261101T000000Z" end="20261201T235959Z"/><C:prop-filter name="SUMMARY">}, 'calendar: a time-range in the VEVENT filter, before the text match';
+    @sent = (); $cs->range({ to => '2026-12-01' }); $cs->calendar($ann, 'dinner');
+    ($rep) = grep { $_->{method} eq 'REPORT' } @sent;
+    like $rep->{body}, qr{<C:time-range end="20261201T235959Z"/>}, 'one end only'; unlike $rep->{body}, qr/start=/;
+    @sent = (); $cs->range({}); $cs->calendar($ann, 'dinner');
+    ($rep) = grep { $_->{method} eq 'REPORT' } @sent;
+    unlike $rep->{body}, qr/time-range/, 'no range: none';
+    @sent = (); $cs->range({ from => '2026-11-01' }); $cs->contacts($ann, 'mom');
+    unlike join('', map { $_->{body} // '' } @sent), qr/time-range/, 'contacts ignore the range';
+}
+
+# ---- mail: the IMAP search words and dates
+is Hearth::Search::Sources::mail_criteria('pumpkin', body => 0), 'OR OR SUBJECT "pumpkin" FROM "pumpkin" TO "pumpkin"', 'a word: subject, sender or recipient';
+is Hearth::Search::Sources::mail_criteria('pumpkin', body => 1), 'OR OR OR SUBJECT "pumpkin" FROM "pumpkin" TO "pumpkin" BODY "pumpkin"', 'with the text: or the body';
+is Hearth::Search::Sources::mail_criteria('a "b\\c', body => 0), 'OR OR SUBJECT "a" FROM "a" TO "a" OR OR SUBJECT "\"b\\\\c" FROM "\"b\\\\c" TO "\"b\\\\c"', 'every word must match somewhere; quotes and backslashes escaped';
+is Hearth::Search::Sources::mail_criteria('x', range => { from => '2026-12-01', to => '2026-12-31' }), 'OR OR SUBJECT "x" FROM "x" TO "x" SINCE 1-Dec-2026 BEFORE 1-Jan-2027', 'SINCE the first day, BEFORE the day after the last (IMAP dates)';
+is Hearth::Search::Sources::mail_criteria('x', range => { to => '2026-02-28' }), 'OR OR SUBJECT "x" FROM "x" TO "x" BEFORE 1-Mar-2026';
+is Hearth::Search::Sources::mail_criteria("caf\x{e9}"), "OR OR SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9 TO {5}\r\ncaf\xc3\xa9", 'a word that is not ASCII goes as a literal of its UTF-8 bytes';
+is_deeply [ Hearth::Search::IMAP::Client::split_literals("1 SEARCH SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9\r\n") ], [ "1 SEARCH SUBJECT {5}\r\n", "caf\xc3\xa9 FROM {5}\r\n", "caf\xc3\xa9\r\n" ], 'a command with several literals is cut after each marker';
+is_deeply [ Hearth::Search::IMAP::Client::split_literals("1 SEARCH SUBJECT {3}\r\n{9}\r\n z\r\n") ], [ "1 SEARCH SUBJECT {3}\r\n", "{9}\r\n z\r\n" ], 'what looks like a marker inside a literal is not one';
+is Hearth::Search::Sources::_utf7('Sent &- Items &AOk-t&AOk-'), "Sent & Items \x{e9}t\x{e9}", 'folder names: modified UTF-7';
+{ my %h = Hearth::Search::IMAP::parse_headers("Subject: a\r\n b\r\nFrom: Ann <a\@x>\r\nTo: z\r\n\r\n"); is_deeply \%h, { subject => 'a b', from => 'Ann <a@x>', to => 'z' }, 'a header block, unfolded' }
+
+# ---- mail: where it is
+{
+    my $c = { base_domain => 'home.test', features => { search => {}, mail => { enabled => 1, vip => '10.0.0.241' } } };
+    my $m = Hearth::Search::Sources::mail_settings($c);
+    is $m->{host}, '10.0.0.241', 'the mail feature\'s vip is the default'; is $m->{name}, 'imap.home.test', 'an address: imap.<base_domain> is the certificate name';
+    is $m->{webmail_url}, 'https://webmail.home.test'; is $m->{body_max}, 5000;
+    is Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => {}, mail => { vip => '10.0.0.241' } } }), undef, 'mail not enabled here: no mail source';
+    is Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => {}, mail => { enabled => 1 } } }), undef, 'enabled without a vip: none';
+    $m = Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => { mail_host => 'Mail.Pool.Test', mail_body_max => 100, webmail_url => 'https://wm.test/' } } });
+    is $m->{host}, 'mail.pool.test', 'named host'; is $m->{name}, 'mail.pool.test', 'a host name is its own certificate name'; is $m->{webmail_url}, 'https://wm.test'; is $m->{body_max}, 100;
+    $m = Hearth::Search::Sources::mail_settings({ base_domain => 'home.test', features => { search => { mail_host => '10.1.1.1', mail_name => 'IMAP.other.test' }, mail => { enabled => 1, vip => '10.0.0.241' } } });
+    is $m->{host}, '10.1.1.1', 'an explicit mail_host wins over the vip'; is $m->{name}, 'imap.other.test';
+}
+
+# ---- mail: the search itself, through a fake IMAP and a fake token
+{
+    package FakeImap;
+    sub new ($class, %o) { bless { log => [], folders => [], count => {}, found => {}, summary => {}, sort => 1, %o }, $class }
+    sub login ($s, $email, $tok) { push @{ $s->{log} }, "login $email $tok"; die "could not sign in to the mail server\n" if $s->{bad_login}; 1 }
+    sub folders ($s) { return @{ $s->{folders} } }
+    sub has_sort ($s) { $s->{sort} }
+    sub open ($s, $f) { push @{ $s->{log} }, "open $f"; $s->{cur} = $f; return $s->{count}{$f} // 0 }
+    sub find ($s, $crit, %o) { push @{ $s->{log} }, "find $o{sort}: $crit"; die "the mail server did not answer\n" if $s->{die_in} && $s->{die_in} eq $s->{cur}; return [ @{ $s->{found}{ $s->{cur} } // [] } ] }
+    sub summaries ($s, @uids) { push @{ $s->{log} }, "fetch @uids"; return map { { uid => $_, %{ $s->{summary}{ $s->{cur} }{$_} } } } @uids }
+    sub probe ($s) { return { tls => 1, xoauth2 => $s->{xoauth2} // 1 } }
+    sub logout ($s) { push @{ $s->{log} }, 'logout'; 1 }
+}
+my $imap = FakeImap->new(
+    folders => [ { name => 'Trash', attrs => ['\trash'] }, { name => 'Sent Items', attrs => ['\sent'] }, { name => 'Zeta', attrs => [] }, { name => 'INBOX', attrs => [] }, { name => 'Junk', attrs => ['\junk'] },
+                 { name => 'Old.Spam', attrs => [] }, { name => 'Big', attrs => [] }, { name => 'Gone', attrs => ['\noselect'] }, { name => 'Archive', attrs => ['\archive'] } ],
+    count => { INBOX => 40, 'Sent Items' => 10, Zeta => 0, Big => 9000, Archive => 5 },
+    found => { INBOX => [ 12, 11 ], 'Sent Items' => [ 7 ], Big => [ 3 ], Archive => [] },
+    summary => {
+        INBOX => { 12 => { internal => '22-Dec-2026 03:04:05 +0000', size => 2048, subject => '=?UTF-8?B?UGllIHRpbWUgPQ==?=', from => 'Ann <ann@home.test>', to => 'tester@home.test' },
+                   11 => { internal => '20-Dec-2026 10:00:00 +0000', size => 100, subject => undef, from => 'bob@x.test', to => 'tester@home.test' } },
+        'Sent Items' => { 7 => { internal => '21-Dec-2026 09:00:00 +0000', size => 5, subject => 'Re: pumpkin pie', from => 'tester@home.test', to => 'ann@home.test' } },
+        Big => { 3 => { internal => '01-Jan-2020 00:00:00 +0000', size => 1, subject => 'old pumpkin', from => 'c@x.test', to => 'd@x.test' } },
+    });
+my (@minted, $cleaned);
+my $mail_cfg = { host => '10.0.0.241', name => 'imap.home.test', webmail_url => 'https://webmail.home.test', body_max => 5000, ca_file => undef, ca_path => '/etc/ssl/certs' };
+my @opts;
+sub mail_src (%o) { my $use = delete $o{imap}; return Hearth::Search::Sources->new(mail => $mail_cfg, imap => sub (%x) { @opts = %x; ref $use eq 'CODE' ? $use->(%x) : ($use // $imap) }, token => sub ($acct) { push @minted, $acct->{session_id}; return ('tok123', sub { $cleaned++ }) }, %o) }
+my $ms1 = mail_src();
+is_deeply [ $ms1->kinds ], ['mail'], 'mail is a source when it is configured'; ok $ms1->has('mail'); ok !Hearth::Search::Sources->new->has('mail');
+my $acct = { %$ann, session_id => 's' x 48 };
+my $mr = $ms1->all($acct, 'pumpkin pie')->{mail};
+ok !$mr->{error}, 'no error' or diag $mr->{error};
+my %fo = @opts; is $fo{host}, '10.0.0.241', 'the factory is given where the mail is'; is $fo{name}, 'imap.home.test'; is $fo{timeout}, 8;
+is_deeply \@minted, [ 's' x 48 ], 'a token is minted for the signed-in session'; is $cleaned, 1, 'and deleted afterwards';
+is $imap->{log}[0], 'login ann@home.test tok123', 'signed in as the person with the token';
+is_deeply [ map { /^open (.*)/ ? $1 : () } @{ $imap->{log} } ], [ 'INBOX', 'Sent Items', 'Archive', 'Big', 'Zeta' ], 'INBOX first, then Sent and Archive, then the rest; Trash, Junk, Spam and unselectable folders left out';
+my ($f1) = grep { /^find/ } @{ $imap->{log} };
+is $f1, 'find 1: OR OR OR SUBJECT "pumpkin" FROM "pumpkin" TO "pumpkin" BODY "pumpkin" OR OR OR SUBJECT "pie" FROM "pie" TO "pie" BODY "pie"', 'SORT where the server has it, the words and the body of a small folder';
+my ($fbig) = grep { /^find/ && !/BODY/ } @{ $imap->{log} };
+like $fbig, qr/^find 1: OR OR SUBJECT "pumpkin" FROM "pumpkin" TO "pumpkin" OR OR SUBJECT "pie"/, 'the big folder: headers only';
+is $imap->{log}[-1], 'logout', 'the connection is closed';
+is $mr->{total}, 4, 'the total is the sum of the folders\' counts'; ok !$mr->{more}; ok !$mr->{truncated};
+is_deeply [ map { $_->{title} } @{ $mr->{hits} } ], [ 'Pie time =', 'Re: pumpkin pie', '(no subject)', 'old pumpkin' ], 'newest first across folders, a MIME subject decoded, a missing one named';
+is_deeply $mr->{hits}[0], { kind => 'mail', title => 'Pie time =', snippet => "From Ann <ann\@home.test> \x{b7} To tester\@home.test", when => Hearth::Search::Sources::_stamp(Time::Local::timegm(5, 4, 3, 22, 11, 2026)), folder => 'INBOX', size => 2048,
+                            url => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show' }, 'a hit, and the link into Roundcube';
+is $mr->{hits}[1]{url}, 'https://webmail.home.test/?_task=mail&_mbox=Sent%20Items&_uid=7&_action=show', 'the folder name is escaped';
+like $mr->{note}, qr/^Big is large: searched by subject, sender and recipients only, not the text$/, 'the section says a folder was searched by headers only';
+# without SORT: SEARCH, newest = highest UID; a range goes in as SINCE/BEFORE
+$imap = FakeImap->new(%$imap, log => [], sort => 0, found => { INBOX => [ 12, 11 ] });
+$mr = mail_src(imap => $imap, range => { from => '2026-12-01', to => '2026-12-31' })->mail($acct, 'pie');
+($f1) = grep { /^find/ } @{ $imap->{log} };
+like $f1, qr/^find 0: OR OR OR SUBJECT "pie" FROM "pie" TO "pie" BODY "pie" SINCE 1-Dec-2026 BEFORE 1-Jan-2027$/, 'no SORT: the plain search, with the dates';
+# a cut: more than the limit in a folder
+$imap = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 50 }, found => { INBOX => [ reverse 1 .. 30 ] },
+    summary => { INBOX => { map { $_ => { internal => sprintf('%02d-Dec-2026 10:00:00 +0000', $_), size => 1, subject => "m$_", from => 'a@x', to => 'b@x' } } 1 .. 30 } });
+$mr = mail_src(imap => $imap)->mail($acct, 'm');
+is scalar @{ $mr->{hits} }, 20, 'cut to the limit'; is $mr->{total}, 30; ok $mr->{more}, 'and says there are more'; like $imap->{log}[-2], qr/^fetch 30 29 /, 'only the newest 20 are fetched';
+# the time budget: the folders it did not reach are named
+{
+    my $t = 0;
+    $imap = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] }, { name => 'Sent', attrs => ['\sent'] }, { name => 'Other', attrs => [] } ], count => { INBOX => 1, Sent => 1, Other => 1 }, found => {}, summary => {});
+    $mr = mail_src(imap => $imap, now => sub { $t += 6 }, budget => 10)->mail($acct, 'x');
+    ok $mr->{truncated}, 'out of time: truncated'; is $mr->{note}, 'searched INBOX; the other folders were not reached', 'and says which folders were searched';
+    is scalar(grep { /^open/ } @{ $imap->{log} }), 1, 'the rest were not opened'; is $imap->{log}[-1], 'logout';
+}
+# failures are sections' errors, the token always goes, the connection always closes
+$cleaned = 0;
+$imap = FakeImap->new(bad_login => 1);
+my $er = mail_src(imap => $imap)->all($acct, 'x');
+is $er->{mail}{error}, 'could not sign in to the mail server', 'a refused sign-in'; is $cleaned, 1, 'the token is deleted'; is $imap->{log}[-1], 'logout';
+$cleaned = 0;
+$imap = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 3 }, die_in => 'INBOX');
+$er = mail_src(imap => $imap)->all($acct, 'x');
+is $er->{mail}{error}, 'the mail server did not answer', 'every folder failing: the server did not answer'; is $cleaned, 1, 'the token is deleted when the search dies'; is $imap->{log}[-1], 'logout';
+$cleaned = 0;
+$er = mail_src(imap => sub { die "the mail server did not answer\n" })->all($acct, 'x');
+is $er->{mail}{error}, 'the mail server did not answer', 'no connection'; is $cleaned, 1;
+$er = Hearth::Search::Sources->new(mail => $mail_cfg, imap => sub { $imap }, token => sub { die "no database\n" })->all($acct, 'x');
+is $er->{mail}{error}, 'could not sign in to the mail server', 'no token, no sign-in';
+$er = Hearth::Search::Sources->new(mail => $mail_cfg, imap => sub { $imap })->all($acct, 'x');
+is $er->{mail}{error}, 'could not sign in to the mail server', 'no way to make a token';
+is_deeply mail_src()->mail($acct, '   '), { hits => [], total => 0, error => undef }, 'no words, nothing asked';
+
+# the token: identity.oauth_tokens through the store, bound to the session, two minutes, then deleted
+{
+    package FakeOauth;
+    sub new { bless { clients => {}, tokens => {}, ok => 1 }, shift }
+    sub oauth_table_ok ($s) { $s->{ok} }
+    sub oauth_client ($s, $id) { $s->{clients}{$id} }
+    sub set_oauth_client ($s, %c) { $s->{clients}{ $c{client_id} } = { %c }; 1 }
+    sub create_oauth_token ($s, %t) { $s->{tokens}{ $t{token} } = { %t }; 1 }
+    sub delete_oauth_token ($s, $raw) { delete $s->{tokens}{$raw} ? 1 : 0 }
+}
+{
+    my $os = FakeOauth->new;
+    my $mint = Hearth::Search::Sources::store_token($os, redirect_uri => 'https://search.home.test/');
+    my ($raw, $done) = $mint->($acct);
+    like $raw, qr/^[A-Za-z0-9]{48}$/, 'a 48 character token';
+    is_deeply $os->{tokens}{$raw}, { token => $raw, kind => 'access', client_id => 'hearth-search', session_id => 's' x 48, account_id => 1, seconds => 120 }, 'bound to the session, for two minutes';
+    is_deeply [ @{ $os->{clients}{'hearth-search'} }{qw(name redirect_uri)} ], [ 'Hearth search', 'https://search.home.test/' ], 'the OAuth client is made when missing';
+    like $os->{clients}{'hearth-search'}{secret}, qr/^[A-Za-z0-9]{48}$/, 'with a secret nobody keeps';
+    $done->(); ok !$os->{tokens}{$raw}, 'the cleanup deletes it';
+    my $keep = $os->{clients}{'hearth-search'}; $os->{clients}{'hearth-search'} = { client_id => 'hearth-search', name => 'Mine', redirect_uri => 'https://elsewhere/' };
+    is(Hearth::Search::Sources::ensure_oauth_client($os, redirect_uri => 'x'), 0, 'an existing client is never overwritten'); is $os->{clients}{'hearth-search'}{name}, 'Mine';
+    my $no = FakeOauth->new; $no->{ok} = 0; is(Hearth::Search::Sources::ensure_oauth_client($no, redirect_uri => 'x'), 0, 'no OAuth tables: nothing made'); ok !$no->{clients}{'hearth-search'};
+    ok !eval { $mint->({ account_id => 1 }); 1 }, 'no session, no token'; like $@, qr/signed-in session/;
+}
+
+# the page: the Mail section, the form, the range, the API
+{
+    package RangeSources; our @ISA = ('FakeSources');
+    sub range ($s, @r) { if (@r) { $s->{range} = Hearth::Search::Sources::parse_range(@{ $r[0] }{qw(from to)}); return $s } return $s->{range} }
+}
+my $msrc = RangeSources->new(kinds => [qw(notes contacts mail)], answers => { mail => { hits => [ { kind => 'mail', title => 'Pie time', snippet => 'From Ann', when => '2026-12-22 03:04', folder => 'INBOX', size => 2048, url => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show' } ],
+        total => 1, more => 0, truncated => 1, note => 'searched INBOX; the other folders were not reached', error => undef } });
+my $mp = fresh(as => 'a' x 48, sources => $msrc);
+$mp->get_ok('/')->status_is(200)->element_count_is('input[name=in]', 3)->element_exists('input[name=in][value=mail]')->content_like(qr/> Mail<\/label>/)
+   ->element_exists('input[type=date][name=from]')->element_exists('input[type=date][name=to]')->content_like(qr/\(not contacts\)/)->element_exists('input[name=q][placeholder$="mail"]')->content_like(qr/in one box: notes, contacts, mail\./);
+$mp->get_ok('/?q=pie&in=mail&from=2026-12-01&to=2026-11-01&in=nope')->status_is(200)
+   ->content_like(qr/1 result for "pie" between 2026-11-01 and 2026-12-01/, 'the range is on the results line (swapped when backwards)')
+   ->element_exists('input[name=from][value="2026-11-01"]')->element_exists('input[name=to][value="2026-12-01"]')
+   ->content_like(qr{<h2>Mail <small>1</small></h2>\s*<p class="none">searched INBOX; the other folders were not reached\.</p>})
+   ->element_exists('ul.hits li .t a[href="https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show"]')->content_like(qr{2026-12-22 03:04 \x{b7} INBOX \x{b7} 2 KB});
+is_deeply $msrc->{asked}[-1][2], ['mail'], 'only mail asked'; is_deeply $msrc->range, { from => '2026-11-01', to => '2026-12-01' }, 'the sources were given the range';
+$mp->get_ok('/?q=pie&to=nonsense&from=2026-12-01')->content_like(qr/results? for "pie" since 2026-12-01/);
+$mp->get_ok('/api/search?q=pie&from=2026-11-01&to=2026-12-31&in=mail')->status_is(200)->json_is('/range' => { from => '2026-11-01', to => '2026-12-31' })->json_is('/sources' => ['mail'])->json_is('/results/mail/hits/0/url' => 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show')->json_is('/results/mail/truncated' => 1);
+$mp->get_ok('/api/search?q=pie')->json_is('/range' => {});
+$mp->get_ok('/healthz')->json_is('/sources' => [qw(notes contacts mail)]);
+# the real Sources behind the page: the token is bound to this very session, and gone when the page is
+{
+    my $os = FakeOauth->new; my $im = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 1 }, found => { INBOX => [4] },
+        summary => { INBOX => { 4 => { internal => '22-Dec-2026 03:04:05 +0000', size => 9, subject => 'pumpkin', from => 'a@x', to => 'b@x' } } });
+    my $seen;
+    my $real = Hearth::Search::Sources->new(mail => $mail_cfg, imap => sub { $im }, store => $os, redirect_uri => 'https://search.home.test/');
+    my $rp = fresh(as => 'a' x 48, sources => $real);
+    $rp->get_ok('/?q=pumpkin')->status_is(200)->content_like(qr/<h2>Mail <small>1<\/small><\/h2>/)->element_exists('ul.hits li .t a[href$="_uid=4&_action=show"]');
+    like $im->{log}[0], qr/^login ann\@home\.test [A-Za-z0-9]{48}$/, 'signed in with a minted token'; is scalar(keys %{ $os->{tokens} }), 0, 'no token left behind';
+    $rp->get_ok('/api/search?q=pumpkin' => { Authorization => 'Bearer ' . ('a' x 48) })->status_is(200)->json_is('/results/mail/total' => 1);
+}
+
+# Ask mode with mail: the notice says what leaves, the gate may pick mail, the model gets subject, sender and date
+like Hearth::Search::AI::notice_text(), qr/subjects, senders and dates of your messages --\nnever the text of a message/, 'the notice names mail, and says never the text';
+{
+    my $gc = FakeClient->new(gate => '{"on_topic": true, "sources": ["mail"], "queries": ["pie"]}', answer => '{"answer": "Ann wrote about pie.", "cited": [1]}');
+    my $gs = FakeStore->new; $gs->agree(1, Hearth::Search::AI::consent_tag());
+    my $gai = Hearth::Search::AI->new(client => $gc, store => $gs, config => { enabled => 1 });
+    my $r = $gai->ask($acct, 'what did Ann say about pie?', $msrc, 'mail');
+    is $r->{state}, 'answered', 'Ask answers from mail' or diag $r->{error};
+    like $gc->{reqs}[0]{messages}[0]{content}, qr/Sources that exist: mail\b/, 'the gate is offered mail'; like $gc->{reqs}[0]{system}[0]{text}, qr/mail/;
+    like $gc->{reqs}[1]{messages}[0]{content}, qr/\[1\] mail \| Pie time \| 2026-12-22 03:04 \| From Ann/, 'the answer model gets the mail hit\'s title, date and snippet';
+    is $r->{cited}[0]{source}, 'mail', 'the cited result is the mail one'; is $r->{cited}[0]{url}, 'https://webmail.home.test/?_task=mail&_mbox=INBOX&_uid=12&_action=show';
+}
+
 # ---- the CLI-side module
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600); $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
 my (%health);
@@ -281,5 +511,44 @@ spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0
 { package NoNotesDbh; sub new { bless {}, shift } sub selectrow_array ($self, @a) { return (0) } }
 my $bare = Hearth::Search->new(cli => $cli, name => 'search', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
 is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like join("\n", @{ $bare->check->{notes} }), qr/nothing to search here yet/, 'and check says so';
+
+# ---- the CLI-side module with mail
+{
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { search: { enabled: true, mail_host: 10.0.0.241 } }\n");
+    my $mcfg = Hearth::Config->new(conf_path => "$d/hearth.conf");
+    my $im = FakeImap->new;
+    my $msources = Hearth::Search::Sources->new(mail => Hearth::Search::Sources::mail_settings($mcfg->load), imap => sub { $im });
+    my $mm = Hearth::Search->new(cli => $cli, name => 'search', config => $mcfg, fcfg => { enabled => 1, mail_host => '10.0.0.241' }, runner => $runner, http => $httpd, sources => $msources, connect => sub { NoNotesDbh->new });
+    $mm->{identity} = $ids;
+    is_deeply [ $mm->sources_here ], ['mail'], 'mail is here when mail_host is set';
+    $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };
+    is $mm->status_text, 'answering on 127.0.0.1:8084; asks mail (10.0.0.241)', 'status names the mail server';
+    unlike join("\n", @{ $mm->check->{notes} }), qr/nothing to search here yet/, 'mail counts as something to search';
+    my ($rc, $out, $x) = run_verb($mm, 'probe', 'ann@home.test', 'pumpkin');
+    is $rc, 0, 'probe ok' or diag $x; like $out, qr/^mail\s+connects: TLS ok, XOAUTH2 offered$/m, 'probe only connects to the mail server'; is_deeply $im->{log}, [], 'nobody is signed in from the command line';
+    $im->{xoauth2} = 0; ($rc, $out, $x) = run_verb($mm, 'probe', 'ann@home.test', 'pumpkin'); like $out, qr/XOAUTH2 NOT offered/;
+    my $dead = Hearth::Search::Sources->new(mail => { host => 'x' }, imap => sub { die "the mail server did not answer\n" });
+    my $dm = Hearth::Search->new(cli => $cli, name => 'search', config => $mcfg, fcfg => { enabled => 1 }, runner => $runner, http => $httpd, sources => $dead, connect => sub { NoNotesDbh->new }); $dm->{identity} = $ids;
+    ($rc, $out, $x) = run_verb($dm, 'probe', 'ann@home.test', 'x');
+    is $rc, 1, 'a mail server that does not answer: exit 1'; like $out, qr/mail\s+FAILED\s+the mail server did not answer/;
+    # check: the shapes
+    for my $bad ([ mail_host => 'not a host!' ], [ mail_name => '-x' ], [ webmail_url => 'ftp://x' ], [ mail_body_max => 'lots' ]) {
+        my $cm = Hearth::Search->new(cli => $cli, name => 'search', config => $mcfg, fcfg => { enabled => 1, @$bad }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
+        like join("\n", @{ $cm->check->{problems} }), qr/features\.search\.$bad->[0]/, "check: a bad $bad->[0]";
+    }
+    my $okm = Hearth::Search->new(cli => $cli, name => 'search', config => $mcfg, fcfg => { enabled => 1, mail_host => 'mail.pool.test', mail_name => 'imap.home.test', webmail_url => 'https://webmail.home.test', mail_body_max => 100 }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
+    is_deeply $okm->check->{problems}, [], 'good shapes pass';
+    # prepare: the OAuth client is registered (once, never overwritten)
+    my $os = FakeOauth->new;
+    my $rm = Hearth::Search->new(cli => $cli, name => 'search', config => $mcfg, fcfg => { enabled => 1 }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
+    $rm->{identity} = $os;
+    is_deeply [ $rm->register_client ], ['registered the OAuth client hearth-search with the login service (mail search)'], 'registered';
+    is $os->{clients}{'hearth-search'}{redirect_uri}, 'https://search.home.test/', 'its redirect URI is the search site';
+    is_deeply [ $rm->register_client ], [], 'and left alone the second time';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { search: { enabled: true } }\n");
+    my $nm = Hearth::Search->new(cli => $cli, name => 'search', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
+    $nm->{identity} = FakeOauth->new;
+    is_deeply [ $nm->register_client ], [], 'no mail here: no client';
+}
 
 done_testing;
