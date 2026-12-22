@@ -7,6 +7,7 @@ use Hearth;
 use Hearth::Theme;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
+use Hearth::Drive::Find;
 use Hearth::Drive::Zip;
 use Hearth::Util qw(parse_size size_text);
 
@@ -310,6 +311,7 @@ sub startup ($self) {
     $me->get('/search')->to('main#search');
     $me->get('/api/tree')->to('main#api_tree');
     $me->get('/api/list')->to('main#api_list');
+    $me->get('/api/find')->to('main#api_find');
     $me->get('/share')->to('main#share_panel');
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
@@ -514,6 +516,19 @@ sub search ($c) {
     $c->frame(undef);
     $c->stash(q => $q, items => [ (sort $by @dirs), (sort $by @files) ], more => ($more ? 1 : 0), links => $c->links_by_rel, people => $c->people_by_rel, name => 'Search');
     return $c->render('search');
+}
+
+# GET /api/find?q=words[&limit=N][&since=epoch][&until=epoch] -- the names under the signed-in account's folder
+# (cookie or Authorization: Bearer): the search page's files source asks here, because this daemon owns the
+# folder (a shared root's storage server ignores supplementary groups). Hearth::Drive::Find is the walk.
+sub api_find ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $q = $c->param('q') // '';
+    my $limit = $c->param('limit') // 20;
+    $limit = 20 unless $limit =~ /^\d+$/ && $limit > 0;
+    $limit = 200 if $limit > 200;
+    my %t = map { my $v = $c->param($_); (defined $v && $v =~ /^\d{1,12}$/) ? ($_ => $v + 0) : () } qw(since until);
+    return $c->render(json => Hearth::Drive::Find::find($c->home, $q, limit => $limit + 0, %t));
 }
 
 # the tree's arrows: a folder's sub-folders as JSON

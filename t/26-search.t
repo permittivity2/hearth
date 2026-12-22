@@ -495,7 +495,7 @@ sub mod (%o) { my $m = Hearth::Search->new(cli => $cli, name => 'search', config
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod(sources => $fake);
 is_deeply [ $m->http_sites ], [ { name => 'search', host => 'search', proxy => 'http://127.0.0.1:8084', metrics => 'http://127.0.0.1:8084', auth => 1 } ], 'the site, behind the login (and where /metrics goes)';
-is_deeply [ $m->service_groups ], ['www-data'], 'reads the drive folders'; is $m->service_user, 'hearth-search'; is $m->unit, 'hearth-search.service';
+is_deeply [ $m->service_groups ], [], 'no groups: the drive daemon reads the folders'; is $m->service_user, 'hearth-search'; is $m->unit, 'hearth-search.service';
 is_deeply [ $m->sources_here ], [qw(notes files calendar contacts)], 'what is here to ask (the notes table, drive, calendar)';
 is_deeply $m->check->{notes}, [], 'something to search: no note';
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };
@@ -549,6 +549,62 @@ is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like j
     my $nm = Hearth::Search->new(cli => $cli, name => 'search', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => $runner, http => $httpd, connect => sub { NoNotesDbh->new });
     $nm->{identity} = FakeOauth->new;
     is_deeply [ $nm->register_client ], [], 'no mail here: no client';
+}
+
+# ---- files: asked of the drive daemon as the person (one token for mail and files), a fallback walk without its address
+{
+    my (@req, $mint, $gone);
+    my $find = { total => 22, more => 1, truncated => 1, hits => [ { name => 'findme-report.txt', rel => 'Docs/findme-report.txt', is_dir => 0, size => 2048, mtime => 1_766_000_000 },
+                                                                     { name => "Caf\x{e9}", rel => "Caf\x{e9}", is_dir => 1, size => undef, mtime => 1_765_000_000 } ] };
+    my $dhttp = sub ($method, $url, $headers, $body) { push @req, { method => $method, url => $url, auth => $headers->{Authorization} }; return { status => 200, content => Mojo::JSON::encode_json($find) } if $url =~ m{/api/find}; return { status => 200, content => '{"ok":true}' } if $url =~ m{/healthz}; return { status => 404, content => '' } };
+    my $tok = sub ($a) { $mint++; return ('onetoken', sub { $gone++ }) };
+    my $ds = sub (%o) { Hearth::Search::Sources->new(drive_url => 'http://127.0.0.1:8083', urls => { drive => 'https://drive.home.test' }, http => $dhttp, token => $tok, %o) };
+    my $acct = { %$ann, session_id => 's' x 48 };
+    is_deeply [ $ds->()->kinds ], ['files'], 'a drive address is a files source';
+    ($mint, $gone) = (0, 0);
+    my $r = $ds->()->all($acct, 'find me', 'files');
+    is $req[0]{method}, 'GET'; like $req[0]{url}, qr{^http://127\.0\.0\.1:8083/api/find\?q=find%20me&limit=20$}, 'the drive daemon, the words, the limit'; is $req[0]{auth}, 'Bearer onetoken', 'as the person: the bearer token';
+    is "$mint/$gone", '1/1', 'one token, deleted after';
+    my $f = $r->{files}; ok !$f->{error}, "no error" or diag $f->{error}; is $f->{total}, 22; ok $f->{more}; ok $f->{truncated}; is scalar @{ $f->{hits} }, 2;
+    my ($h, $fo) = @{ $f->{hits} };
+    is_deeply [ @$h{qw(kind title snippet size url)} ], [ 'file', 'findme-report.txt', 'in Docs', 2048, 'https://drive.home.test/d/Docs/findme-report.txt' ], 'the hit as the page has always had it';
+    like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
+    is_deeply [ @$fo{qw(kind title snippet url)} ], [ 'folder', "Caf\x{e9}", 'in the top folder', 'https://drive.home.test/f/Caf%C3%A9' ], 'a folder, its name escaped as UTF-8'; ok !defined $fo->{size};
+    # the range goes along as epochs
+    my $rs = $ds->(); $rs->range({ from => '2026-11-01', to => '2026-12-01' }); $mint = 0; $rs->all($acct, 'x', 'files'); like $req[-1]{url}, qr/&since=\d+&until=\d+$/, 'the date range as since/until';
+    # mail and files in one request share one token
+    ($mint, $gone, @req) = (0, 0);
+    my $imap2 = FakeImap->new(folders => [ { name => 'INBOX', attrs => [] } ], count => { INBOX => 0 });
+    my $both = $ds->(mail => $mail_cfg, imap => sub { $imap2 })->all($acct, 'x');
+    is_deeply [ sort keys %$both ], [ 'files', 'mail' ]; is "$mint/$gone", '1/1', 'mail and files: one token minted, deleted once at the end'; is $imap2->{log}[0], 'login ann@home.test onetoken', 'mail used it'; is $req[0]{auth}, 'Bearer onetoken', 'and so did the drive';
+    # failures: the section's error, the token still goes
+    ($mint, $gone) = (0, 0);
+    my $bad = $ds->(http => sub { return { status => 500, content => 'no' } })->all($acct, 'x', 'files');
+    is $bad->{files}{error}, 'could not ask the drive', 'a non-200'; is "$mint/$gone", '1/1', 'the token is deleted on failure';
+    $bad = $ds->(http => sub { die "connection refused\n" })->all($acct, 'x', 'files'); is $bad->{files}{error}, 'could not ask the drive', 'an unreachable daemon';
+    $bad = $ds->(http => sub { return { status => 200, content => 'not json' } })->all($acct, 'x', 'files'); is $bad->{files}{error}, 'the drive gave no answer', 'nonsense';
+    $bad = $ds->(token => sub { die "no database\n" })->all($acct, 'x', 'files'); is $bad->{files}{error}, 'could not ask the drive', 'no token, no ask';
+    $bad = $ds->(token => undef)->all($acct, 'x', 'files'); is $bad->{files}{error}, 'could not ask the drive', 'no way to make a token';
+    is_deeply $ds->()->files($acct, '  '), { hits => [], total => 0, error => undef }, 'no words, nothing asked';
+    # the fallback: no address, a readable root
+    my $fb = Hearth::Search::Sources->new(drive_root => "$d/drive", urls => { drive => 'https://drive.home.test' });
+    is $fb->files($ann, 'holiday')->{total}, 2, 'no drive address: the walk here, the same answer'; is_deeply [ sort keys %{ $fb->files($ann, 'holiday')->{hits}[0] } ], [ sort keys %$h ], 'with the same hit shape';
+    # the probe text
+    like $ds->()->files_probe, qr{^asks the drive daemon at http://127\.0\.0\.1:8083 \(a signed-in session does the search\); /healthz answers$}, 'probe: where, and that it is alive';
+    eval { $ds->(http => sub { return { status => 502, content => '' } })->files_probe }; like $@, qr/drive daemon at http:\/\/127\.0\.0\.1:8083 does not answer/, 'probe: a dead daemon';
+}
+
+# ---- the CLI-side probe with the drive daemon: it only checks /healthz (no session on the command line)
+{
+    my @asked;
+    my $ps = Hearth::Search::Sources->new(drive_url => 'http://127.0.0.1:8083', http => sub ($m, $u, $h, $b) { push @asked, $u; return { status => 200, content => '{"ok":true}' } }, token => sub { die "a probe mints no token\n" });
+    my $pm = Hearth::Search->new(cli => $cli, name => 'search', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $httpd, sources => $ps, connect => sub { NoNotesDbh->new });
+    $pm->{identity} = $ids;
+    my ($rc, $out, $x) = run_verb($pm, 'probe', 'ann@home.test', 'pumpkin');
+    is $rc, 0, 'probe ok' or diag $x; like $out, qr{^files\s+asks the drive daemon at http://127\.0\.0\.1:8083 \(a signed-in session does the search\)}m, 'files: the drive daemon, not a count'; is_deeply \@asked, ['http://127.0.0.1:8083/healthz'], 'only its /healthz';
+    my $dead = Hearth::Search::Sources->new(drive_url => 'http://127.0.0.1:8083', http => sub { return { status => 599, content => '' } });
+    $pm = Hearth::Search->new(cli => $cli, name => 'search', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, http => $httpd, sources => $dead, connect => sub { NoNotesDbh->new }); $pm->{identity} = $ids;
+    ($rc, $out, $x) = run_verb($pm, 'probe', 'ann@home.test', 'pumpkin'); is $rc, 1, 'a dead drive daemon: exit 1'; like $out, qr/files\s+FAILED\s+the drive daemon at http:\/\/127\.0\.0\.1:8083 does not answer \/healthz/;
 }
 
 done_testing;

@@ -14,9 +14,9 @@ use Hearth::Util qw(table);
 # mints for the signed-in session under the OAuth client `hearth-search`, which
 # prepare registers): features.search.mail_host, by default the mail feature's vip.
 #
-# The service user hearth-search is in group www-data, to read the drive's
-# folders (setgid, group www-data). Everything else is a question to another
-# app over the loopback.
+# Everything is a question to another app over the loopback or the network, as the person:
+# files go to the drive daemon (GET /api/find, features.drive.listen) because it owns the
+# folders -- a shared (NFS, manage-gids) root cannot be read through this user's groups.
 #
 #   features:
 #     search:
@@ -40,7 +40,6 @@ use Hearth::Util qw(table);
 sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{sources} = $o{sources}; $self->{migrate} = $o{migrate} }
 sub default_port   ($self) { return 8084 }
 sub site_auth      ($self) { return 1 }
-sub service_groups ($self) { return ('www-data') }
 
 sub verbs ($self) {
     return (
@@ -135,7 +134,7 @@ sub sources ($self) {
     return Hearth::Search::Sources->new(
         mail => $self->mail,
         dbh => ((grep { $_ eq 'notes' } @here) ? $self->dbh : undef),
-        drive_root => ($self->config->is_enabled('drive') ? ($ENV{HEARTH_DRIVE_ROOT} // $drive->{root} // '/srv/hearth/drive') : undef),
+        drive_url => ($self->config->is_enabled('drive') ? ($drive->{listen} // 'http://127.0.0.1:8083') =~ s{/+$}{}r : undef),
         radicale => ($self->config->is_enabled('calendar') ? ($cal->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r : undef),
     );
 }
@@ -148,14 +147,24 @@ sub cmd_probe ($self, @args) {
     my $q = join ' ', @words;
     my $src = $self->sources;
     # mail is not asked from here: no one is signed in on the command line, and a token is for a session -- it only connects
-    my @ask = $src->has('mail') ? (grep { $_ ne 'mail' } $src->kinds) : ();
-    my $r = ($src->has('mail') && !@ask) ? {} : $src->all($a, $q, @ask);
+    # nor is files when the drive daemon does it: that too is a connectivity check
+    my $url = $src->can('drive_url') ? $src->drive_url : undef;
+    my $remote = sub ($k) { return $k eq 'mail' || ($k eq 'files' && $url) };
+    my @ask = grep { !$remote->($_) } $src->kinds;
+    my @all = $src->kinds; my $skip = @ask < @all;
+    my $r = $skip ? (@ask ? $src->all($a, $q, @ask) : {}) : $src->all($a, $q);
     my @rows = map { [ $_, ($r->{$_}{error} ? 'FAILED' : $r->{$_}{total}), $r->{$_}{error} // '' ] } grep { exists $r->{$_} } qw(notes files calendar contacts);
     if ($src->has('mail')) {
         my $p = eval { $src->mail_probe };
         my $e = $@; $e =~ s/\s+at \S+ line \d+\.?\s*$//; $e =~ s/\s+/ /g;
         $r->{mail} = { total => 0, error => ($p ? undef : ($e || 'no answer')) };
         push @rows, [ 'mail', ($p ? $p : 'FAILED'), ($p ? '' : ($e || 'no answer')) ];
+    }
+    if ($src->has('files') && $url) {
+        my $p = eval { $src->files_probe };
+        my $e = $@; $e =~ s/\s+at \S+ line \d+\.?\s*$//; $e =~ s/\s+/ /g;
+        $r->{files} = { total => 0, error => ($p ? undef : ($e || 'no answer')) };
+        push @rows, [ 'files', ($p ? $p : 'FAILED'), ($p ? '' : ($e || 'no answer')) ];
     }
     if ($self->opt('json')) { $self->json({ map { $_ => { total => $r->{$_}{total}, error => $r->{$_}{error} } } keys %$r }); return (grep { $_->[1] eq 'FAILED' } @rows) ? 1 : 0 }
     return $self->say("nothing to search here yet (enable notes, drive, calendar or set features.search.mail_host)") // 1 unless @rows;

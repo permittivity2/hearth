@@ -9,7 +9,7 @@ sees another's things because every question is scoped to the one asking:
 | source | what is searched | how |
 |---|---|---|
 | **Notes** | title and body (full text, the notes app's own) | `notes.notes` on the suite's database, when the table is there |
-| **Files** | the names of files and folders in the account's drive folder | a walk of `<root>/<account id>/` (the daemon is in group `www-data`), when `drive` is enabled on this node; a folder with more than 50 000 entries is searched that far and the answer says `truncated` |
+| **Files** | the names of files and folders in the account's drive folder | **asked of the drive daemon, as the person**: `GET /api/find` on `features.drive.listen` (default `http://127.0.0.1:8083`) with the same short-lived bearer token as Mail (one token per request, shared, deleted after), when `drive` is enabled on this node; a tree with more than 50 000 entries is searched that far and the answer says `truncated`. The search daemon never reads the folders itself: on a shared root (NFS exported with `manage-gids`) the storage server ignores a client's supplementary groups, so only the drive daemon -- the folders' owner -- can open them (`docs/backup.md`, "Shared storage"). A drive daemon that does not answer is the section's error ("could not ask the drive"). Only with no drive address and a readable root (a lab, the tests) does the search daemon walk the folder itself, the same walk (`Hearth::Drive::Find`) |
 | **Calendar** | summary, description, location of events | Radicale `calendar-query` reports with `text-match`, as the person (`X-Remote-User`), when `calendar` is enabled here |
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
 | **Mail** | subject, sender and recipients of the person's messages; the text too in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
@@ -127,7 +127,8 @@ to the new wording. Notes, files (names), calendar and contacts are, as before.
 ```
 hearth search status | url               is the daemon answering; which sources it asks here
 hearth search probe <email> <words>      ask every source as that account: how many answers, which source failed -- never the answers;
-                                         mail is only connected to (no one is signed in on the command line): `connects: TLS ok, XOAUTH2 offered`
+                                         mail is only connected to (no one is signed in on the command line): `connects: TLS ok, XOAUTH2 offered`;
+                                         files the same: `asks the drive daemon at <url> (a signed-in session does the search); /healthz answers`
 ```
 
 ## Not yet
