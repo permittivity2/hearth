@@ -7,6 +7,7 @@ use File::Path qw(remove_tree make_path);
 use Fcntl qw(:flock);
 use Digest::SHA qw(sha1_hex);
 use Hearth::DB::Client;
+use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Calendar::Web;
 use Hearth::Calendar::ICal qw(parse_vobject vprop fold system_timezone valid_timezone);
@@ -42,6 +43,10 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #       week_start: monday                  # or sunday
 #       storage: auto                       # local | shared | auto: are the collections on storage other nodes share
 #                                           # (docs/calendar.md, "Several calendar nodes"; Hearth::Storage)
+#       ai:                                 # the calendar's AI (docs/calendar.md, "AI"); needs fleet.ai (docs/ai.md)
+#         enabled: true
+#         model: claude-sonnet-5-5          # propose, relate, zone
+#         research_model: claude-opus-5-5   # "find out more" (web search)
 #       vip: 203.0.113.50                   # the pool's floating address (Hearth::VIP): Radicale is one writer at a
 #                                           # time, so only the node that holds it is reached, and it needs shared storage
 #
@@ -49,7 +54,7 @@ use Hearth::Util qw(run_cmd errmsg slurp spew_atomic table);
 #   hearth calendar accounts [--json]   who has calendars and address books, how many items -- never the content
 #   hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system
 
-sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http}; $self->{connect} = $o{connect} }
+sub init ($self, %o) { $self->{runner} = $o{runner}; $self->{http} = $o{http}; $self->{connect} = $o{connect}; $self->{migrate} = $o{migrate} }
 sub dbh ($self) { return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
 sub runner ($self) { return $self->{runner} // \&run_cmd }
@@ -147,6 +152,38 @@ sub vip_hosts ($self) {
     return @h;
 }
 
+# the schema (schema/calendar/*.sql: the AI consent), applied before the web view's daemon starts and again on
+# every apply for the migrations a newer hearthd brings. Radicale itself needs no database, so a database that is
+# not there (yet) is not an apply's failure: the error is kept, and `check` says so when the calendar's AI is on.
+sub migrate ($self) {
+    return $self->{migrate}->($self) if $self->{migrate};
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    if ($self->dry_run) {
+        my @p = $schema->pending('calendar');
+        return @p ? ('would migrate calendar to ' . sprintf('%03d', $p[-1]{version})) : ();
+    }
+    $schema->ensure;
+    my @d = $schema->apply('calendar');
+    return @d ? ('migrated calendar to ' . sprintf('%03d', $d[-1]{version})) : ();
+}
+sub migrate_quietly ($self) {
+    my @m = eval { $self->migrate };
+    if ($@) { $self->{migrate_error} = errmsg($@); return () }
+    delete $self->{migrate_error};
+    $self->{migrated} = 1;
+    return @m;
+}
+sub ai_config ($self) { my $a = $self->fcfg->{ai}; return ref $a eq 'HASH' ? $a : {} }
+# fleet.ai lists the nodes with the AI service; a node that runs it names itself
+sub ai_service_known ($self) {
+    my $cfg = eval { $self->config->load } // {};
+    my $fl = ref $cfg->{fleet} eq 'HASH' ? $cfg->{fleet}{ai} : undef;
+    return 1 if (ref $fl eq 'ARRAY' && @$fl) || (defined $fl && !ref $fl && length $fl);
+    my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features}{ai} : undef;
+    return ref $f eq 'HASH' && $f->{enabled} ? 1 : 0;
+}
+sub ai_enabled ($self) { my $v = $self->ai_config->{enabled}; return (defined $v && $v && "$v" !~ /^(?:false|no|off|0)$/i) ? 1 : 0 }
+
 sub render_config ($self) {
     my $dir = collections_dir();
     return <<"EOT";
@@ -193,6 +230,7 @@ sub prepare ($self) {
     if (my $p = Hearth::Storage::mount_problem($self, $dir)) { die "$p\n" }
     my $shared = Hearth::Storage::shared($self, $dir);
     my @changed = $self->web->prepare;
+    push @changed, $self->migrate_quietly;
     my $path = config_path();
     my $want = $self->render_config;
     my $have = -f $path ? slurp($path) : '';
@@ -220,6 +258,7 @@ sub prepare ($self) {
 
 sub reconcile ($self) {
     my @changed;
+    push @changed, $self->migrate_quietly unless delete $self->{migrated};
     if (delete $self->{restart}) {
         $self->_run('systemctl', '--no-ask-password', 'restart', '--', $self->unit) unless $self->dry_run;
         push @changed, 'restarted radicale (its config changed)';
@@ -258,6 +297,12 @@ sub check ($self) {
     if (my $vip = Hearth::VIP::of($self)) {
         push @problems, "a vip needs shared storage ($vip floats to another node, which must see the same " . collections_dir() . '; features.calendar.storage, docs/calendar.md)'
             unless Hearth::Storage::shared($self, collections_dir());
+    }
+    if ($self->ai_enabled) {
+        my $ai = $self->ai_config;
+        for my $k (qw(model research_model)) { push @problems, "features.calendar.ai.$k must be a model name (letters, digits, . _ -; got '$ai->{$k}')" if defined $ai->{$k} && $ai->{$k} !~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
+        push @problems, "the calendar's AI is on but its schema is not migrated ($self->{migrate_error}; hearth apply tries again)" if $self->{migrate_error};
+        push @notes, "the calendar's AI is on, but no AI service is set up for this node (fleet.ai, docs/ai.md): the page says so" unless $self->ai_service_known;
     }
     my $w = $self->web->check;
     push @problems, @{ $w->{problems} };
@@ -459,7 +504,7 @@ sub account_purge ($self, $email) {
 
 # the backup feature archives the collections; forget keeps them unless --data
 sub backup_paths ($self) { return (collections_dir()) }
-sub data ($self) { return ({ what => 'the calendars and address books', path => collections_dir() }) }
+sub data ($self) { return ({ what => 'the calendars and address books', path => collections_dir() }, { what => 'the calendar\'s AI consent (schema calendar)', db => 1 }) }
 sub forget ($self) {
     my @changed = Hearth::Storage::requires_mounts($self, $self->unit, collections_dir(), 0);
     my $path = config_path();

@@ -40,7 +40,81 @@ features:
     week_start: monday                  # the month grid's first column: monday (default) or sunday
     storage: auto                       # local | shared | auto: are the collections on storage other nodes share ("Several calendar nodes")
     vip: 203.0.113.50                   # the pool's floating address: Radicale is one writer at a time, only the holder is reached
+    ai:                                 # the calendar's AI ("AI", below); off unless enabled, and needs the suite's AI service (docs/ai.md)
+      enabled: true
+      model: claude-sonnet-5-5          # propose, search by meaning, the zone of a place
+      research_model: claude-opus-5-5   # "find out more": the web-search step
 ```
+
+## AI
+
+Off unless `features.calendar.ai.enabled` is true. It is a port of the old fleet's calendar AI onto Hearth's own
+AI service (`docs/ai.md`: the `ai` feature runs on a few nodes, `fleet.ai` lists them; the calendar holds **no
+key** and never talks to Anthropic itself -- `Hearth::AI::Client` carries every call, with the client name
+`calendar` and the consent tag below). Without `fleet.ai` (or with the AI feature's key missing) the page says so
+in a plain line and offers the form as it always was.
+
+```
+features:
+  calendar:
+    ai:
+      enabled: true
+      model: claude-sonnet-5-5          # propose, relate, the zone of a place (default)
+      research_model: claude-opus-5-5   # "find out more" (default)
+```
+
+**Propose from text.** On the **New event** page (the month, week and day views link to it from the side:
+"Propose an event from text") a box takes a pasted email, message or note. **Propose** sends it, and the form
+below fills in -- title, all day or the times, place, notes -- for the person to read, change and press **Add**; the
+event is made over CalDAV as the account exactly as before. Nothing is saved by the AI. The model's answer is
+data: only the known fields are kept, dates must be real dates, a zone must be a zone the machine knows, text is
+cut to what the form takes. Times the text gave in another zone (the model names the place's zone when it can) are
+converted into the account's zone and the page says so; a whole-day event's end is the last day. When the text does
+not look like an event the page says that, with the model's one-line reason, and still fills in what it read.
+
+**Find out more.** When a proposal names something a web search could add facts about (a venue, a team, a public
+event), a button runs the research step: the web-search server tool of the API, **capped at five searches per
+call** (the model `research_model`), answering with up to eight facts -- label, value, where it belongs in the event,
+and the page it came from. Each fact has a **Use** button that puts it in the place, the title or the notes;
+nothing is added unasked. A source is shown only as an http(s) link.
+
+**Consent, first.** Before the first use the page shows a notice (what is sent, to whom, that personal
+information is not removed, that nothing is sent until a button is pressed) and an **Agree** button.
+`calendar.ai_consent` (migration `schema/calendar/001_ai_consent.sql`: `account_id`, `consent`, `agreed_at`,
+removed with the account) keeps the **sha256 of the notice's text** as the consent; every request carries it as the
+consent tag (`calendar:propose:<first 16 hex>`; research, relate and zone have their own kind) so the AI service's
+accounting shows which words a call was made under. Change a word in `Hearth::Calendar::AI::Consent` and everyone
+is asked again. Until the account agreed to today's words, `/app/ai/*` answers 403 and **nothing is sent**; the
+page's "Turn the AI off" removes the record. Requests carry an opaque key of the account, never its name or
+address.
+
+**Routes** (all `POST`, from a page of the suite like every other POST, JSON out, `Cache-Control: no-store`):
+
+| route | in | out |
+|---|---|---|
+| `/app/ai/consent` | `sha` (the notice's hash; a stale page is refused), or `action=withdraw` | `{ok, agreed}` (a `back=/app/...` redirects instead) |
+| `/app/ai/propose` | `text` (the first 12000 characters are read) | `{ok, event, why, kind, confidence, note, fields: {title, allday, start_date, start_time, end_date, end_time, location, notes}, research: {worth_it, about, query}, converted_from?}` |
+| `/app/ai/research` | `about`, `query`, `text` | `{ok, summary, facts: [{label, value, field, source, confidence}], searches}` |
+| `/app/ai/relate` | `query` (form or JSON) | `{ok, matches: [{title, when, location, calendar, url, why}], considered}` |
+
+An error is `{ok: false, error}` with a plain one-line reason and a status: 404 (not turned on), 403 (no
+consent: `consent_required`), 503 (no AI service here, or the database that keeps the consent does not answer),
+502 (the AI service refused or could not be reached; a spent budget says so), 400 (nothing to read).
+
+**Relate** is internal, for the search's Ask mode to call later: given a question it looks through the
+account's own events (90 days back to 400 days ahead, the 300 nearest to today, each as `id | when | title |
+place`) and the model names those related **by meaning** ("doctor" finds the infusion at the hospital); only
+events it was shown can come back, once each, at most ten. `zone_for_place` (the zone a typed address keeps) is
+in `Hearth::Calendar::AI` for the same callers; no page uses it yet.
+
+The calls use the promise forms of the client (`propose_p`, `research_p`, `relate_p`), so a slow answer never
+stops the daemon serving pages; the blocking forms (`propose`, `research`, `relate`, `zone_for_place`) are for
+`hearth` verbs and tests. `hearth doctor` notes the AI being on with no `fleet.ai`, and flags a database where
+`calendar` could not be migrated. `forget calendar` keeps the consent records with the rest of the database.
+
+**Not here yet:** prod's mail-link runner -- a proposal made as each mail arrives, waiting behind the mail's link
+and in a Suggestions list (with its own, third notice, because it sends before a click) -- is the next step; this
+change is the part a person starts by hand.
 
 ## The root
 
@@ -85,7 +159,7 @@ same `auth_request` to the login's `/auth` runs (a cookie counts, so does a pass
 sent to sign in (`error_page 401 = @hearth_signin_app`, a 302 to `login.<base_domain>/login?next=...`)
 instead of getting a browser's password prompt; the daemon trusts `X-Hearth-Email` alone, which nginx sets
 from the login's answer and overwrites whatever the client sent. POSTs must come from a page under
-`base_domain` (Origin/Referer). The daemon has no database and no files of its own; `hearth calendar
+`base_domain` (Origin/Referer). The daemon has no files of its own and keeps nothing about events; its one table is the AI's consent record ("AI", below); `hearth calendar
 status` reports it next to Radicale, `hearth doctor` flags one that answers but is not healthy, an upgrade
 restarts it (`hearth apply`).
 
