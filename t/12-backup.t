@@ -38,8 +38,8 @@ my $runner = sub (@cmd) {
     push @cmds, \%rec;
     if ($cmd[0] eq 'ssh-keygen') { return (0, "ssh-ed25519 AAAAderived root\@ct\n", '') if $cmd[1] eq '-y'; my $f = $cmd[-1]; spew_atomic($f, "PRIVATE\n", 0600); spew_atomic("$f.pub", "ssh-ed25519 AAAAfake root\@ct (hearth backup)\n"); return (0, '', '') }
     if ($cmd[0] eq 'borg') {
-        return $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
-        if ($cmd[1] eq 'init') { $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
+        return $repo{info_fail} ? (2, '', $repo{info_fail}) : $repo{exists} ? (0, '{}', '') : (2, '', 'Repository does not exist') if $cmd[1] eq 'info';
+        if ($cmd[1] eq 'init') { return (2, '', "A repository already exists at $cmd[-1].") if $repo{init_exists}; $repo{exists} = 1; spew_atomic("$cmd[-1]/config", "[repository]\n"); return (0, '', '') }
         if ($cmd[1] eq 'create') { my ($name) = (grep { /::/ } @cmd)[0] =~ /::(.*)$/; push @{ $repo{archives} }, $name;
                                    return ($repo{create_fail} || ($repo{create_fail_for} && $name =~ $repo{create_fail_for})) ? (2, '', 'borg: Connection refused') : (0, '{"archive":{"stats":{"deduplicated_size":2097152}}}', '') }
         if ($cmd[1] eq 'list') { my @a = @{ $repo{archives} // [] };
@@ -326,6 +326,16 @@ like $out, qr/^backup\s+enabled\s+hearth-backup\.timer .*last backup 0 min ago/m
     $repo{exists} = 0;
     eval { $rb->prepare }; like $@, qr/^the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct is remote and this node has no ssh key for it yet: sudo hearth backup key makes one and prints it for the backup server \(hearth backupserver add <this node> there\), then sudo hearth apply$/, 'prepare stops with the directions, not a borg error';
     ok !grep({ $_->{argv}[1] eq 'init' } @cmds), 'no init attempted';
+    # the server cannot answer (full: opening a repository writes a lock; unreachable): nothing initialised, apply goes on
+    spew_atomic($key, "PRIVATE\n", 0600);
+    $repo{info_fail} = "Remote: [Errno 28] No space left on device: '/srv/hearth/backups/ct/lock.exclusive'"; @cmds = ();
+    my @pc = eval { $rb->prepare }; is $@, '', 'prepare does not die on a server that cannot answer';
+    like join("\n", @pc), qr/^could not open the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct \(the backup server full or unreachable\?\): left as it is$/m, 'and says so';
+    ok !grep({ $_->{argv}[1] eq 'init' } @cmds), 'no init attempted on an unknown answer';
+    $repo{info_fail} = undef; $repo{exists} = 0; $repo{init_exists} = 1; @cmds = ();
+    @pc = eval { $rb->prepare }; is $@, '', 'init answered "already exists": not an error';
+    like join("\n", @pc), qr/^the repository ssh:\/\/hearth-backups\@203\.0\.113\.9\/\.\/ct was there after all$/m, 'said as such';
+    $repo{init_exists} = 0; unlink $key;
     $repo{exists} = 1;
     @cmds = ();
     my ($rc, $out, $err, $x) = bv($rb, 'key');

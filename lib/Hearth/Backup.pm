@@ -229,14 +229,20 @@ sub prepare ($self) {
     my $repo = $self->repository;
     if (!$self->is_remote && !-d $repo) { make_path($repo) unless $self->dry_run }
     push @changed, $self->migrate_key if $self->is_remote;   # a node wired with root's key before 0.67: the copy, before borg asks the server anything
-    my $exists = $self->is_remote ? do { my ($rc) = $self->borg('info', '--json', $repo); $rc == 0 } : -f "$repo/config";
+    # is the repository there? 1, 0 (borg says it does not exist), or undef: borg could not tell -- the server full
+    # (opening a repository writes its lock), unreachable, the key refused. Then nothing is initialised and apply
+    # goes on: a backup server in trouble must not stop a node's configs and daemons (the doctor names it).
+    my $exists = $self->is_remote ? do { my ($rc, $out, $err) = $self->borg('info', '--json', $repo); $rc == 0 ? 1 : (($err // '') . ($out // '')) =~ /does not exist|is not a valid repository|No such file/i ? 0 : undef } : (-f "$repo/config" ? 1 : 0);
     die "the repository $repo is remote and this node has no ssh key for it yet: sudo hearth backup key makes one and prints it for the backup server (hearth backupserver add <this node> there), then sudo hearth apply\n"
-        if !$exists && $self->is_remote && !-f $self->key_file && !$self->dry_run;
-    unless ($exists || $self->dry_run) {
-        $self->borg_ok('init', '--encryption=repokey-blake2', $repo);
-        push @changed, "initialised the borg repository $repo";
+        if defined $exists && !$exists && $self->is_remote && !-f $self->key_file && !$self->dry_run;
+    if (!defined $exists) { push @changed, "could not open the repository $repo (the backup server full or unreachable?): left as it is" }
+    elsif (!$exists && !$self->dry_run) {
+        my ($rc, $out, $err) = $self->borg('init', '--encryption=repokey-blake2', $repo);
+        if ($rc == 0) { push @changed, "initialised the borg repository $repo" }
+        elsif ((($err // '') . ($out // '')) =~ /already exists/i) { push @changed, "the repository $repo was there after all" }
+        else { die "borg init failed: " . errmsg($err || $out) . "\n" }
     }
-    push @changed, "would initialise the borg repository $repo" if !$exists && $self->dry_run;
+    push @changed, "would initialise the borg repository $repo" if defined $exists && !$exists && $self->dry_run;
     # the schedule, as a drop-in on the shipped timer
     my $dir = $self->systemd_etc . '/hearth-backup.timer.d';
     my $drop = "$dir/hearth-schedule.conf";
