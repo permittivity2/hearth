@@ -1,3 +1,30 @@
+hearthd (0.84.0) unstable; urgency=medium
+
+  [ drive ]
+  * Metadata and an index, as the old fleet had: Hearth::Drive::Extract reads
+    a file's facts with Image::ExifTool and Archive::Zip (camera, lens,
+    taken-at, dimensions, exposure, keywords and description, the tag tree,
+    people from the three face-tagging standards, GPS marked sensitive,
+    video codec and duration, audio artist and album, document title,
+    author and pages, zip members) -- pure Perl, a 10 s alarm, value caps.
+    hearth drive index (nightly timer, --account, --full, --status) sweeps
+    every account's folder as the drive's owner into schema drive (items,
+    metadata, people, faces, tags); an upload is read at once; rename, move
+    and trash keep the index straight. A Details pane on the page and a
+    facts line in the quick view; GET /api/item?path=. The doctor notes a
+    failed or late sweep. docs/drive.md "Metadata and the index".
+  * GET /api/find answers from the index once an account is swept (instant
+    on tens of thousands of files): words match the name and the facts
+    (keywords, tags, people, camera, document title); filters kind,
+    taken_from/taken_to, camera, person, tag.
+
+  [ search ]
+  * The files source passes the date range as the photo's taken date and
+    offers the kind, camera, person and tag filters; a photo hit says
+    "taken <date>" and its camera. A hit's facts handed to Ask never carry
+    a place: GPS stays with the owner.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 15:48:17 -0600
 hearthd (0.83.0) unstable; urgency=medium
 
   [ certificates ]
