@@ -8,7 +8,7 @@ use File::Path qw(make_path);
 use Fcntl qw(:flock);
 use Hearth;
 use Hearth::Fleet::Sign ();
-use Hearth::Util qw(slurp spew_atomic errmsg);
+use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 
 # The asking half of the fleet (docs/fleet.md): what `hearth fleet status|doctor|upgrade|apply|
 # ask|run|nodes` -- and Hearth::Fleet->ask/doctor for the edge, the metrics server and the
@@ -155,7 +155,7 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
     return { error => $err } unless $sock;
     my @names = $self->_peer_names($sock);
     my $pin = $self->pin($host);
-    if ($pin && !grep { $_ eq $pin->{name} } @names) {
+    if ($pin && !cert_covers(\@names, $pin->{name})) {
         close $sock;
         my $carries = join(', ', @names) || 'no name';
         return { error => $pin->{by_hand}
@@ -168,7 +168,7 @@ sub request ($self, $node, $method, $path, $body = undef, %o) {
     my $claimed = lc($r->{headers}{'x-hearth-node'} // '');
     my $bd = $self->{base_domain};
     if ($pin) { $r->{name} = $pin->{name} }
-    elsif (length $claimed && $claimed =~ /\.\Q$bd\E$/ && grep { $_ eq $claimed } @names) {
+    elsif (length $claimed && $claimed =~ /\.\Q$bd\E$/ && cert_covers(\@names, $claimed)) {
         $r->{name} = $claimed;
         $r->{pinned} = 1;
     }

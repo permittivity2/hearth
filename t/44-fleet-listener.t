@@ -482,6 +482,10 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     $probe = { up => 1, answers => 1, hearthd => $Hearth::VERSION, node => 'node-one.home.test', names => ['home.test', 'www.home.test'] };
     $c = $mod->check;
     is_deeply $c->{problems}, ["the certificate does not carry this node's name node-one.home.test (hearth cert renew)", 'fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'the certificate without the node name';
+    $probe->{names} = ['home.test', '*.home.test'];
+    is_deeply $mod->check->{problems}, ["fleet.masters: entry 2: key is not a 'hearth-key ed25519 <base64> <label>' line"], 'a wildcard certificate (the suite bundle) carries the node\'s name: *.home.test covers node-one.home.test';
+    $probe->{names} = ['home.test', '*.sub.home.test'];
+    like $mod->check->{problems}[0], qr/does not carry this node's name node-one\.home\.test/, 'a wildcard of another domain does not';
     $probe->{names} = ['home.test', 'node-one.home.test'];
     spew_atomic("$d/fleetstate/seen.json", JSON::PP->new->encode({ $b64 => { label => 'master', from => '198.51.100.7', at => 1 } }));
     is_deeply [ $mod->units ], [], 'no master key: the overview timer is not this node\'s';
@@ -652,20 +656,20 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
 # ---- the client against a real listener: TLS, the signature end to end, the pinned name ------------------
 SKIP: {
     my ($orc) = run_cmd('openssl', 'version');
-    skip 'openssl is not installed', 75 if $orc != 0;
+    skip 'openssl is not installed', 80 if $orc != 0;
     # a CA and two node certificates: node1.home.test and node2.home.test (a rebuilt node)
     my $ssl = "$d/ssl"; mkdir $ssl;
     sub ossl (@a) { my ($rc, $out, $err) = run_cmd('openssl', @a); die "openssl @a: $err" if $rc != 0; return $out }
     ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/ca.key", '-out', "$ssl/ca.crt", '-subj', '/CN=Test Fleet CA', '-days', '2');
     ossl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', "$ssl/other-ca.key", '-out', "$ssl/other-ca.crt", '-subj', '/CN=Another CA', '-days', '2');
-    for my $n (qw(node1 node2)) {
-        spew_atomic("$ssl/$n.ext", "basicConstraints=CA:FALSE\nsubjectAltName=DNS:home.test,DNS:$n.home.test\n");
+    for my $n (qw(node1 node2 wild)) {
+        spew_atomic("$ssl/$n.ext", "basicConstraints=CA:FALSE\nsubjectAltName=" . ($n eq 'wild' ? 'DNS:*.home.test' : "DNS:home.test,DNS:$n.home.test") . "\n");
         ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', "$ssl/$n.key");
         ossl('req', '-new', '-key', "$ssl/$n.key", '-subj', '/CN=home.test', '-out', "$ssl/$n.csr");
         ossl('x509', '-req', '-in', "$ssl/$n.csr", '-CA', "$ssl/ca.crt", '-CAkey', "$ssl/ca.key", '-CAcreateserial', '-days', '1', '-sha256', '-extfile', "$ssl/$n.ext", '-out', "$ssl/$n.crt");
         spew_atomic("$ssl/$n-fullchain.crt", slurp("$ssl/$n.crt") . slurp("$ssl/ca.crt"));
     }
-    my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 3;
+    my @ports = map { my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPort => 0, ReuseAddr => 1) or die "no port: $!"; my $p = $s->sockport; close $s; $p } 1 .. 4;
     my @kids;
     # a listener in a child: the app with a fake machine, the certificate of $node, trusting $line from 127.0.0.1
     my $serve = sub ($node, $port, $masters, $features = {}) {
@@ -706,6 +710,7 @@ SKIP: {
     my @masters = ({ key => $line, from => ['127.0.0.1'] });
     $serve->('node1', $ports[0], \@masters, { dns => { enabled => 1, zones => ['other.test'] } });     # node1 runs the dns feature, for home.test and other.test
     $serve->('node2', $ports[1], \@masters);     # the "rebuilt" node: another certificate name on the same address
+    $serve->('wild', $ports[3], \@masters);     # the suite scope's certificate: *.home.test, no name of its own
     my $cnow = time;
     my %copts = (key_file => "$d/keys/master.key", ca_file => "$ssl/ca.crt", base_domain => 'home.test', pins_file => "$d/state/nodes.yml", timeout => 5);
     my $c = Hearth::Fleet::Client->new(%copts, port => $ports[0]);
@@ -779,6 +784,12 @@ SKIP: {
     ok $c4->forget('127.0.0.1'), 'forget clears the pin'; ok !$c4->forget('127.0.0.1'), 'twice: nothing to clear';
     $a = $c4->ask('127.0.0.1', 'status');
     ok !$a->{error}, 'after forget the new name is accepted' or diag $a->{error}; is $c4->pin('127.0.0.1')->{name}, 'node2.home.test', 'and pinned';
+    # a wildcard certificate (the suite bundle of docs/certificates.md) carries the node's name: *.home.test covers wild.home.test
+    my $cw = Hearth::Fleet::Client->new(%copts, port => $ports[3], pins_file => "$d/state/nodes-wild.yml");
+    $a = $cw->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'a wildcard certificate: the node is reached' or diag $a->{error}; is $cw->pin('127.0.0.1')->{name}, 'wild.home.test', 'and pinned under the name it calls itself';
+    $a = $cw->ask('127.0.0.1', 'status');
+    ok !$a->{error}, 'a second ask, against the pin: the wildcard still covers the pinned name' or diag $a->{error};
     # no listener; the wrong CA; a certificate without a name under base_domain
     my $c5 = Hearth::Fleet::Client->new(%copts, port => $ports[2]);
     $a = $c5->ask('127.0.0.1', 'status');

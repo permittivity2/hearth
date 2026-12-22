@@ -381,14 +381,7 @@ sub installed ($self) {
     return @m;
 }
 sub forget_cache ($self) { delete $self->{installed_cache}; return }
-sub covers ($names, $host) {
-    $host = lc $host;
-    for my $n (@$names) {
-        return 1 if $n eq $host;
-        return 1 if $n =~ /^\*\.(.+)$/ && $host =~ /^[^.]+\.\Q$1\E$/;
-    }
-    return 0;
-}
+sub covers ($names, $host) { return Hearth::Util::cert_covers($names, $host) }
 # the bundle holding a host, { bundle, crt (the chain, what nginx and Dovecot serve), key, postfix, cert, names, not_after }, or undef
 sub files_for ($self, $host) {
     for my $m ($self->installed) {

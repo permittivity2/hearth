@@ -9,7 +9,7 @@ use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
 use Hearth::DB::Client ();
-use Hearth::Util qw(slurp valid_ipv4 node_label);
+use Hearth::Util qw(slurp valid_ipv4 node_label cert_covers);
 
 # Feature module `fleet` (docs/fleet.md): the fleet listener, hearth-fleet.service --
 # Hearth::Fleet::App behind /usr/bin/hearth-fleet, answering the fleet's masters over
@@ -209,7 +209,7 @@ sub check ($self) {
         my $h = $self->health;
         push @problems, 'hearth-fleet is not answering on ' . $self->listen . " ($h->{error}; journalctl -u " . $self->unit . ')' unless $h->{answers};
         my $names = $self->cert_names // ($h->{answers} ? $h->{names} : undef);
-        push @problems, "the certificate does not carry this node's name $name (hearth cert renew)" if ref $names eq 'ARRAY' && !grep { $_ eq $name } @$names;
+        push @problems, "the certificate does not carry this node's name $name (hearth cert renew)" if ref $names eq 'ARRAY' && !cert_covers($names, $name);
     }
     my ($good, $bad) = $self->masters;
     push @problems, "fleet.masters: $_" for @$bad;
