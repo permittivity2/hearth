@@ -8,6 +8,7 @@ use POSIX ();
 use Hearth::Util qw(run_cmd table slurp spew_atomic valid_hostname errmsg bool);
 use Hearth::DNS::Records ();
 use Hearth::Certificates::Suite ();
+use Hearth::Certificates::Metrics ();
 use MIME::Base64 ();
 
 # Feature module `certificates` (on the command line: hearth cert): one certificate
@@ -71,6 +72,7 @@ sub init ($self, %o) { $self->{$_} = $o{$_} for grep { exists $o{$_} } qw(runner
 
 sub verbs ($self) {
     return (
+        { name => 'metrics', summary => 'write certificates.prom (the numbers the metrics page shows) now -- what every pull, order and the monitor do', code => 'cmd_metrics', root => 1 },
         { name => 'status', args => '[--json]', summary => 'the names, the certificate, who signed it, when it expires (suite scope: the bundles, the domains set aside)', code => 'cmd_status', read => 1 },
         { name => 'issue',  summary => 'a new certificate now (hearth apply and the timer issue one when due)', code => 'cmd_issue', root => 1 },
         { name => 'renew',  args => '[--bundle <name>] [--force]', summary => 'reissue if due -- what hearth-certificates.timer runs daily (suite scope: every 30 minutes, ordering the bundles that are due on a dns node, pulling the rest)', code => 'cmd_renew', root => 1 },
@@ -334,7 +336,7 @@ sub notify ($self) {
 
 sub issue_if_needed ($self, %o) {
     my $why = $o{force} ? 'asked to' : $self->reason_to_issue;
-    return () unless $why;
+    unless ($why) { $self->write_metrics; return () }
     my $n = scalar $self->names;
     return ("would issue a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)") if $self->dry_run;
     my @changed;
@@ -348,6 +350,7 @@ sub issue_if_needed ($self, %o) {
         push @changed, "Let's Encrypt issued a certificate for $n name" . ($n == 1 ? '' : 's') . " ($why)" . ($self->staging ? ' (' . STAGING_WORDS . ')' : '');
     }
     push @changed, $self->notify;
+    $self->write_metrics;
     return @changed;
 }
 
@@ -411,10 +414,24 @@ sub reconcile ($self) {
 # certificates, the bundles and certbot's data stay
 
 sub forget ($self) {
+    my @c;
+    my $p = Hearth::Certificates::Metrics::file($self);
+    if (-f $p) { Hearth::Certificates::Metrics::remove($self) unless $self->dry_run; push @c, "removed $p" }
     my $f = $self->timer_dropin_path;
-    return () unless -f $f;
-    unless ($self->dry_run) { unlink $f; rmdir $f =~ s{/[^/]+$}{}r; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
-    return ("removed $f");
+    if (-f $f) {
+        unless ($self->dry_run) { unlink $f; rmdir $f =~ s{/[^/]+$}{}r; $self->runner->('systemctl', '--no-ask-password', 'daemon-reload') }
+        push @c, "removed $f";
+    }
+    return @c;
+}
+
+# certificates.prom (Hearth::Certificates::Metrics): after every pull, order and issue, and from the monitor
+sub write_metrics ($self) { return $self->dry_run ? 0 : Hearth::Certificates::Metrics::write($self) }
+sub cmd_metrics ($self, @args) {
+    die "usage: hearth cert metrics\n" if @args;
+    my $ok = $self->write_metrics;
+    $self->say($ok ? 'wrote ' . Hearth::Certificates::Metrics::file($self) : "nothing written: no textfile directory here (the metrics feature's node exporter makes it)");
+    return 0;
 }
 
 sub data ($self) {

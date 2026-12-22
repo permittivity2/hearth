@@ -546,6 +546,7 @@ sub pull ($self, %o) {
     return ($self->issuer ? () : ('nothing to pull from: fleet.dns names no dns node')) unless @nodes;
     my ($from, $list) = $self->list_remote(@nodes);
     die "certificates: cannot ask the dns nodes for the bundles: $list\n" unless $from;
+    eval { Hearth::Certificates::Metrics::remember_newest($c, $list) };
     my $lock = $self->_lock;
     my @c;
     for my $b (@$list) {
@@ -601,6 +602,7 @@ sub sync ($self, %o) {
         push @c, 'the node certificate is the suite bundle now (' . $self->tls_dir . '/node.crt -> bundles/suite)' if $linked;
         push @c, $c->notify if $self->{dirty} || $linked;
         push @c, $self->push_refresh if $self->{ordered};
+        $c->write_metrics;
     }
     return @c;
 }

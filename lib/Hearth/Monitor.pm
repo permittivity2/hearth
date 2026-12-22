@@ -244,6 +244,7 @@ sub write_metrics ($self, $r) {
     my $f = $self->metrics_file;
     return 0 unless -d Hearth::Exporters::textfile_dir();
     spew_atomic($f, $self->metrics_text($r), 0644);
+    if ($self->config->is_enabled('certificates')) { my $cert = eval { $self->cli->module('certificates') }; eval { $cert->write_metrics } if $cert }   # certificates.prom, written beside hearth.prom
     return 1;
 }
 

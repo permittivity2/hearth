@@ -1,6 +1,6 @@
 # Hearth's own numbers, written by the monitor feature into the node exporter's textfile directory on every node
 # (hearth_doctor_problems, hearth_doctor_last_run_seconds, hearth_backup_age_seconds, hearth_version_info,
-# hearth_feature_enabled, hearth_cert_days_left). The doctor is the alarm; these are the trends it cannot see.
+# hearth_feature_enabled, hearth_cert_days_left) and the certificates feature's (hearth_cert_*: certificates.prom). The doctor is the alarm; these are the trends it cannot see.
 groups:
   - name: hearth
     rules:
@@ -69,3 +69,37 @@ groups:
         annotations:
           summary: "{{ $labels.hostname }}: {{ $labels.fleet_feature }} is {{ if eq $value 3.0 }}down (a unit it needs is not running){{ else }}not well{{ end }}"
           description: "The fleet screen (login.<base_domain>/admin/fleet) has the words; on {{ $labels.hostname }}: hearth status {{ $labels.fleet_feature }}; hearth doctor."
+
+      # The certificates feature's numbers (certificates.prom, every node; the Certificates dashboard shows them). A bundle's
+      # installed certificate ends in under 14 days: the suite renews 30 days before the end, so its renewal has stalled
+      # (a Let's Encrypt challenge failing, no dns node ordering, the pull broken).
+      - alert: HearthCertBundleExpiring
+        expr: (hearth_cert_bundle_not_after_seconds - time()) / 86400 < 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the certificate bundle {{ $labels.bundle }} expires in {{ $value | printf \"%.1f\" }} days"
+          description: "On {{ $labels.host }}: hearth cert bundles; hearth cert renew --force on a dns node; hearth logs certificates."
+
+      # A node has held an older certificate of a bundle than the suite's newest for two hours: its pull fails (the dns node
+      # not reachable, its fleet key not allowed) -- the timer pulls every half hour, so two hours is four misses.
+      - alert: HearthCertNodeStale
+        expr: hearth_cert_bundle_current == 0
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the certificate bundle {{ $labels.bundle }} is not the suite's newest"
+          description: "On {{ $labels.host }}: hearth cert pull; hearth cert bundles; hearth doctor."
+
+      # A domain has been set aside from its bundle for a day: its zone is not delegated here, or the order failed with it.
+      # Every other domain's certificate renews without it; the domain itself is not covered until it is back.
+      - alert: HearthCertDomainSetAside
+        expr: max by (domain, bundle) (hearth_cert_domain_info{state="set_aside"}) == 1
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.domain }} is set aside from the certificate bundle {{ $labels.bundle }}"
+          description: "hearth cert bundles names the reason on a dns node; fix it and the next order takes the domain back."
