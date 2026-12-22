@@ -43,6 +43,7 @@ my $ids;
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub find_alias ($self, $address) { my $l = $self->{aliases}{ lc $address } or return undef; return { %$l, address => lc $address, email => $self->{accounts}{ $l->{account_id} }{email} } }
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub oauth_token ($self, $raw, $kind) { my $t = $self->{tokens}{$raw} or return undef; return $kind eq 'access' ? { %$t, email => $self->{accounts}{ $t->{account_id} }{email} } : undef }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 2 }
 
     # the drive schema in memory: Hearth::Drive::Store's SQL methods replaced, its policy
@@ -1037,6 +1038,10 @@ SKIP: {
     fresh()->get_ok('/api/find?q=report')->status_is(401)->json_is('/error' => 'not signed in', 'no session: 401');
     my $bt = fresh(); $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('d' x 48) })->status_is(200)->json_is('/total' => 5, 'a bearer token is a session');
     $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('x' x 48) })->status_is(401, 'an unknown token');
+    $ids->{tokens}{ ('t' x 48) } = { account_id => 4, client_id => 'hearth-search', session_id => 'd' x 48 }; $ids->{tokens}{ ('u' x 48) } = { account_id => 4, client_id => 'roundcube', session_id => 'd' x 48 };
+    $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('t' x 48) })->status_is(200)->json_is('/total' => 5, 'the search daemon\'s own OAuth access token, as that person');
+    $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('u' x 48) })->status_is(401, 'a token of another client is no key to the drive');
+    $bt->get_ok('/search?q=report' => { Authorization => 'Bearer ' . ('t' x 48) })->status_is(302, 'and it opens nothing else');
     { local $Hearth::Drive::Find::WALK_CAP = 3; my $r = Hearth::Drive::Find::find($h, 'report', limit => 5); ok $r->{truncated}, 'a huge tree is searched only so far, and says so'; }
     { local $Hearth::Drive::Find::WALK_CAP = 3; $f->get_ok('/api/find?q=report')->json_is('/truncated' => Mojo::JSON->true); }
 }

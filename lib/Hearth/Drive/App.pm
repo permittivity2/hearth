@@ -304,6 +304,9 @@ sub startup ($self) {
     $r->get('/s/:token' => [token => qr/[A-Za-z0-9_-]{22,128}/])->to('main#shared', rel => '');
     $r->get('/s/:token/*rel' => [token => qr/[A-Za-z0-9_-]{22,128}/])->to('main#shared');
     $r->any('/s/*whatever')->to('main#gone');
+    # the search page's files source: a session (cookie or bearer), or the short-lived OAuth access token the search
+    # daemon minted for the person's session (client hearth-search only)
+    $r->under('/')->to('main#find_auth')->get('/api/find')->to('main#api_find');
     my $me = $r->under('/')->to('main#signed_in');
     $me->get('/')->to('main#browse', rel => '');
     $me->get('/f/*rel')->to('main#browse');
@@ -311,7 +314,6 @@ sub startup ($self) {
     $me->get('/search')->to('main#search');
     $me->get('/api/tree')->to('main#api_tree');
     $me->get('/api/list')->to('main#api_list');
-    $me->get('/api/find')->to('main#api_find');
     $me->get('/share')->to('main#share_panel');
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
@@ -518,6 +520,18 @@ sub search ($c) {
     return $c->render('search');
 }
 
+sub find_auth ($c) {
+    $c->res->headers->cache_control('no-store');
+    return 1 if $c->current;
+    my ($raw) = ($c->req->headers->authorization // '') =~ /^Bearer\s+([A-Za-z0-9._~+\/=-]+)$/;
+    my $t = (defined $raw && length $raw) ? eval { $c->app->identity->oauth_token($raw, 'access') } : undef;
+    if ($t && ($t->{client_id} // '') eq 'hearth-search') {
+        $c->stash(current => { account_id => $t->{account_id}, email => $t->{email}, display_name => $t->{display_name}, session_id => $t->{session_id}, roles => '' });
+        return 1;
+    }
+    $c->render(json => { error => 'not signed in' }, status => 401);
+    return undef;
+}
 # GET /api/find?q=words[&limit=N][&since=epoch][&until=epoch] -- the names under the signed-in account's folder
 # (cookie or Authorization: Bearer): the search page's files source asks here, because this daemon owns the
 # folder (a shared root's storage server ignores supplementary groups). Hearth::Drive::Find is the walk.
