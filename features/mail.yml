@@ -3,6 +3,9 @@ summary: Mail for base_domain -- Postfix receives and submits, Dovecot stores (I
 module: Hearth::Mail
 requires: [identity]
 packages: [postfix, postfix-pgsql, dovecot-core, dovecot-imapd, dovecot-lmtpd, dovecot-pgsql, opendkim, opendkim-tools, libsendmail-pmilter-perl, libemail-mime-perl, postgresql-client]   # psql: the mail role and its grants on a database elsewhere, as the superuser (docs/db.md)
+# full-text search (features.mail.fts, default on): Dovecot 2.4's stock Xapian plugin (flatcurve's backend is not shipped)
+optional_packages:
+  fts: { default: true, packages: [dovecot-fts-xapian] }
 units: [opendkim.service, postfix.service, dovecot.service]
 ports: [25, 587, 143, 993]
 footprint:

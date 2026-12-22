@@ -9,6 +9,7 @@ use lib "$FindBin::Bin/../lib";
 use Hearth::Config;
 use Hearth::Util qw(spew_atomic slurp);
 use Hearth::Mail;
+use Hearth::Features;
 use Hearth::DB;
 use Hearth::DNS;
 
@@ -23,6 +24,7 @@ spew_atomic("$d/dovecot/conf.d/10-auth.conf", "auth_mechanisms = plain\n!include
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{HEARTH_POSTFIX_DIR} = "$d/postfix"; $ENV{HEARTH_DOVECOT_DIR} = "$d/dovecot"; $ENV{HEARTH_POSTFIX_QUEUE} = "$d/spool";
+mkdir "$d/modules"; spew_atomic("$d/modules/lib21_fts_xapian_plugin.so", "x"); $ENV{HEARTH_DOVECOT_MODULES} = "$d/modules"; $ENV{HEARTH_MAIL_FTS_STATE} = "$d/state/mail-fts-sweep";
 $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf"; $ENV{HEARTH_MAIL_GRANTS_STATE} = "$d/state/mail-grants.sql";
 
 my (@cmds, %pc, %active);
@@ -36,6 +38,7 @@ our %doveadm;
         return (defined $self->{quotas}{ $b[0] } ? ($self->{quotas}{ $b[0] }) : ()) if $sql =~ /SELECT quota_mb FROM mail\.quotas/;
         die "unexpected query: $sql";
     }
+    sub selectcol_arrayref ($self, $sql, @) { return [ 'ann@home.test', 'bob@home.test' ] if $sql =~ /identity\.accounts/; die "unexpected column query: $sql" }
     sub do ($self, $sql, $attr = undef, @b) { if ($sql =~ /^DELETE FROM mail\.quotas/) { delete $self->{quotas}{ $b[0] } } elsif ($sql =~ /^INSERT INTO mail\.quotas/) { $self->{quotas}{ $b[0] } = $b[1] } else { die "unexpected do: $sql" } return 1 }
 }
 my $fdbh = FakeSuiteDBH->new;
@@ -370,7 +373,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     # without the mail schema: a plain userdb query; the quota plugin and the default are still rendered
     $fdbh->{quota_table} = 0;
     my $dc = mail()->dovecot_conf('pw');
-    like $dc, qr/^mail_plugins \{\n  quota = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 2048M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
+    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 2048M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
     unlike $dc, qr/LEFT JOIN mail\.quotas/, 'no join before the schema exists';
     like mail(quota => 0)->dovecot_conf('pw'), qr/^quota_storage_size = 0$/m, 'unlimited is 0';
     # with the schema: the join and the per-user field
@@ -676,6 +679,60 @@ for my $v ('2.3', '2.4') {
     is_deeply [ grep { /mail role/ } @{ mail()->check->{problems} } ], [], 'doctor: quiet when it connects';
     spew_atomic("$d/secrets/mail.password", "$pw\n", 0600); unlink "$d/secrets/db.superuser.password"; $fakedb->{port} = 5432;
     spew_atomic("$d/config.d/database.yml", "database:\n  host: 127.0.0.1\n  port: 5432\n  name: hearth\n  user: hearth\n");
+}
+
+# ---- full-text search: the rendered settings, the packages, the sweep, the doctor ----------------------------------
+{
+    my $dc = mail()->dovecot_conf('pw');
+    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\n/m, 'fts: both plugins beside quota';
+    like $dc, qr/^fts_driver = xapian\nfts_autoindex = yes\nfts_search_add_missing = yes\nfts xapian \{\n  partial = 3\n  verbose = 0\n  lowmemory = 200\n  maxthreads = 2\n\}\nlanguage en \{\n  default = yes\n\}\nnamespace inbox \{\n  mailbox Trash \{\n    fts_autoindex = no\n  \}\n  mailbox Junk \{\n    fts_autoindex = no\n  \}\n\}\n/m, 'fts: driver, autoindex, the xapian block, Trash and Junk left out';
+    like mail(fts_lowmemory => 500, fts_maxthreads => 4)->dovecot_conf('pw'), qr/lowmemory = 500\n  maxthreads = 4\n/, 'the memory knobs';
+    my $off = mail(fts => 0)->dovecot_conf('pw');
+    unlike $off, qr/fts/, 'fts: false renders nothing of it'; like $off, qr/^mail_plugins \{\n  quota = yes\n\}\n/m, 'and the plugins are quota only';
+    my $m23 = mail(); $m23->{dovecot_version} = '2.3';
+    unlike $m23->dovecot_conf('pw'), qr/fts_/, '2.3: no fts rendered'; ok !$m23->fts, 'fts is a 2.4 thing';
+    is_deeply [ mail()->units ], [ 'hearth-mail-fts-optimize.timer' ], 'the weekly optimize timer is a unit while fts is on';
+    is_deeply [ mail(fts => 0)->units ], [], 'and not when it is off';
+    # the package comes with the switch (Hearth::Features optional_packages)
+    my $f = Hearth::Features->new(dir => "$d/features");
+    ok scalar(grep { $_ eq 'dovecot-fts-xapian' } $f->packages_for('mail', {})), 'package: default on';
+    ok scalar(grep { $_ eq 'dovecot-fts-xapian' } $f->packages_for('mail', { fts => 1 })), 'package: fts true';
+    ok !scalar(grep { $_ eq 'dovecot-fts-xapian' } $f->packages_for('mail', { fts => 0 })), 'package: fts false leaves it out';
+    # checks and the doctor
+    like join("\n", @{ mail(fts_index => 'cloud')->check->{problems} }), qr/fts_index must be auto, shared or local/, 'bad fts_index';
+    like join("\n", @{ mail(fts_lowmemory => 'lots')->check->{problems} }), qr/fts_lowmemory/, 'bad lowmemory';
+    unlink "$d/state/mail-fts-sweep";
+    like join("\n", @{ mail()->check->{notes} }), qr/the sweep has not run here/, 'doctor: never swept is a note';
+    spew_atomic("$d/state/mail-fts-sweep", "failed 1700000000 1 of 2 accounts did not index\n");
+    like join("\n", @{ mail()->check->{problems} }), qr/the last full-text sweep failed.*1 of 2 accounts/, 'doctor: a failed sweep is a problem';
+    spew_atomic("$d/state/mail-fts-sweep", "done 1700000000 2 accounts\n");
+    is_deeply [ grep { /sweep|fts|plugin/ } @{ mail()->check->{problems} } ], [], 'a good sweep: quiet'; unlike join("\n", @{ mail()->check->{notes} }), qr/sweep/, 'no note';
+    unlink "$d/modules/lib21_fts_xapian_plugin.so";
+    like join("\n", @{ mail()->check->{problems} }), qr/plugin is missing .*dovecot-fts-xapian/, 'doctor: fts wanted but the plugin missing';
+    spew_atomic("$d/modules/lib21_fts_xapian_plugin.so", "x");
+    # the sweep: one doveadm index per account, in order, as root; counts only
+    my @argv; my $rc = 0;
+    my $sw = sub { my $m = mail(@_); $m->{runner} = sub (@c) { return $runner->(@c) unless $c[0] eq 'doveadm'; push @argv, [@c]; return ($rc, '', $rc ? 'boom' : '') }; $m };
+    unlink "$d/state/mail-fts-sweep";
+    my $v = $sw->();
+    my ($out, $err) = ('', ''); open my $o, '>', \$out; $v->{cli}{out} = $o;
+    is $v->run('index', '--all'), 0, 'index --all runs';
+    is_deeply \@argv, [ [qw(doveadm index -u ann@home.test *)], [qw(doveadm index -u bob@home.test *)] ], 'doveadm index -u <user> * per account, one at a time';
+    like $out, qr/index 1\/2 ann\@home\.test in \d+ s\n.*index 2\/2 bob\@home\.test.*indexed 2 accounts in \d+ s/s, 'progress in counts'; unlike $out, qr/subject/i, 'never a subject';
+    like slurp("$d/state/mail-fts-sweep"), qr/^done \d+ 2 accounts/, 'the sweep is recorded';
+    @argv = (); $v = $sw->(); is $v->run('index', '--account', 'Bob@home.test'), 0, 'one account';
+    is_deeply \@argv, [ [qw(doveadm index -u bob@home.test *)] ], 'only that one, lower-cased';
+    @argv = (); $v = $sw->(); $v->run('index', 'optimize');
+    is_deeply \@argv, [ [qw(doveadm fts optimize -u ann@home.test)], [qw(doveadm fts optimize -u bob@home.test)] ], 'optimize per account';
+    @argv = (); $rc = 1; $v = $sw->(); open $o, '>', \$out; $v->{cli}{out} = $o;
+    is $v->run('index', '--all'), 1, 'a failing account fails the sweep';
+    like slurp("$d/state/mail-fts-sweep"), qr/^failed \d+ 2 of 2 accounts/, 'and is recorded as failed'; $rc = 0;
+    eval { $sw->()->run('index') }; like $@, qr/usage: hearth mail index/, 'no target: usage';
+    eval { mail(fts => 0)->run('index', '--all') }; like $@, qr/full-text search is off/, 'fts off: the verb says so';
+    # a pool: only the vip holder sweeps
+    @argv = (); my $pm = $sw->(vip => '198.51.100.240'); $pm->{storage_shared} = 1;
+    open $o, '>', \$out; $out = ''; $pm->{cli}{out} = $o; $pm->run('index', '--all');
+    is_deeply \@argv, [], 'not the holder: nothing runs'; like $out, qr/does not hold the mail vip 198\.51\.100\.240/, 'and it says who does';
 }
 
 done_testing;

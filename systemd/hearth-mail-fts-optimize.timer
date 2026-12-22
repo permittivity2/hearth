@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth mail -- compact the full-text indexes, weekly
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the mail feature while features.mail.fts is on.
+[Timer]
+OnCalendar=Sun 03:30
+RandomizedDelaySec=2h
+Persistent=true

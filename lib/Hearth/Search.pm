@@ -25,7 +25,8 @@ use Hearth::Util qw(table);
 #       mail_host: 10.0.0.241          # the mail server (default: features.mail.vip when mail runs here; none = no mail source)
 #       mail_name: imap.example.com     # the name its certificate carries (default imap.<base_domain> for an address)
 #       webmail_url: https://webmail.example.com   # where a mail hit links (default https://webmail.<base_domain>)
-#       mail_body_max: 5000             # folders with more messages are searched by headers only
+#       mail_body_max: 5000             # folders with more messages are searched by headers only (while mail_fts is false)
+#       mail_fts: true                  # the mail server has a full-text index (features.mail.fts): search the text of every folder; false keeps the cap above
 #
 # Ask mode (docs/search.md) keeps its consents and the day's count in the suite's database:
 # schema/search/*.sql, applied before the daemon starts and again on every apply.
@@ -108,6 +109,7 @@ sub check ($self) {
     push @{ $r->{problems} }, "features.search.mail_name '$sf->{mail_name}' is not a host name" if defined $sf->{mail_name} && (ref $sf->{mail_name} || !Hearth::Util::valid_hostname($sf->{mail_name}));
     push @{ $r->{problems} }, "features.search.webmail_url '$sf->{webmail_url}' must be an http(s) address" if defined $sf->{webmail_url} && (ref $sf->{webmail_url} || $sf->{webmail_url} !~ m{^https?://[^\s/]+[^\s]*$});
     push @{ $r->{problems} }, 'features.search.mail_body_max must be a whole number' if defined $sf->{mail_body_max} && (ref $sf->{mail_body_max} || $sf->{mail_body_max} !~ /^\d+$/);
+    push @{ $r->{problems} }, 'features.search.mail_fts must be true or false' if defined $sf->{mail_fts} && (ref $sf->{mail_fts} || $sf->{mail_fts} !~ /^(?:1|0|true|false|yes|no|on|off)$/i);
     my @s = eval { $self->sources_here };
     push @{ $r->{notes} }, 'nothing to search here yet: enable notes, drive or calendar' unless @s;
     return $r;

@@ -1,5 +1,6 @@
 package Hearth::Search::Sources;
 use v5.36;
+use Time::HiRes ();
 use HTTP::Tiny;
 use Mojo::Util ();
 use Mojo::JSON ();
@@ -346,6 +347,8 @@ sub store_token ($store, %o) {
     };
 }
 
+# mail_fts (default true): the mail server has a full-text index (features.mail.fts, Dovecot's fts-xapian), so the text of
+# every folder is searched whatever its size; false keeps the old cap (mail_body_max: bigger folders by headers only)
 # where the mail is, from the loaded config ({ base_domain, features => { search, mail } }): features.search.mail_host,
 # else the vip of the mail feature when it runs here, else nothing (no mail source). The certificate must carry
 # mail_name (imap.<base_domain> for an address, the host name itself otherwise) -- as for Roundcube (Hearth::Webmail).
@@ -364,7 +367,7 @@ sub mail_settings ($cfg) {
     my $url = $str->($f->{webmail_url}) // "https://webmail.$bd";
     my $max = $f->{mail_body_max};
     my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt');
-    return { host => $host, name => $name, webmail_url => ($url =~ s{/+$}{}r), body_max => (defined $max && !ref $max && $max =~ /^\d+$/ ? $max + 0 : 5000), ca_file => $ca, ca_path => '/etc/ssl/certs' };
+    return { host => $host, name => $name, webmail_url => ($url =~ s{/+$}{}r), fts => ((!defined $f->{mail_fts} || bool($f->{mail_fts})) ? 1 : 0), body_max => (defined $max && !ref $max && $max =~ /^\d+$/ ? $max + 0 : 5000), ca_file => $ca, ca_path => '/etc/ssl/certs' };
 }
 
 # one word as an IMAP string: quoted, or a literal when it is not plain ASCII (the search says CHARSET UTF-8)
@@ -444,12 +447,13 @@ sub _mail_folders ($self, $imap, $q, $deadline) {
     my ($limit, $now) = ($self->{limit}, $self->{now});
     my (@hits, @done, @headers_only, @late, $failed);
     my $total = 0;
+    my $t0 = Time::HiRes::time();
     for my $f (@order) {
         if ($now->() >= $deadline) { push @late, $f->{name}; next }
         my $name = _utf7($f->{name});
         my $ok = eval {
             my $n = $imap->open($f->{name});
-            my $body = $n <= $m->{body_max};
+            my $body = $m->{fts} || $n <= $m->{body_max};
             if ($n) {
                 my $uids = $imap->find(mail_criteria($q, body => $body, range => $self->{range}), sort => $sort);
                 $total += @$uids;
@@ -467,10 +471,11 @@ sub _mail_folders ($self, $imap, $q, $deadline) {
     splice @hits, $limit if @hits > $limit;
     delete $_->{epoch} for @hits;
     my @note;
+    push @note, sprintf('searched %d folder%s in %.1f s%s', scalar(@done), (@done == 1 ? '' : 's'), Time::HiRes::time() - $t0, ($m->{fts} ? ', through the full-text index' : '')) unless @late;
     push @note, 'searched ' . join(', ', @done) . '; the other folders were not reached' if @late;
     push @note, join(', ', @headers_only) . (@headers_only > 1 ? ' are' : ' is') . ' large: searched by subject, sender and recipients only, not the text' if @headers_only;
     push @note, "could not search $failed folder" . ($failed > 1 ? 's' : '') if $failed;
-    return { hits => \@hits, total => $total, more => $more, truncated => (@late ? 1 : 0), note => join('. ', @note), error => undef };
+    return { folders => scalar(@done), seconds => sprintf('%.2f', Time::HiRes::time() - $t0) + 0, hits => \@hits, total => $total, more => $more, truncated => (@late ? 1 : 0), note => join('. ', @note), error => undef };
 }
 sub _mail_hit ($self, $s, $folder) {
     my $ep = _internal($s->{internal});

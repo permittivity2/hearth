@@ -12,7 +12,7 @@ sees another's things because every question is scoped to the one asking:
 | **Files** | the names of files and folders in the account's drive folder | **asked of the drive daemon, as the person**: `GET /api/find` on `features.drive.listen` (default `http://127.0.0.1:8083`) with the same short-lived bearer token as Mail (one token per request, shared, deleted after), when `drive` is enabled on this node; a tree with more than 50 000 entries is searched that far and the answer says `truncated`. The search daemon never reads the folders itself: on a shared root (NFS exported with `manage-gids`) the storage server ignores a client's supplementary groups, so only the drive daemon -- the folders' owner -- can open them (`docs/backup.md`, "Shared storage"). A drive daemon that does not answer is the section's error ("could not ask the drive"). Only with no drive address and a readable root (a lab, the tests) does the search daemon walk the folder itself, the same walk (`Hearth::Drive::Find`) |
 | **Calendar** | summary, description, location of events | Radicale `calendar-query` reports with `text-match`, as the person (`X-Remote-User`), when `calendar` is enabled here |
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
-| **Mail** | subject, sender and recipients of the person's messages; the text too in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
+| **Mail** | subject, sender, recipients **and the text** of the person's messages -- answered from Dovecot's full-text index (`features.mail.fts`, `docs/mail.md`, "Full-text search"); with `mail_fts: false` the text only in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
 
 **Files, by what they say.** Once an account's files have been swept (`hearth drive index`, nightly; `docs/drive.md`,
 "Metadata and the index"), the Files source is answered from the drive's index and the words also match what the files
@@ -70,7 +70,8 @@ features:
     mail_host: 10.0.0.241              # the mail server: an address or host name (the mail pool's vip as a rule)
     mail_name: imap.example.com        # the name its certificate must carry (default imap.<base_domain> for an address, the host name otherwise)
     webmail_url: https://webmail.example.com   # where a hit links (default https://webmail.<base_domain>)
-    mail_body_max: 5000                # folders with more messages are searched by subject/sender/recipients only
+    mail_fts: true                     # the mail server has a full-text index (features.mail.fts): search the text of every folder (default)
+    mail_body_max: 5000                # with mail_fts: false, folders with more messages are searched by subject/sender/recipients only
 ```
 
 `mail_host` defaults to `features.mail.vip` when the mail feature is enabled on this node and has a vip; with neither
@@ -81,9 +82,12 @@ firewall opens it to the web pool as it does for Roundcube).
 
 **What is searched.** INBOX first, then Sent, Archive, then every other folder; Trash and Junk (by special-use flag, or
 the names Trash, Junk, Spam) are left out. In each folder the server's `SORT (REVERSE ARRIVAL)` when it has it, else
-`SEARCH`: every word must appear in the subject, the sender or a recipient -- and in the text, when the folder has at
-most `mail_body_max` messages (Dovecot without a full-text index reads every message for `BODY`; a bigger folder is
-searched by headers only, and the Mail section says so). The newest 20 of each folder are fetched (headers only), merged
+`SEARCH`: every word must appear in the subject, the sender, a recipient or the text. The mail server has a full-text
+index (the mail feature's `fts`, on by default), so `BODY` is answered from the index and no folder is too big to
+search by its text (`mail_fts: true`, the default: "search the text always"; the section says `searched N folders in X s,
+through the full-text index`). With `mail_fts: false` -- a mail server without the index: Dovecot would read every message
+for `BODY` -- the old cap holds: the text only in folders of at most `mail_body_max` messages, a bigger folder by headers
+only, and the Mail section says so. The newest 20 of each folder are fetched (headers only), merged
 newest first and cut to 20; the total is the sum of the folders' counts. A word that is not ASCII goes as an IMAP literal
 (`CHARSET UTF-8`). The whole source has ten seconds: when they run out the section says `searched INBOX, Sent; the other
 folders were not reached`. A hit shows the subject, `From ... · To ...`, the arrival time and folder, and links to
