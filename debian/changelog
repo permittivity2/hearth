@@ -1,3 +1,19 @@
+hearthd (0.81.1) unstable; urgency=medium
+
+  [ search ]
+  * The files source asks the drive daemon (GET /api/find) as the signed-in
+    person, with the search daemon's own token, instead of walking the drive
+    root by group: an NFS server with manage-gids ignores supplementary
+    groups, so on a NAS-backed drive the search found nothing. One token per
+    request now serves both mail and files. hearth-search leaves group
+    www-data.
+
+  [ drive ]
+  * GET /api/find?q=&limit=&since=&until= -- the name search (every word in
+    the path, folders too, newest first, a 50,000-entry walk) for a session
+    or the search daemon's token; Hearth::Drive::Find holds the walk.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 09:45:31 -0600
 hearthd (0.81.0) unstable; urgency=medium
 
   [ drive ]
