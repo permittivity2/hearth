@@ -1,3 +1,27 @@
+hearthd (0.85.0) unstable; urgency=medium
+
+  [ mail ]
+  * Full-text search with Dovecot's own index: features.mail.fts (default
+    true) installs dovecot-fts-xapian and renders the plugin (Dovecot 2.4;
+    autoindex at delivery, Trash and Junk left out, a search indexes what is
+    missing first; fts_lowmemory 200, fts_maxthreads 2). The indexes move
+    beside the mail on shared storage (<mail root>/.indexes/<domain>/<user>;
+    fts_index: auto|shared|local), so a failover keeps them and the backup
+    carries them. hearth mail index --all|--account|--status|optimize runs
+    the sweep on the vip holder (one account at a time, counts in the
+    journal); hearth-mail-fts-optimize.timer weekly. The doctor names a
+    missing plugin, a failed sweep, a sweep never run. A mailbox never swept
+    answers its first big search slowly (fts_search_timeout 30 s): run the
+    sweep right after turning it on. docs/mail.md "Full-text search".
+  * features/<name>.yml optional_packages: packages a feature installs when
+    a setting is on (Features::packages_for).
+
+  [ search ]
+  * features.search.mail_fts (default true): the body of every folder is
+    searched; the Mail section says how many folders in how many seconds,
+    through the full-text index. false keeps the mail_body_max cap.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 16:01:07 -0600
 hearthd (0.84.0) unstable; urgency=medium
 
   [ drive ]
