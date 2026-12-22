@@ -108,3 +108,11 @@ the **data plane** (everything Hearth does, the default route through the gatewa
 - Nine masters refreshing the fleet every minute drove the hypervisor to load 14 -- 0.68.0 caches the
   listener's answers 30 s and refreshes the overview only where it is read.
 - A node on a staging certificate was unreachable for every master for five minutes -- 0.69 says so.
+- The first production morning (0.78.0-0.79.1): a shared store with no vip was archived by every member of its
+  pool -- three copies of one drive share filled the backup server in a night (0.78.0: the store carries the
+  night's claim); a full backup server then failed `hearth apply` on every node, and the fleet upgrade with it,
+  because opening a repository writes a lock (0.79.1: a repository borg cannot open is left as it is); the
+  node exporter inside a container reported the hypervisor's ZFS datasets, block devices and every systemd
+  unit as the node's own -- most of the metrics server's series, a root disk growing a gigabyte a day, and
+  alerts about it (0.78.0: container-aware collectors, a unit filter, `retention_size`, a journal cap, no
+  kept .deb files, and disk alerts that fire on a writer that keeps going, not on one large write).
