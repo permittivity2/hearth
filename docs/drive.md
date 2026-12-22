@@ -185,7 +185,7 @@ the AI is given are built from the non-sensitive facts only, and the catalogue's
 **The sweep.** `hearth drive index [--account <email>] [--full] [--status] [--json]`, run nightly by
 `hearth-drive-index.timer` (03:30, a random delay up to 45 minutes, low priority). It walks every account's folder
 *as the folder's owner* (the verb connects to the database as root, then forks a child that becomes `hearth-drive`
-and uses the same connection: on shared storage only the owner reads the folder), upserts what is new or changed
+with a connection of its own, made before it drops privileges: on shared storage only the owner reads the folder), upserts what is new or changed
 (size or mtime), marks what left as gone (the row is dropped after 30 days; a file that comes back is not gone),
 reads the facts of what changed and of what is below the current extractor version (`--full`: every file again),
 in batches of 200 per transaction, and records the sweep. One sweeper per account across the pool (a database

@@ -110,7 +110,7 @@ SKIP: {
     skip "initdb does not run here: $out", 1 if $rc;
     ($rc, $out) = $quiet->("$bindir/pg_ctl", '-D', $pgdata, '-l', "$d/pg.log", '-w', '-s', '-o', "\"-k $sock -p $port -c listen_addresses='' -c fsync=off -c synchronous_commit=off\"", 'start');
     skip 'a throwaway postgres would not start: ' . $out, 1 if $rc;
-    my $connect = sub { my $h = DBI->connect("dbi:Pg:dbname=postgres;host=$sock;port=$port", 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1 }); $h->do('SET client_min_messages TO warning'); $h };
+    my $connect = sub { my $h = DBI->connect("dbi:Pg:dbname=postgres;host=$sock;port=$port", 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1, pg_enable_utf8 => 1 }); $h->do('SET client_min_messages TO warning'); $h };
     my $dbh = $connect->();
     require Hearth::DB::Schema; require Hearth::Drive::Index; require Hearth::Drive::Find; require Hearth::Identity::Store;
     my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$root/schema"); $schema->ensure;
@@ -209,6 +209,11 @@ SKIP: {
     make_path("$home/Up"); jpeg("$home/Up/fresh.jpg", Make => 'Zed', Model => 'Z9', DateTimeOriginal => '2026-12-01 08:00:00', Keywords => 'snow') if $have_et; spew_atomic("$home/Up/fresh.jpg", $JPEG) unless $have_et;
     ok $ix->record_file($ann, 'Up/fresh.jpg', "$home/Up/fresh.jpg"), 'record_file'; is $ix->find($ann, 'fresh')->{total}, 1, 'a new file is found at once'; is $ix->find($ann, 'snow')->{total}, ($have_et ? 1 : 0), 'by what it says';
     ok !$ix->record_file($ann, 'Up/none.jpg', "$home/Up/none.jpg"), 'a file that is not there is nothing';
+    # a name that is not ASCII: characters in the index, bytes on the disk
+    spew_atomic("$home/Caf\xc3\xa9 menu.txt", 'x'); spew_atomic("$home/latin1-\xe9.txt", 'x'); $ix->sweep($ann, $home);
+    is_deeply [ map { $_->{name} } @{ $ix->find($ann, "caf\x{e9}")->{hits} } ], [ "Caf\x{e9} menu.txt" ], 'a UTF-8 name is found by its characters';
+    is $ix->find($ann, 'latin1')->{total}, 1, 'a name that is not UTF-8 is not lost';
+    ok $ix->record_file($ann, "Caf\x{e9} menu.txt", "$home/Caf\xc3\xa9 menu.txt"), 'and an upload of it is recorded';
     # a folder that is not there: an account that never used the drive is skipped quietly; one the index knows is an error, and nothing is marked gone
     my $nof = $mk->('nof@home.test'); my $rn = $ix->sweep($nof, "$d/home/none"); ok $rn->{ok} && $rn->{skipped}, 'no folder, no rows: skipped, not an error'; is $ix->status($nof)->{items}, 0;
     my $before = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NULL", undef, $ann);

@@ -231,12 +231,12 @@ p.none{color:var(--text-secondary)}p.err{color:var(--error);font-size:var(--app-
 <p class="fine">An AI wrote this from the results below; check the sources. Searched for: <%= join ', ', @{ $answer->{queries} } %> in <%= join ', ', map { lc $labels->{$_} } @{ $answer->{kinds} } %>.</p></div>
 %   }
 % }
-% if (!length $q) {
+% if (!length $q && !%{ stash('ffilters') // {} }) {
 <p class="none">Everything of yours, in one box: <%= join ', ', map { lc $labels->{$_} } @$avail %>. Nothing is indexed or copied; each app is asked when you search.</p>
 % } elsif (!@$order) {
 <p class="none">Nothing to search here yet.</p>
 % } else {
-<p class="none"><%= $total == 1 ? '1 result' : "$total results" %> for "<%= $q %>"<%= $range_text %></p>
+<p class="none"><%= $total == 1 ? '1 result' : "$total results" %><%== length $q ? ' for "' . Mojo::Util::xml_escape($q) . '"' : ' for the files you described' %><%= $range_text %></p>
 %   for my $k (@$order) {
 %     my $r = $results->{$k};
 <h2><%= $labels->{$k} %> <small><%= $r->{error} ? '' : $r->{total} . ($r->{more} ? ', the newest ' . scalar(@{ $r->{hits} }) . ' shown' : '') %></small></h2>

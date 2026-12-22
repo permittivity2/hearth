@@ -381,23 +381,29 @@ sub _n ($n) { my $t = reverse int($n // 0); $t =~ s/(\d{3})(?=\d)/$1,/g; return 
 # ---- the sweep (hearth drive index) --------------------------------------------------------------------------------------------------
 # Every account's folder is read AS ITS OWNER -- the daemon's user, hearth-drive: on shared (NFS, manage-gids) storage root is no
 # one special, and the files' group is not honoured by the server. So the verb connects to the database as root (it holds
-# the credentials), and for each account forks a child that drops to hearth-drive:www-data and sweeps over the connection it
-# inherited; the parent waits and uses the connection again afterwards (a transaction the child left open is rolled back).
+# the credentials), and for each account forks a child that opens its own connection (still root, the password file is
+# root's), then drops to hearth-drive:www-data and sweeps; the parent's connection is not shared (a TLS connection cannot be
+# used by two processes) and holds the advisory lock meanwhile.
 # The result comes back over a pipe as one JSON line. Not root (a test, a lab): the sweep runs here. One sweeper per account at
 # a time across the pool: a session advisory lock on the shared database, so two drive nodes never sweep the same folder.
+sub new_dbh ($self) { return $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
 sub _as_owner ($self, $code) {
     my ($uid, $gid) = $self->owner_ids;
-    return $code->() if $> != 0 || !defined $uid || !defined $gid || $uid == 0;
+    return $code->($self->dbh) if $> != 0 || !defined $uid || !defined $gid || $uid == 0;
     pipe(my $rd, my $wr) or die "pipe: $!\n";
     my $pid = fork // die "fork: $!\n";
     if (!$pid) {
         close $rd;
         my $out = eval {
+            my $dbh = $self->new_dbh;                   # its own connection, made while still root (the password file is root's); the parent's is not shared:
+                                                        # a TLS connection cannot be used by two processes
             $) = "$gid $gid";
             POSIX::setgid($gid) or die "setgid $gid: $!\n";
             POSIX::setuid($uid) or die "setuid $uid: $!\n";
             die "still uid $> after setuid $uid\n" unless $> == $uid && $< == $uid;
-            $code->();
+            my $r = $code->($dbh);
+            eval { $dbh->disconnect };
+            $r;
         };
         print {$wr} JSON::PP->new->canonical->encode(ref $out eq 'HASH' ? $out : { ok => 0, error => errmsg($@ || 'no answer') }), "\n";
         close $wr;
@@ -407,7 +413,6 @@ sub _as_owner ($self, $code) {
     my $line = <$rd>;
     close $rd;
     waitpid $pid, 0;
-    eval { $self->dbh->do('ROLLBACK') };        # whatever the child left open
     my $r = eval { JSON::PP::decode_json($line // '') };
     return ref $r eq 'HASH' ? $r : { ok => 0, error => 'the sweep ended without an answer' };
 }
@@ -443,7 +448,7 @@ sub cmd_index ($self, @args) {
         my ($got) = $self->dbh->selectrow_array('SELECT pg_try_advisory_lock(?::bigint)', undef, $lock);
         unless ($got) { $self->say("$a->{email}: another node is sweeping it"); next }
         my $home = $self->folder($id);
-        my $r = eval { $self->_as_owner(sub { $ix->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") }) }) } // { ok => 0, error => errmsg($@) };
+        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Index->new(dbh => $dbh)->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") }) }) } // { ok => 0, error => errmsg($@) };
         $self->dbh->do('SELECT pg_advisory_unlock(?::bigint)', undef, $lock);
         push @rows, { email => $a->{email}, %$r };
         if ($r->{ok} && $r->{skipped}) { $none++ }

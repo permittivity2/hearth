@@ -14,7 +14,7 @@ use Hearth::Drive::Extract qw(extract best_created_at keys_catalogue mime_of kin
 #   an upload    record_file(...) reads the one new file at once, so a photo shows its facts the moment
 #                it is there; rename/forget keep the index in step with the page's own moves and deletes.
 # Everything is scoped by account_id; the sweep must run as the folder's owner (the verb does that: it
-# connects as root, forks a child that becomes hearth-drive, and the child uses the same connection).
+# connects as root, forks a child that opens its own connection and becomes hearth-drive).
 #
 # A search matches words against `haystack`, a lower-cased line kept with each row: the path, then the
 # words of the text facts (keywords, description, camera, lens, document title/author/subject, artist,
