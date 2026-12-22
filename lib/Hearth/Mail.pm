@@ -324,6 +324,9 @@ sub check ($self) {
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
+    if ($self->dkim && $> == 0) {   # a key opendkim cannot read signs nothing: outbound mail leaves unsigned
+        push @problems, "opendkim cannot read the DKIM key $_ (it must be root:opendkim 0640; hearth apply puts it right)" for $self->dkim_keys_unreadable;
+    }
     # several mail nodes: the storage setting, the vip, and that they agree
     push @problems, "storage must be local, shared or auto (got '" . $self->storage_mode . "')" unless $self->storage_mode =~ /^(local|shared|auto)$/;
     my $vraw = $self->fcfg->{vip};
@@ -931,6 +934,7 @@ sub prepare ($self) {
             push @changed, map { $self->_make_dkim_key($_, $sel) } $self->domains;
         }
         push @changed, $self->_retire_dkim_if_due;
+        push @changed, $self->_dkim_key_perms;
         my ($kt, $st, $th) = $self->dkim_tables;
         for my $f ([ 'KeyTable', $kt ], [ 'SigningTable', $st ], [ 'TrustedHosts', $th ]) {
             if ($self->_write_if_changed("$dir/$f->[0]", $f->[1], 0644, 'opendkim')) { push @changed, "wrote $dir/$f->[0]"; $self->{opendkim_changed} = 1 }
@@ -1080,6 +1084,36 @@ sub _prepare_storage ($self, $root) {
 # does for the login and the apps, done here for a daemon that is the mail feature's own.
 sub _prepare_blocklink_user ($self) {
     return Hearth::Daemon::ensure_service_user($self, user => blocklink_user(), comment => 'Hearth mail block-link milter');
+}
+
+# Every private key under the DKIM directory readable by opendkim (root:opendkim 0640): a key written before the
+# opendkim group existed -- `hearth import` on a fresh clone, 2026-12-22: all 62 keys root:root on the mail vip holder,
+# a third of the suite's outbound mail unsigned for a day -- is put right on the next apply. Returns the change, or nothing.
+sub _dkim_key_perms ($self) {
+    my $gid = (getgrnam('opendkim'))[2];
+    return () unless defined $gid && $> == 0;
+    my @fixed;
+    for my $priv (glob($self->dkim_dir . '/*/*.private')) {
+        my @st = stat $priv or next;
+        next if $st[5] == $gid && ($st[2] & 0777) == 0640;
+        next if $self->dry_run;
+        chown 0, $gid, $priv; chmod 0640, $priv;
+        push @fixed, $priv;
+    }
+    return @fixed ? ('made ' . scalar(@fixed) . ' DKIM key' . (@fixed == 1 ? '' : 's') . ' readable by opendkim (root:opendkim 0640)') : ();
+}
+# the key files the KeyTable names that opendkim cannot read: it would sign nothing with them (the doctor)
+sub dkim_keys_unreadable ($self) {
+    my $gid = (getgrnam('opendkim'))[2];
+    return () unless defined $gid;
+    my ($kt) = $self->dkim_tables;
+    my @bad;
+    for my $line (split /\n/, $kt // '') {
+        my ($path) = $line =~ /:([^:\s]+)$/ or next;
+        my @st = stat $path or next;
+        push @bad, $path unless $st[4] == 0 && $st[5] == $gid && ($st[2] & 0040);
+    }
+    return @bad;
 }
 
 sub _make_dkim_key ($self, $zone, $sel) {
