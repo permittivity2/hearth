@@ -92,6 +92,44 @@ Names on disk are UTF-8 bytes; the page decodes them to show them and encodes th
 JSON. The page's HTML is served to signed-in accounts only; `GET /api/tree` gives a stranger a 401 rather
 than a redirect.
 
+## Viewing
+
+With the page's script, the list behaves like a desktop file manager and a file opens in a **quick
+view**, an overlay over the dimmed page:
+
+- **A click selects.** One click on a row (its name too) selects just that row; **Shift**+click selects the
+  range from the last click (with Ctrl/Cmd also, adding it to what is selected); **Ctrl/Cmd**+click toggles
+  one. The checkboxes and the bar over the table (Move, Share, Download, Trash) are the same selection:
+  a click ticks the row's box, a ticked box shows in the row, and shift on a box extends from the last
+  one. A folder shared with you, or by a link, has the same selecting (no boxes, so nothing to act on).
+- **A double click opens.** A folder is entered; a file the quick view knows opens in it; any other
+  file downloads, as its link always did. Enter on a focused name does the same at once.
+- **The quick view** shows an **image** fitted to the window, a **video** in a player with controls, a
+  **PDF** in the browser's own viewer and **text** (`.txt`, `.md`, `.log`, `.csv`, `.json`, `.yml` ...)
+  plain, the first 256 KB of it. On top: the file's name, its size, where it is in the folder
+  (*3 of 12*), **Download** and **close**. **Left and right arrows** (the keys, the chevrons at the
+  sides, or a swipe on a touch screen) go to the previous and next viewable file *of that list*, in list
+  order, skipping folders and files it cannot show; the row underneath follows. **Escape**, the close
+  button, a click on the dimmed area around the file, or a long swipe down closes it. The address carries
+  `#view=<name>` while it is open, so a reload (or a pasted address) opens the same file; a browser that
+  cannot show a picture or video (a `.heic` in most) says so and offers the download.
+- **On a phone** (a touch screen) a tap opens at once -- there is no double click and no shift key -- and
+  the checkboxes are how to select; the quick view is the whole screen and the arrows are swipes.
+- **Without scripts** nothing changes: a name is a link that opens a folder or downloads a file, and the
+  row's menu has *Open in a new tab* for the kinds below.
+
+What it can show is one table in the code, by extension (`Hearth::Drive::App::viewable`):
+`image` (jpg, jpeg, png, gif, webp, svg, bmp, ico, avif, heic, heif), `video` (mp4, m4v, webm, mov, ogv),
+`pdf` and `text` (txt, text, md, markdown, log, nfo, rst, srt, vtt, csv, tsv, json, yaml, yml, ini, conf).
+Each viewable row carries `data-view="<kind>"` and `data-name`. The bytes come from the download route
+with **`?inline=1`**: `GET /d/<path>?inline=1` (and the same on a link's `/s/<token>/<path>` and a person's
+`/shared/<id>/<path>`) answers with `Content-Disposition: inline` and the kind's `Content-Type` (text is always
+`text/plain; charset=utf-8`, never markup), and `X-Content-Type-Options: nosniff`; an image, video or text also carries
+`Content-Security-Policy: sandbox; default-src 'none'; ...` so an SVG opened on its own address runs nothing. For
+any other name `?inline=1` is ignored: a `.html` or `.zip` is always an attachment. The route answers
+`Range` requests itself (`206`, `Accept-Ranges: bytes`), which is what lets a video start playing and seek
+before it has all arrived; nginx passes the header through, there is nothing to set.
+
 ## Several at once
 
 Every row of a folder (and of the search results) has a **checkbox**, with one in the table's head to tick
