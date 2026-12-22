@@ -12,13 +12,20 @@ sees another's things because every question is scoped to the one asking:
 | **Files** | the names of files and folders in the account's drive folder | a walk of `<root>/<account id>/` (the daemon is in group `www-data`), when `drive` is enabled on this node; a folder with more than 50 000 entries is searched that far and the answer says `truncated` |
 | **Calendar** | summary, description, location of events | Radicale `calendar-query` reports with `text-match`, as the person (`X-Remote-User`), when `calendar` is enabled here |
 | **Contacts** | name, email, organisation, phone, nickname | Radicale `addressbook-query` reports, likewise |
-
-Mail is not here: webmail and IMAP clients search a mailbox with the person's own sign-in.
+| **Mail** | subject, sender and recipients of the person's messages; the text too in folders of at most `mail_body_max` messages | IMAP over TLS (993) **as the person**, XOAUTH2, on `features.search.mail_host` (see "Mail" below) |
 
 Each source answers on its own; one failing costs the page that section ("Could not ask: ...") and
 nothing else. Up to 20 hits per source are shown, newest first, with "N, the newest 20 shown" when
 there are more. A hit links into the app that has it (the note, the file's download or folder, the
-`.ics` or `.vcf`). The checkboxes under the box limit the question to some sources.
+`.ics` or `.vcf`, the message in Roundcube). The checkboxes under the box limit the question to some
+sources (none ticked = all).
+
+**Date range.** Two date boxes beside the checkboxes, *From* and *to* (`from` and `to`, `YYYY-MM-DD`; either may
+be empty; a bad date is ignored, a *from* after the *to* is swapped). Notes: last changed in the range;
+files: modified in it (from 00:00 of the first day to 23:59:59 of the last, the daemon's local time); calendar:
+events in it (a CalDAV `time-range` in the VEVENT filter, UTC days); mail: arrived in it (`SINCE`/`BEFORE`).
+Contacts have no date and ignore it ("(not contacts)" on the page). The results line says it: `12 results for
+"x" between 2026-11-01 and 2026-12-01`. Ask mode searches within the same range.
 
 ```
 features:
@@ -28,12 +35,49 @@ features:
 ```
 
 ```
-GET  /?q=words[&in=notes&in=files...]   the page
-GET  /api/search?q=words[&in=...]       the same as JSON, for the cookie or `Authorization: Bearer <session id>`
+GET  /?q=words[&in=notes&in=files...][&from=YYYY-MM-DD][&to=YYYY-MM-DD]   the page
+GET  /api/search?q=words[&in=...][&from=..][&to=..]   the same as JSON (the range echoed as `range`), for the cookie or `Authorization: Bearer <session id>`
 GET  /?q=words&ask=1                    Ask mode (above)
 POST /ai/consent                        granted=1 + notice_sha256 (the one the page showed) agrees, granted=0 withdraws
-GET  /healthz                           {"ok":true,"hearthd":"...","db":"ok","sources":["notes","files","calendar","contacts"]}
+GET  /healthz                           {"ok":true,"hearthd":"...","db":"ok","sources":["notes","files","calendar","contacts","mail"]}
 ```
+
+## Mail
+
+The daemon opens the signed-in person's mailbox **as that person**, the way Roundcube does: IMAP over TLS on
+993 with XOAUTH2. The token is made by the daemon for the occasion: a random 48-character access token in
+`identity.oauth_tokens` (client `hearth-search`, bound to the person's session, good for two minutes), which
+Dovecot validates by asking the login service's `/oauth/introspect` -- no change to Dovecot, no password anywhere,
+and a sign-out ends it with the session. It is deleted when the search is over, whether the search worked or not. The
+client `hearth-search` (`identity.oauth_clients`, redirect `https://search.<base_domain>/`, a random secret nobody keeps)
+is registered by `hearth enable search` / `apply` when the identity schema has the OAuth tables, never overwritten; the
+daemon makes it itself if it was missed. A search with a bearer session id on `/api/search` uses that session.
+
+```
+features:
+  search:
+    mail_host: 10.0.0.241              # the mail server: an address or host name (the mail pool's vip as a rule)
+    mail_name: imap.example.com        # the name its certificate must carry (default imap.<base_domain> for an address, the host name otherwise)
+    webmail_url: https://webmail.example.com   # where a hit links (default https://webmail.<base_domain>)
+    mail_body_max: 5000                # folders with more messages are searched by subject/sender/recipients only
+```
+
+`mail_host` defaults to `features.mail.vip` when the mail feature is enabled on this node and has a vip; with neither
+there is no mail source (the page does not show Mail). The certificate is verified against the Hearth CA when the node
+has one (with the system store beside it), else the system store -- as Roundcube's connection (`docs/webmail.md`). The
+node needs `libmail-imapclient-perl` (the feature's packages) and a way to 993 on the mail server (the mail pool's
+firewall opens it to the web pool as it does for Roundcube).
+
+**What is searched.** INBOX first, then Sent, Archive, then every other folder; Trash and Junk (by special-use flag, or
+the names Trash, Junk, Spam) are left out. In each folder the server's `SORT (REVERSE ARRIVAL)` when it has it, else
+`SEARCH`: every word must appear in the subject, the sender or a recipient -- and in the text, when the folder has at
+most `mail_body_max` messages (Dovecot without a full-text index reads every message for `BODY`; a bigger folder is
+searched by headers only, and the Mail section says so). The newest 20 of each folder are fetched (headers only), merged
+newest first and cut to 20; the total is the sum of the folders' counts. A word that is not ASCII goes as an IMAP literal
+(`CHARSET UTF-8`). The whole source has ten seconds: when they run out the section says `searched INBOX, Sent; the other
+folders were not reached`. A hit shows the subject, `From ... · To ...`, the arrival time and folder, and links to
+`<webmail_url>/?_task=mail&_mbox=<folder>&_uid=<uid>&_action=show`. A failure is that section's line ("could not sign in
+to the mail server", "the mail server did not answer"), never the page. Message bodies are never shown or kept.
 
 ## Ask mode
 
@@ -74,20 +118,23 @@ anything else it names is dropped. A model cannot put a link on the page. **Budg
 here, and the AI service's own per-client daily budget (`docs/ai.md`); a refusal from either is a plain line
 on the page. A question the gate finds off-topic costs one small call and sends no data of yours.
 
-Mail is not part of Ask (it is not part of search); notes, files (names), calendar and contacts are.
+Mail is part of Ask when the mail source is on: the model receives the subjects, senders and dates of the hits (never a
+message text -- the snippet of a mail hit is `From ... · To ...`), and the notice says so, so everyone is asked to agree again
+to the new wording. Notes, files (names), calendar and contacts are, as before.
 
 ## The verbs
 
 ```
 hearth search status | url               is the daemon answering; which sources it asks here
-hearth search probe <email> <words>      ask every source as that account: how many answers, which source failed -- never the answers
+hearth search probe <email> <words>      ask every source as that account: how many answers, which source failed -- never the answers;
+                                         mail is only connected to (no one is signed in on the command line): `connects: TLS ok, XOAUTH2 offered`
 ```
 
 ## Not yet
 
-Mail (see above), the content of files, a search across the fleet when apps run on other nodes
-(today the drive's and the calendar's files are local to a node; the notes are in the shared database
-and found from any node).
+The content of files, and a search across the fleet when apps run on other nodes (today the drive's and the
+calendar's files are local to a node; the notes are in the shared database and found from any node; mail is
+asked wherever `mail_host` points, from any node that runs the search).
 
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status

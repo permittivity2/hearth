@@ -3,6 +3,10 @@ use v5.36;
 use HTTP::Tiny;
 use Mojo::Util ();
 use XML::LibXML;
+use Encode ();
+use MIME::Base64 ();
+use Time::Local qw(timelocal timegm);
+use Hearth::Util qw(valid_ipv4 bool);
 
 # What the search page asks, live and on the person's own behalf -- no copy of
 # anyone's data here, only the question and the answer:
@@ -11,10 +15,16 @@ use XML::LibXML;
 #   calendar  Radicale, a calendar-query REPORT with text-match on the summary,
 #   contacts  description and location; an addressbook-query on name, email,
 #             organisation and phone
+#   mail      the person's mailbox over IMAP (TLS, 993) as that person: XOAUTH2 with a short-lived
+#             access token the daemon mints itself in identity.oauth_tokens (client `hearth-search`,
+#             bound to the signed-in session, deleted after the search) -- Dovecot asks the login
+#             about it, exactly as for Roundcube. Subject, sender and recipients always, the body
+#             of folders of at most mail_body_max messages. Hearth::Search::IMAP is the connection.
 # Every source answers { hits => [...], total => N, error => undef | 'why' }; a
 # hit is { kind, title, snippet, when, url }. One source failing costs the page
-# that section and nothing else. (Mail is not here: webmail and any IMAP client
-# search a mailbox with the person's own sign-in.)
+# that section and nothing else. A date range (range => { from, to }, YYYY-MM-DD,
+# either end may be absent) narrows notes (updated), files (modified), calendar
+# (events in the range), mail (arrival); contacts have no date and ignore it.
 
 sub new ($class, %o) {
     return bless {
@@ -24,18 +34,50 @@ sub new ($class, %o) {
         http       => $o{http} // \&_http,# code: ($method, $url, \%headers, $body) -> { status, content }
         urls       => $o{urls} // {},     # kind -> base URL of the app that shows a hit (notes, drive, calendar, contacts)
         limit      => $o{limit} // 20,
+        range      => $o{range} // {},    # { from => 'YYYY-MM-DD', to => 'YYYY-MM-DD' }, either may be missing
+        mail       => $o{mail},           # mail_settings(): { host, name, webmail_url, body_max, ca_file, ca_path }, or undef: no mail source
+        imap       => $o{imap} // \&_imap,# code: (%mail_settings, timeout => s) -> an object like Hearth::Search::IMAP
+        token      => $o{token} // ($o{store} ? store_token($o{store}, redirect_uri => $o{redirect_uri}) : undef),   # code: ($acct) -> ($access_token, $cleanup_code)
+        budget     => $o{budget} // 10,   # seconds for the whole mail source
+        now        => $o{now} // sub { time },
     }, $class;
 }
+sub _imap (%o) { require Hearth::Search::IMAP; return Hearth::Search::IMAP->new(%o) }
 sub _http ($method, $url, $headers, $body) {
     my $r = HTTP::Tiny->new(timeout => 8)->request($method, $url, { headers => $headers, (defined $body ? (content => $body) : ()) });
     return { status => $r->{status}, content => $r->{content} // '' };
 }
 sub kinds ($self) {
-    return grep { $self->has($_) } qw(notes files calendar contacts);
+    return grep { $self->has($_) } qw(notes files calendar contacts mail);
 }
 sub has ($self, $kind) {
     return $kind eq 'notes' ? !!$self->{dbh} : $kind eq 'files' ? !!$self->{drive_root}
-         : ($kind eq 'calendar' || $kind eq 'contacts') ? !!$self->{radicale} : 0;
+         : ($kind eq 'calendar' || $kind eq 'contacts') ? !!$self->{radicale} : $kind eq 'mail' ? !!$self->{mail} : 0;
+}
+
+# ---- the date range ------------------------------------------------------------------------
+# two form values -> { from, to } of the valid YYYY-MM-DD ones (a bad one is ignored, from after to is swapped)
+sub parse_range ($from, $to) {
+    my %r;
+    for my $p ([ from => $from ], [ to => $to ]) {
+        my ($k, $v) = @$p;
+        next unless defined $v && !ref $v && $v =~ /^\s*(\d{4})-(\d\d)-(\d\d)\s*$/;
+        my ($y, $m, $d) = ($1, $2, $3);
+        next unless $y >= 1900 && $y <= 2200 && eval { timegm(0, 0, 0, $d, $m - 1, $y); 1 };
+        $r{$k} = "$y-$m-$d";
+    }
+    @r{qw(from to)} = @r{qw(to from)} if $r{from} && $r{to} && $r{from} gt $r{to};
+    return \%r;
+}
+# the range the next questions are asked with (the page sets it before `all`, Ask mode gets it the same way)
+sub range ($self, @set) {
+    if (@set) { $self->{range} = parse_range($set[0]{from}, $set[0]{to}); return $self }
+    return $self->{range};
+}
+# the range as local epoch seconds: (first second of `from` or undef, last second of `to` or undef)
+sub _range_epochs ($r) {
+    my ($f, $t) = map { defined $_ && /^(\d{4})-(\d\d)-(\d\d)$/ ? [ $1, $2, $3 ] : undef } @$r{qw(from to)};
+    return ($f ? timelocal(0, 0, 0, $f->[2], $f->[1] - 1, $f->[0]) : undef, $t ? timelocal(59, 59, 23, $t->[2], $t->[1] - 1, $t->[0]) : undef);
 }
 
 # every source asked for (all of them by default), each on its own
@@ -50,22 +92,26 @@ sub all ($self, $acct, $q, @kinds) {
 }
 
 sub _words ($q) { return grep { length } split /\s+/, lc($q // '') }
-sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBD::Pg::\S+ failed: //; return $e }
+sub _clean ($e) { $e = "$e"; $e =~ s/\s+/ /g; $e =~ s/ $//; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e =~ s/^DBD::Pg::\S+ failed: //; return $e }
 sub _trim ($s, $n = 160) { $s //= ''; $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return length($s) > $n ? substr($s, 0, $n - 3) . '...' : $s }
 
 # ---- notes -----------------------------------------------------------------------------
 sub notes ($self, $acct, $q) {
     my $like = '%' . ($q =~ s/([%_\\])/\\$1/gr) . '%';
     # the body is HTML-escaped before ts_headline marks the matches, so the only tags in a snippet are its <b></b>
-    my $rows = $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $q, $q, $acct->{account_id}, $q, $like, $q, $self->{limit} + 1);
+    my ($from, $to) = @{ $self->{range} }{qw(from to)};
+    my $when = ($from && $to) ? ' AND updated_at::date BETWEEN ? AND ?' : $from ? ' AND updated_at::date >= ?' : $to ? ' AND updated_at::date <= ?' : '';
+    my $sql = <<'SQL';
 SELECT note_id, title, left(body, 400) AS body,
        ts_headline('simple', replace(replace(replace(left(body, 20000), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), websearch_to_tsquery('simple', ?), 'MaxFragments=1, MaxWords=24, MinWords=8, StartSel=<b>, StopSel=</b>') AS snippet,
        ts_rank(search, websearch_to_tsquery('simple', ?)) AS rank, updated_at
   FROM notes.notes
- WHERE account_id = ? AND deleted_at IS NULL AND (search @@ websearch_to_tsquery('simple', ?) OR title ILIKE ?)
+ WHERE account_id = ? AND deleted_at IS NULL AND (search @@ websearch_to_tsquery('simple', ?) OR title ILIKE ?)@WHEN@
  ORDER BY ts_rank(search, websearch_to_tsquery('simple', ?)) DESC, updated_at DESC
  LIMIT ?
 SQL
+    $sql =~ s/\@WHEN\@/$when/;
+    my $rows = $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, $q, $q, $acct->{account_id}, $q, $like, grep({ defined } $from, $to), $q, $self->{limit} + 1);
     my @hits = map { {
         kind => 'note', title => (length $_->{title} ? $_->{title} : _first_line($_->{body})),
         snippet => ($_->{snippet} =~ /<b>/ ? $_->{snippet} : _trim($_->{body})), snippet_html => ($_->{snippet} =~ /<b>/ ? 1 : 0),
@@ -84,6 +130,7 @@ sub files ($self, $acct, $q) {
     return _cut(\@hits, $self->{limit}) unless -d $root;
     my @stack = ('');
     my ($seen, $cut) = (0, 0);
+    my ($t0, $t1) = _range_epochs($self->{range});
     WALK: while (defined(my $rel = shift @stack)) {
         opendir my $dh, (length $rel ? "$root/$rel" : $root) or next;
         for my $n (sort grep { !/^\./ } readdir $dh) {
@@ -95,6 +142,7 @@ sub files ($self, $acct, $q) {
             push @stack, $r if $is_dir;
             my $lc = lc $r;
             next if grep { index($lc, $_) < 0 } @words;
+            next if (defined $t0 && $st[9] < $t0) || (defined $t1 && $st[9] > $t1);
             my $dir = $r =~ m{(.*)/}s ? $1 : '';
             push @hits, { kind => ($is_dir ? 'folder' : 'file'), title => $n, snippet => (length $dir ? "in $dir" : 'in the top folder'), size => ($is_dir ? undef : $st[7]),
                           when => _stamp($st[9]), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape($_) } split m{/}, $r) : undef) };
@@ -130,11 +178,12 @@ sub collections ($self, $email) {
 }
 sub calendar ($self, $acct, $q) {
     my (%seen, @hits);
+    my $tr = _time_range($self->{range});
     for my $c (grep { $_->{kind} eq 'calendar' } $self->collections($acct->{email})) {
         for my $prop (qw(SUMMARY DESCRIPTION LOCATION)) {
             my $xpc = $self->_dav($acct->{email}, 'REPORT', $c->{href}, <<"XML");
 <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>
-<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:prop-filter name="$prop"><C:text-match collation="i;unicode-casemap">@{[ _xml($q) ]}</C:text-match></C:prop-filter></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>
+<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">$tr<C:prop-filter name="$prop"><C:text-match collation="i;unicode-casemap">@{[ _xml($q) ]}</C:text-match></C:prop-filter></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>
 XML
             for my $resp ($xpc->findnodes('//D:response')) {
                 my $href = $xpc->findvalue('D:href', $resp);
@@ -149,7 +198,13 @@ XML
     delete $_->{sort} for @hits;
     return _cut(\@hits, $self->{limit});
 }
-sub contacts ($self, $acct, $q) {
+# the CalDAV time-range of the date range (UTC days), or nothing
+sub _time_range ($r) {
+    my ($f, $t) = @$r{qw(from to)};
+    return '' unless $f || $t;
+    return '<C:time-range' . ($f ? ' start="' . ($f =~ tr/-//dr) . 'T000000Z"' : '') . ($t ? ' end="' . ($t =~ tr/-//dr) . 'T235959Z"' : '') . '/>';
+}
+sub contacts ($self, $acct, $q) {          # the range does not apply: a card has no date
     my (%seen, @hits);
     for my $c (grep { $_->{kind} eq 'addressbook' } $self->collections($acct->{email})) {
         for my $prop (qw(FN EMAIL ORG TEL NICKNAME)) {
@@ -190,6 +245,184 @@ sub _ical ($text, $comp) {
 sub _ical_when ($dt) {
     return '' unless defined $dt && $dt =~ /^(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d))?/;
     return defined $4 ? "$1-$2-$3 $4:$5" . ($dt =~ /Z$/ ? ' UTC' : '') : "$1-$2-$3";
+}
+
+
+# ---- mail: the person's mailbox over IMAP, as the person ------------------------------------
+use constant OAUTH_CLIENT => 'hearth-search';
+my %MON = (1 => 'Jan', 2 => 'Feb', 3 => 'Mar', 4 => 'Apr', 5 => 'May', 6 => 'Jun', 7 => 'Jul', 8 => 'Aug', 9 => 'Sep', 10 => 'Oct', 11 => 'Nov', 12 => 'Dec');
+my %MONNUM = reverse %MON;
+
+sub _random ($n) {
+    my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+    open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
+    read $fh, my $bytes, $n or die "cannot read /dev/urandom: $!\n";
+    close $fh;
+    return join '', map { $c[ ord($_) % @c ] } split //, $bytes;
+}
+
+# the OAuth client the access tokens belong to (identity.oauth_tokens has a foreign key to it): made when
+# missing, never overwritten; its secret is random and kept by nobody -- no one can use the client to ask
+# for tokens, only this daemon writes them. 1 made, 0 there already or no OAuth tables.
+sub ensure_oauth_client ($store, %o) {
+    return 0 unless $store->oauth_table_ok;
+    return 0 if $store->oauth_client(OAUTH_CLIENT);
+    $store->set_oauth_client(client_id => OAUTH_CLIENT, name => 'Hearth search', secret => _random(48), redirect_uri => $o{redirect_uri} // 'https://search.invalid/');
+    return 1;
+}
+# a token minter on the identity store: ($acct) -> ($raw access token, $cleanup); the token is good for two
+# minutes and bound to the account's signed-in session (it dies with it)
+sub store_token ($store, %o) {
+    my $ensured;
+    return sub ($acct) {
+        my $sid = $acct->{session_id};
+        die "mail is searched with a signed-in session\n" unless defined $sid && length $sid;
+        $ensured //= eval { ensure_oauth_client($store, %o); 1 } ? 1 : 0;
+        my $raw = _random(48);
+        $store->create_oauth_token(token => $raw, kind => 'access', client_id => OAUTH_CLIENT, session_id => $sid, account_id => $acct->{account_id}, seconds => 120);
+        return ($raw, sub { $store->delete_oauth_token($raw) });
+    };
+}
+
+# where the mail is, from the loaded config ({ base_domain, features => { search, mail } }): features.search.mail_host,
+# else the vip of the mail feature when it runs here, else nothing (no mail source). The certificate must carry
+# mail_name (imap.<base_domain> for an address, the host name itself otherwise) -- as for Roundcube (Hearth::Webmail).
+sub mail_settings ($cfg) {
+    my $bd = $cfg->{base_domain} // '';
+    my $f = $cfg->{features}{search}; $f = {} unless ref $f eq 'HASH';
+    my $str = sub ($v) { return (defined $v && !ref $v && $v =~ /\S/) ? lc($v =~ s/^\s+|\s+$//gr) : undef };
+    my $host = $str->($f->{mail_host});
+    if (!defined $host) {
+        my $m = $cfg->{features}{mail};
+        my $vip = ref $m eq 'HASH' && bool($m->{enabled}) ? $str->($m->{vip}) : undef;
+        $host = $vip if defined $vip && valid_ipv4($vip);
+    }
+    return undef unless defined $host;
+    my $name = $str->($f->{mail_name}) // (valid_ipv4($host) ? "imap.$bd" : $host);
+    my $url = $str->($f->{webmail_url}) // "https://webmail.$bd";
+    my $max = $f->{mail_body_max};
+    my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt');
+    return { host => $host, name => $name, webmail_url => ($url =~ s{/+$}{}r), body_max => (defined $max && !ref $max && $max =~ /^\d+$/ ? $max + 0 : 5000), ca_file => $ca, ca_path => '/etc/ssl/certs' };
+}
+
+# one word as an IMAP string: quoted, or a literal when it is not plain ASCII (the search says CHARSET UTF-8)
+sub _imap_word ($w) {
+    $w =~ s/[\x00-\x1f\x7f]//g;
+    if ($w =~ /[^\x20-\x7e]/) { my $b = Encode::encode('UTF-8', $w); return '{' . length($b) . "}\r\n" . $b }
+    $w =~ s/(["\\])/\\$1/g;
+    return qq("$w");
+}
+sub _imap_date ($ymd) { my ($y, $m, $d) = $ymd =~ /^(\d{4})-(\d\d)-(\d\d)$/ or return undef; return sprintf('%d-%s-%04d', $d, $MON{ $m + 0 }, $y) }
+# the search keys for the words and the range: every word in the subject, the sender or a recipient (or, with
+# body => 1, the text too); SINCE the first day and BEFORE the day after the last
+sub mail_criteria ($q, %o) {
+    my @words = grep { length } split /\s+/, $q // '';
+    splice @words, 6 if @words > 6;
+    my @k;
+    for my $w (map { _imap_word($_) } @words) {
+        my $h = "OR OR SUBJECT $w FROM $w TO $w";
+        push @k, $o{body} ? "OR $h BODY $w" : $h;
+    }
+    my ($f, $t) = @{ $o{range} // {} }{qw(from to)};
+    push @k, 'SINCE ' . _imap_date($f) if $f;
+    if ($t && $t =~ /^(\d{4})-(\d\d)-(\d\d)$/) { my @n = gmtime(timegm(0, 0, 12, $3, $2 - 1, $1) + 86400); push @k, 'BEFORE ' . sprintf('%d-%s-%04d', $n[3], $MON{ $n[4] + 1 }, $n[5] + 1900) }
+    return join ' ', @k;
+}
+
+# modified UTF-7 (IMAP folder names) -> characters
+sub _utf7 ($s) {
+    $s =~ s{&([^-]*)-}{ my $b = $1; $b eq '' ? '&' : do { $b =~ tr{,}{/}; $b .= '=' x ((4 - length($b) % 4) % 4); Encode::decode('UTF-16BE', MIME::Base64::decode_base64($b)) } }ge;
+    return $s;
+}
+sub _mime ($v) { return '' unless defined $v; my $d = eval { Encode::decode('MIME-Header', $v) }; return $d // $v }
+sub _internal ($d) {      # '22-Dec-2026 03:04:05 +0100' -> epoch
+    return undef unless defined $d && $d =~ /^\s*(\d{1,2})-(\w{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)/ && $MONNUM{$2};
+    my $e = eval { timegm($6, $5, $4, $1, $MONNUM{$2} - 1, $3) } // return undef;
+    return $e - ($7 eq '-' ? -1 : 1) * ($8 * 3600 + $9 * 60);
+}
+
+# the folders to search, in order: INBOX, Sent, Archive, the rest; Trash and Junk left out
+sub _mail_order (@folders) {
+    my (@use, %rank);
+    for my $f (@folders) {
+        my %a = map { $_ => 1 } @{ $f->{attrs} // [] };
+        next if $a{'\noselect'} || $a{'\nonexistent'} || $a{'\trash'} || $a{'\junk'};
+        my ($leaf) = lc(_utf7($f->{name})) =~ m{([^./]*)$};
+        next if $leaf =~ /^(?:trash|junk|spam|deleted items|deleted messages|junk e-?mail|bulk mail)$/;
+        $rank{ $f->{name} } = lc($f->{name}) eq 'inbox' ? 0 : ($a{'\sent'} || $leaf =~ /^(?:sent|sent items|sent mail|sent messages)$/) ? 1 : ($a{'\archive'} || $leaf =~ /^archives?$/) ? 2 : 3;
+        push @use, $f;
+    }
+    return sort { $rank{ $a->{name} } <=> $rank{ $b->{name} } || lc $a->{name} cmp lc $b->{name} } @use;
+}
+
+sub mail ($self, $acct, $q) {
+    my $m = $self->{mail} or die "no mail server here\n";
+    return { hits => [], total => 0, error => undef } unless _words($q);
+    my ($raw, $done) = $self->{token} ? eval { $self->{token}->($acct) } : ();
+    die "could not sign in to the mail server\n" unless defined $raw && length $raw;
+    my $res = eval { $self->_mail_search($acct, $q, $raw) };
+    my $err = $@;
+    eval { $done->() } if $done;          # the token goes whether the search worked or not
+    die $err if $err;
+    return $res;
+}
+sub _mail_search ($self, $acct, $q, $token) {
+    my $deadline = $self->{now}->() + $self->{budget};
+    my $imap = $self->{imap}->(%{ $self->{mail} }, timeout => 8);
+    my $res = eval { $imap->login($acct->{email}, $token); $self->_mail_folders($imap, $q, $deadline) };
+    my $err = $@;
+    eval { $imap->logout };
+    die $err if $err;
+    return $res;
+}
+sub _mail_folders ($self, $imap, $q, $deadline) {
+    my $m = $self->{mail};
+    my @order = _mail_order($imap->folders);
+    my $sort = $imap->has_sort;
+    my ($limit, $now) = ($self->{limit}, $self->{now});
+    my (@hits, @done, @headers_only, @late, $failed);
+    my $total = 0;
+    for my $f (@order) {
+        if ($now->() >= $deadline) { push @late, $f->{name}; next }
+        my $name = _utf7($f->{name});
+        my $ok = eval {
+            my $n = $imap->open($f->{name});
+            my $body = $n <= $m->{body_max};
+            if ($n) {
+                my $uids = $imap->find(mail_criteria($q, body => $body, range => $self->{range}), sort => $sort);
+                $total += @$uids;
+                my @take = @$uids > $limit ? @{$uids}[0 .. $limit - 1] : @$uids;
+                push @hits, map { $self->_mail_hit($_, $name) } $imap->summaries(@take);
+                push @headers_only, $name unless $body;
+            }
+            1;
+        };
+        $ok ? push(@done, $name) : $failed++;
+    }
+    die "the mail server did not answer\n" unless @done;
+    @hits = sort { $b->{epoch} <=> $a->{epoch} } @hits;
+    my $more = $total > $limit ? 1 : 0;
+    splice @hits, $limit if @hits > $limit;
+    delete $_->{epoch} for @hits;
+    my @note;
+    push @note, 'searched ' . join(', ', @done) . '; the other folders were not reached' if @late;
+    push @note, join(', ', @headers_only) . (@headers_only > 1 ? ' are' : ' is') . ' large: searched by subject, sender and recipients only, not the text' if @headers_only;
+    push @note, "could not search $failed folder" . ($failed > 1 ? 's' : '') if $failed;
+    return { hits => \@hits, total => $total, more => $more, truncated => (@late ? 1 : 0), note => join('. ', @note), error => undef };
+}
+sub _mail_hit ($self, $s, $folder) {
+    my $ep = _internal($s->{internal});
+    my ($from, $to) = (_trim(_mime($s->{from}), 80), _trim(_mime($s->{to}), 80));
+    my $subject = _trim(_mime($s->{subject}), 200);
+    return { kind => 'mail', title => (length $subject ? $subject : '(no subject)'),
+             snippet => _trim(join(" \x{b7} ", grep { length } (length $from ? "From $from" : ''), (length $to ? "To $to" : '')), 160),
+             when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, size => $s->{size},
+             url => "$self->{mail}{webmail_url}/?_task=mail&_mbox=" . Mojo::Util::url_escape(Encode::encode('UTF-8', $folder)) . "&_uid=$s->{uid}&_action=show" };
+}
+# for `hearth search probe`: connect only (no one is signed in on the command line), say what the server offers
+sub mail_probe ($self) {
+    my $p = $self->{imap}->(%{ $self->{mail} }, timeout => 8)->probe;
+    return 'connects: TLS ok, XOAUTH2 ' . ($p->{xoauth2} ? 'offered' : 'NOT offered');
 }
 
 1;
