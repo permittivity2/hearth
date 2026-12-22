@@ -238,17 +238,20 @@ sub delegation ($domain) {
     my $ok = eval { require Net::DNS; 1 };
     return { error => 'Net::DNS is not installed (apt install libnet-dns-perl)' } unless $ok;
     my @l = split /\./, $domain;
-    my $res = Net::DNS::Resolver->new(recurse => 1, udp_timeout => 5, tcp_timeout => 5, retry => 2);
+    # defnames/dnsrch off and the names sent with a trailing dot: the resolver would otherwise append the box's search
+    # domain to a bare TLD ("com" -> "com.<search>", NXDOMAIN) and every domain would be set aside -- seen on the first
+    # production run, where the template had left a search line in resolv.conf
+    my $res = Net::DNS::Resolver->new(recurse => 1, udp_timeout => 5, tcp_timeout => 5, retry => 2, defnames => 0, dnsrch => 0);
     for my $i (1 .. $#l) {
-        my $parent = join '.', @l[$i .. $#l];
+        my $parent = join('.', @l[$i .. $#l]) . '.';
         my $q = $res->query($parent, 'NS') or next;
         my @servers = map { $_->nsdname } grep { $_->type eq 'NS' } $q->answer;
         next unless @servers;
         my @ips;
-        for my $s (@servers) { my $a = $res->query($s, 'A'); push @ips, map { $_->address } grep { $_->type eq 'A' } $a->answer if $a; last if @ips >= 3 }
+        for my $s (@servers) { my $a = $res->query("$s.", 'A'); push @ips, map { $_->address } grep { $_->type eq 'A' } $a->answer if $a; last if @ips >= 3 }
         next unless @ips;
-        my $direct = Net::DNS::Resolver->new(nameservers => \@ips, recurse => 0, udp_timeout => 5, tcp_timeout => 5, retry => 2);
-        my $p = $direct->send($domain, 'NS') or next;
+        my $direct = Net::DNS::Resolver->new(nameservers => \@ips, recurse => 0, udp_timeout => 5, tcp_timeout => 5, retry => 2, defnames => 0, dnsrch => 0);
+        my $p = $direct->send("$domain.", 'NS') or next;
         my @ns = map { $_->nsdname } grep { $_->type eq 'NS' } ($p->authority, $p->answer);
         return { ns => \@ns } if @ns;
         return { ns => [] } if $p->header->rcode eq 'NOERROR' || $p->header->rcode eq 'NXDOMAIN';
