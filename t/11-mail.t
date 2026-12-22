@@ -284,6 +284,48 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     unlink "$d/config.d/certificates.yml", "$d/tls/node-fullchain.crt", "$d/tls/node.key";
 }
 
+# ---- scope suite of the certificates feature: the other domains' certificates by name (SNI) -- Postfix's
+# tls_server_sni_maps and Dovecot's local_name blocks; nothing changes under scope node
+{
+    spew_atomic("$d/features/certificates.yml", slurp("$root/features/certificates.yml"));
+    spew_atomic("$d/tls/node-fullchain.crt", "chain\n"); spew_atomic("$d/tls/node.key", "key\n");
+    mkdir "$d/tls/bundles"; local $ENV{HEARTH_LETSENCRYPT_DIR} = "$d/le";
+    my $bundle = sub ($name, @names) {
+        mkdir "$d/tls/bundles/$name";
+        spew_atomic("$d/tls/bundles/$name/meta.json", JSON::PP->new->encode({ name => $name, names => [@names], fingerprint => "fp-$name" }));
+        spew_atomic("$d/tls/bundles/$name/$_", "$_-$name\n", 0600) for qw(fullchain.crt key postfix.pem);
+    };
+    $bundle->('suite', 'home.test', '*.home.test'); $bundle->('domains-1', 'alpha.example', '*.alpha.example', 'beta.example', '*.beta.example');
+    spew_atomic("$d/config.d/mail-domains.yml", "features:\n  mail:\n    enabled: true\n    domains: [alpha.example, beta.example, gamma.example]\n");
+    # scope node: nothing at all
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    my $m = mail(domains => [ 'alpha.example', 'beta.example', 'gamma.example' ]);
+    is_deeply [ $m->sni_certs ], [], 'scope node: no SNI certificates'; ok !exists $m->postfix_settings->{tls_server_sni_maps}, 'postfix: no setting'; unlike $m->dovecot_conf('pw'), qr/local_name/, 'dovecot: no blocks';
+    unlike $m->dovecot_conf_23, qr/local_name/, 'dovecot 2.3: none'; ok !-e "$d/postfix/hearth-sni", 'no map file';
+    # scope suite
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n    scope: suite\n");
+    $m = mail(domains => [ 'alpha.example', 'beta.example', 'gamma.example' ]);
+    is_deeply [ map { "$_->{host} $_->{bundle}" } $m->sni_certs ], [ 'mail.alpha.example domains-1', 'mail.beta.example domains-1' ], 'the other domains whose bundle is here, by mail.<domain> (gamma has none yet)' or diag explain [ $m->sni_certs ];
+    is $m->postfix_settings->{tls_server_sni_maps}, 'texthash:' . "$d/postfix/hearth-sni", 'postfix: the map';
+    is $m->postfix_sni_text, "# Managed by hearth (mail feature, certificates scope suite) -- do not edit.\n# tls_server_sni_maps: the certificate Postfix shows a client that asks for this name.\n"
+        . "mail.alpha.example $d/tls/bundles/domains-1/postfix.pem\nmail.beta.example $d/tls/bundles/domains-1/postfix.pem\n", 'one line per name, the file with the key and the chain';
+    like $m->dovecot_conf('pw'), qr{ssl_server_key_file = \Q$d\E/tls/node\.key\nlocal_name mail\.alpha\.example \{\n  ssl_server_cert_file = \Q$d\E/tls/bundles/domains-1/fullchain\.crt\n  ssl_server_key_file = \Q$d\E/tls/bundles/domains-1/key\n\}\nlocal_name mail\.beta\.example \{.*?\}\nauth_mechanisms}s, 'dovecot 2.4: a local_name block per name after the node certificate';
+    like $m->dovecot_conf_23, qr{ssl_key = <\Q$d\E/tls/node\.key\nlocal_name mail\.alpha\.example \{\n  ssl_cert = <\Q$d\E/tls/bundles/domains-1/fullchain\.crt\n  ssl_key = <\Q$d\E/tls/bundles/domains-1/key\n\}\n}, 'dovecot 2.3: its own spelling';
+    is_deeply [ ($m->tls_files)[0, 1] ], [ "$d/tls/node-fullchain.crt", "$d/tls/node.key" ], 'the default server certificate is the node certificate (the suite bundle by its link)';
+    # prepare writes the map and says so; no SNI certificate: the setting is empty, not absent
+    @cmds = (); %pc = ();
+    my @c = $m->prepare;
+    ok -f "$d/postfix/hearth-sni", 'prepare writes the map'; like "@c", qr/wrote \Q$d\E\/postfix\/hearth-sni \(2 certificates by name\)/, 'and says so' or diag explain \@c;
+    is $pc{tls_server_sni_maps}, "texthash:$d/postfix/hearth-sni", 'postconf -e: the map';
+    system 'rm', '-rf', "$d/tls/bundles/domains-1";
+    @c = mail(domains => [ 'alpha.example', 'beta.example', 'gamma.example' ])->prepare;
+    like "@c", qr/wrote \Q$d\E\/postfix\/hearth-sni \(0 certificates by name\)/, 'a bundle gone: the map is emptied'; is $pc{tls_server_sni_maps}, '', 'and the setting cleared';
+    # forget removes the map
+    @c = mail()->forget;
+    like "@c", qr/removed \Q$d\E\/postfix\/hearth-sni/, 'forget removes it';
+    unlink "$d/config.d/certificates.yml", "$d/config.d/mail-domains.yml", "$d/tls/node-fullchain.crt", "$d/tls/node.key"; system 'rm', '-rf', "$d/tls/bundles"; unlink "$d/features/certificates.yml";
+}
+
 # ---- other features add to mail: a milter (postfix_milters) and Dovecot config (dovecot_conf_extra)
 {
     spew_atomic("$d/features/helper.yml", "name: helper\nsummary: h\nmodule: Hearth::Module::Helper\n");

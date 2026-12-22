@@ -111,10 +111,10 @@ sub certs (%o) {
 sub config_for_issuer (%o) {
     my $zones = join '', map { "      - $_\n" } @{ $o{zones} // [qw(alpha.example beta.example)] };
     my $mail = $o{mail} ? "  mail:\n    domains: [" . join(', ', @{ $o{mail} }) . "]\n" : '';
-    spew_atomic("$d/config.d/suite.yml", "features:\n  shop:\n    enabled: true\n  dns:\n    enabled: true\n    nameservers: [ns1, ns2]\n    zones:\n$zones$mail" . "  certificates:\n    enabled: true\nfleet:\n  nodes: [10.0.0.1, 10.0.0.2, 10.0.0.3]\n  dns: [10.0.0.1, 10.0.0.9]\n");
+    spew_atomic("$d/config.d/suite.yml", "features:\n  shop:\n    enabled: true\n  dns:\n    enabled: true\n    nameservers: [ns1, ns2]\n    zones:\n$zones$mail" . "  certificates:\n    enabled: true\n    manager: letsencrypt\n    scope: suite\nfleet:\n  nodes: [10.0.0.1, 10.0.0.2, 10.0.0.3]\n  dns: [10.0.0.1, 10.0.0.9]\n");
 }
 sub config_for_puller (%o) {
-    spew_atomic("$d/config.d/suite.yml", "features:\n  shop:\n    enabled: true\n" . ($o{web} ? "  web:\n    enabled: true\n" : '') . "  certificates:\n    enabled: true\nfleet:\n  nodes: [10.0.0.1, 10.0.0.2, 10.0.0.3]\n  dns: [10.0.0.1, 10.0.0.9]\n");
+    spew_atomic("$d/config.d/suite.yml", "features:\n  shop:\n    enabled: true\n" . ($o{web} ? "  web:\n    enabled: true\n" : '') . "  certificates:\n    enabled: true\n    manager: letsencrypt\n    scope: suite\nfleet:\n  nodes: [10.0.0.1, 10.0.0.2, 10.0.0.3]\n  dns: [10.0.0.1, 10.0.0.9]\n");
 }
 sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
 
@@ -371,8 +371,6 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     like $died, qr/^certificates: bundle suite: certbot failed: certbot: error: the DNS problem: NXDOMAIN looking up TXT for _acme-challenge\.alpha\.example; bundle domains-1: certbot failed/, 'an issuer\'s failed order fails the apply, naming every bundle' or diag $died;
     my $row = $store->bundle('suite');
     like $row->{last_error}, qr/^certbot failed: .*NXDOMAIN/, 'the reason is kept'; ok !defined $row->{renewing_since}, 'the claim released'; is $row->{last_attempt}, $NOW, 'and when';
-    my $p = certs()->suite->plan(wanted => certs()->suite->wanted);
-    is $p->[0]{reason}, undef, 'not tried again at once' if 0;
     %certbot = (); my @ch = certs()->prepare;
     unlike "@ch", qr/ordered/, 'the timer\'s next round within three hours: waits';
     like join("\n", @{ certs()->check->{problems} }), qr/bundle suite has no certificate yet: the last order failed: certbot failed/, 'the doctor: a problem, with the reason' or diag explain certs()->check;
@@ -412,7 +410,6 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     is_deeply $fleet->{asked}, [ 'list 10.0.0.1', 'get 10.0.0.1 suite' ], 'asked the first dns node: its list, then the bundle';
     ($rc, $out) = run_verb($c, 'pull');
     is $out, "the bundles here are current (Let's Encrypt, suite bundle, 2 names, 90 days left)\n", 'a second pull: nothing changes' or diag $out; is_deeply \@told, ['shop'], 'nobody told again';
-    like join("\n", @{ certs(node_ips => ['10.0.0.77'])->check->{problems} }), qr/^$/, 'healthy' if 0;
     is_deeply certs(node_ips => ['10.0.0.77'])->check->{problems}, [], 'the doctor: healthy';
     # a node with the web feature wants every bundle
     config_for_puller(web => 1); @told = ();
@@ -458,7 +455,6 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 # ---- which bundle holds a host (web and mail ask) ----------------------------------------------------------------------------------------------------------------------------
 {
     system 'rm', '-rf', "$d/tls/bundles"; my $s = certs()->suite;
-    $s->install('suite', fullchain => (mkcert([ 'home.test', '*.home.test', 'a.b.home.test' ]))[0], key => '') if 0;
     my ($c1, $k1) = mkcert([ 'home.test', '*.home.test' ]); my ($c2, $k2) = mkcert([ 'alpha.example', '*.alpha.example' ]);
     $s->install('suite', fullchain => $c1, key => $k1); $s->install('domains-1', fullchain => $c2, key => $k2);
     my $c = certs();
@@ -512,12 +508,34 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     my $t = tempdir(CLEANUP => 1); mkdir "$t/evil"; spew_atomic("$t/evil/x", 'x');
     my ($trc, $tar) = run_cmd('tar', '-C', $t, '-cz', 'evil'); my $evil = MIME::Base64::encode_base64($tar, '');
     like exception(sub { $c->import_account($evil) }), qr/holds paths outside accounts\/ \(evil\/?\): refused/, 'a tar of something else is refused';
-    # the join bundle carries it only from an issuer
-    require Hearth::Join;
+    # the join bundle carries it, from an issuer only
+    require Hearth::Join; require YAML::XS; require Hearth::Features;
+    mkdir "$d/secrets"; chmod 0700, "$d/secrets"; $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_THEME_ETC} = "$d/theme"; $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_FLEET_DIR} = "$d/fleetkeys";
+    spew_atomic("$d/secrets/db.password", "db-secret\n", 0600);
+    spew_atomic("$d/config.d/database.yml", "database:\n  host: 203.0.113.9\n  port: 5432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/db.password\n");
     config_for_issuer();
-    my $cli = $c->{cli};
-    my $j = Hearth::Join->new(cli => $cli);
-    ok 1;
+    my $bundle = Hearth::Join->new(cli => cli(Hearth::Config->new(conf_path => "$d/hearth.conf")))->bundle;
+    my $b = YAML::XS::Load($bundle);
+    is $b->{acme_account}, $blob, 'an issuer\'s export carries the Let\'s Encrypt account';
+    config_for_puller();
+    $b = YAML::XS::Load(Hearth::Join->new(cli => cli(Hearth::Config->new(conf_path => "$d/hearth.conf")))->bundle);
+    ok !exists $b->{acme_account}, 'a node that does not issue carries none';
+    config_for_issuer();
+    # a fresh node takes it in
+    my $n = tempdir(CLEANUP => 1);
+    mkdir "$n/$_" for qw(config.d features secrets le ca tls); chmod 0700, "$n/secrets";
+    spew_atomic("$n/hearth.conf", "base_domain: elsewhere.test\ninclude: $n/config.d/\n");
+    spew_atomic("$n/features/$_.yml", slurp("$root/features/$_.yml")) for qw(certificates);
+    my $bundle2 = YAML::XS::Dump({ hearth_export => 1, base_domain => 'home.test', database => { host => '203.0.113.9', port => 5432, name => 'hearth', user => 'hearth' }, secrets => { 'db.password' => 'db-secret' }, acme_account => $blob });
+    my @imp = do {
+        local $ENV{HEARTH_CONF} = "$n/hearth.conf"; local $ENV{HEARTH_FEATURES_DIR} = "$n/features"; local $ENV{HEARTH_SECRETS_DIR} = "$n/secrets"; local $ENV{HEARTH_LETSENCRYPT_DIR} = "$n/le";
+        local $ENV{HEARTH_CA_DIR} = "$n/ca"; local $ENV{HEARTH_TLS_DIR} = "$n/tls"; local $ENV{HEARTH_THEME_ETC} = "$n/theme"; local $ENV{HEARTH_DKIM_DIR} = "$n/dkim"; local $ENV{HEARTH_STATE} = "$n/state.yml"; local $ENV{HEARTH_SYSTEMD_ETC} = "$n/etc";
+        my $cfg = Hearth::Config->new(conf_path => "$n/hearth.conf");
+        my $ncli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $cfg, features => Hearth::Features->new(dir => "$n/features"), node => bless({}, 'FakeNode') }, 'Hearth::CLI';
+        Hearth::Join->new(cli => $ncli, runner => $runner)->import_bundle($bundle2);
+    };
+    like "@imp", qr/imported the Let's Encrypt account into \Q$n\E\/le\/accounts/, 'a joining node takes the account in' or diag explain \@imp;
+    is slurp("$n/le/accounts/acme-v02.api.letsencrypt.org/directory/abc123/private_key.json"), '{"kty":"EC"}', 'the same account';
 }
 
 # ---- verbs: status, bundles, the guards ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -598,7 +616,6 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     ok !$n->suite_scope, 'scope node'; is_deeply [ $n->timer_dropin ], [], 'no timer drop-in'; ok !$n->files_for('login.home.test'), 'no bundles looked up';
     my $default = certs(fcfg => { scope => undef });
     is $default->scope, 'node', 'the default scope is node'; ok !$default->suite_scope, 'and no suite';
-    like "@{ $n->check->{problems} }", qr/letsencrypt needs the dns feature|^$/, 'check goes the node way' if 0;
 }
 
 done_testing;
