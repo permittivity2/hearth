@@ -12,7 +12,7 @@ var fails = 0, n = 0;
 function ok(c, m) { n++; if (!c) { fails++; print('NOT OK: ' + m); } }
 function eq(a, b, m) { ok(JSON.stringify(a) === JSON.stringify(b), m + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); }
 var docHandlers = {}, winHandlers = {};
-function Evt(type, o) { o = o || {}; this.type = type; this.bubbles = !!o.bubbles; for (var k in o) this[k] = o[k]; this.defaultPrevented = false; this.preventDefault = function () { this.defaultPrevented = true; }; }
+function Evt(type, o) { o = o || {}; this.type = type; this.bubbles = !!o.bubbles; for (var k in o) this[k] = o[k]; this.defaultPrevented = false; this.preventDefault = function () { this.defaultPrevented = true; }; this.stopImmediatePropagation = function () { this.stopped = true; }; }
 globalThis.Event = Evt;
 function parseSel(s) { return s.split(',').map(function (x) { return x.trim().split(/\s+/).map(function (c) { var m = /^([a-z0-9]*)((?:[.#][\w-]+)*)((?:\[[^\]]+\])*)((?::[\w-]+)*)$/.exec(c); if (!m) throw new Error('sel ' + c); return { tag: m[1].toUpperCase(), parts: (m[2].match(/[.#][\w-]+/g) || []), attrs: (m[3].match(/\[[^\]]+\]/g) || []) }; }); }); }
 function El(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.attrs = {}; this.dataset = {}; this.handlers = {}; this.className = ''; this._text = ''; this.style = {}; this.hidden = false; this.disabled = false; var self = this;
@@ -26,7 +26,7 @@ El.prototype = {
   get id() { return this.attrs.id; },
   addEventListener: function (t, f) { (this.handlers[t] = this.handlers[t] || []).push(f); },
   dispatchEvent: function (e) { var t = this; e.target = e.target || this; while (t) { (t.handlers[e.type] || []).forEach(function (f) { e.currentTarget = t; f(e); }); if (!e.bubbles) break; t = t.parentNode || (t === document.root ? null : null); } if (e.bubbles && !t) (docHandlers[e.type] || []).forEach(function (f) { f(e); }); return true; },
-  focus: function () { document.activeElement = this; },
+  focus: function () { document.activeElement = this; }, click: function () { this.dispatchEvent(new Evt('click', { bubbles: true, detail: 1, target: this })); },
   insertBefore: function (c, ref) { if (c.parentNode) c.parentNode.children.splice(c.parentNode.children.indexOf(c), 1); c.parentNode = this; var i = ref ? this.children.indexOf(ref) : -1; if (i < 0) this.children.push(c); else this.children.splice(i, 0, c); return c; },
   scrollIntoView: function () {}, contains: function (o) { while (o) { if (o === this) return true; o = o.parentNode; } return false; },
   matches: function (sel) { var self = this; return parseSel(sel).some(function (chain) { return self._m(chain[chain.length - 1]) ; }); },
@@ -57,7 +57,10 @@ var pager = mk('nav', 'pager', root); var pnext = mk('a', 'btn pager__next', pag
 function li(nm, kind, size) { return { name: nm, rel: 'Trip/' + nm, kind: kind, size: size }; }
 var LIST = { total: 9, truncated: MODE === 'trunc', items: [ li('x1.png', 'image', 500), li('x2.jpg', 'image', 2048), li('a.png', 'image', 2048), li('c.mp4', 'video', 3 * 1048576), li('d.pdf', 'pdf', 2048), li('e.txt', 'text', 100), li('f.jpg', 'image', 2048), li('z1.png', 'image', 2048), li('z2.png', 'image', 2048) ] };
 var ov = mk('div', 'qv', root); ov.attrs.id = 'qv'; ov.hidden = true;
-var bar = mk('div', 'qv__bar', ov); mk('span', 'qv__name', bar); mk('span', 'qv__size', bar); mk('span', 'qv__gap', bar); mk('span', 'qv__pos', bar); var dl = mk('a', 'btn qv__dl', bar); var closeB = mk('button', 'btn qv__close', bar);
+var bar = mk('div', 'qv__bar', ov); mk('span', 'qv__name', bar); mk('span', 'qv__size', bar); var factsEl = mk('span', 'qv__facts', bar); var infoBtn = mk('button', 'btn qv__info', bar); infoBtn.hidden = true; mk('span', 'qv__gap', bar); mk('span', 'qv__pos', bar); var dl = mk('a', 'btn qv__dl', bar); var closeB = mk('button', 'btn qv__close', bar);
+var pane = mk('aside', 'info', root, { id: 'info' }); pane.hidden = true; var ptitle = mk('span', 'info__title', mk('div', 'info__head', pane)); var pclose = mk('button', 'btn info__close', pane.children[0]); var pbody = mk('div', 'info__body', pane);
+var rpop = mk('details', 'pop rowmenu', root, { id: 'rowpop' }); var rpinfo = mk('a', 'menu-item rp-info', rpop); var rpin = mk('input', '', rpop); rpin.attrs.name = 'path'; rpin.value = 'Trip/b.zip';
+if (MODE === 'info') table.dataset.info = '/api/item';
 var stage = mk('div', 'qv__stage', ov); var prev = mk('button', 'qv__nav qv__prev', ov), next = mk('button', 'qv__nav qv__next', ov);
 window.matchMedia = function () { return { matches: ARGV[1] === 'coarse' }; }; window.addEventListener = function (t, f) { (winHandlers[t] = winHandlers[t] || []).push(f); };
 globalThis.location = { pathname: '/f/Trip', search: '', hash: '', href: '' };
@@ -65,6 +68,8 @@ globalThis.history = { replaceState: function (a, b, url) { var m = /#.*$/.exec(
 globalThis.Image = function () {}; var fetched = [];
 globalThis.fetch = function (u, o) {
   fetched.push([u, o]);
+  if (u.indexOf('/api/item') === 0) { var rel = decodeURIComponent(u.split('path=')[1]); return new SyncP({ ok: true, status: 200, json: function () { return new SyncP({ path: rel, name: rel.replace(/.*\//, ''), size: 2048, mtime: 1785000000, mime: 'image/jpeg', indexed: rel !== 'e.txt', bar: rel === 'a.png' ? 'taken 2026-08-03 \u00b7 Test Cam X1' : '',
+      rows: [ { label: 'Camera', text: 'Test Cam X1', sensitive: 0 }, { label: 'Place', text: '40.5, -111.25', sensitive: 1 } ], people: ['Ada'], tags: ['Places|Test|Lake'] }); } }); }
   if (u.indexOf('/api/list') === 0) return MODE === 'listfail' ? new SyncP(new Error('500'), true) : new SyncP({ ok: true, status: 200, json: function () { return new SyncP(LIST); } });
   return Promise.resolve({ ok: true, status: 206, headers: { get: function () { return 'bytes 0-5/9999999'; } }, text: function () { return Promise.resolve('hello\n'); } }); };
 var changes = 0; document.addEventListener('change', function (e) { if (e.target.classList.contains('sel')) changes++; });
@@ -73,7 +78,7 @@ var js = require_script();
 function require_script() { return scriptOf('_view'); }
 function click(el, o) { o = o || {}; var e = new Evt('click', { bubbles: true, detail: o.detail === undefined ? 1 : o.detail, shiftKey: !!o.shift, ctrlKey: !!o.ctrl, metaKey: !!o.meta, target: el }); el.dispatchEvent(e); return e; }
 function dbl(el) { var e = new Evt('dblclick', { bubbles: true, target: el }); el.dispatchEvent(e); }
-function key(k, o) { var e = new Evt('keydown', { key: k, target: (o && o.target) || root, shiftKey: !!(o && o.shift) }); (docHandlers.keydown || []).forEach(function (f) { f(e); }); return e; }
+function key(k, o) { var e = new Evt('keydown', { key: k, target: (o && o.target) || root, shiftKey: !!(o && o.shift) }); (docHandlers.keydown || []).forEach(function (f) { if (!e.stopped) f(e); }); return e; }
 function sel() { return rowsEl.map(function (r, i) { return r.querySelector('input.sel').checked ? i : -1; }).filter(function (i) { return i >= 0; }); }
 function linkOf(i) { return rowsEl[i].querySelector('a.name'); }
 function touch(el, x0, y0, x1, y1) { el.dispatchEvent(new Evt('touchstart', { bubbles: true, target: el, changedTouches: [{ clientX: x0, clientY: y0 }], touches: [1] })); el.dispatchEvent(new Evt('touchend', { bubbles: true, target: el, changedTouches: [{ clientX: x1, clientY: y1 }] })); }
@@ -81,6 +86,20 @@ function name() { return ov.querySelector('.qv__name').textContent; }
 if (ARGV[1] === 'coarse') { (new Function(js))(); var tp = click(linkOf(1)); ok(!ov.hidden && tp.defaultPrevented, 'a tap on a viewable name opens it'); key('Escape'); click(rowsEl[2].querySelector('td.s')); eq(sel(), [], 'a tap on the row selects nothing'); tp = click(linkOf(0)); ok(!tp.defaultPrevented, 'a tap on a folder follows the link'); tp = click(linkOf(2)); ok(!tp.defaultPrevented && ov.hidden, 'a tap on a zip downloads'); var bx = rowsEl[3].querySelector('input.sel'); bx.checked = true; click(bx); eq(sel(), [3], 'the boxes select'); print(n + ' coarse checks, ' + fails + ' failed'); if (fails) imports.system.exit(1); imports.system.exit(0); }
 function listFetches() { return fetched.filter(function (f) { return f[0].indexOf('/api/list') === 0; }).length; }
 function pos() { return ov.querySelector('.qv__pos').textContent; }
+if (MODE === 'info') {
+  (new Function(js))();
+  ok(!infoBtn.hidden, 'the Details button shows where the table has an info address'); ok(pane.hidden, 'the pane starts closed');
+  dbl(linkOf(1)); eq(name(), 'a.png', 'a.png is open'); eq(factsEl.textContent, 'taken 2026-08-03 \u00b7 Test Cam X1', 'the bar says when it was taken and with what');
+  eq(fetched.filter(function (f) { return f[0].indexOf('/api/item') === 0; })[0][0], '/api/item?path=a.png', 'the facts are asked of /api/item by path');
+  click(infoBtn); ok(!pane.hidden, 'the button opens the pane'); eq(ptitle.textContent, 'a.png', 'its title is the file');
+  var dts = pbody.querySelectorAll('dt').map(function (x) { return x.textContent; }); ok(dts.indexOf('Camera') >= 0 && dts.indexOf('Place') >= 0 && dts.indexOf('Size') >= 0, 'the rows: ' + dts.join(','));
+  ok(pbody.textContent.indexOf('only you see this') >= 0, 'the place says it is the owner\'s alone'); ok(pbody.textContent.indexOf('Ada') >= 0, 'people'); ok(pbody.textContent.indexOf('Places / Test / Lake') >= 0, 'tags, as a path');
+  key('ArrowRight'); eq(name(), 'c.mp4', 'the next file'); ok(!pane.hidden, 'the pane stays open'); eq(ptitle.textContent, 'c.mp4', 'and follows it'); eq(factsEl.textContent, '', 'no facts on the bar for a file without them');
+  key('Escape'); ok(pane.hidden, 'Escape closes the pane first'); ok(!ov.hidden, 'and leaves the quick view'); key('Escape'); ok(ov.hidden, 'the next Escape closes the quick view');
+  key('i'); ok(pane.hidden, 'i without the overlay does nothing'); dbl(linkOf(1)); key('i'); ok(!pane.hidden, 'i opens the pane in the quick view'); key('i'); ok(pane.hidden, 'and closes it'); key('Escape');
+  click(rpinfo); ok(!pane.hidden, 'the row menu\'s Details opens it'); eq(ptitle.textContent, 'b.zip', 'for that row'); click(pclose); ok(pane.hidden, 'the close button');
+  print(n + ' checks, ' + fails + ' failed'); if (fails) imports.system.exit(1); imports.system.exit(0);
+}
 if (LISTMODE) {
   /* the quick view steps through the whole folder, fetched once when the overlay first opens; the rows on the page follow only for files on it */
   if (MODE === 'listhash') { location.hash = '#view=z1.png'; (new Function(js))(); ok(!ov.hidden, 'a file on another page: the hash opens it from the list'); eq(name(), 'z1.png', 'its name'); eq(pos(), '8 of 9', 'its place in the folder'); eq(stage.children[0].src, '/d/Trip/z1.png?inline=1', 'the bytes'); eq(sel(), [], 'no row of this page is selected'); eq(listFetches(), 1, 'one list'); key('ArrowRight'); eq(name(), 'z2.png', 'on to the next'); ok(next.disabled, 'the end'); }

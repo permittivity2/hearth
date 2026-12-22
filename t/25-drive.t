@@ -1007,8 +1007,8 @@ fresh()->get_ok('/api/list?path=Big')->status_isnt(200, 'signed in only');
 # head box's three states, the one share popup and one row menu. Skipped without gjs.
 SKIP: {
     my ($gjs) = grep { -x $_ } map { "$_/gjs" } split /:/, $ENV{PATH} // '';
-    skip 'gjs is not installed (apt install gjs): the page scripts are not run', 8 unless $gjs;
-    for my $mode (qw(default coarse list trunc listhash listfail select selectsmall)) {
+    skip 'gjs is not installed (apt install gjs): the page scripts are not run', 9 unless $gjs;
+    for my $mode (qw(default coarse list trunc listhash listfail select selectsmall info)) {
         my $out = qx{$gjs $FindBin::Bin/25-drive-js.js $FindBin::Bin/../lib/Hearth/Drive/App.pm $mode 2>&1};
         is $? >> 8, 0, "page script, $mode: " . ($out =~ /(\d+ (?:coarse )?checks, \d+ failed)/ ? $1 : $out) or diag $out;
     }
@@ -1045,5 +1045,65 @@ SKIP: {
     { local $Hearth::Drive::Find::WALK_CAP = 3; my $r = Hearth::Drive::Find::find($h, 'report', limit => 5); ok $r->{truncated}, 'a huge tree is searched only so far, and says so'; }
     { local $Hearth::Drive::Find::WALK_CAP = 3; $f->get_ok('/api/find?q=report')->json_is('/truncated' => Mojo::JSON->true); }
 }
+
+# ---- the file index and the details pane: /api/find from the index, /api/item, the hooks of upload/trash/rename/move (a fake
+# Hearth::Drive::Index in memory; the SQL itself is t/58-drive-index.t's)
+{
+    package FakeIndex;
+    our @ISA = ('Hearth::Drive::Index');
+    sub new { bless { swept => {}, facts => {}, log => [], hits => [], read => 0 }, shift }
+    sub dbh { undef }
+    sub ok { 1 }
+    sub swept ($self, $id) { return $self->{swept}{$id} }
+    sub facts ($self, $id, $rel, %o) { my $f = $self->{facts}{"$id/$rel"} or return undef; return { %$f, facts => [ grep { $o{owner} || !$_->{sensitive} } @{ $f->{facts} } ] } }
+    sub record_file ($self, $id, $rel, $path) { push @{ $self->{log} }, "record $id $rel"; my @st = stat $path;
+        $self->{facts}{"$id/$rel"} = { rel => $rel, name => $rel =~ s{.*/}{}r, kind => 'image', mtime => $st[9], size => $st[7], extractor_version => 1, taken => '2026-08-03 09:37:28', people => [ 'Ada' ], tags => [ 'Places|Test|Lake' ],
+          facts => [ { key => 'image.camera_model', label => 'Camera', kind => 'text', value => 'Test Cam X1', sensitive => 0 }, { key => 'image.taken_at', label => 'Taken', kind => 'at', value => '2026-08-03 09:37:28', sensitive => 0 },
+                     { key => 'gps.latitude', label => 'Latitude', kind => 'num', value => 40.5, sensitive => 1 }, { key => 'gps.longitude', label => 'Longitude', kind => 'num', value => -111.25, sensitive => 1 } ] }; 1 }
+    sub forget ($self, $id, $rel) { push @{ $self->{log} }, "forget $id $rel"; 1 }
+    sub rename_path ($self, $id, $from, $to) { push @{ $self->{log} }, "rename $id $from -> $to"; 1 }
+    sub find ($self, $id, $q, %o) { push @{ $self->{log} }, 'find ' . join ',', map { "$_=$o{$_}" } sort grep { defined $o{$_} } keys %o; return { total => scalar @{ $self->{hits} }, more => 0, truncated => 0, hits => [ map { { %$_ } } @{ $self->{hits} } ] } }
+}
+my $ix = FakeIndex->new;
+my $h5 = "$d/root/5"; make_path("$h5/Trip");
+$ids->{accounts}{5} = { account_id => 5, email => 'ixa@home.test', display_name => 'Ixa', status => 'active', roles => '' }; $ids->{sessions}{ ('e' x 48) } = 5;
+spew_atomic("$h5/Trip/lake.jpg", 'jpegbytes'); spew_atomic("$h5/notes.txt", 'n');
+sub ixfresh (@a) { my $x = fresh(@a); $x->app->file_index($ix); $x->app->{index_ok} = 1; return $x }
+my $ia = ixfresh(as => 'e' x 48);
+# not swept yet: the walk answers and says so; what only the facts can answer answers nothing and says why
+$ia->get_ok('/api/find?q=lake')->status_is(200)->json_is('/indexed' => 0)->json_is('/total' => 1)->json_is('/hits/0/rel' => 'Trip/lake.jpg');
+$ia->get_ok('/api/find?q=lake&kind=video')->json_is('/total' => 0, 'the walk filters by kind (the extension)'); $ia->get_ok('/api/find?q=lake&kind=image')->json_is('/total' => 1)->json_is('/hits/0/kind' => 'image');
+$ia->get_ok('/api/find?q=lake&camera=canon')->json_is('/total' => 0)->json_is('/needs_index' => 1, 'a camera cannot be answered by names: it says it needs the index');
+# swept: the index answers (instant), the files that are not there any more are dropped and forgotten
+$ix->{swept}{5} = { finished => 1_800_000_000, age => 100, ok => 1 };
+$ix->{hits} = [ { name => 'lake.jpg', rel => 'Trip/lake.jpg', is_dir => 0, size => 9, mtime => 1_700_000_000, kind => 'image', taken => '2026-08-03 09:37', taken_epoch => 1_785_000_000, facts => { 'image.camera_model' => 'Test Cam X1' } },
+                { name => 'gone.jpg', rel => 'Trip/gone.jpg', is_dir => 0, size => 9, mtime => 1_700_000_000, kind => 'image', facts => {} } ];
+@{ $ix->{log} } = ();
+$ia->get_ok('/api/find?q=lake&kind=image&taken_from=1700000000&taken_to=1800000000&camera=test+cam&person=ada&tag=Lake')->status_is(200)->json_is('/indexed' => 1)->json_is('/indexed_at' => 1_800_000_000)->json_is('/total' => 1, 'the missing file is not offered')->json_is('/hits/0/taken' => '2026-08-03 09:37')->json_is('/hits/0/facts/image.camera_model' => 'Test Cam X1');
+like $ix->{log}[0], qr/^find camera=test cam,kind=image,limit=20,person=ada,tag=Lake,taken_from=1700000000,taken_to=1800000000$/, 'every filter reached the index'; is $ix->{log}[1], 'forget 5 Trip/gone.jpg', 'and what was gone was marked gone';
+$ia->get_ok('/api/find?q=lake&kind=nonsense')->status_is(200); unlike $ix->{log}[-2] // '', qr/kind=nonsense/, 'a kind that is none is ignored';
+# GET /api/item: the facts as the owner; read on demand when the index has not
+@{ $ix->{log} } = ();
+$ia->get_ok('/api/item?path=Trip/lake.jpg')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/indexed' => 1)->json_is('/kind' => 'image')->json_is('/bar' => 'taken 2026-08-03 · Test Cam X1')->json_is('/people' => [ 'Ada' ])->json_is('/tags' => [ 'Places|Test|Lake' ]);
+is $ix->{log}[0], 'record 5 Trip/lake.jpg', 'a file the index has not read is read now';
+my @rows = @{ $ia->tx->res->json->{rows} }; is_deeply [ map { "$_->{label}=$_->{text}" . ($_->{sensitive} ? '!' : '') } @rows ], [ 'Camera=Test Cam X1', 'Taken=2026-08-03 09:37:28', 'Place=40.5, -111.25!' ], 'the owner sees the place, marked as theirs alone';
+@{ $ix->{log} } = (); $ia->get_ok('/api/item?path=Trip/lake.jpg')->status_is(200); is scalar(@{ $ix->{log} }), 0, 'read once: the second ask does not read again';
+$ia->get_ok('/api/item?path=Trip')->status_is(200)->json_is('/is_dir' => Mojo::JSON->true)->json_is('/rows' => []);
+$ia->get_ok('/api/item?path=nope.jpg')->status_is(404); $ia->get_ok('/api/item?path=../x')->status_is(400); $ia->get_ok('/api/item')->status_is(400);
+fresh()->get_ok('/api/item?path=notes.txt')->status_is(401, 'a stranger is refused');
+# without the index tables the pane still answers, with what the disk says
+{ my $bare = fresh(as => 'e' x 48); $bare->get_ok('/api/item?path=notes.txt')->status_is(200)->json_is('/indexed' => 0)->json_is('/size' => 1)->json_is('/mime' => 'text/plain'); }
+# the pane's markup is on the own listings (and the search page), and not on a shared folder
+$ia->get_ok('/')->status_is(200)->element_exists('table.files[data-info="/api/item"]')->element_exists('aside#info[hidden]')->element_exists('#info .info__body')->element_exists('#qv .qv__facts')->element_exists('#qv button.qv__info')->element_exists('#rowpop a.rp-info')->content_like(qr/\.info \{ position: fixed;[^}]*var\(--surface-raised\)/);
+unlike $ia->tx->res->body, qr/\.info[^{]*\{[^}]*#[0-9a-fA-F]{3,6}\b/, 'the pane is styled with theme variables only';
+$ia->get_ok('/search?q=notes')->status_is(200)->element_exists('table.files[data-info]');
+# the page's own moves keep the index in step; an upload reads the new file at once
+@{ $ix->{log} } = ();
+$ia->post_ok('/upload' => \%origin => form => { dir => 'Trip', file => { content => 'img', filename => 'new.jpg' } })->status_is(302);
+is $ix->{log}[0], 'record 5 Trip/new.jpg', 'the upload is read inline, under its folder';
+$ia->post_ok('/upload' => \%origin => form => { dir => '', tree => 1, file => { content => 'img', filename => 'Album/2026/x.png' } })->status_is(302); is $ix->{log}[1], 'record 5 Album/2026/x.png', 'a dropped folder: the path inside it';
+$ia->post_ok('/rename' => \%origin => form => { path => 'Trip/new.jpg', name => 'renamed.jpg' })->status_is(302); is $ix->{log}[2], 'rename 5 Trip/new.jpg -> Trip/renamed.jpg', 'a rename moves the row (and its facts)';
+$ia->post_ok('/move' => \%origin => form => { path => 'Trip/renamed.jpg', to => '/' })->status_is(302); is $ix->{log}[3], 'rename 5 Trip/renamed.jpg -> renamed.jpg', 'a move too';
+$ia->post_ok('/delete' => \%origin => form => { path => 'renamed.jpg' })->status_is(302); is $ix->{log}[4], 'forget 5 renamed.jpg', 'the trash forgets it';
 
 done_testing;
