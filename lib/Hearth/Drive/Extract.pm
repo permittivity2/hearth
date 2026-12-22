@@ -223,7 +223,7 @@ sub bar_line ($facts) {
     push @p, 'taken ' . substr($f{'image.taken_at'}, 0, 10) if defined $f{'image.taken_at'};
     my $cam = $f{'image.camera_model'} // $f{'image.camera_make'};
     push @p, $cam if defined $cam;
-    return join ' · ', @p;
+    return join " \x{b7} ", @p;
 }
 
 # ---- entry: never dies ---------------------------------------------------------------------------------

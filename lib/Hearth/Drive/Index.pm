@@ -83,10 +83,17 @@ sub sweep ($self, $id, $home, %o) {
     my $log = $o{log} // sub { };
     my $keys = $self->catalogue;
     $dbh->do("INSERT INTO drive.sweeps (account_id, started_at, finished_at, ok, error) VALUES (?, now(), NULL, NULL, NULL) ON CONFLICT (account_id) DO UPDATE SET started_at = now(), finished_at = NULL, ok = NULL, error = NULL", undef, $id);
-    my %n = (seen => 0, new => 0, changed => 0, gone => 0, extracted => 0, pending => 0);
+    my %n = (seen => 0, new => 0, changed => 0, gone => 0, extracted => 0, pending => 0, skipped => 0);
     my $ok = eval {
         my $have = $dbh->selectall_hashref('SELECT item_id, rel, is_dir, size, mtime, extractor_version, gone_at IS NOT NULL AS gone FROM drive.items WHERE account_id = ?', 'rel', undef, $id);
-        my $found = -d $home ? walk($home) : [];
+        # a folder that is not there is an account that never used the drive -- unless the index has rows for it: then the folder
+        # is unreadable (or gone), which must never turn into "every file left" -- the sweep says so and touches nothing
+        unless (-d $home) {
+            die "the folder is not readable\n" if grep { !$_->{gone} } values %$have;
+            $n{skipped} = 1;
+            return 1;
+        }
+        my $found = walk($home);
         $n{seen} = @$found;
         my $up = $dbh->prepare(<<'SQL');
 INSERT INTO drive.items (account_id, rel, name, is_dir, kind, size, mtime, mime_type, mime_subtype, haystack, seen_at, gone_at)

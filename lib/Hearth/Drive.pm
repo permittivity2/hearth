@@ -290,9 +290,11 @@ sub index_health ($self) {
     my $st = eval { my $ix = $self->index_store; $ix->ok ? $ix->status : undef } or return ([], []);
     my %sw = map { $_->{account_id} => $_ } @{ $st->{sweeps} };
     my $with = 0; my $never = 0;
+    # who has files: the usage total says (root cannot look inside a shared root); never a folder test here
+    my $usage = eval { $self->store->usages } // {};
     my $accts = eval { $self->identity->list } // [];
     for my $a (grep { $_->{status} eq 'active' } @$accts) {
-        next unless -d $self->folder($a->{account_id});
+        next unless ($usage->{ $a->{account_id} }{files} // 0) > 0;
         $with++;
         my $w = $sw{ $a->{account_id} };
         if (!$w || !defined $w->{finished}) { $never++; next }
@@ -416,24 +418,25 @@ sub cmd_index ($self, @args) {
     my $ix = $self->index_store;
     die "the drive schema is not in place yet (sudo hearth apply)\n" unless $ix->ok;
     my @accounts = defined $o->{account} ? ($self->identity->find($o->{account}) // die "no account $o->{account}\n") : grep { $_->{status} ne 'deleted' } @{ $self->identity->list(all => 1) };
-    @accounts = grep { -d $self->folder($_->{account_id}) } @accounts;
+    # (no folder test here: on shared storage root is nobody and cannot even see the account folders -- the owner's child does)
     if ($o->{status}) {
         my %sw = map { $_->{account_id} => $_ } @{ $ix->status->{sweeps} };
         my @rows;
         for my $a (@accounts) {
             my $st = $ix->status($a->{account_id});
             my $w = $sw{ $a->{account_id} };
+            next unless $st->{items} || ($w && defined $w->{finished});
             push @rows, { email => $a->{email}, account_id => $a->{account_id} + 0, items => $st->{items}, files => $st->{files}, read => $st->{extracted}, waiting => $st->{pending}, gone => $st->{gone},
                           swept => ($w && defined $w->{finished} ? $w->{finished} + 0 : undef), ok => ($w && defined $w->{finished} ? ($w->{ok} ? \1 : \0) : undef), error => $w ? $w->{error} : undef };
         }
         if ($self->opt('json')) { $self->json({ extractor_version => Hearth::Drive::Extract::EXTRACTOR_VERSION, accounts => \@rows }); return 0 }
-        return $self->say('nobody has a drive folder yet') // 0 unless @rows;
+        return $self->say('nothing is indexed yet (sudo hearth drive index)') // 0 unless @rows;
         $self->say(table([ 'ACCOUNT', 'FILES', 'READ', 'WAITING', 'GONE', 'LAST SWEEP' ], map { [ $_->{email}, _n($_->{files}), _n($_->{read}), _n($_->{waiting}), _n($_->{gone}), defined $_->{swept} ? _stamp($_->{swept}) . ($_->{ok} ? '' : ' FAILED') : 'never' ] } @rows));
         return 0;
     }
     unless (Hearth::VIP::held($self)) { $self->say('drive: this node does not hold the drive vip ' . Hearth::VIP::of($self) . '; the node that does sweeps'); return 0 }
     if ($self->dry_run) { $self->say(sprintf('would sweep %d account%s%s', scalar @accounts, @accounts == 1 ? '' : 's', $o->{full} ? ' (reading every file again)' : '')); return 0 }
-    my ($bad, @rows) = (0);
+    my ($bad, $none, @rows) = (0, 0);
     for my $a (@accounts) {
         my $id = $a->{account_id};
         my $lock = (0x6472 << 32) + $id;
@@ -443,12 +446,13 @@ sub cmd_index ($self, @args) {
         my $r = eval { $self->_as_owner(sub { $ix->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") }) }) } // { ok => 0, error => errmsg($@) };
         $self->dbh->do('SELECT pg_advisory_unlock(?::bigint)', undef, $lock);
         push @rows, { email => $a->{email}, %$r };
-        if ($r->{ok}) {
+        if ($r->{ok} && $r->{skipped}) { $none++ }
+        elsif ($r->{ok}) {
             $self->say(sprintf('%s: %s file%s and folder%s seen, %s new, %s changed, %s gone, %s read%s', $a->{email}, _n($r->{seen}), $r->{seen} == 1 ? '' : 's', $r->{seen} == 1 ? '' : 's', _n($r->{new}), _n($r->{changed}), _n($r->{gone}), _n($r->{extracted}), $r->{pending} ? ", $r->{pending} waiting" : ''));
         }
         else { $bad++; $self->say_err("$a->{email}: the sweep failed: " . ($r->{error} // 'unknown')) }
     }
-    $self->say('nobody has a drive folder yet') unless @accounts;
+    $self->say("$none account" . ($none == 1 ? ' has' : 's have') . ' no folder yet') if $none;
     if ($self->opt('json')) { $self->json(\@rows) }
     return $bad ? 1 : 0;
 }

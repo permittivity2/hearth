@@ -1084,7 +1084,7 @@ like $ix->{log}[0], qr/^find camera=test cam,kind=image,limit=20,person=ada,tag=
 $ia->get_ok('/api/find?q=lake&kind=nonsense')->status_is(200); unlike $ix->{log}[-2] // '', qr/kind=nonsense/, 'a kind that is none is ignored';
 # GET /api/item: the facts as the owner; read on demand when the index has not
 @{ $ix->{log} } = ();
-$ia->get_ok('/api/item?path=Trip/lake.jpg')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/indexed' => 1)->json_is('/kind' => 'image')->json_is('/bar' => 'taken 2026-08-03 · Test Cam X1')->json_is('/people' => [ 'Ada' ])->json_is('/tags' => [ 'Places|Test|Lake' ]);
+$ia->get_ok('/api/item?path=Trip/lake.jpg')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/indexed' => 1)->json_is('/kind' => 'image')->json_is('/bar' => "taken 2026-08-03 \x{b7} Test Cam X1")->json_is('/people' => [ 'Ada' ])->json_is('/tags' => [ 'Places|Test|Lake' ]);
 is $ix->{log}[0], 'record 5 Trip/lake.jpg', 'a file the index has not read is read now';
 my @rows = @{ $ia->tx->res->json->{rows} }; is_deeply [ map { "$_->{label}=$_->{text}" . ($_->{sensitive} ? '!' : '') } @rows ], [ 'Camera=Test Cam X1', 'Taken=2026-08-03 09:37:28', 'Place=40.5, -111.25!' ], 'the owner sees the place, marked as theirs alone';
 @{ $ix->{log} } = (); $ia->get_ok('/api/item?path=Trip/lake.jpg')->status_is(200); is scalar(@{ $ix->{log} }), 0, 'read once: the second ask does not read again';

@@ -43,7 +43,7 @@ is Hearth::Drive::Extract::TIMEOUT_S, 10, 'ten seconds of wall clock, at most';
              { key => 'media.duration_s', label => 'Duration', kind => 'num', value => 83.4 });
     is_deeply [ map { "$_->{label}=$_->{text}" } @{ rows(\@f, owner => 1) } ], [ 'Dimensions=4032 x 3024', 'Duration=1:23', 'Camera=EOS R5', 'Taken=2026-08-03 09:37:28', 'ISO=400', 'Aperture=f/2.8', 'Exposure=1/80 s', 'Place=40.5, -111.25' ], 'the owner\'s rows, formatted';
     is_deeply [ grep { /Place|Lat|Lon/ } map { $_->{label} } @{ rows(\@f) } ], [], 'anyone else gets no place';
-    is bar_line(\@f), 'taken 2026-08-03 · EOS R5', 'the quick view\'s bar'; is bar_line([]), '', 'nothing known: nothing said';
+    is bar_line(\@f), "taken 2026-08-03 \x{b7} EOS R5", 'the quick view\'s bar'; is bar_line([]), '', 'nothing known: nothing said';
 }
 
 # ---- the extractor against real files ----------------------------------------------------------------------------------------
@@ -209,11 +209,16 @@ SKIP: {
     make_path("$home/Up"); jpeg("$home/Up/fresh.jpg", Make => 'Zed', Model => 'Z9', DateTimeOriginal => '2026-12-01 08:00:00', Keywords => 'snow') if $have_et; spew_atomic("$home/Up/fresh.jpg", $JPEG) unless $have_et;
     ok $ix->record_file($ann, 'Up/fresh.jpg', "$home/Up/fresh.jpg"), 'record_file'; is $ix->find($ann, 'fresh')->{total}, 1, 'a new file is found at once'; is $ix->find($ann, 'snow')->{total}, ($have_et ? 1 : 0), 'by what it says';
     ok !$ix->record_file($ann, 'Up/none.jpg', "$home/Up/none.jpg"), 'a file that is not there is nothing';
+    # a folder that is not there: an account that never used the drive is skipped quietly; one the index knows is an error, and nothing is marked gone
+    my $nof = $mk->('nof@home.test'); my $rn = $ix->sweep($nof, "$d/home/none"); ok $rn->{ok} && $rn->{skipped}, 'no folder, no rows: skipped, not an error'; is $ix->status($nof)->{items}, 0;
+    my $before = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NULL", undef, $ann);
+    $rn = $ix->sweep($ann, "$d/home/unreadable"); ok !$rn->{ok}, 'a folder the index knows that cannot be read fails the sweep'; like $rn->{error}, qr/not readable/; is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NULL", undef, $ann), $before, 'and marks nothing gone';
+    $ix->sweep($ann, $home);    # (back to what it was)
     # a second account: same names, apart
     my $home2 = "$d/home/$bob"; make_path($home2); spew_atomic("$home2/notes.txt", 'bob'); my $rb = $ix->sweep($bob, $home2); is $rb->{seen}, 1; is $ix->find($bob, 'notes')->{total}, 1; is $ix->find($ann, 'notes')->{total}, 0, 'ann\'s is gone (trashed above)';
     ok $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ?", undef, $bob), 'bob has his own rows';
     # the status
-    my $all = $ix->status; is $all->{accounts}, 2, 'two accounts'; is scalar @{ $all->{sweeps} }, 2, 'two sweeps recorded'; is $ix->status($bob)->{files}, 1;
+    my $all = $ix->status; is $all->{accounts}, 2, 'two accounts with rows'; is scalar @{ $all->{sweeps} }, 3, 'a sweep recorded per account (ann, nof, bob)'; is $ix->status($bob)->{files}, 1;
     # the verb, as a module (not root: the sweep runs in-process)
     {
         require Hearth::Drive; require Hearth::Config; require Hearth::CLI;
@@ -229,10 +234,11 @@ SKIP: {
         is $ix->find($bob, 'more')->{total}, 1, 'the new file is indexed';
         ($rc, $o, $x) = $run->('index', '--account', 'nobody@home.test'); like $x, qr/no account nobody/, 'an unknown account'; ($rc, $o, $x) = $run->('index', 'stray'); like $x, qr/usage: hearth drive index/, 'usage';
         ($rc, $o, $x) = $run->('--dry-run', 'index'); ok 1; $cli->{opt}{'dry-run'} = 1; ($rc, $o, $x) = $run->('index'); like $o, qr/^would sweep \d+ accounts?$/m, 'dry run'; delete $cli->{opt}{'dry-run'};
+        $dbh->do('INSERT INTO drive.usage (account_id, bytes, files) VALUES (?, 100, 3), (?, 10, 1)', undef, $ann, $bob);
         # the doctor: a failed sweep is a problem; one never run, a note
         $dbh->do('UPDATE drive.sweeps SET ok = false, error = $1 WHERE account_id = $2', undef, 'boom', $bob); my ($bad, $notes) = $m->index_health; is scalar @$bad, 1, 'a failed sweep is a problem'; like $bad->[0], qr/failed for 1 account/; unlike $bad->[0], qr/boom/, 'with no detail in the line';
         $dbh->do('UPDATE drive.sweeps SET ok = true'); $dbh->do('DELETE FROM drive.sweeps WHERE account_id = ?', undef, $bob); ($bad, $notes) = $m->index_health; is scalar @$bad, 0; like join("\n", @$notes), qr/1 of 2 accounts have never had their files indexed/, 'never run: a note';
-        $dbh->do("UPDATE drive.sweeps SET finished_at = now() - interval '9 days'"); ($bad, $notes) = $m->index_health; like join("\n", @$notes), qr/sweep is late for 1 account/, 'late: a note';
+        $dbh->do("UPDATE drive.sweeps SET finished_at = now() - interval '9 days'"); ($bad, $notes) = $m->index_health; like join("\n", @$notes), qr/sweep is late for 2 accounts/, 'late: a note';
         ($rc, $o) = $run->('status'); like $o, qr/index: \d+ files? in \d+ accounts?/, 'hearth drive status shows the index' ; $cli->{opt}{json} = 1; ($rc, $o) = $run->('status'); delete $cli->{opt}{json}; like $o, qr/"index" :/, 'and JSON has it';
     }
     # the hit lines that go to Ask mode carry no sensitive fact
@@ -240,9 +246,9 @@ SKIP: {
         require Hearth::Search::Sources;
         my $src = Hearth::Search::Sources->new(drive_root => "$d/home", urls => { drive => 'https://drive.home.test' });
         my $hit = $src->_file_hit({ name => 'lake.jpg', rel => 'Trip/lake.jpg', is_dir => 0, size => 10, mtime => 1_700_000_000, taken => '2026-08-03 09:37', facts => { 'image.camera_model' => 'Test Cam X1', 'media.width' => 4032, 'media.height' => 3024, 'gps.latitude' => 40.5, 'gps.longitude' => -111.25, 'gps.altitude_m' => 1500 } });
-        is $hit->{when}, 'taken 2026-08-03', 'the hit says when the photo was taken'; like $hit->{snippet}, qr/^in Trip · Test Cam X1 · 4032 x 3024$/, 'the camera and the size in the line';
+        is $hit->{when}, 'taken 2026-08-03', 'the hit says when the photo was taken'; like $hit->{snippet}, qr/^in Trip \x{b7} Test Cam X1 \x{b7} 4032 x 3024\z/, 'the camera and the size in the line';
         unlike join("\n", map { $_ // '' } values %$hit), qr/40\.5|111\.25|1500/, 'no coordinates anywhere in the hit';
-        my $doc = $src->_file_hit({ name => 'plan.pdf', rel => 'plan.pdf', is_dir => 0, size => 1, mtime => 1_700_000_000, facts => { 'doc.title' => 'Quarterly Plan', 'doc.author' => 'Grace', 'doc.page_count' => 3 } }); like $doc->{snippet}, qr/Quarterly Plan · by Grace · 3 pages/, 'a document\'s title, author and pages'; like $doc->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/, 'no photo date: the modified time as ever';
+        my $doc = $src->_file_hit({ name => 'plan.pdf', rel => 'plan.pdf', is_dir => 0, size => 1, mtime => 1_700_000_000, facts => { 'doc.title' => 'Quarterly Plan', 'doc.author' => 'Grace', 'doc.page_count' => 3 } }); like $doc->{snippet}, qr/Quarterly Plan \x{b7} by Grace \x{b7} 3 pages/, 'a document\'s title, author and pages'; like $doc->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/, 'no photo date: the modified time as ever';
         # and in what Ask hands to the model
         require Hearth::Search::AI;
         my $ai = Hearth::Search::AI->new(client => undef, store => undef, config => {});
