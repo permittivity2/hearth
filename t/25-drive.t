@@ -43,6 +43,7 @@ my $ids;
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub find_alias ($self, $address) { my $l = $self->{aliases}{ lc $address } or return undef; return { %$l, address => lc $address, email => $self->{accounts}{ $l->{account_id} }{email} } }
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub oauth_token ($self, $raw, $kind) { my $t = $self->{tokens}{$raw} or return undef; return $kind eq 'access' ? { %$t, email => $self->{accounts}{ $t->{account_id} }{email} } : undef }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 2 }
 
     # the drive schema in memory: Hearth::Drive::Store's SQL methods replaced, its policy
@@ -1011,6 +1012,38 @@ SKIP: {
         my $out = qx{$gjs $FindBin::Bin/25-drive-js.js $FindBin::Bin/../lib/Hearth/Drive/App.pm $mode 2>&1};
         is $? >> 8, 0, "page script, $mode: " . ($out =~ /(\d+ (?:coarse )?checks, \d+ failed)/ ? $1 : $out) or diag $out;
     }
+}
+
+# ---- GET /api/find: the names under the signed-in account's folder, for the search page (cookie or bearer)
+{
+    $ids->{accounts}{4} = { account_id => 4, email => 'fin@home.test', display_name => 'Fin', status => 'active', roles => '' }; $ids->{sessions}{ ('d' x 48) } = 4;
+    my $h = "$d/root/4"; make_path("$h/Reports/2026", "$h/.Trash", "$h/Misc");
+    spew_atomic("$h/Reports/2026/Annual Report.txt", 'x' x 10); spew_atomic("$h/report-final.md", 'yy'); spew_atomic("$h/Misc/notes.txt", 'n'); spew_atomic("$h/.Trash/report-old.txt", 't'); spew_atomic("$h/.report-hidden", 'h');
+    spew_atomic("$h/Caf\xc3\xa9 report.txt", 'c'); symlink "$d/root/1", "$h/Misc/report-link";
+    utime 1_700_000_000, 1_700_000_000, "$h/report-final.md"; utime 1_700_100_000, 1_700_100_000, "$h/Reports/2026/Annual Report.txt"; utime 1_700_200_000, 1_700_200_000, "$h/Reports"; utime 1_700_160_000, 1_700_160_000, "$h/Reports/2026"; utime 1_600_000_000, 1_600_000_000, "$h/Caf\xc3\xa9 report.txt";
+    my $f = fresh(as => 'd' x 48);
+    $f->get_ok('/api/find?q=report')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/total' => 5)->json_is('/more' => Mojo::JSON->false)->json_is('/truncated' => Mojo::JSON->false);
+    my @hits = @{ $f->tx->res->json->{hits} };
+    is_deeply [ map { $_->{rel} } @hits[0..3] ], [ 'Reports', 'Reports/2026', 'Reports/2026/Annual Report.txt', 'report-final.md' ], 'newest first; the folder is a hit, the trash, the dot file and the symlink are not';
+    is_deeply [ @{ $hits[2] }{qw(name rel is_dir size mtime)} ], [ 'Annual Report.txt', 'Reports/2026/Annual Report.txt', 0, 10, 1_700_100_000 ], 'a file hit: name, rel, is_dir, size, mtime';
+    ok $hits[0]{is_dir}, 'a folder says so'; ok !defined $hits[0]{size}, 'and has no size';
+    is $hits[4]{name}, "Caf\x{e9} report.txt", 'a name with an accent comes back as characters';
+    $f->get_ok('/api/find?q=REPORT+2026')->json_is('/total' => 2, 'every word, any case, anywhere in the path: the folder and what is under it')->json_is('/hits/0/rel' => 'Reports/2026')->json_hasnt('/hits/2');
+    $f->get_ok('/api/find?q=report&limit=2')->json_is('/total' => 5)->json_is('/more' => Mojo::JSON->true)->json_has('/hits/1')->json_hasnt('/hits/2');
+    $f->get_ok('/api/find?q=report&limit=0')->json_is('/total' => 5)->json_has('/hits/4', 'a bad limit is the default');
+    $f->get_ok('/api/find?q=report&since=1700050000&until=1700150000')->json_is('/total' => 1)->json_is('/hits/0/name' => 'Annual Report.txt', 'a modified-time window');
+    $f->get_ok('/api/find?q=')->status_is(200)->json_is('/total' => 0)->json_is('/hits' => []); $f->get_ok('/api/find')->json_is('/total' => 0, 'no words, nothing');
+    $f->get_ok('/api/find?q=zzz')->json_is('/total' => 0);
+    $f->get_ok('/api/find?q=notes')->json_is('/hits/0/rel' => 'Misc/notes.txt', 'a file under a folder');
+    fresh()->get_ok('/api/find?q=report')->status_is(401)->json_is('/error' => 'not signed in', 'no session: 401');
+    my $bt = fresh(); $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('d' x 48) })->status_is(200)->json_is('/total' => 5, 'a bearer token is a session');
+    $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('x' x 48) })->status_is(401, 'an unknown token');
+    $ids->{tokens}{ ('t' x 48) } = { account_id => 4, client_id => 'hearth-search', session_id => 'd' x 48 }; $ids->{tokens}{ ('u' x 48) } = { account_id => 4, client_id => 'roundcube', session_id => 'd' x 48 };
+    $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('t' x 48) })->status_is(200)->json_is('/total' => 5, 'the search daemon\'s own OAuth access token, as that person');
+    $bt->get_ok('/api/find?q=report' => { Authorization => 'Bearer ' . ('u' x 48) })->status_is(401, 'a token of another client is no key to the drive');
+    $bt->get_ok('/search?q=report' => { Authorization => 'Bearer ' . ('t' x 48) })->status_is(302, 'and it opens nothing else');
+    { local $Hearth::Drive::Find::WALK_CAP = 3; my $r = Hearth::Drive::Find::find($h, 'report', limit => 5); ok $r->{truncated}, 'a huge tree is searched only so far, and says so'; }
+    { local $Hearth::Drive::Find::WALK_CAP = 3; $f->get_ok('/api/find?q=report')->json_is('/truncated' => Mojo::JSON->true); }
 }
 
 done_testing;

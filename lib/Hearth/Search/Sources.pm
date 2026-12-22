@@ -2,6 +2,7 @@ package Hearth::Search::Sources;
 use v5.36;
 use HTTP::Tiny;
 use Mojo::Util ();
+use Mojo::JSON ();
 use XML::LibXML;
 use Encode ();
 use MIME::Base64 ();
@@ -11,7 +12,8 @@ use Hearth::Util qw(valid_ipv4 bool);
 # What the search page asks, live and on the person's own behalf -- no copy of
 # anyone's data here, only the question and the answer:
 #   notes     notes.notes, the same full-text search the notes app has
-#   files     the names under the account's drive folder
+#   files     the names under the account's drive folder, asked of the drive daemon (GET /api/find) with the
+#             same short-lived token as mail: the daemon owns the folder, this one cannot read a shared root
 #   calendar  Radicale, a calendar-query REPORT with text-match on the summary,
 #   contacts  description and location; an addressbook-query on name, email,
 #             organisation and phone
@@ -29,7 +31,8 @@ use Hearth::Util qw(valid_ipv4 bool);
 sub new ($class, %o) {
     return bless {
         dbh        => $o{dbh},            # a database handle with notes.notes, or undef
-        drive_root => $o{drive_root},     # <root> of the drive feature, or undef
+        drive_url  => $o{drive_url},      # the drive daemon's loopback address (files are asked of it as the person), or undef
+        drive_root => $o{drive_root},     # <root> of the drive feature: the fallback walk where there is no drive_url, or undef
         radicale   => $o{radicale},       # http://127.0.0.1:5232, or undef
         http       => $o{http} // \&_http,# code: ($method, $url, \%headers, $body) -> { status, content }
         urls       => $o{urls} // {},     # kind -> base URL of the app that shows a hit (notes, drive, calendar, contacts)
@@ -47,11 +50,12 @@ sub _http ($method, $url, $headers, $body) {
     my $r = HTTP::Tiny->new(timeout => 8)->request($method, $url, { headers => $headers, (defined $body ? (content => $body) : ()) });
     return { status => $r->{status}, content => $r->{content} // '' };
 }
+sub drive_url ($self) { return $self->{drive_url} }
 sub kinds ($self) {
     return grep { $self->has($_) } qw(notes files calendar contacts mail);
 }
 sub has ($self, $kind) {
-    return $kind eq 'notes' ? !!$self->{dbh} : $kind eq 'files' ? !!$self->{drive_root}
+    return $kind eq 'notes' ? !!$self->{dbh} : $kind eq 'files' ? !!($self->{drive_url} || $self->{drive_root})
          : ($kind eq 'calendar' || $kind eq 'contacts') ? !!$self->{radicale} : $kind eq 'mail' ? !!$self->{mail} : 0;
 }
 
@@ -80,15 +84,30 @@ sub _range_epochs ($r) {
     return ($f ? timelocal(0, 0, 0, $f->[2], $f->[1] - 1, $f->[0]) : undef, $t ? timelocal(59, 59, 23, $t->[2], $t->[1] - 1, $t->[0]) : undef);
 }
 
-# every source asked for (all of them by default), each on its own
+# every source asked for (all of them by default), each on its own. One access token is minted for the
+# request when a source needs one (mail, files asked of the drive daemon) and shared by them; it is deleted
+# at the end, whatever happened.
 sub all ($self, $acct, $q, @kinds) {
     @kinds = $self->kinds unless @kinds;
+    my @run = grep { $self->has($_) } @kinds;
     my %r;
-    for my $k (grep { $self->has($_) } @kinds) {
+    my ($raw, $done);
+    if ($self->{token} && length($q // '') && grep { $_ eq 'mail' || ($_ eq 'files' && $self->{drive_url}) } @run) {
+        ($raw, $done) = eval { $self->{token}->($acct) };
+        $self->{shared} = [ $raw, undef ] if defined $raw && length $raw;
+    }
+    for my $k (@run) {
         my $res = eval { $self->$k($acct, $q) };
         $r{$k} = $res // { hits => [], total => 0, error => _clean($@ || 'no answer') };
     }
+    delete $self->{shared};
+    eval { $done->() } if $done;
     return \%r;
+}
+# the token of this request: the one `all` minted, else (a source asked on its own) a fresh one and its cleanup
+sub _token ($self, $acct) {
+    return @{ $self->{shared} } if $self->{shared};
+    return $self->{token} ? eval { $self->{token}->($acct) } : ();
 }
 
 sub _words ($q) { return grep { length } split /\s+/, lc($q // '') }
@@ -123,35 +142,42 @@ sub _first_line ($body) { my ($l) = grep { /\S/ } split /\n/, $body // ''; retur
 sub _cut ($hits, $limit) { my $total = @$hits; splice @$hits, $limit if @$hits > $limit; return { hits => $hits, total => $total, more => ($total > $limit ? 1 : 0), error => undef } }
 
 # ---- files: the names under the drive folder (never the content); dot entries, the page's .Trash among them, are skipped ----
+# Asked of the DRIVE DAEMON as the person (GET /api/find with the request's bearer token): the daemon owns the
+# folder, whereas this daemon's own user cannot read a shared (NFS, manage-gids) root -- see docs/backup.md,
+# "Shared storage". With no daemon address and a readable drive_root (tests, a lab) the same walk
+# (Hearth::Drive::Find) runs here. Either way the answer has the one shape of Hearth::Drive::Find.
 sub files ($self, $acct, $q) {
     my @words = _words($q) or return { hits => [], total => 0, error => undef };
-    my $root = "$self->{drive_root}/$acct->{account_id}";
-    my @hits;
-    return _cut(\@hits, $self->{limit}) unless -d $root;
-    my @stack = ('');
-    my ($seen, $cut) = (0, 0);
     my ($t0, $t1) = _range_epochs($self->{range});
-    WALK: while (defined(my $rel = shift @stack)) {
-        opendir my $dh, (length $rel ? "$root/$rel" : $root) or next;
-        for my $n (sort grep { !/^\./ } readdir $dh) {
-            my $r = length $rel ? "$rel/$n" : $n;
-            my @st = lstat "$root/$r";
-            next if -l _;
-            if (++$seen > 50000) { $cut = 1; last WALK }           # a folder that big is only searched this far
-            my $is_dir = -d _;
-            push @stack, $r if $is_dir;
-            my $lc = lc $r;
-            next if grep { index($lc, $_) < 0 } @words;
-            next if (defined $t0 && $st[9] < $t0) || (defined $t1 && $st[9] > $t1);
-            my $dir = $r =~ m{(.*)/}s ? $1 : '';
-            push @hits, { kind => ($is_dir ? 'folder' : 'file'), title => $n, snippet => (length $dir ? "in $dir" : 'in the top folder'), size => ($is_dir ? undef : $st[7]),
-                          when => _stamp($st[9]), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape($_) } split m{/}, $r) : undef) };
-        }
+    my $r;
+    if ($self->{drive_url}) {
+        my ($raw, $done) = $self->_token($acct);
+        die "could not ask the drive\n" unless defined $raw && length $raw;
+        $r = eval { $self->_drive_find($raw, $q, $t0, $t1) };
+        my $err = $@;
+        eval { $done->() } if $done;
+        die $err if $err;
+    } else {
+        require Hearth::Drive::Find;
+        $r = Hearth::Drive::Find::find("$self->{drive_root}/$acct->{account_id}", $q, limit => $self->{limit}, since => $t0, until => $t1);
     }
-    @hits = sort { $b->{when} cmp $a->{when} } @hits;
-    my $r = _cut(\@hits, $self->{limit});
-    $r->{truncated} = 1 if $cut;
-    return $r;
+    my @hits = map { $self->_file_hit($_) } @{ $r->{hits} };
+    return { hits => \@hits, total => $r->{total} // scalar(@hits), more => ($r->{more} ? 1 : 0), truncated => ($r->{truncated} ? 1 : 0), error => undef };
+}
+sub _drive_find ($self, $token, $q, $t0, $t1) {
+    my $qs = join '&', 'q=' . Mojo::Util::url_escape(Encode::encode('UTF-8', $q)), 'limit=' . $self->{limit}, (defined $t0 ? "since=$t0" : ()), (defined $t1 ? "until=$t1" : ());
+    my $res = eval { $self->{http}->('GET', "$self->{drive_url}/api/find?$qs", { Authorization => "Bearer $token", Accept => 'application/json' }, undef) };
+    die "could not ask the drive\n" unless $res && ($res->{status} // 0) == 200;
+    my $j = eval { Mojo::JSON::decode_json($res->{content}) };
+    die "the drive gave no answer\n" unless ref $j eq 'HASH' && ref $j->{hits} eq 'ARRAY';
+    return $j;
+}
+# a drive hit { name, rel, is_dir, size, mtime } -> the page's hit
+sub _file_hit ($self, $h) {
+    my $dir = $h->{rel} =~ m{(.*)/}s ? $1 : '';
+    my $is_dir = $h->{is_dir} ? 1 : 0;
+    return { kind => ($is_dir ? 'folder' : 'file'), title => $h->{name}, snippet => (length $dir ? "in $dir" : 'in the top folder'), size => ($is_dir ? undef : $h->{size}),
+             when => _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel}) : undef) };
 }
 sub _stamp ($t) { my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) }
 
@@ -358,7 +384,7 @@ sub _mail_order (@folders) {
 sub mail ($self, $acct, $q) {
     my $m = $self->{mail} or die "no mail server here\n";
     return { hits => [], total => 0, error => undef } unless _words($q);
-    my ($raw, $done) = $self->{token} ? eval { $self->{token}->($acct) } : ();
+    my ($raw, $done) = $self->_token($acct);
     die "could not sign in to the mail server\n" unless defined $raw && length $raw;
     my $res = eval { $self->_mail_search($acct, $q, $raw) };
     my $err = $@;
@@ -418,6 +444,13 @@ sub _mail_hit ($self, $s, $folder) {
              snippet => _trim(join(" \x{b7} ", grep { length } (length $from ? "From $from" : ''), (length $to ? "To $to" : '')), 160),
              when => ($ep ? _stamp($ep) : ''), epoch => $ep // 0, folder => $folder, size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef),
              url => "$self->{mail}{webmail_url}/?_task=mail&_mbox=" . Mojo::Util::url_escape(Encode::encode('UTF-8', $folder)) . "&_uid=$s->{uid}&_action=show" };
+}
+# for `hearth search probe`: the drive daemon's /healthz, nothing more (no session to search with)
+sub files_probe ($self) {
+    return 'walks the drive folder here (no drive daemon address)' unless $self->{drive_url};
+    my $res = eval { $self->{http}->('GET', "$self->{drive_url}/healthz", {}, undef) };
+    die "the drive daemon at $self->{drive_url} does not answer /healthz\n" unless $res && ($res->{status} // 0) == 200;
+    return "asks the drive daemon at $self->{drive_url} (a signed-in session does the search); /healthz answers";
 }
 # for `hearth search probe`: connect only (no one is signed in on the command line), say what the server offers
 sub mail_probe ($self) {

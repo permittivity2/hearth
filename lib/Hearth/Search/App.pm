@@ -22,8 +22,8 @@ use Mojo::Util ();
 #                                          from (granted=0) the notice; stored in search.ai_consent
 #
 # Which sources exist here comes from the config: notes when its table is in the
-# database, files when the drive feature is enabled on this node (its root is
-# read in group www-data), calendar and contacts when the calendar feature is
+# database, files when the drive feature is enabled on this node (asked of the drive
+# daemon over the loopback, as the person: it owns the folder), calendar and contacts when the calendar feature is
 # here, mail when features.search.mail_host names the mail server (by default the mail feature's
 # vip when it runs here): IMAP over TLS as the person, XOAUTH2 with a token minted for the signed-in
 # session and deleted after the search (docs/search.md, "Mail").
@@ -45,7 +45,7 @@ sub sources ($self, $scheme = 'https', @set) {
     return Hearth::Search::Sources->new(
         dbh => ($notes_ok ? $dbh : undef), urls => \%urls,
         mail => Hearth::Search::Sources::mail_settings($self->hearth), store => ($dbh ? $self->identity : undef), redirect_uri => "https://search.$bd/",
-        drive_root => ($drive ? ($ENV{HEARTH_DRIVE_ROOT} // $drive->{root} // '/srv/hearth/drive') : undef),
+        drive_url => ($drive ? ($drive->{listen} // 'http://127.0.0.1:8083') =~ s{/+$}{}r : undef),      # files: asked of the drive daemon as the person
         radicale => ($cal ? ($cal->{listen} // 'http://127.0.0.1:5232') =~ s{/+$}{}r : undef),
     );
 }

@@ -132,6 +132,18 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
 - **Light rows**: a row's Shared column and its menu are one link each; the one popup of each kind that the page
   has is moved into the row you click and filled then.
 
+## Finding by name (for the search page)
+
+`GET /api/find?q=<words>[&limit=N][&since=<epoch>][&until=<epoch>]` for the signed-in account (the session
+cookie, or `Authorization: Bearer <session id>` as on every `/api` route, or the OAuth access token of the search
+daemon (client `hearth-search`, minted for the person's session, two minutes; no other client's token and no other
+route accepts it)); a stranger gets a 401. It answers `{ total, more, truncated, hits: [ { name, rel, is_dir, size, mtime } ] }`: every word must appear
+(any case) in the path under the account's folder, folders are hits too, dot entries (the trash) are skipped,
+symlinks are not followed, newest first, `limit` hits (default 20, at most 200), `since`/`until` bound the
+modification time, and a tree of more than 50 000 entries is searched that far (`truncated`). The search page's
+Files source (`docs/search.md`) asks here as the person, because this daemon owns the folders: a shared root's
+storage server (`manage-gids`) ignores another user's groups (`docs/backup.md`, "Shared storage").
+
 ## Viewing
 
 With the page's script, the list behaves like a desktop file manager and a file opens in a **quick
