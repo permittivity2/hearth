@@ -1,3 +1,21 @@
+hearthd (0.83.0) unstable; urgency=medium
+
+  [ certificates ]
+  * certificates.prom for the metrics page: every node's installed bundles
+    (expiry, current or behind, names, scope), and on a node that sees the
+    suite database every domain with its bundle and state (in, pending, set
+    aside with the reason, dropped), the bundles (kind, ordered by, issued),
+    pending additions. Written after every pull, order and issue, by the
+    monitor, and by hearth cert metrics.
+
+  [ metrics ]
+  * The "Certificates" dashboard: tiles (bundles expiring within 14 days),
+    tables of domains, bundles and nodes, set-aside and pending domains, a
+    days-left timeline; under scope node a node's own certificate. Alerts
+    HearthCertBundleExpiring (under 14 days), HearthCertNodeStale (behind the
+    newest bundle 2 h), HearthCertDomainSetAside (a day). docs/metrics.md.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 14:25:45 -0600
 hearthd (0.82.1) unstable; urgency=medium
 
   [ certificates ]
