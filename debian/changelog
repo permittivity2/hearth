@@ -1,3 +1,31 @@
+hearthd (0.77.0) unstable; urgency=medium
+
+  [ ai ]
+  * New feature: the suite's one AI client. hearth-ai (Hearth::AI::App) on
+    port 8475 over the node certificate forwards a Messages API request to
+    Anthropic byte for byte, adds the key (a suite secret: hearth ai key,
+    stdin only), pins the API version, requires a consent header and a
+    client name, enforces per-client daily budgets (requests, web searches)
+    and records every call in ai.requests. Hearth::AI::Client for the other
+    features (fleet.ai names the nodes; the local daemon first). Verbs:
+    hearth ai status|usage|key|token|ping. docs/ai.md.
+
+  [ search ]
+  * Ask mode: a question goes to a gate model (which sources, what to look
+    for), the live sources run, an answer model writes plain sentences with
+    the results it relied on linked. Consent first (search.ai_consent), a
+    per-account daily cap, nothing indexed. features.search.ai. docs/search.md.
+
+  [ calendar ]
+  * The AI: propose an event from pasted text, find out more (the web-search
+    tool, capped), relate events by meaning, the time zone of a place. Consent
+    first (calendar.ai_consent). features.calendar.ai. docs/calendar.md.
+
+  [ fleet ]
+  * hearth export | import carries ai.anthropic.key and ai.token.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 02:39:43 -0600
+
 hearthd (0.76.0) unstable; urgency=medium
 
   [ drive ]
