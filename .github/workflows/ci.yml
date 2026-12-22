@@ -527,7 +527,7 @@ jobs:
           if dpkg -s grafana >/dev/null 2>&1; then
             for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break; sleep 1; done
             curl -fsS -H "X-Remote-User: ann@example.test" http://127.0.0.1:3000/api/health | grep '"database": *"ok"' >/dev/null
-            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep -o '"uid":"hearth-[a-z-]*"' | sort -u | wc -l | grep -x 8 >/dev/null   # the shipped dashboards
+            curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep -o '"uid":"hearth-[a-z-]*"' | sort -u | wc -l | grep -x 9 >/dev/null   # the shipped dashboards
             curl -fsS -H "X-Remote-User: ann@example.test" "http://127.0.0.1:3000/api/search?type=dash-db" | grep '"uid":"hearth-fleet-overview"' >/dev/null                   # among them the fleet overview, the home dashboard
             curl -fsS -b /tmp/jar --cacert /tmp/hearth-ca.crt --resolve metrics.example.com:443:127.0.0.1 https://metrics.example.com/api/health | grep '"database": *"ok"' >/dev/null
           else
