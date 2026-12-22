@@ -254,7 +254,7 @@ is_deeply [ $m->forget ], [], 'a config hearth did not write stays';
     like join(' ', @{ cal(fcfg => { ai => { enabled => 1, model => 'bad model!' } })->check->{problems} }), qr/ai\.model must be a model name/, 'a model name is checked';
     is_deeply [ grep { /model/ } @{ cal(fcfg => { ai => { enabled => 1, model => 'claude-sonnet-5-5', research_model => 'claude-opus-5-5' } })->check->{problems} } ], [], 'real names pass';
     my $sch = Hearth::DB::Schema->new(dbh => undef, dir => "$FindBin::Bin/../schema");
-    is_deeply [ map { $_->{name} } $sch->available('calendar') ], ['ai_consent'], 'the calendar schema ships a migration';
+    is_deeply [ map { $_->{name} } $sch->available('calendar') ], ['ai_consent', 'mail_links'], 'the calendar schema ships a migration';
     like slurp("$FindBin::Bin/../schema/calendar/001_ai_consent.sql"), qr/account_id\s+bigint\s+NOT NULL REFERENCES identity\.accounts \(account_id\) ON DELETE CASCADE/, 'owned by the account: cascade';
 }
 

@@ -30,6 +30,10 @@ systemd/hearth-drive-purge.service usr/lib/systemd/system
 systemd/hearth-drive-purge.timer usr/lib/systemd/system
 systemd/hearth-search.service usr/lib/systemd/system
 systemd/hearth-calendar-web.service usr/lib/systemd/system
+systemd/hearth-calendar-purge.service usr/lib/systemd/system
+systemd/hearth-calendar-purge.timer usr/lib/systemd/system
+systemd/hearth-calendar-propose.service usr/lib/systemd/system
+systemd/hearth-calendar-propose.timer usr/lib/systemd/system
 systemd/hearth-contacts.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.service usr/lib/systemd/system
 systemd/hearth-contacts-purge.timer usr/lib/systemd/system

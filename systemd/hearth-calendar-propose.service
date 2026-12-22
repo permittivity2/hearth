@@ -1,0 +1,10 @@
+[Unit]
+Description=Hearth calendar -- the arrival runner: propose events from mail that came in
+Documentation=man:hearth(8)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth calendar propose-links
+# a stuck AI call must not pile runs up behind it
+TimeoutStartSec=300

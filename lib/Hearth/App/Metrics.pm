@@ -11,6 +11,7 @@ use Hearth;
 # not counted: a counter of what people do, not of what Prometheus does.
 #
 #   Hearth::App::Metrics::install($app, app => 'notes');     # in startup, before the app's own routes
+#   $app->{hearth_metrics}{extra} = sub { "my_gauge 1\n" };  # optional: an app's own lines, appended to the exposition
 
 my @BUCKETS = (0.005, 0.025, 0.1, 0.5, 1, 5);      # seconds: a fast page, a slow one, something wrong
 my $PAGE = 4096;                                   # /proc/self/statm counts pages
@@ -38,7 +39,8 @@ sub install ($app, %o) {
     $app->routes->get('/metrics')->to(cb => sub ($c) {
         $c->res->headers->content_type('text/plain; version=0.0.4; charset=utf-8');
         $c->res->headers->cache_control('no-store');
-        $c->render(data => render($m));
+        # an app's own gauges: a sub in $m->{extra} returning more exposition text (a failure costs only those lines)
+        $c->render(data => render($m) . ($m->{extra} ? (eval { $m->{extra}->() } // '') : ''));
     });
     return $m;
 }
