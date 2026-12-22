@@ -8,6 +8,7 @@ use Encode ();
 use MIME::Base64 ();
 use Time::Local qw(timelocal timegm);
 use Hearth::Util qw(valid_ipv4 bool);
+use Hearth::Drive::Extract ();
 
 # What the search page asks, live and on the person's own behalf -- no copy of
 # anyone's data here, only the question and the answer:
@@ -26,7 +27,11 @@ use Hearth::Util qw(valid_ipv4 bool);
 # hit is { kind, title, snippet, when, url }. One source failing costs the page
 # that section and nothing else. A date range (range => { from, to }, YYYY-MM-DD,
 # either end may be absent) narrows notes (updated), files (modified), calendar
-# (events in the range), mail (arrival); contacts have no date and ignore it.
+# (events in the range), mail (arrival); contacts have no date and ignore it. The files source also takes
+# filters on what the files say about themselves (file_filters: kind, camera, person, tag -- the drive's
+# index answers them); a photo's date for the range is the day it was TAKEN, and the hit says so. A file hit
+# carries only what a line may say (camera, size of the picture, a document's title) and never a sensitive
+# fact (a photo's coordinates): what Ask mode hands to a third party is built from these lines.
 
 sub new ($class, %o) {
     return bless {
@@ -92,7 +97,7 @@ sub all ($self, $acct, $q, @kinds) {
     my @run = grep { $self->has($_) } @kinds;
     my %r;
     my ($raw, $done);
-    if ($self->{token} && length($q // '') && grep { $_ eq 'mail' || ($_ eq 'files' && $self->{drive_url}) } @run) {
+    if ($self->{token} && (length($q // '') || %{ $self->file_filters }) && grep { $_ eq 'mail' || ($_ eq 'files' && $self->{drive_url}) } @run) {
         ($raw, $done) = eval { $self->{token}->($acct) };
         $self->{shared} = [ $raw, undef ] if defined $raw && length $raw;
     }
@@ -146,26 +151,38 @@ sub _cut ($hits, $limit) { my $total = @$hits; splice @$hits, $limit if @$hits >
 # folder, whereas this daemon's own user cannot read a shared (NFS, manage-gids) root -- see docs/backup.md,
 # "Shared storage". With no daemon address and a readable drive_root (tests, a lab) the same walk
 # (Hearth::Drive::Find) runs here. Either way the answer has the one shape of Hearth::Drive::Find.
+sub file_filters ($self, @set) {
+    if (@set) {
+        my %f;
+        for my $k (qw(kind camera person tag)) { my $v = $set[0]{$k}; next unless defined $v && !ref $v; $v =~ s/\s+/ /g; $v =~ s/^ | $//g; next unless length $v; next if $k eq 'kind' && $v !~ /^(?:image|video|audio|pdf|doc|archive)$/; $f{$k} = substr($v, 0, 100) }
+        $self->{file_filters} = \%f;
+        return $self;
+    }
+    return $self->{file_filters} // {};
+}
 sub files ($self, $acct, $q) {
-    my @words = _words($q) or return { hits => [], total => 0, error => undef };
+    my %ff = %{ $self->file_filters };
+    my @words = _words($q);
+    return { hits => [], total => 0, error => undef } unless @words || %ff;
     my ($t0, $t1) = _range_epochs($self->{range});
     my $r;
     if ($self->{drive_url}) {
         my ($raw, $done) = $self->_token($acct);
         die "could not ask the drive\n" unless defined $raw && length $raw;
-        $r = eval { $self->_drive_find($raw, $q, $t0, $t1) };
+        $r = eval { $self->_drive_find($raw, $q, $t0, $t1, %ff) };
         my $err = $@;
         eval { $done->() } if $done;
         die $err if $err;
     } else {
         require Hearth::Drive::Find;
-        $r = Hearth::Drive::Find::find("$self->{drive_root}/$acct->{account_id}", $q, limit => $self->{limit}, since => $t0, until => $t1);
+        $r = Hearth::Drive::Find::find("$self->{drive_root}/$acct->{account_id}", $q, limit => $self->{limit}, taken_from => $t0, taken_to => $t1, %ff);
     }
     my @hits = map { $self->_file_hit($_) } @{ $r->{hits} };
-    return { hits => \@hits, total => $r->{total} // scalar(@hits), more => ($r->{more} ? 1 : 0), truncated => ($r->{truncated} ? 1 : 0), error => undef };
+    return { hits => \@hits, total => $r->{total} // scalar(@hits), more => ($r->{more} ? 1 : 0), truncated => ($r->{truncated} ? 1 : 0), indexed => ($r->{indexed} ? 1 : 0), needs_index => ($r->{needs_index} ? 1 : 0), error => undef };
 }
-sub _drive_find ($self, $token, $q, $t0, $t1) {
-    my $qs = join '&', 'q=' . Mojo::Util::url_escape(Encode::encode('UTF-8', $q)), 'limit=' . $self->{limit}, (defined $t0 ? "since=$t0" : ()), (defined $t1 ? "until=$t1" : ());
+sub _drive_find ($self, $token, $q, $t0, $t1, %ff) {
+    my $qs = join '&', 'q=' . Mojo::Util::url_escape(Encode::encode('UTF-8', $q)), 'limit=' . $self->{limit}, (defined $t0 ? "taken_from=$t0" : ()), (defined $t1 ? "taken_to=$t1" : ()),
+        map { "$_=" . Mojo::Util::url_escape(Encode::encode('UTF-8', $ff{$_})) } sort keys %ff;
     my $res = eval { $self->{http}->('GET', "$self->{drive_url}/api/find?$qs", { Authorization => "Bearer $token", Accept => 'application/json' }, undef) };
     die "could not ask the drive\n" unless $res && ($res->{status} // 0) == 200;
     my $j = eval { Mojo::JSON::decode_json($res->{content}) };
@@ -176,8 +193,27 @@ sub _drive_find ($self, $token, $q, $t0, $t1) {
 sub _file_hit ($self, $h) {
     my $dir = $h->{rel} =~ m{(.*)/}s ? $1 : '';
     my $is_dir = $h->{is_dir} ? 1 : 0;
-    return { kind => ($is_dir ? 'folder' : 'file'), title => $h->{name}, snippet => (length $dir ? "in $dir" : 'in the top folder'), size => ($is_dir ? undef : $h->{size}),
-             when => _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel}) : undef) };
+    my $at = (!$is_dir && defined $h->{taken} && $h->{taken} =~ /^(\d{4}-\d\d-\d\d)/) ? "taken $1" : undef;
+    my $about = join ' · ', _file_facts($h->{facts});
+    return { kind => ($is_dir ? 'folder' : 'file'), title => $h->{name}, snippet => join(' · ', (length $dir ? "in $dir" : 'in the top folder'), (length $about ? $about : ())), size => ($is_dir ? undef : $h->{size}),
+             when => $at // _stamp($h->{mtime}), url => ($self->{urls}{drive} ? "$self->{urls}{drive}/" . ($is_dir ? 'f' : 'd') . '/' . join('/', map { Mojo::Util::url_escape(Encode::encode('UTF-8', $_)) } split m{/}, $h->{rel}) : undef) };
+}
+# what a file hit's line may say about the file: the camera, the picture's size, the length, a document's title, author and
+# pages. A key the catalogue marks sensitive is dropped here whatever the drive sent (defence in depth: Ask mode builds
+# its prompt from these lines, and a place never leaves the suite).
+sub _file_facts ($f) {
+    return () unless ref $f eq 'HASH';
+    my %f = map { $_ => $f->{$_} } grep { !Hearth::Drive::Extract::is_sensitive($_) && defined $f->{$_} && !ref $f->{$_} } keys %$f;
+    my @o;
+    my $cam = $f{'image.camera_model'} // $f{'image.camera_make'};
+    push @o, _trim($cam, 60) if defined $cam;
+    push @o, int($f{'media.width'}) . ' x ' . int($f{'media.height'}) if defined $f{'media.width'} && defined $f{'media.height'};
+    push @o, sprintf('%d:%02d', int($f{'media.duration_s'} / 60), int($f{'media.duration_s'}) % 60) if defined $f{'media.duration_s'};
+    push @o, _trim($f{'doc.title'}, 80) if defined $f{'doc.title'};
+    push @o, 'by ' . _trim($f{'doc.author'}, 60) if defined $f{'doc.author'};
+    push @o, int($f{'doc.page_count'}) . ' pages' if defined $f{'doc.page_count'};
+    push @o, _trim($f{'audio.artist'}, 60) if defined $f{'audio.artist'};
+    return @o;
 }
 sub _stamp ($t) { my @t = localtime $t; return sprintf('%04d-%02d-%02d %02d:%02d', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1]) }
 

@@ -8,6 +8,8 @@ use Hearth::Theme;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
 use Hearth::Drive::Find;
+use Hearth::Drive::Index;
+use Hearth::Drive::Extract ();
 use Hearth::Drive::Zip;
 use Hearth::Util qw(parse_size size_text);
 
@@ -94,6 +96,11 @@ sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /
 sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
 sub store ($self, @set) { return $self->store_for('store', 'Hearth::Drive::Store', @set) }
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays
+# the index of the account's files (Hearth::Drive::Index): undef until its tables are there (the daemon may start before the
+# first apply migrated them); every use of it is best effort -- the page works without it
+sub file_index ($self, @set) { return $self->store_for('index', 'Hearth::Drive::Index', @set) }
+sub index_ok ($self) { return $self->{index_ok} ||= eval { $self->file_index->ok } ? 1 : 0 }
+sub with_index ($self, $do) { return undef unless $self->index_ok; my @r = eval { $do->($self->file_index) }; $self->log->warn("drive index: $@") if $@; return $r[0] }
 # who is this, for /dav-auth: the login service's /auth with the request's credentials, as
 # { status, headers => { 'X-Hearth-Account' => ..., 'WWW-Authenticate' => ... } } (a fake in tests)
 has auth_check => sub ($self) {
@@ -314,6 +321,7 @@ sub startup ($self) {
     $me->get('/search')->to('main#search');
     $me->get('/api/tree')->to('main#api_tree');
     $me->get('/api/list')->to('main#api_list');
+    $me->get('/api/item')->to('main#api_item');
     $me->get('/share')->to('main#share_panel');
     $me->get('/sync')->to('main#sync');
     $me->get('/trash')->to('main#trash_list');
@@ -541,8 +549,46 @@ sub api_find ($c) {
     my $limit = $c->param('limit') // 20;
     $limit = 20 unless $limit =~ /^\d+$/ && $limit > 0;
     $limit = 200 if $limit > 200;
-    my %t = map { my $v = $c->param($_); (defined $v && $v =~ /^\d{1,12}$/) ? ($_ => $v + 0) : () } qw(since until);
-    return $c->render(json => Hearth::Drive::Find::find($c->home, $q, limit => $limit + 0, %t));
+    my %t = map { my $v = $c->param($_); (defined $v && $v =~ /^\d{1,12}$/) ? ($_ => $v + 0) : () } qw(since until taken_from taken_to);
+    my %f = map { my $v = $c->param($_); (defined $v && length $v) ? ($_ => substr($v, 0, 200)) : () } qw(camera person tag);
+    my $kind = $c->param('kind');
+    $f{kind} = $kind if defined $kind && $kind =~ /^(?:image|video|audio|pdf|doc|archive)$/;
+    # the index answers once the account has been swept (words match the facts too, and it is instant); before that the walk does,
+    # and says `indexed: false`
+    my $id = $c->current->{account_id};
+    my $home = $c->home;
+    my $r = $c->app->with_index(sub ($ix) { $ix->swept($id) ? Hearth::Drive::Find::from_index($ix, $id, $home, $q, limit => $limit + 0, %t, %f) : undef });
+    return $c->render(json => $r // Hearth::Drive::Find::find($home, $q, limit => $limit + 0, %t, %f));
+}
+
+# GET /api/item?path=<rel> -- what the file says about itself, for the details pane and the quick view's bar:
+# { path, name, is_dir, kind, size, mtime, mime, indexed, taken, bar, rows: [ { label, text, sensitive } ], people, tags }.
+# As the owner: the place (GPS) is among the rows, here and nowhere else. A file the index has not read yet (or has
+# read before it changed) is read now, so the pane works before the first sweep.
+sub api_item ($c) {
+    $c->res->headers->cache_control('no-store');
+    my ($rel, $path) = $c->resolve($c->param('path'));
+    return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel && length $rel;
+    return $c->render(json => { error => 'no such file or folder' }, status => 404) unless -e $path && !-l $path;
+    my @st = stat $path;
+    my $dir = -d _ ? 1 : 0;
+    my $name = $rel =~ s{.*/}{}r;
+    my %out = (path => $rel, name => $name, is_dir => ($dir ? \1 : \0), kind => ($dir ? undef : Hearth::Drive::Extract::kind_of($name)), size => ($dir ? undef : $st[7] + 0), mtime => $st[9] + 0,
+               mime => ($dir ? undef : Hearth::Drive::Extract::mime_of($name)), indexed => \0, taken => undef, bar => '', rows => [], people => [], tags => []);
+    return $c->render(json => \%out) if $dir;
+    my $id = $c->current->{account_id};
+    my $f = $c->app->with_index(sub ($ix) {
+        my $f = $ix->facts($id, $rel, owner => 1);
+        if (!$f || !defined $f->{extractor_version} || $f->{mtime} != $st[9] || ($f->{size} // -1) != $st[7]) { $ix->record_file($id, $rel, $path); $f = $ix->facts($id, $rel, owner => 1) }
+        return $f;
+    });
+    if ($f) {
+        @out{qw(indexed taken people tags)} = (\1, $f->{taken}, $f->{people}, $f->{tags});
+        $out{rows} = Hearth::Drive::Extract::rows($f->{facts}, owner => 1);
+        $out{bar} = Hearth::Drive::Extract::bar_line($f->{facts});
+        $out{mime} //= $f->{mime};
+    }
+    return $c->render(json => \%out);
 }
 
 # the tree's arrows: a folder's sub-folders as JSON
@@ -634,6 +680,10 @@ sub upload ($c) {
         $used += $u->size - ($was // 0);
         $c->app->add_usage($id, $u->size - ($was // 0), defined $was ? 0 : 1);
         $n++;
+        # the new file's own facts, now: ExifTool reads headers in milliseconds (a 10 s alarm), so a photo shows its camera and
+        # date the moment it is there (best effort: the nightly sweep catches whatever this misses)
+        my $irel = join '/', grep { length } $rel, (length $sub ? $sub : ()), $name;
+        $c->app->with_index(sub ($ix) { $ix->record_file($id, $irel, $file) });
     }
     for (@skipped) { next unless exists $under{$_}; my $k = $under{$_}; $_ .= ' (not a usable name' . ($k ? ", $k file" . ($k == 1 ? '' : 's') . ' in it' : '') . ')' }
     my $notice = ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . ($made ? ($made == 1 ? ' 1 folder created.' : " $made folders created.") : '') . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '');
@@ -665,6 +715,7 @@ sub rename ($c) {
     my $to = ($path =~ s{/[^/]+$}{}r) . '/' . encode('UTF-8', $name);
     if (-e $to) { $c->flash(error => "There is already something called $name here."); return $c->_back($parent) }
     rename $path, $to or return $c->render(text => "Cannot rename: $!\n", status => 500);
+    { my ($id, $new) = ($c->current->{account_id}, (length $parent ? "$parent/" : '') . $name); $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) }) }
     $c->flash(notice => 'Renamed to ' . $name . '.');
     return $c->_back($parent);
 }
@@ -724,7 +775,7 @@ sub paths_of ($c) {
 sub delete ($c) {
     my @paths = $c->paths_of;
     return $c->bad unless @paths;
-    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel) });
+    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel); my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->forget($id, $rel) }) });
     if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
     my $said = !@$done ? '' : (@$done == 1 ? ($done->[0]{dir} ? "Folder $done->[0]{name}" : $done->[0]{name}) : _count(scalar @$done)) . ' moved to the trash.';
     return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said, trashed => $c->trash->count);
@@ -753,6 +804,8 @@ sub move ($c) {
         my $dest = "$tpath/" . encode('UTF-8', $name);
         die "There is already something called $name there.\n" if -e $dest || -l $dest;
         CORE::rename($path, $dest) or die "Cannot move it: $!\n";
+        my ($id, $new) = ($c->current->{account_id}, (length $trel ? "$trel/" : '') . $name);
+        $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) });
     });
     if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
     my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' moved to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
@@ -1633,7 +1686,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
 % }
 </form>
 <datalist id="drive-folders"><option value="/">My Drive</option><% for my $f (@{ stash('folders') // [] }) { %><option value="<%= $f %>"></option><% } %></datalist>
-<table class="table table--sticky files" data-quick data-total="<%= $total // scalar @$items %>"<%== defined(stash('list_url')) ? ' data-folder="' . Mojo::Util::xml_escape($back) . '" data-list="' . Mojo::Util::xml_escape(stash('list_url')) . '" data-dl="' . stash('dl_base') . '"' : '' %>>
+<table class="table table--sticky files" data-quick data-info="/api/item" data-total="<%= $total // scalar @$items %>"<%== defined(stash('list_url')) ? ' data-folder="' . Mojo::Util::xml_escape($back) . '" data-list="' . Mojo::Util::xml_escape(stash('list_url')) . '" data-dl="' . stash('dl_base') . '"' : '' %>>
 <thead><tr><th class="col-sel"><input type="checkbox" class="sel-all" aria-label="Select everything here" title="Select everything here"></th><th class="col-name">Name</th><th class="num col-size">Size</th><th class="col-shared">Shared</th><th class="hide-md">Uploaded</th><th class="hide-md">Type</th><th class="col-act"><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 % for my $it (@$items) {
@@ -1655,7 +1708,7 @@ html:not(.js) .sel-all { display: none; }   /* select-all is nothing without a s
   <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
 </div></details>
 <details class="pop pop--right rowmenu" id="rowpop" hidden><summary class="btn btn-ghost btn-sm rowact" aria-label="Actions" title="Actions"></summary><div class="pop__panel">
-  <a class="menu-item rp-open" href="#">Open</a><a class="menu-item rp-dl" href="#">Download</a><a class="menu-item rp-tab" href="#" target="_blank" rel="noopener">Open in a new tab</a>
+  <a class="menu-item rp-open" href="#">Open</a><a class="menu-item rp-dl" href="#">Download</a><a class="menu-item rp-tab" href="#" target="_blank" rel="noopener">Open in a new tab</a><a class="menu-item rp-info" href="#">Details</a>
 %= include '_itemmenu', rel => '', name => ''
   <button type="button" class="btn btn-ghost btn-sm pop__close">Close</button>
 </div></details>
@@ -1760,6 +1813,22 @@ html.qv-open { overflow: hidden; }
 .qv__nav[disabled] { display: none; }
 .qv__prev { left: var(--space-4); } .qv__prev svg { transform: rotate(180deg); }
 .qv__next { right: var(--space-4); }
+.qv__facts { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--app-sm); color: var(--text-muted); }
+.qv__facts:empty { display: none; }
+/* the details pane: a panel on the right, over the page and over the quick view; what the file says about itself */
+.info[hidden] { display: none; }
+.info { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 100%); z-index: calc(var(--z-modal) + 1); display: flex; flex-direction: column; background: var(--surface-raised); color: var(--text-primary); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
+.info__head { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--border-strong); }
+.info__title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-semibold); color: var(--silver-bright); }
+.info__body { flex: 1 1 auto; overflow: auto; padding: var(--space-3) var(--space-4); }
+.info__list { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-3); font-size: var(--app-sm); }
+.info__list dt { color: var(--text-muted); }
+.info__list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.info__only { margin-left: var(--space-2); font-size: var(--app-xs, var(--app-sm)); color: var(--text-muted); }
+.info__h { margin: var(--space-4) 0 var(--space-1); font-size: var(--app-sm); font-weight: var(--weight-semibold); color: var(--text-muted); }
+.info__chips { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.info__chips li { padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-pill); font-size: var(--app-sm); }
+.info__none { color: var(--text-muted); font-size: var(--app-sm); }
 @media (max-width: 860px) {
   /* a phone: the whole screen, the file edge to edge; the arrows are swipes */
   .qv__stage { padding: 0; }
@@ -1769,11 +1838,15 @@ html.qv-open { overflow: hidden; }
 }
 </style>
 <div class="qv" id="qv" role="dialog" aria-modal="true" aria-label="Preview" hidden>
-  <div class="qv__bar"><span class="qv__name"></span><span class="qv__size"></span><span class="qv__gap"></span><span class="qv__pos" aria-live="polite"></span><a class="btn btn-sm qv__dl" href="#" download>Download</a><button type="button" class="btn btn-ghost btn-sm qv__close" aria-label="Close preview" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div class="qv__bar"><span class="qv__name"></span><span class="qv__size"></span><span class="qv__facts"></span><span class="qv__gap"></span><span class="qv__pos" aria-live="polite"></span><button type="button" class="btn btn-sm qv__info" hidden title="What this file says about itself (i)">Details</button><a class="btn btn-sm qv__dl" href="#" download>Download</a><button type="button" class="btn btn-ghost btn-sm qv__close" aria-label="Close preview" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
   <div class="qv__stage"></div>
   <button type="button" class="qv__nav qv__prev" aria-label="Previous file" title="Previous (left arrow)"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
   <button type="button" class="qv__nav qv__next" aria-label="Next file" title="Next (right arrow)"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
 </div>
+<aside class="info" id="info" aria-label="Details" hidden>
+  <div class="info__head"><span class="info__title"></span><button type="button" class="btn btn-ghost btn-sm info__close" aria-label="Close details" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div class="info__body"></div>
+</aside>
 <script>
 (function () {
   'use strict';
@@ -1789,6 +1862,71 @@ html.qv-open { overflow: hidden; }
   function rows() { return Array.prototype.slice.call(tbody.querySelectorAll('tr')); }
   function linkOf(tr) { return tr.querySelector('td.n a.name'); }
   function boxOf(tr) { return tr.querySelector('input.sel'); }
+
+  /* --- the details pane: what the file says about itself (GET /api/item as the owner; only where the table says so) --- */
+  var infoUrl = table.dataset.info || '', pane = document.getElementById('info'), infoBtn = ov.querySelector('.qv__info'), factsEl = ov.querySelector('.qv__facts');
+  var infoCache = {}, infoRel = null, infoSeq = 0;
+  function relOfEntry(en) {
+    if (en.rel) return en.rel;
+    var tr = en.tr; var b = tr && boxOf(tr); if (b) return b.value;
+    var dlb = table.dataset.dl || '/d/', h = en.href || ''; if (h.indexOf(dlb) !== 0) return '';
+    try { return h.slice(dlb.length).split('/').map(decodeURIComponent).join('/'); } catch (e) { return ''; }
+  }
+  function getItem(rel) {
+    if (!infoUrl || !rel) return Promise.resolve(null);
+    if (infoCache[rel]) return infoCache[rel];
+    return infoCache[rel] = fetch(infoUrl + '?path=' + encodeURIComponent(rel), { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .catch(function () { delete infoCache[rel]; return null; });
+  }
+  function fillPane(d, rel) {
+    var body = pane.querySelector('.info__body'); body.textContent = '';
+    pane.querySelector('.info__title').textContent = d ? d.name : rel.replace(/.*\//, '');
+    if (!d) { body.appendChild(node('div', 'info__none', 'No details are available for this item.')); return; }
+    var dl = node('dl', 'info__list');
+    function row(k, v, only) { var dd = node('dd', null, v); if (only) dd.appendChild(node('span', 'info__only', 'only you see this')); dl.appendChild(node('dt', null, k)); dl.appendChild(dd); }
+    row('Name', d.name);
+    if (d.size != null) row('Size', humanSize(d.size));
+    if (d.mime) row('Type', d.mime);
+    row('Modified', new Date(d.mtime * 1000).toLocaleString());
+    (d.rows || []).forEach(function (r) { row(r.label, r.text, r.sensitive); });
+    body.appendChild(dl);
+    if (d.people && d.people.length) { body.appendChild(node('div', 'info__h', 'People')); var ul = node('ul', 'info__chips'); d.people.forEach(function (p) { ul.appendChild(node('li', null, p)); }); body.appendChild(ul); }
+    if (d.tags && d.tags.length) { body.appendChild(node('div', 'info__h', 'Tags')); var tl = node('ul', 'info__chips'); d.tags.forEach(function (t) { tl.appendChild(node('li', null, t.replace(/\|/g, ' / '))); }); body.appendChild(tl); }
+    if (!d.indexed) body.appendChild(node('div', 'info__none', 'This file has not been read yet; its details appear after the next sweep.'));
+  }
+  function openInfo(rel) {
+    if (!pane || !rel) return;
+    infoRel = rel; var token = ++infoSeq;
+    pane.hidden = false; pane.querySelector('.info__title').textContent = rel.replace(/.*\//, ''); pane.querySelector('.info__body').textContent = '';
+    getItem(rel).then(function (d) { if (token === infoSeq && !pane.hidden) fillPane(d, rel); });
+  }
+  function closeInfo() { if (pane) { pane.hidden = true; infoRel = null; ++infoSeq; } }
+  function barFacts(en) {                              /* "taken 2026-08-03 - Camera" in the quick view's bar, once the facts are there */
+    if (!infoUrl || !factsEl) return;
+    factsEl.textContent = '';
+    var rel = relOfEntry(en);
+    getItem(rel).then(function (d) { if (cur === en && d && d.bar) factsEl.textContent = d.bar; });
+    if (pane && !pane.hidden) openInfo(rel);          /* an open pane follows the file */
+  }
+  if (pane) {
+    pane.querySelector('.info__close').addEventListener('click', closeInfo);
+    if (infoUrl && infoBtn) {
+      infoBtn.hidden = false;
+      infoBtn.addEventListener('click', function () { if (!pane.hidden) closeInfo(); else if (cur) openInfo(relOfEntry(cur)); });
+      document.addEventListener('click', function (e) {
+        var a = e.target.closest('.rp-info'); if (!a) return;
+        e.preventDefault();
+        var inp = a.closest('.pop') && a.closest('.pop').querySelector('input[name="path"]');
+        if (inp && inp.value) { var pop = a.closest('details'); if (pop) pop.open = false; openInfo(inp.value); }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === 'Escape' && !pane.hidden) { e.preventDefault(); e.stopImmediatePropagation(); closeInfo(); }
+        else if (e.key === 'i' && !ov.hidden && !(e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) { e.preventDefault(); infoBtn.click(); }
+      }, true);
+    } else { document.querySelectorAll('.rp-info').forEach(function (a) { a.hidden = true; }); }
+  }
 
   /* --- the selection: a ticked checkbox where a row has one (so the bar's actions see it), else the row's own class --- */
   function isOn(tr) { var b = boxOf(tr); return b ? b.checked : tr.classList.contains('is-selected'); }
@@ -1860,7 +1998,7 @@ html.qv-open { overflow: hidden; }
     asked = fetch(listUrl, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
-        full = (d.items || []).filter(function (i) { return i.kind; }).map(function (i) { return { name: i.name, kind: i.kind, href: dlBase + i.rel.split('/').map(encodeURIComponent).join('/'), size: humanSize(i.size) }; });
+        full = (d.items || []).filter(function (i) { return i.kind; }).map(function (i) { return { name: i.name, kind: i.kind, rel: i.rel, href: dlBase + i.rel.split('/').map(encodeURIComponent).join('/'), size: humanSize(i.size) }; });
         truncated = !!d.truncated;
         return full;
       })
@@ -1905,6 +2043,7 @@ html.qv-open { overflow: hidden; }
     if (!coarse) only(tr);                            /* the list underneath follows when the file is on this page (not on a touch screen: opening is not selecting) */
     if (tr && tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
     try { history.replaceState(null, '', location.pathname + location.search + '#view=' + encodeURIComponent(name)); } catch (e) { /* the address stays as it was */ }
+    barFacts(en);
     if (list[i + 1] && list[i + 1].kind === 'image') { var n = new Image(); n.src = list[i + 1].href + '?inline=1'; }   /* the next picture is fetched while this one is looked at */
     if (!ov.contains(document.activeElement)) closeBtn.focus();
     if (!asked) loadList().then(function () { if (cur === en) where(); });   /* the whole folder, once: the position and the arrows catch up */
@@ -1917,7 +2056,7 @@ html.qv-open { overflow: hidden; }
   }
   function close() {
     if (ov.hidden) return;
-    ++seq; ov.hidden = true; stage.textContent = ''; cur = null;   /* an emptied stage stops a playing video */
+    ++seq; ov.hidden = true; stage.textContent = ''; cur = null; if (factsEl) factsEl.textContent = '';   /* an emptied stage stops a playing video */
     document.documentElement.classList.remove('qv-open');
     try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* as it was */ }
     if (opener && opener.focus) opener.focus({ preventScroll: true });
