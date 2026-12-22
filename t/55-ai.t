@@ -368,6 +368,12 @@ for my $f (qw(001_requests 002_web_searches)) { ok -f "$FindBin::Bin/../schema/a
     is_deeply [ map { $_->{what} } mod()->data ], [ 'the AI accounting (schema ai)', 'the AI token', 'the Anthropic API key' ];
 }
 
+# ---- the module loads before the feature's packages are installed (hearth enable reads it first): no Mojolicious at load
+{
+    my $out = `$^X -I$FindBin::Bin/../lib -e 'BEGIN { unshift \@INC, sub { die "Mojo needed at load: \$_[1]\\n" if \$_[1] =~ m{^Mojo} ; return } } require Hearth::AI; print "loaded\\n"' 2>&1`;
+    is $out, "loaded\n", 'Hearth::AI loads without Mojolicious installed';
+}
+
 # ---- the shipped pieces -------------------------------------------------------------------------------------------------------------------------
 {
     my $root = "$FindBin::Bin/..";

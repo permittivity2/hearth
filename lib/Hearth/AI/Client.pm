@@ -2,8 +2,6 @@ package Hearth::AI::Client;
 use v5.36;
 use JSON::PP ();
 use File::Temp ();
-use Mojo::UserAgent;
-use Mojo::Promise;
 use Hearth::Util qw(read_secret bool errmsg);
 
 # What every other feature calls to ask a model something (docs/ai.md): the Messages API request
@@ -105,6 +103,7 @@ sub _hearth_ca ($self) {
 
 sub ua ($self) {
     return $self->{ua} //= do {
+        require Mojo::UserAgent;     # not at load: the module is read before the feature's packages are installed
         my $ua = Mojo::UserAgent->new(connect_timeout => $self->{connect_timeout}, inactivity_timeout => $self->{timeout}, request_timeout => $self->{timeout});
         $ua->ioloop($self->{ioloop}) if $self->{ioloop};
         # the Hearth CA and the system store together: one file, which Mojo hands to OpenSSL as the CA file
@@ -179,6 +178,7 @@ sub messages ($self, $req, %o) {
 }
 
 sub messages_p ($self, $req, %o) {
+    require Mojo::Promise;
     my ($body, $h, @urls) = eval { $self->_prepare($req, %o) } or return Mojo::Promise->reject(($@ // 'AI request failed') =~ s/\s+\z//r);
     return $self->_try_p("/v1/messages", 'POST', $h, $body, \@urls, 0, []);
 }

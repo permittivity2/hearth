@@ -278,7 +278,7 @@ sub cmd_key ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth ai key   (the key is read from standard input: sudo hearth ai key < <file>)\n" if @args;
     my $k = $self->read_secret_stdin('Anthropic API key');
-    die "that does not look like an API key (printable characters, no spaces, at least 8)\n" unless $k =~ /\A[\x21-\x7e]{8,}\z/;
+    die "that does not look like an API key (printable characters, no spaces, at least 6)\n" unless $k =~ /\A[\x21-\x7e]{6,}\z/;
     if ($self->dry_run) { $self->say('would set the Anthropic API key'); return 0 }
     write_secret($self->key_file, $k);
     my $gid = (getgrnam('hearth'))[2];
