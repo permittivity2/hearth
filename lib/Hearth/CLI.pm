@@ -82,7 +82,24 @@ sub run_module ($self, $word, @args) {
     my $name = $self->features->by_command($word) // die "unknown command '$word' (hearth help lists them)\n";
     my $class = $self->features->get($name)->{module}
         or die "usage: $name has no commands of its own (hearth status $name, hearth enable $name)\n";
+    return $self->run_elsewhere($word, $name, @args) if $self->runs_elsewhere($name, @args);
     return $self->module($name)->run(@args);
+}
+
+# `hearth <feature> <verb> ...` on a node where the feature is off, with fleet.nodes in the config: the verb goes to a node that
+# runs it (Hearth::Fleet::run_elsewhere, docs/fleet.md "One hearth"). Not for help, and not on a node that is itself running a
+# verb for a master (HEARTH_FLEET_INSIDE: it must not be sent on again); without fleet.nodes the old message stands.
+sub runs_elsewhere ($self, $name, $verb = undef, @) {
+    return 0 if $ENV{HEARTH_FLEET_INSIDE} || $self->config->is_enabled($name);
+    return 0 if !defined $verb || $verb =~ /^(?:help|--help|-h)$/;
+    my $f = $self->config->load->{fleet};
+    my $n = ref $f eq 'HASH' ? $f->{nodes} : undef;
+    return (ref $n eq 'ARRAY' ? scalar @$n : defined $n ? 1 : 0) ? 1 : 0;
+}
+sub run_elsewhere ($self, $word, $name, @args) {
+    require Hearth::Fleet;
+    my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
+    return $fleet->run_elsewhere($name, $word, @args);
 }
 
 # what an enable or disable applies: the feature alone (plus the modules that go after the others),
@@ -360,8 +377,8 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
-    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|job|trust|forget|dns-challenge)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
-    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | job | trust | forget | dns-challenge   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
@@ -562,13 +579,15 @@ usage: hearth <command> [options]
   fleet nodes            every node's fleet listener: answering, its certificate name, hearthd, last contact
   fleet ask <node> status|doctor|features   a node's hearth --json <verb> through its listener (signed)
   fleet run <node> apply|upgrade   start the job on the node through its listener and follow it (job <node> <id>)
+  fleet exec <node> <verb> [<arg>...]   run hearth <verb> on that node through its listener (root there, no stdin)
   fleet trust <node> <name>   pin a node's certificate name by hand (a node of another suite); forget <node> clears a pin
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an
                          MCP client (claude mcp add <name> -- ssh <node> sudo hearth mcp); --list shows the tools
   <feature> <verb>       a feature's own commands, e.g. hearth registrar domains,
-                         hearth db status, hearth account list  (hearth <feature> help)
+                         hearth db status, hearth account list  (hearth <feature> help); where the feature is
+                         off and fleet.nodes is set, it runs on a node that has it
   version | help
 
 options: --force (-f)  enable past the RAM check     --dry-run (-n)  show, change nothing

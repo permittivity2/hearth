@@ -99,19 +99,46 @@ sub run_cmd (@cmd) {
         print {$ifh} $opt->{stdin};
         seek $ifh, 0, 0;
     }
+    my $limited = defined $opt->{max} || defined $opt->{timeout};
     my $pid = open(my $ofh, '-|') // die "fork: $!\n";
     if (!$pid) {
+        setpgrp(0, 0) if $limited;      # one process group to kill on a timeout
         open STDERR, '>&', $efh or exit 126;
         if ($ifh) { open STDIN, '<&', $ifh or exit 126 }
         if (defined $opt->{cwd}) { chdir $opt->{cwd} or exit 126 }
         exec { $cmd[0] } @cmd;
         exit 127;
     }
-    my $out = do { local $/; <$ofh> // '' };
+    my ($out, $cut, $timed_out) = ('', 0, 0);
+    if ($limited) {
+        # opt max: keep at most that many bytes of stdout and of stderr (the rest is read and dropped, so the child
+        # never blocks); opt timeout: seconds, then the child's group is killed, the exit is 124 and opt timed_out is
+        # set -- a backstop, a caller that wants a clean stop wraps the command in timeout(1)
+        my $max = $opt->{max} // 0;
+        my $deadline = defined $opt->{timeout} ? time + $opt->{timeout} : undef;
+        require IO::Select;
+        my $sel = IO::Select->new($ofh);
+        while (1) {
+            my $wait = defined $deadline ? $deadline - time : 1;
+            if ($wait <= 0) { $timed_out = 1; last }
+            next unless $sel->can_read($wait > 1 ? 1 : $wait);
+            my $n = sysread($ofh, my $chunk, 65536);
+            last unless $n;
+            if ($max && length $out >= $max) { $cut = 1; next }
+            $out .= $chunk;
+            if ($max && length $out > $max) { $out = substr $out, 0, $max; $cut = 1 }
+        }
+        if ($timed_out) { kill 'TERM', -$pid; select undef, undef, undef, 1; kill 'KILL', -$pid }
+    }
+    else { $out = do { local $/; <$ofh> // '' } }
     close $ofh;
-    my $exit = $? == -1 ? 127 : ($? >> 8);
+    my $exit = $timed_out ? 124 : $? == -1 ? 127 : ($? >> 8);
+    $opt->{timed_out} = 1 if $timed_out;
     seek $efh, 0, 0;
-    my $err = do { local $/; <$efh> // '' };
+    my $err;
+    if (defined $opt->{max}) { read $efh, $err, $opt->{max} + 1; $err //= ''; if (length $err > $opt->{max}) { $err = substr $err, 0, $opt->{max}; $cut = 1 } }
+    else { $err = do { local $/; <$efh> // '' } }
+    $opt->{truncated} = 1 if $cut;
     close $efh;
     return ($exit, $out, $err);
 }

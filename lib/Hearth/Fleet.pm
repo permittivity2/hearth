@@ -7,6 +7,7 @@ use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
 use POSIX ();
+use File::Path ();
 use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 
 # `hearth fleet ...`: the fleet-wide half of "off is asserted" -- every node's enabled set,
@@ -32,6 +33,9 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #                                 in the suite's database (fleet.overview) and in a file here, for the admin page
 #                                 of every login node; a node that asks no nodes reads what the masters kept
 #   nodes|ask|run|job             one node: its listener, a verb, a job
+#   exec                          any other verb on one node, through its listener (POST /verb); the same path a
+#                                 `hearth <feature> <verb>` takes by itself on a node where <feature> is not enabled
+#                                 (docs/fleet.md "One hearth")
 #   key|allow|deny                this node's master key; who may ask this node
 #   trust|forget                  the certificate name pinned for a node: asserted by hand (a node of another
 #                                 suite), or cleared (a rebuilt node)
@@ -63,6 +67,7 @@ sub verbs ($self) {
         { name => 'ask', args => '<node> status|doctor|features', summary => 'the node\'s `hearth --json <verb>` through its listener; the exit code is the node\'s', root => 1, read => 1 },
         { name => 'run', args => '<node> apply|upgrade [--no-wait]', summary => 'start hearth apply or the hearthd upgrade on the node as a job and follow it to the end', root => 1 },
         { name => 'job', args => '<node> <id>', summary => 'a job\'s state and log', root => 1, read => 1 },
+        { name => 'exec', args => '<node> <verb> [<arg>...]', summary => 'run `hearth <verb> <arg>...` on that node through its listener (root there, no stdin; its output and exit code come back as they were); what a feature\'s verb does by itself when the feature is not enabled here', root => 1 },
         { name => 'trust', args => '<node> <certificate name>', summary => 'pin the node\'s certificate name by hand: a node of another suite this one asks (an edge in front of two suites)', root => 1 },
         { name => 'forget', args => '<node>', summary => 'clear the certificate name pinned for the node (a rebuilt node, or one trusted by hand)', root => 1 },
         { name => 'dns-challenge', args => '<node> set <name> <value> | <node> clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) on a dns node through its listener -- what the certbot hook does on a node without the dns feature (fleet.dns)', code => 'cmd_dns_challenge', root => 1 },
@@ -527,6 +532,135 @@ sub cmd_run ($self, @args) {
     if ($self->opt('json')) { $self->json({ map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(node job what state rc note log) }) }
     else { $self->say("$host: $what " . ($s->{state} eq 'done' ? 'done' : 'FAILED (exit ' . ($s->{rc} // '?') . ')') . ($s->{note} ? " -- $s->{note}" : '')) }
     return $s->{state} eq 'done' ? 0 : ($s->{rc} || 1);
+}
+
+# ---- one hearth: a verb on the node that runs the feature (docs/fleet.md "One hearth") -------------------
+
+use constant FEATURES_TTL => 60;      # seconds the node -> enabled features map is kept
+sub features_file { return $ENV{HEARTH_FLEET_FEATURES} // '/var/lib/hearth/fleet-features.json' }
+
+# the global options the command line carried, to give the verb on the other node the same ones (they sit after its first word:
+# an option may not come first, and a `--` in the arguments must not turn them into arguments)
+sub forwarded_opts ($self) {
+    my $o = $self->{cli}{opt};
+    return map { $o->{$_} ? "--$_" : () } qw(json force dry-run verbose quiet data);
+}
+
+# `hearth <argv...>` on a node, its stdout and stderr to ours, its exit code returned. Dies with the reason when it could not be
+# run there (unreachable, key refused, verb refused).
+sub run_on ($self, $node, @argv) {
+    $self->{cli}->need_root('fleet exec');
+    my ($first, @rest) = @argv;
+    my $a = $self->client->verb($node, [ $first, $self->forwarded_opts, @rest ]);
+    print { $self->{cli}{out} } $a->{out} if length $a->{out};
+    print { $self->{cli}{err} } $a->{err} if length $a->{err};
+    return $a->{rc};
+}
+
+# `hearth fleet exec <node> <verb> [<arg>...]`
+sub cmd_exec ($self, @args) {
+    die "usage: hearth fleet exec <node> <verb> [<arg>...]\n" unless @args >= 2 && $args[0] !~ /^-/;
+    my ($node, @argv) = @args;
+    if ($self->dry_run) { $self->say('would run on ' . Hearth::Fleet::Client::host_of($node) . ": hearth @argv"); return 0 }
+    return $self->run_on($node, @argv);
+}
+
+# status of every node in fleet.nodes, asked at once like ask_both: [ answers ] in the order given
+sub ask_all ($self, $what, @nodes) {
+    my $par = $self->{parallel} // 1;
+    return map { $self->ask($_, $what) } @nodes unless $par && @nodes > 1;
+    my @out;
+    while (my @batch = splice @nodes, 0, PARALLEL) {
+        my @kids;
+        for my $node (@batch) {
+            pipe(my $r, my $w) or die "pipe: $!\n";
+            my $pid = fork;
+            die "fork: $!\n" unless defined $pid;
+            if (!$pid) {
+                close $r;
+                my $a = eval { $self->ask($node, $what) } // { node => $node, error => Hearth::Fleet::Client::host_of($node) . ': asking failed: ' . errmsg($@) };
+                print {$w} JSON::PP->new->encode($a);
+                close $w;
+                POSIX::_exit(0);
+            }
+            close $w;
+            push @kids, [ $node, $pid, $r ];
+        }
+        for my $k (@kids) {
+            my ($node, $pid, $r) = @$k;
+            my $txt = do { local $/; <$r> };
+            close $r;
+            waitpid $pid, 0;
+            my $a = eval { JSON::PP->new->decode($txt // '') };
+            push @out, ref $a eq 'HASH' ? $a : { node => $node, error => Hearth::Fleet::Client::host_of($node) . ': the ask of this node died without an answer' };
+        }
+    }
+    return @out;
+}
+
+# what every node of fleet.nodes enables, kept FEATURES_TTL seconds in features_file: { at, nodes => [ { node, name, features => [enabled],
+# vips => [ { feature, held } ] } ], errors => [ "..." ] } -- only nodes that answered. $o{fresh}: ask again whatever the file says.
+sub features_map ($self, %o) {
+    my @nodes = $self->nodes;
+    my $key = join ',', @nodes;
+    my $f = features_file();
+    my $now = time;
+    if (!$o{fresh} && -f $f) {
+        my $c = eval { JSON::PP->new->decode(slurp($f)) };
+        return $c if ref $c eq 'HASH' && ($c->{key} // '') eq $key && ref $c->{nodes} eq 'ARRAY' && ($c->{at} // 0) <= $now && $now - $c->{at} < FEATURES_TTL;
+    }
+    my (@rows, @errors);
+    for my $a ($self->ask_all('status', @nodes)) {
+        if ($a->{error}) { push @errors, $a->{error}; next }
+        push @rows, { node => $a->{node}, name => ($a->{hostname} // Hearth::Fleet::Client::host_of($a->{node})),
+                      features => [ map { $_->{name} } grep { ref $_ eq 'HASH' && Hearth::Util::bool($_->{enabled}) } @{ $a->{features} // [] } ],
+                      vips => [ map { { feature => $_->{feature}, held => ($_->{held} ? 1 : 0) } } grep { ref $_ eq 'HASH' && defined $_->{feature} } @{ $a->{vips} // [] } ] };
+    }
+    my $m = { at => $now, key => $key, nodes => \@rows, errors => \@errors };
+    eval {
+        my $dir = $f =~ s{/[^/]+$}{}r;
+        File::Path::make_path($dir) unless -d $dir;
+        Hearth::Util::spew_atomic($f, JSON::PP->new->canonical->encode($m), 0600);
+        1;
+    } or warn 'cannot keep ' . $f . ': ' . errmsg($@) . "\n";
+    return $m;
+}
+
+# the node that runs $feature: the one that holds the feature's vip when it has one, else the first that has it enabled.
+# A cached answer without such a node is asked again once (the feature may have been enabled a moment ago).
+# ($row) or (undef, $map)
+sub node_for ($self, $feature) {
+    my $m = $self->features_map;
+    for my $pass (1, 2) {
+        my @have = grep { grep { $_ eq $feature } @{ $_->{features} } } @{ $m->{nodes} };
+        if (@have) {
+            my ($holder) = grep { my $r = $_; grep { $_->{feature} eq $feature && $_->{held} } @{ $r->{vips} } } @have;
+            return $holder // $have[0];
+        }
+        last if $pass == 2 || time - $m->{at} < 5;
+        $m = $self->features_map(fresh => 1);
+    }
+    return (undef, $m);
+}
+
+# `hearth <word> <args>` for a feature this node does not run: on the node that does. The exit code is that node's; 2 when no node
+# runs the feature. Called by the CLI (Hearth::CLI::run_module) with fleet.nodes set.
+sub run_elsewhere ($self, $feature, $word, @args) {
+    $self->{cli}->need_root("$word " . join(' ', @args));      # the master key is root's
+    my ($row, $m) = $self->node_for($feature);
+    unless ($row) {
+        my @bad = @{ $m->{errors} // [] };
+        if (!@{ $m->{nodes} } && @bad) { die "no node of the fleet answered, so none can run $feature: $bad[0]" . (@bad > 1 ? ' (and ' . (@bad - 1) . ' more)' : '') . "\n" }
+        $self->say_err("hearth: no node in the fleet runs $feature" . (@bad ? ' (' . scalar(@bad) . ' node' . (@bad == 1 ? '' : 's') . ' did not answer: hearth fleet status)' : ''));
+        return 2;
+    }
+    $self->say_err("hearth: $feature is not enabled here; running on $row->{name}");
+    my $rc = eval { $self->run_on($row->{node}, $word, @args) };
+    if (!defined $rc) {
+        unlink features_file();      # the map may be what is wrong (the node left); the next command asks again
+        die $@;
+    }
+    return $rc;
 }
 
 sub cmd_job ($self, @args) {

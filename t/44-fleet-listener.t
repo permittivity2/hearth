@@ -46,6 +46,17 @@ my $runner = sub (@cmd) {
         return (0, qq([{"name":"web","summary":"w"}]\n), '') if $verb eq 'features';
         return (2, '', "usage: nonsense\n");
     }
+    if ($cmd[0] eq 'systemd-run' && grep { $_ eq '--wait' } @cmd) {      # a remote verb: systemd-run --wait --pipe ... -- timeout -k 5 N hearth <argv>
+        push @main::verb_runs, { cmd => [@cmd], opt => $opt };
+        my ($i) = grep { $cmd[$_] eq "$d/hearth" } 0 .. $#cmd;
+        my @argv = @cmd[ $i + 1 .. $#cmd ];
+        $main::verb_inside = (grep { $_ eq 'HEARTH_FLEET_INSIDE=1' } @cmd) ? 1 : 0;
+        return (0, "quota set to 5G\n", "a warning\n") if "@argv" eq 'mail quota x@example.com 5G';
+        return (124, '', '') if $argv[0] eq 'sleepy';
+        if ($argv[0] eq 'cut') { $opt->{truncated} = 1; return (0, 'x' x 10, '') }
+        return (3, '', "boom: @argv\n") if $argv[0] eq 'bad';
+        return (0, "ran @argv\n", '');
+    }
     if ($cmd[0] eq 'systemd-run') {
         my ($u) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '--unit' } 0 .. $#cmd;
         my ($log) = map { s/^StandardOutput=append://r } grep { /^StandardOutput=append:/ } @cmd;
@@ -423,7 +434,101 @@ finish_job($live);
     $app->runner($saved);
 }
 
-# ---- the masters as the app reads them: junk left out; the config re-read when it changes on disk -------
+# ---- POST /verb: any verb of a feature this node runs, for a master (docs/fleet.md "One hearth") ------------
+{
+    my $call = sub ($argv, %o) {
+        my $body = JSON::PP->new->canonical->encode({ argv => $argv, %o });
+        return $t->post_ok('/verb' => signed($pk, 'POST', '/verb', $body), $body);
+    };
+    @main::verb_runs = (); @audit = ();
+    $call->(['mail', 'quota', 'x@example.com', '5G'])->status_is(200)->json_is('/rc' => 0)->json_is('/out' => "quota set to 5G\n")->json_is('/err' => "a warning\n");
+    my $run = $main::verb_runs[-1];
+    is_deeply [ @{ $run->{cmd} }[ 0 .. 3 ] ], [ 'systemd-run', '--quiet', '--wait', '--pipe' ], 'a transient unit that waits and pipes: root outside the listener\'s sandbox';
+    my ($ti) = grep { $run->{cmd}[$_] eq 'timeout' } 0 .. $#{ $run->{cmd} };
+    is_deeply [ @{ $run->{cmd} }[ $ti .. $#{ $run->{cmd} } ] ], [ 'timeout', '-k', '5', 60, "$d/hearth", 'mail', 'quota', 'x@example.com', '5G' ], 'timeout(1) around hearth <argv>, the default 60 s, no shell';
+    is $run->{opt}{stdin}, '', 'stdin is empty: nothing is forwarded'; is $run->{opt}{max}, 1048576, 'each stream is capped at 1 MB';
+    is $main::verb_inside, 1, 'HEARTH_FLEET_INSIDE for the verb: a feature verb must not probe the listener';
+    like $audit[-1], qr/^key=master from=127\.0\.0\.1 POST \/verb ok \d+ms argv="mail quota x\@example\.com 5G" rc=0$/, 'the audit line: who, from where, the argv, rc, ms' or diag $audit[-1];
+
+    # the node's own exit code and words come back, whatever they are
+    $call->(['bad', 'a b'])->status_is(200)->json_is('/rc' => 3)->json_is('/out' => '')->json_is('/err' => "boom: bad a b\n");
+    like $audit[-1], qr/argv="bad a b" rc=3$/, 'rc 3 logged';
+    # a timeout: 124 and the words; the clock a master may set is capped at 600 and defaulted at 60
+    $call->(['sleepy'], timeout => 5)->status_is(200)->json_is('/rc' => 124)->json_is('/err' => "timed out after 5 s\n");
+    is $main::verb_runs[-1]{cmd}[ (grep { $main::verb_runs[-1]{cmd}[$_] eq "timeout" } 0 .. $#{ $main::verb_runs[-1]{cmd} })[0] + 3 ], 5, 'the master\'s timeout reaches timeout(1)';
+    $call->(['x'], timeout => 100000)->status_is(200);
+    is $main::verb_runs[-1]{cmd}[ (grep { $main::verb_runs[-1]{cmd}[$_] eq "timeout" } 0 .. $#{ $main::verb_runs[-1]{cmd} })[0] + 3 ], 600, 'at most 600 s';
+    $call->(['x'], timeout => 0)->status_is(400)->json_like('/error' => qr/^timeout must be a whole number/);
+    $call->(['x'], timeout => 'soon')->status_is(400);
+    # cut output says so
+    $call->(['cut'])->status_is(200)->json_like('/err' => qr/\[output cut at 1048576 bytes\]/);
+
+    # the refusals: a reason, 403, nothing run, and a line in the audit
+    for my $w (qw(enable disable forget apply import export mcp fleet help)) {
+        @main::verb_runs = (); @audit = ();
+        $call->([ $w, 'x' ])->status_is(403)->json_like('/error' => qr/^refused: '\Q$w\E' is not run through the listener/);
+        is scalar @main::verb_runs, 0, "$w: nothing ran";
+        like $audit[-1], qr/POST \/verb refused \d+ms argv="\Q$w\E x" status=403$/, "$w: the refusal is logged" or diag $audit[-1];
+    }
+    $call->(['--json', 'mail'])->status_is(403)->json_like('/error' => qr/is an option/);
+    $call->(['-v'])->status_is(403);
+    $call->([])->status_is(403)->json_like('/error' => qr/non-empty list/);
+    $call->(['mail', ''])->status_is(403);
+    $call->(['mail', "a\nb"])->status_is(403);
+    $call->('mail quota')->status_is(403);
+    $t->post_ok('/verb' => signed($pk, 'POST', '/verb', 'junk'), 'junk')->status_is(400);
+    is scalar @main::verb_runs, 0, 'nothing of that ran';
+    # a word that merely starts like a refused one is a feature
+    $call->(['applying'])->status_is(200);
+    # signed: an unsigned or other key's call is refused before any of it
+    $t->post_ok('/verb' => { 'Content-Type' => 'application/json' }, '{"argv":["mail"]}')->status_is(401);
+    my $b = '{"argv":["mail"]}';
+    $t->post_ok('/verb' => signed($other, 'POST', '/verb', $b), $b)->status_is(401)->json_is('/error' => 'refused: unknown key');
+    # a verb may have changed the node: the status cache is emptied
+    $app->cache_seconds(30); $app->forget_cached;
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0');
+    $t->get_ok('/status' => signed($pk, 'GET', '/status'))->status_is(200)->header_is('X-Hearth-Age' => '0', 'in the window: served from the cache (age 0 at the same second)');
+    ok scalar keys %{ $app->cache }, 'something is kept';
+    $call->(['mail', 'x'])->status_is(200);
+    is scalar keys %{ $app->cache }, 0, 'a verb run here empties the kept answers';
+    $app->cache_seconds(0);
+}
+
+# the real run_cmd: what the listener's runner does with the caps and the clock
+{
+    my $o = { stdin => '', max => 1000 };
+    my ($rc, $out, $err) = run_cmd('/bin/sh', '-c', 'head -c 3000000 /dev/zero; head -c 5000 /dev/zero >&2; exit 4', $o);
+    is $rc, 4, 'run_cmd: the exit code'; is length $out, 1000, 'stdout cut at max'; is length $err, 1000, 'stderr cut at max'; ok $o->{truncated}, 'and says so';
+    ($rc, $out, $err) = run_cmd('/bin/sh', '-c', 'echo hi; cat', { stdin => '', max => 1000 });
+    is $out, "hi\n", 'empty stdin: cat ends at once';
+    my $t0 = time;
+    $o = { timeout => 1 };
+    ($rc, $out, $err) = run_cmd('/bin/sh', '-c', 'echo before; sleep 30', $o);
+    is $rc, 124, 'a timeout: 124'; ok $o->{timed_out}, 'flagged'; ok time - $t0 < 10, 'and the child is gone, not waited for';
+    ($rc, $out, $err) = run_cmd('/bin/sh', '-c', 'echo fine; exit 0', {});
+    is $out, "fine\n", 'without options: as before';
+}
+# the client's side: verb() posts { argv, timeout } and returns the node's answer, or dies with the reason
+{
+    my $c = Hearth::Fleet::Client->new(key_file => "$d/keys/master.key");
+    my @seen;
+    my $reply;
+    no warnings qw(redefine once);
+    local *Hearth::Fleet::Client::request = sub ($self, $node, $method, $path, $body = undef, %o) { push @seen, [ $node, $method, $path, JSON::PP->new->decode($body), $self->{read_wait} ]; return $reply };
+    $reply = { status => 200, json => { rc => 3, out => "o\n", err => "e\n" } };
+    is_deeply $c->verb('10.0.0.9', [ 'mail', 'quota', 'x' ], timeout => 120), { node => '10.0.0.9', rc => 3, out => "o\n", err => "e\n" }, 'the answer, whole';
+    is_deeply $seen[0], [ '10.0.0.9', 'POST', '/verb', { argv => [ 'mail', 'quota', 'x' ], timeout => 120 }, 160 ], 'POST /verb, and the wait is the timeout plus the node\'s overhead';
+    $c->verb('10.0.0.9', ['x']); is $seen[1][3]{timeout}, 60, 'default 60 s'; ok !defined $c->{read_wait}, 'the longer wait does not outlive the call';
+    $reply = { status => 403, json => { error => "refused: 'apply' is not run through the listener" } };
+    eval { $c->verb('10.0.0.9', ['apply']) }; is $@, "10.0.0.9: refused: 'apply' is not run through the listener\n", 'a refusal dies with the node\'s reason';
+    $reply = { error => 'no listener on 10.0.0.9:8470 (sudo hearth enable fleet there)' };
+    eval { $c->verb('10.0.0.9', ['x']) }; like $@, qr/^no listener on 10\.0\.0\.9/, 'unreachable: its line';
+    $reply = { status => 404, reason => 'Not Found', json => { error => 'no such path' } };
+    eval { $c->verb('10.0.0.9', ['x']) }; like $@, qr/answered HTTP 404: no such path \(a hearthd older than remote verbs\?\)/, 'an older node';
+    eval { $c->verb('10.0.0.9', []) }; like $@, qr/^verb: argv/, 'no argv';
+}
+
+# ---- the masters as the app reads them: junk left out;the config re-read when it changes on disk -------
 is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry is not a master';
 {
     local $ENV{HEARTH_CONF} = "$d/hearth.conf"; local $ENV{HEARTH_CONF_D} = "$d/config.d";

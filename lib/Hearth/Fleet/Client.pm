@@ -19,6 +19,7 @@ use Hearth::Util qw(slurp spew_atomic errmsg cert_covers);
 #   my $j = $c->start_job($node, 'apply');                 # { node, job, what } or { node, error }
 #   my $s = $c->job($node, $j->{job});                     # { node, job, state, rc, log, ... } or { node, error }
 #   my $r = $c->run($node, 'apply', on_log => sub ($text) { print $text });   # start, follow, { node, job, state, rc, log }
+#   my $v = $c->verb($node, [qw(mail quota x@example.com 5G)]);   # POST /verb: { node, rc, out, err } -- dies with the reason when it could not run
 #   my $h = $c->healthz($node);                            # unsigned: { node, ok, hearthd, name } or { node, error }
 #   $c->trust($node, 'node.other.example');                # pin a certificate name by hand (a node of another suite)
 #   my $p = $c->dns_challenge($node, 'set', 'www.example.com', $validation);   # a DNS-01 proof published on the dns node
@@ -253,14 +254,14 @@ sub _exchange ($self, $sock, $host, $port, $method, $path, $body, $sig) {
     print {$sock} $req or do { close $sock; return { error => "$host: cannot send: $!" } };
     my $buf = '';
     my $sel = IO::Select->new($sock);
-    my $deadline = time + $self->{timeout} * 6;    # a status takes hearth a few seconds; a job's log can be long
+    my $deadline = time + ($self->{read_deadline} // $self->{timeout} * 6);    # a status takes hearth a few seconds; a job's log can be long; a remote verb runs as long as it was given
     while (1) {
-        last unless $sock->pending || $sel->can_read($self->{timeout});
+        last unless $sock->pending || $sel->can_read($self->{read_wait} // $self->{timeout});
         last if time > $deadline;
         my $n = $sock->sysread(my $chunk, 65536);
         last unless $n;
         $buf .= $chunk;
-        last if length $buf > 4_000_000;
+        last if length $buf > ($self->{max_body} // 4_000_000);
     }
     close $sock;
     my ($head, $content) = split /\r?\n\r?\n/, $buf, 2;
@@ -343,6 +344,27 @@ sub follow ($self, $node, $id, %o) {
         $o{sleep} ? $o{sleep}->($poll) : sleep $poll;
     }
     return $s;
+}
+
+# ---- a verb run on the node (docs/fleet.md, "One hearth") ----------------------------------------------
+
+# POST /verb { argv, timeout }: `hearth <argv...>` run there as root, no stdin; { node, rc, out, err } -- the node's own exit
+# code and output, whole. Dies with the reason when nothing could be run: the node cannot be reached, it refused the key, or it
+# refused the verb (enable, apply, ... and any option are not run this way). Options: timeout (seconds the node lets it run,
+# default 60, at most 600).
+sub verb ($self, $node, $argv, %o) {
+    die "verb: argv must be a list with a verb in it\n" unless ref $argv eq 'ARRAY' && @$argv;
+    my $t = $o{timeout} // 60;
+    local $self->{read_wait} = $t + 40;      # the node answers when the verb is over: wait for it, and for its output
+    local $self->{read_deadline} = $t + 40;
+    local $self->{max_body} = 16_000_000;
+    my $r = $self->request($node, 'POST', '/verb', JSON::PP->new->canonical->encode({ argv => [ map { "$_" } @$argv ], timeout => $t + 0 }));
+    my $host = host_of($node);
+    die "$r->{error}\n" if $r->{error};
+    my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
+    die "$host: " . ($said // 'refused') . "\n" if $r->{status} == 403;
+    die "$host answered HTTP $r->{status}: " . ($said // $r->{reason}) . ($r->{status} == 404 ? ' (a hearthd older than remote verbs?)' : '') . "\n" unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && defined $r->{json}{rc};
+    return { node => $node, rc => $r->{json}{rc} + 0, out => $r->{json}{out} // '', err => $r->{json}{err} // '' };
 }
 
 # ---- DNS-01 proofs through a dns node (docs/fleet.md, "DNS-01 through the listener") -----------------

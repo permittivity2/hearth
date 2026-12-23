@@ -73,13 +73,16 @@ TLS is the transport and the server's identity; the key is the caller's identity
 
 ## What the listener does, and nothing else
 
-An allow-list of routes with a fixed argv behind each -- no shell, nothing from the request reaches a
-command line:
+An allow-list of routes with a fixed argv behind each -- no shell, and nothing from a request reaches a
+command line except as whole argv elements of `hearth`: the DNS-challenge name and value (checked first), and
+`POST /verb`'s argv (below: the first word is checked against a refusal list, and it is `hearth` that runs it,
+never a shell):
 
 | route | signed | what |
 |---|---|---|
 | `GET /healthz` | no | `{ ok, hearthd, node }` -- is a listener there, and whose |
 | `GET /status`, `/doctor`, `/features` | yes | `/usr/bin/hearth --json <verb>`, the JSON as hearth printed it; hearth's exit code in `X-Hearth-Exit` (1 is still JSON: something is wrong on the box) |
+| `POST /verb` | yes | body `{ "argv": ["mail","quota","x@example.com","5G"], "timeout": 60 }`: `hearth <argv...>` run here as root, no stdin, answered whole as `{ rc, out, err }` -- the verb of a feature this node runs, for a node that does not ("One hearth" below). **403** `{ error }` for a first word of `enable disable forget apply import export mcp fleet help` or any word that starts with `-`, and for an argv that is not a non-empty list of non-empty strings; **400** for a timeout that is not a whole number of seconds. rc 124 and `err: "timed out after N s"` when the clock ran out |
 | `POST /jobs/apply`, `POST /jobs/upgrade` | yes | starts `hearth apply`, or the apt upgrade of hearthd followed by a full `hearth apply` (the postinst applies without installing packages, so a feature whose package list grew gets them here), as a **transient systemd unit** `hearth-job-<id>` and answers `{ job }` at once (202); 409 while one runs |
 | `GET /jobs/<id>` | yes | `{ job, what, state: running\|done\|failed, rc, started, finished, log }` |
 | `GET /dns/challenge` | yes | does this node publish DNS-01 proofs? `{ ok, base_domain, zones }` (`zones`: base_domain and `features.dns.zones`, every zone it publishes proofs for), or **501** `{ error }` when the dns feature is not enabled here (an asking node's doctor tells that from a refused key) |
@@ -146,6 +149,8 @@ hearth fleet nodes                     every node in fleet.nodes, and every othe
                                        listener answering?, its certificate name (by hand?), hearthd, last contact
 hearth fleet ask <node> status|doctor|features   the node's hearth --json <verb>, printed as it printed it; exit code the node's
 hearth fleet run <node> apply|upgrade [--no-wait]  start the job and follow its log to the end; exit code the job's
+hearth fleet exec <node> <verb> [<arg>...]   run `hearth <verb> <arg>...` on that node through its listener (POST /verb, "One hearth");
+                                       its output and exit code are printed and returned as they were, whatever is enabled here
 hearth fleet job <node> <id>           a job's state and log (after --no-wait, or later)
 hearth fleet trust <node> <name>       pin the node's certificate name by hand (a node of another suite)
 hearth fleet forget <node>             clear the certificate name pinned for a node (rebuilt, or trusted by hand)
@@ -168,6 +173,55 @@ is reported with the reason (`hearth edge status`, `hearth metrics targets --ref
 A connect that fails for a moment -- the listener was busy and did not answer the TLS handshake in time
 (`SSL wants a read first`), the connection reset -- is tried again 1 s and then 2 s later before the node
 is called unreachable (`... (tried 3 times)`); refused, no route or no answer at all are final at once.
+
+## One hearth: a verb for a feature this node does not run goes to a node that does
+
+A feature's verbs (`hearth mail quota <email> 5G`, `hearth account ...`, `hearth drive ...`) run where the feature is
+enabled, because that is where its database role, its daemon and its files are. On an administrator box that runs no
+services, `hearth <anything>` still works for the whole fleet: when `hearth <feature> <verb> ...` finds `<feature>` **not
+enabled here** and the config has **`fleet.nodes`**, the verb is run on a node that has it, over the listener.
+
+```
+$ sudo hearth mail quota x@example.com 5G
+hearth: mail is not enabled here; running on mail83
+quota for x@example.com set to 5G                 <- the node's stdout, on stdout
+                                                  <- its stderr, on stderr; the exit code is the node's
+$ sudo hearth drive list
+hearth: no node in the fleet runs drive            (exit 2)
+```
+
+- **Which node.** Every node in `fleet.nodes` is asked its `/status` (in parallel; the nodes answer from their own 30 s
+  cache) and the answer says which features it has enabled and which floating addresses it holds. The node that **holds
+  the feature's vip** is preferred (`vips[].held` in the status: the active member of a mail or calendar pool); a feature
+  without a vip, or one whose holder is not visible, goes to the first node in `fleet.nodes` order that has it enabled.
+  The map node -> enabled features is kept **60 s** in `/var/lib/hearth/fleet-features.json` (root's, 0600), so a run of
+  commands asks the fleet once. A miss -- no node has the feature -- on a map older than 5 s is asked again before it is
+  believed, since the feature may have been enabled a moment ago; if the routed node cannot be reached, the map is dropped.
+  The node's name in the `running on` line is the hostname its status gives.
+- **What comes back.** The node's stdout to this stdout and its stderr to this stderr, unchanged, and **its exit code** as
+  this command's. The one `hearth: <feature> is not enabled here; running on <node>` line goes to stderr first. The global
+  options (`--json --force --dry-run --verbose --quiet --data`) are sent along, placed right after the first word.
+- **No stdin.** The node's verb gets an empty stdin (`/dev/null`, effectively); nothing is forwarded. A verb that reads a
+  password or a bundle from stdin has to run on the node itself (`ssh <node> sudo hearth ...`). The output of each stream is
+  cut at 1 MB (and says so). A verb may run up to **60 s**; the request may ask for up to 600 s (`"timeout"`), and then
+  the answer is rc **124**, stderr `timed out after N s`. The listener is one process: a long verb holds up the other
+  requests of that node for as long as it runs, as `hearth --json status` does.
+- **Root.** The listener is root, and a verb is started as a **transient systemd unit** (`systemd-run --wait --pipe`, the way
+  jobs leave the listener), not as a child inside the listener's own sandbox -- `hearth-fleet.service` has `/etc` and `/usr`
+  read-only, which a verb that writes configuration would hit. Every master key the node allows can do this: they were
+  root-equivalent already (they start `apply` and the upgrade). The asking side needs root too (the master key is root's).
+- **What is refused (403, a reason, nothing runs):** an argv whose first word is **`enable disable forget apply import export
+  mcp fleet help`**, or anything starting with `-`. `apply` and the upgrade have jobs (`hearth fleet run`); `fleet` would
+  recurse; `export` prints the suite's secrets; `import` needs stdin; `enable`, `disable` and `forget` change what a node is
+  and stay on the node (or `hearth fleet apply` after a config change); `mcp` and `help` are interactive. A node running a
+  verb for a master never forwards it again (`HEARTH_FLEET_INSIDE` is set for it), so a verb cannot bounce between nodes.
+- **Audited.** Every call, and every refusal, is one line like the others: `key=admin from=203.0.113.2 POST /verb ok 212ms
+  argv="mail quota x@example.com 5G" rc=0`, `... POST /verb refused 1ms argv="export x" status=403`. The argv is in
+  it, so a secret does not belong in an argument (it never did: arguments show in `ps`).
+- **Without `fleet.nodes`** nothing changes: `hearth: mail is not enabled (sudo hearth enable mail)`, exit 1.
+- **`hearth fleet exec <node> <verb> [<arg>...]`** is the explicit form: it runs the verb on that node whatever is enabled
+  here (also for a feature this node runs, to reach another member of a pool), with no search and no `running on` line. A node
+  of a hearthd before this one answers 404 `no such path`; `hearth fleet exec` says so.
 
 ## DNS-01 through the listener
 

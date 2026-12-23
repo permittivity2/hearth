@@ -25,6 +25,9 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 #                          features.fleet.cache_seconds, default 30, and served to every asker in that window
 #                          with its age in X-Hearth-Age -- nine masters asking a minute cost one run, not nine;
 #                          a job ending here or a `hearth apply` run here (the stamp /run/hearth/applied) empties it)
+#   POST /verb             signed, { argv: [...], timeout }: `hearth <argv...>` run here as root, no stdin, answered whole as
+#                          { rc, out, err } -- a verb of a feature this node runs, for a node that does not (docs/fleet.md "One
+#                          hearth"); refused (403) for enable disable forget apply import export mcp fleet help and any option
 #   POST /jobs/apply       signed: start `hearth apply` as a transient systemd unit, answer { job } at once
 #   POST /jobs/upgrade     signed: the same for the apt upgrade of hearthd
 #   GET  /jobs/<id>        signed: { job, what, state: running|done|failed, rc, started, finished, log }
@@ -56,6 +59,12 @@ use Hearth::Util qw(run_cmd slurp spew_atomic errmsg random_token);
 use constant IDENT     => 'hearth-fleet';
 use constant JOB_KEEP  => 86400;     # seconds a finished job's log is kept
 use constant LOG_MAX   => 262144;    # bytes of a job's log returned (the tail)
+use constant VERB_MAX_OUT     => 1048576;   # bytes of a remote verb's stdout, and of its stderr, returned
+use constant VERB_TIMEOUT     => 60;        # seconds a remote verb may run unless the request says otherwise
+use constant VERB_TIMEOUT_MAX => 600;
+# the first words a remote verb is refused for: apply and the upgrade have jobs, fleet would recurse, export prints the
+# secrets, import and enable/disable/forget change what this node is (or read stdin), mcp and help are interactive
+use constant VERB_REFUSED => qw(enable disable forget apply import export mcp fleet help);
 
 has hearth_bin => sub { $ENV{HEARTH_BIN} // '/usr/bin/hearth' };
 has jobs_dir   => sub { $ENV{HEARTH_FLEET_JOBS} // '/var/lib/hearth/fleet/jobs' };
@@ -116,6 +125,7 @@ sub startup ($self) {
     $signed->get('/status')->to('main#verb', verb => 'status');
     $signed->get('/doctor')->to('main#verb', verb => 'doctor');
     $signed->get('/features')->to('main#verb', verb => 'features');
+    $signed->post('/verb')->to('main#remote_verb');
     $signed->post('/jobs/apply')->to('main#start_job', what => 'apply');
     $signed->post('/jobs/upgrade')->to('main#start_job', what => 'upgrade');
     $signed->get('/jobs/<id:job>')->to('main#job');
@@ -168,6 +178,29 @@ sub run_hearth ($self, $verb) {
     return ($rc, undef, "hearth $verb exited $rc: " . errmsg($err || $out || 'no output')) unless $rc == 0 || $rc == 1;   # 1: something is wrong on the box, still JSON
     return ($rc, undef, "no JSON from hearth $verb: " . errmsg($err || $out || 'no output')) unless ($out // '') =~ /^\s*[\{\[]/ && eval { JSON::PP->new->decode($out); 1 };
     return ($rc, $out);
+}
+
+# `hearth <argv...>` for a master: ($why) when the argv is refused, else nothing. A list of non-empty strings, none with a NUL or
+# a newline; the first word is no option and none of VERB_REFUSED.
+sub verb_refusal ($self, $argv) {
+    return 'argv must be a non-empty list of strings' unless ref $argv eq 'ARRAY' && @$argv && !grep { !defined || ref || !length || /[\0\r\n]/ } @$argv;
+    my $first = $argv->[0];
+    return "'$first' is an option: the first word of argv must be a feature or command" if $first =~ /^-/;
+    return "'$first' is not run through the listener" . ($first =~ /^(?:apply|fleet)$/ ? ' (hearth fleet run <node> apply is the job)' : '') if grep { $_ eq $first } VERB_REFUSED;
+    return;
+}
+# Run it as root outside the listener's own sandbox (hearth-fleet.service has /etc and /usr read-only; a verb may write config):
+# as a transient unit, systemd-run --wait --pipe, which is how the jobs leave it too, under timeout(1) so that rc 124 is the clock.
+# stdin is empty, stdout and stderr are kept up to VERB_MAX_OUT each. ($rc, $out, $err)
+sub run_verb ($self, $argv, $timeout) {
+    my $unit = 'hearth-verb-' . random_token(8, 'hex');
+    my $opt = { stdin => '', max => VERB_MAX_OUT, timeout => $timeout + 30 };      # the opt hash is read back: timed_out, truncated
+    my ($rc, $out, $err) = $self->runner->('systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--unit', $unit,
+        '-p', 'RuntimeMaxSec=' . ($timeout + 15), '-E', 'HEARTH_FLEET_INSIDE=1', '--',
+        'timeout', '-k', '5', $timeout, $self->hearth_bin, @$argv, $opt);
+    if ($rc == 124 || $opt->{timed_out}) { $rc = 124; $err = "timed out after $timeout s\n" }
+    elsif ($opt->{truncated}) { $err .= "\n[output cut at " . VERB_MAX_OUT . " bytes]\n" }
+    return ($rc, $out // '', $err // '');
 }
 
 # ---- the answers kept: N masters asking within the window cost one run of hearth ------------------------
@@ -534,6 +567,39 @@ sub cert_refresh ($c) {
     }
     $c->_done('ok', unit => $unit);
     return $c->render(json => { ok => JSON::PP::true, unit => $unit, node => $app->node_name }, status => 202);
+}
+
+# POST /verb { argv, timeout }: a verb run here for a master, answered whole -- { rc, out, err }; the audit line carries the argv
+# (a verb that reads a secret reads it from stdin, which is not forwarded: the line never holds one)
+sub remote_verb ($c) {
+    my $app = $c->app;
+    my $body = $c->req->json;
+    unless (ref $body eq 'HASH') {
+        $c->_done('bad request', status => 400);
+        return $c->render(json => { error => 'the body must be a JSON object { argv: [...], timeout }' }, status => 400);
+    }
+    my $argv = $body->{argv};
+    my $line = ref $argv eq 'ARRAY' ? join(' ', map { defined && !ref ? s/[^\x20-\x7e]/?/gr : '?' } @$argv) : '';
+    if (my $why = $app->verb_refusal($argv)) {
+        $c->_done('refused', status => 403, argv => '"' . $line . '"');
+        return $c->render(json => { error => "refused: $why" }, status => 403);
+    }
+    my $t = $body->{timeout};
+    $t = Hearth::Fleet::App::VERB_TIMEOUT unless defined $t;
+    unless (!ref $t && $t =~ /^[0-9]+$/ && $t > 0) {
+        $c->_done('bad request', status => 400);
+        return $c->render(json => { error => 'timeout must be a whole number of seconds (1 to ' . Hearth::Fleet::App::VERB_TIMEOUT_MAX . ')' }, status => 400);
+    }
+    $t = Hearth::Fleet::App::VERB_TIMEOUT_MAX if $t > Hearth::Fleet::App::VERB_TIMEOUT_MAX;
+    my ($rc, $out, $err) = eval { $app->run_verb($argv, $t + 0) };
+    unless (defined $rc) {
+        my $e = errmsg($@);
+        $c->_done('error', status => 500, argv => "\"$line\"");
+        return $c->render(json => { error => "cannot run the verb: $e" }, status => 500);
+    }
+    $app->forget_cached;      # a verb may have changed the node: the next status is a fresh one
+    $c->_done('ok', argv => "\"$line\"", rc => $rc);
+    return $c->render(json => { rc => $rc + 0, out => $out, err => $err });
 }
 
 sub unknown ($c) {
