@@ -1,3 +1,20 @@
+hearthd (0.87.1) unstable; urgency=medium
+
+  [ fleet ]
+  * The listener answers its askers side by side: `hearth --json status` for
+    an ask and a remote verb each run in a child of the event loop instead of
+    in the listener itself, which had answered one thing at a time -- on the
+    estate a routed `drive quota` took 3 s because the map refresh of the
+    command before it was computing that node's status at that moment. The
+    same ask at the same moment (two masters' /status) is one run; a verb is
+    always its own. HEARTH_FLEET_INLINE=1 (and the tests) run in-process.
+  * The child that fetches the node map behind a routed verb (0.87.0) now
+    closes every descriptor it inherited but its lock: it had kept the
+    command's pipe and ssh session open until the fetch ended, so
+    `ssh box sudo hearth mail quota ...` showed its answer at once and then
+    hung 14 s. The exec test holds a pipe across the fork to prove it.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 01:35:41 -0600
 hearthd (0.87.0) unstable; urgency=medium
 
   [ quotas ]

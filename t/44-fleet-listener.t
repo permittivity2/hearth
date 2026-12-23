@@ -93,6 +93,7 @@ $app->runner($runner);
 $app->now(sub { $now });
 $app->audit_to(sub ($l) { push @audit, $l });
 $app->cache_seconds(0);      # every ask runs hearth here; the cache has its own section below
+$app->inline(1);             # the runs in this process, so the fakes above record what ran (the real children: the last section)
 
 # one signed request: the four headers for this method and path (a fresh nonce unless given)
 sub signed ($key, $method, $path, $body = '', %o) { return { Hearth::Fleet::Sign::sign($key, $method, $path, $body, $o{time} // $now, $o{nonce}) } }
@@ -1003,6 +1004,37 @@ SKIP: {
     $p = Hearth::Fleet::Client->probe('127.0.0.1', port => $ports[2], timeout => 3);
     is_deeply [ @$p{qw(up answers)} ], [ 0, 0 ], 'probe: nothing there'; like $p->{error}, qr/^no listener on/, '... says so';
     kill 'TERM', $_ for @kids; waitpid $_, 0 for @kids; @kids = ();
+}
+
+# ---- the runs leave the loop free: one slow answer does not hold up the node's other askers --------------------------
+# (the listener had answered one thing at a time: a master's status computing 3 s stalled a routed verb behind it)
+{
+    require Mojo::Promise; require Time::HiRes;
+    $app->inline(0); $app->cache_seconds(0);
+    my $log = "$d/runs.log";
+    my $saved = $app->runner;
+    $app->runner(sub (@c) {        # in a child: every run is a line in a file, and takes a second
+        my $opt = ref $c[-1] eq 'HASH' ? pop @c : {};
+        open my $fh, '>>', $log; print {$fh} "@c[1..$#c]\n"; close $fh;
+        Time::HiRes::sleep(1);
+        return (0, qq({"hearth":"$Hearth::VERSION","hostname":"node1","ok":true,"verb":"$c[2]"}\n), '') if $c[0] eq "$d/hearth";
+        return (0, "slow verb\n", '');
+    });
+    my $t0 = Time::HiRes::time();
+    my $body = JSON::PP->new->canonical->encode({ argv => ['mail', 'list'] });
+    my @p = ($t->ua->get_p('/status' => signed($pk, 'GET', '/status')), $t->ua->get_p('/status' => signed($pk, 'GET', '/status')),
+             $t->ua->get_p('/doctor' => signed($pk, 'GET', '/doctor')), $t->ua->post_p('/verb' => signed($pk, 'POST', '/verb', $body), $body));
+    my @tx; Mojo::Promise->all(@p)->then(sub (@r) { @tx = map { $_->[0] } @r })->wait;
+    my $took = Time::HiRes::time() - $t0;
+    cmp_ok $took, '<', 2.5, "four requests, each a one-second run, answered together (took ${\ sprintf '%.1f', $took} s)";
+    is_deeply [ map { $_->res->code } @tx ], [ 200, 200, 200, 200 ], 'all answered';
+    is $tx[0]->res->json->{verb}, 'status', 'status is status'; is $tx[2]->res->json->{verb}, 'doctor', 'doctor is doctor';
+    is $tx[3]->res->json->{out}, "slow verb\n", 'the verb\'s answer';
+    my @runs = split /\n/, slurp($log);
+    is scalar(grep { $_ eq '--json status' } @runs), 1, 'two status asks at the same moment: one run, both answered from it';
+    is scalar(grep { $_ eq '--json doctor' } @runs), 1, 'the doctor ran beside it';
+    is scalar(grep { /mail list/ } @runs), 1, 'and the verb';
+    $app->runner($saved); $app->inline(1);
 }
 
 done_testing;

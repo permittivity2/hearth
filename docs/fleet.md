@@ -197,8 +197,9 @@ hearth: no node in the fleet runs drive            (exit 2)
   The map node -> enabled features is kept in `/var/lib/hearth/fleet-features.json` (root's, 0600) and used as it is
   for **60 s**; an older map, up to **a day** old, still decides where the command runs -- asking thirty nodes takes
   seconds, and features move rarely -- while a fresh one is fetched **behind the command** by a child of its own (one
-  fetch at a time, `fleet-features.json.lock`), so a command is answered in a fraction of a second whether or not the
-  minute is up. A map older than a day, or one with no node in it, is fetched before anything runs. A wrong guess is
+  fetch at a time, `fleet-features.json.lock`; the child holds none of the command's descriptors, so a shell pipe or the
+  ssh session the command ran in is not kept waiting for it), so a command is answered in a fraction of a second whether
+  or not the minute is up. A map older than a day, or one with no node in it, is fetched before anything runs. A wrong guess is
   caught: when the node the map named cannot run the verb -- it is away, or the feature left it (its listener answers
   **409** `<feature> is not enabled on <node>`) -- the fleet is asked afresh and the verb runs on the node named now,
   with a second line saying so (`hearth: mail83 could not run it (...); running on mail82`); when the fresh map names
@@ -211,8 +212,11 @@ hearth: no node in the fleet runs drive            (exit 2)
 - **No stdin.** The node's verb gets an empty stdin (`/dev/null`, effectively); nothing is forwarded. A verb that reads a
   password or a bundle from stdin has to run on the node itself (`ssh <node> sudo hearth ...`). The output of each stream is
   cut at 1 MB (and says so). A verb may run up to **60 s**; the request may ask for up to 600 s (`"timeout"`), and then
-  the answer is rc **124**, stderr `timed out after N s`. The listener is one process: a long verb holds up the other
-  requests of that node for as long as it runs, as `hearth --json status` does.
+  the answer is rc **124**, stderr `timed out after N s`. A verb, like `hearth --json status` for an ask, runs in a **child
+  of the listener's event loop**, so a long verb or a slow status never holds up the node's other askers (until 0.87.1 the
+  listener answered one thing at a time, and a master's status computing for 3 s stalled a routed verb queued behind it).
+  The same ask at the same moment -- two masters' `/status` -- is one run, the later askers answered from it; a verb is
+  always its own run.
 - **Root.** The listener is root, and a verb is started as a **transient systemd unit** (`systemd-run --wait --pipe`, the way
   jobs leave the listener), not as a child inside the listener's own sandbox -- `hearth-fleet.service` has `/etc` and `/usr`
   read-only, which a verb that writes configuration would hit. Every master key the node allows can do this: they were

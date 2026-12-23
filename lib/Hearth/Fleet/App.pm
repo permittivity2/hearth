@@ -1,5 +1,6 @@
 package Hearth::Fleet::App;
 use Mojo::Base 'Mojolicious', -signatures;
+use Mojo::IOLoop;
 use JSON::PP ();
 use POSIX ();
 use Time::HiRes ();
@@ -71,6 +72,13 @@ has jobs_dir   => sub { $ENV{HEARTH_FLEET_JOBS} // '/var/lib/hearth/fleet/jobs' 
 has seen_file  => sub { $ENV{HEARTH_FLEET_SEEN} // '/var/lib/hearth/fleet/seen.json' };
 has tls_dir    => sub { $ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls' };           # where the certificates feature keeps bundles/<name>/
 has runner     => sub { \&run_cmd };                       # every external command: hearth, systemd-run, systemctl
+# the blocking work of a request (hearth --json status, a remote verb) runs in a child of the event loop, so one slow answer
+# never holds up the node's other askers -- the listener had been one process answering one thing at a time, and a master's
+# status ask computing for 3 s stalled an operator's routed verb queued behind it. The same ask at the same moment (two
+# masters' /status) is one run: the later askers wait for the first's answer. inline: run in this process (tests, whose
+# fakes record what ran); HEARTH_FLEET_INLINE=1 does the same.
+has inline     => sub { $ENV{HEARTH_FLEET_INLINE} ? 1 : 0 };
+has pending    => sub { {} };                              # key -> [ callbacks waiting for one run ]
 has nonces     => sub { Hearth::Fleet::Sign::Nonces->new };
 has now        => sub { sub { time } };
 has 'audit_to';                                            # a code ref in tests; else syslog (or the HEARTH_FLEET_AUDIT file)
@@ -172,6 +180,21 @@ sub note_seen ($self, $entry, $peer) {
 # ---- running hearth -------------------------------------------------------------------------------------
 
 # `hearth --json <verb>`: ($rc, $json_text) or ($rc, undef, $error)
+# $work (a sub returning a list) in a subprocess, $then->($died, @result) in this process when it is done; one run per key
+# at a time, every asker of that key given the same result
+sub run_async ($self, $key, $work, $then) {
+    if ($self->inline) {
+        my @r = eval { $work->() };
+        return $then->($@ ? errmsg($@) : undef, @r);
+    }
+    if (my $waiting = $self->pending->{$key}) { push @$waiting, $then; return }
+    $self->pending->{$key} = [$then];
+    Mojo::IOLoop->subprocess->run_p($work)
+        ->then(sub (@r) { my $w = delete $self->pending->{$key} // []; $_->(undef, @r) for @$w })
+        ->catch(sub ($err) { my $w = delete $self->pending->{$key} // []; $_->(errmsg($err)) for @$w });
+    return;
+}
+
 sub run_hearth ($self, $verb) {
     local $ENV{HEARTH_FLEET_INSIDE} = 1;        # the fleet feature's own check must not probe the listener that is running it
     my ($rc, $out, $err) = $self->runner->($self->hearth_bin, '--json', $verb);
@@ -454,16 +477,22 @@ sub verb ($c) {
         $c->_done("ok exit=$hit->{rc}", age => $hit->{age});
         return $c->render(data => $hit->{json}, format => 'json');
     }
-    my ($rc, $json, $err) = $app->run_hearth($c->stash('verb'));
-    if (defined $err) {
-        $c->_done('error', status => 500);
-        return $c->render(json => { error => $err }, status => 500);
-    }
-    $app->keep($key, $rc, $json);
-    $c->res->headers->header('X-Hearth-Exit' => $rc);
-    $c->res->headers->header('X-Hearth-Age' => 0);
-    $c->_done("ok exit=$rc");
-    return $c->render(data => $json, format => 'json');
+    my $verb = $c->stash('verb');
+    $c->render_later;
+    $c->inactivity_timeout(300);
+    $app->run_async($key, sub { $app->run_hearth($verb) }, sub ($died, $rc = undef, $json = undef, $err = undef) {
+        $err //= "hearth $verb could not be run: $died" if defined $died;
+        if (defined $err) {
+            $c->_done('error', status => 500);
+            return $c->render(json => { error => $err }, status => 500);
+        }
+        $app->keep($key, $rc, $json) unless $app->cached($key);     # the first of the askers sharing this run keeps it
+        $c->res->headers->header('X-Hearth-Exit' => $rc);
+        $c->res->headers->header('X-Hearth-Age' => 0);
+        $c->_done("ok exit=$rc");
+        return $c->render(data => $json, format => 'json');
+    });
+    return;
 }
 
 sub start_job ($c) {
@@ -606,15 +635,19 @@ sub remote_verb ($c) {
         return $c->render(json => { error => 'timeout must be a whole number of seconds (1 to ' . Hearth::Fleet::App::VERB_TIMEOUT_MAX . ')' }, status => 400);
     }
     $t = Hearth::Fleet::App::VERB_TIMEOUT_MAX if $t > Hearth::Fleet::App::VERB_TIMEOUT_MAX;
-    my ($rc, $out, $err) = eval { $app->run_verb($argv, $t + 0) };
-    unless (defined $rc) {
-        my $e = errmsg($@);
-        $c->_done('error', status => 500, argv => "\"$line\"");
-        return $c->render(json => { error => "cannot run the verb: $e" }, status => 500);
-    }
-    $app->forget_cached;      # a verb may have changed the node: the next status is a fresh one
-    $c->_done('ok', argv => "\"$line\"", rc => $rc);
-    return $c->render(json => { rc => $rc + 0, out => $out, err => $err });
+    $c->render_later;
+    $c->inactivity_timeout($t + 60);
+    # its own key: two identical verbs are two runs (a verb may change the node; only status-like asks are shared)
+    $app->run_async('verb:' . Hearth::Util::random_token(8, 'hex'), sub { $app->run_verb($argv, $t + 0) }, sub ($died, $rc = undef, $out = undef, $err = undef) {
+        unless (defined $rc) {
+            $c->_done('error', status => 500, argv => "\"$line\"");
+            return $c->render(json => { error => 'cannot run the verb: ' . ($died // 'no result') }, status => 500);
+        }
+        $app->forget_cached;      # a verb may have changed the node: the next status is a fresh one
+        $c->_done('ok', argv => "\"$line\"", rc => $rc);
+        return $c->render(json => { rc => $rc + 0, out => $out, err => $err });
+    });
+    return;
 }
 
 sub unknown ($c) {

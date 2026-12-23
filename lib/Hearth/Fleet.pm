@@ -646,8 +646,16 @@ sub refresh_behind ($self) {
     my $pid = fork;
     return 0 unless defined $pid;
     if ($pid) { close $lk; return 1 }
+    # the child: its own session, and none of the command's descriptors but the lock -- a pipe the command's output went
+    # through, or the ssh session it ran in, would otherwise stay open until this fetch ends (the operator's shell waited
+    # 14 s for an answer that had been printed at once)
     POSIX::setsid();
-    open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>>', '/dev/null';
+    my $keep = fileno($lk);
+    my $null = POSIX::open('/dev/null', POSIX::O_RDWR());
+    POSIX::dup2($null, $_) for 0 .. 2;
+    my @open = (3 .. 1023);
+    if (opendir(my $dh, '/proc/self/fd')) { my $own = fileno($dh); @open = grep { /^\d+$/ && $_ != $own } readdir $dh; closedir $dh }
+    POSIX::close($_) for grep { $_ > 2 && $_ != $keep && $_ != $null } @open;
     eval { $self->features_map(fresh => 1) };
     POSIX::_exit(0);
 }

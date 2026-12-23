@@ -6,6 +6,7 @@ use Test::More;
 use File::Temp qw(tempdir);
 use FindBin ();
 use JSON::PP ();
+use Time::HiRes ();
 use lib "$FindBin::Bin/../lib";
 use Hearth;
 use Hearth::Util qw(spew_atomic slurp);
@@ -32,6 +33,7 @@ my %status = (
     sub new ($class, %o) { return bless { calls => [], verbs => [], %o }, $class }
     sub ask ($self, $node, $what) {
         push @{ $self->{calls} }, "$node $what";
+        Time::HiRes::sleep(0.7) if $self->{slow};     # the real child's fetch takes a while (the last case)
         return { node => $node, error => "no listener on $node:8470" } if $self->{down}{$node};
         return { node => $node, exit => 0, text => '{}', %{ $status{$node} } };
     }
@@ -210,9 +212,14 @@ like slurp("$FindBin::Bin/../completions/hearth"), qr/fleet\) COMPREPLY=.*dns-ch
     local $inline = 0;
     unlink "$d/state/fleet-features.json"; run('mail', 'list');      # a fresh map
     age_map(61);
+    pipe(my $r, my $w) or die "pipe: $!";     # a descriptor the command holds across the fork, as a shell's pipe or an ssh session would
+    local $fake->{slow} = 1;                   # the child's fetch takes two seconds
     my $t0 = time; $before = calls();
     run('mail', 'list');
     is calls(), $before, 'the command itself asked nobody';
+    close $w;
+    my $rin = ''; vec($rin, fileno($r), 1) = 1;
+    ok scalar(select(my $rout = $rin, undef, undef, 1.0)), 'the child holds none of the command\'s descriptors: the pipe closed at once (a shell pipe or an ssh session would have waited for the fetch)';
     my $fresh; for (1 .. 100) { my $j = eval { map_file() }; if ($j && $j->{at} >= $t0) { $fresh = 1; last } select undef, undef, undef, 0.1 }
     ok $fresh, 'and the map was fetched again behind it, by a child of its own';
     ok -e "$d/state/fleet-features.json.lock", 'the lock that keeps it to one fetch at a time';
