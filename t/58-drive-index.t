@@ -116,7 +116,7 @@ SKIP: {
     my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$root/schema"); $schema->ensure;
     $schema->apply('identity');
     my @done = $schema->apply('drive');
-    is_deeply [ map { sprintf '%03d_%s', $_->{version}, $_->{name} } @done ], [qw(001_quotas 002_shares 003_usage 004_grants 005_index)], 'the drive schema migrates, the index with it';
+    is_deeply [ map { sprintf '%03d_%s', $_->{version}, $_->{name} } @done ], [qw(001_quotas 002_shares 003_usage 004_grants 005_index 006_settings)], "the drive schema migrates, the index and the settings with it";
     is_deeply [ $schema->apply('drive') ], [], 'once';
     my $ix = Hearth::Drive::Index->new(dbh => $dbh);
     ok $ix->ok, 'the index tables are there';

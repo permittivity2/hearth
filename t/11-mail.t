@@ -31,21 +31,38 @@ my (@cmds, %pc, %active);
 our %doveadm;
 {
     package FakeSuiteDBH;
-    sub new { bless { quota_table => 1, quotas => {}, accounts => { 'ann@home.test' => 1 } }, shift }
+    sub new { bless { quota_table => 1, quotas => {}, usage => {}, settings => {}, accounts => { 'ann@home.test' => 1, 'bob@home.test' => 2 } }, shift }
     sub selectrow_array ($self, $sql, $attr = undef, @b) {
-        return ($self->{quota_table} ? 1 : 0) if $sql =~ /to_regclass/;
+        return ($self->{quota_table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.quotas'\)/;
+        return (($self->{usage_table} // $self->{quota_table}) ? 1 : 0) if $sql =~ /to_regclass/;      # mail.usage, mail.settings (004)
+        return (defined $self->{settings}{default_quota_mb} ? ($self->{settings}{default_quota_mb}) : ()) if $sql =~ /SELECT value FROM mail\.settings/;
         return (exists $self->{accounts}{ lc $b[0] } ? ($self->{accounts}{ lc $b[0] }) : ()) if $sql =~ /SELECT account_id FROM identity\.accounts/;
         return (defined $self->{quotas}{ $b[0] } ? ($self->{quotas}{ $b[0] }) : ()) if $sql =~ /SELECT quota_mb FROM mail\.quotas/;
         die "unexpected query: $sql";
     }
     sub selectcol_arrayref ($self, $sql, @) { return [ 'ann@home.test', 'bob@home.test' ] if $sql =~ /identity\.accounts/; die "unexpected column query: $sql" }
-    sub do ($self, $sql, $attr = undef, @b) { if ($sql =~ /^DELETE FROM mail\.quotas/) { delete $self->{quotas}{ $b[0] } } elsif ($sql =~ /^INSERT INTO mail\.quotas/) { $self->{quotas}{ $b[0] } = $b[1] } else { die "unexpected do: $sql" } return 1 }
+    # the quota, usage and account lists Hearth::Quotas reads (what the usage verb, the doctor and mail.prom are built from)
+    sub selectall_arrayref ($self, $sql, $attr = undef, @b) {
+        return [ map { [ $_, $self->{quotas}{$_} ] } sort { $a <=> $b } keys %{ $self->{quotas} } ] if $sql =~ /SELECT account_id, quota_mb FROM mail\.quotas/;
+        return [ map { { account_id => $_, bytes => $self->{usage}{$_}{bytes}, items => $self->{usage}{$_}{messages}, age => $self->{usage}{$_}{age} // 0 } } sort { $a <=> $b } keys %{ $self->{usage} } ] if $sql =~ /FROM mail\.usage/;
+        return [ map { [ $self->{accounts}{$_}, $_ ] } sort { $self->{accounts}{$a} <=> $self->{accounts}{$b} } keys %{ $self->{accounts} } ] if $sql =~ /SELECT account_id, lower\(email\) FROM identity\.accounts/;
+        die "unexpected list query: $sql";
+    }
+    sub do ($self, $sql, $attr = undef, @b) {
+        if    ($sql =~ /^DELETE FROM mail\.quotas/)   { delete $self->{quotas}{ $b[0] } }
+        elsif ($sql =~ /^INSERT INTO mail\.quotas/)   { $self->{quotas}{ $b[0] } = $b[1] }
+        elsif ($sql =~ /^INSERT INTO mail\.usage/)    { $self->{usage}{ $b[0] } = { bytes => $b[1], messages => $b[2] } }
+        elsif ($sql =~ /^INSERT INTO mail\.settings/) { $self->{settings}{default_quota_mb} = $b[0] }
+        else { die "unexpected do: $sql" }
+        return 1;
+    }
 }
 my $fdbh = FakeSuiteDBH->new;
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin} };
     return (0, $doveadm{ $cmd[-1] } // '', '') if "@cmd" =~ /^doveadm quota get -u /;
+    return (defined $doveadm{_all} ? (0, $doveadm{_all}, '') : (75, '', "doveadm: Error: cmd quota get: Failed to iterate through some users\n")) if "@cmd" eq 'doveadm -f tab quota get -A';
     my $j = "@cmd";
     if ($cmd[0] eq 'postconf') {
         if ($cmd[1] eq '-h') { return exists $pc{ $cmd[2] } ? (0, "$pc{$cmd[2]}\n", '') : (1, '', "postconf: warning: $cmd[2]: unknown parameter") }
@@ -696,8 +713,8 @@ for my $v ('2.3', '2.4') {
     unlike $off, qr/fts/, 'fts: false renders nothing of it'; like $off, qr/^mail_plugins \{\n  quota = yes\n\}\n/m, 'and the plugins are quota only';
     my $m23 = mail(); $m23->{dovecot_version} = '2.3';
     unlike $m23->dovecot_conf('pw'), qr/fts_/, '2.3: no fts rendered'; ok !$m23->fts, 'fts is a 2.4 thing';
-    is_deeply [ mail()->units ], [ 'hearth-mail-fts-optimize.timer' ], 'the weekly optimize timer is a unit while fts is on';
-    is_deeply [ mail(fts => 0)->units ], [], 'and not when it is off';
+    is_deeply [ mail()->units ], [ 'hearth-mail-fts-optimize.timer', 'hearth-mail-usage.timer' ], 'the weekly optimize timer is a unit while fts is on (the usage timer always)';
+    is_deeply [ mail(fts => 0)->units ], [ 'hearth-mail-usage.timer' ], 'and not when it is off';
     # the package comes with the switch (Hearth::Features optional_packages)
     my $f = Hearth::Features->new(dir => "$d/features");
     ok scalar(grep { $_ eq 'dovecot-fts-xapian' } $f->packages_for('mail', {})), 'package: default on';
@@ -738,6 +755,80 @@ for my $v ('2.3', '2.4') {
     @argv = (); my $pm = $sw->(vip => '198.51.100.240'); $pm->{storage_shared} = 1;
     open $o, '>', \$out; $out = ''; $pm->{cli}{out} = $o; $pm->run('index', '--all');
     is_deeply \@argv, [], 'not the holder: nothing runs'; like $out, qr/does not hold the mail vip 198\.51\.100\.240/, 'and it says who does';
+}
+
+# ---- what every mailbox holds (docs/mail.md "Quotas"): the userdb iterates, hearth mail usage records Dovecot's answer in
+# mail.usage, hearth mail quota refreshes one row, the doctor names a mailbox over its limit, mail.prom carries the numbers,
+# the default is recorded in mail.settings at prepare
+{
+    require Hearth::Mail::Usage;
+    like mail()->dovecot_conf('pw'), qr/^userdb sql \{\n  query = SELECT .*\n  iterate_query = SELECT lower\(email\) AS user FROM identity\.accounts WHERE status = 'active'\n\}\n/m, 'dovecot 2.4: the userdb iterates the active accounts (doveadm -A)';
+    like mail()->dovecot_sql_ext('pw'), qr/^iterate_query = SELECT lower\(email\) AS user FROM identity\.accounts WHERE status = 'active'$/m, 'dovecot 2.3: the same in the ext file';
+    # doveadm's tab output: kilobytes to bytes, the message count, users lower-cased; without -A the caller names the user
+    my $tab = "Username\tQuota name\tType\tValue\tLimit\t%\nann\@home.test\tUser quota\tSTORAGE\t3072\t2048\t150\nann\@home.test\tUser quota\tMESSAGE\t12\t-\t0\nBob\@home.test\tUser quota\tSTORAGE\t5120\t-\t0\nbob\@home.test\tUser quota\tMESSAGE\t2\t-\t0\n";
+    is_deeply Hearth::Mail::Usage::parse($tab), { 'ann@home.test' => { bytes => 3145728, messages => 12 }, 'bob@home.test' => { bytes => 5242880, messages => 2 } }, 'doveadm -f tab quota get -A parsed';
+    is_deeply Hearth::Mail::Usage::parse("Quota name\tType\tValue\tLimit\t%\nUser quota\tSTORAGE\t10\t-\t0\n", 'Zed@home.test'), { 'zed@home.test' => { bytes => 10240, messages => 0 } }, 'without -A the caller names the user';
+    is_deeply Hearth::Mail::Usage::parse("garbage\n"), {}, 'no header: nothing'; is_deeply Hearth::Mail::Usage::parse(undef), {}, 'nothing: nothing';
+    # the verb on the holder: doveadm asked once, a row per mailbox, the list against the limits (ann's own 2 MB, bob the default)
+    local $doveadm{_all} = $tab;
+    $fdbh->{quotas} = { 1 => 2 }; $fdbh->{usage} = {};
+    my ($rc, $out, $err, $x) = qv(mail(), 'usage');
+    is $rc, 0, 'usage runs' or diag $x;
+    is_deeply $fdbh->{usage}, { 1 => { bytes => 3145728, messages => 12 }, 2 => { bytes => 5242880, messages => 2 } }, 'one row per mailbox: bytes and messages';
+    is scalar(grep { "@{ $_->{argv} }" eq 'doveadm -f tab quota get -A' } @cmds), 1, 'Dovecot asked once, for every user';
+    like $out, qr/^ACCOUNT\s+USED\s+MESSAGES\s+LIMIT\s+STATUS\nann\@home\.test\s+3 MB\s+12\s+2 MB \(own\)\s+OVER QUOTA\nbob\@home\.test\s+5 MB\s+2\s+1 TB\s+ok\nmail: recorded what 2 mailboxes hold; 1 over quota$/m, 'the list: use, limit (own or the default), the one over quota named' or diag $out;
+    # --json
+    { local $Hearth::CLI::x; my $m = mail(); $m->{cli}{opt}{json} = 1; ($rc, $out) = qv($m, 'usage'); my $j = JSON::PP->new->decode($out);
+      is $j->{over}, 1, 'json: over count'; is $j->{default_mb}, 1048576, 'json: the default'; is $j->{mailboxes}[0]{email}, 'ann@home.test'; ok $j->{mailboxes}[0]{over}, 'json: ann over'; ok $j->{mailboxes}[0]{own}, 'json: her own limit'; is $j->{mailboxes}[1]{bytes}, 5242880, 'json: bob\'s bytes' }
+    # doveadm failing: the rows stay, the verb says so and exits 1
+    { local $doveadm{_all}; ($rc, $out, $err, $x) = qv(mail(), 'usage'); is $rc, 1, 'doveadm failed: exit 1' or diag $x; like $out, qr/^mail: doveadm quota get -A failed: doveadm: Error: cmd quota get: Failed to iterate/m, 'and says why'; is $fdbh->{usage}{1}{bytes}, 3145728, 'the rows are kept' }
+    # the doctor names the mailbox over its limit; under it, quiet; no rows yet with mailboxes here, a note
+    like join("\n", @{ mail()->check->{problems} }), qr/^1 mailbox is over quota and cannot take or move mail: ann\@home\.test \(3 MB of 2 MB\) -- hearth mail quota <email> <size> raises one, features\.mail\.quota everyone$/m, 'doctor: the over-quota mailbox is named with its use and limit';
+    $fdbh->{quotas} = { 1 => 2, 2 => 4 };
+    like join("\n", @{ mail()->check->{problems} }), qr/^2 mailboxes are over quota and cannot take or move mail: ann\@home\.test \(3 MB of 2 MB\), bob\@home\.test \(5 MB of 4 MB\)/m, 'two: both named';
+    $fdbh->{quotas} = {};
+    is_deeply [ grep { /over quota/ } @{ mail()->check->{problems} } ], [], 'under the default: quiet';
+    $fdbh->{usage} = {};
+    mkdir "$d/vhosts/home.test"; mkdir "$d/vhosts/home.test/ann";
+    like join("\n", @{ mail()->check->{notes} }), qr/^what the mailboxes hold is not recorded yet \(sudo hearth mail usage; hearth-mail-usage\.timer runs it every 10 minutes\)$/m, 'doctor: mailboxes but no record yet is a note';
+    rmdir "$d/vhosts/home.test/ann";
+    mkdir "$d/nomail";
+    unlike join("\n", @{ mail(mailbox_root => "$d/nomail")->check->{notes} }), qr/not recorded yet/, 'no mailboxes: no note';
+    $fdbh->{usage_table} = 0; is_deeply [ grep { /quota|recorded/ } @{ mail()->check->{problems} }, @{ mail()->check->{notes} } ], [], 'without the usage table (an older schema): nothing said'; $fdbh->{usage_table} = undef;
+    # hearth mail quota refreshes the account's row from Dovecot's answer, and says when the mailbox is over
+    local $doveadm{'ann@home.test'} = "Quota name Type    Value   Limit                        %\nUser quota STORAGE  3072       -                        0\nUser quota MESSAGE    12       -                        0\n";
+    ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test'); is $rc, 0 or diag $x;
+    is_deeply $fdbh->{usage}{1}, { bytes => 3145728, messages => 12 }, 'hearth mail quota writes the account\'s usage row';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '2M'); like $out, qr/used 3 MB -- OVER THE QUOTA: it cannot take or move mail$/m, 'and says when the mailbox is over its new limit';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); unlike $out, qr/OVER/, 'back to the default: not over';
+    # mail.prom: the text, and the verb writes it into the textfile directory on the holder
+    my $prom = Hearth::Mail::Usage::prom_text([ { email => 'ann@home.test', bytes => 3145728, messages => 12, limit_mb => 2 }, { email => 'q"x@home.test', bytes => 0, messages => 0, limit_mb => 0 } ], 1048576, 1700000000);
+    like $prom, qr/^# HELP hearth_mail_quota_default_bytes .*\n# TYPE hearth_mail_quota_default_bytes gauge\nhearth_mail_quota_default_bytes 1099511627776$/m, 'the default in bytes';
+    like $prom, qr/^hearth_mail_quota_bytes\{account="ann\@home\.test"\} 2097152$/m, 'the limit per mailbox'; like $prom, qr/^hearth_mail_quota_used_bytes\{account="ann\@home\.test"\} 3145728$/m, 'the use'; like $prom, qr/^hearth_mail_quota_messages\{account="ann\@home\.test"\} 12$/m, 'the messages';
+    like $prom, qr/^hearth_mail_quota_bytes\{account="q\\"x\@home\.test"\} 0$/m, 'a label escaped; 0 = unlimited'; like $prom, qr/^hearth_mail_usage_counted_seconds 1700000000$/m, 'when';
+    local $ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";
+    ok !Hearth::Mail::Usage::write([], 0), 'no textfile directory: nothing written, no complaint';
+    mkdir "$d/textfile";
+    qv(mail(), 'usage');
+    ok -f "$d/textfile/mail.prom", 'the verb writes mail.prom when the directory is there'; like slurp("$d/textfile/mail.prom"), qr/^hearth_mail_quota_used_bytes\{account="bob\@home\.test"\} 5242880$/m, 'with every mailbox recorded';
+    ok Hearth::Mail::Usage::remove(), 'remove (forget) takes it away'; ok !-e "$d/textfile/mail.prom"; ok !Hearth::Mail::Usage::remove(), 'nothing to remove twice';
+    # a pool: not the holder -> Dovecot is not asked, no row written, the list says what is not recorded
+    my @argv; my $pm = mail(vip => '198.51.100.240'); $pm->{runner} = sub (@c) { push @argv, [@c] if $c[0] eq 'doveadm'; return $runner->(@c) };
+    $fdbh->{usage} = {};
+    ($rc, $out) = qv($pm, 'usage'); is $rc, 0; is_deeply \@argv, [], 'not the holder: doveadm is not asked'; is_deeply $fdbh->{usage}, {}, 'no rows written';
+    like $out, qr/^ann\@home\.test\s+\?\s+\?\s+1 TB\s+not recorded\n.*\nmail: this node does not hold the mail vip 198\.51\.100\.240; the node that does records the usage$/m, 'the list says what is not recorded, and who records' or diag $out;
+    ok !-e "$d/textfile/mail.prom", 'and writes no mail.prom';
+    # dry run asks nothing
+    { my $m = mail(); $m->{cli}{opt}{'dry-run'} = 1; @cmds = (); ($rc, $out) = qv($m, 'usage'); like $out, qr/would ask Dovecot what 2 mailboxes hold/, 'dry run says what it would do'; ok !(grep { "@{ $_->{argv} }" =~ /quota get -A/ } @cmds), 'and asks nothing' }
+    # without the usage table (the schema before 004): the verb says to apply
+    $fdbh->{usage_table} = 0; ($rc, $out, $err, $x) = qv(mail(), 'usage'); like $x, qr/mail schema is not in place yet/, 'needs the schema'; $fdbh->{usage_table} = undef;
+    # the default is recorded in mail.settings at prepare, once
+    $fdbh->{settings} = {};
+    my @ch = mail()->prepare; like "@ch", qr/recorded the default mailbox quota \(1 TB\) in the suite's database/, 'prepare records the default'; is $fdbh->{settings}{default_quota_mb}, 1048576, 'in MB';
+    @ch = mail()->prepare; unlike "@ch", qr/recorded the default/, 'said once';
+    @ch = mail(quota => '500G')->prepare; like "@ch", qr/recorded the default mailbox quota \(500 GB\)/, 'a changed default is recorded again'; is $fdbh->{settings}{default_quota_mb}, 512000;
+    @ch = mail(quota => 0)->prepare; is $fdbh->{settings}{default_quota_mb}, 0, 'unlimited is recorded as 0';
+    ok scalar(grep { $_->{what} =~ /what the mailboxes hold/ } mail()->data), 'the usage table is named among the data forget keeps';
 }
 
 done_testing;

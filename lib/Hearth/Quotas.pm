@@ -1,0 +1,122 @@
+package Hearth::Quotas;
+use v5.36;
+
+# The limits of mail and the drive as the suite's database holds them, for whoever reads them from
+# another node: the login daemon's admin page runs on nodes that run neither mail nor the drive
+# (docs/login.md, "Limits"), and all three share one database. Two features, one shape each:
+#
+#   <f>.quotas    account_id, quota_mb        one row per account with a limit of its own (0 = unlimited);
+#                                              everyone else has the feature's default (mail 001, drive 001)
+#   <f>.usage     account_id, bytes, ...       what each account holds: the drive's running total (drive 003:
+#                                              bytes, files, counted_at, stale), the mailboxes as Dovecot last
+#                                              reported them (mail 004: bytes, messages, counted_at)
+#   <f>.settings  key, value                   default_quota_mb: the feature's effective default
+#                                              (features.<f>.quota, a terabyte unless set), recorded by the
+#                                              feature's node at every apply so a node without its config can
+#                                              show it (mail 004, drive 006)
+#
+# Everything here is SQL on a handle the caller owns (the suite's role, which owns the tables); a schema that
+# is not in the database (the suite runs no mail) answers undef, never dies. The mail and drive modules keep
+# their own stores for what only they do; this is the view both share with the admin page, the doctor and
+# the exporter.
+
+my %ITEMS = (mail => 'messages', drive => 'files');     # what the usage table counts beside the bytes
+sub features () { return sort keys %ITEMS }
+sub items_word ($f) { return $ITEMS{$f} }
+
+sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
+sub dbh ($self) { $self->{dbh} }
+
+sub _feature ($f) { die "Hearth::Quotas: unknown feature '$f'\n" unless $ITEMS{ $f // '' }; return $f }
+sub _reg ($self, $table) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('$table') IS NOT NULL") }; return $ok ? 1 : 0 }
+
+# is the feature's quota table in the database? (the suite runs the feature somewhere and it applied at least once)
+sub table_ok    ($self, $f) { return $self->_reg(_feature($f) . '.quotas') }
+sub usage_ok    ($self, $f) { return $self->_reg(_feature($f) . '.usage') }
+sub settings_ok ($self, $f) { return $self->_reg(_feature($f) . '.settings') }
+
+# ---- the default: what the feature's config says, recorded where other nodes can read it -----------------------
+sub default_mb ($self, $f) {
+    _feature($f);
+    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM $f.settings WHERE key = 'default_quota_mb'") };
+    return defined $v && $v =~ /^\d+$/ ? $v + 0 : undef;
+}
+# 1 when the row was written or changed, 0 when it said this already, undef without the settings table
+sub record_default ($self, $f, $mb) {
+    _feature($f);
+    return undef unless $self->settings_ok($f);
+    my $have = $self->default_mb($f);
+    return 0 if defined $have && $have == int $mb;
+    $self->{dbh}->do("INSERT INTO $f.settings (key, value) VALUES ('default_quota_mb', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()", undef, '' . int $mb);
+    return 1;
+}
+
+# ---- the per-account rows ------------------------------------------------------------------------------------
+sub quotas ($self, $f) {
+    _feature($f);
+    return { map { $_->[0] => $_->[1] + 0 } @{ $self->{dbh}->selectall_arrayref("SELECT account_id, quota_mb FROM $f.quotas") } };
+}
+sub quota_for ($self, $f, $id) {
+    _feature($f);
+    my ($mb) = $self->{dbh}->selectrow_array("SELECT quota_mb FROM $f.quotas WHERE account_id = ?", undef, $id);
+    return defined $mb ? $mb + 0 : undef;
+}
+sub set_quota ($self, $f, $id, $mb) {
+    _feature($f);
+    $self->{dbh}->do("INSERT INTO $f.quotas (account_id, quota_mb) VALUES (?, ?) ON CONFLICT (account_id) DO UPDATE SET quota_mb = EXCLUDED.quota_mb, updated_at = now()", undef, $id, int $mb);
+    return 1;
+}
+sub clear_quota ($self, $f, $id) { _feature($f); return $self->{dbh}->do("DELETE FROM $f.quotas WHERE account_id = ?", undef, $id) + 0 }
+
+# { account_id => { bytes, items, age } }: age in seconds since the count; {} without the usage table
+sub usages ($self, $f) {
+    my $items = $ITEMS{ _feature($f) };
+    my $rows = eval { $self->{dbh}->selectall_arrayref("SELECT account_id, bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM $f.usage", { Slice => {} }) } // [];
+    return { map { $_->{account_id} => { bytes => $_->{bytes} + 0, items => $_->{items} + 0, age => $_->{age} + 0 } } @$rows };
+}
+# the mail feature's record of one mailbox (the drive keeps its own running total through Hearth::Drive::Store)
+sub set_usage ($self, $f, $id, $bytes, $items) {
+    my $col = $ITEMS{ _feature($f) };
+    $self->{dbh}->do("INSERT INTO $f.usage (account_id, bytes, $col) VALUES (?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET bytes = EXCLUDED.bytes, $col = EXCLUDED.$col, counted_at = now()", undef, $id, int $bytes, int $items);
+    return 1;
+}
+
+# the limit that holds for an account: its own row, else the default given (or the recorded one); 0 = unlimited
+sub limit_mb ($self, $own, $default) { return $own // $default // 0 }
+# over the limit? (a limit of 0 is no limit)
+sub over ($limit_mb, $bytes) { return ($limit_mb && defined $bytes && $bytes > $limit_mb * 1048576) ? 1 : 0 }
+
+# everything the admin page shows for a feature, or undef when the feature's schema is not in the database:
+# { default_mb (undef until a node of the feature applied since 0.88.0), rows => { account_id => { quota_mb (the account's
+# own, or undef), bytes, items, age, limit_mb, over } } } -- rows for every account with a quota or a usage row
+sub summary ($self, $f) {
+    return undef unless $self->table_ok(_feature($f));
+    my $default = $self->default_mb($f);
+    my $q = eval { $self->quotas($f) } // {};
+    my $u = $self->usages($f);
+    my %rows;
+    for my $id (keys %$q, keys %$u) {
+        next if $rows{$id};
+        my $limit = $self->limit_mb($q->{$id}, $default);
+        $rows{$id} = { quota_mb => $q->{$id}, bytes => $u->{$id}{bytes}, items => $u->{$id}{items}, age => $u->{$id}{age}, limit_mb => $limit, over => over($limit, $u->{$id}{bytes}) };
+    }
+    return { default_mb => $default, rows => \%rows };
+}
+
+# the accounts over their limit, with their addresses: [ { account_id, email, bytes, limit_mb } ] sorted by address --
+# for the doctor on a node of the feature, which passes its own default (its config is the truth there)
+sub over_quota ($self, $f, $default_mb) {
+    _feature($f);
+    my $q = $self->quotas($f);
+    my $u = $self->usages($f);
+    my %email = map { $_->[0] => $_->[1] } @{ $self->{dbh}->selectall_arrayref("SELECT account_id, lower(email) FROM identity.accounts WHERE status = 'active'") };
+    my @over;
+    for my $id (sort keys %$u) {
+        my $limit = $self->limit_mb($q->{$id}, $default_mb);
+        next unless over($limit, $u->{$id}{bytes}) && defined $email{$id};
+        push @over, { account_id => $id, email => $email{$id}, bytes => $u->{$id}{bytes}, items => $u->{$id}{items}, limit_mb => $limit };
+    }
+    return sort { $a->{email} cmp $b->{email} } @over;
+}
+
+1;

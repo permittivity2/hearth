@@ -150,6 +150,8 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 | `HearthCertBundleExpiring` | a certificate bundle installed on a node ends in under 14 days, for an hour (`hearth_cert_bundle_not_after_seconds`) | warning |
 | `HearthCertNodeStale` | a node holds an older certificate of a bundle than the suite's newest for 2 h | warning |
 | `HearthCertDomainSetAside` | a domain has been set aside from its certificate bundle for 24 h | warning |
+| `HearthMailboxOverQuota` | a mailbox has been over its limit for 30 min: it can neither receive nor move mail (`hearth_mail_quota_used_bytes` vs `hearth_mail_quota_bytes`, from `mail.prom`) | warning |
+| `HearthMailboxNearlyFull` | a mailbox has used nine tenths of its limit for an hour | warning |
 | `FleetNodeUnreachable` | a node has not answered its fleet listener for 5 min (from the fleet screen's numbers, `hearth_fleet_node_up`) | critical |
 | `FleetFeatureNotWell` | a feature on a node is in problem or down on the fleet screen for 15 min (`hearth_fleet_feature_state`) | warning |
 | `Watchdog` | always; routed nowhere: its presence proves Prometheus reaches Alertmanager | -- |

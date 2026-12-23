@@ -115,7 +115,14 @@ sub migrate ($self) {
     if ($self->dry_run) { my @p = $schema->pending('drive'); return @p ? ('would migrate drive to ' . sprintf('%03d', $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply('drive');
-    return @d ? ('migrated drive to ' . sprintf('%03d', $d[-1]{version})) : ();
+    return ((@d ? ('migrated drive to ' . sprintf('%03d', $d[-1]{version})) : ()), $self->record_default_quota);
+}
+# the effective default (features.drive.quota) recorded in drive.settings (Hearth::Quotas), so the admin page on a login node --
+# which has no drive config -- can show it beside the per-account rows; every drive node writes the same value
+sub record_default_quota ($self) {
+    require Hearth::Quotas;
+    my $r = eval { Hearth::Quotas->new(dbh => $self->dbh)->record_default('drive', $self->quota_mb) };
+    return $r ? ('recorded the default folder quota (' . size_text($self->quota_mb) . ") in the suite's database") : ();
 }
 
 # the site: the page behind the login, under /dav/ nginx's WebDAV with email + password,

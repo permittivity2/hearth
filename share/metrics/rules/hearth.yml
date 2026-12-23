@@ -103,3 +103,25 @@ groups:
         annotations:
           summary: "{{ $labels.domain }} is set aside from the certificate bundle {{ $labels.bundle }}"
           description: "hearth cert bundles names the reason on a dns node; fix it and the next order takes the domain back."
+
+      # The mailboxes (hearth_mail_quota_*: mail.prom, written by hearth mail usage on the node that holds the mail vip every
+      # ten minutes; docs/mail.md "Quotas"). A mailbox over its limit cannot take or move mail -- Dovecot refuses the copy
+      # and a webmail client's words ("no free disk space") hide the cause. The mail doctor names it too; this is the mail.
+      - alert: HearthMailboxOverQuota
+        expr: hearth_mail_quota_used_bytes > (hearth_mail_quota_bytes > 0)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.account }} is over its mailbox limit ({{ $value | humanize1024 }}B used)"
+          description: "On a mail node: hearth mail usage; hearth mail quota {{ $labels.account }} <size> raises it, or the admin page's Limits; features.mail.quota is everyone's."
+
+      # Nine tenths of the limit for an hour: room to act before delivery stops.
+      - alert: HearthMailboxNearlyFull
+        expr: hearth_mail_quota_used_bytes > 0.9 * (hearth_mail_quota_bytes > 0) and hearth_mail_quota_used_bytes <= (hearth_mail_quota_bytes > 0)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.account }} has used nine tenths of its mailbox limit ({{ $value | humanize1024 }}B)"
+          description: "hearth mail usage on a mail node shows every mailbox against its limit; raise it before delivery is refused."

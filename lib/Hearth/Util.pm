@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -206,6 +206,14 @@ sub size_text ($mb) {
     }
     for my $u (@SIZE_WORDS) { return sprintf('%.1f %s', $mb / $u->[0], $u->[1]) if $mb >= $u->[0] }
     return "$mb MB";
+}
+# a byte count as people read it (what a mailbox or a folder holds): bytes under a kilobyte, KB under a megabyte, then size_text's
+# words of the whole megabytes ("2.2 GB", "312 MB"); undef (never counted) is '?'
+sub bytes_text ($bytes) {
+    return '?' unless defined $bytes;
+    return "$bytes B" if $bytes < 1024;
+    return int($bytes / 1024) . ' KB' if $bytes < 1048576;
+    return size_text(int($bytes / 1048576 + 0.5));
 }
 # the quota every mailbox and every drive folder has unless the config or the account says otherwise (features.mail.quota,
 # features.drive.quota, hearth mail|drive quota <email> <size>)

@@ -280,11 +280,11 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n  identity:\n    enabled: true\n  login:\n    enabled: true\n");
     my $m = mail();
     is $m->block_link, 'off', 'off by default'; ok !$m->block_link_on, 'not on';
-    is_deeply [ $m->units ], [], 'off: no unit of its own';
+    is_deeply [ $m->units ], [ 'hearth-mail-usage.timer' ], 'off: no unit of its own (the usage timer is the feature\'s, not the link\'s)';
     unlike $m->postfix_settings->{smtpd_milters}, qr/8893/, 'off: no milter in postfix';
     is_deeply $m->check->{problems}, [], 'off: fine';
     my $on = mail(block_link => 'both');
-    ok $on->block_link_on, 'both is on'; is_deeply [ $on->units ], [ 'hearth-mail-blocklink.service', 'hearth-mail-blocklink-purge.timer' ], 'on: the milter unit and the purge timer';
+    ok $on->block_link_on, 'both is on'; is_deeply [ $on->units ], [ 'hearth-mail-blocklink.service', 'hearth-mail-blocklink-purge.timer', 'hearth-mail-usage.timer' ], 'on: the milter unit and the purge timer';
     is $on->block_link_url, 'https://login.home.test', 'the link base'; is mail(block_link => 'header', block_link_url => 'https://sso.other.test/')->block_link_url, 'https://sso.other.test', 'overridden, trailing slash dropped';
     is $on->postfix_settings->{smtpd_milters}, 'inet:127.0.0.1:8891 inet:127.0.0.1:8893', 'on: after opendkim';
     is $on->postfix_settings->{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'never on the sendmail path';
@@ -338,7 +338,7 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     like "@ch", qr/created user hearth-mail/, 'the user' unless getpwnam('hearth-mail');
     like join("\n", map { "@$_" } @cmds), qr/useradd --system --gid hearth --home-dir \/nonexistent --no-create-home --shell \/usr\/sbin\/nologin --comment Hearth mail block-link milter hearth-mail/, 'useradd as the daemons do' unless getpwnam('hearth-mail');
     is((stat "$d/secrets")[2] & 07777, 0750, 'secrets dir opened to the group') if getgrnam('hearth');
-    is_deeply [ grep { /the mail schema/ } map { $_->{what} } mail()->data ], [ 'the mail schema (quotas, block links) and the mail role' ], 'data names the links';
+    is_deeply [ grep { /the mail schema/ } map { $_->{what} } mail()->data ], [ 'the mail schema (quotas, what the mailboxes hold, block links) and the mail role' ], 'data names the links';
     # what Postfix asks: an account's own address maps to itself (the catch-all does not take it), a paused alias is refused at RCPT
     like mail()->alias_query, qr/UNION SELECT email FROM identity\.accounts WHERE lower\(email\) = lower\('%s'\) AND status = 'active' UNION SELECT email FROM identity\.accounts WHERE status = 'active' AND replace\(lower\(email\), '\@', '\.'\) = substr\(lower\('%s'\), 2\)/, 'an account address maps to itself (the catch-all does not take it), then the own-domain rule';
     like Hearth::Mail::blocked_query(), qr/^SELECT 'REJECT 5\.1\.1 This address is not accepting mail' FROM identity\.aliases WHERE lower\(address\) = lower\('%s'\) AND NOT enabled$/, 'a paused alias: REJECT from check_recipient_access, catch-all or not';

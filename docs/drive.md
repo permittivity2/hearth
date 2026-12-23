@@ -390,6 +390,13 @@ sudo hearth drive quota ann@example.com 50G      raise one account
 sudo hearth drive quota ann@example.com default  back to the common limit
 ```
 
+**From the admin page.** `login.<base_domain>/admin` shows every account's drive use and limit beside the mailbox's,
+with an edit per row (a size, `0`, or `default`; `docs/login.md`, "Limits"). The login runs on nodes without the drive and
+writes `drive.quotas` straight in the suite's database; the daemon reads the table on every request, so the new limit
+holds at once. For the page to know the default, every drive node records its effective `features.drive.quota` in
+`drive.settings` (`default_quota_mb`) at each `hearth apply` (migration 006); the use it shows is the running total of
+`drive.usage` below.
+
 ## What a folder uses: a running total
 
 What each folder holds is **`drive.usage`** (migration 003: bytes, files, when it was counted, owned by the
