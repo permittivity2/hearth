@@ -87,8 +87,9 @@ issue a new certificate when
 - there is none yet,
 - a **name was added** (a new site, mail enabled, `names:` changed) -- also when the name comes from a feature
   enabled on its own (`hearth enable contacts` adds contacts.<base_domain>: that apply reissues at once; several
-  features on one line, `hearth enable certificates fleet`, issue for the first and reissue once the later ones'
-  names are known, within the same command),
+  features on one line, `hearth enable notes drive contacts`, reissue **once**, after the last of them, with every
+  name on -- the modules that collect from the others (certificates, web, dns) catch up at the end of the command,
+  not after each feature, which had cost one issuance and one restart of every consumer per feature),
 - it expires within `renew_days` (default 30) -- for letsencrypt, certbot's own 30-day rule,
 - the CA changed (internal).
 

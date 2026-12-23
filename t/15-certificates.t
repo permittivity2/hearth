@@ -427,6 +427,11 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     spew_atomic("$e/hearth.conf", "base_domain: home.test\ninclude: $e/config.d/\n");
     spew_atomic("$e/features/certificates.yml", slurp("$root/features/certificates.yml"));
     spew_atomic("$e/features/fleetish.yml", "name: fleetish\nsummary: f\nmodule: Hearth::Module::Fleetish\nrequires: [certificates]\nunits: []\n");
+    spew_atomic("$e/features/shopish.yml", "name: shopish\nsummary: s\nmodule: Hearth::Module::Shopish\nrequires: [certificates]\nunits: []\n");
+    { package Hearth::Module::Shopish; use parent 'Hearth::Module'; our @restarts;
+      sub tls_names ($self) { return ('shopish.' . lc $self->config->load->{base_domain}) }
+      sub tls_changed ($self) { push @restarts, 'shopish'; return ('reloaded shopish (new certificate)') } }
+    $INC{'Hearth/Module/Shopish.pm'} = 1;
     spew_atomic("$e/proc/sys/kernel/hostname", "Node7.lan\n");
     { package Hearth::Module::Fleetish; use parent 'Hearth::Module'; our @restarts;
       sub tls_names ($self) { return (Hearth::Util::node_label($self->cli->node->hostname) . '.' . lc $self->config->load->{base_domain}) }
@@ -447,16 +452,28 @@ ok !@probed && !@asked, 'nothing probed without fleet.dns';
     my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $er, '>', \$err;
     my $cli = Hearth::CLI->new(out => $o, err => $er);
     $cli->{node} = Hearth::Node->new(runner => $box, proc => "$e/proc"); $cli->{systemd} = Hearth::Systemd->new(runner => $box, etc_dir => "$e/etc"); $cli->{state} = Hearth::State->new(path => "$e/state.yml");
-    @Hearth::Module::Fleetish::restarts = ();
-    my $rc = $cli->cmd_enable('certificates', 'fleetish');
+    @Hearth::Module::Fleetish::restarts = (); @Hearth::Module::Shopish::restarts = ();
+    # three features on one line (gap 22 of the 32-node build: `hearth enable a b c` on the search trio issued three Let's
+    # Encrypt certificates per node, 7 then 8 then 9 names, restarting the consumers each time): the modules that collect
+    # from the others catch up ONCE, after the last feature -- one reissue with every name on it
+    my $rc = $cli->cmd_enable('certificates', 'fleetish', 'shopish');
     close $o; close $er;
-    is $rc, 0, 'enable certificates fleetish: ok' or diag $err;
+    is $rc, 0, 'enable certificates fleetish shopish: ok' or diag $err;
     like $out, qr/^certificates: enabled .*\n  certificates: made the Hearth CA.*issued a certificate for 1 name \(no certificate yet/m, 'certificates first: its own apply issues for base_domain' or diag $out;
-    like $out, qr/^fleetish: enabled .*\n(?:.*\n)*?  certificates: issued a certificate for 2 names \(new name: node7\.home\.test.*fleetish: restarted fleetish \(new certificate\)/m, 'then fleetish: the catch-up reissues with the node name and the listener restarts' or diag $out;
+    my ($fsec) = $out =~ /^(fleetish: enabled .*?)^shopish: enabled/ms;
+    unlike $fsec // $out, qr/issued/, 'fleetish: no reissue of its own -- the catch-up waits for the last feature' or diag $out;
+    like $out, qr/^shopish: enabled .*\n(?:.*\n)*?  certificates: issued a certificate for 3 names \(new names: node7\.home\.test, shopish\.home\.test.*fleetish: restarted fleetish \(new certificate\), shopish: reloaded shopish \(new certificate\)/m, 'shopish, the last: the one catch-up reissues with every name and tells every consumer once' or diag $out;
+    is scalar(() = $out =~ /issued a certificate/g), 2, 'two issuances in all: the first for base_domain, the last for everything -- not one per feature';
     my $cert = Hearth::Certificates->new(cli => $cli, name => 'certificates', command => 'cert', config => $cli->config, fcfg => { enabled => 1 });
-    is_deeply $cert->cert_info("$e/tls/node.crt")->{names}, [ 'home.test', 'node7.home.test' ], 'the certificate in place carries the node name at the end of the one command';
-    is_deeply \@Hearth::Module::Fleetish::restarts, ['fleetish'], 'told once, after its names were on';
+    is_deeply $cert->cert_info("$e/tls/node.crt")->{names}, [ 'home.test', 'node7.home.test', 'shopish.home.test' ], 'the certificate in place carries every name at the end of the one command';
+    is_deeply \@Hearth::Module::Fleetish::restarts, ['fleetish'], 'the listener told once, after every name was on'; is_deeply \@Hearth::Module::Shopish::restarts, ['shopish'], 'and the other consumer once';
     is $cert->reason_to_issue, undef, 'and nothing is left for the next apply';
+    # one feature alone still catches up at once (hearth enable contacts adds its name on the spot)
+    spew_atomic("$e/features/thirdish.yml", "name: thirdish\nsummary: t\nmodule: Hearth::Module::Shopish\nrequires: [certificates]\nunits: []\n");
+    { package Hearth::Module::Shopish; no warnings 'redefine'; sub tls_names ($self) { return (($self->name eq 'thirdish' ? 'thirdish.' : 'shopish.') . lc $self->config->load->{base_domain}) } }
+    ($out, $err) = ('', ''); open $o, '>', \$out; open $er, '>', \$err; $cli->{out} = $o; $cli->{err} = $er; $cli->reread_config;
+    $rc = $cli->cmd_enable('thirdish'); close $o; close $er;
+    like $out, qr/^thirdish: enabled .*\n(?:.*\n)*?  certificates: issued a certificate for 4 names \(new name: thirdish\.home\.test/m, 'a single feature: its apply reissues at once, as before' or diag $out;
 }
 
 done_testing;

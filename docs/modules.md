@@ -203,8 +203,13 @@ A feature that is a daemon of Hearth's own (the login service, notes) is a Mojol
 `systemd/hearth-<name>.service` (user `hearth-<name>`, group `hearth`, hardened, no `[Install]`:
 hearth ties it to `hearth.target`). Its CLI module subclasses **`Hearth::Daemon`**, which brings the
 shared half: `prepare()` makes the group and the user and opens the database password to the group,
-`health()` reads `/healthz`, `reconcile()` restarts a daemon that still runs an older hearthd or lost
-its database, `check()` validates `listen` and turns a 503 into a problem for doctor, `http_sites()`
+`health()` reads `/healthz`, `reconcile()` restarts a daemon that still runs an older hearthd, lost
+its database, or runs on a **configuration that changed** since Hearth last saw it running (a daemon reads the
+config once, at start: `reconcile` records the part it reads -- `base_domain`, `theme`, `database`, the `fleet`
+plane, `features.<name>` whole and the other features' `enabled`/`host`/`server` -- in
+`/var/lib/hearth/daemons/<name>.config.json` and restarts on a difference, naming the keys: `restarted
+hearth-drive (its configuration changed: theme)`; a subclass whose daemon re-reads its config itself sets
+`config_restarts` to 0, as the fleet listener does), `check()` validates `listen` and turns a 503 into a problem for doctor, `http_sites()`
 brings `<name>.<base_domain>` as a reverse proxy (`site_auth` 1 puts it behind the login), and the two
 verbs every daemon has, `status` and `url`. A subclass sets `default_port` and adds its own
 (`lib/Hearth/Notes.pm` is the example: schema migrations in `prepare`/`reconcile`, three more verbs;

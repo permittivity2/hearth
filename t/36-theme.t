@@ -82,6 +82,30 @@ is_deeply [ Hearth::Theme->new(config => { theme => { skin => 'landing' } })->ch
 is_deeply [ $t->check ], [], 'and it bothers the default skin not at all';
 like join("\n", Hearth::Theme->new(config => { theme => { sites => [ 'x' ], colour => 1 } })->check), qr/theme\.sites must be a list.*\ntheme: unknown key 'colour'/s, 'sites and keys checked';
 is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { theme => { sites => [ { href => '//b.example/', label => 'B' }, { href => '//a.example/', label => 'A', icon => 'notes' } ] } })->sites } ], [ 'A', 'B' ], 'theme.sites replaces the derived tiles';
+# the suite's apps (gap 12 of the 32-node build: with one trio per app the drive page offered Drive and Account alone): in a
+# fleet the launcher lists what is enabled anywhere, from the fleet overview the masters keep -- the suite's database, else the
+# file on this node (docs/fleet.md, "The fleet screen"); this node's own apps when no overview is kept, or it is in no fleet
+{
+    require Hearth::Fleet::Overview;
+    local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";
+    my $fleet_cfg = { base_domain => 'home.test', fleet => { nodes => ['10.0.0.5', '10.0.0.6'] }, features => { login => { enabled => 1 }, drive => { enabled => 1 } } };
+    is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => $fleet_cfg)->sites } ], [ 'Account', 'Drive' ], 'in a fleet, no overview kept anywhere yet: this node\'s own apps';
+    my $ov = sub (@nodes) { { features => [qw(login drive notes calendar webmail)], generated_at => time - 30, written_by => 'ops', summary => {}, nodes => \@nodes } };
+    Hearth::Fleet::Overview::write($ov->(
+        { node => '10.0.0.5', reachable => 1, features => { login => { state => 'ok' }, drive => { state => 'ok' }, notes => { state => 'off' } } },
+        { node => '10.0.0.6', reachable => 1, features => { notes => { state => 'ok' }, calendar => { state => 'problem' }, webmail => { state => 'down' } } },
+        { node => '10.0.0.7', reachable => 0, error => 'no listener on 10.0.0.7:8470', features => { search => { state => 'ok' } } }), "$d/fleet-overview.json");
+    my $ft = Hearth::Theme->new(config => $fleet_cfg);
+    is_deeply $ft->suite_features, { login => 1, drive => 1, notes => 1, calendar => 1, webmail => 1 }, 'suite_features: every feature on a node that answered (problem and down count: the app exists; an unreachable node\'s cells do not)';
+    is_deeply [ map { "$_->{label} $_->{href}" } @{ $ft->sites } ], [ 'Account //account.home.test/', 'Calendar //calendar.home.test/app/', 'Drive //drive.home.test/', 'Email //webmail.home.test/', 'Notes //notes.home.test/' ], 'the launcher: the suite\'s apps, not this node\'s two' or diag explain $ft->sites;
+    Hearth::Fleet::Overview::write($ov->({ node => '10.0.0.5', reachable => 1, features => { login => { state => 'ok' } } }), "$d/fleet-overview.json");
+    is scalar @{ $ft->sites }, 5, 'the overview is read at most once a minute (a page renders the header on every request)';
+    is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => $fleet_cfg)->sites } ], [ 'Account', 'Drive' ], 'a fresh reader: the overview as it is now (login only there) plus this node\'s own drive';
+    is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { %$fleet_cfg, fleet => {} })->sites } ], [ 'Account', 'Drive' ], 'no fleet.nodes: this node alone, whatever overview lies about';
+    is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => $fleet_cfg, overview => sub ($c) { { nodes => [ { reachable => 1, features => { search => { state => 'ok' } } } ] } })->sites } ], [ 'Account', 'Drive', 'Search' ], 'overview => sub: an injected one (what a daemon test does)';
+    is_deeply [ map { $_->{label} } @{ Hearth::Theme->new(config => { %$fleet_cfg, theme => { sites => [ { href => '//x.example/', label => 'X' } ] } })->sites } ], ['X'], 'theme.sites still replaces everything';
+    unlink "$d/fleet-overview.json";
+}
 is_deeply [ $t->build ], ["built the theme (skin default): 7 files in $d/built"], 'back to default: rebuilt';
 
 # ---- the parts through the helpers of an app

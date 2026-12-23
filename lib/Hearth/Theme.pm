@@ -39,9 +39,34 @@ sub web_path  { return '/_theme' }
 sub parts     { return qw(head.html.ep header.html.ep footer.html.ep) }
 sub assets    { return qw(theme.css shell.js logo.svg favicon.svg) }
 
-sub new ($class, %o) { return bless { cfg => $o{config} // {}, dir => $o{dir} }, $class }
+sub new ($class, %o) { return bless { cfg => $o{config} // {}, dir => $o{dir}, overview => $o{overview} }, $class }
 
 sub cfg      ($self) { return ref $self->{cfg} eq 'CODE' ? $self->{cfg}->() : $self->{cfg} }
+
+# The apps of the SUITE, from the fleet overview the masters keep (docs/fleet.md, "The fleet screen": the suite's
+# database, else the file on this node): { feature => 1 } for every feature enabled on any node that answered, or undef
+# when this node is in no fleet (no fleet.nodes) or no overview is kept anywhere -- the launcher then shows this node's
+# own apps, as a node on its own always did. With one trio per app the drive node offered Drive and Account alone until
+# this (the suite's seven apps had to be listed in theme.sites on every node by hand). The overview is read at most every
+# SUITE_TTL seconds: a daemon renders the header on every page. `overview => sub ($cfg) { ... }` injects one (tests).
+use constant SUITE_TTL => 60;
+sub suite_features ($self) {
+    my $cfg = $self->cfg;
+    my $fl = ref $cfg->{fleet} eq 'HASH' ? $cfg->{fleet}{nodes} : undef;
+    return undef unless ref $fl eq 'ARRAY' ? @$fl : defined $fl && length $fl;
+    my $c = $self->{suite};
+    return $c->{on} if $c && $c->{at} > time - SUITE_TTL;
+    my $ov = $self->{overview} ? $self->{overview}->($cfg) : do { require Hearth::Fleet::Overview; eval { Hearth::Fleet::Overview::load(cfg => $cfg) } };
+    my $on;
+    if (ref $ov eq 'HASH' && ref $ov->{nodes} eq 'ARRAY') {
+        $on = {};
+        for my $n (grep { ref $_ eq 'HASH' && $_->{reachable} && ref $_->{features} eq 'HASH' } @{ $ov->{nodes} }) {
+            $on->{$_} = 1 for grep { ref $n->{features}{$_} eq 'HASH' && ($n->{features}{$_}{state} // 'off') ne 'off' } keys %{ $n->{features} };
+        }
+    }
+    $self->{suite} = { at => time, on => $on };
+    return $on;
+}
 sub settings ($self) { my $t = $self->cfg->{theme}; return ref $t eq 'HASH' ? $t : {} }
 sub skin     ($self) { return lc($self->settings->{skin} // 'default') }
 sub product  ($self) { my $p = $self->settings->{product}; return defined $p && length $p ? $p : ($self->cfg->{base_domain} // 'Hearth') }
@@ -130,8 +155,8 @@ sub footer_html ($self) {
     return join '', map { m{^https?://} ? '<a href="' . $esc->($_) . '">' . $esc->($_) . '</a>' : $esc->($_) } split m{(https?://[^\s<>"]+)}, $f;
 }
 
-# the launcher's tiles: the suite's apps enabled in this config (scheme-relative, so http and https
-# alike), or theme.sites; alphabetical by label
+# the launcher's tiles: the suite's apps -- enabled anywhere in the fleet (suite_features) or in this config
+# (scheme-relative, so http and https alike) -- or theme.sites; alphabetical by label
 sub sites ($self) {
     my $s = $self->settings->{sites};
     my @l;
@@ -141,7 +166,8 @@ sub sites ($self) {
         my $bd = $cfg->{base_domain} // 'localhost';
         my $f = $cfg->{features};
         $f = {} unless ref $f eq 'HASH';
-        my $on = sub ($n) { ref $f->{$n} eq 'HASH' && bool($f->{$n}{enabled}) };
+        my $suite = $self->suite_features // {};
+        my $on = sub ($n) { $suite->{$n} || (ref $f->{$n} eq 'HASH' && bool($f->{$n}{enabled})) };
         my $host = sub ($n, $default) { my $h = ref $f->{$n} eq 'HASH' ? $f->{$n}{host} : undef; $h = $default unless defined $h && length $h; lc($h) =~ /\./ ? lc $h : lc($h) . ".$bd" };
         push @l, { href => '//' . $host->('webmail', 'webmail') . '/', label => 'Email', icon => 'mail' } if $on->('webmail');
         push @l, { href => "//drive.$bd/", label => 'Drive', icon => 'drive' } if $on->('drive');

@@ -509,6 +509,35 @@ like join(' ', $mod->reconcile), qr/restarted hearth-login \(ran 0\.0\.1, now \Q
 like "@cmds", qr/systemctl --no-ask-password restart -- hearth-login\.service/, 'restart command';
 $health{res}{content} = qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"});
 is_deeply [ $mod->reconcile ], [], 'current daemon left alone';
+# the configuration a daemon runs with (gap 13 of the 32-node build: theme.sites was changed, hearth apply ran, and the drive
+# daemon rendered the old two tiles until somebody restarted it by hand): every apply records the part of the config the daemon
+# reads, and restarts it when that changed since -- naming the keys
+{
+    local $ENV{HEARTH_DAEMON_STATE} = "$d/daemons";
+    my $login = sub { my $c = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $m = Hearth::Login->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, config => $c }, 'Hearth::CLI'), name => 'login', config => $c, fcfg => $c->feature('login'), runner => $runner, http => $http); $m->{wait_tries} = 2; $m };
+    @cmds = ();
+    is_deeply [ $login->()->reconcile ], [], 'the first apply that records: nothing to restart'; ok -f "$d/daemons/login.config.json", 'the configuration the daemon runs with is recorded';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ntheme:\n  sites:\n    - { href: '//drive.home.test/', label: Drive, icon: drive }\n");
+    @cmds = ();
+    like join(' ', $login->()->reconcile), qr/^restarted hearth-login \(its configuration changed: theme\)$/, 'theme.sites changed: the daemon is restarted at the next apply, the key named';
+    like "@cmds", qr/systemctl --no-ask-password restart -- hearth-login\.service/, 'the restart command';
+    @cmds = (); is_deeply [ $login->()->reconcile ], [], 'once'; unlike "@cmds", qr/restart/, 'no second restart';
+    # another feature coming on is a launcher tile: a restart; its own settings are not this daemon's business
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ntheme:\n  sites:\n    - { href: '//drive.home.test/', label: Drive, icon: drive }\nfeatures:\n  notes:\n    enabled: true\n    listen: http://127.0.0.1:9001\n");
+    like join(' ', $login->()->reconcile), qr/^restarted hearth-login \(its configuration changed: features\)$/, 'another feature enabled: a restart (the launcher)';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ntheme:\n  sites:\n    - { href: '//drive.home.test/', label: Drive, icon: drive }\nfeatures:\n  notes:\n    enabled: true\n    listen: http://127.0.0.1:9002\n");
+    @cmds = (); is_deeply [ $login->()->reconcile ], [], 'that feature\'s own listen address changed: not this daemon\'s business, no restart';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ntheme:\n  sites:\n    - { href: '//drive.home.test/', label: Drive, icon: drive }\nfeatures:\n  notes:\n    enabled: true\n    listen: http://127.0.0.1:9002\nfleet:\n  masters:\n    - { key: 'hearth-key ed25519 AAAA ops', from: ['10.0.0.9'] }\n");
+    is_deeply [ $login->()->reconcile ], [], 'hearth fleet allow (fleet.masters) does not restart a daemon';
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\ntheme:\n  sites:\n    - { href: '//drive.home.test/', label: Drive, icon: drive }\nfeatures:\n  notes:\n    enabled: true\n  login:\n    enabled: true\n    smtp: 10.0.0.11:25\nfleet:\n  masters:\n    - { key: 'hearth-key ed25519 AAAA ops', from: ['10.0.0.9'] }\n");
+    like join(' ', $login->()->reconcile), qr/^restarted hearth-login \(its configuration changed: features\)$/, 'the daemon\'s own block changed (features.login.smtp): a restart';
+    # a dry run says, runs nothing, records nothing
+    spew_atomic("$d/hearth.conf", "base_domain: home.test\n");
+    { my $m = $login->(); local $m->{cli}{opt}{'dry-run'} = 1; @cmds = ();
+      like join(' ', $m->reconcile), qr/^restarted hearth-login \(its configuration changed: features, theme\)$/, 'dry run reports the restart, every changed key named (fleet.masters alone is no key of the view)'; unlike "@cmds", qr/restart/, 'and does not run it' }
+    like join(' ', $login->()->reconcile), qr/^restarted hearth-login \(its configuration changed: /, 'a dry run recorded nothing: the real apply restarts';
+    is_deeply [ $login->()->reconcile ], [], 'and then it is recorded';
+}
 is $mod->status_text, 'answering on 127.0.0.1:8081', 'status text when up';
 is_deeply $mod->check->{problems}, [], 'healthy: no problem';
 # the daemon answers 503: it lost its database -> a problem, and reconcile restarts it

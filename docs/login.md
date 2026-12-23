@@ -148,7 +148,10 @@ features:
   on a node whose daemon runs restarts the daemon. Without the file (a daemon started by hand) the daemon
   signs with a random secret of its own and says so in its log; `hearth doctor` notes a missing one.
 - After an upgrade of hearthd, `hearth apply` restarts a daemon that still runs the old version
-  (`/healthz` reports it).
+  (`/healthz` reports it) -- and one whose configuration changed since it started: the daemon reads the
+  config once, so a new `theme.sites`, a feature enabled on the node (a launcher tile), a changed
+  `features.login` block is seen at the next `hearth apply`, which says `restarted hearth-login (its
+  configuration changed: theme)` (`docs/modules.md`, "Daemons"; the same for every daemon of Hearth's own).
 - Plain HTTP for now: the cookie gets the `Secure` flag as soon as requests arrive over TLS
   (`X-Forwarded-Proto: https`).
 - Expired sessions are deleted daily by `hearth-identity-purge.timer` (the identity feature).
