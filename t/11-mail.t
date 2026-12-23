@@ -53,6 +53,7 @@ my $runner = sub (@cmd) {
         if ($cmd[1] eq '-M') { my ($svc) = $cmd[2] =~ m{^([^/=]+)/inet}; my $flag = $svc eq 'submission' ? '_sub' : "_svc.$svc"; if ($cmd[2] !~ /=/) { return $pc{$flag} ? (0, "$svc inet n - y - - smtpd\n", '') : (1, '', '') } $pc{$flag} = 1; return (0, '', '') }
         if ($cmd[1] eq '-P') { if (@cmd == 3 && $cmd[2] !~ /=/) { my ($svc, $k) = $cmd[2] =~ m{^([^/]+)/inet/([^/]+)$}; my $key = $svc eq 'submission' ? "sub.$k" : "svc.$svc.$k"; return exists $pc{$key} ? (0, "$svc/inet/$k = $pc{$key}\n", '') : (1, '', '') } for (@cmd[2 .. $#cmd]) { my ($svc, $k, $v) = m{^([^/]+)/inet/([^=]+)=(.*)$}s; $pc{ $svc eq 'submission' ? "sub.$k" : "svc.$svc.$k" } = $v } return (0, '', '') }
         if ($cmd[1] eq '-MX') { my ($svc) = $cmd[2] =~ m{^([^/]+)/inet}; delete $pc{ $svc eq 'submission' ? '_sub' : "_svc.$svc" }; return (0, '', '') }
+        if ($cmd[1] eq '-PX') { for (@cmd[2 .. $#cmd]) { my ($svc, $k) = m{^([^/]+)/inet/([^/]+)$}; delete $pc{ $svc eq 'submission' ? "sub.$k" : "svc.$svc.$k" } } return (0, '', '') }
     }
     if ($cmd[0] eq 'openssl') {
         my ($out) = map { $cmd[$_ + 1] } grep { $cmd[$_] eq '-out' } 0 .. $#cmd;
@@ -190,6 +191,18 @@ ok $pm->{dovecot_changed} && $pm->{postfix_changed}, 'both daemons need a reload
 ok $pm->{postfix_restart}, 'inet_interfaces changed: postfix needs a restart, not a reload';
 my @again = grep { !/created (group|user) vmail/ } mail()->prepare;
 is_deeply \@again, [], 'second prepare: nothing' or diag explain \@again;
+# the reply identity (block_link on) gives the submission service its own milter order; off again, the parameter leaves master.cf
+my @ri = mail(block_link => 'both')->prepare;
+like "@ri", qr/postfix: submission service on 587 \(TLS, then AUTH\)/, 'block link on: the submission service changes';
+is $pc{'sub.smtpd_milters'}, 'inet:127.0.0.1:8893,inet:127.0.0.1:8891', 'its own milter order: the block link first (it may rewrite From), then opendkim signs';
+is $pc{smtpd_milters}, 'inet:127.0.0.1:8891 inet:127.0.0.1:8893', 'main.cf (inbound): opendkim first, the block link last';
+is $pc{non_smtpd_milters}, 'inet:127.0.0.1:8891', 'the sendmail path: opendkim alone';
+is_deeply [ grep { /submission/ } mail(block_link => 'both')->prepare ], [], 'again: nothing';
+@cmds = ();
+my @ri_off = mail()->prepare;
+like "@ri_off", qr/postfix: submission service on 587 \(TLS, then AUTH\) \(smtpd_milters back to main\.cf's\)/, 'off again: the parameter is dropped' or diag "@ri_off";
+ok !exists $pc{'sub.smtpd_milters'}, 'gone from master.cf'; ok((grep { "@{ $_->{argv} }" eq 'postconf -PX submission/inet/smtpd_milters' } @cmds), 'with postconf -PX');
+is_deeply [ grep { /submission/ } mail()->prepare ], [], 'and nothing the next time';
 my @off = mail(submission => 0)->prepare;
 like "@off", qr/submission service removed/, 'submission can be removed'; ok !$pc{_sub}, 'master.cf service gone';
 
@@ -642,6 +655,8 @@ for my $v ('2.3', '2.4') {
     is $svc{'10025/inet'}[0], '10025 inet n - y - - smtpd', 'the edge smtp line';
     is_deeply $svc{'10025/inet'}[1], { syslog_name => 'postfix/edge', smtpd_upstream_proxy_protocol => 'haproxy' }, 'PROXY protocol expected, otherwise like 25';
     is $svc{'10587/inet'}[1]{smtpd_upstream_proxy_protocol}, 'haproxy', 'edge submission: PROXY protocol'; is $svc{'10587/inet'}[1]{smtpd_tls_security_level}, 'encrypt', 'and TLS like submission';
+    ok !exists $svc{'10587/inet'}[1]{smtpd_milters}, 'no milter order of its own while the reply identity is off';
+    is +{ mail(block_link => 'both')->master_services }->{'10587/inet'}[1]{smtpd_milters}, 'inet:127.0.0.1:8893,inet:127.0.0.1:8891', 'with the block link on, the edge submission listener carries the reply identity\'s order too';
     my @ech = $em->prepare;
     like "@ech", qr/postfix: edge listener on 10025 \(PROXY protocol\)/, 'edge smtp added'; like "@ech", qr/postfix: edge listener on 10587 \(PROXY protocol, TLS, then AUTH\)/, 'edge submission added';
     ok $pc{'_svc.10025'} && $pc{'_svc.10587'}, 'master.cf services'; is $pc{'svc.10025.smtpd_upstream_proxy_protocol'}, 'haproxy', 'param set';

@@ -31,6 +31,8 @@ use Hearth::VIP ();
 #       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
 #                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
 #       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
+#       reply_identity: true           # a reply to mail that came to a masked address goes out from that address (the same
+#                                      # milter; on whenever it runs -- block_link or calendar_links on -- unless set false)
 #       calendar_links: {url: https://calendar.<base_domain>, ttl_days: 30, excerpt_chars: 16000}   # off unless set (true takes the
 #                                      # defaults): "Add this to your calendar" in the inbound mail of accounts that switched it on
 #                                      # (docs/calendar.md, "Mail links"); runs in the same milter, with block_link off too
@@ -77,7 +79,7 @@ sub verbs ($self) {
         { name => 'dkim', args => 'retire', summary => 'drop the old key now instead of after dkim_retire_days', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'import <domain> <selector> [--sign] [--force]', summary => 'a key another system signed with (PEM on stdin), so mail keeps matching the record DNS already publishes; --sign uses it at once', code => 'cmd_dkim', root => 1 },
         { name => 'index', args => '[--account <email>] [--all] [--status] | optimize', summary => 'full-text search: build or refresh the Dovecot index for one account or all (the sweep), or show how far it is; only on the node that holds the mail vip; `index optimize` compacts the indexes (what hearth-mail-fts-optimize.timer runs weekly)', code => 'cmd_index', root => 1 },
-        { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
+        { name => 'blocklink', args => 'purge', summary => 'drop click-to-block links older than 90 days and reply-identity records older than 400 (what hearth-mail-blocklink-purge.timer runs)', code => 'cmd_blocklink', root => 1 },
     );
 }
 
@@ -301,6 +303,9 @@ sub block_link_url ($self) { my $u = $self->fcfg->{block_link_url} // ('https://
 sub calendar_links ($self) { require Hearth::Mail::BlockLink; return Hearth::Mail::BlockLink::calendar_settings($self->fcfg, lc($self->base_domain)) }
 # the milter runs for either the block link or the calendar links
 sub milter_on ($self) { return ($self->block_link_on || $self->calendar_links) ? 1 : 0 }
+# the reply identity (Hearth::Mail::BlockLink, docs/mail.md "Reply from the alias"): on whenever the milter runs, unless
+# features.mail.reply_identity is false; it puts the milter first on the submission service, before opendkim
+sub reply_identity ($self) { return ($self->milter_on && !(exists $self->fcfg->{reply_identity} && !bool($self->fcfg->{reply_identity}))) ? 1 : 0 }
 sub blocklink_unit  { return 'hearth-mail-blocklink.service' }
 sub blocklink_timer { return 'hearth-mail-blocklink-purge.timer' }
 sub blocklink_port  { return 8893 }
@@ -366,6 +371,7 @@ sub check ($self) {
     if ($self->block_link_on && !defined $self->fcfg->{block_link_url} && $self->cli && !eval { $self->cli->config->is_enabled('login') }) {
         push @notes, 'block_link points at ' . $self->block_link_url . ' but the login feature is not enabled here: set block_link_url to the node that runs it';
     }
+    push @notes, 'reply_identity is set but the milter does not run here (block_link and calendar_links are off): replies keep their From' if exists $self->fcfg->{reply_identity} && bool($self->fcfg->{reply_identity}) && !$self->milter_on;
     if (my $cl = $self->calendar_links) {
         push @problems, "calendar_links.url must be an http(s) URL (got '$cl->{url}')" unless $cl->{url} =~ m{^https?://[A-Za-z0-9.\[\]:_-]+(?::\d+)?(?:/\S*)?$};
         push @notes, 'calendar_links is on: it records a link only for accounts that switched it on in the calendar (the calendar feature somewhere in the suite migrates the tables)';
@@ -776,17 +782,28 @@ sub postfix_settings ($self) {
     # milters: opendkim signs (inbound and locally submitted mail); other features
     # add theirs for mail arriving over SMTP (antispam: rspamd); the block-link milter
     # comes last, so opendkim's and rspamd's verification of inbound mail see the body
-    # before it changes it (the milter itself skips authenticated submissions)
-    my @dkim = $self->dkim ? ('inet:127.0.0.1:8891') : ();
-    my @milters = (@dkim, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')), ($self->milter_on ? ('inet:127.0.0.1:' . blocklink_port()) : ()));
+    # before it changes it (the milter itself puts no link into authenticated submissions; the
+    # submission service has its own order, submission_milters)
+    my @milters = $self->inbound_milters;
     if (@milters) {
         $s{smtpd_milters} = join(' ', @milters);
-        $s{non_smtpd_milters} = join(' ', @dkim);
+        $s{non_smtpd_milters} = join(' ', $self->dkim_milters);
         $s{milter_default_action} = 'accept';
         $s{milter_protocol} = '6';
     }
     else { $s{smtpd_milters} = ''; $s{non_smtpd_milters} = '' }
     return \%s;
+}
+sub dkim_milters ($self) { return $self->dkim ? ('inet:127.0.0.1:8891') : () }
+sub blocklink_milter { return 'inet:127.0.0.1:' . blocklink_port() }
+# inbound (port 25, the edge listener): opendkim, the helpers (rspamd), the block-link milter last
+sub inbound_milters ($self) { return ($self->dkim_milters, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')), ($self->milter_on ? (blocklink_milter()) : ())) }
+# submission (587 and the edge's): with the reply identity on, the block-link milter FIRST, so that opendkim signs the From
+# it may have rewritten (Postfix hands each milter the message as the one before it left it); the helpers after, as inbound.
+# undef when the reply identity is off: the service then takes main.cf's list, as before.
+sub submission_milters ($self) {
+    return undef unless $self->reply_identity;
+    return join(',', blocklink_milter(), $self->dkim_milters, (map { $_->postfix_milters } $self->helper_modules('postfix_milters')));
 }
 
 # the enabled feature modules (other than mail) that have a given hook:
@@ -842,22 +859,27 @@ sub rerender ($self) {
 
 # master.cf: the submission service, as postconf -M/-P see it. An account may send only from its own
 # addresses (smtpd_sender_login_maps, main.cf): its address, its aliases, anything at its own domain.
-sub submission_params {
+# With $self (the feature), the service gets its own milter order when the reply identity is on (submission_milters).
+sub submission_params ($self = undef) {
+    my $milters = $self ? $self->submission_milters : undef;
     return (
         syslog_name => 'postfix/submission', smtpd_tls_security_level => 'encrypt', smtpd_sasl_auth_enable => 'yes',
         smtpd_tls_auth_only => 'yes', smtpd_reject_unlisted_recipient => 'no',
         smtpd_sender_restrictions => 'reject_authenticated_sender_login_mismatch',
         smtpd_relay_restrictions => 'permit_sasl_authenticated,reject', smtpd_recipient_restrictions => 'permit_sasl_authenticated,reject',
+        (defined $milters ? (smtpd_milters => $milters) : ()),
     );
 }
+# a service parameter hearth sets only sometimes: when it is not wanted any more, prepare removes it from master.cf
+my @OPTIONAL_PARAMS = qw(smtpd_milters);
 # every smtpd service hearth adds to master.cf: name => [ the -M line, { -P params } ]; the ones not
 # wanted any more (submission off, edges gone) are removed
 sub master_services ($self) {
     my %s;
-    $s{'submission/inet'} = [ 'submission inet n - y - - smtpd', { submission_params() } ] if $self->submission;
+    $s{'submission/inet'} = [ 'submission inet n - y - - smtpd', { $self->submission_params } ] if $self->submission;
     my %e = $self->edge_ports;
     $s{"$e{25}/inet"} = [ "$e{25} inet n - y - - smtpd", { syslog_name => 'postfix/edge', smtpd_upstream_proxy_protocol => 'haproxy' } ] if $e{25};
-    $s{"$e{587}/inet"} = [ "$e{587} inet n - y - - smtpd", { submission_params(), syslog_name => 'postfix/edge-submission', smtpd_upstream_proxy_protocol => 'haproxy' } ] if $e{587};
+    $s{"$e{587}/inet"} = [ "$e{587} inet n - y - - smtpd", { $self->submission_params, syslog_name => 'postfix/edge-submission', smtpd_upstream_proxy_protocol => 'haproxy' } ] if $e{587};
     return %s;
 }
 sub _known_services { return ('submission/inet', map { "$_/inet" } sort values %EDGE_PORT) }
@@ -1007,12 +1029,14 @@ sub prepare ($self) {
                 my ($prc, $pout) = $have ? $self->runner->('postconf', '-P', "$name/$k") : (1, '');
                 push @need, $k if $prc != 0 || ($pout =~ /=\s*(.*)$/ ? $1 ne $p->{$k} : 1);
             }
-            next unless @need;
+            my @drop = grep { !exists $p->{$_} && $have && ($self->runner->('postconf', '-P', "$name/$_"))[0] == 0 } @OPTIONAL_PARAMS;
+            next unless @need || @drop;
             unless ($self->dry_run) {
                 $self->_run('postconf', '-M', "$name=$line") unless $have;
-                $self->_run('postconf', '-P', map { "$name/$_=$p->{$_}" } sort keys %$p);
+                $self->_run('postconf', '-P', map { "$name/$_=$p->{$_}" } sort keys %$p) if @need;
+                $self->_run('postconf', '-PX', map { "$name/$_" } @drop) if @drop;
             }
-            push @changed, "postfix: $what";
+            push @changed, "postfix: $what" . (@drop ? ' (' . join(', ', @drop) . ' back to main.cf\'s)' : '');
             $self->{postfix_changed} = 1;
         }
         elsif ($have) {
@@ -1565,7 +1589,8 @@ sub cmd_status ($self, @args) {
     my $data = { host => $self->mail_host, domains => [ $self->domains ], mailboxes => $self->mailbox_count, queued => $queued, (%e ? (edge_ports => \%e) : ()),
                  storage => ($self->storage_shared ? 'shared' : 'local'), storage_mode => $self->storage_mode, vip => $vip, vip_held => (defined $vip ? ($self->vip_held ? JSON::PP::true : JSON::PP::false) : undef),
                  smtp => $b{25}, submission => $b{587}, imap => $b{143}, imaps => (defined $b{993} ? 'tls' : undef), tls => (-f $crt ? $crt : undef), tls_kind => (-f $crt ? $kind : undef),
-                 block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef) };
+                 block_link => $self->block_link, block_link_url => ($self->block_link_on ? $self->block_link_url : undef), block_link_milter => (defined $bl ? ($bl ? JSON::PP::true : JSON::PP::false) : undef),
+                 reply_identity => ($self->reply_identity ? JSON::PP::true : JSON::PP::false) };
     my $cl = $self->calendar_links;
     $data->{calendar_links} = $cl ? "$cl->{url}/app/m/" : undef;
     if ($self->opt('json')) { $self->json($data); return 0 }
@@ -1578,20 +1603,23 @@ sub cmd_status ($self, @args) {
         '  tls:            ' . (-f $crt ? "$crt ($kind" . ($kind eq 'self-signed' ? ' until the certificates feature' : '') . ')' : 'none'),
         $cl ? ('  calendar links: ' . "$cl->{url}/app/m/... for $cl->{ttl_days} days (milter on 127.0.0.1:" . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . ')') : (),
         '  block link:     ' . ($self->block_link_on ? $self->block_link . ' (milter on 127.0.0.1:' . blocklink_port() . ($bl ? ' answering' : ' NOT answering') . '), links at ' . $self->block_link_url . '/block/...' : 'off'),
+        '  reply identity: ' . ($self->reply_identity ? 'on (a reply to mail that came to a masked address goes out from it; the milter first on submission)' : $self->milter_on ? 'off (reply_identity: false)' : 'off (the milter does not run)'),
         (%e ? ('  edge listeners: ' . join(', ', map { "$_ -> $e{$_}" . ($self->port_open($e{$_}) ? '' : ' (NOT listening)') } sort { $a <=> $b } keys %e) . ' (PROXY protocol from ' . join(', ', $self->edges) . ')') : ()));
     return (defined $b{25} && defined $b{143} && ($bl // 1)) ? 0 : 1;
 }
 
-# the purge timer's verb: links older than the store's 90 days go
+# the purge timer's verb: links older than the store's 90 days go, and the reply identity's records older than its 400
 sub cmd_blocklink ($self, $action = '', @args) {
     $self->getopts(\@args);
     die "usage: hearth mail blocklink purge\n" unless $action eq 'purge' && !@args;
     require Hearth::Mail::BlockLink::Store;
     my $store = Hearth::Mail::BlockLink::Store->new(dbh => $self->dbh);
     unless ($store->table_ok) { $self->say('mail: no block links table yet (sudo hearth apply migrates the mail schema)'); return 0 }
-    if ($self->dry_run) { $self->say('mail: would drop block links older than ' . $store->days . ' days'); return 0 }
+    my $replies = $store->reply_table_ok;
+    if ($self->dry_run) { $self->say('mail: would drop block links older than ' . $store->days . ' days' . ($replies ? ' and reply-identity records older than ' . $store->reply_days : '')); return 0 }
     my $n = $store->purge;
     $self->say("mail: dropped $n block link" . ($n == 1 ? '' : 's') . ' older than ' . $store->days . ' days');
+    if ($replies) { my $r = $store->purge_replies; $self->say("mail: dropped $r reply-identity record" . ($r == 1 ? '' : 's') . ' older than ' . $store->reply_days . ' days') }
     return 0;
 }
 

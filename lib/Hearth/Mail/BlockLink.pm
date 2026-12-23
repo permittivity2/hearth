@@ -18,11 +18,22 @@ use Hearth::Util qw(bool spew_atomic);
 # "Reply from the alias" line when the message came to a masked address of the one account it
 # is for (reply_alias below), so the reader knows a reply keeps that address as its sender.
 #
+# The reply identity (features.mail.reply_identity, on whenever this milter runs) is what makes
+# that line true. Inbound, for every account a message came to through a masked address, the
+# milter records (account, Message-ID) -> the address it came to (mail.reply_identity, the same
+# choice as the line: first on To, else Cc, else the envelope). On submission -- an authenticated
+# client, the `{auth_authen}` macro set; never on port 25 -- a reply whose In-Reply-To (else the
+# last References id) names a message recorded for THAT account, sent From the account's own
+# address, leaves From the recorded address instead: the From header (display name kept, a
+# Reply-To or Sender naming the own address too) and the envelope sender (chgfrom). A From the
+# client already set to a masked address is left alone; so is everything else about the message.
+# Postfix puts this milter FIRST on the submission service, so opendkim signs the rewritten From.
+#
 # What it never does: block anything itself (the page does, on a POST by the signed-in
 # owner -- a link in a mail is quoted into replies, so it is no credential, and link
-# prescanners GET every URL they see), touch mail an authenticated client submits
-# (outbound mail gets no link), log a token or a body, or hold mail up: every callback
-# fails open -- an error is logged and the message goes through untouched.
+# prescanners GET every URL they see), put a link into mail an authenticated client submits
+# (outbound mail gets no link), log a token, an address or a body, or hold mail up: every
+# callback fails open -- an error is logged and the message goes through untouched.
 #
 # The same daemon carries the calendar's mail links (features.mail.calendar_links, docs/calendar.md "Mail links"):
 # for a recipient whose account switched "Add this to your calendar" on (calendar.account_settings, in the suite's
@@ -33,8 +44,8 @@ use Hearth::Util qw(bool spew_atomic);
 # the calendar's runner (hearth calendar propose-links) and the person's click do the rest. A signed message gets the
 # header and the row, never a body rewrite. The calendar half works with block_link off too.
 #
-# Postfix puts this milter last in smtpd_milters, after opendkim and rspamd, so inbound
-# DKIM verification sees the untouched body. One message has one body for every
+# Postfix puts this milter last in smtpd_milters for inbound mail, after opendkim and rspamd, so
+# inbound DKIM verification sees the untouched body. One message has one body for every
 # recipient, so a message to two accounts gets one link; the page shows each visitor
 # only their own addresses.
 
@@ -62,9 +73,13 @@ sub settings ($self) {
     my $bd = lc($cfg->{base_domain} // 'localhost');
     my $url = $m->{block_link_url} // "https://login.$bd";
     $url =~ s{/+$}{};
-    return { mode => lc($m->{block_link} // 'off'), url => $url, base_domain => $bd, cfg => $cfg, cal => calendar_settings($m, $bd) };
+    my $mode = lc($m->{block_link} // 'off');
+    my $cal = calendar_settings($m, $bd);
+    return { mode => $mode, url => $url, base_domain => $bd, cfg => $cfg, cal => $cal, reply => reply_on($m, $mode, $cal) };
 }
 sub mode_on ($mode) { return $mode =~ /^(header|body|both)$/ ? 1 : 0 }
+# features.mail.reply_identity: on whenever the milter runs (the block link in any mode, or the calendar links), unless set false
+sub reply_on ($m, $mode, $cal) { return ((mode_on($mode) || $cal) && !(ref $m eq 'HASH' && exists $m->{reply_identity} && !bool($m->{reply_identity}))) ? 1 : 0 }
 # features.mail.calendar_links: off (unset, false), true, or { url, ttl_days, excerpt_chars, enabled }; undef when off, else the
 # settings with their defaults (the link points at calendar.<base_domain>, lives 30 days, keeps 16000 characters of text)
 sub calendar_settings ($m, $bd) {
@@ -130,32 +145,96 @@ sub header_value ($link) { return "<$link>" }
 
 my $TEXT = 'This message was sent to one of your addresses. To block that address:';
 # "Reply from the alias": the line under a message that came to a masked address, so the reader knows a reply
-# keeps that address as its sender (the account may write from any address of its own: docs/mail.md, "Every
-# account's own domain"). It names the masked address only, never the account's own one -- the thing a masked
-# address hides, and footers get forwarded.
+# keeps that address as its sender (reply_rewrite below does it for a reply From the account's own address; a
+# client that sends as the masked address needs no help). It names the masked address only, never the account's
+# own one -- the thing a masked address hides, and footers get forwarded.
 sub reply_line ($alias) { return "Reply from the alias: a reply to this message goes out from $alias." }
-# Which masked address the line names, or undef. A milter edits ONE body for every recipient of the transaction,
-# so the line is written only when the recipients ([ { address, account_id, kind } ]) are all one account's --
-# with two accounts it would have to name both, and one person's alias is nobody else's business. Among that
-# account's addresses the one the message was addressed to wins: the first on the To line, else the first on Cc,
-# else the first envelope recipient (Bcc, a list); the account's own address winning means no line (a reply
-# from it changes nothing). $meta carries the message's To and Cc headers (lowercased names), as `header` kept them.
+# Among ONE account's recipients ([ { address, account_id, kind } ], all the same account), the address the message was
+# addressed to: the first of them on the To line, else the first on Cc, else the first envelope recipient (Bcc, a list).
+# $meta carries the message's To and Cc headers (lowercased names), as `header` kept them. Returns { address, kind, via }.
+sub _winner ($rcpts, $meta) {
+    my %mine = map { lc($_->{address}) => $_ } @$rcpts;
+    for my $h (qw(to cc)) {
+        for my $addr (map { lc } ($meta->{$h} // '') =~ /([^\s<>,;"'()\[\]]+@[^\s<>,;"'()\[\]]+)/g) {
+            $addr =~ s/\.+$//;
+            return { %{ $mine{$addr} }, via => $h } if $mine{$addr};
+        }
+    }
+    return { %{ $rcpts->[0] }, via => 'envelope' };
+}
+# Which masked address the footer line names, or undef. A milter edits ONE body for every recipient of the transaction,
+# so the line is written only when the recipients are all one account's -- with two accounts it would have to name
+# both, and one person's alias is nobody else's business. The account's own address winning means no line (a reply
+# from it changes nothing).
 sub reply_alias ($rcpts, $meta = {}) {
     my @r = grep { ref $_ eq 'HASH' && defined $_->{address} } @{ $rcpts // [] };
     my %acct = map { ($_->{account_id} // '') => 1 } @r;
     return undef unless keys %acct == 1;
-    my %mine = map { lc($_->{address}) => $_ } @r;
-    my $winner;
-    for my $h (qw(to cc)) {
-        for my $addr (map { lc } ($meta->{$h} // '') =~ /([^\s<>,;"'()\[\]]+@[^\s<>,;"'()\[\]]+)/g) {
-            $addr =~ s/\.+$//;
-            if ($mine{$addr}) { $winner = $mine{$addr}; last }
-        }
-        last if $winner;
-    }
-    $winner //= $r[0];
-    return ($winner->{kind} // '') eq 'primary' ? undef : $winner->{address};
+    my $w = _winner(\@r, $meta);
+    return ($w->{kind} // '') eq 'primary' ? undef : $w->{address};
 }
+# What the reply identity records: for EVERY account the message came to (two accounts get a row each -- a row is
+# private, unlike the footer line), its winner, unless that is the account's own address. [ { account_id, address, via } ]
+sub reply_choices ($rcpts, $meta = {}) {
+    my (%by, @order);
+    for my $r (grep { ref $_ eq 'HASH' && defined $_->{address} && defined $_->{account_id} } @{ $rcpts // [] }) {
+        push @order, $r->{account_id} unless $by{ $r->{account_id} };
+        push @{ $by{ $r->{account_id} } }, $r;
+    }
+    my @out;
+    for my $id (@order) {
+        my $w = _winner($by{$id}, $meta);
+        next if ($w->{kind} // '') eq 'primary';
+        push @out, { account_id => $id, address => $w->{address}, via => $w->{via} };
+    }
+    return @out;
+}
+# could anything be recorded? (a masked address among the recipients; decided before the headers are in)
+sub reply_possible ($rcpts) { return wants_link($rcpts) }
+
+# ---- the reply's headers --------------------------------------------------------------------
+# A Message-ID or In-Reply-To value -> the bare id between the angle brackets (the first, if several), or a bare
+# left@right token when the client wrote no brackets. Whitespace dropped, CASE KEPT (RFC 5322 ids compare byte for
+# byte); capped at one header line (998) so a pathological header never becomes a huge key. undef when there is none.
+sub message_id ($raw) {
+    return undef unless defined $raw;
+    my ($id) = $raw =~ /<\s*([^<>\s]+)\s*>/;
+    ($id) = $raw =~ /\A\s*([^\s<>]+\@[^\s<>]+)\s*\z/ unless defined $id;
+    return (defined $id && length $id && length $id <= 998) ? $id : undef;
+}
+# the LAST id in a References header is the direct parent (RFC 5322 3.6.4); used when a client sent References but no In-Reply-To
+sub last_reference ($raw) {
+    return undef unless defined $raw;
+    my @ids = $raw =~ /<\s*([^<>\s]+)\s*>/g;
+    return @ids ? $ids[-1] : undef;
+}
+# The one address in a single-mailbox header (From, Reply-To, Sender), lowercased, or undef: two mailboxes, a group,
+# anything this cannot read with certainty -- the caller then leaves the header alone.
+sub single_address ($raw) {
+    return undef unless defined $raw;
+    (my $v = $raw) =~ s/\r?\n[ \t]+/ /g;
+    $v =~ s/^\s+|\s+$//g;
+    return lc $1 if $v =~ /\A(?:"(?:[^"\\]|\\.)*"|[^<>",;]*)?\s*<\s*([^\s<>,;"]+\@[^\s<>,;"]+)\s*>\z/;
+    return lc $1 if $v =~ /\A([^\s<>,;"()]+\@[^\s<>,;"()]+)\z/;
+    return undef;
+}
+# The header with its address swapped from $old to $new, the display name kept byte for byte (an encoded word must not
+# be re-quoted): "Name <old>" -> "Name <new>", a bare "old" -> "new". A display name that names the old address is
+# dropped -- "ann@example.com <masked>" would hand out what the masked address hides. undef when the header is not
+# exactly one mailbox at $old.
+sub rewrite_address ($raw, $old, $new) {
+    return undef unless defined $raw && defined $old && defined $new;
+    return undef unless (single_address($raw) // '') eq lc $old;
+    (my $v = $raw) =~ s/\r?\n[ \t]+/ /g;
+    $v =~ s/^\s+|\s+$//g;
+    if ($v =~ /\A(.*?)<\s*\Q$old\E\s*>\z/is) {
+        my $name = $1;
+        return $new if index(lc $name, lc $old) >= 0;
+        return "$name<$new>";
+    }
+    return lc($v) eq lc($old) ? $new : undef;
+}
+
 # The footer is a list of lines: the reply line (a masked address the message came to), the block line (when the
 # message earns a block link) and the calendar line (when a consenting recipient is on it). Any may be undef.
 sub footer_text ($link, $cal = undef, $reply = undef) {
@@ -221,7 +300,8 @@ sub inject_footer ($headers, $body, $link, $cal = undef, $reply = undef) {
 # One hash of closures over $self; every one of them fails open.
 
 my @KEEP = qw(content-type content-transfer-encoding mime-version);
-my @META = qw(message-id subject from date to cc); # what the calendar's row records of the message, and To/Cc for the reply line (the first of each)
+my @META = qw(message-id subject from date to cc); # what the calendar's row records of the message, To/Cc for the reply line, Message-ID for the reply identity (the first of each)
+my @REPLY = qw(from reply-to sender in-reply-to references);   # what a submitted message's rewrite reads (the first of each)
 
 # the calendar half of a message: a row, the header value (the link), and the excerpt kept. Own eval at the call: a calendar that
 # cannot be written costs the message its calendar link, never its block link or its delivery.
@@ -236,10 +316,53 @@ sub cal_link ($self, $priv) {
 }
 sub cal_store ($self) { return Hearth::Calendar::MailLinks->new(dbh => $self->dbh) }
 
+# the reply identity's inbound half: a row per account the message came to through a masked address; returns how many
+sub record_replies ($self, $priv) {
+    my $mid = message_id($priv->{meta}{'message-id'}) // return 0;
+    my @c = reply_choices($priv->{all}, $priv->{meta}) or return 0;
+    return 0 unless $self->store->reply_table_ok;      # an older schema: nothing to record into (hearth apply migrates)
+    my $n = 0;
+    $n += $self->store->record_reply($_->{account_id}, $mid, $_->{address}, $_->{via}) for @c;
+    return $n;
+}
+
+# The reply identity's submission half: a reply by the authenticated account From its own address to a message that came
+# to one of its masked addresses leaves From that address. Returns the account id when it rewrote, else undef (and why,
+# for the log). Everything it checks again at this moment: the login is an account's own address, the record is THIS
+# account's, the recorded address still resolves to the account and is not paused (a blocked address takes no mail, so
+# nothing leaves from it either), the From header is one mailbox at the own address.
+sub reply_rewrite ($self, $ctx, $priv) {
+    my $login = $priv->{submission};
+    my $h = $priv->{hdr};
+    my $from = single_address($h->{from}) // return (undef, 'From is not one plain mailbox');
+    return (undef, 'From is not the own address') unless $from eq $login;    # the client chose a sender of its own (an identity): left alone
+    my $parent = message_id($h->{'in-reply-to'}) // last_reference($h->{references}) // return (undef, 'not a reply');
+    my $acct = $self->resolve_any($login);
+    return (undef, 'the login is not an account\'s own address') unless $acct && $acct->{kind} eq 'primary';
+    my $alias = $self->store->reply_address($acct->{account_id}, $parent) // return (undef, 'the original is not recorded for this account');
+    return (undef, 'the recorded address is the own address') if $alias eq $login;
+    my $r = $self->resolve_any($alias);
+    return (undef, 'the recorded address is no longer the account\'s') unless $r && $r->{account_id} == $acct->{account_id} && $r->{kind} ne 'primary';
+    return (undef, 'the recorded address is blocked') if $self->store->paused($alias);
+    my $new = rewrite_address($h->{from}, $login, $alias) // return (undef, 'From could not be rewritten');
+    $ctx->chgheader('From', 1, $new);
+    for my $n (qw(reply-to sender)) {               # a Reply-To or Sender naming the own address would hand out what the masked address hides
+        next unless defined $h->{$n} && (single_address($h->{$n}) // '') eq $login;
+        my $v = rewrite_address($h->{$n}, $login, $alias) // next;
+        $ctx->chgheader($n eq 'reply-to' ? 'Reply-To' : 'Sender', 1, $v);
+    }
+    my $env = eval { $ctx->chgfrom("<$alias>"); 1 } ? 1 : 0;    # the envelope too (Return-Path), where the MTA allows it (Postfix does; milter protocol 6)
+    return ($acct->{account_id}, $r->{kind}, $env);
+}
+
 sub callbacks ($self) {
     my $cont = sub { $self->{continue} };
-    # a message earns a block link (an alias, a catch-all hit or an own-domain address among its recipients) and/or a calendar link
-    my $decide = sub ($priv) { $priv->{skip} //= 'no alias' unless ($priv->{block_on} && wants_link($priv->{rcpts})) || @{ $priv->{cal_accounts} } };
+    # a message earns a block link (an alias, a catch-all hit or an own-domain address among its recipients), a calendar link,
+    # or a reply-identity record; a submitted message is decided at end-of-message
+    my $decide = sub ($priv) {
+        return if $priv->{submission};
+        $priv->{skip} //= 'no alias' unless ($priv->{block_on} && wants_link($priv->{rcpts})) || @{ $priv->{cal_accounts} } || ($priv->{reply} && reply_possible($priv->{all}));
+    };
     my $guard = sub ($what, $code) {
         my $rc = eval { $code->(); 1 };
         $self->log("$what: " . ($@ =~ s/\s+$//r) . ' -- the message goes through untouched') unless $rc;
@@ -251,23 +374,27 @@ sub callbacks ($self) {
             $guard->('envfrom', sub {
                 my $s = $self->settings;
                 my $block_on = mode_on($s->{mode}) ? 1 : 0;
-                my $priv = { mode => $s->{mode}, block_on => $block_on, url => $s->{url}, cal => $s->{cal}, cal_accounts => [], cal_seen => {}, meta => {},
-                             rcpts => [], seen => {}, headers => '', body => '', body_len => 0 };
+                my $priv = { mode => $s->{mode}, block_on => $block_on, url => $s->{url}, cal => $s->{cal}, reply => $s->{reply}, cal_accounts => [], cal_seen => {}, meta => {},
+                             rcpts => [], seen => {}, all => [], all_seen => {}, headers => '', body => '', body_len => 0 };
                 $priv->{keep} = ($s->{cal} || $s->{mode} =~ /^(?:body|both)$/) ? 1 : 0;         # does anything need the headers and the body kept?
-                # an authenticated client (submission) is one of ours sending out: no link
                 my $auth = eval { $ctx->getsymval('{auth_authen}') };
                 my $daemon = eval { $ctx->getsymval('{daemon_name}') } // '';
-                $priv->{skip} = 'authenticated' if defined $auth && length $auth;
-                $priv->{skip} //= 'submission' if $daemon eq 'ORIGINATING';
-                $priv->{skip} //= 'off' unless $block_on || $s->{cal};
+                if (defined $auth && length $auth) {
+                    # an authenticated client (submission) is one of ours sending out: no link; the reply identity may change its sender
+                    $priv = { submission => lc $auth, hdr => {} };
+                    $priv->{skip} = 'authenticated' unless $s->{reply};
+                }
+                elsif ($daemon eq 'ORIGINATING') { $priv->{skip} = 'submission' }
+                else { $priv->{skip} = 'off' unless $block_on || $s->{cal} }
                 $ctx->setpriv($priv);
             });
         },
         envrcpt => sub ($ctx, @args) {
             my $priv = $ctx->getpriv or return $cont->();
-            return $cont->() if $priv->{skip};
+            return $cont->() if $priv->{skip} || $priv->{submission};
             $guard->('envrcpt', sub {
                 my $r = $self->resolve_any($args[0]) or return;
+                push @{ $priv->{all} }, $r if $priv->{reply} && !$priv->{all_seen}{ $r->{address} }++;
                 if ($priv->{block_on}) {
                     my $b = $r->{kind} eq 'primary' ? $r : $self->_unless_opted_out($r);
                     push @{ $priv->{rcpts} }, $b if $b && !$priv->{seen}{ $b->{address} }++;
@@ -281,9 +408,11 @@ sub callbacks ($self) {
         },
         header => sub ($ctx, $name, $value) {
             my $priv = $ctx->getpriv or return $cont->();
-            return $cont->() if $priv->{skip} || !$priv->{keep};
+            return $cont->() if $priv->{skip};
             my $n = lc($name // '');
-            if (grep { $n eq $_ } @KEEP) { $priv->{headers} .= "$name: $value\n" }
+            if ($priv->{submission}) { $priv->{hdr}{$n} //= $value if grep { $n eq $_ } @REPLY; return $cont->() }
+            return $cont->() unless $priv->{keep} || $priv->{reply};
+            if ($priv->{keep} && grep { $n eq $_ } @KEEP) { $priv->{headers} .= "$name: $value\n" }
             $priv->{meta}{$n} //= $value if grep { $n eq $_ } @META;
             $cont->();
         },
@@ -302,6 +431,14 @@ sub callbacks ($self) {
         eom => sub ($ctx) {
             my $priv = $ctx->getpriv or return $cont->();
             return $cont->() if $priv->{skip};
+            if ($priv->{submission}) {
+                $guard->('eom', sub {
+                    my ($id, $kind, $env) = $self->reply_rewrite($ctx, $priv);
+                    $self->log("reply identity: a reply by account $id goes out from the masked address ($kind) the original came to -- From" . ($env ? ' and the envelope sender' : ' (the envelope sender could not be changed)') . ' rewritten') if defined $id;
+                });
+                $ctx->setpriv({});
+                return $cont->();
+            }
             $guard->('eom', sub {
                 my ($link, $cal_url);
                 my $block = $priv->{block_on} && wants_link($priv->{rcpts});
@@ -318,8 +455,8 @@ sub callbacks ($self) {
                 my $footer = 'no';
                 my $blink = ($block && $priv->{mode} ne 'header') ? $link : undef;       # a header-only block link has no footer line
                 # the reply line rides with the block footer: the same modes, and an opted-out account's addresses are not among the
-                # recipients, so its footer opt-out covers both lines
-                my $reply = defined $blink ? reply_alias($priv->{rcpts}, $priv->{meta}) : undef;
+                # recipients, so its footer opt-out covers both lines; with the reply identity off the line would be untrue, so none
+                my $reply = (defined $blink && $priv->{reply}) ? reply_alias($priv->{rcpts}, $priv->{meta}) : undef;
                 if ((defined $blink || defined $cal_url) && !$priv->{too_big}) {
                     my $new = inject_footer($priv->{headers}, $priv->{body}, $blink, $cal_url, $reply);
                     if (defined $new) {
@@ -327,15 +464,22 @@ sub callbacks ($self) {
                         $footer = 'yes';
                     }
                 }
+                # the reply identity's record, whatever the mode and the opt-out: a reply goes out from the address the message came to
+                my $recorded = 0;
+                if ($priv->{reply}) {
+                    $recorded = eval { $self->record_replies($priv) } // do { $self->log('reply identity: ' . ($@ =~ s/\s+$//r) . ' -- nothing recorded for this message'); 0 };
+                }
+                my $rec = $recorded ? ", reply identity for $recorded account" . ($recorded == 1 ? '' : 's') : '';
                 my %k; $k{ $_->{kind} }++ for @{ $priv->{rcpts} };
                 my $cals = defined $cal_url ? scalar @{ $priv->{cal_accounts} } : 0;
                 if ($block) {
-                    $self->log(sprintf('link added: %d recipient%s (%s), header %s, footer %s%s%s', scalar @{ $priv->{rcpts} }, @{ $priv->{rcpts} } == 1 ? '' : 's',
+                    $self->log(sprintf('link added: %d recipient%s (%s), header %s, footer %s%s%s%s', scalar @{ $priv->{rcpts} }, @{ $priv->{rcpts} } == 1 ? '' : 's',
                                        join(', ', map { "$k{$_} $_" } sort keys %k), $priv->{mode} ne 'body' ? 'yes' : 'no', $priv->{too_big} ? 'no (body too big)' : $footer,
                                        ($footer eq 'yes' && defined $reply) ? ' with the reply line' : '',
-                                       $cals ? ", calendar link for $cals account" . ($cals == 1 ? '' : 's') : ''));
+                                       $cals ? ", calendar link for $cals account" . ($cals == 1 ? '' : 's') : '', $rec));
                 }
-                elsif ($cals) { $self->log("calendar link for $cals account" . ($cals == 1 ? '' : 's') . ", footer " . ($priv->{too_big} ? 'no (body too big)' : $footer)) }
+                elsif ($cals) { $self->log("calendar link for $cals account" . ($cals == 1 ? '' : 's') . ", footer " . ($priv->{too_big} ? 'no (body too big)' : $footer) . $rec) }
+                elsif ($recorded) { $self->log("reply identity recorded for $recorded account" . ($recorded == 1 ? '' : 's')) }
             });
             $ctx->setpriv({});
             $cont->();
@@ -359,12 +503,15 @@ sub run ($self, @argv) {
     require Sendmail::PMilter;
     $self->{continue} = Sendmail::PMilter::SMFIS_CONTINUE();
     my $s = $self->settings;
-    $self->log("hearth-mail-blocklink $Hearth::VERSION: block_link $s->{mode}, links at $s->{url}/block/..." . ($s->{cal} ? ", calendar links at $s->{cal}{url}/app/m/..., $s->{cal}{ttl_days} days" : '') . ', listening on ' . $self->listen);
+    $self->log("hearth-mail-blocklink $Hearth::VERSION: block_link $s->{mode}, links at $s->{url}/block/..." . ($s->{cal} ? ", calendar links at $s->{cal}{url}/app/m/..., $s->{cal}{ttl_days} days" : '')
+               . ', reply identity ' . ($s->{reply} ? 'on' : 'off') . ', listening on ' . $self->listen);
     # the version this process runs, for `hearth apply` to restart one left over from an older hearthd
     eval { spew_atomic(version_file(), "$Hearth::VERSION\n") } or $self->log('cannot write ' . version_file() . ': ' . ($@ =~ s/\s+$//r));
     my $milter = Sendmail::PMilter->new;
     $milter->setconn($self->listen) or die 'cannot listen on ' . $self->listen . ": $!\n";
-    $milter->register('hearth-mail-blocklink', $self->callbacks, Sendmail::PMilter::SMFIF_ADDHDRS() | Sendmail::PMilter::SMFIF_CHGBODY());
+    # add a header and replace the body (the links), change a header and the envelope sender (the reply identity)
+    $milter->register('hearth-mail-blocklink', $self->callbacks,
+                      Sendmail::PMilter::SMFIF_ADDHDRS() | Sendmail::PMilter::SMFIF_CHGBODY() | Sendmail::PMilter::SMFIF_CHGHDRS() | Sendmail::PMilter::SMFIF_CHGFROM());
     $milter->main(20);      # postfork: a child per SMTP connection, at most 20 at once
     return 0;
 }
