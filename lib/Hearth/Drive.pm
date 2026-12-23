@@ -12,7 +12,7 @@ use Hearth::Drive::Index;
 use POSIX ();
 use Hearth::Storage;
 use Hearth::VIP;
-use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
+use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text DEFAULT_QUOTA);
 
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
 # Two doors to the same folder:
@@ -41,7 +41,7 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text);
 #       max_file_mb: 2048                # the biggest single upload, either door
 #       max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
 #       page_rows: 200                   # the rows of a folder on one page (a pager and Previous/Next beyond; the quick view still steps through the whole folder)
-#       quota: 0                         # everyone's folder limit (10G, 500M; 0 = unlimited); drive.quotas overrides per account
+#       quota: 1T                        # everyone's folder limit (10G, 500M, 1T; 0 = unlimited; a terabyte unless set); drive.quotas overrides per account
 #       trash_days: 30                   # what the page deleted is dropped from <folder>/.Trash/ after this many days
 #       storage: auto                    # local | shared | auto: is the root on storage other nodes share (docs/drive.md,
 #                                        # "Several drive nodes"; Hearth::Storage) -- auto looks at what is mounted there
@@ -81,7 +81,7 @@ use constant DEFAULT_ROOT => '/srv/hearth/drive';
 sub root ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // DEFAULT_ROOT }
 sub max_file_mb ($self) { return $self->fcfg->{max_file_mb} // 2048 }
 sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
-sub quota_mb ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
+sub quota_mb ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set
 sub nginx_snippet { return $ENV{HEARTH_NGINX_CONFD} // '/etc/nginx/conf.d/hearth-drive.conf' }
 sub dropin_path   { return ($ENV{HEARTH_SYSTEMD_DIR} // '/etc/systemd/system') . '/hearth-drive.service.d/hearth-root.conf' }
 
@@ -89,7 +89,7 @@ sub verbs ($self) {
     return (
         $self->SUPER::verbs,
         { name => 'accounts', args => '[--json]', summary => 'who has files: how many, how much, the limit (never the names)', code => 'cmd_accounts', root => 1, read => 1 },
-        { name => 'quota', args => '<email> [<size>|default]', summary => 'a folder\'s limit and use; set one (10G, 500M, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
+        { name => 'quota', args => '<email> [<size>|default]', summary => 'a folder\'s limit and use; set one (10G, 500M, 1T, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
         { name => 'recount', args => '[<email>]', summary => 'count the folders again (what they use is kept as a running total)', code => 'cmd_recount', root => 1 },
         { name => 'shares', args => '[<email>] [--json]', summary => 'the public links: whose, what, until when, how often fetched', code => 'cmd_shares', root => 1, read => 1 },
         { name => 'unshare', args => '<token>', summary => 'take a public link back', code => 'cmd_unshare', root => 1 },
@@ -268,7 +268,7 @@ sub check ($self) {
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(max_file_mb max_zip_mb trash_days);
     push @{ $r->{problems} }, "page_rows must be a whole number of 1 or more (the rows of a folder on one page; got '$self->fcfg->{page_rows}')" if defined $self->fcfg->{page_rows} && $self->fcfg->{page_rows} !~ /^[1-9]\d*$/;
     my $q = $self->fcfg->{quota};
-    push @{ $r->{problems} }, "quota must be like 10G, 500M or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
+    push @{ $r->{problems} }, "quota must be like 10G, 500M, 1T or 0 (got '$q')" if defined $q && $q !~ /^(0|unlimited|none)$/i && !defined parse_size($q);
     my %s = Hearth::Storage::check($self, $self->root, $self->service_user);
     push @{ $r->{problems} }, @{ $s{problems} };
     if (-d $self->root) {
@@ -337,7 +337,7 @@ sub cmd_accounts ($self, @args) {
 
 sub cmd_quota ($self, @args) {
     my ($email, $size) = @args;
-    die "usage: hearth drive quota <email> [<size>|default]   (a size like 10G or 500M, 0 for unlimited)\n" if !defined $email || @args > 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "usage: hearth drive quota <email> [<size>|default]   (a size like 10G, 500M or 1T; 0 for unlimited)\n" if !defined $email || @args > 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     my $a = $self->identity->find($email) or die "no account $email\n";
     die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
     if (defined $size) {

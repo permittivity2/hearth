@@ -6,7 +6,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -185,9 +185,31 @@ sub lock_file ($path) {
 # ---- added with the module layer (0.2.0) -------------------------------------
 
 # Column-aligned text table: table(\@header, \@row, \@row, ...) -> lines.
-# a size as people write it ('500M', '2G', '0') -> MB, or undef; and back to words
-sub parse_size ($s) { return defined $s && $s =~ /^(\d+)\s*([MmGg])?$/ ? ($2 && lc $2 eq 'g' ? $1 * 1024 : $1 + 0) : undef }
-sub size_text ($mb) { return $mb ? ($mb % 1024 == 0 ? ($mb / 1024) . ' GB' : "$mb MB") : 'unlimited' }
+# a size as people write it ('500M', '2G', '1T', '1.5G', '10GB', '0') -> whole MB, or undef when it is not one: a bare
+# number is MB; K M G T P E, with or without a B (or iB), any case; a fraction of a megabyte rounds up (512K is 1 MB), so
+# nothing but 0 comes out as 0 (0 is every quota's word for unlimited)
+my %SIZE_UNIT = (k => 1 / 1024, m => 1, g => 1024, t => 1024 ** 2, p => 1024 ** 3, e => 1024 ** 4);
+sub parse_size ($s) {
+    return undef unless defined $s && $s =~ /^\s*(\d+(?:\.\d+)?)\s*([kmgtpe])?(?:i?b)?\s*$/i;
+    my $mb = $1 * $SIZE_UNIT{ lc($2 // 'm') };
+    return $mb == int $mb ? int $mb : int($mb) + 1;
+}
+# and back to words: the largest unit that says it exactly, whole or to one decimal (2 GB, 1.5 TB, 1000 GB), else about one
+# decimal of the largest unit it reaches (2.2 GB); megabytes under a gigabyte; 0 is 'unlimited'
+my @SIZE_WORDS = ([ 1024 ** 4, 'EB' ], [ 1024 ** 3, 'PB' ], [ 1024 ** 2, 'TB' ], [ 1024, 'GB' ]);
+sub size_text ($mb) {
+    return 'unlimited' unless $mb;
+    for my $u (@SIZE_WORDS) {
+        next if $mb < $u->[0];
+        my $n = $mb / $u->[0];
+        return "$n $u->[1]" if $n == int $n || $n * 10 == int($n * 10);     # 2 GB, 1.5 TB, 1000 GB: exact
+    }
+    for my $u (@SIZE_WORDS) { return sprintf('%.1f %s', $mb / $u->[0], $u->[1]) if $mb >= $u->[0] }
+    return "$mb MB";
+}
+# the quota every mailbox and every drive folder has unless the config or the account says otherwise (features.mail.quota,
+# features.drive.quota, hearth mail|drive quota <email> <size>)
+use constant DEFAULT_QUOTA => '1T';
 
 sub table ($head, @rows) {
     my @w = map { length } @$head;

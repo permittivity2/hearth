@@ -399,14 +399,14 @@ been through a big mailbox a search waits for the indexing it triggers (`fts_sea
 (`doveadm fts optimize -u <user>` per account) on the vip holder.
 
 ## Quotas
-Every mailbox has a limit: `features.mail.quota` (default `2G`; `0` = unlimited) for everyone, and
-`hearth mail quota <email> <size>` for one account (`500M`, `3G`, `0`; `default` goes back to the common
+Every mailbox has a limit: `features.mail.quota` (default `1T`, a terabyte; `0` = unlimited) for everyone, and
+`hearth mail quota <email> <size>` for one account (`500M`, `3G`, `1T`, `1.5T`, `0`; K M G T P E, a B or iB after is fine; `default` goes back to the common
 limit). Per-account limits live in `mail.quotas` (the mail schema, migrated by `hearth apply`; owned by the
 account, so deprovision takes them along); Dovecot reads them through its userdb query, so a change applies
 to the next IMAP login or delivery. Over the limit, LMTP refuses the message and Postfix bounces it.
 
 ```
-sudo hearth mail quota ann@example.com          ann@example.com: limit 2 GB (the default), used 312 MB
+sudo hearth mail quota ann@example.com          ann@example.com: limit 1 TB (the default), used 312 MB
 sudo hearth mail quota ann@example.com 5G       raise one account
 sudo hearth mail quota ann@example.com default  back to features.mail.quota
 ```

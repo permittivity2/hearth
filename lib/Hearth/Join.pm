@@ -229,10 +229,12 @@ sub import_bundle ($self, $text) {
         my %f = %{ $b->{fleet} };
         my ($masters, $master) = (delete $f{masters}, delete $f{master});
         delete @f{qw(user ssh)};
-        # the shared part (nodes, edges, metrics): written when this node has none of it yet
+        # the shared part (nodes, edges, dns, metrics, ai: the fleet plane): written when this node has none of it yet -- into
+        # its own drop-in, fleet-plane.yml, never fleet.yml: that file is the fleet FEATURE's (features.fleet.enabled, what
+        # `hearth fleet allow` writes), and a plane written there outranked the operator's fleet-plane.yml by sort order
         my $have = ref $cfg->{fleet} eq 'HASH' ? $cfg->{fleet} : {};
         if (%f && !grep { $_ ne 'masters' } keys %$have) {
-            $cli->config->update_dropin('fleet', sub ($doc) { $doc->{fleet} = \%f }, "# The fleet (hearth import): hearth fleet status|doctor, the monitor, the edge, the metrics server.\n");
+            $cli->config->update_dropin('fleet-plane', sub ($doc) { $doc->{fleet} = \%f }, "# The fleet plane (hearth import): the nodes a master asks, the edges, the dns and metrics nodes.\n# hearth fleet status|doctor, the monitor, the edge, the metrics server read it. NOT fleet.yml (the feature's drop-in).\n");
             push @changed, 'fleet: ' . join(' ', @{ $f{nodes} // [] });
         }
         # the trust: the exporting node itself (the master this node joins under), then every master it answers to

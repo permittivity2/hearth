@@ -440,6 +440,8 @@ finish_job($live);
         my $body = JSON::PP->new->canonical->encode({ argv => $argv, %o });
         return $t->post_ok('/verb' => signed($pk, 'POST', '/verb', $body), $body);
     };
+    local $ENV{HEARTH_FEATURES_DIR} = "$FindBin::Bin/../features";     # the first word of an argv -> a feature, by the manifests' command:
+    $app->hearth({ base_domain => 'home.test', features => { mail => { enabled => JSON::PP::true } }, fleet => { masters => [ { key => $line, from => ['127.0.0.1'] } ] } });
     @main::verb_runs = (); @audit = ();
     $call->(['mail', 'quota', 'x@example.com', '5G'])->status_is(200)->json_is('/rc' => 0)->json_is('/out' => "quota set to 5G\n")->json_is('/err' => "a warning\n");
     my $run = $main::verb_runs[-1];
@@ -449,6 +451,14 @@ finish_job($live);
     is $run->{opt}{stdin}, '', 'stdin is empty: nothing is forwarded'; is $run->{opt}{max}, 1048576, 'each stream is capped at 1 MB';
     is $main::verb_inside, 1, 'HEARTH_FLEET_INSIDE for the verb: a feature verb must not probe the listener';
     like $audit[-1], qr/^key=master from=127\.0\.0\.1 POST \/verb ok \d+ms argv="mail quota x\@example\.com 5G" rc=0$/, 'the audit line: who, from where, the argv, rc, ms' or diag $audit[-1];
+    # a verb of a feature this node does not run: 409 and the reason, nothing runs (the asker's map was stale; it looks elsewhere)
+    @main::verb_runs = (); @audit = ();
+    $call->(['drive', 'list'])->status_is(409)->json_is('/error' => 'drive is not enabled on node1.home.test');
+    is scalar @main::verb_runs, 0, 'not here: nothing ran';
+    like $audit[-1], qr/POST \/verb not here \d+ms argv="drive list" status=409$/, 'not here: logged as such' or diag $audit[-1];
+    $call->(['account', 'list'])->status_is(409)->json_like('/error' => qr/^identity is not enabled on /, 'a feature by its command word (account -> identity)');
+    @main::verb_runs = ();
+    $call->(['status'])->status_is(200, 'a built-in word is no feature\'s: it runs'); is scalar @main::verb_runs, 1;
 
     # the node's own exit code and words come back, whatever they are
     $call->(['bad', 'a b'])->status_is(200)->json_is('/rc' => 3)->json_is('/out' => '')->json_is('/err' => "boom: bad a b\n");

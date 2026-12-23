@@ -1,3 +1,42 @@
+hearthd (0.87.0) unstable; urgency=medium
+
+  [ quotas ]
+  * A terabyte is every mailbox's and every drive folder's limit unless set
+    (Hearth::Util DEFAULT_QUOTA, `1T`): the drive had no common limit at all
+    and mail's was 2 GB -- a mailbox of 2.2 GB refused every move in Roundcube
+    ("No free disk space") the first production day. The Dovecot config is
+    rendered with the new default by the apply that ends the upgrade.
+  * Sizes read K M G T P E, a B or iB after, fractions (`1.5T`, `10GB`); a
+    fraction of a megabyte rounds up. `hearth mail|drive quota` and the
+    `quota:` settings take them; sizes read back in the largest unit that
+    says them exactly (2 GB, 1.5 TB, 1000 GB), about one decimal otherwise
+    (2.2 GB).
+
+  [ fleet ]
+  * One hearth, fast: the node -> features map is used up to a day old and
+    fetched again behind the command by a child of its own (one fetch at a
+    time), instead of every command past the minute waiting 6 s for thirty
+    nodes to answer. A node that cannot run the verb -- away, or the feature
+    left it -- is caught: the fleet is asked afresh and the verb runs where it
+    says now, with a line saying so; the failure stands when nothing changes.
+  * The listener answers 409 `<feature> is not enabled on <node>` for a verb
+    of a feature it does not run (the first word is a feature's command),
+    instead of running into "mail is not enabled (sudo hearth enable mail)".
+  * `hearth fleet exec|ask|run|job <node>` take the name the fleet screen
+    shows (the hostname the node's status gives, with or without the domain)
+    as well as the fleet.nodes entry; an address is never looked up. A name
+    that does not resolve says so, not "IO::Socket::IP configuration failed".
+  * `hearth import` writes the fleet plane (nodes, edges, dns, metrics, ai) to
+    config.d/fleet-plane.yml, not fleet.yml: the feature's own drop-in sorts
+    after fleet-plane.yml and a plane written there outranked the operator's
+    -- the administrator box read the master's 32-node list over its own 33
+    and left itself out of `hearth fleet upgrade`.
+
+  [ docs ]
+  * fleet.md: the map's life and the re-ask, 409, nodes by name, where the
+    plane lives; mail.md and drive.md: the terabyte default and the units.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 00:59:36 -0600
 hearthd (0.86.1) unstable; urgency=medium
 
   [ mail ]

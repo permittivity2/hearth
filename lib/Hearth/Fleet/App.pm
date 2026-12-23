@@ -189,6 +189,17 @@ sub verb_refusal ($self, $argv) {
     return "'$first' is not run through the listener" . ($first =~ /^(?:apply|fleet)$/ ? ' (hearth fleet run <node> apply is the job)' : '') if grep { $_ eq $first } VERB_REFUSED;
     return;
 }
+# a verb of a feature this node does not run, said as such (409) rather than run into "mail is not enabled (sudo hearth
+# enable mail)": the asker's map of the fleet was stale, and it looks for another node. The first word is a feature's
+# command (features/*.yml `command:`, else its name); a built-in word (status, doctor, ...) is anyone's.
+sub verb_not_here ($self, $argv) {
+    my $first = ref $argv eq 'ARRAY' ? $argv->[0] : undef;
+    return undef unless defined $first && !ref $first;
+    my $feature = eval { require Hearth::Features; Hearth::Features->new->by_command($first) } or return undef;
+    my $f = $self->hearth->{features};
+    return undef if ref $f eq 'HASH' && ref $f->{$feature} eq 'HASH' && Hearth::Util::bool($f->{$feature}{enabled});
+    return "$feature is not enabled on " . $self->node_name;
+}
 # Run it as root outside the listener's own sandbox (hearth-fleet.service has /etc and /usr read-only; a verb may write config):
 # as a transient unit, systemd-run --wait --pipe, which is how the jobs leave it too, under timeout(1) so that rc 124 is the clock.
 # stdin is empty, stdout and stderr are kept up to VERB_MAX_OUT each. ($rc, $out, $err)
@@ -583,6 +594,10 @@ sub remote_verb ($c) {
     if (my $why = $app->verb_refusal($argv)) {
         $c->_done('refused', status => 403, argv => '"' . $line . '"');
         return $c->render(json => { error => "refused: $why" }, status => 403);
+    }
+    if (my $why = $app->verb_not_here($argv)) {
+        $c->_done('not here', status => 409, argv => '"' . $line . '"');
+        return $c->render(json => { error => $why }, status => 409);
     }
     my $t = $body->{timeout};
     $t = Hearth::Fleet::App::VERB_TIMEOUT unless defined $t;

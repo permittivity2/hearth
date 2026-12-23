@@ -31,7 +31,7 @@ features:
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
     page_rows: 200                   # the rows of a folder on one page ("Large folders")
-    quota: 0                         # everyone's folder limit: 10G, 500M, 0 = unlimited (the default)
+    quota: 1T                        # everyone's folder limit: 10G, 500M, 1T (the default), 0 = unlimited
     trash_days: 30                   # what the page deleted is dropped from the trash after this many days
     storage: auto                    # local | shared | auto: is the root on storage other nodes share ("Several drive nodes")
 ```
@@ -373,8 +373,8 @@ once -- a file deleted from a synced device is gone, as it would be on any netwo
 
 ## Quotas
 
-`features.drive.quota` is everyone's limit; `hearth drive quota <email> <size>` sets one account's
-(`10G`, `500M`, `0` for unlimited; `default` goes back to the common one), stored in `drive.quotas`
+`features.drive.quota` is everyone's limit (a terabyte, `1T`, unless set -- the same default as a mailbox's); `hearth drive quota <email> <size>` sets one account's
+(`10G`, `500M`, `1T`, `0` for unlimited -- K M G T P E, a B after is fine; `default` goes back to the common one), stored in `drive.quotas`
 (schema `drive`, migration 001, owned by the account). It holds for **both doors**: the page refuses
 an upload that would take the folder over (and says so; the others in the same batch still go), and
 every WebDAV request is checked by the daemon first -- nginx's `auth_request` goes to the daemon's

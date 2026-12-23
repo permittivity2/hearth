@@ -85,7 +85,7 @@ my %login_answer;   # what the fake login service says to /dav-auth: by the Auth
 $ids = FakeIdentity->new;
 sub fresh (%o) {
     my $t = Test::Mojo->new('Hearth::Drive::App');
-    $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, %{ $o{fcfg} // {} } }, login => {} } });
+    $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, quota => 0, %{ $o{fcfg} // {} } }, login => {} } });
     $t->app->identity($ids); $t->app->store($store);
     $t->app->auth_check(sub ($authorization, $cookie) { return $login_answer{ $authorization // $cookie // '' } // { status => 401, headers => { 'WWW-Authenticate' => 'Basic realm="home.test"' } } });
     $t->ua->max_redirects(0);
@@ -115,6 +115,7 @@ $t->get_ok('/trash')->status_is(302); $t->get_ok('/shares')->status_is(302); $t-
 # ---- Ann: an empty folder, made on first visit
 my $ann = fresh(as => 'a' x 48);
 $ann->get_ok('/')->status_is(200)->text_like('title' => qr/^My Drive [^ ]{1,2} home\.test$/)->content_like(qr/This folder is empty/)->content_like(qr{<div class="storage__text">0 B used</div>})->content_like(qr/Files up to 1 MB each/)->header_is('Cache-Control' => 'no-store');
+fresh(as => 'a' x 48, fcfg => { quota => undef })->get_ok('/')->status_is(200)->content_like(qr{<div class="storage__text">0 B of 1 TB used</div>}, 'with nothing set, everyone\'s quota is a terabyte (the daemon tests above and below run with quota 0: no common limit)');
 ok -d "$d/root/1", 'the folder is made on first use'; is((stat "$d/root/1")[2] & 07777, 02770, 'setgid, group-writable');
 ok $ids->{touched}{ 'a' x 48 }, 'the session was touched';
 is_deeply $store->{u}{1}, { bytes => 0, files => 0, stale => 0, at => $store->{u}{1}{at} }, 'the first look counted the (empty) folder into drive.usage'; is $store->{counts}, 1;
@@ -422,8 +423,8 @@ like $s_block, qr/proxy_set_header X-Hearth-Account "";\n\s+proxy_set_header X-H
 like((mod(fcfg => { max_file_mb => 100 })->http_sites)[0]{extra}, qr/client_max_body_size 100m;/, 'max_file_mb from config');
 is_deeply [ $m->firewall_ports ], [], 'nothing on the firewall';
 is_deeply [ $m->backup_paths ], ["$d/root"], 'backed up'; is_deeply [ $m->data ], [ { what => "the files (every account's folder)", path => "$d/root" } ], 'forget --data';
-is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_zip_mb => '2G' })->check->{problems} }), qr/^max_zip_mb must be a whole number$/, 'max_zip_mb is checked'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M or 0/;
-is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 0, 'unlimited by default'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
+is_deeply $m->check->{problems}, [], 'no problems'; like join("\n", @{ mod(fcfg => { max_zip_mb => '2G' })->check->{problems} }), qr/^max_zip_mb must be a whole number$/, 'max_zip_mb is checked'; like join("\n", @{ mod(fcfg => { max_file_mb => 'lots', trash_days => 'soon', quota => 'big' })->check->{problems} }), qr/max_file_mb must be a whole number\ntrash_days must be a whole number\nquota must be like 10G, 500M, 1T or 0/;
+is mod(fcfg => { quota => '10G' })->quota_mb, 10240, 'quota from config'; is $m->quota_mb, 1048576, 'a terabyte by default (Hearth::Util DEFAULT_QUOTA)'; is mod(fcfg => { quota => 0 })->quota_mb, 0, '0 = unlimited'; is mod(fcfg => { quota => '2T' })->quota_mb, 2097152, '2T'; is $m->trash_days, 30; is mod(fcfg => { trash_days => 7 })->trash_days, 7;
 { local $ENV{HEARTH_DRIVE_ROOT}; like join("\n", @{ mod(fcfg => { root => 'relative' })->check->{problems} }), qr/root must be an absolute path/; is mod()->root, '/srv/hearth/drive', 'default root' }
 # prepare: the snippet (and the drop-in only for a non-default root)
 @cmds = (); @migrated = ();
@@ -451,17 +452,17 @@ $cli->{opt}{json} = 1; ($rc, $out) = run_verb($m, 'recount', 'bob@home.test'); l
 ($rc, $out, $x) = run_verb($m, 'recount', 'nobody@home.test'); like $x, qr/no account nobody/;
 # accounts: from the table (never a name)
 ($rc, $out, $x) = run_verb($m, 'accounts'); is $rc, 0, 'accounts ok' or diag $x;
-like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+COUNTED\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
+like $out, qr/^ACCOUNT\s+FILES\s+SIZE\s+QUOTA\s+TRASH\s+COUNTED\s+STATUS\nann\@home\.test\s+3\s+0\.0 MB\s+1 TB\s+0\s+just now\s+active\nbob\@home\.test\s+2\s+0\.0 MB\s+1 TB\s+0\s+just now\s+active\n$/, 'accounts table'; unlike $out, qr/notes\.txt|a\.txt/, 'no names';
 is $store->{counts}, 13, 'accounts did not count: the rows were fresh';
-$store->{u}{2}{at} -= 7 * 3600; ($rc, $out) = run_verb($m, 'accounts'); is $store->{counts}, 14, 'a row older than six hours is counted again'; like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+just now/;
-$store->{u}{2}{at} -= 3 * 3600; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+unlimited\s+0\s+3 h ago/, 'the age shown'; is $store->{counts}, 14;
+$store->{u}{2}{at} -= 7 * 3600; ($rc, $out) = run_verb($m, 'accounts'); is $store->{counts}, 14, 'a row older than six hours is counted again'; like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+1 TB\s+0\s+just now/;
+$store->{u}{2}{at} -= 3 * 3600; ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+1 TB\s+0\s+3 h ago/, 'the age shown'; is $store->{counts}, 14;
 is Hearth::Drive::Store::USAGE_MAX_AGE(), 21600, 'six hours';
 # the quota verb
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '5G'); is $rc, 0, 'quota set' or diag $x; is $out, "bob\@home.test: quota 5 GB\nbob\@home.test: limit 5 GB (set for this account), used 0.0 MB in 2 files\n", 'set and shown';
 is $store->quota_for(2), 5120, 'stored in MB';
 ($rc, $out) = run_verb($m, 'accounts'); like $out, qr/bob\@home\.test\s+2\s+0\.0 MB\s+5 GB\s+0\s+/, 'accounts shows it';
 ($rc, $out) = run_verb(mod(fcfg => { quota => '500M' }), 'quota', 'ann@home.test'); is $out, "ann\@home.test: limit 500 MB (the default), used 0.0 MB in 3 files\n", 'the default when none is set';
-($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(unlimited\)\nbob\@home\.test: limit unlimited \(the default\)/, 'back to the default'; ok !defined $store->quota_for(2);
+($rc, $out) = run_verb($m, 'quota', 'bob@home.test', 'default'); like $out, qr/^bob\@home\.test: back to the default quota \(1 TB\)\nbob\@home\.test: limit 1 TB \(the default\)/, 'back to the default'; ok !defined $store->quota_for(2);
 ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', 'lots'); like $x, qr/size must be like 10G, 500M or 0/, 'a bad size';
 ($rc, $out, $x) = run_verb($m, 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
 $store->{ok} = 0; ($rc, $out, $x) = run_verb($m, 'quota', 'bob@home.test', '1G'); like $x, qr/drive schema is not in place yet/, 'before the migration'; ($rc, $out, $x) = run_verb($m, 'recount'); like $x, qr/drive schema is not in place yet/; $store->{ok} = 1;

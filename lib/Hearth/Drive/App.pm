@@ -11,7 +11,7 @@ use Hearth::Drive::Find;
 use Hearth::Drive::Index;
 use Hearth::Drive::Extract ();
 use Hearth::Drive::Zip;
-use Hearth::Util qw(parse_size size_text);
+use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 
 # The drive page: the account's files, behind the login. Runs as hearth-drive
 # behind nginx (drive.<base_domain>, a web site with auth); reads the session
@@ -92,7 +92,7 @@ sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
 sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 200 }   # rows of a folder on one page
 use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may be shown whole (Show all)
 use constant LIST_CAP => 20000;         # the most files /api/list names
-sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // 0; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // 0 }
+sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set (Hearth::Util)
 sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
 sub store ($self, @set) { return $self->store_for('store', 'Hearth::Drive::Store', @set) }
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays

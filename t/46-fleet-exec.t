@@ -33,21 +33,25 @@ my %status = (
     sub ask ($self, $node, $what) {
         push @{ $self->{calls} }, "$node $what";
         return { node => $node, error => "no listener on $node:8470" } if $self->{down}{$node};
-        return { node => $node, exit => 0, %{ $status{$node} } };
+        return { node => $node, exit => 0, text => '{}', %{ $status{$node} } };
     }
     sub verb ($self, $node, $argv, %o) {
         push @{ $self->{verbs} }, [ $node, $argv ];
+        die "no listener on $node:8470\n" if $self->{down}{$node};
+        die "$node: $argv->[0] is not enabled on " . ($status{$node}{hostname} // $node) . "\n" if $self->{not_here}{$node};     # the listener's 409
         die "$node: refused: 'apply' is not run through the listener\n" if $argv->[0] eq 'apply';
         return { node => $node, rc => 3, out => "quota ok\n", err => "a warning\n" } if "@$argv" =~ /quota/;
         return { node => $node, rc => 0, out => "ran @$argv\n", err => '' };
     }
     sub pin ($self, $host) { return undef }
 }
+our $inline = 1;
 my $fake = FakeClient->new;
+our $inline = 1;
 {
     no warnings 'redefine';
     my $orig = \&Hearth::Fleet::new;
-    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, client => $fake, parallel => 0) };
+    *Hearth::Fleet::new = sub ($class, %o) { $orig->($class, %o, client => $fake, parallel => 0, inline_refresh => $main::inline) };   # the refresh behind a command, done at once here (the real child: the last case)
 }
 sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; my $rc; { local *STDOUT = $o; local *STDERR = $e; $rc = Hearth::CLI->run(@argv) } close $o; close $e; return ($rc, $out, $err) }
 sub calls () { return scalar @{ $fake->{calls} } }
@@ -69,12 +73,24 @@ is_deeply $fake->{verbs}[0][1], [ 'mail', '--json', 'list', '--type', 'x' ], '--
 is calls(), 3, 'the second command asked nothing: the map is kept for 60 s';
 is $rc, 0; is $out, "ran mail --json list --type x\n";
 
-# the map ages out after 60 s
+# the map ages: older than 60 s it still serves the command (asking 30 nodes takes seconds), and is fetched again behind it
+sub map_file () { return JSON::PP->new->decode(slurp("$d/state/fleet-features.json")) }
+sub age_map ($by, $edit = undef) { my $j = map_file(); $j->{at} -= $by; $edit->($j) if $edit; spew_atomic("$d/state/fleet-features.json", JSON::PP->new->encode($j)) }
 {
-    my $j = JSON::PP->new->decode(slurp("$d/state/fleet-features.json")); $j->{at} -= 61;
-    spew_atomic("$d/state/fleet-features.json", JSON::PP->new->encode($j));
+    age_map(61, sub ($j) { $_->{vips}[0]{held} = ($_->{node} eq '10.0.0.6' ? $T : $F) for @{ $j->{nodes} } });   # the old map says node6 holds the vip
+    $fake->{verbs} = [];
     run('mail', 'list');
-    is calls(), 6, 'a map older than 60 s is asked again';
+    is $fake->{verbs}[0][0], '10.0.0.6', 'a map older than 60 s still decides: the command went where it said';
+    is calls(), 6, 'and the fleet was asked again (behind the command; at once in this test)';
+    ok time - map_file()->{at} < 5, 'the map is fresh now'; is((grep { $_->{node} eq '10.0.0.7' && $_->{vips}[0]{held} } @{ map_file()->{nodes} }), 1, 'and says node7');
+    # older than a day: fetched first, the command goes by the fresh one
+    age_map(86401, sub ($j) { $_->{vips}[0]{held} = ($_->{node} eq '10.0.0.6' ? $T : $F) for @{ $j->{nodes} } });
+    $fake->{verbs} = [];
+    run('mail', 'list');
+    is $fake->{verbs}[0][0], '10.0.0.7', 'a map older than a day is fetched before the command runs'; is calls(), 9;
+    # a kept map with no node in it is not worth going by either
+    age_map(61, sub ($j) { $j->{nodes} = [] });
+    run('mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.7'; is calls(), 12, 'an empty old map: asked first';
 }
 # no vip held anywhere: the first node that has it
 {
@@ -82,6 +98,30 @@ is $rc, 0; is $out, "ran mail --json list --type x\n";
     unlink "$d/state/fleet-features.json"; $fake->{verbs} = [];
     run('mail', 'list');
     is $fake->{verbs}[0][0], '10.0.0.6', 'no holder visible: the first node that has the feature';
+}
+# ---- the map was wrong about the node (used up to a day old): the fleet is asked afresh and the verb runs where it says now
+{
+    # the listener answered 409: the feature left that node
+    age_map(10, sub ($j) { $j->{nodes} = [ { node => '10.0.0.5', name => 'node5', features => ['mail'], vips => [] } ] });
+    local $fake->{not_here} = { '10.0.0.5' => 1 };
+    $fake->{verbs} = []; my $before = calls();
+    ($rc, $out, $err) = run('mail', 'list');
+    is $rc, 0, 'ran in the end'; is $out, "ran mail list\n";
+    is $err, "hearth: mail is not enabled here; running on node5\nhearth: node5 could not run it (10.0.0.5: mail is not enabled on node5); running on node7\n", 'says what happened, then where it ran';
+    is_deeply [ map { $_->[0] } @{ $fake->{verbs} } ], [ '10.0.0.5', '10.0.0.7' ], 'tried the node the map named, then the one the fresh map names';
+    is calls() - $before, 3, 'the fleet asked once more';
+    # the node is away: the same
+    age_map(10, sub ($j) { $j->{nodes} = [ { node => '10.0.0.6', name => 'node6', features => ['mail'], vips => [ { feature => 'mail', held => 1 } ] } ] });
+    local $fake->{down} = { '10.0.0.6' => 1 };
+    $fake->{verbs} = [];
+    ($rc, $out, $err) = run('mail', 'list');
+    is $rc, 0; like $err, qr/^hearth: node6 could not run it \(no listener on 10\.0\.0\.6:8470\); running on node7$/m, 'an unreachable node: the next one';
+    # the fresh map names the same node, or none: the failure stands, exit 1, and the map is dropped
+    local $fake->{down} = { '10.0.0.6' => 1, '10.0.0.7' => 1 };     # status still answers (ask), verbs do not
+    age_map(10, sub ($j) { $j->{nodes} = [ { node => '10.0.0.7', name => 'node7', features => ['mail'], vips => [ { feature => 'mail', held => 1 } ] } ] });
+    ($rc, $out, $err) = run('mail', 'list');
+    is $rc, 1, 'nowhere else to go: exit 1'; like $err, qr/^hearth: no listener on 10\.0\.0\.7:8470$/m, 'the reason';
+    ok !-e "$d/state/fleet-features.json", 'the map is dropped: the next command asks afresh';
 }
 # a feature without a vip
 unlink "$d/state/fleet-features.json"; $fake->{verbs} = [];
@@ -148,11 +188,34 @@ my $nv = scalar @{ $fake->{verbs} };
 ($rc, $out, $err) = run('--dry-run', 'fleet', 'exec', '10.0.0.6', 'mail', 'list');
 is $rc, 0; like $out, qr/^would run on 10\.0\.0\.6: hearth mail list$/m; is scalar @{ $fake->{verbs} }, $nv, 'a dry run sends nothing';
 
+# ---- a node by the name its status gives (the fleet screen's), with or without the domain, any case; an address is never looked up
+$fake->{verbs} = [];
+($rc, $out, $err) = run('fleet', 'exec', 'node6', 'mail', 'list');
+is $rc, 0, 'by name' or diag $err; is $fake->{verbs}[-1][0], '10.0.0.6', 'fleet exec node6: the node the map calls node6';
+run('fleet', 'exec', 'NODE7.home.test', 'mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.7', 'with a domain, any case';
+run('fleet', 'exec', '10.0.0.9', 'mail', 'list'); is $fake->{verbs}[-1][0], '10.0.0.9', 'an address goes as given (another suite\'s node, say)';
+run('fleet', 'exec', 'elsewhere.example', 'mail', 'list'); is $fake->{verbs}[-1][0], 'elsewhere.example', 'a name the map does not know goes as given (the connect says whether it resolves)';
+run('fleet', 'ask', 'node5', 'status'); is $fake->{calls}[-1], '10.0.0.5 status', 'fleet ask by name too';
+($rc, $out, $err) = run('--dry-run', 'fleet', 'exec', 'node6', 'mail', 'list'); like $out, qr/^would run on 10\.0\.0\.6: hearth mail list$/m, 'the dry run names the address';
+
 # ---- help and completion name it
 ($rc, $out, $err) = run('fleet', 'help');
 like $out, qr/^  exec <node> <verb> \[<arg>\.\.\.\]\s+run `hearth <verb> <arg>\.\.\.` on that node/m, 'hearth fleet help lists it' or diag $out;
 ($rc, $out, $err) = run('help');
 like $out, qr/^  fleet exec <node> <verb> \[<arg>\.\.\.\]/m, 'hearth help lists it';
 like slurp("$FindBin::Bin/../completions/hearth"), qr/fleet\) COMPREPLY=.*dns-challenge exec help/, 'bash completion knows it';
+
+# ---- the real thing: the refresh behind a command is a child of its own; the command does not wait for it
+{
+    local $inline = 0;
+    unlink "$d/state/fleet-features.json"; run('mail', 'list');      # a fresh map
+    age_map(61);
+    my $t0 = time; $before = calls();
+    run('mail', 'list');
+    is calls(), $before, 'the command itself asked nobody';
+    my $fresh; for (1 .. 100) { my $j = eval { map_file() }; if ($j && $j->{at} >= $t0) { $fresh = 1; last } select undef, undef, undef, 0.1 }
+    ok $fresh, 'and the map was fetched again behind it, by a child of its own';
+    ok -e "$d/state/fleet-features.json.lock", 'the lock that keeps it to one fetch at a time';
+}
 
 done_testing;

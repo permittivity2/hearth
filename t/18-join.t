@@ -189,8 +189,8 @@ SKIP: {
     my @ech = with_env($e, sub { Hearth::Join->new(cli => cli_for("$e/hearth.conf", "$e/features"))->import_bundle($fbundle) });
     like "@ech", qr/fleet: 203\.0\.113\.9 203\.0\.113\.11/, 'the fleet list written'; is scalar(grep { /^allowed / } @ech), 2, 'and two masters allowed';
     my $ecfg = with_env($e, sub { Hearth::Config->new(conf_path => "$e/hearth.conf")->load });
-    is_deeply [ sort keys %{ $ecfg->{fleet} } ], [qw(edges masters nodes)], 'nodes and edges in fleet.yml, masters in fleet-masters.yml, nothing else';
-    unlike slurp("$e/config.d/fleet.yml"), qr/masters|master:/, 'fleet.yml carries no masters (that file is hearth fleet allow\'s)';
+    is_deeply [ sort keys %{ $ecfg->{fleet} } ], [qw(edges masters nodes)], 'nodes and edges in fleet-plane.yml, masters in fleet-masters.yml, nothing else';
+    ok !-e "$e/config.d/fleet.yml", 'nothing is written to fleet.yml (the fleet feature\'s own drop-in: a plane there outranked the operator\'s fleet-plane.yml by sort order)'; unlike slurp("$e/config.d/fleet-plane.yml"), qr/masters|master:/, 'fleet-plane.yml carries no masters (that is hearth fleet allow\'s file)'; like slurp("$e/config.d/fleet-plane.yml"), qr/^  nodes:\n  - 203\.0\.113\.9/m, 'the nodes are there';
     unlink "$a/config.d/fleet-masters.yml";
 }
 

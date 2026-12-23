@@ -194,9 +194,16 @@ hearth: no node in the fleet runs drive            (exit 2)
   cache) and the answer says which features it has enabled and which floating addresses it holds. The node that **holds
   the feature's vip** is preferred (`vips[].held` in the status: the active member of a mail or calendar pool); a feature
   without a vip, or one whose holder is not visible, goes to the first node in `fleet.nodes` order that has it enabled.
-  The map node -> enabled features is kept **60 s** in `/var/lib/hearth/fleet-features.json` (root's, 0600), so a run of
-  commands asks the fleet once. A miss -- no node has the feature -- on a map older than 5 s is asked again before it is
-  believed, since the feature may have been enabled a moment ago; if the routed node cannot be reached, the map is dropped.
+  The map node -> enabled features is kept in `/var/lib/hearth/fleet-features.json` (root's, 0600) and used as it is
+  for **60 s**; an older map, up to **a day** old, still decides where the command runs -- asking thirty nodes takes
+  seconds, and features move rarely -- while a fresh one is fetched **behind the command** by a child of its own (one
+  fetch at a time, `fleet-features.json.lock`), so a command is answered in a fraction of a second whether or not the
+  minute is up. A map older than a day, or one with no node in it, is fetched before anything runs. A wrong guess is
+  caught: when the node the map named cannot run the verb -- it is away, or the feature left it (its listener answers
+  **409** `<feature> is not enabled on <node>`) -- the fleet is asked afresh and the verb runs on the node named now,
+  with a second line saying so (`hearth: mail83 could not run it (...); running on mail82`); when the fresh map names
+  the same node or none, the failure stands (exit 1) and the map is dropped. A miss -- no node has the feature -- on a
+  map older than 5 s is asked again before it is believed, since the feature may have been enabled a moment ago.
   The node's name in the `running on` line is the hostname its status gives.
 - **What comes back.** The node's stdout to this stdout and its stderr to this stderr, unchanged, and **its exit code** as
   this command's. The one `hearth: <feature> is not enabled here; running on <node>` line goes to stderr first. The global
@@ -215,13 +222,21 @@ hearth: no node in the fleet runs drive            (exit 2)
   recurse; `export` prints the suite's secrets; `import` needs stdin; `enable`, `disable` and `forget` change what a node is
   and stay on the node (or `hearth fleet apply` after a config change); `mcp` and `help` are interactive. A node running a
   verb for a master never forwards it again (`HEARTH_FLEET_INSIDE` is set for it), so a verb cannot bounce between nodes.
+  **Not here (409, `<feature> is not enabled on <node>`, nothing runs):** a verb whose first word is a feature's command
+  (`features/*.yml` `command:`, else its name) when that feature is not enabled on the node -- the asker's map was stale,
+  and it looks for another node instead of reading `mail is not enabled (sudo hearth enable mail)` as the verb's failure.
+  A built-in word (`status`, `doctor`, `logs`, ...) is no feature's and runs.
 - **Audited.** Every call, and every refusal, is one line like the others: `key=admin from=203.0.113.2 POST /verb ok 212ms
   argv="mail quota x@example.com 5G" rc=0`, `... POST /verb refused 1ms argv="export x" status=403`. The argv is in
   it, so a secret does not belong in an argument (it never did: arguments show in `ps`).
 - **Without `fleet.nodes`** nothing changes: `hearth: mail is not enabled (sudo hearth enable mail)`, exit 1.
 - **`hearth fleet exec <node> <verb> [<arg>...]`** is the explicit form: it runs the verb on that node whatever is enabled
-  here (also for a feature this node runs, to reach another member of a pool), with no search and no `running on` line. A node
-  of a hearthd before this one answers 404 `no such path`; `hearth fleet exec` says so.
+  here (also for a feature this node runs, to reach another member of a pool), with no search and no `running on` line.
+  `<node>` is an entry of `fleet.nodes` as it stands there, **or the name the fleet screen shows** (the hostname the node's
+  status gives, with or without the domain, any case) -- `hearth fleet exec mail82 mail quota x@example.com`; so do
+  `fleet ask`, `fleet run` and `fleet job`. An address is never looked up (another suite's node is reached by its address);
+  a name the map does not know is passed as given, and the connect says when it does not resolve. A node of a hearthd
+  before this one answers 404 `no such path`; `hearth fleet exec` says so.
 
 ## DNS-01 through the listener
 
@@ -390,8 +405,14 @@ fleet:
       from: [203.0.113.9]                  # an address or a network (a.b.c.d/bits); required
 ```
 
-Hearth owns `/etc/hearth/config.d/fleet-masters.yml`; `fleet.nodes` and the rest of the `fleet` block live
-where you put them (the drop-ins merge). The **firewall** feature opens 8470 to the masters' addresses alone
+Hearth owns `/etc/hearth/config.d/fleet-masters.yml`; `fleet.nodes` and the rest of the `fleet` block (the
+**fleet plane**: nodes, edges, dns, metrics, ai) live where you put them (the drop-ins merge) -- the
+recommended place, and the one `hearth import` writes, is **`/etc/hearth/config.d/fleet-plane.yml`**. Never
+`fleet.yml`: that file is the fleet *feature's* (`features.fleet.enabled`, what `hearth enable fleet` writes),
+and the drop-ins merge in name order, so a plane in `fleet.yml` outranks one in `fleet-plane.yml` -- a node
+that joined under an older hearthd (which wrote the plane to `fleet.yml`) and then had a `fleet-plane.yml`
+written by hand kept reading the import's list, and an administrator box left itself out of its own fleet
+(`hearth fleet upgrade` upgraded every node but it). The **firewall** feature opens 8470 to the masters' addresses alone
 -- never to everyone; with no masters, no port is opened. `hearth fleet allow` applies the firewall at once
 when it is enabled here.
 

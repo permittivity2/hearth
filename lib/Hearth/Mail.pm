@@ -5,7 +5,7 @@ use File::Path qw(make_path remove_tree);
 use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
-use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool);
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool DEFAULT_QUOTA);
 use Hearth::DNS::Records ();
 use Hearth;
 use Hearth::DB::Client;
@@ -27,7 +27,7 @@ use Hearth::VIP ();
 #       domains: [other.example]       # more mail domains (accounts with those emails)
 #       mailbox_root: /var/mail/vhosts
 #       submission: true               # port 587 (TLS required, then AUTH); default true
-#       quota: 2G                      # every mailbox's limit (0: unlimited); hearth mail quota <email> <size> overrides one
+#       quota: 1T                      # every mailbox's limit (500M, 2G, 1T; 0: unlimited; a terabyte unless set); hearth mail quota <email> <size> overrides one
 #       block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias
 #                                      # (a List-Unsubscribe header, a footer in the text parts, or both; Hearth::Mail::BlockLink)
 #       block_link_url: https://login.<base_domain>   # where the link points when the login runs on another node
@@ -70,7 +70,7 @@ sub verbs ($self) {
         { name => 'status', summary => 'are postfix and dovecot answering, how many mailboxes exist, what is queued', code => 'cmd_status', root => 1, read => 1 },
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
         { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1, read => 1 },
-        { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
+        { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 1T, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
         { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1, read => 1 },
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
@@ -307,19 +307,19 @@ sub blocklink_port  { return 8893 }
 sub blocklink_user  { return 'hearth-mail' }
 # the milter's unit and the purge timer run only while the link is on
 sub units ($self) { return ($self->milter_on ? (blocklink_unit(), blocklink_timer()) : (), $self->fts ? (fts_timer()) : ()) }
-# the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 0
+# the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 1T, 0 -- a terabyte unless set (Hearth::Util DEFAULT_QUOTA)
 sub quota_mb ($self) {
-    my $q = $self->fcfg->{quota} // '2G';
+    my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
     return 0 if $q =~ /^(0|unlimited|none)$/i;
-    return _parse_size($q) // 2048;
+    return _parse_size($q) // _parse_size(DEFAULT_QUOTA);
 }
 sub _parse_size ($s) { return Hearth::Util::parse_size($s) }
 sub _size_text ($mb) { return Hearth::Util::size_text($mb) }
 
 sub check ($self) {
     my (@problems, @notes);
-    my $q = $self->fcfg->{quota} // '2G';
-    push @problems, "quota must be like 500M, 2G or 0 (got '$q')" unless $q =~ /^(0|unlimited|none)$/i || defined _parse_size($q);
+    my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
+    push @problems, "quota must be like 500M, 2G, 1T or 0 (got '$q')" unless $q =~ /^(0|unlimited|none)$/i || defined _parse_size($q);
     push @problems, "hostname '" . $self->mail_host . "' is not a host name" unless valid_hostname($self->mail_host);
     push @problems, "mail domain '$_' is not a domain name" for grep { !valid_hostname($_) } $self->domains;
     push @problems, 'mailbox_root must be an absolute path' unless $self->mailbox_root =~ m{^/};
@@ -1271,7 +1271,7 @@ sub port_open ($self, $port) {
 
 sub cmd_quota ($self, @args) {
     my ($email, $size) = @args;
-    die "usage: hearth mail quota <email> [<size>|default]   (a size like 500M or 2G, 0 for unlimited)\n" if !defined $email || @args > 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "usage: hearth mail quota <email> [<size>|default]   (a size like 500M, 2G or 1T; 0 for unlimited)\n" if !defined $email || @args > 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     my $dbh = $self->dbh;
     my ($id) = $dbh->selectrow_array('SELECT account_id FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
     die "no account $email\n" unless defined $id;
@@ -1283,7 +1283,7 @@ sub cmd_quota ($self, @args) {
         }
         else {
             my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : _parse_size($size);
-            die "size must be like 500M, 2G or 0 (unlimited), got '$size'\n" unless defined $mb;
+            die "size must be like 500M, 2G, 1T or 0 (unlimited), got '$size'\n" unless defined $mb;
             $dbh->do('INSERT INTO mail.quotas (account_id, quota_mb) VALUES (?, ?) ON CONFLICT (account_id) DO UPDATE SET quota_mb = EXCLUDED.quota_mb, updated_at = now()', undef, $id, $mb);
             $self->say("$email: quota " . _size_text($mb));
         }

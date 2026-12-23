@@ -7,6 +7,7 @@ use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
 use POSIX ();
+use Fcntl qw(LOCK_EX LOCK_NB);
 use File::Path ();
 use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 
@@ -46,10 +47,10 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 # The edge, the metrics server and the monitor use ->ask and ->doctor; a `runner` passed by
 # them is accepted and ignored (the ssh days).
 
-sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep}; $self->{parallel} = $o{parallel} }
+sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep}; $self->{parallel} = $o{parallel}; $self->{inline_refresh} = $o{inline_refresh} }
 sub new ($class, %o) {
     my $cli = $o{cli};
-    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep}, parallel => $o{parallel});
+    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep}, parallel => $o{parallel}, inline_refresh => $o{inline_refresh});
 }
 
 sub verbs ($self) {
@@ -505,6 +506,7 @@ sub cmd_ask ($self, @args) {
     my ($node, $what) = @args;
     die "usage: hearth fleet ask <node> status|doctor|features\n" unless @args == 2 && $what =~ /^(status|doctor|features)$/;
     $self->{cli}->need_root('fleet ask');
+    $node = $self->resolve_node($node);
     my $a = $self->client->ask($node, $what);
     die "$a->{error}\n" if $a->{error};
     print { $self->{cli}{out} } $a->{text} =~ s/\n?\z/\n/r;    # the node's JSON as hearth printed it there
@@ -516,6 +518,7 @@ sub cmd_run ($self, @args) {
     my ($node, $what) = @args;
     die "usage: hearth fleet run <node> apply|upgrade [--no-wait]\n" unless @args == 2 && $what =~ /^(apply|upgrade)$/;
     $self->{cli}->need_root('fleet run');
+    $node = $self->resolve_node($node);
     my $host = Hearth::Fleet::Client::host_of($node);
     if ($self->dry_run) { $self->say("would start $what on $host"); return 0 }
     my $c = $self->client;
@@ -536,7 +539,8 @@ sub cmd_run ($self, @args) {
 
 # ---- one hearth: a verb on the node that runs the feature (docs/fleet.md "One hearth") -------------------
 
-use constant FEATURES_TTL => 60;      # seconds the node -> enabled features map is kept
+use constant FEATURES_TTL  => 60;        # seconds the node -> enabled features map is used as it is
+use constant FEATURES_KEEP => 86400;     # ... and for how long an older one still serves the command, a fresh one fetched behind it
 sub features_file { return $ENV{HEARTH_FLEET_FEATURES} // '/var/lib/hearth/fleet-features.json' }
 
 # the global options the command line carried, to give the verb on the other node the same ones (they sit after its first word:
@@ -561,6 +565,7 @@ sub run_on ($self, $node, @argv) {
 sub cmd_exec ($self, @args) {
     die "usage: hearth fleet exec <node> <verb> [<arg>...]\n" unless @args >= 2 && $args[0] !~ /^-/;
     my ($node, @argv) = @args;
+    $node = $self->resolve_node($node);      # the fleet screen's name does too
     if ($self->dry_run) { $self->say('would run on ' . Hearth::Fleet::Client::host_of($node) . ": hearth @argv"); return 0 }
     return $self->run_on($node, @argv);
 }
@@ -607,7 +612,14 @@ sub features_map ($self, %o) {
     my $now = time;
     if (!$o{fresh} && -f $f) {
         my $c = eval { JSON::PP->new->decode(slurp($f)) };
-        return $c if ref $c eq 'HASH' && ($c->{key} // '') eq $key && ref $c->{nodes} eq 'ARRAY' && ($c->{at} // 0) <= $now && $now - $c->{at} < FEATURES_TTL;
+        if (ref $c eq 'HASH' && ($c->{key} // '') eq $key && ref $c->{nodes} eq 'ARRAY' && ($c->{at} // 0) <= $now) {
+            my $age = $now - $c->{at};
+            return $c if $age < FEATURES_TTL;
+            # older: asking 30 nodes takes seconds, and features move rarely -- the command runs on what the map says
+            # and a fresh map is fetched behind it (a wrong guess is caught: run_elsewhere asks again when the node
+            # cannot run the verb); a map with no node in it, or one older than a day, is not worth that
+            if ($age < FEATURES_KEEP && @{ $c->{nodes} }) { $self->refresh_behind; return $c }
+        }
     }
     my (@rows, @errors);
     for my $a ($self->ask_all('status', @nodes)) {
@@ -624,6 +636,33 @@ sub features_map ($self, %o) {
         1;
     } or warn 'cannot keep ' . $f . ': ' . errmsg($@) . "\n";
     return $m;
+}
+# the map fetched again by a child that outlives the command (every node asked: seconds the operator does not wait for);
+# one fetch at a time -- a second command meanwhile goes by the map as it is. Tests set inline_refresh and get it at once.
+sub refresh_behind ($self) {
+    if ($self->{inline_refresh}) { $self->features_map(fresh => 1); return 1 }
+    open my $lk, '>>', features_file() . '.lock' or return 0;
+    return 0 unless flock $lk, LOCK_EX | LOCK_NB;       # the child keeps the lock (the same open file) until it is done
+    my $pid = fork;
+    return 0 unless defined $pid;
+    if ($pid) { close $lk; return 1 }
+    POSIX::setsid();
+    open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>>', '/dev/null';
+    eval { $self->features_map(fresh => 1) };
+    POSIX::_exit(0);
+}
+# a node as the operator names it -> the entry to ask: an address or host as it stands in fleet.nodes, or the hostname a node
+# gave in its status (the fleet screen's name, with or without the domain) -> that node's address; anything else as given
+# (a node of another suite, trusted by hand, is named by its address or a name this node resolves)
+sub resolve_node ($self, $given) {
+    return $given if !defined $given || valid_ipv4($given);
+    my @nodes = $self->nodes;
+    return $given if grep { $_ eq $given || Hearth::Fleet::Client::host_of($_) eq $given } @nodes;
+    return $given unless @nodes;
+    my $short = lc($given =~ s/\..*//r);
+    my $m = eval { $self->features_map } // {};
+    my ($row) = grep { my $n = lc($_->{name} // ''); $n eq lc $given || ($n =~ s/\..*//r) eq $short } @{ $m->{nodes} // [] };
+    return $row ? $row->{node} : $given;
 }
 
 # the node that runs $feature: the one that holds the feature's vip when it has one, else the first that has it enabled.
@@ -656,11 +695,19 @@ sub run_elsewhere ($self, $feature, $word, @args) {
     }
     $self->say_err("hearth: $feature is not enabled here; running on $row->{name}");
     my $rc = eval { $self->run_on($row->{node}, $word, @args) };
-    if (!defined $rc) {
-        unlink features_file();      # the map may be what is wrong (the node left); the next command asks again
-        die $@;
+    return $rc if defined $rc;
+    my $why = $@;
+    # the map was wrong about that node -- it is away, or the feature left it (a map is used up to a day old): the fleet is
+    # asked afresh and the verb runs on the node it names now, when that is another one
+    if ($why =~ /no listener|no answer|cannot connect|did not answer|cannot send|no route|is not enabled on/) {
+        my ($again) = do { $self->features_map(fresh => 1); $self->node_for($feature) };
+        if ($again && $again->{node} ne $row->{node}) {
+            $self->say_err("hearth: $row->{name} could not run it (" . ($why =~ s/\s+\z//r) . "); running on $again->{name}");
+            return $self->run_on($again->{node}, $word, @args);
+        }
     }
-    return $rc;
+    unlink features_file();      # the map may be what is wrong (the node left); the next command asks again
+    die $why;
 }
 
 sub cmd_job ($self, @args) {
@@ -668,6 +715,7 @@ sub cmd_job ($self, @args) {
     my ($node, $id) = @args;
     die "usage: hearth fleet job <node> <id>\n" unless @args == 2;
     $self->{cli}->need_root('fleet job');
+    $node = $self->resolve_node($node);
     my $s = $self->client->job($node, $id);
     die "$s->{error}\n" if $s->{error};
     if ($self->opt('json')) { $self->json({ map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(node job what state rc started finished note log) }); return 0 }

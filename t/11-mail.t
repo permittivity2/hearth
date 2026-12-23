@@ -367,22 +367,22 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
 
 # ---- quotas: the default from the config, a per-account row, the Dovecot bits for both versions, the verb
 {
-    is mail()->quota_mb, 2048, 'default quota 2G'; is mail(quota => '500M')->quota_mb, 500, '500M'; is mail(quota => '3g')->quota_mb, 3072, '3g';
+    is mail()->quota_mb, 1048576, 'default quota: a terabyte (Hearth::Util DEFAULT_QUOTA)'; is mail(quota => '1T')->quota_mb, 1048576, '1T'; is mail(quota => '1.5G')->quota_mb, 1536, '1.5G'; is mail(quota => '10GB')->quota_mb, 10240, '10GB'; is mail(quota => '500M')->quota_mb, 500, '500M'; is mail(quota => '3g')->quota_mb, 3072, '3g';
     is mail(quota => '0')->quota_mb, 0, '0 = unlimited'; is mail(quota => 'unlimited')->quota_mb, 0, 'unlimited';
-    like join("\n", @{ mail(quota => 'lots')->check->{problems} }), qr/quota must be like 500M, 2G or 0/, 'bad quota';
+    like join("\n", @{ mail(quota => 'lots')->check->{problems} }), qr/quota must be like 500M, 2G, 1T or 0/, 'bad quota';
     # without the mail schema: a plain userdb query; the quota plugin and the default are still rendered
     $fdbh->{quota_table} = 0;
     my $dc = mail()->dovecot_conf('pw');
-    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 2048M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
+    like $dc, qr/^mail_plugins \{\n  quota = yes\n  fts = yes\n  fts_xapian = yes\n\}\nprotocol imap \{\n  mail_plugins \{\n    imap_quota = yes\n  \}\n\}\nquota_storage_size = 1048576M\nquota "User quota" \{\n\}\n/m, 'dovecot 2.4: quota plugin and the default' or diag $dc;
     unlike $dc, qr/LEFT JOIN mail\.quotas/, 'no join before the schema exists';
     like mail(quota => 0)->dovecot_conf('pw'), qr/^quota_storage_size = 0$/m, 'unlimited is 0';
     # with the schema: the join and the per-user field
     $fdbh->{quota_table} = 1;
     $dc = mail()->dovecot_conf('pw');
-    like $dc, qr/query = SELECT 'vmail' AS uid, 'vmail' AS gid, '\Q$d\E\/vhosts\/' \|\| split_part\(lower\(a\.email\), '\@', 2\) \|\| '\/' \|\| split_part\(lower\(a\.email\), '\@', 1\) AS home, coalesce\(q\.quota_mb::text \|\| 'M', '2048M'\) AS quota_storage_size FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'userdb joins the quota (2.4)' or diag $dc;
+    like $dc, qr/query = SELECT 'vmail' AS uid, 'vmail' AS gid, '\Q$d\E\/vhosts\/' \|\| split_part\(lower\(a\.email\), '\@', 2\) \|\| '\/' \|\| split_part\(lower\(a\.email\), '\@', 1\) AS home, coalesce\(q\.quota_mb::text \|\| 'M', '1048576M'\) AS quota_storage_size FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%\{user\}'\) AND a\.status = 'active'/, 'userdb joins the quota (2.4)' or diag $dc;
     my $ext = mail()->dovecot_sql_ext('pw');
-    like $ext, qr/user_query = SELECT .* '\*:storage=' \|\| coalesce\(q\.quota_mb::text, '2048'\) \|\| 'M' AS quota_rule FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%u'\)/, 'userdb quota_rule (2.3)' or diag $ext;
-    like mail()->dovecot_conf_23, qr/^mail_plugins = \$mail_plugins quota\nprotocol imap \{\n  mail_plugins = \$mail_plugins imap_quota\n\}\nplugin \{\n  quota = maildir:User quota\n  quota_rule = \*:storage=2048M\n\}\n/m, 'dovecot 2.3: quota plugin and the default';
+    like $ext, qr/user_query = SELECT .* '\*:storage=' \|\| coalesce\(q\.quota_mb::text, '1048576'\) \|\| 'M' AS quota_rule FROM identity\.accounts a LEFT JOIN mail\.quotas q USING \(account_id\) WHERE lower\(a\.email\) = lower\('%u'\)/, 'userdb quota_rule (2.3)' or diag $ext;
+    like mail()->dovecot_conf_23, qr/^mail_plugins = \$mail_plugins quota\nprotocol imap \{\n  mail_plugins = \$mail_plugins imap_quota\n\}\nplugin \{\n  quota = maildir:User quota\n  quota_rule = \*:storage=1048576M\n\}\n/m, 'dovecot 2.3: quota plugin and the default';
     # prepare: the migration is applied and the mail role may read the table
     { my $pm = mail(); $pm->{migrate} = sub { ({ version => 1, name => 'quotas' }) }; $fakedb->{sql} = []; my @ch = $pm->prepare;
       like "@ch", qr/mail schema migrated to 001/, 'migration reported'; ok((grep { $_->[1] =~ /GRANT USAGE ON SCHEMA mail TO mail;\nGRANT SELECT ON mail\.quotas TO mail;/ } @{ $fakedb->{sql} }), 'grants on the quota table') }
@@ -390,7 +390,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     sub qv ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e, '>', \$err; $m->{cli}{out} = $o; $m->{cli}{err} = $e; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; close $e; $m->{cli}{out} = \*STDOUT; $m->{cli}{err} = \*STDERR; return ($rc, $out, $err, $x) }
     %doveadm = ('ann@home.test' => "Quota name Type    Value   Limit                        %\nUser quota STORAGE  3072 2097152                        0\nUser quota MESSAGE    12       -                        0\n");
     my ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
-    is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 2 GB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
+    is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 1 TB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
     # a use under a megabyte reads in KB -- 13 KB had printed "used unlimited" (0 MB is a limit's word, 0.86.0 on the estate)
     $doveadm{'ann@home.test'} =~ s/STORAGE\s+3072/STORAGE    13/;
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
@@ -400,7 +400,7 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     like $out, qr/ann\@home\.test: quota 500 MB\nann\@home\.test: limit 500 MB \(set for this account\)/, 'set'; is $fdbh->{quotas}{1}, 500, 'row written';
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '3G'); is $fdbh->{quotas}{1}, 3072, '3G = 3072 MB'; like $out, qr/limit 3 GB/, 'in GB';
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '0'); like $out, qr/quota unlimited/, 'unlimited';
-    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); like $out, qr/back to the default quota \(2 GB\)/, 'default again'; ok !exists $fdbh->{quotas}{1}, 'row gone';
+    ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', 'default'); like $out, qr/back to the default quota \(1 TB\)/, 'default again'; ok !exists $fdbh->{quotas}{1}, 'row gone';
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test', 'lots'); like $x, qr/size must be like/, 'bad size';
     ($rc, $out, $err, $x) = qv(mail(), 'quota', 'nobody@home.test'); like $x, qr/no account nobody/, 'unknown account';
     ($rc, $out, $err, $x) = qv(mail(), 'quota'); like $x, qr/^usage: hearth mail quota/, 'usage';

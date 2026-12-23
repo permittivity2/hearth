@@ -229,7 +229,8 @@ sub _connect ($self, $host, $port, %o) {
     return (undef, "$host: certificate not trusted here ($e) -- the fleet's CA: sudo hearth cert ca export on a node that has it, sudo hearth cert ca import here") if $e =~ /certificate verify failed|unknown ca|self.signed/i;
     return (undef, no_listener($host, $port)) if $refused || "$e $os" =~ /Connection refused|ECONNREFUSED/i;
     return (undef, "no answer from $host:$port in $t s (is fleet enabled there, and its firewall open to this node?)") if $timeout || "$e $os" =~ /timed? ?out/i;
-    return (undef, "no route to $host ($e)") if "$e $os" =~ /No route|unreachable|Name or service/i;
+    return (undef, "$host: not a name this node resolves, and not a node of the fleet by name (hearth fleet nodes lists them)") if "$e $os" =~ /configuration failed|Name or service not known|nodename nor servname|Temporary failure in name resolution/i;
+    return (undef, "no route to $host ($e)") if "$e $os" =~ /No route|unreachable/i;
     # the TCP connect went through and the TLS handshake did not finish within the timeout: a listener that is
     # there but busy (it runs one hearth status at a time) -- said as such, and tried again by the caller
     return (undef, "cannot connect to $host:$port: the listener did not finish the TLS handshake in $t s -- busy? ($e" . ($os && $e !~ /\Q$os\E/ ? "; $os" : '') . ')') if $e =~ /wants a (?:read|write)/i;
@@ -363,6 +364,7 @@ sub verb ($self, $node, $argv, %o) {
     die "$r->{error}\n" if $r->{error};
     my $said = ref $r->{json} eq 'HASH' ? $r->{json}{error} : undef;
     die "$host: " . ($said // 'refused') . "\n" if $r->{status} == 403;
+    die "$host: " . ($said // 'does not run that feature') . "\n" if $r->{status} == 409;     # the asker's map was stale: Hearth::Fleet asks again
     die "$host answered HTTP $r->{status}: " . ($said // $r->{reason}) . ($r->{status} == 404 ? ' (a hearthd older than remote verbs?)' : '') . "\n" unless $r->{status} == 200 && ref $r->{json} eq 'HASH' && defined $r->{json}{rc};
     return { node => $node, rc => $r->{json}{rc} + 0, out => $r->{json}{out} // '', err => $r->{json}{err} // '' };
 }
