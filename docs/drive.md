@@ -506,6 +506,14 @@ hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep 
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
 ```
 
+**Deleting an account** (`hearth account deprovision <email> --purge`, or Delete on the admin page): the folder
+`<root>/<account_id>` goes, and its quota, links, grants and usage rows with the account row (by cascade). The admin page
+deletes the account row first and queues `drive.purge-account { email, account_id }` for the drive nodes (`docs/fleet.md`,
+"Admin requests"); the folder is named by the id, so the node that takes the request removes it although the row is gone
+(a request for a gone account that carries no id fails, saying so). On a shared store the daemon's user does the looking
+and the removing (`runuser -u hearth-drive`): root in an unprivileged container cannot read the share. Only a path that
+is exactly `<root>/<id>` is ever removed.
+
 ## What hearth writes
 
 `/etc/nginx/conf.d/hearth-drive.conf` (the WebDAV lock table, `dav_ext_lock_zone`; nginx is reloaded

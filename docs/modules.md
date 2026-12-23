@@ -140,8 +140,11 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
   MX/SPF/DKIM/DMARC and the mail host's names, web its sites. The dns node files each record **by its name** under the longest zone it
   serves, so `zone` only has to be a zone the name is under: for a host outside base_domain give `Hearth::DNS::Records::home($host, $bd)`
   (its parent domain), as web and mail do; a name under no zone the dns node serves is left out with a doctor note there.
-- `account_objects($email)` / `account_purge($email)` -- what an account owns outside the database, for
-  `hearth account deprovision` (`docs/identity.md`).
+- `account_objects($email, %o)` / `account_purge($email, %o)` -- what an account owns outside the database, for
+  `hearth account deprovision` (`docs/identity.md`) and the admin page's `<feature>.purge-account` requests; `%o{account_id}`
+  is given when the identity row is gone already (the drive names its folder by the id; mail and calendar by the address and
+  accept it). On a shared store the looks and the removal go through the store's owner (`Hearth::Storage::dir_exists`,
+  `dir_kb`, `remove_dir`: `runuser` as that user when the process is root and the user exists, in-process otherwise).
 - `units()` -- units whose names are only known on the machine (`php8.5-fpm.service`, `patroni@18-main.service`).
 - `units_nowait()` -- units among them (or the manifest's) the apply step starts without waiting for: a unit whose
   readiness depends on other nodes (an etcd member of a fresh cluster is not ready before a majority of the members is
