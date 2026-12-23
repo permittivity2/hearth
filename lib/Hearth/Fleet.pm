@@ -6,6 +6,8 @@ use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
 use Hearth::Fleet::Client;
 use Hearth::Fleet::Overview ();
+use Hearth::Fleet::Requests ();
+use Hearth ();
 use POSIX ();
 use Fcntl qw(LOCK_EX LOCK_NB);
 use File::Path ();
@@ -43,14 +45,18 @@ use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 #   dns-challenge                 a DNS-01 proof published on (or removed from) a dns node through its listener --
 #                                 the explicit form of what the certbot hook does on a node without the dns
 #                                 feature (fleet.dns; docs/fleet.md "DNS-01 through the listener")
+#   requests                      the admin requests queue in the suite's database (docs/fleet.md "Admin requests and facts"):
+#                                 list|add|cancel, and `run` -- the worker hearth-fleet-requests.timer runs every minute on a
+#                                 node with a database block: the facts of every enabled feature, then the queued requests
+#                                 of the kinds the features here serve (Hearth::Fleet::Requests)
 #
 # The edge, the metrics server and the monitor use ->ask and ->doctor; a `runner` passed by
-# them is accepted and ignored (the ssh days).
+# them is used for nothing but the requests worker's `apt-cache policy` (the ssh days are over).
 
-sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep}; $self->{parallel} = $o{parallel}; $self->{inline_refresh} = $o{inline_refresh} }
+sub init ($self, %o) { $self->{client} = $o{client}; $self->{sleep} = $o{sleep}; $self->{parallel} = $o{parallel}; $self->{inline_refresh} = $o{inline_refresh}; $self->{runner} = $o{runner}; $self->{requests} = $o{requests} if exists $o{requests} }
 sub new ($class, %o) {
     my $cli = $o{cli};
-    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep}, parallel => $o{parallel}, inline_refresh => $o{inline_refresh});
+    return Hearth::Module::new($class, cli => $cli, name => 'fleet', config => ($cli ? $cli->config : undef), client => $o{client}, sleep => $o{sleep}, parallel => $o{parallel}, inline_refresh => $o{inline_refresh}, runner => $o{runner}, (exists $o{requests} ? (requests => $o{requests}) : ()));
 }
 
 sub verbs ($self) {
@@ -72,6 +78,7 @@ sub verbs ($self) {
         { name => 'trust', args => '<node> <certificate name>', summary => 'pin the node\'s certificate name by hand: a node of another suite this one asks (an edge in front of two suites)', root => 1 },
         { name => 'forget', args => '<node>', summary => 'clear the certificate name pinned for the node (a rebuilt node, or one trusted by hand)', root => 1 },
         { name => 'dns-challenge', args => '<node> set <name> <value> | <node> clear <name>', summary => 'publish or remove a DNS-01 proof (_acme-challenge TXT) on a dns node through its listener -- what the certbot hook does on a node without the dns feature (fleet.dns)', code => 'cmd_dns_challenge', root => 1 },
+        { name => 'requests', args => 'list [--json] [--state <s>] [--kind <k>] [--limit <n>] | add <kind> [<json>] [--target <host>] | run [--quiet] | cancel <id>', summary => 'the admin requests in the suite\'s database (docs/fleet.md "Admin requests and facts"): list them (a * marks a kind no feature here serves), queue one, cancel a queued one; run is the worker hearth-fleet-requests.timer runs every minute -- every enabled feature\'s facts, then the queued requests of the kinds the features here serve', code => 'cmd_requests', root => 1 },
     );
 }
 
@@ -796,6 +803,200 @@ sub cmd_dns_challenge ($self, @args) {
     if ($self->opt('json')) { $self->json({ map { $_ => $r->{$_} } grep { defined $r->{$_} } qw(node node_name what name record value output) }); return 0 }
     my $who = $r->{node_name} ? "$host ($r->{node_name})" : $host;
     $self->say($what eq 'set' ? "$who published _acme-challenge.$name TXT \"$value\"" : "$who removed the _acme-challenge.$name records", map { "  $_" } @{ $r->{output} // [] });
+    return 0;
+}
+
+# ---- admin requests: the worker (docs/fleet.md "Admin requests and facts") ---------------------------------
+
+# The login daemon asks nothing of any node, so a button on the admin page that needs one -- renew a certificate
+# bundle, back a node up, upgrade the fleet, purge a deleted account's mailbox -- writes a row into fleet.requests
+# (Hearth::Fleet::Requests) and this worker, run by hearth-fleet-requests.timer every minute on every node with a
+# database block, takes the rows its enabled features serve: a feature module declares its kinds with
+# admin_requests() (kind => { summary, code }), says with serves_requests() whether THIS node is one that runs them
+# (certificates: only where it orders the suite's bundles; fleet: only a master), and gets the row's args; what it
+# returns is the result, what it dies with the failure. The same run writes every feature's admin_facts() -- the
+# small hash the admin page shows for the feature on this node -- and hearthd's own under the feature 'node'. A
+# kind that a feature here declares but does not serve is left in the queue for a node that does; one nobody
+# takes within an hour is failed with that reason, so the page never shows it queued for ever.
+use constant REQUESTS_PER_RUN => 10;      # claims per run: a slow request (a certificate order) must not hold the minute's facts
+use constant EXPIRE_MINUTES   => 60;
+use constant PURGE_DAYS       => 30;
+our $JOURNAL;     # tests: 1|0 instead of "root writes to the journal"
+
+# the store, or undef where this node has no database block; dies when the database cannot be reached
+sub requests_store ($self) {
+    return $self->{requests} if exists $self->{requests};
+    return $self->{requests} = Hearth::Fleet::Requests->for_config($self->{cli}->config->load);
+}
+# why the verbs cannot work here, one line; undef when the store is there and migrated
+sub requests_why_not ($self) {
+    my $rq = eval { $self->requests_store };
+    return 'the suite\'s database cannot be reached: ' . errmsg($@) if $@;
+    return 'admin requests live in the suite\'s database, and this node has no database block (an edge, the backup server): hearth fleet requests runs on a node that has one' unless $rq;
+    return 'the fleet schema is not in the suite\'s database yet: sudo hearth apply, or hearth db migrate fleet' unless $rq->table_ok;
+    return undef;
+}
+
+# every enabled feature with a module here: [ name, module ], in manifest order
+sub admin_modules ($self) {
+    my $cli = $self->{cli};
+    my @m;
+    for my $n ($cli->features->names) {
+        next unless eval { $cli->config->is_enabled($n) };
+        my $mod = $cli->module_if_any($n) or next;
+        push @m, [ $n, $mod ];
+    }
+    return @m;
+}
+# the kinds the features here declare: (\%served -- kind => [ name, module, spec ] where serves_requests says yes,
+# \@left -- the kinds declared here but left to another node)
+sub request_kinds ($self) {
+    my (%served, @left);
+    for my $e ($self->admin_modules) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('admin_requests');
+        my %k = eval { $mod->admin_requests } or next;
+        my $serves = $mod->can('serves_requests') ? (eval { $mod->serves_requests } ? 1 : 0) : 1;
+        for my $kind (sort keys %k) { if ($serves) { $served{$kind} = [ $name, $mod, $k{$kind} ] } else { push @left, $kind } }
+    }
+    return (\%served, \@left);
+}
+
+# hearthd's own facts: the version here, the one apt would install (the repo moved on: the page offers the upgrade),
+# the hostname, seconds since boot
+sub node_facts ($self) {
+    my $node = $self->{cli}->node;
+    return { hearthd => $Hearth::VERSION, candidate => apt_candidate_of($self->{runner} // \&Hearth::Util::run_cmd), hostname => $node->hostname, uptime => $node->uptime_seconds };
+}
+# the version apt would install for hearthd (`apt-cache policy hearthd`), or undef when the cache knows none
+sub apt_candidate_of ($runner) {
+    my ($rc, $out) = eval { $runner->('apt-cache', 'policy', 'hearthd') };
+    return undef unless defined $rc && $rc == 0;
+    my ($c) = ($out // '') =~ /^\s*Candidate:\s*(\S+)/m;
+    return defined $c && $c ne '(none)' ? $c : undef;
+}
+
+# one run of the worker: the facts, the expiry, up to REQUESTS_PER_RUN claims, the purge. Returns what it did:
+# { node, facts => [features], served => [kinds], left => [kinds], expired, purged, requests => [ rows as finished ] }
+sub requests_run ($self) {
+    my $rq = $self->requests_store;
+    my $host = $self->{cli}->node->hostname;
+    my @mods = $self->admin_modules;
+    my @facts;
+    for my $e (@mods) {
+        my ($name, $mod) = @$e;
+        next unless $mod->can('admin_facts');
+        my $f = eval { $mod->admin_facts };
+        $f = { error => ($@ ? errmsg($@) : "$name: admin_facts returned no hash") } unless !$@ && ref $f eq 'HASH';
+        $rq->set_facts(feature => $name, node => $host, facts => $f);
+        push @facts, $name;
+    }
+    $rq->set_facts(feature => 'node', node => $host, facts => $self->node_facts);
+    $rq->drop_facts(node => $host, keep => [ 'node', @facts ]);
+    my $expired = $rq->expire(minutes => EXPIRE_MINUTES);
+    my ($served, $left) = $self->request_kinds;
+    my @done;
+    for (1 .. REQUESTS_PER_RUN) {
+        last unless %$served;
+        my $row = $rq->claim(node => $host, kinds => [ sort keys %$served ]) or last;
+        my (undef, $mod, $spec) = @{ $served->{ $row->{kind} } };
+        my $code = $spec->{code};
+        my @lines = eval { $mod->$code($row->{args}) };
+        my $err = $@;
+        my $result = $err ? errmsg($err) : join("\n", grep { defined && length } @lines);
+        $rq->finish($row->{request_id}, ok => ($err ? 0 : 1), result => $result);
+        push @done, { %$row, state => ($err ? 'failed' : 'done'), result => $result };
+        $self->journal("requests: #$row->{request_id} $row->{kind} (asked by $row->{asked_by}) " . ($err ? 'FAILED' : 'done') . ': ' . ((split /\n/, $result)[0] // ''));
+    }
+    my $purged = $rq->purge(days => PURGE_DAYS);
+    return { node => $host, facts => [ 'node', @facts ], served => [ sort keys %$served ], left => $left, expired => $expired, purged => $purged, requests => \@done };
+}
+# one line per request into the journal (ident hearth, like the roll-out's lines: journalctl -t hearth), as root
+sub journal ($self, @l) {
+    return unless $JOURNAL // ($> == 0 ? 1 : 0);
+    require Sys::Syslog;
+    Sys::Syslog::openlog('hearth', 'ndelay,pid', 'daemon') unless $self->{syslog}++;
+    Sys::Syslog::syslog('info', '%s', "fleet $_") for @l;
+}
+
+use constant REQUESTS_USAGE => "usage: hearth fleet requests [list [--json] [--state <s>] [--kind <k>] [--limit <n>] | add <kind> [<json>] [--target <host>] | run [--quiet] | cancel <id>]\n";
+sub _when ($t) { return defined $t ? POSIX::strftime('%Y-%m-%d %H:%M', localtime $t) : '-' }
+sub _first ($s) { return defined $s && length $s ? (split /\n/, $s)[0] : '' }
+
+# `hearth fleet requests [list|add|run|cancel]`
+sub cmd_requests ($self, @args) {
+    my $what = @args && $args[0] !~ /^-/ ? shift @args : 'list';
+    die REQUESTS_USAGE unless $what =~ /^(?:list|add|run|cancel)$/;
+    $self->{cli}->need_root("fleet requests $what");      # the database password is root's
+    if (my $why = $self->requests_why_not) {
+        die "$why\n" unless $what eq 'list';
+        if ($self->opt('json')) { $self->json({ requests => [], facts => [], note => $why }) } else { $self->say($why) }
+        return 0;
+    }
+    my $rq = $self->requests_store;
+    my ($served, $left) = $self->request_kinds;
+    if ($what eq 'list') {
+        my $o = $self->getopts(\@args, 'state=s', 'kind=s', 'limit=i');
+        die REQUESTS_USAGE if @args;
+        die "fleet requests list: --state is one of " . join(', ', Hearth::Fleet::Requests::STATES()) . "\n" if defined $o->{state} && !grep { $_ eq $o->{state} } Hearth::Fleet::Requests::STATES();
+        my @rows = $rq->list(limit => $o->{limit} // 50, state => $o->{state}, kind => $o->{kind});
+        if ($self->opt('json')) { $self->json({ requests => \@rows, in_flight => $rq->in_flight, served_here => [ sort keys %$served ], left_to_others => $left, facts => [ $rq->facts ] }); return 0 }
+        my @facts = $rq->facts;
+        unless (@rows) {
+            $self->say('no admin requests' . (defined $o->{state} ? " in state $o->{state}" : '') . (defined $o->{kind} ? " of kind $o->{kind}" : '') . ' (hearth fleet requests add <kind> [<json>] queues one; the admin page does the same)');
+        }
+        else {
+            $self->say(table([ 'ID', 'KIND', 'STATE', 'ASKED', 'BY', 'TARGET', 'NODE', 'RESULT' ],
+                map { [ $_->{request_id}, $_->{kind}, $_->{state} . ($_->{state} eq 'queued' && !$served->{ $_->{kind} } ? '*' : ''), _when($_->{asked_at}), $_->{asked_by}, $_->{target} // '-', $_->{node} // '-', _first($_->{result}) ] } @rows));
+            $self->say('  * no feature enabled here serves this kind: another node of the suite takes it, or it expires after an hour') if grep { $_->{state} eq 'queued' && !$served->{ $_->{kind} } } @rows;
+        }
+        $self->say('kinds served here: ' . (%$served ? join(', ', sort keys %$served) : 'none') . (@$left ? '; declared here but left to other nodes: ' . join(', ', @$left) : ''));
+        $self->say('facts: ' . join(', ', map { "$_->{feature}\@$_->{node}" } @facts)) if @facts;
+        return 0;
+    }
+    if ($what eq 'add') {
+        my $o = $self->getopts(\@args, 'target=s');
+        my ($kind, $json) = @args;
+        die REQUESTS_USAGE unless defined $kind && @args <= 2;
+        my $a = defined $json ? eval { JSON::PP->new->decode($json) } : {};
+        die "fleet requests add: the arguments are one JSON object, like '{\"bundle\":\"suite\",\"force\":true}'\n" unless ref $a eq 'HASH';
+        die "fleet requests add: a kind is '<feature>.<verb>' (certificates.renew, backup.run, fleet.upgrade); got '$kind'\n" unless $kind =~ Hearth::Fleet::Requests::KIND_RE();
+        my $where = $served->{$kind} ? 'served here: hearth fleet requests run takes it now, the timer within a minute'
+                  : (grep { $_ eq $kind } @$left) ? 'declared here but not served on this node: a node that serves it takes it within a minute, or it expires after an hour'
+                  : 'no feature enabled here serves it: a node that does takes it within a minute, or it expires after an hour';
+        if ($self->dry_run) { $self->say("would queue a request: $kind " . JSON::PP->new->canonical->encode($a) . ($o->{target} ? " for $o->{target}" : '') . " ($where)"); return 0 }
+        my $id = $rq->add(kind => $kind, args => $a, target => $o->{target}, asked_by => 'cli');
+        if ($self->opt('json')) { $self->json({ request_id => $id, kind => $kind, args => $a, target => $o->{target}, served_here => ($served->{$kind} ? JSON::PP::true : JSON::PP::false) }); return 0 }
+        $self->say("queued request #$id: $kind" . ($o->{target} ? " for $o->{target}" : '') . " ($where)");
+        return 0;
+    }
+    if ($what eq 'cancel') {
+        $self->getopts(\@args);
+        die REQUESTS_USAGE unless @args == 1 && $args[0] =~ /^\d+$/;
+        my $row = $rq->get($args[0]) or die "no request #$args[0]\n";
+        die "request #$args[0] is $row->{state}, not queued: only a queued request can be cancelled\n" unless $row->{state} eq 'queued';
+        if ($self->dry_run) { $self->say("would cancel request #$args[0] ($row->{kind})"); return 0 }
+        $rq->cancel($args[0]) or die "request #$args[0] was taken by a node meanwhile\n";
+        if ($self->opt('json')) { $self->json({ request_id => $args[0] + 0, state => 'cancelled' }); return 0 }
+        $self->say("cancelled request #$args[0] ($row->{kind})");
+        return 0;
+    }
+    my $o = $self->getopts(\@args, 'quiet');
+    die REQUESTS_USAGE if @args;
+    if ($self->dry_run) {
+        my @f = ('node', map { $_->[0] } grep { $_->[1]->can('admin_facts') } $self->admin_modules);
+        $self->say('would write the facts of ' . join(', ', @f) . ', expire requests queued over an hour, take the queued requests of the kinds served here (' . (%$served ? join(', ', sort keys %$served) : 'none') . ') and purge finished ones older than 30 days');
+        return 0;
+    }
+    my $r = $self->requests_run;
+    if ($self->opt('json')) { $self->json($r); return 0 }
+    return 0 if $o->{quiet};
+    $self->say("facts of " . join(', ', @{ $r->{facts} }) . " written for $r->{node}",
+               'kinds served here: ' . (@{ $r->{served} } ? join(', ', @{ $r->{served} }) : 'none') . (@{ $r->{left} } ? '; declared here but left to other nodes: ' . join(', ', @{ $r->{left} }) : ''));
+    $self->say("#$_->{request_id} $_->{kind} (asked by $_->{asked_by}): " . ($_->{state} eq 'done' ? 'done' : 'FAILED') . ($_->{result} =~ /\S/ ? "\n" . join("\n", map { "  $_" } split /\n/, $_->{result}) : '')) for @{ $r->{requests} };
+    $self->say("expired $r->{expired} request" . ($r->{expired} == 1 ? '' : 's') . ' nobody took within an hour') if $r->{expired};
+    $self->say("purged $r->{purged} finished request" . ($r->{purged} == 1 ? '' : 's') . ' older than 30 days') if $r->{purged};
+    $self->say('no request taken') unless @{ $r->{requests} };
     return 0;
 }
 

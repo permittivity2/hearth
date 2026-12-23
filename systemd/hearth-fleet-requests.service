@@ -1,0 +1,15 @@
+[Unit]
+Description=Hearth fleet -- the admin requests worker: write this node's facts, run the requests its features serve
+Documentation=man:hearth(8)
+After=network-online.target postgresql.service
+
+# What hearth-fleet-requests.timer runs every minute on a node with a database block (docs/fleet.md, "Admin
+# requests and facts"): `hearth fleet requests run` writes the facts of every enabled feature here into the suite's
+# database (fleet.facts: what the admin page shows for the feature on this node), fails requests nobody took within
+# an hour, takes up to ten queued requests of the kinds the features here serve (fleet.requests, FOR UPDATE SKIP
+# LOCKED: the nodes of a pool never take the same one), runs each and records the result, and purges finished
+# requests older than 30 days. One line per request goes to the journal (journalctl -t hearth). --quiet: nothing
+# on stdout; the exit is 0 whatever a request's result was -- a failed request is on the page, not a failed unit.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hearth fleet requests run --quiet

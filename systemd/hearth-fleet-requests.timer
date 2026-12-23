@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth fleet -- run the admin requests worker every minute
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the fleet feature on a node that has a database
+# block (the suite's database holds the queue and the facts); an edge or the backup server, which has none, runs
+# nothing and `hearth fleet requests` says so there. Two minutes after boot, then every minute.
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s

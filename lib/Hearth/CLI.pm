@@ -385,8 +385,8 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     require Hearth::Fleet;
     my $fleet = $self->{fleet} // Hearth::Fleet->new(cli => $self);
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
-    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
-    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge|requests)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
+    die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge | requests   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
@@ -601,6 +601,8 @@ usage: hearth <command> [options]
   fleet run <node> apply|upgrade   start the job on the node through its listener and follow it (job <node> <id>)
   fleet exec <node> <verb> [<arg>...]   run hearth <verb> on that node through its listener (root there, no stdin)
   fleet trust <node> <name>   pin a node's certificate name by hand (a node of another suite); forget <node> clears a pin
+  fleet requests [list|add <kind> [<json>]|run|cancel <id>]   the admin page's requests in the suite's database: list, queue,
+                         cancel; run is what hearth-fleet-requests.timer does every minute (the features' facts, then the queue)
   export                 the suite's identity as a bundle (secrets inside: pipe it) for another node's import
   import                 join the suite described by a bundle on stdin: ssh a 'sudo hearth export' | ssh b 'sudo hearth import'
   mcp [--list]           serve the Model Context Protocol on stdin/stdout: every verb here as a tool for an
