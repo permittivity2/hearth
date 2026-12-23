@@ -7,13 +7,14 @@ There is no daemon yet; the login service will sit on this schema.
 ## Verbs
 
 ```
-sudo hearth account list [--all]                         accounts (--all includes deprovisioned ones)
+sudo hearth account list [--all|--archived]              the active and disabled accounts (--archived: the archived ones; --all: everything)
 sudo hearth account add <email> [--name <n>] [--role <r>]... [--no-password]
 sudo hearth account show <email>                         details, roles, every table holding its rows
 sudo hearth account passwd <email>                       new password (stdin)
 sudo hearth account invite <email> [--name <n>] [--role <r>]... [--mail]   an account without a password + a one-time link (7 days) to set one
 sudo hearth account reset-link <email> [--mail]          a one-time link (2 hours) to set a new password; printed, or mailed with --mail
-sudo hearth account disable|enable <email>               disable ends its sessions
+sudo hearth account disable|enable <email>               disable ends its sessions (the admin page says Suspend)
+sudo hearth account archive|restore <email>              set aside for good unless restored: locked like disable, out of the lists, everything kept
 sudo hearth account role <email> grant|revoke <role>
 sudo hearth account roles
 sudo hearth account deprovision <email> [--purge] [--dry-run]
@@ -60,6 +61,17 @@ the blocked addresses under it (`docs/migration.md`). A line with a fault is rep
 `--dry-run` tells what would happen, in the same words with "would". Writing the exporter for the old system is that
 system's job; this is the format it writes.
 
+## Suspending and archiving
+
+An account has one of four statuses. **active** is the ordinary one. **disabled** (the admin page says *Suspend*)
+locks it: no sign-in, its sessions ended, and since every mail lookup asks for an active account, mail to its address
+and to every masked address of its own domain is refused at the door while it lasts (the sender sees the bounce);
+`enable` undoes it. **archived** is the same lock meant to stay: the account leaves `list` and the admin page's
+day-to-day lists (`list --archived` names them), everything it owns -- mailbox, drive folder, notes, calendars -- is
+kept as it is, and `restore` brings it back whole; it is for someone who has left but whose things may be wanted
+again. **deleted** is what `deprovision` leaves (below). The page shows an account's status and the stamp of its
+last change (`disabled_at`, `archived_at`, `deleted_at`).
+
 ## Deprovisioning
 
 `deprovision` soft-deletes: status `deleted`, sessions and credentials removed, the row kept (grace
@@ -82,7 +94,7 @@ before such a table reaches a database.
 ## Schema
 
 `schema/identity/001_accounts.sql`: `identity.accounts` (email unique case-insensitively, status
-active|disabled|deleted, timestamps), `identity.roles` (admin, user), `identity.account_roles`,
+active|disabled|deleted -- `009_archived.sql` adds archived and `archived_at`, timestamps), `identity.roles` (admin, user), `identity.account_roles`,
 `identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
 to an account leaves an event; SET NULL on purge). `002_aliases.sql`: `identity.aliases` (an extra address
 that delivers to the account or forwards to an outside address; CASCADE).

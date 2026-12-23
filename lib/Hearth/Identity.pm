@@ -19,7 +19,7 @@ sub init ($self, %o) { $self->{connect} = $o{connect}; $self->{store} = $o{store
 
 sub verbs ($self) {
     return (
-        { name => 'list', args => '[--all]', summary => 'accounts (--all includes deprovisioned ones)', code => 'cmd_list', root => 1, read => 1 },
+        { name => 'list', args => '[--all|--archived]', summary => 'the active and disabled accounts; --archived the archived ones alone, --all everything, deprovisioned ones included', code => 'cmd_list', root => 1, read => 1 },
         { name => 'add', args => '<email> [--name <display name>] [--role <role>]... [--no-password]', summary => 'create an account; the password is read from stdin, never from the command line', code => 'cmd_add', root => 1 },
         { name => 'show', args => '<email>', summary => 'details, roles, and every table holding rows of this account', code => 'cmd_show', root => 1, read => 1 },
         { name => 'passwd', args => '<email>', summary => 'set a new password (read from stdin)', code => 'cmd_passwd', root => 1 },
@@ -27,6 +27,8 @@ sub verbs ($self) {
         { name => 'reset-link', args => '<email> [--mail]', summary => 'a one-time link (2 hours) to set a new password: printed, or mailed to the account with --mail', code => 'cmd_reset_link', root => 1 },
         { name => 'disable', args => '<email>', summary => 'lock the account and end its sessions', code => 'cmd_disable', root => 1 },
         { name => 'enable', args => '<email>', summary => 'unlock it', code => 'cmd_enable', root => 1 },
+        { name => 'archive', args => '<email>', summary => 'set the account aside: locked out and its sessions ended like disable, everything it owns kept, out of the lists until restore (or deprovision)', code => 'cmd_archive', root => 1 },
+        { name => 'restore', args => '<email>', summary => 'an archived (or disabled) account is active again', code => 'cmd_restore', root => 1 },
         { name => 'role', args => '<email> grant|revoke <role>', summary => 'change roles', code => 'cmd_role', root => 1 },
         { name => 'roles', summary => 'the roles that exist', code => 'cmd_roles', root => 1, read => 1 },
         { name => 'deprovision', args => '<email> [--purge] [--dry-run]', summary => 'soft-delete (status deleted, sessions and credentials gone); --purge deletes every row the account owns', code => 'cmd_deprovision', root => 1 },
@@ -76,20 +78,22 @@ sub status_text ($self) {
     my $db = $cfg->{database};
     return undef unless ref $db eq 'HASH' && %$db;
     return undef if defined $db->{password_file} && !-r $db->{password_file};   # status runs unprivileged: say nothing rather than fail
-    my ($all, $active) = eval { $self->store->count };
-    return defined $all ? sprintf('%d account%s (%d active)', $all, $all == 1 ? '' : 's', $active) : undef;
+    my $n = eval { $self->store->counts } or return undef;
+    my $all = $n->{active} + $n->{disabled} + $n->{archived} + $n->{deleted};
+    return sprintf('%d account%s (%s)', $all, $all == 1 ? '' : 's',
+                   join(', ', "$n->{active} active", map { "$n->{$_} $_" } grep { $n->{$_} } qw(disabled archived deleted)));
 }
 
 # ---- verbs ---------------------------------------------------------------------
 
 sub cmd_list ($self, @args) {
-    my $o = $self->getopts(\@args, 'all');
-    die "usage: hearth account list [--all] [--json]\n" if @args;
-    my $rows = $self->store->list(all => $o->{all});
+    my $o = $self->getopts(\@args, 'all', 'archived');
+    die "usage: hearth account list [--all|--archived] [--json]\n" if @args || ($o->{all} && $o->{archived});
+    my $rows = $self->store->list($o->{archived} ? (status => 'archived') : (all => $o->{all}));
     if ($self->opt('json')) { $self->json($rows); return 0 }
     $self->say(@$rows ? table([ 'EMAIL', 'NAME', 'STATUS', 'ROLES', 'CREATED' ],
         map { [ $_->{email}, $_->{display_name} // '', $_->{status}, $_->{roles} || '-', substr($_->{created_at} // '', 0, 10) ] } @$rows)
-        : 'no accounts yet (hearth account add <email>)');
+        : $o->{archived} ? 'no archived accounts' : 'no accounts yet (hearth account add <email>)');
     return 0;
 }
 
@@ -182,7 +186,7 @@ sub cmd_show ($self, @args) {
     my %times; $times{"$_->{schema}.$_->{table}"}++ for @$owned;
     $self->say("$a->{email} (#$a->{account_id})",
         sprintf('  name: %s · status: %s · roles: %s', $a->{display_name} // '-', $a->{status}, @roles ? join(', ', @roles) : '-'),
-        sprintf('  created %s%s%s', $a->{created_at} // '?', $a->{disabled_at} ? " · disabled $a->{disabled_at}" : '', $a->{deleted_at} ? " · deleted $a->{deleted_at}" : ''),
+        sprintf('  created %s%s%s%s', $a->{created_at} // '?', $a->{disabled_at} ? " · disabled $a->{disabled_at}" : '', $a->{archived_at} ? " · archived $a->{archived_at}" : '', $a->{deleted_at} ? " · deleted $a->{deleted_at}" : ''),
         '  rows owned:', map { sprintf('    %-32s %-9s %s', "$_->{schema}.$_->{table}" . ($times{"$_->{schema}.$_->{table}"} > 1 ? " ($_->{column})" : ''), $_->{on_delete}, $_->{rows}) } @$owned);
     return 0;
 }
@@ -201,6 +205,10 @@ sub cmd_passwd ($self, @args) {
 
 sub cmd_disable ($self, @args) { $self->_status_verb('disable', 'disabled', @args) }
 sub cmd_enable  ($self, @args) { $self->_status_verb('enable',  'active',   @args) }
+# archived: the same lock as disabled, meant to stay -- out of `list` and the admin page's day-to-day lists, everything
+# the account owns kept, until it is restored or deprovisioned (docs/identity.md "Suspending and archiving")
+sub cmd_archive ($self, @args) { $self->_status_verb('archive', 'archived', @args) }
+sub cmd_restore ($self, @args) { $self->_status_verb('restore', 'active',   @args) }
 
 sub _status_verb ($self, $verb, $status, @args) {
     $self->getopts(\@args);
@@ -211,7 +219,7 @@ sub _status_verb ($self, $verb, $status, @args) {
     if ($a->{status} eq $status) { $self->say("identity: $email is already $status"); return 0 }
     if ($self->dry_run) { $self->say("identity: would mark $email $status"); return 0 }
     $self->store->set_status($a->{account_id}, $status);
-    $self->say("identity: $email is now $status" . ($status eq 'disabled' ? ' (sessions ended)' : ''));
+    $self->say("identity: $email is now $status" . ($status eq 'disabled' ? ' (sessions ended)' : $status eq 'archived' ? ' (sessions ended; out of the lists until restored)' : ''));
     return 0;
 }
 
@@ -429,7 +437,7 @@ sub cmd_import ($self, @args) {
         if (ref $r eq 'HASH') {
             push @bad, "email '" . ($r->{email} // '') . "' is not an email address" unless _email_ok($r->{email});
             push @bad, 'password_hash is not a hash this suite can check (sha512-crypt, sha256-crypt, bcrypt, yescrypt, argon2)' if defined $r->{password_hash} && !Hearth::Identity::Password::kind_of($r->{password_hash});
-            push @bad, "status '$r->{status}' is not active or disabled" if defined $r->{status} && $r->{status} !~ /^(active|disabled)$/;
+            push @bad, "status '$r->{status}' is not active, disabled or archived" if defined $r->{status} && $r->{status} !~ /^(active|disabled|archived)$/;
             push @bad, 'roles must be a list' if defined $r->{roles} && ref $r->{roles} ne 'ARRAY';
             push @bad, "unknown role '$_' (hearth account roles)" for grep { !$known{$_} } @{ ref $r->{roles} eq 'ARRAY' ? $r->{roles} : [] };
             push @bad, 'aliases must be a list of { address, enabled, forward_to }' if defined $r->{aliases} && ref $r->{aliases} ne 'ARRAY';
@@ -452,13 +460,13 @@ sub cmd_import ($self, @args) {
             else { $n{bad}++; $self->say_err("line $line: $email: no such account here and no password_hash: import the account first (an account without a password takes \"password_hash\": null)"); next }
         }
         elsif ($have) { $n{existed}++; $self->say("$email: exists, left as it is") }
-        elsif ($dry) { $would{$email} = 1; $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '')) }
+        elsif ($dry) { $would{$email} = 1; $n{created}++; $self->say("$email: would create" . (@$roles ? " (roles @$roles)" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status ne 'active' ? ", $status" : '')) }
         else {
             my $id = eval { $store->create(email => $email, display_name => (defined $r->{name} && length $r->{name} ? $r->{name} : undef), secret_hash => $r->{password_hash}, roles => $roles) };
             if (!defined $id) { $n{bad}++; $self->say_err("line $line: $email: " . errmsg($@)); next }
-            $store->set_status($id, 'disabled') if $status eq 'disabled';
+            $store->set_status($id, $status) if $status ne 'active';
             $n{created}++;
-            $self->say("$email: created (#$id" . (@$roles ? ", roles @$roles" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status eq 'disabled' ? ', disabled' : '') . ')');
+            $self->say("$email: created (#$id" . (@$roles ? ", roles @$roles" : '') . (defined $r->{password_hash} ? ', password kept (' . Hearth::Identity::Password::kind_of($r->{password_hash}) . ')' : ', no password') . ($status ne 'active' ? ", $status" : '') . ')');
             $have = { account_id => $id, email => $email };
         }
         for my $a (@{ ref $r->{aliases} eq 'ARRAY' ? $r->{aliases} : [] }) {

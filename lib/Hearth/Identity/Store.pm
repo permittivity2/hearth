@@ -12,19 +12,53 @@ sub dbh ($self) { $self->{dbh} }
 
 sub find ($self, $email) {
     return $self->{dbh}->selectrow_hashref(
-        'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at FROM identity.accounts WHERE lower(email) = lower(?)',
-        undef, $email);
+        'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '')
+        . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
+}
+# the row carries archived_at since identity 009; a database not migrated yet (a login node reading ahead of the
+# leader's apply) is read without it. Checked once per handle.
+sub archived_col ($self) {
+    return $self->{archived_col} if defined $self->{archived_col};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'archived_at'") };
+    return $self->{archived_col} = $ok ? 1 : 0;
 }
 
+# the accounts: the active and disabled ones by default -- an archived account is out of the day-to-day lists, a
+# deprovisioned one gone; status => 'archived' (any one status) lists those alone, all => 1 everything
 sub list ($self, %o) {
-    my $where = $o{all} ? '' : "WHERE a.status <> 'deleted'";
-    return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} });
+    my (@where, @bind);
+    if (defined $o{status}) { push @where, 'a.status = ?'; push @bind, $o{status} }
+    elsif (!$o{all}) { push @where, "a.status IN ('active', 'disabled')" }
+    my $where = @where ? 'WHERE ' . join(' AND ', @where) : '';
+    return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} }, @bind);
 SELECT a.account_id, a.email, a.display_name, a.status, a.created_at,
        coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles
   FROM identity.accounts a LEFT JOIN identity.account_roles r USING (account_id)
   $where
  GROUP BY a.account_id ORDER BY lower(a.email)
 SQL
+}
+# the accounts whose address or name contains the text (case ignored): the ones whose address starts with it first,
+# then by address, at most limit (10) -- what the admin page's search box asks for, two characters at a time.
+# Deprovisioned accounts only with all => 1.
+sub search ($self, $q, %o) {
+    my $t = lc($q // '') =~ s/^\s+|\s+$//gr;
+    return [] unless length $t;
+    my $esc = $t =~ s/([\\%_])/\\$1/gr;
+    my $where = $o{all} ? '' : "AND a.status <> 'deleted'";
+    return $self->{dbh}->selectall_arrayref(<<"SQL", { Slice => {} }, "%$esc%", "%$esc%", "$esc%", int($o{limit} // 10) || 10);
+SELECT a.account_id, a.email, a.display_name, a.status, a.created_at,
+       coalesce(string_agg(r.role, ',' ORDER BY r.role), '') AS roles
+  FROM identity.accounts a LEFT JOIN identity.account_roles r USING (account_id)
+ WHERE (lower(a.email) LIKE ? OR lower(a.display_name) LIKE ?) $where
+ GROUP BY a.account_id ORDER BY (lower(a.email) LIKE ?) DESC, lower(a.email) LIMIT ?
+SQL
+}
+# how many accounts there are in each status: { active, disabled, archived, deleted }, every key present
+sub counts ($self) {
+    my %n = (active => 0, disabled => 0, archived => 0, deleted => 0);
+    $n{ $_->[0] } = $_->[1] + 0 for @{ $self->{dbh}->selectall_arrayref('SELECT status, count(*) FROM identity.accounts GROUP BY status') };
+    return \%n;
 }
 
 sub roles_of ($self, $id) {
@@ -65,7 +99,9 @@ sub password_hash ($self, $id) {
 
 sub set_status ($self, $id, $status) {
     my $dbh = $self->{dbh};
-    my $stamp = $status eq 'disabled' ? 'disabled_at = now()' : $status eq 'deleted' ? 'deleted_at = now()' : 'disabled_at = NULL, deleted_at = NULL';
+    # archived (identity 009) is a disabled account meant to stay so: the same lock, its own stamp, out of the lists
+    my $stamp = $status eq 'disabled' ? 'disabled_at = now()' : $status eq 'archived' ? 'archived_at = now()' : $status eq 'deleted' ? 'deleted_at = now()'
+              : 'disabled_at = NULL, deleted_at = NULL' . ($self->archived_col ? ', archived_at = NULL' : '');
     $dbh->begin_work;
     eval {
         $dbh->do("UPDATE identity.accounts SET status = ?, updated_at = now(), $stamp WHERE account_id = ?", undef, $status, $id);

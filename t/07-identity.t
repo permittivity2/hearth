@@ -66,12 +66,15 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
                                                  { schema => 'identity', table => 'audit', column => 'account_id', on_delete => 'SET NULL' } ] }, shift }
     sub _rec ($self, @c) { push @{ $self->{calls} }, [@c] }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
-    sub list ($self, %o) { return [ map { { %$_, roles => join(',', sort @{ $_->{roles} }) } } sort { $a->{email} cmp $b->{email} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub list ($self, %o) { return [ map { { %$_, roles => join(',', sort @{ $_->{roles} }) } } sort { $a->{email} cmp $b->{email} }
+                                    grep { defined $o{status} ? $_->{status} eq $o{status} : $o{all} || $_->{status} =~ /^(active|disabled)$/ } values %{ $self->{accounts} } ] }
+    sub search ($self, $q, %o) { my $t = lc $q; return [ grep { index(lc $_->{email}, $t) >= 0 || index(lc($_->{display_name} // ''), $t) >= 0 } @{ $self->list(all => $o{all}) } ] }
+    sub counts ($self) { my %n = (active => 0, disabled => 0, archived => 0, deleted => 0); $n{ $_->{status} }++ for values %{ $self->{accounts} }; return \%n }
     sub roles_of ($self, $id) { return sort @{ $self->{accounts}{$id}{roles} } }
     sub known_roles ($self) { return map { { role => $_, description => $self->{roles}{$_} } } sort keys %{ $self->{roles} } }
     sub create ($self, %a) { my $id = $self->{next}++; $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', created_at => '2026-12-07 00:00:00+00', roles => [ @{ $a{roles} // [] } ], hash => $a{secret_hash} }; $self->_rec('create', $a{email}); return $id }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; $self->_rec('set_password', $id); 1 }
-    sub set_status ($self, $id, $st) { $self->{accounts}{$id}{status} = $st; $self->_rec('set_status', $id, $st); 1 }
+    sub set_status ($self, $id, $st) { my $a = $self->{accounts}{$id}; $a->{status} = $st; $st eq 'active' ? (delete @$a{qw(disabled_at archived_at deleted_at)}) : ($a->{"${st}_at"} = '2026-12-23 13:00:00+00'); $self->_rec('set_status', $id, $st); 1 }
     sub audit_rows ($self, %o) { my @r = ({ audit_id => 3, at => '2026-12-07 02:40:11.123456-06', event => 'login.failed', account_id => undef, details => '{"client":"203.0.113.9","email":"ann@example.test"}', email => undef },
                                         { audit_id => 2, at => '2026-12-07 02:30:00-06', event => 'login.ok', account_id => 1, details => '{"client":"203.0.113.9"}', email => 'ann@example.test' },
                                         { audit_id => 1, at => '2026-12-06 23:00:00-06', event => 'account.created', account_id => 2, details => '{"email":"bob@example.test","roles":[]}', email => 'bob@example.test' });
@@ -165,6 +168,27 @@ like $out, qr/bob\@example\.test is now disabled \(sessions ended\)/, 'disabled'
 like $out, qr/already disabled/, 'idempotent disable';
 ($rc, $out, $err) = run('account', 'enable', 'bob@example.test');
 is $store->{accounts}{2}{status}, 'active', 're-enabled';
+
+# archived: the same lock, meant to stay; out of the default list, back with restore
+($rc, $out, $err) = run('account', 'archive', 'bob@example.test');
+is $rc, 0, 'archive ok' or diag $err; like $out, qr/bob\@example\.test is now archived \(sessions ended; out of the lists until restored\)/, 'archived';
+is $store->{accounts}{2}{status}, 'archived', 'status archived'; ok $store->{accounts}{2}{archived_at}, 'stamped';
+($rc, $out, $err) = run('account', 'list');
+unlike $out, qr/bob\@/, 'an archived account is out of the default list'; like $out, qr/ann\@/, 'the active one stays';
+($rc, $out, $err) = run('account', 'list', '--archived');
+like $out, qr/bob\@example\.test\s+archived/, '--archived lists it alone'; unlike $out, qr/ann\@/, '... alone';
+($rc, $out, $err) = run('account', 'list', '--all');
+like $out, qr/bob\@/, '--all has it too';
+($rc, $out, $err) = run('account', 'show', 'bob@example.test');
+like $out, qr/status: archived/, 'show says archived'; like $out, qr/· archived 2026-12-23/, 'show has the stamp';
+($rc, $out, $err) = run('status');
+like $out, qr/2 accounts \(1 active, 1 archived\)/, 'status text counts the archived' or diag $out;
+($rc, $out, $err) = run('account', 'restore', 'bob@example.test');
+like $out, qr/bob\@example\.test is now active/, 'restored'; is $store->{accounts}{2}{status}, 'active', 'active again'; ok !$store->{accounts}{2}{archived_at}, 'stamp cleared';
+($rc, $out, $err) = run('account', 'restore', 'bob@example.test');
+like $out, qr/already active/, 'restore of an active account is idempotent';
+($rc, $out, $err) = run('account', 'list', '--archived');
+like $out, qr/no archived accounts/, 'none archived now';
 
 ($rc, $out, $err) = run('--dry-run', 'account', 'deprovision', 'bob@example.test');
 is $rc, 0, 'dry-run deprovision'; like $out, qr/^would deprovision bob/, 'says would'; is $store->{accounts}{2}{status}, 'active', 'nothing changed';
@@ -313,7 +337,7 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     like $out, qr/^ann\@example\.test: exists, left as it is$/m, 'existing account skipped';
     like $out, qr/^off\@example\.test: would create \(roles user\), password kept \(bcrypt\), disabled$/m, 'disabled account (role user by default)';
     like $out, qr/^nohash\@example\.test: would create \(roles user\), no password$/m, 'a null hash is fine (invite later)';
-    like $err, qr/^line 6: email 'bad' is not an email address; password_hash is not a hash this suite can check.*; status 'gone' is not active or disabled; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
+    like $err, qr/^line 6: email 'bad' is not an email address; password_hash is not a hash this suite can check.*; status 'gone' is not active, disabled or archived; unknown role 'king'.*; alias address 'x' is not an address/m, 'every fault of a line named';
     like $err, qr/^line 7: not a JSON object$/m, 'junk named';
     like $out, qr/^ann\@example\.test: exists \(aliases only\)\n  alias \@other\.example would be added\n  alias blink\@other\.example \(paused\) would be added$/m, 'a line without password_hash: aliases for the account that is here';
     like $err, qr/^line 9: ghost\@example\.test: no such account here and no password_hash: import the account first \(an account without a password takes "password_hash": null\)$/m, 'aliases for an account that is not here: the line\'s fault, said plainly';
