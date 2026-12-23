@@ -417,13 +417,32 @@ Every mailbox has a limit: `features.mail.quota` (default `1T`, a terabyte; `0` 
 `hearth mail quota <email> <size>` for one account (`500M`, `3G`, `1T`, `1.5T`, `0`; K M G T P E, a B or iB after is fine; `default` goes back to the common
 limit). Per-account limits live in `mail.quotas` (the mail schema, migrated by `hearth apply`; owned by the
 account, so deprovision takes them along); Dovecot reads them through its userdb query, so a change applies
-to the next IMAP login or delivery. Over the limit, LMTP refuses the message and Postfix bounces it.
+to the next IMAP login or delivery. Over the limit, LMTP refuses the message and Postfix bounces it -- and the
+account cannot move or copy mail either (a webmail client says "no free disk space"; the cause is the quota).
 
 ```
 sudo hearth mail quota ann@example.com          ann@example.com: limit 1 TB (the default), used 312 MB
 sudo hearth mail quota ann@example.com 5G       raise one account
 sudo hearth mail quota ann@example.com default  back to features.mail.quota
+sudo hearth mail usage                           every mailbox: used, messages, limit (own or the default), OVER QUOTA
 ```
+
+**From the admin page.** `login.<base_domain>/admin` shows every account's mailbox use and limit (and the drive
+folder's) with an edit per row -- a size like `500M`, `2G`, `1T`, `0`, or `default` -- and the suite's default
+above the list (`docs/login.md`, "Limits"). The login runs on nodes without mail; it reads and writes `mail.quotas`
+straight in the suite's database, which Dovecot's userdb query reads, so a limit set there holds at the next sign-in
+or delivery. For the page to know the default, every mail node records its effective `features.mail.quota` in
+`mail.settings` (`default_quota_mb`) at each `hearth apply` (migration 004).
+
+**What the mailboxes hold.** Dovecot is the one who knows, so the mail feature asks it: `hearth mail usage` runs
+`doveadm -f tab quota get -A` -- every active account, through the userdb's `iterate_query` -- and writes one row per
+mailbox into `mail.usage` (bytes, messages, when). `hearth-mail-usage.timer` runs it every ten minutes on every mail
+node, and only the node that **holds the mail vip** asks (a pool of one always does; the others list what the holder
+recorded); `hearth mail quota <email>` refreshes that one account's row from Dovecot's answer too. The rows are what the
+admin page shows, what the doctor reads -- **a mailbox over its limit is a problem it names** ("1 mailbox is over
+quota and cannot take or move mail: ann@example.com (2.2 GB of 2 GB)"), and the note "not recorded yet" until the
+first run where mailboxes exist -- and what `mail.prom` carries for the metrics node (below). Nothing of this is in
+the delivery path: Dovecot enforces the limit itself from the userdb; the record is for the people looking.
 
 ## Brute force
 Postfix limits AUTH attempts to 30 per client per minute (`smtpd_client_auth_rate_limit`, clients in
@@ -437,4 +456,8 @@ Two jobs for the fleet's metrics node (`docs/metrics-exposed.md`), while metrics
 socket: the queue, connections, deliveries, rejects, SASL failures -- and **`dovecot`**
 on `:9166` -- Dovecot's own stats process, which hearth gives an `http` listener and four metric blocks in
 `90-hearth.conf`: sign-ins that worked and failed, IMAP commands by name, LMTP deliveries. The firewall opens both
-ports to `fleet.metrics` alone; `hearth doctor` reports either not answering.
+ports to `fleet.metrics` alone; `hearth doctor` reports either not answering. And **`mail.prom`** through the node
+exporter's textfile collector, written by `hearth mail usage` on the node that holds the mail vip: `hearth_mail_quota_bytes`,
+`hearth_mail_quota_used_bytes` and `hearth_mail_quota_messages` per account (the address is the label), `hearth_mail_quota_default_bytes`,
+`hearth_mail_usage_counted_seconds`; the alerts `HearthMailboxOverQuota` (30 min over) and `HearthMailboxNearlyFull` (nine tenths for an hour)
+read them (`docs/metrics.md`).

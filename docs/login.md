@@ -131,7 +131,8 @@ POST /forgot                  email -> "if that address has an account, a link i
 GET  /reset/<token>           set a new password (404 for a spent, old or unknown link)
 POST /reset/<token>           password, password2 -> set, link spent, sessions ended, back to /login
 POST /admin/accounts/link     email, how=mail|show   a reset link (an invitation when the account has no password yet)
-POST /admin/accounts/invite   email, name, admin, how=mail|show
+POST /admin/accounts/invite   email, name, admin, how=mailPOST /admin/accounts/limit    email, feature=mail|drive, size   the account's mailbox or drive limit: a size, 0, or default
+|show
 ```
 
 ## OAuth2 for the suite's own apps: `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/introspect`
@@ -213,6 +214,21 @@ password (their sessions end) or mail them a reset link; grant or revoke the adm
 your own account or take your own admin role from there, and removing an account for good stays a
 command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
 page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
+
+### Limits
+Every account's row also shows what its **mailbox** and its **drive folder** hold against their limits -- "mailbox 2.2 GB
+of 1 TB", "drive 312 MB of 1 TB" -- with a small form each: type a size (`500M`, `2G`, `1.5T`; `0` or `unlimited` for
+none) or `default` and press set. An account over a limit is marked in words and colour (its address in the skin's
+error colour, "-- OVER" after the use), since over its mailbox limit it can neither receive nor move mail. Above the
+list, read-only, the suite's defaults: `features.mail.quota` and `features.drive.quota` are the mail and drive nodes'
+config, so those nodes record their effective default in the database at every `hearth apply` and the page shows
+it from there ("not recorded yet" until one has). The login node runs neither feature: it reads `mail.quotas`,
+`mail.usage`, `mail.settings`, `drive.quotas`, `drive.usage` and `drive.settings` straight through its own database
+handle (`Hearth::Quotas`, the suite's role owns the tables) and writes the quota rows the same way -- Dovecot reads
+`mail.quotas` at the next sign-in or delivery, the drive daemon reads `drive.quotas` on every request. A feature whose
+tables are not in the database (a suite without mail) shows nothing for it and says "No mail feature in this suite".
+The mailbox use is what the mail nodes last recorded (`hearth mail usage`, every ten minutes; `docs/mail.md` "Quotas"),
+the drive's the running total the drive daemon keeps (`docs/drive.md`).
 
 ## The footer link, per account
 

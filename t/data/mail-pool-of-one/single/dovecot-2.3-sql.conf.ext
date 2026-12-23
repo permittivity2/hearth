@@ -4,3 +4,4 @@ connect = host=127.0.0.1 port=5432 dbname=hearth user=mail password=PW
 default_pass_scheme = SHA512-CRYPT
 password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
 user_query = SELECT 'vmail' AS uid, 'vmail' AS gid, '@TMP@/vhosts/' || split_part(lower(a.email), '@', 2) || '/' || split_part(lower(a.email), '@', 1) AS home, '*:storage=' || coalesce(q.quota_mb::text, '1048576') || 'M' AS quota_rule FROM identity.accounts a LEFT JOIN mail.quotas q USING (account_id) WHERE lower(a.email) = lower('%u') AND a.status = 'active'
+iterate_query = SELECT lower(email) AS user FROM identity.accounts WHERE status = 'active'

@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth mail -- record what every mailbox holds, every ten minutes
+Documentation=man:hearth(8)
+
+# No [Install] section: hearth ties the timer to hearth.target with the mail feature.
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+RandomizedDelaySec=1min

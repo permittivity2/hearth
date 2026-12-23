@@ -5,7 +5,7 @@ use File::Path qw(make_path remove_tree);
 use File::Find ();
 use IO::Socket::INET;
 use IO::Select;
-use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool DEFAULT_QUOTA);
+use Hearth::Util qw(run_cmd table slurp spew_atomic read_secret write_secret valid_hostname errmsg bool bytes_text DEFAULT_QUOTA);
 use Hearth::DNS::Records ();
 use Hearth;
 use Hearth::DB::Client;
@@ -71,6 +71,7 @@ sub verbs ($self) {
         { name => 'test', args => '<email>', summary => 'send a message to an account here and watch it land in the mailbox', code => 'cmd_test', root => 1 },
         { name => 'queue', summary => 'the postfix queue', code => 'cmd_queue', root => 1, read => 1 },
         { name => 'quota', args => '<email> [<size>|default]', summary => 'a mailbox\'s limit and use; set one (500M, 2G, 1T, 0 = unlimited) or go back to the default', code => 'cmd_quota', root => 1 },
+        { name => 'usage', args => '[--json]', summary => 'what every mailbox holds against its limit: asks Dovecot and records it in the suite\'s database (on the node that holds the mail vip; what hearth-mail-usage.timer runs every 10 minutes), then lists it', code => 'cmd_usage', root => 1 },
         { name => 'dkim', summary => 'the DKIM keys: which selector signs, what is published and visible, a rotation under way', code => 'cmd_dkim', root => 1, read => 1 },
         { name => 'dkim', args => 'rotate [--selector NAME]', summary => 'a new key: with the dns feature here it signs at once and the old one stays published for dkim_retire_days (7); otherwise publish the printed records, then activate', code => 'cmd_dkim', root => 1 },
         { name => 'dkim', args => 'activate [--force]', summary => 'sign with the new key once its record is visible in DNS', code => 'cmd_dkim', root => 1 },
@@ -95,6 +96,15 @@ sub ensure_schema ($self) {
     my @done = eval { ($self->{migrate} // sub { Hearth::DB::Schema->new(dbh => $self->dbh)->apply('mail') })->() };
     delete $self->{quota_table_ok} if @done;
     return @done ? ('mail schema migrated to ' . sprintf('%03d', $done[-1]{version})) : ();
+}
+# the limits as the suite's database holds them (Hearth::Quotas: mail.quotas, mail.usage, mail.settings), on this module's handle
+sub quotas ($self) { require Hearth::Quotas; return $self->{quotas} //= Hearth::Quotas->new(dbh => $self->dbh) }
+# the effective default (features.mail.quota) recorded in mail.settings, so a login node can show it beside the rows (every
+# mail node writes the same value; a node whose config differs from the pool's rewrites it at each apply -- the doctor's business)
+sub record_default_quota ($self) {
+    return () unless $self->quota_table_ok;
+    my $r = eval { $self->quotas->record_default('mail', $self->quota_mb) };
+    return $r ? ('recorded the default mailbox quota (' . _size_text($self->quota_mb) . ") in the suite's database") : ();
 }
 
 # ---- the config ----------------------------------------------------------------
@@ -305,8 +315,10 @@ sub blocklink_unit  { return 'hearth-mail-blocklink.service' }
 sub blocklink_timer { return 'hearth-mail-blocklink-purge.timer' }
 sub blocklink_port  { return 8893 }
 sub blocklink_user  { return 'hearth-mail' }
-# the milter's unit and the purge timer run only while the link is on
-sub units ($self) { return ($self->milter_on ? (blocklink_unit(), blocklink_timer()) : (), $self->fts ? (fts_timer()) : ()) }
+# the milter's unit and the purge timer run only while the link is on; the usage timer always (every node of a pool
+# runs it, the vip holder alone asks Dovecot)
+sub usage_timer { return 'hearth-mail-usage.timer' }
+sub units ($self) { return ($self->milter_on ? (blocklink_unit(), blocklink_timer()) : (), $self->fts ? (fts_timer()) : (), usage_timer()) }
 # the default mailbox quota in MB (0: unlimited); features.mail.quota like 500M, 2G, 1T, 0 -- a terabyte unless set (Hearth::Util DEFAULT_QUOTA)
 sub quota_mb ($self) {
     my $q = $self->fcfg->{quota} // DEFAULT_QUOTA;
@@ -359,6 +371,21 @@ sub check ($self) {
         my $st = -f $sf ? slurp($sf) : '';
         if ($st =~ /^failed\s+(\d+)\s+(.*)/m) { push @problems, "the last full-text sweep failed (" . scalar(localtime $1) . "): $2 -- hearth mail index --all" }
         elsif ($st !~ /^done\b/m) { push @notes, 'full-text search is on but the sweep has not run here: the node that holds the mail vip runs sudo hearth mail index --all once' if $self->vip_held }
+    }
+    # a mailbox over its limit cannot take or move mail (Dovecot refuses the copy; a webmail client's words hide the cause): the
+    # doctor names it, from the usage the vip holder records (docs/mail.md, "Quotas") -- nothing to say without the table
+    if (my $q = eval { $self->quotas }) {
+        if (eval { $q->usage_ok('mail') }) {
+            my @over = eval { $q->over_quota('mail', $self->quota_mb) };
+            if (@over) {
+                push @problems, scalar(@over) . ' mailbox' . (@over == 1 ? ' is' : 'es are') . ' over quota and cannot take or move mail: '
+                    . join(', ', map { "$_->{email} (" . bytes_text($_->{bytes}) . ' of ' . _size_text($_->{limit_mb}) . ')' } @over)
+                    . ' -- hearth mail quota <email> <size> raises one, features.mail.quota everyone';
+            }
+            elsif (!keys %{ (eval { $q->usages('mail') }) // {} } && $self->vip_held && ($self->mailbox_count // 0) > 0) {
+                push @notes, 'what the mailboxes hold is not recorded yet (sudo hearth mail usage; hearth-mail-usage.timer runs it every 10 minutes)';
+            }
+        }
     }
     push @problems, "dmarc_policy must be none, quarantine or reject (got '" . $self->dmarc_policy . "')" unless $self->dmarc_policy =~ /^(none|quarantine|reject)$/;
     push @problems, "block_link must be off, header, body or both (got '" . $self->block_link . "')" unless $self->block_link =~ /^(off|header|body|both)$/;
@@ -541,6 +568,9 @@ sub userdb_sql ($self, $is24) {
     return "SELECT 'vmail' AS uid, 'vmail' AS gid, '$root/' || split_part(lower(a.email), '\@', 2) || '/' || split_part(lower(a.email), '\@', 1) AS home$quota"
          . " FROM identity.accounts a$join WHERE lower(a.email) = lower('$u') AND a.status = 'active'";
 }
+# the userdb's iteration: every active account, so `doveadm ... -A` (quota get, the usage record) and `doveadm user '*'`
+# walk the mailboxes without a list from anywhere else
+sub userdb_iterate_sql { return "SELECT lower(email) AS user FROM identity.accounts WHERE status = 'active'" }
 sub quota_size_24 ($self) { my $d = $self->quota_mb; return $d ? "${d}M" : '0' }
 
 # 2.3: the SQL part lives in its own file (hearth-sql.conf.ext), as 2.3 wants it
@@ -548,6 +578,7 @@ sub dovecot_sql_ext ($self, $pw) {
     my $s = Hearth::DB::Client::settings($self->config->load);
     my $root = $self->mailbox_root;
     my $userdb = $self->userdb_sql(0);
+    my $iterate = userdb_iterate_sql();
     return <<"EOT";
 # Managed by hearth (mail feature) -- do not edit. Dovecot 2.3 SQL passdb/userdb against the identity schema.
 driver = pgsql
@@ -555,6 +586,7 @@ connect = host=$s->{host} port=$s->{port} dbname=$s->{name} user=mail password=$
 default_pass_scheme = SHA512-CRYPT
 password_query = SELECT lower(a.email) AS user, CASE WHEN c.secret_hash LIKE '_argon2%%' THEN '{' || upper(split_part(c.secret_hash, chr(36), 2)) || '}' || c.secret_hash ELSE c.secret_hash END AS password FROM identity.accounts a JOIN identity.credentials c ON c.account_id = a.account_id AND c.kind = 'password' WHERE lower(a.email) = lower('%u') AND a.status = 'active'
 user_query = $userdb
+iterate_query = $iterate
 EOT
 }
 
@@ -710,6 +742,7 @@ passdb sql {
 @{[ $self->oauth_on ? "  mechanisms_filter = plain login\n}\n# XOAUTH2: is the token live? Ask the login service\noauth2 {\n  introspection_url = " . $self->oauth_url . "/oauth/introspect\n  introspection_mode = auth\n  username_attribute = username\n  active_attribute = active\n  active_value = true\n}\npassdb oauth2 {\n  mechanisms_filter = xoauth2 oauthbearer\n" : '' ]}}
 userdb sql {
   query = $userdb
+  iterate_query = ${\ userdb_iterate_sql() }
 }
 mail_driver = maildir
 mail_home = $root/%{user|domain}/%{user|username}
@@ -914,6 +947,7 @@ sub prepare ($self) {
         push @changed, $self->ensure_schema unless $self->dry_run;
         push @changed, "remote database: the mail role's grants (SELECT on identity.accounts, identity.credentials, identity.aliases, mail.quotas) must be in place already (the node that made the role granted them); not checked from here: $why";
     }
+    push @changed, $self->record_default_quota unless $self->dry_run;
     push @changed, $self->_prepare_blocklink_user if $self->milter_on;
     # a certificate from day one (self-signed until the certificates feature)
     my $tls = $self->tls_dir;
@@ -1184,6 +1218,8 @@ sub forget ($self) {
     }
     push @changed, Hearth::Exporters::remove_dropin($self, postfix_exporter_unit());
     push @changed, map { Hearth::Storage::requires_mounts($_, $self->mailbox_root, 0) } qw(dovecot.service postfix.service) unless $self->dry_run;
+    require Hearth::Mail::Usage;
+    push @changed, 'removed ' . Hearth::Mail::Usage::file() if !$self->dry_run && Hearth::Mail::Usage::remove();
     return @changed;
 }
 
@@ -1193,7 +1229,7 @@ sub data ($self) {
     push @d, { what => "dovecot's indexes for shared storage (rebuilt from the maildirs)", path => index_root() } if -d index_root();
     push @d, { what => 'the DKIM keys (the public halves are in DNS)', path => $self->dkim_dir } if -d $self->dkim_dir;
     push @d, { what => "the mail role's password", path => password_file() } if -f password_file();
-    push @d, { what => 'the mail schema (quotas, block links) and the mail role', db => 1 };
+    push @d, { what => 'the mail schema (quotas, what the mailboxes hold, block links) and the mail role', db => 1 };
     return @d;
 }
 
@@ -1292,9 +1328,58 @@ sub cmd_quota ($self, @args) {
     my $limit = $own // $self->quota_mb;
     my ($rc, $out) = $self->runner->('doveadm', 'quota', 'get', '-u', lc $email);
     my ($used_kb) = $rc == 0 && $out =~ /^User quota\s+STORAGE\s+(\d+)/m ? $1 : undef;
-    $self->say(sprintf('%s: limit %s (%s)%s', $email, _size_text($limit), defined $own ? 'set for this account' : 'the default',
-                       defined $used_kb ? ', used ' . ($used_kb < 1024 ? "$used_kb KB" : _size_text(int($used_kb / 1024 + 0.5))) : ''));
+    my ($messages) = $rc == 0 && $out =~ /^User quota\s+MESSAGE\s+(\d+)/m ? $1 : 0;
+    # Dovecot answered: the account's usage row is refreshed too, so the admin page and the doctor see this mailbox as it is now
+    eval { $self->quotas->set_usage('mail', $id, $used_kb * 1024, $messages) if defined $used_kb && !$self->dry_run && $self->quotas->usage_ok('mail') };
+    $self->say(sprintf('%s: limit %s (%s)%s%s', $email, _size_text($limit), defined $own ? 'set for this account' : 'the default',
+                       defined $used_kb ? ', used ' . ($used_kb < 1024 ? "$used_kb KB" : _size_text(int($used_kb / 1024 + 0.5))) : '',
+                       Hearth::Quotas::over($limit, defined $used_kb ? $used_kb * 1024 : undef) ? ' -- OVER THE QUOTA: it cannot take or move mail' : ''));
     return 0;
+}
+
+# ---- what every mailbox holds: the record the admin page, the doctor and mail.prom read (Hearth::Mail::Usage) ---------
+# hearth mail usage [--json]: on the vip holder (a pool of one always is), `doveadm -f tab quota get -A` -- every account the
+# userdb iterates -- and one row per mailbox into mail.usage; elsewhere in a pool nothing is asked (the rows are the holder's)
+# and the list is what the database holds. --quiet (the timer) says one line, and only when something is wrong; --json is for machines.
+sub cmd_usage ($self, @args) {
+    $self->getopts(\@args);
+    die "usage: hearth mail usage [--json]\n" if @args;
+    require Hearth::Mail::Usage;
+    my $q = $self->quotas;
+    die "the mail schema is not in place yet (sudo hearth apply)\n" unless $self->quota_table_ok && $q->usage_ok('mail');
+    my $holder = $self->vip_held;
+    my ($asked, $problem);
+    if ($holder && !$self->dry_run) {
+        my ($rc, $out, $err) = $self->runner->('doveadm', '-f', 'tab', 'quota', 'get', '-A');
+        if ($rc == 0) {
+            my $seen = Hearth::Mail::Usage::parse($out);
+            my %id = map { $_->[1] => $_->[0] } @{ $self->dbh->selectall_arrayref("SELECT account_id, lower(email) FROM identity.accounts WHERE status = 'active'") };
+            $asked = 0;
+            for my $u (sort keys %$seen) { next unless defined $id{$u}; $q->set_usage('mail', $id{$u}, $seen->{$u}{bytes}, $seen->{$u}{messages}); $asked++ }
+        }
+        else { $problem = 'doveadm quota get -A failed: ' . errmsg($err || $out) }
+    }
+    # the list, from the database: every active account, its use, its limit
+    my $default = $self->quota_mb;
+    my $own = $q->quotas('mail');
+    my $use = $q->usages('mail');
+    my $accounts = $self->dbh->selectall_arrayref("SELECT account_id, lower(email) FROM identity.accounts WHERE status = 'active' ORDER BY 2");
+    my @rows = map { my ($id, $email) = @$_; my $limit = $q->limit_mb($own->{$id}, $default);
+                     { account_id => $id, email => $email, bytes => $use->{$id}{bytes}, messages => $use->{$id}{items}, age => $use->{$id}{age}, limit_mb => $limit,
+                       own => (defined $own->{$id} ? JSON::PP::true : JSON::PP::false), over => (Hearth::Quotas::over($limit, $use->{$id}{bytes}) ? JSON::PP::true : JSON::PP::false) } } @$accounts;
+    my $wrote = $holder && !$self->dry_run ? Hearth::Mail::Usage::write([ grep { defined $_->{bytes} } @rows ], $default) : 0;
+    my $over = grep { $_->{over} } @rows;
+    if ($self->opt('json')) { $self->json({ holder => ($holder ? JSON::PP::true : JSON::PP::false), asked => $asked, default_mb => $default, over => $over, mailboxes => \@rows, (defined $problem ? (problem => $problem) : ()) }); return $problem ? 1 : 0 }
+    $self->say(table([ 'ACCOUNT', 'USED', 'MESSAGES', 'LIMIT', 'STATUS' ],
+                     map { [ $_->{email}, bytes_text($_->{bytes}), (defined $_->{messages} ? $_->{messages} : '?'), _size_text($_->{limit_mb}) . ($_->{own} ? ' (own)' : ''),
+                             $_->{over} ? 'OVER QUOTA' : !defined $_->{bytes} ? 'not recorded' : ($_->{age} // 0) > 1800 ? 'recorded ' . int($_->{age} / 60) . ' min ago' : 'ok' ] } @rows));
+    my $summary = $self->dry_run ? 'mail: would ask Dovecot what ' . scalar(@rows) . ' mailboxes hold'
+                : defined $asked ? "mail: recorded what $asked mailbox" . ($asked == 1 ? ' holds' : 'es hold') . ($wrote ? ', wrote ' . Hearth::Mail::Usage::file() : '')
+                : $holder ? "mail: $problem" : 'mail: this node does not hold the mail vip ' . $self->vip . '; the node that does records the usage';
+    $summary .= "; $over over quota" if $over;
+    $self->say($summary);
+    print { $self->{cli}{out} } "$summary\n" if $self->opt('quiet') && !$self->opt('json') && ($problem || $over);     # --quiet: the timer's journal gets only trouble
+    return $problem ? 1 : 0;
 }
 
 # ---- what mail holds for an account outside the database: its Maildir ------------------

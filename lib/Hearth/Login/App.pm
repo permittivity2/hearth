@@ -11,6 +11,7 @@ use Hearth::Mailer;
 use Hearth::Fleet::Overview ();
 use POSIX ();
 use Hearth::Util ();
+use Hearth::Quotas ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -52,6 +53,9 @@ use Hearth::Util ();
 #   POST /reset/<token>     password + password2 -> set, link spent, every session ended, back to /login
 #   POST /admin/accounts/link    a reset link for an account: mailed, or shown to hand over
 #   POST /admin/accounts/invite  a new account without a password, and its invitation link
+#   POST /admin/accounts/limit   email, feature=mail|drive, size: the account's mailbox or folder limit (500M, 2G, 1T, 0 =
+#                                unlimited, default = the suite's) -- written to mail.quotas / drive.quotas straight through
+#                                the login's handle (Hearth::Quotas; docs/login.md "Limits"): the mail and drive nodes read them
 #
 # The fleet screen (docs/fleet.md, "The fleet screen"), for the admin role like the rest of /admin:
 #   GET  /admin/fleet            every node of the fleet and every feature on it, ok/problem/down, from the overview
@@ -122,6 +126,16 @@ sub fleet_store ($self, @set) {
     return $self->{fleet_store} if $self->{fleet_store} && $self->{fleet_store}->dbh == $dbh;
     require Hearth::Fleet::Store;
     return $self->{fleet_store} = Hearth::Fleet::Store->new(dbh => $dbh);
+}
+# the mailbox and drive limits in the suite's database (Hearth::Quotas on the store's dbh, following it when the store
+# reconnects): the admin page shows and sets them from here, where neither mail nor the drive runs; a fake in tests
+sub quotas ($self, @set) {
+    if (@set) { $self->{quotas} = $set[0]; $self->{quotas_set} = 1; return $self }
+    return $self->{quotas} if $self->{quotas_set};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef } or return undef;
+    return $self->{quotas} if $self->{quotas} && $self->{quotas}->dbh == $dbh;
+    require Hearth::Quotas;
+    return $self->{quotas} = Hearth::Quotas->new(dbh => $dbh);
 }
 # the cookie-signing secret every login node of the suite shares (docs/login.md): /etc/hearth/secrets/login.secret,
 # made by `hearth enable login`, carried by hearth export | import, readable by the hearth group. Without it (a daemon
@@ -201,6 +215,7 @@ sub startup ($self) {
     $aact->post('/accounts/role')->to('main#admin_role');
     $aact->post('/accounts/link')->to('main#admin_link');
     $aact->post('/accounts/invite')->to('main#admin_invite');
+    $aact->post('/accounts/limit')->to('main#admin_limit');
 }
 
 sub _random ($n) {
@@ -411,8 +426,47 @@ sub admin ($c, %o) {
     my @accounts = eval { @{ $store->list(all => 1) } };
     my @roles = eval { $store->known_roles };
     $c->stash(s => $s, accounts => \@accounts, roles => [ map { $_->{role} } @roles ], notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
-              ov => $c->fleet_overview, now => time);
+              ov => $c->fleet_overview, now => time, limits => $c->limits);
     return $c->render('admin', status => ($o{error} ? 400 : 200));
+}
+
+# ---- limits: what each mailbox and drive folder holds and may hold (Hearth::Quotas, docs/login.md "Limits") ----------------
+
+# { mail => undef | { default_mb, rows }, drive => ... } -- undef when the feature's schema is not in the suite's database
+# (no such feature here: the page says so and shows nothing for it); every read in an eval, the page never fails for it
+sub limits ($c) {
+    my $q = $c->app->quotas or return { map { $_ => undef } Hearth::Quotas::features() };
+    return { map { my $f = $_; $f => scalar eval { $q->summary($f) } } Hearth::Quotas::features() };
+}
+# the words of one account's row for a feature: "2.2 GB of 1 TB", with "over" when it is -- for the template
+sub limit_words ($row, $default_mb) {
+    return 'nothing recorded' unless $row;
+    my $limit = $row->{limit_mb} // $default_mb // 0;
+    my $used = defined $row->{bytes} ? Hearth::Util::bytes_text($row->{bytes}) : 'use not recorded';
+    return $used . ' of ' . Hearth::Util::size_text($limit) . ($row->{over} ? ' -- OVER' : '');
+}
+
+# POST /admin/accounts/limit: email, feature (mail|drive), size ("500M", "2G", "1.5T", "0" or "unlimited", "default")
+sub admin_limit ($c) {
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $f = $c->param('feature') // '';
+    return $c->admin(error => "feature must be mail or drive.") unless grep { $_ eq $f } Hearth::Quotas::features();
+    my $q = $c->app->quotas;
+    my $what = $f eq 'mail' ? 'mailbox' : 'drive folder';
+    return $c->admin(error => "The $f feature's tables are not in this suite's database: nothing to set.") unless $q && eval { $q->table_ok($f) };
+    my $size = $c->param('size') // '';
+    $size =~ s/^\s+|\s+$//g;
+    if (lc $size eq 'default') {
+        eval { $q->clear_quota($f, $a->{account_id}); 1 } or return $c->admin(error => "Could not change the limit: " . ($@ =~ s/\s+$//r));     # no row to remove is fine: it was the default already
+        my $d = eval { $q->default_mb($f) };
+        $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $d ? ' (' . Hearth::Util::size_text($d) . ').' : '.'));
+        return $c->redirect_to('/admin');
+    }
+    my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : Hearth::Util::parse_size($size);
+    return $c->admin(error => "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); '$size' is not one.") unless defined $mb;
+    eval { $q->set_quota($f, $a->{account_id}, $mb); 1 } or return $c->admin(error => "Could not set the limit: " . ($@ =~ s/\s+$//r));
+    $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($mb) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).'));
+    return $c->redirect_to('/admin');
 }
 
 # ---- the fleet screen: the overview the masters' timer keeps, read, never asked for here --------------------------
@@ -937,6 +991,12 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .item .who{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}.item .who small{display:block;color:var(--text-muted)}
 .item .acts{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;margin-left:auto}.item .acts form{display:contents}.item .acts form.pw{display:flex;gap:var(--space-2);flex:1 1 14rem}
 .item.paused .addr{color:var(--text-muted);text-decoration:line-through}.item.disabled .who{color:var(--text-muted)}
+/* the limits of an account (admin): mailbox and drive, use of limit, each with its own small form; an account over a limit
+   says so in words and in the skin's error colour (--error) */
+.limits-default{color:var(--text-secondary);margin-bottom:var(--space-4)}.limits-default span{margin-right:var(--space-4)}.limits-default small{display:block;color:var(--text-muted)}
+.item .limits{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:var(--space-2) var(--space-6);font-size:var(--app-sm);color:var(--text-secondary)}
+.item .limits form.limit{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}.item .limits .limit__words{min-width:14rem}.item .limits .form-input{width:12rem;min-height:32px;padding:2px 8px}
+.item .limits form.limit--over .limit__words{color:var(--error);font-weight:var(--weight-semibold)}.item.over .addr{color:var(--error)}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
 /* a row the filter box hid (.item is a flex box, so [hidden] alone would not do) */
@@ -1258,9 +1318,33 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 % }
 %= include 'fleet_grid', compact => 1
 <section class="panel" id="accounts"><div class="panel__head"><h2 class="panel__title">Every account <small>(<%= scalar @$accounts %>)</small></h2></div><div class="panel__body">
+% my @lf = grep { $limits->{$_} } Hearth::Quotas::features();
+<p class="limits-default" id="limits">
+% if (@lf) {
+Limits for everyone:
+%   for my $f (@lf) {
+  <span><%= $f eq 'mail' ? 'mailboxes' : 'drive folders' %> <strong><%= defined $limits->{$f}{default_mb} ? Hearth::Util::size_text($limits->{$f}{default_mb}) : 'not recorded yet' %></strong></span>
+%   }
+<small>(<code>features.mail.quota</code> / <code>features.drive.quota</code> on the nodes that run them<%= (grep { !defined $limits->{$_}{default_mb} } @lf) ? '; a node records its default at hearth apply' : '' %>; an account's own limit below overrides it).</small>
+% } else {
+No mailbox or drive limits to show: neither feature has its tables in this suite's database.
+% }
+% for my $f (grep { !$limits->{$_} } Hearth::Quotas::features()) {
+  <small>No <%= $f %> feature in this suite.</small>
+% }
+</p>
 <div class="rows">
 % for my $a (@$accounts) {
-  <div class="item <%= $a->{status} %>"><div class="who"><span class="addr"><%= $a->{email} %></span><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></div>
+%   my @over = grep { $limits->{$_} && $limits->{$_}{rows}{ $a->{account_id} } && $limits->{$_}{rows}{ $a->{account_id} }{over} } @lf;
+  <div class="item <%= $a->{status} %><%= @over ? ' over' : '' %>"><div class="who"><span class="addr"><%= $a->{email} %></span><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></div>
+% if ($a->{status} ne 'deleted' && @lf) {
+      <div class="limits">
+%   for my $f (@lf) {
+%     my $row = $limits->{$f}{rows}{ $a->{account_id} };
+        <form method="post" action="/admin/accounts/limit" class="limit<%= $row && $row->{over} ? ' limit--over' : '' %>"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="feature" value="<%= $f %>"><span class="limit__words"><%= $f eq 'mail' ? 'mailbox' : 'drive' %> <%= Hearth::Login::App::Controller::Main::limit_words($row, $limits->{$f}{default_mb}) %><%= $row && defined $row->{quota_mb} ? ' (own limit)' : '' %></span><input class="form-input" name="size" placeholder="500M, 2G, 1T or default" pattern="\s*(\d+(\.\d+)?\s*([kKmMgGtTpPeE]i?[bB]?|[bB])?|default|unlimited)\s*" aria-label="<%= $f eq 'mail' ? 'Mailbox' : 'Drive' %> limit for <%= $a->{email} %>" required><button type="submit" class="btn btn-sm">set</button></form>
+%   }
+      </div>
+% }
 % if ($a->{status} ne 'deleted') {
       <div class="acts">
 %   if ($a->{account_id} != $s->{account_id}) {

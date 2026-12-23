@@ -681,4 +681,97 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tx->ua->unsubscribe('start');
 }
 
+# ---- limits (docs/login.md "Limits"): every account's mailbox and drive folder, use of limit, from the quota tables through the
+# login's own handle (Hearth::Quotas with its SQL replaced; summary and over are the real code), an edit per row, the suite's
+# defaults read-only above the list; a feature whose schema is not in the database shows nothing and says so
+{
+    package FakeQuotas;
+    our @ISA = ('Hearth::Quotas');
+    sub new ($class, %f) { bless { f => \%f }, $class }      # feature => { default_mb, quotas => { id => mb }, usages => { id => { bytes, items, age } } }; absent = no schema
+    sub dbh { undef }
+    sub table_ok    ($self, $f) { return $self->{f}{$f} ? 1 : 0 }
+    sub usage_ok    ($self, $f) { return $self->{f}{$f} ? 1 : 0 }
+    sub settings_ok ($self, $f) { return $self->{f}{$f} ? 1 : 0 }
+    sub default_mb  ($self, $f) { return $self->{f}{$f}{default_mb} }
+    sub quotas ($self, $f) { return { %{ $self->{f}{$f}{quotas} // {} } } }
+    sub usages ($self, $f) { return { map { $_ => { %{ $self->{f}{$f}{usages}{$_} } } } keys %{ $self->{f}{$f}{usages} // {} } } }
+    sub set_quota   ($self, $f, $id, $mb) { die "boom\n" if $self->{f}{$f}{broken}; $self->{f}{$f}{quotas}{$id} = $mb; 1 }
+    sub clear_quota ($self, $f, $id) { return exists $self->{f}{$f}{quotas}{$id} ? do { delete $self->{f}{$f}{quotas}{$id}; 1 } : 0 }     # rows deleted, as DBI counts them (a 0 limit is a row too)
+}
+{
+    $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
+    my $tq = Test::Mojo->new('Hearth::Login::App'); $tq->app->hearth($t->app->hearth); $tq->app->store($store); $tq->ua->max_redirects(0);
+    $tq->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    my $bid = $store->create(email => q{quota@home.test}, display_name => q{Quota}, roles => [q{user}], secret_hash => Hearth::Identity::Password::hash(q{open sesame}));   # an account of this block's own: earlier blocks reshaped the store
+    # no quota tables at all (the login's handle has no database here): the page says so and shows no limits
+    $tq->app->quotas(undef);
+    my $limits = sub { ($tq->tx->res->dom->at('#limits') // Mojo::DOM->new)->all_text =~ s/\s+/ /gr };     # the paragraph with its spans and smalls
+    $tq->get_ok('/admin')->status_is(200)->element_exists_not('form[action="/admin/accounts/limit"]', 'no edit forms');
+    like $limits->(), qr/No mailbox or drive limits to show: neither feature has its tables in this suite's database/, 'no tables: said plainly';
+    like $limits->(), qr/No drive feature in this suite\./; like $limits->(), qr/No mail feature in this suite\./;
+    # mail only: the default above the list, every account's row, the drive absent and said so
+    my $q = FakeQuotas->new(mail => { default_mb => 1048576, quotas => {}, usages => { 1 => { bytes => 3145728, items => 12, age => 60 } } });
+    $tq->app->quotas($q);
+    $tq->get_ok('/admin')->status_is(200)
+      ->element_exists('form[action="/admin/accounts/limit"] input[name=feature][value=mail]', 'an edit form for the mailbox')->element_exists_not('form[action="/admin/accounts/limit"] input[name=feature][value=drive]', 'none for the drive')
+      ->element_exists_not('.item.over', 'nobody over');
+    like $limits->(), qr/Limits for everyone: mailboxes 1 TB /, 'the suite default, read-only'; like $limits->(), qr/No drive feature in this suite\./, 'the drive absent and said so'; unlike $limits->(), qr/not recorded yet/;
+    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox 3 MB of 1 TB$/m, 'ann: use of the default' or diag $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n");
+    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox nothing recorded$/m, 'the new account: nothing recorded yet';
+    # ann over her own limit: the row and the words say so
+    $q->{f}{mail}{quotas}{1} = 2;
+    $tq->get_ok('/admin')->status_is(200)->element_exists('.item.over .addr', 'the account row is marked')->text_is('.item.over .addr' => 'ann@home.test')
+      ->text_like('form.limit.limit--over .limit__words' => qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/, 'use, limit, OVER, her own limit');
+    # the default not recorded yet (no mail node applied since the migration): said plainly
+    $q->{f}{mail}{default_mb} = undef;
+    $tq->get_ok('/admin')->status_is(200);
+    like $limits->(), qr/mailboxes not recorded yet/, 'no default recorded: said'; like $limits->(), qr/a node records its default at hearth apply/, 'and what records it';
+    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/m, 'her own limit holds without a default';
+    $q->{f}{mail}{default_mb} = 1048576;
+    # both features: the drive's rows too
+    $q->{f}{drive} = { default_mb => 10240, quotas => { $bid => 51200 }, usages => { 1 => { bytes => 1258291, items => 312, age => 5 }, $bid => { bytes => 0, items => 0, age => 5 } } };
+    $tq->get_ok('/admin')->status_is(200);
+    like $limits->(), qr/drive folders 10 GB mailboxes 1 TB/, "both defaults (the features in name order)"; unlike $limits->(), qr/No drive feature/;
+    my $words = $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n");
+    like $words, qr/^drive 1 MB of 10 GB$/m, 'ann\'s drive: use of the default'; like $words, qr/^drive 0 B of 50 GB \(own limit\)$/m, 'the new account\'s drive: its own limit'; like $words, qr/^mailbox nothing recorded$/m, 'its mailbox still unrecorded';
+    # set a limit: size words as everywhere else (Hearth::Util::parse_size), written through the quotas store, a notice
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '5G' })->status_is(302)->header_is(Location => '/admin');
+    is $q->{f}{mail}{quotas}{$bid}, 5120, 'the row: 5 GB in MB';
+    $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: mailbox limit 5 GB \(Dovecot reads it at the next sign-in or delivery\)\.$/);
+    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox nothing recorded$/m, 'a limit without a use is still "nothing recorded"';
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'Quota@Home.test', feature => 'drive', size => ' 1.5T ' })->status_is(302);
+    is $q->{f}{drive}{quotas}{$bid}, 1572864, 'the drive\'s row, the address case-insensitive, the size trimmed';
+    $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: drive folder limit 1\.5 TB \(the drive reads it at once\)\.$/);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '0' })->status_is(302);
+    is $q->{f}{mail}{quotas}{$bid}, 0, '0 = unlimited'; $tq->get_ok('/admin')->text_like('.notice' => qr/mailbox limit unlimited/);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'unlimited' })->status_is(302); is $q->{f}{mail}{quotas}{$bid}, 0, 'so is the word';
+    # back to the default: the row goes
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'default' })->status_is(302);
+    ok !exists $q->{f}{mail}{quotas}{$bid}, 'the row is gone'; $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: mailbox limit back to the suite's default \(1 TB\)\.$/);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'Default' })->status_is(302, 'default again (any case): fine');
+    # what is refused
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'lots' })->status_is(400)->text_like('.error' => qr/A limit looks like 500M, 2G or 1T \(0 for unlimited, default for the suite's\); 'lots' is not one\./);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '' })->status_is(400)->text_like('.error' => qr/'' is not one/);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'notes', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./, 'no feature at all');
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'nobody@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/No such account\./);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'ann@home.test', feature => 'mail', size => '9G' })->status_is(302, 'your own account is fine (a limit is not a lock-out)'); is $q->{f}{mail}{quotas}{1}, 9216;
+    delete $q->{f}{drive};
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'drive', size => '1G' })->status_is(400)->text_like('.error' => qr/The drive feature's tables are not in this suite's database: nothing to set\./);
+    $q->{f}{mail}{broken} = 1;
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/^Could not set the limit: boom$/);
+    delete $q->{f}{mail}{broken};
+    $tq->post_ok('/admin/accounts/limit' => form => { email => 'quota@home.test', feature => 'mail', size => '1G' })->status_is(403, 'no Origin: refused like every admin POST');
+    # a plain user: 403
+    $store->create(email => 'plainq@home.test', display_name => 'Plain', roles => ['user'], secret_hash => Hearth::Identity::Password::hash('open sesame'));
+    my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->app->quotas($q); $tp->ua->max_redirects(0);
+    $tp->post_ok('/login' => form => { email => 'plainq@home.test', password => 'open sesame' })->status_is(302);
+    $tp->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '1G' })->status_is(403);
+    is $q->{f}{mail}{quotas}{$bid}, undef, 'and nothing was written';
+    # the words the template uses
+    is Hearth::Login::App::Controller::Main::limit_words(undef, 1048576), 'nothing recorded', 'no row';
+    is Hearth::Login::App::Controller::Main::limit_words({ bytes => undef, limit_mb => 5120, over => 0 }, 1048576), 'use not recorded of 5 GB', 'a limit without a use';
+    is Hearth::Login::App::Controller::Main::limit_words({ bytes => 13312, limit_mb => 0, over => 0 }, 0), '13 KB of unlimited', 'unlimited';
+}
+
 done_testing;

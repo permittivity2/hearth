@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth mail -- record what every mailbox holds (doveadm quota get -A) in the suite's database
+Documentation=man:hearth(8)
+After=dovecot.service postgresql.service
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/hearth --quiet mail usage

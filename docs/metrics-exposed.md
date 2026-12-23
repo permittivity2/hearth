@@ -62,7 +62,7 @@ calendar site's path leads to the web view's daemon (Radicale, the site's upstre
 
 ### The textfile collector
 The node exporter's textfile collector reads `*.prom` from `/var/lib/prometheus/node-exporter/` (the stock
-package's directory). Three features write there, each file whole and renamed into place so a scrape never
+package's directory). Five features write there, each file whole and renamed into place so a scrape never
 reads half:
 
 - **`hearth.prom`** -- the monitor, after every check (`hearth monitor run`, the timer): `hearth_doctor_problems`
@@ -78,6 +78,11 @@ reads half:
   `hearth_fleet_feature_state{fleet_node,hostname,fleet_feature}` 0 off, 1 ok, 2 problem, 3 down (a unit not running), one
   per node and feature of the grid; `hearth_fleet_overview_seconds`, when it was made. These labels do name
   the nodes asked: that is the point of the series (the Fleet overview dashboard draws the grid from them).
+- **`mail.prom`** -- the mail feature, on the node that holds the mail vip, after every `hearth mail usage` (the timer,
+  every ten minutes; `mail.md` "Quotas"): `hearth_mail_quota_bytes{account}` (the limit that holds, 0 = unlimited),
+  `hearth_mail_quota_used_bytes{account}` and `hearth_mail_quota_messages{account}` as Dovecot last reported them,
+  `hearth_mail_quota_default_bytes` (`features.mail.quota`), `hearth_mail_usage_counted_seconds`. The label names the
+  account on purpose: the point of the numbers is to say whose mailbox is full (the metrics page is for admins).
 - **`badips.prom`** -- bad-ips itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`),
   when hearth's role file names the directory (`metrics_dir`): detections, reports pushed, drops by list and by
   port group, the ban list's size, the database connection, the feeds' age. The directory is `root:badips 0775`
