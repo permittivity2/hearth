@@ -19,6 +19,7 @@ features:
     dmarc_policy: none             # the published DMARC policy: none | quarantine | reject
     block_link: off                # off | header | body | both: a click-to-block link in inbound mail to an alias (below)
     block_link_url: https://login.example.com   # where that link points; only needed when the login runs on another node
+    reply_identity: true           # a reply to mail that came to a masked address goes out from that address (below); on unless false
     calendar_links: true           # "Add this to your calendar" for accounts that switched it on, or {url, ttl_days, excerpt_chars} (docs/calendar.md)
     storage: auto                  # local | shared | auto: is mailbox_root shared storage? (several mail nodes, below)
     vip: 198.51.100.140            # the mail pool's floating address: IMAP, delivery and SASL fail over together (below)
@@ -200,7 +201,7 @@ sudo hearth mail dkim            the keys: which selector signs, what is publish
 sudo hearth mail dkim rotate [--selector NAME]   a new key (signs at once with the dns feature here)
 sudo hearth mail dkim activate [--force]         sign with the new key once its record is visible
 sudo hearth mail dkim retire                     drop the old key now
-sudo hearth mail blocklink purge                 drop click-to-block links older than 90 days (the timer's verb)
+sudo hearth mail blocklink purge                 drop click-to-block links older than 90 days and reply-identity records older than 400 (the timer's verb)
 sudo hearth mail index --all | --account <email> | --status    the full-text sweep and how far it is (the vip holder only)
 sudo hearth mail index optimize                  compact the full-text indexes (the weekly timer's verb)
 ```
@@ -303,6 +304,7 @@ features:
   mail:
     block_link: both            # off (default) | header | body | both
     block_link_url: https://login.example.com   # only when the login service runs on another node
+    reply_identity: true        # a reply to mail that came to a masked address goes out from it (below); on unless false
 ```
 
 - **header**: a `List-Unsubscribe: <link>` header; mail clients that know it show an *Unsubscribe* button.
@@ -315,11 +317,51 @@ features:
   means no line. A message for two accounts gets no such line -- one body serves every recipient, and one person's
   alias is nobody else's business. The line names the masked address only, never the account's own one (the thing a
   masked address hides; footers get forwarded). It rides with the block footer: the same modes, and the account's
-  footer switch on the account page (below) turns both off. What it promises is what the account may do -- write from
-  any address of its own (the sender maps allow it) -- so a reply keeps the alias when the client sends as it: in
-  webmail an identity for the address, in another client its From address.
+  footer switch on the account page (below) turns both off. What it says is what the **reply identity** (next section)
+  does: the reply the reader sends from their own address leaves from the masked one.
 - **both**: both.
 - **off**: nothing changes; the milter does not even run.
+
+### Reply from the alias: the reply identity
+Mail that came to a masked address is answered from that address, so the other side never learns the account's own
+one -- old prod did this (its `mail-reply-identity`), and Hearth's footer line says so. The same milter does it, in two
+halves, with `features.mail.reply_identity` on (the default whenever the milter runs, that is with `block_link` in any
+mode or `calendar_links` on; `reply_identity: false` turns it off, and the footer then carries no reply line either):
+
+- **Inbound** (port 25, the edge listener), for **every** account a message came to through a masked address -- an
+  alias, a catch-all hit, an address at the account's own domain -- the milter records `(account, Message-ID) -> the
+  address it came to` in `mail.reply_identity` (schema mail 005): the same choice as the footer line (first on To,
+  else Cc, else the envelope), nothing when the message came to the account's own address. Unlike the line, the record
+  is made whatever the mode (`header` too), for an account that switched the footer off, and for each account of a
+  message that reached two -- a row is private where the footer is shared. What is kept: the account, the id and the
+  address, never the sender, the subject or the body. Rows live **400 days** (people answer old mail; prod kept its
+  records that long) and go with the links' purge (`hearth mail blocklink purge`, the daily timer).
+- **Submission** (587 and the edge's 10587: an authenticated client, Postfix's `{auth_authen}` macro set -- never on
+  port 25), a reply whose `In-Reply-To` (else the last `References` id) names a message recorded for **the
+  authenticated account**, written `From` the account's own address, goes out from the recorded address: the `From`
+  header is rewritten with its display name kept (`Ann <ann@example.com>` -> `Ann <deals@ann.example.com>`; a display
+  name that spells the own address is dropped), a `Reply-To` or `Sender` naming the own address with it, and the
+  envelope sender too (`chgfrom`, milter protocol 6 -- so `Return-Path` is the masked address and a bounce comes back
+  to the account through it). A `From` the client already set to a masked address (a webmail identity, another
+  client's From) is left alone; so is a reply From any other address, one whose parent is not recorded, not this
+  account's, past the 400 days, or whose recorded address is blocked since or no longer the account's. Nothing else
+  about the message changes. One journal line per rewrite (`hearth logs mail`), naming the account id and the kind of
+  address, never an address.
+
+Postfix's order makes the signature right: on the submission service (`-o smtpd_milters` in master.cf, set by
+`hearth apply`) the block-link milter runs **first**, then opendkim, then the other milters, so opendkim signs the
+rewritten `From` -- Postfix hands each milter the message as the one before it left it. On inbound mail the order is
+the usual one (opendkim, rspamd, the block-link milter last). The signature aligns: an address at an account's own
+domain `<local>.example.com` is signed with `example.com`'s key (`SigningTable` has `*@*.example.com`), `d=example.com`
+-- relaxed alignment, DMARC's default; an alias at another mail domain is signed with that domain's key. Postfix
+checks the client's MAIL FROM against the sender maps before any milter runs and never again after `chgfrom`, so the
+milter checks for itself that the account may still send as the address (it resolves to the account and is not
+paused). What differs from prod: no per-user switch (prod's `reply_from_alias` was off by default; Hearth's masked
+addresses are the product, so this is on for the suite, off by `reply_identity: false`), and the own alias domain
+needs no alias row -- the rule names the address. Proven on a sandbox: a reply over 587 From the own address with
+`In-Reply-To` set was delivered `From: Ann RI <deals@ann-ri.example.com>`, `Return-Path: <deals@ann-ri.example.com>`,
+its `DKIM-Signature` `d=example.com` verifying over the rewritten `From`; the same reply with an unknown `In-Reply-To`
+kept its `From`.
 
 Why **GET never blocks**: mail-security link prescanners fetch every URL in a message before anyone reads
 it; if opening the link blocked, every alias would block itself on arrival. Opening the link only shows a
@@ -340,9 +382,9 @@ created_at; the mail schema's migration 002) and adds the header and/or footer a
 authenticated client submits (port 587) gets no link, nor does the `sendmail` path. It **fails open**: on any
 error -- the database away, a body it cannot parse -- the message goes through untouched, and Postfix's
 `milter_default_action = accept` covers the milter not answering at all. It never logs a token or a body.
-`hearth mail status` shows the mode and whether the milter answers; `hearth doctor` flags a milter that runs
-but does not answer. Links are good for 90 days; `hearth-mail-blocklink-purge.timer` runs `hearth mail
-blocklink purge` daily. The link's page lives in the login service and reads `mail.block_links` through the
+`hearth mail status` shows the mode, the reply identity and whether the milter answers; `hearth doctor` flags a milter
+that runs but does not answer. Links are good for 90 days, reply-identity records for 400; `hearth-mail-blocklink-purge.timer`
+runs `hearth mail blocklink purge` daily. The link's page lives in the login service and reads `mail.block_links` through the
 shared database, so mail and login may run on different nodes -- set `block_link_url` to where the login
 answers when that is not `login.<base_domain>`.
 

@@ -31,13 +31,19 @@ $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.con
     package FakeDBH;
     sub new { bless { accounts => { 'ann@home.test' => { id => 1, status => 'active' }, 'bob@home.test' => { id => 2, status => 'active' }, 'off@home.test' => { id => 3, status => 'disabled' } },
                       aliases => { 'shop@home.test' => { id => 1, enabled => 1 }, 'paused@home.test' => { id => 1, enabled => 0 }, '@home.test' => { id => 2, enabled => 1 }, 'gone@home.test' => { id => 3, enabled => 1 } },
-                      links => {}, table => 1, pings => 0, fail => 0 }, shift }
+                      links => {}, replies => {}, table => 1, reply_table => 1, pings => 0, fail => 0 }, shift }
     sub ping ($self) { $self->{pings}++; 1 }
     sub _active ($self, $id) { my ($a) = grep { $_->{id} == $id } values %{ $self->{accounts} }; return $a && $a->{status} eq 'active' }
     sub selectrow_array ($self, $sql, $attr = undef, @b) {
         die "database is down\n" if $self->{fail};
         return ($self->{table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.block_links'\)/;
         return ($self->{table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.block_link_optout'\)/;
+        return ($self->{reply_table} ? 1 : 0) if $sql =~ /to_regclass\('mail\.reply_identity'\)/;
+        if ($sql =~ /SELECT address FROM mail\.reply_identity WHERE account_id = \? AND message_id = \? AND received_at > now\(\) - make_interval\(days => \?\)/) {
+            die "reply_days must be 400 (got $b[2])\n" unless $b[2] == 400;
+            my $r = $self->{replies}{"$b[0]|$b[1]"} or return (); return $r->{old} ? () : ($r->{address});
+        }
+        if ($sql =~ /SELECT 1 FROM identity\.aliases WHERE lower\(address\) = \? AND NOT enabled/) { my $l = $self->{aliases}{ $b[0] }; return $l && !$l->{enabled} ? (1) : () }
         return ($self->{optout}{ $b[0] } ? (1) : ()) if $sql =~ /SELECT 1 FROM mail\.block_link_optout WHERE account_id = \?/;
         if ($sql =~ /FROM identity\.aliases l JOIN identity\.accounts a USING \(account_id\) WHERE lower\(l\.address\) = \? AND l\.enabled/) {
             my $l = $self->{aliases}{ $b[0] } or return ();
@@ -58,6 +64,10 @@ $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.con
         if ($sql =~ /^DELETE FROM mail\.block_links/) { my @old = grep { $self->{links}{$_}{old} } keys %{ $self->{links} }; delete $self->{links}{$_} for @old; return @old ? scalar @old : '0E0' }
         if ($sql =~ /^INSERT INTO mail\.block_link_optout/) { $self->{optout}{ $b[0] } = 1; return 1 }
         if ($sql =~ /^DELETE FROM mail\.block_link_optout/) { delete $self->{optout}{ $b[0] }; return 1 }
+        if ($sql =~ /^INSERT INTO mail\.reply_identity \(account_id, message_id, address, via\) VALUES \(\?, \?, \?, \?\) ON CONFLICT DO NOTHING/) {
+            return '0E0' if $self->{replies}{"$b[0]|$b[1]"}; $self->{replies}{"$b[0]|$b[1]"} = { address => $b[2], via => $b[3] }; return 1;
+        }
+        if ($sql =~ /^DELETE FROM mail\.reply_identity WHERE received_at < now\(\) - make_interval\(days => \?\)/) { my @old = grep { $self->{replies}{$_}{old} } keys %{ $self->{replies} }; delete $self->{replies}{$_} for @old; return @old ? scalar @old : '0E0' }
         die "unexpected do: $sql";
     }
 }
@@ -179,6 +189,8 @@ SKIP: {
     sub getsymval ($s, $k) { $s->{sym}{$k} }
     sub addheader ($s, $n, $v) { push @{ $s->{headers} }, [ $n, $v ]; 1 }
     sub replacebody ($s, $data) { push @{ $s->{body} }, $data; 1 }
+    sub chgheader ($s, $n, $i, $v) { push @{ $s->{changed} }, [ $n, $i, $v ]; 1 }
+    sub chgfrom ($s, $from) { die "chgfrom: SMFIF_CHGFROM not in capability list\n" if $s->{no_chgfrom}; $s->{envfrom} = $from; 1 }
 }
 my $MSG_HDR = [ [ 'From', 'Someone <s@elsewhere.test>' ], [ 'To', 'shop@home.test' ], [ 'Subject', 'offer' ], [ 'Content-Type', 'text/plain; charset=utf-8' ] ];
 {
@@ -193,7 +205,7 @@ my $MSG_HDR = [ [ 'From', 'Someone <s@elsewhere.test>' ], [ 'To', 'shop@home.tes
 }
 sub feed ($b, %m) {
     my $cb = $b->callbacks;
-    my $ctx = FakeCtx->new($m{sym});
+    my $ctx = $m{ctx} // FakeCtx->new($m{sym});
     my @rc;
     push @rc, $cb->{connect}->($ctx, 'client.test', undef);
     push @rc, $cb->{envfrom}->($ctx, '<s@elsewhere.test>');
@@ -277,6 +289,146 @@ SKIP: {
     like join("\n", @{ [ eval { bl()->run('--bogus'); 1 } ? () : ($@) ] }), qr/^usage: hearth-mail-blocklink/, 'run: a bad option is a usage error';
 }
 
+# ---- the reply identity: the pieces
+{
+    is Hearth::Mail::BlockLink::message_id('<abc@x.test>'), 'abc@x.test', 'a Message-ID without its brackets';
+    is Hearth::Mail::BlockLink::message_id(" <One\@X.test>\r\n <two\@x.test>"), 'One@X.test', 'the first of several, whitespace dropped, case kept';
+    is Hearth::Mail::BlockLink::message_id('bare@x.test'), 'bare@x.test', 'a bare id (a client that wrote no brackets)';
+    is Hearth::Mail::BlockLink::message_id(''), undef, 'empty: none'; is Hearth::Mail::BlockLink::message_id(undef), undef, 'undef: none';
+    is Hearth::Mail::BlockLink::message_id('<' . ('x' x 1000) . '@y>'), undef, 'a 1000-character id is nobody\'s key';
+    is Hearth::Mail::BlockLink::last_reference('<a@x> <b@x>' . "\r\n\t" . '<c@x>'), 'c@x', 'References: the last id is the parent'; is Hearth::Mail::BlockLink::last_reference('nothing'), undef, 'no ids: none';
+    is Hearth::Mail::BlockLink::single_address('Ann Example <Ann@home.test>'), 'ann@home.test', 'one mailbox with a name, lowercased';
+    is Hearth::Mail::BlockLink::single_address('"Example, Ann" <ann@home.test>'), 'ann@home.test', 'a quoted name with a comma';
+    is Hearth::Mail::BlockLink::single_address("=?UTF-8?Q?Ann_=C3=85?=\r\n <ann\@home.test>"), 'ann@home.test', 'an encoded word, folded';
+    is Hearth::Mail::BlockLink::single_address('ann@home.test'), 'ann@home.test', 'bare'; is Hearth::Mail::BlockLink::single_address('<ann@home.test>'), 'ann@home.test', 'bracketed';
+    is Hearth::Mail::BlockLink::single_address('a@home.test, b@home.test'), undef, 'two mailboxes: not one'; is Hearth::Mail::BlockLink::single_address('Ann <a@home.test>, Bob <b@home.test>'), undef, 'two named mailboxes: not one';
+    is Hearth::Mail::BlockLink::single_address('Friends: a@home.test;'), undef, 'a group: not one'; is Hearth::Mail::BlockLink::single_address('Ann'), undef, 'no address: none';
+    is Hearth::Mail::BlockLink::rewrite_address('Ann Example <ann@home.test>', 'ann@home.test', 'shop@home.test'), 'Ann Example <shop@home.test>', 'the address swapped, the name kept';
+    is Hearth::Mail::BlockLink::rewrite_address("=?UTF-8?Q?Ann_=C3=85?= <Ann\@Home.test>", 'ann@home.test', 'shop@home.test'), '=?UTF-8?Q?Ann_=C3=85?= <shop@home.test>', 'an encoded name byte for byte, the old address matched in any case';
+    is Hearth::Mail::BlockLink::rewrite_address('ann@home.test', 'ann@home.test', 'shop@home.test'), 'shop@home.test', 'bare to bare';
+    is Hearth::Mail::BlockLink::rewrite_address('"ann@home.test" <ann@home.test>', 'ann@home.test', 'shop@home.test'), 'shop@home.test', 'a name that names the own address is dropped: it would hand out what the alias hides';
+    is Hearth::Mail::BlockLink::rewrite_address('Bob <bob@home.test>', 'ann@home.test', 'shop@home.test'), undef, 'another address: not rewritten';
+    is Hearth::Mail::BlockLink::rewrite_address('a@home.test, ann@home.test', 'ann@home.test', 'shop@home.test'), undef, 'two mailboxes: not rewritten';
+    # reply_choices: a row per account, each its own winner; the own address winning means no row
+    my $R = sub ($a, $id, $k) { { address => $a, account_id => $id, kind => $k } };
+    is_deeply [ Hearth::Mail::BlockLink::reply_choices([ $R->('shop@home.test', 1, 'alias'), $R->('ann@home.test', 1, 'primary'), $R->('anything@home.test', 2, 'catchall') ], { to => 'Ann <ann@home.test>, x@elsewhere.test', cc => 'shop@home.test' }) ],
+        [ { account_id => 2, address => 'anything@home.test', via => 'envelope' } ], 'ann: To names her own address (no row); bob: nothing on To/Cc, his envelope address';
+    is_deeply [ Hearth::Mail::BlockLink::reply_choices([ $R->('ann@home.test', 1, 'primary'), $R->('shop@home.test', 1, 'alias') ], { to => 'x@elsewhere.test', cc => 'SHOP@home.test' }) ],
+        [ { account_id => 1, address => 'shop@home.test', via => 'cc' } ], 'Cc names the alias: it wins over the envelope order';
+    is_deeply [ Hearth::Mail::BlockLink::reply_choices([ $R->('ann@home.test', 1, 'primary') ], {}) ], [], 'the own address alone: nothing';
+    is_deeply [ Hearth::Mail::BlockLink::reply_choices([], {}) ], [], 'nobody: nothing';
+    # reply_on: whenever the milter runs, unless set false
+    ok Hearth::Mail::BlockLink::reply_on({ block_link => 'both' }, 'both', undef), 'on with the block link';
+    ok Hearth::Mail::BlockLink::reply_on({}, 'header', undef), 'on with the header mode too';
+    ok Hearth::Mail::BlockLink::reply_on({}, 'off', { url => 'x' }), 'on with the calendar links alone';
+    ok !Hearth::Mail::BlockLink::reply_on({}, 'off', undef), 'off when the milter would not run';
+    ok !Hearth::Mail::BlockLink::reply_on({ reply_identity => 0 }, 'both', undef), 'off when set false'; ok !Hearth::Mail::BlockLink::reply_on({ reply_identity => 'no' }, 'both', undef), '(or no)';
+    ok Hearth::Mail::BlockLink::reply_on({ reply_identity => 1 }, 'both', undef), 'and on when set true';
+    is bl()->settings->{reply}, 1, 'the settings carry it'; is bl(mail => { reply_identity => 'false' })->settings->{reply}, 0, 'and its switch';
+}
+
+# ---- the reply identity: recorded inbound
+SKIP: {
+    skip 'Email::MIME is not installed', 20 unless eval { require Email::MIME; 1 };
+    my $H = sub (@more) { [ [ 'From', 'Someone <s@elsewhere.test>' ], [ 'Message-ID', '<orig-1@elsewhere.test>' ], @more, [ 'Content-Type', 'text/plain' ] ] };
+    %{ $dbh->{replies} } = (); %{ $dbh->{links} } = (); @log = ();
+    my ($ctx, $bad) = feed(bl(), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'Shop <Shop@home.test>' ]));
+    is_deeply $bad, [], 'CONTINUE throughout';
+    is_deeply $dbh->{replies}, { '1|orig-1@elsewhere.test' => { address => 'shop@home.test', via => 'to' } }, 'recorded: account 1, the id without its brackets, the alias the To line names';
+    like $log[-1], qr/^link added: 1 recipient \(1 alias\), header yes, footer yes with the reply line, reply identity for 1 account$/, 'the log counts it' or diag "@log";
+    unlike "@log", qr/orig-1|shop\@/, 'and never names the id or the address';
+    ($ctx, $bad) = feed(bl(), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'Shop <Shop@home.test>' ]));
+    is scalar keys %{ $dbh->{replies} }, 1, 'a second copy of the message (a retry, a second alias in the transaction): no second row';
+    like $log[-1], qr/with the reply line$/, 'and nothing counted';
+    # to the own address: nothing to record
+    %{ $dbh->{replies} } = ();
+    feed(bl(), rcpt => ['ann@home.test'], headers => $H->([ 'To', 'ann@home.test' ]));
+    is_deeply $dbh->{replies}, {}, 'the own address: nothing (a reply from it changes nothing)';
+    # two accounts: a row each, each its own winner -- the footer has no line (one body for both), the records are private
+    feed(bl(), rcpt => [ 'ann@home.test', 'shop@home.test', 'anything@home.test' ], headers => $H->([ 'To', 'x@elsewhere.test' ], [ 'Cc', 'shop@home.test' ]));
+    is_deeply $dbh->{replies}, { '1|orig-1@elsewhere.test' => { address => 'shop@home.test', via => 'cc' }, '2|orig-1@elsewhere.test' => { address => 'anything@home.test', via => 'envelope' } }, 'two accounts: ann\'s alias from Cc, bob\'s catch-all hit from the envelope';
+    like $log[-1], qr/footer yes, reply identity for 2 accounts$/, 'no reply line in the footer, two records' or diag "@log";
+    # header mode: no footer, the record all the same
+    %{ $dbh->{replies} } = ();
+    ($ctx) = feed(bl(mail => { block_link => 'header' }), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'shop@home.test' ]));
+    is_deeply $ctx->{body}, [], 'header mode: no footer'; is scalar keys %{ $dbh->{replies} }, 1, 'recorded all the same'; like $log[-1], qr/footer no, reply identity for 1 account$/, 'logged';
+    # an opted-out account gets no footer, and still its reply identity
+    %{ $dbh->{replies} } = (); $dbh->{optout}{1} = 1;
+    ($ctx) = feed(bl(), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'shop@home.test' ]));
+    is_deeply $ctx->{headers}, [], 'opted out: no link'; is scalar keys %{ $dbh->{replies} }, 1, 'the reply identity is not the footer: recorded';
+    like $log[-1], qr/^reply identity recorded for 1 account$/, 'its own log line when nothing else happened' or diag "@log";
+    $dbh->{optout}{1} = 0;
+    # reply_identity false: nothing recorded, and the footer makes no promise
+    %{ $dbh->{replies} } = ();
+    ($ctx) = feed(bl(mail => { reply_identity => 0 }), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'shop@home.test' ]));
+    is_deeply $dbh->{replies}, {}, 'reply_identity false: nothing recorded'; unlike $ctx->{body}[0], qr/Reply from the alias/, 'and no reply line in the footer'; like $ctx->{body}[0], qr/To block that address/, 'the block line stays';
+    # no Message-ID: nothing to key on
+    feed(bl(), rcpt => ['shop@home.test'], headers => [ [ 'To', 'shop@home.test' ], [ 'Content-Type', 'text/plain' ] ]);
+    is_deeply $dbh->{replies}, {}, 'no Message-ID: nothing recorded';
+    # the table missing (an older schema): nothing recorded, no error
+    @log = (); $dbh->{reply_table} = 0;
+    feed(bl(), rcpt => ['shop@home.test'], headers => $H->([ 'To', 'shop@home.test' ]));
+    is_deeply $dbh->{replies}, {}, 'no table: nothing recorded'; unlike "@log", qr/error|unexpected|nothing recorded/, 'quietly'; $dbh->{reply_table} = 1;
+}
+
+# ---- the reply identity: applied on submission
+{
+    my $RH = sub (@h) { [ @h, [ 'Content-Type', 'text/plain' ] ] };
+    my $sub = sub (%m) { feed(bl(%{ delete $m{bl} // {} }), rcpt => ['s@elsewhere.test'], sym => { '{auth_authen}' => 'ann@home.test' }, body => ['hi'], %m) };
+    my $reply = sub (@h) { $RH->([ 'From', 'Ann <ann@home.test>' ], [ 'To', 's@elsewhere.test' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ], @h) };
+    %{ $dbh->{replies} } = ('1|orig-1@elsewhere.test' => { address => 'shop@home.test', via => 'to' }); %{ $dbh->{links} } = (); @log = ();
+    my ($ctx, $bad) = $sub->(headers => $reply->());
+    is_deeply $bad, [], 'CONTINUE throughout';
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'Ann <shop@home.test>' ] ], 'From rewritten to the alias the original came to, the display name kept';
+    is $ctx->{envfrom}, '<shop@home.test>', 'the envelope sender too';
+    is_deeply $ctx->{headers}, [], 'no link header'; is_deeply $ctx->{body}, [], 'no footer'; is scalar keys %{ $dbh->{links} }, 0, 'no link stored';
+    is_deeply \@log, [ 'reply identity: a reply by account 1 goes out from the masked address (alias) the original came to -- From and the envelope sender rewritten' ], 'one line, no addresses';
+    # Reply-To and Sender naming the own address go with it; one naming someone else stays
+    ($ctx) = $sub->(headers => $reply->([ 'Reply-To', 'ann@home.test' ], [ 'Sender', 'Ann <ann@home.test>' ]));
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'Ann <shop@home.test>' ], [ 'Reply-To', 1, 'shop@home.test' ], [ 'Sender', 1, 'Ann <shop@home.test>' ] ], 'Reply-To and Sender swapped too (they would hand the own address out)';
+    ($ctx) = $sub->(headers => $reply->([ 'Reply-To', 'Bob <bob@home.test>' ]));
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'Ann <shop@home.test>' ] ], 'a Reply-To naming someone else is left alone';
+    # References without In-Reply-To: the last id is the parent
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'ann@home.test' ], [ 'References', '<older@elsewhere.test> <orig-1@elsewhere.test>' ]));
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'shop@home.test' ] ], 'References only: the last id; a bare From becomes the bare alias';
+    # a name that names the own address is dropped
+    ($ctx) = $sub->(headers => $RH->([ 'From', '"ann@home.test" <ann@home.test>' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ]));
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'shop@home.test' ] ], 'a display name that is the own address is dropped';
+    # left alone: not a reply; a reply to a message nobody recorded; From already the alias; From another address; two mailboxes
+    @log = ();
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'Ann <ann@home.test>' ])); is_deeply $ctx->{changed} // [], [], 'not a reply: untouched';
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'Ann <ann@home.test>' ], [ 'In-Reply-To', '<unknown@elsewhere.test>' ])); is_deeply $ctx->{changed} // [], [], 'In-Reply-To matching nothing: untouched'; ok !defined $ctx->{envfrom}, 'envelope untouched';
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'Ann <shop@home.test>' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ])); is_deeply $ctx->{changed} // [], [], 'From already the alias (an identity): untouched';
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'Ann <other@home.test>' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ])); is_deeply $ctx->{changed} // [], [], 'From some other address: untouched (Postfix judged the envelope already)';
+    ($ctx) = $sub->(headers => $RH->([ 'From', 'ann@home.test, bob@home.test' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ])); is_deeply $ctx->{changed} // [], [], 'two From mailboxes: untouched';
+    is_deeply \@log, [], 'nothing logged for a reply left alone';
+    # another account's record is not this account's
+    ($ctx) = feed(bl(), rcpt => ['s@elsewhere.test'], sym => { '{auth_authen}' => 'bob@home.test' }, headers => $RH->([ 'From', 'Bob <bob@home.test>' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ]));
+    is_deeply $ctx->{changed} // [], [], 'bob replying to a message recorded for ann: untouched';
+    # the recorded address is older than 400 days, paused meanwhile, or another account's now
+    $dbh->{replies}{'1|orig-1@elsewhere.test'}{old} = 1; ($ctx) = $sub->(headers => $reply->()); is_deeply $ctx->{changed} // [], [], 'a record past its 400 days: untouched'; delete $dbh->{replies}{'1|orig-1@elsewhere.test'}{old};
+    $dbh->{aliases}{'shop@home.test'}{enabled} = 0; ($ctx) = $sub->(headers => $reply->()); is_deeply $ctx->{changed} // [], [], 'the alias blocked since: untouched (it takes no mail, so nothing leaves from it)'; $dbh->{aliases}{'shop@home.test'}{enabled} = 1;
+    $dbh->{aliases}{'shop@home.test'}{id} = 2; ($ctx) = $sub->(headers => $reply->()); is_deeply $ctx->{changed} // [], [], 'the alias someone else\'s now: untouched'; $dbh->{aliases}{'shop@home.test'}{id} = 1;
+    # a login that is no account's own address (a disabled account's): untouched
+    ($ctx) = feed(bl(), rcpt => ['s@elsewhere.test'], sym => { '{auth_authen}' => 'off@home.test' }, headers => $RH->([ 'From', 'off@home.test' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ]));
+    is_deeply $ctx->{changed} // [], [], 'a login that is no active account: untouched';
+    # the switch: reply_identity false skips authenticated mail as before
+    ($ctx) = $sub->(bl => { mail => { reply_identity => 0 } }, headers => $reply->()); is_deeply $ctx->{changed} // [], [], 'reply_identity false: untouched';
+    # port 25 (no login): never, even for a reply that names a recorded message
+    ($ctx) = feed(bl(), rcpt => ['shop@home.test'], headers => $RH->([ 'From', 'Ann <ann@home.test>' ], [ 'To', 'shop@home.test' ], [ 'In-Reply-To', '<orig-1@elsewhere.test>' ]));
+    is_deeply $ctx->{changed} // [], [], 'inbound on 25: no rewrite'; ok !defined $ctx->{envfrom}, 'no envelope change';
+    # the MTA refusing chgfrom: the header alone, said so
+    @log = (); my $no = FakeCtx->new({ '{auth_authen}' => 'ann@home.test' }); $no->{no_chgfrom} = 1;
+    ($ctx) = feed(bl(), ctx => $no, rcpt => ['s@elsewhere.test'], headers => $reply->(), body => ['hi']);
+    is_deeply $ctx->{changed}, [ [ 'From', 1, 'Ann <shop@home.test>' ] ], 'From rewritten'; ok !defined $ctx->{envfrom}, 'the envelope could not be';
+    like $log[-1], qr/From \(the envelope sender could not be changed\) rewritten$/, 'and the log says so';
+    # the database away: untouched, logged, CONTINUE
+    @log = (); $dbh->{fail} = 1;
+    ($ctx, $bad) = $sub->(headers => $reply->());
+    is_deeply $bad, [], 'database down: CONTINUE'; is_deeply $ctx->{changed} // [], [], 'untouched'; like $log[0], qr/^eom: database is down -- the message goes through untouched$/, 'logged';
+    $dbh->{fail} = 0;
+}
+
 # ---- the store
 {
     my $st = Hearth::Mail::BlockLink::Store->new(dbh => $dbh);
@@ -286,6 +438,13 @@ SKIP: {
     is $st->find('nope'), undef, 'malformed: undef without a query'; is $st->find('0' x 64), undef, 'unknown';
     $dbh->{links}{$t}{old} = 1; is $st->find($t), undef, 'old: undef'; is $st->purge, 1, 'purged one'; is $st->purge, 0, 'then none';
     is $st->days, 90, '90 days';
+    # the reply identity
+    %{ $dbh->{replies} } = ();
+    is $st->reply_days, 400, 'records live 400 days'; ok $st->reply_table_ok, 'the table';
+    is $st->record_reply(1, 'id@x', 'Shop@home.test', 'to'), 1, 'recorded'; is $st->record_reply(1, 'id@x', 'other@home.test', 'cc'), 0, 'the same message again: the first record wins';
+    is $st->reply_address(1, 'id@x'), 'shop@home.test', 'read back, lowercased'; is $st->reply_address(2, 'id@x'), undef, 'another account: nothing'; is $st->reply_address(1, undef), undef, 'no id: nothing, no query';
+    ok $st->paused('paused@home.test'), 'a paused alias'; ok !$st->paused('shop@home.test'), 'an enabled one is not'; ok !$st->paused('nobody@home.test'), 'nor an unknown address';
+    $dbh->{replies}{'1|id@x'}{old} = 1; is $st->reply_address(1, 'id@x'), undef, 'old: gone from a reply\'s view'; is $st->purge_replies, 1, 'purged one'; is $st->purge_replies, 0, 'then none';
 }
 
 # ---- the mail feature's side
@@ -323,7 +482,20 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     { package Hearth::Module::FakeSpam; use parent 'Hearth::Module'; sub postfix_milters ($self) { return 'inet:127.0.0.1:11332' } }
     $INC{'Hearth/Module/FakeSpam.pm'} = 1;
     is mail(block_link => 'both')->postfix_settings->{smtpd_milters}, 'inet:127.0.0.1:8891 inet:127.0.0.1:11332 inet:127.0.0.1:8893', 'opendkim, rspamd, then the block link: verification sees the untouched body';
+    is mail(block_link => 'both')->submission_milters, 'inet:127.0.0.1:8893,inet:127.0.0.1:8891,inet:127.0.0.1:11332', 'submission: the block link FIRST (the reply identity rewrites From), then opendkim signs it, then rspamd';
     unlink "$d/features/antispam.yml", "$d/config.d/antispam.yml";
+    # the reply identity: on whenever the milter runs, unless set false; the submission service then has its own milter order
+    ok !$m->reply_identity, 'off with the milter off'; ok $on->reply_identity, 'on with the block link'; ok mail(block_link => 'header')->reply_identity, 'in header mode too';
+    ok mail(calendar_links => 1)->reply_identity, 'and with the calendar links alone'; ok !mail(block_link => 'both', reply_identity => 0)->reply_identity, 'off when set false';
+    is $m->submission_milters, undef, 'off: the submission service takes main.cf\'s milters';
+    is $on->submission_milters, 'inet:127.0.0.1:8893,inet:127.0.0.1:8891', 'on: the block link before opendkim';
+    is mail(block_link => 'both', dkim => 0)->submission_milters, 'inet:127.0.0.1:8893', 'without dkim: alone';
+    is +{ $on->master_services }->{'submission/inet'}[1]{smtpd_milters}, 'inet:127.0.0.1:8893,inet:127.0.0.1:8891', 'the submission service carries it';
+    ok !exists +{ $m->master_services }->{'submission/inet'}[1]{smtpd_milters}, 'off: no milter parameter on the service';
+    ok !exists +{ Hearth::Mail::submission_params() }->{smtpd_milters}, 'the bare parameters have none';
+    is $on->postfix_settings->{smtpd_milters}, 'inet:127.0.0.1:8891 inet:127.0.0.1:8893', 'inbound order unchanged: the block link last';
+    like join("\n", @{ mail(reply_identity => 1)->check->{notes} }), qr/reply_identity is set but the milter does not run here/, 'set on with the milter off: a note';
+    is_deeply [ grep { /reply_identity/ } @{ $on->check->{notes} } ], [], 'on with the milter: no note';
     # config checks
     like join("\n", @{ mail(block_link => 'maybe')->check->{problems} }), qr/block_link must be off, header, body or both \(got 'maybe'\)/, 'bad mode';
     like join("\n", @{ mail(block_link => 'both', block_link_url => 'login.home.test')->check->{problems} }), qr/block_link_url must be an http\(s\) URL/, 'bad url';
@@ -346,12 +518,17 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
     delete $banner{8893};
     ($rc, $out) = run_verb(mail(block_link => 'header'), 'status'); like $out, qr/block link:     header \(milter on 127\.0\.0\.1:8893 NOT answering\)/, 'and when it is silent'; is $rc, 1, 'exit 1 then';
     ($rc, $out) = run_verb(mail(), 'status'); like $out, qr/^  block link:     off$/m, 'off';
-    $_->{cli}{opt}{json} = 1 for my $jm = mail(block_link => 'both'); ($rc, $out) = run_verb($jm, 'status'); like $out, qr/"block_link" : "both"/, 'json: the mode'; like $out, qr/"block_link_milter" : false/, 'json: the milter';
+    like $out, qr/^  reply identity: off \(the milter does not run\)$/m, 'status: the reply identity off with the milter';
+    ($rc, $out) = run_verb(mail(block_link => 'both'), 'status'); like $out, qr/^  reply identity: on \(a reply to mail that came to a masked address goes out from it; the milter first on submission\)$/m, 'status: on';
+    ($rc, $out) = run_verb(mail(block_link => 'both', reply_identity => 0), 'status'); like $out, qr/^  reply identity: off \(reply_identity: false\)$/m, 'status: switched off';
+    $_->{cli}{opt}{json} = 1 for my $jm = mail(block_link => 'both'); ($rc, $out) = run_verb($jm, 'status'); like $out, qr/"block_link" : "both"/, 'json: the mode'; like $out, qr/"block_link_milter" : false/, 'json: the milter'; like $out, qr/"reply_identity" : true/, 'json: the reply identity';
     # the purge verb
     %{ $dbh->{links} } = (); $dbh->{links}{ 'a' x 64 } = { recipients => '[]', old => 1 }; $dbh->{links}{ 'b' x 64 } = { recipients => '[]' };
-    ($rc, $out) = run_verb(mail(), 'blocklink', 'purge'); is $out, "mail: dropped 1 block link older than 90 days\n", 'purge drops old links' or diag $out; is scalar keys %{ $dbh->{links} }, 1, 'the fresh one stays';
+    %{ $dbh->{replies} } = ('1|a@x' => { address => 'a@home.test', via => 'to', old => 1 }, '1|b@x' => { address => 'b@home.test', via => 'to' });
+    ($rc, $out) = run_verb(mail(), 'blocklink', 'purge'); is $out, "mail: dropped 1 block link older than 90 days\nmail: dropped 1 reply-identity record older than 400 days\n", 'purge drops old links and old reply records' or diag $out; is scalar keys %{ $dbh->{links} }, 1, 'the fresh one stays'; is scalar keys %{ $dbh->{replies} }, 1, 'the fresh record too';
+    $dbh->{reply_table} = 0; ($rc, $out) = run_verb(mail(), 'blocklink', 'purge'); is $out, "mail: dropped 0 block links older than 90 days\n", 'without the reply table: the links alone'; $dbh->{reply_table} = 1;
     $dbh->{table} = 0; ($rc, $out) = run_verb(mail(), 'blocklink', 'purge'); like $out, qr/no block links table yet/, 'without the table: says so'; $dbh->{table} = 1;
-    my $dry = mail(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($dry, 'blocklink', 'purge'); like $out, qr/would drop block links older than 90 days/, 'dry run';
+    my $dry = mail(); $dry->{cli}{opt}{'dry-run'} = 1; ($rc, $out) = run_verb($dry, 'blocklink', 'purge'); like $out, qr/would drop block links older than 90 days and reply-identity records older than 400/, 'dry run';
     my ($x_rc, $x_out, $x_err, $x) = run_verb(mail(), 'blocklink'); like $x, qr/^usage: hearth mail blocklink purge/, 'usage';
     # reconcile: off with the units running -> stopped; on from an older hearthd -> restarted
     %active = ('hearth-mail-blocklink.service' => 1, 'hearth-mail-blocklink-purge.timer' => 1); @cmds = ();

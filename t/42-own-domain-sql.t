@@ -38,7 +38,7 @@ $dbh->do('SET client_min_messages TO warning');
 # the identity schema up to the aliases' enabled flag and where a block came from (008), and the mail schema's block
 # links (the function in identity 005 and the later tables are not what is under test here)
 $dbh->do(slurp("$root/schema/identity/$_")) for qw(001_accounts.sql 002_aliases.sql 003_audit_index.sql 004_alias_enabled.sql 008_alias_blocked_from.sql);
-$dbh->do(slurp("$root/schema/mail/$_")) for qw(001_quotas.sql 002_block_links.sql 003_block_link_optout.sql);
+$dbh->do(slurp("$root/schema/mail/$_")) for qw(001_quotas.sql 002_block_links.sql 003_block_link_optout.sql 005_reply_identity.sql);
 
 my $acct = sub ($email, $status = 'active') { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email, status) VALUES (?, ?) RETURNING account_id', undef, $email, $status); $id };
 my ($ann, $bob, $off, $dot, $zed) = map { $acct->(@$_) } ['Ann@home.test'], ['bob@home.test'], ['off@home.test', 'disabled'], ['ann.smith@home.test'], ['zed@elsewhere.test'];
@@ -154,5 +154,15 @@ is_deeply [ map { [ $_->{address}, $_->{kind}, $_->{messages} ] } @seen ], [ [ '
     or diag explain \@seen;
 ok $seen[0]{last_seen}, 'when the last one came';
 is_deeply [ $links->seen($zed) ], [], 'nothing seen for an account no link names';
+
+# ---- the reply identity's table (mail 005) against the real schema
+ok $links->reply_table_ok, 'the reply identity table';
+is $links->record_reply($ann, 'orig-1@elsewhere.test', 'X@ann.home.test', 'to'), 1, 'recorded';
+is $links->record_reply($ann, 'orig-1@elsewhere.test', 'y@bob.home.test', 'cc'), 0, 'the same message again: ON CONFLICT DO NOTHING';
+is $links->reply_address($ann, 'orig-1@elsewhere.test'), 'x@ann.home.test', 'read back, lowercased'; is $links->reply_address($bob, 'orig-1@elsewhere.test'), undef, 'another account: nothing';
+ok !eval { $links->record_reply($ann, 'orig-2@elsewhere.test', 'x@ann.home.test', 'bcc'); 1 }, 'via is to, cc or envelope (the check constraint)';
+ok $links->paused('paused@home.test'), 'a paused alias is paused'; ok !$links->paused('fwd@home.test'), 'an enabled alias is not'; ok !$links->paused('x@ann.home.test'), 'nor an address with no row';
+$dbh->do("UPDATE mail.reply_identity SET received_at = now() - interval '401 days' WHERE message_id = 'orig-1\@elsewhere.test'");
+is $links->reply_address($ann, 'orig-1@elsewhere.test'), undef, 'past 400 days: not for a reply any more'; is $links->purge_replies, 1, 'and purged';
 
 done_testing;
