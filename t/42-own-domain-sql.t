@@ -38,7 +38,7 @@ $dbh->do('SET client_min_messages TO warning');
 # the identity schema up to the aliases' enabled flag and where a block came from (008), and the mail schema's block
 # links (the function in identity 005 and the later tables are not what is under test here)
 $dbh->do(slurp("$root/schema/identity/$_")) for qw(001_accounts.sql 002_aliases.sql 003_audit_index.sql 004_alias_enabled.sql 008_alias_blocked_from.sql);
-$dbh->do(slurp("$root/schema/mail/$_")) for qw(001_quotas.sql 002_block_links.sql 003_block_link_optout.sql 004_reply_identity.sql);
+$dbh->do(slurp("$root/schema/mail/$_")) for qw(001_quotas.sql 002_block_links.sql 003_block_link_optout.sql 005_reply_identity.sql);
 
 my $acct = sub ($email, $status = 'active') { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email, status) VALUES (?, ?) RETURNING account_id', undef, $email, $status); $id };
 my ($ann, $bob, $off, $dot, $zed) = map { $acct->(@$_) } ['Ann@home.test'], ['bob@home.test'], ['off@home.test', 'disabled'], ['ann.smith@home.test'], ['zed@elsewhere.test'];
@@ -155,7 +155,7 @@ is_deeply [ map { [ $_->{address}, $_->{kind}, $_->{messages} ] } @seen ], [ [ '
 ok $seen[0]{last_seen}, 'when the last one came';
 is_deeply [ $links->seen($zed) ], [], 'nothing seen for an account no link names';
 
-# ---- the reply identity's table (mail 004) against the real schema
+# ---- the reply identity's table (mail 005) against the real schema
 ok $links->reply_table_ok, 'the reply identity table';
 is $links->record_reply($ann, 'orig-1@elsewhere.test', 'X@ann.home.test', 'to'), 1, 'recorded';
 is $links->record_reply($ann, 'orig-1@elsewhere.test', 'y@bob.home.test', 'cc'), 0, 'the same message again: ON CONFLICT DO NOTHING';

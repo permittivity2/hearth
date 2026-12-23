@@ -330,7 +330,7 @@ mode or `calendar_links` on; `reply_identity: false` turns it off, and the foote
 
 - **Inbound** (port 25, the edge listener), for **every** account a message came to through a masked address -- an
   alias, a catch-all hit, an address at the account's own domain -- the milter records `(account, Message-ID) -> the
-  address it came to` in `mail.reply_identity` (schema mail 004): the same choice as the footer line (first on To,
+  address it came to` in `mail.reply_identity` (schema mail 005): the same choice as the footer line (first on To,
   else Cc, else the envelope), nothing when the message came to the account's own address. Unlike the line, the record
   is made whatever the mode (`header` too), for an account that switched the footer off, and for each account of a
   message that reached two -- a row is private where the footer is shared. What is kept: the account, the id and the

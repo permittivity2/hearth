@@ -4,7 +4,7 @@ use JSON::PP ();
 use Hearth::Util ();
 
 # The SQL behind the click-to-block link (mail.block_links, schema/mail/002) and its
-# neighbours: the footer opt-out (003) and the reply identity (004). The milter writes a
+# neighbours: the footer opt-out (003) and the reply identity (005). The milter writes a
 # row per message it links; the login service reads one back when the link is opened. One
 # object per database handle. A link is good for `days` (90): find() ignores older rows,
 # purge() drops them.
@@ -56,7 +56,7 @@ sub purge ($self) {
     return $n eq '0E0' ? 0 : $n + 0;
 }
 
-# ---- the reply identity (mail.reply_identity, schema/mail/004): which masked address a message came to ----
+# ---- the reply identity (mail.reply_identity, schema/mail/005): which masked address a message came to ----
 # The milter records one row per (account, Message-ID) for a message that came to a masked address of the
 # account; on submission it asks for the address a reply's In-Reply-To names. A row lives `reply_days` (400:
 # people answer old mail; old prod kept its records that long), purged by the same timer as the links.

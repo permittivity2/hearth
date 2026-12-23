@@ -1,4 +1,4 @@
--- mail 004: the reply identity (features.mail.reply_identity; Hearth::Mail::BlockLink). For every inbound
+-- mail 005: the reply identity (features.mail.reply_identity; Hearth::Mail::BlockLink). For every inbound
 -- message that came to a masked address of an account, the milter records which address it came to -- the
 -- same choice as the footer's "Reply from the alias" line: the account's first address on the To line,
 -- else the first on Cc, else the first envelope recipient; nothing when it came to the account's own
