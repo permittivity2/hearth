@@ -42,6 +42,7 @@ sub excerpt ($format, $body, $max = 160) {
     if ($format eq 'html') { $t = Mojo::DOM->new(clean_html($t) =~ s{<}{ <}gr)->all_text }
     elsif ($format eq 'wiki') {
         1 while $t =~ s/\{\{[^{}]*\}\}//g;
+        $t =~ s{<(script|style)\b[^>]*>.*?</\1\s*>}{ }gis;     # what Clean drops whole, the excerpt drops too
         $t =~ s/<[^>]+>//g;
         $t =~ s/^\s*=+\s*|\s*=+\s*$//mg;
         $t =~ s/'{2,}//g;
