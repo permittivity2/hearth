@@ -357,9 +357,15 @@ sub check ($self) {
     }
     my %sc = Hearth::Storage::check($self, $self->mailbox_root, 'vmail');
     push @problems, @{ $sc{problems} // [] }; push @notes, @{ $sc{notes} // [] };
-    if (my @junk = $self->maildir_junk) {        # a dot entry that is no folder in a mailbox root breaks maildir++ (quota counts, doveadm index)
-        push @problems, 'not a folder, in a mailbox root: ' . join(', ', @junk[0 .. ($#junk > 4 ? 4 : $#junk)]) . (@junk > 5 ? ' and ' . (@junk - 5) . ' more' : '')
-            . " -- Dovecot takes every dot entry of a mailbox root for a folder and fails on this one (quota counts, doveadm index); move it out or remove it (.dovecot.sieve and .dovecot.svbin are another system's sieve: Hearth runs none), and copy maildirs in with rsync --exclude='.dovecot.s*'";
+    my @strays = $self->maildir_strays;
+    my $some = sub (@p) { join(', ', @p[0 .. ($#p > 4 ? 4 : $#p)]) . (@p > 5 ? ' and ' . (@p - 5) . ' more' : '') };
+    if (my @junk = map { $_->{path} } grep { $_->{kind} eq 'junk' } @strays) {        # a symlink (or a fifo, a socket) in a mailbox root: Dovecot takes it for a folder
+        push @problems, 'not a folder, in a mailbox root: ' . $some->(@junk)
+            . " -- Dovecot takes every dot entry of a mailbox root for a folder and follows a symlink there: one that leads nowhere or to a file fails every quota count and doveadm index of that mailbox (stat(.dovecot.sieve/tmp): Not a directory); move it out or remove it (.dovecot.sieve is another system's sieve link: Hearth runs none), and copy maildirs in with rsync --exclude='.dovecot.s*'";
+    }
+    if (my @files = map { $_->{path} } grep { $_->{kind} eq 'file' } @strays) {       # a plain file there: Dovecot skips it, so nothing fails -- a note
+        push @notes, 'stray files in a mailbox root: ' . $some->(@files)
+            . " -- Dovecot skips a plain file there, nothing fails; remove them when convenient (a .nfs* name is the NFS client's leftover of a file deleted while still open: one younger than a day is not named here)";
     }
     if ((my %e = $self->edge_ports) && !$self->config->is_enabled('firewall')) {
         push @problems, 'fleet.edges is set but the firewall feature is off: the edge listeners (' . join(', ', sort { $a <=> $b } values %e)
@@ -1452,20 +1458,34 @@ sub mailbox_count ($self) {
     return $n;
 }
 
-# Dovecot's maildir++ layout takes every dot entry in a mailbox root (<root>/<domain>/<user>/.Sent) for a folder, and a dot
-# entry that is NOT a directory breaks it: stat(.dovecot.sieve/tmp) fails "Not a directory" on every quota count and every
-# doveadm index of that mailbox. Old prod's maildirs carried `.dovecot.sieve` (a symlink to the active sieve script) and
-# `.dovecot.svbin` (its compiled form) in three mailbox roots, and an rsync brought them along (Hearth runs no sieve).
-# The paths of such entries, up to $limit, for the doctor; the mailbox roots walked as this process can -- a share an
+# Dovecot's maildir++ layout takes every dot entry in a mailbox root (<root>/<domain>/<user>/.Sent) for a folder. It reads
+# the entry's type from the directory: a plain file is skipped, a symlink is followed -- and one that leads nowhere or to a
+# file breaks the mailbox: stat(.dovecot.sieve/tmp) fails "Not a directory" on every quota count and every doveadm index of
+# it. Old prod's maildirs carried `.dovecot.sieve` (a symlink to the active sieve script) and `.dovecot.svbin` (its compiled
+# form, a plain file) in three mailbox roots, and an rsync brought them along (Hearth runs no sieve): Dovecot complained
+# about the symlink 376 times and about the file never. A shared store also grows `.nfs<hex>` files: the NFS client's
+# bookkeeping of a file deleted while a process still held it open, gone when it is closed -- a live one is normal and
+# must not be named (the doctor would flap with every index rotation); one older than a day is a leftover.
+# maildir_strays: every dot entry of a mailbox root that is no folder, up to $limit, as { path, kind, type, mtime } --
+# kind 'junk' (a symlink, a fifo, a socket: Dovecot fails on it) or 'file' (a plain file: Dovecot skips it); maildir_junk
+# and maildir_stray_files are the paths of each kind. The mailbox roots are walked as this process can -- a share an
 # unprivileged container's root cannot read (the domain directories are vmail's 2700) is walked as vmail through find when
 # we are root and vmail exists, and left alone otherwise. Never dies.
 # the find as vmail, from / -- find goes back to its first directory when it is done and exits 1 when vmail may not enter it
-# (root's home under a timer, the operator's by hand), which had every stray entry of a shared store ignored (gap 29)
-sub maildir_junk_cmd ($root) { return ('runuser', '-u', 'vmail', '--', 'sh', '-c', 'cd / && exec find "$@"', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd') }
+# (root's home under a timer, the operator's by hand), which had every stray entry of a shared store ignored (gap 29);
+# -xtype d drops a symlink to a directory (a folder), -printf gives the type letter and the mtime with the path
+sub maildir_junk_cmd ($root) { return ('runuser', '-u', 'vmail', '--', 'sh', '-c', 'cd / && exec find "$@"', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd', '!', '-xtype', 'd', '-printf', '%y %T@ %p\n') }
 
-sub maildir_junk ($self, $limit = 200, %o) {
+sub maildir_strays ($self, $limit = 200, %o) {
     my $root = $self->mailbox_root;
-    my @junk;
+    my $now = $o{now} // time;
+    my (@strays, %seen);
+    my $add = sub ($path, $type, $mtime) {
+        return if $seen{$path}++;
+        my $kind = $type eq 'f' ? 'file' : 'junk';
+        return if $kind eq 'file' && $path =~ m{/\.nfs[0-9a-fA-F]+$} && $now - $mtime < 86400;   # NFS's own bookkeeping, still live
+        push @strays, { path => $path, kind => $kind, type => $type, mtime => $mtime };
+    };
     my $denied = 0;
     my @domains;
     # on a shared store root may not even open the root (the server squashes it): that is "denied" too, and the find as vmail
@@ -1476,21 +1496,32 @@ sub maildir_junk ($self, $limit = 200, %o) {
         for my $user (sort grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh) {
             opendir my $mh, "$root/$dom/$user" or do { $denied++; next };
             for my $e (sort grep { /^\./ && $_ ne '.' && $_ ne '..' } readdir $mh) {
-                next if -d "$root/$dom/$user/$e";          # a folder (a symlink to one serves as one)
-                push @junk, "$root/$dom/$user/$e";
-                last DOMAIN if @junk >= $limit;
+                my $p = "$root/$dom/$user/$e";
+                next if -d $p;                              # a folder (a symlink to one serves as one)
+                my @st = lstat $p or next;
+                $add->($p, (-l _ ? 'l' : -f _ ? 'f' : 'o'), $st[9]);
+                last DOMAIN if @strays >= $limit;
             }
             closedir $mh;
         }
         closedir $uh;
     }
     my $as_root = $o{as_root} // ($> == 0 ? 1 : 0); my $vmail = $o{vmail} // (getpwnam('vmail') ? 1 : 0);   # the tests say so themselves
-    if ($denied && $as_root && $vmail && @junk < $limit) {     # a share this root cannot read: vmail can
+    if ($denied && $as_root && $vmail && @strays < $limit) {     # a share this root cannot read: vmail can
         my ($rc, $out) = $self->runner->(maildir_junk_cmd($root));
-        if ($rc == 0) { my %seen = map { $_ => 1 } @junk; push @junk, grep { !$seen{$_}++ } grep { length } split /\n/, $out // ''; splice @junk, $limit if @junk > $limit }
+        if ($rc == 0) {
+            for my $line (grep { length } split /\n/, $out // '') {
+                my ($t, $m, $p) = split / /, $line, 3;
+                next unless defined $p && length $p;
+                $add->($p, $t, int($m // 0));
+                last if @strays >= $limit;
+            }
+        }
     }
-    return @junk;
+    return @strays;
 }
+sub maildir_junk        ($self, $limit = 200, %o) { return map { $_->{path} } grep { $_->{kind} eq 'junk' } $self->maildir_strays($limit, %o) }
+sub maildir_stray_files ($self, $limit = 200, %o) { return map { $_->{path} } grep { $_->{kind} eq 'file' } $self->maildir_strays($limit, %o) }
 
 sub status_text ($self) {
     my $smtp = $self->banner(25);

@@ -244,22 +244,31 @@ is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 's
     symlink "sieve/roundcube.sieve", "$d/vhosts/home.test/ann/.dovecot.sieve"; spew_atomic("$d/vhosts/home.test/ann/.dovecot.svbin", "bin\n");
     symlink "nowhere", "$d/vhosts/home.test/bob/.dovecot.sieve";        # dangling
     mkdir "$d/vhosts/home.test/bob/.Drafts";
-    is_deeply [ mail()->maildir_junk ], [ "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve" ], 'maildir_junk: the sieve link, the compiled script, a dangling link; the folders are not junk';
-    my $p = join "\n", @{ mail()->check->{problems} };
-    like $p, qr/^not a folder, in a mailbox root: \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.sieve, \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.svbin, \Q$d\E\/vhosts\/home\.test\/bob\/\.dovecot\.sieve -- Dovecot takes every dot entry of a mailbox root for a folder and fails on this one \(quota counts, doveadm index\); move it out or remove it \(\.dovecot\.sieve and \.dovecot\.svbin are another system's sieve: Hearth runs none\), and copy maildirs in with rsync --exclude='\.dovecot\.s\*'$/m, 'the doctor names each one and the fix' or diag $p;
-    unlink "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve";
-    is_deeply [ Hearth::Mail::maildir_junk_cmd('/var/mail/vhosts') ], [ qw(runuser -u vmail -- sh -c), 'cd / && exec find "$@"', qw(find /var/mail/vhosts -mindepth 3 -maxdepth 3 -name .* ! -type d) ], 'the find as vmail runs from / (find exits 1 when it cannot go back to a directory vmail may not enter: the junk was ignored)';
+    # the NFS client's leftovers of files deleted while open: a live one (young) is normal, an old one a stray file
+    spew_atomic("$d/vhosts/home.test/bob/.nfs000000000001124200000143", "idx\n"); utime time - 3 * 86400, time - 3 * 86400, "$d/vhosts/home.test/bob/.nfs000000000001124200000143";
+    spew_atomic("$d/vhosts/home.test/bob/.nfs0000000000013a7a000006a7", "idx\n");
+    is_deeply [ mail()->maildir_junk ], [ "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/bob/.dovecot.sieve" ], 'maildir_junk: the sieve link and a dangling link (Dovecot follows a symlink); the folders and the plain files are not junk';
+    is_deeply [ mail()->maildir_stray_files ], [ "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.nfs000000000001124200000143" ], 'maildir_stray_files: the compiled script and the three-day-old NFS leftover; the live NFS leftover is not named';
+    is_deeply [ map { "$_->{kind}:$_->{type}" } mail()->maildir_strays ], [ 'junk:l', 'file:f', 'junk:l', 'file:f' ], 'maildir_strays: kind and type of each';
+    my $c = mail()->check; my $p = join "\n", @{ $c->{problems} }; my $n = join "\n", @{ $c->{notes} };
+    like $p, qr/^not a folder, in a mailbox root: \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.sieve, \Q$d\E\/vhosts\/home\.test\/bob\/\.dovecot\.sieve -- Dovecot takes every dot entry of a mailbox root for a folder and follows a symlink there: one that leads nowhere or to a file fails every quota count and doveadm index of that mailbox \(stat\(\.dovecot\.sieve\/tmp\): Not a directory\); move it out or remove it \(\.dovecot\.sieve is another system's sieve link: Hearth runs none\), and copy maildirs in with rsync --exclude='\.dovecot\.s\*'$/m, 'the doctor names each symlink and the fix' or diag $p;
+    unlike $p, qr/svbin|\.nfs/, 'the plain files are no problem';
+    like $n, qr/^stray files in a mailbox root: \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.svbin, \Q$d\E\/vhosts\/home\.test\/bob\/\.nfs000000000001124200000143 -- Dovecot skips a plain file there, nothing fails; remove them when convenient \(a \.nfs\* name is the NFS client's leftover of a file deleted while still open: one younger than a day is not named here\)$/m, 'the doctor notes the plain files, not the live NFS leftover' or diag $n;
+    unlink "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve", "$d/vhosts/home.test/bob/.nfs000000000001124200000143", "$d/vhosts/home.test/bob/.nfs0000000000013a7a000006a7";
+    is_deeply [ Hearth::Mail::maildir_junk_cmd('/var/mail/vhosts') ], [ qw(runuser -u vmail -- sh -c), 'cd / && exec find "$@"', qw(find /var/mail/vhosts -mindepth 3 -maxdepth 3 -name .* ! -type d ! -xtype d -printf), '%y %T@ %p\n' ], 'the find as vmail runs from / (find exits 1 when it cannot go back to a directory vmail may not enter: the junk was ignored), drops a symlink to a folder, prints type and mtime';
     # a shared store root cannot read at all (the server squashes root): the find as vmail is the only look, and it counts
     {
         my $locked = "$d/vhosts-locked"; mkdir $locked; chmod 0000, $locked;
-        my @seen; my $fake = sub (@cmd) { push @seen, "@cmd"; return ("@cmd" =~ /runuser/ ? (0, "$locked/home.test/ann/.dovecot.sieve\n$locked/home.test/bob/.probe\n", '') : (0, '', '')) };
+        my $young = time - 600;
+        my @seen; my $fake = sub (@cmd) { push @seen, "@cmd"; return ("@cmd" =~ /runuser/ ? (0, "l 1700000000.1234567890 $locked/home.test/ann/.dovecot.sieve\nl 1700000000.0000000000 $locked/home.test/bob/.probe\nf 1600000000.5000000000 $locked/home.test/bob/.nfs0000000000013b47000006af\nf $young.2500000000 $locked/home.test/ann/.nfs00000000000111110000000f\nf 1600000000.0000000000 $locked/home.test/ann/.dovecot.svbin\n", '') : (0, '', '')) };
         my $lm = mail(mailbox_root => $locked); $lm->{runner} = $fake;
-        is_deeply [ $lm->maildir_junk(200, as_root => 1, vmail => 1) ], [ "$locked/home.test/ann/.dovecot.sieve", "$locked/home.test/bob/.probe" ], 'an unreadable root: the find as vmail decides';
+        is_deeply [ $lm->maildir_junk(200, as_root => 1, vmail => 1) ], [ "$locked/home.test/ann/.dovecot.sieve", "$locked/home.test/bob/.probe" ], 'an unreadable root: the find as vmail decides the junk';
+        is_deeply [ $lm->maildir_stray_files(200, as_root => 1, vmail => 1) ], [ "$locked/home.test/bob/.nfs0000000000013b47000006af", "$locked/home.test/ann/.dovecot.svbin" ], 'and the stray files: the old NFS leftover and the compiled script, not the live leftover';
         like "@seen", qr/runuser -u vmail -- sh -c cd \/ && exec find/, 'run as vmail from /';
         is_deeply [ $lm->maildir_junk(200, as_root => 0, vmail => 1) ], [], 'not root: nothing to run as vmail with, nothing said';
         chmod 0755, $locked;
     }
-    is_deeply [ mail()->maildir_junk ], [], 'cleaned up: nothing'; unlike join("\n", @{ mail()->check->{problems} }), qr/not a folder/, 'the doctor is quiet';
+    is_deeply [ mail()->maildir_strays ], [], 'cleaned up: nothing'; $c = mail()->check; unlike join("\n", @{ $c->{problems} }, @{ $c->{notes} }), qr/not a folder|stray files/, 'the doctor is quiet';
     is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 'the folders did not count as mailboxes';
     system 'rm', '-rf', "$d/vhosts/home.test/ann/.Sent", "$d/vhosts/home.test/ann/sieve", "$d/vhosts/home.test/bob/.Drafts";
 }

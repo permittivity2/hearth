@@ -1,3 +1,22 @@
+hearthd (0.88.4) unstable; urgency=medium
+
+  [ mail ]
+  * The doctor tells a symlink from a plain file among the dot entries of a
+    mailbox root: Dovecot reads the entry's type from the directory, skips a
+    plain file and follows a symlink -- the production mail trio showed
+    "not a folder, in a mailbox root" for three .nfs<hex> files (the NFS
+    client's leftovers of files deleted while open, dated months before the
+    cutover and brought along by the rsync) that Dovecot never complained
+    about, while the imported .dovecot.sieve symlink drew 376 complaints. A
+    symlink (or a fifo, a socket) stays a problem; a plain file is a note
+    ("stray files in a mailbox root ... remove them when convenient"); a
+    .nfs<hex> file younger than a day is NFS's own bookkeeping, still live,
+    and is not named at all (the doctor would flap with every index
+    rotation). maildir_strays gives the doctor every entry with its kind;
+    the find as vmail drops a symlink to a folder (-xtype d) and prints the
+    type and the mtime. Tests for each kind, docs/mail.md updated.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 08:19:43 -0600
 hearthd (0.88.3) unstable; urgency=medium
 
   [ mail ]
