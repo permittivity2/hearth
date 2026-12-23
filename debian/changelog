@@ -1,3 +1,214 @@
+hearthd (0.88.0) unstable; urgency=medium
+
+  [ notes ]
+  * The pane: every page keeps the list -- a search box, the notebooks as
+    tabs (All, Pinned, each with its count), the open notebook's folders as
+    a tree, then its notes, the open one marked; opening a note never loses
+    the list. The list's context (?notebook=, &folder=, ?pinned=1, ?q=) is
+    kept by a note's links. On a phone the list page is the pane, a note
+    page has a Notebooks drawer and a Notes button back, no script needed.
+  * Keys: Esc back to the list (closes the drawer first; never in the
+    editor), j/k the next/previous note, / the search box, n new, e edit.
+  * Formats: every note has one -- markdown (the default, every note so
+    far), text (as typed, URLs linked), html (through an allowlist gate:
+    scripts, styles, iframes, forms, svg, handlers, javascript:/data: URLs
+    and style/id/class never come back) and wiki (MediaWiki markup:
+    headings, ''em''/'''bold''', * # ; : lists, ---- , {| |} tables, [url
+    text], <pre>/<nowiki>; templates, refs, magic words dropped). Chosen in
+    the editor, named in the pane, kept by export, import and the API.
+  * [[Title]] and [[Title|shown as]] link notes in markdown and wiki bodies
+    (case ignored, the note's own notebook first); a title no note has is a
+    "make this note" link to the editor, prefilled; plain text on a share
+    page. Hearth::Markdown takes a resolver for them.
+  * Folders inside a notebook: a path on the note (Taxes/2025) typed in the
+    editor, a tree in the pane, a folder lists what is in it and under it,
+    Rename moves the subtree, Remove puts the notes at the notebook's root;
+    a folder needs a notebook. /folders/rename; the API and the export
+    carry `folder`; GET /api/notebooks lists each notebook's folders.
+  * Versions: a save that changes title, body or format keeps what was
+    there (features.notes.versions_kept, 20); /n/<id>/versions lists them,
+    one shows rendered, Restore makes it the note by an ordinary save (so
+    the current text is kept too). GET /api/notes/<id>/versions.
+  * hearth notes import takes format and folder; --replace overwrites the
+    live note of the same title and notebook with everything the line
+    carries (a version kept), for re-importing the old system's notes with
+    their formats and folders. Reports name the format and the folder.
+  * hearth notes export names each file by its format (.md .txt .html
+    .wiki) under notebook/folder directories; notes.jsonl carries format
+    and folder.
+  * Schema notes 004 (format + a title index), 005 (folder), 006
+    (notes.versions, cascading from the note and the account).
+  * The editor's datalists close their <option> tags (Mojo::DOM mis-nested
+    the form after an unclosed one).
+
+  [ login ]
+  * The click-to-block link's page is "Manage blocked addresses", like the
+    old system's: the message's addresses not blocked yet, ticked, "Add to
+    block list"; the account's whole block list under it (a filter box,
+    Unblock per row, "blocked <when> from this message's link" on the rows
+    this link made); a Manage account button. A second click on the same
+    link shows the address sitting in the block list.
+  * POST /block/<token> comes back to the page (a redirect, no "Blocked"
+    page); POST /block/<token>/unblock resumes a row from the page (same
+    origin, signed in). Signed in as an account the message was not sent
+    to: the page says so and offers nothing, not even the visitor's list.
+  * The account page in collapsible blocks (<details>, script-free): Your
+    addresses, Blocked addresses, Your domains, Block an address, The
+    footer link in your mail; the count in each title, open with eight
+    rows or fewer, "Show all N" past that; a filter box over the two lists
+    (hides rows as you type); one form per list with a button per row --
+    1,600 rows stay light.
+  * Blocked addresses say when and where from: from a message's link, on
+    the account page, by an administrator (hearth account alias disable).
+  * The admin page shows every account's mailbox and drive folder use
+    against its limit, with an edit per row (500M, 2G, 1T, 0, or default),
+    the suite's defaults read-only above the list, and an account over a
+    limit marked; POST /admin/accounts/limit writes mail.quotas and
+    drive.quotas straight in the suite's database (Hearth::Quotas) -- the
+    login runs on nodes without mail. A feature whose tables are not in
+    the database shows nothing and says so.
+
+  [ identity ]
+  * Schema 008: identity.aliases.blocked_at, blocked_via, blocked_link --
+    where a block came from and the link's token; written by block_alias
+    and the cli's alias disable, cleared by unblock; read only where the
+    columns exist (a login node ahead of the leader's migration still
+    answers); the audit event alias.blocked carries the link's first
+    characters.
+
+  [ mail ]
+  * The footer carries "Reply from the alias: a reply to this message goes
+    out from <alias>." above the block line when the message came to a
+    masked address of the one account it is for (first on To, else Cc,
+    else the envelope; the account's own address or two accounts: no
+    line); plain and HTML parts, in the body and both modes; the account's
+    footer switch covers it. The milter keeps To and Cc for the choice;
+    its log says "with the reply line".
+  * The reply identity (features.mail.reply_identity, on whenever the
+    block-link milter runs; false turns it off): a reply to mail that came
+    to a masked address goes out from that address, as the footer's "Reply
+    from the alias" line says. Inbound, the milter records (account,
+    Message-ID) -> the address the message came to (mail.reply_identity,
+    schema mail 005, 400 days, purged by the links' timer; nothing when it
+    came to the own address). On submission (an authenticated client, never
+    port 25) a reply From the own address whose In-Reply-To (else the last
+    References id) names a recorded message of the same account gets its
+    From (display name kept), a Reply-To/Sender naming the own address, and
+    the envelope sender (chgfrom) rewritten to that address; a From already
+    set to a masked address is left alone. One journal line per rewrite, no
+    addresses. The milter checks the address still resolves to the account
+    and is not blocked.
+  * Postfix: the submission service (587 and the edge's) gets its own
+    milter order, the block-link milter first and opendkim after it, so the
+    signature covers the rewritten From (d= the mail domain: an own alias
+    domain aligns relaxed); inbound keeps opendkim first and the milter
+    last. A service parameter hearth no longer wants leaves master.cf.
+  * With reply_identity false the footer carries no reply line (it would
+    be untrue). hearth mail status shows the reply identity; the doctor
+    notes reply_identity set with the milter off; hearth mail blocklink
+    purge drops the old records too.
+  * hearth mail usage: doveadm -f tab quota get -A into mail.usage (bytes,
+    messages, when), every 10 minutes by hearth-mail-usage.timer on the
+    node that holds the mail vip; hearth mail quota <email> refreshes that
+    row too and says OVER THE QUOTA when it is. The userdb now has an
+    iterate_query (the active accounts), which -A needs (Dovecot 2.3 and
+    2.4) -- the upgrade's apply restarts Dovecot once for it.
+  * The doctor names every mailbox over its limit with its use and limit
+    (gap 33); a note while nothing is recorded yet where mailboxes exist.
+  * mail.prom for the textfile collector: hearth_mail_quota_bytes,
+    hearth_mail_quota_used_bytes, hearth_mail_quota_messages per account,
+    hearth_mail_quota_default_bytes, hearth_mail_usage_counted_seconds;
+    forget removes it. Alerts HearthMailboxOverQuota and
+    HearthMailboxNearlyFull.
+  * The effective features.mail.quota is recorded in mail.settings
+    (default_quota_mb) at every apply, for the admin page (schema mail/004).
+  * The doctor names every dot entry in a mailbox root that is not a
+    directory (.dovecot.sieve, .dovecot.svbin from another system) with the
+    fix; the migration page says to rsync maildirs with
+    --exclude='.dovecot.s*' (gap 29).
+
+  [ drive ]
+  * The effective features.drive.quota is recorded in drive.settings at
+    every apply, for the admin page (schema drive/006).
+
+  [ db ]
+  * Superuser SQL (GRANT, roles) is run again after a short wait when
+    PostgreSQL refuses a catalog race ("tuple concurrently updated"), four
+    times, before it is an error that says so -- two nodes applying at once
+    no longer fail (gap 1).
+
+  [ dns ]
+  * A dns node that cannot hear a node of the fleet never shrinks a zone:
+    while any fleet node has never answered, a zone is only added to, what
+    the database holds beyond this node's view is kept, and the doctor
+    names it as a problem (two dns nodes flapped the zones every minute
+    before) (gap 2).
+  * hearth status / dns status say "first refresh pending" before the first
+    ask of the fleet's nodes, not "0 records from 0 nodes" (gap 5).
+
+  [ fleet ]
+  * hearth fleet key --line prints the bare allow line alone, for scripts
+    (gap 3).
+  * A fleet plane block (nodes, edges, dns, metrics, ai) in
+    config.d/fleet.yml, the feature's drop-in, is a doctor problem when it
+    outranks fleet-plane.yml and a note while the two agree or there is no
+    fleet-plane.yml yet (gap 4).
+
+  [ edge ]
+  * Two IPv4 default routes on an edge are a doctor problem (the gateway
+    NAT left by the data plane once); the NAT leaves by the interface that
+    carries a listen address; Hearth::Node::ipv4_default_routes (gap 6).
+
+  [ theme ]
+  * The launcher lists the suite's apps: in a fleet, every app enabled on
+    any node of the last fleet overview (the suite's database, else the
+    file), read at most once a minute, plus this node's own; Roundcube's
+    menu follows (gap 12).
+
+  [ daemons ]
+  * hearth apply restarts a daemon whose configuration changed since it
+    started (theme.sites, a feature enabled, its own block), naming the
+    keys; recorded in /var/lib/hearth/daemons/<name>.config.json;
+    fleet.masters and other features' settings do not count; the fleet
+    listener re-reads its config itself (gap 13).
+
+  [ apply ]
+  * hearth enable a b c: the modules that collect from the others
+    (certificates, web, dns) catch up once, after the last feature -- one
+    certificate issuance and one restart of the consumers, not one per
+    feature (gap 22).
+
+  [ certificates ]
+  * A pre-flight whose every candidate fails on the lookup blames the
+    resolver: nothing set aside, no customer bundle ordered, the round
+    fails naming the cause, the doctor says so until a round gets answers
+    (gap 25).
+  * A pull never installs a certificate older than the one here (notBefore,
+    then issued_at), --force or not; a node that sees the database takes
+    the row's fingerprint as the newest, the peers only say where to fetch
+    (gap 26).
+  * hearth apply on a puller pulls and links the suite's bundles (a test
+    guards the path; gap 32).
+
+  [ util ]
+  * Hearth::Util::bytes_text: a byte count as people read it (B, KB, then
+    size_text's words); Hearth::Quotas: the limits of mail and the drive
+    as the suite's database holds them, for whoever reads them from
+    another node.
+
+  [ migration ]
+  * contrib/homelab-export.pl notes sends the folder path (notes.folders
+    walked by parent_id) as `folder`.
+
+  [ docs ]
+  * notes.md rewritten; mail.md: the block page, the reply line, quotas and
+    the mail metrics; login.md: the account page's blocks, the link page,
+    the admin page's limits; fleet.md: an operator's box is a master, not a
+    member (and deploying.md step 10); db, dns, edge, theme, certificates,
+    migration, metrics pages for the gaps above.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 04:38:54 -0600
+
 hearthd (0.87.1) unstable; urgency=medium
 
   [ fleet ]
