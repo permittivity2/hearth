@@ -36,7 +36,9 @@ once signed in. Self-service for the account, in **blocks** -- each a `<details>
 open when it holds a few rows (eight or fewer), closed with *Show all N* past that, no script behind it; the two
 lists carry a **filter box** that hides rows as you type (a small script; the list is complete without it). An
 account with 1,600 masked addresses gets a page that is plain HTML with 1,600 rows and one form per list, not
-1,600 forms:
+1,600 forms. A **bar at the left** (the admin page's menu, the notes pane's pattern: a column beside the page on
+a desktop, a drawer behind a Menu button on a phone) has one item per block with its count; choosing one opens
+that block and marks the item, and the address bar's `#blocked` does the same on arrival. The blocks:
 
 - **Your addresses** -- the account's **own domain** explained (`ann@example.com` owns `ann.example.com`: every
   address at it is hers and lands in her mailbox, nothing to set up; `docs/mail.md`, "Every account's own
@@ -53,8 +55,11 @@ account with 1,600 masked addresses gets a page that is plain HTML with 1,600 ro
   domain keeps working; unblocking resumes the row and clears where it came from.
 - **Your domains** -- the domains whose mail reaches the account as a whole: its own domain, and every catch-all
   an administrator pointed at it (a paused one says so and sits in the block list too).
-- **Block an address** -- a box for one of yours that is not listed yet (`shop@ann.example.com`). Nobody makes
-  aliases here: there is no form for one, by design.
+- **Block/Unblock an address** -- one box for an address of yours and two buttons. After two characters the
+  page suggests your own addresses (the delivering and the blocked ones, the blocked marked; `GET
+  /account/suggest?q=` answers `[{ address, blocked }]`, ten at most); *Block* refuses mail to it from then on,
+  *Unblock* lets it through again. Blocking an address that is blocked, or unblocking one that is not, is a plain
+  notice, not an error. Nobody makes aliases here: there is no form for one, by design.
 - **The footer link in your mail** -- the per-account switch for the footer the mail feature puts into inbound
   mail: the click-to-block link and the "Reply from the alias" line (below, "The footer link, per account"). Other
   per-account mail switches belong here as they come.
@@ -66,6 +71,7 @@ account with 1,600 masked addresses gets a page that is plain HTML with 1,600 ro
 ```
 GET  /                         on account.<base_domain>: 302 to /account (nginx); on login.<base_domain>: /account when signed in, else /login
 GET  /account                  the page (sends you to /login?next=/account when signed out)
+GET  /account/suggest          ?q= (two characters or more): your own addresses that contain it, [{ address, blocked }], ten at most
 POST /account/password         current, password, password2
 POST /account/block            address (one of yours: at your own domain, an alias, an address your catch-all takes)
 POST /account/unblock          address (a blocked one of yours)
@@ -204,34 +210,119 @@ so it holds across restarts and nodes sharing a database.
 
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
-and the Admin entries of the account menu on every page, which a plain user never sees). Its first section is
-**the fleet**: every node this one asks and every feature on it, ok/problem/down, compact, with a link to the
-full screen at **`/admin/fleet`** (the Fleet tile; `docs/fleet.md`, "The fleet screen") -- read from the
-overview the masters' timer keeps in the suite's database (else the file here, when this node is a master too),
-never asked of a node inside a request; the grid says whose it is and how old ("from node-a, 40 s ago"), and
-without one the section says so plainly and what makes a master. `/admin/fleet.json` serves the same
-structure. Then every account with status, roles and
-creation date; add an account (email, name, password, admin role) or invite someone (no password: they set
-one through a mailed link, or a link shown to you); disable or enable one (its sessions end); set someone's
-password (their sessions end) or mail them a reset link; grant or revoke the admin role. You cannot disable
-your own account or take your own admin role from there, and removing an account for good stays a
-command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
-page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
+and the Admin entries of the account menu on every page, which a plain user never sees). Plain users get 403;
+signed-out visitors go to the sign-in form and back. One shell for every page: a **menu at the left** (the notes
+pane's pattern, a drawer behind a Menu button on a phone) with the active item marked -- Home, Fleet, Accounts,
+Invite, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
+Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
+every account: that list grows for ever; it is searched.
+
+- **Home** (`/admin`) -- a box to find an account, then three cards: the fleet (nodes, reachable, features with
+  problems, and the problem lines from the overview), the accounts by status, the requests in flight.
+- **Fleet** (`/admin/fleet`, `/admin/fleet.json`) -- the fleet screen (`docs/fleet.md`, "The fleet screen"): every
+  node this suite asks and every feature on it, ok/problem/down, read from the overview the masters' timer keeps
+  in the suite's database (else the file here, when this node is a master too), never asked of a node inside a
+  request; the grid says whose it is and how old and repaints itself every 30 seconds; without one the page says
+  so plainly and what makes a master.
+- **Accounts** (`/admin/accounts`) -- the search box: from two characters the page suggests accounts by address
+  and name (`GET /admin/accounts/suggest?q=` -> `[{ email, display_name, status }]`, ten at most, the ones whose
+  address starts with the text first); Open takes an exact address to its page and anything else to the list of
+  matches (fifty at most). Shortcuts with their counts: Suspended, Archived, Over a limit (the accounts over
+  their mailbox or drive limit, from the quota tables).
+- **The account page** (`/admin/accounts/show?email=`) -- who it is: address, name, **status in words** with its
+  stamp (active; *suspended* since; *archived* since), roles, since when, the last sign-in (from the account's
+  audit rows), open sessions, whether a password is set; its **limits** (below); its recent activity, with a link
+  to all of it; and the **actions**, one panel each:
+  - *Suspend* / *Unsuspend* -- status `disabled` / `active`: a suspended account is signed out everywhere, and
+    sign-in, IMAP, SMTP and delivery to it and its addresses are refused (every gate reads `status = 'active'`);
+    everything is kept.
+  - *Set a password* (their sessions end) and the *Reset link* -- mailed to them, or shown for you to hand over any
+    other way; an account without a password gets an invitation link instead.
+  - *Admin role* -- make admin / revoke admin.
+  - *Archive* / *Restore* -- status `archived` (identity 009): locked out exactly like a suspended account, everything
+    kept (mail, files, notes, calendars), out of the day-to-day lists and counts; meant for an account that is over
+    but may come back. Restore makes it active again. `hearth account archive|restore <email>` do the same.
+  - *Delete* -- for good, after the address is typed to confirm: the identity rows go now (status deleted, every
+    session ended, the credentials dropped, then the account row purged with everything hanging from it: aliases,
+    roles, tokens), and one request per store feature the suite has (the fleet overview says which of mail, drive
+    and calendar it runs) asks the nodes to remove the mailbox, the drive folder and the calendars
+    (`mail|drive|calendar.purge-account { email, account_id }`), which they do within a minute -- the notice says
+    what went now and what follows, and Requests shows it. Without the request queue (below) the notice says the
+    files stay and names `sudo hearth account deprovision <email> --purge` for the nodes.
+  You cannot suspend, archive or delete your own account, or take its admin role, from here.
+- **Invite** (`/admin/invite`) -- invite someone (an account without a password: they set one through a link
+  that works once, for `features.login.invite_days` days, mailed to them or shown to you) or add an account with a
+  password and, if wanted, the admin role. Both land on the new account's page.
+- **Features** (`/admin/features`) -- one card per feature of the suite (the overview's columns): how many
+  nodes run it, how many are ok / problem / down, the first problem line, and a headline from the facts the
+  nodes report (the soonest certificate expiry, the oldest last backup, the mail queue, the hearthd versions). Four
+  features have a page of their own, built from those facts (`fleet.facts`, written every minute by every node
+  with a database; `docs/fleet.md`, "Admin requests and facts"):
+  - *Certificates* (`/admin/features/certificates`) -- the suite's bundles (name, domains, days left, who ordered
+    it and when; one row per bundle though every dns node reports them) each with **Renew now**, then every node's
+    installed certificates (names, issuer, days left, bundle).
+  - *Backups* (`/admin/features/backups`) -- per node: the last archive (when, ok or failed with the error, what
+    that run added), the repository, how many archives, the next run, and **Back up now** for that node.
+  - *Mail* (`/admin/features/mail`) -- per node: the queue, the mailboxes and when their use was counted, the mail
+    store, the DKIM selectors (selector, domain, state, signing, key present).
+  - *Fleet upgrades* (`/admin/features/fleet`) -- every node's hearthd and the hearthd the apt repository offers
+    (the candidate), and when a candidate is newer than some node's version, **Upgrade the fleet to <version>**: a
+    master runs the roll-out, each node's line goes to its journal (`journalctl -t hearth` there) and the result
+    shows under Requests.
+- **Activity** (`/admin/activity`) -- the identity audit log, newest first, in words ("signed in", "sign-in
+  failed", "password set", "suspended", "archived", "deleted", "removed for good", "role granted: admin", "address
+  blocked shop@ann.example.com via page", "footer link in mail turned off", "a mail could not be sent (reset)"...),
+  with who and the client address; `?email=` one address's events alone, `?last=` 50 by default, 500 at most.
+- **Requests** (`/admin/requests`) -- the queue: what was asked, by whom and when, its state (queued, running,
+  done, failed, cancelled), the node that took it and its result; a queued request can be cancelled; the table
+  repaints itself every 15 seconds (`?fragment=1`).
+
+**How a button reaches a node.** The login daemon asks nothing of any node: a button writes a row into
+`fleet.requests` (`POST /admin/requests` with the kind -- `certificates.renew`, `backup.run`, `fleet.upgrade` -- its
+fields and, for a backup, the node; the admin's address is recorded as the asker), and every node with a database
+runs `hearth fleet requests run` each minute, takes the rows its enabled features serve (one node per row, by
+`FOR UPDATE SKIP LOCKED`), records the result, and writes its facts. A row nobody serves is failed after an hour.
+Without the table (nodes before 0.89.0, or a suite whose fleet feature has no database) every page still renders
+and says, where a button would be: "The request queue is not set up on this suite yet (it needs hearthd 0.89.0 on
+the nodes and the fleet feature with a database)."
+
+```
+GET  /admin                    home
+GET  /admin/fleet              the fleet screen (?fragment=1 the grid alone); /admin/fleet.json the overview
+GET  /admin/accounts           search (?q=), the lists (?status=disabled|archived|over), the counts
+GET  /admin/accounts/suggest   ?q= (two characters or more): [{ email, display_name, status }], ten at most
+GET  /admin/accounts/show      ?email=: the account page (anything that is not an account becomes a search)
+POST /admin/accounts/status    email, status=active|disabled|archived
+POST /admin/accounts/password  email, password
+POST /admin/accounts/role      email, role, action=grant|revoke
+POST /admin/accounts/link      email, how=mail|show   a reset link (an invitation when the account has no password yet)
+POST /admin/accounts/limit     email, feature=mail|drive, size   the account's mailbox or drive limit: a size, 0, or default
+POST /admin/accounts/delete    email, confirm (the address, typed)
+GET  /admin/invite             the invitation form and the add-account form
+POST /admin/accounts           email, name, password, admin        a new account with a password
+POST /admin/accounts/invite    email, name, admin, how=mail|show   a new account without one, and its invitation link
+GET  /admin/features           the cards;  /admin/features/certificates | backups | mail | fleet  the pages
+GET  /admin/activity           ?email=, ?last=
+GET  /admin/requests           the queue (?fragment=1 the table alone)
+POST /admin/requests           kind, its fields (bundle, force; target for backup.run), back (a page under /admin to return to)
+POST /admin/requests/cancel    request_id
+```
+The POSTs need an `Origin` under `base_domain`, like the account page's.
 
 ### Limits
-Every account's row also shows what its **mailbox** and its **drive folder** hold against their limits -- "mailbox 2.2 GB
+The account page shows what its **mailbox** and its **drive folder** hold against their limits -- "mailbox 2.2 GB
 of 1 TB", "drive 312 MB of 1 TB" -- with a small form each: type a size (`500M`, `2G`, `1.5T`; `0` or `unlimited` for
-none) or `default` and press set. An account over a limit is marked in words and colour (its address in the skin's
-error colour, "-- OVER" after the use), since over its mailbox limit it can neither receive nor move mail. Above the
-list, read-only, the suite's defaults: `features.mail.quota` and `features.drive.quota` are the mail and drive nodes'
-config, so those nodes record their effective default in the database at every `hearth apply` and the page shows
-it from there ("not recorded yet" until one has). The login node runs neither feature: it reads `mail.quotas`,
-`mail.usage`, `mail.settings`, `drive.quotas`, `drive.usage` and `drive.settings` straight through its own database
-handle (`Hearth::Quotas`, the suite's role owns the tables) and writes the quota rows the same way -- Dovecot reads
-`mail.quotas` at the next sign-in or delivery, the drive daemon reads `drive.quotas` on every request. A feature whose
-tables are not in the database (a suite without mail) shows nothing for it and says "No mail feature in this suite".
-The mailbox use is what the mail nodes last recorded (`hearth mail usage`, every ten minutes; `docs/mail.md` "Quotas"),
-the drive's the running total the drive daemon keeps (`docs/drive.md`).
+none) or `default` and press set. An account over a limit is marked in words and colour ("-- OVER" after the use),
+since over its mailbox limit it can neither receive nor move mail; the Accounts page counts and lists the accounts
+over a limit. The block's words give the suite's defaults, read-only: `features.mail.quota` and `features.drive.quota`
+are the mail and drive nodes' config, so those nodes record their effective default in the database at every `hearth
+apply` and the page shows it from there ("not recorded yet" until one has). The login node runs neither feature: it
+reads `mail.quotas`, `mail.usage`, `mail.settings`, `drive.quotas`, `drive.usage` and `drive.settings` straight through
+its own database handle (`Hearth::Quotas`, the suite's role owns the tables) and writes the quota rows the same way --
+Dovecot reads `mail.quotas` at the next sign-in or delivery, the drive daemon reads `drive.quotas` on every request. A
+feature whose tables are not in the database (a suite without mail) shows nothing for it. The mailbox use is what the
+mail nodes last recorded (`hearth mail usage`, every ten minutes; `docs/mail.md` "Quotas"), the drive's the running
+total the drive daemon keeps (`docs/drive.md`).
 
 ## The footer link, per account
 

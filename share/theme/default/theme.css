@@ -179,6 +179,22 @@ code, pre, .mono, .tabular { font-family: var(--font-mono); }
 .sidenav-btn, .btn.sidenav-btn { display: none; }   /* the label that shows the tree nav: narrow screens only (named with .btn too: the .btn rule comes later and would show it) */
 /* a count at the end of a nav item or a row: <a class="sidenav__item">Trash <span class="badge">3</span></a> */
 .badge { display: inline-block; margin-left: auto; min-width: 1.6em; padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--black-tertiary); color: var(--text-secondary); font-size: var(--app-xs); line-height: 1.7; text-align: center; font-variant-numeric: tabular-nums; }
+/* A page's own menu at the left (the admin page, the account page): the tree variant, sticky under the top bar on a desktop;
+   on a phone hidden until the bar's button ticks the checkbox before .app__body, then a drawer closed by a tap on the backdrop:
+     <body class="app has-pane"> ... <input type="checkbox" id="pane-toggle" class="sidenav-toggle sr-only">
+     <div class="app__body"><nav class="sidenav sidenav--tree sidenav--page">...</nav><label for="pane-toggle" class="pane-backdrop"></label>
+     <main class="app__main"><div class="pane-bar"><label for="pane-toggle" class="btn btn-ghost btn-sm">Menu</label></div>... */
+.sidenav--page { position: sticky; top: var(--topbar-height); max-height: calc(100vh - var(--topbar-height)); overflow-y: auto; align-self: flex-start; }
+.pane-bar, .pane-backdrop { display: none; }
+/* suggestions under a box (the admin's account search, the account page's Block/Unblock): the list hangs from the box's
+   wrapper, one row per answer, the chosen one .is-active
+     <div class="suggest"><input class="form-input" data-suggest="/url"><div class="suggest__list"><div class="suggest__item">...</div></div></div> */
+.suggest { position: relative; }
+.suggest__list { position: absolute; left: 0; right: 0; top: 100%; z-index: var(--z-dropdown); margin-top: 2px; max-height: 20rem; overflow-y: auto; background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-lg); }
+.suggest__item { padding: var(--space-2) var(--space-3); cursor: pointer; overflow-wrap: anywhere; }
+.suggest__item:hover, .suggest__item.is-active { background: var(--surface-hover); }
+.suggest__item b { font-weight: var(--weight-medium); color: var(--text-primary); }
+.suggest__item small { color: var(--text-muted); }
 
 /* --- tree ----------------------------------------------------------------
    A folder tree in the side nav. Each row is a toggle (an arrow that opens the
@@ -512,6 +528,11 @@ summary.no-marker::-webkit-details-marker { display: none; }
   .sidenav-toggle:checked ~ .app__body .sidenav--tree { display: flex; }
   .sidenav--tree .sidenav__item { width: 100%; white-space: normal; }
   .sidenav-btn, .btn.sidenav-btn { display: inline-flex; min-height: 40px; }
+  /* the page menu: a drawer over the page while the checkbox is ticked, the bar with its button above the page */
+  .sidenav--page { position: static; max-height: none; }
+  .has-pane .sidenav-toggle:checked ~ .app__body .sidenav--page { display: flex; position: fixed; top: 0; bottom: 0; left: 0; width: min(86vw, 24rem); z-index: var(--z-overlay); overflow-y: auto; background: var(--surface-raised); border-right: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
+  .has-pane .sidenav-toggle:checked ~ .app__body .pane-backdrop { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: calc(var(--z-overlay) - 1); }
+  .has-pane .pane-bar { display: flex; gap: var(--space-2); margin: 0 0 var(--space-3); }
   .tree__row, details.pop > summary.btn { min-height: 40px; }
   /* the popover becomes a sheet at the bottom of the screen, with its close button */
   .pop__panel { position: fixed; top: auto; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); z-index: var(--z-modal); min-width: 0; max-width: none; max-height: 75vh; overflow: auto; box-shadow: var(--shadow-lg); }
