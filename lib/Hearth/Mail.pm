@@ -1463,13 +1463,14 @@ sub mailbox_count ($self) {
 # (root's home under a timer, the operator's by hand), which had every stray entry of a shared store ignored (gap 29)
 sub maildir_junk_cmd ($root) { return ('runuser', '-u', 'vmail', '--', 'sh', '-c', 'cd / && exec find "$@"', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd') }
 
-sub maildir_junk ($self, $limit = 200) {
+sub maildir_junk ($self, $limit = 200, %o) {
     my $root = $self->mailbox_root;
     my @junk;
-    opendir my $dh, $root or return ();
-    my @domains = sort grep { !/^\./ && -d "$root/$_" } readdir $dh;
-    closedir $dh;
     my $denied = 0;
+    my @domains;
+    # on a shared store root may not even open the root (the server squashes it): that is "denied" too, and the find as vmail
+    # below is the only look there is -- returning nothing here hid every stray entry of a shared store (0.88.0-0.88.2)
+    if (opendir my $dh, $root) { @domains = sort grep { !/^\./ && -d "$root/$_" } readdir $dh; closedir $dh } else { $denied++ }
     DOMAIN: for my $dom (@domains) {
         opendir my $uh, "$root/$dom" or do { $denied++; next };
         for my $user (sort grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh) {
@@ -1483,7 +1484,8 @@ sub maildir_junk ($self, $limit = 200) {
         }
         closedir $uh;
     }
-    if ($denied && $> == 0 && getpwnam('vmail') && @junk < $limit) {     # a share this root cannot read: vmail can
+    my $as_root = $o{as_root} // ($> == 0 ? 1 : 0); my $vmail = $o{vmail} // (getpwnam('vmail') ? 1 : 0);   # the tests say so themselves
+    if ($denied && $as_root && $vmail && @junk < $limit) {     # a share this root cannot read: vmail can
         my ($rc, $out) = $self->runner->(maildir_junk_cmd($root));
         if ($rc == 0) { my %seen = map { $_ => 1 } @junk; push @junk, grep { !$seen{$_}++ } grep { length } split /\n/, $out // ''; splice @junk, $limit if @junk > $limit }
     }

@@ -249,6 +249,16 @@ is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 's
     like $p, qr/^not a folder, in a mailbox root: \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.sieve, \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.svbin, \Q$d\E\/vhosts\/home\.test\/bob\/\.dovecot\.sieve -- Dovecot takes every dot entry of a mailbox root for a folder and fails on this one \(quota counts, doveadm index\); move it out or remove it \(\.dovecot\.sieve and \.dovecot\.svbin are another system's sieve: Hearth runs none\), and copy maildirs in with rsync --exclude='\.dovecot\.s\*'$/m, 'the doctor names each one and the fix' or diag $p;
     unlink "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve";
     is_deeply [ Hearth::Mail::maildir_junk_cmd('/var/mail/vhosts') ], [ qw(runuser -u vmail -- sh -c), 'cd / && exec find "$@"', qw(find /var/mail/vhosts -mindepth 3 -maxdepth 3 -name .* ! -type d) ], 'the find as vmail runs from / (find exits 1 when it cannot go back to a directory vmail may not enter: the junk was ignored)';
+    # a shared store root cannot read at all (the server squashes root): the find as vmail is the only look, and it counts
+    {
+        my $locked = "$d/vhosts-locked"; mkdir $locked; chmod 0000, $locked;
+        my @seen; my $fake = sub (@cmd) { push @seen, "@cmd"; return ("@cmd" =~ /runuser/ ? (0, "$locked/home.test/ann/.dovecot.sieve\n$locked/home.test/bob/.probe\n", '') : (0, '', '')) };
+        my $lm = mail(mailbox_root => $locked); $lm->{runner} = $fake;
+        is_deeply [ $lm->maildir_junk(200, as_root => 1, vmail => 1) ], [ "$locked/home.test/ann/.dovecot.sieve", "$locked/home.test/bob/.probe" ], 'an unreadable root: the find as vmail decides';
+        like "@seen", qr/runuser -u vmail -- sh -c cd \/ && exec find/, 'run as vmail from /';
+        is_deeply [ $lm->maildir_junk(200, as_root => 0, vmail => 1) ], [], 'not root: nothing to run as vmail with, nothing said';
+        chmod 0755, $locked;
+    }
     is_deeply [ mail()->maildir_junk ], [], 'cleaned up: nothing'; unlike join("\n", @{ mail()->check->{problems} }), qr/not a folder/, 'the doctor is quiet';
     is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 'the folders did not count as mailboxes';
     system 'rm', '-rf', "$d/vhosts/home.test/ann/.Sent", "$d/vhosts/home.test/ann/sieve", "$d/vhosts/home.test/bob/.Drafts";
