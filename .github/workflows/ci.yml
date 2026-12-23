@@ -230,7 +230,10 @@ jobs:
           curl -sS -o /dev/null -w "%{http_code} %{redirect_url}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 "https://login.example.com/block/$token" | grep "^302 https://login.example.com/login?next=" >/dev/null
           curl -fsS -c /tmp/jar3 -o /dev/null --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 --data "email=mailbox@example.com&password=ci-password" https://login.example.com/login
           curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 "https://login.example.com/block/$token" | grep 'name="address" value="bl-shop@example.com"' >/dev/null
-          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 -H "Origin: https://login.example.com" --data "address=bl-shop@example.com" "https://login.example.com/block/$token" | grep "<h1>Blocked</h1>" >/dev/null
+          # since 0.88.0 the POST comes back to the page (a redirect), where the address now sits in the block list with an Unblock button
+          curl -sS -b /tmp/jar3 -o /dev/null -w "%{http_code}\n" --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 -H "Origin: https://login.example.com" --data "address=bl-shop@example.com" "https://login.example.com/block/$token" | grep -x 302 >/dev/null
+          curl -fsS -b /tmp/jar3 --cacert /tmp/hearth-ca.crt --resolve login.example.com:443:127.0.0.1 "https://login.example.com/block/$token" | tee /tmp/blockpage.html | grep "Manage blocked addresses" >/dev/null
+          grep "bl-shop@example.com" /tmp/blockpage.html | grep -i "unblock" >/dev/null
           sudo hearth account alias list | grep "bl-shop@example.com" | grep paused >/dev/null
           if curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt bl-shop@example.com -T /tmp/bl.eml; then echo "mail to a paused alias was accepted"; exit 1; fi
           sudo hearth mail blocklink purge
