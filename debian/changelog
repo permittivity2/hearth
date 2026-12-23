@@ -1,3 +1,29 @@
+hearthd (0.86.0) unstable; urgency=medium
+
+  [ fleet ]
+  * One hearth: a verb for a feature this node does not run goes to a node
+    that does. `hearth mail quota ann@example.com 5G` on an administrator
+    box (or any node without mail) finds a node with the feature through
+    the fleet listener -- the holder of the feature's vip when it has one
+    -- runs it there and passes its output and exit code through; one line
+    on stderr says where it ran. Needs fleet.nodes in the config and root
+    (the master key); without fleet.nodes the old message stands.
+  * The listener takes POST /verb from an allowed master: `hearth <argv>`
+    as root outside its sandbox (a transient unit, like the jobs), no
+    stdin, 60 s by default and 600 at most, output capped at 1 MB a
+    stream, every call and refusal audited. It refuses enable, disable,
+    forget, apply, import, export, mcp, fleet and help, and any option as
+    the first word.
+  * `hearth fleet exec <node> <verb> [<arg>...]`: the explicit form.
+  * The node -> enabled-features map is asked of the fleet in parallel and
+    kept 60 s in /var/lib/hearth/fleet-features.json.
+  * docs/fleet.md: "One hearth"; the route table and the verb list.
+
+  [ util ]
+  * run_cmd takes max (bytes a stream), timeout (seconds) and reports
+    timed_out and truncated; unchanged without them.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Tue, 22 Dec 2026 22:18:20 -0600
 hearthd (0.85.2) unstable; urgency=medium
 
   [ mcp ]
