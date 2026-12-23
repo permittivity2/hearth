@@ -115,6 +115,18 @@ site names must reach the zone all the same, and they do by themselves:
   hearth import`, which carries the trust). The last answer per node is kept in
   `/var/lib/hearth/dns/fleet-records.json`: a node that stops answering **keeps its records in the zone** until it
   is taken out of `fleet.nodes`, and the doctor says since when it has not answered.
+- **A dns node that cannot hear a node never shrinks a zone.** While any node of `fleet.nodes` has **never** answered
+  this dns node (no master key here yet, its key not allowed there, no listener), this node's view is not the whole
+  truth, and a zone is only ever **added to**: what the database holds beyond the view -- another dns node put it
+  there, or this one while it could hear -- is kept, the zone is written only for what the view adds (a DNS-01 proof,
+  a site of this node), and the doctor names it as a **problem**: `zone example.com: 12 records kept that this node
+  cannot account for -- 1 node of the fleet never answered (203.0.113.11); the zone is never shrunk to this node's view
+  alone (a master key here: hearth fleet key; allowed on them: hearth fleet allow)`. Before this, a second dns node
+  without a key allowed on the mail pool rewrote the shared zones from its own view (336 records where the first
+  wrote 417) and the two flapped every minute. Once every node has answered, the zone is rewritten whole as before.
+- **A fresh dns node says "first refresh pending"**, not `0 records from 0 nodes`: until the first ask -- `hearth
+  apply`, or the timer within the minute -- `hearth status` and `hearth dns status` say the other nodes have not been
+  asked yet and how to ask now.
 - **One record set.** The dns node's own modules come first, then the nodes in address order, merged: the same
   record from several nodes is **one record** (two mail nodes, one MX; two web nodes both serving
   `notes.<base_domain>`, one A set), and anything only one node says is in (the union). A record of which only one
@@ -180,7 +192,8 @@ same on every dns node: one whose file does not open the existing role is told t
 ```
 hearth dns status [--json]            read-only: the line hearth status shows, the zones, the nameservers, public_ip,
                                       health_aware (plain A, or LUA records and the port probed), N records (M from the
-                                      fleet's nodes), the last refresh and what each node said
+                                      fleet's nodes; "first refresh pending" before the first ask), the last refresh and
+                                      what each node said, the records kept because a node of the fleet is unheard
 sudo hearth dns zones                 zones in the database, serial, record count, which hearth manages
 sudo hearth dns records [<zone>]      what is in the database for a zone, and which node or feature each record came from (FROM)
 sudo hearth dns refresh [--quiet]     ask every node in fleet.nodes for its records now and rewrite the zones if anything

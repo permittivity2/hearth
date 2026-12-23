@@ -110,6 +110,7 @@ my $runner = sub (@cmd) {
     if ($cmd[0] eq 'psql') {
         my $q = $cmd[-1] // '';
         return (0, ($remote{roles}{$1} ? "1\n" : "0\n"), '') if $q =~ /rolname = '(\w+)'/;
+        if ($remote{flaky}) { $remote{flaky}--; return (3, '', "ERROR:  tuple concurrently updated\n") }     # another node's GRANT on the same row at the same moment
         $remote{roles}{$1} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE (\w+)/;
         return ($remote{rc} // 0, '', $remote{err} // '');
     }
@@ -322,6 +323,21 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     { local $remote{rc} = 127; like exception(sub { $rm->superuser_sql('SELECT 1') }), qr/^superuser SQL failed: psql is not installed here: apt install postgresql-client/, 'psql missing on this node: says which package' }
     { local $remote{rc} = 3; local $remote{err} = "ERROR: syntax error at or near \"x\"\nLINE 1: CREATE ROLE x LOGIN PASSWORD 'hunter2'\n";
       like exception(sub { $rm->superuser_sql("CREATE ROLE x LOGIN PASSWORD 'hunter2';\n") }), qr/PASSWORD '\.\.\.'/, 'a password psql echoes back in an error is blanked'; }
+    # two nodes applying at once: PostgreSQL refuses the loser of a catalog race with "tuple concurrently updated" -- the
+    # statement is run again after a short wait, a few times, before it is an error (seen on two mail nodes, gap 1)
+    {
+        my @slept;
+        my $rr = Hearth::DB->new(cli => cli_stub($cfgr), name => 'db', config => $cfgr, fcfg => {}, runner => $runner, sleep => sub { push @slept, $_[0] });
+        @cmds = (); $remote{flaky} = 2;
+        is $rr->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\n", 'hearth'), '', 'the GRANT goes through on the third try';
+        is scalar(grep { $_->{argv}[0] eq 'psql' } @cmds), 3, 'psql ran three times'; is_deeply \@slept, [ 0.5, 1 ], 'with a short wait between (0.5 s, then 1 s)';
+        @cmds = (); @slept = (); $remote{flaky} = 99;
+        like exception(sub { $rr->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\n", 'hearth') }), qr/^superuser SQL failed: ERROR:  tuple concurrently updated \(another node was changing the same catalog row at the same moment, 4 retries; run hearth apply again\)$/, 'still racing after the retries: the error says what happened and what to do';
+        is scalar(grep { $_->{argv}[0] eq 'psql' } @cmds), 5, 'one try and four retries'; is scalar @slept, 4, 'four waits';
+        @cmds = (); @slept = (); $remote{flaky} = 0;
+        { local $remote{rc} = 3; local $remote{err} = "ERROR:  syntax error at or near \"x\"\n"; like exception(sub { $rr->superuser_sql("x;\n") }), qr/syntax error/, 'any other error fails at once' }
+        is scalar(grep { $_->{argv}[0] eq 'psql' } @cmds), 1, '... no retry'; is_deeply \@slept, [], 'no wait';
+    }
     # ensure_role: made with this node's password when it is missing there
     @cmds = ();
     is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef, sql => "ALTER ROLE pdns SET search_path = pdns;\n") ], ['created database role pdns on 203.0.113.30'], 'remote: the role is made';

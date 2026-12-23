@@ -260,6 +260,8 @@ sub cmd_apply ($self, @rest) {
     require Hearth::Fleet;
     push @{ $r->{changed} }, Hearth::Fleet->new(cli => $self)->remove_ssh_key;        # the ssh key hearth made until 0.54
     push @{ $r->{warnings} }, Hearth::Fleet::config_warnings($self->config->load);
+    my $plane = Hearth::Fleet::plane_misplaced($self->config);                        # the fleet plane in the feature's drop-in (docs/fleet.md)
+    push @{ $r->{warnings} }, @{ $plane->{problems} }, @{ $plane->{notes} };
     $self->say("nothing to change") unless @{ $r->{changed} } || @{ $r->{errors} };
     my $rc = $self->report($r);
     return $self->{opt}{boot} ? 0 : $rc;   # at boot, a warning must not fail the unit
@@ -496,6 +498,8 @@ sub doctor_data ($self) {
     push @ok, @{ $v{ok} }; push @bad, @{ $v{problems} }, Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
     require Hearth::Fleet;
     push @note, Hearth::Fleet::config_warnings($cfg);
+    my $plane = Hearth::Fleet::plane_misplaced($self->config);     # the fleet plane in the feature's drop-in (docs/fleet.md): a problem when it outranks fleet-plane.yml
+    push @bad, @{ $plane->{problems} }; push @note, @{ $plane->{notes} };
     require Hearth::AI;
     push @note, Hearth::AI::config_warnings($cfg);
     # a firewall Hearth did not write: the OS's own rules, which Hearth knows nothing about

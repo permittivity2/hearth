@@ -36,6 +36,7 @@ sub init ($self, %o) {
     $self->{connect} = $o{connect};     # injectable sub ($cfg) -> dbh (tests)
     $self->{http}    = $o{http};        # injectable sub ($port, $path) -> { status, content } (tests; Patroni's and etcd's REST)
     $self->{role_connect} = $o{role_connect};   # injectable sub ($role, $pw, $dbname) -> error text or undef (tests; role_connect_error)
+    $self->{sleep}   = $o{sleep};       # injectable sub ($seconds) (tests; the wait between retries of superuser SQL)
 }
 
 sub verbs ($self) {
@@ -512,12 +513,31 @@ sub _psql ($self, $su, $pre, $db, $post, $opt = {}) {
 # a password in an error message (CREATE ROLE ... PASSWORD '...' echoed back by psql) is never shown
 sub _no_passwords ($text) { return ($text // '') =~ s/(PASSWORD\s+)'[^']*'/$1'...'/gr }
 
+# Two nodes applying at once (a pool's members, `hearth fleet apply`) run GRANT and role statements on the one shared
+# database at the same moment, and PostgreSQL refuses the loser of a race on a catalog row with "tuple concurrently
+# updated" (seen on two mail nodes: a re-apply fixed it). Such a statement is not wrong, only early: it is run again
+# after a short wait, a few times, before it is an error. Nothing else is retried -- a syntax error or a missing
+# database fails the first time, as before.
+use constant SQL_RETRIES => 4;
+sub _sql_racy ($err) { return ($err // '') =~ /tuple concurrently (?:updated|deleted)|could not serialize access|deadlock detected/ ? 1 : 0 }
+sub _sleep ($self, $s) { return $self->{sleep} ? $self->{sleep}->($s) : select(undef, undef, undef, $s) }
+# $run->() -> ($rc, $out, $err): run until it succeeds, or fails for a reason that is not a race, or the tries are up
+sub _retry_sql ($self, $run) {
+    my @r;
+    for my $try (1 .. SQL_RETRIES + 1) {
+        @r = $run->();
+        last unless $r[0] != 0 && _sql_racy($r[2] || $r[1]) && $try <= SQL_RETRIES;
+        $self->_sleep(0.5 * $try);
+    }
+    return @r;
+}
+
 # run SQL as the postgres superuser (SQL on stdin, never argv); dies with the reason when the superuser is out of reach
 sub superuser_sql ($self, $sql, $db = 'postgres') {
     my ($su, $why) = $self->superuser_access;
     die "cannot run SQL as the database superuser: $why\n" unless $su;
-    my ($rc, $out, $err) = $self->_psql($su, [ '-q', '-v', 'ON_ERROR_STOP=1' ], $db, [ '-f', '-' ], { stdin => $sql });
-    die "superuser SQL failed: " . _no_passwords(errmsg($err || $out)) . "\n" if $rc != 0;
+    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->_psql($su, [ '-q', '-v', 'ON_ERROR_STOP=1' ], $db, [ '-f', '-' ], { stdin => $sql }) });
+    die "superuser SQL failed: " . _no_passwords(errmsg($err || $out)) . ( _sql_racy($err || $out) ? ' (another node was changing the same catalog row at the same moment, ' . SQL_RETRIES . ' retries; run hearth apply again)' : '') . "\n" if $rc != 0;
     return $out;
 }
 
@@ -602,7 +622,7 @@ sub _exists ($self, $port) {
 }
 
 sub _superuser_sql ($self, $port, $sql) {
-    my ($rc, $out, $err) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => $sql });
+    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => $sql }) });
     die "superuser SQL on the local cluster failed: " . _no_passwords(errmsg($err || $out)) . "\n" if $rc != 0;
     return 1;
 }

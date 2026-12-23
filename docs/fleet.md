@@ -9,7 +9,7 @@ the end for what to remove from the ssh days).
 
 ```sh
 sudo hearth enable fleet                       # on every node (needs certificates)
-sudo hearth fleet key                          # on the node that asks (the master): prints its public line
+sudo hearth fleet key                          # on the node that asks (the master): prints its public line (--line: the line alone, for a script)
 sudo hearth fleet allow "hearth-key ed25519 <base64> node1" --from 203.0.113.9    # on every node it asks
 sudo hearth fleet status                       # from the master: every node in fleet.nodes, one table
 sudo hearth fleet doctor                       # hearth doctor on every node
@@ -140,8 +140,10 @@ hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a jo
                                        roll-out stops at the first node whose upgrade itself fails (the summary names the
                                        failed nodes and what was left untouched; exit 1)
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
-hearth fleet key                       this node's master key (made once, root only); prints the line and the allow command;
-                                       allows the key here when this node's fleet address is in fleet.nodes (it asks itself too)
+hearth fleet key [--line | --json]     this node's master key (made once, root only); prints the line and the allow command;
+                                       allows the key here when this node's fleet address is in fleet.nodes (it asks itself too).
+                                       --line prints the bare `hearth-key ed25519 ... <label>` line and nothing else on stdout, for
+                                       a script: hearth fleet allow "$(ssh master sudo hearth fleet key --line)" --from <addr>
 hearth fleet allow "<line>" --from <addr>[,<addr>...]   let that master ask this node from those addresses
 hearth fleet allow                     the masters this node answers to, and when each last asked
 hearth fleet deny <label|key>          stop answering a master
@@ -439,7 +441,11 @@ recommended place, and the one `hearth import` writes, is **`/etc/hearth/config.
 and the drop-ins merge in name order, so a plane in `fleet.yml` outranks one in `fleet-plane.yml` -- a node
 that joined under an older hearthd (which wrote the plane to `fleet.yml`) and then had a `fleet-plane.yml`
 written by hand kept reading the import's list, and an administrator box left itself out of its own fleet
-(`hearth fleet upgrade` upgraded every node but it). The **firewall** feature opens 8470 to the masters' addresses alone
+(`hearth fleet upgrade` upgraded every node but it). **The doctor and `hearth apply` look for this**: a plane block
+(`nodes`, `edges`, `dns`, `metrics`, `ai`) in `fleet.yml` is a **problem** when it differs from `fleet-plane.yml`'s
+(that file is being ignored: `fleet.nodes in fleet-plane.yml is ignored. Move the block to fleet-plane.yml and run hearth
+apply`), and a note while the two agree or there is no `fleet-plane.yml` yet (nothing is wrong today; the next import
+would write a file it outranks). The **firewall** feature opens 8470 to the masters' addresses alone
 -- never to everyone; with no masters, no port is opened. `hearth fleet allow` applies the firewall at once
 when it is enabled here.
 

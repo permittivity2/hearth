@@ -422,11 +422,19 @@ sub check ($self) {
         for my $node (@nodes) {
             my $n = $st->{nodes}{$node};
             if (!$n) { push @notes, "$node has not been asked for its records yet (hearth apply, or hearth dns refresh)"; next }
-            push @notes, "$node has never answered (" . (($n->{error} // '?') =~ s/\s+/ /gr) . '): its records are not in the zone' if $n->{error} && !$n->{asked_at};
+            push @notes, "$node has never answered (" . (($n->{error} // '?') =~ s/\s+/ /gr) . '): nothing of it is added to the zone, and nothing is removed from the zone while it is unheard' if $n->{error} && !$n->{asked_at};
             push @notes, "$node did not answer (" . ($n->{error} =~ s/\s+/ /gr) . '); using the records it gave ' . _ago($n->{asked_at}) if $n->{error} && $n->{asked_at};
             push @notes, "$node runs hearthd " . ($n->{hearth} // '?') . ', which does not publish its records (upgrade it)' if $n->{older} && !$n->{error};
         }
         push @notes, "records conflict: $_" for $self->conflicts;
+        # the last sync kept records this node cannot account for (sync_zones): the zone is not what this node would write,
+        # and will not be until every node has answered -- a problem, since the fix is on this node or the unheard ones
+        my $held = $self->held;
+        for my $zone (sort keys %$held) {
+            my $h = $held->{$zone};
+            push @problems, sprintf('zone %s: %d record%s kept that this node cannot account for -- %d node%s of the fleet never answered (%s); the zone is never shrunk to this node\'s view alone (a master key here: hearth fleet key; allowed on them: hearth fleet allow)',
+                                    $zone, $h->{kept}, $h->{kept} == 1 ? '' : 's', scalar @{ $h->{nodes} }, @{ $h->{nodes} } == 1 ? '' : 's', join(', ', @{ $h->{nodes} }));
+        }
     }
     push @notes, $self->unplaced;     # a feature here or on another node publishing for a name under no zone served here
     # pdns running but not answering for the zone is a problem a unit check misses
@@ -613,13 +621,32 @@ sub reconcile ($self) {
     return (@changed, $self->sync_zones);
 }
 
+# the nodes of the fleet this one has never heard from: not asked yet, or every ask refused or unanswered (no key here,
+# the key not allowed there, no listener). Their records are not in this node's view -- so while any is unheard the
+# view is not the whole truth, and a zone is never shrunk to it (sync_zones)
+sub blind_nodes ($self) {
+    my $st = $self->state;
+    return grep { my $n = $st->{nodes}{$_}; !($n && $n->{asked_at}) } $self->fleet_nodes;
+}
+# what the last sync kept in each zone because this node could not account for it: { zone => { kept, nodes } }
+sub held ($self) { my $h = $self->state->{held}; return ref $h eq 'HASH' ? $h : {} }
+
 # the zones and records into the database from what is known now (no node asked): what `hearth apply`,
-# `hearth dns refresh` and `hearth dns challenge` end with
+# `hearth dns refresh` and `hearth dns challenge` end with.
+#
+# A dns node that cannot hear a node of the fleet (no master key here, its key not allowed there) sees fewer records
+# than a dns node that can; rewriting the shared zones from that view removed the unheard nodes' records, and two dns
+# nodes then flapped the zones every minute (one wrote 417 records, the other 336). So while any fleet node has never
+# answered, a zone is only ever ADDED to: what is in the database and not in this node's view stays (the SOA is always
+# this node's), the zone is written only when the view brings something new -- a DNS-01 proof, a site of this node --
+# and the doctor names what was kept and why. Once every node has answered the zone is rewritten whole, as before.
 sub sync_zones ($self) {
     my @changed;
     my ($zones_changed, $zones_added) = (0, 0);
     my $dbh = $self->connect;
     my $want = $self->desired;
+    my @blind = $self->blind_nodes;
+    my %held;
     for my $zone (sort keys %$want) {
         my ($id) = $dbh->selectrow_array('SELECT id FROM domains WHERE name = ?', undef, $zone);
         if (!defined $id) {
@@ -634,6 +661,13 @@ sub sync_zones ($self) {
         my %have = map { $key->({ %$_, content => _display_form($_) }) => 1 } @$cur;
         my %need = map { $key->($_) => 1 } @{ $want->{$zone} };
         next if join("\n", sort keys %have) eq join("\n", sort keys %need);
+        # unheard nodes: what the zone holds beyond this node's view is kept (another dns node, or this one when it could
+        # hear, put it there); the zone is written only for what the view adds
+        my @extra = @blind ? grep { $_->{type} ne 'SOA' && !$need{ $key->({ %$_, content => _display_form($_) }) } } @$cur : ();
+        if (@extra) {
+            $held{$zone} = { kept => scalar @extra, nodes => [@blind] };
+            next unless grep { !$have{$_} } keys %need;
+        }
         my $serial = _next_serial($old_serial);
         unless ($self->dry_run) {
             $dbh->begin_work;
@@ -645,12 +679,22 @@ sub sync_zones ($self) {
                     $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
                         undef, $id, $r->{name}, $r->{type}, $content, $r->{ttl}, $prio);
                 }
+                for my $r (@extra) {        # as they were stored
+                    $dbh->do('INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, false, true)',
+                        undef, $id, $r->{name}, $r->{type}, $r->{content}, $r->{ttl}, $r->{prio} // 0);
+                }
                 $dbh->commit;
                 1;
             } or do { my $e = $@; eval { $dbh->rollback }; die "dns: writing zone $zone failed: " . errmsg($e) . "\n" };
         }
-        push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar @{ $want->{$zone} }, $serial);
+        push @changed, sprintf('%s zone %s (%d records, serial %s)', (@$cur ? 'updated' : 'wrote'), $zone, scalar(@{ $want->{$zone} }) + scalar(@extra), $serial)
+                     . (@extra ? sprintf('; kept %d record%s this node cannot account for: %d node%s of the fleet never answered', scalar @extra, @extra == 1 ? '' : 's', scalar @blind, @blind == 1 ? '' : 's') : '');
         $zones_changed++;
+    }
+    unless ($self->dry_run) {       # what the doctor says about the kept records, until every node has answered and the zones are rewritten whole
+        my $st = $self->state;
+        if (%held) { $st->{held} = \%held } else { delete $st->{held} }
+        $self->_write_state;
     }
     if ($zones_changed && !$self->dry_run) {
         # a zone that was not there a moment ago: pdns keeps the list of zones it serves (the zone cache,
@@ -695,8 +739,16 @@ sub status_text ($self) {
     return "not answering on $addr" unless $r;
     return "answering on $addr but not authoritative for " . $self->base_domain . ' yet' unless $r->{aa} && @{ $r->{answers} };
     my $text = sprintf('serving %d zone%s on %s', scalar($self->zones), scalar($self->zones) == 1 ? '' : 's', $where);
-    # with other nodes to ask: how many records the zones hold, and how many of them came from the fleet
-    if ($self->fleet_nodes && (my $c = $self->record_counts)) { $text .= ", $c->{total} records ($c->{fleet} from $c->{nodes} node" . ($c->{nodes} == 1 ? '' : 's') . ')' }
+    # with other nodes to ask: how many records the zones hold, and how many of them came from the fleet -- or, before the
+    # first ask (a fresh join: the timer runs within the minute), that it is pending, which "0 from 0 nodes" did not say
+    if (my @nodes = $self->fleet_nodes) {
+        if (!$self->state->{asked_at}) { $text .= ', first refresh pending (the ' . scalar(@nodes) . ' other node' . (@nodes == 1 ? '' : 's') . ' not asked yet: hearth dns refresh asks now)' }
+        elsif (my $c = $self->record_counts) {
+            $text .= ", $c->{total} records ($c->{fleet} from $c->{nodes} node" . ($c->{nodes} == 1 ? '' : 's') . ')';
+            my $kept = 0; $kept += $_->{kept} for values %{ $self->held };
+            $text .= ", $kept kept unaccounted for (unheard nodes)" if $kept;
+        }
+    }
     return $text;
 }
 sub _ago ($t) {
@@ -736,6 +788,7 @@ sub cmd_status ($self, @args) {
     my %node = map { my $n = $st->{nodes}{$_}; ($_ => { hostname => $n->{hostname}, asked_at => $n->{asked_at}, error => $n->{error}, records => scalar @{ $n->{records} // [] } }) } grep { $st->{nodes}{$_} } @nodes;
     if ($o->{json} || $self->opt('json')) {
         $self->json({ status => $text, zones => \@zones, nameservers => \@ns, public_ip => \@pub, records => $counts, fleet_nodes => \@nodes, last_refresh => (@nodes ? $st->{asked_at} : undef),
+                      first_refresh_pending => ((@nodes && !$st->{asked_at}) ? JSON::PP::true : JSON::PP::false), held => $self->held,
                       health_aware => ($self->health_aware ? JSON::PP::true : JSON::PP::false), lua_records => ($self->lua_active ? JSON::PP::true : JSON::PP::false),
                       ($self->health_aware ? (health_port => $self->health_port + 0, health_ttl => $self->health_ttl + 0) : ()),
                       nodes => \%node, problems => $c->{problems}, notes => $c->{notes} });
@@ -748,8 +801,9 @@ sub cmd_status ($self, @args) {
                '  health_aware: ' . (!$self->health_aware ? 'off (an A record per public address)'
                                      : @pub > 1 ? 'on: every public name is one LUA record answering with the addresses up on port ' . $self->health_port . ' (ttl ' . $self->health_ttl . '); the nameserver names plain A'
                                                 : 'on, but one public address: plain A records (nothing to choose between)'),
-               '  records:      ' . ($counts ? "$counts->{total} in the zones" . (@nodes ? ", $counts->{fleet} from $counts->{nodes} node" . ($counts->{nodes} == 1 ? '' : 's') . ' of the fleet' : ' (this node\'s own features; fleet.nodes names no other node)') : 'cannot be derived'),
-               '  last refresh: ' . (@nodes ? _ago($st->{asked_at}) . ' (' . join(', ', @nodes) . ' asked; hearth dns refresh asks now)' : 'nothing to ask: fleet.nodes names no other node'));
+               '  records:      ' . ($counts ? "$counts->{total} in the zones" . (!@nodes ? ' (this node\'s own features; fleet.nodes names no other node)' : !$st->{asked_at} ? '; first refresh pending (the fleet\'s nodes have not been asked yet)' : ", $counts->{fleet} from $counts->{nodes} node" . ($counts->{nodes} == 1 ? '' : 's') . ' of the fleet') : 'cannot be derived'),
+               '  last refresh: ' . (!@nodes ? 'nothing to ask: fleet.nodes names no other node' : !$st->{asked_at} ? 'never: first refresh pending (' . join(', ', @nodes) . ' to ask; hearth-dns-refresh.timer runs within the minute, hearth dns refresh asks now)' : _ago($st->{asked_at}) . ' (' . join(', ', @nodes) . ' asked; hearth dns refresh asks now)'));
+    for my $zone (sort keys %{ $self->held }) { my $h = $self->held->{$zone}; $self->say("  kept in $zone: $h->{kept} record" . ($h->{kept} == 1 ? '' : 's') . ' this node cannot account for (' . join(', ', @{ $h->{nodes} }) . ' never answered); the zone is not shrunk to this node\'s view') }
     for my $n (grep { $node{$_} } @nodes) {
         my $x = $node{$n};
         $self->say(sprintf '  %s%s: %s', $n, ($x->{hostname} ? " ($x->{hostname})" : ''),

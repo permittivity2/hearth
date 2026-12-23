@@ -172,7 +172,7 @@ sub gateway_info ($self) {
     my @ifaces = $self->node->ipv4_interfaces;
     my %vips = map { $_->{address} => 1 } Hearth::VIP::wanted(eval { $self->config->load } // {});
     my $p = Hearth::VIP::place($gw, \@ifaces, { %vips, $gw => 1 }) or return ($self->{gateway_info} = undef);
-    my $route = $self->node->ipv4_default_route or return ($self->{gateway_info} = undef);
+    my $route = $self->public_route or return ($self->{gateway_info} = undef);
     my ($pub) = map { $_->{address} } grep { $_->{iface} eq $route->{iface} && !$_->{secondary} && !$vips{ $_->{address} } } @ifaces;
     return $self->{gateway_info} = { address => $gw, iface => $p->{iface}, net => Hearth::VIP::network($p->{address}, $p->{prefix}), own => $p->{address},
                                      public_iface => $route->{iface}, public_address => $pub, held => (Hearth::VIP::held($self) ? 1 : 0) };
@@ -186,16 +186,32 @@ sub firewall_forward ($self) {
               comment => "gateway: the fleet's outbound", nat_comment => "gateway: leaves as this edge's public address" });
 }
 
+# the default route the fleet's outbound leaves by: the one on the interface that carries a public address this edge
+# listens on (features.edge.listen) when there are several -- an edge with a second default route into the data
+# plane must not NAT out of that one (it did, once: the holder black-holed the fleet's egress for twenty minutes) --
+# else the kernel's first. undef without one.
+sub public_route ($self) {
+    my @routes = $self->node->ipv4_default_routes or return undef;
+    return $routes[0] if @routes == 1;
+    my %listen = map { $_ => 1 } $self->listen_addrs;
+    my %iface_of = map { $_->{address} => $_->{iface} } $self->node->ipv4_interfaces;
+    my %public = map { $iface_of{$_} => 1 } grep { $iface_of{$_} } keys %listen;
+    my ($r) = grep { $public{ $_->{iface} } } @routes;
+    return $r // $routes[0];
+}
+
 # the config problems only the edge knows (the vip work says when the address is not one, or on none of this
 # node's networks), then -- when the gateway can be rendered here -- what the machine does with it: forwarding
-# on, the firewall's nat chain live, a default route to send it out of
+# on, the firewall's nat chain live, one default route to send it out of
 sub gateway_problems ($self) {
     return () unless defined $self->gateway_raw;
     my @p;
     push @p, 'edge.gateway needs the firewall feature: its forward chain carries the NAT rules' unless $self->config->is_enabled('firewall');
     return @p unless defined $self->gateway && !@p;
-    my $route = $self->node->ipv4_default_route;
-    push @p, "gateway: this node has no IPv4 default route (ip -4 route show default): nothing to send the fleet's outbound out of" unless $route;
+    my @routes = $self->node->ipv4_default_routes;
+    push @p, "gateway: this node has no IPv4 default route (ip -4 route show default): nothing to send the fleet's outbound out of" unless @routes;
+    push @p, 'gateway: this node has ' . scalar(@routes) . ' IPv4 default routes (' . join(', ', map { 'via ' . ($_->{via} // '?') . " dev $_->{iface}" } @routes)
+           . "): an edge keeps one, on its public interface -- a default route into the data plane sends the fleet's outbound back where it came from (drop it from the node's network configuration)" if @routes > 1;
     my $fwd = $self->node->sysctl('net.ipv4.ip_forward') // '';
     push @p, "gateway: net.ipv4.ip_forward is " . (length $fwd ? $fwd : 'unreadable') . ' (hearth apply)' unless $fwd eq '1';
     if ($self->is_root && $self->gateway_info) {
