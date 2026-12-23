@@ -1417,45 +1417,73 @@ sub cmd_usage ($self, @args) {
 }
 
 # ---- what mail holds for an account outside the database: its Maildir ------------------
+# <mailbox_root>/<domain>/<local>, both parts lowercased; undef for anything that is not one address -- a slash, a second @,
+# or a part beginning with a dot (. and .. would lead out of the store, .indexes is the store's own directory)
 sub mailbox_dir ($self, $email) {
-    my ($local, $domain) = lc($email) =~ /^([^@\/]+)@([^@\/]+)$/ or return undef;
+    my ($local, $domain) = lc($email) =~ /^([^@\/.][^@\/]*)@([^@\/.][^@\/]*)$/ or return undef;
     return $self->mailbox_root . "/$domain/$local";
 }
-sub _dir_size_mb ($dir) {
-    my $bytes = 0;
-    File::Find::find({ wanted => sub { $bytes += -s $_ if -f $_ }, no_chdir => 1 }, $dir) if -d $dir;
-    return int($bytes / 1048576 + 0.5);
-}
-# for `hearth account deprovision`: the mailbox, when there is one
 # the backup feature archives the mailboxes -- on a pool, from the node that holds the vip alone: the
 # maildirs are one filesystem, and a pool of one holds everything (Hearth::VIP::held)
 sub backup_paths ($self) { return $self->vip_held ? ($self->mailbox_root) : () }
 
-sub account_objects ($self, $email) {
+# ---- hearth account deprovision --purge, and the admin page's mail.purge-account: the account's maildir and its index --------
+# What the mail store holds for an account is named by its address (Dovecot's %d/%n), so the identity row need not be there
+# any more: %o{account_id} is accepted for the callers that have only that left and is not needed. On a pool the store is a
+# share root cannot read (vmail's 2770 root, Dovecot's 2700 domain directories, root squashed by the server), so every look
+# and the removal go through vmail (Hearth::Storage::dir_exists / dir_kb / remove_dir: runuser when we are root and vmail
+# exists, in-process otherwise; a test passes as_root/owner in %o). The index -- Dovecot's mailbox indexes and the Xapian
+# full-text index -- lives inside the maildir on local storage and goes with it; beside the mail (<root>/.indexes/<d>/<u>,
+# fts_index shared) or under /var/lib/dovecot/indexes/<d>/<u> on this node (fts_index local) it is a second object. The
+# removal refuses any path that is not exactly <root>/<domain>/<local> (or the index's two-level path under its root):
+# the store, a domain directory or anything a stray address could spell is never removed.
+sub mail_user { return 'vmail' }
+sub account_objects ($self, $email, %o) {
     my $dir = $self->mailbox_dir($email) or return ();
-    return () unless -d $dir;
-    return ({ what => 'mailbox', path => $dir, detail => sprintf('%s (%d MB)', $dir, _dir_size_mb($dir)) });
+    my @objects;
+    if (Hearth::Storage::dir_exists($self, mail_user(), $dir, %o)) {
+        my $kb = Hearth::Storage::dir_kb($self, mail_user(), $dir, %o);
+        push @objects, { what => 'mailbox', path => $dir, detail => sprintf('%s (%s)', $dir, defined $kb ? sprintf('%d MB', int($kb / 1024 + 0.5)) : 'size unknown') };
+    }
+    my $idx = $self->fts_dir($email);
+    if ($idx ne $dir && Hearth::Storage::dir_exists($self, mail_user(), $idx, %o)) {
+        push @objects, { what => 'mailbox index', path => $idx, detail => "$idx (Dovecot's indexes and the full-text index of the mailbox" . ($self->fts_shared_index ? '' : ', on this node') . ')' };
+    }
+    return @objects;
 }
-sub account_purge ($self, $email) {
+sub account_purge ($self, $email, %o) {
     my $dir = $self->mailbox_dir($email) or return ();
-    return () unless -d $dir;
-    my $mb = _dir_size_mb($dir);
-    remove_tree($dir);
-    die "could not remove the mailbox $dir\n" if -d $dir;
-    return ("removed the mailbox $dir ($mb MB)");
+    my @gone;
+    for my $obj ($self->account_objects($email, %o)) {
+        my $p = $obj->{path};
+        my $under = $obj->{what} eq 'mailbox' ? $self->mailbox_root : $self->fts_shared_index ? $self->mailbox_root . '/.indexes' : index_root();
+        die "refusing to remove $p: not an account's directory under $under\n" unless $p =~ m{^\Q$under\E/[^/.][^/]*/[^/.][^/]*$};
+        Hearth::Storage::remove_dir($self, mail_user(), $p, %o);
+        push @gone, "removed the $obj->{what} $obj->{detail}";
+    }
+    return @gone;
 }
 
-sub mailbox_count ($self) {
+# how many mailboxes the store holds: the directories two levels under the root (<domain>/<user>, dot entries left out). On a
+# share root cannot read, asked of vmail through find (as maildir_strays does); undef when nobody could look.
+sub mailbox_count_cmd ($root) { return ('runuser', '-u', 'vmail', '--', 'sh', '-c', 'cd / && exec find "$@"', 'find', $root, '-mindepth', '1', '-maxdepth', '2', '-name', '.*', '-prune', '-o', '-mindepth', '2', '-maxdepth', '2', '-type', 'd', '-print') }
+sub mailbox_count ($self, %o) {
     my $root = $self->mailbox_root;
-    my $n = 0;
-    opendir my $dh, $root or return (-d $root && !-r _ ? undef : 0);
-    for my $dom (grep { !/^\./ && -d "$root/$_" } readdir $dh) {
-        opendir my $uh, "$root/$dom" or next;
-        $n += grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh;
-        closedir $uh;
+    my ($n, $denied) = (0, 0);
+    if (opendir my $dh, $root) {
+        for my $dom (grep { !/^\./ && -d "$root/$_" } readdir $dh) {
+            opendir my $uh, "$root/$dom" or do { $denied++; next };
+            $n += grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh;
+            closedir $uh;
+        }
+        closedir $dh;
     }
-    closedir $dh;
-    return $n;
+    else { return 0 unless -d $root || Hearth::Storage::as_owner_ok(mail_user(), as_root => $o{as_root}, owner => $o{vmail}); $denied++ }
+    return $n unless $denied;
+    return undef unless Hearth::Storage::as_owner_ok(mail_user(), as_root => $o{as_root}, owner => $o{vmail});   # the tests say so themselves
+    my ($rc, $out) = $self->runner->(mailbox_count_cmd($root));
+    return undef unless $rc == 0;
+    return scalar grep { length } split /\n/, $out // '';
 }
 
 # Dovecot's maildir++ layout takes every dot entry in a mailbox root (<root>/<domain>/<user>/.Sent) for a folder. It reads
@@ -1736,13 +1764,47 @@ sub dkim_retire ($self, @args) {
     return 0;
 }
 
+# messages in Postfix's queue (postqueue -p: its last line counts them), undef when postqueue could not say
+sub queue_count ($self) {
+    my ($rc, $out) = $self->runner->('postqueue', '-p');
+    return undef unless $rc == 0 && defined $out;
+    return $out =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 + 0 : $out =~ /Mail queue is empty/ ? 0 : undef;
+}
+
+# ---- the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md) -----------------
+# admin_facts, cheap and local (asked every minute): queue (postqueue's count), mailboxes (as `hearth mail status`
+# counts them), usage_counted_at (epoch of the newest mail.usage row: when the vip holder last asked Dovecot), dkim
+# ([ { selector, domain, state (signing|next|retiring), signing (bool), key (bool: its private key is on this node) } ]
+# -- `published` is not among them: only a DNS lookup can tell, and the facts never ask the network; `hearth mail
+# dkim` does), vip_holder (bool, only when features.mail.vip is set), storage (local|shared).
+# admin_requests: mail.purge-account { email, account_id } -- the maildir and its index go, as account_purge does.
+sub admin_facts ($self) {
+    my %f = (queue => $self->queue_count, mailboxes => $self->mailbox_count, storage => ($self->storage_shared ? 'shared' : 'local'));
+    my $q = eval { $self->quotas };
+    $f{usage_counted_at} = ($q && eval { $q->usage_ok('mail') }) ? $q->last_counted('mail') : undef;
+    my ($cur, $next, $ret) = ($self->dkim_selector, $self->dkim_next, $self->dkim_retiring);
+    $f{dkim} = [ $self->dkim ? (map { my $zone = $_; map { my $sel = $_;
+                     { selector => $sel, domain => $zone, state => ($sel eq $cur ? 'signing' : (defined $next && $sel eq $next) ? 'next' : 'retiring'),
+                       signing => ($sel eq $cur ? JSON::PP::true : JSON::PP::false), key => (-f $self->dkim_dir . "/$zone/$sel.private" ? JSON::PP::true : JSON::PP::false) } } $self->dkim_selectors } $self->domains) : () ];
+    $f{vip_holder} = ($self->vip_held ? JSON::PP::true : JSON::PP::false) if defined $self->vip;
+    return \%f;
+}
+sub admin_requests ($self) {
+    return ('mail.purge-account' => { summary => "remove a deleted account's mailbox and its index from the mail store", code => 'request_purge_account' });
+}
+sub request_purge_account ($self, $args = {}) {
+    my $email = $args->{email} // die "mail.purge-account: no email given\n";
+    die "mail.purge-account: '$email' is not an email address\n" unless $self->mailbox_dir($email);
+    my @gone = $self->account_purge($email, account_id => $args->{account_id});
+    return @gone ? @gone : ("no mailbox for $email under " . $self->mailbox_root . ' on this node');
+}
+
 sub cmd_status ($self, @args) {
     $self->getopts(\@args);
     die "usage: hearth mail status [--json]\n" if @args;
     my %b = map { $_ => $self->banner($_) } (25, 587, 143, 993);
     my ($crt, undef, $kind) = $self->tls_files;
-    my ($qrc, $qout) = $self->runner->('postqueue', '-p');
-    my ($queued) = $qout =~ /-- (\d+) Kbytes in (\d+) Requests?/ ? $2 : ($qout =~ /Mail queue is empty/ ? 0 : undef);
+    my $queued = $self->queue_count;
     my $bl = $self->milter_on ? ($self->port_open(blocklink_port()) ? 1 : 0) : undef;
     my %e = $self->edge_ports;
     my $vip = $self->vip;

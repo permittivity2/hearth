@@ -123,6 +123,16 @@ sudo hearth backup key      this node's ssh public key for a backup server (hear
 `hearth status` shows the last backup ("last backup 5 h ago (host-2026-12-07T03-04 + mail)") and flags a
 failed run (any series) or one older than two days as a problem.
 
+**On the admin page.** `login.<base_domain>/admin/features/backups` (`docs/login.md`) shows, per node that runs the
+feature, what the node's `hearth fleet requests run` recorded a minute ago (`docs/fleet.md`, "Admin requests"): the last
+run -- when, the root archive's name, whether every series succeeded (and the error when not), how many bytes were new
+-- the repository, how many archives it held after the last prune (counted by one `borg list` at the end of each run and
+kept in the state since 0.89.0), and when `hearth-backup.timer` fires next. All of it comes from the state file
+`hearth backup run` writes (`/var/lib/hearth/backup.yml`) and systemd; the facts never run borg, so a backup server
+across the network is asked nothing every minute. **Back up now** queues a `backup.run` request for that node alone;
+its next worker run does what `hearth backup run` does and records the report -- or the lines and the errors, when a
+series failed -- as the request's result.
+
 ## Restoring
 
 Hearth restores **into a directory**, never over the live system:

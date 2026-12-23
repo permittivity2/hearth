@@ -559,6 +559,13 @@ sub prune_all ($self, $host) {
     $self->borg_ok('compact', $self->repository);
     return @series;
 }
+# how many archives the repository holds (every series, every host that writes to it): one borg list, asked after the
+# prune so the state carries the count the admin page shows without borg being run for it (admin_facts)
+sub archive_count ($self) {
+    my ($out) = $self->borg_ok('list', '--json', $self->repository);
+    my $j = eval { JSON::PP->new->decode($out) } // {};
+    return scalar @{ $j->{archives} // [] };
+}
 
 # The run: the root archive first (the database dump into the stage, then /etc/hearth, the stage and what root
 # reads), then one archive per store root cannot read, as its owner; a failure of one does not stop the others.
@@ -615,19 +622,35 @@ sub run_backup ($self) {
             eval { $self->write_marker($s, host => $host, started => $now, finished => ($self->{now} ? $self->{now}->() : time), archive => $archive) } if $claim;
         }
     }
-    # 3. prune per series + compact, once something was written
+    # 3. prune per series + compact, once something was written; then count what the repository holds
+    my $archives;
     if (grep { $_->{status} eq 'ok' } values %series) {
         my $k = $self->keep;
         my @pruned = eval { $self->prune_all($host) };
         if (my $x = $@) { my $e = errmsg($x); push @errors, "prune: $e"; push @report, "prune FAILED: $e" }
         else { push @report, "pruned to $k->{daily} daily, $k->{weekly} weekly, $k->{monthly} monthly (" . join(', ', @pruned) . ')' }
+        $archives = eval { $self->archive_count };       # a count that fails is no failure of the backup: the old one stays in the state
     }
     my $ok = !@errors;
     $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, ($ok ? (good_epoch => $now) : ()), archive => $root_archive,
-                      status => ($ok ? 'ok' : 'failed'), error => ($ok ? undef : join('; ', @errors)), series => \%series, paths => undef, groups => undef);
+                      status => ($ok ? 'ok' : 'failed'), error => ($ok ? undef : join('; ', @errors)), series => \%series, paths => undef, groups => undef,
+                      (defined $archives ? (archives => $archives) : ()));
     return (\@report, \@errors);
 }
 sub _new ($size) { return defined $size ? ' (' . _human($size) . ' new)' : '' }
+
+# the run with its state recorded whatever happens: (\@report, \@errors) from run_backup, or a die of the run as a whole
+# (before or after the archives: the stage, the state) written down as a failed run before it is rethrown
+sub run_recorded ($self) {
+    my ($report, $errors) = eval { $self->run_backup };
+    if ($@) {
+        my $e = errmsg($@);
+        my $now = $self->{now} ? $self->{now}->() : time;
+        $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, status => 'failed', error => $e);
+        die "backup: $e\n";
+    }
+    return ($report, $errors);
+}
 
 sub cmd_run ($self, @args) {
     $self->getopts(\@args);
@@ -638,16 +661,51 @@ sub cmd_run ($self, @args) {
         $self->say("backup: would archive $_->{path} as its owner $_->{user} ($_->{name} store" . ($_->{problem} ? " -- $_->{problem}" : '') . ')') for @{ $plan->{own} };
         return 0;
     }
-    my ($report, $errors) = eval { $self->run_backup };
-    if ($@) {   # before or after the archives (the stage, the state): the run as a whole
-        my $e = errmsg($@);
-        my $now = $self->{now} ? $self->{now}->() : time;
-        $self->save_state(last_run => strftime('%Y-%m-%d %H:%M', localtime $now), epoch => $now, status => 'failed', error => $e);
-        die "backup: $e\n";
-    }
+    my ($report, $errors) = $self->run_recorded;
     $self->say(map { "  $_" } @$report);
     die 'backup: ' . join('; ', @$errors) . "\n" if @$errors;
     return 0;
+}
+
+# ---- the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md) -----------------
+# admin_facts: what this node's backups look like, from the state `hearth backup run` writes -- never a borg call
+# (the repository may be a backup server across the network, and the facts are asked every minute):
+#   last       { at (epoch), archive (the root archive's name), ok (bool), bytes (new bytes the run wrote, every
+#              series), error (when not ok), stores => { <store> => ok|failed|skipped } } -- or null before the first run
+#   repository the repository's path or ssh URL (a user and a host; no secret lives in it)
+#   archives   how many archives the repository held after the last run's prune (recorded since 0.89.0; absent before)
+#   next       when hearth-backup.timer fires next (epoch), when systemd can say
+# admin_requests: backup.run -- what `hearth backup run` does, on the node the page named (the worker holds it
+# to its target); the result is the run's report, or the errors when a series failed.
+sub admin_facts ($self) {
+    my $st = $self->state;
+    my %f = (repository => $self->repository, last => undef);
+    $f{archives} = $st->{archives} + 0 if defined $st->{archives};
+    if ($st->{last_run}) {
+        my $ser = ref $st->{series} eq 'HASH' ? $st->{series} : {};
+        my $bytes = 0;
+        $bytes += $_->{new_bytes} // 0 for values %$ser;
+        $f{last} = { at => ($st->{epoch} // 0) + 0, archive => $st->{archive}, ok => (($st->{status} // '') eq 'ok' ? JSON::PP::true : JSON::PP::false), bytes => $bytes,
+                     (($st->{status} // '') eq 'ok' ? () : (error => $st->{error})),
+                     stores => { map { $_ => ($ser->{$_}{status} // 'unknown') } grep { $_ ne 'root' } keys %$ser } };
+    }
+    my $next = $self->next_run;
+    $f{next} = $next if defined $next;
+    return \%f;
+}
+# the timer's next elapse as an epoch, or undef when systemd cannot say (the timer inactive, an old systemd without --timestamp=unix)
+sub next_run ($self) {
+    my ($rc, $out) = $self->runner->('systemctl', '--no-ask-password', 'show', '--timestamp=unix', '-p', 'NextElapseUSecRealtime', '--value', 'hearth-backup.timer');
+    return undef unless $rc == 0 && ($out // '') =~ /@(\d+)/;
+    return $1 + 0;
+}
+sub admin_requests ($self) {
+    return ('backup.run' => { summary => 'back up this node now: the database dump, the config and the stores to the repository, as hearth backup run does', code => 'request_run' });
+}
+sub request_run ($self, $args = {}) {
+    my ($report, $errors) = $self->run_recorded;
+    die join("\n", @$report, 'backup: ' . join('; ', @$errors)) . "\n" if @$errors;
+    return @$report;
 }
 
 sub cmd_list ($self, @args) {

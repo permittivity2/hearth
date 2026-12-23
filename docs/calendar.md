@@ -338,6 +338,15 @@ hearth calendar purge              drop mail links past their days (hearth-calen
 hearth calendar import <email> <file.ics|file.vcf> [--name <display name>]   a calendar or an address book from another system (below)
 ```
 
+**Deleting an account** (`hearth account deprovision <email> --purge`, or Delete on the admin page) removes the account's
+directory `collection-root/<email>` -- its calendars and, since the contacts feature keeps the address books in the same
+directory of the same Radicale, those too: one purge for both (the contacts feature has no hook of its own). From the page
+the request `calendar.purge-account { email, account_id }` goes to the calendar nodes (`docs/fleet.md`, "Admin requests");
+the directory is named by the address, so the account row may be gone already. On a shared store the look and the removal
+run as `radicale` through `runuser`, the user that owns the collections and the only one who can see them from an
+unprivileged container; an address with a slash or a leading dot names nothing, and only `collection-root/<email>` itself
+is ever removed.
+
 ## Importing
 
 `sudo hearth calendar import <email> <file.ics|file.vcf> [--name <display name>] [--dry-run]` brings a

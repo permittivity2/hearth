@@ -530,21 +530,38 @@ sub cmd_import ($self, @args) {
     return ($wrong || $v->{other} || $v->{bad}) ? 1 : 0;
 }
 
-# hearth account deprovision: the account's directory
+# ---- hearth account deprovision --purge, and the admin page's calendar.purge-account: the account's directory -----------
+# collection-root/<email> holds every collection of the account -- its calendars, and the address books the contacts
+# feature keeps there too (the same Radicale, the same directory): one purge takes both, and the contacts feature has no
+# hook of its own. The directory is named by the address, so the identity row need not be there any more (%o{account_id}
+# is accepted for the callers that have only that left). On a shared store root cannot read (radicale's 0750 directories
+# under the 0770 root, root squashed by the server) the look and the removal go through the radicale user
+# (Hearth::Storage::dir_exists / remove_dir). Only an address's own directory is ever removed: no slash, no leading dot.
 sub user_dir ($self, $email) { return collections_dir() . '/collection-root/' . lc $email }
-sub account_objects ($self, $email) {
-    my $dir = $self->user_dir($email);
-    return () unless -d $dir;
+sub _account_dir ($self, $email) { return (lc($email) =~ m{^[^/.][^/]*\@[^/.][^/]*$}) ? $self->user_dir($email) : undef }
+sub account_objects ($self, $email, %o) {
+    my $dir = $self->_account_dir($email) or return ();
+    return () unless Hearth::Storage::dir_exists($self, $self->service_user, $dir, %o);
     my ($u) = grep { $_->{email} eq lc $email } $self->users;
     return ({ what => 'calendars and address books', path => $dir,
               detail => $u ? sprintf('%d calendar%s, %d address book%s, %d item%s', $u->{calendars}, $u->{calendars} == 1 ? '' : 's', $u->{address_books}, $u->{address_books} == 1 ? '' : 's', $u->{items}, $u->{items} == 1 ? '' : 's') : $dir });
 }
-sub account_purge ($self, $email) {
-    my $dir = $self->user_dir($email);
-    return () unless -d $dir;
-    remove_tree($dir);
-    die "could not remove $dir\n" if -d $dir;
+sub account_purge ($self, $email, %o) {
+    my $dir = $self->_account_dir($email) or return ();
+    return () unless Hearth::Storage::dir_exists($self, $self->service_user, $dir, %o);
+    die "refusing to remove $dir: not an account's directory under " . collections_dir() . "/collection-root\n" unless $dir =~ m{^\Q${\ collections_dir()}\E/collection-root/[^/.][^/]*$};
+    Hearth::Storage::remove_dir($self, $self->service_user, $dir, %o);
     return ("removed the calendars and address books $dir");
+}
+# the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md): calendar.purge-account { email, account_id }
+sub admin_requests ($self) {
+    return ('calendar.purge-account' => { summary => "remove a deleted account's calendars and address books from the store", code => 'request_purge_account' });
+}
+sub request_purge_account ($self, $args = {}) {
+    my $email = $args->{email} // die "calendar.purge-account: no email given\n";
+    die "calendar.purge-account: '$email' is not an email address\n" unless $self->_account_dir($email);
+    my @gone = $self->account_purge($email, account_id => $args->{account_id});
+    return @gone ? @gone : ("no calendars or address books for $email under " . collections_dir() . '/collection-root on this node');
 }
 
 # the backup feature archives the collections; forget keeps them unless --data

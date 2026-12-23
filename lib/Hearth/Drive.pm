@@ -633,23 +633,50 @@ sub cmd_import ($self, @args) {
     return $n{skipped} ? 1 : 0;
 }
 
-# hearth account deprovision: the account's folder (the quota, links, grants and usage rows go by cascade)
-sub account_objects ($self, $email) {
-    my $a = $self->identity->find($email) or return ();
-    my $dir = $self->folder($a->{account_id});
-    return () unless -d $dir;
-    my $u = $self->usage($a->{account_id});
-    return ({ what => 'files', path => $dir, detail => sprintf('%s (%d file%s, %.1f MB)', $dir, $u->{files}, $u->{files} == 1 ? '' : 's', $u->{bytes} / 1048576) });
+# ---- hearth account deprovision --purge, and the admin page's drive.purge-account: the account's folder --------------------
+# The folder is named by the account id (the quota, links, grants and usage rows go by cascade from the account row), so the
+# row is looked up by the address -- and when it is gone already (the admin page deletes the account first and queues the
+# purge for the drive nodes), %o{account_id} names the folder. On a shared store root cannot read (hearth-drive:www-data
+# 2770, root squashed by the server) the looks and the removal go through the daemon's user (Hearth::Storage::dir_exists /
+# dir_kb / remove_dir: runuser when we are root and the user exists, in-process otherwise). Only <root>/<id> is ever removed.
+sub _account_id ($self, $email, %o) {
+    my $a = eval { $self->identity->find($email) };
+    return ($a->{account_id}, $a) if $a;
+    return ($o{account_id} + 0, undef) if defined $o{account_id} && $o{account_id} =~ /^\d+$/;
+    return ();
 }
-sub account_purge ($self, $email) {
-    my $a = $self->identity->find($email) or return ();
-    my $dir = $self->folder($a->{account_id});
-    return () unless -d $dir;
-    my $u = $self->usage($a->{account_id});
-    remove_tree($dir);
-    die "could not remove $dir\n" if -d $dir;
-    eval { $self->store->forget_usage($a->{account_id}) };    # the row says 0 either way; the account row takes it along later
-    return (sprintf('removed the files %s (%d file%s, %.1f MB)', $dir, $u->{files}, $u->{files} == 1 ? '' : 's', $u->{bytes} / 1048576));
+sub account_objects ($self, $email, %o) {
+    my ($id, $a) = $self->_account_id($email, %o) or return ();
+    my $dir = $self->folder($id);
+    return () unless Hearth::Storage::dir_exists($self, $self->service_user, $dir, %o);
+    if ($a) {   # the running total (counted when missing or stale)
+        my $u = $self->usage($id);
+        return ({ what => 'files', path => $dir, detail => sprintf('%s (%d file%s, %.1f MB)', $dir, $u->{files}, $u->{files} == 1 ? '' : 's', $u->{bytes} / 1048576) });
+    }
+    my $kb = Hearth::Storage::dir_kb($self, $self->service_user, $dir, %o);   # no row to count into for an account that is gone: the folder itself
+    return ({ what => 'files', path => $dir, detail => sprintf('%s (%s, the account row is gone)', $dir, defined $kb ? sprintf('%.1f MB', $kb / 1024) : 'size unknown') });
+}
+sub account_purge ($self, $email, %o) {
+    my ($id, $a) = $self->_account_id($email, %o) or return ();
+    my ($obj) = $self->account_objects($email, %o) or return ();
+    my $dir = $obj->{path};
+    die "refusing to remove $dir: not an account's folder under " . $self->root . "\n" unless $dir =~ m{^\Q${\ $self->root}\E/\d+$};
+    Hearth::Storage::remove_dir($self, $self->service_user, $dir, %o);
+    eval { $self->store->forget_usage($id) };    # the row says 0 either way; the account row takes it along (or took it already)
+    return ("removed the $obj->{what} $obj->{detail}");
+}
+# the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md): drive.purge-account { email, account_id }
+sub admin_requests ($self) {
+    return ('drive.purge-account' => { summary => "remove a deleted account's folder from the drive", code => 'request_purge_account' });
+}
+sub request_purge_account ($self, $args = {}) {
+    my $email = $args->{email} // die "drive.purge-account: no email given\n";
+    die "drive.purge-account: '$email' is not an email address\n" unless $email =~ /^[^\s@\/]+@[^\s@\/]+$/;
+    my @gone = $self->account_purge($email, account_id => $args->{account_id});
+    return @gone if @gone;
+    my ($id) = $self->_account_id($email, account_id => $args->{account_id});
+    die "drive.purge-account: $email has no account row any more and no account_id was given: the folder cannot be named\n" unless defined $id;
+    return ("no folder for $email under " . $self->root . ' on this node');
 }
 
 sub backup_paths ($self) { return ($self->root) }

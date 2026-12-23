@@ -114,6 +114,27 @@ is_deeply [ $m->account_objects('nobody@home.test') ], [], 'nothing for an accou
 is_deeply [ $m->account_purge('ann@home.test') ], [ "removed the calendars and address books $root/ann\@home.test" ], 'account_purge';
 ok !-d "$root/ann\@home.test", 'gone'; ok -d "$root/bob\@home.test", "bob's untouched";
 is_deeply [ $m->account_purge('ann@home.test') ], [], 'purge again: nothing';
+# the admin page's request, and the account id the page passes (not needed: the directory is named by the address)
+{
+    make_path("$root/ann\@home.test/cal"); spew_atomic("$root/ann\@home.test/cal/.Radicale.props", '{"tag":"VCALENDAR"}');
+    is_deeply [ $m->account_objects('ann@home.test', account_id => 1) ], [ { what => 'calendars and address books', path => "$root/ann\@home.test", detail => '1 calendar, 0 address books, 0 items' } ], 'account_objects takes the id and does not need it';
+    my %rq = $m->admin_requests;
+    is_deeply [ keys %rq ], ['calendar.purge-account'], 'one kind'; is $rq{'calendar.purge-account'}{code}, 'request_purge_account', 'its method';
+    is_deeply [ $m->request_purge_account({ email => 'Ann@home.test', account_id => 1 }) ], [ "removed the calendars and address books $root/ann\@home.test" ], 'the request purges'; ok !-d "$root/ann\@home.test", 'gone';
+    is_deeply [ $m->request_purge_account({ email => 'ann@home.test', account_id => 1 }) ], [ "no calendars or address books for ann\@home.test under $d/collections/collection-root on this node" ], 'again: nothing there, said without failing';
+    like((eval { $m->request_purge_account({}); 1 } ? '' : $@), qr/^calendar\.purge-account: no email given$/, 'no email: dies');
+    like((eval { $m->request_purge_account({ email => '../x@home.test' }); 1 } ? '' : $@), qr/is not an email address/, 'a path in the address: dies');
+    is_deeply [ $m->account_objects('.hidden@home.test') ], [], 'a leading dot names nothing'; is_deeply [ $m->account_purge('..') ], [], 'nor ..';
+    # on a share root cannot read: the look and the removal as radicale through runuser (the fake runner records; the test's as_root/owner say what we are)
+    make_path("$root/bob\@home.test/cal"); @cmds = ();
+    { no warnings 'redefine'; local *Hearth::Storage::dir_exists = sub ($mod, $user, $dir, %o) { return $o{as_root} ? do { my ($rc) = $mod->runner->('runuser', '-u', $user, '--', 'test', '-d', $dir); $rc == 0 ? 1 : 0 } : (-d $dir ? 1 : 0) };   # as if -d failed for us
+      my @o = $m->account_objects('bob@home.test', as_root => 1, owner => 1);
+      is scalar @o, 1, 'seen through radicale'; is $cmds[-1], "runuser -u radicale -- test -d $root/bob\@home.test", 'asked as radicale';
+      @cmds = (); my @gone = eval { $m->account_purge('bob@home.test', as_root => 1, owner => 1) }; my $x = $@;
+      is_deeply [ grep { /rm -rf|test -e/ } @cmds ], [ "runuser -u radicale -- rm -rf -- $root/bob\@home.test", "runuser -u radicale -- test -e $root/bob\@home.test" ], 'removed as radicale, then checked gone' or diag explain \@cmds;
+      like $x, qr/still there as radicale sees it/, 'the fake runner removed nothing, so the check says still there and the purge dies' }
+    remove_tree("$root/bob\@home.test");
+}
 
 # ---- import: an .ics becomes a calendar collection, a .vcf an address book, laid out as Radicale keeps them
 { package FakeIdentity; sub new { bless {}, shift }

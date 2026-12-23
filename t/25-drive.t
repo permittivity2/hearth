@@ -503,6 +503,21 @@ is_deeply [ $m->account_objects('Bob@home.test') ], [ { what => 'files', path =>
 is_deeply [ $m->account_objects('nobody@home.test') ], [], 'unknown account: nothing';
 is_deeply [ $m->account_purge('bob@home.test') ], [ "removed the files $d/root/2 (2 files, 0.0 MB)" ], 'account_purge'; ok !-d "$d/root/2"; ok !$store->{u}{2}, 'and the usage row';
 is_deeply [ $m->account_purge('bob@home.test') ], [], 'again: nothing';
+# the account row gone already (the admin page deletes it first, then queues drive.purge-account): the id names the folder
+{
+    make_path("$d/root/2/Sub"); spew_atomic("$d/root/2/Sub/left.txt", 'x' x 2048); spew_atomic("$d/root/2/top.txt", 'y' x 1024);
+    my $bob = delete $ids->{accounts}{2};
+    is_deeply [ $m->account_objects('bob@home.test') ], [], 'no row and no id: nothing can be named';
+    is_deeply [ $m->account_objects('bob@home.test', account_id => 2) ], [ { what => 'files', path => "$d/root/2", detail => "$d/root/2 (0.0 MB, the account row is gone)" } ], 'with the id: the folder, sized by itself (no usage row is written for an account that is gone)';
+    my %rq = $m->admin_requests;
+    is_deeply [ keys %rq ], ['drive.purge-account'], 'one kind'; is $rq{'drive.purge-account'}{code}, 'request_purge_account', 'its method';
+    like((eval { $m->request_purge_account({ email => 'bob@home.test' }); 1 } ? '' : $@), qr/^drive\.purge-account: bob\@home\.test has no account row any more and no account_id was given/, 'the request without an id for a gone account: dies, says why');
+    like((eval { $m->request_purge_account({}); 1 } ? '' : $@), qr/^drive\.purge-account: no email given$/, 'no email: dies');
+    is_deeply [ $m->request_purge_account({ email => 'bob@home.test', account_id => 2 }) ], [ "removed the files $d/root/2 (0.0 MB, the account row is gone)" ], 'with the id: the folder goes'; ok !-d "$d/root/2", 'gone';
+    is_deeply [ $m->request_purge_account({ email => 'bob@home.test', account_id => 2 }) ], [ "no folder for bob\@home.test under $d/root on this node" ], 'again: nothing there, said without failing';
+    is_deeply [ $m->account_purge('bob@home.test', account_id => '../etc') ], [], 'a crafted id is not a number: nothing named, nothing removed';
+    $ids->{accounts}{2} = $bob;
+}
 ($rc, $out, $x) = run_verb($m, 'url'); is $out, "http://drive.home.test/\n", 'url verb';
 
 # ---- import: a directory tree from another system into an account's folder (bob's was purged above)

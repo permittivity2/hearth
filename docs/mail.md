@@ -206,6 +206,25 @@ sudo hearth mail index --all | --account <email> | --status    the full-text swe
 sudo hearth mail index optimize                  compact the full-text indexes (the weekly timer's verb)
 ```
 
+**On the admin page.** `login.<base_domain>/admin/features/mail` (`docs/login.md`) shows what each mail node recorded a
+minute ago (`hearth fleet requests run`, `docs/fleet.md` "Admin requests"): the Postfix queue (`postqueue -p`'s count),
+how many mailboxes the store holds (as `hearth mail status` counts them -- on a share root cannot read, vmail counts),
+when the mailboxes' use was last counted (the newest `mail.usage` row), the DKIM selectors of every mail domain -- which
+signs, which is next or retiring, whether its key is on the node; whether the record is *published* is `hearth mail dkim`'s
+to say, since only a DNS lookup can tell and the facts never ask the network -- whether the storage is shared, and whether
+the node holds the mail vip. Nothing on it costs more than `postqueue -p` and a look at the store.
+
+**Deleting an account** (`hearth account deprovision <email> --purge`, or Delete on the admin page) removes the mailbox:
+`<mailbox_root>/<domain>/<local>`, and the mailbox's index directory with it when the indexes live apart from the mail --
+beside it under `<mailbox_root>/.indexes/<domain>/<local>` (`fts_index` shared) or on the node under
+`/var/lib/dovecot/indexes/<domain>/<local>` (on local storage they sit inside the maildir and go with it; another pool
+member's local indexes of the mailbox are left to Dovecot, which rebuilds nothing for an account that no longer exists).
+The looks and the removal run as `vmail` through `runuser` -- on a pool the store is a share root cannot read -- and only
+ever for a path that is exactly one account's directory: the store, a domain directory or an address with a slash or a
+leading dot is refused. From the page the request `mail.purge-account { email, account_id }` is queued for the mail nodes;
+the one that takes it does the above and reports what went (the maildir is named by the address, so the account row may be
+gone already). Without `--purge` the mailbox stays on the store: the account is locked out, nothing is removed.
+
 ## Every account's own domain
 
 **Every account owns a domain: its address with the `@` turned into a dot.** `ann@example.com` owns

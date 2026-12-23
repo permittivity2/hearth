@@ -110,7 +110,8 @@ like $argv[0], qr/^runuser -u postgres -- pg_dump -Fc -p 5432 -f \Q$d\E\/stage\/
 like $argv[1], qr/^borg create --stats --json --compression zstd --exclude-caches \Q$d\E\/repo::ct-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d \Q$d\E\/etc_hearth \/srv\/x \Q$d\E\/stage$/, 'borg create with config, extras and the stage';
 is $argv[2], "borg list --json $d/repo", 'the series in the repository are listed';
 is $argv[3], "borg prune --keep-daily 14 --keep-weekly 8 --keep-monthly 12 -a ct-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T* $d/repo", 'prune of the root series alone (borg\'s archive glob)'; like $argv[4], qr/^borg compact \Q$d\E\/repo$/, 'compact';
-ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 4, 'every borg call had the passphrase in its environment');
+is $argv[5], "borg list --json $d/repo", 'the archives are counted after the prune (the admin page shows the count without a borg call of its own)';
+ok((grep { $_->{argv}[0] eq 'borg' && $_->{env}{BORG_PASSPHRASE} eq $pw } @cmds) == 5, 'every borg call had the passphrase in its environment');
 ok !(grep { $_->{as} } @cmds), 'nothing ran as another user: root reads every path here';
 my $st = bk()->state;
 is $st->{status}, 'ok', 'state ok'; like $st->{archive}, qr/^ct-\d{4}-\d\d-\d\dT/, 'archive recorded'; is $st->{epoch}, $NOW, 'epoch';
@@ -120,6 +121,35 @@ is_deeply bk()->check->{problems}, [], 'fresh backup: no problem';
 $NOW += 3 * 86400;
 like join("\n", @{ bk()->check->{problems} }), qr/the last successful backup is 3 days old/, 'stale backup is a problem'; like bk()->status_text, qr/^last backup 3 d ago/, 'age in days';
 $NOW -= 3 * 86400;
+# ---- the admin page's facts and its "Back up now" (admin_facts / admin_requests, docs/fleet.md): from the state alone, no borg
+{
+    is $st->{archives}, 1, 'the state carries the archive count the fake repository listed after the first run';
+    my $n = @cmds;
+    my $f = bk()->admin_facts;
+    is_deeply $f, { repository => "$d/repo", archives => 1, last => { at => $NOW, archive => $st->{archive}, ok => JSON::PP::true, bytes => 2097152, stores => {} } }, 'facts: the repository, the count, the last run (epoch, archive, ok, new bytes), no `next` while systemd says nothing' or diag explain $f;
+    ok JSON::PP->new->canonical->encode($f), 'JSON-able';
+    ok !(grep { $_->{argv}[0] eq 'borg' } @cmds[ $n .. $#cmds ]), 'the facts asked nothing of borg';
+    # the timer's next run, when systemd can say it as an epoch
+    { no warnings 'redefine'; local *Hearth::Backup::runner = sub ($self) { return sub (@cmd) { pop @cmd if ref $cmd[-1]; return ($cmd[0] eq 'systemctl' && "@cmd" =~ /show --timestamp=unix -p NextElapseUSecRealtime --value hearth-backup\.timer$/) ? (0, "\@1796650000\n", '') : $runner->(@cmd) } };
+      is bk()->admin_facts->{next}, 1796650000, 'next: the timer\'s next elapse as an epoch' }
+    # before any run: last is null, no count
+    { local $ENV{HEARTH_BACKUP_STATE} = "$d/state/none.yml"; is_deeply bk()->admin_facts, { repository => "$d/repo", last => undef }, 'no run yet: last is null, no archives key' }
+    # the request: what hearth backup run does, its report as the result lines
+    my %rq = bk()->admin_requests;
+    is_deeply [ sort keys %rq ], ['backup.run'], 'one kind'; is $rq{'backup.run'}{code}, 'request_run', 'its method'; like $rq{'backup.run'}{summary}, qr/back up this node now/, 'its summary';
+    @cmds = ();
+    my @lines = bk()->request_run({});
+    like "@lines", qr/dumped database hearth.*archive ct-.*pruned to 14 daily/s, 'the run\'s report lines come back' or diag explain \@lines;
+    is bk()->state->{archives}, 2, 'the count moved on';
+    # a store that fails: the request dies with the report and the error (the result is the message)
+    $repo{create_fail} = 1;
+    my $x = eval { bk()->request_run({}); 1 } ? '' : $@;
+    like $x, qr/^dumped database hearth\narchive ct-\S+ FAILED: borg create failed: borg: Connection refused\nbackup: root: borg create failed: borg: Connection refused\n$/, 'dies with the lines and the errors' or diag $x;
+    $repo{create_fail} = 0;
+    my $after = bk()->admin_facts;
+    ok !$after->{last}{ok}, 'the facts say the last run failed'; like $after->{last}{error}, qr/root: borg create failed/, 'and why';
+    is $after->{archives}, 2, 'the count stays from the last run that pruned';
+}
 # a remote database: pg_dump over the network with PGPASSWORD
 $fakedb->{port} = undef; spew_atomic("$d/secrets/db.password", "dbpw\n", 0600);
 spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.0.0.9\n  port: 6432\n  name: hearth\n  user: hearth\n  password_file: $d/secrets/db.password\n");

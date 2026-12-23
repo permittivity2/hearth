@@ -33,6 +33,14 @@ use Hearth::Util qw(run_cmd bool slurp spew_atomic errmsg);
 #                                  uid when that uid is free (else a dynamic one, and the report says
 #                                  so), its group likewise; %o: group, groups, home, shell, comment
 #   check($mod, $path, $user)      problems and notes for the doctor about a shared path
+#   dir_exists($mod, $user, $dir, %o)   is the directory there -- as this process sees it, else as $user
+#   dir_kb($mod, $user, $dir, %o)       what it holds in KB (walked here when this process may, else du as $user), or undef
+#   remove_dir($mod, $user, $dir, %o)   remove it: rm -rf as $user through runuser when this process is root and the user
+#                                  exists here, remove_tree otherwise; dies when it is still there afterwards. On a share
+#                                  bind-mounted into an unprivileged container the storage server squashes root to nobody,
+#                                  so root sees nothing of vmail's 2700 directories or radicale's 0750 ones: the owner does.
+#                                  %o: as_root => 0|1 and owner => 0|1 let a test say what this process is and whether the
+#                                  user exists (the defaults ask the system)
 #
 # Pool of one (no storage key, the path on the root filesystem): mode auto, nothing shared, no
 # drop-in, nothing for the doctor -- what Hearth did before storage existed.
@@ -190,6 +198,52 @@ sub check ($mod, $path, $user) {
         }
     }
     return (problems => \@problems, notes => \@notes);
+}
+
+# ---- a directory on a store, seen and removed as the store's owner ------------------------------
+
+# Root in an unprivileged container is a foreign user to the storage server (squashed to nobody): it cannot open
+# the mailboxes (vmail 2770, Dovecot's 2700 domain directories), the drive (hearth-drive:www-data 2770) or the
+# collections (radicale 0750 under 0770). The owner can, and every node gives it the same pinned uid. When this
+# process is root and the user exists here, a look or a removal goes through runuser as that user; otherwise (a
+# test, a local store read as ourselves) in-process -- never both, so a test's fake runner sees the exact command.
+sub as_owner_ok ($user, %o) {
+    my $as_root = $o{as_root} // ($> == 0 ? 1 : 0);
+    my $owner   = $o{owner}   // (defined $user && getpwnam($user) ? 1 : 0);
+    return ($as_root && $owner) ? 1 : 0;
+}
+sub dir_exists ($mod, $user, $dir, %o) {
+    return 1 if -d $dir;
+    return 0 unless as_owner_ok($user, %o);
+    my ($rc) = _runner_of($mod)->('runuser', '-u', $user, '--', 'test', '-d', $dir);
+    return $rc == 0 ? 1 : 0;
+}
+sub dir_kb ($mod, $user, $dir, %o) {
+    if (opendir my $dh, $dir) {           # this process may read it: walk (du's rounding is not wanted; the bytes are)
+        closedir $dh;
+        my $bytes = 0;
+        require File::Find;
+        File::Find::find({ wanted => sub { $bytes += -s $_ if -f $_ }, no_chdir => 1 }, $dir);
+        return int(($bytes + 1023) / 1024);
+    }
+    return undef unless as_owner_ok($user, %o);
+    my ($rc, $out) = _runner_of($mod)->('runuser', '-u', $user, '--', 'du', '-sk', '--', $dir);
+    return ($rc == 0 && ($out // '') =~ /^(\d+)/) ? $1 + 0 : undef;
+}
+sub remove_dir ($mod, $user, $dir, %o) {
+    die "refusing to remove '$dir': not an absolute path of at least two components\n" unless $dir =~ m{^/[^/]+/[^/]+} && $dir !~ m{(?:^|/)\.\.?(?:/|$)};
+    if (as_owner_ok($user, %o)) {
+        my $run = _runner_of($mod);
+        my ($rc, $out, $err) = $run->('runuser', '-u', $user, '--', 'rm', '-rf', '--', $dir);
+        die "could not remove $dir as $user: " . errmsg($err || $out) . "\n" if $rc != 0;
+        my ($still) = $run->('runuser', '-u', $user, '--', 'test', '-e', $dir);
+        die "could not remove $dir (still there as $user sees it)\n" if $still == 0;
+        return 1;
+    }
+    require File::Path;
+    File::Path::remove_tree($dir) if -e $dir || -l $dir;
+    die "could not remove $dir\n" if -e $dir || -l $dir;
+    return 1;
 }
 
 1;
