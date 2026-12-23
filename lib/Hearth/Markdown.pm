@@ -1,7 +1,7 @@
 package Hearth::Markdown;
 use v5.36;
 use Exporter 'import';
-our @EXPORT_OK = qw(markdown escape_html);
+our @EXPORT_OK = qw(markdown escape_html wikilink_html);
 
 # A small, strictly safe Markdown renderer for the notes app: a CommonMark
 # subset -- ATX headings, paragraphs, *em* / **strong**, `code`, fenced and
@@ -22,9 +22,19 @@ our @EXPORT_OK = qw(markdown escape_html);
 #
 #   use Hearth::Markdown qw(markdown);
 #   my $html = markdown($text);
+#   my $html = markdown($text, resolver => sub ($title) { ... });   # with [[Title]] links between notes
+#
+# Links between notes: `[[Title]]` and `[[Title|shown as]]` are looked up through
+# the caller's resolver, which answers { href => '/n/5' } for a note that exists,
+# { href => '/new?title=...', missing => 1 } for one that does not (the page
+# offers to make it), or undef for a plain span (a public page, where nothing
+# of the owner's is reachable). Without a resolver `[[Title]]` is text, as
+# typed. The same markup is written by Hearth::Notes::Wikitext through
+# wikilink_html(), so the two formats link alike.
 
 my $DEPTH = 8;        # lists and quotes nest this deep at most; deeper markers are text
 my $SPAN  = 4000;     # a code span or an emphasis closes within this many characters (keeps the scan linear)
+our $RESOLVER;        # the [[Title]] resolver of the rendering under way (local to markdown())
 
 sub escape_html ($s) {
     $s //= '';
@@ -32,13 +42,25 @@ sub escape_html ($s) {
     return $s;
 }
 
-sub markdown ($text) {
+sub markdown ($text, %o) {
     $text //= '';
     $text =~ s/\r\n?/\n/g;
     $text =~ s/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]//g;     # control characters never render; \x00 is the placeholder marker below
     my @lines = split /\n/, $text;
     s/^(\t+)/' ' x (4 * length $1)/e for @lines;       # tabs in the indentation count as four columns
+    local $RESOLVER = $o{resolver};
     return _blocks(\@lines, 0, 0);
+}
+
+# a link between notes as HTML, for this module and the wiki renderer: $title is the title as
+# typed (the lookup key, its spaces squeezed), $shown the HTML to show (rendered or escaped by
+# the caller already), $resolver as described above
+sub wikilink_html ($title, $shown, $resolver) {
+    my $key = $title =~ s/\s+/ /gr =~ s/^ | $//gr;
+    my $r = ref $resolver eq 'CODE' && length $key ? $resolver->($key) : undef;
+    return '<span class="wikilink">' . $shown . '</span>' unless ref $r eq 'HASH' && defined $r->{href} && length $r->{href};
+    return '<a class="wikilink wikilink--missing" href="' . escape_html($r->{href}) . '" title="' . escape_html($r->{title} // 'No note has this title yet: make it') . '">' . $shown . '</a>' if $r->{missing};
+    return '<a class="wikilink" href="' . escape_html($r->{href}) . '"' . (defined $r->{title} ? ' title="' . escape_html($r->{title}) . '"' : '') . '>' . $shown . '</a>';
 }
 
 # ---- blocks -------------------------------------------------------------------------------
@@ -214,16 +236,18 @@ sub _inline ($text) {
       | (?<!`)(`+)(?!`)(.{1,$SPAN}?)(?<!`)\2(?!`)                   # a code span
       | <((?:https?|mailto):[^\s<>]*)>                              # an autolink
       | <([A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)>   # <address>
+      | \[\[([^\[\]|\n]+?)(?:\|([^\[\]\n]*?))?\]\]                  # [[Title]] / [[Title|shown as]]: a link between notes
       | !\[$LINK_TEXT\]\($LINK_DEST\)                                # an image: shown as what was typed
       | \[$LINK_TEXT\]\($LINK_DEST\)                                 # a link
       | (?<![\w/@.-])(https?://[^\s<>]+)                            # a bare URL
     }{
-        my ($esc, $code, $auto, $addr, $img, $ltext, $langle, $lplain, $ltitle, $bare) = ($1, $3, $4, $5, $6, $10, $11, $12, $13, $14);
+        my ($esc, $code, $auto, $addr, $wtitle, $wshown, $img, $ltext, $langle, $lplain, $ltitle, $bare) = ($1, $3, $4, $5, $6, $7, $8, $12, $13, $14, $15, $16);
         my $all = $&;
         defined $esc   ? $keep->(escape_html($esc))
       : defined $code  ? $keep->('<code>' . escape_html(_trim_code($code)) . '</code>')
       : defined $auto  ? $keep->(_link($auto, escape_html($auto)))
       : defined $addr  ? $keep->(_link("mailto:$addr", escape_html($addr)))
+      : defined $wtitle ? $keep->($RESOLVER ? wikilink_html($wtitle, _inline(defined $wshown && $wshown =~ /\S/ ? $wshown : $wtitle), $RESOLVER) : escape_html($all))
       : defined $img   ? $keep->(escape_html($all))
       : defined $ltext ? $keep->(_link(_dest($langle, $lplain), _inline($ltext), $ltitle) // escape_html($all))
       : $keep->(_bare($bare))

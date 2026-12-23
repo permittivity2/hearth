@@ -14,6 +14,7 @@ $ENV{MOJO_REVERSE_PROXY} = 1;
 $ENV{HEARTH_NO_ROOT_CHECK} = 1;   # the root verbs run here without root
 require Hearth::Notes::App;
 require Hearth::Notes;
+require Hearth::Notes::Store;
 require Mojo::JSON;
 require Hearth::CLI;
 
@@ -30,34 +31,58 @@ require Hearth::CLI;
     package FakeNotes;    # notes.notes in memory, the same shapes the SQL returns
     my $clock = 0;
     sub _now { return sprintf('2026-12-09 10:%02d:%02d+00', int($clock / 60), $clock++ % 60) }
-    sub new { bless { notes => {}, next => 0, shares => {} }, shift }
+    sub new { bless { notes => {}, next => 0, shares => {}, versions => {}, vnext => 0, versions_kept => 20 }, shift }
     sub _row ($n) { return { %$n } }
     sub _nb ($n) { return defined $n && length $n ? $n : undef }
+    sub _place ($f) { my $nb = _nb($f->{notebook}); return ($nb, defined $nb ? _nb($f->{folder}) : undef) }
     sub _list_row ($n) { my %r = %$n; $r{preview} = substr($n->{body}, 0, 200); $r{size} = length $n->{body}; delete $r{body}; return \%r }
     sub _mine ($self, $acct, $trash) { return grep { $_->{account_id} == $acct && (defined $_->{deleted_at} ? 1 : 0) == ($trash ? 1 : 0) } values %{ $self->{notes} } }
     sub list ($self, $acct, %o) {
         my @n = $self->_mine($acct, $o{trash});
         if (defined $o{q} && $o{q} =~ /\S/) { my $q = lc $o{q}; @n = grep { index(lc "$_->{title} $_->{body}", $q) >= 0 } @n }
-        if (defined $o{notebook} && length $o{notebook}) { @n = grep { defined $_->{notebook} && $_->{notebook} eq $o{notebook} } @n }
+        if (defined $o{notebook} && length $o{notebook}) {
+            @n = grep { defined $_->{notebook} && $_->{notebook} eq $o{notebook} } @n;
+            @n = grep { defined $_->{folder} && ($_->{folder} eq $o{folder} || index($_->{folder}, "$o{folder}/") == 0) } @n if defined $o{folder} && length $o{folder};
+        }
         @n = grep { $_->{pinned} } @n if $o{pinned};
         @n = $o{trash} ? sort { $b->{deleted_at} cmp $a->{deleted_at} } @n : sort { $b->{pinned} <=> $a->{pinned} || $b->{updated_at} cmp $a->{updated_at} || $b->{note_id} <=> $a->{note_id} } @n;
         return map { _list_row($_) } @n;
     }
     sub get ($self, $acct, $id) { my $n = $self->{notes}{$id}; return $n && $n->{account_id} == $acct ? _row($n) : undef }
-    sub create ($self, $acct, %f) { my $id = ++$self->{next}; my $t = _now();
-        $self->{notes}{$id} = { note_id => $id, account_id => $acct, title => $f{title} // '', body => $f{body} // '', notebook => _nb($f{notebook}), pinned => ($f{pinned} ? 1 : 0), revision => 1, created_at => $t, updated_at => $t, deleted_at => undef }; return _row($self->{notes}{$id}) }
+    sub create ($self, $acct, %f) { my $id = ++$self->{next}; my $t = _now(); my ($nb, $fd) = _place(\%f);
+        $self->{notes}{$id} = { note_id => $id, account_id => $acct, title => $f{title} // '', body => $f{body} // '', format => $f{format} // 'markdown', notebook => $nb, folder => $fd, pinned => ($f{pinned} ? 1 : 0), revision => 1, created_at => $t, updated_at => $t, deleted_at => undef }; return _row($self->{notes}{$id}) }
+    # a version when title, body or format changes; the last versions_kept stay
+    sub _keep ($self, $n) { my $id = ++$self->{vnext}; $self->{versions}{$id} = { version_id => $id, note_id => $n->{note_id}, account_id => $n->{account_id}, revision => $n->{revision}, title => $n->{title}, format => $n->{format}, body => $n->{body}, saved_at => _now() };
+        my @v = sort { $b->{version_id} <=> $a->{version_id} } grep { $_->{note_id} == $n->{note_id} } values %{ $self->{versions} }; delete $self->{versions}{ $_->{version_id} } for @v[ $self->{versions_kept} .. $#v ] }
+    sub _changed ($n, %f) { return ($f{title} // '') ne $n->{title} || ($f{body} // '') ne $n->{body} || ($f{format} // 'markdown') ne $n->{format} }
     sub save ($self, $acct, $id, %f) { my $n = $self->{notes}{$id}; return undef unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at} && $n->{revision} == ($f{revision} // -1);
-        @$n{qw(title body notebook)} = ($f{title} // '', $f{body} // '', _nb($f{notebook})); $n->{revision}++; $n->{updated_at} = _now(); return _row($n) }
+        $self->_keep($n) if _changed($n, %f);
+        my ($nb, $fd) = _place(\%f);
+        @$n{qw(title body format notebook folder)} = ($f{title} // '', $f{body} // '', $f{format} // 'markdown', $nb, $fd); $n->{revision}++; $n->{updated_at} = _now(); return _row($n) }
+    sub replace_at ($self, $acct, $id, %f) { my $n = $self->{notes}{$id}; return undef unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at};
+        $self->_keep($n) if _changed($n, %f);
+        my ($nb, $fd) = _place(\%f);
+        @$n{qw(title body format notebook folder pinned)} = ($f{title} // '', $f{body} // '', $f{format} // 'markdown', $nb, $fd, $f{pinned} ? 1 : 0); $n->{revision}++;
+        $n->{created_at} = $f{created_at} if defined $f{created_at}; $n->{updated_at} = $f{updated_at} // $f{created_at} // _now(); return _row($n) }
+    sub versions ($self, $acct, $id) { return map { my %r = %$_; $r{size} = length delete $r{body}; \%r } sort { $b->{version_id} <=> $a->{version_id} } grep { $_->{note_id} == $id && $_->{account_id} == $acct } values %{ $self->{versions} } }
+    sub version ($self, $acct, $id, $vid) { my $v = $self->{versions}{$vid}; return $v && $v->{note_id} == $id && $v->{account_id} == $acct ? _row($v) : undef }
     sub set_pinned ($self, $acct, $id, $on) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at}; $n->{pinned} = $on ? 1 : 0; 1 }
     sub trash ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at}; $n->{deleted_at} = _now(); $n->{pinned} = 0; 1 }
     sub restore ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && defined $n->{deleted_at}; $n->{deleted_at} = undef; $n->{updated_at} = _now(); 1 }
-    sub destroy ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && defined $n->{deleted_at}; delete $self->{notes}{$id}; 1 }
-    sub empty_trash ($self, $acct) { my @t = $self->_mine($acct, 1); delete $self->{notes}{ $_->{note_id} } for @t; return scalar @t }
+    sub destroy ($self, $acct, $id) { my $n = $self->{notes}{$id}; return 0 unless $n && $n->{account_id} == $acct && defined $n->{deleted_at}; delete $self->{notes}{$id}; delete $self->{versions}{$_} for grep { $self->{versions}{$_}{note_id} == $id } keys %{ $self->{versions} }; 1 }
+    sub empty_trash ($self, $acct) { my @t = $self->_mine($acct, 1); $self->destroy($acct, $_->{note_id}) for @t; return scalar @t }
     sub purge ($self, $days) { my @old = grep { defined $_->{deleted_at} && $_->{old} } values %{ $self->{notes} }; delete $self->{notes}{ $_->{note_id} } for @old; return scalar @old }
     sub purgeable ($self, $days) { return scalar grep { defined $_->{deleted_at} && $_->{old} } values %{ $self->{notes} } }
     sub count ($self, $acct) { return { notes => scalar($self->_mine($acct, 0)), trash => scalar($self->_mine($acct, 1)), pinned => scalar(grep { $_->{pinned} } $self->_mine($acct, 0)) } }
     sub notebooks ($self, $acct) { my %c; $c{ $_->{notebook} }++ for grep { defined $_->{notebook} } $self->_mine($acct, 0); return map { { notebook => $_, notes => $c{$_} } } sort { lc $a cmp lc $b } keys %c }
-    sub rename_notebook ($self, $acct, $from, $to) { my @n = grep { $_->{account_id} == $acct && defined $_->{notebook} && $_->{notebook} eq $from } values %{ $self->{notes} }; $_->{notebook} = _nb($to) for @n; return scalar @n }
+    sub rename_notebook ($self, $acct, $from, $to) { my @n = grep { $_->{account_id} == $acct && defined $_->{notebook} && $_->{notebook} eq $from } values %{ $self->{notes} }; for (@n) { $_->{notebook} = _nb($to); $_->{folder} = undef unless defined $_->{notebook} } return scalar @n }
+    sub folders ($self, $acct, $nb) { my %c; $c{ $_->{folder} }++ for grep { defined $_->{notebook} && $_->{notebook} eq $nb && defined $_->{folder} } $self->_mine($acct, 0); return Hearth::Notes::Store::folder_tree(%c) }
+    sub rename_folder ($self, $acct, $nb, $from, $to) { my @n = grep { $_->{account_id} == $acct && defined $_->{notebook} && $_->{notebook} eq $nb && defined $_->{folder} && ($_->{folder} eq $from || index($_->{folder}, "$from/") == 0) } values %{ $self->{notes} };
+        for (@n) { $_->{folder} = length $to ? $to . substr($_->{folder}, length $from) : undef } return scalar @n }
+    sub by_title ($self, $acct, $title, $nb = undef) { $title = ($title // '') =~ s/\s+/ /gr =~ s/^ | $//gr; return undef unless length $title;
+        my ($n) = sort { (defined $b->{notebook} && defined $nb && $b->{notebook} eq $nb ? 1 : 0) <=> (defined $a->{notebook} && defined $nb && $a->{notebook} eq $nb ? 1 : 0) || $b->{updated_at} cmp $a->{updated_at} } grep { lc $_->{title} eq lc $title } $self->_mine($acct, 0);
+        return $n ? { note_id => $n->{note_id}, title => $n->{title}, notebook => $n->{notebook}, folder => $n->{folder} } : undef }
+    sub find_titled ($self, $acct, $title, $nb) { return undef unless defined $title && length $title; my ($n) = sort { $a->{note_id} <=> $b->{note_id} } grep { $_->{title} eq $title && (defined $_->{notebook} ? $_->{notebook} : '') eq (_nb($nb) // '') } $self->_mine($acct, 0); return $n ? $n->{note_id} : undef }
     # shares: token -> row; expired => 1 is how a test moves the clock past expires_at
     sub share ($self, $acct, $id, $days = 0) { my $n = $self->{notes}{$id}; return undef unless $n && $n->{account_id} == $acct && !defined $n->{deleted_at};
         $self->unshare_note($acct, $id); my $t = Hearth::Notes::Store::new_token();
@@ -65,7 +90,7 @@ require Hearth::CLI;
     sub share_of ($self, $acct, $id) { my ($s) = grep { $_->{account_id} == $acct && $_->{note_id} == $id } values %{ $self->{shares} }; return $s ? _row($s) : undef }
     sub unshare_note ($self, $acct, $id) { my @s = grep { $_->{account_id} == $acct && $_->{note_id} == $id } values %{ $self->{shares} }; delete $self->{shares}{ $_->{token} } for @s; return scalar @s }
     sub shared ($self, $token) { my $s = $self->{shares}{$token} or return undef; return undef if $s->{expired}; my $n = $self->{notes}{ $s->{note_id} }; return undef if !$n || defined $n->{deleted_at};
-        return { note_id => $n->{note_id}, title => $n->{title}, body => $n->{body}, updated_at => $n->{updated_at}, expires_at => $s->{expires_at} } }
+        return { note_id => $n->{note_id}, title => $n->{title}, body => $n->{body}, format => $n->{format}, updated_at => $n->{updated_at}, expires_at => $s->{expires_at} } }
     sub shares ($self, %o) { return map { my $n = $self->{notes}{ $_->{note_id} }; +{ %$_, email => "acct$_->{account_id}\@home.test", state => (defined $n->{deleted_at} ? 'trashed' : $_->{expired} ? 'expired' : 'live') } }
         sort { $a->{created_at} cmp $b->{created_at} } grep { !defined $o{account_id} || $_->{account_id} == $o{account_id} } values %{ $self->{shares} } }
     sub unshare ($self, $token) { return delete $self->{shares}{$token} ? 1 : 0 }
@@ -242,6 +267,131 @@ $bob->get_ok('/?notebook=Work')->status_is(200)->element_count_is('ul.notes li',
 $bob->post_ok('/notebooks/rename' => \%origin => form => { from => 'Work', to => 'Mine' })->status_is(302);
 is $notes->{notes}{$plan}{notebook}, 'Work', "bob's rename touches nothing of ann's";
 
+# ---- the pane: on every page, the list's context kept; the phone's drawer and back button
+my $pub2 = fresh(); my $api2 = fresh(); my %bearer2 = (Authorization => 'Bearer ' . ('a' x 48));
+$ann->get_ok('/')->status_is(200)->element_exists('body.notes.is-list', 'the list page')->element_exists('nav#pane.sidenav.pane form.search input[name=q]', 'the search box on top of the pane')
+    ->element_exists('nav#pane .pane__books a.is-active[href="/"]', 'All is the open tab')->element_exists('nav#pane[data-back="/"]')->element_exists('nav#pane .sidenav__foot a[href="/trash"]')
+    ->element_exists('.pane-bar label[for=pane-toggle]', 'the drawer button (shown on a phone)')->element_exists('input#pane-toggle.sidenav-toggle');
+$ann->get_ok("/n/$plan")->status_is(200)->element_exists('body.notes.is-note', 'a note page')->element_exists('nav#pane', 'keeps the pane')
+    ->element_exists("nav#pane ul.notes a.is-active[href=\"/n/$plan?notebook=Work\"]", "the open note marked in the list, its links in the same context")->element_exists('nav#pane .pane__books a.is-active[href="/?notebook=Work"]', "no context given: the note's notebook is open")
+    ->element_count_is('nav#pane ul.notes li', 2, "the notebook's notes")->element_exists('.pane-bar a.back[href="/?notebook=Work"]', 'the way back to that list')->element_exists("a.btn.edit[href=\"/n/$plan/edit?notebook=Work\"]", 'Edit keeps the context');
+$ann->get_ok("/n/$plan?notebook=")->status_is(200)->element_exists('nav#pane .pane__books a.is-active[href="/"]', 'notebook= (empty) is All')->element_count_is('nav#pane ul.notes li', 5)
+    ->element_exists("nav#pane ul.notes a.is-active[href=\"/n/$plan?notebook=\"]")->element_exists('.pane-bar a.back[href="/?notebook="]')->element_exists('nav#pane[data-back="/?notebook="]', 'Esc goes back to All');
+$ann->get_ok("/n/$plan?q=q1")->status_is(200)->element_count_is('nav#pane ul.notes li', 1); like $ann->tx->res->dom->at('nav#pane .pane__head')->all_text, qr/Search.*"q1".*clear/s, 'a search is a context too';
+$ann->get_ok("/n/1?notebook=Work")->status_is(200)->element_count_is('nav#pane ul.notes li', 2)->element_exists_not('nav#pane ul.notes a.is-active', 'a note outside the open list: the list stays, nothing marked');
+$ann->get_ok("/n/$plan/edit?notebook=Work")->status_is(200)->element_exists('nav#pane')->element_exists("a.btn[href=\"/n/$plan?notebook=Work\"]", 'Cancel goes back to the note in its context');
+$ann->get_ok('/trash')->status_is(200)->element_exists('nav#pane .sidenav__foot a.is-active[href="/trash"]')->element_exists('nav#pane ul.notes', 'the live notes beside the trash');
+$ann->get_ok('/?notebook=Work')->status_is(200)->content_like(qr/Keys: j\/k next and previous note/, 'the keys are named')->content_like(qr/e\.key === 'j' \|\| e\.key === 'k'/, 'and handled');
+
+# ---- formats: text, html (sanitised) and wiki beside markdown; the editor's select; the pane names them
+$ann->post_ok('/new' => \%origin => form => { title => 'Hostile', body => "<p>hi <b>x</b></p><script>alert(1)</script><a href=\"javascript:alert(1)\" onclick=\"x\">j</a><img src=\"https://img.test/i.png\" onerror=\"e\"><iframe src=\"https://x\"></iframe>", format => 'html' })->status_is(302);
+my $html_id = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+is $notes->{notes}{$html_id}{format}, 'html', 'the format is stored';
+$ann->get_ok("/n/$html_id")->status_is(200)->text_is('.md p b' => 'x', 'the tags that may stay do')->content_unlike(qr/<script>alert/, 'a script never comes back')->content_unlike(qr/onerror|onclick/, 'no handler')
+    ->element_exists_not('.md a[href]', 'a javascript: href is dropped (the text stays)')->text_is('.md a' => 'j')->element_exists('.md img[src="https://img.test/i.png"][loading=lazy]', 'a web image stays')->element_exists_not('.md iframe')
+    ->text_is('.meta .fmt' => 'HTML');
+$ann->get_ok("/n/$html_id/edit")->status_is(200)->element_exists('select[name=format] option[value=html][selected]', 'the editor shows the format')->element_count_is('select[name=format] option', 4)
+    ->text_like('textarea' => qr/^<p>hi <b>x<\/b><\/p><script>alert\(1\)<\/script>/, 'the source as typed');
+$ann->get_ok('/')->status_is(200)->text_like("nav#pane ul.notes a[href=\"/n/$html_id\"] .m" => qr/\S HTML$/, 'the pane names a format that is not Markdown')->text_is("nav#pane ul.notes a[href=\"/n/$html_id\"] .p" => 'hi x j', 'the preview is the text, not the tags');
+$ann->post_ok('/new' => \%origin => form => { title => 'Plain', body => "a <b> & *not em*\nsee https://x.test/p.", format => 'text' })->status_is(302);
+my $text_id = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->get_ok("/n/$text_id")->status_is(200)->text_like('.md pre.text' => qr/^a <b> & \*not em\*\nsee /, 'text: as typed, escaped')->element_exists('.md pre.text a[href="https://x.test/p"]', 'a bare URL is a link')->element_exists_not('.md em')->text_is('.meta .fmt' => 'Plain text');
+$ann->post_ok('/new' => \%origin => form => { title => 'Wiki', body => "== Head ==\n'''bold''' and ''em'' [[Shopping list]] and [[nope|make me]]s\n* one\n** two\n<b onclick=\"x\">typed</b><script>alert(1)</script>", format => 'wiki', notebook => 'Work' })->status_is(302);
+my $wiki_id = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->get_ok("/n/$wiki_id")->status_is(200)->text_is('.md h2' => 'Head')->text_is('.md strong' => 'bold')->text_is('.md em' => 'em')->element_exists('.md ul li ul li', 'nested wiki lists')
+    ->element_exists('.md a.wikilink[href="/n/1"]', '[[Title]] links to the note with that title')->text_is('.md a.wikilink[href="/n/1"]' => 'Shopping list')
+    ->element_exists('.md a.wikilink--missing[href="/new?title=nope&notebook=Work"]', 'a missing title offers to make the note, in this notebook')->text_is('.md a.wikilink--missing' => 'make mes', 'shown as, with the trailing letters as on a wiki')
+    ->text_is('.md b' => 'typed', 'typed HTML passes the gate')->content_unlike(qr/<script>alert|onclick/, 'the dangerous parts do not')->text_is('.meta .fmt' => 'Wiki');
+$ann->get_ok('/new?title=nope&notebook=Work')->status_is(200)->element_exists('input[name=title][value=nope]')->element_exists('input[name=notebook][value=Work]', 'the make-this-note link prefills the editor');
+$ann->post_ok('/new' => \%origin => form => { title => 'x', body => 'y', format => 'rtf' })->status_is(400)->text_like('.error' => qr/format must be markdown, text, html or wiki/);
+# [[links]] in Markdown: case ignored, the note's own notebook first, shown-as text
+$ann->post_ok("/n/$plan" => \%origin => form => { title => 'Plan', body => "See [[budget]] and [[Budget|the numbers]] and [[Not yet]].", notebook => 'Work', revision => $notes->{notes}{$plan}{revision} })->status_is(302);
+$ann->get_ok("/n/$plan")->status_is(200)->element_count_is(".md a.wikilink[href=\"/n/$budget\"]", 2, 'a link per mention, case ignored')->text_is(".md a.wikilink[href=\"/n/$budget\"]:nth-of-type(2)" => 'the numbers')
+    ->element_exists('.md a.wikilink--missing[href="/new?title=Not%20yet&notebook=Work"]');
+$ann->post_ok("/n/$plan" => \%origin => form => { title => 'Plan', body => 'q1', notebook => 'Work', revision => $notes->{notes}{$plan}{revision} })->status_is(302);   # back as it was
+# the public page: a [[link]] is text (nothing of the owner's is reachable), the format is rendered all the same
+$ann->post_ok("/n/$wiki_id/share" => \%origin => form => { days => 0 })->status_is(302);
+my ($wshare) = grep { $_->{note_id} == $wiki_id } values %{ $notes->{shares} };
+$pub2->get_ok("/s/$wshare->{token}")->status_is(200)->text_is('.md h2' => 'Head')->text_is('.md strong' => 'bold')->element_exists_not('.md a.wikilink')->text_is('.md span.wikilink' => 'Shopping list', 'a plain span on the public page')->content_unlike(qr/<script>alert/);
+$ann->post_ok("/n/$wiki_id/unshare" => \%origin)->status_is(302);
+# the API carries the format
+$api2->get_ok("/api/notes/$html_id" => \%bearer2)->status_is(200)->json_is('/format' => 'html')->json_like('/body' => qr/^<p>hi/);
+$api2->post_ok('/api/notes' => \%bearer2 => json => { title => 'Api wiki', body => "'''b'''", format => 'wiki' })->status_is(201)->json_is('/format' => 'wiki');
+my $apiw_id = $api2->tx->res->json->{note_id};
+$api2->put_ok("/api/notes/$apiw_id" => \%bearer2 => json => { title => 'Api wiki', body => "''i''", revision => 1 })->status_is(200)->json_is('/format' => 'wiki', 'a PUT without format keeps it')->json_is('/revision' => 2);
+$api2->put_ok("/api/notes/$apiw_id" => \%bearer2 => json => { title => 'Api wiki', body => "''i''", revision => 2, format => 'md' })->status_is(200)->json_is('/format' => 'markdown', 'md is markdown');
+$api2->put_ok("/api/notes/$apiw_id" => \%bearer2 => json => { title => 'Api wiki', body => 'x', revision => 3, format => 'docx' })->status_is(400)->json_like('/error' => qr/format must be/);
+$api2->get_ok('/api/notes' => \%bearer2)->status_is(200); { my ($row) = grep { $_->{note_id} == $html_id } @{ $api2->tx->res->json->{notes} }; is $row->{format}, 'html', 'the list carries the format' }
+
+# ---- folders inside a notebook: a path on the note; the pane's tree; rename and remove
+$ann->post_ok('/new' => \%origin => form => { title => 'Return 2025', body => 'forms', notebook => 'Work', folder => ' /Taxes//2025/ ' })->status_is(302);
+my $tax = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+is $notes->{notes}{$tax}{folder}, 'Taxes/2025', 'the folder path cleaned';
+$ann->post_ok('/new' => \%origin => form => { title => 'Lost', body => 'x', folder => 'Somewhere' })->status_is(400)->text_like('.error' => qr/A folder needs a notebook/);
+$ann->post_ok('/new' => \%origin => form => { title => 'Long', body => 'x', notebook => 'Work', folder => 'x' x 201 })->status_is(400)->text_like('.error' => qr/folder path is too long/);
+$ann->get_ok('/?notebook=Work')->status_is(200)->element_exists('nav#pane .pane__folders a.root.is-active[href="/?notebook=Work"]', 'the notebook root, open')
+    ->element_exists('nav#pane .pane__folders a.folder[href="/?notebook=Work&folder=Taxes"][style="--d:0"]', 'the implied parent folder')->element_exists('nav#pane .pane__folders a.folder[href="/?notebook=Work&folder=Taxes%2F2025"][style="--d:1"]', 'the folder, one level in')
+;
+is $ann->tx->res->dom->at('nav#pane .pane__folders a.folder[href="/?notebook=Work&folder=Taxes%2F2025"]')->all_text, '2025 1', 'named by its last part, with its count';
+like $ann->tx->res->dom->at("nav#pane ul.notes a[href=\"/n/$tax?notebook=Work\"] .m")->all_text, qr/in Taxes\/2025/, 'the row says where it is';
+$ann->get_ok('/?notebook=Work&folder=Taxes')->status_is(200)->element_count_is('nav#pane ul.notes li', 1, 'a parent folder lists what is under it')->element_exists('nav#pane .pane__folders a.folder.is-active[href="/?notebook=Work&folder=Taxes"]')
+    ->text_like('title' => qr/^Work \/ Taxes/)->text_is('.bar h2:nth-of-type(1)' => 'Notebook: Work')->element_exists('form[action="/folders/rename"] input[name=from][value=Taxes]', 'rename and remove the folder')
+    ->element_exists("nav#pane ul.notes a[href=\"/n/$tax?notebook=Work&folder=Taxes\"]", 'the folder is the context');
+$ann->get_ok('/?notebook=Work&folder=Taxes%2F2025')->status_is(200)->element_count_is('nav#pane ul.notes li', 1)->element_exists("nav#pane ul.notes a[href=\"/n/$tax?notebook=Work&folder=Taxes%2F2025\"]")->element_exists('header a[href="/new?notebook=Work&folder=Taxes%2F2025"]', 'a new note starts in the folder');
+$ann->get_ok('/?notebook=Work&folder=Nope')->status_is(200)->element_count_is('nav#pane ul.notes li', 0)->content_like(qr/This folder is empty/);
+$ann->get_ok("/n/$tax")->status_is(200)->element_exists('.meta a[href="/?notebook=Work&folder=Taxes%2F2025"]', 'the note links to its folder');
+$ann->get_ok("/n/$tax/edit")->status_is(200)->element_exists('input[name=folder][value="Taxes/2025"]')->element_exists('datalist#nbfolders option[value="Taxes/2025"]')->element_exists('datalist#nbfolders option[value=Taxes]', 'the editor offers the notebook\'s folders');
+$ann->post_ok('/folders/rename' => \%origin => form => { notebook => 'Work', from => 'Taxes', to => 'Tax' })->status_is(302)->header_is(Location => '/?notebook=Work&folder=Tax');
+is $notes->{notes}{$tax}{folder}, 'Tax/2025', 'renaming a parent moves what is under it';
+$ann->get_ok('/?notebook=Work&folder=Tax')->status_is(200)->content_like(qr/Renamed the folder &quot;Taxes&quot; to &quot;Tax&quot; \(1 note\)/);
+$ann->post_ok('/folders/rename' => \%origin => form => { notebook => 'Work', from => 'Tax/2025', to => '' })->status_is(302)->header_is(Location => '/?notebook=Work');
+is $notes->{notes}{$tax}{folder}, undef, 'removing a folder puts its notes at the root';
+$ann->get_ok('/?notebook=Work')->status_is(200)->content_like(qr/Removed the folder &quot;Tax\/2025&quot; \(1 note kept, in &quot;Work&quot;\)/)->element_exists_not('nav#pane .pane__folders', 'no folders left: no folder list');
+$ann->post_ok('/folders/rename' => \%origin => form => { notebook => '', from => 'x', to => 'y' })->status_is(400);
+$ann->post_ok("/n/$tax" => \%origin => form => { title => 'Return 2025', body => 'forms', notebook => 'Work', folder => 'Tax/2025', revision => $notes->{notes}{$tax}{revision} })->status_is(302);
+$ann->post_ok("/n/$tax" => \%origin => form => { title => 'Return 2025', body => 'forms', notebook => '', folder => 'Tax/2025', revision => $notes->{notes}{$tax}{revision} })->status_is(400)->text_like('.error' => qr/A folder needs a notebook/, 'leaving the notebook with a folder named: no');
+$api2->put_ok("/api/notes/$tax" => \%bearer2 => json => { title => 'Return 2025', body => 'forms', notebook => '', revision => $notes->{notes}{$tax}{revision} })->status_is(200)->json_is('/folder' => undef, 'out of the notebook (the folder not mentioned): out of the folder too');
+$api2->put_ok("/api/notes/$tax" => \%bearer2 => json => { title => 'Return 2025', body => 'forms', notebook => 'Work', folder => 'Tax/2025', revision => $notes->{notes}{$tax}{revision} })->status_is(200)->json_is('/folder' => 'Tax/2025', 'the API takes a folder');
+$api2->get_ok('/api/notes?notebook=Work&folder=Tax' => \%bearer2)->status_is(200)->json_is('/notes/0/note_id' => $tax)->json_hasnt('/notes/1');
+$api2->get_ok('/api/notebooks' => \%bearer2)->status_is(200); { my ($w) = grep { $_->{name} eq 'Work' } @{ $api2->tx->res->json->{notebooks} }; is_deeply $w->{folders}, [ 'Tax', 'Tax/2025' ], 'the notebooks carry their folders' }
+$ann->post_ok('/notebooks/rename' => \%origin => form => { from => 'Work', to => '' })->status_is(302);
+is $notes->{notes}{$tax}{folder}, undef, 'removing the notebook takes the folders with it';
+$ann->post_ok("/n/$_" => \%origin => form => { title => $notes->{notes}{$_}{title}, body => $notes->{notes}{$_}{body}, format => $notes->{notes}{$_}{format}, notebook => 'Work', revision => $notes->{notes}{$_}{revision} })->status_is(302) for $plan, $budget, $wiki_id;   # back into Work
+$ann->post_ok("/n/$_/trash" => \%origin)->status_is(302) and $ann->post_ok("/n/$_/destroy" => \%origin)->status_is(302) for $html_id, $text_id, $wiki_id, $tax, $apiw_id;
+
+# ---- versions: a save that changes title, body or format keeps what was there; restore brings one back
+$ann->post_ok('/new' => \%origin => form => { title => 'Draft', body => 'first', format => 'markdown' })->status_is(302);
+my $draft = ($ann->tx->res->headers->location =~ m{/n/(\d+)})[0];
+$ann->get_ok("/n/$draft")->status_is(200)->content_unlike(qr/earlier version/, 'a fresh note has none');
+$ann->get_ok("/n/$draft/versions")->status_is(200)->content_like(qr/No earlier versions/);
+$ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => 'first', format => 'markdown', revision => 1 })->status_is(302);
+is scalar(grep { $_->{note_id} == $draft } values %{ $notes->{versions} }), 0, 'a save that changes nothing keeps no version'; is $notes->{notes}{$draft}{revision}, 2, 'but counts as a save';
+$ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => 'second', format => 'markdown', revision => 2 })->status_is(302);
+$ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => 'second', format => 'text', revision => 3 })->status_is(302);
+$ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => 'stale', format => 'text', revision => 1 })->status_is(409);
+my @dv = sort { $a->{version_id} <=> $b->{version_id} } grep { $_->{note_id} == $draft } values %{ $notes->{versions} };
+is scalar(@dv), 2, 'two versions: the body change and the format change (the stale save kept none)';
+is_deeply [ map { [ @$_{qw(revision body format)} ] } @dv ], [ [ 2, 'first', 'markdown' ], [ 3, 'second', 'markdown' ] ], 'each holds what was replaced, with the revision it had';
+$ann->get_ok("/n/$draft")->status_is(200)->element_exists("a[href=\"/n/$draft/versions\"]")->content_like(qr/2 earlier versions/);
+$ann->get_ok("/n/$draft/versions")->status_is(200)->element_count_is('table.versions tbody tr', 2); $ann->text_is('table.versions tbody tr:nth-child(1) td:nth-child(2)' => '3', 'newest first')->text_is('table.versions tbody tr:nth-child(1) td:nth-child(4)' => 'Markdown', 'with its format')
+    ->element_exists("table.versions a[href=\"/n/$draft/versions/$dv[0]{version_id}\"]");
+$ann->get_ok("/n/$draft/versions/$dv[0]{version_id}")->status_is(200)->text_is('.md p' => 'first', 'the old body, rendered in its old format')->content_like(qr/revision 2, saved 2026-12-09/)->element_exists("form[action=\"/n/$draft/versions/$dv[0]{version_id}/restore\"]");
+$ann->get_ok("/n/$draft/versions/999")->status_is(404);
+$ann->get_ok("/n/1/versions/$dv[0]{version_id}")->status_is(404, "another note's version id: no");
+$bob->get_ok("/n/$draft/versions")->status_is(404);
+$ann->post_ok("/n/$draft/versions/$dv[0]{version_id}/restore" => \%origin)->status_is(302)->header_is(Location => "/n/$draft");
+is_deeply [ @{ $notes->{notes}{$draft} }{qw(body format revision)} ], [ 'first', 'markdown', 5 ], 'restored: the old text and format, a new revision';
+is scalar(grep { $_->{note_id} == $draft } values %{ $notes->{versions} }), 3, 'what was current is kept as a version in its turn';
+$ann->get_ok("/n/$draft")->status_is(200)->content_like(qr/Restored the version of 2026-12-09 10:\d\d \(revision 2\)/);
+$api2->get_ok("/api/notes/$draft/versions" => \%bearer2)->status_is(200)->json_is('/versions/0/revision' => 4)->json_is('/versions/0/format' => 'text')->json_is('/versions/0/size' => 6)->json_hasnt('/versions/0/body', 'no bodies in the list');
+{   # the last versions_kept stay
+    local $notes->{versions_kept} = 2;
+    $ann->post_ok("/n/$draft" => \%origin => form => { title => 'Draft', body => "v$_", revision => $notes->{notes}{$draft}{revision} })->status_is(302) for 1 .. 3;
+    is scalar(grep { $_->{note_id} == $draft } values %{ $notes->{versions} }), 2, 'trimmed to versions_kept';
+}
+$ann->post_ok("/n/$draft/trash" => \%origin)->status_is(302); $ann->post_ok("/n/$draft/destroy" => \%origin)->status_is(302);
+is scalar(grep { $_->{note_id} == $draft } values %{ $notes->{versions} }), 0, 'gone with the note';
+
 # ---- share links: public, read-only, revocable
 my $pub = fresh();     # nobody signed in
 $pub->get_ok('/s/' . ('q' x 24))->status_is(404)->content_like(qr/This link does not work/)->header_is('Cache-Control' => 'no-store')->header_is('X-Robots-Tag' => 'noindex');
@@ -393,12 +543,12 @@ $pub->get_ok("/s/$tok1")->status_is(404, 'and the public page is gone with it');
 $notes->trash(1, $id);
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test', '--to', "$d/out"); is $rc, 0, 'export ok' or diag $x;
 is $out, "exported 7 notes (1 in the trash, 1 notebook as folders) of ann\@home.test to $d/out\n", 'export summary';
-ok -f "$d/out/1-shopping-list.txt", 'a text file per note (no notebook: the top)'; is slurp("$d/out/1-shopping-list.txt"), "Shopping list\n\nmilk\nbutter\n";
-ok -f "$d/out/Work/$plan-plan.txt", 'a notebook is a folder';
-ok -f "$d/out/trash/$id-ideas.txt", 'trashed notes under trash/'; ok -f "$d/out/notes.json", 'and notes.json';
+ok -f "$d/out/1-shopping-list.md", 'a file per note, named by its format (no notebook: the top)'; is slurp("$d/out/1-shopping-list.md"), "Shopping list\n\nmilk\nbutter\n";
+ok -f "$d/out/Work/$plan-plan.md", 'a notebook is a folder';
+ok -f "$d/out/trash/$id-ideas.md", 'trashed notes under trash/'; ok -f "$d/out/notes.json", 'and notes.json';
 my @jl = grep { length } split /\n/, slurp("$d/out/notes.jsonl");
 is scalar(@jl), 6, 'notes.jsonl: one line per live note (the trash left out)';
-is_deeply [ sort keys %{ JSON::PP->new->decode($jl[0]) } ], [qw(body created_at notebook pinned title updated_at)], 'in the shape hearth notes import takes';
+is_deeply [ sort keys %{ JSON::PP->new->decode($jl[0]) } ], [qw(body created_at folder format notebook pinned title updated_at)], 'in the shape hearth notes import takes';
 like slurp("$d/out/notes.json"), qr/"title" : "Ideas"/, 'json has them all'; like slurp("$d/out/notes.json"), qr/"notebook" : "Work"/, 'and the notebook';
 ($rc, $out, $x) = run_verb($m, 'export', 'nobody@home.test', '--to', "$d/out2"); like $x, qr/no account nobody\@home\.test/, 'unknown account';
 ($rc, $out, $x) = run_verb($m, 'export', 'ann@home.test'); like $x, qr/^usage: hearth notes export/, '--to is required';
@@ -436,6 +586,34 @@ my ($dated) = grep { $_->{title} eq 'Dated' } values %{ $notes->{notes} }; is $d
 { local $jsonl = '{"title":"big","body":"' . ('x' x 2000) . '"}' . "\n"; ($rc, $out, $x, $err) = import_notes('ann@home.test'); }
 like $out, qr/^line 1: created/, 'a 2 KB body fits the default';
 { my $small = mod(fcfg => { max_note_kb => 1 }); $small->{store} = $notes; local $jsonl = '{"title":"big2","body":"' . ('x' x 2000) . '"}' . "\n"; my $e = ''; open my $in, '<', \$jsonl; open my $eh, '>', \$e; local *STDIN = $in; local $cli->{err} = $eh; ($rc, $out, $x) = run_verb($small, 'import', 'ann@home.test'); like $e, qr/body is too big \(1 KB at most: features\.notes\.max_note_kb\)/, 'max_note_kb holds for the import' }
+# import: the format and the folder (what the old system's exporter sends), and --replace over a note that is there
+{
+    local $jsonl = join '', map { "$_\n" } (
+        '{"title":"Taxes","body":"<p>due <b>April</b></p><script>alert(1)</script>","format":"html","notebook":"Work","folder":"Money/2025"}',
+        q{{"title":"Wiki page","body":"== Head ==\n'''bold'''","format":"wiki","notebook":"Work","folder":"/Money//2025/"}},
+        '{"title":"Plain","body":"as typed","format":"txt"}',
+        '{"title":"Bad format","body":"x","format":"rtf"}',
+        '{"title":"Homeless folder","body":"x","folder":"Money"}',
+        '{"title":"Shopping list","body":"milk\nbutter\n","format":"text"}',
+    );
+    ($rc, $out, $x, $err) = import_notes('ann@home.test'); is $rc, 1, 'faults: exit 1' or diag $x;
+    like $out, qr/^line 1: created #\d+ \(html, in a folder of a notebook, dated now\)\nline 2: created #\d+ \(wiki, in a folder of a notebook, dated now\)\nline 3: created #\d+ \(text, dated now\)\nline 6: exists \(#1\), left as it is\ncreated 3 notes/, 'formats named, folders placed' or diag $out;
+    is $err, "line 4: format must be markdown, text, html or wiki\nline 5: a folder needs a notebook\n", 'a bad format and a folder without a notebook are faults';
+    my ($taxes) = grep { $_->{title} eq 'Taxes' } values %{ $notes->{notes} }; is_deeply [ @$taxes{qw(format notebook folder)} ], [ 'html', 'Work', 'Money/2025' ], 'format and folder kept';
+    my ($wiki) = grep { $_->{title} eq 'Wiki page' } values %{ $notes->{notes} }; is $wiki->{folder}, 'Money/2025', 'the folder path cleaned (slashes at the ends and doubled ones)';
+    my ($plain) = grep { $_->{title} eq 'Plain' } values %{ $notes->{notes} }; is $plain->{format}, 'text', 'txt is text';
+    is $notes->{notes}{1}{format}, 'markdown', 'without --replace the note that is there keeps its format';
+    # --replace: the line's title in the line's notebook names the note to overwrite (a version kept when the content changes)
+    my $vbefore = scalar keys %{ $notes->{versions} };
+    $m->{cli}{opt}{'dry-run'} = 1; ($rc, $out, $x, $err) = import_notes('ann@home.test', '--replace'); delete $m->{cli}{opt}{'dry-run'};
+    like $out, qr/^line 1: would replace #\d+ \(html, in a folder of a notebook, dated now\)\n.*line 6: would replace #1 \(text, dated now\)\nwould create 0 notes for ann\@home\.test, would replace 4, 0 existed, 2 lines skipped\n$/s, 'dry run says what --replace would do' or diag $out;
+    is $notes->{notes}{1}{format}, 'markdown', 'and changes nothing';
+    ($rc, $out, $x, $err) = import_notes('ann@home.test', '--replace');
+    like $out, qr/line 6: replaced #1 \(text, dated now, now revision \d+\)\ncreated 0 notes for ann\@home\.test, replaced 4, 0 existed, 2 lines skipped\n$/, 'replaced' or diag $out;
+    is $notes->{notes}{1}{format}, 'text', 'the note took the format'; is $notes->{notes}{1}{body}, "milk\nbutter\n", 'and the body';
+    is scalar(keys %{ $notes->{versions} }), $vbefore + 1, 'one version kept: the format of #1 changed, the other three lines changed nothing';
+    is $notes->{notes}{1}{revision}, 4, 'the revision moved on';
+}
 # the app re-makes both stores when the database handle is dead
 {
     package DeadDbh; sub new { bless { alive => 1 }, shift } sub ping ($self) { $self->{alive} }
