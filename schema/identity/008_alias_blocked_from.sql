@@ -4,8 +4,9 @@
 -- link's token (mail.block_links.token as text, no reference: the link's row goes after 90 days, the
 -- block stays), so the link's page can say "blocked <when> from this message's link" on a second visit.
 -- NULL on a row paused before this migration, on an imported one, and on an enabled row (unblocking
--- clears them).
+-- clears them). IF NOT EXISTS: several identity nodes apply their migrations at an upgrade, and the
+-- second one to get here must not fail on the column the first one added.
 ALTER TABLE identity.aliases
-    ADD COLUMN blocked_at   timestamptz,
-    ADD COLUMN blocked_via  text,
-    ADD COLUMN blocked_link text;
+    ADD COLUMN IF NOT EXISTS blocked_at   timestamptz,
+    ADD COLUMN IF NOT EXISTS blocked_via  text,
+    ADD COLUMN IF NOT EXISTS blocked_link text;
