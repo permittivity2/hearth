@@ -68,6 +68,12 @@ sub set_quota ($self, $f, $id, $mb) {
 }
 sub clear_quota ($self, $f, $id) { _feature($f); return $self->{dbh}->do("DELETE FROM $f.quotas WHERE account_id = ?", undef, $id) + 0 }
 
+# when the feature's usage was last counted, as an epoch: the newest counted_at of its rows; undef without rows or the table
+sub last_counted ($self, $f) {
+    _feature($f);
+    my ($t) = eval { $self->{dbh}->selectrow_array("SELECT extract(epoch FROM max(counted_at))::bigint FROM $f.usage") };
+    return defined $t && $t =~ /^\d+$/ ? $t + 0 : undef;
+}
 # { account_id => { bytes, items, age } }: age in seconds since the count; {} without the usage table
 sub usages ($self, $f) {
     my $items = $ITEMS{ _feature($f) };

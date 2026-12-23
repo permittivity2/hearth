@@ -27,8 +27,9 @@ $ENV{HEARTH_SECRETS_DIR} = "$d/secrets"; $ENV{HEARTH_TLS_DIR} = "$d/tls"; $ENV{H
 mkdir "$d/modules"; spew_atomic("$d/modules/lib21_fts_xapian_plugin.so", "x"); $ENV{HEARTH_DOVECOT_MODULES} = "$d/modules"; $ENV{HEARTH_MAIL_FTS_STATE} = "$d/state/mail-fts-sweep";
 $ENV{HEARTH_DKIM_DIR} = "$d/dkim"; $ENV{HEARTH_OPENDKIM_CONF} = "$d/opendkim.conf"; $ENV{HEARTH_MAIL_GRANTS_STATE} = "$d/state/mail-grants.sql";
 
-my (@cmds, %pc, %active);
+my (@cmds, %pc, %active, %vmail_fs, $postqueue);
 our %doveadm;
+require File::Path;
 {
     package FakeSuiteDBH;
     sub new { bless { quota_table => 1, quotas => {}, usage => {}, settings => {}, accounts => { 'ann@home.test' => 1, 'bob@home.test' => 2 } }, shift }
@@ -38,6 +39,7 @@ our %doveadm;
         return (defined $self->{settings}{default_quota_mb} ? ($self->{settings}{default_quota_mb}) : ()) if $sql =~ /SELECT value FROM mail\.settings/;
         return (exists $self->{accounts}{ lc $b[0] } ? ($self->{accounts}{ lc $b[0] }) : ()) if $sql =~ /SELECT account_id FROM identity\.accounts/;
         return (defined $self->{quotas}{ $b[0] } ? ($self->{quotas}{ $b[0] }) : ()) if $sql =~ /SELECT quota_mb FROM mail\.quotas/;
+        return ($self->{counted_at}) if $sql =~ /max\(counted_at\)/;                                                          # Hearth::Quotas::last_counted
         die "unexpected query: $sql";
     }
     sub selectcol_arrayref ($self, $sql, @) { return [ 'ann@home.test', 'bob@home.test' ] if $sql =~ /identity\.accounts/; die "unexpected column query: $sql" }
@@ -82,8 +84,15 @@ my $runner = sub (@cmd) {
     if ($cmd[0] eq 'doveconf') { return (0, 'ok', '') }
     if ($cmd[0] eq 'dovecot' && $cmd[1] eq '--version') { return (0, ($pc{_dovecot} // '2.4.2 (0962ed2104)') . "\n", '') }
     if ($j =~ /is-active -- (\S+)/) { return ($active{$1} ? 0 : 3, '', '') }
-    if ($cmd[0] eq 'postqueue') { return (0, "Mail queue is empty\n", '') }
+    if ($cmd[0] eq 'postqueue') { return (0, $postqueue // "Mail queue is empty\n", '') }
     if ($cmd[0] eq 'sendmail') { return (0, '', '') }
+    if ($cmd[0] eq 'runuser' && "@cmd[1 .. 3]" eq '-u vmail --') {   # the store's owner looks and removes for root: the fake does it on the temp tree, %vmail_fs overriding what it sees
+        my @c = @cmd[4 .. $#cmd];
+        if ($c[0] eq 'test') { my $p = $c[2]; return ((exists $vmail_fs{$p} ? $vmail_fs{$p} : ($c[1] eq '-d' ? -d $p : -e $p)) ? 0 : 1, '', '') }
+        if ($c[0] eq 'du')   { my $p = $c[-1]; return (0, ($vmail_fs{"du:$p"} // 0) . "\t$p\n", '') }
+        if ($c[0] eq 'rm')   { my $p = $c[-1]; chmod 0700, $p =~ s{/[^/]+$}{}r; File::Path::remove_tree($p); $vmail_fs{$p} = 0; return (0, '', '') }
+        if ($c[0] eq 'sh')   { return (0, $vmail_fs{find} // '', '') }
+    }
     return (0, '', '');
 };
 {
@@ -428,6 +437,71 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     is_deeply [ $mm->account_purge('zed@home.test') ], [ "removed the mailbox $d/vhosts/home.test/zed (2 MB)" ], 'purge removes it and says so';
     ok !-e "$d/vhosts/home.test/zed", 'gone'; ok -d "$d/vhosts/home.test", 'the domain directory stays';
     is_deeply [ $mm->account_purge('zed@home.test') ], [], 'nothing to do twice';
+    # never a path that leads out of the store or into its own directories
+    ok !defined $mm->mailbox_dir($_), "no path for '$_'" for '..@..', '.indexes@home.test', 'zed@.hidden', 'a/b@home.test', '@home.test', 'zed@';
+    is $mm->mailbox_dir('Zed.Dot@home.test'), "$d/vhosts/home.test/zed.dot", 'a dot inside the local part is fine';
+}
+
+# ---- the same on a pool's share: root sees nothing of the store (vmail's 2770 root, Dovecot's 2700 domain directories, root
+# squashed by the server), so every look and the removal go through runuser as vmail -- and the index beside the mail goes too
+{
+    my $mm = mail(storage => 'shared', fts_index => 'shared');
+    ok $mm->fts_shared_index, 'the indexes live beside the mail: <root>/.indexes/<domain>/<user>'; is $mm->fts_dir('zed@home.test'), "$d/vhosts/.indexes/home.test/zed", 'the index directory';
+    mkdir "$d/vhosts/home.test"; mkdir "$d/vhosts/home.test/zed"; mkdir "$d/vhosts/.indexes"; mkdir "$d/vhosts/.indexes/home.test"; mkdir "$d/vhosts/.indexes/home.test/zed";
+    spew_atomic("$d/vhosts/.indexes/home.test/zed/dovecot.index", 'i');
+    chmod 0000, "$d/vhosts/home.test";                                       # this process cannot see inside the domain directory: like root on the share
+    %vmail_fs = ("$d/vhosts/home.test/zed" => 1, "du:$d/vhosts/home.test/zed" => 3 * 1024);
+    @cmds = ();
+    my @o = $mm->account_objects('zed@home.test', as_root => 1, owner => 1);
+    is_deeply \@o, [ { what => 'mailbox', path => "$d/vhosts/home.test/zed", detail => "$d/vhosts/home.test/zed (3 MB)" },
+                     { what => 'mailbox index', path => "$d/vhosts/.indexes/home.test/zed", detail => "$d/vhosts/.indexes/home.test/zed (Dovecot's indexes and the full-text index of the mailbox)" } ], 'the mailbox as vmail sees it, and its index' or diag explain \@o;
+    is_deeply [ map { "@{ $_->{argv} }" } @cmds ], [ "runuser -u vmail -- test -d $d/vhosts/home.test/zed", "runuser -u vmail -- du -sk -- $d/vhosts/home.test/zed" ], 'asked of vmail: is it there, how big (the index was visible to us: no question)' or diag explain [ map { "@{ $_->{argv} }" } @cmds ];
+    is_deeply [ $mm->account_objects('zed@home.test', as_root => 0) ], [ { what => 'mailbox index', path => "$d/vhosts/.indexes/home.test/zed", detail => "$d/vhosts/.indexes/home.test/zed (Dovecot's indexes and the full-text index of the mailbox)" } ], 'not root: only what this process can see';
+    @cmds = ();
+    my @gone = $mm->account_purge('zed@home.test', as_root => 1, owner => 1, account_id => 7);
+    is_deeply \@gone, [ "removed the mailbox $d/vhosts/home.test/zed (3 MB)", "removed the mailbox index $d/vhosts/.indexes/home.test/zed (Dovecot's indexes and the full-text index of the mailbox)" ], 'both removed, and said' or diag explain \@gone;
+    is_deeply [ grep { /rm|test -e/ } map { "@{ $_->{argv} }" } @cmds ], [ "runuser -u vmail -- rm -rf -- $d/vhosts/home.test/zed", "runuser -u vmail -- test -e $d/vhosts/home.test/zed", "runuser -u vmail -- rm -rf -- $d/vhosts/.indexes/home.test/zed", "runuser -u vmail -- test -e $d/vhosts/.indexes/home.test/zed" ], 'rm -rf as vmail, then a look that it is gone, for each' or diag explain [ map { "@{ $_->{argv} }" } @cmds ];
+    ok !-e "$d/vhosts/home.test/zed" && !-e "$d/vhosts/.indexes/home.test/zed", 'gone'; ok -d "$d/vhosts/home.test" && -d "$d/vhosts/.indexes/home.test", 'the domain directories stay';
+    is_deeply [ $mm->account_purge('zed@home.test', as_root => 1, owner => 1) ], [], 'nothing the second time';
+    # the guard: the removal takes only an account's own directory (the path is built from the address; this is the belt to those braces)
+    { no warnings 'redefine'; local *Hearth::Mail::account_objects = sub ($self, $email, %o) { return ({ what => 'mailbox', path => "$d/vhosts/home.test", detail => 'x' }) };
+      like((eval { $mm->account_purge('zed@home.test', as_root => 1, owner => 1); 1 } ? '' : $@), qr/^refusing to remove \Q$d\E\/vhosts\/home\.test: not an account's directory under \Q$d\E\/vhosts$/, 'a domain directory is refused') }
+    # the request behind the admin page's Delete: mail.purge-account { email, account_id }
+    my %rq = $mm->admin_requests;
+    is_deeply [ keys %rq ], ['mail.purge-account'], 'one kind'; is $rq{'mail.purge-account'}{code}, 'request_purge_account', 'its method';
+    mkdir "$d/vhosts/home.test/zed"; $vmail_fs{"$d/vhosts/home.test/zed"} = 1;
+    is_deeply [ $mm->request_purge_account({ email => 'Zed@home.test', account_id => 7, as_root => 1, owner => 1 }) ], [ "removed the mailbox $d/vhosts/home.test/zed (0 MB)" ], 'the request purges (the test\'s as_root/owner ride in the args, which account_purge takes as options)';
+    is_deeply [ $mm->request_purge_account({ email => 'nobody@home.test' }) ], [ "no mailbox for nobody\@home.test under $d/vhosts on this node" ], 'nothing there: says so, no failure';
+    like((eval { $mm->request_purge_account({}); 1 } ? '' : $@), qr/^mail\.purge-account: no email given$/, 'no email: dies');
+    like((eval { $mm->request_purge_account({ email => '..@..' }); 1 } ? '' : $@), qr/^mail\.purge-account: '\.\.\@\.\.' is not an email address$/, 'a bad address: dies');
+    # mailbox_count on the share: counted by vmail's find when this process is shut out (the fake rm opened the domain directory again: shut it)
+    mkdir "$d/vhosts/other.example"; mkdir "$d/vhosts/other.example/ann"; chmod 0000, "$d/vhosts/home.test";
+    ok !defined $mm->mailbox_count(as_root => 0), 'shut out and not root: nobody can count';
+    $vmail_fs{find} = "$d/vhosts/home.test/zed\n$d/vhosts/home.test/bob\n$d/vhosts/other.example/ann\n";
+    @cmds = (); is $mm->mailbox_count(as_root => 1, vmail => 1), 3, 'as root with vmail here: vmail\'s find counts';
+    like "@{ $cmds[-1]{argv} }", qr/^runuser -u vmail -- sh -c cd \/ && exec find "\$@" find \Q$d\E\/vhosts -mindepth 1 -maxdepth 2 -name \.\* -prune -o -mindepth 2 -maxdepth 2 -type d -print$/, 'the find: two levels down, dot entries (.indexes) pruned';
+    chmod 0700, "$d/vhosts/home.test"; %vmail_fs = ();
+    is $mm->mailbox_count, count_dirs(), 'readable again: counted here (what earlier tests left under the store, and ann)';
+    system 'rm', '-rf', "$d/vhosts/.indexes", "$d/vhosts/other.example", "$d/vhosts/home.test/zed";
+}
+# the maildirs under the store as this process sees them: <root>/<domain>/<user>, dot entries left out
+sub count_dirs { my $n = 0; for my $dom (grep { -d && !m{/\.[^/]*$} } glob "$d/vhosts/*") { $n += grep { -d && !m{/\.[^/]*$} } glob "$dom/*" } return $n }
+
+# ---- the admin page's facts: cheap and local -- the queue, the mailboxes, the usage's age, the DKIM selectors, the vip
+{
+    $fdbh->{counted_at} = 1_796_600_000;
+    my $f = mail(domains => ['other.example'], dkim_next => 'hearth2', dkim_retiring => { selector => 'hearth0', since => 1_796_000_000 })->admin_facts;
+    is_deeply [ sort keys %$f ], [qw(dkim mailboxes queue storage usage_counted_at)], 'the keys (no vip_holder without a vip)' or diag explain $f;
+    is $f->{queue}, 0, 'queue: postqueue says empty'; is $f->{mailboxes}, count_dirs(), 'mailboxes: counted under the root'; is $f->{storage}, 'local', 'storage'; is $f->{usage_counted_at}, 1_796_600_000, 'when the usage was last counted (mail.usage)';
+    is_deeply [ map { "$_->{domain} $_->{selector} $_->{state}" } @{ $f->{dkim} } ], [ 'home.test hearth1 signing', 'home.test hearth2 next', 'home.test hearth0 retiring', 'other.example hearth1 signing', 'other.example hearth2 next', 'other.example hearth0 retiring' ], 'dkim: every selector of every domain with its state';
+    ok JSON::PP::is_bool($f->{dkim}[0]{signing}) && $f->{dkim}[0]{signing} && !$f->{dkim}[1]{signing}, 'signing: a JSON bool, true for the current selector';
+    ok JSON::PP::is_bool($f->{dkim}[0]{key}), 'key: a JSON bool'; ok !exists $f->{dkim}[0]{published}, 'published is not claimed (that is a DNS lookup: hearth mail dkim)';
+    $postqueue = "-Queue ID-  --Size-- ----Arrival Time---- -Sender/Recipient-------\nABC123     1234 Tue Dec 23 10:00:00  a\@home.test\n\n-- 12 Kbytes in 3 Requests.\n";
+    is mail()->admin_facts->{queue}, 3, 'queue: parsed from postqueue -p'; $postqueue = undef;
+    $fdbh->{counted_at} = undef; ok !defined mail()->admin_facts->{usage_counted_at}, 'never counted: null';
+    is_deeply mail(dkim => 0)->admin_facts->{dkim}, [], 'dkim off: no selectors';
+    my $v = mail(vip => '198.51.100.240')->admin_facts; ok exists $v->{vip_holder} && JSON::PP::is_bool($v->{vip_holder}), 'with a vip: vip_holder is a JSON bool';
+    ok JSON::PP->new->canonical->encode($f), 'JSON-able';
 }
 
 # ---- quotas: the default from the config, a per-account row, the Dovecot bits for both versions, the verb
