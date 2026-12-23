@@ -70,9 +70,9 @@ and the submission service in master.cf (`postconf -M/-P`). It comments out Dove
 so only accounts can sign in. `doveconf -n` must accept the result before Dovecot is (re)started.
 
 **Opting out:** an account can turn the link off for its own mail on the account page (`account.<base_domain>`,
-"The block link in your mail"); its masked addresses then earn no link, never show on anyone's block page and
-are not listed on its own page any more (`mail.block_link_optout`, a row per opted-out account). An address can
-still be blocked on the account page by typing it.
+"The footer link in your mail"); its masked addresses then earn no link and no reply line, never show on anyone's
+block page and are not listed on its own page any more (`mail.block_link_optout`, a row per opted-out account). An
+address can still be blocked on the account page by typing it.
 
 ## XOAUTH2: tokens from the login service
 
@@ -288,10 +288,14 @@ Mail you receive at a masked address usually came from whoever you gave that add
 sending what you do not want, you block the address -- from the account page, or, with `block_link` on, from
 the message itself, in any mail client: the mail feature's milter puts **one link** into every inbound message
 addressed to an address at an account's own domain, an alias or a catch-all of a suite account,
-`https://login.<base_domain>/block/<token>`. Opening it shows the address the message came to with a *Block*
-box; blocking writes the paused row (an alias is paused; an address at your own domain, or one only your
-catch-all matched, gets an exact row of its own, paused -- the exact address beats the domain and the catch-all,
-so they keep working for everything else). Your account's own address is shown as such and cannot be blocked. A
+`https://login.<base_domain>/block/<token>`. Opening it shows **Manage blocked addresses** (`docs/login.md`, "The
+click-to-block link"): the addresses the message came to that are not blocked yet, ticked, and *Add to block list*;
+under it your whole block list with a filter box and *Unblock* per row, and a *Manage account* button -- so a second
+click on the same link shows the address sitting in the list, saying it was blocked from this message's link. Blocking
+writes the paused row (an alias is paused; an address at your own domain, or one only your catch-all matched, gets an
+exact row of its own, paused -- the exact address beats the domain and the catch-all, so they keep working for
+everything else); the row remembers when, through what and from which link (`identity.aliases.blocked_at`,
+`blocked_via`, `blocked_link`; identity 008). Your account's own address is named as one that cannot be blocked. A
 message to primary addresses only gets no link.
 
 ```yaml
@@ -304,7 +308,16 @@ features:
 - **header**: a `List-Unsubscribe: <link>` header; mail clients that know it show an *Unsubscribe* button.
 - **body**: a short footer with the link in every `text/plain` and `text/html` part (each decoded and
   re-encoded in its own transfer encoding, the boundaries kept). A signed or encrypted message
-  (`multipart/signed`, S/MIME, PGP) keeps its body untouched.
+  (`multipart/signed`, S/MIME, PGP) keeps its body untouched. Above the block line the footer carries
+  **"Reply from the alias: a reply to this message goes out from `<alias>`."** when the message came to a masked
+  address of the **one** account it is for: among that account's addresses on the message the first on the To line
+  wins, else the first on Cc, else the first envelope recipient (Bcc, a list); the account's own address winning
+  means no line. A message for two accounts gets no such line -- one body serves every recipient, and one person's
+  alias is nobody else's business. The line names the masked address only, never the account's own one (the thing a
+  masked address hides; footers get forwarded). It rides with the block footer: the same modes, and the account's
+  footer switch on the account page (below) turns both off. What it promises is what the account may do -- write from
+  any address of its own (the sender maps allow it) -- so a reply keeps the alias when the client sends as it: in
+  webmail an identity for the address, in another client its From address.
 - **both**: both.
 - **off**: nothing changes; the milter does not even run.
 
@@ -315,8 +328,9 @@ page; the block is a POST from that page, by a signed-in visitor, from a page of
 sender too -- it is no credential. A visitor who is not signed in is sent to the login *before the token is
 looked up* and comes back afterwards; a stranger learns nothing, not even whether the link is valid. One
 message has one body for every recipient, so a message to two accounts carries one link: the page shows
-each visitor only their own addresses among the recipients, and refuses to block anyone else's. Every block
-is an `identity.audit` event (`alias.blocked`, with `via: block_link`).
+each visitor only their own addresses among the recipients, and refuses to block anyone else's; a visitor signed in
+as an account the message was not sent to is told so and offered nothing. Every block is an `identity.audit` event
+(`alias.blocked`, with `via: block_link` and the link's first characters), every unblock from the page `alias.unblocked`.
 
 How it runs: `hearth-mail-blocklink.service` (`Hearth::Mail::BlockLink` on `Sendmail::PMilter`, user
 `hearth-mail`, group `hearth`, listening on `127.0.0.1:8893`) is the **last** milter in `smtpd_milters`,

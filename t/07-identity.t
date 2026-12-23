@@ -92,7 +92,7 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub find_alias ($self, $addr) { my ($l) = grep { lc $_->{address} eq lc $addr } values %{ $self->{aliases} // {} }; return $l ? { %$l, email => $self->{accounts}{ $l->{account_id} }{email} } : undef }
     sub add_alias ($self, $id, $addr, $fwd = undef) { my $aid = ++$self->{next_alias}; $self->{aliases}{$aid} = { alias_id => $aid, address => $addr, account_id => $id, forward_to => $fwd, created_at => '2026-12-07 00:00:00+00' }; $self->_rec('add_alias', $addr); $aid }
     sub remove_alias ($self, $addr) { my $l = $self->find_alias($addr) or return 0; delete $self->{aliases}{ $l->{alias_id} }; $self->_rec('remove_alias', $addr); 1 }
-    sub set_alias_enabled ($self, $addr, $on) { my $l = $self->find_alias($addr) or return 0; $self->{aliases}{ $l->{alias_id} }{enabled} = $on ? 1 : 0; $self->_rec($on ? 'alias_enabled' : 'alias_disabled', $addr); 1 }
+    sub set_alias_enabled ($self, $addr, $on, %o) { my $l = $self->find_alias($addr) or return 0; $self->{aliases}{ $l->{alias_id} }{enabled} = $on ? 1 : 0; $self->_rec($on ? 'alias_enabled' : 'alias_disabled', $addr); 1 }
 }
 $ENV{HEARTH_CONF} = "$d/hearth.conf"; $ENV{HEARTH_FEATURES_DIR} = "$d/features"; $ENV{HEARTH_STATE} = "$d/state.yml";
 $ENV{HEARTH_SYSTEMD_ETC} = "$d/etc"; $ENV{HEARTH_PROC} = "$d/noproc"; $ENV{HEARTH_LOCK} = "$d/lock"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;

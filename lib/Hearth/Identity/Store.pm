@@ -132,19 +132,28 @@ sub delete_other_sessions ($self, $id, $keep) {
 sub count_sessions ($self) { my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.sessions WHERE expires_at > now()'); return $n + 0 }
 
 # ---- aliases ----
+# the row carries where a block came from since identity 008 (blocked_at, blocked_via, blocked_link); a database
+# not migrated yet (a login node reading ahead of the leader's apply) is read without them. Checked once per handle.
+sub blocked_cols ($self) {
+    return $self->{blocked_cols} if defined $self->{blocked_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'aliases' AND column_name = 'blocked_at'") };
+    return $self->{blocked_cols} = $ok ? 1 : 0;
+}
+sub _alias_cols ($self, $prefix = '') { return $self->blocked_cols ? ", ${prefix}blocked_at, ${prefix}blocked_via, ${prefix}blocked_link" : '' }
 sub aliases_of ($self, $id) {
-    return @{ $self->{dbh}->selectall_arrayref('SELECT alias_id, address, forward_to, enabled, created_at FROM identity.aliases WHERE account_id = ? ORDER BY lower(address)', { Slice => {} }, $id) };
+    return @{ $self->{dbh}->selectall_arrayref('SELECT alias_id, address, forward_to, enabled, created_at' . $self->_alias_cols . ' FROM identity.aliases WHERE account_id = ? ORDER BY lower(address)', { Slice => {} }, $id) };
 }
 sub all_aliases ($self) {
     return @{ $self->{dbh}->selectall_arrayref('SELECT l.alias_id, l.address, l.forward_to, l.enabled, l.created_at, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) ORDER BY lower(l.address)', { Slice => {} }) };
 }
 sub find_alias ($self, $address) {
-    return $self->{dbh}->selectrow_hashref('SELECT l.alias_id, l.address, l.account_id, l.forward_to, l.enabled, a.email FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = lower(?)', undef, $address);
+    return $self->{dbh}->selectrow_hashref('SELECT l.alias_id, l.address, l.account_id, l.forward_to, l.enabled, a.email' . $self->_alias_cols('l.') . ' FROM identity.aliases l JOIN identity.accounts a USING (account_id) WHERE lower(l.address) = lower(?)', undef, $address);
 }
-# pause (mail to it is refused) or resume an alias
-sub set_alias_enabled ($self, $address, $enabled) {
+# pause (mail to it is refused) or resume an alias. `via` (cli: hearth account alias disable) is recorded with the
+# time as where the block came from; without it (an import carrying old blocks) nothing is said about that.
+sub set_alias_enabled ($self, $address, $enabled, %o) {
     my $a = $self->find_alias($address) or return 0;
-    $self->{dbh}->do('UPDATE identity.aliases SET enabled = ? WHERE alias_id = ?', undef, ($enabled ? 1 : 0), $a->{alias_id});
+    $self->{dbh}->do('UPDATE identity.aliases SET enabled = ?' . $self->_blocked_set($enabled ? undef : $o{via}) . ' WHERE alias_id = ?', undef, ($enabled ? 1 : 0), $a->{alias_id});
     $self->_audit($a->{account_id}, $enabled ? 'alias.enabled' : 'alias.disabled', { address => $a->{address} });
     return 1;
 }
@@ -179,8 +188,10 @@ sub address_kind ($self, $id, $address, $domains = undef) {
 # account's own domain, or one only its catch-all matched -- add it as an exact alias, paused (the
 # exact address beats the domain and the catch-all, so they go on working for everything else).
 # One event, alias.blocked, says how it came about and through what (via: block_link, the mail's
-# link; page, the account page). Returns 'paused' or 'added'; dies when the address is not the
-# account's to block ($domains: the mail domains, as address_kind takes them).
+# link; page, the account page; cli), and the row remembers the same with the time (identity 008) and,
+# via a link, the link's token (`link`), so the link's page can say "blocked <when> from this message's
+# link". Returns 'paused' or 'added'; dies when the address is not the account's to block ($domains: the
+# mail domains, as address_kind takes them).
 sub block_alias ($self, $id, $address, %o) {
     my $addr = lc $address;
     my $dbh = $self->{dbh};
@@ -189,11 +200,14 @@ sub block_alias ($self, $id, $address, %o) {
     die "$addr is not one of your addresses\n" unless $k;
     my $a = $k->{alias} && $k->{kind} eq 'alias' ? $k->{alias} : undef;
     $dbh->begin_work;
+    my $via = $o{via} // 'block_link';
+    my $link = ($via eq 'block_link' && defined $o{link} && $o{link} =~ /^[0-9a-f]{64}$/) ? $o{link} : undef;
     my $how = eval {
         my $how;
-        if ($a) { $dbh->do('UPDATE identity.aliases SET enabled = false WHERE alias_id = ?', undef, $a->{alias_id}); $how = 'paused' }
+        if ($a) { $dbh->do('UPDATE identity.aliases SET enabled = false' . $self->_blocked_set($via, $link) . ' WHERE alias_id = ?', undef, $a->{alias_id}); $how = 'paused' }
+        elsif ($self->blocked_cols) { $dbh->do('INSERT INTO identity.aliases (address, account_id, enabled, blocked_at, blocked_via, blocked_link) VALUES (?, ?, false, now(), ?, ?)', undef, $addr, $id, $via, $link); $how = 'added' }
         else    { $dbh->do('INSERT INTO identity.aliases (address, account_id, enabled) VALUES (?, ?, false)', undef, $addr, $id); $how = 'added' }
-        $self->_audit($id, 'alias.blocked', { address => $addr, via => ($o{via} // 'block_link'), how => $how, ($k->{kind} ne 'alias' ? (kind => $k->{kind}) : ()) });
+        $self->_audit($id, 'alias.blocked', { address => $addr, via => $via, how => $how, ($k->{kind} ne 'alias' ? (kind => $k->{kind}) : ()), (defined $link ? (link => substr($link, 0, 8)) : ()) });
         $dbh->commit;
         $how;
     };
@@ -206,9 +220,17 @@ sub unblock_alias ($self, $id, $address, %o) {
     my $addr = lc $address;
     my $a = $self->find_alias($addr);
     return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1);
-    $self->{dbh}->do('UPDATE identity.aliases SET enabled = true WHERE alias_id = ?', undef, $a->{alias_id});
+    $self->{dbh}->do('UPDATE identity.aliases SET enabled = true' . $self->_blocked_set(undef) . ' WHERE alias_id = ?', undef, $a->{alias_id});
     $self->_audit($id, 'alias.unblocked', { address => $addr, via => ($o{via} // 'page') });
     return 1;
+}
+# the SET clause for where a block came from: via and (a link's) token with the time, or cleared (undef via: an
+# unblock, or a pause that says nothing of itself); nothing before identity 008. The values are literals of ours.
+sub _blocked_set ($self, $via, $link = undef) {
+    return '' unless $self->blocked_cols;
+    return ', blocked_at = NULL, blocked_via = NULL, blocked_link = NULL' unless defined $via;
+    die "bad via '$via'\n" unless $via =~ /^[a-z_]{1,32}$/;
+    return ", blocked_at = now(), blocked_via = '$via', blocked_link = " . (defined $link && $link =~ /^[0-9a-f]{64}$/ ? "'$link'" : 'NULL');
 }
 sub remove_alias ($self, $address) {
     my $a = $self->find_alias($address) or return 0;

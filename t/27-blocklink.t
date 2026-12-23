@@ -111,6 +111,20 @@ my $LINK = 'https://login.home.test/block/' . ('ab' x 32);
 is Hearth::Mail::BlockLink::header_value($LINK), "<$LINK>", 'List-Unsubscribe value';
 like Hearth::Mail::BlockLink::footer_text($LINK), qr/^\n\n-- \nThis message was sent to one of your addresses\. To block that address:\n\Q$LINK\E\n$/, 'text footer: a signature block, generic words, the link';
 like Hearth::Mail::BlockLink::footer_html($LINK), qr/<a href="\Q$LINK\E">To block that address<\/a>/, 'html footer links';
+# the "Reply from the alias" line: above the block line, naming the masked address only
+is Hearth::Mail::BlockLink::footer_text($LINK, undef, 'shop@home.test'), "\n\n-- \nReply from the alias: a reply to this message goes out from shop\@home.test.\nThis message was sent to one of your addresses. To block that address:\n$LINK\n", 'text footer with the reply line first';
+like Hearth::Mail::BlockLink::footer_html($LINK, 'https://cal/x', 'a&b@home.test'), qr{^<div style="[^"]+">Reply from the alias: a reply to this message goes out from a&amp;b\@home\.test\.<br>This message was sent to one of your addresses\. <a href="\Q$LINK\E">To block that address</a><br><a href="https://cal/x">Add this to your calendar</a></div>$}, 'html footer: reply line (escaped, no link), block line, calendar line';
+{
+    my $ra = \&Hearth::Mail::BlockLink::reply_alias;
+    my @one = ({ address => 'shop@home.test', account_id => 1, kind => 'alias' }, { address => 'ann@home.test', account_id => 1, kind => 'primary' }, { address => 'x@ann.home.test', account_id => 1, kind => 'domain' });
+    is $ra->(\@one, {}), 'shop@home.test', 'no To/Cc kept: the first envelope recipient';
+    is $ra->(\@one, { to => 'Someone <other@elsewhere.test>, "X" <X@Ann.home.test>' }), 'x@ann.home.test', 'the first of the account\'s addresses on the To line wins (case and display names aside)';
+    is $ra->(\@one, { to => 'other@elsewhere.test', cc => 'shop@home.test, x@ann.home.test' }), 'shop@home.test', 'else the first on Cc';
+    is $ra->(\@one, { to => 'ann@home.test, shop@home.test' }), undef, 'the account\'s own address winning: no line (a reply from it changes nothing)';
+    is $ra->([ $one[1] ], {}), undef, 'a message to the primary address alone: no line';
+    is $ra->([ @one, { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ], {}), undef, 'two accounts on the message: no line (one person\'s alias is nobody else\'s business)';
+    is $ra->([], {}), undef, 'nobody: no line';
+}
 like Hearth::Mail::BlockLink::footer_html('https://x/?a=1&b=<2>'), qr/href="https:\/\/x\/\?a=1&amp;b=&lt;2&gt;"/, 'html-escaped';
 ok Hearth::Mail::BlockLink::is_protected('multipart/signed; protocol="application/pgp-signature"; boundary=x'), 'multipart/signed is protected';
 ok Hearth::Mail::BlockLink::is_protected('application/pkcs7-mime; smime-type=enveloped-data'), 'S/MIME is protected';
@@ -203,9 +217,23 @@ SKIP: {
     is $dbh->{links}{$token}{recipients}, '[{"account_id":1,"address":"shop@home.test","kind":"alias"}]', 'the resolved recipients, as JSON';
     is_deeply $ctx->{headers}, [ [ 'List-Unsubscribe', "<https://login.home.test/block/$token>" ] ], 'the header carries the link';
     is scalar @{ $ctx->{body} }, 1, 'the body replaced in one chunk';
-    like $ctx->{body}[0], qr/^hello\r\nworld\r\n\r\n\r\n-- \r\nThis message was sent to one of your addresses\. To block that address:\r\nhttps:\/\/login\.home\.test\/block\/\Q$token\E\r\n$/, 'with the footer' or diag $ctx->{body}[0];
-    like $log[-1], qr/^link added: 1 recipient \(1 alias\), header yes, footer yes$/, 'logged without the token or the address' or diag "@log";
+    like $ctx->{body}[0], qr/^hello\r\nworld\r\n\r\n\r\n-- \r\nReply from the alias: a reply to this message goes out from shop\@home\.test\.\r\nThis message was sent to one of your addresses\. To block that address:\r\nhttps:\/\/login\.home\.test\/block\/\Q$token\E\r\n$/, 'with the footer: the reply line (the alias the To line names), then the block line' or diag $ctx->{body}[0];
+    like $log[-1], qr/^link added: 1 recipient \(1 alias\), header yes, footer yes with the reply line$/, 'logged without the token or the address' or diag "@log";
     unlike "@log", qr/\Q$token\E|shop\@/, 'the log never names the token or an address';
+    # the reply line follows the To line, and is left out when the message is for two accounts
+    ($ctx, $bad) = feed(bl(), rcpt => [ 'anything@home.test', 'ann@home.test' ], headers => [ [ 'To', 'ann@home.test' ], [ 'Cc', 'anything@home.test' ], [ 'Content-Type', 'text/plain' ] ]);
+    like $ctx->{body}[0], qr/-- \r\nThis message was sent/, 'To names the account\'s own address: the block line alone' or diag $ctx->{body}[0];
+    unlike $ctx->{body}[0], qr/Reply from the alias/, 'no reply line then';
+    ($ctx, $bad) = feed(bl(), rcpt => [ 'shop@home.test', 'anything@home.test' ], headers => [ [ 'To', 'x@elsewhere.test' ], [ 'Content-Type', 'text/plain' ] ]);
+    unlike $ctx->{body}[0], qr/Reply from the alias/, 'ann\'s alias and bob\'s catch-all hit on one message: no reply line'; like $ctx->{body}[0], qr/To block that address/, 'the block line still';
+    like $log[-1], qr/footer yes$/, 'and the log says footer yes alone';
+    # an opted-out account's address is not among the recipients, so its footer opt-out covers the reply line too
+    $dbh->{optout}{1} = 1;
+    ($ctx, $bad) = feed(bl(), rcpt => [ 'shop@home.test', 'anything@home.test' ]);
+    like $ctx->{body}[0], qr/Reply from the alias: a reply to this message goes out from anything\@home\.test\./, 'ann opted out: bob\'s catch-all hit is the one recipient left, the line names it';
+    $dbh->{optout}{1} = 0;
+    ($ctx, $bad) = feed(bl(mail => { block_link => 'header' }), rcpt => ['shop@home.test']);
+    is_deeply $ctx->{body}, [], 'header mode: no footer, so no reply line either';
     # several recipients: one link, every kind recorded, deduplicated
     %{ $dbh->{links} } = ();
     ($ctx, $bad) = feed(bl(), rcpt => [ 'shop@home.test', 'SHOP@home.test', 'ann@home.test', 'stranger@home.test', 'x@elsewhere.test' ]);
@@ -347,7 +375,7 @@ sub run_verb ($m, @argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; o
 
 # ---- the login service's page
 SKIP: {
-    skip 'Mojolicious is not installed (apt install libmojolicious-perl)', 40 unless eval { require Test::Mojo; 1 };
+    skip 'Mojolicious is not installed (apt install libmojolicious-perl)', 130 unless eval { require Test::Mojo; 1 };
     $ENV{MOJO_REVERSE_PROXY} = 1;
     require Hearth::Login::App;
     require Hearth::Identity::Password;
@@ -387,10 +415,11 @@ SKIP: {
             die "$addr is an account's own address\n" if $k && $k->{kind} eq 'primary'; die "$addr is not one of your addresses\n" unless $k;
             my $how;
             if ($k->{kind} eq 'alias') { $self->{aliases}{$addr}{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
-            push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // '?') . ($k->{kind} ne 'alias' ? ":$k->{kind}" : '');
+            @{ $self->{aliases}{$addr} }{qw(blocked_at blocked_via blocked_link)} = ('2026-12-10 09:30:00+00', $o{via} // 'block_link', (($o{via} // 'block_link') eq 'block_link' ? $o{link} : undef));
+            push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // '?') . ($k->{kind} ne 'alias' ? ":$k->{kind}" : '') . (defined $o{link} ? ':' . substr($o{link}, 0, 4) : '');
             return $how;
         }
-        sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; 1 }
+        sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; delete @$a{qw(blocked_at blocked_via blocked_link)}; push @{ $self->{audit} }, 'alias.unblocked:' . lc($address) . ':' . ($o{via} // '?'); 1 }
     }
     {
         package FakeLinks;
@@ -423,55 +452,86 @@ SKIP: {
     $t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame', next => "/block/$T" })->status_is(302)->header_is(Location => "/block/$T");
     $t->get_ok('/block/nope')->status_is(404)->text_like('h1' => qr/not valid any more/); is_deeply $links->{looked}, [], 'a malformed token is not even looked up';
     $t->get_ok('/block/' . ('0' x 64))->status_is(404)->text_like('h1' => qr/not valid any more/); is_deeply $links->{looked}, [ '0' x 64 ], 'an unknown one was';
-    $t->get_ok("/block/$T")->status_is(200)->text_like('h1' => qr/Block an address/)
-      ->element_exists('input[type=checkbox][name=address][value="shop@home.test"]', 'her alias: a Block box')
-      ->element_exists('input[type=checkbox][name=address][value="random@home.test"]', 'the catch-all hit: a Block box')
-      ->content_like(qr/random\@home\.test.*it reaches you through your catch-all/s, 'said to be the catch-all\'s')
-      ->element_exists('input[type=checkbox][name=address][value="thing@ann.home.test"]', 'an address at her own domain: a Block box')
-      ->content_like(qr/thing\@ann\.home\.test.*an address at your own domain; every other address there keeps working/s, 'said to be at her own domain')
-      ->content_like(qr/old\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'her paused alias: already blocked')
-      ->content_like(qr/ann\@home\.test<\/span><\/div><div class="acts">\s*<small>your main address: it cannot be blocked/s, 'her own address: cannot be blocked')
+    # the page: "Manage blocked addresses" -- the message's addresses of hers that are not blocked yet, ticked; her own address
+    # named as unblockable; her paused alias not offered (it is in the block list below); nothing of bob's; her whole block list
+    $t->get_ok("/block/$T")->status_is(200)->text_like('h1' => qr/^Manage blocked addresses/)
+      ->element_exists('form#offer[action="/block/' . $T . '"] input[type=checkbox][name=address][value="shop@home.test"][checked]', 'her alias: ticked')
+      ->element_exists('form#offer input[type=checkbox][name=address][value="random@home.test"][checked]', 'the catch-all hit: ticked')
+      ->content_like(qr/random\@home\.test<\/strong> \(it reaches you through your catch-all\)/, 'said to be the catch-all\'s')
+      ->element_exists('form#offer input[type=checkbox][name=address][value="thing@ann.home.test"]', 'an address at her own domain: offered')
+      ->content_like(qr/thing\@ann\.home\.test<\/strong> \(an address at your own domain\)/, 'said to be at her own domain')
+      ->text_like('form#offer p' => qr/This message was sent to the addresses below\. Untick any you do NOT want to block/)
+      ->text_is('form#offer button[type=submit]' => 'Add to block list')
+      ->element_exists_not('form#offer input[value="old@home.test"]', 'her paused alias is not offered')
+      ->element_exists('#blocklist form#blocked-rows[action="/block/' . $T . '/unblock"] .item[data-a="old@home.test"] button[name=address][value="old@home.test"]', 'it sits in her block list below, with Unblock')
+      ->text_like('#blocklist .panel__title small' => qr/^\(1\)$/, 'one blocked address')
+      ->element_exists('input[type=search][data-filter="#blocked-rows"]', 'a filter box over the list')
+      ->element_exists_not('form#offer input[value="ann@home.test"]', 'her own address is not offered')
+      ->content_like(qr/<strong>ann\@home\.test<\/strong>, your account's main address\. It cannot be blocked/, 'and named as unblockable')
       ->content_unlike(qr/bobs\@home\.test/, 'bob\'s alias on the same link is not shown to ann')
+      ->element_exists('a.btn[href="/account"]', 'Manage account')
       ->header_is('Cache-Control' => 'no-store');
     # POST guards: origin, then whose the addresses are
     $t->post_ok("/block/$T" => { Origin => 'https://evil.example' } => form => { address => 'shop@home.test' })->status_is(403);
     is $store->{aliases}{'shop@home.test'}{enabled}, 1, 'foreign origin: nothing blocked';
-    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(403)->text_like('.error' => qr/Not one of your addresses on this link: bobs\@home\.test/);
+    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(403)->text_like('.error' => qr/Not one of your addresses on this link: bobs\@home\.test/)->text_like('h1' => qr/Manage blocked addresses/, 'the page again, with the error');
     is $store->{aliases}{'bobs@home.test'}{enabled}, 1, 'bob\'s alias untouched';
     $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => 'ann@home.test' })->status_is(403, 'the primary address cannot be chosen');
     $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => {})->status_is(400)->text_like('.error' => qr/Tick at least one address/);
     $t->post_ok('/block/' . ('0' x 64) => { Origin => 'http://login.home.test' } => form => { address => 'shop@home.test' })->status_is(404);
-    # the real thing: her alias paused, the catch-all address gets its own paused alias
-    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => [ 'shop@home.test', 'random@home.test', 'thing@ann.home.test' ] })->status_is(200)->text_like('h1' => qr/^Blocked$/)
-      ->content_like(qr/Mail to shop\@home\.test, random\@home\.test, thing\@ann\.home\.test is refused from now on/)->content_like(qr/href="\/account"/, 'with the way back to unblock');
+    # the real thing: her alias paused, the catch-all address gets its own paused alias; back to the page (a redirect), where
+    # the addresses sit in the block list, each saying it was blocked from this message's link
+    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => [ 'shop@home.test', 'random@home.test', 'thing@ann.home.test' ] })->status_is(302)->header_is(Location => "/block/$T");
     is $store->{aliases}{'shop@home.test'}{enabled}, 0, 'the alias is paused';
-    is_deeply $store->{aliases}{'random@home.test'}, { alias_id => 99, address => 'random@home.test', account_id => 1, enabled => 0 }, 'the catch-all address is now an exact alias, paused';
-    is_deeply $store->{aliases}{'thing@ann.home.test'}, { alias_id => 99, address => 'thing@ann.home.test', account_id => 1, enabled => 0 }, 'the own-domain address too: the paused row is the block (Postfix refuses it at RCPT from now on)';
-    is_deeply $store->{audit}, [ 'alias.blocked:shop@home.test:paused:block_link', 'alias.blocked:random@home.test:added:block_link:catchall', 'alias.blocked:thing@ann.home.test:added:block_link:domain' ], 'audited as alias.blocked, via the link, with the kind';
-    $t->get_ok("/block/$T")->status_is(200)->content_like(qr/shop\@home\.test<\/span><\/div><div class="acts">\s*<small>already blocked/s, 'revisited: already blocked')->element_exists_not('form[action^="/block/"] button[type=submit]', 'nothing left to block: no button');
-    # a link that is nobody's business of hers
+    is_deeply $store->{aliases}{'random@home.test'}, { alias_id => 99, address => 'random@home.test', account_id => 1, enabled => 0, blocked_at => '2026-12-10 09:30:00+00', blocked_via => 'block_link', blocked_link => $T }, 'the catch-all address is now an exact alias, paused, remembering the link';
+    is $store->{aliases}{'thing@ann.home.test'}{enabled}, 0, 'the own-domain address too: the paused row is the block (Postfix refuses it at RCPT from now on)';
+    is_deeply $store->{audit}, [ 'alias.blocked:shop@home.test:paused:block_link:cccc', 'alias.blocked:random@home.test:added:block_link:catchall:cccc', 'alias.blocked:thing@ann.home.test:added:block_link:domain:cccc' ], 'audited as alias.blocked, via the link, with the kind and the link';
+    $t->get_ok("/block/$T")->status_is(200)->text_like('.notice' => qr/^Blocked: shop\@home\.test, random\@home\.test, thing\@ann\.home\.test\. Mail to them is refused from now on\.$/, 'the notice on the page')
+      ->element_exists_not('form#offer', 'nothing left to offer')->text_like('#all-blocked span' => qr/Everything this message was sent to is already on your block list/)
+      ->text_like('#blocklist .panel__title small' => qr/^\(4\)$/, 'four blocked')
+      ->text_like('#blocked-rows .item[data-a="shop@home.test"] small' => qr/^blocked 2026-12-10 09:30 from this message's link .{1,3} last mail 2026-12-09$/, 'the second click: the address in the list, blocked from this link, when mail last came')
+      ->text_like('#blocked-rows .item[data-a="old@home.test"] small' => qr/^blocked: mail to it is refused/, 'a row that does not say where from says the plain thing')
+      ->element_exists('#blocked-rows .item[data-a="shop@home.test"] button[value="shop@home.test"]', 'with Unblock');
+    # a block from another link, or from the page, is said so; the newest block first, the ones that do not say when last
+    $store->{aliases}{'old@home.test'}{blocked_at} = '2026-12-01 08:00:00+00'; $store->{aliases}{'old@home.test'}{blocked_via} = 'block_link'; $store->{aliases}{'old@home.test'}{blocked_link} = 'e' x 64;
+    $store->{aliases}{'random@home.test'}{blocked_at} = '2026-12-05 09:30:00+00'; $store->{aliases}{'random@home.test'}{blocked_via} = 'page'; delete $store->{aliases}{'random@home.test'}{blocked_link};
+    $t->get_ok("/block/$T")->text_like('#blocked-rows .item[data-a="old@home.test"] small' => qr/^blocked 2026-12-01 08:00 from a message's link/)->text_like('#blocked-rows .item[data-a="random@home.test"] small' => qr/^blocked 2026-12-05 09:30 on the account page/)
+      ->content_like(qr/data-a="shop\@home\.test".*data-a="thing\@ann\.home\.test".*data-a="random\@home\.test".*data-a="old\@home\.test"/s, 'newest block first');
+    # unblock from the page: the row is resumed and the address offered again above
+    $t->post_ok("/block/$T/unblock" => { Origin => 'http://login.home.test' } => form => { address => 'shop@home.test' })->status_is(302)->header_is(Location => "/block/$T");
+    is $store->{aliases}{'shop@home.test'}{enabled}, 1, 'unblocked'; is $store->{audit}[-1], 'alias.unblocked:shop@home.test:block_link', 'audited via the link';
+    $t->get_ok("/block/$T")->status_is(200)->text_like('.notice' => qr/shop\@home\.test is unblocked: mail to it reaches you again/)->element_exists('form#offer input[type=checkbox][value="shop@home.test"][checked]', 'offered again')
+      ->text_like('#blocklist .panel__title small' => qr/^\(3\)$/)->element_exists_not('#blocked-rows .item[data-a="shop@home.test"]', 'and out of the list');
+    $t->post_ok("/block/$T/unblock" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(400)->text_like('.error' => qr/bobs\@home\.test is not a blocked address of yours/);
+    $t->post_ok("/block/$T/unblock" => form => { address => 'thing@ann.home.test' })->status_is(403, 'no origin: refused'); is $store->{aliases}{'thing@ann.home.test'}{enabled}, 0, 'and nothing changed';
+    $t->post_ok("/block/$T" => { Origin => 'http://login.home.test' } => form => { address => 'shop@home.test' })->status_is(302, 'blocked again from the link');
+    # a link that is nobody's business of hers: the page says so, offers nothing, shows no list
     my $T2 = 'd' x 64;
     $links->{links}{$T2} = { token => $T2, recipients => [ { address => 'bobs@home.test', account_id => 2, kind => 'alias' } ] };
-    $t->get_ok("/block/$T2")->status_is(200)->content_like(qr/was not sent to any address of ann\@home\.test/, 'another account\'s link: nothing shown, nothing offered');
+    $t->get_ok("/block/$T2")->status_is(200)->content_like(qr/This link is for another account: the message was not sent to any address of <strong>ann\@home\.test/, 'another account\'s link: nothing shown, nothing offered')
+      ->element_exists_not('form#offer')->element_exists_not('#blocklist', 'her block list is not shown on another account\'s link')->element_exists('a.btn[href="/account"]');
     $t->post_ok("/block/$T2" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(403);
-    # the account page lists the masked addresses the links saw (blocked first), the own domain explained
+    $t->post_ok("/block/$T2/unblock" => { Origin => 'http://login.home.test' } => form => { address => 'bobs@home.test' })->status_is(400);
+    # the account page: the blocked ones in their own block (newest first, where each came from), the own domain explained, the delivering ones in theirs
     $t->get_ok('/account')->status_is(200)->content_like(qr/Every address at <strong>\@ann\.home\.test<\/strong> is yours/, 'her own domain')
-      ->content_like(qr/thing\@ann\.home\.test<\/span><small>blocked: mail to it is refused .{1,3} last mail 2026-12-09<\/small>/, 'the blocked own-domain address, when mail last came')
-      ->content_like(qr/random\@home\.test<\/span><small>blocked: mail to it is refused .{1,3} last mail 2026-12-09/, 'the blocked catch-all address')
-      ->content_like(qr/<div class="item paused">.*<div class="item paused">.*<div class="item paused">.*<div class="item paused">/s, 'four blocked rows (shop, old, random, thing) come first')
-      ->content_unlike(qr/bobs\@home\.test/, 'nothing of bob\'s')->element_exists('form[action="/account/unblock"] input[value="thing@ann.home.test"]', 'with an unblock button');
+      ->text_like('details#blocked summary h2 small' => qr/^\(4\)$/, 'four blocked (shop, random, thing, old)')
+      ->text_like('details#blocked #blocked-rows .item[data-a="thing@ann.home.test"] small' => qr/^blocked 2026-12-10 09:30 from a message's link .{1,3} last mail 2026-12-09$/, 'the blocked own-domain address: from a link (which one is not this page\'s business), when mail last came')
+      ->content_like(qr/<form method="post" action="\/account\/unblock" class="rows" id="blocked-rows">/, 'the shared list, unblocking on the account page')
+      ->content_unlike(qr/bobs\@home\.test/, 'nothing of bob\'s')->element_exists('#blocked-rows button[value="thing@ann.home.test"]', 'with an Unblock button')
+      ->element_exists_not('details#addresses .item[data-a="shop@home.test"]', 'a blocked address is not among the delivering ones');
     $t->post_ok('/account/unblock' => { Origin => 'http://login.home.test' } => form => { address => 'thing@ann.home.test' })->status_is(302);
     is $store->{aliases}{'thing@ann.home.test'}{enabled}, 1, 'unblocked from the page';
-    $t->get_ok('/account')->content_like(qr/thing\@ann\.home\.test<\/span><small>at your own domain .{1,3} last mail 2026-12-09<\/small>/, 'listed as delivering again, at her own domain');
-    # the block link can be turned off for one account
-    $t->get_ok('/account')->status_is(200)->content_like(qr/The block link in your mail/)->content_like(qr/Stop adding the link to my mail/, 'on by default');
+    $t->get_ok('/account')->content_like(qr/<div class="item on" data-a="thing\@ann\.home\.test"><div class="who"><span class="addr">thing\@ann\.home\.test<\/span><small>at your own domain .{1,3} last mail 2026-12-09<\/small>/, 'listed as delivering again, at her own domain')
+      ->text_like('details#blocked summary h2 small' => qr/^\(3\)$/);
+    # the footer (block link + reply line) can be turned off for one account
+    $t->get_ok('/account')->status_is(200)->content_like(qr/The footer link in your mail/)->content_like(qr/Stop adding the footer to my mail/, 'on by default')->content_like(qr/Reply from the alias/, 'the reply line is explained with it');
     $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(302);
     ok $links->{optout}{1}, 'opted out';
-    $t->get_ok('/account')->content_like(qr/Your incoming mail carries no block link/)->content_like(qr/Add the link to my mail again/, 'the page says so');
+    $t->get_ok('/account')->content_like(qr/Your incoming mail carries no footer -- no block link, no reply line/)->content_like(qr/Add the footer to my mail again/, 'the page says so');
     $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 1 })->status_is(302);
     ok !$links->{optout}{1}, 'back on';
     $links->{table} = 0;
-    $t->get_ok('/account')->content_unlike(qr/The block link in your mail/, 'no table (mail never enabled in the suite): no section');
+    $t->get_ok('/account')->content_unlike(qr/The footer link in your mail/, 'no table (mail never enabled in the suite): no section');
     $t->post_ok('/account/blocklink' => { Origin => 'http://login.home.test' } => form => { on => 0 })->status_is(400)->content_like(qr/not set up in this suite/);
     $links->{table} = 1;
 }
