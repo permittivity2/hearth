@@ -140,7 +140,7 @@ hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a jo
                                        roll-out stops at the first node whose upgrade itself fails (the summary names the
                                        failed nodes and what was left untouched; exit 1)
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
-hearth fleet key [--line | --json]     this node's master key (made once, root only); prints the line and the allow command;
+hearth fleet key [--line|--json]       this node's master key (made once, root only); prints the line and the allow command;
                                        allows the key here when this node's fleet address is in fleet.nodes (it asks itself too).
                                        --line prints the bare `hearth-key ed25519 ... <label>` line and nothing else on stdout, for
                                        a script: hearth fleet allow "$(ssh master sudo hearth fleet key --line)" --from <addr>

@@ -60,7 +60,7 @@ sub verbs ($self) {
         { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
-        { name => 'key', args => '[--json | --line]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow (--line: that line alone, for scripts)', root => 1 },
+        { name => 'key', args => '[--json|--line]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow (--line: that line alone, for scripts)', root => 1 },
         { name => 'allow', args => '"<hearth-key line>" --from <addr>[,<addr>...]', summary => 'let that master ask this node from those addresses (and open the firewall to them)', root => 1 },
         { name => 'allow', args => '[--json]', summary => 'the masters this node answers to, and when each last asked', read => 1 },
         { name => 'deny', args => '<label|key>', summary => 'stop answering a master', root => 1 },
@@ -333,7 +333,7 @@ sub seen ($self) {
 
 sub cmd_key ($self, @args) {
     my $o = $self->getopts(\@args, 'line');
-    die "usage: hearth fleet key [--json | --line]\n" if @args;
+    die "usage: hearth fleet key [--json|--line]\n" if @args;
     $self->{cli}->need_root('fleet key');
     my $file = $self->master_key_file;
     my ($line, $made) = (undef, 0);
