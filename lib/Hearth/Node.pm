@@ -48,16 +48,22 @@ sub ipv4_interfaces ($self) {
 # the interface carrying this node's IPv4 default route, as `ip -4 route show default` says: { iface, via }, or
 # undef when there is none (the edge's gateway sends the fleet's outbound out of it; several defaults: the first,
 # which is the one with the lowest metric)
-sub ipv4_default_route ($self) {
+sub ipv4_default_route ($self) { my ($r) = $self->ipv4_default_routes; return $r }
+# every IPv4 default route, in the kernel's order (the lowest metric first): { iface, via, metric } each. An edge with
+# two -- its public one and one into the data plane -- NATs the fleet's outbound out of the wrong interface (seen
+# live), so the edge's doctor counts them
+sub ipv4_default_routes ($self) {
     my ($rc, $out) = $self->{runner}->('ip', '-4', 'route', 'show', 'default');
-    return undef if $rc != 0;
+    return () if $rc != 0;
+    my @r;
     for my $l (split /\n/, $out // '') {
         next unless $l =~ /^default\b/;
         my ($dev) = $l =~ /\bdev\s+(\S+)/ or next;          # copies: the next match would clobber $1
         my ($via) = $l =~ /\bvia\s+(\d+\.\d+\.\d+\.\d+)/;
-        return { iface => $dev, via => $via };
+        my ($metric) = $l =~ /\bmetric\s+(\d+)/;
+        push @r, { iface => $dev, via => $via, metric => $metric };
     }
-    return undef;
+    return @r;
 }
 
 # a kernel setting as /proc/sys has it (net.ipv4.ip_forward -> /proc/sys/net/ipv4/ip_forward), or undef

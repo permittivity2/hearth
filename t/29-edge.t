@@ -526,6 +526,20 @@ is_deeply [ Hearth::VIP::check({ features => { edge => { enabled => 1, gateway =
     is $nr->gateway_info, undef, 'no default route: nothing to forward to'; is_deeply [ $nr->firewall_forward ], [], 'no rules';
     like join("\n", @{ $nr->check->{problems} }), qr/^gateway: this node has no IPv4 default route \(ip -4 route show default\): nothing to send the fleet's outbound out of$/m, 'the doctor says so';
 }
+# two default routes -- the public one and one into the data plane (gap 6 of the 32-node build: the holder NATed the
+# fleet's outbound out of eth1 and black-holed its egress): the doctor names it, and the NAT leaves by the route on the
+# interface that carries a listen address, whichever the kernel lists first
+{
+    local $ip_route = "default via 198.51.100.254 dev eth1 proto static metric 50\ndefault via 203.0.113.1 dev eth0 proto static metric 100\n";
+    is_deeply [ edge()->node->ipv4_default_routes ], [ { iface => 'eth1', via => '198.51.100.254', metric => 50 }, { iface => 'eth0', via => '203.0.113.1', metric => 100 } ], 'ipv4_default_routes: both, in the kernel\'s order';
+    my $two = edge(fcfg => { gateway => $gw, listen => ['203.0.113.11'] });
+    like join("\n", @{ $two->check->{problems} }), qr/^gateway: this node has 2 IPv4 default routes \(via 198\.51\.100\.254 dev eth1, via 203\.0\.113\.1 dev eth0\): an edge keeps one, on its public interface -- a default route into the data plane sends the fleet's outbound back where it came from \(drop it from the node's network configuration\)$/m, 'the doctor: two default routes are a problem, both named' or diag explain $two->check;
+    is $two->gateway_info->{public_iface}, 'eth0', 'the NAT leaves by the interface that carries the listen address, not the first route (eth1)';
+    is_deeply [ map { $_->{out} } $two->firewall_forward ], ['eth0'], 'what the firewall renders agrees';
+    is edge(fcfg => { gateway => $gw })->gateway_info->{public_iface}, 'eth1', 'without a listen address on either: the kernel\'s first, as before';
+    local $ip_route = "default via 203.0.113.1 dev eth0 proto static\n";
+    unlike join("\n", @{ edge(fcfg => { gateway => $gw })->check->{problems} }), qr/default routes/, 'one route: nothing said';
+}
 # the machine\'s side, as the doctor sees it: forwarding off, the nat chain not live
 @cmds = ();
 my $cp = join "\n", @{ edge(fcfg => { gateway => $gw }, is_root => 1)->check->{problems} };

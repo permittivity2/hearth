@@ -40,9 +40,13 @@ theme:
     - { href: "//drive.example.com/", label: Drive, icon: drive }      # icons: account calendar contacts drive mail notes search
 ```
 
-The derived tiles are the apps enabled in this node's config, alphabetical, scheme-relative: Calendar,
-Contacts, Drive, Email (webmail), Notes, Search, and **Account** (`account.<base_domain>`, the login's
-account page). An account with the **admin** role gets two more, under an "Admin" caption after the apps,
+The derived tiles are the apps of the **suite**, alphabetical, scheme-relative: Calendar, Contacts, Drive,
+Email (webmail), Notes, Search, and **Account** (`account.<base_domain>`, the login's account page). In a
+fleet (`fleet.nodes` set) an app counts when it is enabled on **any** node that answered the last fleet
+overview (docs/fleet.md, "The fleet screen": the suite's database, else the file on this node; read at most
+once a minute), so a drive node whose trio runs drive alone still offers the suite's seven apps -- plus
+whatever this node's own config enables; a node in no fleet, or one where no overview is kept yet, shows
+its own apps. Roundcube's account menu (`docs/webmail.md`) is built from the same list at `hearth apply`. An account with the **admin** role gets two more, under an "Admin" caption after the apps,
 and the same two entries under an "Admin" heading in the account menu: **Admin** (`login.<base_domain>/admin`,
 the accounts page) and **Metrics** (`metrics.<base_domain>`), the latter only when the metrics feature runs
 somewhere in the fleet (`fleet.metrics` names its node, or the feature is enabled here). A plain user never

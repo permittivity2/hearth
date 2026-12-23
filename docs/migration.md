@@ -11,7 +11,7 @@ twice (every importer leaves what already exists alone, so a run can be repeated
 | files | `hearth drive import <email> <dir>` | a directory tree, copied into the account's folder (`docs/drive.md`) |
 | notes | `hearth notes import <email> [--replace] < notes.jsonl` | one JSON object per line: title, body, format, notebook, folder, pinned, created_at, updated_at; `--replace` overwrites a note of the same title and notebook (`docs/notes.md`) |
 | calendars and address books | `hearth calendar import <email> <file.ics|.vcf> [--name <n>]` | iCalendar / vCard files, one collection each (`docs/calendar.md`) |
-| mailboxes | none needed | Maildir to Maildir: `doveadm sync` or rsync into `/var/mail/vhosts/<domain>/<user>/`, then a last delta at the flip |
+| mailboxes | none needed | Maildir to Maildir: `doveadm sync` or `rsync -a --exclude='.dovecot.s*'` into `/var/mail/vhosts/<domain>/<user>/`, then a last delta at the flip. The exclude leaves the old system's `.dovecot.sieve` link and `.dovecot.svbin` behind: a dot entry that is no folder in a mailbox root breaks Dovecot's maildir++ (`docs/mail.md`, "Dot entries in a mailbox root"; the mail doctor names any that came along) |
 
 ## Order for one domain
 

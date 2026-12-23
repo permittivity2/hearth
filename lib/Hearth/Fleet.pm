@@ -60,7 +60,7 @@ sub verbs ($self) {
         { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
         { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
         { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
-        { name => 'key', args => '[--json]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow', root => 1 },
+        { name => 'key', args => '[--json|--line]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow (--line: that line alone, for scripts)', root => 1 },
         { name => 'allow', args => '"<hearth-key line>" --from <addr>[,<addr>...]', summary => 'let that master ask this node from those addresses (and open the firewall to them)', root => 1 },
         { name => 'allow', args => '[--json]', summary => 'the masters this node answers to, and when each last asked', read => 1 },
         { name => 'deny', args => '<label|key>', summary => 'stop answering a master', root => 1 },
@@ -332,8 +332,8 @@ sub seen ($self) {
 }
 
 sub cmd_key ($self, @args) {
-    $self->getopts(\@args);
-    die "usage: hearth fleet key [--json]\n" if @args;
+    my $o = $self->getopts(\@args, 'line');
+    die "usage: hearth fleet key [--json|--line]\n" if @args;
     $self->{cli}->need_root('fleet key');
     my $file = $self->master_key_file;
     my ($line, $made) = (undef, 0);
@@ -343,6 +343,9 @@ sub cmd_key ($self, @args) {
     my $addr = $self->own_address // '<this node\'s fleet address>';
     my @changed = $made ? $self->_apply_fleet : ();     # a master now: the overview timer follows (when fleet.nodes is set)
     push @changed, $self->allow_self($line);            # a master in its own fleet.nodes asks itself too: allowed here
+    # --line: the allow line alone, for a script (`hearth fleet allow "$(ssh master sudo hearth fleet key --line)" --from ...`);
+    # what was changed here goes to stderr, so stdout is the line and nothing else
+    if ($o->{line}) { $self->say_err("  $_") for @changed; print { $self->{cli}{out} } "$line\n"; return 0 }
     if ($self->opt('json')) { $self->json({ key => $line, file => $file, created => ($made ? JSON::PP::true : JSON::PP::false), from => $addr, changed => \@changed }); return 0 }
     $self->say(($made ? 'made the master key ' : 'the master key is ') . "$file (root only); its public line:", '', "  $line", '',
                'On every node this one is to ask (fleet.nodes), as root:', '', "  hearth fleet allow \"$line\" --from $addr", '',
@@ -809,6 +812,30 @@ sub config_warnings ($cfg) {
     my $f = ref $cfg eq 'HASH' ? $cfg->{fleet} : undef;
     return () unless ref $f eq 'HASH' && grep { exists $f->{$_} } qw(user ssh);
     return ('fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)');
+}
+
+# The fleet PLANE -- fleet.nodes, edges, dns, metrics, ai -- belongs in config.d/fleet-plane.yml (where hearth import
+# writes it since 0.87.0); config.d/fleet.yml is the fleet FEATURE's drop-in (features.fleet.enabled, what hearth
+# enable fleet writes). The natural name misled: an administrator who wrote the plane into fleet.yml turned the
+# feature off on the next apply (the build of 2026-12-20: every listener off for an hour), and because the drop-ins
+# merge in name order a plane in fleet.yml outranks fleet-plane.yml -- a node that had both read the stale list and
+# left itself out of its own upgrade. The doctor and hearth apply say so: a PROBLEM when fleet.yml's plane differs from
+# fleet-plane.yml's (that one is being ignored), a note when they agree or there is no fleet-plane.yml yet (the trap
+# is set, nothing is wrong today). Takes the Hearth::Config; returns ({ problems => [...], notes => [...] }).
+use constant PLANE_KEYS => qw(nodes edges dns metrics ai);
+sub plane_misplaced ($config) {
+    my $doc = eval { $config->dropin('fleet') };
+    my $f = ref $doc eq 'HASH' && ref $doc->{fleet} eq 'HASH' ? $doc->{fleet} : undef;
+    my @keys = $f ? grep { exists $f->{$_} } PLANE_KEYS : ();
+    return { problems => [], notes => [] } unless @keys;
+    my $dir = $config->conf_d;
+    my $plane = eval { $config->dropin('fleet-plane') };
+    my $p = ref $plane eq 'HASH' && ref $plane->{fleet} eq 'HASH' ? $plane->{fleet} : undef;
+    my $enc = JSON::PP->new->canonical;
+    my @differ = $p ? grep { $enc->encode([ $f->{$_} ]) ne $enc->encode([ $p->{$_} // undef ]) } @keys : ();
+    my $what = 'fleet.' . join(', fleet.', @keys) . " in $dir/fleet.yml: the fleet plane belongs in $dir/fleet-plane.yml (fleet.yml is the fleet feature's drop-in, features.fleet.enabled; drop-ins merge in name order, so fleet.yml outranks fleet-plane.yml)";
+    return { problems => [ "$what -- and it does: fleet." . join(', fleet.', @differ) . " in fleet-plane.yml " . (@differ == 1 ? 'is' : 'are') . ' ignored. Move the block to fleet-plane.yml and run hearth apply (docs/fleet.md)' ], notes => [] } if @differ;
+    return { problems => [], notes => [ "$what; " . ($p ? 'both say the same today' : 'there is no fleet-plane.yml yet') . ' -- move the block before the next hearth import writes one it would outrank (docs/fleet.md)' ] };
 }
 
 1;

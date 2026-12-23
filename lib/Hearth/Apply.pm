@@ -23,6 +23,8 @@ sub new ($class, %opt) {
         install  => $opt{install}  // 1,
         reconcile => $opt{reconcile} // $opt{install} // 1,   # run the module hooks (prepare, reconcile); every apply but --boot
         only     => $opt{only},                  # arrayref of feature names, or undef = all
+        catchup  => $opt{catchup} // 1,          # with only: let the modules that collect from others (web, dns, certificates) catch up at the
+                                                 #  end; 0 for every feature but the last of `hearth enable a b c`, so they catch up once
         modules  => $opt{modules},               # sub ($name) -> the feature's module object, or undef
         log      => $opt{log}      // sub { },
     }, $class;
@@ -51,7 +53,7 @@ sub run ($self) {
     # apart left :443 unbound on a slow box (bind: address in use, from the first reload's cycle)
     if ($self->{reconcile} && $self->{modules}) {
         my %later = map { $_ => 1 } @names;
-        if ($self->{only}) {
+        if ($self->{only} && $self->{catchup}) {
             for my $name ($self->{features}->names) {
                 my $m = eval { $self->{features}->get($name) } or next;
                 next unless $m->{module} && $cfg->{features}{$name} && bool($cfg->{features}{$name}{enabled});
@@ -71,8 +73,10 @@ sub run ($self) {
             or push @{ $r{errors} }, "$name: " . ($@ =~ s/\s+$//r);
     }
     # a partial apply (hearth enable X) still lets the modules that collect from
-    # others (the web feature and its sites) catch up
-    if ($self->{only} && $self->{reconcile} && $self->{modules}) {
+    # others (the web feature and its sites) catch up -- once, at the end, for several
+    # features on one line (catchup => 0 until the last: `hearth enable a b c` reissued the
+    # certificate three times, one name at a time, and restarted every consumer each time)
+    if ($self->{only} && $self->{catchup} && $self->{reconcile} && $self->{modules}) {
         my %done = map { $_ => 1 } @names;
         for my $name (grep { !$done{$_} } $self->{features}->names) {
             my $m = eval { $self->{features}->get($name) } or next;

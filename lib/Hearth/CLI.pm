@@ -163,14 +163,19 @@ sub report ($self, $r) {
 }
 
 # several features on one line (`hearth enable identity login web`): every name checked first,
-# then one after the other in the order given, each with its own lock and report
+# then one after the other in the order given, each with its own lock and report. The modules that
+# collect from the others (web: the sites; certificates: the names; dns: the records) catch up ONCE,
+# after the last feature -- not after each, which issued a certificate per feature (docs/certificates.md)
 sub _each_feature ($self, $cmd, @names) {
     $self->feature_arg($cmd, $_) for @names;
     @names = $self->features->in_dependency_order(@names);
     @names = reverse @names if $cmd eq 'disable';
     my $rc = 0;
     my $m = "cmd_$cmd";
-    for my $n (@names) { my $r = $self->$m($n) // 0; $rc = $r if $r > $rc }
+    for my $i (0 .. $#names) {
+        local $self->{no_catchup} = $i < $#names ? 1 : 0;
+        my $r = $self->$m($names[$i]) // 0; $rc = $r if $r > $rc;
+    }
     return $rc;
 }
 
@@ -205,7 +210,7 @@ sub cmd_enable ($self, $name = undef, @rest) {
     my $scope = $self->apply_scope($name);
     $self->say(($self->{opt}{'dry-run'} ? "$name: would enable" : $was ? "$name: already enabled; re-applying" : "$name: enabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
     $self->reread_config;                                # the new drop-in, and modules built on the old one
-    my $rc = $self->report($self->apply_obj(only => $scope)->run);
+    my $rc = $self->report($self->apply_obj(only => $scope, catchup => !$self->{no_catchup})->run);
     $self->say($self->feature_line($name));
     return $rc;
 }
@@ -219,7 +224,7 @@ sub cmd_disable ($self, $name = undef, @rest) {
     my $scope = $self->apply_scope($name);
     $self->say(($self->{opt}{'dry-run'} ? "$name: would disable" : "$name: disabled ($path)") . ($scope ? '' : '; every feature is applied: they follow this switch'));
     $self->reread_config;
-    my $rc = $self->report($self->apply_obj(only => $scope)->run);
+    my $rc = $self->report($self->apply_obj(only => $scope, catchup => !$self->{no_catchup})->run);
     $self->say($self->feature_line($name));
     return $rc;
 }
@@ -260,6 +265,8 @@ sub cmd_apply ($self, @rest) {
     require Hearth::Fleet;
     push @{ $r->{changed} }, Hearth::Fleet->new(cli => $self)->remove_ssh_key;        # the ssh key hearth made until 0.54
     push @{ $r->{warnings} }, Hearth::Fleet::config_warnings($self->config->load);
+    my $plane = Hearth::Fleet::plane_misplaced($self->config);                        # the fleet plane in the feature's drop-in (docs/fleet.md)
+    push @{ $r->{warnings} }, @{ $plane->{problems} }, @{ $plane->{notes} };
     $self->say("nothing to change") unless @{ $r->{changed} } || @{ $r->{errors} };
     my $rc = $self->report($r);
     return $self->{opt}{boot} ? 0 : $rc;   # at boot, a warning must not fail the unit
@@ -496,6 +503,8 @@ sub doctor_data ($self) {
     push @ok, @{ $v{ok} }; push @bad, @{ $v{problems} }, Hearth::VIP::check($cfg, sub { [ $self->node->ipv4_interfaces ] });
     require Hearth::Fleet;
     push @note, Hearth::Fleet::config_warnings($cfg);
+    my $plane = Hearth::Fleet::plane_misplaced($self->config);     # the fleet plane in the feature's drop-in (docs/fleet.md): a problem when it outranks fleet-plane.yml
+    push @bad, @{ $plane->{problems} }; push @note, @{ $plane->{notes} };
     require Hearth::AI;
     push @note, Hearth::AI::config_warnings($cfg);
     # a firewall Hearth did not write: the OS's own rules, which Hearth knows nothing about

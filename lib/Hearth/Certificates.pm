@@ -569,6 +569,11 @@ sub suite_check ($self, $problems, $notes) {
         }
         my @aside = grep { defined $_->{set_aside_reason} && !$_->{dropped_at} } @members;
         push @$notes, 'set aside, not in any order until they pass the pre-flight: ' . join('; ', map { "$_->{domain} ($_->{set_aside_reason})" } @aside) if @aside;
+        # the last pre-flight could look nothing up (Suite::run_preflight): the resolver here, not the domains -- a problem until a round gets answers
+        if ($issuer && (my $b = $suite->preflight_blocked)) {
+            push @$problems, sprintf('the pre-flight could not look up the delegation of any of %d domains (%s ago): %s -- the resolver on this node (resolv.conf, a search domain appended to the TLD?); nothing is set aside and no customer bundle is ordered until it works (hearth cert renew tries now)',
+                                     $b->{domains} // 0, _ago_h($now - ($b->{at} // $now)), $b->{why} // '?');
+        }
     }
     elsif (!$issuer && $> == 0 && @pull && !$ENV{HEARTH_FLEET_INSIDE}) {
         # no database here (the edge): the dns nodes' own list says what the suite has

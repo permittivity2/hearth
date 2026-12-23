@@ -196,6 +196,12 @@ On the node of the cluster the db feature's own doctor speaks instead.
 `sudo hearth db psql --superuser` opens the same connection by hand: the local cluster over the socket, or
 the configured database as postgres over the network.
 
+**Two nodes applying at once** (a pool's members, `hearth fleet apply`) run their GRANT and role statements on the one
+database at the same moment, and PostgreSQL refuses the loser of a race on a catalog row with `tuple concurrently
+updated`. Such a statement is not wrong, only early: hearth runs it again after a short wait (0.5 s, 1 s, ...), up to four
+times, before it is an error -- and the error then says so (`another node was changing the same catalog row at the same
+moment, 4 retries; run hearth apply again`). Nothing else is retried.
+
 ## Verbs
 
 ```

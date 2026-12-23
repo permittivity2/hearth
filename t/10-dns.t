@@ -512,7 +512,7 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     ok !(grep { $_->{name} =~ /nowhere/ } map { @$_ } values %$want), 'a record for a zone not served here is dropped';
     like join("\n", @{ $fm->check->{notes} }), qr/^mail-a \(mail\) publishes records under no zone served here, left out: nowhere\.example MX -- add the zone to features\.dns\.zones, or publish them at the nameserver that serves it$/m, '... and the doctor says so, naming the publisher' or diag explain $fm->check->{notes};
     is $by{'home.test A 203.0.113.5'}{from}[0]{feature}, 'dns', 'the apex A is this node\'s own (dns), the web nodes\' claim added to it'; is_deeply [ map { "$_->{who} $_->{feature}" } @{ $by{'home.test A 203.0.113.5'}{from} } ], [ 'here dns', 'here web' ], '... here only (dns, and the landing site): no node claims the apex';
-    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.12 has never answered \(no listener on 10\.0\.0\.12:8470 .*\): its records are not in the zone$/m, 'the doctor: a node that never answered' or diag explain $fm->check;
+    like join("\n", @{ $fm->check->{notes} }), qr/^10\.0\.0\.12 has never answered \(no listener on 10\.0\.0\.12:8470 .*\): nothing of it is added to the zone, and nothing is removed from the zone while it is unheard$/m, 'the doctor: a node that never answered' or diag explain $fm->check;
     unlike join("\n", @{ $fm->check->{notes} }), qr/conflict/, 'no conflict yet';
     # the second mail node comes up with the same records and another DKIM key for the selector
     $main::status{'10.0.0.12'} = $mail_b;
@@ -630,6 +630,71 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     like slurp("$root/systemd/hearth-dns-refresh.service"), qr/^ExecStart=\/usr\/bin\/hearth dns refresh --quiet$/m, 'the service runs the quiet refresh';
     like slurp("$root/systemd/hearth-dns-refresh.timer"), qr/^OnUnitActiveSec=1min$/m, 'every minute';
     like slurp("$root/debian/hearthd.install"), qr/^systemd\/hearth-dns-refresh\.service usr\/lib\/systemd\/system\nsystemd\/hearth-dns-refresh\.timer usr\/lib\/systemd\/system$/m, 'both installed';
+}
+
+# ---- a dns node that cannot hear a node of the fleet never shrinks a zone (gap 2 of the 32-node build: a dns node
+#      without a key allowed on the nodes rewrote the shared zones from its own view, 336 records where the master wrote
+#      417, and the two flapped every minute). While any fleet node has never answered, what the zone holds beyond this
+#      node's view is kept and the zone is only added to; the doctor says what was kept and why; once every node has
+#      answered the zone is rewritten whole. And a fresh join says "first refresh pending", not "0 from 0 nodes" (gap 5).
+{
+    my $rec = sub ($zone, $feature, @e) { map { Hearth::DNS::Records::normalize($_, zone => $zone, feature => $feature) } @e };
+    my @common = ({ name => '@', type => 'MX', content => '10 mail.home.test' }, { name => '@', type => 'TXT', content => '"v=spf1 mx -all"' }, { name => 'mail.home.test', type => 'A', content => undef });
+    my $mail_a = { hearth => '0.88.0', hostname => 'mail-a', base_domain => 'home.test', ok => JSON::PP::true, features => [], dns_records => [ map { { %$_, feature => 'mail' } } $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYA"' }) ] };
+    my $mail_b = { hearth => '0.88.0', hostname => 'mail-b', base_domain => 'home.test', ok => JSON::PP::true, features => [], dns_records => [ map { { %$_, feature => 'mail' } } $rec->('home.test', 'mail', @common, { name => 'hearth1._domainkey', type => 'TXT', content => '"v=DKIM1; k=rsa; p=KEYA"' }, { name => 'extra', type => 'A', content => '203.0.113.77' }) ] };
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.11, 10.0.0.12]\n");
+    local $main::fleet_client = FakeFleetClient->new;
+    local %main::status = ('10.0.0.11' => $mail_a, '10.0.0.12' => $mail_b);
+    $dbh = FakePdnsDBH->new;
+    # a module with a state file of its own (the dns() helper above shares one): the constructor's options, not fcfg's
+    my $node = sub (%o) { my $cfg = Hearth::Config->new(conf_path => "$d/hearth.conf"); return Hearth::DNS->new(cli => cli($cfg), name => 'dns', config => $cfg, fcfg => { enabled => 1, public_ip => '203.0.113.5', listen => ['10.50.0.5'] },
+                                                                                                                 runner => $runner, connect => sub { $dbh }, db => $fakedb, probe => \&probe, fleet_client => $main::fleet_client, challenge_store => undef, %o) };
+    # a fresh join: nothing asked yet -- the status says so instead of counting nothing
+    my $fresh = $node->(state_file => "$d/state/fresh.json");
+    is $fresh->status_text, 'serving 1 zone on 10.50.0.5, public_ip 203.0.113.5, first refresh pending (the 2 other nodes not asked yet: hearth dns refresh asks now)', 'status before the first ask: first refresh pending';
+    { my $o = ''; open my $fh, '>', \$o; $fresh->{cli}{out} = $fh; $fresh->cmd_status; close $fh; $fresh->{cli}{out} = \*STDOUT;
+      like $o, qr/^  records:      \d+ in the zones; first refresh pending \(the fleet's nodes have not been asked yet\)\n  last refresh: never: first refresh pending \(10\.0\.0\.11, 10\.0\.0\.12 to ask; hearth-dns-refresh\.timer runs within the minute, hearth dns refresh asks now\)$/m, 'dns status: pending, not "0 from 0 nodes"' or diag $o;
+      ($o) = ''; open $fh, '>', \$o; $fresh->{cli}{out} = $fh; $fresh->cmd_status('--json'); close $fh; $fresh->{cli}{out} = \*STDOUT;
+      ok JSON::PP->new->decode($o)->{first_refresh_pending}, '--json: first_refresh_pending'; }
+    is_deeply [ $fresh->blind_nodes ], [ '10.0.0.11', '10.0.0.12' ], 'before any ask every node is unheard';
+    # a dns node that hears both writes the zone with both nodes' records
+    my $sighted = $node->(state_file => "$d/state/sighted.json");
+    like join("\n", $sighted->reconcile), qr/wrote zone home\.test/, 'the sighted dns node writes the zone';
+    is_deeply [ $sighted->blind_nodes ], [], 'it hears every node';
+    ok((grep { $_->{name} eq 'extra.home.test' && $_->{content} eq '203.0.113.77' } @{ $dbh->{records} }), 'mail-b\'s record is in the zone');
+    is_deeply $sighted->held, {}, 'nothing kept unaccounted for'; unlike $sighted->status_text, qr/kept/, 'the status says nothing of it';
+    # another dns node whose key mail-b refuses: it hears mail-a only -- its view lacks mail-b's record, and the zone keeps it
+    $main::status{'10.0.0.12'} = { error => '10.0.0.12 refused: unknown key -- on 10.0.0.12: hearth fleet allow "<this node\'s line>" --from <this node\'s address>' };
+    my $blind = $node->(state_file => "$d/state/blind.json", challenges_file => "$d/state/blind-challenges.yml");
+    my @ch = $blind->reconcile;
+    is_deeply [ grep { /zone/ } @ch ], [], 'the blind node leaves the zone as it is (nothing of its view is missing from it)' or diag explain \@ch;
+    is_deeply [ $blind->blind_nodes ], ['10.0.0.12'], 'the refusing node is unheard';
+    ok((grep { $_->{name} eq 'extra.home.test' } @{ $dbh->{records} }), 'mail-b\'s record is still in the zone');
+    is_deeply $blind->held, { 'home.test' => { kept => 1, nodes => ['10.0.0.12'] } }, 'the state says what was kept and why' or diag explain $blind->held;
+    is_deeply $node->(state_file => "$d/state/blind.json")->held, $blind->held, '... and a fresh process reads it';
+    like join("\n", @{ $blind->check->{problems} }), qr/^zone home\.test: 1 record kept that this node cannot account for -- 1 node of the fleet never answered \(10\.0\.0\.12\); the zone is never shrunk to this node's view alone \(a master key here: hearth fleet key; allowed on them: hearth fleet allow\)$/m, 'the doctor: a problem naming the zone, the count and the unheard node' or diag explain $blind->check;
+    like join("\n", @{ $blind->check->{notes} }), qr/^10\.0\.0\.12 has never answered \(10\.0\.0\.12 refused: unknown key .*\): nothing of it is added to the zone, and nothing is removed from the zone while it is unheard$/m, 'and the note says what unheard means';
+    like $blind->status_text, qr/, \d+ records \(\d+ from 1 node\), 1 kept unaccounted for \(unheard nodes\)$/, 'the status line counts what was kept' or diag $blind->status_text;
+    { my $o = ''; open my $fh, '>', \$o; $blind->{cli}{out} = $fh; $blind->cmd_status; close $fh; $blind->{cli}{out} = \*STDOUT;
+      like $o, qr/^  kept in home\.test: 1 record this node cannot account for \(10\.0\.0\.12 never answered\); the zone is not shrunk to this node's view$/m, 'dns status says so too' or diag $o; }
+    # what the blind node adds still lands: its DNS-01 proof is written beside the kept record
+    @cmds = ();
+    { my $o = ''; open my $fh, '>', \$o; $blind->{cli}{out} = $fh; $blind->cmd_challenge('set', 'home.test', 'tok77'); close $fh; $blind->{cli}{out} = \*STDOUT;
+      like $o, qr/^published _acme-challenge\.home\.test TXT\nupdated zone home\.test \(\d+ records, serial \d+\); kept 1 record this node cannot account for: 1 node of the fleet never answered$/, 'the proof published, the kept record said' or diag $o; }
+    ok((grep { $_->{type} eq 'TXT' && $_->{name} eq '_acme-challenge.home.test' && $_->{content} eq '"tok77"' } @{ $dbh->{records} }), 'the proof is in the zone');
+    ok((grep { $_->{name} eq 'extra.home.test' } @{ $dbh->{records} }), 'and mail-b\'s record still is');
+    is scalar(grep { $_->{type} eq 'SOA' } @{ $dbh->{records} }), 1, 'one SOA (this node\'s)';
+    # mail-b allows the key: heard, the zone is rewritten whole and the record is accounted for
+    $main::status{'10.0.0.12'} = $mail_b;
+    @ch = $blind->reconcile;
+    like "@ch", qr/asked 10\.0\.0\.12: new records/, 'mail-b answers now'; unlike "@ch", qr/kept/, 'nothing kept any more';
+    is_deeply $blind->held, {}, 'the state is clear'; is_deeply [ grep { /kept/ } @{ $blind->check->{problems} } ], [], 'no problem';
+    ok((grep { $_->{name} eq 'extra.home.test' } @{ $dbh->{records} }), 'the record is in the zone on mail-b\'s word');
+    # a record mail-b dropped is gone once mail-b is heard (the zone follows the fleet again)
+    $main::status{'10.0.0.12'} = { %$mail_b, dns_records => [ grep { $_->{name} ne 'extra.home.test' } @{ $mail_b->{dns_records} } ] };
+    $blind->reconcile;
+    ok !(grep { $_->{name} eq 'extra.home.test' } @{ $dbh->{records} }), 'heard: the zone is rewritten to what the fleet says';
+    unlink "$d/config.d/fleet.yml";
 }
 
 # ---- a record is filed by its NAME, under the longest zone served here it falls under (docs/dns.md): a web node's site

@@ -224,6 +224,21 @@ is_deeply [ $rm3->reconcile ], ['restarted postfix (listening addresses changed)
 %banner = (25 => '220 mail.home.test ESMTP Postfix', 143 => '* OK [CAPABILITY IMAP4rev2] Dovecot ready.');
 mkdir "$d/vhosts/home.test"; mkdir "$d/vhosts/home.test/ann"; mkdir "$d/vhosts/home.test/bob";
 is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 'status text';
+# a dot entry in a mailbox root that is no folder breaks Dovecot's maildir++ (gap 29 of the cutover: old prod's .dovecot.sieve
+# symlinks came along with the rsync, and every quota count and doveadm index of those mailboxes failed "Not a directory")
+{
+    mkdir "$d/vhosts/home.test/ann/.Sent"; mkdir "$d/vhosts/home.test/ann/.Sent/cur"; mkdir "$d/vhosts/home.test/ann/sieve"; spew_atomic("$d/vhosts/home.test/ann/sieve/roundcube.sieve", "keep;\n");
+    symlink "sieve/roundcube.sieve", "$d/vhosts/home.test/ann/.dovecot.sieve"; spew_atomic("$d/vhosts/home.test/ann/.dovecot.svbin", "bin\n");
+    symlink "nowhere", "$d/vhosts/home.test/bob/.dovecot.sieve";        # dangling
+    mkdir "$d/vhosts/home.test/bob/.Drafts";
+    is_deeply [ mail()->maildir_junk ], [ "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve" ], 'maildir_junk: the sieve link, the compiled script, a dangling link; the folders are not junk';
+    my $p = join "\n", @{ mail()->check->{problems} };
+    like $p, qr/^not a folder, in a mailbox root: \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.sieve, \Q$d\E\/vhosts\/home\.test\/ann\/\.dovecot\.svbin, \Q$d\E\/vhosts\/home\.test\/bob\/\.dovecot\.sieve -- Dovecot takes every dot entry of a mailbox root for a folder and fails on this one \(quota counts, doveadm index\); move it out or remove it \(\.dovecot\.sieve and \.dovecot\.svbin are another system's sieve: Hearth runs none\), and copy maildirs in with rsync --exclude='\.dovecot\.s\*'$/m, 'the doctor names each one and the fix' or diag $p;
+    unlink "$d/vhosts/home.test/ann/.dovecot.sieve", "$d/vhosts/home.test/ann/.dovecot.svbin", "$d/vhosts/home.test/bob/.dovecot.sieve";
+    is_deeply [ mail()->maildir_junk ], [], 'cleaned up: nothing'; unlike join("\n", @{ mail()->check->{problems} }), qr/not a folder/, 'the doctor is quiet';
+    is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap, 2 mailboxes', 'the folders did not count as mailboxes';
+    system 'rm', '-rf', "$d/vhosts/home.test/ann/.Sent", "$d/vhosts/home.test/ann/sieve", "$d/vhosts/home.test/bob/.Drafts";
+}
 %banner = (25 => '220 x', 143 => undef);
 is mail(mailbox_root => "$d/vhosts")->status_text, 'smtp, imap NOT answering, 2 mailboxes', 'imap down shows';
 %banner = (25 => '220 mail.home.test ESMTP Postfix', 587 => '220 mail.home.test ESMTP Postfix', 143 => '* OK Dovecot ready.', 993 => "\x16\x03");

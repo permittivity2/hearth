@@ -33,7 +33,9 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    `base_domain`, `fleet.nodes` (every data-plane address, the node's own included -- that address is what
    Hearth binds listeners and exporters to), `fleet.edges`, `fleet.dns`, `fleet.metrics`,
    `features.edge.listen: [<public address>]`, `features.edge.gateway: 10.11.0.254`,
-   `features.firewall.admin_nets`, `trusted_nets: [10.11.0.0/24]`. Then, in this order,
+   `features.firewall.admin_nets`, `trusted_nets: [10.11.0.0/24]`. **An edge has one default route, the public
+   one** -- a clone that kept the template's route into the data plane would NAT the fleet's outbound back into it
+   (the doctor names two default routes as a problem). Then, in this order,
    `hearth enable firewall certificates fleet edge badips metrics`: fleet needs certificates, and a node
    with no database block shares the CA with `hearth cert ca export | import` right after `certificates`
    (the first edge makes the CA, the second imports it). Check the gateway from a scratch node: `curl

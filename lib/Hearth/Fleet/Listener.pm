@@ -120,6 +120,10 @@ sub tls_changed ($self) {
     return ('restarted hearth-fleet (new certificate)');
 }
 
+# the listener re-reads the configuration when it changes on disk (hearth fleet allow takes effect at once): no
+# restart for a config change (Hearth::Daemon::config_changed), which would cut off a master mid-ask
+sub config_restarts ($self) { return 0 }
+
 # the refresh timer tied here under an earlier rule (a master key alone) or a feature since turned off (login
 # disabled, the metrics server moved): stopped and untied -- the apply step only knows the units a module lists
 sub reconcile ($self) { return ($self->_refresh_timer_off, $self->SUPER::reconcile) }

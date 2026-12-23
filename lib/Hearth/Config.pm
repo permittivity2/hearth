@@ -152,6 +152,14 @@ sub forget_feature ($self, $name) {
     return $path;
 }
 
+# one drop-in's document as the file has it, <conf_d>/<basename>.yml (a hash), or undef when there is no such file
+sub dropin ($self, $basename) {
+    croak "bad drop-in name '$basename'\n" unless $basename =~ /^[a-z][a-z0-9-]*$/;
+    my $path = $self->conf_d . "/$basename.yml";
+    return undef unless -f $path;
+    return _load_yaml($path);
+}
+
 # the config files that set features.<name>, in load order
 sub where_set ($self, $name) {
     my @files;

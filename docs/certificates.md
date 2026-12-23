@@ -87,8 +87,9 @@ issue a new certificate when
 - there is none yet,
 - a **name was added** (a new site, mail enabled, `names:` changed) -- also when the name comes from a feature
   enabled on its own (`hearth enable contacts` adds contacts.<base_domain>: that apply reissues at once; several
-  features on one line, `hearth enable certificates fleet`, issue for the first and reissue once the later ones'
-  names are known, within the same command),
+  features on one line, `hearth enable notes drive contacts`, reissue **once**, after the last of them, with every
+  name on -- the modules that collect from the others (certificates, web, dns) catch up at the end of the command,
+  not after each feature, which had cost one issuance and one restart of every consumer per feature),
 - it expires within `renew_days` (default 30) -- for letsencrypt, certbot's own 30-day rule,
 - the CA changed (internal).
 
@@ -197,6 +198,15 @@ named in `hearth cert status` and the doctor with its reason, and tried again at
 is an addition like any other. The domains of a bundle are pre-flighted again before every order, so one that
 stopped passing since the last is found out before it costs a validation.
 
+**Every domain failing on the lookup is the resolver's fault, not the domains'.** When two or more candidates all fail
+because their delegation could not be looked up (`cannot look up its delegation: ...`), nothing is set aside: the round
+orders no customer bundle (the suite bundle needs no pre-flight and is ordered as usual), fails with one line that
+names the cause -- `the pre-flight could not look up any delegation (no nameserver of its parent zone answered): the
+resolver on this node; no customer bundle ordered` -- and the doctor says the same until a round gets answers
+(`hearth cert renew` tries now). The first production run had set 25 domains aside in one go because the box's
+`resolv.conf` search domain was appended to the TLD query. A lone domain whose lookup fails is set aside as before: one
+failure is no verdict on the resolver.
+
 ### Who orders: the dns nodes
 
 A node orders only when it runs the dns feature (it holds the zones; the fleet already trusts its key
@@ -224,7 +234,15 @@ Every node's `hearth-certificates.timer` runs `hearth cert renew` **every 30 min
 order it asks the first dns node of `fleet.dns` that answers -- signed with its own key, through the listener -- for
 `GET /cert/bundles` (names, fingerprints, dates) and fetches what is newer with `GET /cert/bundle/<name>` (the chain
 **and the key**; docs/fleet.md). Nothing is installed that does not check: the key must belong to the certificate,
-the names must be the ones the list promised, it must not have expired. A node wants the `suite` bundle always, and
+the names must be the ones the list promised, it must not have expired. **Newer means newer:** a listed certificate
+older than the one installed here -- by the certificates' own `notBefore`, then by when they were issued -- is never
+installed, `--force` or not (`bundle suite: 203.0.113.10 lists an older certificate (issued 2026-12-22 14:21) than the
+one here (2026-12-22 14:25): kept ours`), and a node that sees the suite's database takes the row's fingerprint as the
+truth of what the newest is -- the peers only say where to fetch; a peer listing another certificate is not followed.
+(An issuer's `renew --force` once pulled a peer's four-minute-older copy over the certificate it had just ordered and
+published: the database said one thing, every node held another.) **`hearth apply` on a puller pulls**: the
+certificates feature's apply step fetches, installs and links the bundles it lacks before the web and mail features
+render, so a node switched to `scope: suite` has its bundle at that apply, not at the next timer run. A node wants the `suite` bundle always, and
 the customer bundles when it runs web, mail, webmail or dns (a dns node holds them all, to give them to the others).
 After an order the issuer also pushes `POST /cert/refresh` to every node of `fleet.nodes`, which then pulls at once;
 the timer is the safety net.

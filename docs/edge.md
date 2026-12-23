@@ -189,7 +189,13 @@ fleet's outbound leaves as 203.0.113.11 (eth0)`, or `gateway 198.51.100.254 held
 on a network of this node (the vip checks, worded `edge: gateway ...`), the firewall feature is on,
 `net.ipv4.ip_forward` is 1 (`gateway: net.ipv4.ip_forward is 0 (hearth apply)`), the live table has the nat chain
 (`nft list chain inet hearth postrouting`, root), and this node has an IPv4 default route to send it out of. The
-firewall's summary says `gateway for 198.51.100.0/24 in eth1 out eth0 (nat)` while it renders the rules. An edge's
+firewall's summary says `gateway for 198.51.100.0/24 in eth1 out eth0 (nat)` while it renders the rules. **An edge has
+one IPv4 default route, on its public interface:** a second one into the data plane -- a clone that kept the
+template's route to the fleet's gateway -- is a doctor **problem** (`gateway: this node has 2 IPv4 default routes (via
+198.51.100.254 dev eth1, via 203.0.113.1 dev eth0): an edge keeps one, on its public interface ...`), because the
+holder would send the fleet's outbound back where it came from (it did, once: the fleet had no egress for twenty
+minutes). While both exist the NAT leaves by the route on the interface that carries an address of
+`features.edge.listen`, whichever the kernel lists first. An edge's
 gateway shows in the other nodes' answers and on the fleet screen as the vip `edge <address>` with no site names,
 and changes no route of another edge.
 

@@ -118,7 +118,8 @@ sub ensure_service_user ($mod, %o) {
 }
 
 # After the unit runs: wait for the daemon to answer (it was just started), and
-# restart one left over from an older hearthd -- then wait again, so the site
+# restart one left over from an older hearthd, one that lost its database, or one
+# running on a configuration that has changed since -- then wait again, so the site
 # works the moment `hearth apply` returns.
 sub reconcile ($self) {
     my @changed;
@@ -128,12 +129,60 @@ sub reconcile ($self) {
     # an older hearthd's daemon, or one that lost its database: restart it
     my $why = (defined $h->{hearthd} && $h->{hearthd} ne $Hearth::VERSION) ? "ran $h->{hearthd}, now $Hearth::VERSION"
             : (!$h->{up} && ($h->{db} // '') ne 'ok') ? "its database connection was down ($h->{db})" : undef;
+    # ... or one whose configuration changed since Hearth last saw it running (config_changed)
+    my ($changed_keys, $view) = $self->config_changed;
+    $why //= 'its configuration changed: ' . join(', ', @$changed_keys) if $changed_keys && @$changed_keys;
     if ($why) {
         $self->_run('systemctl', '--no-ask-password', 'restart', '--', $self->unit) unless $self->dry_run;
         my $h2 = $self->dry_run ? $h : $self->wait_up;
         push @changed, "restarted $name ($why" . ($h2->{up} ? ')' : '; not answering yet)');
     }
+    $self->record_config($view) unless $self->dry_run;
     return @changed;
+}
+
+# A daemon reads the configuration once, when it starts (Hearth::App::hearth): a change of theme.sites, of the
+# feature's own block, of base_domain is not seen until it is restarted -- and nothing restarted it (the drive page
+# rendered two tiles for a day while the merged config had seven). So every apply compares the part of the config the
+# daemon reads -- config_view -- with the one recorded when Hearth last saw it running, and restarts it on a
+# difference, naming the top-level keys that changed. The view leaves out what no daemon reads and what changes
+# often for other reasons: fleet.masters (hearth fleet allow), and the other features' settings beyond their
+# enabled flag, host and server flag (the launcher reads those). A subclass whose daemon re-reads its config
+# itself (the fleet listener) says so with config_restarts => 0.
+sub config_restarts ($self) { return 1 }
+sub state_dir { return $ENV{HEARTH_DAEMON_STATE} // '/var/lib/hearth/daemons' }
+sub config_record ($self) { return state_dir() . '/' . $self->daemon . '.config.json' }
+sub config_view ($self) {
+    my $cfg = eval { $self->config->load } // {};
+    my %v = (base_domain => $cfg->{base_domain}, theme => $cfg->{theme}, database => $cfg->{database});
+    if (ref $cfg->{fleet} eq 'HASH') { my %f = %{ $cfg->{fleet} }; delete $f{masters}; $v{fleet} = \%f if %f }
+    my $f = ref $cfg->{features} eq 'HASH' ? $cfg->{features} : {};
+    for my $n (keys %$f) {
+        next unless ref $f->{$n} eq 'HASH';
+        $v{features}{$n} = $n eq $self->name ? $f->{$n} : { map { $_ => $f->{$n}{$_} } grep { exists $f->{$n}{$_} } qw(enabled host server) };
+    }
+    return \%v;
+}
+sub _canon ($data) { return JSON::PP->new->canonical->convert_blessed->allow_blessed->encode($data) }
+# ([ the top-level keys of the view that differ from the record ], $view) -- an empty list when nothing changed, undef
+# keys when there is no record yet (the first apply after an upgrade records and restarts nothing) or the daemon opts out
+sub config_changed ($self) {
+    return (undef, undef) unless $self->config_restarts;
+    my $view = $self->config_view;
+    my $f = $self->config_record;
+    return (undef, $view) unless -f $f;
+    my $was = eval { JSON::PP->new->decode(Hearth::Util::slurp($f)) };
+    return (undef, $view) unless ref $was eq 'HASH';
+    my @keys = sort grep { _canon([ $was->{$_} ]) ne _canon([ $view->{$_} ]) } do { my %k = map { $_ => 1 } (keys %$was, keys %$view); keys %k };
+    return (\@keys, $view);
+}
+sub record_config ($self, $view = undef) {
+    return unless $self->config_restarts;
+    $view //= $self->config_view;
+    my $dir = state_dir();
+    return unless -d $dir || eval { require File::Path; File::Path::make_path($dir); 1 };     # nowhere to keep it (a test box, not root): no record, no restart
+    eval { Hearth::Util::spew_atomic($self->config_record, _canon($view), 0600); 1 } or warn 'cannot record the configuration ' . $self->daemon . ' runs with: ' . errmsg($@) . "\n";
+    return;
 }
 
 # the daemon's health, giving it up to ~10 s to come up after a start or restart

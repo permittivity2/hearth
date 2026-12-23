@@ -68,6 +68,14 @@ sub mkcert ($names, $days = 90) {
     die "openssl: $err" if $rc != 0;
     return (slurp("$t/c") . "-----BEGIN CERTIFICATE-----\nSU5URVJNRURJQVRF\n-----END CERTIFICATE-----\n", slurp("$t/k"));
 }
+# a bundle as a dns node lists it: the certificate made by openssl now, the dates as given (what the listing says, not the pem)
+sub listed_bundle ($name, $names, %o) {
+    my ($chain, $key) = mkcert($names, $o{days} // 90);
+    my $t = tempdir(CLEANUP => 1); spew_atomic("$t/c", $chain);
+    my ($rc, $out) = run_cmd('openssl', 'x509', '-in', "$t/c", '-noout', '-fingerprint', '-sha256');
+    my ($fp) = $out =~ /Fingerprint=(\S+)/; $fp = lc($fp =~ s/://gr);
+    return { name => $name, names => $names, fingerprint => $fp, not_before => $o{not_before} // $NOW - 100, not_after => $NOW + ($o{days} // 90) * 86400, issued_by => $o{by} // 'dns1', issued_at => $o{issued_at} // $NOW - 100, fullchain => $chain, key => $key };
+}
 {
     # the suite's database, in memory: the same methods as Hearth::Certificates::Store
     package FakeStore;
@@ -267,6 +275,14 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     # again: nothing due, nothing ordered
     %certbot = (); @told = (); $fleet->{refreshed} = [];
     is_deeply [ certs()->prepare ], [], 'a second apply: nothing to do'; ok !$certbot{calls}, 'no order'; is_deeply \@told, [], 'nobody told'; is_deeply $fleet->{refreshed}, [], 'nobody pushed';
+    # the other dns node lists a certificate the suite's database does not name as newest -- dated newer, even: on a node that
+    # sees the database the row's fingerprint is the truth, the peers only say where to fetch (gap 26)
+    my $mine = $c->suite->meta('suite');
+    $fleet->{nodes}{'10.0.0.9'}{bundles}{suite} = listed_bundle('suite', [ 'home.test', '*.home.test' ], not_before => $NOW + 60, issued_at => $NOW + 60, by => 'dns9');
+    { local $NOW = $NOW + 120; @ch = certs()->prepare; }
+    like "@ch", qr/^bundle suite: 10\.0\.0\.9 lists a certificate that is not the one the suite's database names as newest: not installed from it$/m, 'a peer\'s stray certificate is not installed on the issuer' or diag explain \@ch;
+    is certs()->suite->meta('suite')->{fingerprint}, $mine->{fingerprint}, 'the issuer keeps what the database names';
+    delete $fleet->{nodes}{'10.0.0.9'}{bundles}{suite};
 }
 
 # ---- additions are batched, removals wait, a domain keeps its bundle -------------------------------------------------------------------
@@ -338,10 +354,40 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     { local $NOW = $NOW + 70 * 86400; @ch = certs()->prepare; }
     like "@ch", qr/set aside gamma\.example: delegated to ns\.parking\.example/, 'at renewal: a member that no longer passes is found out';
     is_deeply +((grep { $_->{lineage} eq 'hearth-domains-1' } @{ $certbot{orders} })[0] // {})->{names}, [ 'alpha.example', '*.alpha.example' ], 'and the order leaves it off';
-    # every member failing at renewal: nothing is ordered
-    %delegation = (); %certbot = ();
+    # every member failing at renewal (each delegated elsewhere): nothing is ordered
+    %delegation = map { $_ => ['ns.parking.example'] } qw(alpha.example gamma.example); %certbot = ();
     { local $NOW = $NOW + 140 * 86400; @ch = certs()->prepare; }
     like "@ch", qr/bundle domains-1: every domain of it failed the pre-flight; nothing to order/, 'no member passing at renewal: no order for the bundle' or diag explain \@ch;
+}
+
+# ---- every candidate failing on the LOOKUP is the resolver's fault, not the domains' (gap 25 of the 32-node build: the first
+#      production run set 25 domains aside because the box's search domain was appended to the TLD query): nothing set aside,
+#      no customer bundle ordered, the round fails naming the cause, the doctor says so until a round gets answers
+{
+    config_for_issuer(zones => [ 'alpha.example', 'gamma.example' ]);
+    $store = FakeStore->new; $fleet = FakeFleet->new; %certbot = (); @told = ();
+    unlink glob("$d/tls/bundles/.preflight-blocked.json");
+    %delegation = map { $_ => { error => 'the parent did not answer' } } qw(alpha.example gamma.example);
+    my $c = certs();
+    my @ch = eval { $c->prepare }; my $x = $@;
+    like $x, qr/^certificates: the pre-flight could not look up any delegation \(the parent did not answer\): the resolver on this node; no customer bundle ordered$/, 'the apply fails naming the lookup, not a domain' or diag "$x @ch";
+    is_deeply [ grep { defined $_->{set_aside_reason} } $store->domains ], [], 'nothing set aside';
+    is_deeply [ map { $_->{lineage} } @{ $certbot{orders} } ], ['hearth-suite'], 'the suite bundle (no pre-flight of its own) is ordered; no customer bundle';
+    like join("\n", @{ $c->suite->{errors} }), qr/the pre-flight could not look up any delegation/, 'the round\'s errors carry it once';
+    ok -f "$d/tls/bundles/.preflight-blocked.json", 'the cause is kept for the doctor';
+    like join("\n", @{ certs()->check->{problems} }), qr/^the pre-flight could not look up the delegation of any of 2 domains \(0 min ago\): the parent did not answer -- the resolver on this node \(resolv\.conf, a search domain appended to the TLD\?\); nothing is set aside and no customer bundle is ordered until it works \(hearth cert renew tries now\)$/m, 'the doctor: one problem, the lookup' or diag explain certs()->check;
+    unlike join("\n", @{ certs()->check->{notes} }), qr/set aside/, '... and no domain set aside';
+    # the resolver works again: the next round pre-flights, orders, and the doctor is quiet
+    %delegation = map { $_ => [ 'ns1.home.test', 'ns2.home.test' ] } qw(alpha.example gamma.example); %certbot = ();
+    @ch = certs()->prepare;
+    like "@ch", qr/ordered bundle domains-1: 4 names/, 'the next round orders' or diag explain \@ch;
+    ok !-e "$d/tls/bundles/.preflight-blocked.json", 'the cause is cleared'; is_deeply [ grep { /pre-flight/ } @{ certs()->check->{problems} } ], [], 'the doctor is quiet';
+    # one domain whose lookup fails is set aside as before: a single failure is no verdict on the resolver
+    config_for_issuer(zones => [ 'alpha.example', 'gamma.example', 'delta.example' ]);
+    %delegation = (%delegation, 'delta.example' => { error => 'the parent did not answer' }); %certbot = ();
+    { local $NOW = $NOW + 4000; @ch = certs()->prepare; }
+    like "@ch", qr/set aside delta\.example: cannot look up its delegation: the parent did not answer/, 'one lookup failing among passing domains: that domain is set aside' or diag explain \@ch;
+    ok !-e "$d/tls/bundles/.preflight-blocked.json", 'and the lookup is not blamed';
 }
 
 # ---- the claim: another node is ordering it ------------------------------------------------------------------------------------------------------
@@ -393,7 +439,7 @@ my %served;      # what the dns nodes hold, as the issuer above made them
         my $t = tempdir(CLEANUP => 1); spew_atomic("$t/c", $chain);
         my ($rc, $out) = run_cmd('openssl', 'x509', '-in', "$t/c", '-noout', '-fingerprint', '-sha256');
         my ($fp) = $out =~ /Fingerprint=(\S+)/; $fp = lc($fp =~ s/://gr);
-        return { name => $name, names => $names, fingerprint => $fp, not_before => $NOW - 100, not_after => $NOW + $days * 86400, issued_by => 'dns1', issued_at => $issued_at, fullchain => $chain, key => $key };
+        return { name => $name, names => $names, fingerprint => $fp, not_before => $issued_at, not_after => $NOW + $days * 86400, issued_by => 'dns1', issued_at => $issued_at, fullchain => $chain, key => $key };   # as a real listing: notBefore and issued_at agree
     };
     $fleet = FakeFleet->new;
     $fleet->{nodes}{'10.0.0.1'} = { bundles => { suite => $mk->('suite', [ 'home.test', '*.home.test' ]), 'domains-1' => $mk->('domains-1', [ 'alpha.example', '*.alpha.example' ]) } };
@@ -420,6 +466,28 @@ my %served;      # what the dns nodes hold, as the issuer above made them
     { local $NOW = $NOW + 10; ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'pull'); }
     like $out, qr/installed bundle suite from 10\.0\.0\.1/, 'a newer one is installed'; is((certs()->suite->meta('suite') // {})->{fingerprint}, $fleet->{nodes}{'10.0.0.1'}{bundles}{suite}{fingerprint}, 'the newest');
     is slurp("$d/tls/node.key"), $fleet->{nodes}{'10.0.0.1'}{bundles}{suite}{key}, 'node.key reads the new key through its link';
+    # a peer that lists an OLDER certificate than the one here is never followed, force or not (gap 26 of the 32-node build: an
+    # issuer's `renew --force` pulled a peer's older copy over the certificate it had just ordered; the database said one thing,
+    # every node held another)
+    my $newest = certs()->suite->meta('suite');
+    my $older = listed_bundle('suite', [ 'home.test', '*.home.test' ], not_before => $NOW - 5000, issued_at => $NOW - 5000);
+    $fleet->{nodes}{'10.0.0.1'}{bundles}{suite} = $older;
+    ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'renew', '--force');
+    like $out, qr/^bundle suite: 10\.0\.0\.1 lists an older certificate \(issued \d{4}-\d\d-\d\d \d\d:\d\d\) than the one here \(\d{4}-\d\d-\d\d \d\d:\d\d\): kept ours$/m, 'renew --force on a puller: the older copy is named and kept out' or diag $out;
+    is certs()->suite->meta('suite')->{fingerprint}, $newest->{fingerprint}, 'the newer certificate stays installed';
+    ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'pull');
+    like $out, qr/kept ours/, 'a plain pull: the same'; is certs()->suite->meta('suite')->{fingerprint}, $newest->{fingerprint}, 'still ours';
+    # a peer newer by notBefore but listed with an older issued_at (its clock): notBefore decides
+    my $byclock = listed_bundle('suite', [ 'home.test', '*.home.test' ], not_before => $NOW + 20, issued_at => $NOW - 9000);
+    $fleet->{nodes}{'10.0.0.1'}{bundles}{suite} = $byclock;
+    { local $NOW = $NOW + 30; ($rc, $out) = run_verb(certs(node_ips => ['10.0.0.77']), 'pull'); }
+    like $out, qr/installed bundle suite from 10\.0\.0\.1/, 'a certificate newer by its own notBefore is installed whatever the issued_at says'; is certs()->suite->meta('suite')->{fingerprint}, $byclock->{fingerprint}, 'the newest by the certificate\'s date';
+    # hearth apply on a puller pulls (gap 32: a node switched to scope suite waited for the timer): the module's prepare, what
+    # the apply step calls, fetches, installs and links
+    system 'rm', '-rf', "$d/tls/bundles"; unlink glob("$d/tls/node*");
+    my @ach = certs(node_ips => ['10.0.0.77'])->prepare;
+    like "@ach", qr/installed bundle suite from 10\.0\.0\.1/, 'hearth apply (prepare) on a puller: the bundle is pulled' or diag explain \@ach;
+    like "@ach", qr/the node certificate is the suite bundle now/, '... and the node files linked'; ok -l "$d/tls/node.crt", 'a link';
     # the first dns node is down: the second serves
     $fleet->{nodes}{'10.0.0.1'}{down} = 1; $fleet->{nodes}{'10.0.0.9'} = { bundles => { suite => $mk->('suite', [ 'home.test', '*.home.test' ], $NOW + 50) } };
     @{ $fleet->{asked} } = ();

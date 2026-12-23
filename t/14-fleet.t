@@ -114,6 +114,12 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
         like $out, qr/^The fleet overview is not refreshed here \(nothing here reads it: no login feature, not the metrics server\); hearth fleet overview asks by hand, features\.fleet\.overview: true ties the timer here too\.$/m, 'key: says the overview timer does not follow here (nothing reads the overview)' or diag $out;
         ($rc, $out, $err) = run('fleet', 'key');
         like $out, qr/^the master key is .*; its public line:\n\n  \Q$line\E\n/, 'second call: the same key' or diag $out;
+        # --line: the allow line alone on stdout, for a script (gap 3: scripts had to grep an indented line out of prose)
+        ($rc, $out, $err) = run('fleet', 'key', '--line');
+        is $rc, 0, 'fleet key --line ok' or diag $err; is $out, "$line\n", 'stdout is the bare hearth-key line and nothing else';
+        ($rc, $out, $err) = run('fleet', 'key', '--line', 'extra'); is $rc, 2, '--line takes no argument';
+        ($rc, $out, $err) = run('--json', 'fleet', 'key');
+        is JSON::PP->new->decode($out)->{key}, $line, '--json: the line under key';
         spew_atomic("$d/config.d/login.yml", "features:\n  login:\n    enabled: true\n");
         ($rc, $out, $err) = run('fleet', 'key');
         like $out, qr/^The fleet overview is refreshed here every minute by hearth-fleet-refresh\.timer \(the login feature is enabled here: the admin page shows the grid, and the suite\'s database carries it to every login node\)\.$/m, 'with the login feature here: the timer follows' or diag $out;
@@ -344,6 +350,32 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     is_deeply [ Hearth::Fleet::config_warnings({ fleet => { nodes => ['10.0.0.5'], user => 'ops' } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.user is a warning';
     is_deeply [ Hearth::Fleet::config_warnings({ fleet => { ssh => ['-p', '2222'] } }) ], ['fleet.user/fleet.ssh are no longer used: Hearth does not ssh between nodes (docs/fleet.md)'], 'fleet.ssh too';
     is_deeply [ Hearth::Fleet::config_warnings({}) ], [], 'no fleet block: nothing';
+    # the fleet plane written into config.d/fleet.yml, the feature's drop-in (gap 4 of the 32-node build): a note while it
+    # does no harm, a problem when it outranks fleet-plane.yml (the drop-ins merge in name order)
+    my $cfgobj = sub { Hearth::Config->new(conf_path => "$d/hearth.conf") };
+    unlink "$d/config.d/fleet.yml", "$d/config.d/fleet-plane.yml";
+    is_deeply Hearth::Fleet::plane_misplaced($cfgobj->()), { problems => [], notes => [] }, 'no fleet.yml: nothing';
+    spew_atomic("$d/config.d/fleet.yml", "features:\n  fleet:\n    enabled: true\n");
+    is_deeply Hearth::Fleet::plane_misplaced($cfgobj->()), { problems => [], notes => [] }, 'the feature\'s own flag in fleet.yml: nothing';
+    spew_atomic("$d/config.d/fleet.yml", "features:\n  fleet:\n    enabled: true\nfleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n  dns: 10.0.0.5\n");
+    my $pm = Hearth::Fleet::plane_misplaced($cfgobj->());
+    is_deeply $pm->{problems}, [], 'the plane in fleet.yml and no fleet-plane.yml: no problem yet';
+    like $pm->{notes}[0], qr/^fleet\.nodes, fleet\.dns in \Q$d\E\/config\.d\/fleet\.yml: the fleet plane belongs in \Q$d\E\/config\.d\/fleet-plane\.yml \(fleet\.yml is the fleet feature's drop-in, features\.fleet\.enabled; drop-ins merge in name order, so fleet\.yml outranks fleet-plane\.yml\); there is no fleet-plane\.yml yet -- move the block before the next hearth import writes one it would outrank \(docs\/fleet\.md\)$/, '... a note naming the file, the keys and the fix' or diag explain $pm;
+    spew_atomic("$d/config.d/fleet-plane.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n  dns: 10.0.0.5\n");
+    $pm = Hearth::Fleet::plane_misplaced($cfgobj->());
+    is_deeply $pm->{problems}, [], 'both files say the same: no problem'; like $pm->{notes}[0], qr/both say the same today -- move the block/, '... still a note';
+    spew_atomic("$d/config.d/fleet-plane.yml", "fleet:\n  nodes: [10.0.0.5, 10.0.0.6, 10.0.0.7]\n  dns: 10.0.0.5\n");
+    $pm = Hearth::Fleet::plane_misplaced($cfgobj->());
+    is_deeply $pm->{notes}, [], 'they differ: no note'; like $pm->{problems}[0], qr/outranks fleet-plane\.yml\) -- and it does: fleet\.nodes in fleet-plane\.yml is ignored\. Move the block to fleet-plane\.yml and run hearth apply \(docs\/fleet\.md\)$/, '... a problem: the newer list in fleet-plane.yml is ignored (an administrator box left itself out of its own upgrade this way)' or diag explain $pm;
+    is_deeply [ $cfgobj->()->load->{fleet}{nodes} ], [ ['10.0.0.5', '10.0.0.6'] ], 'and indeed the merged config reads fleet.yml\'s list';
+    # the doctor carries it (hearth apply warns the same way)
+    { my $acli = Hearth::CLI->new;
+      my $sdr = sub (@cmd) { pop @cmd if ref $cmd[-1]; return (0, "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\n", '') if "@cmd" =~ /systemctl .*show/; return (0, '', '') };
+      require Hearth::Systemd; require Hearth::Node; $acli->{systemd} = Hearth::Systemd->new(runner => $sdr, etc_dir => "$d/etc"); $acli->{node} = Hearth::Node->new(runner => $sdr, proc => "$d/noproc");
+      my $doc = $acli->doctor_data;
+      like join("\n", @{ $doc->{problems} }), qr/fleet\.nodes, fleet\.dns in .*fleet\.yml: the fleet plane belongs in/, 'hearth doctor: the problem' or diag explain $doc;
+      unlike join("\n", @{ $doc->{notes} }), qr/fleet plane/, '... not a note too'; }
+    unlink "$d/config.d/fleet.yml", "$d/config.d/fleet-plane.yml";
 }
 
 # ---- fleet dns-challenge: the explicit form of what the certbot hook does on a node without the dns feature;
