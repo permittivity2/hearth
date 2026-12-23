@@ -1,3 +1,95 @@
+hearthd (0.89.0) unstable; urgency=medium
+
+  [ login ]
+  * The admin page, kinder and easier (Gardner, 2026-12-23): a left-hand menu
+    on every page -- Home, Fleet, Accounts, Invite, Features (Certificates,
+    Backups, Mail, Fleet upgrades), Activity, Requests -- a drawer on a
+    phone. Accounts are found by a search box with suggestions from two
+    characters (address or name) instead of a list that would grow for ever;
+    each account has its own page: status in words (Suspended, Archived) with
+    its stamp, roles, last sign-in, sessions, the mailbox and drive limits,
+    and the actions as panels -- Suspend/Unsuspend, set a password, mail or
+    show a reset link, make or revoke admin, Archive/Restore, and Delete with
+    the address typed to confirm (the account goes at once; the mailbox,
+    drive folder and calendars follow by request to their nodes within a
+    minute). Features: one card per feature of the fleet with a headline
+    from its facts, and pages for Certificates (every bundle with Renew now),
+    Backups (last archive per node, Back up now), Mail (queue, mailboxes,
+    DKIM) and Fleet upgrades (versions, the apt candidate, Upgrade the fleet
+    when one is newer). Activity is the audit log in words; Requests shows
+    every button press carried out (queued, running, done, failed), repainted
+    every 15 s, with Cancel. Without a request queue on the suite yet every
+    page says so in one plain sentence where a button would be.
+  * The account page (Manage your account) gets the same left-hand bar, one
+    item per block, and "Block an address" becomes "Block/Unblock an
+    address": one box with suggestions from your own addresses after two
+    characters and two buttons; blocking a blocked address or unblocking an
+    unblocked one is a notice, not an error.
+
+  [ identity ]
+  * An account can be archived: `hearth account archive <email>` locks it like
+    disable (no sign-in, sessions ended, mail to it and to its masked
+    addresses refused at the door, since every gate asks for an active
+    account) but means it to stay so -- out of `account list` (--archived
+    names them, --all everything) and of the admin page's day-to-day lists,
+    everything it owns kept; `restore` brings it back whole. Schema identity
+    009 (the status CHECK gains archived, the row an archived_at stamp; read
+    only where the migration has run). The store gains search (address or
+    name containing the text, prefix matches first -- the admin page's
+    suggestions), counts by status and a list by one status; the status line
+    counts disabled and archived accounts; import takes the status.
+  * deprovision hands the account id to the account_objects/account_purge
+    hooks, so a store that names its things by the id (the drive) finds them
+    once the account row is gone -- the admin page's Delete removes the row
+    first and the nodes remove the files afterwards by request.
+
+  [ fleet ]
+  * Admin requests and facts (docs/fleet.md): a button on the admin page that
+    needs a node writes a row into fleet.requests; hearth-fleet-requests.timer
+    (every minute on every node with a database block, tied by the fleet
+    feature) runs `hearth fleet requests run`, which records each enabled
+    feature's facts for the page (fleet.facts: certificates, backups, mail,
+    the node's hearthd and the apt candidate) and claims the requests its
+    features serve (FOR UPDATE SKIP LOCKED: a pool never takes a row twice),
+    runs them and keeps the result; a kind no node here serves is left for
+    one that does and expires after an hour. `hearth fleet requests
+    [list|add|run|cancel]` in the terminal; one journal line per request
+    (journalctl -t hearth). Kinds: fleet.upgrade (a master starts `hearth
+    fleet upgrade` as a transient unit), certificates.renew, backup.run,
+    mail|drive|calendar.purge-account. A feature module adds a kind with
+    admin_requests and its facts with admin_facts (Hearth::Module).
+
+  [ certificates ]
+  * Facts for the admin page: every certificate here (names, issuer, days
+    left, the bundle it came from) and, where this node orders the suite's
+    bundles, each bundle with its domains, expiry, who ordered it and whether
+    it is installed; the request certificates.renew {bundle, force} does what
+    `hearth cert renew --bundle X --force` does -- the page's "Renew now".
+
+  [ mail ]
+  * `hearth account deprovision --purge` and the request mail.purge-account
+    remove the account's mailbox -- the maildir and, when it lives apart, its
+    Dovecot and full-text index -- as vmail (root cannot read a share), and
+    refuse any path that is not exactly the account's; the mailbox count is
+    asked of vmail on a share too. Facts for the admin page: the queue, the
+    mailbox count, when use was last counted, the DKIM selectors and which
+    signs, whether this node holds the vip.
+
+  [ backup ]
+  * Facts for the admin page from the state `backup run` writes (the last
+    archive: when, name, ok, the run's new bytes, each store's result; the
+    archive count, the timer's next run) -- no borg call for the page; the
+    request backup.run is `hearth backup run` for one node ("Back up now").
+
+  [ drive, calendar ]
+  * account_objects/account_purge take the account id (the drive's folder is
+    named by it) and the requests drive.purge-account and
+    calendar.purge-account call them; removal as the store's owner on a
+    share (hearth-drive, radicale), only the account's own directory. The
+    calendars and address books share one Radicale tree: one purge covers
+    both.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 15:35:11 -0600
 hearthd (0.88.5) unstable; urgency=medium
 
   [ fleet ]
