@@ -3,6 +3,7 @@ use v5.36;
 use parent 'Hearth::Daemon';
 use File::Path qw(make_path);
 use JSON::PP ();
+use POSIX ();
 use Hearth;
 use Hearth::Exporters ();
 use Hearth::Fleet::Sign ();
@@ -54,7 +55,11 @@ sub http_sites   ($self) { return () }        # no site: the masters speak to th
 # timer of its own. Elsewhere the unit is not the feature's, and reconcile() stops one left from an earlier rule:
 # a node that holds a key only to prove DNS-01 through the dns node must not ask the whole fleet every minute.
 use constant REFRESH_TIMER => 'hearth-fleet-refresh.timer';
-sub units ($self) { return $self->refreshes_overview ? (REFRESH_TIMER) : () }
+use constant REQUESTS_TIMER => 'hearth-fleet-requests.timer';
+sub units ($self) { return (($self->refreshes_overview ? (REFRESH_TIMER) : ()), ($self->runs_requests ? (REQUESTS_TIMER) : ())) }
+# the admin requests worker (hearth fleet requests run every minute, docs/fleet.md "Admin requests and facts") runs on every
+# node that can reach the suite's database -- a database block here; an edge or the backup server has none and runs nothing
+sub runs_requests ($self) { return $self->has_database }
 sub is_master ($self) { my $f = $self->config->load->{fleet}; return (-f $self->master_key_file && ref $f eq 'HASH' && ref $f->{nodes} eq 'ARRAY' && @{ $f->{nodes} }) ? 1 : 0 }
 # ($yes, $why): is the overview read on this node (Hearth::Fleet::Overview::consumed_here, the feature's own config first)
 sub overview_consumed ($self) {
@@ -126,7 +131,7 @@ sub config_restarts ($self) { return 0 }
 
 # the refresh timer tied here under an earlier rule (a master key alone) or a feature since turned off (login
 # disabled, the metrics server moved): stopped and untied -- the apply step only knows the units a module lists
-sub reconcile ($self) { return ($self->_refresh_timer_off, $self->SUPER::reconcile) }
+sub reconcile ($self) { return ($self->_refresh_timer_off, $self->_requests_timer_off, $self->SUPER::reconcile) }
 sub _refresh_timer_off ($self) {
     return () if $self->refreshes_overview;
     my $cli = $self->cli;
@@ -139,6 +144,48 @@ sub _refresh_timer_off ($self) {
     $self->_run('systemctl', '--no-ask-password', 'stop', '--', REFRESH_TIMER) if $arc == 0;
     if ($sd) { $sd->remove_want(REFRESH_TIMER); $sd->remove_dropin(REFRESH_TIMER) }     # the apply step reloads systemd at its end
     return ('stopped ' . REFRESH_TIMER . " (the fleet overview is not refreshed here: $why)");
+}
+# the requests timer where the database block went (a node re-pointed, an edge that had one): stopped and untied the same way
+sub _requests_timer_off ($self) {
+    return () if $self->runs_requests;
+    my $cli = $self->cli;
+    my $sd = $cli && $cli->can('systemd') ? eval { $cli->systemd } : undef;
+    my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', REQUESTS_TIMER);
+    my $tied = $sd && ($sd->has_want(REQUESTS_TIMER) || -e $sd->dropin_path(REQUESTS_TIMER));
+    return () unless $arc == 0 || $tied;
+    my $why = 'admin requests live in the suite\'s database, and this node has no database block';
+    return ('would stop ' . REQUESTS_TIMER . " ($why)") if $self->dry_run;
+    $self->_run('systemctl', '--no-ask-password', 'stop', '--', REQUESTS_TIMER) if $arc == 0;
+    if ($sd) { $sd->remove_want(REQUESTS_TIMER); $sd->remove_dropin(REQUESTS_TIMER) }
+    return ('stopped ' . REQUESTS_TIMER . " ($why)");
+}
+
+# ---- the admin page: facts, and the fleet.upgrade request (docs/fleet.md "Admin requests and facts") ---------------
+
+# hearthd here, the version apt would install, and how many nodes this node asks (a master; null elsewhere)
+sub admin_facts ($self) {
+    require Hearth::Fleet;
+    my $f = $self->config->load->{fleet};
+    my $n = ref $f eq 'HASH' ? $f->{nodes} : undef;
+    my $master = $self->is_master;
+    return { hearthd => $Hearth::VERSION, candidate => Hearth::Fleet::apt_candidate_of($self->runner), master => ($master ? JSON::PP::true : JSON::PP::false),
+             nodes => ($master ? scalar(ref $n eq 'ARRAY' ? @$n : defined $n ? 1 : 0) : undef) };
+}
+sub admin_requests ($self) { return ('fleet.upgrade' => { summary => 'upgrade hearthd on every node of the fleet, one after the other (what hearth fleet upgrade does, started as a unit of its own on a master)', code => 'request_upgrade' }) }
+sub serves_requests ($self) { return $self->is_master }
+sub not_master_why ($self) { return -f $self->master_key_file ? 'fleet.nodes is not set in the config' : 'no master key here (sudo hearth fleet key makes one)' }
+# the roll-out as a transient unit, so it outlives this worker's run (half an hour over 33 nodes) and the page gets its answer at
+# once; its rows go to the journal (hearth fleet upgrade writes them, ident hearth) and to a log file of its own. One at a time.
+sub request_upgrade ($self, $args) {
+    die "fleet.upgrade: this node asks no nodes (" . $self->not_master_why . ")\n" unless $self->is_master;
+    my ($rc, $out) = $self->runner->('systemctl', 'list-units', '--plain', '--no-legend', '--state=active,activating', 'hearth-upgrade-*');
+    my ($busy) = ($out // '') =~ /^\s*(hearth-upgrade-\S+?)(?:\.service)?\s/m;
+    die "a roll-out is already running as $busy (journalctl -t hearth follows it; its log is /var/log/hearth-fleet-upgrade-*.log)\n" if $busy;
+    my $stamp = POSIX::strftime('%Y%m%d-%H%M%S', localtime);
+    my ($unit, $log) = ("hearth-upgrade-$stamp", "/var/log/hearth-fleet-upgrade-$stamp.log");
+    $self->_run('systemd-run', '--unit', $unit, '--collect', '-p', "StandardOutput=append:$log", '-p', "StandardError=append:$log", '--', ($ENV{HEARTH_BIN} // '/usr/bin/hearth'), 'fleet', 'upgrade');
+    my $host = eval { $self->cli->node->hostname } // 'this node';
+    return ("started as $unit on $host; each node's line goes to the journal (journalctl -t hearth) and to $log");
 }
 
 # ---- who may ask -----------------------------------------------------------------------------

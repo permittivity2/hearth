@@ -168,6 +168,29 @@ like $x, qr/deploy is for manager letsencrypt/, 'deploy refused for internal';
 ($rc, $out, $err, $x) = run_verb($c, 'status', '--bogus');
 like $x, qr/^usage: hearth cert status/, 'usage error';
 
+# ---- the admin page's facts and the renew request (docs/fleet.md "Admin requests and facts"): scope node has one certificate,
+# no bundles, and serves no request -- certificates.renew is for a node that orders the suite's bundles
+{
+    my $c = certs();
+    my $f = $c->admin_facts;
+    is $f->{manager}, 'internal', 'facts: the manager'; is $f->{scope}, 'node', 'the scope'; ok !$f->{orders}, 'orders nothing'; ok !$f->{staging}, 'not staging';
+    is scalar @{ $f->{certificates} }, 1, 'one certificate: the node\'s own';
+    my $one = $f->{certificates}[0];
+    is_deeply [ sort keys %$one ], [qw(bundle days_left issuer names not_after)], 'its keys';
+    is $one->{bundle}, undef, 'no bundle under scope node'; like $one->{issuer}, qr/Hearth CA home\.test/, 'the issuer'; ok $one->{not_after} > $NOW, 'not_after a unix time ahead';
+    ok $one->{days_left} >= 364 && $one->{days_left} <= 365, 'days_left whole days' or diag $one->{days_left}; is_deeply [ sort @{ $one->{names} } ], [ sort @{ $c->cert_info($c->cert_file)->{names} } ], 'the names on the certificate';
+    ok !exists $f->{bundles}, 'no bundles key where the node orders none';
+    ok !$c->serves_requests, 'scope node serves no request';
+    my %k = $c->admin_requests; is_deeply [ keys %k ], ['certificates.renew'], 'but declares certificates.renew'; is $k{'certificates.renew'}{code}, 'request_renew', 'its method';
+    eval { $c->request_renew({ bundle => 'suite', force => 1 }) };
+    like $@, qr/^certificates\.renew: this node does not order the suite's bundles \(scope is node: hearth cert renew --force on the node itself reissues its certificate\)$/, 'asked anyway: dies with the reason' or diag $@;
+    is_deeply JSON::PP->new->canonical->decode(JSON::PP->new->canonical->encode($f)), $f, 'the facts are JSON-able';
+    # no certificate yet: an empty list
+    my $bare = certs(); $bare->{tls_dir} = "$d/none";
+    is_deeply $bare->admin_facts->{certificates}, [], 'no certificate: none listed';
+}
+
+
 # ---- Let's Encrypt through certbot (faked)
 spew_atomic("$d/config.d/dns.yml", "features:\n  dns:\n    enabled: true\n");
 unlink "$d/tls/$_" for qw(node.key node.crt node-fullchain.crt);

@@ -280,6 +280,19 @@ suite bundle; the **domains set aside**, named with their reasons (a note); a ho
 bundle covers** (a note); and under suite scope a node with **neither the dns feature nor `fleet.dns`** (a problem: there
 is nowhere to get a certificate).
 
+### On the admin page: the facts and "Renew now"
+
+Every minute, `hearth fleet requests run` (docs/fleet.md, "Admin requests and facts") writes the feature's **facts** for this
+node into the suite's database: `certificates` -- the certificates installed here (under suite scope every installed bundle,
+with its `bundle` name; otherwise the node's own, `bundle: null`), each with `names`, `issuer`, `not_after` (unix time) and
+`days_left` -- and, **where this node orders the suite's bundles** (a dns node under suite scope), `bundles`: `name`,
+`domains`, `not_after`, `days_left`, `ordered_by`, `ordered_at`, `installed_here`, `current`, the domains `set_aside` and
+the `last_error`. Files on disk and the suite's database: nothing is asked of any node. The admin page's Certificates page
+reads them, and its **Renew now** queues a request of kind **`certificates.renew`** with `{ bundle, force }` -- served only by a
+node that orders bundles, which does what `hearth cert renew --bundle <name> --force` does there and records the round's lines
+(or the errors) as the result; without a bundle, every bundle that is due. Under scope node nothing serves the kind: a node's own
+certificate is reissued on the node (`hearth cert renew --force`), and the request expires after an hour.
+
 ### On the metrics page
 
 Every node with the metrics feature's node exporter writes **`certificates.prom`** into its textfile directory (whole,

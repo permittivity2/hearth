@@ -426,6 +426,37 @@ $store = FakeStore->new; $fleet = FakeFleet->new;
     $store->fail('domains-1', 'again', $NOW); %certbot = ();
     my ($rc, $out) = run_verb(certs(), 'renew', '--bundle', 'domains-1', '--force');
     is $rc, 0, 'renew --bundle --force ok'; like $out, qr/ordered bundle domains-1: 2 names \(asked to\)/, 'ordered now'; is scalar(@{ $certbot{orders} }), 1, 'that bundle only';
+    # the admin page (docs/fleet.md "Admin requests and facts"): an issuer's facts carry the bundles, and it serves certificates.renew --
+    # the request does what renew --bundle --force does and answers with the round's lines; a bad bundle name, or errors, are a die
+    $store->fail('domains-1', 'again', $NOW); %certbot = ();
+    my $c2 = certs();
+    ok $c2->orders_bundles, 'the dns node under suite scope orders bundles'; ok $c2->serves_requests, '... and serves certificates.renew';
+    my %k = $c2->admin_requests; is_deeply [ keys %k ], ['certificates.renew'], 'the kind declared'; is $k{'certificates.renew'}{code}, 'request_renew', 'its method';
+    my @lines = $c2->request_renew({ bundle => 'domains-1', force => JSON::PP::true });
+    like join("\n", @lines), qr/ordered bundle domains-1: 2 names \(asked to\)/, 'the request orders the bundle now' or diag explain \@lines; is scalar(@{ $certbot{orders} }), 1, 'that bundle only';
+    eval { certs()->request_renew({ bundle => 'nonsense' }) }; like $@, qr/^certificates\.renew: no bundle 'nonsense' \(suite, domains-1, \.\.\.\)$/, 'a bad bundle name dies' or diag $@;
+    %certbot = (); @lines = certs()->request_renew({});
+    ok scalar(@lines), 'no bundle named: a round over every bundle answers something' or diag explain \@lines; is scalar(@{ $certbot{orders} // [] }), 0, '... nothing due: nothing ordered';
+    %certbot = (fail => 'alpha.example');
+    eval { certs()->request_renew({ bundle => 'domains-1', force => 1 }) };
+    like $@, qr/^error: bundle domains-1: certbot failed: .*\nbundle domains-1: the order failed: certbot failed/, 'a failed order: the request dies with the errors first, then the round\'s lines' or diag $@;
+    %certbot = ();
+    my $f = certs()->admin_facts;
+    is $f->{scope}, 'suite', 'facts: scope suite'; is $f->{manager}, 'letsencrypt', 'the manager'; ok $f->{orders}, 'orders';
+    is_deeply [ map { $_->{bundle} } @{ $f->{certificates} } ], [ 'suite', 'domains-1' ], 'the installed bundles as the certificates here, suite first' or diag explain $f->{certificates};
+    ok $f->{certificates}[0]{days_left} >= 89 && $f->{certificates}[0]{days_left} <= 90, 'days left from the file'; is_deeply $f->{certificates}[0]{names}, [ 'home.test', '*.home.test' ], 'the names';
+    is_deeply [ map { $_->{name} } @{ $f->{bundles} } ], [ 'suite', 'domains-1' ], 'the bundles' or diag explain $f->{bundles};
+    my ($b1) = grep { $_->{name} eq 'domains-1' } @{ $f->{bundles} };
+    is_deeply [ sort keys %$b1 ], [qw(current days_left domains installed_here last_error name not_after ordered_at ordered_by ordering_by set_aside)], 'a bundle\'s keys';
+    is_deeply $b1->{domains}, ['alpha.example'], 'its domains'; is $b1->{ordered_by}, 'dns1', 'who ordered it'; is $b1->{ordered_at}, $NOW, 'when'; ok $b1->{installed_here} && $b1->{current}, 'installed here and current';
+    ok $b1->{days_left} >= 89 && $b1->{days_left} <= 90, 'days left of the bundle' or diag $b1->{days_left}; like $b1->{last_error}, qr/certbot failed/, 'the last error (the failed order above) is carried'; is_deeply $b1->{set_aside}, [], 'nothing set aside';
+    is_deeply JSON::PP->new->canonical->decode(JSON::PP->new->canonical->encode($f)), $f, 'JSON-able';
+    # a puller orders nothing: no bundles in its facts, and it serves no request
+    config_for_puller();
+    my $p = certs(node_ips => ['10.0.0.77']);
+    ok !$p->orders_bundles, 'a puller orders nothing'; ok !$p->serves_requests, '... serves nothing';
+    ok !exists $p->admin_facts->{bundles}, '... no bundles in its facts'; ok !$p->admin_facts->{orders}, '... orders false';
+    eval { $p->request_renew({ bundle => 'suite' }) }; like $@, qr/^certificates\.renew: this node does not order the suite's bundles \(the dns feature is not enabled here\)$/, 'asked anyway: the reason';
 }
 
 # ---- a puller: what it fetches, what it checks, what it links ------------------------------------------------------------------------------------------------------

@@ -31,6 +31,16 @@ use File::Path qw(remove_tree);
 #   forget_data() `hearth forget --data`: the default below removes every path entry of
 #                 data() (a file, or a whole directory). db entries are the database's:
 #                 `hearth forget db --data` drops it, a node sharing the database never does.
+# and, for the admin page (docs/fleet.md "Admin requests and facts"), all optional:
+#   admin_facts()     a small JSON-able hash of what the admin page shows for this feature on this
+#                     node (certificates and their days left, the last backup, the mail queue); written
+#                     every minute by `hearth fleet requests run` into fleet.facts, replaced each time
+#   admin_requests()  the kinds this feature can run for the page: ( '<feature>.<verb-ish>' => { summary,
+#                     code => 'method' }, ... ); the method gets ($self, $args_hashref) and returns its result
+#                     lines (a list); it dies on failure, and the message is the result the page shows
+#   serves_requests() 1 when THIS node runs the kinds above (default: the feature is enabled here). A
+#                     feature that runs them on some nodes only says so (certificates: where it orders the
+#                     suite's bundles; fleet: a master) -- a request of its kind is left for such a node
 # and the verb methods, which get the remaining command-line words. Options a
 # verb takes are parsed with $self->getopts(\@args, spec...). Output goes through
 # $self->say / $self->json; errors are plain `die "...\n"` (exit 1), or
