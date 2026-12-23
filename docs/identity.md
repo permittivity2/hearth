@@ -83,10 +83,13 @@ anywhere goes with it** -- that is the schema rule, not a sweep:
 
 `--dry-run` walks the foreign keys and prints each table with its rule and how many rows would go.
 Things an account owns **outside the database** are part of the walk too: an enabled feature can
-implement `account_objects($email)` (describe them) and `account_purge($email)` (remove them); the mail
-feature does, for the mailbox, the calendar feature for the calendars and address books, the webmail feature for
-Roundcube's rows. They are listed with the rows (`mail: mailbox   DELETE   /var/mail/vhosts/example.com/ann (12 MB)`)
-and `--purge` removes them after the database rows are gone.
+implement `account_objects($email, %o)` (describe them) and `account_purge($email, %o)` (remove them); the mail
+feature does, for the mailbox (the maildir and its index, removed as vmail -- `docs/mail.md`, "Deleting an account"),
+the drive feature for the account's folder, the calendar feature for the calendars and address books. They are
+listed with the rows (`mail: mailbox   DELETE   /var/mail/vhosts/example.com/ann (12 MB)`) and `--purge` removes them
+before the database rows go. The hooks are handed `account_id` too: a store that names its things by the id (the
+drive) can still find them when the admin page's Delete has already removed the account row and the nodes remove the
+files afterwards by request (`docs/login.md`, "The admin page").
 `check-schema` queries the catalog for any table with an `account_id` column that breaks the rule and
 exits 1 if one exists; `t/07-identity.t` checks the shipped migrations statically so a build fails
 before such a table reaches a database.

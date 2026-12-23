@@ -23,9 +23,10 @@ spew_atomic("$d/config.d/holder.yml", "features:\n  holder:\n    enabled: true\n
     package Hearth::Module::Holder;
     use parent 'Hearth::Module';
     our @purged;
-    sub account_objects ($self, $email) { return $email =~ /^bob/ ? ({ what => 'mailbox', path => "/m/$email", detail => "/m/$email (3 MB)" }) : () }
+    our %ids;              # the account id each hook was handed (deprovision passes it: a store may name things by it)
+    sub account_objects ($self, $email, %o) { $ids{objects}{$email} = $o{account_id}; return $email =~ /^bob/ ? ({ what => 'mailbox', path => "/m/$email", detail => "/m/$email (3 MB)" }) : () }
     our $store_at_purge;   # set by the test: the hook looks the account up as drive's does, so the row must still be there
-    sub account_purge ($self, $email) { push @purged, $store_at_purge && $store_at_purge->find($email) ? $email : "$email (row already gone)"; return ("removed /m/$email (3 MB)") }
+    sub account_purge ($self, $email, %o) { $ids{purge}{$email} = $o{account_id}; push @purged, $store_at_purge && $store_at_purge->find($email) ? $email : "$email (row already gone)"; return ("removed /m/$email (3 MB)") }
 }
 $INC{'Hearth/Module/Holder.pm'} = 1;
 

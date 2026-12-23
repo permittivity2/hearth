@@ -268,7 +268,9 @@ sub cmd_deprovision ($self, @args) {
     my ($del, $kept) = (0, 0);
     for (@$owned) { $_->{on_delete} eq 'SET NULL' ? ($kept += $_->{rows}) : ($del += $_->{rows}) }
     # what other features hold for the account outside the database (mail: the mailbox)
-    my @objects = map { my $m = $_; map { { %$_, feature => $m->name } } eval { $m->account_objects($email) } } $self->object_modules;
+    # the hooks take the id too: a store names its things by it (the drive), and the admin page's purge runs them
+    # once the account row is gone
+    my @objects = map { my $m = $_; map { { %$_, feature => $m->name } } eval { $m->account_objects($email, account_id => $a->{account_id}) } } $self->object_modules;
     my $what = $o->{purge} ? "purge $email: delete the account and the $del row" . ($del == 1 ? '' : 's') . " it owns"
                              . ($kept ? " ($kept audit row" . ($kept == 1 ? '' : 's') . ' kept, unlinked)' : '')
                              . (@objects ? ', and ' . join(', ', map { "its $_->{what} ($_->{feature})" } @objects) : '')
@@ -280,7 +282,7 @@ sub cmd_deprovision ($self, @args) {
         # the features first: they find the account by email to know what is theirs (drive's folder is
         # named by the account id), so the row must still be there
         for my $m ($self->object_modules) {
-            my @c = eval { $m->account_purge($email) };
+            my @c = eval { $m->account_purge($email, account_id => $a->{account_id}) };
             $self->say($@ ? $m->name . ': ' . errmsg($@) : (map { $m->name . ": $_" } @c));
         }
         $self->store->purge($a->{account_id});
