@@ -73,9 +73,10 @@ require Hearth::Login;
         die "$addr is an account's own address\n" if $k && $k->{kind} eq 'primary'; die "$addr is not one of your addresses\n" unless $k;
         my $how;
         if ($k->{kind} eq 'alias') { $self->{aliases}{$addr}{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
+        @{ $self->{aliases}{$addr} }{qw(blocked_at blocked_via blocked_link)} = ('2026-12-10 09:30:00+00', $o{via} // 'block_link', undef);   # where the block came from (identity 008)
         push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // 'block_link'); return $how;
     }
-    sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; push @{ $self->{audit} }, 'alias.unblocked:' . lc $address; 1 }
+    sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; delete @$a{qw(blocked_at blocked_via blocked_link)}; push @{ $self->{audit} }, 'alias.unblocked:' . lc $address; 1 }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $_->{used} = 1 for grep { $_->{account_id} == $id && $_->{kind} eq $kind } values %{ $self->{tokens} // {} }; $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; push @{ $self->{audit} }, "token.$kind:$id"; return $raw }
     sub token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return undef; return undef if $t->{used}; my $a = $self->{accounts}{ $t->{account_id} }; return { %$t, token_hash => 'h', expires_at => 'later', email => $a->{email}, display_name => $a->{display_name}, status => $a->{status} } }
     sub spend_token ($self, $raw) { my $t = $self->{tokens}{ $raw // '' } or return 0; return 0 if $t->{used}; $t->{used} = 1; 1 }
@@ -202,16 +203,16 @@ $t->get_ok('/account')->status_is(200)->element_exists_not('form[action="/accoun
 ok !$t->app->can('max_aliases'), 'no alias cap any more: nothing to cap';
 # block an address at the own domain: a paused exact row appears, the list shows it blocked, unblock resumes it
 $t->post_ok('/account/block' => \%origin => form => { address => ' Shop@Ann.home.test ' })->status_is(302)->header_is(Location => '/account');
-is_deeply $store->{aliases}{'shop@ann.home.test'}, { alias_id => 99, address => 'shop@ann.home.test', account_id => 1, enabled => 0 }, 'blocked: an exact row of hers, paused (lowercased, trimmed)';
+is_deeply $store->{aliases}{'shop@ann.home.test'}, { alias_id => 99, address => 'shop@ann.home.test', account_id => 1, enabled => 0, blocked_at => '2026-12-10 09:30:00+00', blocked_via => 'page', blocked_link => undef }, 'blocked: an exact row of hers, paused (lowercased, trimmed), saying it came from the page';
 is $store->{audit}[-1], 'alias.blocked:shop@ann.home.test:added:page', 'audited as a block from the page';
 $t->get_ok('/account')->status_is(200)->content_like(qr/shop\@ann\.home\.test is blocked: mail to it is refused from now on/)
-  ->content_like(qr/<div class="item paused"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>blocked: mail to it is refused<\/small>/, 'listed as blocked')
-  ->element_exists('form[action="/account/unblock"] input[value="shop@ann.home.test"]', 'with an unblock button')->element_exists_not('form[action="/account/block"] input[type=hidden][value="shop@ann.home.test"]', 'and no block button');
+  ->content_like(qr/<div class="item paused" data-a="shop\@ann\.home\.test"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>blocked 2026-12-10 09:30 on the account page<\/small>/, 'listed as blocked, in the Blocked addresses block, saying when and where from')
+  ->element_exists('details#blocked form#blocked-rows[action="/account/unblock"] button[name=address][value="shop@ann.home.test"]', 'with an Unblock button')->element_exists_not('form[action="/account/block"] button[value="shop@ann.home.test"]', 'and no block button');
 $t->post_ok('/account/block' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is blocked already/);
 $t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(302);
 is $store->{aliases}{'shop@ann.home.test'}{enabled}, 1, 'unblocked: the row is resumed'; is $store->{audit}[-1], 'alias.unblocked:shop@ann.home.test', 'audited';
-$t->get_ok('/account')->content_like(qr/shop\@ann\.home\.test is unblocked: mail to it reaches you again/)->content_like(qr/<div class="item on"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>at your own domain<\/small>/, 'listed as delivering, at the own domain')
-  ->element_exists('form[action="/account/block"] input[type=hidden][value="shop@ann.home.test"]', 'with a block button');
+$t->get_ok('/account')->content_like(qr/shop\@ann\.home\.test is unblocked: mail to it reaches you again/)->content_like(qr/<div class="item on" data-a="shop\@ann\.home\.test"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>at your own domain<\/small>/, 'listed as delivering, at the own domain')
+  ->element_exists('details#addresses form#addr-rows[action="/account/block"] button[name=address][value="shop@ann.home.test"]', 'with a Block button');
 $t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/not a blocked address of yours/);
 # what cannot be blocked: her own address, somebody else's address or alias, an address at another's domain, garbage
 $t->post_ok('/account/block' => \%origin => form => { address => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/ann\@home\.test is your own address; it cannot be blocked/);
@@ -228,12 +229,25 @@ $store->{aliases}{'sales@home.test'} = { alias_id => 97, address => 'sales@home.
 $store->{aliases}{'fwd@home.test'} = { alias_id => 96, address => 'fwd@home.test', account_id => 1, forward_to => 'me@elsewhere.example', created_at => 'now' };
 $store->{aliases}{'@other.example'} = { alias_id => 95, address => '@other.example', account_id => 1, forward_to => undef, created_at => 'now' };
 $t->get_ok('/account')->status_is(200)->content_like(qr/sales\@home\.test<\/span><small>an alias, set up by an administrator/)->content_like(qr/fwd\@home\.test<\/span><small>an alias forwarding to me\@elsewhere\.example, set up by an administrator/)
-  ->content_like(qr/\@other\.example<\/span><small>your catch-all: everything at the domain, set up by an administrator/)->element_exists_not('form[action="/account/block"] input[type=hidden][value="@other.example"]', 'the catch-all has no block button');
+  ->content_like(qr/<details class="panel block" id="domains" open>.*\@other\.example<\/span><small>everything at this domain reaches you: a catch-all set up by an administrator/s, 'the catch-all is one of her domains')->element_exists_not('form[action="/account/block"] button[value="@other.example"]', 'the catch-all has no block button')
+  ->element_exists_not('details#addresses .item[data-a="@other.example"]', 'and is not among the addresses')->text_like('details#domains summary h2 small' => qr/^\(2\)$/, 'her own domain and the catch-all');
 $t->post_ok('/account/block' => \%origin => form => { address => 'sales@home.test' })->status_is(302);
 is $store->{aliases}{'sales@home.test'}{enabled}, 0, 'an administrator\'s alias of hers: paused'; is $store->{audit}[-1], 'alias.blocked:sales@home.test:paused:page';
 $t->post_ok('/account/block' => \%origin => form => { address => 'anything@other.example' })->status_is(302, 'an address her catch-all takes');
-is_deeply $store->{aliases}{'anything@other.example'}, { alias_id => 99, address => 'anything@other.example', account_id => 1, enabled => 0 }, 'gets its own paused row';
+is_deeply $store->{aliases}{'anything@other.example'}, { alias_id => 99, address => 'anything@other.example', account_id => 1, enabled => 0, blocked_at => '2026-12-10 09:30:00+00', blocked_via => 'page', blocked_link => undef }, 'gets its own paused row';
 delete $store->{aliases}{$_} for qw(sales@home.test fwd@home.test @other.example anything@other.example shop@ann.home.test other@home.test);
+# the blocks: open with a few rows, closed with "Show all N" past eight; the counts in the titles; a filter box over each list,
+# one form with a button per row (1,200 rows are 1,200 buttons, not 1,200 forms)
+$t->get_ok('/account')->status_is(200)->element_exists('details#addresses[open]', 'few addresses: open')->element_exists('details#blocked[open]')->element_exists('details#domains[open]')->element_exists('details#block-one[open]')
+  ->text_like('details#domains summary h2 small' => qr/^\(1\)$/)->text_is('details#blocked summary .more .when-open' => 'Hide', 'a Show/Hide toggle in the summary')->text_is('details#blocked summary .more .when-closed' => 'Show', 'nothing to show all of');
+$store->{aliases}{"m$_\@home.test"} = { alias_id => 1000 + $_, address => "m$_\@home.test", account_id => 1, enabled => ($_ % 2), blocked_at => ($_ % 2 ? undef : '2026-12-0' . ($_ % 9 + 1) . ' 10:00:00+00'), blocked_via => ($_ % 2 ? undef : 'cli') } for 1 .. 2400;
+$t->get_ok('/account')->status_is(200)->element_exists('details#addresses:not([open])', 'many addresses: closed')->text_is('details#addresses summary .when-closed' => 'Show all 1,200')->text_is('details#addresses summary h2 small' => '(1,200)')
+  ->element_exists('details#blocked:not([open])', 'many blocked: closed')->text_is('details#blocked summary .when-closed' => 'Show all 1,200')->element_exists('details#domains[open]', 'the domains stay open')
+  ->element_exists('input[type=search][data-filter="#blocked-rows"]', 'a filter box over the block list')->element_exists('input[type=search][data-filter="#addr-rows"]', 'and over the addresses')
+  ->content_like(qr/blocked 2026-12-0\d 10:00 by an administrator/, 'a cli block says so')->element_exists('form#blocked-rows[action="/account/unblock"] .item[data-a="m2@home.test"] button[name=address][value="m2@home.test"]', 'one form, a button per row')
+  ->content_unlike(qr/onclick=/, 'no script per row');
+cmp_ok scalar(() = $t->tx->res->body =~ /<form /g), '<', 10, 'a handful of forms on the page with 2,400 rows (sign out, the addresses, the block list, block one, password), not one per row';
+delete $store->{aliases}{"m$_\@home.test"} for 1 .. 2400;
 # the mail domains: base_domain and the mail feature's; an account under none of them has no domain of its own
 $t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 }, mail => { domains => ['Other.Example'] } } });
 delete $t->app->{mail_domains};

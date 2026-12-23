@@ -32,20 +32,33 @@ POSTs are the same daemon and the same cookie, which is for every host under `ba
 launcher's Account tile and the account menu's "Manage your account" go there. The name joins the node
 certificate like any site's, and an edge routes it like any other host of the node.
 `login.<base_domain>/account` is the same page and keeps working; `/` on `login.<base_domain>` lands there
-once signed in. Self-service for the account:
+once signed in. Self-service for the account, in **blocks** -- each a `<details>` with its count in the title,
+open when it holds a few rows (eight or fewer), closed with *Show all N* past that, no script behind it; the two
+lists carry a **filter box** that hides rows as you type (a small script; the list is complete without it). An
+account with 1,600 masked addresses gets a page that is plain HTML with 1,600 rows and one form per list, not
+1,600 forms:
 
-- **Password** -- change it (the current one is required); every *other* session is signed out.
-- **Your addresses** -- the account's **own domain** (`ann@example.com` owns `ann.example.com`: every
+- **Your addresses** -- the account's **own domain** explained (`ann@example.com` owns `ann.example.com`: every
   address at it is hers and lands in her mailbox, nothing to set up; `docs/mail.md`, "Every account's own
-  domain"), and its **masked addresses**: the ones mail has come to (recorded by the click-to-block link's
-  milter, so listed while that link is on for the account) and the blocked ones, each with *block* or
-  *unblock*. A **Block an address** box takes one not listed yet (`shop@ann.example.com`). Blocking writes a
-  paused exact row in `identity.aliases` -- Postfix refuses the address at RCPT, the sender sees it -- and
-  every other address at the domain keeps working; unblocking resumes the row. Nobody makes aliases here:
-  there is no form for one, by design. An administrator's aliases, forwards and catch-alls for the account
-  (`hearth account alias`) are listed among the masked addresses and can be blocked the same way. An account
-  whose address is not under one of the mail domains (`base_domain`, `features.mail.domains`) has no domain of
-  its own, and the page says so.
+  domain"), and its **masked addresses** mail has come to (recorded by the click-to-block link's milter, so
+  listed while that link is on for the account), newest first, each with *Block*. An administrator's aliases and
+  forwards for the account (`hearth account alias`) are listed here too and can be blocked the same way. An
+  account whose address is not under one of the mail domains (`base_domain`, `features.mail.domains`) has no
+  domain of its own, and the block says so.
+- **Blocked addresses** -- the block list, the same partial the click-to-block link's page shows: every blocked
+  address with *Unblock*, newest block first, each saying when and where it was blocked from ("blocked 2026-12-23
+  14:05 from a message's link", "... on the account page", "... by an administrator"; a row blocked before
+  identity 008 or brought over by an import says nothing of that). Blocking writes a paused exact row in
+  `identity.aliases` -- Postfix refuses the address at RCPT, the sender sees it -- and every other address at the
+  domain keeps working; unblocking resumes the row and clears where it came from.
+- **Your domains** -- the domains whose mail reaches the account as a whole: its own domain, and every catch-all
+  an administrator pointed at it (a paused one says so and sits in the block list too).
+- **Block an address** -- a box for one of yours that is not listed yet (`shop@ann.example.com`). Nobody makes
+  aliases here: there is no form for one, by design.
+- **The footer link in your mail** -- the per-account switch for the footer the mail feature puts into inbound
+  mail: the click-to-block link and the "Reply from the alias" line (below, "The footer link, per account"). Other
+  per-account mail switches belong here as they come.
+- **Password** -- change it (the current one is required); every *other* session is signed out.
 - **Sessions** -- where you are signed in, and "sign out everywhere else".
 - The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
   admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
@@ -56,6 +69,7 @@ GET  /account                  the page (sends you to /login?next=/account when 
 POST /account/password         current, password, password2
 POST /account/block            address (one of yours: at your own domain, an alias, an address your catch-all takes)
 POST /account/unblock          address (a blocked one of yours)
+POST /account/blocklink        on=1|0 (the footer in your incoming mail)
 POST /account/sessions/clear
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
@@ -65,16 +79,33 @@ the SameSite=Lax cookie; anything else gets 403. Every block and unblock is an `
 ## The click-to-block link: `login.<base_domain>/block/<token>`
 With `features.mail.block_link` on, the mail feature puts a link into every inbound message addressed to an
 address at an account's own domain, an alias or a catch-all of an account (`docs/mail.md`, "The click-to-block
-link"). The page behind it is the login's: `GET /block/<token>` sends a visitor who is not signed in to `/login`
-and back **before the token is looked up** (a stranger holding a forwarded link learns nothing); signed in, it
-shows the visitor's own addresses among the message's recipients -- an alias with a *Block* box, an address at
-their own domain or one their catch-all took ("Block this address": it gets an exact row of its own, paused),
-their main address as one that cannot be blocked -- and nothing of another account's on the same link.
-`POST /block/<token>` (same origin, signed in, valid link, every chosen address the visitor's) blocks them and
-points back to the account page, where a blocked address is unblocked. A link that is unknown or older than
-90 days gets "not valid any more" (404). The page reads `mail.block_links` straight through the login's database
-handle, so the mail feature may run on another node; where mail never ran anywhere, every link is simply not
-valid.
+link"). The page behind it is the login's, **Manage blocked addresses**, laid out like the old fleet's:
+`GET /block/<token>` sends a visitor who is not signed in to `/login` and back **before the token is looked up** (a
+stranger holding a forwarded link learns nothing); signed in, it shows
+
+1. the visitor's own addresses among the message's recipients that are not blocked yet, ticked ("This message was
+   sent to the addresses below. Untick any you do NOT want to block."), and *Add to block list* -- an alias is paused,
+   an address at their own domain or one their catch-all took gets an exact row of its own, paused; their main
+   address is named as one that cannot be blocked ("that would stop all of your mail"); an already blocked one is
+   not offered (it is in the list below); when every address the message came to is blocked already, the page says
+   so instead;
+2. **Your block list**: the account's whole block list, the same partial as the account page's *Blocked addresses*
+   -- a filter box, *Unblock* per row, and on the rows this link made the line "blocked `<when>` from this message's
+   link" (another link's: "from a message's link"; the page's: "on the account page"). So a **second click on the
+   same link** shows the address sitting in the list with its Unblock button: the page is the same, the state is
+   visible. Unblocking a row brings the address back into the top section, to be blocked again;
+3. a *Manage account* button, to the account page.
+
+Signed in as an account the message was not sent to ("guest"), the page says the link is for another account and
+offers nothing -- not even the visitor's own block list. Opening the page never changes anything (link
+prescanners fetch every URL in a message). `POST /block/<token>` (same origin, signed in, valid link, every chosen
+address the visitor's) blocks the addresses and comes back to the page with a notice; `POST /block/<token>/unblock`
+(address) resumes a paused row of theirs the same way. The row remembers where the block came from
+(`identity.aliases.blocked_at`, `blocked_via` block_link | page | cli, `blocked_link` the token; identity 008) --
+the audit log has it too (`alias.blocked` with `via: block_link` and the link's first characters). A link that is
+unknown or older than 90 days gets "not valid any more" (404). The page reads `mail.block_links` straight through
+the login's database handle, so the mail feature may run on another node; where mail never ran anywhere, every link
+is simply not valid.
 
 ## Forgot your password? Invitations.
 The sign-in form links to `/forgot`: give the address of the account and a one-time link to set a new
@@ -183,13 +214,15 @@ your own account or take your own admin role from there, and removing an account
 command (`hearth account deprovision`). The POSTs need an Origin under `base_domain`, like the account
 page's. Plain users get 403; signed-out visitors go to the sign-in form and back.
 
-## The block link, per account
+## The footer link, per account
 
-When the mail feature's click-to-block link is on anywhere in the suite, the account page offers "The block link
-in your mail": one button turns the link off for that account's incoming mail (audit `blocklink.off`), another turns
-it back on (`blocklink.on`). Off, the page's list of masked addresses stops growing too (the link's records are
-where it comes from); an address can still be blocked by typing it. Without the mail feature's table in the
-database the section does not appear.
+When the mail feature's click-to-block link is on anywhere in the suite, the account page offers the block "The
+footer link in your mail": one button turns the footer off for that account's incoming mail (audit `blocklink.off`),
+another turns it back on (`blocklink.on`). The footer is the click-to-block link and the line "Reply from the alias:
+a reply to this message goes out from `<alias>`." (`docs/mail.md`, "The click-to-block link"): the switch covers both,
+since an opted-out account's addresses are left out of the message's recipients. Off, the page's list of masked
+addresses stops growing too (the link's records are where it comes from); an address can still be blocked by typing
+it. Without the mail feature's table in the database the block does not appear.
 
 ## Metrics it exposes
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status

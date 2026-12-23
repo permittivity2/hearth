@@ -14,7 +14,9 @@ use Hearth::Util qw(bool spew_atomic);
 # /block/<token> page, where the signed-in recipient pauses the alias the message came
 # to -- from any mail client, not only webmail. features.mail.block_link says how the
 # link travels: `header` (List-Unsubscribe), `body` (a short footer in every text part),
-# `both`; `off` (the default) and this daemon is not even running.
+# `both`; `off` (the default) and this daemon is not even running. The footer also carries the
+# "Reply from the alias" line when the message came to a masked address of the one account it
+# is for (reply_alias below), so the reader knows a reply keeps that address as its sender.
 #
 # What it never does: block anything itself (the page does, on a POST by the signed-in
 # owner -- a link in a mail is quoted into replies, so it is no credential, and link
@@ -127,14 +129,42 @@ sub link_url ($url, $token) { return "$url/block/$token" }
 sub header_value ($link) { return "<$link>" }
 
 my $TEXT = 'This message was sent to one of your addresses. To block that address:';
-# The footer is a list of lines: the block line (when the message earns a block link) and the calendar line (when a
-# consenting recipient is on it). $link or $cal may be undef; with both the block lines come first.
-sub footer_text ($link, $cal = undef) {
-    return "\n\n-- \n" . join("\n", (defined $link ? ($TEXT, $link) : ()), (defined $cal ? "Add this to your calendar: $cal" : ())) . "\n";
+# "Reply from the alias": the line under a message that came to a masked address, so the reader knows a reply
+# keeps that address as its sender (the account may write from any address of its own: docs/mail.md, "Every
+# account's own domain"). It names the masked address only, never the account's own one -- the thing a masked
+# address hides, and footers get forwarded.
+sub reply_line ($alias) { return "Reply from the alias: a reply to this message goes out from $alias." }
+# Which masked address the line names, or undef. A milter edits ONE body for every recipient of the transaction,
+# so the line is written only when the recipients ([ { address, account_id, kind } ]) are all one account's --
+# with two accounts it would have to name both, and one person's alias is nobody else's business. Among that
+# account's addresses the one the message was addressed to wins: the first on the To line, else the first on Cc,
+# else the first envelope recipient (Bcc, a list); the account's own address winning means no line (a reply
+# from it changes nothing). $meta carries the message's To and Cc headers (lowercased names), as `header` kept them.
+sub reply_alias ($rcpts, $meta = {}) {
+    my @r = grep { ref $_ eq 'HASH' && defined $_->{address} } @{ $rcpts // [] };
+    my %acct = map { ($_->{account_id} // '') => 1 } @r;
+    return undef unless keys %acct == 1;
+    my %mine = map { lc($_->{address}) => $_ } @r;
+    my $winner;
+    for my $h (qw(to cc)) {
+        for my $addr (map { lc } ($meta->{$h} // '') =~ /([^\s<>,;"'()\[\]]+@[^\s<>,;"'()\[\]]+)/g) {
+            $addr =~ s/\.+$//;
+            if ($mine{$addr}) { $winner = $mine{$addr}; last }
+        }
+        last if $winner;
+    }
+    $winner //= $r[0];
+    return ($winner->{kind} // '') eq 'primary' ? undef : $winner->{address};
+}
+# The footer is a list of lines: the reply line (a masked address the message came to), the block line (when the
+# message earns a block link) and the calendar line (when a consenting recipient is on it). Any may be undef.
+sub footer_text ($link, $cal = undef, $reply = undef) {
+    return "\n\n-- \n" . join("\n", (defined $reply ? reply_line($reply) : ()), (defined $link ? ($TEXT, $link) : ()), (defined $cal ? "Add this to your calendar: $cal" : ())) . "\n";
 }
 sub _esc ($t) { return $t =~ s/&/&amp;/gr =~ s/</&lt;/gr =~ s/>/&gt;/gr =~ s/"/&quot;/gr }
-sub footer_html ($link, $cal = undef) {
-    my @l = ((defined $link ? 'This message was sent to one of your addresses. <a href="' . _esc($link) . '">To block that address</a>' : ()),
+sub footer_html ($link, $cal = undef, $reply = undef) {
+    my @l = ((defined $reply ? _esc(reply_line($reply)) : ()),
+             (defined $link ? 'This message was sent to one of your addresses. <a href="' . _esc($link) . '">To block that address</a>' : ()),
              (defined $cal ? '<a href="' . _esc($cal) . '">Add this to your calendar</a>' : ()));
     return qq{<div style="margin-top:1em;padding-top:.6em;border-top:1px solid #ccc;font-size:12px;color:#777;font-family:sans-serif">} . join('<br>', @l) . '</div>';
 }
@@ -151,7 +181,7 @@ sub is_protected ($content_type) {
 # Email::MIME cannot make sense of. $headers is the message's MIME headers as text
 # (Content-Type, Content-Transfer-Encoding at least); each leaf is decoded and
 # re-encoded in its own transfer encoding, the boundaries stay.
-sub inject_footer ($headers, $body, $link, $cal = undef) {
+sub inject_footer ($headers, $body, $link, $cal = undef, $reply = undef) {
     require Email::MIME;
     my $hdr = $headers // '';
     $hdr =~ s/\r\n/\n/g;
@@ -161,7 +191,7 @@ sub inject_footer ($headers, $body, $link, $cal = undef) {
     return undef if is_protected($ct);
     # work in LF: a quoted-printable encoder turns a CR into =0D, which would double every line end once CRLF comes back
     my $msg = Email::MIME->new($hdr . "\n" . ($body =~ s/\r\n/\n/gr));
-    my ($text, $html) = (footer_text($link, $cal), footer_html($link, $cal));
+    my ($text, $html) = (footer_text($link, $cal, $reply), footer_html($link, $cal, $reply));
     my $touched = 0;
     $msg->walk_parts(sub ($part) {
         return if $part->subparts;
@@ -191,7 +221,7 @@ sub inject_footer ($headers, $body, $link, $cal = undef) {
 # One hash of closures over $self; every one of them fails open.
 
 my @KEEP = qw(content-type content-transfer-encoding mime-version);
-my @META = qw(message-id subject from date);       # what the calendar's row records of the message (the first of each)
+my @META = qw(message-id subject from date to cc); # what the calendar's row records of the message, and To/Cc for the reply line (the first of each)
 
 # the calendar half of a message: a row, the header value (the link), and the excerpt kept. Own eval at the call: a calendar that
 # cannot be written costs the message its calendar link, never its block link or its delivery.
@@ -287,8 +317,11 @@ sub callbacks ($self) {
                 }
                 my $footer = 'no';
                 my $blink = ($block && $priv->{mode} ne 'header') ? $link : undef;       # a header-only block link has no footer line
+                # the reply line rides with the block footer: the same modes, and an opted-out account's addresses are not among the
+                # recipients, so its footer opt-out covers both lines
+                my $reply = defined $blink ? reply_alias($priv->{rcpts}, $priv->{meta}) : undef;
                 if ((defined $blink || defined $cal_url) && !$priv->{too_big}) {
-                    my $new = inject_footer($priv->{headers}, $priv->{body}, $blink, $cal_url);
+                    my $new = inject_footer($priv->{headers}, $priv->{body}, $blink, $cal_url, $reply);
                     if (defined $new) {
                         for (my $at = 0; $at < length $new; $at += 65535) { $ctx->replacebody(substr($new, $at, 65535)) }   # a milter packet carries 64 KiB
                         $footer = 'yes';
@@ -297,8 +330,9 @@ sub callbacks ($self) {
                 my %k; $k{ $_->{kind} }++ for @{ $priv->{rcpts} };
                 my $cals = defined $cal_url ? scalar @{ $priv->{cal_accounts} } : 0;
                 if ($block) {
-                    $self->log(sprintf('link added: %d recipient%s (%s), header %s, footer %s%s', scalar @{ $priv->{rcpts} }, @{ $priv->{rcpts} } == 1 ? '' : 's',
+                    $self->log(sprintf('link added: %d recipient%s (%s), header %s, footer %s%s%s', scalar @{ $priv->{rcpts} }, @{ $priv->{rcpts} } == 1 ? '' : 's',
                                        join(', ', map { "$k{$_} $_" } sort keys %k), $priv->{mode} ne 'body' ? 'yes' : 'no', $priv->{too_big} ? 'no (body too big)' : $footer,
+                                       ($footer eq 'yes' && defined $reply) ? ' with the reply line' : '',
                                        $cals ? ", calendar link for $cals account" . ($cals == 1 ? '' : 's') : ''));
                 }
                 elsif ($cals) { $self->log("calendar link for $cals account" . ($cals == 1 ? '' : 's') . ", footer " . ($priv->{too_big} ? 'no (body too big)' : $footer)) }

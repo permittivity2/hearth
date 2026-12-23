@@ -298,7 +298,7 @@ sub cmd_alias ($self, $action = '', @args) {
         die "identity: no alias $address\n" unless $owner || $self->store->find_alias($address);
         if ($self->dry_run) { $self->say("identity: would " . ($on ? 'resume' : 'pause') . " alias $address" . ($owner ? " (an address at $owner->{email}'s own domain: a paused alias is added)" : '')); return 0 }
         if ($owner) { $self->store->block_alias($owner->{account_id}, $address, via => 'cli'); $self->say("identity: $address blocked: it is at $owner->{email}'s own domain; mail to it is refused until it is enabled again"); return 0 }
-        $self->store->set_alias_enabled($address, $on);
+        $self->store->set_alias_enabled($address, $on, via => 'cli');
         $self->say("identity: alias $address " . ($on ? 'resumed: mail to it is delivered again' : 'paused: mail to it is refused until it is enabled again'));
         return 0;
     }

@@ -35,9 +35,9 @@ plan skip_all => 'a throwaway postgres would not start: ' . ($out . (-f "$d/pg.l
 
 my $dbh = DBI->connect("dbi:Pg:dbname=postgres;host=$sock;port=$port", 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
 $dbh->do('SET client_min_messages TO warning');
-# the identity schema up to the aliases' enabled flag, and the mail schema's block links (the function in
-# identity 005 and the later tables are not what is under test here)
-$dbh->do(slurp("$root/schema/identity/$_")) for qw(001_accounts.sql 002_aliases.sql 003_audit_index.sql 004_alias_enabled.sql);
+# the identity schema up to the aliases' enabled flag and where a block came from (008), and the mail schema's block
+# links (the function in identity 005 and the later tables are not what is under test here)
+$dbh->do(slurp("$root/schema/identity/$_")) for qw(001_accounts.sql 002_aliases.sql 003_audit_index.sql 004_alias_enabled.sql 008_alias_blocked_from.sql);
 $dbh->do(slurp("$root/schema/mail/$_")) for qw(001_quotas.sql 002_block_links.sql 003_block_link_optout.sql);
 
 my $acct = sub ($email, $status = 'active') { my ($id) = $dbh->selectrow_array('INSERT INTO identity.accounts (email, status) VALUES (?, ?) RETURNING account_id', undef, $email, $status); $id };
@@ -118,11 +118,26 @@ is $store->block_alias($ann, 'shop@home.test', via => 'page', domains => \@doms)
 like(eval { $store->block_alias($ann, 'ann@home.test', domains => \@doms); 1 } ? '' : $@, qr/is an account's own address/, 'her own address cannot be blocked');
 like(eval { $store->block_alias($ann, 'x@bob.home.test.evil.test', domains => \@doms); 1 } ? '' : $@, qr/is not one of your addresses/, 'nor anything that is not hers');
 like(eval { $store->block_alias($bob, 'x@bob.home.test', domains => \@doms); 1 } ? '' : $@, qr/is not one of your addresses/, 'bob cannot block under the catch-all an administrator gave ann');
+# where a block came from (identity 008): the row says when, through what and, via a link, which
+ok $store->blocked_cols, 'the provenance columns are there';
+my $T = 'ab' x 32;
+is $store->block_alias($ann, 'Fromlink@ann.home.test', via => 'block_link', link => $T, domains => \@doms), 'added', 'blocked from a link';
+my $row = $store->find_alias('fromlink@ann.home.test');
+is $row->{blocked_via}, 'block_link', 'the row says the link'; is $row->{blocked_link}, $T, 'and which'; ok $row->{blocked_at}, 'and when';
+is $store->find_alias('new@ann.home.test')->{blocked_via}, 'page', 'the page block says the page'; is $store->find_alias('new@ann.home.test')->{blocked_link}, undef, 'with no link';
+is $store->find_alias('shop@home.test')->{blocked_via}, 'page', 'a paused alias too'; ok $store->find_alias('shop@home.test')->{blocked_at}, 'with the time';
+is_deeply [ map { $_->{blocked_via} // '-' } grep { !$_->{enabled} } $store->aliases_of($ann) ], [ 'block_link', '-', 'page', '-', 'page' ], 'aliases_of carries them (fromlink, leak, new, paused, shop by name; leak and paused, paused before 008, say nothing)';
+is $store->unblock_alias($ann, 'fromlink@ann.home.test', via => 'block_link'), 1, 'unblocked from the link page';
+$row = $store->find_alias('fromlink@ann.home.test'); is_deeply [ @$row{qw(blocked_at blocked_via blocked_link)} ], [ undef, undef, undef ], 'unblocking clears where it came from';
+$store->set_alias_enabled('fwd@home.test', 0, via => 'cli'); is $store->find_alias('fwd@home.test')->{blocked_via}, 'cli', 'the cli\'s pause says cli';
+$store->set_alias_enabled('fwd@home.test', 1); is $store->find_alias('fwd@home.test')->{blocked_via}, undef, 'resuming clears it';
+$store->set_alias_enabled('fwd@home.test', 0); is $store->find_alias('fwd@home.test')->{blocked_via}, undef, 'a pause without a via (an import) says nothing'; $store->set_alias_enabled('fwd@home.test', 1);
 is $store->unblock_alias($ann, 'new@ann.home.test', via => 'page'), 1, 'unblocked'; is_deeply $route->('new@ann.home.test'), ['Ann@home.test'], 'delivers again (the exact row, enabled)';
 is $store->unblock_alias($ann, 'new@ann.home.test'), 0, 'nothing to unblock twice'; is $store->unblock_alias($bob, 'shop@home.test'), 0, 'nor somebody else\'s';
-my @audit = $store->audit_rows(email => 'ann@home.test', limit => 3);
-is_deeply [ map { $_->{event} } @audit ], [ 'alias.unblocked', 'alias.blocked', 'alias.blocked' ], 'audited';
-like $audit[2]{details}, qr/"how": "added".*"via": "page".*"kind": "domain"/, 'the block says how, what kind and through what';
+my @audit = grep { $_->{event} =~ /^alias\.(?:un)?blocked$/ } $store->audit_rows(email => 'ann@home.test', limit => 20);
+is_deeply [ map { $_->{event} } @audit ], [ 'alias.unblocked', 'alias.unblocked', 'alias.blocked', 'alias.blocked', 'alias.blocked' ], 'audited';
+like $audit[4]{details}, qr/"how": "added".*"via": "page".*"kind": "domain"/, 'the block says how, what kind and through what';
+like $audit[2]{details}, qr/"via": "block_link".*"link": "abababab"/, 'a block from a link names the link (its first characters)';
 
 # ---- the block-link milter resolves the own domain as Postfix does, and its store lists what it saw
 my $bl = Hearth::Mail::BlockLink->new(config => { base_domain => 'home.test', features => { mail => { block_link => 'both' } }, database => {} }, dbh => $dbh, log => sub { });

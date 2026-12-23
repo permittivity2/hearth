@@ -27,11 +27,16 @@ use Hearth::Util ();
 #   GET  /logout    end the session
 #   GET  /          the account page when signed in, else the form
 #
-# Self-service, signed in (the account page at /account):
+# Self-service, signed in (the account page at /account), in collapsible blocks (<details>: open with a few rows,
+# "Show all N" past that; a filter box hides rows as you type -- plain HTML, the list is complete without the script):
+# Your addresses (the masked addresses mail has come to, Block each), Blocked addresses (the block list every page
+# shares: the partial blocklist, Unblock each), Your domains (the own domain and the catch-alls whose mail reaches
+# the account), Block an address (typed in), The footer link in your mail (the per-account switch), Password, Sessions.
 #   POST /account/password          change the password (current one required)
 #   POST /account/block             block one of your masked addresses (an address at your own domain, an alias,
 #                                   a catch-all hit): mail to it is refused from then on
 #   POST /account/unblock           let it through again
+#   POST /account/blocklink         on=1|0: the footer (block link + reply line) in your incoming mail
 #   POST /account/sessions/clear    sign out everywhere else
 # Nobody makes aliases here: every account owns <local>.<domain> and any address at it is the account's
 # already (docs/mail.md, "Every account's own domain"); the page shows that domain and the masked
@@ -61,13 +66,20 @@ use Hearth::Util ();
 # The click-to-block link the mail feature's milter puts into inbound mail (mail.block_links,
 # features.mail.block_link; the table is read straight through the login's handle, mail may
 # run on another node):
-#   GET  /block/<token>     signed out: off to /login and back here BEFORE the token is looked up (a
-#                           stranger holding a forwarded link learns nothing, not even whether it is
-#                           valid); signed in: the visitor's own addresses among the link's recipients,
-#                           a Block box each -- an alias is paused, an address only a catch-all matched
-#                           gets an exact alias, paused; the account's own address cannot be blocked
+#   GET  /block/<token>     "Manage blocked addresses", as old prod's page: signed out: off to /login and back
+#                           here BEFORE the token is looked up (a stranger holding a forwarded link learns
+#                           nothing, not even whether it is valid); signed in: the visitor's own addresses among
+#                           the link's recipients that are not blocked yet, ticked, "Add to block list" -- an
+#                           alias is paused, an address at the own domain or one only a catch-all matched gets an
+#                           exact alias, paused; the account's own address is named as one that cannot be blocked;
+#                           under it the account's whole block list (the partial blocklist: a filter box, Unblock
+#                           per row, "blocked <when> from this message's link" on the rows this link made) and a
+#                           Manage account button. A second click shows the address sitting in the list. Signed
+#                           in as someone the message was not sent to: the page says so and offers nothing.
+#                           GET never changes anything (link prescanners fetch every URL in a message).
 #   POST /block/<token>     same origin, signed in, valid link, every chosen address the visitor's ->
-#                           blocked (audit alias.blocked), with a link to the account page to resume
+#                           blocked (audit alias.blocked via block_link, the row remembers the token), back to GET
+#   POST /block/<token>/unblock  address -> the paused row of theirs is resumed (it is offered again above), back to GET
 
 has hearth       => sub ($self) { Hearth::Config->new->load };
 has base_domain  => sub ($self) { $self->hearth->{base_domain} };
@@ -174,7 +186,9 @@ sub startup ($self) {
     $r->post('/oauth/token')->to('main#oauth_token');
     $r->get('/oauth/userinfo')->to('main#oauth_userinfo');
     $r->any([qw(GET POST)] => '/oauth/introspect')->to('main#oauth_introspect');
-    $r->under('/block/:token')->to('main#same_origin')->post('/')->to('main#block');
+    my $blk = $r->under('/block/:token')->to('main#same_origin');
+    $blk->post('/')->to('main#block');
+    $blk->post('/unblock')->to('main#block_unblock');
     # the admin page: accounts, roles, password resets -- for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
     $adm->get('/')->to('main#admin');
@@ -242,9 +256,44 @@ sub account ($c, %o) {
     # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
     my $bl = eval { $c->app->blocklinks };
     my $blocklink = ($bl && eval { $bl->optout_table_ok }) ? { on => ($bl->opted_out($s->{account_id}) ? 0 : 1) } : undef;
-    $c->stash(s => $s, own_domain => $c->own_domain, masked => [ $c->masked_addresses ], sessions => \@sessions, blocklink => $blocklink,
-              notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
+    my @masked = $c->masked_addresses;
+    # the blocks: Your addresses (delivering; an administrator's catch-all row is a domain, below), Blocked addresses, Your domains
+    my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
+    $c->stash(s => $s, own_domain => $c->own_domain, delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ],
+              sessions => \@sessions, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
     return $c->render('account', status => ($o{error} ? 400 : 200));
+}
+
+# the blocked ones among the masked addresses, for the block list every page shares (the partial blocklist): the
+# newest block first (identity 008's blocked_at; the rows that do not say when last), then by when mail last came, then by name
+sub blocked_rows (@masked) {
+    return sort { ($b->{blocked_at} // '') cmp ($a->{blocked_at} // '') || ($b->{last_seen} // '') cmp ($a->{last_seen} // '') || $a->{address} cmp $b->{address} }
+           grep { $_->{state} eq 'blocked' } @masked;
+}
+
+# what a row of the block list says of its block: "blocked <when> from this message's link" (the link page, its own
+# token), "... from a message's link", "... on the account page", "... by an administrator" (the cli), or '' when the
+# row does not say (blocked before identity 008, or imported)
+sub blocked_text ($b, $token = undef) {
+    return '' unless defined $b->{blocked_at};
+    my $via = $b->{blocked_via} // '';
+    my $from = $via eq 'block_link' ? ((defined $token && defined $b->{blocked_link} && $b->{blocked_link} eq $token) ? " from this message's link" : " from a message's link")
+             : $via eq 'page' ? ' on the account page' : $via eq 'cli' ? ' by an administrator' : '';
+    return 'blocked ' . substr("$b->{blocked_at}", 0, 16) . $from;
+}
+
+# the domains whose mail reaches the account, as a whole: its own domain (when its address is under a mail domain)
+# and the catch-alls an administrator pointed at it (a paused one is in the block list too)
+sub domains_of ($c) {
+    my $s = $c->current;
+    my $own = $c->own_domain;
+    my @out = $own ? ({ domain => $own, what => 'your own domain: every address at it is yours and lands in your mailbox', own => 1 }) : ();
+    for my $a (grep { $_->{address} =~ /^@/ } eval { $c->app->store->aliases_of($s->{account_id}) }) {
+        my $d = lc substr($a->{address}, 1);
+        next if $own && $d eq $own;
+        push @out, { domain => $d, what => ($a->{enabled} // 1) ? 'everything at this domain reaches you: a catch-all set up by an administrator' : 'its catch-all is paused: nothing at it reaches you until it is unblocked', paused => (($a->{enabled} // 1) ? 0 : 1) };
+    }
+    return @out;
 }
 
 # the signed-in account's own domain (ann@example.com: ann.example.com), or undef when its address is not
@@ -259,7 +308,8 @@ sub own_domain ($c) {
 # an administrator's alias, forward or catch-all is a row too) and the addresses the block links saw mail
 # come to -- at its own domain, or through a catch-all -- that have no row. Each: address, state
 # (delivering | blocked), kind (domain | alias | forward | catchall), what the row says, when mail last
-# came. Blocked ones first, then by when they were last seen, newest first, then by name.
+# came, and for a blocked one when and through what it was blocked (blocked_at, blocked_via, blocked_link:
+# identity 008). Blocked ones first, then by when they were last seen, newest first, then by name.
 sub masked_addresses ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
@@ -269,7 +319,8 @@ sub masked_addresses ($c) {
         my $addr = lc $a->{address};
         my ($domain) = $addr =~ /@(.+)$/;
         my $kind = $addr =~ /^@/ ? 'catchall' : $a->{forward_to} ? 'forward' : (length $own && $domain eq $own) ? 'domain' : 'alias';
-        $by{$addr} = { address => $addr, state => (($a->{enabled} // 1) ? 'delivering' : 'blocked'), kind => $kind, forward_to => $a->{forward_to}, row => 1 };
+        $by{$addr} = { address => $addr, state => (($a->{enabled} // 1) ? 'delivering' : 'blocked'), kind => $kind, forward_to => $a->{forward_to}, row => 1,
+                       blocked_at => $a->{blocked_at}, blocked_via => $a->{blocked_via}, blocked_link => $a->{blocked_link} };
     }
     my $bl = eval { $c->app->blocklinks };
     for my $r ($bl && eval { $bl->table_ok } ? eval { $bl->seen($s->{account_id}) } : ()) {
@@ -477,32 +528,59 @@ sub _block_entries ($c, $link, $s) {
     return @out;
 }
 
+# the page: mode owner (an address of the visitor's is on the link) or guest; offer = the visitor's addresses on the
+# link not blocked yet, main = their own address when the message came to it, all_blocked = nothing left to offer
+# because every one is blocked; the account's block list under it (blocked_rows), this link's token for "from this
+# message's link". GET renders it; a POST that cannot go through renders it with the error.
+sub _block_page ($c, $s, $link, %o) {
+    my @entries = $c->_block_entries($link, $s);
+    my @offer = grep { $_->{state} eq 'block' } @entries;
+    my @main  = grep { $_->{state} eq 'primary' } @entries;
+    my $mode  = @entries ? 'owner' : 'guest';
+    $c->stash(s => $s, mode => $mode, offer => \@offer, main => \@main, all_blocked => (!@offer && grep { $_->{state} eq 'blocked' } @entries) ? 1 : 0,
+              blocked => [ $mode eq 'owner' ? blocked_rows($c->masked_addresses) : () ],
+              error => $o{error}, notice => $o{notice} // $c->flash('notice'));
+    return $c->render('block', status => $o{status} // 200);
+}
+
 sub block_form ($c) {
     $c->res->headers->cache_control('no-store');
     my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
     my $link = $c->_block_link or return $c->render('block_invalid', status => 404);
-    $c->stash(s => $s, entries => [ $c->_block_entries($link, $s) ], error => undef);
-    return $c->render('block');
+    return $c->_block_page($s, $link);
 }
 
-# same_origin ran already; then the sign-in, the link, and that every chosen address is the visitor's
+# same_origin ran already; then the sign-in, the link, and that every chosen address is the visitor's. Done, back to
+# the page (a redirect, so a reload repeats nothing), where the addresses now sit in the block list.
 sub block ($c) {
     $c->res->headers->cache_control('no-store');
     my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
     my $link = $c->_block_link or return $c->render('block_invalid', status => 404);
-    my @entries = $c->_block_entries($link, $s);
-    my %can = map { $_->{address} => $_ } grep { $_->{state} eq 'block' } @entries;
+    my %can = map { $_->{address} => $_ } grep { $_->{state} eq 'block' } $c->_block_entries($link, $s);
     my @chosen = grep { length } map { lc } @{ $c->every_param('address') };
-    $c->stash(s => $s, entries => \@entries);
-    return $c->render('block', error => 'Tick at least one address to block.', status => 400) unless @chosen;
-    if (my @bad = grep { !$can{$_} } @chosen) { return $c->render('block', error => "Not one of your addresses on this link: @bad", status => 403) }
+    return $c->_block_page($s, $link, error => 'Tick at least one address to block.', status => 400) unless @chosen;
+    if (my @bad = grep { !$can{$_} } @chosen) { return $c->_block_page($s, $link, error => "Not one of your addresses on this link: @bad", status => 403) }
     my $store = $c->app->store;
     my (@done, @failed);
     for my $addr (@chosen) {
-        eval { $store->block_alias($s->{account_id}, $addr, via => 'block_link', domains => $c->app->mail_domains); push @done, $addr; 1 } or push @failed, "$addr (" . ($@ =~ s/\s+$//r) . ')';
+        eval { $store->block_alias($s->{account_id}, $addr, via => 'block_link', link => $link->{token}, domains => $c->app->mail_domains); push @done, $addr; 1 } or push @failed, "$addr (" . ($@ =~ s/\s+$//r) . ')';
     }
-    $c->stash(done => \@done, failed => \@failed);
-    return $c->render('block_done', status => (@failed && !@done ? 400 : 200));
+    return $c->_block_page($s, $link, error => 'Could not block: ' . join('; ', @failed), status => 400) if @failed && !@done;
+    $c->flash(notice => 'Blocked: ' . join(', ', @done) . '. Mail to ' . (@done == 1 ? 'it' : 'them') . ' is refused from now on.' . (@failed ? ' Could not block: ' . join('; ', @failed) : ''));
+    return $c->redirect_to('/block/' . $link->{token});
+}
+
+# ...and a row's Unblock on the same page: the paused row of theirs is resumed, back to the page, where the address
+# is offered again above (a fresh visit would offer it too)
+sub block_unblock ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
+    my $link = $c->_block_link or return $c->render('block_invalid', status => 404);
+    my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
+    my $n = eval { $c->app->store->unblock_alias($s->{account_id}, $address, via => 'block_link') };
+    return $c->_block_page($s, $link, error => "$address is not a blocked address of yours.", status => 400) unless $n;
+    $c->flash(notice => "$address is unblocked: mail to it reaches you again.");
+    return $c->redirect_to('/block/' . $link->{token});
 }
 
 # ---- forgotten passwords and invitations ----------------------------------------------------------
@@ -861,7 +939,16 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .item.paused .addr{color:var(--text-muted);text-decoration:line-through}.item.disabled .who{color:var(--text-muted)}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
-@media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-actions{flex-wrap:wrap}}
+/* a row the filter box hid (.item is a flex box, so [hidden] alone would not do) */
+.item[hidden]{display:none}.item .check{min-height:0;margin:0}.item .check>span{overflow-wrap:anywhere}
+/* the account page's blocks: a <details> styled as a panel, its summary the head -- the count in the title, "Show all N" /
+   "Hide" at the right; open by default with a few rows, closed past that. Script-free. */
+details.block>summary{display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);padding:var(--space-4) var(--space-6);cursor:pointer;list-style:none}
+details.block>summary::-webkit-details-marker{display:none}details.block[open]>summary{border-bottom:1px solid var(--border)}
+details.block .more{flex:none;font-size:var(--app-sm);color:var(--text-muted);white-space:nowrap}details.block .more::before{content:"\25B8";display:inline-block;margin-right:var(--space-2);transition:transform .15s}details.block[open] .more::before{transform:rotate(90deg)}
+details.block[open] .when-closed,details.block:not([open]) .when-open{display:none}
+.page-actions{margin:var(--space-6) 0 0}.rows .nomatch{padding:var(--space-3) 0}
+@media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-actions{flex-wrap:wrap}details.block>summary{padding:var(--space-3) var(--space-4)}}
 /* the fleet grid (admin/fleet, and its compact form on admin): rows the nodes, columns the features; the status
    colours are the skin's tokens, and every cell also says its state in a word -- never a colour alone */
 .fleet .panel__head{flex-wrap:wrap}.fleet__age{margin-left:auto;font-size:var(--app-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}.fleet__age.is-stale{color:var(--warning)}
@@ -898,6 +985,11 @@ function age(){var f=el();if(!f)return;var a=f.querySelector('.fleet__age'),g=f.
 function refresh(){var f=el();if(!f)return;fetch(f.getAttribute('data-src'),{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.text()})
   .then(function(h){var t=document.createElement('div');t.innerHTML=h;var n=t.querySelector('#fleet');if(n){f.replaceWith(n);loaded=Date.now();age()}}).catch(function(){})}
 if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
+/* a filter box over a list of rows (the addresses, the block list): input[data-filter="#list"] hides the rows (.item[data-a]) whose
+   address lacks what is typed, and shows the list's "nothing matches" line when none is left. The list is complete without it. */
+(function(){var boxes=document.querySelectorAll('input[data-filter]');for(var k=0;k<boxes.length;k++){(function(i){var l=document.querySelector(i.getAttribute('data-filter'));if(!l)return;
+var rows=l.querySelectorAll('.item[data-a]'),none=l.querySelector('.nomatch');
+i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for(var j=0;j<rows.length;j++){var hit=!q||rows[j].getAttribute('data-a').indexOf(q)>-1;rows[j].hidden=!hit;if(hit)n++}if(none)none.hidden=n>0})})(boxes[k])}})();
 </script>
 </body></html>
 
@@ -967,51 +1059,67 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 </div>
 
 @@ block.html.ep
-% layout 'hearth', title => 'Block an address', app_name => 'Account', menu_email => $s->{email};
-<div class="narrow">
-<h1>Block an address</h1>
+%# "Manage blocked addresses" -- the page a click-to-block link opens, like old prod's. Opening it changes nothing: only
+%# "Add to block list" and a row's Unblock do, both POSTs from this page by the signed-in owner. Stash from _block_page:
+%# mode owner|guest, offer (the visitor's addresses on the link, not blocked yet), main (their own address, when the
+%# message came to it), all_blocked, blocked (the block list), notice, error.
+% layout 'hearth', title => 'Manage blocked addresses', app_name => 'Account', menu_email => $s->{email};
+% my $token = param('token');
+% my $fmt = sub { my $x = "$_[0]"; 1 while $x =~ s/^(\d+)(\d{3})/$1,$2/; $x };
+<div class="wide">
+<h1>Manage blocked addresses <small>(<%= $s->{email} %>)</small></h1>
 % if ($error) {
 <p class="banner banner--error error"><%= $error %></p>
 % }
-% my @block = grep { $_->{state} eq 'block' } @$entries;
-% if (!@$entries) {
-<p class="lead">This link belongs to a message that was not sent to any address of <%= $s->{email} %>. Nothing to do here.</p>
+% if ($notice) {
+<p class="banner banner--ok notice"><%= $notice %></p>
+% }
+% if ($mode eq 'guest') {
+<section class="panel"><div class="panel__body">
+<p>This link is for another account: the message was not sent to any address of <strong><%= $s->{email} %></strong>. Sign out, then sign in as the account the message was delivered to. Nothing here changes meanwhile.</p>
+</div></section>
 % } else {
-<p class="lead">Signed in as <%= $s->{email} %>. A message was sent to the addresses below. Blocking one pauses it: mail to it is refused from now on, until you resume it on <a href="/account">your account page</a>.</p>
-<form method="post" action="/block/<%= param('token') %>" class="panel"><div class="panel__body">
+%   if (@$offer) {
+<form method="post" action="/block/<%= $token %>" class="panel" id="offer"><div class="panel__body">
+<p>This message was sent to the address<%= @$offer == 1 ? '' : 'es' %> below. Untick any you do NOT want to block. A blocked address refuses mail from then on; every other address of yours keeps working.</p>
 <div class="rows">
-% for my $e (@$entries) {
-  <div class="item"><div class="who"><span class="addr"><%= $e->{address} %></span></div><div class="acts">
-%   if ($e->{state} eq 'block') {
-    <label class="check"><input type="checkbox" name="address" value="<%= $e->{address} %>" checked> <%= $e->{kind} eq 'domain' ? 'Block this address (an address at your own domain; every other address there keeps working)' : $e->{kind} eq 'catchall' ? 'Block this address (it reaches you through your catch-all; it gets its own paused alias)' : 'Block' %></label>
-%   } elsif ($e->{state} eq 'blocked') {
-    <small>already blocked</small>
-%   } else {
-    <small>your main address: it cannot be blocked</small>
-%   }
-  </div></div>
-% }
+%     for my $e (@$offer) {
+  <div class="item"><label class="check"><input type="checkbox" name="address" value="<%= $e->{address} %>" checked> <span>Block mail to <strong><%= $e->{address} %></strong><%= $e->{kind} eq 'domain' ? ' (an address at your own domain)' : $e->{kind} eq 'catchall' ? ' (it reaches you through your catch-all)' : '' %></span></label></div>
+%     }
 </div>
-% if (@block) {
-  <div class="form-actions"><button type="submit" class="btn btn-primary">Block</button></div>
-% }
+<div class="form-actions"><button type="submit" class="btn btn-primary">Add to block list</button></div>
 </div></form>
+%   } elsif ($all_blocked) {
+<p class="banner banner--ok" id="all-blocked"><span>Everything this message was sent to is already on your block list.</span></p>
+%   }
+%   for my $e (@$main) {
+<p class="banner banner--info main"><span>This message was sent to <strong><%= $e->{address} %></strong>, your account's main address. It cannot be blocked: that would stop all of your mail.</span></p>
+%   }
+<section class="panel" id="blocklist"><div class="panel__head"><h2 class="panel__title">Your block list <small>(<%= $fmt->(scalar @$blocked) %>)</small></h2></div><div class="panel__body">
+%= include 'blocklist', blocked => $blocked, unblock_action => "/block/$token/unblock", list_id => 'blocked-rows', link_token => $token
+</div></section>
 % }
-<p><a class="btn btn-ghost" href="/account">Your account</a></p>
+<p class="page-actions"><a class="btn" href="/account">Manage account</a></p>
 </div>
 
-@@ block_done.html.ep
-% layout 'hearth', title => 'Blocked', app_name => 'Account', menu_email => $s->{email};
-<div class="narrow">
-<h1><%= @$done ? 'Blocked' : 'Nothing blocked' %></h1>
-% if (@$done) {
-<p class="banner banner--ok notice">Mail to <%= join ', ', @$done %> is refused from now on.</p>
+@@ blocklist.html.ep
+%# The signed-in account's block list, shared by the account page and the link page: a filter box (hides rows as you
+%# type; the list is complete without the script), one form around the rows, an Unblock button per row (name=address,
+%# so 1,600 rows are 1,600 buttons, not 1,600 forms). Stash: blocked (blocked_rows), unblock_action, list_id,
+%# link_token (the link page's own token, or undef: "blocked <when> from this message's link").
+% if (@$blocked) {
+<div class="toolbar"><label class="sr-only" for="<%= $list_id %>-filter">Filter the list</label><input type="search" id="<%= $list_id %>-filter" class="form-input" data-filter="#<%= $list_id %>" placeholder="Filter (part of an address)" autocomplete="off" spellcheck="false"></div>
+<form method="post" action="<%= $unblock_action %>" class="rows" id="<%= $list_id %>">
+% for my $b (@$blocked) {
+%   my $said = Hearth::Login::App::Controller::Main::blocked_text($b, $link_token);
+%   my $seen = $b->{last_seen} ? ' · last mail ' . substr("$b->{last_seen}", 0, 10) : '';
+  <div class="item paused" data-a="<%= $b->{address} %>"><div class="who"><span class="addr"><%= $b->{address} %></span><small><%= $said || 'blocked: mail to it is refused' %><%= $seen %></small></div><div class="acts"><button type="submit" name="address" value="<%= $b->{address} %>" class="btn btn-sm">Unblock</button></div></div>
 % }
-% if (@$failed) {
-<p class="banner banner--error error">Could not block: <%= join '; ', @$failed %></p>
+  <p class="nomatch text-muted" hidden>No blocked address matches the filter.</p>
+</form>
+% } else {
+<p class="text-muted">Nothing is blocked.</p>
 % }
-<p class="lead">Changed your mind? <a href="/account">Your account page</a> lists your blocked addresses; unblock one there.</p>
-</div>
 
 @@ block_invalid.html.ep
 % layout 'hearth', title => 'Link not valid', app_name => 'Account', menu_email => (current ? current->{email} : '');
@@ -1021,7 +1129,17 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 </div>
 
 @@ account.html.ep
+%# The account page in blocks (<details>): Your addresses, Blocked addresses, Your domains, Block an address, The footer
+%# link in your mail -- each open when it has a few rows, closed with "Show all N" past that; the two lists carry a
+%# filter box. Password and Sessions are plain panels. Stash from account(): delivering, blocked, domains, own_domain,
+%# blocklink, sessions.
 % layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Accounts (admin)' } ] : []);
+% my $few = 8;
+% my $fmt = sub { my $x = "$_[0]"; 1 while $x =~ s/^(\d+)(\d{3})/$1,$2/; $x };
+% my $more = begin
+%   my ($n) = @_;
+<span class="more"><span class="when-closed"><%= $n > $few ? "Show all " . $fmt->($n) : 'Show' %></span><span class="when-open">Hide</span></span>
+% end
 <div class="wide">
 <h1>Your account</h1>
 % if ($error) {
@@ -1033,6 +1151,76 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
 <p class="lead"><strong><%= $s->{display_name} // $s->{email} %></strong> &lt;<%= $s->{email} %>&gt;<br>
 <small>roles: <%= $s->{roles} || 'none' %> · this session until <%= substr("$s->{expires_at}", 0, 16) %></small></p>
 
+<details class="panel block" id="addresses"<%== @$delivering > $few ? '' : ' open' %>>
+<summary><h2 class="panel__title">Your addresses <small>(<%= $fmt->(scalar @$delivering) %>)</small></h2><%= $more->(scalar @$delivering) %></summary>
+<div class="panel__body">
+% if ($own_domain) {
+<p>Every address at <strong>@<%= $own_domain %></strong> is yours and lands in your mailbox -- there is nothing to set up. Give each party an address of its own, say <code>shop@<%= $own_domain %></code> to the shop, and when one starts bringing mail you do not want, block it here (or with the link in the mail): mail to it is refused from then on, every other address keeps working. You can also write <em>from</em> such an address (in webmail, an identity under Settings; in any other client, the From address), so the other side only ever sees it.</p>
+% } else {
+<p>Your address is not under one of this suite's mail domains, so no domain of your own is served here.</p>
+% }
+% if (@$delivering) {
+<p><small>The addresses mail has come to, newest first. Blocking one moves it to the blocked list below.</small></p>
+<div class="toolbar"><label class="sr-only" for="addr-rows-filter">Filter the list</label><input type="search" id="addr-rows-filter" class="form-input" data-filter="#addr-rows" placeholder="Filter (part of an address)" autocomplete="off" spellcheck="false"></div>
+<form method="post" action="/account/block" class="rows" id="addr-rows">
+% for my $m (@$delivering) {
+%   my $what = $m->{kind} eq 'domain' ? 'at your own domain' : $m->{kind} eq 'catchall' ? 'reached you through your catch-all' : $m->{kind} eq 'forward' ? "an alias forwarding to $m->{forward_to}, set up by an administrator" : 'an alias, set up by an administrator';
+%   my $seen = $m->{last_seen} ? ' · last mail ' . substr("$m->{last_seen}", 0, 10) . ($m->{messages} && $m->{messages} > 1 ? " ($m->{messages} messages)" : '') : '';
+  <div class="item on" data-a="<%= $m->{address} %>"><div class="who"><span class="addr"><%= $m->{address} %></span><small><%= $what %><%= $seen %></small></div><div class="acts"><button type="submit" name="address" value="<%= $m->{address} %>" class="btn btn-sm btn-danger">Block</button></div></div>
+% }
+  <p class="nomatch text-muted" hidden>No address matches the filter.</p>
+</form>
+% } else {
+<p><small>None seen yet<%= $own_domain ? ': the addresses at @' . $own_domain . ' that mail comes to will be listed here' : '' %>.</small></p>
+% }
+</div></details>
+
+<details class="panel block" id="blocked"<%== @$blocked > $few ? '' : ' open' %>>
+<summary><h2 class="panel__title">Blocked addresses <small>(<%= $fmt->(scalar @$blocked) %>)</small></h2><%= $more->(scalar @$blocked) %></summary>
+<div class="panel__body">
+<p>Mail to a blocked address is refused at the door: the sender sees it, nothing reaches you. Unblocking one lets it through again.</p>
+%= include 'blocklist', blocked => $blocked, unblock_action => '/account/unblock', list_id => 'blocked-rows', link_token => undef
+</div></details>
+
+<details class="panel block" id="domains"<%== @$domains > $few ? '' : ' open' %>>
+<summary><h2 class="panel__title">Your domains <small>(<%= $fmt->(scalar @$domains) %>)</small></h2><%= $more->(scalar @$domains) %></summary>
+<div class="panel__body">
+<p>The domains whose mail reaches you as a whole: every address at them is yours, blocked ones apart.</p>
+% if (@$domains) {
+<div class="rows">
+% for my $d (@$domains) {
+  <div class="item <%= $d->{paused} ? 'paused' : 'on' %>"><div class="who"><span class="addr">@<%= $d->{domain} %></span><small><%= $d->{what} %></small></div></div>
+% }
+</div>
+% } else {
+<p class="text-muted">None: your address is not under one of this suite's mail domains, and no catch-all points at you.</p>
+% }
+</div></details>
+
+<details class="panel block" id="block-one" open>
+<summary><h2 class="panel__title">Block an address</h2><%= $more->(0) %></summary>
+<div class="panel__body">
+<form method="post" action="/account/block">
+  <div class="form-row"><label class="form-label" for="address">An address of yours that is not listed yet</label>
+  <input class="form-input" id="address" name="address" type="text" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'name@domain' %>" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Block</button></div>
+</form>
+</div></details>
+
+% if ($blocklink) {
+<details class="panel block" id="footer-link" open>
+<summary><h2 class="panel__title">The footer link in your mail</h2><%= $more->(0) %></summary>
+<div class="panel__body">
+% if ($blocklink->{on}) {
+<p>A message to one of your masked addresses gets a short footer: a link that blocks that address in one step, from any mail client, and the line <em>Reply from the alias</em>, which says a reply goes out from the address the message came to. Your addresses above are drawn from these links.</p>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit" class="btn">Stop adding the footer to my mail</button></form>
+% } else {
+<p>Your incoming mail carries no footer -- no block link, no reply line -- and new masked addresses are not listed above. Addresses can still be blocked here.</p>
+<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit" class="btn">Add the footer to my mail again</button></form>
+% }
+</div></details>
+% }
+
 <section class="panel"><div class="panel__head"><h2 class="panel__title">Password</h2></div><div class="panel__body">
 <form method="post" action="/account/password">
   <div class="form-row"><label class="form-label" for="current">Current password</label>
@@ -1043,48 +1231,6 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
   <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Change password</button></div>
 </form>
-</div></section>
-
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Your addresses</h2></div><div class="panel__body">
-% if ($own_domain) {
-<p>Every address at <strong>@<%= $own_domain %></strong> is yours and lands in your mailbox -- there is nothing to set up. Give each party an address of its own, say <code>shop@<%= $own_domain %></code> to the shop, and when one starts bringing mail you do not want, block it here (or with the link in the mail): mail to it is refused from then on, every other address keeps working. You can also write <em>from</em> such an address (in webmail, an identity under Settings; in any other client, the From address), so the other side only ever sees it.</p>
-% } else {
-<p>Your address is not under one of this suite's mail domains, so no domain of your own is served here.</p>
-% }
-<h3>Masked addresses <small>(the ones mail has come to, and the blocked ones)</small></h3>
-% if (@$masked) {
-<div class="rows">
-% for my $m (@$masked) {
-%   my $what = $m->{kind} eq 'domain' ? 'at your own domain' : $m->{kind} eq 'catchall' ? ($m->{row} ? 'your catch-all: everything at the domain, set up by an administrator' : 'reached you through your catch-all') : $m->{kind} eq 'forward' ? "an alias forwarding to $m->{forward_to}, set up by an administrator" : 'an alias, set up by an administrator';
-%   my $seen = $m->{last_seen} ? ' · last mail ' . substr("$m->{last_seen}", 0, 10) . ($m->{messages} && $m->{messages} > 1 ? " ($m->{messages} messages)" : '') : '';
-  <div class="item <%= $m->{state} eq 'blocked' ? 'paused' : 'on' %>"><div class="who"><span class="addr"><%= $m->{address} %></span><small><%= $m->{state} eq 'blocked' ? 'blocked: mail to it is refused' : $what %><%= $seen %></small></div>
-  <div class="acts">
-%   if ($m->{state} eq 'blocked') {
-    <form method="post" action="/account/unblock"><input type="hidden" name="address" value="<%= $m->{address} %>"><button type="submit" class="btn btn-sm">unblock</button></form>
-%   } elsif ($m->{kind} ne 'catchall' || !$m->{row}) {
-    <form method="post" action="/account/block"><input type="hidden" name="address" value="<%= $m->{address} %>"><button type="submit" class="btn btn-sm btn-danger">block</button></form>
-%   }
-  </div></div>
-% }
-</div>
-% } else {
-<p><small>None seen yet<%= $own_domain ? ': the addresses at @' . $own_domain . ' that mail comes to will be listed here' : '' %>.</small></p>
-% }
-<form method="post" action="/account/block">
-  <div class="form-row"><label class="form-label" for="address">Block an address <small>(one of yours that is not listed yet)</small></label>
-  <input class="form-input" id="address" name="address" type="text" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'name@domain' %>" required></div>
-  <div class="form-actions"><button type="submit" class="btn btn-danger">Block</button></div>
-</form>
-% if ($blocklink) {
-<h3>The block link in your mail</h3>
-% if ($blocklink->{on}) {
-<p>Mail sent to one of your masked addresses carries a link that blocks that address in one step, from any mail client. The list above is drawn from it.</p>
-<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="0"><button type="submit" class="btn">Stop adding the link to my mail</button></form>
-% } else {
-<p>Your incoming mail carries no block link, and new masked addresses are not listed above. Addresses can still be blocked here.</p>
-<form method="post" action="/account/blocklink"><input type="hidden" name="on" value="1"><button type="submit" class="btn">Add the link to my mail again</button></form>
-% }
-% }
 </div></section>
 
 <section class="panel"><div class="panel__head"><h2 class="panel__title">Sessions <small>(<%= scalar @$sessions %>)</small></h2></div><div class="panel__body">
