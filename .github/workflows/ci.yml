@@ -99,7 +99,7 @@ jobs:
           sudo hearth enable mail
           sudo hearth mail status
           sudo hearth mail test mailbox@example.com
-          sudo hearth mail quota mailbox@example.com | grep "limit 2 GB (the default)" >/dev/null
+          sudo hearth mail quota mailbox@example.com | grep "limit 1 TB (the default)" >/dev/null   # a terabyte since 0.87.0 (Hearth::Util DEFAULT_QUOTA)
           sudo hearth mail quota mailbox@example.com 100M | grep "limit 100 MB (set for this account)" >/dev/null
           sudo doveadm quota get -u mailbox@example.com | grep "STORAGE" | grep " 102400 " >/dev/null
           sudo hearth mail quota mailbox@example.com default >/dev/null
@@ -286,6 +286,7 @@ jobs:
           curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/page.txt -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Docs | grep "dav.txt" >/dev/null
+          sudo hearth drive quota ann@example.test | grep "limit 1 TB (the default)" >/dev/null   # the drive had no common limit before 0.87.0
           sudo hearth drive quota ann@example.test 1M | grep "limit 1 MB (set for this account)" >/dev/null
           head -c 2000000 /dev/zero > /tmp/two.bin
           curl -sS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 507 >/dev/null
