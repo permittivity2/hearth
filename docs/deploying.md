@@ -17,6 +17,7 @@ one").
    web31-33     web pool (login, notes, drive, calendar, contacts, search, webmail), vips .240 web / .242 calendar
    ops41        dns, metrics server, monitor, the fleet master
    backup42     backupserver (repositories local or on a share; its keys always local)
+   admin97      the operator's box (optional): hearthd + fleet only, where you type `hearth`; a master, not a member
 ```
 
 Three networks per node: an **admin** one carrying ssh only (no default route, nothing of Hearth listens there),
@@ -97,6 +98,15 @@ the **data plane** (everything Hearth does, the default route through the gatewa
    dmarc=pass`), a sign-in. Then the failovers: hard-stop the db leader, the mail vip holder, two web
    nodes, the calendar holder's radicale, each edge in turn -- and read the times from keepalived's and
    Patroni's journals, not from your polling.
+
+10. **An operator's box** (optional, the place you type `hearth`): a slim clone of the template with the admin and
+    data addresses (512 MB is plenty), hearthd, joined like any node with `hearth export` from the master `| hearth
+    import`; its `config.d/fleet-plane.yml` the master's list **plus its own address** (so `hearth fleet upgrade` there
+    takes itself too, last); `hearth fleet key`, and that line allowed on every node (`hearth fleet allow "<line>"
+    --from <its data address>` on each -- the one task done over ssh, by you); then `hearth enable firewall
+    certificates fleet`, nothing else. It is a **master, not a member**: leave it out of every other node's
+    `fleet.nodes` -- not on the fleet screen, not watched, not backed up, because it serves nothing and may be off
+    (`docs/fleet.md`, "An operator's box"). Run the fleet's upgrades from it, and it never falls behind.
 
 ## Lessons the first build taught (all fixed in the version named)
 

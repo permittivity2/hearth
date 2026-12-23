@@ -242,6 +242,29 @@ hearth: no node in the fleet runs drive            (exit 2)
   a name the map does not know is passed as given, and the connect says when it does not resolve. A node of a hearthd
   before this one answers 404 `no such path`; `hearth fleet exec` says so.
 
+## An operator's box: a master that is not a member
+
+Where you type `hearth` need not be a node that serves anything. A slim guest with the admin and data addresses,
+hearthd, and the **firewall, certificates and fleet** features alone is the operator's box: it holds a master key
+that every node allows, and its `fleet.nodes` lists the whole fleet **and itself**, so `sudo hearth <anything>` there
+reaches every verb (above), `hearth fleet status|doctor|overview` there is the fleet's, and `hearth fleet upgrade`
+there upgrades every node and, last, itself (`docs/deploying.md`, step 10, has the build).
+
+It is a **master, not a member**: the other masters' `fleet.nodes` -- the edges', the dns nodes', the metrics
+server's, the monitor's -- do not list it. So it is not on the fleet screen, the monitor does not watch it, the
+backup server does not hold it, and an upgrade started from another master leaves it alone. That is the point: it
+serves nothing, no user notices it, and it may be off without a red row and a mail. What that costs, plainly:
+
+- **Nobody tells you** when its disk fills or it falls a version behind. `hearth fleet status` there shows every
+  node's version beside its own; run the fleet's upgrades from it and it never lags.
+- **Its key is the only thing on it.** A lost box is rebuilt from the template in minutes -- join by `hearth export
+  | hearth import`, `hearth fleet key`, the new line allowed on every node (`hearth fleet allow "<line>" --from
+  <its data address>` on each, by ssh: the one task that is the human's), `hearth enable firewall certificates
+  fleet` -- and nothing else is lost. Any other master (the ops node) does the same work meanwhile.
+- **Its own `fleet.nodes` is its own file.** `hearth import` writes the master's plane to `config.d/fleet-plane.yml`;
+  add the box's address to that list there. Nothing in `fleet.yml` but the feature's flag: a plane in `fleet.yml`
+  would outrank it (drop-ins merge in name order) and the box would leave itself out of its own upgrade.
+
 ## DNS-01 through the listener
 
 Let's Encrypt proves a name by DNS: certbot is handed a value, and a TXT record `_acme-challenge.<name>` with
