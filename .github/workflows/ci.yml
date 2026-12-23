@@ -215,6 +215,7 @@ jobs:
           # second mail to the paused alias is refused at RCPT
           printf "features:\n  mail:\n    enabled: true\n    block_link: both\n" | sudo tee /etc/hearth/config.d/mail.yml >/dev/null
           sudo hearth apply
+          for i in $(seq 1 30); do systemctl is-active -q hearth-mail-blocklink.service && break; sleep 1; done   # the milter checks its tables at start
           systemctl is-active hearth-mail-blocklink.service hearth-mail-blocklink-purge.timer
           sudo postconf -h smtpd_milters | grep "inet:127.0.0.1:11332 inet:127.0.0.1:8893$" >/dev/null     # last, after rspamd's
           sudo hearth mail status | grep "block link:     both (milter on 127.0.0.1:8893 answering)" >/dev/null

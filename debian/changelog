@@ -1,3 +1,30 @@
+hearthd (0.88.1) unstable; urgency=medium
+
+  [ vip ]
+  * A node holds a floating address only when the flag keepalived's notify
+    wrote AND the address is on an interface here: a flag can outlive the
+    address (a transition keepalived never reported, a killed keepalived),
+    and two nodes each believing itself the holder both ran the once-per-pool
+    jobs -- seen on the test estate's mail pool, both members flagged MASTER
+    for thirteen hours while one held the address. The doctor had named the
+    disagreement; the jobs now follow the address.
+  * hearth apply removes the flag of a feature that has no vip instance on
+    this node any more (disabled, its vip removed, the pool moved): keepalived
+    never says BACKUP for an instance it no longer has, so the flag said "held
+    here" forever (a production web node still carried a calendar flag from
+    the first layout).
+
+  [ drive ]
+  * The index no longer counts a folder as changed when a child comes or goes
+    (its mtime moves with every child): a sweep right after an upload reported
+    one change too many, and the build's test failed on a second boundary.
+
+  [ ci ]
+  * The smoke test waits for the block-link milter to be active before asking
+    hearth mail status (the milter checks its tables at start since 0.88.0).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 05:05:37 -0600
+
 hearthd (0.88.0) unstable; urgency=medium
 
   [ notes ]

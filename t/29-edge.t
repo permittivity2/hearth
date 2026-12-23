@@ -566,13 +566,14 @@ like $e->status_text, qr/, gateway 198\.51\.100\.254 held elsewhere; nodes asked
 like $out, qr/^  gateway 198\.51\.100\.254 held elsewhere \(this edge would send it out of eth0 as 203\.0\.113\.11\)$/m, 'the status line, not holding it' or diag $out;
 ($rc, $out) = run_verb($e, 'status', '--json'); $j = JSON::PP->new->decode($out);
 is_deeply $j->{gateway}, { address => $gw, iface => 'eth1', net => '198.51.100.0/24', own => '198.51.100.1', public_iface => 'eth0', public_address => '203.0.113.11', held => 0 }, 'json: the gateway';
+my $ip_addr_before = $ip_addr; $ip_addr .= "3: eth1    inet 198.51.100.254/24 brd 198.51.100.255 scope global secondary eth1\\       valid_lft forever preferred_lft forever\n";   # and the address is here: held() wants both
 spew_atomic("$d/vip/edge", "MASTER since now\n");        # keepalived\'s notify says this node holds it
 $e = edge(fcfg => { gateway => $gw });
 is $e->gateway_info->{held}, 1, 'held here (Hearth::VIP::held)';
 like $e->status_text, qr/gateway 198\.51\.100\.254 held here/, 'status text: held here';
 ($rc, $out) = run_verb($e, 'status');
 like $out, qr/^  gateway 198\.51\.100\.254 held here: the fleet's outbound leaves as 203\.0\.113\.11 \(eth0\)$/m, 'the status line, holding it' or diag $out;
-unlink "$d/vip/edge";
+unlink "$d/vip/edge"; $ip_addr = $ip_addr_before;
 # the key removed: the file goes, forwarding is switched off; then nothing again
 @cmds = ();
 @ch = edge()->prepare;

@@ -71,7 +71,18 @@ sub of ($mod) {
 sub held ($mod) {
     my $v = of($mod);
     return 1 unless defined $v;                 # the pool of one holds everything
-    return -e holder_file($mod->name) ? 1 : 0;
+    return 0 unless -e holder_file($mod->name);
+    # the flag alone is not the truth: keepalived's notify writes it on MASTER and removes it on BACKUP, but a
+    # transition keepalived never reported (the address gone from the interface, keepalived killed) leaves it
+    # behind -- and two nodes each believing itself the holder both run the once-per-pool jobs. The address on
+    # an interface here settles it, when there is a node to ask (a bare module in a test has none: the flag decides).
+    my $node = eval { $mod->can('node')            ? $mod->node
+                     : ref $mod->{runner} eq 'CODE' ? do { require Hearth::Node; Hearth::Node->new(runner => $mod->{runner}) }   # the module's own runner (a test's fake, or the real one)
+                     : $mod->cli                      ? $mod->cli->node : undef };
+    return 1 unless $node;
+    my @ifaces = eval { $node->ipv4_interfaces };
+    return 1 if $@ || !@ifaces;
+    return (grep { $_->{address} eq $v } @ifaces) ? 1 : 0;
 }
 
 sub wanted ($cfg) { return grep { valid_ipv4($_->{address}) } _configured($cfg) }
@@ -221,6 +232,16 @@ sub apply ($apply, $cfg, $r) {
         push @{ $r->{errors} }, map { "vip: $_->{problem}" } grep { $_->{problem} } @inst;
         push @{ $r->{errors} }, map { "vip: $_->{feature}: " . key($_->{feature}) . " '$_->{address}' is not an IPv4 address" } grep { !valid_ipv4($_->{address}) } _configured($cfg);
         @inst = grep { !$_->{problem} } @inst;
+    }
+    # a flag of a feature that has no vip instance here any more (disabled, its vip removed, the pool moved to other
+    # nodes): keepalived never says BACKUP for an instance it no longer has, so the flag would say "held here" forever
+    if (@inst) {   # (with no instance at all the teardown below clears every flag)
+        my %live = map { $_->{feature} => 1 } @inst;
+        for my $f (grep { -f } glob(dir() . '/*')) {
+        my ($name) = $f =~ m{/([a-z][a-z0-9_-]*?)(?:\.state)?$} or next;
+        next if $live{$name};
+        if ($dry) { push @changed, "would remove the stale flag $f" } else { unlink $f and push @changed, "removed the stale flag $f (no vip of $name here)" }
+        }
     }
     unless (@inst) {
         return unless $ours || $sd->has_want(UNIT);          # nothing wanted, nothing of ours here: nothing to do

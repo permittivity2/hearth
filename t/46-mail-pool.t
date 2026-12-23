@@ -223,9 +223,11 @@ is mail()->storage_text, 'local', 'and says so';
     like join("\n", @{ $v->check->{notes} }), qr/this node does not hold the vip 198\.51\.100\.240: the node that does serves IMAP and delivery and backs the mailboxes up/, 'not the holder: a note';
     # the holder: keepalived's flag (Hearth::VIP::holder_file) -- it alone backs the maildirs up
     spew_atomic("$d/vip/mail", "198.51.100.240\n");
+    push @ifaces, '198.51.100.240/24';   # and the address is on this node: held() wants the flag and the address
     ok mail(vip => '198.51.100.240')->vip_held, 'held'; is_deeply [ mail(vip => '198.51.100.240')->backup_paths ], ["$d/vhosts"], 'the holder backs the maildirs up';
     unlike join("\n", @{ mail(vip => '198.51.100.240')->check->{notes} }), qr/does not hold/, 'no note on the holder';
     unlink "$d/vip/mail";
+    pop @ifaces;
     is_deeply [ mail(vip => '198.51.100.240')->backup_paths ], [], 'another node holds it: this one does not'; is_deeply [ mail()->backup_paths ], ["$d/vhosts"], 'no vip: a pool of one holds everything';
     # the doctor: a vip needs shared storage; the vip must be in a network of ours; a bad address
     { local $FSTYPE = 'ext4'; local $MOUNTPOINT = '/';

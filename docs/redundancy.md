@@ -121,7 +121,12 @@ by the notify script, so it is keepalived's word, not Hearth's guess; `<feature>
 the last state (MASTER, BACKUP, FAULT, STOP) for `hearth status`. Under `/run` on purpose: a reboot starts
 with no flag until keepalived says MASTER. A feature's timer that must run on one node of the pool
 (purges, the DKIM rotation, the backup of shared data) asks `Hearth::VIP::held($mod)`: true when the
-flag is there, and always true when the feature has no vip -- the pool of one. `hearth status` shows
+flag is there **and the address is on an interface of this node** (since 0.88.1: a flag can outlive the
+address -- a transition keepalived never reported, a killed keepalived -- and two nodes each believing itself
+the holder both ran the once-per-pool jobs; the doctor names such a disagreement, `systemctl restart
+keepalived` clears it), and always true when the feature has no vip -- the pool of one. `hearth apply`
+removes the flag of a feature that has no vip instance on this node any more (disabled, its vip removed,
+the pool moved): keepalived never says BACKUP for an instance it no longer has. `hearth status` shows
 one line per vip:
 
 ```

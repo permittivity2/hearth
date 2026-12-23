@@ -325,6 +325,16 @@ sub status_json ($acli) { my $out = ''; open my $o, '>', \$out; local $acli->{ou
 sub vipline ($r) { return grep { /^vip: / } @{ $r->{changed} } }
 sub status_text ($acli) { my $out = ''; open my $o, '>', \$out; local $acli->{out} = $o; my $rc = $acli->cmd_status; close $o; return ($out, $rc) }
 
+# held() asks the interfaces when the module has a node to ask: the flag without the address is not holding
+{
+    my $m = mod('web', vip => '203.0.113.240'); $m->{cli} = Hearth::CLI->new(opt => {}); $m->{cli}{node} = Hearth::Node->new(runner => $runner, proc => "$d/noproc");
+    is system($^X, $script, 'web', 'MASTER'), 0, 'MASTER (the notify script)';
+    $set_ip->(@eth); is Hearth::VIP::held($m), 0, 'the flag says MASTER but the address is not on this node: not held (the flag outlived the address)';
+    $set_ip->(@held); is Hearth::VIP::held($m), 1, 'the flag and the address: held';
+    is system($^X, $script, 'web', 'BACKUP'), 0, 'BACKUP'; is Hearth::VIP::held($m), 0, 'no flag: not held, whatever the interfaces say';
+    $set_ip->(@eth); unlink "$d/vip/web.state"; @cmds = ();   # as before this block: the address elsewhere, keepalived has said nothing, no command recorded
+}
+
 # THE POOL-OF-ONE INVARIANT: web enabled, no vip -- nothing of keepalived exists afterwards and no command touched it
 spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
 my ($cfg, $sd, $apply, $acli) = world();
@@ -396,6 +406,13 @@ $doc = $acli->doctor_data; like join("\n", @{ $doc->{ok} }), qr/^web: vip 203\.0
 @cmds = (); ($cfg, $sd, $apply, $acli) = world(); $r = $apply->run;
 is_deeply [ grep { /^vip/ } @{ $r->{changed} } ], [], 'holding the vip changes nothing in the file (priority from the real address)' or diag explain $r;
 is_deeply [ grep { /^vip/ } @{ $r->{errors} } ], [], '... and the held address is not "this node\'s own address"';
+# a flag of a feature with no vip instance here is stale: apply removes it, the live one stays
+spew_atomic("$d/vip/old", "MASTER since 2026-01-01T00:00:00Z\n"); spew_atomic("$d/vip/old.state", "MASTER 2026-01-01T00:00:00Z\n"); spew_atomic("$d/vip/web", "MASTER since 2026-01-01T00:00:00Z\n");
+@cmds = (); ($cfg, $sd, $apply, $acli) = world(); $r = $apply->run;
+ok !-e "$d/vip/old" && !-e "$d/vip/old.state", 'the stale flag of a feature with no vip here is removed';
+like join("\n", vipline($r)), qr/removed the stale flag \S+\/old \(no vip of old here\)/, 'and said so' or diag explain [ vipline($r) ];
+ok -f "$d/vip/web", 'the live flag stays';
+
 # disagreement: the flag without the address, the address without the flag
 $set_ip->(@eth); $doc = $acli->doctor_data;
 like join("\n", @{ $doc->{problems} }), qr/^web: vip 203\.0\.113\.240: the holder flag and the interface disagree \(flag: MASTER, address on this node: no\) -- systemctl restart keepalived$/m, 'flag but no address: a problem';
