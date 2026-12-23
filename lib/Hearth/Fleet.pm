@@ -107,7 +107,9 @@ sub _ask_again ($self, $node, $what, $tries = 15) {
 # says why) -- is reported and the next one is upgraded; the roll-out stops at the first node whose upgrade
 # itself FAILED (do not roll a broken upgrade across the fleet), and the summary says what was left untouched.
 # The upgrade applies itself on the node (the postinst, then the job's full hearth apply, which installs what a
-# feature newly needs); the apply lines are read from the job log.
+# feature newly needs); the apply lines are read from the job log. Every row is handed to $self->{on_row} the moment
+# it is made (the CLI prints it and writes it to the journal then, not at the end: a roll-out of 33 nodes runs half an
+# hour, and the one of 2026-12-23 died with its ssh session after 24 nodes having said nothing -- gap 37).
 sub upgrade ($self, @nodes) {
     @nodes = $self->nodes unless @nodes;
     die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet upgrade <node>...)\n" unless @nodes;
@@ -115,15 +117,15 @@ sub upgrade ($self, @nodes) {
     for my $node (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($node);
         my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, { node => $host, error => $before->{error}, unreachable => 1 }; next }
+        if ($before->{error}) { push @rows, $self->_row({ node => $host, error => $before->{error}, unreachable => 1 }); next }
         my $j = $self->client->run($node, 'upgrade', $self->{sleep} ? (sleep => $self->{sleep}) : ());
         if ($j->{error} && !$j->{job}) {      # the job never started: the listener went away between the two asks
-            push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, error => "the upgrade was not started: $j->{error}", unreachable => 1 };
+            push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, error => "the upgrade was not started: $j->{error}", unreachable => 1 });
             next;
         }
         if ($j->{error} || ($j->{state} // '') ne 'done') {
-            push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, job => $j->{job},
-                          error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) };
+            push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, job => $j->{job},
+                                      error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) });
             last;
         }
         # the node's daemons were just restarted by the postinst: give them a moment before judging "ok afterwards"
@@ -133,11 +135,13 @@ sub upgrade ($self, @nodes) {
             last if $after->{ok} && !$after->{error};
             $self->{sleep} ? $self->{sleep}->(2) : sleep 2;
         }
-        push @rows, { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} && !$after->{error} ? 1 : 0), job => $j->{job},
-                      changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $j->{log} // '' ] };   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
+        push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} && !$after->{error} ? 1 : 0), job => $j->{job},
+                                  changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $j->{log} // '' ] });   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
     }
     return @rows;
 }
+# a row of upgrade/apply_all, handed to on_row as it is made
+sub _row ($self, $r) { $self->{on_row}->($r) if ref $self->{on_row} eq 'CODE'; return $r }
 # the last lines of a job log, for an error line
 sub _tail ($log) { my @l = grep { /\S/ } split /\n/, $log // ''; splice @l, 0, @l - 3 if @l > 3; return @l ? ': ' . join(' | ', map { s/^\s+//r } @l) : '' }
 
@@ -149,11 +153,11 @@ sub apply_all ($self, @nodes) {
     for my $node (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($node);
         my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, { node => $host, error => $before->{error}, unreachable => 1 }; next }
+        if ($before->{error}) { push @rows, $self->_row({ node => $host, error => $before->{error}, unreachable => 1 }); next }
         my $j = $self->client->run($node, 'apply', $self->{sleep} ? (sleep => $self->{sleep}) : ());
         my $ok = !$j->{error} && ($j->{state} // '') eq 'done';
-        push @rows, { node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job}, ($j->{error} && !$j->{job} ? (unreachable => 1) : ()),
-                      error => ($ok ? undef : $j->{error} // ('hearth apply exited ' . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : ''))) };
+        push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job}, ($j->{error} && !$j->{job} ? (unreachable => 1) : ()),
+                                  error => ($ok ? undef : $j->{error} // ('hearth apply exited ' . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : ''))) });
     }
     return @rows;
 }

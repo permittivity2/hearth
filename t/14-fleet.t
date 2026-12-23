@@ -256,11 +256,38 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     @rows = $fu->apply_all;
     is $rows[1]{ok}, 0, 'a failed apply'; is $rows[1]{error}, 'hearth apply exited 1', 'its error';
     $fake->{jobs}{'10.0.0.6'}{apply} = { state => 'done', rc => 0, log => "  nothing to change\n" };
+    # every row is handed over the moment it is made (the CLI prints it then, gap 37)
+    {
+        %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0'); %fail = ();
+        my @seen; local $fu->{on_row} = sub ($r) { push @seen, ($r->{hostname} // $r->{node}) . ($r->{error} ? ' FAILED' : '') };
+        my @r = $fu->upgrade;
+        is_deeply \@seen, [ map { $_->{hostname} } @r ], 'upgrade: each row handed to on_row as it is made, in order';
+        @seen = (); @r = $fu->apply_all;
+        is_deeply \@seen, [ map { $_->{hostname} } @r ], 'apply: the same';
+    }
     # through the CLI
     {
         %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
         my ($rc, $out, $err) = run('fleet', 'upgrade');
         is $rc, 0, 'fleet upgrade ok' or diag $err;
+        # the rows went to the journal as they came, then the summary (the roll-out of 2026-12-23 left no trace: gap 37)
+        {
+            require Sys::Syslog; my @log; my $opened = 0;
+            no warnings qw(redefine once);
+            local *Sys::Syslog::openlog = sub { $opened++ }; local *Sys::Syslog::syslog = sub ($pri, $fmt, @a) { push @log, sprintf $fmt, @a };
+            local $Hearth::CLI::JOURNAL = 1;
+            %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
+            my ($rc2, $out2) = run('fleet', 'upgrade');
+            is $rc2, 0; is $opened, 1, 'the journal opened once';
+            is_deeply \@log, [ 'fleet upgrade: starting on 2 nodes: 10.0.0.5 10.0.0.6', 'fleet upgrade: host-5: 0.24.0 -> 0.25.0', 'fleet upgrade: host-6: already 0.25.0', 'fleet upgrade: 2 nodes, all ok' ], 'one journal line per node and the summary' or diag explain \@log;
+            like $out2, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n2 nodes, all ok$/m, 'the terminal shows the same rows and the summary' or diag $out2;
+            @log = (); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
+            ($rc2, $out2) = run('--json', 'fleet', 'upgrade');
+            is_deeply \@log, [], '--json: nothing to the journal';
+        }
+        %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
+        ($rc, $out, $err) = run('fleet', 'upgrade');
+        is $rc, 0, 'fleet upgrade ok (again)' or diag $err;
         like $out, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n/, 'the report' or diag $out;
         like $out, qr/^2 nodes, all ok$/m, 'summary';
         %fail = ('10.0.0.6' => 1); %ver = ('10.0.0.5' => '0.25.0', '10.0.0.6' => '0.24.0');

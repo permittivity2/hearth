@@ -10,6 +10,7 @@ use Hearth::Systemd;
 use Hearth::Node;
 use Hearth::State;
 use Hearth::Apply;
+our $JOURNAL;    # fleet upgrade|apply: write each node's line to the journal -- unset: when root; the tests set it
 use Hearth::Util qw(bool lock_file table errmsg redact);
 
 use constant LOCK => '/run/lock/hearth.lock';
@@ -389,23 +390,25 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
+        # A roll-out over 33 nodes runs half an hour and outlives the session it was started from: a lost ssh session (SIGHUP,
+        # then SIGPIPE on the next print) must not end it between two nodes -- the production roll-out of 2026-12-23 died with
+        # its session after 24 nodes and, the rows being printed at the end, said nothing (gap 37). Each row is printed as it
+        # is made, and written to the journal (journalctl -t hearth) so the record is there whatever happens to the terminal.
+        local $SIG{HUP} = 'IGNORE'; local $SIG{PIPE} = 'IGNORE';
+        my $journal = $JOURNAL // ($> == 0 ? 1 : 0);
+        { my $old = select($self->{out}); $| = 1; select($old) }
+        my $jl = sub (@l) { return unless $journal; require Sys::Syslog; Sys::Syslog::openlog('hearth', 'ndelay,pid', 'daemon') unless $self->{syslog}++; Sys::Syslog::syslog('info', '%s', "fleet $what: $_") for @l };
+        my @all = map { Hearth::Fleet::Client::host_of($_) } (@nodes ? @nodes : $fleet->nodes);
+        $jl->('starting on ' . scalar(@all) . ' node' . (@all == 1 ? '' : 's') . ": @all") unless $self->{opt}{json};
+        $fleet->{on_row} = sub ($r) { return if $self->{opt}{json}; my @l = $self->_fleet_row_lines($what, $r); $self->say(@l); $jl->($l[0]) };
         my @rows = $what eq 'upgrade' ? $fleet->upgrade(@nodes) : $fleet->apply_all(@nodes);
         my $bad = grep { $_->{error} || !$_->{ok} } @rows;
         if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@rows); return $bad ? 1 : 0 }
-        for my $r (@rows) {
-            my $name = $r->{hostname} // $r->{node};
-            if ($r->{error}) { $self->say("$name: FAILED: $r->{error}"); next }
-            if ($what eq 'upgrade') {
-                $self->say("$name: " . (($r->{was} // '?') eq ($r->{now} // '?') ? "already $r->{now}" : "$r->{was} -> $r->{now}") . ($r->{ok} ? '' : ' (NOT ok afterwards: hearth fleet doctor)'));
-                $self->say(map { '  ' . ($_ =~ s/^\s+//r) } @{ $r->{changed} // [] });
-            }
-            else { $self->say("$name: applied" . ($r->{ok} ? '' : ' with errors')); $self->say(map { '  ' . ($_ =~ s/^\s+//r) } grep { /\S/ } split /\n/, $r->{out} // '') }
-        }
         my $n = scalar @rows;
         my @failed = map { $_->{hostname} // $_->{node} } grep { $_->{error} || !$_->{ok} } @rows;
-        my @all = map { Hearth::Fleet::Client::host_of($_) } (@nodes ? @nodes : $fleet->nodes);
         my @left = ($what eq 'upgrade' && $bad && @rows < @all) ? @all[ scalar(@rows) .. $#all ] : ();    # the roll-out stopped at a failed upgrade
-        $self->say($bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok: ' . join(', ', @failed) . (@left ? ' -- stopped there, the rest untouched: ' . join(', ', @left) : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok');
+        my $summary = $bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok: ' . join(', ', @failed) . (@left ? ' -- stopped there, the rest untouched: ' . join(', ', @left) : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok';
+        $self->say($summary); $jl->($summary);
         return $bad ? 1 : 0;
     }
     my @a = $what eq 'status' ? $fleet->status(@nodes) : $fleet->doctor(@nodes);
@@ -460,6 +463,14 @@ sub _logs_options (@rest) {
     }
     push @jopt, '-n', '100' unless grep { $_ eq '-n' } @jopt;
     return @jopt;
+}
+
+# the lines of one fleet upgrade|apply row: the node's verdict, then what it applied, indented
+sub _fleet_row_lines ($self, $what, $r) {
+    my $name = $r->{hostname} // $r->{node};
+    return ("$name: FAILED: $r->{error}") if $r->{error};
+    return ("$name: " . (($r->{was} // '?') eq ($r->{now} // '?') ? "already $r->{now}" : "$r->{was} -> $r->{now}") . ($r->{ok} ? '' : ' (NOT ok afterwards: hearth fleet doctor)'), map { '  ' . ($_ =~ s/^\s+//r) } @{ $r->{changed} // [] }) if $what eq 'upgrade';
+    return ("$name: applied" . ($r->{ok} ? '' : ' with errors'), map { '  ' . ($_ =~ s/^\s+//r) } grep { /\S/ } split /\n/, $r->{out} // '');
 }
 
 # everything hearth can check about this machine, in one place; exit 1 if anything is wrong

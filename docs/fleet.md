@@ -138,7 +138,9 @@ hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a jo
                                        after and what it applied (the postinst's apply, then a full hearth apply that installs
                                        what a feature newly needs); a node that cannot be reached is reported and skipped, the
                                        roll-out stops at the first node whose upgrade itself fails (the summary names the
-                                       failed nodes and what was left untouched; exit 1)
+                                       failed nodes and what was left untouched; exit 1). Each node's line is printed as its
+                                       job ends and written to the journal (journalctl -t hearth); the roll-out outlives the
+                                       ssh session it was started from (a lost session does not end it between two nodes)
 hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
 hearth fleet key [--line|--json]       this node's master key (made once, root only); prints the line and the allow command;
                                        allows the key here when this node's fleet address is in fleet.nodes (it asks itself too).

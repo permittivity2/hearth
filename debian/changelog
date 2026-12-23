@@ -1,3 +1,18 @@
+hearthd (0.88.5) unstable; urgency=medium
+
+  [ fleet ]
+  * hearth fleet upgrade|apply print each node's line the moment its job
+    ends, write the same line to the journal (journalctl -t hearth: the
+    start, one line per node, the summary), and outlive the session they
+    were started from: SIGHUP and SIGPIPE are ignored for the roll-out, so a
+    lost ssh session no longer ends it between two nodes. The production
+    roll-out of 2026-12-23 died with its session after 24 of 33 nodes and,
+    the rows being printed at the end, left no trace (gap 37). --json is
+    unchanged (one document at the end, nothing to the journal). Fleet rows
+    reach the CLI through on_row as they are made; tests for both halves;
+    docs/fleet.md.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 09:49:13 -0600
 hearthd (0.88.4) unstable; urgency=medium
 
   [ mail ]
