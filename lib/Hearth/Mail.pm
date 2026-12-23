@@ -1459,6 +1459,10 @@ sub mailbox_count ($self) {
 # The paths of such entries, up to $limit, for the doctor; the mailbox roots walked as this process can -- a share an
 # unprivileged container's root cannot read (the domain directories are vmail's 2700) is walked as vmail through find when
 # we are root and vmail exists, and left alone otherwise. Never dies.
+# the find as vmail, from / -- find goes back to its first directory when it is done and exits 1 when vmail may not enter it
+# (root's home under a timer, the operator's by hand), which had every stray entry of a shared store ignored (gap 29)
+sub maildir_junk_cmd ($root) { return ('runuser', '-u', 'vmail', '--', 'sh', '-c', 'cd / && exec find "$@"', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd') }
+
 sub maildir_junk ($self, $limit = 200) {
     my $root = $self->mailbox_root;
     my @junk;
@@ -1480,7 +1484,7 @@ sub maildir_junk ($self, $limit = 200) {
         closedir $uh;
     }
     if ($denied && $> == 0 && getpwnam('vmail') && @junk < $limit) {     # a share this root cannot read: vmail can
-        my ($rc, $out) = $self->runner->('runuser', '-u', 'vmail', '--', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd');
+        my ($rc, $out) = $self->runner->(maildir_junk_cmd($root));
         if ($rc == 0) { my %seen = map { $_ => 1 } @junk; push @junk, grep { !$seen{$_}++ } grep { length } split /\n/, $out // ''; splice @junk, $limit if @junk > $limit }
     }
     return @junk;

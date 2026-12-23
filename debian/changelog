@@ -1,3 +1,22 @@
+hearthd (0.88.2) unstable; urgency=medium
+
+  [ mail ]
+  * The block-link milter starts on a Sendmail::PMilter without SMFIF_CHGFROM:
+    the flag is asked for only where the module knows it, the From is rewritten
+    either way and the start line says the envelope sender is kept. Naming the
+    constant outright left the daemon in a restart loop on such a system (the
+    smoke test's box), so 0.88.0 and 0.88.1 were red there.
+  * The doctor's look for stray entries in the mailbox roots of a shared store
+    works now: the find as vmail runs from /, since find exits 1 when it cannot
+    go back to the directory it started in (root's home) and every stray entry
+    had been ignored on a shared store (gap 29, proven on the test estate).
+
+  [ ci ]
+  * The smoke test waits for the milter to answer and prints its journal when
+    it does not.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 05:26:03 -0600
+
 hearthd (0.88.1) unstable; urgency=medium
 
   [ vip ]

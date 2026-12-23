@@ -509,9 +509,13 @@ sub run ($self, @argv) {
     eval { spew_atomic(version_file(), "$Hearth::VERSION\n") } or $self->log('cannot write ' . version_file() . ': ' . ($@ =~ s/\s+$//r));
     my $milter = Sendmail::PMilter->new;
     $milter->setconn($self->listen) or die 'cannot listen on ' . $self->listen . ": $!\n";
-    # add a header and replace the body (the links), change a header and the envelope sender (the reply identity)
+    # add a header and replace the body (the links), change a header (the reply identity) and, where this PMilter knows the
+    # flag, the envelope sender too; an older Sendmail::PMilter has no SMFIF_CHGFROM -- then the From alone is rewritten and the
+    # start line says so (naming the constant outright killed the daemon at start on such a system: a restart loop)
+    my $chgfrom = Sendmail::PMilter->can('SMFIF_CHGFROM') ? Sendmail::PMilter::SMFIF_CHGFROM() : 0;
+    $self->log('this Sendmail::PMilter cannot change the envelope sender: a reply from a masked address keeps its Return-Path (the From is rewritten)') unless $chgfrom;
     $milter->register('hearth-mail-blocklink', $self->callbacks,
-                      Sendmail::PMilter::SMFIF_ADDHDRS() | Sendmail::PMilter::SMFIF_CHGBODY() | Sendmail::PMilter::SMFIF_CHGHDRS() | Sendmail::PMilter::SMFIF_CHGFROM());
+                      Sendmail::PMilter::SMFIF_ADDHDRS() | Sendmail::PMilter::SMFIF_CHGBODY() | Sendmail::PMilter::SMFIF_CHGHDRS() | $chgfrom);
     $milter->main(20);      # postfork: a child per SMTP connection, at most 20 at once
     return 0;
 }

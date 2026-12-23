@@ -218,7 +218,8 @@ jobs:
           for i in $(seq 1 30); do systemctl is-active -q hearth-mail-blocklink.service && break; sleep 1; done   # the milter checks its tables at start
           systemctl is-active hearth-mail-blocklink.service hearth-mail-blocklink-purge.timer
           sudo postconf -h smtpd_milters | grep "inet:127.0.0.1:11332 inet:127.0.0.1:8893$" >/dev/null     # last, after rspamd's
-          sudo hearth mail status | grep "block link:     both (milter on 127.0.0.1:8893 answering)" >/dev/null
+          for i in $(seq 1 30); do sudo hearth mail status | grep -q "milter on 127.0.0.1:8893 answering" && break; sleep 1; done
+          sudo hearth mail status | grep "block link:     both (milter on 127.0.0.1:8893 answering)" >/dev/null || { sudo hearth mail status; sudo journalctl -u hearth-mail-blocklink.service -n 40 --no-pager; exit 1; }
           sudo hearth account alias add bl-shop@example.com mailbox@example.com
           printf 'From: t@example.invalid\nTo: bl-shop@example.com\nSubject: block link\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary="b"\n\n--b\nContent-Type: text/plain\n\nhello\n--b\nContent-Type: text/html\n\n<html><body><p>hello</p></body></html>\n--b--\n' > /tmp/bl.eml
           curl -sS --url smtp://127.0.0.1:25 --mail-from t@example.invalid --mail-rcpt bl-shop@example.com -T /tmp/bl.eml
