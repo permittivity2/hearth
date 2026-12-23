@@ -19,12 +19,12 @@ require Hearth::Login;
 {
     package FakeStore;
     sub new { my $h = Hearth::Identity::Password::hash('open sesame');
-              bless { accounts => { 1 => { account_id => 1, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'admin,user', hash => $h },
-                                    2 => { account_id => 2, email => 'off@home.test', display_name => 'Off', status => 'disabled', roles => '', hash => $h } },
+              bless { accounts => { 1 => { account_id => 1, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'admin,user', hash => $h, created_at => '2026-12-01 09:00:00+00' },
+                                    2 => { account_id => 2, email => 'off@home.test', display_name => 'Off', status => 'disabled', roles => '', hash => $h, created_at => '2026-12-02 09:00:00+00', disabled_at => '2026-12-20 18:30:00+00' } },
                       sessions => {}, audit => [] }, shift }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
-    sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; push @{ $self->{audit} }, "login.ok:$s{account_id}"; 1 }
+    sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; push @{ $self->{audit} }, "login.ok:$s{account_id}"; $self->_event($s{account_id}, 'login.ok', { client => $s{client} }); 1 }
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
                                return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
@@ -37,18 +37,34 @@ require Hearth::Login;
     sub create_oauth_token ($self, %t) { $self->{oauth_tokens}{ $t{token} } = { %t }; 1 }
     sub oauth_token ($self, $raw, $kind) { my $t = $self->{oauth_tokens}{ $raw // '' } or return undef; return undef unless $t->{kind} eq $kind && $self->{sessions}{ $t->{session_id} }; my $a = $self->{accounts}{ $t->{account_id} }; return undef unless $a && $a->{status} eq 'active'; return { %$t, email => $a->{email}, display_name => $a->{display_name}, expires => time + 3600 } }
     sub delete_oauth_token ($self, $raw) { return delete $self->{oauth_tokens}{ $raw // '' } ? 1 : 0 }
-    sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; 1 }
+    sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; $self->_event(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
     sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
     sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
-    sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; 1 }
-    sub list ($self, %o) { return [ map { { %$_ } } sort { $a->{email} cmp $b->{email} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
+    sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; $self->_event($id, 'password.set', {}); 1 }
+    # the lists as Hearth::Identity::Store spells them since identity 009: active and disabled by default, one status, or all;
+    # the admin page's search (prefix matches first, ten at most), the counts by status, purge by id, and the audit rows the
+    # Activity page reads (structured, beside the strings the tests check: events => [ { audit_id, at, event, account_id, details, email } ])
+    sub list ($self, %o) { return [ map { { %$_ } } sort { $a->{email} cmp $b->{email} } grep { defined $o{status} ? $_->{status} eq $o{status} : $o{all} ? 1 : $_->{status} =~ /^(active|disabled)$/ } values %{ $self->{accounts} } ] }
+    sub search ($self, $q, %o) { my $t = lc $q; return [] unless length $t; my $lim = $o{limit} // 10;
+                                 my @hit = sort { (CORE::index(lc $b->{email}, $t) == 0) <=> (CORE::index(lc $a->{email}, $t) == 0) || $a->{email} cmp $b->{email} }
+                                            grep { ($o{all} || $_->{status} ne 'deleted') && (CORE::index(lc $_->{email}, $t) >= 0 || CORE::index(lc($_->{display_name} // ''), $t) >= 0) } values %{ $self->{accounts} };
+                                 splice @hit, $lim if @hit > $lim; return [ map { { %$_ } } @hit ] }
+    sub counts ($self) { my %n = (active => 0, disabled => 0, archived => 0, deleted => 0); $n{ $_->{status} }++ for values %{ $self->{accounts} }; return \%n }
+    sub purge ($self, $id) { push @{ $self->{audit} }, "account.purged:$id"; $self->_event($id, 'account.purged', {}); return delete $self->{accounts}{$id} ? 1 : 0 }
+    sub _event ($self, $id, $event, $d = {}) { my $k = ++$self->{nev}; push @{ $self->{events} }, { audit_id => $k, at => sprintf('2026-12-23 %02d:%02d:00+00', int($k / 60) % 24, $k % 60), event => $event, account_id => $id, details => JSON::PP->new->canonical->encode($d), email => (defined $id && $self->{accounts}{$id} ? $self->{accounts}{$id}{email} : undef) } }
+    sub audit_rows ($self, %o) { my @r = reverse @{ $self->{events} // [] };
+                                 @r = grep { (defined $_->{email} && lc $_->{email} eq lc $o{email}) || (JSON::PP->new->decode($_->{details})->{email} // '') eq lc $o{email} } @r if defined $o{email};
+                                 splice @r, $o{limit} if defined $o{limit} && @r > $o{limit}; return map { { %$_ } } @r }
     sub known_roles ($self) { return ({ role => 'admin', description => 'may administer' }, { role => 'user', description => 'ordinary' }) }
     sub create ($self, %a) { die "duplicate key value violates unique constraint\n" if $self->find($a{email}); my $id = 1 + (sort { $b <=> $a } keys %{ $self->{accounts} })[0];
                              $self->{accounts}{$id} = { account_id => $id, email => $a{email}, display_name => $a{display_name}, status => 'active', roles => join(',', sort @{ $a{roles} // [] }), hash => $a{secret_hash}, created_at => '2026-12-07 00:00:00+00' }; push @{ $self->{audit} }, "account.created:$a{email}"; return $id }
-    sub set_status ($self, $id, $status) { $self->{accounts}{$id}{status} = $status; delete $self->{sessions}{$_} for grep { $self->{sessions}{$_}{account_id} == $id } keys %{ $self->{sessions} }; push @{ $self->{audit} }, "account.$status:$id"; 1 }
-    sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); 1 }
-    sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); 1 }
+    sub set_status ($self, $id, $status) { my $a = $self->{accounts}{$id}; $a->{status} = $status; my %stamp = (disabled => 'disabled_at', archived => 'archived_at', deleted => 'deleted_at');
+                                           if ($status eq 'active') { delete @$a{qw(disabled_at archived_at deleted_at)} }
+                                           else { $a->{ $stamp{$status} } = '2026-12-23 09:15:00+00'; delete $a->{hash} if $status eq 'deleted'; delete $self->{sessions}{$_} for grep { $self->{sessions}{$_}{account_id} == $id } keys %{ $self->{sessions} } }
+                                           push @{ $self->{audit} }, "account.$status:$id"; $self->_event($id, "account.$status", {}); 1 }
+    sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_event($id, 'role.granted', { role => $role }); 1 }
+    sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_event($id, 'role.revoked', { role => $role }); 1 }
     sub sessions_of ($self, $id) { return map { { %$_ } } sort { $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
     sub delete_other_sessions ($self, $id, $keep) { my @gone = grep { $self->{sessions}{$_}{account_id} == $id && $_ ne $keep } keys %{ $self->{sessions} }; delete $self->{sessions}{$_} for @gone; return scalar @gone }
     sub aliases_of ($self, $id) { return map { { %$_ } } sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} // {} } }
@@ -74,7 +90,7 @@ require Hearth::Login;
         my $how;
         if ($k->{kind} eq 'alias') { $self->{aliases}{$addr}{enabled} = 0; $how = 'paused' } else { $self->{aliases}{$addr} = { alias_id => 99, address => $addr, account_id => $id, enabled => 0 }; $how = 'added' }
         @{ $self->{aliases}{$addr} }{qw(blocked_at blocked_via blocked_link)} = ('2026-12-10 09:30:00+00', $o{via} // 'block_link', undef);   # where the block came from (identity 008)
-        push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // 'block_link'); return $how;
+        $self->_event($id, 'alias.blocked', { address => $addr, via => $o{via} // 'block_link' }); push @{ $self->{audit} }, "alias.blocked:$addr:$how:" . ($o{via} // 'block_link'); return $how;
     }
     sub unblock_alias ($self, $id, $address, %o) { my $a = $self->{aliases}{ lc $address }; return 0 unless $a && $a->{account_id} == $id && !($a->{enabled} // 1); $a->{enabled} = 1; delete @$a{qw(blocked_at blocked_via blocked_link)}; push @{ $self->{audit} }, 'alias.unblocked:' . lc $address; 1 }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $_->{used} = 1 for grep { $_->{account_id} == $id && $_->{kind} eq $kind } values %{ $self->{tokens} // {} }; $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; push @{ $self->{audit} }, "token.$kind:$id"; return $raw }
@@ -85,6 +101,21 @@ require Hearth::Login;
     sub mail_failed ($self, $id, $what, $error) { push @{ $self->{audit} }, "mail.failed:$what"; 1 }
     sub roles_of ($self, $id) { return grep { length } split /,/, $self->{accounts}{$id}{roles} // '' }
     sub basic_ok ($self, $id, $client) { push @{ $self->{audit} }, "login.basic:$id"; 1 }
+}
+{
+    package FakeRequests;
+    # Hearth::Fleet::Requests as the admin page uses it (the shapes of docs/fleet.md "Admin requests": every time a unix epoch,
+    # args a hashref, rows newest first); set_facts is the worker's side, used here to feed the Features pages
+    sub new ($class, %o) { return bless { rows => [], facts => [], next => 0, %o }, $class }
+    sub table_ok ($self) { 1 }
+    sub add ($self, %o) { die "a request kind looks like feature.verb\n" unless ($o{kind} // '') =~ /^\w+\.[\w-]+$/; die "args must be a hash\n" unless ref $o{args} eq 'HASH'; die "asked_by is required\n" unless length($o{asked_by} // '');
+                          my $id = ++$self->{next}; push @{ $self->{rows} }, { request_id => $id, kind => $o{kind}, args => { %{ $o{args} } }, target => $o{target}, asked_by => $o{asked_by}, asked_at => time - 100 + $id, state => 'queued', node => undef, started_at => undef, ended_at => undef, result => undef }; return $id }
+    sub list ($self, %o) { my @r = reverse @{ $self->{rows} }; @r = grep { $_->{state} eq $o{state} } @r if defined $o{state}; @r = grep { $_->{kind} eq $o{kind} } @r if defined $o{kind}; splice @r, $o{limit} if defined $o{limit} && @r > $o{limit}; return map { { %$_, args => { %{ $_->{args} } } } } @r }
+    sub get ($self, $id) { my ($r) = grep { $_->{request_id} == $id } @{ $self->{rows} }; return $r ? { %$r } : undef }
+    sub cancel ($self, $id) { my ($r) = grep { $_->{request_id} == $id && $_->{state} eq 'queued' } @{ $self->{rows} } or return 0; $r->{state} = 'cancelled'; $r->{ended_at} = time; 1 }
+    sub in_flight ($self) { return scalar grep { $_->{state} =~ /^(queued|running)$/ } @{ $self->{rows} } }
+    sub facts ($self, %o) { return map { { %$_ } } sort { $a->{node} cmp $b->{node} || $a->{feature} cmp $b->{feature} } grep { !defined $o{feature} || $_->{feature} eq $o{feature} } @{ $self->{facts} } }
+    sub set_facts ($self, %o) { @{ $self->{facts} } = grep { !($_->{feature} eq $o{feature} && $_->{node} eq $o{node}) } @{ $self->{facts} }; push @{ $self->{facts} }, { feature => $o{feature}, node => $o{node}, facts => $o{facts}, at => $o{at} // time - 30 }; 1 }
 }
 
 my $store = FakeStore->new;
@@ -208,12 +239,14 @@ is $store->{audit}[-1], 'alias.blocked:shop@ann.home.test:added:page', 'audited 
 $t->get_ok('/account')->status_is(200)->content_like(qr/shop\@ann\.home\.test is blocked: mail to it is refused from now on/)
   ->content_like(qr/<div class="item paused" data-a="shop\@ann\.home\.test"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>blocked 2026-12-10 09:30 on the account page<\/small>/, 'listed as blocked, in the Blocked addresses block, saying when and where from')
   ->element_exists('details#blocked form#blocked-rows[action="/account/unblock"] button[name=address][value="shop@ann.home.test"]', 'with an Unblock button')->element_exists_not('form[action="/account/block"] button[value="shop@ann.home.test"]', 'and no block button');
-$t->post_ok('/account/block' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is blocked already/);
+$t->post_ok('/account/block' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(302, 'blocking a blocked address: a plain notice, not an error page');
+$t->get_ok('/account')->text_like('.notice' => qr/^shop\@ann\.home\.test is blocked already: nothing to do\.$/);
 $t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(302);
 is $store->{aliases}{'shop@ann.home.test'}{enabled}, 1, 'unblocked: the row is resumed'; is $store->{audit}[-1], 'alias.unblocked:shop@ann.home.test', 'audited';
 $t->get_ok('/account')->content_like(qr/shop\@ann\.home\.test is unblocked: mail to it reaches you again/)->content_like(qr/<div class="item on" data-a="shop\@ann\.home\.test"><div class="who"><span class="addr">shop\@ann\.home\.test<\/span><small>at your own domain<\/small>/, 'listed as delivering, at the own domain')
   ->element_exists('details#addresses form#addr-rows[action="/account/block"] button[name=address][value="shop@ann.home.test"]', 'with a Block button');
-$t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/not a blocked address of yours/);
+$t->post_ok('/account/unblock' => \%origin => form => { address => 'shop@ann.home.test' })->status_is(302, 'unblocking an address that is not blocked: a plain notice');
+$t->get_ok('/account')->text_like('.notice' => qr/^shop\@ann\.home\.test is not blocked: nothing to do\.$/);
 # what cannot be blocked: her own address, somebody else's address or alias, an address at another's domain, garbage
 $t->post_ok('/account/block' => \%origin => form => { address => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/ann\@home\.test is your own address; it cannot be blocked/);
 $t->post_ok('/account/block' => \%origin => form => { address => 'off@home.test' })->status_is(400)->text_like('.error' => qr/off\@home\.test is not one of your addresses \(yours are anything\@ann\.home\.test\)/);
@@ -223,7 +256,7 @@ $t->post_ok('/account/block' => \%origin => form => { address => 'bad name!' })-
 $store->{aliases}{'other@home.test'} = { alias_id => 98, address => 'other@home.test', account_id => 2, forward_to => undef, created_at => 'now' };
 $t->post_ok('/account/block' => \%origin => form => { address => 'other@home.test' })->status_is(400)->text_like('.error' => qr/not one of your addresses/);
 ok $store->{aliases}{'other@home.test'}{enabled} // 1, 'someone else\'s alias stays as it is';
-$t->post_ok('/account/unblock' => \%origin => form => { address => 'other@home.test' })->status_is(400);
+$t->post_ok('/account/unblock' => \%origin => form => { address => 'other@home.test' })->status_is(302, 'unblocking somebody else\'s: the notice, nothing changes'); ok $store->{aliases}{'other@home.test'}{enabled} // 1, 'still theirs, still on';
 # an administrator's rows for her are listed and blockable: an alias elsewhere, a forward, a catch-all (the catch-all itself is not blockable from here)
 $store->{aliases}{'sales@home.test'} = { alias_id => 97, address => 'sales@home.test', account_id => 1, forward_to => undef, created_at => 'now' };
 $store->{aliases}{'fwd@home.test'} = { alias_id => 96, address => 'fwd@home.test', account_id => 1, forward_to => 'me@elsewhere.example', created_at => 'now' };
@@ -284,15 +317,17 @@ $t5->get_ok('/account')->status_is(302)->header_is(Location => '/login?next=%2Fa
 $t5->post_ok('/account/block' => \%origin => form => { address => 'x@ann.home.test' })->status_is(302);
 
 # ---- the admin page: ann has the admin role
-$t->get_ok('/account')->text_is('.topbar a[href="/admin"]' => 'Accounts (admin)', 'the account page links to it for admins, in the top bar');
-$t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/Admin/)->content_like(qr/ann\@home\.test/)->content_like(qr/off\@home\.test/)->element_exists('form[action="/admin/accounts"]')
-  ->element_exists('#fleet', 'the fleet grid is the first section of the admin page')->element_exists('#fleet a[href="/admin/fleet"]', 'with the link to the fleet page')->text_is('.topbar a[href="/admin/fleet"]' => 'Fleet', 'and the top bar has it');
+$t->get_ok('/account')->text_is('.topbar a[href="/admin"]' => 'Admin', 'the account page links to it for admins, in the top bar');
+# the home page: the menu at the left, a box to find an account, the cards -- never a list of every account (it grows for ever)
+$t->get_ok('/admin')->status_is(200)->text_like('h1' => qr/^Admin$/)->content_unlike(qr/off\@home\.test/, 'no account listed')->element_exists_not('form[action="/admin/accounts"]', 'the add form lives on the Invite page')
+  ->element_exists('#find input[name=email][data-suggest="/admin/accounts/suggest"]', 'the search box, with suggestions')->element_exists('#fleet-summary a[href="/admin/fleet"]', 'the fleet card links to the fleet page')
+  ->element_exists('nav.sidenav--page a.sidenav__item.is-active[href="/admin"]', 'Home is the active item')->element_exists('nav.sidenav--page a.sidenav__item[href="/admin/fleet"]')->element_exists('nav.sidenav--page a.sidenav__item[href="/admin/accounts"]')->element_exists('nav.sidenav--page a.sidenav__item[href="/admin/requests"]');
 $t5->get_ok('/admin')->status_is(302)->header_is(Location => '/login?next=%2Fadmin');
 # add an account
-$t->post_ok('/admin/accounts' => \%origin => form => { email => 'Bob@Home.test', name => 'Bob', password => 'bobs password 1' })->status_is(302)->header_is(Location => '/admin');
+$t->post_ok('/admin/accounts' => \%origin => form => { email => 'Bob@Home.test', name => 'Bob', password => 'bobs password 1' })->status_is(302)->header_is(Location => '/admin/accounts/show?email=bob%40home.test', 'to the new account\'s page');
 my ($bob) = grep { $_->{email} eq 'bob@home.test' } values %{ $store->{accounts} };
 ok $bob, 'bob created, lowercased'; is $bob->{roles}, 'user', 'a plain user'; ok Hearth::Identity::Password::verify('bobs password 1', $bob->{hash}), 'password hashed';
-$t->get_ok('/admin')->content_like(qr/bob\@home\.test added\./)->content_like(qr/bob\@home\.test/);
+$t->get_ok('/admin/accounts/show?email=bob%40home.test')->status_is(200)->text_like('.notice' => qr/^bob\@home\.test added\.$/)->text_like('h1' => qr/^bob\@home\.test/)->text_is('h1 small' => 'Bob');
 $t->post_ok('/admin/accounts' => \%origin => form => { email => 'bob@home.test', password => 'another pass 12' })->status_is(400)->text_like('.error' => qr/exists already/);
 $t->post_ok('/admin/accounts' => \%origin => form => { email => 'nope', password => 'another pass 12' })->status_is(400)->text_like('.error' => qr/not an email address/);
 $t->post_ok('/admin/accounts' => \%origin => form => { email => 'c@home.test', password => 'short' })->status_is(400)->text_like('.error' => qr/at least 10 characters/);
@@ -303,7 +338,7 @@ my $tb = Test::Mojo->new('Hearth::Login::App'); $tb->app->hearth($t->app->hearth
 $tb->post_ok('/login' => form => { email => 'bob@home.test', password => 'bobs password 1' })->status_is(302);
 $tb->get_ok('/admin')->status_is(403)->content_like(qr/for accounts with the admin role/);
 $tb->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(403);
-$tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link for a plain user');
+$tb->get_ok('/account')->element_exists_not('.topbar a[href="/admin"]', 'no admin link for a plain user');
 
 # ---- the fleet screen: the overview the fleet feature's timer wrote, read from its file; the admin role only
 {
@@ -314,7 +349,7 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     $t->get_ok('/admin/fleet')->status_is(200)->text_like('h1' => qr/The fleet/)->element_exists('#fleet')->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it\. A master &mdash; a node with a key from <code>sudo hearth fleet key<\/code> and <code>fleet\.nodes<\/code> in its config &mdash; keeps it every minute with <code>hearth-fleet-refresh\.timer<\/code> in the suite's database, and every login node shows it from there\./, 'no overview: the words that say what to do')
       ->element_exists_not('#fleet table', 'and no grid');
     $t->get_ok('/admin/fleet.json')->status_is(404)->json_like('/error' => qr/^no fleet overview yet: no master of this suite has refreshed it \(on a master/);
-    $t->get_ok('/admin')->status_is(200)->content_like(qr/<p class="banner banner--info">No fleet overview yet: no master of this suite has refreshed it/, 'the compact grid on the admin page says the same');
+    $t->get_ok('/admin')->status_is(200)->text_like('#fleet-summary .card__line' => qr/^No fleet overview yet: no master of this suite has refreshed it\./, 'the home page\'s fleet card says the same');
     # the overview: two nodes answering (one with a feature down and one with a problem), one unreachable
     require Hearth::Fleet::Overview;
     my $T = JSON::PP::true; my $F = JSON::PP::false;
@@ -366,7 +401,8 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     # the JSON, with its age
     $t->get_ok('/admin/fleet.json')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/summary/nodes' => 3)->json_is('/nodes/0/features/mail/state' => 'down')->json_is('/nodes/2/reachable' => JSON::PP::false)->json_is('/stale' => JSON::PP::false)->json_like('/age_seconds' => qr/^2\d$/);
     # the compact grid on the admin page: the table and the numbers, the link to the page, no word list
-    $t->get_ok('/admin')->status_is(200)->element_exists('#fleet table.fleet__grid')->element_exists_not('#fleet .fleet__problems')->text_is('#fleet .panel__head a.btn' => 'Fleet page')->element_exists_not('#fleet tbody tr:nth-child(1) td.fleet__host small', 'compact: the host cell is the name alone')->element_exists('#fleet tbody tr:nth-child(3) td.fleet__host small', 'except for an unreachable node, whose last-seen matters');
+    $t->get_ok('/admin')->status_is(200)->element_exists_not('#fleet table', 'no grid on the home page')->text_like('#fleet-summary .card__line' => qr/^3 nodes, 2 reachable, 2 features with problems/, 'the home card: the numbers')
+      ->element_exists('#fleet-summary ul#problems', 'and the problems')->content_like(qr/<li><b>node-a<\/b>: mail: DOWN/)->content_like(qr/<li><b>node-c<\/b>: UNREACHABLE: no listener/);
     # stale: older than three minutes
     Hearth::Fleet::Overview::write({ %$ov, generated_at => time - 600 }, $file);
     $t->get_ok('/admin/fleet')->status_is(200)->content_like(qr/<p class="banner banner--warn">This overview is 10 min old: no master has refreshed it since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(the last was node-a\) &mdash; check <code>hearth-fleet-refresh\.timer<\/code> on the masters \(<code>journalctl -u hearth-fleet-refresh<\/code>\)\.<\/p>/, 'stale is said: since when, and whose it was')->element_exists('#fleet .fleet__age.is-stale');
@@ -384,7 +420,7 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
     $t->get_ok('/admin/fleet')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'a fresh row in the suite\'s database: shown, and whose it is')
       ->element_exists('#fleet .fleet__age[title="read from the suite\'s database"]', 'and whence')->element_exists_not('#fleet .banner--warn', 'fresh');
     $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'database')->json_is('/written_by' => 'node-b')->json_is('/stale' => JSON::PP::false);
-    $t->get_ok('/admin')->status_is(200)->text_like('#fleet .fleet__age' => qr/^from node-b, \d s ago$/, 'the compact grid on the admin page reads the same');
+    $t->get_ok('/admin')->status_is(200)->text_like('#fleet-summary .card__line' => qr/^3 nodes, 2 reachable, 2 features with problems/, 'the home card reads the same overview');
     $t->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode({ %$dbov, generated_at => time - 900, written_at => time - 900 }), by_host => 'node-b', written_at => time - 900 }));
     $t->get_ok('/admin/fleet.json')->status_is(200)->json_is('/source' => 'file', 'a row older than three refreshes: the fresher file wins')->json_is('/stale' => JSON::PP::true, '... stale itself here');
     $t->app->fleet_store(FakeFleetStore->new(undef));
@@ -397,8 +433,8 @@ $tb->get_ok('/account')->content_unlike(qr/Accounts \(admin\)/, 'no admin link f
 $t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'disabled' })->status_is(302);
 is $bob->{status}, 'disabled', 'disabled'; $tb->get_ok('/whoami')->status_is(401);
 $t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'active' })->status_is(302); is $bob->{status}, 'active', 'enabled again';
-$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(400)->text_like('.error' => qr/cannot disable your own account/);
-$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'deleted' })->status_is(400)->text_like('.error' => qr/status must be active or disabled/);
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'disabled' })->status_is(400)->text_like('.error' => qr/You cannot suspend your own account from here\./);
+$t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'bob@home.test', status => 'deleted' })->status_is(400)->text_like('.error' => qr/status must be active, disabled or archived\./, 'deleted is the Delete action\'s, with the address typed');
 $t->post_ok('/admin/accounts/status' => \%origin => form => { email => 'nobody@home.test', status => 'disabled' })->status_is(400)->text_like('.error' => qr/No such account/);
 $store->create_session(session_id => 'b' x 48, account_id => $bob->{account_id}, days => 7, client => 'x');
 $t->post_ok('/admin/accounts/password' => \%origin => form => { email => 'bob@home.test', password => 'reset by admin 1' })->status_is(302);
@@ -629,19 +665,19 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
     $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'off@home.test', how => 'show' })->status_is(200)->text_like('.notice' => qr{Reset link for off\@home\.test, once, for 2 hours -- hand it over yourself: https://login\.home\.test/reset/tokreset\d+x+}, 'a link shown to hand over');
     @mails = ();
-    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'off@home.test', how => 'mail' })->status_is(302)->header_is(Location => '/admin');
+    $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'off@home.test', how => 'mail' })->status_is(302)->header_is(Location => '/admin/accounts/show?email=off%40home.test', 'back to the account page');
     is scalar @mails, 1, 'mailed'; is $mails[0]{to}, 'off@home.test', 'to them';
-    $tf->get_ok('/admin')->status_is(200)->text_like('.notice' => qr/A reset link was mailed to off\@home\.test; it works once, for 2 hours\./);
+    $tf->get_ok('/admin/accounts/show?email=off%40home.test')->status_is(200)->text_like('.notice' => qr/A reset link was mailed to off\@home\.test; it works once, for 2 hours\./);
     my ($rawoff) = $mails[0]{msg} =~ m{/reset/(tokreset\d+x+)};
     $tf->post_ok("/reset/$rawoff" => form => { password => 'something long', password2 => 'something long' })->status_is(410, 'a disabled account cannot set a password through its link');
     $tf->post_ok('/admin/accounts/link' => \%origin => form => { email => 'zed@home.test', how => 'show' })->status_is(400)->text_like('.error' => qr/No such account/);
     @mails = ();
-    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'New@home.test', name => 'Newcomer', admin => 1 })->status_is(302)->header_is(Location => '/admin');
+    $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'New@home.test', name => 'Newcomer', admin => 1 })->status_is(302)->header_is(Location => '/admin/accounts/show?email=new%40home.test', 'to the newcomer\'s page');
     my $new = $store->find('new@home.test'); ok $new, 'account made'; ok !defined $new->{hash}, 'without a password'; is $new->{roles}, 'admin,user', 'with the admin role';
     is scalar @mails, 1, 'invitation mailed'; is $mails[0]{to}, 'new@home.test', 'to them'; like $mails[0]{msg}, qr/^Subject: Your account at home\.test\r$/m, 'subject'; like $mails[0]{msg}, qr/Hello Newcomer,/, 'by name'; like $mails[0]{msg}, qr/works once, for 7 days/, 'seven days';
     my ($rawnew) = $mails[0]{msg} =~ m{/reset/(tokinvite\d+x+)}; ok $rawnew, 'an invite token';
     is $store->{tokens}{$rawnew}{hours}, 168, 'for 7 days';
-    $tf->get_ok('/admin')->status_is(200)->text_like('.notice' => qr/new\@home\.test added with the admin role; an invitation was mailed, it works once, for 7 days\./);
+    $tf->get_ok('/admin/accounts/show?email=new%40home.test')->status_is(200)->text_like('.notice' => qr/new\@home\.test added with the admin role; an invitation was mailed, it works once, for 7 days\./)->content_like(qr/<dt>Password<\/dt><dd>none yet: an invitation link sets the first one<\/dd>/)->text_is('#link .panel__title' => 'Invitation link', 'no password yet: the link panel is an invitation');
     $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'new@home.test' })->status_is(400)->text_like('.error' => qr/exists already/);
     $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'nope' })->status_is(400)->text_like('.error' => qr/is not an email address/);
     $tf->post_ok('/admin/accounts/invite' => \%origin => form => { email => 'shown@home.test', how => 'show' })->status_is(200)->text_like('.notice' => qr{shown\@home\.test added\. Invitation link, once, for 7 days -- hand it over yourself: https://login\.home\.test/reset/tokinvite\d+x+});
@@ -655,7 +691,8 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $tn->post_ok("/reset/$rawnew" => form => { password => 'welcome aboard!', password2 => 'welcome aboard!' })->status_is(302)->header_is(Location => '/login');
     $tn->get_ok('/login')->status_is(200)->text_like('.notice' => qr/Your password is set\. Sign in with it\./);
     $tn->post_ok('/login' => form => { email => 'new@home.test', password => 'welcome aboard!' })->status_is(302, 'the newcomer signs in');
-    $tf->get_ok('/admin')->status_is(200)->element_exists('form[action=/admin/accounts/invite] input[name=email]', 'the invite form')->element_exists('form[action=/admin/accounts/link] input[value=mail]', 'the mail-a-link button');
+    $tf->get_ok('/admin/invite')->status_is(200)->element_exists('form[action=/admin/accounts/invite] input[name=email]', 'the invite form on the Invite page')->element_exists('form[action=/admin/accounts] input[name=password]', 'and the add form')->element_exists('nav.sidenav--page a.is-active[href="/admin/invite"]');
+    $tf->get_ok('/admin/accounts/show?email=off%40home.test')->status_is(200)->element_exists('form[action=/admin/accounts/link] input[value=mail]', 'the mail-a-link button on the account page');
 }
 
 # ---- OAuth2 provider: Roundcube's way in (a code for a signed-in visitor, tokens bound to the session)
@@ -726,64 +763,66 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     sub usages ($self, $f) { return { map { $_ => { %{ $self->{f}{$f}{usages}{$_} } } } keys %{ $self->{f}{$f}{usages} // {} } } }
     sub set_quota   ($self, $f, $id, $mb) { die "boom\n" if $self->{f}{$f}{broken}; $self->{f}{$f}{quotas}{$id} = $mb; 1 }
     sub clear_quota ($self, $f, $id) { return exists $self->{f}{$f}{quotas}{$id} ? do { delete $self->{f}{$f}{quotas}{$id}; 1 } : 0 }     # rows deleted, as DBI counts them (a 0 limit is a row too)
+    # the accounts over a limit with their addresses (the real one joins identity.accounts; this one asks the store it was given)
+    sub over_quota ($self, $f, $default_mb) { my $q = $self->quotas($f); my $u = $self->usages($f); my @o;
+        for my $id (sort keys %$u) { my $limit = $self->limit_mb($q->{$id}, $default_mb); my $a = $self->{store}{accounts}{$id}; next unless $a && $a->{status} eq 'active' && Hearth::Quotas::over($limit, $u->{$id}{bytes}); push @o, { account_id => $id, email => lc $a->{email}, bytes => $u->{$id}{bytes}, items => $u->{$id}{items}, limit_mb => $limit } }
+        return sort { $a->{email} cmp $b->{email} } @o }
 }
 {
     $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
     my $tq = Test::Mojo->new('Hearth::Login::App'); $tq->app->hearth($t->app->hearth); $tq->app->store($store); $tq->ua->max_redirects(0);
     $tq->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
     my $bid = $store->create(email => q{quota@home.test}, display_name => q{Quota}, roles => [q{user}], secret_hash => Hearth::Identity::Password::hash(q{open sesame}));   # an account of this block's own: earlier blocks reshaped the store
-    # no quota tables at all (the login's handle has no database here): the page says so and shows no limits
+    my $ann = '/admin/accounts/show?email=ann%40home.test'; my $qp = '/admin/accounts/show?email=quota%40home.test';
+    my $words = sub { $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n") };
+    # no quota tables at all (the login's handle has no database here): the account page shows no limits block, nobody is over
     $tq->app->quotas(undef);
-    my $limits = sub { ($tq->tx->res->dom->at('#limits') // Mojo::DOM->new)->all_text =~ s/\s+/ /gr };     # the paragraph with its spans and smalls
-    $tq->get_ok('/admin')->status_is(200)->element_exists_not('form[action="/admin/accounts/limit"]', 'no edit forms');
-    like $limits->(), qr/No mailbox or drive limits to show: neither feature has its tables in this suite's database/, 'no tables: said plainly';
-    like $limits->(), qr/No drive feature in this suite\./; like $limits->(), qr/No mail feature in this suite\./;
-    # mail only: the default above the list, every account's row, the drive absent and said so
-    my $q = FakeQuotas->new(mail => { default_mb => 1048576, quotas => {}, usages => { 1 => { bytes => 3145728, items => 12, age => 60 } } });
+    $tq->get_ok($ann)->status_is(200)->element_exists_not('#limits', 'no tables: no limits block')->element_exists_not('form[action="/admin/accounts/limit"]', 'no edit forms');
+    $tq->get_ok('/admin/accounts')->status_is(200)->text_is('#shortcuts a[href="/admin/accounts?status=over"] .badge' => '0', 'nobody over');
+    # mail only: the default in the block's words, the account's row, the drive absent
+    my $q = FakeQuotas->new(mail => { default_mb => 1048576, quotas => {}, usages => { 1 => { bytes => 3145728, items => 12, age => 60 } } }); $q->{store} = $store;
     $tq->app->quotas($q);
-    $tq->get_ok('/admin')->status_is(200)
-      ->element_exists('form[action="/admin/accounts/limit"] input[name=feature][value=mail]', 'an edit form for the mailbox')->element_exists_not('form[action="/admin/accounts/limit"] input[name=feature][value=drive]', 'none for the drive')
-      ->element_exists_not('.item.over', 'nobody over');
-    like $limits->(), qr/Limits for everyone: mailboxes 1 TB /, 'the suite default, read-only'; like $limits->(), qr/No drive feature in this suite\./, 'the drive absent and said so'; unlike $limits->(), qr/not recorded yet/;
-    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox 3 MB of 1 TB$/m, 'ann: use of the default' or diag $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n");
-    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox nothing recorded$/m, 'the new account: nothing recorded yet';
-    # ann over her own limit: the row and the words say so
+    $tq->get_ok($ann)->status_is(200)->element_exists('#limits form[action="/admin/accounts/limit"] input[name=feature][value=mail]', 'an edit form for the mailbox')->element_exists_not('#limits input[name=feature][value=drive]', 'none for the drive')
+       ->text_like('#limits p' => qr/\(mailboxes: 1 TB\)/, 'the suite default, read-only')->element_exists_not('form.limit--over', 'not over');
+    like $words->(), qr/^mailbox 3 MB of 1 TB$/, 'ann: use of the default';
+    $tq->get_ok($qp)->status_is(200); like $words->(), qr/^mailbox nothing recorded$/, 'the new account: nothing recorded yet';
+    # ann over her own limit: the words say so, and the Accounts page counts and lists her
     $q->{f}{mail}{quotas}{1} = 2;
-    $tq->get_ok('/admin')->status_is(200)->element_exists('.item.over .addr', 'the account row is marked')->text_is('.item.over .addr' => 'ann@home.test')
-      ->text_like('form.limit.limit--over .limit__words' => qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/, 'use, limit, OVER, her own limit');
+    $tq->get_ok($ann)->status_is(200)->text_like('form.limit.limit--over .limit__words' => qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/, 'use, limit, OVER, her own limit');
+    $tq->get_ok('/admin/accounts')->text_is('#shortcuts a[href="/admin/accounts?status=over"] .badge' => '1', 'one over');
+    $tq->get_ok('/admin/accounts?status=over')->status_is(200)->text_like('#results .panel__title' => qr/over a limit/)->element_exists('#results a.addr[href="/admin/accounts/show?email=ann%40home.test"]', 'listed')->content_like(qr/mailbox 3 MB of 2 MB/, 'with the words');
+    $tq->get_ok('/admin')->text_is('#accounts-summary .card__line--bad a' => '1 over a limit', 'the home card says so');
     # the default not recorded yet (no mail node applied since the migration): said plainly
     $q->{f}{mail}{default_mb} = undef;
-    $tq->get_ok('/admin')->status_is(200);
-    like $limits->(), qr/mailboxes not recorded yet/, 'no default recorded: said'; like $limits->(), qr/a node records its default at hearth apply/, 'and what records it';
-    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/m, 'her own limit holds without a default';
+    $tq->get_ok($ann)->status_is(200)->text_like('#limits p' => qr/\(mailboxes: not recorded yet\)/, 'no default recorded: said');
+    like $words->(), qr/^mailbox 3 MB of 2 MB -- OVER \(own limit\)$/, 'her own limit holds without a default';
     $q->{f}{mail}{default_mb} = 1048576;
-    # both features: the drive's rows too
+    # both features: the drive's row too
     $q->{f}{drive} = { default_mb => 10240, quotas => { $bid => 51200 }, usages => { 1 => { bytes => 1258291, items => 312, age => 5 }, $bid => { bytes => 0, items => 0, age => 5 } } };
-    $tq->get_ok('/admin')->status_is(200);
-    like $limits->(), qr/drive folders 10 GB mailboxes 1 TB/, "both defaults (the features in name order)"; unlike $limits->(), qr/No drive feature/;
-    my $words = $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n");
-    like $words, qr/^drive 1 MB of 10 GB$/m, 'ann\'s drive: use of the default'; like $words, qr/^drive 0 B of 50 GB \(own limit\)$/m, 'the new account\'s drive: its own limit'; like $words, qr/^mailbox nothing recorded$/m, 'its mailbox still unrecorded';
-    # set a limit: size words as everywhere else (Hearth::Util::parse_size), written through the quotas store, a notice
-    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '5G' })->status_is(302)->header_is(Location => '/admin');
+    $tq->get_ok($ann)->status_is(200)->text_like('#limits p' => qr/\(drive folders: 10 GB\) \(mailboxes: 1 TB\)/, 'both defaults (the features in name order)');
+    like $words->(), qr/^drive 1 MB of 10 GB$/m, 'ann\'s drive: use of the default';
+    $tq->get_ok($qp)->status_is(200); my $w = $words->(); like $w, qr/^drive 0 B of 50 GB \(own limit\)$/m, 'the new account\'s drive: its own limit'; like $w, qr/^mailbox nothing recorded$/m, 'its mailbox still unrecorded';
+    # set a limit: size words as everywhere else (Hearth::Util::parse_size), written through the quotas store, back to the page with a notice
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '5G' })->status_is(302)->header_is(Location => $qp);
     is $q->{f}{mail}{quotas}{$bid}, 5120, 'the row: 5 GB in MB';
-    $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: mailbox limit 5 GB \(Dovecot reads it at the next sign-in or delivery\)\.$/);
-    like $tq->tx->res->dom->find('form.limit .limit__words')->map('text')->join("\n"), qr/^mailbox nothing recorded$/m, 'a limit without a use is still "nothing recorded"';
+    $tq->get_ok($qp)->text_like('.notice' => qr/^quota\@home\.test: mailbox limit 5 GB \(Dovecot reads it at the next sign-in or delivery\)\.$/);
+    like $words->(), qr/^mailbox use not recorded of 5 GB \(own limit\)$/m, 'a limit without a use: the limit, the use unknown';
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'Quota@Home.test', feature => 'drive', size => ' 1.5T ' })->status_is(302);
     is $q->{f}{drive}{quotas}{$bid}, 1572864, 'the drive\'s row, the address case-insensitive, the size trimmed';
-    $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: drive folder limit 1\.5 TB \(the drive reads it at once\)\.$/);
+    $tq->get_ok($qp)->text_like('.notice' => qr/^quota\@home\.test: drive folder limit 1\.5 TB \(the drive reads it at once\)\.$/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '0' })->status_is(302);
-    is $q->{f}{mail}{quotas}{$bid}, 0, '0 = unlimited'; $tq->get_ok('/admin')->text_like('.notice' => qr/mailbox limit unlimited/);
+    is $q->{f}{mail}{quotas}{$bid}, 0, '0 = unlimited'; $tq->get_ok($qp)->text_like('.notice' => qr/mailbox limit unlimited/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'unlimited' })->status_is(302); is $q->{f}{mail}{quotas}{$bid}, 0, 'so is the word';
     # back to the default: the row goes
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'default' })->status_is(302);
-    ok !exists $q->{f}{mail}{quotas}{$bid}, 'the row is gone'; $tq->get_ok('/admin')->text_like('.notice' => qr/^quota\@home\.test: mailbox limit back to the suite's default \(1 TB\)\.$/);
+    ok !exists $q->{f}{mail}{quotas}{$bid}, 'the row is gone'; $tq->get_ok($qp)->text_like('.notice' => qr/^quota\@home\.test: mailbox limit back to the suite's default \(1 TB\)\.$/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'Default' })->status_is(302, 'default again (any case): fine');
-    # what is refused
-    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'lots' })->status_is(400)->text_like('.error' => qr/A limit looks like 500M, 2G or 1T \(0 for unlimited, default for the suite's\); 'lots' is not one\./);
+    # what is refused: the account page comes back with the error
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => 'lots' })->status_is(400)->text_like('.error' => qr/A limit looks like 500M, 2G or 1T \(0 for unlimited, default for the suite's\); 'lots' is not one\./)->element_exists('#who', 'on the account page');
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'mail', size => '' })->status_is(400)->text_like('.error' => qr/'' is not one/);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'notes', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./);
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', size => '1G' })->status_is(400)->text_like('.error' => qr/feature must be mail or drive\./, 'no feature at all');
-    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'nobody@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/No such account\./);
+    $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'nobody@home.test', feature => 'mail', size => '1G' })->status_is(400)->text_like('.error' => qr/No such account\./)->element_exists('#search', 'no account: the Accounts page says so');
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'ann@home.test', feature => 'mail', size => '9G' })->status_is(302, 'your own account is fine (a limit is not a lock-out)'); is $q->{f}{mail}{quotas}{1}, 9216;
     delete $q->{f}{drive};
     $tq->post_ok('/admin/accounts/limit' => \%origin => form => { email => 'quota@home.test', feature => 'drive', size => '1G' })->status_is(400)->text_like('.error' => qr/The drive feature's tables are not in this suite's database: nothing to set\./);
@@ -801,6 +840,198 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is Hearth::Login::App::Controller::Main::limit_words(undef, 1048576), 'nothing recorded', 'no row';
     is Hearth::Login::App::Controller::Main::limit_words({ bytes => undef, limit_mb => 5120, over => 0 }, 1048576), 'use not recorded of 5 GB', 'a limit without a use';
     is Hearth::Login::App::Controller::Main::limit_words({ bytes => 13312, limit_mb => 0, over => 0 }, 0), '13 KB of unlimited', 'unlimited';
+    delete $q->{f}{mail}{quotas}{1};
+}
+
+# ---- the admin shell (0.89.0, docs/login.md "The admin page"): one menu at the left on every page, the active item marked; the
+# pages themselves; the requests store faked like the identity store -- and absent first, when every page still renders and says so
+{
+    $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
+    my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0);
+    $ta->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
+    my $no_queue = qr/^The request queue is not set up on this suite yet \(it needs hearthd 0\.89\.0 on the nodes and the fleet feature with a database\)\.$/;
+    $ta->app->requests(undef);
+    my @pages = ('/admin' => 'Home', '/admin/fleet' => 'Fleet', '/admin/accounts' => 'Accounts', '/admin/invite' => 'Invite', '/admin/features' => 'Features', '/admin/activity' => 'Activity', '/admin/requests' => 'Requests');
+    while (my ($path, $label) = splice @pages, 0, 2) {
+        $ta->get_ok($path)->status_is(200)->element_exists('body.has-pane > input#pane-toggle.sidenav-toggle', "$path: the menu's toggle")->element_exists('nav.sidenav.sidenav--tree.sidenav--page[aria-label=Admin]', 'the menu')
+           ->text_like('nav.sidenav--page a.sidenav__item.is-active' => qr/^$label\s*$/, "$path: $label is the active item")->element_exists(qq{nav.sidenav--page a.sidenav__item[href="$path"][aria-current=page]})
+           ->element_exists('main .pane-bar label[for=pane-toggle]', 'the bar with the hamburger for a phone')->element_exists('nav.sidenav--page .sidenav__foot a[href="/account"]', 'Your account in the foot')->header_is('Cache-Control' => 'no-store');
+    }
+    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->get_ok('/admin')->tx->res->dom->find('nav.sidenav--page a.sidenav__item')->each ], [qw(Home Fleet Accounts Invite Features Activity Requests), 'Your account'], 'the items in order; no Features sub-items without an overview or facts';
+    $ta->get_ok('/admin')->element_exists_not('nav.sidenav--page a[href="/admin/requests"] .badge', 'no count without a queue')->text_like('#requests-summary .card__line' => $no_queue, 'the home page\'s Requests card says what is missing');
+    $ta->get_ok('/admin/requests')->status_is(200)->text_like('.banner--info' => $no_queue, 'so does the Requests page')->element_exists_not('#requests');
+    $ta->get_ok('/admin/features/certificates')->status_is(200)->content_like(qr/No node has reported its certificates yet\. The request queue is not set up on this suite yet/, 'a feature page without facts or a queue: both said')->element_exists_not('form[action="/admin/requests"]', 'no Renew now button');
+    $ta->get_ok('/admin/features/nope')->status_is(404);
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'fleet.upgrade' })->status_is(400)->text_like('.error' => $no_queue, 'a POST without the queue says the same');
+    # ---- suggest: from two characters, by address and name, ten at most, the JSON shape
+    $ta->get_ok('/admin/accounts/suggest?q=a')->status_is(200)->json_is('' => [], 'one character: nothing')->header_is('Cache-Control' => 'no-store');
+    $ta->get_ok('/admin/accounts/suggest?q=an')->status_is(200)->json_is('/0/email' => 'ann@home.test')->json_is('/0/display_name' => 'Ann')->json_is('/0/status' => 'active');
+    $ta->get_ok('/admin/accounts/suggest?q=OF')->json_is('/0/email' => 'off@home.test')->json_is('/0/status' => 'disabled', 'by address, any case; the status comes along');
+    $ta->get_ok('/admin/accounts/suggest?q=newcomer')->json_is('/0/email' => 'new@home.test', 'by name');
+    $store->create(email => "zz$_\@home.test", display_name => "Zed $_", roles => ['user'], secret_hash => undef) for 1 .. 15;
+    my $j = $ta->get_ok('/admin/accounts/suggest?q=zz')->tx->res->json; is scalar @$j, 10, 'ten at most'; is_deeply [ sort keys %{ $j->[0] } ], [qw(display_name email status)], 'the shape: email, display_name, status';
+    # ---- the Accounts page: the box, the shortcuts with their counts, a list only when asked
+    $ta->get_ok('/admin/accounts')->status_is(200)->element_exists('#search input[name=email][data-suggest="/admin/accounts/suggest"][data-suggest-key=email]', 'the box asks for suggestions')->element_exists('#search form[action="/admin/accounts/show"]', 'and opens the account')
+       ->text_is('#shortcuts a[href="/admin/accounts?status=disabled"] .badge' => '1', 'one suspended')->text_is('#shortcuts a[href="/admin/accounts?status=archived"] .badge' => '0', 'none archived')->element_exists_not('#results', 'no list until asked')->content_unlike(qr/zz07\@home\.test/, 'no account listed');
+    $ta->get_ok('/admin/accounts?q=zz1')->status_is(200)->text_like('#results .panel__title' => qr/matching 'zz1'/)->element_exists('#results a.addr[href="/admin/accounts/show?email=zz10%40home.test"]', 'a match links to its page');
+    $ta->get_ok('/admin/accounts?status=disabled')->status_is(200)->element_exists('#results .item.disabled a.addr[href="/admin/accounts/show?email=off%40home.test"]')->text_like('#results .item.disabled small' => qr/suspended/, 'in words');
+    $ta->get_ok('/admin/accounts/show?email=zz1')->status_is(302)->header_is(Location => '/admin/accounts?q=zz1', 'the box submitted with a part of a name: a search');
+    $ta->get_ok('/admin/accounts/show')->status_is(302)->header_is(Location => '/admin/accounts');
+    # ---- the account page: every action for an active account
+    my $dave = $store->create(email => 'dave@home.test', display_name => 'Dave', roles => ['user'], secret_hash => Hearth::Identity::Password::hash('daves password'));
+    my $page = '/admin/accounts/show?email=dave%40home.test';
+    my $all = sub ($sel) { my $e = $ta->tx->res->dom->at($sel); $e ? $e->all_text =~ s/\s+/ /gr : '' };
+    $ta->get_ok($page)->status_is(200)->text_like('h1' => qr/^dave\@home\.test/)->text_is('h1 small' => 'Dave')->text_is('#status' => 'Active')->content_like(qr/<dt>Roles<\/dt><dd>user<\/dd>/)->content_like(qr/<dt>Since<\/dt><dd>2026-12-07 00:00<\/dd>/)->content_like(qr/<dt>Last sign-in<\/dt><dd>none among the last 200 events of this account<\/dd>/)->content_like(qr/<dt>Sessions<\/dt><dd>0 open<\/dd>/)->content_like(qr/<dt>Password<\/dt><dd>set<\/dd>/)
+       ->text_is('#suspend .panel__title' => 'Suspend')->element_exists('#suspend form[action="/admin/accounts/status"] input[name=status][value=disabled]')->element_exists('#suspend button.btn-danger[onclick]', 'a confirm on the button')
+       ->element_exists('#password form[action="/admin/accounts/password"] input[name=password][minlength="10"]')->text_is('#link .panel__title' => 'Reset link')->element_exists('#link form[action="/admin/accounts/link"] input[name=how][value=mail]')->element_exists('#link form input[name=how][value=show]')
+       ->text_is('#role .panel__title' => 'Admin role')->element_exists('#role form[action="/admin/accounts/role"] input[name=action][value=grant]')->text_is('#role button' => 'Make admin')
+       ->text_is('#archive .panel__title' => 'Archive')->element_exists('#archive form[action="/admin/accounts/status"] input[name=status][value=archived]')->content_like(qr/locked out like a suspended one, everything kept/, 'archive explained')
+       ->text_is('#delete .panel__title' => 'Delete')->element_exists('#delete form[action="/admin/accounts/delete"] input[name=confirm][required]', 'the typed confirmation')->element_exists('#delete input[name=email][value="dave@home.test"]')
+       ->text_like('nav.sidenav--page a.sidenav__item.is-active' => qr/^Accounts/, 'Accounts stays the active item')->element_exists_not('#recent', 'nothing happened to him yet');
+    # Suspend -> Unsuspend: the status word and its stamp
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'dave@home.test', status => 'disabled' })->status_is(302)->header_is(Location => $page, 'back to the account page');
+    is $store->{accounts}{$dave}{status}, 'disabled', 'suspended';
+    $ta->get_ok($page)->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is suspended: signed out everywhere; sign-in and mail are refused until unsuspended\.$/)->text_is('#status' => 'Suspended')->content_like(qr/Suspended<\/span> since 2026-12-23 09:15 -- signed out everywhere; sign-in and mail refused/)
+       ->text_is('#suspend .panel__title' => 'Unsuspend')->element_exists('#suspend form input[name=status][value=active]')->element_exists('#archive', 'Archive still offered')->element_exists('#recent', 'the recent activity shows up')->content_like(qr/<td>suspended<\/td>/, 'in words');
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'dave@home.test', status => 'active' })->status_is(302);
+    $ta->get_ok($page)->text_like('.notice' => qr/is active again: they can sign in and get mail\./)->text_is('#status' => 'Active')->content_unlike(qr/Suspended since/);
+    # Archive -> Restore
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'dave@home.test', status => 'archived' })->status_is(302)->header_is(Location => $page);
+    is $store->{accounts}{$dave}{status}, 'archived', 'archived'; is $store->{audit}[-1], "account.archived:$dave", 'audited as the store does';
+    $ta->get_ok($page)->status_is(200)->text_like('.notice' => qr/is archived: locked out like a suspended account, everything kept, out of the lists\. Restore brings it back\./)->text_is('#status' => 'Archived')->content_like(qr/Archived<\/span> since 2026-12-23 09:15 -- locked out like a suspended account/)
+       ->text_is('#archive .panel__title' => 'Restore')->element_exists('#archive form input[name=status][value=active]')->element_exists('#delete', 'Delete offered')
+       ->element_exists_not('#suspend', 'an archived account is not suspended on top')->element_exists_not('#password')->element_exists_not('#link')->element_exists_not('#role')->element_exists_not('#limits', 'nothing to set on an archived account');
+    $ta->get_ok('/admin/accounts?status=archived')->element_exists('#results a.addr[href="/admin/accounts/show?email=dave%40home.test"]', 'listed among the archived')->text_like('#results .item small' => qr/archived/);
+    $ta->get_ok('/admin/accounts')->text_is('#shortcuts a[href="/admin/accounts?status=archived"] .badge' => '1', 'counted');
+    $ta->get_ok('/admin/accounts/suggest?q=dav')->json_is('/0/status' => 'archived', 'still suggested, with its status');
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'dave@home.test', status => 'active' })->status_is(302);
+    $ta->get_ok($page)->text_like('.notice' => qr/is restored: active again, back in the lists\./)->text_is('#status' => 'Active'); ok !exists $store->{accounts}{$dave}{archived_at}, 'the stamp is cleared';
+    # what is refused
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'dave@home.test', status => 'deleted' })->status_is(400)->text_like('.error' => qr/status must be active, disabled or archived\./);
+    $ta->post_ok('/admin/accounts/status' => \%origin => form => { email => 'ann@home.test', status => 'archived' })->status_is(400)->text_like('.error' => qr/You cannot archive your own account from here\./);
+    $ta->get_ok('/admin/accounts/show?email=ann%40home.test')->status_is(200)->element_exists_not('#suspend')->element_exists_not('#archive')->element_exists_not('#delete')->element_exists_not('#role form', 'your own account: no lock-out, no revoke')->content_like(qr/You cannot suspend, archive or delete your own account/);
+    # Delete: the address typed; without a requests store the identity rows go and the notice names the command (no overview,
+    # no quota tables here: all three store features)
+    $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'dave@home.test', confirm => 'dave' })->status_is(400)->text_like('.error' => qr/^Type the address dave\@home\.test to confirm the deletion\.$/);
+    ok $store->{accounts}{$dave}, 'nothing happened';
+    $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'ann@home.test', confirm => 'ann@home.test' })->status_is(400)->text_like('.error' => qr/You cannot delete your own account from here\./);
+    $store->create_session(session_id => 'd' x 48, account_id => $dave, days => 7, client => 'x');
+    $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'Dave@Home.test', confirm => ' DAVE@home.test ' })->status_is(302)->header_is(Location => '/admin/accounts', 'typed in any case, spaces trimmed');
+    ok !$store->{accounts}{$dave}, 'the account row is gone (purge)'; ok !$store->{sessions}{'d' x 48}, 'his session is gone';
+    is $store->{audit}[-1], "account.purged:$dave"; is $store->{audit}[-2], "account.deleted:$dave", 'deleted, then purged';
+    $ta->get_ok('/admin/accounts')->status_is(200)->text_like('.notice' => qr/^dave\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder and calendars and contacts stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision dave\@home\.test --purge there\.$/);
+    $ta->get_ok($page)->status_is(302)->header_is(Location => '/admin/accounts?q=dave%40home.test', 'its page is a search now');
+    # ---- with a requests store: Delete queues one purge-account request per store feature, with email and account id
+    my $rq = FakeRequests->new; $ta->app->requests($rq);
+    my $erin = $store->create(email => 'erin@home.test', display_name => 'Erin', roles => ['user'], secret_hash => undef);
+    $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'erin@home.test', confirm => 'erin@home.test' })->status_is(302);
+    my @rows = $rq->list; is scalar @rows, 3, 'three requests'; is_deeply [ sort map { $_->{kind} } @rows ], [qw(calendar.purge-account drive.purge-account mail.purge-account)], 'one per store feature (no overview, no quota tables: all three)';
+    is_deeply $rows[0]{args}, { email => 'erin@home.test', account_id => $erin }, 'the address and the account id'; is $rows[0]{asked_by}, 'ann@home.test', 'asked by the admin'; ok !defined $rows[0]{target}, 'any node of the feature';
+    ok !$store->{accounts}{$erin}, 'purged';
+    $ta->get_ok('/admin/accounts')->text_like('.notice' => qr/^erin\@home\.test is deleted: the account, its addresses, roles and sessions are gone now\. The mailbox, drive folder and calendars and contacts are removed by the nodes within a minute: see Requests\.$/);
+    $ta->get_ok('/admin')->text_is('nav.sidenav--page a[href="/admin/requests"] .badge' => '3', 'the menu counts the requests in flight')->content_like(qr/<strong>3<\/strong> in flight \(queued or running\)/);
+    # ---- an overview and facts: the Features sub-items, the cards, the feature pages and their buttons
+    my $dir = File::Temp::tempdir(CLEANUP => 1); my $file = "$dir/fleet-overview.json"; $ta->app->fleet_overview_file($file);
+    my $T = JSON::PP::true; my $F = JSON::PP::false;
+    my $u = sub ($u, $st = 'active') { { unit => $u, status => $st, tied => $T } };
+    my $feat = sub (@n) { [ map { { name => $_, enabled => $T, problem => $F, units => [ $u->("$_.service") ], warnings => [] } } @n ] };
+    Hearth::Fleet::Overview::write(Hearth::Fleet::Overview::build(now => time - 20, features => [qw(certificates backup mail fleet drive login)], from => { hostname => 'node-a', address => '198.51.100.1' }, answers => [
+        { node => '198.51.100.1', pin => { name => 'node-a.home.test', hearthd => '0.88.5', last_contact => time - 20 }, status => { hearth => '0.88.5', hostname => 'node-a', ok => $T, warnings => [], features => $feat->(qw(certificates backup mail fleet drive login)) }, doctor => { healthy => $T, problems => [] } },
+        { node => '198.51.100.2', pin => { name => 'node-b.home.test', hearthd => '0.89.0', last_contact => time - 20 }, status => { hearth => '0.89.0', hostname => 'node-b', ok => $T, warnings => [], features => $feat->(qw(certificates fleet login)) }, doctor => { healthy => $T, problems => [] } },
+    ]), $file);
+    $rq->set_facts(feature => 'certificates', node => 'node-a', facts => { manager => 'letsencrypt', orders => $T, certificates => [ { names => ['login.home.test', 'account.home.test'], issuer => "Let's Encrypt", not_after => time + 40 * 86400, days_left => 40, bundle => 'suite' } ],
+                                                                        bundles => [ { name => 'suite', domains => ['home.test'], not_after => time + 40 * 86400, days_left => 40, ordered_by => 'node-a', ordered_at => time - 50 * 86400, installed_here => $T, current => $T } ] });
+    $rq->set_facts(feature => 'certificates', node => 'node-b', facts => { manager => 'letsencrypt', orders => $T, certificates => [ { names => ['mail.home.test'], issuer => "Let's Encrypt", not_after => time + 5 * 86400, days_left => 5, bundle => undef } ],
+                                                                        bundles => [ { name => 'suite', domains => ['home.test'], not_after => time + 40 * 86400, days_left => 40, ordered_by => 'node-a', ordered_at => time - 50 * 86400 - 10, installed_here => $T } ] });
+    $rq->set_facts(feature => 'backup', node => 'node-a', facts => { repository => 'ssh://backups/./node-a', last => { at => time - 3600, archive => 'node-a-2026-12-23', ok => $T, bytes => 5 * 1048576 }, archives => 12, next => time + 80000 });
+    $rq->set_facts(feature => 'backup', node => 'node-b', facts => { repository => 'ssh://backups/./node-b', last => undef, archives => 0 });
+    $rq->set_facts(feature => 'mail', node => 'node-a', facts => { queue => 2, mailboxes => 40, usage_counted_at => time - 300, storage => 'shared', vip_holder => $T, dkim => [ { selector => 'h2026a', domain => 'home.test', state => 'signing', signing => $T, key => $T } ] });
+    $rq->set_facts(feature => 'node', node => 'node-a', facts => { hearthd => '0.88.5', candidate => '0.89.0', hostname => 'node-a', uptime => 400000 });
+    $rq->set_facts(feature => 'node', node => 'node-b', facts => { hearthd => '0.89.0', candidate => '0.89.0', hostname => 'node-b', uptime => 4000 });
+    $rq->set_facts(feature => 'fleet', node => 'node-a', facts => { hearthd => '0.88.5', candidate => '0.89.0', master => $T, nodes => 2 });
+    $ta->get_ok('/admin/features')->status_is(200);
+    is_deeply [ map { $_->text =~ s/\s+$//r } $ta->tx->res->dom->find('nav.sidenav--page a.sidenav__item--sub')->each ], ['Certificates', 'Backups', 'Mail', 'Fleet upgrades'], 'the Features sub-items for the features the suite has';
+    $ta->element_exists('#cards #feature-certificates a[href="/admin/features/certificates"]')->element_exists('#feature-drive')->element_exists_not('#feature-drive a', 'no page of its own');
+    like $all->('#feature-certificates'), qr/2 nodes/; like $all->('#feature-certificates .card__counts'), qr/2 ok/; like $all->('#feature-certificates'), qr/soonest expiry: mail\.home\.test in 5 days/, 'the certificates headline';
+    like $all->('#feature-backup'), qr/oldest last archive: node-b, never/, 'the backups headline'; like $all->('#feature-mail'), qr/queue: 2 messages, 40 mailboxes/, 'the mail headline';
+    like $all->('#feature-fleet'), qr/2 versions of hearthd: 0\.89\.0 on 1, 0\.88\.5 on 1; 0\.89\.0 is in the repository/, 'the fleet headline';
+    # Certificates: the bundles once (two nodes report them) with Renew now, then each node's installed certificates
+    $ta->get_ok('/admin/features/certificates')->status_is(200)->text_like('nav.sidenav--page a.is-active' => qr/^Certificates/)->content_like(qr/<b>suite<\/b>/)->content_like(qr/home\.test<\/td>/)->content_like(qr/in 40 days/)->content_like(qr/node-a, \d{4}-\d\d-\d\d/)
+       ->element_exists('#bundle-rows form[action="/admin/requests"] input[name=kind][value="certificates.renew"]')->element_exists('#bundle-rows form input[name=bundle][value=suite]')->element_exists('#bundle-rows form input[name=force][value="1"]')->element_exists('#bundle-rows form input[name=back][value="/admin/features/certificates"]')
+       ->text_is('#bundle-rows form button' => 'Renew now')->element_exists('#bundle-rows form button[onclick]')->content_like(qr/login\.home\.test, account\.home\.test/)->content_like(qr/Let&#39;s Encrypt/)->content_like(qr/in 5 days/)->content_like(qr/<td>its own<\/td>/);
+    is scalar(() = $ta->tx->res->body =~ /<b>suite<\/b>/g), 1, 'one row per bundle though two nodes report it';
+    # POST /admin/requests: queued with the admin as asker, the allowed fields only, back to the page it came from
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'certificates.renew', bundle => 'suite', force => 1, back => '/admin/features/certificates' })->status_is(302)->header_is(Location => '/admin/features/certificates');
+    my ($r) = $rq->list(kind => 'certificates.renew'); is $r->{asked_by}, 'ann@home.test', 'asked by the admin'; is_deeply $r->{args}, { bundle => 'suite', force => JSON::PP::true }, 'the fields'; ok !defined $r->{target}, 'any node that orders bundles';
+    $ta->get_ok('/admin/features/certificates')->text_like('.notice' => qr/^queued: renew the certificate bundle suite \(forced\); a node takes it within a minute\.$/);
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'certificates.renew', bundle => 'suite', evil => 'x', back => 'https://evil.test/' })->status_is(302)->header_is(Location => '/admin/requests', 'a back that is not ours: the queue');
+    ($r) = $rq->list(kind => 'certificates.renew'); ok !exists $r->{args}{evil}, 'an unknown field is dropped'; ok !exists $r->{args}{force}, 'force absent when not sent';
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'mail.purge-account', email => 'x@home.test', account_id => 1 })->status_is(400)->text_like('.error' => qr/^Unknown request kind 'mail\.purge-account'\.$/, 'a kind no button queues is refused here (Delete queues it)');
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'reboot.everything' })->status_is(400)->text_like('.error' => qr/Unknown request kind 'reboot\.everything'/);
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'backup.run' })->status_is(400)->text_like('.error' => qr/Which node\? The form named none\./);
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'backup.run', target => 'node-a', back => '/admin/features/backups' })->status_is(302)->header_is(Location => '/admin/features/backups');
+    ($r) = $rq->list(kind => 'backup.run'); is $r->{target}, 'node-a', 'the node named'; is_deeply $r->{args}, {}, 'no args';
+    $ta->get_ok('/admin/features/backups')->text_like('.notice' => qr/^queued: back up node-a now; a node takes it within a minute\.$/);
+    $ta->post_ok('/admin/requests' => form => { kind => 'fleet.upgrade' })->status_is(403, 'no Origin: refused like every admin POST');
+    # Backups: per node, Back up now naming the node
+    $ta->get_ok('/admin/features/backups')->status_is(200)->text_like('nav.sidenav--page a.is-active' => qr/^Backups/)->content_like(qr/node-a-2026-12-23/)->content_like(qr/5 MB new in that run/)->content_like(qr/<td>12<\/td>/)->content_like(qr/>\s*never\s*</)
+       ->element_exists('#backup-rows form input[name=kind][value="backup.run"]')->element_exists('#backup-rows form input[name=target][value="node-a"]')->element_exists('#backup-rows form input[name=target][value="node-b"]')->text_is('#backup-rows form button' => 'Back up now')->element_exists('#backup-rows form button[onclick]');
+    # Mail: the queue, the mailboxes, the DKIM selectors
+    $ta->get_ok('/admin/features/mail')->status_is(200)->text_like('nav.sidenav--page a.is-active' => qr/^Mail/)->content_like(qr/<dt>Queue<\/dt><dd>2 messages waiting to go out<\/dd>/)->content_like(qr/<dt>Mailboxes<\/dt><dd>40, use counted 5 min ago<\/dd>/)->content_like(qr/<dt>Mail store<\/dt><dd>shared<\/dd>/)
+       ->content_like(qr/<td>h2026a<\/td><td>home\.test<\/td><td>signing<\/td><td>yes<\/td><td>present<\/td>/, 'a selector row')->content_like(qr/holds the mail address/);
+    # Fleet upgrades: versions per node, the button when a candidate is newer
+    $ta->get_ok('/admin/features/fleet')->status_is(200)->text_like('nav.sidenav--page a.is-active' => qr/^Fleet upgrades/)->element_exists('#upgrade form input[name=kind][value="fleet.upgrade"]')->text_is('#upgrade button' => 'Upgrade the fleet to 0.89.0')->element_exists('#upgrade button[onclick]')
+       ->content_like(qr/1 node runs an older one/)->content_like(qr/run by a master \(node-a\)/)->content_like(qr/journalctl -t hearth/)->element_exists('#versions .pill--warn', 'node-a is behind')->content_like(qr/<td>up 4 d<\/td>/);
+    $ta->post_ok('/admin/requests' => \%origin => form => { kind => 'fleet.upgrade', back => '/admin/features/fleet' })->status_is(302)->header_is(Location => '/admin/features/fleet');
+    $ta->get_ok('/admin/features/fleet')->text_like('.notice' => qr/^queued: upgrade the fleet; a node takes it within a minute\.$/);
+    $rq->set_facts(feature => 'node', node => 'node-a', facts => { hearthd => '0.89.0', candidate => '0.89.0', hostname => 'node-a', uptime => 400000 });
+    $ta->get_ok('/admin/features/fleet')->element_exists_not('#upgrade', 'everyone on the candidate: no button')->content_like(qr/Every node runs hearthd 0\.89\.0, the newest the repository offers\./);
+    # the overview's store features: Delete queues the ones the suite has (mail and drive here, no calendar)
+    my $fay = $store->create(email => 'fay@home.test', display_name => 'Fay', roles => ['user'], secret_hash => undef);
+    $ta->post_ok('/admin/accounts/delete' => \%origin => form => { email => 'fay@home.test', confirm => 'fay@home.test' })->status_is(302);
+    is_deeply [ sort map { $_->{kind} } grep { ($_->{args}{email} // '') eq 'fay@home.test' } $rq->list ], [qw(drive.purge-account mail.purge-account)], 'the overview says which store features the suite has';
+    $ta->get_ok('/admin/accounts')->text_like('.notice' => qr/The mailbox and drive folder are removed by the nodes within a minute: see Requests\./);
+    # ---- Requests: the queue newest first, the fragment, Cancel for a queued one
+    $ta->get_ok('/admin/requests')->status_is(200)->element_exists('#requests[data-src="/admin/requests?fragment=1"][data-every="15"]', 'repaints every 15 s')->content_like(qr/renew the certificate bundle suite \(forced\)/)->content_like(qr/back up node-a now/)->content_like(qr/upgrade the fleet/)
+       ->content_like(qr/remove the mailbox of fay\@home\.test/)->content_like(qr/waiting for a node that does this/)->element_exists('#requests form[action="/admin/requests/cancel"] input[name=request_id]')->content_like(qr/<td>ann\@home\.test<\/td>/)->content_like(qr/account_id \d+, email fay\@home\.test/, 'the args summarized');
+    my @asked = map { $_->text } $ta->tx->res->dom->find('#requests tbody td:nth-child(2)')->each; like $asked[0], qr/^remove the (mailbox|drive folder) of fay/, 'newest first';
+    $ta->get_ok('/admin/requests?fragment=1')->status_is(200)->content_unlike(qr/<html/)->content_like(qr/^\s*<section class="panel" id="requests"/)->header_is('Cache-Control' => 'no-store');
+    my ($up) = $rq->list(kind => 'fleet.upgrade'); my ($raw) = grep { $_->{request_id} == $up->{request_id} } @{ $rq->{rows} }; @$raw{qw(state node started_at ended_at result)} = ('done', 'node-a', time - 50, time - 20, "started as hearth-upgrade-x on node-a\neach node's line goes to the journal");
+    $ta->get_ok('/admin/requests')->content_like(qr/<span class="state--done">done<\/span>/)->content_like(qr/<td>node-a<\/td>/)->content_like(qr/started as hearth-upgrade-x on node-a/)->element_exists_not(qq{#requests form input[name=request_id][value="$up->{request_id}"]}, 'no Cancel for a finished one');
+    my ($bk) = $rq->list(kind => 'backup.run');
+    $ta->post_ok('/admin/requests/cancel' => \%origin => form => { request_id => $bk->{request_id} })->status_is(302)->header_is(Location => '/admin/requests');
+    is $rq->get($bk->{request_id})->{state}, 'cancelled', 'cancelled'; $ta->get_ok('/admin/requests')->text_like('.notice' => qr/^Request $bk->{request_id} is cancelled\.$/)->content_like(qr/<span class="state--cancelled">cancelled<\/span>/);
+    $ta->post_ok('/admin/requests/cancel' => \%origin => form => { request_id => $bk->{request_id} })->status_is(302); $ta->get_ok('/admin/requests')->text_like('.notice' => qr/was not queued any more: nothing to cancel\./);
+    $ta->post_ok('/admin/requests/cancel' => \%origin => form => { request_id => 'x' })->status_is(400)->text_like('.error' => qr/Which request\?/);
+    # ---- Activity: the audit rows in words, newest first, one address or everyone, 50 / 500
+    $ta->get_ok('/admin/activity')->status_is(200)->text_like('nav.sidenav--page a.is-active' => qr/^Activity/)->element_exists('form[action="/admin/activity"] input[name=email][data-suggest="/admin/accounts/suggest"]')->element_exists('select[name=last] option[value="50"][selected]');
+    my @what = map { $_->text } $ta->tx->res->dom->find('#activity tbody td:nth-child(3)')->each;
+    is $what[0], 'removed for good', 'newest first: the last purge'; ok((grep { $_ eq 'archived' } @what), 'archived in words'); ok((grep { $_ eq 'suspended' } @what), 'suspended'); ok((grep { $_ eq 'active again' } @what)); ok((grep { $_ eq 'signed in' } @what), 'signed in'); ok((grep { $_ eq 'role granted: admin' } @what), 'the role named'); ok((grep { /^address blocked shop\@ann\.home\.test via page$/ } @what), 'the address named');
+    ok((grep { $_ eq 'sign-in failed' } @what), 'a failed sign-in, whose row has no account');
+    my $signin = $ta->tx->res->dom->find('#activity tbody tr')->grep(sub { $_->at('td:nth-child(3)')->text eq 'signed in' && $_->at('td:nth-child(2) a') && $_->at('td:nth-child(2) a')->text eq 'ann@home.test' })->first; is $signin->at('td:nth-child(4)')->text, '127.0.0.1', 'the client address from the details'; is $signin->at('td:nth-child(2) a')->text, 'ann@home.test', 'who';
+    $ta->get_ok('/admin/activity?email=ann%40home.test&last=5')->status_is(200)->text_like('#activity .panel__title' => qr/^ann\@home\.test/); is scalar @{ $ta->tx->res->dom->find('#activity tbody tr') }, 5, 'last=5';
+    my $who = join("\n", map { $_->text } $ta->tx->res->dom->find('#activity tbody td:nth-child(2) a')->each); like $who, qr/^ann\@home\.test$/m; unlike $who, qr/off\@home\.test|dave\@home\.test/, 'her events alone';
+    $ta->get_ok('/admin/activity?last=9999')->status_is(200)->element_exists('select[name=last] option[value="500"][selected]', 'capped at 500');
+    # ---- the account page's bar and the Block/Unblock box with its suggestions
+    $ta->get_ok('/account')->status_is(200)->element_exists('body.has-pane nav.sidenav--page[data-anchors][aria-label="Your account"]', 'the bar, over anchors')
+       ->text_like('nav.sidenav--page a.sidenav__item[href="#addresses"]' => qr/^Your addresses/)->element_exists('nav.sidenav--page a.sidenav__item[href="#blocked"] .badge')->element_exists('nav.sidenav--page a[href="#domains"]')->text_is('nav.sidenav--page a[href="#block-one"]' => 'Block/Unblock an address')->element_exists('nav.sidenav--page a[href="#password"]')->element_exists('nav.sidenav--page a[href="#sessions"] .badge')
+       ->element_exists_not('nav.sidenav--page a[href="#footer-link"]', 'no footer-link item without the mail table')->element_exists('nav.sidenav--page a[href="#addresses"].is-active', 'the first item marked')->element_exists_not('nav.sidenav--page .sidenav__foot', 'no foot on the account page')
+       ->text_is('details#block-one summary h2' => 'Block/Unblock an address')->element_exists('details#block-one form#block-form[action="/account/block"] input[name=address][data-suggest="/account/suggest"][data-suggest-key=address]', 'one box with suggestions')
+       ->element_exists('details#block-one form#block-form button[formaction="/account/unblock"]', 'the Unblock button posts to /account/unblock')->element_exists('section#password')->element_exists('section#sessions')->text_is('.topbar a[href="/admin"]' => 'Admin');
+    # /account/suggest: her addresses, the blocked ones marked, ten at most
+    $store->{aliases}{'shop@ann.home.test'} = { alias_id => 50, address => 'shop@ann.home.test', account_id => 1, enabled => 0, blocked_at => '2026-12-10 09:30:00+00', blocked_via => 'page' };
+    $store->{aliases}{'shopping@ann.home.test'} = { alias_id => 51, address => 'shopping@ann.home.test', account_id => 1, enabled => 1 };
+    $store->{aliases}{'other@home.test'} = { alias_id => 52, address => 'other@home.test', account_id => 2, enabled => 1 };
+    $ta->get_ok('/account/suggest?q=s')->status_is(200)->json_is('' => [], 'one character: nothing');
+    $ta->get_ok('/account/suggest?q=SHOP')->status_is(200)->json_is('/0/address' => 'shop@ann.home.test')->json_is('/0/blocked' => JSON::PP::true)->json_is('/1/address' => 'shopping@ann.home.test')->json_is('/1/blocked' => JSON::PP::false)->header_is('Cache-Control' => 'no-store');
+    is scalar @{ $ta->tx->res->json }, 2, 'hers alone, not another account\'s'; is_deeply [ sort keys %{ $ta->tx->res->json->[0] } ], [qw(address blocked)], 'the shape: address, blocked';
+    $store->{aliases}{"s$_\@ann.home.test"} = { alias_id => 100 + $_, address => "s$_\@ann.home.test", account_id => 1, enabled => 1 } for 1 .. 12;
+    is scalar @{ $ta->get_ok('/account/suggest?q=ann.home')->tx->res->json }, 10, 'ten at most';
+    $store->{aliases}{'hop@ann.home.test'} = { alias_id => 60, address => 'hop@ann.home.test', account_id => 1, enabled => 1 };
+    is_deeply [ map { $_->{address} } @{ $ta->get_ok('/account/suggest?q=hop')->tx->res->json } ], [qw(hop@ann.home.test shop@ann.home.test shopping@ann.home.test)], 'the ones starting with the text first, then by name';
+    delete $store->{aliases}{$_} for 'shop@ann.home.test', 'shopping@ann.home.test', 'other@home.test', 'hop@ann.home.test', map { "s$_\@ann.home.test" } 1 .. 12;
+    $ta->app->fleet_overview_file(undef);
 }
 
 done_testing;

@@ -137,6 +137,21 @@ sub quotas ($self, @set) {
     require Hearth::Quotas;
     return $self->{quotas} = Hearth::Quotas->new(dbh => $dbh);
 }
+# the admin requests and the features' facts (Hearth::Fleet::Requests on the store's dbh, following it when the store
+# reconnects; docs/fleet.md "Admin requests"): undef while the suite's database has no fleet.requests table (nodes
+# before 0.89.0, a suite whose fleet feature has no database) or the module is not installed -- every page then says so
+# where a button would be. A table that is not there is looked for again after a minute, so a migration shows up
+# without a restart. A fake in tests, or undef set by hand for none.
+sub requests ($self, @set) {
+    if (@set) { $self->{requests} = $set[0]; $self->{requests_set} = 1; return $self }
+    return $self->{requests} if $self->{requests_set};
+    my $dbh = eval { my $s = $self->store; $s->can('dbh') ? $s->dbh : undef } or return undef;
+    my $r = $self->{requests_state} //= {};
+    return $r->{obj} if $r->{dbh} && $r->{dbh} == $dbh && ($r->{obj} || time - $r->{checked} < 60);
+    my $obj = eval { require Hearth::Fleet::Requests; my $q = Hearth::Fleet::Requests->new(dbh => $dbh); $q->table_ok ? $q : undef };
+    %$r = (dbh => $dbh, obj => $obj, checked => time);
+    return $obj;
+}
 # the cookie-signing secret every login node of the suite shares (docs/login.md): /etc/hearth/secrets/login.secret,
 # made by `hearth enable login`, carried by hearth export | import, readable by the hearth group. Without it (a daemon
 # run by hand, the tests) a random one -- good for this process alone.
@@ -193,6 +208,7 @@ sub startup ($self) {
     $act->post('/unblock')->to('main#address_unblock');
     $act->post('/blocklink')->to('main#blocklink_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
+    $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
     # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live
@@ -203,11 +219,19 @@ sub startup ($self) {
     my $blk = $r->under('/block/:token')->to('main#same_origin');
     $blk->post('/')->to('main#block');
     $blk->post('/unblock')->to('main#block_unblock');
-    # the admin page: accounts, roles, password resets -- for the admin role
+    # the admin page (docs/login.md, "The admin page"): one shell with a menu at the left, for the admin role
     my $adm = $r->under('/admin')->to('main#admin_only');
     $adm->get('/')->to('main#admin');
     $adm->get('/fleet')->to('main#admin_fleet');
     $adm->get('/fleet.json')->to('main#admin_fleet_json');
+    $adm->get('/accounts')->to('main#admin_accounts');
+    $adm->get('/accounts/suggest')->to('main#admin_suggest');
+    $adm->get('/accounts/show')->to('main#admin_account');
+    $adm->get('/invite')->to('main#admin_invite_page');
+    $adm->get('/features')->to('main#admin_features');
+    $adm->get('/features/:name')->to('main#admin_feature');
+    $adm->get('/activity')->to('main#admin_activity');
+    $adm->get('/requests')->to('main#admin_requests');
     my $aact = $adm->under('/')->to('main#same_origin');
     $aact->post('/accounts')->to('main#admin_add');
     $aact->post('/accounts/status')->to('main#admin_status');
@@ -216,6 +240,13 @@ sub startup ($self) {
     $aact->post('/accounts/link')->to('main#admin_link');
     $aact->post('/accounts/invite')->to('main#admin_invite');
     $aact->post('/accounts/limit')->to('main#admin_limit');
+    $aact->post('/accounts/delete')->to('main#admin_delete');
+    $aact->post('/requests')->to('main#admin_request_add');
+    $aact->post('/requests/cancel')->to('main#admin_request_cancel');
+    # the words templates need: a stamp (unix seconds, or a database string) as "2026-12-23 10:40", a status in words
+    $self->helper(when_text   => sub ($c, $x) { Hearth::Login::App::Controller::Main::when_text($x) });
+    $self->helper(ago_text    => sub ($c, $x) { Hearth::Login::App::Controller::Main::ago_text($x) });
+    $self->helper(status_word => sub ($c, $x) { Hearth::Login::App::Controller::Main::status_word($x) });
 }
 
 sub _random ($n) {
@@ -274,8 +305,20 @@ sub account ($c, %o) {
     my @masked = $c->masked_addresses;
     # the blocks: Your addresses (delivering; an administrator's catch-all row is a domain, below), Blocked addresses, Your domains
     my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
-    $c->stash(s => $s, own_domain => $c->own_domain, delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ],
-              sessions => \@sessions, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'));
+    my @blocked = blocked_rows(@masked);
+    my @domains = $c->domains_of;
+    # the menu at the left: one item per block, with its count; the first is marked, the page's script moves the mark to
+    # the block chosen and opens it (the layout draws the menu from `nav`, as the admin pages')
+    my @nav = ({ href => '#addresses', label => 'Your addresses', badge => scalar @delivering, active => 1 },
+               { href => '#blocked',   label => 'Blocked addresses', badge => scalar @blocked },
+               { href => '#domains',   label => 'Your domains', badge => scalar @domains },
+               { href => '#block-one', label => 'Block/Unblock an address' },
+               ($blocklink ? { href => '#footer-link', label => 'The footer link in your mail' } : ()),
+               { href => '#password',  label => 'Password' },
+               { href => '#sessions',  label => 'Sessions', badge => scalar @sessions });
+    $c->stash(s => $s, own_domain => $c->own_domain, delivering => \@delivering, blocked => \@blocked, domains => \@domains,
+              sessions => \@sessions, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
+              nav => \@nav, nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
 
@@ -372,7 +415,7 @@ sub address_block ($c) {
     my $k = eval { $store->address_kind($s->{account_id}, $address, $c->app->mail_domains) };
     return $c->account(error => "$address is your own address; it cannot be blocked.") if $k && $k->{kind} eq 'primary';
     return $c->account(error => "$address is not one of your addresses" . (defined $own ? " (yours are anything\@$own)" : '') . '.') unless $k;
-    return $c->account(error => "$address is blocked already.") if $k->{alias} && !($k->{alias}{enabled} // 1);
+    if ($k->{alias} && !($k->{alias}{enabled} // 1)) { $c->flash(notice => "$address is blocked already: nothing to do."); return $c->redirect_to('/account') }
     eval { $store->block_alias($s->{account_id}, $address, via => 'page', domains => $c->app->mail_domains); 1 } or return $c->account(error => "$address could not be blocked: " . ($@ =~ s/\s+$//r));
     $c->flash(notice => "$address is blocked: mail to it is refused from now on.");
     return $c->redirect_to('/account');
@@ -383,9 +426,20 @@ sub address_unblock ($c) {
     my $s = $c->current;
     my $address = lc($c->param('address') // ''); $address =~ s/^\s+|\s+$//g;
     my $n = eval { $c->app->store->unblock_alias($s->{account_id}, $address, via => 'page') };
-    return $c->account(error => "$address is not a blocked address of yours.") unless $n;
+    if (!$n) { $c->flash(notice => "$address is not blocked: nothing to do."); return $c->redirect_to('/account') }
     $c->flash(notice => "$address is unblocked: mail to it reaches you again.");
     return $c->redirect_to('/account');
+}
+
+# GET /account/suggest?q=  -> [ { address, blocked } ]: the account's own addresses (the delivering and the blocked ones the page
+# lists) that contain the text, the ones starting with it first, ten at most, from two characters -- for the Block/Unblock box
+sub account_suggest ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $q = lc($c->param('q') // ''); $q =~ s/^\s+|\s+$//g;
+    return $c->render(json => []) if length $q < 2;
+    my @hit = sort { (CORE::index($b->{address}, $q) == 0) <=> (CORE::index($a->{address}, $q) == 0) || $a->{address} cmp $b->{address} } grep { CORE::index($_->{address}, $q) >= 0 } $c->masked_addresses;
+    splice @hit, 10 if @hit > 10;
+    return $c->render(json => [ map { { address => $_->{address}, blocked => ($_->{state} eq 'blocked' ? \1 : \0) } } @hit ]);
 }
 
 # the click-to-block link in your incoming mail: on (the default) or off for your account
@@ -408,6 +462,14 @@ sub sessions_clear ($c) {
 }
 
 # ---- the admin page ---------------------------------------------------------------------
+#
+# One shell for every page under /admin (docs/login.md, "The admin page"): the menu at the left -- Home, Fleet,
+# Accounts, Invite, Features (with Certificates, Backups, Mail and Fleet upgrades when the suite has them), Activity,
+# Requests -- and the page at the right. A handler gathers its stash and calls admin_render, which adds what every
+# page shares: the visitor, the menu with its active item, the flash notice or error. Nothing here asks a node
+# anything: the fleet overview and the features' facts are read from the suite's database, and a button that needs a
+# node writes a request there (Hearth::Fleet::Requests), which the node's hearth-fleet-requests.timer takes within a
+# minute; without the requests table (nodes before 0.89.0) every page renders and says so where the button would be.
 
 sub is_admin ($s) { return $s && grep { $_ eq 'admin' } split /,/, ($s->{roles} // '') }
 
@@ -420,14 +482,144 @@ sub admin_only ($c) {
     return undef;
 }
 
-sub admin ($c, %o) {
+# the sentence every page says where a button would be, without the requests table
+use constant NO_QUEUE => 'The request queue is not set up on this suite yet (it needs hearthd 0.89.0 on the nodes and the fleet feature with a database).';
+
+# ---- words: stamps, statuses, request kinds and audit events ---------------------------------------------------
+
+# a stamp as the page says it: unix seconds (the requests and facts) or a database string ('2026-12-23 10:40:12+00')
+# both come out "2026-12-23 10:40"; nothing for nothing
+sub when_text ($x) {
+    return '' unless defined $x && length $x;
+    return POSIX::strftime('%Y-%m-%d %H:%M', localtime $x) if $x =~ /^\d{9,}(?:\.\d+)?$/;
+    return substr("$x", 0, 16);
+}
+# "40 s ago" for a unix stamp, the stamp's words otherwise
+sub ago_text ($x) {
+    return '' unless defined $x && length $x;
+    return Hearth::Fleet::Overview::ago(time - $x) if $x =~ /^\d{9,}(?:\.\d+)?$/;
+    return when_text($x);
+}
+# a status in the page's words: a disabled account is suspended
+my %STATUS_WORD = (active => 'active', disabled => 'suspended', archived => 'archived', deleted => 'deleted');
+sub status_word ($status) { return $STATUS_WORD{ $status // '' } // ($status // '') }
+
+# the request kinds the page knows (docs/fleet.md, "Admin requests"): the ones a button queues (fields: the form fields
+# that become args, target: the form names the node), and the purge-account kinds the Delete action queues itself
+my %KIND = (
+    'certificates.renew'     => { words => 'renew a certificate bundle', fields => [qw(bundle force)], button => 1 },
+    'backup.run'             => { words => 'back up a node now', fields => [], button => 1, target => 1 },
+    'fleet.upgrade'          => { words => 'upgrade the fleet', fields => [], button => 1 },
+    'mail.purge-account'     => { words => "remove a deleted account's mailbox" },
+    'drive.purge-account'    => { words => "remove a deleted account's drive folder" },
+    'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
+);
+# one request in words, with what it names: "renew the certificate bundle suite (forced)", "back up node-a now",
+# "remove the mailbox of ann@example.com"
+sub request_words ($kind, $args = {}, $target = undef) {
+    $args = {} unless ref $args eq 'HASH';
+    return (defined $args->{bundle} ? "renew the certificate bundle $args->{bundle}" : 'renew every certificate bundle that is due') . ($args->{force} ? ' (forced)' : '') if $kind eq 'certificates.renew';
+    return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
+    return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
+    if ($kind =~ /^(\w+)\.purge-account$/) {
+        my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+        return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));
+    }
+    my $k = $KIND{$kind};
+    return $k ? $k->{words} : $kind;
+}
+# the arguments of a request for the table, without anything that looks like a secret
+sub args_text ($args) {
+    return '' unless ref $args eq 'HASH' && %$args;
+    return join(', ', map { "$_ " . (ref $args->{$_} ? JSON::PP->new->canonical->encode($args->{$_}) : $args->{$_} // '') } grep { !/pass|secret|token|key|hash/i } sort keys %$args);
+}
+# an audit event in words, with what its details say (the address, the role, the mail that failed)
+sub event_words ($event, $d) {
+    $d = {} unless ref $d eq 'HASH';
+    my %w = (
+        'login.ok' => 'signed in', 'login.basic' => 'signed in with a password (an app)', 'login.failed' => 'sign-in failed', 'login.throttled' => 'sign-in refused: too many failures',
+        'password.set' => 'password set', 'account.created' => 'account created', 'account.disabled' => 'suspended', 'account.active' => 'active again',
+        'account.archived' => 'archived', 'account.deleted' => 'deleted', 'account.purged' => 'removed for good', 'sessions.cleared' => 'signed out everywhere else',
+        'reset.requested' => 'asked for a reset link', 'blocklink.on' => 'footer link in mail turned on', 'blocklink.off' => 'footer link in mail turned off',
+        'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
+        'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
+        'logout' => 'signed out',
+    );
+    my $w = $w{$event} // $event;
+    $w = ($event eq 'role.granted' ? 'role granted' : 'role revoked') . (defined $d->{role} ? ": $d->{role}" : '') if $event =~ /^role\.(granted|revoked)$/;
+    $w .= " $d->{address}" if $event =~ /^alias\./ && defined $d->{address};
+    $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
+    $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
+    $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
+    return $w;
+}
+
+# ---- the shell --------------------------------------------------------------------------------------------------
+
+# the overview once per request (Hearth::Fleet::Overview::load reads the suite's database)
+sub fleet_overview ($c) {
+    return $c->stash->{_ov} if exists $c->stash->{_ov};
+    return $c->stash->{_ov} = scalar Hearth::Fleet::Overview::load(store => $c->app->fleet_store, path => $c->app->fleet_overview_file);
+}
+# the facts the nodes wrote, once per request: all of them, or one feature's ([ { feature, node, facts, at } ] by node)
+sub facts ($c, $feature = undef) {
+    my $all = $c->stash->{_facts} //= do { my $rq = $c->app->requests; [ $rq ? eval { $rq->facts } : () ] };
+    return @$all unless defined $feature;
+    return grep { ($_->{feature} // '') eq $feature } @$all;
+}
+# the features the suite has, by name: the overview's columns and the facts' features
+sub suite_features ($c) {
+    my $ov = $c->fleet_overview;
+    my %have = map { $_ => 1 } @{ $ov ? $ov->{features} // [] : [] };
+    $have{ $_->{feature} }++ for grep { defined $_->{feature} } $c->facts;
+    return \%have;
+}
+# the menu: every page's items, the active one marked, Requests with the in-flight count
+sub admin_nav ($c, $active) {
+    my $have = $c->suite_features;
+    my $rq = $c->app->requests;
+    my $inflight = $rq ? eval { $rq->in_flight } // 0 : 0;
+    my @items = (
+        { key => 'home',     href => '/admin',          label => 'Home' },
+        { key => 'fleet',    href => '/admin/fleet',    label => 'Fleet' },
+        { key => 'accounts', href => '/admin/accounts', label => 'Accounts' },
+        { key => 'invite',   href => '/admin/invite',   label => 'Invite' },
+        { key => 'features', href => '/admin/features', label => 'Features' },
+        ($have->{certificates} ? { key => 'certificates', href => '/admin/features/certificates', label => 'Certificates', sub => 1 } : ()),
+        ($have->{backup}       ? { key => 'backups',      href => '/admin/features/backups',      label => 'Backups', sub => 1 } : ()),
+        ($have->{mail}         ? { key => 'mail',         href => '/admin/features/mail',         label => 'Mail', sub => 1 } : ()),
+        ($have->{fleet} || $have->{node} ? { key => 'upgrades', href => '/admin/features/fleet',  label => 'Fleet upgrades', sub => 1 } : ()),
+        { key => 'activity', href => '/admin/activity', label => 'Activity' },
+        { key => 'requests', href => '/admin/requests', label => 'Requests', badge => ($inflight ? $inflight : undef) },
+    );
+    $_->{active} = ($_->{key} eq $active) ? 1 : 0 for @items;
+    return \@items;
+}
+# render a page of the shell: the template, which menu item is active, and the page's own stash; error => renders 400
+sub admin_render ($c, $template, %o) {
     my $s = $c->current;
+    my $active = delete $o{active} // ($template =~ s/^admin_//r);
+    my $notice = delete $o{notice} // $c->flash('notice');
+    my $error  = delete $o{error}  // $c->flash('error');
+    my $status = delete $o{status} // (defined $error ? 400 : 200);
+    $c->res->headers->cache_control('no-store');
+    $c->stash(s => $s, nav => $c->admin_nav($active), nav_label => 'Admin', nav_foot => [ { href => '/account', label => 'Your account' } ],
+              notice => $notice, error => $error, now => time, requests_ok => ($c->app->requests ? 1 : 0), %o);
+    return $c->render($template, status => $status);
+}
+# where an account's page is
+sub account_url ($a) { return '/admin/accounts/show?email=' . Mojo::Util::url_escape(lc($a->{email} // '')) }
+
+# ---- Home ----------------------------------------------------------------------------------------------------------
+
+# the problems from the overview, the accounts by status, the requests in flight, a search box
+sub admin ($c, %o) {
     my $store = $c->app->store;
-    my @accounts = eval { @{ $store->list(all => 1) } };
-    my @roles = eval { $store->known_roles };
-    $c->stash(s => $s, accounts => \@accounts, roles => [ map { $_->{role} } @roles ], notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
-              ov => $c->fleet_overview, now => time, limits => $c->limits);
-    return $c->render('admin', status => ($o{error} ? 400 : 200));
+    my $ov = $c->fleet_overview;
+    my $rq = $c->app->requests;
+    $c->admin_render('admin_home', active => 'home', ov => $ov, problems => [ $ov ? Hearth::Fleet::Overview::problem_lines($ov) : () ],
+                     counts => (eval { $store->counts } // { active => 0, disabled => 0, archived => 0, deleted => 0 }), over => $c->over_limit,
+                     in_flight => ($rq ? eval { $rq->in_flight } // 0 : 0), recent => [ map { request_row($_) } ($rq ? eval { $rq->list(limit => 5) } : ()) ], %o);
 }
 
 # ---- limits: what each mailbox and drive folder holds and may hold (Hearth::Quotas, docs/login.md "Limits") ----------------
@@ -445,35 +637,43 @@ sub limit_words ($row, $default_mb) {
     my $used = defined $row->{bytes} ? Hearth::Util::bytes_text($row->{bytes}) : 'use not recorded';
     return $used . ' of ' . Hearth::Util::size_text($limit) . ($row->{over} ? ' -- OVER' : '');
 }
+# the accounts over a limit, with their addresses (Hearth::Quotas::over_quota joins the accounts): [ { account_id, email,
+# feature, bytes, limit_mb } ] by address -- the Accounts page's shortcut and its list
+sub over_limit ($c) {
+    my $q = $c->app->quotas or return [];
+    my @out;
+    for my $f (Hearth::Quotas::features()) {
+        next unless eval { $q->table_ok($f) };
+        my $d = eval { $q->default_mb($f) };
+        push @out, map { { %$_, feature => $f } } eval { $q->over_quota($f, $d) };
+    }
+    return [ sort { $a->{email} cmp $b->{email} || $a->{feature} cmp $b->{feature} } @out ];
+}
 
 # POST /admin/accounts/limit: email, feature (mail|drive), size ("500M", "2G", "1.5T", "0" or "unlimited", "default")
 sub admin_limit ($c) {
-    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $f = $c->param('feature') // '';
-    return $c->admin(error => "feature must be mail or drive.") unless grep { $_ eq $f } Hearth::Quotas::features();
+    return $c->admin_account_page($a, error => "feature must be mail or drive.") unless grep { $_ eq $f } Hearth::Quotas::features();
     my $q = $c->app->quotas;
     my $what = $f eq 'mail' ? 'mailbox' : 'drive folder';
-    return $c->admin(error => "The $f feature's tables are not in this suite's database: nothing to set.") unless $q && eval { $q->table_ok($f) };
+    return $c->admin_account_page($a, error => "The $f feature's tables are not in this suite's database: nothing to set.") unless $q && eval { $q->table_ok($f) };
     my $size = $c->param('size') // '';
     $size =~ s/^\s+|\s+$//g;
     if (lc $size eq 'default') {
-        eval { $q->clear_quota($f, $a->{account_id}); 1 } or return $c->admin(error => "Could not change the limit: " . ($@ =~ s/\s+$//r));     # no row to remove is fine: it was the default already
+        eval { $q->clear_quota($f, $a->{account_id}); 1 } or return $c->admin_account_page($a, error => "Could not change the limit: " . ($@ =~ s/\s+$//r));     # no row to remove is fine: it was the default already
         my $d = eval { $q->default_mb($f) };
         $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $d ? ' (' . Hearth::Util::size_text($d) . ').' : '.'));
-        return $c->redirect_to('/admin');
+        return $c->redirect_to(account_url($a));
     }
     my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : Hearth::Util::parse_size($size);
-    return $c->admin(error => "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); '$size' is not one.") unless defined $mb;
-    eval { $q->set_quota($f, $a->{account_id}, $mb); 1 } or return $c->admin(error => "Could not set the limit: " . ($@ =~ s/\s+$//r));
+    return $c->admin_account_page($a, error => "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); '$size' is not one.") unless defined $mb;
+    eval { $q->set_quota($f, $a->{account_id}, $mb); 1 } or return $c->admin_account_page($a, error => "Could not set the limit: " . ($@ =~ s/\s+$//r));
     $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($mb) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).'));
-    return $c->redirect_to('/admin');
+    return $c->redirect_to(account_url($a));
 }
 
 # ---- the fleet screen: the overview the masters' timer keeps, read, never asked for here --------------------------
-
-# the structure as last kept (Hearth::Fleet::Overview::load: the suite's database while fresh, else the fresher of it
-# and the file here), or undef when no master of the suite has refreshed it yet; the database handle is the login's own
-sub fleet_overview ($c) { return scalar Hearth::Fleet::Overview::load(store => $c->app->fleet_store, path => $c->app->fleet_overview_file) }
 
 sub admin_fleet ($c) {
     my $s = $c->current;
@@ -481,7 +681,7 @@ sub admin_fleet ($c) {
     $c->stash(s => $s, ov => $c->fleet_overview, now => time, compact => $compact);
     $c->res->headers->cache_control('no-store');
     return $c->render('fleet_grid', layout => undef) if $c->param('fragment');      # the page's repaint every 30 s
-    return $c->render('admin_fleet');
+    return $c->admin_render('admin_fleet', active => 'fleet');
 }
 
 sub admin_fleet_json ($c) {
@@ -492,61 +692,385 @@ sub admin_fleet_json ($c) {
     return $c->render(json => { %$ov, age_seconds => Hearth::Fleet::Overview::age($ov, $now), stale => (Hearth::Fleet::Overview::stale($ov, $now) ? \1 : \0) });
 }
 
-# the account an admin action names: active or disabled, never yourself for status and role
+# ---- Accounts: the search, the list, the account page and its actions ------------------------------------------------
+
+# the account an admin action names: anything but a deprovisioned one (the row carries its status and stamps)
 sub _admin_target ($c, $email) {
     my $a = ($email // '') =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $c->app->store->find($email) } : undef;
     return $a && $a->{status} ne 'deleted' ? $a : undef;
 }
 
+# the search page: a box with suggestions, the shortcuts with their counts (suspended, archived, over a limit), and a
+# list when asked for one -- ?q= the matches (50 at most), ?status=disabled|archived those, ?status=over the accounts
+# over a limit. Never every account: that list grows for ever.
+sub admin_accounts ($c, %o) {
+    my $store = $c->app->store;
+    my $q = $c->param('q') // ''; $q =~ s/^\s+|\s+$//g;
+    my $status = $c->param('status') // '';
+    my $over = $c->over_limit;
+    my ($rows, $listing);
+    if (length $q) { $rows = eval { $store->search($q, limit => 50) } // []; $listing = "matching '$q'" }
+    elsif ($status =~ /^(disabled|archived)$/) { $rows = eval { $store->list(status => $status) } // []; $listing = $status eq 'disabled' ? 'suspended' : 'archived' }
+    elsif ($status eq 'over') {
+        my %by;
+        for my $r (@$over) {
+            my $row = $by{ $r->{email} } //= { email => $r->{email}, status => 'active', over => [] };
+            push @{ $row->{over} }, ($r->{feature} eq 'mail' ? 'mailbox ' : 'drive ') . Hearth::Util::bytes_text($r->{bytes}) . ' of ' . Hearth::Util::size_text($r->{limit_mb});
+        }
+        $rows = [ map { $by{$_} } sort keys %by ]; $listing = 'over a limit';
+    }
+    my %over_who = map { $_->{email} => 1 } @$over;
+    $c->admin_render('admin_accounts', active => 'accounts', q => $q, filter => $status, rows => $rows, listing => $listing,
+                     counts => (eval { $store->counts } // { active => 0, disabled => 0, archived => 0, deleted => 0 }), over_count => scalar(keys %over_who), %o);
+}
+
+# GET /admin/accounts/suggest?q=  -> [ { email, display_name, status } ], from two characters, ten at most
+sub admin_suggest ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $q = $c->param('q') // ''; $q =~ s/^\s+|\s+$//g;
+    return $c->render(json => []) if length $q < 2;
+    my $rows = eval { $c->app->store->search($q, limit => 10) } // [];
+    splice @$rows, 10 if @$rows > 10;
+    return $c->render(json => [ map { { email => $_->{email}, display_name => $_->{display_name}, status => $_->{status} } } @$rows ]);
+}
+
+# GET /admin/accounts/show?email=  -- the account page; a box submitted with something that is not an account becomes a search
+sub admin_account ($c) {
+    my $email = $c->param('email') // ''; $email =~ s/^\s+|\s+$//g;
+    my $a = _admin_target($c, $email) or return $c->redirect_to(length $email ? '/admin/accounts?q=' . Mojo::Util::url_escape($email) : '/admin/accounts');
+    return $c->admin_account_page($a);
+}
+# the page itself, for a handler that has the row: who, status in words with its stamp, roles, since, last sign-in,
+# sessions, the limits, the recent activity, and the actions as panels (which ones depends on the status and on whether
+# the account is the visitor's own)
+sub admin_account_page ($c, $a, %o) {
+    my $store = $c->app->store;
+    my $s = $c->current;
+    my @roles = eval { $store->roles_of($a->{account_id}) };
+    my @sessions = eval { $store->sessions_of($a->{account_id}) };
+    my @audit = eval { $store->audit_rows(email => $a->{email}, limit => 200) };
+    my ($last_login) = grep { ($_->{event} // '') =~ /^login\.(ok|basic)$/ } @audit;
+    my @recent = map { audit_row($_) } @audit[0 .. ($#audit < 9 ? $#audit : 9)];
+    return $c->admin_render('admin_account', active => 'accounts', a => $a, roles => \@roles, sessions => scalar @sessions, last_login => $last_login, recent => \@recent,
+                            limits => $c->limits, has_password => (eval { $store->password_hash($a->{account_id}) } ? 1 : 0), me => ($a->{account_id} == $s->{account_id} ? 1 : 0),
+                            store_features => [ $c->store_features ], %o);
+}
+
+# POST /admin/accounts: a new account with a password (the Invite page's second form)
 sub admin_add ($c) {
     my $store = $c->app->store;
     my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
     my $name  = $c->param('name') // ''; $name =~ s/^\s+|\s+$//g;
     my $pw    = $c->param('password') // '';
     my $admin = $c->param('admin') ? 1 : 0;
-    return $c->admin(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return $c->admin(error => 'The password must be at least 10 characters.') if length($pw) < 10;
-    return $c->admin(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
+    return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return $c->admin_invite_page(error => 'The password must be at least 10 characters.') if length($pw) < 10;
+    return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
     my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => Hearth::Identity::Password::hash($pw), roles => [ 'user', ($admin ? 'admin' : ()) ]) };
-    return $c->admin(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
+    return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
     $c->flash(notice => "$email added" . ($admin ? ' with the admin role.' : '.'));
-    return $c->redirect_to('/admin');
+    return $c->redirect_to(account_url({ email => $email }));
 }
 
+# POST /admin/accounts/status: email, status=active|disabled|archived -- Suspend / Unsuspend, Archive / Restore
 sub admin_status ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
-    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $to = $c->param('status') // '';
-    return $c->admin(error => 'status must be active or disabled.') unless $to =~ /^(active|disabled)$/;
-    return $c->admin(error => 'You cannot disable your own account from here.') if $a->{account_id} == $s->{account_id} && $to eq 'disabled';
-    $store->set_status($a->{account_id}, $to);
-    $c->flash(notice => "$a->{email} is now $to.");
-    return $c->redirect_to('/admin');
+    return $c->admin_account_page($a, error => 'status must be active, disabled or archived.') unless $to =~ /^(active|disabled|archived)$/;
+    return $c->admin_account_page($a, error => 'You cannot ' . ($to eq 'disabled' ? 'suspend' : 'archive') . ' your own account from here.') if $a->{account_id} == $s->{account_id} && $to ne 'active';
+    my $was = $a->{status};
+    eval { $store->set_status($a->{account_id}, $to); 1 } or return $c->admin_account_page($a, error => "Could not change the status: " . ($@ =~ s/\s+$//r));
+    my %said = (active   => ($was eq 'archived' ? 'is restored: active again, back in the lists.' : 'is active again: they can sign in and get mail.'),
+                disabled => 'is suspended: signed out everywhere; sign-in and mail are refused until unsuspended.',
+                archived => 'is archived: locked out like a suspended account, everything kept, out of the lists. Restore brings it back.');
+    $c->flash(notice => "$a->{email} $said{$to}");
+    return $c->redirect_to(account_url($a));
 }
 
 sub admin_password ($c) {
     my $store = $c->app->store;
-    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $pw = $c->param('password') // '';
-    return $c->admin(error => 'The new password must be at least 10 characters.') if length($pw) < 10;
+    return $c->admin_account_page($a, error => 'The new password must be at least 10 characters.') if length($pw) < 10;
     $store->set_password($a->{account_id}, Hearth::Identity::Password::hash($pw));
     $store->delete_other_sessions($a->{account_id}, '');
     $c->flash(notice => "Password set for $a->{email}; their sessions were signed out.");
-    return $c->redirect_to('/admin');
+    return $c->redirect_to(account_url($a));
 }
 
 sub admin_role ($c) {
     my $s = $c->current;
     my $store = $c->app->store;
-    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my ($role, $what) = ($c->param('role') // '', $c->param('action') // '');
-    return $c->admin(error => "Unknown role '$role'.") unless grep { $_->{role} eq $role } $store->known_roles;
-    return $c->admin(error => 'action must be grant or revoke.') unless $what =~ /^(grant|revoke)$/;
-    return $c->admin(error => 'You cannot take the admin role from your own account from here.') if $what eq 'revoke' && $role eq 'admin' && $a->{account_id} == $s->{account_id};
+    return $c->admin_account_page($a, error => "Unknown role '$role'.") unless grep { $_->{role} eq $role } $store->known_roles;
+    return $c->admin_account_page($a, error => 'action must be grant or revoke.') unless $what =~ /^(grant|revoke)$/;
+    return $c->admin_account_page($a, error => 'You cannot take the admin role from your own account from here.') if $what eq 'revoke' && $role eq 'admin' && $a->{account_id} == $s->{account_id};
     $what eq 'grant' ? $store->grant($a->{account_id}, $role) : $store->revoke($a->{account_id}, $role);
     $c->flash(notice => "$a->{email}: $role " . ($what eq 'grant' ? 'granted.' : 'revoked.'));
-    return $c->redirect_to('/admin');
+    return $c->redirect_to(account_url($a));
+}
+
+# the features that keep something of an account outside identity, as far as the suite has them: the overview's columns,
+# else (no overview yet) the features whose quota tables are in the database, else all three
+sub store_features ($c) {
+    my @all = qw(mail drive calendar);
+    if (my $ov = $c->fleet_overview) { my %have = map { $_ => 1 } @{ $ov->{features} // [] }; return grep { $have{$_} } @all }
+    if (my $q = $c->app->quotas) { my @t = grep { eval { $q->table_ok($_) } } Hearth::Quotas::features(); return @t if @t }
+    return @all;
+}
+
+# POST /admin/accounts/delete: email, confirm (the address, typed) -- the identity rows go now (status deleted: sessions
+# and credentials gone, then purge: the account row and everything hanging from it), and one request per store feature
+# asks its nodes to remove the mailbox, the drive folder, the calendars; without the requests table those stay and the
+# notice names the command
+sub admin_delete ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $typed = lc($c->param('confirm') // ''); $typed =~ s/^\s+|\s+$//g;
+    return $c->admin_account_page($a, error => "Type the address $a->{email} to confirm the deletion.") unless $typed eq lc $a->{email};
+    return $c->admin_account_page($a, error => 'You cannot delete your own account from here.') if $a->{account_id} == $s->{account_id};
+    my @features = $c->store_features;
+    eval { $store->set_status($a->{account_id}, 'deleted'); 1 } or return $c->admin_account_page($a, error => "Could not delete $a->{email}: " . ($@ =~ s/\s+$//r));
+    eval { $store->delete_other_sessions($a->{account_id}, '') };
+    my $rq = $c->app->requests;
+    my (@queued, @failed);
+    for my $f ($rq ? @features : ()) {
+        my $id = eval { $rq->add(kind => "$f.purge-account", args => { email => lc $a->{email}, account_id => $a->{account_id} + 0 }, target => undef, asked_by => $s->{email}) };
+        defined $id ? push(@queued, $f) : push(@failed, "$f (" . ($@ =~ s/\s+$//r) . ')');
+    }
+    eval { $store->purge($a->{account_id}); 1 } or return $c->admin_accounts(error => "$a->{email} is deleted and locked out, but its rows could not be removed: " . ($@ =~ s/\s+$//r));
+    my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+    my $list = sub (@f) { my @w = map { $what{$_} } @f; @w > 1 ? join(', ', @w[0 .. $#w - 1]) . ' and ' . $w[-1] : $w[0] // '' };
+    my $notice = "$a->{email} is deleted: the account, its addresses, roles and sessions are gone now.";
+    if (@queued)  { $notice .= ' The ' . $list->(@queued) . ' ' . (@queued == 1 && $queued[0] ne 'calendar' ? 'is' : 'are') . ' removed by the nodes within a minute: see Requests.' }
+    if (@failed)  { $notice .= ' Could not queue the removal of: ' . join('; ', @failed) . '.' }
+    if (!$rq && @features) { $notice .= ' The ' . $list->(@features) . ' stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
+    $c->flash(notice => $notice);
+    return $c->redirect_to('/admin/accounts');
+}
+
+# ---- Invite: the invitation form and the add-account form ------------------------------------------------------------
+
+sub admin_invite_page ($c, %o) { return $c->admin_render('admin_invite', active => 'invite', %o) }
+
+# a reset link for an account, or an invitation when it has no password yet: mailed to the address, or shown for the
+# admin to hand over any other way
+sub admin_link ($c) {
+    my $store = $c->app->store;
+    my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
+    my $how  = ($c->param('how') // 'show') eq 'mail' ? 'mail' : 'show';
+    my $kind = $store->password_hash($a->{account_id}) ? 'reset' : 'invite';
+    my $raw  = $store->create_token($a->{account_id}, $kind, $kind eq 'reset' ? $c->app->reset_hours : $c->app->invite_days * 24);
+    my $link = $c->link_base . "/reset/$raw";
+    my $life = $kind eq 'reset' ? $c->app->reset_hours . ' hours' : $c->app->invite_days . ' days';
+    if ($how eq 'mail') {
+        eval { $c->app->mailer->send(to => $a->{email}, ($kind eq 'reset' ? $c->reset_mail($a, $link) : $c->invite_mail($a, $link))); 1 }
+            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($a->{account_id}, $kind, $e) }; return $c->admin_account_page($a, error => "Could not mail $a->{email} ($e). Hand the link over yourself; it works once, for $life: $link") };
+        $c->flash(notice => ($kind eq 'reset' ? 'A reset link' : 'An invitation') . " was mailed to $a->{email}; it works once, for $life.");
+        return $c->redirect_to(account_url($a));
+    }
+    return $c->admin_account_page($a, notice => ($kind eq 'reset' ? 'Reset link' : 'Invitation link') . " for $a->{email}, once, for $life -- hand it over yourself: $link");
+}
+
+# a new account without a password, and its invitation link (mailed, or shown)
+sub admin_invite ($c) {
+    my $store = $c->app->store;
+    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
+    my $name  = $c->param('name') // ''; $name =~ s/^\s+|\s+$//g;
+    my $admin = $c->param('admin') ? 1 : 0;
+    my $how   = ($c->param('how') // 'mail') eq 'show' ? 'show' : 'mail';
+    return $c->admin_invite_page(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return $c->admin_invite_page(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
+    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ]) };
+    return $c->admin_invite_page(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
+    my $a = { account_id => $id, email => $email, display_name => (length $name ? $name : undef) };
+    my $raw  = $store->create_token($id, 'invite', $c->app->invite_days * 24);
+    my $link = $c->link_base . "/reset/$raw";
+    my $life = $c->app->invite_days . ' days';
+    my $made = eval { $store->find($email) } // { %$a, status => 'active' };
+    if ($how eq 'mail') {
+        eval { $c->app->mailer->send(to => $email, $c->invite_mail($a, $link)); 1 }
+            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($id, 'invite', $e) }; return $c->admin_account_page($made, error => "$email added, but the invitation could not be mailed ($e). Hand the link over yourself; it works once, for $life: $link") };
+        $c->flash(notice => "$email added" . ($admin ? ' with the admin role' : '') . "; an invitation was mailed, it works once, for $life.");
+        return $c->redirect_to(account_url($a));
+    }
+    return $c->admin_account_page($made, notice => "$email added" . ($admin ? ' with the admin role' : '') . ". Invitation link, once, for $life -- hand it over yourself: $link");
+}
+
+# ---- Features: what the nodes report, and the buttons that ask them for something -----------------------------------
+
+# the number in a version, for sorting ("0.89.0" > "0.88.5")
+sub vnum ($v) { my @p = ($v // '') =~ /(\d+)/g; return join '', map { sprintf '%06d', $p[$_] // 0 } 0 .. 3 }
+# "in 12 days" / "expired 3 days ago" / "expires today"
+sub days_text ($d) { return 'unknown' unless defined $d; $d = int $d; return $d < 0 ? 'expired ' . (-$d) . ' day' . ($d == -1 ? '' : 's') . ' ago' : $d == 0 ? 'expires today' : "in $d day" . ($d == 1 ? '' : 's') }
+
+# one card per feature of the overview (and any feature only the facts know): how many nodes run it, how many cells are
+# ok / problem / down, the first problem line, and a headline from the facts when there are any
+sub admin_features ($c) {
+    my $ov = $c->fleet_overview;
+    my @names = @{ $ov ? $ov->{features} // [] : [] };
+    my %seen = map { $_ => 1 } @names;
+    push @names, sort grep { !$seen{$_}++ && $_ ne 'node' } map { $_->{feature} // '' } $c->facts;
+    my %page = (certificates => '/admin/features/certificates', backup => '/admin/features/backups', mail => '/admin/features/mail', fleet => '/admin/features/fleet');
+    my @cards;
+    for my $f (@names) {
+        my %card = (name => $f, nodes => 0, ok => 0, problem => 0, down => 0, first_problem => undef, href => $page{$f});
+        for my $n (@{ $ov ? $ov->{nodes} // [] : [] }) {
+            next unless $n->{reachable};
+            my $cell = $n->{features}{$f} or next;
+            next if ($cell->{state} // 'off') eq 'off';
+            $card{nodes}++;
+            $card{ $cell->{state} }++ if exists $card{ $cell->{state} };
+            $card{first_problem} //= ($n->{hostname} // $n->{node}) . ': ' . (join('; ', @{ $cell->{problems} // [] }) || ($cell->{state} eq 'down' ? 'a unit is not running' : 'not as it should be')) if $cell->{state} ne 'ok';
+        }
+        $card{headline} = $c->facts_headline($f);
+        push @cards, \%card;
+    }
+    return $c->admin_render('admin_features', active => 'features', cards => \@cards, ov => $ov);
+}
+# the one line a card says from its feature's facts, or undef
+sub facts_headline ($c, $f) {
+    if ($f eq 'certificates') {
+        my ($soon);
+        for my $r ($c->facts('certificates')) { for my $x (@{ $r->{facts}{certificates} // [] }, @{ $r->{facts}{bundles} // [] }) { next unless defined $x->{days_left}; $soon = { %$x, node => $r->{node} } if !$soon || $x->{days_left} < $soon->{days_left} } }
+        return $soon ? 'soonest expiry: ' . ($soon->{name} // $soon->{names}[0] // '?') . ' ' . days_text($soon->{days_left}) : undef;
+    }
+    if ($f eq 'backup') {
+        my ($old);
+        for my $r ($c->facts('backup')) { my $l = $r->{facts}{last}; my $at = ref $l eq 'HASH' ? $l->{at} : undef; $old = { node => $r->{node}, at => $at } if !$old || !defined $at || (defined $old->{at} && $at < $old->{at}) }
+        return $old ? 'oldest last archive: ' . $old->{node} . ', ' . (defined $old->{at} ? ago_text($old->{at}) : 'never') : undef;
+    }
+    if ($f eq 'mail') {
+        my @r = $c->facts('mail') or return undef;
+        my ($queue, $boxes) = (0, 0); for my $r (@r) { $queue += $r->{facts}{queue} // 0; $boxes = $r->{facts}{mailboxes} if ($r->{facts}{mailboxes} // 0) > $boxes }
+        return "queue: $queue message" . ($queue == 1 ? '' : 's') . ", $boxes mailbox" . ($boxes == 1 ? '' : 'es');
+    }
+    if ($f eq 'fleet') {
+        my @r = $c->facts('node') or return undef;
+        my %v; $v{ $_->{facts}{hearthd} // '?' }++ for @r;
+        my ($newest) = sort { vnum($b) cmp vnum($a) } grep { defined && length } map { $_->{facts}{candidate} } @r;
+        my @versions = sort { vnum($b) cmp vnum($a) } keys %v;
+        my $line = @versions == 1 ? "hearthd $versions[0] on " . scalar(@r) . ' node' . (@r == 1 ? '' : 's') : scalar(@versions) . ' versions of hearthd: ' . join(', ', map { "$_ on $v{$_}" } @versions);
+        $line .= "; $newest is in the repository" if $newest && grep { vnum($newest) gt vnum($_) } keys %v;
+        return $line;
+    }
+    return undef;
+}
+
+# /admin/features/<certificates|backups|mail|fleet>: the feature's page from its facts, with its buttons
+sub admin_feature ($c) {
+    my $name = $c->param('name') // '';
+    return $c->admin_certificates if $name eq 'certificates';
+    return $c->admin_backups      if $name eq 'backups';
+    return $c->admin_mail         if $name eq 'mail';
+    return $c->admin_upgrades     if $name eq 'fleet';
+    return $c->reply->not_found;
+}
+# the bundles (one row per name: the latest order wins when several nodes report it) with Renew now, then every node's
+# installed certificates
+sub admin_certificates ($c) {
+    my @rows = $c->facts('certificates');
+    my %bundle;
+    for my $r (@rows) { for my $b (@{ $r->{facts}{bundles} // [] }) { next unless defined $b->{name}; my $have = $bundle{ $b->{name} }; $bundle{ $b->{name} } = { %$b, node => $r->{node} } if !$have || ($b->{ordered_at} // 0) > ($have->{ordered_at} // 0) } }
+    my @nodes = map { { node => $_->{node}, at => $_->{at}, certificates => [ sort { ($a->{days_left} // 1e9) <=> ($b->{days_left} // 1e9) } @{ $_->{facts}{certificates} // [] } ], error => $_->{facts}{error} } } @rows;
+    return $c->admin_render('admin_certificates', active => 'certificates', bundles => [ sort { $a->{name} cmp $b->{name} } values %bundle ], nodes => \@nodes);
+}
+# per node: the last archive (when, size, ok), the repository, how many archives, Back up now
+sub admin_backups ($c) {
+    my @nodes = map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('backup');
+    return $c->admin_render('admin_backups', active => 'backups', nodes => \@nodes);
+}
+# per node: the queue, the mailboxes and when their use was counted, the DKIM selectors
+sub admin_mail ($c) {
+    my @nodes = map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('mail');
+    return $c->admin_render('admin_mail', active => 'mail', nodes => \@nodes);
+}
+# every node's hearthd and the apt candidate (node facts; the overview's version when a node has written no facts), and
+# Upgrade the fleet when a candidate is newer than some node's hearthd
+sub admin_upgrades ($c) {
+    my $ov = $c->fleet_overview;
+    my %row = map { $_->{node} => { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('node');
+    for my $n (@{ $ov ? $ov->{nodes} // [] : [] }) {
+        my $who = $n->{hostname} // $n->{node};
+        $row{$who} //= { node => $who, hearthd => $n->{hearthd}, from_overview => 1, reachable => $n->{reachable} };
+        $row{$who}{address} //= $n->{node};
+    }
+    my @nodes = sort { $a->{node} cmp $b->{node} } values %row;
+    my ($candidate) = sort { vnum($b) cmp vnum($a) } grep { defined && length } map { $_->{candidate} } @nodes;
+    my @behind = $candidate ? grep { defined $_->{hearthd} && vnum($_->{hearthd}) lt vnum($candidate) } @nodes : ();
+    my @masters = map { $_->{node} } grep { $_->{facts}{master} } $c->facts('fleet');
+    return $c->admin_render('admin_upgrades', active => 'upgrades', nodes => \@nodes, candidate => $candidate, behind => \@behind, masters => \@masters);
+}
+
+# ---- Activity: the identity audit log, newest first ------------------------------------------------------------------
+
+# one audit row for the page: when, who (the account's address, or the one the event names), the event in words, the client
+sub audit_row ($r) {
+    my $d = eval { JSON::PP->new->decode($r->{details} // '{}') };
+    $d = {} unless ref $d eq 'HASH';
+    return { %$r, who => $r->{email} // $d->{email} // '', words => event_words($r->{event} // '', $d), client => $d->{client} // '' };
+}
+sub admin_activity ($c) {
+    my $email = $c->param('email') // ''; $email =~ s/^\s+|\s+$//g;
+    my $last = $c->param('last') // 50; $last = $last =~ /^\d+$/ ? $last + 0 : 50; $last = 500 if $last > 500; $last = 1 if $last < 1;
+    my @rows = map { audit_row($_) } eval { $c->app->store->audit_rows((length $email ? (email => $email) : ()), limit => $last) };
+    return $c->admin_render('admin_activity', active => 'activity', rows => \@rows, email => $email, last => $last);
+}
+
+# ---- Requests: the queue, and the POSTs that add to it -----------------------------------------------------------------
+
+# a request row for the table
+sub request_row ($r) { return { %$r, words => request_words($r->{kind}, $r->{args}, $r->{target}), args_text => args_text($r->{args}) } }
+
+sub admin_requests ($c, %o) {
+    my $rq = $c->app->requests;
+    my @rows = map { request_row($_) } ($rq ? eval { $rq->list(limit => 50) } : ());
+    $c->stash(rows => \@rows, requests_ok => ($rq ? 1 : 0), now => time);
+    if ($c->param('fragment')) { $c->res->headers->cache_control('no-store'); return $c->render('requests_table', layout => undef) }
+    return $c->admin_render('admin_requests', active => 'requests', %o);
+}
+
+# where a POST goes back to: a page of ours under /admin, else the queue
+sub _admin_back ($back) { return (defined $back && $back =~ m{^/admin(?:/[A-Za-z0-9_./-]*)?(?:\?[A-Za-z0-9_.%=&@+-]*)?$} && $back !~ m{//}) ? $back : '/admin/requests' }
+
+# POST /admin/requests: kind (one a button queues), its fields, target for a kind that names a node, back
+sub admin_request_add ($c) {
+    my $s = $c->current;
+    my $kind = $c->param('kind') // '';
+    my $k = $KIND{$kind};
+    return $c->admin_requests(error => "Unknown request kind '$kind'.") unless $k && $k->{button};
+    my $rq = $c->app->requests or return $c->admin_requests(error => NO_QUEUE);
+    my %args;
+    for my $f (@{ $k->{fields} }) {
+        my $v = $c->param($f);
+        next unless defined $v && length $v;
+        if ($f eq 'force') { $args{force} = $v ? JSON::PP::true : JSON::PP::false; next }
+        return $c->admin_requests(error => "'$v' is not a $f.") unless $v =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+        $args{$f} = $v;
+    }
+    my $target;
+    if ($k->{target}) {
+        $target = $c->param('target') // '';
+        return $c->admin_requests(error => 'Which node? The form named none.') unless $target =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,253}$/;
+    }
+    my $id = eval { $rq->add(kind => $kind, args => \%args, target => $target, asked_by => $s->{email}) };
+    return $c->admin_requests(error => 'Could not queue the request: ' . ($@ =~ s/\s+$//r)) unless defined $id;
+    $c->flash(notice => 'queued: ' . request_words($kind, \%args, $target) . '; a node takes it within a minute.');
+    return $c->redirect_to(_admin_back($c->param('back')));
+}
+
+# POST /admin/requests/cancel: request_id -- a queued request only
+sub admin_request_cancel ($c) {
+    my $rq = $c->app->requests or return $c->admin_requests(error => NO_QUEUE);
+    my $id = $c->param('request_id') // '';
+    return $c->admin_requests(error => 'Which request?') unless $id =~ /^\d+$/;
+    my $n = eval { $rq->cancel($id + 0) };
+    $c->flash(notice => $n ? "Request $id is cancelled." : "Request $id was not queued any more: nothing to cancel.");
+    return $c->redirect_to('/admin/requests');
 }
 
 sub form ($c) {
@@ -714,49 +1238,6 @@ sub reset ($c) {
     $store->delete_other_sessions($t->{account_id}, '');
     $c->flash(notice => $t->{kind} eq 'invite' ? 'Your password is set. Sign in with it.' : 'Password changed; every session was signed out. Sign in with the new one.');
     return $c->redirect_to('/login');
-}
-
-# a one-time link for an account (a reset, or an invitation when it has no password yet):
-# mailed to the address, or shown for the admin to hand over any other way
-sub admin_link ($c) {
-    my $store = $c->app->store;
-    my $a = _admin_target($c, $c->param('email')) or return $c->admin(error => 'No such account.');
-    my $how  = ($c->param('how') // 'show') eq 'mail' ? 'mail' : 'show';
-    my $kind = $store->password_hash($a->{account_id}) ? 'reset' : 'invite';
-    my $raw  = $store->create_token($a->{account_id}, $kind, $kind eq 'reset' ? $c->app->reset_hours : $c->app->invite_days * 24);
-    my $link = $c->link_base . "/reset/$raw";
-    my $life = $kind eq 'reset' ? $c->app->reset_hours . ' hours' : $c->app->invite_days . ' days';
-    if ($how eq 'mail') {
-        eval { $c->app->mailer->send(to => $a->{email}, ($kind eq 'reset' ? $c->reset_mail($a, $link) : $c->invite_mail($a, $link))); 1 }
-            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($a->{account_id}, $kind, $e) }; return $c->admin(error => "Could not mail $a->{email} ($e). Hand the link over yourself; it works once, for $life: $link") };
-        $c->flash(notice => ($kind eq 'reset' ? 'A reset link' : 'An invitation') . " was mailed to $a->{email}; it works once, for $life.");
-        return $c->redirect_to('/admin');
-    }
-    return $c->admin(notice => ($kind eq 'reset' ? 'Reset link' : 'Invitation link') . " for $a->{email}, once, for $life -- hand it over yourself: $link");
-}
-
-# a new account without a password, and its invitation link (mailed, or shown)
-sub admin_invite ($c) {
-    my $store = $c->app->store;
-    my $email = lc($c->param('email') // ''); $email =~ s/^\s+|\s+$//g;
-    my $name  = $c->param('name') // ''; $name =~ s/^\s+|\s+$//g;
-    my $admin = $c->param('admin') ? 1 : 0;
-    my $how   = ($c->param('how') // 'mail') eq 'show' ? 'show' : 'mail';
-    return $c->admin(error => "'$email' is not an email address.") unless $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return $c->admin(error => "$email exists already.") if $store->find($email) || $store->find_alias($email);
-    my $id = eval { $store->create(email => $email, display_name => (length $name ? $name : undef), secret_hash => undef, roles => [ 'user', ($admin ? 'admin' : ()) ]) };
-    return $c->admin(error => "$email could not be added: " . ($@ =~ s/\s+$//r)) unless defined $id;
-    my $a = { account_id => $id, email => $email, display_name => (length $name ? $name : undef) };
-    my $raw  = $store->create_token($id, 'invite', $c->app->invite_days * 24);
-    my $link = $c->link_base . "/reset/$raw";
-    my $life = $c->app->invite_days . ' days';
-    if ($how eq 'mail') {
-        eval { $c->app->mailer->send(to => $email, $c->invite_mail($a, $link)); 1 }
-            or do { my $e = $@ =~ s/\s+$//r; eval { $store->mail_failed($id, 'invite', $e) }; return $c->admin(error => "$email added, but the invitation could not be mailed ($e). Hand the link over yourself; it works once, for $life: $link") };
-        $c->flash(notice => "$email added" . ($admin ? ' with the admin role' : '') . "; an invitation was mailed, it works once, for $life.");
-        return $c->redirect_to('/admin');
-    }
-    return $c->admin(notice => "$email added" . ($admin ? ' with the admin role' : '') . ". Invitation link, once, for $life -- hand it over yourself: $link");
 }
 
 sub login ($c) {
@@ -994,9 +1475,27 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 /* the limits of an account (admin): mailbox and drive, use of limit, each with its own small form; an account over a limit
    says so in words and in the skin's error colour (--error) */
 .limits-default{color:var(--text-secondary);margin-bottom:var(--space-4)}.limits-default span{margin-right:var(--space-4)}.limits-default small{display:block;color:var(--text-muted)}
-.item .limits{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:var(--space-2) var(--space-6);font-size:var(--app-sm);color:var(--text-secondary)}
-.item .limits form.limit{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}.item .limits .limit__words{min-width:14rem}.item .limits .form-input{width:12rem;min-height:32px;padding:2px 8px}
-.item .limits form.limit--over .limit__words{color:var(--error);font-weight:var(--weight-semibold)}.item.over .addr{color:var(--error)}
+.limits{display:flex;flex-wrap:wrap;gap:var(--space-2) var(--space-6);font-size:var(--app-sm);color:var(--text-secondary)}
+.limits form.limit{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}.limits .limit__words{min-width:14rem}.limits .form-input{width:12rem;min-height:32px;padding:2px 8px}
+.limits form.limit--over .limit__words{color:var(--error);font-weight:var(--weight-semibold)}.item.over .addr{color:var(--error)}
+/* the admin shell: the menu's sub-items (the Features pages) sit in from the left; the Features cards; an account's key/value
+   list and its action panels in a grid; the shortcut row; a status or a request's state in the skin's colours, never alone */
+.sidenav__item--sub{padding-left:calc(var(--space-3) + 1.25rem);font-size:var(--app-sm)}.sidenav--tree .sidenav__item--sub{min-height:34px}
+.crumbs{margin-bottom:var(--space-2);font-size:var(--app-sm)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(17rem,1fr));gap:var(--space-4)}.cards .panel+.panel{margin-top:0}.cards--home{margin-top:var(--space-6)}
+.card__name{font-size:var(--app-md);color:var(--silver-bright);font-weight:var(--weight-semibold)}.card__line{color:var(--text-secondary);font-size:var(--app-sm);margin:var(--space-2) 0 0;overflow-wrap:anywhere}
+.card__line--ok{color:var(--success)}.card__line--bad{color:var(--error)}.card__counts{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-2)}
+.cards .fleet__problems{margin-top:var(--space-2)}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-2) var(--space-6);margin:0}.kv dt{color:var(--text-muted);font-size:var(--app-sm)}.kv dd{margin:0;overflow-wrap:anywhere}
+.actions{display:grid;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr));gap:var(--space-4);margin-top:var(--space-6)}.actions .panel+.panel{margin-top:0}
+.actions .panel__body p{font-size:var(--app-sm)}.actions .form-actions{flex-wrap:wrap}.actions form+form{margin-top:0}.danger-zone{border-color:rgba(216,92,92,.5)}
+.shortcuts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:var(--space-4) 0 0}.shortcuts .badge{margin-left:var(--space-1)}
+.search-row{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:flex-start}.search-row .suggest{flex:1 1 20rem}.search-row .form-select{width:auto}
+.status--active{color:var(--success)}.status--disabled{color:var(--warning)}.status--archived{color:var(--text-muted)}.status--deleted{color:var(--error)}
+.state--queued{color:var(--info)}.state--running{color:var(--warning)}.state--done{color:var(--success)}.state--failed{color:var(--error)}.state--cancelled{color:var(--text-muted)}
+.result{white-space:pre-wrap;font-size:var(--app-xs);color:var(--text-secondary);max-width:32rem;overflow-wrap:anywhere}
+.table small.sub{display:block;color:var(--text-muted);font-size:var(--app-xs)}
+@media (max-width:860px){.kv{grid-template-columns:1fr}.kv dt{margin-top:var(--space-2)}}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
 /* a row the filter box hid (.item is a flex box, so [hidden] alone would not do) */
@@ -1031,9 +1530,31 @@ details.block[open] .when-closed,details.block:not([open]) .when-open{display:no
 .fleet__chips{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);margin-top:var(--space-2)}.fleet__chip{display:inline-block;padding:1px var(--space-2);border-radius:var(--radius-sm);font-size:var(--app-xs);border:1px solid var(--border-strong)}
 .fleet__chip--ok{color:var(--success);border-color:rgba(92,158,124,.4)}.fleet__chip--problem{color:var(--error);border-color:rgba(216,92,92,.5);background:rgba(216,92,92,.12)}.fleet__chip--down{color:#fff;background:rgba(216,92,92,.55);border-color:transparent}
 @media (max-width:860px){.fleet__wrap{display:none}.fleet__cards{display:block}}
-</style></head><body class="app">
+</style></head><body class="app<%= stash('nav') ? ' has-pane' : '' %>">
 <%= theme_header app => (stash('app_name') // 'Sign in'), email => (stash('menu_email') // ''), home => '/', links => (stash('links') // []) %>
+% if (my $nav = stash('nav')) {
+%# the page's own menu at the left (the admin pages, the account page): the notes pane's pattern -- the checkbox before
+%# .app__body is ticked by the bar's button on a phone and shows the menu as a drawer, the backdrop closes it
+<input type="checkbox" id="pane-toggle" class="sidenav-toggle sr-only" aria-label="Show the menu">
+<div class="app__body">
+<nav class="sidenav sidenav--tree sidenav--page" id="pane" aria-label="<%= stash('nav_label') // 'Menu' %>"<%== stash('nav_anchors') ? ' data-anchors="1"' : '' %>>
+%   for my $i (@$nav) {
+  <a class="sidenav__item<%= $i->{sub} ? ' sidenav__item--sub' : '' %><%= $i->{active} ? ' is-active' : '' %>" href="<%= $i->{href} %>"<%== $i->{active} ? ' aria-current="page"' : '' %>><%= $i->{label} %><% if (defined $i->{badge}) { %> <span class="badge"><%= $i->{badge} %></span><% } %></a>
+%   }
+%   if (my $foot = stash('nav_foot')) {
+  <div class="sidenav__foot">
+%     for my $i (@$foot) {
+    <a class="sidenav__item" href="<%= $i->{href} %>"><%= $i->{label} %></a>
+%     }
+  </div>
+%   }
+</nav>
+<label for="pane-toggle" class="pane-backdrop" aria-hidden="true"></label>
+<main class="app__main"><div class="pane-bar"><label for="pane-toggle" class="btn btn-ghost btn-sm">&#9776; <%= stash('nav_label') // 'Menu' %></label></div>
+<%= content %></main></div>
+% } else {
 <div class="app__body"><main class="app__main"><%= content %></main></div>
+% }
 <%= theme_footer %>
 <script>
 /* the fleet grid repaints itself: the "updated N s ago" line every second from the age the server gave, the
@@ -1049,7 +1570,36 @@ if(el()){age();setInterval(age,1000);setInterval(refresh,30000)}})();
    address lacks what is typed, and shows the list's "nothing matches" line when none is left. The list is complete without it. */
 (function(){var boxes=document.querySelectorAll('input[data-filter]');for(var k=0;k<boxes.length;k++){(function(i){var l=document.querySelector(i.getAttribute('data-filter'));if(!l)return;
 var rows=l.querySelectorAll('.item[data-a]'),none=l.querySelector('.nomatch');
+
 i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for(var j=0;j<rows.length;j++){var hit=!q||rows[j].getAttribute('data-a').indexOf(q)>-1;rows[j].hidden=!hit;if(hit)n++}if(none)none.hidden=n>0})})(boxes[k])}})();
+/* a block that repaints itself: [data-src][data-every] (the requests table, every 15 s) is fetched and replaced by the same markup */
+(function(){var els=document.querySelectorAll('[data-src][data-every]');for(var k=0;k<els.length;k++){(function(id,src,every){if(!id)return;setInterval(function(){var f=document.getElementById(id);if(!f)return;
+fetch(src,{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(h){var t=document.createElement('div');t.innerHTML=h;var n=t.querySelector('#'+id);if(n)f.replaceWith(n)}).catch(function(){})},every*1000)})(els[k].id,els[k].getAttribute('data-src'),+els[k].getAttribute('data-every')||15)}})();
+/* suggestions under a box: input[data-suggest="/url"] asks it with ?q= from two characters (a short pause after typing) and lists at most
+   ten answers under the box; a click or Enter fills the box with the answer's data-suggest-key field (email, address), arrows move,
+   Escape closes. The box is a plain field without this: Open still searches. */
+(function(){var boxes=document.querySelectorAll('input[data-suggest]');for(var k=0;k<boxes.length;k++){(function(i){
+var url=i.getAttribute('data-suggest'),key=i.getAttribute('data-suggest-key')||'email',list=document.createElement('div');list.className='suggest__list';list.hidden=true;i.insertAdjacentElement('afterend',list);
+var items=[],sel=-1,timer=0,last='';
+function close(){list.hidden=true;list.innerHTML='';items=[];sel=-1}
+function pick(n){if(n<0||n>=items.length)return;i.value=items[n][key]||'';close();i.focus()}
+function words(it){var s=[];if(it.display_name)s.push(it.display_name);if(it.status&&it.status!=='active')s.push({disabled:'suspended'}[it.status]||it.status);if('blocked' in it)s.push(it.blocked?'blocked':'delivering');return s.join(' \u00b7 ')}
+function paint(){list.innerHTML='';for(var j=0;j<items.length;j++){var d=document.createElement('div');d.className='suggest__item'+(j===sel?' is-active':'');var b=document.createElement('b');b.textContent=items[j][key]||'';d.appendChild(b);
+var w=words(items[j]);if(w){var m=document.createElement('small');m.textContent=' '+w;d.appendChild(m)}(function(n){d.addEventListener('mousedown',function(e){e.preventDefault();pick(n)})})(j);list.appendChild(d)}list.hidden=!items.length}
+function ask(){var q=i.value.trim();if(q.length<2){close();last='';return}if(q===last)return;last=q;
+fetch(url+'?q='+encodeURIComponent(q),{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.ok?r.json():[]}).then(function(a){if(i.value.trim()!==q)return;items=(a||[]).slice(0,10);sel=-1;paint()}).catch(function(){})}
+i.setAttribute('autocomplete','off');
+i.addEventListener('input',function(){clearTimeout(timer);timer=setTimeout(ask,150)});
+i.addEventListener('keydown',function(e){if(list.hidden)return;if(e.key==='ArrowDown'){sel=Math.min(sel+1,items.length-1);paint();e.preventDefault()}else if(e.key==='ArrowUp'){sel=Math.max(sel-1,0);paint();e.preventDefault()}else if(e.key==='Enter'&&sel>=0){pick(sel);e.preventDefault()}else if(e.key==='Escape'){close()}});
+i.addEventListener('blur',function(){setTimeout(close,120)});
+})(boxes[k])}})();
+/* the account page's menu names its blocks (#addresses ...): choosing one opens that block's <details> and marks the item; the
+   address bar's #hash does the same on arrival, and the drawer closes */
+(function(){var nav=document.querySelector('.sidenav--page[data-anchors]');if(!nav)return;
+function show(){var h=location.hash;if(!h||h.length<2)return;var d=document.getElementById(h.slice(1));if(d&&d.tagName==='DETAILS')d.open=true;
+var links=nav.querySelectorAll('a.sidenav__item');for(var j=0;j<links.length;j++){var on=links[j].getAttribute('href')===h;links[j].classList.toggle('is-active',on);if(on)links[j].setAttribute('aria-current','page');else links[j].removeAttribute('aria-current')}
+var t=document.getElementById('pane-toggle');if(t)t.checked=false}
+window.addEventListener('hashchange',show);show()})();
 </script>
 </body></html>
 
@@ -1193,7 +1743,7 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 %# link in your mail -- each open when it has a few rows, closed with "Show all N" past that; the two lists carry a
 %# filter box. Password and Sessions are plain panels. Stash from account(): delivering, blocked, domains, own_domain,
 %# blocklink, sessions.
-% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Accounts (admin)' } ] : []);
+% layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
 % my $few = 8;
 % my $fmt = sub { my $x = "$_[0]"; 1 while $x =~ s/^(\d+)(\d{3})/$1,$2/; $x };
 % my $more = begin
@@ -1258,12 +1808,13 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 </div></details>
 
 <details class="panel block" id="block-one" open>
-<summary><h2 class="panel__title">Block an address</h2><%= $more->(0) %></summary>
+<summary><h2 class="panel__title">Block/Unblock an address</h2><%= $more->(0) %></summary>
 <div class="panel__body">
-<form method="post" action="/account/block">
-  <div class="form-row"><label class="form-label" for="address">An address of yours that is not listed yet</label>
-  <input class="form-input" id="address" name="address" type="text" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'name@domain' %>" required></div>
-  <div class="form-actions"><button type="submit" class="btn btn-danger">Block</button></div>
+<p>Type an address of yours -- after two characters your addresses are suggested, the blocked ones marked -- then Block (mail to it is refused from now on) or Unblock (it reaches you again).</p>
+<form method="post" action="/account/block" id="block-form">
+  <div class="form-row"><label class="form-label" for="address">An address of yours</label>
+  <div class="suggest"><input class="form-input" id="address" name="address" type="text" placeholder="<%= $own_domain ? "shop\@$own_domain" : 'name@domain' %>" required autocomplete="off" spellcheck="false" data-suggest="/account/suggest" data-suggest-key="address"></div></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Block</button><button type="submit" class="btn" formaction="/account/unblock">Unblock</button></div>
 </form>
 </div></details>
 
@@ -1281,7 +1832,7 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 </div></details>
 % }
 
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Password</h2></div><div class="panel__body">
+<section class="panel" id="password"><div class="panel__head"><h2 class="panel__title">Password</h2></div><div class="panel__body">
 <form method="post" action="/account/password">
   <div class="form-row"><label class="form-label" for="current">Current password</label>
   <input class="form-input" id="current" name="current" type="password" autocomplete="current-password" required></div>
@@ -1293,7 +1844,7 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 </form>
 </div></section>
 
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Sessions <small>(<%= scalar @$sessions %>)</small></h2></div><div class="panel__body">
+<section class="panel" id="sessions"><div class="panel__head"><h2 class="panel__title">Sessions <small>(<%= scalar @$sessions %>)</small></h2></div><div class="panel__body">
 <ul class="sessions">
 % for my $x (@$sessions) {
 <li><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %> · from <%= $x->{client} // '?' %> · last seen <%= substr("$x->{last_seen_at}", 0, 16) %> · until <%= substr("$x->{expires_at}", 0, 16) %></li>
@@ -1305,81 +1856,228 @@ i.addEventListener('input',function(){var q=i.value.trim().toLowerCase(),n=0;for
 </div></section>
 </div>
 
-@@ admin.html.ep
-% layout 'hearth', title => 'Admin', app_name => 'Admin', menu_email => $s->{email}, links => [ { href => '/admin/fleet', label => 'Fleet' } ];
+@@ admin_banners.html.ep
+%# the notice and error every admin page shows under its heading (admin_render puts them in the stash)
+% if (stash('error')) {
+<p class="banner banner--error error"><%= stash('error') %></p>
+% }
+% if (stash('notice')) {
+<p class="banner banner--ok notice"><%= stash('notice') %></p>
+% }
+
+@@ admin_home.html.ep
+%# Home: a box to find an account, then three cards -- the fleet's problems, the accounts by status, the requests in flight
+% layout 'hearth', title => 'Admin', app_name => 'Admin', menu_email => $s->{email};
+% my $over_n = scalar keys %{{ map { $_->{email} => 1 } @$over }};
 <div class="wide">
 <h1>Admin</h1>
-<p class="lead">Signed in as <%= $s->{email} %> · <a href="/account">Your account</a> · <a href="/admin/fleet">The fleet</a></p>
-% if ($error) {
-<p class="banner banner--error error"><%= $error %></p>
-% }
-% if ($notice) {
-<p class="banner banner--ok notice"><%= $notice %></p>
-% }
-%= include 'fleet_grid', compact => 1
-<section class="panel" id="accounts"><div class="panel__head"><h2 class="panel__title">Every account <small>(<%= scalar @$accounts %>)</small></h2></div><div class="panel__body">
-% my @lf = grep { $limits->{$_} } Hearth::Quotas::features();
-<p class="limits-default" id="limits">
-% if (@lf) {
-Limits for everyone:
-%   for my $f (@lf) {
-  <span><%= $f eq 'mail' ? 'mailboxes' : 'drive folders' %> <strong><%= defined $limits->{$f}{default_mb} ? Hearth::Util::size_text($limits->{$f}{default_mb}) : 'not recorded yet' %></strong></span>
-%   }
-<small>(<code>features.mail.quota</code> / <code>features.drive.quota</code> on the nodes that run them<%= (grep { !defined $limits->{$_}{default_mb} } @lf) ? '; a node records its default at hearth apply' : '' %>; an account's own limit below overrides it).</small>
-% } else {
-No mailbox or drive limits to show: neither feature has its tables in this suite's database.
-% }
-% for my $f (grep { !$limits->{$_} } Hearth::Quotas::features()) {
-  <small>No <%= $f %> feature in this suite.</small>
-% }
-</p>
-<div class="rows">
-% for my $a (@$accounts) {
-%   my @over = grep { $limits->{$_} && $limits->{$_}{rows}{ $a->{account_id} } && $limits->{$_}{rows}{ $a->{account_id} }{over} } @lf;
-  <div class="item <%= $a->{status} %><%= @over ? ' over' : '' %>"><div class="who"><span class="addr"><%= $a->{email} %></span><small><%= $a->{display_name} // '' %> · <%= $a->{status} %> · <%= $a->{roles} || 'no roles' %> · since <%= substr($a->{created_at} // '', 0, 10) %></small></div>
-% if ($a->{status} ne 'deleted' && @lf) {
-      <div class="limits">
-%   for my $f (@lf) {
-%     my $row = $limits->{$f}{rows}{ $a->{account_id} };
-        <form method="post" action="/admin/accounts/limit" class="limit<%= $row && $row->{over} ? ' limit--over' : '' %>"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="feature" value="<%= $f %>"><span class="limit__words"><%= $f eq 'mail' ? 'mailbox' : 'drive' %> <%= Hearth::Login::App::Controller::Main::limit_words($row, $limits->{$f}{default_mb}) %><%= $row && defined $row->{quota_mb} ? ' (own limit)' : '' %></span><input class="form-input" name="size" placeholder="500M, 2G, 1T or default" pattern="\s*(\d+(\.\d+)?\s*([kKmMgGtTpPeE]i?[bB]?|[bB])?|default|unlimited)\s*" aria-label="<%= $f eq 'mail' ? 'Mailbox' : 'Drive' %> limit for <%= $a->{email} %>" required><button type="submit" class="btn btn-sm">set</button></form>
-%   }
-      </div>
-% }
-% if ($a->{status} ne 'deleted') {
-      <div class="acts">
-%   if ($a->{account_id} != $s->{account_id}) {
-        <form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="<%= $a->{status} eq 'active' ? 'disabled' : 'active' %>"><button type="submit" class="btn btn-sm"><%= $a->{status} eq 'active' ? 'disable' : 'enable' %></button></form>
-%     my $has_admin = grep { $_ eq 'admin' } split /,/, ($a->{roles} // '');
-        <form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="<%= $has_admin ? 'revoke' : 'grant' %>"><button type="submit" class="btn btn-sm"><%= $has_admin ? 'revoke admin' : 'make admin' %></button></form>
-%   }
-        <form method="post" action="/admin/accounts/password" class="pw"><input type="hidden" name="email" value="<%= $a->{email} %>"><input class="form-input" name="password" type="password" placeholder="new password" minlength="10" required autocomplete="new-password" aria-label="New password for <%= $a->{email} %>"><button type="submit" class="btn btn-sm">set</button></form>
-        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="mail"><button type="submit" class="btn btn-sm">mail a reset link</button></form>
-        <form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="show"><button type="submit" class="btn btn-sm">show a reset link</button></form>
-      </div>
-% }
-  </div>
-% }
-</div>
-</div></section>
-
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Add an account</h2></div><div class="panel__body">
-<form method="post" action="/admin/accounts">
-  <div class="form-row"><label class="form-label" for="email">Email</label>
-  <input class="form-input" id="email" name="email" type="email" required></div>
-  <div class="form-row"><label class="form-label" for="name">Name <small>(optional)</small></label>
-  <input class="form-input" id="name" name="name" type="text"></div>
-  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more; they can change it on their account page)</small></label>
-  <input class="form-input" id="password" name="password" type="password" minlength="10" required autocomplete="new-password"></div>
-  <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label>
-  <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
+%= include 'admin_banners'
+<section class="panel" id="find"><div class="panel__body">
+<form method="get" action="/admin/accounts/show" class="search-row" role="search">
+  <div class="suggest"><label class="sr-only" for="q">Find an account</label><input class="form-input" id="q" name="email" type="search" placeholder="Find an account: two characters of an address or a name" autocomplete="off" spellcheck="false" data-suggest="/admin/accounts/suggest" data-suggest-key="email"></div>
+  <button type="submit" class="btn btn-primary">Open</button>
 </form>
 </div></section>
+<div class="cards cards--home">
+<section class="panel" id="fleet-summary"><div class="panel__body">
+<div class="card__name"><a href="/admin/fleet">Fleet</a></div>
+% if (!$ov) {
+<p class="card__line">No fleet overview yet: no master of this suite has refreshed it. <a href="/admin/fleet">The fleet page</a> says what makes a master.</p>
+% } else {
+%   my $sm = $ov->{summary};
+<p class="card__line"><%= $sm->{nodes} %> node<%= $sm->{nodes} == 1 ? '' : 's' %>, <%= $sm->{reachable} %> reachable, <%= $sm->{problems} %> feature<%= $sm->{problems} == 1 ? '' : 's' %> with problems · <%= Hearth::Fleet::Overview::ago(Hearth::Fleet::Overview::age($ov, $now)) %></p>
+%   if (@$problems) {
+<ul class="fleet__problems" id="problems">
+%     for my $l (@$problems) {
+%       my ($who, $rest) = split /: /, $l, 2;
+<li><b><%= $who %></b>: <%= $rest %></li>
+%     }
+</ul>
+%   } else {
+<p class="card__line card__line--ok">Everything is well.</p>
+%   }
+% }
+</div></section>
+<section class="panel" id="accounts-summary"><div class="panel__body">
+<div class="card__name"><a href="/admin/accounts">Accounts</a></div>
+<p class="card__line"><strong><%= $counts->{active} %></strong> active · <a href="/admin/accounts?status=disabled"><%= $counts->{disabled} %> suspended</a> · <a href="/admin/accounts?status=archived"><%= $counts->{archived} %> archived</a><%= $counts->{deleted} ? " · $counts->{deleted} deleted" : '' %></p>
+% if ($over_n) {
+<p class="card__line card__line--bad"><a href="/admin/accounts?status=over"><%= $over_n %> over a limit</a></p>
+% }
+<p class="card__line"><a href="/admin/invite">Invite someone</a></p>
+</div></section>
+<section class="panel" id="requests-summary"><div class="panel__body">
+<div class="card__name"><a href="/admin/requests">Requests</a></div>
+% if (!$requests_ok) {
+<p class="card__line"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+% } else {
+<p class="card__line"><strong><%= $in_flight %></strong> in flight (queued or running)</p>
+%   for my $r (@$recent) {
+<p class="card__line"><span class="state--<%= $r->{state} %>"><%= $r->{state} %></span> <%= $r->{words} %> · <%= when_text($r->{asked_at}) %></p>
+%   }
+% }
+</div></section>
+</div>
+</div>
 
-<section class="panel"><div class="panel__head"><h2 class="panel__title">Invite someone</h2></div><div class="panel__body">
+@@ admin_accounts.html.ep
+%# Accounts: the search box with suggestions, the shortcuts (suspended, archived, over a limit) with their counts, and a
+%# list only when one was asked for (?q=, ?status=): never every account
+% layout 'hearth', title => 'Accounts', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Accounts</h1>
+%= include 'admin_banners'
+<section class="panel" id="search"><div class="panel__body">
+<form method="get" action="/admin/accounts/show" class="search-row" role="search">
+  <div class="suggest"><label class="sr-only" for="q">Find an account</label><input class="form-input" id="q" name="email" type="search" value="<%= $q %>" placeholder="Two characters of an address or a name" autocomplete="off" spellcheck="false" data-suggest="/admin/accounts/suggest" data-suggest-key="email" autofocus></div>
+  <button type="submit" class="btn btn-primary">Open</button>
+</form>
+<p class="form-hint">Suggestions appear after two characters; pick one, or press Open: an exact address opens its page, anything else lists the matches.</p>
+<div class="shortcuts" id="shortcuts">
+  <a class="btn btn-sm<%= $filter eq 'disabled' ? ' btn-primary' : '' %>" href="/admin/accounts?status=disabled">Suspended <span class="badge"><%= $counts->{disabled} %></span></a>
+  <a class="btn btn-sm<%= $filter eq 'archived' ? ' btn-primary' : '' %>" href="/admin/accounts?status=archived">Archived <span class="badge"><%= $counts->{archived} %></span></a>
+  <a class="btn btn-sm<%= $filter eq 'over' ? ' btn-primary' : '' %>" href="/admin/accounts?status=over">Over a limit <span class="badge"><%= $over_count %></span></a>
+  <span class="text-muted"><%= $counts->{active} %> active account<%= $counts->{active} == 1 ? '' : 's' %> in all</span>
+</div>
+</div></section>
+% if ($rows) {
+<section class="panel" id="results"><div class="panel__head"><h2 class="panel__title">Accounts <%= $listing %> <small>(<%= scalar @$rows %>)</small></h2></div><div class="panel__body">
+%   if (@$rows) {
+<div class="rows">
+%     for my $a (@$rows) {
+%       my $url = Hearth::Login::App::Controller::Main::account_url($a);
+  <div class="item <%= $a->{status} %>"><div class="who"><a class="addr" href="<%= $url %>"><%= $a->{email} %></a><small><%= join(' · ', grep { defined && length } ($a->{display_name}, status_word($a->{status}), $a->{roles}, ($a->{created_at} ? 'since ' . substr($a->{created_at}, 0, 10) : undef), @{ $a->{over} // [] })) %></small></div><div class="acts"><a class="btn btn-sm" href="<%= $url %>">Open</a></div></div>
+%     }
+</div>
+%   } else {
+<p class="text-muted">None.</p>
+%   }
+</div></section>
+% }
+</div>
+
+@@ admin_account.html.ep
+%# One account: who it is (status in words with its stamp, roles, since, last sign-in, sessions), its limits, the actions as
+%# panels -- Suspend/Unsuspend, Set a password, Reset link, Admin role, Archive/Restore, Delete with the address typed -- and
+%# its recent activity. Stash from admin_account_page: a (the row), roles, sessions (count), last_login, recent, limits,
+%# has_password, me (the visitor's own account), store_features.
+% layout 'hearth', title => $a->{email}, app_name => 'Admin', menu_email => $s->{email};
+% my $st = $a->{status};
+% my $stamp = $st eq 'disabled' ? $a->{disabled_at} : $st eq 'archived' ? $a->{archived_at} : $st eq 'deleted' ? $a->{deleted_at} : undef;
+% my $has_admin = grep { $_ eq 'admin' } @$roles;
+% my @lf = grep { $limits->{$_} } Hearth::Quotas::features();
+% my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
+<div class="wide">
+<p class="crumbs"><a href="/admin/accounts">&lsaquo; Accounts</a></p>
+<h1><%= $a->{email} %><% if (defined $a->{display_name} && length $a->{display_name}) { %> <small><%= $a->{display_name} %></small><% } %></h1>
+%= include 'admin_banners'
+<section class="panel" id="who"><div class="panel__head"><h2 class="panel__title">Who</h2></div><div class="panel__body">
+<dl class="kv">
+  <dt>Address</dt><dd><%= $a->{email} %></dd>
+  <dt>Name</dt><dd><%= defined $a->{display_name} && length $a->{display_name} ? $a->{display_name} : '–' %></dd>
+  <dt>Status</dt><dd><span class="status status--<%= $st %>" id="status"><%= ucfirst status_word($st) %></span><%= $stamp ? ' since ' . when_text($stamp) : '' %><%= $st eq 'disabled' ? ' -- signed out everywhere; sign-in and mail refused' : $st eq 'archived' ? ' -- locked out like a suspended account, everything kept, out of the lists' : '' %></dd>
+  <dt>Roles</dt><dd><%= @$roles ? join(', ', @$roles) : 'none' %></dd>
+  <dt>Since</dt><dd><%= when_text($a->{created_at}) || '?' %></dd>
+  <dt>Last sign-in</dt><dd><%= $last_login ? when_text($last_login->{at}) : 'none among the last 200 events of this account' %></dd>
+  <dt>Sessions</dt><dd><%= $sessions %> open</dd>
+  <dt>Password</dt><dd><%= $has_password ? 'set' : 'none yet: an invitation link sets the first one' %></dd>
+</dl>
+</div></section>
+
+% if (@lf && $st ne 'archived') {
+<section class="panel" id="limits"><div class="panel__head"><h2 class="panel__title">Limits</h2></div><div class="panel__body">
+<p>What the mailbox and the drive folder hold against their limits. Type a size (500M, 2G, 1.5T), 0 or unlimited for none, or default for the suite's<%= join('', map { " ($_" . ($_ eq 'mail' ? 'boxes' : ' folders') . ': ' . (defined $limits->{$_}{default_mb} ? Hearth::Util::size_text($limits->{$_}{default_mb}) : 'not recorded yet') . ')' } @lf) %>.</p>
+<div class="limits">
+%   for my $f (@lf) {
+%     my $row = $limits->{$f}{rows}{ $a->{account_id} };
+  <form method="post" action="/admin/accounts/limit" class="limit<%= $row && $row->{over} ? ' limit--over' : '' %>"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="feature" value="<%= $f %>"><span class="limit__words"><%= $f eq 'mail' ? 'mailbox' : 'drive' %> <%= Hearth::Login::App::Controller::Main::limit_words($row, $limits->{$f}{default_mb}) %><%= $row && defined $row->{quota_mb} ? ' (own limit)' : '' %></span><input class="form-input" name="size" placeholder="500M, 2G, 1T or default" pattern="\s*(\d+(\.\d+)?\s*([kKmMgGtTpPeE]i?[bB]?|[bB])?|default|unlimited)\s*" aria-label="<%= $f eq 'mail' ? 'Mailbox' : 'Drive' %> limit for <%= $a->{email} %>" required><button type="submit" class="btn btn-sm">set</button></form>
+%   }
+</div>
+</div></section>
+% }
+
+<div class="actions" id="actions">
+% if ($me) {
+<section class="panel"><div class="panel__head"><h2 class="panel__title">Your own account</h2></div><div class="panel__body"><p>You cannot suspend, archive or delete your own account, or take its admin role, from here: another admin can.</p></div></section>
+% }
+% if (!$me && $st ne 'archived') {
+<section class="panel" id="suspend"><div class="panel__head"><h2 class="panel__title"><%= $st eq 'disabled' ? 'Unsuspend' : 'Suspend' %></h2></div><div class="panel__body">
+%   if ($st eq 'disabled') {
+<p>Suspended<%= $stamp ? ' since ' . when_text($stamp) : '' %>: signed out everywhere, sign-in and mail refused. Unsuspending lets them sign in and get mail again.</p>
+<form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="active"><button type="submit" class="btn btn-primary">Unsuspend</button></form>
+%   } else {
+<p>Signs them out everywhere; sign-in and mail to the account and its addresses are refused until unsuspended. Everything is kept.</p>
+<form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="disabled"><button type="submit" class="btn btn-danger" onclick="return confirm('Suspend <%= $a->{email} %>?')">Suspend</button></form>
+%   }
+</div></section>
+% }
+% if ($st ne 'archived') {
+<section class="panel" id="password"><div class="panel__head"><h2 class="panel__title">Set a password</h2></div><div class="panel__body">
+<p>Their sessions end when it is set; they can change it on their account page.</p>
+<form method="post" action="/admin/accounts/password"><input type="hidden" name="email" value="<%= $a->{email} %>">
+  <div class="form-row"><label class="sr-only" for="pw">New password</label><input class="form-input" id="pw" name="password" type="password" placeholder="new password (10 characters or more)" minlength="10" required autocomplete="new-password"></div>
+  <div class="form-actions"><button type="submit" class="btn">Set password</button></div></form>
+</div></section>
+<section class="panel" id="link"><div class="panel__head"><h2 class="panel__title"><%= $has_password ? 'Reset link' : 'Invitation link' %></h2></div><div class="panel__body">
+<p>A link that works once, for <%= $has_password ? app->reset_hours . ' hours, to set a new password' : app->invite_days . ' days, to set the first password' %>: mailed to them, or shown here for you to hand over another way.</p>
+<div class="form-actions">
+<form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="mail"><button type="submit" class="btn">Mail the link</button></form>
+<form method="post" action="/admin/accounts/link"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="how" value="show"><button type="submit" class="btn">Show the link</button></form>
+</div>
+</div></section>
+<section class="panel" id="role"><div class="panel__head"><h2 class="panel__title">Admin role</h2></div><div class="panel__body">
+%   if ($has_admin) {
+<p>This account administers the suite: this page, the fleet screen, the metrics site, every account.</p>
+%     if (!$me) {
+<form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="revoke"><button type="submit" class="btn" onclick="return confirm('Take the admin role from <%= $a->{email} %>?')">Revoke admin</button></form>
+%     }
+%   } else {
+<p>An admin sees this page, the fleet screen and the metrics site, and can do everything here to every account.</p>
+<form method="post" action="/admin/accounts/role"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="role" value="admin"><input type="hidden" name="action" value="grant"><button type="submit" class="btn" onclick="return confirm('Make <%= $a->{email} %> an admin?')">Make admin</button></form>
+%   }
+</div></section>
+% }
+% if (!$me) {
+<section class="panel" id="archive"><div class="panel__head"><h2 class="panel__title"><%= $st eq 'archived' ? 'Restore' : 'Archive' %></h2></div><div class="panel__body">
+%   if ($st eq 'archived') {
+<p>Archived<%= $stamp ? ' since ' . when_text($stamp) : '' %>: locked out like a suspended account, everything kept, out of the lists. Restore makes it active again.</p>
+<form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="active"><button type="submit" class="btn btn-primary">Restore</button></form>
+%   } else {
+<p>For an account that is over but may come back: locked out like a suspended one, everything kept (mail, files, notes, calendars), out of the day-to-day lists. Restore brings it back.</p>
+<form method="post" action="/admin/accounts/status"><input type="hidden" name="email" value="<%= $a->{email} %>"><input type="hidden" name="status" value="archived"><button type="submit" class="btn" onclick="return confirm('Archive <%= $a->{email} %>?')">Archive</button></form>
+%   }
+</div></section>
+<section class="panel danger-zone" id="delete"><div class="panel__head"><h2 class="panel__title">Delete</h2></div><div class="panel__body">
+<p>For good. The account, its addresses, roles and sessions go now; <%= @$store_features ? 'the ' . join(', ', map { $what{$_} } @$store_features) . ($requests_ok ? ' are removed by their nodes within a minute (see Requests)' : ' stay on their nodes until sudo hearth account deprovision ' . $a->{email} . ' --purge runs there, since the request queue is not set up on this suite yet') : 'nothing else is kept anywhere' %>. Nothing can be restored afterwards.</p>
+<form method="post" action="/admin/accounts/delete"><input type="hidden" name="email" value="<%= $a->{email} %>">
+  <div class="form-row"><label class="form-label" for="confirm">Type the address to confirm</label><input class="form-input" id="confirm" name="confirm" type="text" placeholder="<%= $a->{email} %>" autocomplete="off" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger" onclick="return confirm('Delete <%= $a->{email} %> for good?')">Delete</button></div></form>
+</div></section>
+% }
+</div>
+
+% if (@$recent) {
+<section class="panel" id="recent"><div class="panel__head"><h2 class="panel__title">Recent activity</h2><a class="btn btn-sm" href="/admin/activity?email=<%= Mojo::Util::url_escape($a->{email}) %>">All of it</a></div><div class="panel__body">
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>When</th><th>What</th><th>From</th></tr></thead><tbody>
+%   for my $r (@$recent) {
+<tr><td><%= when_text($r->{at}) %></td><td><%= $r->{words} %></td><td><%= $r->{client} %></td></tr>
+%   }
+</tbody></table></div>
+</div></section>
+% }
+</div>
+
+@@ admin_invite.html.ep
+%# Invite: an account without a password and its invitation link, or an account with a password
+% layout 'hearth', title => 'Invite', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Invite</h1>
+%= include 'admin_banners'
+<section class="panel" id="invite"><div class="panel__head"><h2 class="panel__title">Invite someone</h2></div><div class="panel__body">
 <p>An account without a password; they set one through a link that works once, for <%= app->invite_days %> days.</p>
 <form method="post" action="/admin/accounts/invite">
   <div class="form-row"><label class="form-label" for="iemail">Email</label>
-  <input class="form-input" id="iemail" name="email" type="email" required></div>
+  <input class="form-input" id="iemail" name="email" type="email" required autofocus></div>
   <div class="form-row"><label class="form-label" for="iname">Name <small>(optional)</small></label>
   <input class="form-input" id="iname" name="name" type="text"></div>
   <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label><br>
@@ -1388,13 +2086,333 @@ No mailbox or drive limits to show: neither feature has its tables in this suite
   <div class="form-actions"><button type="submit" class="btn btn-primary">Invite</button></div>
 </form>
 </div></section>
-<p class="form-hint">Removing an account for good is a command, not a click: <code>sudo hearth account deprovision &lt;email&gt; [--purge]</code>.</p>
+
+<section class="panel" id="add"><div class="panel__head"><h2 class="panel__title">Add an account with a password</h2></div><div class="panel__body">
+<p>When you hand the password over yourself; they can change it on their account page.</p>
+<form method="post" action="/admin/accounts">
+  <div class="form-row"><label class="form-label" for="email">Email</label>
+  <input class="form-input" id="email" name="email" type="email" required></div>
+  <div class="form-row"><label class="form-label" for="name">Name <small>(optional)</small></label>
+  <input class="form-input" id="name" name="name" type="text"></div>
+  <div class="form-row"><label class="form-label" for="password">Password <small>(10 characters or more)</small></label>
+  <input class="form-input" id="password" name="password" type="password" minlength="10" required autocomplete="new-password"></div>
+  <label class="check"><input type="checkbox" name="admin" value="1"> admin role</label>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Add account</button></div>
+</form>
+</div></section>
 </div>
 
+@@ admin_features.html.ep
+%# Features: one card per feature of the suite -- nodes, ok/problem/down, the first problem, a headline from the facts
+% layout 'hearth', title => 'Features', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Features</h1>
+%= include 'admin_banners'
+% if (!@$cards) {
+<p class="banner banner--info">Nothing to show yet: no master of this suite has refreshed the fleet overview (<a href="/admin/fleet">the fleet page</a> says what makes a master) and no node has written its facts (hearthd 0.89.0 does, every minute).</p>
+% } else {
+<p class="lead">One card per feature of the suite: how many nodes run it and how they are, from the fleet overview; the line under that from what the nodes report every minute. Certificates, Backups, Mail and Fleet upgrades have a page of their own.</p>
+<div class="cards" id="cards">
+%   for my $cd (@$cards) {
+<section class="panel card" id="feature-<%= $cd->{name} %>"><div class="panel__body">
+<div class="card__name"><% if ($cd->{href}) { %><a href="<%= $cd->{href} %>"><%= $cd->{name} %></a><% } else { %><%= $cd->{name} %><% } %></div>
+<p class="card__line"><%= $cd->{nodes} %> node<%= $cd->{nodes} == 1 ? '' : 's' %></p>
+<div class="card__counts">
+%     if ($cd->{ok}) {
+<span class="pill pill--ok"><%= $cd->{ok} %> ok</span>
+%     }
+%     if ($cd->{problem}) {
+<span class="pill pill--error"><%= $cd->{problem} %> problem<%= $cd->{problem} == 1 ? '' : 's' %></span>
+%     }
+%     if ($cd->{down}) {
+<span class="pill pill--error"><%= $cd->{down} %> down</span>
+%     }
+</div>
+%     if ($cd->{first_problem}) {
+<p class="card__line card__line--bad"><%= $cd->{first_problem} %></p>
+%     }
+%     if ($cd->{headline}) {
+<p class="card__line"><%= $cd->{headline} %></p>
+%     }
+%     if ($cd->{href}) {
+<p class="card__line"><a class="btn btn-sm" href="<%= $cd->{href} %>">Open</a></p>
+%     }
+</div></section>
+%   }
+</div>
+% }
+</div>
+
+@@ no_facts.html.ep
+%# the sentence a feature page says when no node has written facts for it yet
+<p class="banner banner--info">No node has reported <%= stash('what') %> yet<%= $requests_ok ? ': the nodes write what they know every minute (hearth-fleet-requests.timer, hearthd 0.89.0).' : '. ' . Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+
+@@ admin_certificates.html.ep
+%# Certificates: the suite's bundles with Renew now, then every node's installed certificates (facts of 'certificates')
+% layout 'hearth', title => 'Certificates', app_name => 'Admin', menu_email => $s->{email};
+% my $days = sub { Hearth::Login::App::Controller::Main::days_text(shift) };
+<div class="wide">
+<h1>Certificates</h1>
+%= include 'admin_banners'
+% if (!@$nodes) {
+%= include 'no_facts', what => 'its certificates'
+% }
+<section class="panel" id="bundles"><div class="panel__head"><h2 class="panel__title">Bundles <small>(<%= scalar @$bundles %>)</small></h2></div><div class="panel__body">
+<p>The suite's certificate bundles: one certificate for a set of domains, ordered by the dns nodes and carried to every node that serves one of its names. Renew now has it reissued before its time (a node that orders bundles takes the request within a minute).</p>
+% if (@$bundles) {
+<div class="table-wrap"><table class="table table--compact" id="bundle-rows"><thead><tr><th>Bundle</th><th>Domains</th><th>Expires</th><th>Ordered</th><th></th></tr></thead><tbody>
+%   for my $b (@$bundles) {
+<tr><td><b><%= $b->{name} %></b>
+%     if ($b->{set_aside}) {
+ <span class="pill pill--warn">set aside</span>
+%     }
+%     if ($b->{last_error}) {
+<div class="result"><%= $b->{last_error} %></div>
+%     }
+</td><td><%= join(', ', @{ $b->{domains} // [] }) %></td>
+<td class="<%= defined $b->{days_left} && $b->{days_left} < 14 ? 'status--deleted' : '' %>"><%= $days->($b->{days_left}) %><%= $b->{not_after} ? ' (' . when_text($b->{not_after}) . ')' : '' %></td>
+<td><%= $b->{ordered_by} // $b->{node} // '?' %><%= $b->{ordered_at} ? ', ' . when_text($b->{ordered_at}) : '' %><%= $b->{ordering_by} ? " · being ordered by $b->{ordering_by}" : '' %></td>
+<td>
+%     if ($requests_ok) {
+<form method="post" action="/admin/requests"><input type="hidden" name="kind" value="certificates.renew"><input type="hidden" name="bundle" value="<%= $b->{name} %>"><input type="hidden" name="force" value="1"><input type="hidden" name="back" value="/admin/features/certificates"><button type="submit" class="btn btn-sm" onclick="return confirm('Have the bundle <%= $b->{name} %> reissued now?')">Renew now</button></form>
+%     }
+</td></tr>
+%   }
+</tbody></table></div>
+%   if (!$requests_ok) {
+<p class="form-hint"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+%   }
+% } else {
+<p class="text-muted">No bundle reported<%= @$nodes ? ': the nodes that order them (the dns nodes) have written no facts, or the suite has per-node certificates alone' : '' %>.</p>
+% }
+</div></section>
+% for my $n (@$nodes) {
+<section class="panel"><div class="panel__head"><h2 class="panel__title"><%= $n->{node} %> <small>reported <%= ago_text($n->{at}) %></small></h2></div><div class="panel__body">
+%   if ($n->{error}) {
+<p class="banner banner--error"><%= $n->{error} %></p>
+%   } elsif (!@{ $n->{certificates} }) {
+<p class="text-muted">No certificate installed.</p>
+%   } else {
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Names</th><th>Issuer</th><th>Expires</th><th>Bundle</th></tr></thead><tbody>
+%     for my $x (@{ $n->{certificates} }) {
+<tr><td><%= join(', ', @{ $x->{names} // [] }) %></td><td><%= $x->{issuer} // '?' %></td><td class="<%= defined $x->{days_left} && $x->{days_left} < 14 ? 'status--deleted' : '' %>"><%= $days->($x->{days_left}) %><%= $x->{not_after} ? ' (' . when_text($x->{not_after}) . ')' : '' %></td><td><%= $x->{bundle} // 'its own' %></td></tr>
+%     }
+</tbody></table></div>
+%   }
+</div></section>
+% }
+</div>
+
+@@ admin_backups.html.ep
+%# Backups: per node the last archive (when, ok, what that run added), the repository, how many archives, Back up now
+% layout 'hearth', title => 'Backups', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Backups</h1>
+%= include 'admin_banners'
+% if (!@$nodes) {
+%= include 'no_facts', what => 'its backups'
+% } else {
+<p class="lead">Every node that backs itself up, as it last reported. Back up now runs that node's backup at once, beside the nightly one.</p>
+<section class="panel" id="backup-rows"><div class="panel__body">
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Node</th><th>Last archive</th><th>Archives</th><th>Next</th><th></th></tr></thead><tbody>
+%   for my $n (@$nodes) {
+%     my $l = ref $n->{last} eq 'HASH' ? $n->{last} : undef;
+<tr><td><b><%= $n->{node} %></b><small class="sub">reported <%= ago_text($n->{at}) %><%= $n->{repository} ? " · $n->{repository}" : '' %></small></td>
+<td>
+%     if ($n->{error}) {
+<span class="status--deleted"><%= $n->{error} %></span>
+%     } elsif (!$l) {
+never
+%     } else {
+<%= when_text($l->{at}) %> (<%= ago_text($l->{at}) %>) <span class="pill <%= $l->{ok} ? 'pill--ok' : 'pill--error' %>"><%= $l->{ok} ? 'ok' : 'failed' %></span><%= defined $l->{archive} ? " · $l->{archive}" : '' %><%= defined $l->{bytes} ? ' · ' . Hearth::Util::bytes_text($l->{bytes}) . ' new in that run' : '' %>
+%       if (!$l->{ok} && $l->{error}) {
+<div class="result"><%= $l->{error} %></div>
+%       }
+%     }
+</td><td><%= $n->{archives} // '?' %></td><td><%= $n->{next} ? when_text($n->{next}) : '–' %></td>
+<td>
+%     if ($requests_ok) {
+<form method="post" action="/admin/requests"><input type="hidden" name="kind" value="backup.run"><input type="hidden" name="target" value="<%= $n->{node} %>"><input type="hidden" name="back" value="/admin/features/backups"><button type="submit" class="btn btn-sm" onclick="return confirm('Back up <%= $n->{node} %> now?')">Back up now</button></form>
+%     }
+</td></tr>
+%   }
+</tbody></table></div>
+%   if (!$requests_ok) {
+<p class="form-hint"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+%   }
+</div></section>
+% }
+</div>
+
+@@ admin_mail.html.ep
+%# Mail: per node the queue, the mailboxes and when their use was counted, the DKIM selectors
+% layout 'hearth', title => 'Mail', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Mail</h1>
+%= include 'admin_banners'
+% if (!@$nodes) {
+%= include 'no_facts', what => 'its mail'
+% }
+% for my $n (@$nodes) {
+<section class="panel"><div class="panel__head"><h2 class="panel__title"><%= $n->{node} %> <small>reported <%= ago_text($n->{at}) %></small></h2>
+%   if ($n->{vip_holder}) {
+<span class="pill pill--ok">holds the mail address</span>
+%   }
+</div><div class="panel__body">
+%   if ($n->{error}) {
+<p class="banner banner--error"><%= $n->{error} %></p>
+%   } else {
+<dl class="kv">
+  <dt>Queue</dt><dd><%= $n->{queue} // '?' %> message<%= ($n->{queue} // 0) == 1 ? '' : 's' %> waiting to go out</dd>
+  <dt>Mailboxes</dt><dd><%= $n->{mailboxes} // '?' %><%= $n->{usage_counted_at} ? ', use counted ' . ago_text($n->{usage_counted_at}) : '' %></dd>
+%     if ($n->{storage}) {
+  <dt>Mail store</dt><dd><%= $n->{storage} %></dd>
+%     }
+</dl>
+%     if (ref $n->{dkim} eq 'ARRAY' && @{ $n->{dkim} }) {
+<h3>DKIM selectors</h3>
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Selector</th><th>Domain</th><th>State</th><th>Signing</th><th>Key</th></tr></thead><tbody>
+%       for my $d (@{ $n->{dkim} }) {
+<tr><td><%= $d->{selector} // '?' %></td><td><%= $d->{domain} // '' %></td><td><%= $d->{state} // '' %></td><td><%= $d->{signing} ? 'yes' : 'no' %></td><td><%= $d->{key} ? 'present' : 'missing' %></td></tr>
+%       }
+</tbody></table></div>
+%     }
+%   }
+</div></section>
+% }
+</div>
+
+@@ admin_upgrades.html.ep
+%# Fleet upgrades: every node's hearthd and the apt candidate, and Upgrade the fleet when a candidate is newer
+% layout 'hearth', title => 'Fleet upgrades', app_name => 'Admin', menu_email => $s->{email};
+% my $up = sub { my $s = shift; defined $s && $s =~ /^\d+$/ ? ($s >= 172800 ? 'up ' . int($s / 86400) . ' d' : $s >= 7200 ? 'up ' . int($s / 3600) . ' h' : 'up ' . int($s / 60) . ' min') : '' };
+<div class="wide">
+<h1>Fleet upgrades</h1>
+%= include 'admin_banners'
+% if (!@$nodes) {
+%= include 'no_facts', what => 'its hearthd version'
+% } else {
+%   if ($candidate && @$behind) {
+<section class="panel" id="upgrade"><div class="panel__body">
+<p>hearthd <strong><%= $candidate %></strong> is in the repository; <%= scalar @$behind %> node<%= @$behind == 1 ? ' runs' : 's run' %> an older one. The roll-out is run by a master<%= @$masters ? ' (' . join(', ', @$masters) . ')' : '' %>: it upgrades every node in turn, prints each node's line to its journal (<code>journalctl -t hearth</code> there) and the request's result shows here under Requests.</p>
+%     if ($requests_ok) {
+<form method="post" action="/admin/requests"><input type="hidden" name="kind" value="fleet.upgrade"><input type="hidden" name="back" value="/admin/features/fleet"><button type="submit" class="btn btn-primary" onclick="return confirm('Upgrade every node of the fleet to hearthd <%= $candidate %>?')">Upgrade the fleet to <%= $candidate %></button></form>
+%     } else {
+<p class="form-hint"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+%     }
+</div></section>
+%   } elsif ($candidate) {
+<p class="banner banner--ok">Every node runs hearthd <%= $candidate %>, the newest the repository offers.</p>
+%   } else {
+<p class="banner banner--info">No node has reported what the repository offers yet: the candidate comes with the facts (hearthd 0.89.0, every minute).</p>
+%   }
+<section class="panel" id="versions"><div class="panel__body">
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Node</th><th>Address</th><th>hearthd</th><th>In the repository</th><th>Uptime</th><th>Reported</th></tr></thead><tbody>
+%   for my $n (@$nodes) {
+<tr><td><b><%= $n->{node} %></b></td><td><%= $n->{address} // '' %></td><td><%= $n->{hearthd} // '?' %>
+%     if ($candidate && defined $n->{hearthd} && Hearth::Login::App::Controller::Main::vnum($n->{hearthd}) lt Hearth::Login::App::Controller::Main::vnum($candidate)) {
+ <span class="pill pill--warn">behind</span>
+%     }
+%     if (defined $n->{reachable} && !$n->{reachable}) {
+ <span class="pill pill--error">DOWN</span>
+%     }
+</td><td><%= $n->{candidate} // '–' %></td><td><%= $up->($n->{uptime}) || '–' %></td><td><%= $n->{at} ? ago_text($n->{at}) : 'from the fleet overview' %></td></tr>
+%   }
+</tbody></table></div>
+</div></section>
+% }
+</div>
+
+@@ admin_activity.html.ep
+%# Activity: the identity audit log newest first, one address or everyone, 50 / 100 / 500 rows
+% layout 'hearth', title => 'Activity', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Activity</h1>
+%= include 'admin_banners'
+<section class="panel"><div class="panel__body">
+<form method="get" action="/admin/activity" class="search-row" role="search">
+  <div class="suggest"><label class="sr-only" for="email">An address</label><input class="form-input" id="email" name="email" type="search" value="<%= $email %>" placeholder="Everyone -- or an address, for its events alone" autocomplete="off" spellcheck="false" data-suggest="/admin/accounts/suggest" data-suggest-key="email"></div>
+  <select class="form-select" name="last" aria-label="How many">
+%   for my $n (50, 100, 500) {
+    <option value="<%= $n %>"<%= $last == $n ? ' selected' : '' %>>last <%= $n %></option>
+%   }
+  </select>
+  <button type="submit" class="btn btn-primary">Show</button>
+</form>
+</div></section>
+<section class="panel" id="activity"><div class="panel__head"><h2 class="panel__title"><%= length $email ? $email : 'Everyone' %> <small>(<%= scalar @$rows %> event<%= @$rows == 1 ? '' : 's' %>, newest first)</small></h2></div><div class="panel__body">
+% if (@$rows) {
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>When</th><th>Who</th><th>What</th><th>From</th></tr></thead><tbody>
+%   for my $r (@$rows) {
+<tr><td><%= when_text($r->{at}) %></td><td><% if (length $r->{who}) { %><a href="/admin/activity?email=<%= Mojo::Util::url_escape($r->{who}) %>"><%= $r->{who} %></a><% } %></td><td><%= $r->{words} %></td><td><%= $r->{client} %></td></tr>
+%   }
+</tbody></table></div>
+% } else {
+<p class="text-muted">Nothing recorded.</p>
+% }
+</div></section>
+</div>
+
+@@ admin_requests.html.ep
+%# Requests: the queue, newest first, repainting itself every 15 s from ?fragment=1
+% layout 'hearth', title => 'Requests', app_name => 'Admin', menu_email => $s->{email};
+<div class="wide">
+<h1>Requests</h1>
+%= include 'admin_banners'
+% if (!$requests_ok) {
+<p class="banner banner--info"><%= Hearth::Login::App::Controller::Main::NO_QUEUE %></p>
+% } else {
+<p class="lead">What the admin page has asked of the nodes. A button writes a row here; every node with a database runs <code>hearth fleet requests run</code> each minute, takes the rows its features serve and records the result. A row nobody can take is failed after an hour. This table repaints itself every 15 seconds.</p>
+%= include 'requests_table'
+% }
+</div>
+
+@@ requests_table.html.ep
+%# the queue alone: rendered into the Requests page and for its repaint (?fragment=1)
+<section class="panel" id="requests" data-src="/admin/requests?fragment=1" data-every="15">
+<div class="panel__head"><h2 class="panel__title">The queue <small>(<%= scalar @$rows %> newest)</small></h2></div>
+<div class="panel__body">
+% if (!@$rows) {
+<p class="text-muted">Nothing asked yet.</p>
+% } else {
+<div class="table-wrap"><table class="table table--compact"><thead><tr><th>Asked</th><th>What</th><th>By</th><th>State</th><th>Node</th><th>Result</th><th></th></tr></thead><tbody>
+%   for my $r (@$rows) {
+<tr class="request request--<%= $r->{state} %>"><td><%= when_text($r->{asked_at}) %><small class="sub"><%= ago_text($r->{asked_at}) %></small></td>
+<td><%= $r->{words} %>
+%     if (length $r->{args_text}) {
+<small class="sub"><%= $r->{args_text} %></small>
+%     }
+%     if ($r->{target}) {
+<small class="sub">for <%= $r->{target} %></small>
+%     }
+</td>
+<td><%= $r->{asked_by} %></td>
+<td><span class="state--<%= $r->{state} %>"><%= $r->{state} %></span>
+%     if ($r->{state} eq 'queued') {
+<small class="sub">waiting for a node that does this</small>
+%     } elsif ($r->{state} eq 'running' && $r->{started_at}) {
+<small class="sub">since <%= when_text($r->{started_at}) %></small>
+%     } elsif ($r->{ended_at}) {
+<small class="sub"><%= when_text($r->{ended_at}) %></small>
+%     }
+</td>
+<td><%= $r->{node} // '–' %></td>
+<td><% if (defined $r->{result} && length $r->{result}) { %><div class="result"><%= $r->{result} %></div><% } else { %>–<% } %></td>
+<td>
+%     if ($r->{state} eq 'queued') {
+<form method="post" action="/admin/requests/cancel"><input type="hidden" name="request_id" value="<%= $r->{request_id} %>"><button type="submit" class="btn btn-sm">Cancel</button></form>
+%     }
+</td></tr>
+%   }
+</tbody></table></div>
+% }
+</div></section>
+
 @@ admin_fleet.html.ep
-% layout 'hearth', title => 'Fleet', app_name => 'Admin', menu_email => $s->{email}, links => [ { href => '/admin', label => 'Accounts' } ];
+% layout 'hearth', title => 'Fleet', app_name => 'Admin', menu_email => $s->{email};
 <div class="wide">
 <h1>The fleet</h1>
+%= include 'admin_banners'
 <p class="lead">Every node of the fleet, and every feature on it: whether the node answers, and whether each feature runs and is well. Refreshed every minute by <code>hearth-fleet-refresh.timer</code> on a master of the suite and read here from the suite's database; this page repaints itself every 30 seconds.</p>
 %= include 'fleet_grid', compact => 0
 </div>
