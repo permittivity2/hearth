@@ -734,6 +734,50 @@ sub cmd_bundles ($self, @args) {
     return 0;
 }
 
+# ---- the admin page: facts, and the certificates.renew request (docs/fleet.md "Admin requests and facts") -----------
+
+# does this node order the suite's bundles (suite scope, the dns feature here): the only place a renew request can run
+sub orders_bundles ($self) { return ($self->suite_scope && $self->suite->issuer) ? 1 : 0 }
+
+# what the page shows for this node: the certificates installed here (the bundles under suite scope, each with the bundle's
+# name; the node's own one otherwise), and -- where this node orders -- the suite's bundles with their domains, who ordered
+# each and when, whether it is installed here. Files on disk and the suite's database only; nothing is asked of any node.
+sub admin_facts ($self) {
+    my $now = $self->now;
+    my $days = sub ($t) { return defined $t ? int(($t - $now) / 86400) : undef };
+    my @certs;
+    if ($self->suite_scope) {
+        push @certs, { names => ($_->{names} // []), issuer => $_->{issuer}, not_after => $_->{not_after}, days_left => $days->($_->{not_after}), bundle => $_->{name} } for $self->suite->installed;
+    }
+    if (!@certs && $self->have_cert) {
+        my $i = $self->cert_info($self->cert_file);
+        push @certs, { names => $i->{names}, issuer => $i->{issuer}, not_after => $i->{not_after}, days_left => $days->($i->{not_after}), bundle => undef } if $i;
+    }
+    my %f = (manager => $self->manager, scope => ($self->suite_scope ? 'suite' : 'node'), certificates => \@certs,
+             orders => ($self->orders_bundles ? JSON::PP::true : JSON::PP::false), staging => (($self->staging || $self->staging_in_place) ? JSON::PP::true : JSON::PP::false));
+    if ($self->orders_bundles) {
+        $f{bundles} = [ map { {
+            name => $_->{name}, domains => $_->{domains}, not_after => $_->{not_after}, days_left => $days->($_->{not_after}), ordered_by => $_->{issued_by}, ordered_at => $_->{issued_at},
+            installed_here => (($_->{installed} // 'no') ne 'no' ? JSON::PP::true : JSON::PP::false), current => (($_->{installed} // '') eq 'current' ? JSON::PP::true : JSON::PP::false),
+            set_aside => $_->{set_aside}, last_error => $_->{last_error}, ordering_by => $_->{claimed_by},
+        } } $self->bundle_rows ];
+    }
+    return \%f;
+}
+sub admin_requests ($self) { return ('certificates.renew' => { summary => "reissue one of the suite's certificate bundles now, due or not (what hearth cert renew --bundle <name> --force does on a dns node); without a bundle, every one that is due", code => 'request_renew' }) }
+sub serves_requests ($self) { return $self->orders_bundles }
+# the request's args: { bundle => 'suite' | 'domains-N' | undef (all), force => 1|0 }; the lines of the round, or a die with them
+sub request_renew ($self, $args) {
+    $args = {} unless ref $args eq 'HASH';
+    die "certificates.renew: this node does not order the suite's bundles (" . ($self->suite_scope ? 'the dns feature is not enabled here' : 'scope is node: hearth cert renew --force on the node itself reissues its certificate') . ")\n" unless $self->orders_bundles;
+    my $bundle = defined $args->{bundle} && length $args->{bundle} ? $args->{bundle} : undef;
+    die "certificates.renew: no bundle '$bundle' (suite, domains-1, ...)\n" if defined $bundle && !$self->suite->bundle_names_ok($bundle);
+    my @c = $self->suite->sync(force => bool($args->{force}), bundle => $bundle);
+    my @e = @{ $self->suite->{errors} // [] };
+    die join("\n", (map { "error: $_" } @e), @c) . "\n" if @e;
+    return @c ? @c : ('the suite\'s bundles are current (' . $self->status_text . ')');
+}
+
 # the Let's Encrypt account, one per suite: /etc/letsencrypt/accounts as a tar, base64, on stdout -- or read from stdin
 sub accounts_dir ($self) { return $self->le_dir . '/accounts' }
 sub account_blob ($self) {
