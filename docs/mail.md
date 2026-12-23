@@ -342,6 +342,17 @@ Turn it on: `block_link: both` under `features.mail` in `/etc/hearth/config.d/ma
 `sudo hearth apply` (the user, the unit, Postfix's milter list and the schema follow). Turn it off the same
 way: the unit and the timer are stopped, the milter leaves Postfix's list.
 
+## Dot entries in a mailbox root
+
+Dovecot's maildir++ layout takes **every dot entry in a mailbox root** (`<mailbox_root>/<domain>/<user>/.Sent`) for a
+folder, and one that is not a directory breaks the mailbox: `stat(.dovecot.sieve/tmp)` fails "Not a directory" on every
+quota count and every `doveadm index` of it (deliveries still land). Another system's maildirs carry such entries --
+`.dovecot.sieve`, a symlink to the active sieve script, and `.dovecot.svbin`, its compiled form; Hearth runs no sieve --
+and an rsync brings them along. The mail doctor names every one it finds (`not a folder, in a mailbox root:
+/var/mail/vhosts/example.com/ann/.dovecot.sieve ...`) with the fix: move it out or remove it, and copy maildirs in with
+`rsync --exclude='.dovecot.s*'` (`docs/migration.md`). The mailbox roots are read as this process can; a share an
+unprivileged container's root cannot read (the domain directories are `vmail`'s, `2700`) is walked as `vmail`.
+
 ## Full-text search
 
 IMAP `SEARCH BODY`/`TEXT` -- the search page's mail source (`docs/search.md`), Roundcube's search box, any client's -- is

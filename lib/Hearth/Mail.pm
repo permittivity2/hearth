@@ -340,6 +340,10 @@ sub check ($self) {
     }
     my %sc = Hearth::Storage::check($self, $self->mailbox_root, 'vmail');
     push @problems, @{ $sc{problems} // [] }; push @notes, @{ $sc{notes} // [] };
+    if (my @junk = $self->maildir_junk) {        # a dot entry that is no folder in a mailbox root breaks maildir++ (quota counts, doveadm index)
+        push @problems, 'not a folder, in a mailbox root: ' . join(', ', @junk[0 .. ($#junk > 4 ? 4 : $#junk)]) . (@junk > 5 ? ' and ' . (@junk - 5) . ' more' : '')
+            . " -- Dovecot takes every dot entry of a mailbox root for a folder and fails on this one (quota counts, doveadm index); move it out or remove it (.dovecot.sieve and .dovecot.svbin are another system's sieve: Hearth runs none), and copy maildirs in with rsync --exclude='.dovecot.s*'";
+    }
     if ((my %e = $self->edge_ports) && !$self->config->is_enabled('firewall')) {
         push @problems, 'fleet.edges is set but the firewall feature is off: the edge listeners (' . join(', ', sort { $a <=> $b } values %e)
             . ') would take the PROXY protocol, and so a client address, from anyone who reaches them -- hearth enable firewall opens them to the edges only';
@@ -1337,6 +1341,40 @@ sub mailbox_count ($self) {
     }
     closedir $dh;
     return $n;
+}
+
+# Dovecot's maildir++ layout takes every dot entry in a mailbox root (<root>/<domain>/<user>/.Sent) for a folder, and a dot
+# entry that is NOT a directory breaks it: stat(.dovecot.sieve/tmp) fails "Not a directory" on every quota count and every
+# doveadm index of that mailbox. Old prod's maildirs carried `.dovecot.sieve` (a symlink to the active sieve script) and
+# `.dovecot.svbin` (its compiled form) in three mailbox roots, and an rsync brought them along (Hearth runs no sieve).
+# The paths of such entries, up to $limit, for the doctor; the mailbox roots walked as this process can -- a share an
+# unprivileged container's root cannot read (the domain directories are vmail's 2700) is walked as vmail through find when
+# we are root and vmail exists, and left alone otherwise. Never dies.
+sub maildir_junk ($self, $limit = 200) {
+    my $root = $self->mailbox_root;
+    my @junk;
+    opendir my $dh, $root or return ();
+    my @domains = sort grep { !/^\./ && -d "$root/$_" } readdir $dh;
+    closedir $dh;
+    my $denied = 0;
+    DOMAIN: for my $dom (@domains) {
+        opendir my $uh, "$root/$dom" or do { $denied++; next };
+        for my $user (sort grep { !/^\./ && -d "$root/$dom/$_" } readdir $uh) {
+            opendir my $mh, "$root/$dom/$user" or do { $denied++; next };
+            for my $e (sort grep { /^\./ && $_ ne '.' && $_ ne '..' } readdir $mh) {
+                next if -d "$root/$dom/$user/$e";          # a folder (a symlink to one serves as one)
+                push @junk, "$root/$dom/$user/$e";
+                last DOMAIN if @junk >= $limit;
+            }
+            closedir $mh;
+        }
+        closedir $uh;
+    }
+    if ($denied && $> == 0 && getpwnam('vmail') && @junk < $limit) {     # a share this root cannot read: vmail can
+        my ($rc, $out) = $self->runner->('runuser', '-u', 'vmail', '--', 'find', $root, '-mindepth', '3', '-maxdepth', '3', '-name', '.*', '!', '-type', 'd');
+        if ($rc == 0) { my %seen = map { $_ => 1 } @junk; push @junk, grep { !$seen{$_}++ } grep { length } split /\n/, $out // ''; splice @junk, $limit if @junk > $limit }
+    }
+    return @junk;
 }
 
 sub status_text ($self) {

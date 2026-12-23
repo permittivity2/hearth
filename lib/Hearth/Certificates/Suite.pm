@@ -314,21 +314,55 @@ sub plan ($self, %o) {
 
 # domains that are set aside, or not in their bundle's certificate yet, pre-flighted: the failing ones set aside (with the
 # reason), the passing ones cleared. Returns lines for what changed.
+#
+# When EVERY candidate (two or more) fails because its delegation could not be looked up, the fault is the lookup --
+# this node's resolver -- and not the domains: the first production run set 25 domains aside in one go because the
+# box's resolv.conf search domain was appended to the TLD query. Then nothing is set aside, no customer bundle is
+# ordered this round (preflight_blocked; renew says so and fails the round), and the doctor names the cause until a
+# round gets an answer. A lone domain whose lookup fails is set aside as before: one failure is no verdict on the resolver.
 sub run_preflight ($self, %o) {
     my $st = $self->need_store;
     my $now = $self->now;
     my $dry = $self->certs->dry_run;
     my %rows = map { $_->{name} => $_ } $st->bundles;
-    my @c;
+    my (@c, @results);
     for my $m ($st->domains) {
         next if $m->{dropped_at} || (defined $o{bundle} && $m->{bundle} ne $o{bundle});
         my %have = map { $_ => 1 } @{ ($rows{ $m->{bundle} } // {})->{names} // [] };
         next unless $o{all} || defined $m->{set_aside_reason} || grep { !$have{$_} } domain_names($m->{domain});
         my ($ok, $why) = $self->preflight($m->{domain});
+        push @results, { m => $m, ok => $ok, why => $why };
+    }
+    my @lookup = grep { !$_->{ok} && ($_->{why} // '') =~ /^cannot look up its delegation: (.*)/s } @results;
+    if (@results >= 2 && @lookup == @results) {
+        my %why; $why{ ($_->{why} =~ /^cannot look up its delegation: (.*)/s)[0] }++ for @lookup;
+        my ($why) = sort { $why{$b} <=> $why{$a} || $a cmp $b } keys %why;
+        $self->{preflight_blocked} = $why;
+        $self->note_blocked({ at => $now, why => $why, domains => scalar @results }) unless $dry;
+        return ('the pre-flight could not look up the delegation of any of ' . scalar(@results) . " domains ($why): the resolver on this node is the problem, not the domains -- nothing set aside, no customer bundle ordered this round");
+    }
+    for my $r (@results) {
+        my ($m, $ok, $why) = @$r{qw(m ok why)};
         if ($ok && defined $m->{set_aside_reason}) { $st->clear_aside($m->{domain}) unless $dry; push @c, "$m->{domain} passes the pre-flight now: back in bundle $m->{bundle}" }
         elsif (!$ok && ($m->{set_aside_reason} // '') ne $why) { $st->set_aside($m->{domain}, $why, $now) unless $dry; push @c, "set aside $m->{domain}: $why" }
     }
+    $self->note_blocked(undef) if @results && !$dry;       # a round that got answers: the lookup works again
     return @c;
+}
+# the last wholesale lookup failure, for the doctor: { at, why, domains } in bundles/.preflight-blocked.json, or undef
+sub blocked_file ($self) { return $self->bundles_dir . '/.preflight-blocked.json' }
+sub preflight_blocked ($self) {
+    my $f = $self->blocked_file;
+    return undef unless -f $f;
+    my $b = eval { JSON::PP->new->decode(slurp($f)) };
+    return ref $b eq 'HASH' ? $b : undef;
+}
+sub note_blocked ($self, $b) {
+    my $f = $self->blocked_file;
+    if (!$b) { unlink $f if -f $f; return }
+    make_path($self->bundles_dir) unless -d $self->bundles_dir;
+    spew_atomic($f, JSON::PP->new->canonical->encode($b), 0644);
+    return;
 }
 
 # ---- ordering ------------------------------------------------------------------------------------------
@@ -468,9 +502,15 @@ sub renew ($self, %o) {
         if (!$p->{reason}) { push @c, "bundle $p->{name}: $p->{wait}" if $p->{wait} && defined $o{bundle}; next }
         my @names = @{ $p->{names} };
         if ($dry) { push @c, "would order bundle $p->{name} (" . scalar(@names) . " names; $p->{reason})"; next }
-        # every member pre-flighted again before the order: one failing name fails the whole of it
+        # every member pre-flighted again before the order: one failing name fails the whole of it -- and a pre-flight that
+        # could not look anything up (the resolver) orders nothing: the names are not known to be good
         if ($p->{kind} eq 'domains') {
-            push @c, $self->run_preflight(all => 1, bundle => $p->{name});
+            push @c, $self->run_preflight(all => 1, bundle => $p->{name}) unless $self->{preflight_blocked};
+            if (my $blocked = $self->{preflight_blocked}) {
+                push @c, "bundle $p->{name}: not ordered -- the pre-flight could not look up any delegation ($blocked); fix the resolver on this node, the next round orders";
+                push @errors, "the pre-flight could not look up any delegation ($blocked): the resolver on this node; no customer bundle ordered" unless grep { /^the pre-flight could not/ } @errors;
+                next;
+            }
             my ($again) = grep { $_->{name} eq $p->{name} } $self->plan(wanted => $wanted, force => $o{force}, bundle => $o{bundle});
             $p = $again if $again;
             @names = @{ $p->{names} };
@@ -554,7 +594,15 @@ sub pull ($self, %o) {
         next unless $b->{name} eq 'suite' || $self->wants_domain_bundles || $o{all};
         my $have = $self->meta($b->{name});
         next if $have && ($have->{fingerprint} // '') eq ($b->{fingerprint} // '');
-        next if $have && ($have->{issued_at} // 0) > ($b->{issued_at} // 0) && !$o{force};      # what is here is newer than what the node holds
+        # what is here is newer than what the node lists (the certificates' own notBefore, then when they were issued): kept,
+        # force or not -- an issuer's `renew --force` once pulled a peer's older copy over the certificate it had just ordered
+        if ($have && _newer_here($have, $b)) { push @c, "bundle $b->{name}: $from lists an older certificate (issued " . _when($b->{not_before} // $b->{issued_at}) . ") than the one here (" . _when($have->{not_before} // $have->{issued_at}) . '): kept ours'; next }
+        # a node that sees the suite's database takes its word for what the newest is: a peer listing another certificate
+        # than the row names is behind (or ahead of a row not written yet) and is not followed; the peers only say where to fetch
+        if (my $st = eval { $self->store }) {
+            my $row = eval { $st->bundle($b->{name}) };
+            if ($row && length($row->{fingerprint} // '') && $row->{fingerprint} ne ($b->{fingerprint} // '')) { push @c, "bundle $b->{name}: $from lists a certificate that is not the one the suite's database names as newest: not installed from it"; next }
+        }
         if ($c->dry_run) { push @c, "would install bundle $b->{name} from $from"; next }
         # from the node that listed it first, then the others
         my ($got, @err);
@@ -575,6 +623,16 @@ sub pull ($self, %o) {
     return @c;
 }
 sub _date ($t) { return defined $t ? POSIX::strftime('%Y-%m-%d', gmtime $t) : '?' }
+sub _when ($t) { return defined $t ? POSIX::strftime('%Y-%m-%d %H:%M', gmtime $t) : '?' }
+# is the installed bundle ($have, its meta) newer than the listed one ($b)? By the certificates' notBefore when both are
+# known and differ, else by when they were issued; equal or unknown: no
+sub _newer_here ($have, $b) {
+    for my $k (qw(not_before issued_at)) {
+        next unless defined $have->{$k} && defined $b->{$k} && $have->{$k} != $b->{$k};
+        return $have->{$k} > $b->{$k} ? 1 : 0;
+    }
+    return 0;
+}
 # one pull at a time: a refresh arriving while the timer pulls waits for it and then finds nothing to do
 sub _lock ($self) {
     my $dir = $self->bundles_dir;
