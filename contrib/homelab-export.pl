@@ -141,13 +141,16 @@ SQL
 
 sub export_notes ($dbh, %o) {
     my $email = lc($o{email} // '') or die "notes: --email is required\n";
+    # the folder path (notes.folders nest by parent_id) comes along as "Parent/Child"; a note at the root has none
     my $rows = $dbh->selectall_arrayref(<<'SQL', { Slice => {} }, $email);
-SELECT n.title, n.body, n.format, n.pinned, n.created_at, n.updated_at, b.name AS notebook
-  FROM notes.notes n JOIN notes.notebooks b ON b.id = n.notebook_id
+WITH RECURSIVE f AS (SELECT id, name::text AS path FROM notes.folders WHERE parent_id IS NULL
+                     UNION ALL SELECT c.id, f.path || '/' || c.name FROM notes.folders c JOIN f ON c.parent_id = f.id)
+SELECT n.title, n.body, n.format, n.pinned, n.created_at, n.updated_at, b.name AS notebook, f.path AS folder
+  FROM notes.notes n JOIN notes.notebooks b ON b.id = n.notebook_id LEFT JOIN f ON f.id = n.folder_id
  WHERE lower(n.owner_email) = ? AND n.deleted_at IS NULL
  ORDER BY n.created_at
 SQL
-    my @lines = map { $J->encode({ title => $_->{title}, body => $_->{body}, notebook => $_->{notebook}, pinned => ($_->{pinned} ? JSON::PP::true : JSON::PP::false),
+    my @lines = map { $J->encode({ title => $_->{title}, body => $_->{body}, notebook => $_->{notebook}, folder => $_->{folder}, pinned => ($_->{pinned} ? JSON::PP::true : JSON::PP::false),
                                    created_at => $_->{created_at}, updated_at => $_->{updated_at}, format => $_->{format} }) } @$rows;
     return (\@lines, []);
 }

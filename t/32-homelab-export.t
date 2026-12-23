@@ -103,9 +103,11 @@ is_deeply $lines, [], 'nothing under a domain nobody uses';
 is_deeply $info, [ 'no account has empty.example as its own domain and nothing under it belongs to one: nothing to import' ], 'and it says so';
 
 # notes
-my $ndbh = FakeDBH->new('notes.notes' => [ { title => 'Plan', body => "# Plan\nmore", format => 'markdown', pinned => 1, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-02 10:00:00+00', notebook => 'Work' } ]);
+my $ndbh = FakeDBH->new('notes.notes' => [ { title => 'Plan', body => "# Plan\nmore", format => 'markdown', pinned => 1, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-02 10:00:00+00', notebook => 'Work', folder => 'Taxes/2025' }, { title => 'Loose', body => 'x', format => 'text', pinned => 0, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-01 10:00:00+00', notebook => 'Work', folder => undef } ]);
 ($lines) = main::export_notes($ndbh, email => 'ann@home.test');
-is_deeply JSON::PP->new->decode($lines->[0]), { title => 'Plan', body => "# Plan\nmore", notebook => 'Work', pinned => JSON::PP::true, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-02 10:00:00+00', format => 'markdown' }, 'a note line';
+is_deeply JSON::PP->new->decode($lines->[0]), { title => 'Plan', body => "# Plan\nmore", notebook => 'Work', folder => 'Taxes/2025', pinned => JSON::PP::true, created_at => '2024-05-01 10:00:00+00', updated_at => '2024-05-02 10:00:00+00', format => 'markdown' }, 'a note line, with the folder path';
+is JSON::PP->new->decode($lines->[1])->{folder}, undef, 'a note at the notebook root: folder null';
+like $ndbh->{asked}[-1][0], qr/WITH RECURSIVE f AS .*notes\.folders.*LEFT JOIN f ON f\.id = n\.folder_id/s, 'the folder path comes from the folders table';
 
 # calendar
 my $cdbh = FakeDBH->new('calendar.calendars' => [ { id => 7, name => 'Home & Family', description => 'ours', timezone => 'America/Chicago', color => '#fff' } ],

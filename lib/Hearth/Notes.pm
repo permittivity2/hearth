@@ -7,6 +7,7 @@ use Hearth::DB::Client;
 use Hearth::DB::Schema;
 use Hearth::Identity::Store;
 use Hearth::Notes::Store;
+use Hearth::Notes::Render ();
 use Hearth::Util qw(spew_atomic table errmsg);
 
 # Feature module `notes` (CLI side; the daemon is Hearth::Notes::App behind
@@ -23,6 +24,7 @@ use Hearth::Util qw(spew_atomic table errmsg);
 #       listen: http://127.0.0.1:8082   # where the daemon listens (loopback; nginx proxies to it)
 #       trash_days: 30                  # a note in the trash is dropped after this many days
 #       max_note_kb: 1024               # a note's body may be this big
+#       versions_kept: 20               # earlier versions kept per note (a save that changes title, body or format keeps the old one)
 #
 #   hearth notes status | url
 #   hearth notes accounts [--json]       who has notes: how many, how many in the trash, notebooks, the last change
@@ -30,7 +32,7 @@ use Hearth::Util qw(spew_atomic table errmsg);
 #   hearth notes purge                   drop what has sat in the trash longer than trash_days (the timer)
 #   hearth notes shares [<email>]        the public share links (whose, which note, expiry, state) -- never the content
 #   hearth notes unshare <token>         a link stops working now
-#   hearth notes import <email> < notes.jsonl   notes from another system, stamps kept (one JSON object per line)
+#   hearth notes import <email> [--replace] < notes.jsonl   notes from another system, stamps, format and folder kept (one JSON object per line)
 #
 # The site is behind the login, except /s/ (the public share links): the module's
 # nginx lines open that one path without a session and clear the identity headers
@@ -74,7 +76,7 @@ sub verbs ($self) {
         { name => 'purge', summary => 'drop the notes that have sat in the trash longer than trash_days (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'shares', args => '[<email>] [--json]', summary => 'the public share links: whose, which note, when they expire (never the content)', code => 'cmd_shares', root => 1, read => 1 },
         { name => 'unshare', args => '<token>', summary => 'a share link stops working now', code => 'cmd_unshare', root => 1 },
-        { name => 'import', args => '<email> [--dry-run] < notes.jsonl', summary => 'notes from another system, one JSON object per line on stdin (title, body, notebook, pinned, created_at, updated_at); a note already there is left alone', code => 'cmd_import', root => 1 },
+        { name => 'import', args => '<email> [--replace] [--dry-run] < notes.jsonl', summary => 'notes from another system, one JSON object per line on stdin (title, body, format, notebook, folder, pinned, created_at, updated_at); a note already there is left alone, or with --replace overwritten (matched by title and notebook)', code => 'cmd_import', root => 1 },
     );
 }
 
@@ -108,7 +110,7 @@ sub reconcile ($self) { return ((delete $self->{migrated} ? () : $self->migrate)
 
 sub check ($self) {
     my $r = $self->SUPER::check;
-    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(trash_days max_note_kb);
+    push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(trash_days max_note_kb versions_kept);
     return $r;
 }
 
@@ -162,14 +164,16 @@ sub cmd_export ($self, @args) {
         spew_atomic("$dir/notes.json", JSON::PP->new->canonical->pretty->encode([ map { Hearth::Notes::Store::as_json($_) } @all ]), 0600);
         # notes.jsonl: what `hearth notes import` takes, one note per line (the trash left out)
         my $jl = JSON::PP->new->canonical->utf8;
-        spew_atomic("$dir/notes.jsonl", join('', map { $jl->encode({ title => $_->{title}, body => $_->{body}, notebook => Hearth::Notes::Store::_nb($_->{notebook}), pinned => ($_->{pinned} ? JSON::PP::true : JSON::PP::false),
+        spew_atomic("$dir/notes.jsonl", join('', map { $jl->encode({ title => $_->{title}, body => $_->{body}, format => ($_->{format} // 'markdown'), notebook => Hearth::Notes::Store::_nb($_->{notebook}),
+                                                                    folder => Hearth::Notes::Store::_nb($_->{folder}), pinned => ($_->{pinned} ? JSON::PP::true : JSON::PP::false),
                                                                     created_at => "$_->{created_at}", updated_at => "$_->{updated_at}" }) . "\n" } grep { !$_->{deleted_at} } @all), 0600);
     }
     my %nb;
     for my $note (@all) {
-        # a folder per notebook (its name made safe), the trash under trash/
+        # a folder per notebook (its name made safe), the note's folders under it, the trash under trash/
         my $nbdir = $note->{deleted_at} ? 'trash' : defined $note->{notebook} && length $note->{notebook} ? ($note->{notebook} =~ s{[/\\]}{_}gr =~ s/^\.+//r) : '';
         $nb{$nbdir}++ if length $nbdir && $nbdir ne 'trash';
+        $nbdir .= '/' . join('/', map { s/^\.+//r } grep { length } split m{/}, $note->{folder}) if length $nbdir && $nbdir ne 'trash' && defined $note->{folder} && length $note->{folder};
         $note->{deleted_at} ? $t++ : $n++;
         next if $self->dry_run;
         make_path("$dir/$nbdir", { mode => 0700 }) if length $nbdir;
@@ -177,7 +181,8 @@ sub cmd_export ($self, @args) {
         $slug = substr($slug, 0, 60);
         my $body = (length $note->{title} ? "$note->{title}\n\n" : '') . $note->{body};
         $body .= "\n" unless $body =~ /\n\z/;
-        spew_atomic("$dir/" . (length $nbdir ? "$nbdir/" : '') . "$note->{note_id}" . (length $slug ? "-$slug" : '') . '.txt', $body, 0600);
+        my %ext = (markdown => 'md', text => 'txt', html => 'html', wiki => 'wiki');
+        spew_atomic("$dir/" . (length $nbdir ? "$nbdir/" : '') . "$note->{note_id}" . (length $slug ? "-$slug" : '') . '.' . ($ext{ $note->{format} // '' } // 'txt'), $body, 0600);
     }
     $self->say(sprintf('%s %d note%s (%d in the trash%s) of %s to %s', $self->dry_run ? 'would export' : 'exported', $n + $t, $n + $t == 1 ? '' : 's', $t,
                        (%nb ? ', ' . scalar(keys %nb) . ' notebook' . (keys %nb == 1 ? '' : 's') . ' as folders' : ''), $email, $dir));
@@ -185,21 +190,25 @@ sub cmd_export ($self, @args) {
 }
 
 # ---- import: notes another system kept ---------------------------------------------------------
-# One JSON object per line on stdin: {"title":"...","body":"...","notebook":"Work"|null,"pinned":false,
-# "created_at":"2025-01-02T03:04:05Z","updated_at":"..."}. Everything but one of title/body is
-# optional; the stamps are kept when given (the app's notes take now()). A note with the same title
-# and body already there (the trash included) is left alone, so the import can be run again. A
-# line with a fault is reported and skipped; exit 1 at the end if any was. Nothing of a note's
+# One JSON object per line on stdin: {"title":"...","body":"...","format":"markdown"|"text"|"html"|"wiki",
+# "notebook":"Work"|null,"folder":"Taxes/2025"|null,"pinned":false,"created_at":"2025-01-02T03:04:05Z",
+# "updated_at":"..."}. Everything but one of title/body is optional; the stamps are kept when given
+# (the app's notes take now()); the format defaults to markdown; a folder needs a notebook. A note
+# with the same title and body already there (the trash included) is left alone, so the import
+# can be run again -- or, with --replace, a live note with the line's title in the line's notebook
+# takes everything the line carries (format, folder, body, stamps; a version is kept when the
+# content changes), which is how notes imported before the formats and folders existed get them.
+# A line with a fault is reported and skipped; exit 1 at the end if any was. Nothing of a note's
 # content is printed -- the operator has the file.
 my $STAMP = qr/^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?\s*(?:Z|[+-]\d\d(?::?\d\d)?)?)?$/;
 sub cmd_import ($self, @args) {
-    $self->getopts(\@args);
+    my $o = $self->getopts(\@args, 'replace');
     my $email = shift @args;
-    die "usage: hearth notes import <email> [--dry-run] < notes.jsonl\n" if !defined $email || @args || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    die "usage: hearth notes import <email> [--replace] [--dry-run] < notes.jsonl\n" if !defined $email || @args || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     my $a = $self->identity->find($email) or die "no account $email\n";
     die "$email is deleted; only an active or disabled account takes notes\n" if $a->{status} eq 'deleted';
-    my ($dry, $store, $max_kb) = ($self->dry_run, $self->store, $self->fcfg->{max_note_kb} // 1024);
-    my %n = (created => 0, existed => 0, bad => 0);
+    my ($dry, $store, $max_kb, $replace) = ($self->dry_run, $self->store, $self->fcfg->{max_note_kb} // 1024, $o->{replace} // $self->opt('replace'));
+    my %n = (created => 0, existed => 0, replaced => 0, bad => 0);
     my $line = 0;
     while (my $raw = <STDIN>) {
         $line++;
@@ -209,15 +218,20 @@ sub cmd_import ($self, @args) {
         push @bad, 'not a JSON object' unless ref $r eq 'HASH';
         my (%f, $stamp);
         if (ref $r eq 'HASH') {
-            for my $k (qw(title body notebook created_at updated_at)) { push @bad, "$k must be a string" if defined $r->{$k} && ref $r->{$k} }
+            for my $k (qw(title body format notebook folder created_at updated_at)) { push @bad, "$k must be a string" if defined $r->{$k} && ref $r->{$k} }
             unless (@bad) {
                 $f{title} = ($r->{title} // '') =~ s/\s+/ /gr =~ s/^ | $//gr;
                 $f{body}  = ($r->{body} // '') =~ s/\r\n?/\n/gr;
-                $f{notebook} = defined $r->{notebook} ? ($r->{notebook} =~ s/^\s+|\s+$//gr) : undef;
+                $f{notebook} = defined $r->{notebook} ? ($r->{notebook} =~ s/\s+/ /gr =~ s/^ | $//gr) : undef;
+                $f{folder} = defined $r->{folder} ? join('/', grep { length } map { s/\s+/ /gr =~ s/^ | $//gr } split m{[/\\]+}, $r->{folder}) : undef;
+                $f{format} = Hearth::Notes::Render::clean_format($r->{format}) // 'markdown';
                 push @bad, 'the note is empty (no title, no body)' unless $f{title} =~ /\S/ || $f{body} =~ /\S/;
                 push @bad, 'the title is too long (200 characters at most)' if length $f{title} > 200;
                 push @bad, "the body is too big ($max_kb KB at most: features.notes.max_note_kb)" if length $f{body} > $max_kb * 1024;
                 push @bad, 'the notebook name is too long (100 characters at most)' if defined $f{notebook} && length $f{notebook} > 100;
+                push @bad, 'the folder path is too long (200 characters at most)' if defined $f{folder} && length $f{folder} > 200;
+                push @bad, 'a folder needs a notebook' if defined $f{folder} && length $f{folder} && !(defined $f{notebook} && length $f{notebook});
+                push @bad, 'format must be markdown, text, html or wiki' if defined $r->{format} && length $r->{format} && !Hearth::Notes::Render::clean_format($r->{format});
                 push @bad, 'pinned must be true or false' if defined $r->{pinned} && !(ref $r->{pinned} ? ref $r->{pinned} eq 'JSON::PP::Boolean' : $r->{pinned} =~ /^(?:0|1|true|false)$/i);
                 $f{pinned} = defined $r->{pinned} && (ref $r->{pinned} ? !!$r->{pinned} : $r->{pinned} =~ /^(?:1|true)$/i) ? 1 : 0;
                 for my $k (qw(created_at updated_at)) { push @bad, "$k must be a date and time like 2025-01-02T03:04:05Z" if defined $r->{$k} && $r->{$k} !~ $STAMP; $f{$k} = $r->{$k} }
@@ -225,8 +239,20 @@ sub cmd_import ($self, @args) {
             }
         }
         if (@bad) { $n{bad}++; $self->say_err("line $line: " . join('; ', @bad)); next }
-        my $what = join(', ', (defined $f{notebook} && length $f{notebook} ? 'in a notebook' : ()), ($f{pinned} ? 'pinned' : ()), (defined $stamp ? "dated $stamp" : 'dated now'));
-        if (my $id = $store->find_same($a->{account_id}, $f{title}, $f{body})) { $n{existed}++; $self->say("line $line: exists (#$id), left as it is") }
+        my $what = join(', ', ($f{format} ne 'markdown' ? $f{format} : ()), (defined $f{notebook} && length $f{notebook} ? (defined $f{folder} && length $f{folder} ? 'in a folder of a notebook' : 'in a notebook') : ()),
+                             ($f{pinned} ? 'pinned' : ()), (defined $stamp ? "dated $stamp" : 'dated now'));
+        my $same = $store->find_same($a->{account_id}, $f{title}, $f{body});
+        my $titled = $replace ? $store->find_titled($a->{account_id}, $f{title}, $f{notebook}) : undef;
+        if ($titled) {
+            if ($dry) { $n{replaced}++; $self->say("line $line: would replace #$titled ($what)") }
+            else {
+                my $note = eval { $store->replace_at($a->{account_id}, $titled, %f) };
+                if (!$note) { $n{bad}++; $self->say_err("line $line: " . (errmsg($@) || "#$titled could not be replaced")); next }
+                $n{replaced}++;
+                $self->say("line $line: replaced #$titled ($what" . ($note->{revision} > 1 ? ", now revision $note->{revision}" : '') . ')');
+            }
+        }
+        elsif ($same) { $n{existed}++; $self->say("line $line: exists (#$same), left as it is") }
         elsif ($dry) { $n{created}++; $self->say("line $line: would create ($what)") }
         else {
             my $note = eval { $store->create_at($a->{account_id}, %f) };
@@ -235,7 +261,8 @@ sub cmd_import ($self, @args) {
             $self->say("line $line: created #$note->{note_id} ($what)");
         }
     }
-    $self->say(($dry ? 'would create ' : 'created ') . "$n{created} note" . ($n{created} == 1 ? '' : 's') . " for $email, $n{existed} existed" . ($n{bad} ? ", $n{bad} line" . ($n{bad} == 1 ? '' : 's') . ' skipped' : ''));
+    $self->say(($dry ? 'would create ' : 'created ') . "$n{created} note" . ($n{created} == 1 ? '' : 's') . " for $email" . ($replace ? ($dry ? ', would replace ' : ', replaced ') . $n{replaced} : '')
+               . ", $n{existed} existed" . ($n{bad} ? ", $n{bad} line" . ($n{bad} == 1 ? '' : 's') . ' skipped' : ''));
     return $n{bad} ? 1 : 0;
 }
 

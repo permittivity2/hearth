@@ -157,6 +157,22 @@ md("\x001\x00 placeholder-looking text\n", "<p>1 placeholder-looking text</p>\n"
     is_deeply \@bad, [], 'only known tags in the output';
 }
 
+
+# ---- [[links]] between notes, through a resolver (without one they are text, as typed)
+{
+    my $r = sub ($t) { $t eq 'Plan' ? { href => '/n/5' } : $t eq 'Tip' ? { href => '/n/6', title => 'a tip' } : { href => "/new?title=$t", missing => 1 } };
+    is markdown("See [[Plan]] and [[Plan|the *plan*]]x.\n", resolver => $r), qq{<p>See <a class="wikilink" href="/n/5">Plan</a> and <a class="wikilink" href="/n/5">the <em>plan</em></a>x.</p>\n}, 'a link per [[Title]], shown-as text rendered inline';
+    is markdown("[[Nope]]\n", resolver => $r), qq{<p><a class="wikilink wikilink--missing" href="/new?title=Nope" title="No note has this title yet: make it">Nope</a></p>\n}, 'a missing title offers to make the note';
+    is markdown("[[Tip]]\n", resolver => $r), qq{<p><a class="wikilink" href="/n/6" title="a tip">Tip</a></p>\n}, 'a title attribute when the resolver gives one';
+    is markdown("[[  a  b  ]]\n", resolver => sub ($t) { { href => "/t/$t" } }), qq{<p><a class="wikilink" href="/t/a b">  a  b  </a></p>\n}, 'the lookup key has its spaces squeezed, the shown text is as typed';
+    is markdown("[[Plan]]\n"), "<p>[[Plan]]</p>\n", 'no resolver: text';
+    is markdown("[[Plan]]\n", resolver => sub { undef }), qq{<p><span class="wikilink">Plan</span></p>\n}, 'a resolver that knows nothing: a plain span (the public page)';
+    is markdown("`[[Plan]]` and [[|x]] and [[]] and [[a\nb]]\n", resolver => $r), qq{<p><code>[[Plan]]</code> and [[|x]] and [[]] and [[a\nb]]</p>\n}, 'not in code, not empty, not across lines';
+    is markdown("[[<b>x</b>|<i>y</i>]]\n", resolver => sub ($t) { { href => "/t/$t" } }), qq{<p><a class="wikilink" href="/t/&lt;b&gt;x&lt;/b&gt;">&lt;i&gt;y&lt;/i&gt;</a></p>\n}, 'HTML in a link is text, in the href escaped';
+    is markdown("- [[Plan]]\n\n> [[Plan]]\n\n# [[Plan]]\n", resolver => $r), qq{<ul>\n<li><a class="wikilink" href="/n/5">Plan</a></li>\n</ul>\n<blockquote>\n<p><a class="wikilink" href="/n/5">Plan</a></p>\n</blockquote>\n<h1><a class="wikilink" href="/n/5">Plan</a></h1>\n}, 'in lists, quotes and headings';
+    is markdown("[[Plan]](https://x.test/)\n", resolver => $r), qq{<p><a class="wikilink" href="/n/5">Plan</a>(<a href="https://x.test/">https://x.test/</a>)</p>\n}, 'a [[link]] is not the text of a markdown link';
+}
+
 # ---- odds and ends
 md("", "", 'empty');
 md("\n\n", "", 'blank');
