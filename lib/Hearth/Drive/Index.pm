@@ -115,7 +115,9 @@ SQL
             my $mime = $f->{is_dir} ? undef : mime_of($f->{name});
             my ($mt, $ms) = defined $mime ? split(m{/}, $mime, 2) : (undef, undef);
             my ($item) = $dbh->selectrow_array($up, undef, $id, $f->{rel}, $f->{name}, ($f->{is_dir} ? 't' : 'f'), $kind, $f->{size}, $f->{mtime}, $mt, $ms, lc $f->{rel});
-            $h ? $n{changed}++ : $n{new}++;
+            # a folder already known is upserted (its mtime moves whenever a child comes or goes) but not counted as changed:
+            # it has no facts, and its children count as new and gone themselves
+            $h ? ($f->{is_dir} ? () : $n{changed}++) : $n{new}++;
             push @todo, [ $item, $f ] unless $f->{is_dir};
             if (++$k % BATCH == 0) { $dbh->commit; $dbh->begin_work }
         }

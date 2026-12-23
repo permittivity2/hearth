@@ -160,6 +160,7 @@ SKIP: {
     # a changed file is read again; a new one is new; a removed one is gone
     spew_atomic("$home/notes.txt", "plain notes, longer now\n");
     spew_atomic("$home/Trip/new.jpg", $JPEG); unlink "$home/archive.zip" if -f "$home/archive.zip";
+    utime(time + 2, time + 2, "$home/Trip");   # the folder's mtime certainly differs now: a known folder is never "changed" (its children count)
     $r = $ix->sweep($ann, $home); is $r->{new}, 1, 'one new'; is $r->{changed}, 1, 'one changed'; is $r->{gone}, ($have_zip ? 1 : 0), 'one gone'; is $r->{extracted}, 2, 'the new and the changed were read';
     is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE gone_at IS NOT NULL"), ($have_zip ? 1 : 0), 'marked gone, not deleted';
     ok !$ix->facts($ann, 'archive.zip'), 'a gone file has no facts';
