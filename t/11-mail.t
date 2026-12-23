@@ -391,6 +391,11 @@ is $rc, 1, 'foreign domain refused'; like $err, qr/not a mail domain here/, 'say
     %doveadm = ('ann@home.test' => "Quota name Type    Value   Limit                        %\nUser quota STORAGE  3072 2097152                        0\nUser quota MESSAGE    12       -                        0\n");
     my ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
     is $rc, 0, 'quota show' or diag $x; like $out, qr/^ann\@home\.test: limit 2 GB \(the default\), used 3 MB$/m, 'the default and the use' or diag $out;
+    # a use under a megabyte reads in KB -- 13 KB had printed "used unlimited" (0 MB is a limit's word, 0.86.0 on the estate)
+    $doveadm{'ann@home.test'} =~ s/STORAGE\s+3072/STORAGE    13/;
+    ($rc, $out, $err, $x) = qv(mail(), 'quota', 'ann@home.test');
+    like $out, qr/used 13 KB$/m, 'a small use reads in KB' or diag $out;
+    $doveadm{'ann@home.test'} =~ s/STORAGE\s+13/STORAGE  3072/;
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '500M');
     like $out, qr/ann\@home\.test: quota 500 MB\nann\@home\.test: limit 500 MB \(set for this account\)/, 'set'; is $fdbh->{quotas}{1}, 500, 'row written';
     ($rc, $out) = qv(mail(), 'quota', 'ann@home.test', '3G'); is $fdbh->{quotas}{1}, 3072, '3G = 3072 MB'; like $out, qr/limit 3 GB/, 'in GB';

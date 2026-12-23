@@ -1293,7 +1293,7 @@ sub cmd_quota ($self, @args) {
     my ($rc, $out) = $self->runner->('doveadm', 'quota', 'get', '-u', lc $email);
     my ($used_kb) = $rc == 0 && $out =~ /^User quota\s+STORAGE\s+(\d+)/m ? $1 : undef;
     $self->say(sprintf('%s: limit %s (%s)%s', $email, _size_text($limit), defined $own ? 'set for this account' : 'the default',
-                       defined $used_kb ? ', used ' . _size_text(int($used_kb / 1024 + 0.5)) : ''));
+                       defined $used_kb ? ', used ' . ($used_kb < 1024 ? "$used_kb KB" : _size_text(int($used_kb / 1024 + 0.5))) : ''));
     return 0;
 }
 
