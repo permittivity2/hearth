@@ -571,7 +571,7 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI';
     my (@runs, $probe);
     my $timer_active = 0;     # what the fake systemctl says of hearth-fleet-refresh.timer
-    my $runner = sub (@c) { push @runs, [@c]; return ($c[0] eq 'systemctl' && $c[2] eq 'is-active' ? ($timer_active ? 0 : 3) : 0, '', '') };
+    my $runner = sub (@c) { push @runs, [@c]; return ($c[0] eq 'systemctl' && $c[2] eq 'is-active' ? ($timer_active && $c[-1] eq 'hearth-fleet-refresh.timer' ? 0 : 3) : 0, '', '') };
     require Hearth::Systemd;
     $cli->{systemd} = Hearth::Systemd->new(runner => $runner, etc_dir => "$d/etc");     # the CLI's, with the fake systemctl
     my $mod = Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1 }, runner => $runner, probe => sub ($m) { $probe });

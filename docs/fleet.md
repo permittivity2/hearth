@@ -161,6 +161,9 @@ hearth fleet forget <node>             clear the certificate name pinned for a n
 hearth fleet dns-challenge <node> set <name> <value> | <node> clear <name>
                                        a DNS-01 proof published on (or removed from) the dns node through its listener:
                                        the explicit form of what the certbot hook does on a node without the dns feature
+hearth fleet requests [list|add <kind> [<json>]|run|cancel <id>]
+                                       the admin page's requests in the suite's database and the features' facts (see "Admin
+                                       requests and facts"); run is what hearth-fleet-requests.timer does every minute
 ```
 
 `--json` on every one that prints data (`ask` prints the node's JSON always); `--dry-run` says what would
@@ -415,6 +418,59 @@ node-c (203.0.113.11)    UNREACHABLE: no listener on 203.0.113.11:8470 (sudo hea
 `source` (`database` or `file`), `age_seconds` and `stale`; `hearth fleet overview --json` prints it from a
 fresh ask on a master, from what was kept elsewhere. The MCP server offers `fleet overview` as a read.
 
+## Admin requests and facts
+
+The login daemon asks nothing of any node, and the admin page runs on nodes that are not masters. So a button on
+the page that needs a node -- **Renew now** on a certificate bundle, **Back up now** on a node, **Upgrade the
+fleet**, the purge of a deleted account's mailbox and files -- does not run anything there: the page writes **one
+row into `fleet.requests`** in the suite's database (schema `fleet`, `schema/fleet/002_requests.sql`; the class
+`Hearth::Fleet::Requests`), and the page shows the row's state: *queued*, *running* on which node, *done* or
+*failed* with the result. Beside the queue, **`fleet.facts`** holds, per feature and node, the small set of facts
+each feature's page shows -- the certificates installed and their days left, the last backup, the mail queue, the
+hearthd version and the one apt would install -- replaced every minute.
+
+- **`hearth-fleet-requests.timer`**, every minute (`OnBootSec=2min`), runs `hearth fleet requests run --quiet` on
+  **every node with a `database:` block** -- the fleet feature ties it there and stops and unties it elsewhere; an
+  edge or the backup server runs nothing, and `hearth fleet requests` there says so. One run: (1) every enabled
+  feature whose module has **`admin_facts`** gets its hash written under its name and this node's hostname (an
+  error becomes `{ error => "..." }`), plus hearthd's own under the feature **`node`** -- `hearthd`, `candidate`
+  (`apt-cache policy hearthd`, null when the cache knows none), `hostname`, `uptime` (seconds); the rows of
+  features no longer enabled here go; (2) requests queued for **over an hour** are failed with *no node took it
+  within an hour* -- a kind nobody serves, or a target node that is away, never sits in the queue for ever; (3) up
+  to **ten claims**: the oldest queued row of the **kinds the features here serve**, with no target or this node as
+  its target, taken in one statement (`UPDATE ... WHERE request_id = (SELECT ... FOR UPDATE SKIP LOCKED)`) so the
+  three nodes of a pool never take the same one; the feature's method runs in an `eval`, its lines are the result
+  (*done*), its `die` the result (*failed*); one line per request goes to the journal (`journalctl -t hearth`, like
+  the roll-out's); (4) finished requests older than **30 days** are purged.
+- **A feature adds a kind** with three optional methods on its module (`Hearth::Module` documents them):
+  `admin_requests` returns `( 'certificates.renew' => { summary => '...', code => 'request_renew' } )` -- kinds are
+  `<feature>.<verb-ish>`, the method gets `($self, $args_hashref)`; `admin_facts` returns the hash above;
+  `serves_requests` says whether **this node** runs the kinds (default: the feature is enabled here). A kind a
+  feature here declares but does not serve is **left in the queue for a node that does** -- `certificates.renew`
+  only where the node orders the suite's bundles (the dns nodes), `fleet.upgrade` only on a master -- and the
+  listing marks it with `*`. A kind no node serves expires after the hour.
+- **The kinds today:** `certificates.renew { bundle, force }` (a dns node under suite scope: what `hearth cert
+  renew --bundle <name> --force` does; without a bundle, every one that is due) and `fleet.upgrade {}` (a master:
+  starts `hearth fleet upgrade` as a transient unit `hearth-upgrade-<stamp>` with its output appended to
+  `/var/log/hearth-fleet-upgrade-<stamp>.log`, so the roll-out outlives the worker's minute, and answers *started
+  as <unit> on <host>*; a second one while it runs is refused). The backup, mail, drive and calendar features add
+  `backup.run` (target = the node) and `<feature>.purge-account { email, account_id }` (`docs/backup.md`, `docs/mail.md`).
+
+```
+hearth fleet requests                         the queue, newest first: id, kind, state (* = no feature here serves it), asked, by,
+                                              target, node, the result's first line; then the kinds served here and the facts rows
+hearth fleet requests list --state queued --kind certificates.renew --limit 20   (--json: the rows, in_flight, served_here, the facts)
+hearth fleet requests add certificates.renew '{"bundle":"suite","force":true}'   queue one (asked_by: cli); --target <host> for one node
+hearth fleet requests run                     one run of the worker, said in full (the timer runs it with --quiet)
+hearth fleet requests cancel <id>             a queued request only
+```
+
+A row: `request_id, kind, args (JSON), target, asked_by (the admin's email, or cli), asked_at, state, node (who
+took it), started_at, ended_at, result`. The verbs need root (the database password is root's); without a database
+block `list` says so and exits 0, `add` and `run` exit 1; before the schema is migrated (`hearth apply`, or `hearth
+db migrate fleet`) they say that instead.
+
+
 ## The config
 
 ```yaml
@@ -496,6 +552,7 @@ so the grid files them under the feature.
 | `/run/hearth/applied` | touched by every `hearth apply` at its end: the listener drops its cached status/doctor answers when it changes |
 | `/var/lib/prometheus/node-exporter/fleet.prom` | the same as numbers for the metrics server, when the metrics feature is on here |
 | `/etc/hearth/tls/node-fullchain.crt`, `node.key` | the certificates feature's; the listener serves them |
+| `fleet.requests`, `fleet.facts` (the suite's database) | the admin page's requests and the features' facts (`hearth fleet requests`, `hearth-fleet-requests.timer`; "Admin requests and facts") |
 
 `hearth forget fleet` keeps `/var/lib/hearth/fleet` and the overview file (`--data` removes them) and never touches the master key;
 the overview row in the database is the db feature's (`hearth forget db --data` drops the whole database). A
