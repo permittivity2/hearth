@@ -124,14 +124,17 @@ sub retention_size_flag ($self) {
 }
 # the auto cap and how it came about: { mb, half_mb, others_mb, size_mb } -- half the filesystem, or what is left for the
 # samples after the rest of the filesystem has its room (size - the others' use - a fifth of the size kept free), whichever
-# is smaller, never under 256 MB; undef when df says nothing
+# is smaller, never under 256 MB; undef when df says nothing. The others' use is df's used bytes less the TSDB's bytes ON
+# DISK (du -B1, not its apparent size): a compressing filesystem holds the TSDB in less than its file sizes add up to, and
+# subtracting the apparent size made the rest of the disk look smaller than it is -- the cap stayed at half (the metrics
+# node that motivated the rule kept 4096MB where 3547MB was right).
 sub auto_retention ($self) {
     my $dir = -d $self->tsdb_dir ? $self->tsdb_dir : (-d '/var/lib/prometheus' ? '/var/lib/prometheus' : '/var/lib');
     my ($rc, $out) = $self->runner->('df', '-B1', '--output=size,used', '--', $dir);
     my ($size, $used) = ($rc == 0 && defined $out) ? ($out =~ /^\s*(\d+)\s+(\d+)\s*$/m) : ();
     return undef unless defined $size && $size >= 1e7;
     my $tsdb = 0;
-    if (-d $self->tsdb_dir) { my ($drc, $dout) = $self->runner->('du', '-sb', '--', $self->tsdb_dir); $tsdb = $1 if $drc == 0 && defined $dout && $dout =~ /^(\d+)/ }
+    if (-d $self->tsdb_dir) { my ($drc, $dout) = $self->runner->('du', '-s', '-B1', '--', $self->tsdb_dir); $tsdb = $1 if $drc == 0 && defined $dout && $dout =~ /^(\d+)/ }
     my $others = $used - $tsdb; $others = 0 if $others < 0;
     my $half = int($size / 2 / 1048576);
     my $room = int(($size - $others - $size * 0.2) / 1048576);

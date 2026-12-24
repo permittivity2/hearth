@@ -67,7 +67,7 @@ my $runner = sub (@cmd) {
     return ($promtool_bad ? (1, '', "  FAILED: parsing YAML file: bad\n") : (0, 'SUCCESS\n', '')) if $line =~ /^promtool/;
     return (0, '', '') if $line =~ /^amtool/;
     return (0, "512\t/var/lib/prometheus/metrics2\n", '') if $line =~ /^du -sm/;
-    return (0, ($tsdb_bytes // 536870912) . "\t$d/tsdb\n", '') if $line =~ /^du -sb/;
+    return (0, ($tsdb_bytes // 536870912) . "\t$d/tsdb\n", '') if $line =~ /^du -s -B1/;
     return (0, "       1B-blocks        Used\n      8589934592 " . ($fs_used // 1073741824) . "\n", '') if $line =~ /^df -B1 --output=size,used/;
     return (0, '', '');
 };

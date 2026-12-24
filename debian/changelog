@@ -1,3 +1,13 @@
+hearthd (0.89.3) unstable; urgency=medium
+
+  [ metrics ]
+  * `retention_size: auto` measures the TSDB's bytes on disk (du -B1), not
+    its apparent size, when it works out what the rest of the filesystem
+    uses: on a compressing root the TSDB's files add up to more than they
+    occupy, the rest of the disk looked that much smaller, and the cap stayed
+    at half (4096MB on the production metrics node where 3547MB was right).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 09:13:07 -0600
 hearthd (0.89.2) unstable; urgency=medium
 
   [ metrics ]

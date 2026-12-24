@@ -85,7 +85,7 @@ suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
 `/var/lib/prometheus/metrics2` -- and at most `retention_size` of disk for them, whichever bites first. The
 default `auto` is half of the filesystem the data directory sits on -- or less: what is left for the samples
 after the rest of that filesystem (/usr, the logs, Grafana: everything but the data directory) has its room and
-a fifth of the disk stays free, when that is smaller (`df` and `du` at apply time, so every apply recomputes it;
+a fifth of the disk stays free, when that is smaller (`df` and the TSDB's `du` on disk at apply time, so every apply recomputes it;
 never under 256 MB; the check says when the rest of the disk is the reason). A metrics node on a small root
 never fills it: thirty days of a 32-node fleet's samples do not fit an 8 GB root, and half of 8 GB beside 3 GB
 of other files does not either. `none` leaves the time retention alone; a size (`4GB`, `20GB`) is passed as
