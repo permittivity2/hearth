@@ -12,6 +12,8 @@ use Hearth::Fleet::Overview ();
 use POSIX ();
 use Hearth::Util ();
 use Hearth::Quotas ();
+use Hearth::Identity::Account ();
+use Hearth::Identity::Admin ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -307,8 +309,8 @@ sub account ($c, %o) {
     my @sessions = eval { $store->sessions_of($s->{account_id}) };
     my $tokens = eval { $store->personal_tokens_of($s->{account_id}) } // [];    # the API's personal tokens (identity 010)
     # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
-    my $bl = eval { $c->app->blocklinks };
-    my $blocklink = ($bl && eval { $bl->optout_table_ok }) ? { on => ($bl->opted_out($s->{account_id}) ? 0 : 1) } : undef;
+    my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
+    my $blocklink = defined $footer ? { on => $footer } : undef;
     my @masked = $c->masked_addresses;
     # the blocks: Your addresses (delivering; an administrator's catch-all row is a domain, below), Blocked addresses, Your domains
     my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
@@ -331,12 +333,8 @@ sub account ($c, %o) {
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
 
-# the blocked ones among the masked addresses, for the block list every page shares (the partial blocklist): the
-# newest block first (identity 008's blocked_at; the rows that do not say when last), then by when mail last came, then by name
-sub blocked_rows (@masked) {
-    return sort { ($b->{blocked_at} // '') cmp ($a->{blocked_at} // '') || ($b->{last_seen} // '') cmp ($a->{last_seen} // '') || $a->{address} cmp $b->{address} }
-           grep { $_->{state} eq 'blocked' } @masked;
-}
+# the blocked ones among the masked addresses, newest block first (Hearth::Identity::Account)
+sub blocked_rows (@masked) { return Hearth::Identity::Account::blocked_rows(@masked) }
 
 # what a row of the block list says of its block: "blocked <when> from this message's link" (the link page, its own
 # token), "... from a message's link", "... on the account page", "... by an administrator" (the cli), or '' when the
@@ -349,54 +347,25 @@ sub blocked_text ($b, $token = undef) {
     return 'blocked ' . substr("$b->{blocked_at}", 0, 16) . $from;
 }
 
-# the domains whose mail reaches the account, as a whole: its own domain (when its address is under a mail domain)
-# and the catch-alls an administrator pointed at it (a paused one is in the block list too)
+# the domains whose mail reaches the account: its own domain and the catch-alls pointed at it (Hearth::Identity::Account)
 sub domains_of ($c) {
     my $s = $c->current;
-    my $own = $c->own_domain;
-    my @out = $own ? ({ domain => $own, what => 'your own domain: every address at it is yours and lands in your mailbox', own => 1 }) : ();
-    for my $a (grep { $_->{address} =~ /^@/ } eval { $c->app->store->aliases_of($s->{account_id}) }) {
-        my $d = lc substr($a->{address}, 1);
-        next if $own && $d eq $own;
-        push @out, { domain => $d, what => ($a->{enabled} // 1) ? 'everything at this domain reaches you: a catch-all set up by an administrator' : 'its catch-all is paused: nothing at it reaches you until it is unblocked', paused => (($a->{enabled} // 1) ? 0 : 1) };
-    }
-    return @out;
+    return Hearth::Identity::Account::domains_of($c->app->store, $s->{account_id}, $c->own_domain);
 }
 
 # the signed-in account's own domain (ann@example.com: ann.example.com), or undef when its address is not
 # under one of the mail domains (then no domain is served for it)
 sub own_domain ($c) {
     my $s = $c->current or return undef;
-    my ($domain) = lc($s->{email}) =~ /@(.+)$/;
-    return (grep { $_ eq ($domain // '') } @{ $c->app->mail_domains }) ? Hearth::Util::own_domain($s->{email}) : undef;
+    return Hearth::Identity::Account::own_domain($s->{email}, $c->app->mail_domains);
 }
 
-# The account's masked addresses for the page: its exact alias rows (a blocked address is a paused row;
-# an administrator's alias, forward or catch-all is a row too) and the addresses the block links saw mail
-# come to -- at its own domain, or through a catch-all -- that have no row. Each: address, state
-# (delivering | blocked), kind (domain | alias | forward | catchall), what the row says, when mail last
-# came, and for a blocked one when and through what it was blocked (blocked_at, blocked_via, blocked_link:
-# identity 008). Blocked ones first, then by when they were last seen, newest first, then by name.
+# The account's masked addresses for the page: its alias rows and the addresses the block links saw mail come to
+# (Hearth::Identity::Account::masked_addresses, the same list the API gives): address, state (delivering | blocked),
+# kind, when mail last came, and for a blocked one when and through what it was blocked
 sub masked_addresses ($c) {
     my $s = $c->current;
-    my $store = $c->app->store;
-    my $own = $c->own_domain // '';
-    my (%by, @out);
-    for my $a (eval { $store->aliases_of($s->{account_id}) }) {
-        my $addr = lc $a->{address};
-        my ($domain) = $addr =~ /@(.+)$/;
-        my $kind = $addr =~ /^@/ ? 'catchall' : $a->{forward_to} ? 'forward' : (length $own && $domain eq $own) ? 'domain' : 'alias';
-        $by{$addr} = { address => $addr, state => (($a->{enabled} // 1) ? 'delivering' : 'blocked'), kind => $kind, forward_to => $a->{forward_to}, row => 1,
-                       blocked_at => $a->{blocked_at}, blocked_via => $a->{blocked_via}, blocked_link => $a->{blocked_link} };
-    }
-    my $bl = eval { $c->app->blocklinks };
-    for my $r ($bl && eval { $bl->table_ok } ? eval { $bl->seen($s->{account_id}) } : ()) {
-        my $addr = lc $r->{address};
-        if (my $have = $by{$addr}) { $have->{last_seen} //= $r->{last_seen}; $have->{messages} //= $r->{messages}; next }
-        next if $r->{kind} eq 'alias';                               # an alias that is a row no more: an administrator removed it
-        $by{$addr} = { address => $addr, state => 'delivering', kind => $r->{kind}, last_seen => $r->{last_seen}, messages => $r->{messages} };
-    }
-    return sort { ($b->{state} eq 'blocked') <=> ($a->{state} eq 'blocked') || ($b->{last_seen} // '') cmp ($a->{last_seen} // '') || $a->{address} cmp $b->{address} } values %by;
+    return Hearth::Identity::Account::masked_addresses($c->app->store, $s->{account_id}, own_domain => $c->own_domain, blocklinks => scalar eval { $c->app->blocklinks });
 }
 
 sub password ($c) {
@@ -454,11 +423,8 @@ sub account_suggest ($c) {
 # the click-to-block link in your incoming mail: on (the default) or off for your account
 sub blocklink_toggle ($c) {
     my $s = $c->current;
-    my $bl = eval { $c->app->blocklinks };
-    return $c->account(error => 'The block link is not set up in this suite.') unless $bl && eval { $bl->optout_table_ok };
     my $want = ($c->param('on') // '') eq '1' ? 1 : 0;
-    $bl->set_optout($s->{account_id}, $want ? 0 : 1);
-    eval { $c->app->store->_audit($s->{account_id}, $want ? 'blocklink.on' : 'blocklink.off', {}) };
+    eval { Hearth::Identity::Account::set_footer_link($c->app->store, scalar eval { $c->app->blocklinks }, $s->{account_id}, $want); 1 } or return $c->account(error => Hearth::Util::errmsg($@));
     $c->flash(notice => $want ? 'Block links are back in your incoming mail.' : 'Your incoming mail carries no block link now; addresses can still be blocked here.');
     return $c->redirect_to('/account');
 }
@@ -516,72 +482,15 @@ use constant NO_QUEUE => 'The request queue is not set up on this suite yet (it 
 
 # ---- words: stamps, statuses, request kinds and audit events ---------------------------------------------------
 
-# a stamp as the page says it: unix seconds (the requests and facts) or a database string ('2026-12-23 10:40:12+00')
-# both come out "2026-12-23 10:40"; nothing for nothing
-sub when_text ($x) {
-    return '' unless defined $x && length $x;
-    return POSIX::strftime('%Y-%m-%d %H:%M', localtime $x) if $x =~ /^\d{9,}(?:\.\d+)?$/;
-    return substr("$x", 0, 16);
-}
-# "40 s ago" for a unix stamp, the stamp's words otherwise
-sub ago_text ($x) {
-    return '' unless defined $x && length $x;
-    return Hearth::Fleet::Overview::ago(time - $x) if $x =~ /^\d{9,}(?:\.\d+)?$/;
-    return when_text($x);
-}
-# a status in the page's words: a disabled account is suspended
-my %STATUS_WORD = (active => 'active', disabled => 'suspended', archived => 'archived', deleted => 'deleted');
-sub status_word ($status) { return $STATUS_WORD{ $status // '' } // ($status // '') }
+# the words (Hearth::Identity::Admin, shared with the API): a stamp as "2026-12-23 10:40", "40 s ago", a status
+sub when_text ($x) { return Hearth::Identity::Admin::when_text($x) }
+sub ago_text ($x) { return Hearth::Identity::Admin::ago_text($x) }
+sub status_word ($status) { return Hearth::Identity::Admin::status_word($status) }
 
-# the request kinds the page knows (docs/fleet.md, "Admin requests"): the ones a button queues (fields: the form fields
-# that become args, target: the form names the node), and the purge-account kinds the Delete action queues itself
-my %KIND = (
-    'certificates.renew'     => { words => 'renew a certificate bundle', fields => [qw(bundle force)], button => 1 },
-    'backup.run'             => { words => 'back up a node now', fields => [], button => 1, target => 1 },
-    'fleet.upgrade'          => { words => 'upgrade the fleet', fields => [], button => 1 },
-    'mail.purge-account'     => { words => "remove a deleted account's mailbox" },
-    'drive.purge-account'    => { words => "remove a deleted account's drive folder" },
-    'calendar.purge-account' => { words => "remove a deleted account's calendars and contacts" },
-);
-# one request in words, with what it names: "renew the certificate bundle suite (forced)", "back up node-a now",
-# "remove the mailbox of ann@example.com"
-sub request_words ($kind, $args = {}, $target = undef) {
-    $args = {} unless ref $args eq 'HASH';
-    return (defined $args->{bundle} ? "renew the certificate bundle $args->{bundle}" : 'renew every certificate bundle that is due') . ($args->{force} ? ' (forced)' : '') if $kind eq 'certificates.renew';
-    return 'back up ' . ($target // 'a node') . ' now' if $kind eq 'backup.run';
-    return 'upgrade the fleet' . ($target ? " from $target" : '') if $kind eq 'fleet.upgrade';
-    if ($kind =~ /^(\w+)\.purge-account$/) {
-        my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
-        return 'remove the ' . ($what{$1} // "$1 data") . ' of ' . ($args->{email} // ('account ' . ($args->{account_id} // '?')));
-    }
-    my $k = $KIND{$kind};
-    return $k ? $k->{words} : $kind;
-}
-# the arguments of a request for the table, without anything that looks like a secret
-sub args_text ($args) {
-    return '' unless ref $args eq 'HASH' && %$args;
-    return join(', ', map { "$_ " . (ref $args->{$_} ? JSON::PP->new->canonical->encode($args->{$_}) : $args->{$_} // '') } grep { !/pass|secret|token|key|hash/i } sort keys %$args);
-}
-# an audit event in words, with what its details say (the address, the role, the mail that failed)
-sub event_words ($event, $d) {
-    $d = {} unless ref $d eq 'HASH';
-    my %w = (
-        'login.ok' => 'signed in', 'login.basic' => 'signed in with a password (an app)', 'login.failed' => 'sign-in failed', 'login.throttled' => 'sign-in refused: too many failures',
-        'password.set' => 'password set', 'account.created' => 'account created', 'account.disabled' => 'suspended', 'account.active' => 'active again',
-        'account.archived' => 'archived', 'account.deleted' => 'deleted', 'account.purged' => 'removed for good', 'sessions.cleared' => 'signed out everywhere else',
-        'reset.requested' => 'asked for a reset link', 'blocklink.on' => 'footer link in mail turned on', 'blocklink.off' => 'footer link in mail turned off',
-        'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
-        'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
-        'logout' => 'signed out',
-    );
-    my $w = $w{$event} // $event;
-    $w = ($event eq 'role.granted' ? 'role granted' : 'role revoked') . (defined $d->{role} ? ": $d->{role}" : '') if $event =~ /^role\.(granted|revoked)$/;
-    $w .= " $d->{address}" if $event =~ /^alias\./ && defined $d->{address};
-    $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
-    $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
-    $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
-    return $w;
-}
+# one request in words, its arguments summarized, an audit event in words -- Hearth::Identity::Admin's
+sub request_words ($kind, $args = {}, $target = undef) { return Hearth::Identity::Admin::request_words($kind, $args, $target) }
+sub args_text ($args) { return Hearth::Identity::Admin::args_text($args) }
+sub event_words ($event, $d) { return Hearth::Identity::Admin::event_words($event, $d) }
 
 # ---- the shell --------------------------------------------------------------------------------------------------
 
@@ -683,22 +592,10 @@ sub over_limit ($c) {
 sub admin_limit ($c) {
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $f = $c->param('feature') // '';
-    return $c->admin_account_page($a, error => "feature must be mail or drive.") unless grep { $_ eq $f } Hearth::Quotas::features();
-    my $q = $c->app->quotas;
     my $what = $f eq 'mail' ? 'mailbox' : 'drive folder';
-    return $c->admin_account_page($a, error => "The $f feature's tables are not in this suite's database: nothing to set.") unless $q && eval { $q->table_ok($f) };
-    my $size = $c->param('size') // '';
-    $size =~ s/^\s+|\s+$//g;
-    if (lc $size eq 'default') {
-        eval { $q->clear_quota($f, $a->{account_id}); 1 } or return $c->admin_account_page($a, error => "Could not change the limit: " . ($@ =~ s/\s+$//r));     # no row to remove is fine: it was the default already
-        my $d = eval { $q->default_mb($f) };
-        $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $d ? ' (' . Hearth::Util::size_text($d) . ').' : '.'));
-        return $c->redirect_to(account_url($a));
-    }
-    my $mb = $size =~ /^(0|unlimited|none)$/i ? 0 : Hearth::Util::parse_size($size);
-    return $c->admin_account_page($a, error => "A limit looks like 500M, 2G or 1T (0 for unlimited, default for the suite's); '$size' is not one.") unless defined $mb;
-    eval { $q->set_quota($f, $a->{account_id}, $mb); 1 } or return $c->admin_account_page($a, error => "Could not set the limit: " . ($@ =~ s/\s+$//r));
-    $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($mb) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).'));
+    my $r = eval { Hearth::Identity::Admin::set_limit($c->app->quotas, $f, $a->{account_id}, $c->param('size')) } or return $c->admin_account_page($a, error => Hearth::Util::errmsg($@));
+    if ($r->{default}) { $c->flash(notice => "$a->{email}: $what limit back to the suite's default" . (defined $r->{default_mb} ? ' (' . Hearth::Util::size_text($r->{default_mb}) . ').' : '.')) }
+    else { $c->flash(notice => "$a->{email}: $what limit " . Hearth::Util::size_text($r->{mb}) . ($f eq 'mail' ? ' (Dovecot reads it at the next sign-in or delivery).' : ' (the drive reads it at once).')) }
     return $c->redirect_to(account_url($a));
 }
 
@@ -723,11 +620,8 @@ sub admin_fleet_json ($c) {
 
 # ---- Accounts: the search, the list, the account page and its actions ------------------------------------------------
 
-# the account an admin action names: anything but a deprovisioned one (the row carries its status and stamps)
-sub _admin_target ($c, $email) {
-    my $a = ($email // '') =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ ? eval { $c->app->store->find($email) } : undef;
-    return $a && $a->{status} ne 'deleted' ? $a : undef;
-}
+# the account an admin action names: anything but a deprovisioned one (Hearth::Identity::Admin::target)
+sub _admin_target ($c, $email) { return Hearth::Identity::Admin::target($c->app->store, $email) }
 
 # the search page: a box with suggestions, the shortcuts with their counts (suspended, archived, over a limit), and a
 # list when asked for one -- ?q= the matches (50 at most), ?status=disabled|archived those, ?status=over the accounts
@@ -842,43 +736,24 @@ sub admin_role ($c) {
     return $c->redirect_to(account_url($a));
 }
 
-# the features that keep something of an account outside identity, as far as the suite has them: the overview's columns,
-# else (no overview yet) the features whose quota tables are in the database, else all three
-sub store_features ($c) {
-    my @all = qw(mail drive calendar);
-    if (my $ov = $c->fleet_overview) { my %have = map { $_ => 1 } @{ $ov->{features} // [] }; return grep { $have{$_} } @all }
-    if (my $q = $c->app->quotas) { my @t = grep { eval { $q->table_ok($_) } } Hearth::Quotas::features(); return @t if @t }
-    return @all;
-}
+# the features that keep something of an account outside identity, as far as the suite has them (Hearth::Identity::Admin)
+sub store_features ($c) { return Hearth::Identity::Admin::store_features($c->fleet_overview, $c->app->quotas) }
 
-# POST /admin/accounts/delete: email, confirm (the address, typed) -- the identity rows go now (status deleted: sessions
-# and credentials gone, then purge: the account row and everything hanging from it), and one request per store feature
-# asks its nodes to remove the mailbox, the drive folder, the calendars; without the requests table those stay and the
-# notice names the command
+# POST /admin/accounts/delete: email, confirm (the address, typed) -- the delete walk of Hearth::Identity::Admin: the identity
+# rows go now, one request per store feature asks the nodes to remove the mailbox, the drive folder, the calendars; without
+# the requests table those stay and the notice names the command
 sub admin_delete ($c) {
     my $s = $c->current;
-    my $store = $c->app->store;
     my $a = _admin_target($c, $c->param('email')) or return $c->admin_accounts(error => 'No such account.');
     my $typed = lc($c->param('confirm') // ''); $typed =~ s/^\s+|\s+$//g;
     return $c->admin_account_page($a, error => "Type the address $a->{email} to confirm the deletion.") unless $typed eq lc $a->{email};
     return $c->admin_account_page($a, error => 'You cannot delete your own account from here.') if $a->{account_id} == $s->{account_id};
     my @features = $c->store_features;
-    eval { $store->set_status($a->{account_id}, 'deleted'); 1 } or return $c->admin_account_page($a, error => "Could not delete $a->{email}: " . ($@ =~ s/\s+$//r));
-    eval { $store->delete_other_sessions($a->{account_id}, '') };
     my $rq = $c->app->requests;
-    my (@queued, @failed);
-    for my $f ($rq ? @features : ()) {
-        my $id = eval { $rq->add(kind => "$f.purge-account", args => { email => lc $a->{email}, account_id => $a->{account_id} + 0 }, target => undef, asked_by => $s->{email}) };
-        defined $id ? push(@queued, $f) : push(@failed, "$f (" . ($@ =~ s/\s+$//r) . ')');
-    }
-    eval { $store->purge($a->{account_id}); 1 } or return $c->admin_accounts(error => "$a->{email} is deleted and locked out, but its rows could not be removed: " . ($@ =~ s/\s+$//r));
-    my %what = (mail => 'mailbox', drive => 'drive folder', calendar => 'calendars and contacts');
-    my $list = sub (@f) { my @w = map { $what{$_} } @f; @w > 1 ? join(', ', @w[0 .. $#w - 1]) . ' and ' . $w[-1] : $w[0] // '' };
-    my $notice = "$a->{email} is deleted: the account, its addresses, roles and sessions are gone now.";
-    if (@queued)  { $notice .= ' The ' . $list->(@queued) . ' ' . (@queued == 1 && $queued[0] ne 'calendar' ? 'is' : 'are') . ' removed by the nodes within a minute: see Requests.' }
-    if (@failed)  { $notice .= ' Could not queue the removal of: ' . join('; ', @failed) . '.' }
-    if (!$rq && @features) { $notice .= ' The ' . $list->(@features) . ' stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
-    $c->flash(notice => $notice);
+    my $r = eval { Hearth::Identity::Admin::delete_account(store => $c->app->store, requests => $rq, account => $a, features => \@features, asked_by => $s->{email}) }
+        or return $c->admin_account_page($a, error => Hearth::Util::errmsg($@));
+    return $c->admin_accounts(error => "$a->{email} is deleted and locked out, but its rows could not be removed: $r->{purge_error}") if defined $r->{purge_error};
+    $c->flash(notice => Hearth::Identity::Admin::delete_words($a, $r, \@features, $rq ? 1 : 0));
     return $c->redirect_to('/admin/accounts');
 }
 
@@ -932,62 +807,14 @@ sub admin_invite ($c) {
 
 # ---- Features: what the nodes report, and the buttons that ask them for something -----------------------------------
 
-# the number in a version, for sorting ("0.89.0" > "0.88.5")
-sub vnum ($v) { my @p = ($v // '') =~ /(\d+)/g; return join '', map { sprintf '%06d', $p[$_] // 0 } 0 .. 3 }
-# "in 12 days" / "expired 3 days ago" / "expires today"
-sub days_text ($d) { return 'unknown' unless defined $d; $d = int $d; return $d < 0 ? 'expired ' . (-$d) . ' day' . ($d == -1 ? '' : 's') . ' ago' : $d == 0 ? 'expires today' : "in $d day" . ($d == 1 ? '' : 's') }
+# the number in a version, for sorting; "in 12 days" / "expired 3 days ago" (Hearth::Identity::Admin)
+sub vnum ($v) { return Hearth::Identity::Admin::vnum($v) }
+sub days_text ($d) { return Hearth::Identity::Admin::days_text($d) }
 
-# one card per feature of the overview (and any feature only the facts know): how many nodes run it, how many cells are
-# ok / problem / down, the first problem line, and a headline from the facts when there are any
+# one card per feature of the overview (and any feature only the facts know), with a headline from the facts
 sub admin_features ($c) {
     my $ov = $c->fleet_overview;
-    my @names = @{ $ov ? $ov->{features} // [] : [] };
-    my %seen = map { $_ => 1 } @names;
-    push @names, sort grep { !$seen{$_}++ && $_ ne 'node' } map { $_->{feature} // '' } $c->facts;
-    my %page = (certificates => '/admin/features/certificates', backup => '/admin/features/backups', mail => '/admin/features/mail', fleet => '/admin/features/fleet');
-    my @cards;
-    for my $f (@names) {
-        my %card = (name => $f, nodes => 0, ok => 0, problem => 0, down => 0, first_problem => undef, href => $page{$f});
-        for my $n (@{ $ov ? $ov->{nodes} // [] : [] }) {
-            next unless $n->{reachable};
-            my $cell = $n->{features}{$f} or next;
-            next if ($cell->{state} // 'off') eq 'off';
-            $card{nodes}++;
-            $card{ $cell->{state} }++ if exists $card{ $cell->{state} };
-            $card{first_problem} //= ($n->{hostname} // $n->{node}) . ': ' . (join('; ', @{ $cell->{problems} // [] }) || ($cell->{state} eq 'down' ? 'a unit is not running' : 'not as it should be')) if $cell->{state} ne 'ok';
-        }
-        $card{headline} = $c->facts_headline($f);
-        push @cards, \%card;
-    }
-    return $c->admin_render('admin_features', active => 'features', cards => \@cards, ov => $ov);
-}
-# the one line a card says from its feature's facts, or undef
-sub facts_headline ($c, $f) {
-    if ($f eq 'certificates') {
-        my ($soon);
-        for my $r ($c->facts('certificates')) { for my $x (@{ $r->{facts}{certificates} // [] }, @{ $r->{facts}{bundles} // [] }) { next unless defined $x->{days_left}; $soon = { %$x, node => $r->{node} } if !$soon || $x->{days_left} < $soon->{days_left} } }
-        return $soon ? 'soonest expiry: ' . ($soon->{name} // $soon->{names}[0] // '?') . ' ' . days_text($soon->{days_left}) : undef;
-    }
-    if ($f eq 'backup') {
-        my ($old);
-        for my $r ($c->facts('backup')) { my $l = $r->{facts}{last}; my $at = ref $l eq 'HASH' ? $l->{at} : undef; $old = { node => $r->{node}, at => $at } if !$old || !defined $at || (defined $old->{at} && $at < $old->{at}) }
-        return $old ? 'oldest last archive: ' . $old->{node} . ', ' . (defined $old->{at} ? ago_text($old->{at}) : 'never') : undef;
-    }
-    if ($f eq 'mail') {
-        my @r = $c->facts('mail') or return undef;
-        my ($queue, $boxes) = (0, 0); for my $r (@r) { $queue += $r->{facts}{queue} // 0; $boxes = $r->{facts}{mailboxes} if ($r->{facts}{mailboxes} // 0) > $boxes }
-        return "queue: $queue message" . ($queue == 1 ? '' : 's') . ", $boxes mailbox" . ($boxes == 1 ? '' : 'es');
-    }
-    if ($f eq 'fleet') {
-        my @r = $c->facts('node') or return undef;
-        my %v; $v{ $_->{facts}{hearthd} // '?' }++ for @r;
-        my ($newest) = sort { vnum($b) cmp vnum($a) } grep { defined && length } map { $_->{facts}{candidate} } @r;
-        my @versions = sort { vnum($b) cmp vnum($a) } keys %v;
-        my $line = @versions == 1 ? "hearthd $versions[0] on " . scalar(@r) . ' node' . (@r == 1 ? '' : 's') : scalar(@versions) . ' versions of hearthd: ' . join(', ', map { "$_ on $v{$_}" } @versions);
-        $line .= "; $newest is in the repository" if $newest && grep { vnum($newest) gt vnum($_) } keys %v;
-        return $line;
-    }
-    return undef;
+    return $c->admin_render('admin_features', active => 'features', cards => [ Hearth::Identity::Admin::feature_cards($ov, [ $c->facts ]) ], ov => $ov);
 }
 
 # /admin/features/<certificates|backups|mail|fleet>: the feature's page from its facts, with its buttons
@@ -999,50 +826,25 @@ sub admin_feature ($c) {
     return $c->admin_upgrades     if $name eq 'fleet';
     return $c->reply->not_found;
 }
-# the bundles (one row per name: the latest order wins when several nodes report it) with Renew now, then every node's
-# installed certificates
+# the bundles (one row per name) with Renew now, then every node's installed certificates
 sub admin_certificates ($c) {
-    my @rows = $c->facts('certificates');
-    my %bundle;
-    for my $r (@rows) { for my $b (@{ $r->{facts}{bundles} // [] }) { next unless defined $b->{name}; my $have = $bundle{ $b->{name} }; $bundle{ $b->{name} } = { %$b, node => $r->{node} } if !$have || ($b->{ordered_at} // 0) > ($have->{ordered_at} // 0) } }
-    my @nodes = map { { node => $_->{node}, at => $_->{at}, certificates => [ sort { ($a->{days_left} // 1e9) <=> ($b->{days_left} // 1e9) } @{ $_->{facts}{certificates} // [] } ], error => $_->{facts}{error} } } @rows;
-    return $c->admin_render('admin_certificates', active => 'certificates', bundles => [ sort { $a->{name} cmp $b->{name} } values %bundle ], nodes => \@nodes);
+    my $r = Hearth::Identity::Admin::certificates([ $c->facts ]);
+    return $c->admin_render('admin_certificates', active => 'certificates', bundles => $r->{bundles}, nodes => $r->{nodes});
 }
 # per node: the last archive (when, size, ok), the repository, how many archives, Back up now
-sub admin_backups ($c) {
-    my @nodes = map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('backup');
-    return $c->admin_render('admin_backups', active => 'backups', nodes => \@nodes);
-}
+sub admin_backups ($c) { return $c->admin_render('admin_backups', active => 'backups', nodes => [ Hearth::Identity::Admin::backups([ $c->facts ]) ]) }
 # per node: the queue, the mailboxes and when their use was counted, the DKIM selectors
-sub admin_mail ($c) {
-    my @nodes = map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('mail');
-    return $c->admin_render('admin_mail', active => 'mail', nodes => \@nodes);
-}
-# every node's hearthd and the apt candidate (node facts; the overview's version when a node has written no facts), and
-# Upgrade the fleet when a candidate is newer than some node's hearthd
+sub admin_mail ($c) { return $c->admin_render('admin_mail', active => 'mail', nodes => [ Hearth::Identity::Admin::mail([ $c->facts ]) ]) }
+# every node's hearthd and the apt candidate, and Upgrade the fleet when a candidate is newer than some node's hearthd
 sub admin_upgrades ($c) {
-    my $ov = $c->fleet_overview;
-    my %row = map { $_->{node} => { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } $c->facts('node');
-    for my $n (@{ $ov ? $ov->{nodes} // [] : [] }) {
-        my $who = $n->{hostname} // $n->{node};
-        $row{$who} //= { node => $who, hearthd => $n->{hearthd}, from_overview => 1, reachable => $n->{reachable} };
-        $row{$who}{address} //= $n->{node};
-    }
-    my @nodes = sort { $a->{node} cmp $b->{node} } values %row;
-    my ($candidate) = sort { vnum($b) cmp vnum($a) } grep { defined && length } map { $_->{candidate} } @nodes;
-    my @behind = $candidate ? grep { defined $_->{hearthd} && vnum($_->{hearthd}) lt vnum($candidate) } @nodes : ();
-    my @masters = map { $_->{node} } grep { $_->{facts}{master} } $c->facts('fleet');
-    return $c->admin_render('admin_upgrades', active => 'upgrades', nodes => \@nodes, candidate => $candidate, behind => \@behind, masters => \@masters);
+    my $r = Hearth::Identity::Admin::upgrades($c->fleet_overview, [ $c->facts ]);
+    return $c->admin_render('admin_upgrades', active => 'upgrades', nodes => $r->{nodes}, candidate => $r->{candidate}, behind => $r->{behind}, masters => $r->{masters});
 }
 
 # ---- Activity: the identity audit log, newest first ------------------------------------------------------------------
 
-# one audit row for the page: when, who (the account's address, or the one the event names), the event in words, the client
-sub audit_row ($r) {
-    my $d = eval { JSON::PP->new->decode($r->{details} // '{}') };
-    $d = {} unless ref $d eq 'HASH';
-    return { %$r, who => $r->{email} // $d->{email} // '', words => event_words($r->{event} // '', $d), client => $d->{client} // '' };
-}
+# one audit row for the page: when, who, the event in words, the client (Hearth::Identity::Admin)
+sub audit_row ($r) { return Hearth::Identity::Admin::audit_row($r) }
 sub admin_activity ($c) {
     my $email = $c->param('email') // ''; $email =~ s/^\s+|\s+$//g;
     my $last = $c->param('last') // 50; $last = $last =~ /^\d+$/ ? $last + 0 : 50; $last = 500 if $last > 500; $last = 1 if $last < 1;
@@ -1053,7 +855,7 @@ sub admin_activity ($c) {
 # ---- Requests: the queue, and the POSTs that add to it -----------------------------------------------------------------
 
 # a request row for the table
-sub request_row ($r) { return { %$r, words => request_words($r->{kind}, $r->{args}, $r->{target}), args_text => args_text($r->{args}) } }
+sub request_row ($r) { return Hearth::Identity::Admin::request_row($r) }
 
 sub admin_requests ($c, %o) {
     my $rq = $c->app->requests;
@@ -1070,25 +872,12 @@ sub _admin_back ($back) { return (defined $back && $back =~ m{^/admin(?:/[A-Za-z
 sub admin_request_add ($c) {
     my $s = $c->current;
     my $kind = $c->param('kind') // '';
-    my $k = $KIND{$kind};
-    return $c->admin_requests(error => "Unknown request kind '$kind'.") unless $k && $k->{button};
+    my ($args, $target) = eval { Hearth::Identity::Admin::request_args($kind, sub ($f) { $c->param($f) }) };
+    return $c->admin_requests(error => Hearth::Util::errmsg($@)) if $@;
     my $rq = $c->app->requests or return $c->admin_requests(error => NO_QUEUE);
-    my %args;
-    for my $f (@{ $k->{fields} }) {
-        my $v = $c->param($f);
-        next unless defined $v && length $v;
-        if ($f eq 'force') { $args{force} = $v ? JSON::PP::true : JSON::PP::false; next }
-        return $c->admin_requests(error => "'$v' is not a $f.") unless $v =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
-        $args{$f} = $v;
-    }
-    my $target;
-    if ($k->{target}) {
-        $target = $c->param('target') // '';
-        return $c->admin_requests(error => 'Which node? The form named none.') unless $target =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,253}$/;
-    }
-    my $id = eval { $rq->add(kind => $kind, args => \%args, target => $target, asked_by => $s->{email}) };
+    my $id = eval { $rq->add(kind => $kind, args => $args, target => $target, asked_by => $s->{email}) };
     return $c->admin_requests(error => 'Could not queue the request: ' . ($@ =~ s/\s+$//r)) unless defined $id;
-    $c->flash(notice => 'queued: ' . request_words($kind, \%args, $target) . '; a node takes it within a minute.');
+    $c->flash(notice => 'queued: ' . request_words($kind, $args, $target) . '; a node takes it within a minute.');
     return $c->redirect_to(_admin_back($c->param('back')));
 }
 

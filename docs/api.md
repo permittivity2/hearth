@@ -86,8 +86,8 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 |---|---|
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation |
 | account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
-| addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the block-link and reply-identity switches |
-| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail), the requests (list, add, cancel: every button of the admin page), activity |
+| addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
+| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity |
 
 Later phases bring the person's data through the one address -- mail as the person over IMAP/SMTP with
 XOAUTH2, the drive, notes and search relayed to their daemons with the account's session, then calendar
