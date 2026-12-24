@@ -102,6 +102,18 @@ sub disk_avail_mb ($self, $path = undef) {
     return $f[3] =~ /^\d+$/ ? $f[3] + 0 : undef;
 }
 
+# log files that have grown huge -- by what was written (the apparent size; a compressing filesystem may hold it in a
+# sixth of that). The journal is capped (journald.conf.d/hearth.conf, 0.78.0); a syslog daemon's copy of it rotates
+# weekly and is not, so a daemon that logs every request fills a small root in a week (the blackbox exporter did: gap
+# 38). The doctor notes each such file. ( { path, mb }, ... ); nothing when find cannot look (not root).
+sub huge_log_files ($self, %o) {
+    my $dir = $o{dir} // '/var/log';
+    my $min = $o{min_mb} // 1024;
+    my ($rc, $out) = $self->{runner}->('find', $dir, '-xdev', '-type', 'f', '-size', "+${min}M", '-printf', '%p\t%s\n');
+    return () unless $rc == 0 && defined $out;
+    return map { my ($p, $s) = split /\t/; { path => $p, mb => int($s / 1048576) } } grep { /\t\d+$/ } split /\n/, $out;
+}
+
 # set of TCP ports in LISTEN state (v4 + v6), from /proc/net
 sub listening_ports ($self) {
     my %p;

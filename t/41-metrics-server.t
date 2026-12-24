@@ -47,7 +47,7 @@ is_deeply $m->{units}, ['prometheus-node-exporter.service'], 'and runs it';
 is_deeply $m->{metrics}, [ { job => 'node', port => 9100, path => '/metrics' } ], 'the node exporter is declared the way every exporter is';
 
 # ---- fakes: systemctl, apt, promtool, du; HTTP; the fleet
-our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana);
+our (@cmds, %active, %age, %missing, $promtool_bad, %down, @targets, $rule_groups, $am_config, @alerts, @posted, %answers, $no_grafana, $fs_used, $tsdb_bytes);
 $rule_groups = 3; $am_config = "receivers:\n  - name: mail\n    email_configs:\n      - to: x\n";
 my $mono = sub { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
 my $runner = sub (@cmd) {
@@ -67,7 +67,8 @@ my $runner = sub (@cmd) {
     return ($promtool_bad ? (1, '', "  FAILED: parsing YAML file: bad\n") : (0, 'SUCCESS\n', '')) if $line =~ /^promtool/;
     return (0, '', '') if $line =~ /^amtool/;
     return (0, "512\t/var/lib/prometheus/metrics2\n", '') if $line =~ /^du -sm/;
-    return (0, "       1B-blocks\n      8589934592\n", '') if $line =~ /^df -B1 --output=size/;
+    return (0, ($tsdb_bytes // 536870912) . "\t$d/tsdb\n", '') if $line =~ /^du -sb/;
+    return (0, "       1B-blocks        Used\n      8589934592 " . ($fs_used // 1073741824) . "\n", '') if $line =~ /^df -B1 --output=size,used/;
     return (0, '', '');
 };
 my $J = JSON::PP->new->canonical;
@@ -184,7 +185,19 @@ my $s = metrics();
 ok $s->server, 'server: true';
 is_deeply [ $s->units ], [qw(prometheus.service prometheus-alertmanager.service prometheus-blackbox-exporter.service grafana-server.service hearth-metrics-refresh.timer)], 'the server units come from the module';
 is $s->retention, '30d', 'retention 30d by default';
-is $s->retention_size, 'auto', 'retention_size auto by default'; is $s->retention_size_flag, '4096MB', 'auto: half of the data directory\'s filesystem (df)';
+is $s->retention_size, 'auto', 'retention_size auto by default'; is $s->retention_size_flag, '4096MB', 'auto: half of the data directory\'s filesystem (df) when the rest of it leaves that much room';
+{   # auto leaves room for the rest of the filesystem: half the disk, or less when /usr, the logs and the others need it (gap 39)
+    mkdir "$d/tsdb";    # du is asked for the data directory only when it exists
+    local $fs_used = 5 * 1073741824; local $tsdb_bytes = 2 * 1073741824;   # an 8 GB root, 5 GB used, 2 GB of it samples: the others 3 GB, a fifth kept free -> 8 - 3 - 1.6 GB
+    is metrics()->retention_size_flag, '3481MB', 'auto: what is left after the rest of the filesystem and a fifth kept free, when that is less than half';
+    is_deeply metrics()->auto_retention, { mb => 3481, half_mb => 4096, others_mb => 3072, size_mb => 8192 }, 'and how it came about';
+    like join("\n", @{ metrics()->check->{notes} }), qr/^retention_size auto is 3\.4 GB, not half the 8 GB filesystem: the rest of it uses 3 GB \(a fifth of the disk stays free\)$/m, 'the check says why';
+    local $fs_used = 7.5 * 1073741824; local $tsdb_bytes = 0;
+    is metrics()->retention_size_flag, '256MB', 'never under 256 MB';
+    like join("\n", @{ metrics()->check->{notes} }), qr/^retention_size auto is 256 MB, not half the 8 GB filesystem: the rest of it uses 7\.5 GB/m, 'and says so';
+    local $fs_used = 1073741824;
+    unlike join("\n", @{ metrics()->check->{notes} }), qr/retention_size auto/, 'no note when half the disk is the cap';
+}
 is metrics(fcfg => { retention_size => '2GB' })->retention_size_flag, '2GB', 'a size as given'; ok !defined metrics(fcfg => { retention_size => 'none' })->retention_size_flag, 'none: no size flag';
 like join("\n", @{ metrics(fcfg => { retention_size => 'lots' })->check->{problems} }), qr/retention_size 'lots' is not auto, none or a size like 4GB/, 'a bad retention_size is a problem';
 is $s->site_scheme, 'http', 'no TLS yet: http';
@@ -324,7 +337,7 @@ ok !-e "$d/prom/ca.crt", 'no copy of the Hearth CA alone';
 }
 like slurp("$d/etc/prometheus.service.d/hearth-metrics.conf"), qr{^ExecStart=\nExecStart=/usr/bin/prometheus --config\.file=\Q$d\E/prom/prometheus\.yml --storage\.tsdb\.path=\Q$d\E/tsdb --storage\.tsdb\.retention\.time=30d --storage\.tsdb\.retention\.size=4096MB --web\.listen-address=127\.0\.0\.1:9090 --web\.external-url=https://metrics\.home\.test/prometheus/ --web\.route-prefix=/prometheus/\n}m, 'the Prometheus flags';
 like slurp("$d/etc/prometheus-alertmanager.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/alertmanager\.yml .*--web\.listen-address=127\.0\.0\.1:9093 --web\.external-url=https://metrics\.home\.test/alertmanager/ --web\.route-prefix=/alertmanager/ --cluster\.listen-address=\n}m, 'the Alertmanager flags';
-like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/blackbox\.yml --web\.listen-address=127\.0\.0\.1:9115\n}m, 'the prober flags';
+like slurp("$d/etc/prometheus-blackbox-exporter.service.d/hearth-metrics.conf"), qr{--config\.file=\Q$d\E/prom/blackbox\.yml --web\.listen-address=127\.0\.0\.1:9115 --log\.level=warn\n}m, 'the prober flags (quiet: the exporter logs every probe step at info)';
 my $gf = slurp("$d/etc/grafana-server.service.d/hearth-metrics.conf");
 like $gf, qr/^Environment=$_\n/m, "Grafana: $_" for ('GF_SERVER_HTTP_ADDR=127.0.0.1', 'GF_SERVER_ROOT_URL=https://metrics.home.test/', 'GF_AUTH_PROXY_ENABLED=true', 'GF_AUTH_PROXY_HEADER_NAME=X-Remote-User',
     'GF_AUTH_PROXY_WHITELIST=127.0.0.1', 'GF_AUTH_PROXY_AUTO_SIGN_UP=true', 'GF_AUTH_DISABLE_LOGIN_FORM=true', 'GF_AUTH_ANONYMOUS_ENABLED=false', 'GF_AUTH_BASIC_ENABLED=false', 'GF_USERS_AUTO_ASSIGN_ORG_ROLE=Admin',

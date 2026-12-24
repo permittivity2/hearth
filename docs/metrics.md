@@ -83,9 +83,13 @@ suite's users resolve them; a lab without DNS puts them in `/etc/hosts`).
 
 **Prometheus** listens on `127.0.0.1:9090` under `/prometheus/`, keeps `retention` of samples in
 `/var/lib/prometheus/metrics2` -- and at most `retention_size` of disk for them, whichever bites first. The
-default `auto` is half of the filesystem the data directory sits on (`df` at apply time), so a metrics node on
-a small root never fills it: thirty days of a 32-node fleet's samples do not fit an 8 GB root. `none` leaves
-the time retention alone; a size (`4GB`, `20GB`) is passed as given.
+default `auto` is half of the filesystem the data directory sits on -- or less: what is left for the samples
+after the rest of that filesystem (/usr, the logs, Grafana: everything but the data directory) has its room and
+a fifth of the disk stays free, when that is smaller (`df` and `du` at apply time, so every apply recomputes it;
+never under 256 MB; the check says when the rest of the disk is the reason). A metrics node on a small root
+never fills it: thirty days of a 32-node fleet's samples do not fit an 8 GB root, and half of 8 GB beside 3 GB
+of other files does not either. `none` leaves the time retention alone; a size (`4GB`, `20GB`) is passed as
+given.
 
 **What a node exports.** The node exporter runs with the textfile collector (the doctor's and the fleet's
 numbers) and the systemd collector limited to Hearth's own units and the units of the features enabled on
@@ -104,7 +108,11 @@ packages, with a full `hearth apply` cleaning a cache that still holds any (`cle
 files, 475 MB)`). The disk alerts (`share/metrics/rules/fleet.yml`) are RootDiskFilling (past 85 % for half
 an hour), RootDiskGrowingFast (more than 100 MB of free space lost in an hour AND still falling over the last
 quarter hour, for half an hour -- a writer that keeps going, not one large write) and RootDiskFillsSoon (at
-the pace of the last six hours the filesystem is full within three days and already past half). **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
+the pace of the last six hours the filesystem is full within three days and already past half). A log file over
+1 GB, by what was written into it (a compressing root may hold it in a sixth of that), is a doctor note on every
+node: the journal is capped, a syslog daemon's copy of it rotates weekly and is not, so a daemon that logs every
+request fills a small root in a week -- the blackbox exporter did (it logs every probe step at info) and runs with
+`--log.level=warn` since 0.89.2. **Alertmanager** on `127.0.0.1:9093` under `/alertmanager/`. **Grafana** on
 `127.0.0.1:3000`, configured through `GF_*` variables in its unit drop-in: the signed-in suite account from the
 `X-Remote-User` header the login's auth_request sets (trusted from this box only), auto sign-up, no login form
 of its own, no anonymous access, no analytics, update checks or news, cookies Secure when the site is https.

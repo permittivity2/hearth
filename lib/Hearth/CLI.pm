@@ -508,6 +508,8 @@ sub doctor_data ($self) {
     push @{ (defined $mem && $fp->{ram_mb} > $mem) ? \@bad : \@ok }, sprintf('RAM: %d MB declared by the enabled features, %s MB on this machine', $fp->{ram_mb}, $mem // '?');
     my $disk = $self->node->disk_avail_mb;
     push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
+    # a log file that grew huge: something logs too much (the journal is capped, a syslog daemon's files are not)
+    push @note, sprintf('%s is %s: something logs a lot (journalctl -t <program> finds it; the journal is capped, rsyslog\'s files rotate weekly)', $_->{path}, Hearth::Util::size_text($_->{mb})) for $self->node->huge_log_files;
     # the floating addresses: keepalived running, the holder flag agreeing with the interface, the config right
     require Hearth::VIP;
     my %v = Hearth::VIP::doctor($cfg, systemd => $sd, node => $self->node);

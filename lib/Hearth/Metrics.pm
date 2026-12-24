@@ -109,17 +109,34 @@ sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub server      ($self) { return bool($self->fcfg->{server}) }
 sub retention   ($self) { return $self->fcfg->{retention} // '30d' }
 # features.metrics.retention_size: the most disk Prometheus may use for samples, whichever of the two retentions bites first.
-# `auto` (the default): half of the filesystem the data directory is on, so a metrics node on a small root never fills it
-# (30 days of a fleet's samples do not fit an 8 GB root); `none` leaves only the time retention; else a size like 4GB.
+# `auto` (the default): half of the filesystem the data directory is on -- or less, when the rest of that filesystem
+# (/usr, the logs, Grafana: everything but the data directory) leaves less room once a fifth of the disk is kept free;
+# recomputed by every apply, so a metrics node on a small root never fills it (30 days of a fleet's samples do not fit
+# an 8 GB root, and half of 8 GB beside 3 GB of other files does not either: gap 39). `none` leaves only the time
+# retention; else a size like 4GB.
 sub retention_size ($self) { my $v = $self->fcfg->{retention_size}; return (defined $v && !ref $v && length $v) ? lc($v =~ s/\s+//gr) : 'auto' }
 sub retention_size_flag ($self) {
     my $v = $self->retention_size;
     return undef if $v eq 'none';
     return uc $v if $v ne 'auto';
+    my $a = $self->auto_retention or return undef;
+    return $a->{mb} . 'MB';
+}
+# the auto cap and how it came about: { mb, half_mb, others_mb, size_mb } -- half the filesystem, or what is left for the
+# samples after the rest of the filesystem has its room (size - the others' use - a fifth of the size kept free), whichever
+# is smaller, never under 256 MB; undef when df says nothing
+sub auto_retention ($self) {
     my $dir = -d $self->tsdb_dir ? $self->tsdb_dir : (-d '/var/lib/prometheus' ? '/var/lib/prometheus' : '/var/lib');
-    my ($rc, $out) = $self->runner->('df', '-B1', '--output=size', '--', $dir);
-    my ($bytes) = ($rc == 0 && defined $out) ? $out =~ /(\d{7,})/ : ();
-    return defined $bytes ? int($bytes / 2 / 1048576) . 'MB' : undef;
+    my ($rc, $out) = $self->runner->('df', '-B1', '--output=size,used', '--', $dir);
+    my ($size, $used) = ($rc == 0 && defined $out) ? ($out =~ /^\s*(\d+)\s+(\d+)\s*$/m) : ();
+    return undef unless defined $size && $size >= 1e7;
+    my $tsdb = 0;
+    if (-d $self->tsdb_dir) { my ($drc, $dout) = $self->runner->('du', '-sb', '--', $self->tsdb_dir); $tsdb = $1 if $drc == 0 && defined $dout && $dout =~ /^(\d+)/ }
+    my $others = $used - $tsdb; $others = 0 if $others < 0;
+    my $half = int($size / 2 / 1048576);
+    my $room = int(($size - $others - $size * 0.2) / 1048576);
+    my $mb = $room < $half ? $room : $half; $mb = 256 if $mb < 256;
+    return { mb => $mb, half_mb => $half, others_mb => int($others / 1048576), size_mb => int($size / 1048576) };
 }
 sub in_container ($self) { return Hearth::Util::in_container() ? 1 : 0 }
 # the systemd collector's unit filter (RE2, no $ or % or backslash: systemd's ExecStart would read those): Hearth's own
@@ -215,6 +232,11 @@ sub check ($self) {
         push @problems, 'server: true needs the web and login features here: the dashboards live at ' . $self->site_host . ' behind the login'
             unless $self->cli && $self->cli->config->is_enabled('web') && $self->cli->config->is_enabled('login');
         push @notes, 'the server role needs about 450 MB RAM for Prometheus, Alertmanager and Grafana on top of the manifests\' numbers' if ($self->cli && $self->cli->node->mem_total_mb // 1e9) < 1024;
+        # the auto cap under half the disk: the rest of the filesystem is why (a word, so nobody wonders where the samples went)
+        my $auto = $self->retention_size eq 'auto' ? $self->auto_retention : undef;
+        push @notes, sprintf('retention_size auto is %s, not half the %s filesystem: the rest of it uses %s (a fifth of the disk stays free)',
+                             Hearth::Util::size_text($auto->{mb}), Hearth::Util::size_text($auto->{size_mb}), Hearth::Util::size_text($auto->{others_mb}))
+            if $auto && $auto->{mb} < $auto->{half_mb};
         push @problems, "fleet.metrics is " . $self->metrics_node . " but this node is the server (" . $self->local_address . ')' if defined $self->metrics_node && length $self->metrics_node && !$self->is_local($self->metrics_node);
         my @nodes = $self->fleet_nodes;
         push @notes, 'fleet.nodes is not set: only this node is scraped (targets_extra adds others)' unless @nodes;
@@ -631,7 +653,10 @@ sub render_dropin ($self, $which) {
              . " --web.listen-address=127.0.0.1:$PORT{alertmanager} --web.external-url=${url}alertmanager/ --web.route-prefix=/alertmanager/ --cluster.listen-address=\n";
     }
     if ($which eq 'blackbox') {
-        return $head . "ExecStart=\nExecStart=/usr/bin/prometheus-blackbox-exporter --config.file=" . $self->prom_dir . "/blackbox.yml --web.listen-address=127.0.0.1:$PORT{blackbox}\n";
+        # --log.level=warn: the exporter logs every probe step at info (Resolved target address, Making HTTP request, ...) --
+        # 128 https names every 15 s was 200k lines an hour on the production metrics node, and rsyslog's copy of the journal
+        # rotates weekly, uncapped (gap 38); its own warnings and errors still come through
+        return $head . "ExecStart=\nExecStart=/usr/bin/prometheus-blackbox-exporter --config.file=" . $self->prom_dir . "/blackbox.yml --web.listen-address=127.0.0.1:$PORT{blackbox} --log.level=warn\n";
     }
     if ($which eq 'grafana') {
         my $secure = $self->site_scheme eq 'https' ? 'true' : 'false';

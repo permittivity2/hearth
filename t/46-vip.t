@@ -516,4 +516,17 @@ is_deeply $ov->{nodes}[0]{vips}, [ { feature => 'web', address => '203.0.113.240
 is_deeply $ov->{nodes}[1]{vips}, [], 'an older node without the key: an empty list';
 ok !exists $ov->{nodes}[2]{vips}, 'an unreachable node: no cells, no vips';
 
+# the doctor notes a log file that grew huge (Hearth::Node::huge_log_files: find's apparent sizes; gap 38)
+{
+    my ($cfg, $sd, $apply, $acli) = world();
+    my $node = Hearth::Node->new(runner => sub (@cmd) { return (0, "/var/log/syslog\t6122500381\n/var/log/big.log\t1200000000\n", '') if $cmd[0] eq 'find'; return $runner->(@cmd) }, proc => "$d/noproc");
+    is_deeply [ $node->huge_log_files ], [ { path => '/var/log/syslog', mb => 5838 }, { path => '/var/log/big.log', mb => 1144 } ], 'huge_log_files: path and whole megabytes from find';
+    is_deeply [ Hearth::Node->new(runner => sub { (1, '', 'find: permission denied') }, proc => "$d/noproc")->huge_log_files ], [], 'nothing when find cannot look';
+    $acli->{node} = $node;
+    my $doc = $acli->doctor_data;
+    like join("\n", @{ $doc->{notes} }), qr{^/var/log/syslog is 5\.7 GB: something logs a lot \(journalctl -t <program> finds it; the journal is capped, rsyslog's files rotate weekly\)$}m, 'the doctor notes it';
+    like join("\n", @{ $doc->{notes} }), qr{^/var/log/big\.log is 1\.1 GB: }m, 'each file';
+    ok !grep({ /something logs a lot/ } @{ $doc->{problems} }), 'a note, not a problem (the disk check is the problem when it comes to that)';
+}
+
 done_testing;

@@ -1,3 +1,25 @@
+hearthd (0.89.2) unstable; urgency=medium
+
+  [ metrics ]
+  * The blackbox exporter runs with --log.level=warn: it logs every probe step
+    at info (Resolved target address, Making HTTP request, ...), 128 https
+    names every 15 s were 200k lines an hour on the production metrics node,
+    and rsyslog's copy of the journal rotates weekly, uncapped -- 6.1 GB
+    written in four days, the root from 56 % to 66 %. Its warnings and errors
+    still come through (gap 38 of the fleet build gaps).
+  * `retention_size: auto` leaves room for the rest of the filesystem: half
+    the disk, or what is left after everything but the data directory has its
+    room with a fifth of the disk kept free, whichever is smaller (never under
+    256 MB), recomputed by every apply; the check says when the rest of the
+    disk is the reason. Half of an 8 GB root beside 3 GB of other files would
+    have bitten with the disk at 85 % (gap 39).
+
+  [ doctor ]
+  * A log file over 1 GB (by what was written) is a note on every node:
+    "<file> is N GB: something logs a lot" -- the journal is capped since
+    0.78.0, a syslog daemon's files are not.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 03:48:27 -0600
 hearthd (0.89.1) unstable; urgency=medium
 
   [ dns ]
