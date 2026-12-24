@@ -313,7 +313,7 @@ sub _audit_where ($self, %o) {
 }
 sub audit_rows ($self, %o) {
     my ($w, $b) = $self->_audit_where(%o);
-    my (@where, @bind) = (@$w, @$b);
+    my @where = @$w; my @bind = @$b;
     my $sql = 'SELECT a.audit_id, a.at, a.event, a.account_id, a.details::text AS details, acc.email FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)'
             . (@where ? ' WHERE ' . join(' AND ', @where) : '') . ' ORDER BY a.at DESC, a.audit_id DESC LIMIT ?';
     return @{ $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, @bind, $o{limit} // 50) };
