@@ -1,0 +1,50 @@
+#!/usr/bin/perl
+# hearth-api -- Hearth's public API, api.<base_domain> (a Mojolicious application).
+# `hearth-api daemon` listens where features.api.listen says (default
+# http://127.0.0.1:8087); hearth-api.service runs it as hearth-api.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{api} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8087');
+}
+Mojolicious::Commands->start_app('Hearth::API::App');
+
+__END__
+
+=head1 NAME
+
+hearth-api - Hearth's public API
+
+=head1 SYNOPSIS
+
+  hearth-api daemon [-l http://127.0.0.1:8087]
+  hearth-api routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: everything a script, a phone, an AI client or
+another system does instead of a browser page -- sign in and hold a token, read
+and change the account's own things, and for an administrator the accounts and
+the fleet -- as JSON under C</api/v1>, every error JSON too. Every call carries
+C<Authorization: Bearer E<lt>tokenE<gt>>; the daemon checks the token against the
+suite's database itself. The reference (one Markdown page per ability, C<llms.txt>,
+a Claude Code skill) is served from C</var/lib/hearth/api/docs>, written by
+C<hearth api docs>. It is normally run by B<hearth-api.service> as the user
+B<hearth-api> (group hearth), listening where C<features.api.listen> says,
+fronted by the web feature at C<api.E<lt>base_domainE<gt>>. Enable it with
+C<hearth enable api>.
+
+Routes: C</api/v1> (the index of abilities), C</api/v1/...> (the abilities),
+C</> and C</*.md>, C</llms.txt>, C</reference.json>, C</skill/SKILL.md> (the
+reference), C</healthz>.
+
+=head1 SEE ALSO
+
+hearth(8), hearth-login(8), F</usr/share/doc/hearthd/api.md>
+
+=cut
