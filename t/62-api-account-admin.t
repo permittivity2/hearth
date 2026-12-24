@@ -188,6 +188,15 @@ is Hearth::Identity::Admin::event_words('password.set', { via => 'api', token =>
 my $row = Hearth::Identity::Admin::audit_row({ audit_id => 1, at => 'x', event => 'login.failed', account_id => undef, details => '{"email":"who@example.com","client":"203.0.113.9"}', email => undef });
 is $row->{who}, 'who@example.com', 'who: the address the event names'; is $row->{words}, 'sign-in failed'; is $row->{client}, '203.0.113.9'; is $row->{detail}{client}, '203.0.113.9', 'the details decoded';
 is Hearth::Identity::Admin::audit_row({ details => 'not json' })->{who}, '', 'bad details: nothing breaks';
+# ---- the stamps the API speaks: ISO 8601 in UTC, whatever zone the database spoke
+is Hearth::Util::iso_time('2026-12-23 10:40:12+00'), '2026-12-23T10:40:12Z'; is Hearth::Util::iso_time('2026-12-24 16:05:46-06'), '2026-12-24T22:05:46Z', 'a local stamp moved to UTC';
+is Hearth::Util::iso_time('2026-12-23 10:40:12.123456+05:30'), '2026-12-23T05:10:12Z'; is Hearth::Util::iso_time(0 + 86400), '1970-01-02T00:00:00Z' if 0; like Hearth::Util::iso_time(time), qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+is Hearth::Util::iso_time(undef), undef; is Hearth::Util::iso_time(''), undef; is Hearth::Util::iso_time('later'), 'later', 'anything else as it came';
+is Hearth::Identity::Admin::event_words('limit.set', { feature => 'mail', limit => 2048, via => 'api', token => 'ops' }), 'limit set (mail: 2 GB) through the API (token ops)';
+is Hearth::Identity::Admin::event_words('limit.set', { feature => 'drive', limit => 'default' }), "limit set (drive: the suite's default)";
+is Hearth::Identity::Admin::event_words('request.added', { kind => 'backup.run', request_id => 8, via => 'api' }), 'request queued (backup.run #8) through the API';
+is Hearth::Identity::Admin::event_words('token.created', { name => 'phone' }), 'API token made (phone)'; is Hearth::Identity::Admin::event_words('account.invited', { via => 'api' }), 'invited through the API';
+
 # the target of an admin action
 is Hearth::Identity::Admin::target($store, 'Bob@Example.com')->{account_id}, 2, 'an account, any case'; is Hearth::Identity::Admin::target($store, 'nobody@example.com'), undef; is Hearth::Identity::Admin::target($store, 'garbage'), undef;
 $store->{accounts}{9} = { account_id => 9, email => 'gone@example.com', status => 'deleted', roles => '' }; is Hearth::Identity::Admin::target($store, 'gone@example.com'), undef, 'never a deprovisioned one'; delete $store->{accounts}{9};
@@ -528,6 +537,30 @@ SKIP: {
         $t->delete_ok("/api/v1/admin/accounts/$carl" => $A => json => { email => 'carl@example.com' })->status_is(200)->json_is('/queued' => [])->json_like('/said' => qr/The mailbox and drive folder stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision carl\@example\.com --purge there\.$/, 'the overview names the store features (mail, drive); without the queue they stay');
     }
     $RQ->{tables} = 1;
+
+    # ---- an app with the identity store alone (no block links, quotas, requests or fleet store can be made: no database here):
+    # the lists come from the alias rows, the switch and the fleet answer 404, the requests 503 -- never a 500
+    {
+        my $t2 = Test::Mojo->new('Hearth::API::App'); my $app2 = $t2->app;
+        $app2->hearth({ base_domain => 'example.com', features => { api => {}, identity => {}, web => {} } });
+        my $S2 = FakeStore->new; $S2->{api_tokens} = { $tok{admin} => { account_id => 1, kind => 'personal', scope => 'admin', name => 'ops' } }; $app2->identity($S2);
+        $S2->add_alias(1, 'sales@example.com');
+        $t2->get_ok('/api/v1/account' => $A)->status_is(200)->json_is('/limits' => {})->json_is('/usage' => {});
+        $t2->get_ok('/api/v1/addresses' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/address' => 'sales@example.com');
+        $t2->get_ok('/api/v1/blocks' => $A)->status_is(200)->json_is('/total' => 0);
+        $t2->get_ok('/api/v1/settings/block-link' => $A)->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
+        $t2->put_ok('/api/v1/settings/block-link' => $A => json => { enabled => 0 })->status_is(404);
+        $t2->get_ok('/api/v1/admin/accounts/1' => $A)->status_is(200)->json_is('/addresses' => 1)->json_is('/limits' => {});
+        $t2->put_ok('/api/v1/admin/accounts/1/limits' => $A => json => { mail => '2G' })->status_is(400)->json_like('/error' => qr/tables are not in this suite's database/);
+        unlink $ENV{HEARTH_FLEET_OVERVIEW};
+        $t2->get_ok('/api/v1/admin/fleet' => $A)->status_is(404)->json_like('/error' => qr/^no fleet overview yet/);
+        $t2->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/items' => []);
+        $t2->get_ok('/api/v1/admin/fleet/upgrades' => $A)->status_is(200)->json_is('/candidate' => undef);
+        $t2->get_ok('/api/v1/admin/requests' => $A)->status_is(503);
+        my $x = $S2->create(email => 'x@example.com', roles => ['user']);
+        $t2->delete_ok("/api/v1/admin/accounts/$x" => $A => json => { email => 'x@example.com' })->status_is(200)->json_is('/queued' => [])->json_like('/said' => qr/stay on the nodes/);
+        Hearth::Fleet::Overview::write($ov, $ENV{HEARTH_FLEET_OVERVIEW});
+    }
 
     # ---- the activity, everyone's or one address's
     $t->get_ok('/api/v1/admin/activity' => $A)->status_is(200)->json_has('/items/0/words')->json_is('/items/0/event' => 'account.purged')->json_like('/total' => qr/^\d+$/);

@@ -4,6 +4,10 @@ use JSON::PP ();
 use Hearth::Util ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
+use Hearth::Mail::BlockLink::Store ();
+use Hearth::Quotas ();
+use Hearth::Fleet::Requests ();
+use Hearth::Fleet::Store ();
 
 # The account's own half of the API (docs/api.md): what the account page at login.<base_domain>/account shows and
 # does, as JSON for a script or an app holding a token. register($app) adds the abilities with $app->ability(...)
@@ -33,11 +37,12 @@ use Hearth::Identity::Admin ();
 # ---- what both halves use ---------------------------------------------------------------------------------------------
 
 # the block links' store, the quotas, the admin requests (undef without the fleet.requests table) and the fleet overview's
-# store, each on the app's database handle; a test sets a fake with $app->store_for('<key>', '<class>', $fake)
-sub blocklinks ($app) { return eval { $app->store_for('blocklinks', 'Hearth::Mail::BlockLink::Store') } }
-sub quotas     ($app) { return eval { $app->store_for('quotas', 'Hearth::Quotas') } }
-sub requests   ($app) { my $rq = eval { $app->store_for('requests', 'Hearth::Fleet::Requests') }; return $rq && eval { $rq->table_ok } ? $rq : undef }
-sub fleet_store ($app) { return eval { $app->store_for('fleet', 'Hearth::Fleet::Store') } }
+# store, each on the app's database handle (undef when it cannot be made -- scalar, so a failed eval never widens an argument list);
+# a test sets a fake with $app->store_for('<key>', '<class>', $fake)
+sub blocklinks ($app) { return scalar eval { $app->store_for('blocklinks', 'Hearth::Mail::BlockLink::Store') } }
+sub quotas     ($app) { return scalar eval { $app->store_for('quotas', 'Hearth::Quotas') } }
+sub requests   ($app) { my $rq = scalar eval { $app->store_for('requests', 'Hearth::Fleet::Requests') }; return $rq && eval { $rq->table_ok } ? $rq : undef }
+sub fleet_store ($app) { return scalar eval { $app->store_for('fleet', 'Hearth::Fleet::Store') } }
 # the mail domains: base_domain and features.mail.domains -- an account under one owns <local>.<domain>
 sub mail_domains ($app) {
     my $m = $app->feature('mail');

@@ -92,7 +92,8 @@ sub event_words ($event, $d) {
         'login.ok' => 'signed in', 'login.basic' => 'signed in with a password (an app)', 'login.failed' => 'sign-in failed', 'login.throttled' => 'sign-in refused: too many failures',
         'password.set' => 'password set', 'account.created' => 'account created', 'account.disabled' => 'suspended', 'account.active' => 'active again',
         'account.archived' => 'archived', 'account.deleted' => 'deleted', 'account.purged' => 'removed for good', 'account.renamed' => 'display name changed',
-        'recovery.set' => 'recovery address set', 'recovery.cleared' => 'recovery address cleared', 'sessions.cleared' => 'signed out everywhere else',
+        'recovery.set' => 'recovery address set', 'recovery.cleared' => 'recovery address cleared', 'account.invited' => 'invited',
+        'limit.set' => 'limit set', 'request.added' => 'request queued', 'request.cancelled' => 'request cancelled', 'token.created' => 'API token made', 'token.revoked' => 'API token revoked', 'sessions.cleared' => 'signed out everywhere else',
         'reset.requested' => 'asked for a reset link', 'blocklink.on' => 'footer link in mail turned on', 'blocklink.off' => 'footer link in mail turned off',
         'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
         'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
@@ -103,6 +104,9 @@ sub event_words ($event, $d) {
     $w .= " $d->{address}" if $event =~ /^alias\./ && defined $d->{address};
     $w .= ' (' . join(', ', @{ $d->{roles} }) . ')' if $event eq 'account.created' && ref $d->{roles} eq 'ARRAY' && @{ $d->{roles} };
     $w .= " via $d->{via}" if $event eq 'alias.blocked' && defined $d->{via} && $d->{via} ne 'cli';
+    $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the suite's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
+    $w .= " ($d->{kind}" . (defined $d->{request_id} ? " #$d->{request_id}" : '') . ')' if $event =~ /^request\./ && defined $d->{kind};
+    $w .= " ($d->{name})" if $event =~ /^token\.(created|revoked)$/ && defined $d->{name};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;
     return $w;

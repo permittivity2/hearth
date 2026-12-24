@@ -5,6 +5,7 @@ use File::Temp qw(tempfile);
 use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use POSIX ();
+use Time::Local ();
 use Fcntl qw(:flock);
 
 our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
@@ -217,13 +218,15 @@ sub bytes_text ($bytes) {
     return size_text(int($bytes / 1048576 + 0.5));
 }
 # a time as the API says it, ISO 8601 in UTC: unix seconds, or a database stamp ('2026-12-23 10:40:12+00', '2026-12-23 10:40:12.123456-06')
-# -> '2026-12-23T10:40:12Z' (an offset other than zero is kept, '-06:00'); undef for nothing, anything else as it came
+# -> '2026-12-23T10:40:12Z' (a stamp with an offset is moved to UTC: '2026-12-23 10:40:12-06' is 16:40:12Z); undef for nothing, anything else as it came
 sub iso_time ($t) {
     return undef unless defined $t && length $t;
     return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $t) if $t =~ /^\d{9,}(?:\.\d+)?$/;
-    if ($t =~ /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?(?:([+-])(\d\d)(?::?(\d\d))?|Z)?$/) {
-        my ($d, $c, $sign, $h, $m) = ($1, $2, $3, $4, $5 // '00');
-        return "${d}T$c" . ((!defined $sign || "$h$m" eq '0000') ? 'Z' : "$sign$h:$m");
+    if ($t =~ /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:([+-])(\d\d)(?::?(\d\d))?|Z)?$/) {
+        my ($Y, $M, $D, $h, $m, $s, $sign, $oh, $om) = ($1, $2, $3, $4, $5, $6, $7, $8 // 0, $9 // 0);
+        my $epoch = eval { Time::Local::timegm($s, $m, $h, $D, $M - 1, $Y) } // return "$t";
+        $epoch -= ($sign eq '-' ? -1 : 1) * ($oh * 3600 + $om * 60) if defined $sign;
+        return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $epoch);
     }
     return "$t";
 }
