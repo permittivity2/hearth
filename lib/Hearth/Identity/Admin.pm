@@ -22,7 +22,8 @@ use Hearth::Fleet::Overview ();
 #   upgrades($ov, \@facts)       store_features($ov, $quotas)
 #   account_limits($quotas, $account_id)                            { mail => { limit_mb, quota_mb, default_mb, bytes, items, counted_ago, over }, drive => ... }
 #   set_limit($quotas, $feature, $account_id, $size)                { mb => N } or { default => 1, default_mb => N }; dies in words
-#   delete_account(store => ..., requests => ..., account => $a, features => [...], asked_by => $email)
+#   delete_account(store => ..., requests => ..., account => $a, features => [...], asked_by => $email)  delete_words($a, $result, \@features, $has_queue)
+#   link_life($cfg)  invite_mail($bd, $a, $link, $days, $login_url)  reset_mail($bd, $a, $link, $hours, $recovery)
 #
 # @facts is what Hearth::Fleet::Requests::facts gives: [ { feature, node, facts (a hash), at } ]; $ov the overview
 # Hearth::Fleet::Overview::load gives, or undef.
@@ -91,7 +92,7 @@ sub event_words ($event, $d) {
         'login.ok' => 'signed in', 'login.basic' => 'signed in with a password (an app)', 'login.failed' => 'sign-in failed', 'login.throttled' => 'sign-in refused: too many failures',
         'password.set' => 'password set', 'account.created' => 'account created', 'account.disabled' => 'suspended', 'account.active' => 'active again',
         'account.archived' => 'archived', 'account.deleted' => 'deleted', 'account.purged' => 'removed for good', 'account.renamed' => 'display name changed',
-        'account.recovery' => 'recovery address changed', 'sessions.cleared' => 'signed out everywhere else',
+        'recovery.set' => 'recovery address set', 'recovery.cleared' => 'recovery address cleared', 'sessions.cleared' => 'signed out everywhere else',
         'reset.requested' => 'asked for a reset link', 'blocklink.on' => 'footer link in mail turned on', 'blocklink.off' => 'footer link in mail turned off',
         'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
         'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
@@ -197,6 +198,27 @@ sub delete_words ($a, $r, $features, $has_queue) {
     if (@failed)  { $notice .= ' Could not queue the removal of: ' . join('; ', @failed) . '.' }
     if (!$has_queue && @$features) { $notice .= ' The ' . $list->(@$features) . ' stay on the nodes (the request queue is not set up on this suite yet): run sudo hearth account deprovision ' . lc($a->{email}) . ' --purge there.' }
     return $notice;
+}
+
+# ---- Invitations and reset links: their lives and the invitation mail --------------------------------------------------
+
+# how long a reset link and an invitation live (features.login.reset_hours, invite_days; docs/login.md): (hours, days)
+sub link_life ($cfg) {
+    my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{login} eq 'HASH' ? $cfg->{features}{login} : {};
+    return (($f->{reset_hours} // 2) + 0, ($f->{invite_days} // 7) + 0);
+}
+# the invitation mail (subject, body) for an account made without a password: the link works once, for $days days;
+# $login_url is where they sign in afterwards (https://login.<base_domain>/login)
+sub invite_mail ($bd, $a, $link, $days, $login_url) {
+    return (subject => "Your account at $bd",
+            body => 'Hello' . (defined $a->{display_name} && length $a->{display_name} ? " $a->{display_name}" : '') . ",\n\nAn account was made for you at $bd: $a->{email}.\nSet your password here; the link works once, for $days days:\n\n  $link\n\nThen sign in at $login_url\n");
+}
+# the reset mail (subject, body): the link works once, for $hours hours; $recovery: it went to the account's recovery address
+sub reset_mail ($bd, $a, $link, $hours, $recovery = 0) {
+    return (subject => "Reset your password at $bd",
+            body => "Hello,\n\nSomeone -- hopefully you -- asked to reset the password of $a->{email} at $bd.\nSet a new one here; the link works once, for $hours hours:\n\n  $link\n\n"
+                  . ($recovery ? "This message came to you because this address is the recovery address of $a->{email}.\n" : '')
+                  . "If that was not you, nothing happens: your password stays as it is.\n");
 }
 
 # ---- Requests: what a button queues -------------------------------------------------------------------------------------

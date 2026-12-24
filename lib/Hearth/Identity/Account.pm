@@ -11,7 +11,7 @@ use Hearth::Util ();
 #   my @blocked = Hearth::Identity::Account::blocked_rows(@rows);
 #   my @domains = Hearth::Identity::Account::domains_of($store, $id, $own);
 #   my $on      = Hearth::Identity::Account::footer_link($bl, $id);                # 1 | 0, undef without the opt-out table
-#   Hearth::Identity::Account::set_footer_link($store, $bl, $id, $on);             # the opt-out row and the audit event
+#   Hearth::Identity::Account::set_footer_link($store, $bl, $id, $on, via => 'api');   # the opt-out row and the audit event
 
 # the account's own domain (ann@example.com: ann.example.com, Hearth::Util::own_domain), or undef when its address is not
 # under one of the mail domains given (base_domain and features.mail.domains): no domain is served for it then
@@ -74,13 +74,14 @@ sub footer_link ($bl, $id) {
     return undef unless $bl && eval { $bl->optout_table_ok };
     return $bl->opted_out($id) ? 0 : 1;
 }
-# ...and the switch: on or off, with the audit event the Activity pages read (blocklink.on | blocklink.off). Dies in
+# ...and the switch: on or off, with the audit event the Activity pages read (blocklink.on | blocklink.off; via => 'api' and
+# token => a personal token's name ride along when given). Dies in
 # plain words when the suite has no table.
-sub set_footer_link ($store, $bl, $id, $on) {
+sub set_footer_link ($store, $bl, $id, $on, %o) {
     die "The block link is not set up in this suite.\n" unless $bl && eval { $bl->optout_table_ok };
     my $want = $on ? 1 : 0;
     $bl->set_optout($id, $want ? 0 : 1);
-    eval { $store->_audit($id, $want ? 'blocklink.on' : 'blocklink.off', {}) };
+    eval { $store->_audit($id, $want ? 'blocklink.on' : 'blocklink.off', { (defined $o{via} ? (via => $o{via}) : ()), (defined $o{token} ? (token => $o{token}) : ()) }) };
     return $want;
 }
 

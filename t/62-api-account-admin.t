@@ -28,6 +28,7 @@ my $T = JSON::PP::true; my $F = JSON::PP::false;
                        aliases => {}, sessions => {}, events => [], audit => [], next_alias => 0, tokens => {}, hashes => { 1 => 'h1', 2 => 'h2' } }, $class;
     }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a ? { %$a } : undef }
+    sub find_by_id ($self, $id) { my $a = $self->{accounts}{$id} or return undef; return { %$a } }
     sub roles_of ($self, $id) { return grep { length } split /,/, $self->{accounts}{$id}{roles} // '' }
     sub known_roles ($self) { return ({ role => 'admin', description => 'may administer' }, { role => 'user', description => 'ordinary' }) }
     sub aliases_of ($self, $id) { return map { { %$_ } } sort { $a->{address} cmp $b->{address} } grep { $_->{account_id} == $id } values %{ $self->{aliases} } }
@@ -64,8 +65,8 @@ my $T = JSON::PP::true; my $F = JSON::PP::false;
                              $self->{hashes}{$id} = $a{secret_hash} if defined $a{secret_hash}; $self->_audit($id, 'account.created', { email => $a{email}, roles => $a{roles} // [] }); return $id }
     sub password_hash ($self, $id) { return $self->{hashes}{$id} }
     sub set_password ($self, $id, $hash) { $self->{hashes}{$id} = $hash; $self->_audit($id, 'password.set', {}); 1 }
-    sub set_display_name ($self, $id, $name) { $self->{accounts}{$id}{display_name} = (defined $name && length $name) ? $name : undef; $self->_audit($id, 'account.renamed', { display_name => $name }); 1 }
-    sub set_recovery_email ($self, $id, $email) { $self->{accounts}{$id}{recovery_email} = $email; $self->_audit($id, 'account.recovery', {}); 1 }
+    sub set_display_name ($self, $id, $name) { $self->{accounts}{$id}{display_name} = (defined $name && length $name) ? $name : undef; 1 }
+    sub set_recovery_email ($self, $id, $email) { $self->{accounts}{$id}{recovery_email} = $email; $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) }); 1 }
     sub grant ($self, $id, $role) { my %r = map { $_ => 1 } split /,/, $self->{accounts}{$id}{roles}; $r{$role} = 1; $self->{accounts}{$id}{roles} = join(',', sort keys %r); $self->_audit($id, 'role.granted', { role => $role }); 1 }
     sub revoke ($self, $id, $role) { $self->{accounts}{$id}{roles} = join(',', sort grep { $_ ne $role } split /,/, $self->{accounts}{$id}{roles}); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; $self->_audit($id, "token.$kind", { hours => $hours }); return $raw }
@@ -81,8 +82,10 @@ my $T = JSON::PP::true; my $F = JSON::PP::false;
                                  splice @hit, $lim if @hit > $lim; return [ map { { %$_ } } @hit ] }
     sub _audit ($self, $id, $event, $d = {}) { my $k = ++$self->{nev}; push @{ $self->{events} }, { audit_id => $k, at => sprintf('2026-12-23 %02d:%02d:00+00', int($k / 60) % 24, $k % 60), event => $event, account_id => $id, details => JSON::PP->new->canonical->encode($d), email => (defined $id && $self->{accounts}{$id} ? $self->{accounts}{$id}{email} : undef) } }
     sub audit_rows ($self, %o) { my @r = reverse @{ $self->{events} };
+                                 @r = grep { $_->{audit_id} < $o{before} } @r if defined $o{before};
                                  @r = grep { (defined $_->{email} && lc $_->{email} eq lc $o{email}) || (JSON::PP->new->decode($_->{details})->{email} // '') eq lc $o{email} } @r if defined $o{email};
                                  splice @r, $o{limit} if defined $o{limit} && @r > $o{limit}; return map { { %$_ } } @r }
+    sub audit_count ($self, %o) { return scalar $self->audit_rows(%o, limit => undef) }
     # the API's resolver (Hearth::Identity::Store::api_token_resolve, another agent's): a table of raw tokens here
     sub api_token_resolve ($self, $raw) { my $t = $self->{api_tokens}{ $raw // '' } or return undef; my $a = $self->{accounts}{ $t->{account_id} } or return undef; return undef unless $a->{status} eq 'active';
                                           return { account_id => $a->{account_id}, email => $a->{email}, display_name => $a->{display_name}, roles => [ grep { length } split /,/, $a->{roles} ], status => $a->{status}, %$t } }
@@ -273,5 +276,267 @@ my $up = Hearth::Identity::Admin::upgrades($ov, \@facts);
 is $up->{candidate}, '0.89.0'; is_deeply [ map { $_->{node} } @{ $up->{behind} } ], ['node-a'], 'the node behind'; is_deeply $up->{masters}, ['node-a']; is scalar @{ $up->{nodes} }, 2; is $up->{nodes}[0]{address}, '198.51.100.1', 'the address from the overview';
 $rq->set_facts(feature => 'node', node => 'node-a', facts => { hearthd => '0.89.0', candidate => '0.89.0', hostname => 'node-a', uptime => 400000 });
 is_deeply Hearth::Identity::Admin::upgrades($ov, [ $rq->facts ])->{behind}, [], 'everyone on the candidate';
+
+
+# ================================================================================================================
+# The API: Hearth::API::Account and Hearth::API::Admin under Test::Mojo, the token resolver mocked
+# ================================================================================================================
+SKIP: {
+    skip 'Mojolicious is not installed (apt install libmojolicious-perl)', 1 unless eval { require Test::Mojo; 1 };
+    $ENV{MOJO_REVERSE_PROXY} = 1;
+    $ENV{MOJO_LOG_LEVEL} = 'fatal';
+    require Hearth::API::App;
+    require File::Temp;
+    my $d = File::Temp::tempdir(CLEANUP => 1);
+    $ENV{HEARTH_FLEET_OVERVIEW} = "$d/overview.json";
+    {
+        package FakeFleetStore; sub new ($class, $row = undef) { bless { row => $row }, $class } sub dbh { undef } sub row ($self) { $self->{row} }
+        package FakeMailer; sub new ($class) { bless { sent => [] }, $class } sub send ($self, %m) { die "no relay\n" if $self->{broken}; push @{ $self->{sent} }, \%m; 1 }
+    }
+    my $t = Test::Mojo->new('Hearth::API::App');
+    my $app = $t->app;
+    $app->hearth({ base_domain => 'example.com', features => { api => {}, identity => {}, web => {}, mail => { domains => ['other.example'] }, login => { invite_days => 7, reset_hours => 2 } } });
+    $app->docs_dir("$d/docs");
+    my $S = FakeStore->new;
+    $app->identity($S);
+    my $BL = FakeBlockLinks->new; $app->store_for('blocklinks', 'Hearth::Mail::BlockLink::Store', $BL);
+    my $Q = FakeQuotas->new(mail => { default_mb => 1048576, quotas => {}, usages => { 1 => { bytes => 3145728, items => 12, age => 60 } } }); $app->store_for('quotas', 'Hearth::Quotas', $Q);
+    my $RQ = FakeRequests->new; $app->store_for('requests', 'Hearth::Fleet::Requests', $RQ);
+    $app->store_for('fleet', 'Hearth::Fleet::Store', FakeFleetStore->new);
+    my $M = FakeMailer->new; $app->{api_mailer} = $M;
+    my %tok = (read => 'r' x 48, write => 'w' x 48, admin => 'a' x 48, bobadmin => 'b' x 48, bob => 'c' x 48);
+    $S->{api_tokens} = { $tok{read}  => { account_id => 1, kind => 'personal', scope => 'read',  name => 'phone', session_id => undef, expires_at => '2027-06-01 00:00:00+00' },
+                         $tok{write} => { account_id => 1, kind => 'session',  scope => 'write', name => undef,   session_id => 's1', expires_at => '2026-12-25 09:00:00+00' },
+                         $tok{admin} => { account_id => 1, kind => 'personal', scope => 'admin', name => 'ops',   session_id => undef, expires_at => undef },
+                         $tok{bobadmin} => { account_id => 2, kind => 'personal', scope => 'admin', name => 'fleet', session_id => undef },
+                         $tok{bob}   => { account_id => 2, kind => 'session',  scope => 'write', name => undef,   session_id => 's2' } };
+    my $H = sub ($which) { return { Authorization => "Bearer $tok{$which}" } };
+    my $last_event = sub { my $e = $S->{events}[-1]; return { %$e, d => JSON::PP->new->decode($e->{details}) } };
+
+    # ---- the index knows every ability of the two halves
+    $t->get_ok('/api/v1')->status_is(200);
+    my %ids = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
+    ok $ids{$_}, "ability $_ in the index" for qw(account set-account activity my-addresses blocked-list block-address unblock-address block-link set-block-link
+                                                   list-accounts show-account invite set-status set-password grant-role revoke-role set-limits delete-account
+                                                   fleet fleet-node fleet-problems fleet-features fleet-certificates fleet-backups fleet-mail fleet-upgrades list-requests add-request cancel-request admin-activity);
+    is $ids{'unblock-address'}{path}, '/api/v1/blocks/#address', 'an address in a path takes the relaxed placeholder'; is $ids{'show-account'}{who}, 'admin'; is $ids{'show-account'}{scope}, 'admin'; is $ids{account}{scope}, 'read'; is $ids{'block-address'}{scope}, 'write';
+
+    # ---- the account: the guards, then the answer
+    $t->get_ok('/api/v1/account')->status_is(401)->json_is('/error' => 'not signed in')->header_is('WWW-Authenticate' => 'Bearer');
+    $t->get_ok('/api/v1/account' => $H->('read'))->status_is(200)->json_is('/email' => 'ann@example.com')->json_is('/account_id' => 1)->json_is('/display_name' => 'Ann')->json_is('/roles' => ['admin', 'user'])
+      ->json_is('/status' => 'active')->json_is('/created_at' => '2026-12-01T09:00:00Z')->json_is('/domain' => 'ann.example.com')->json_is('/recovery_email' => undef)
+      ->json_is('/limits/mail' => { limit_mb => 1048576, own_limit => Mojo::JSON->false, over => Mojo::JSON->false })->json_hasnt('/limits/drive', 'no drive tables: no drive limit')
+      ->json_is('/usage/mail' => { bytes => 3145728, messages => 12, counted_ago => 60 })->json_is('/token' => { kind => 'personal', scope => 'read', name => 'phone', expires_at => '2027-06-01T00:00:00Z' })->header_is('Cache-Control' => 'no-store');
+    $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(200)->json_is('/domain' => 'bob.example.com')->json_is('/usage' => {}, 'never counted: no usage')->json_is('/token/kind' => 'session');
+    $t->patch_ok('/api/v1/account' => $H->('read') => json => { display_name => 'Annie' })->status_is(403)->json_is('/error' => 'this token may only read');
+    is $S->{accounts}{1}{display_name}, 'Ann', 'nothing changed';
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { display_name => ' Annie ' })->status_is(200)->json_is('/display_name' => 'Annie')->json_is('/changed' => ['display_name']);
+    is $last_event->()->{event}, 'account.renamed', 'audited'; is $last_event->()->{d}{via}, 'api', 'through the API';
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { display_name => undef })->status_is(200)->json_is('/display_name' => undef, 'null clears');
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { display_name => 'x' x 101 })->status_is(400)->json_like('/error' => qr/up to 100 characters/);
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => 'not an address' })->status_is(400)->json_is('/error' => 'the recovery address is not an email address');
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => 'ANN@example.com' })->status_is(400)->json_like('/error' => qr/cannot be the account's own address/);
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => ' Me@Example.com ' })->status_is(200)->json_is('/recovery_email' => 'me@example.com')->json_is('/changed' => ['recovery_email']);
+    is $S->{accounts}{1}{recovery_email}, 'me@example.com', 'set through the store (set_recovery_email)';
+    $t->get_ok('/api/v1/account' => $H->('read'))->json_is('/recovery_email' => 'me@example.com');
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => { recovery_email => '' })->status_is(200)->json_is('/recovery_email' => undef, 'an empty string clears');
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => {})->status_is(400)->json_like('/error' => qr/nothing to change/);
+    $t->patch_ok('/api/v1/account' => $H->('write') => json => [1, 2])->status_is(400)->json_is('/error' => 'the body must be a JSON object');
+    $t->patch_ok('/api/v1/account' => $H->('write') => 'not json at all')->status_is(400)->json_is('/error' => 'the body must be a JSON object');
+    # the activity: the rows above, in words, newest first, paged by id
+    $t->get_ok('/api/v1/account/activity' => $H->('read'))->status_is(200)->json_has('/items/0/id')->json_is('/items/0/event' => 'recovery.cleared')->json_is('/items/0/who' => 'ann@example.com')->json_like('/items/0/at' => qr/^2026-12-23T\d\d:\d\d:00Z$/)
+      ->json_is('/items/1/words' => 'recovery address set')->json_is('/next' => undef);
+    my $total = $t->tx->res->json->{total}; ok $total >= 4, "total says how many ($total)";
+    $t->get_ok('/api/v1/account/activity?limit=2' => $H->('read'))->status_is(200)->json_is('/total' => $total)->json_has('/items/1')->json_hasnt('/items/2');
+    my $next = $t->tx->res->json->{next}; is $next, $t->tx->res->json->{items}[1]{id}, 'next is the last id of the page';
+    $t->get_ok("/api/v1/account/activity?limit=2&before=$next" => $H->('read'))->status_is(200); ok $t->tx->res->json->{items}[0]{id} < $next, 'the older rows';
+    $t->get_ok('/api/v1/account/activity' => $H->('bob'))->status_is(200)->json_is('/total' => 0, 'bob has nothing yet')->json_is('/items' => []);
+
+    # ---- the addresses and the blocks
+    $S->add_alias(1, 'sales@example.com'); $S->add_alias(1, '@other.example');
+    $BL->{seen}{1} = [ { address => 'shop@ann.example.com', kind => 'domain', last_seen => '2026-12-20 10:00:00+00', messages => 3 } ];
+    $t->get_ok('/api/v1/addresses' => $H->('read'))->status_is(200)->json_is('/domain' => 'ann.example.com')->json_is('/total' => 3)
+      ->json_is('/items/0' => { address => 'shop@ann.example.com', kind => 'domain', blocked => Mojo::JSON->false, blocked_at => undef, blocked_via => undef, last_seen => '2026-12-20T10:00:00Z', messages => 3 })
+      ->json_is('/items/1/address' => '@other.example')->json_is('/items/1/kind' => 'catchall')->json_is('/items/2/kind' => 'alias');
+    $t->get_ok('/api/v1/blocks' => $H->('read'))->status_is(200)->json_is('/items' => [])->json_is('/total' => 0);
+    $t->post_ok('/api/v1/blocks' => $H->('read') => json => { address => 'deals@ann.example.com' })->status_is(403)->json_is('/error' => 'this token may only read');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => ' Deals@Ann.example.com ' })->status_is(201)->json_is('/address' => 'deals@ann.example.com')->json_is('/blocked' => Mojo::JSON->true)->json_is('/how' => 'added');
+    is $S->{aliases}{'deals@ann.example.com'}{blocked_via}, 'api', 'the row says the API blocked it'; is $last_event->()->{event}, 'alias.blocked'; is $last_event->()->{d}{via}, 'api';
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'deals@ann.example.com' })->status_is(200)->json_is('/how' => 'already', 'blocked already: 200, nothing changes');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'sales@example.com' })->status_is(201)->json_is('/how' => 'paused', 'an alias row is paused');
+    $t->get_ok('/api/v1/blocks' => $H->('read'))->status_is(200)->json_is('/total' => 2)->json_is('/items/0/blocked' => Mojo::JSON->true)->json_is('/items/0/blocked_via' => 'api')->json_is('/items/0/blocked_at' => '2026-12-10T09:30:00Z');
+    $t->get_ok('/api/v1/addresses' => $H->('read'))->json_is('/total' => 4)->json_is('/items/0/blocked' => Mojo::JSON->true, 'blocked first in the addresses list too');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'ann@example.com' })->status_is(400)->json_is('/error' => 'ann@example.com is your own address; it cannot be blocked');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'bob@example.com' })->status_is(404)->json_is('/error' => 'bob@example.com is not one of your addresses (yours are anything@ann.example.com)');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'x@evil.test' })->status_is(404)->json_like('/error' => qr/not one of your addresses/);
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'garbage' })->status_is(400)->json_is('/error' => 'an address looks like shop@ann.example.com');
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => {})->status_is(400)->json_like('/error' => qr/^an address looks like/);
+    $t->post_ok('/api/v1/blocks' => $H->('write') => json => { address => 'anything@other.example' })->status_is(201)->json_is('/how' => 'added', 'an address the catch-all takes');
+    $t->delete_ok('/api/v1/blocks/deals@ann.example.com' => $H->('read'))->status_is(403);
+    $t->delete_ok('/api/v1/blocks/Deals@Ann.example.com' => $H->('write'))->status_is(200)->json_is('/address' => 'deals@ann.example.com')->json_is('/blocked' => Mojo::JSON->false);
+    is $S->{aliases}{'deals@ann.example.com'}{enabled}, 1, 'resumed'; is $last_event->()->{event}, 'alias.unblocked'; is $last_event->()->{d}{via}, 'api';
+    $t->delete_ok('/api/v1/blocks/deals@ann.example.com' => $H->('write'))->status_is(404)->json_is('/error' => 'deals@ann.example.com is not a blocked address of yours');
+    $t->delete_ok('/api/v1/blocks/bob@example.com' => $H->('write'))->status_is(404, 'not yours: the same answer');
+    $t->get_ok('/api/v1/blocks' => $H->('read'))->json_is('/total' => 2);
+    # the footer switch
+    $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->status_is(200)->json_is('/enabled' => Mojo::JSON->true);
+    $t->put_ok('/api/v1/settings/block-link' => $H->('read') => json => { enabled => Mojo::JSON->false })->status_is(403);
+    $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => { enabled => Mojo::JSON->false })->status_is(200)->json_is('/enabled' => Mojo::JSON->false);
+    is $BL->{optout}{1}, 1, 'the opt-out row'; is $last_event->()->{event}, 'blocklink.off'; is $last_event->()->{d}{via}, 'api'; ok !exists $last_event->()->{d}{token}, 'a session token has no name';
+    $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->json_is('/enabled' => Mojo::JSON->false);
+    $t->put_ok('/api/v1/settings/block-link' => $H->('admin') => json => { enabled => 'true' })->status_is(200)->json_is('/enabled' => Mojo::JSON->true, 'the word true works too');
+    is $last_event->()->{d}{token}, 'ops', 'a personal token is named in the audit';
+    $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => {})->status_is(400)->json_is('/error' => 'enabled must be true or false');
+    $BL->{tables} = 0;
+    $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
+    $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => { enabled => 1 })->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
+    $BL->{tables} = 1;
+
+    # ---- admin: the guards
+    $t->get_ok('/api/v1/admin/accounts')->status_is(401);
+    $t->get_ok('/api/v1/admin/accounts' => $H->('read'))->status_is(403)->json_is('/error' => 'needs an admin token');
+    $t->get_ok('/api/v1/admin/accounts' => $H->('write'))->status_is(403)->json_is('/error' => 'needs an admin token', 'an admin\'s write token is not enough');
+    $t->get_ok('/api/v1/admin/accounts' => $H->('bobadmin'))->status_is(403)->json_is('/error' => 'needs the admin role', 'an admin-scoped token of a plain account');
+    $t->post_ok('/api/v1/admin/requests' => $H->('bob') => json => { kind => 'fleet.upgrade' })->status_is(403)->json_is('/error' => 'needs an admin token');
+    my $A = $H->('admin');
+    # ---- accounts: search and lists
+    $t->get_ok('/api/v1/admin/accounts' => $A)->status_is(200)->json_is('/total' => 3)->json_is('/items/0/email' => 'ann@example.com')->json_is('/items/0/roles' => ['admin', 'user'])->json_is('/items/0/created_at' => '2026-12-01T09:00:00Z')
+      ->json_is('/items/2/status_word' => 'suspended')->json_is('/counts' => { active => 2, disabled => 1, archived => 0, deleted => 0 });
+    $t->get_ok('/api/v1/admin/accounts?q=bo' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/email' => 'bob@example.com');
+    $t->get_ok('/api/v1/admin/accounts?q=zz' => $A)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0);
+    $t->get_ok('/api/v1/admin/accounts?archived=1' => $A)->status_is(200)->json_is('/items' => []);
+    $t->get_ok('/api/v1/admin/accounts?limit=1' => $A)->status_is(200)->json_is('/total' => 3, 'total is the whole list')->json_hasnt('/items/1', 'one shown');
+    # one account, by id or by address
+    $t->get_ok('/api/v1/admin/accounts/2' => $A)->status_is(200)->json_is('/email' => 'bob@example.com')->json_is('/roles' => ['user'])->json_is('/status_word' => 'active')->json_is('/has_password' => Mojo::JSON->true)
+      ->json_is('/sessions' => 0)->json_is('/last_login' => undef)->json_is('/domain' => 'bob.example.com')->json_is('/addresses' => 0)->json_is('/blocked' => 0)->json_is('/limits/mail/limit_mb' => 1048576)->json_is('/usage' => {})->json_is('/recent' => []);
+    $t->get_ok('/api/v1/admin/accounts/Bob@Example.com' => $A)->status_is(200)->json_is('/account_id' => 2, 'by address, any case');
+    $t->get_ok('/api/v1/admin/accounts/1' => $A)->status_is(200)->json_is('/addresses' => 5)->json_is('/blocked' => 2)->json_is('/usage/mail/messages' => 12)->json_has('/recent/0/words');
+    $t->get_ok('/api/v1/admin/accounts/999' => $A)->status_is(404)->json_is('/error' => 'no such account');
+    $t->get_ok('/api/v1/admin/accounts/nobody@example.com' => $A)->status_is(404);
+    $t->get_ok('/api/v1/admin/accounts/3' => $A)->status_is(200)->json_is('/status' => 'disabled')->json_is('/disabled_at' => '2026-12-20T18:30:00Z');
+    # invite: the link, or the mail
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => ' New@Example.com ', name => 'New Person', link => Mojo::JSON->true })->status_is(201)->json_is('/email' => 'new@example.com')->json_is('/display_name' => 'New Person')->json_is('/roles' => ['user'])
+      ->json_like('/link' => qr{^https://login\.example\.com/reset/tokinvite\d+x+$})->json_is('/mailed' => Mojo::JSON->false)->json_is('/expires_in_days' => 7);
+    is scalar @{ $M->{sent} }, 0, 'nothing mailed'; my $new = $S->find('new@example.com'); ok $new && !$S->{hashes}{ $new->{account_id} }, 'made, without a password';
+    is $S->{tokens}{ (grep { /^tokinvite/ } keys %{ $S->{tokens} })[0] }{hours}, 168, 'the invitation lives seven days';
+    is $last_event->()->{event}, 'account.invited'; is $last_event->()->{d}{by}, 'ann@example.com', 'who invited';
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => 'mailed@example.com', admin => Mojo::JSON->true })->status_is(201)->json_is('/roles' => ['user', 'admin'])->json_is('/link' => undef)->json_is('/mailed' => Mojo::JSON->true);
+    is scalar @{ $M->{sent} }, 1, 'mailed'; is $M->{sent}[0]{to}, 'mailed@example.com'; like $M->{sent}[0]{subject}, qr/^Your account at example\.com$/; like $M->{sent}[0]{body}, qr{https://login\.example\.com/reset/tokinvite}; like $M->{sent}[0]{body}, qr/for 7 days/;
+    $M->{broken} = 1;
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => 'unmailed@example.com' })->status_is(201)->json_is('/mailed' => Mojo::JSON->false)->json_like('/link' => qr{^https://login}, 'the mail failed: the link is answered instead')->json_is('/mail_error' => 'no relay');
+    $M->{broken} = 0;
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => 'bob@example.com' })->status_is(409)->json_is('/error' => 'bob@example.com exists already');
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => 'sales@example.com' })->status_is(409, 'an alias is taken too');
+    $t->post_ok('/api/v1/admin/accounts/invite' => $A => json => { email => 'nope' })->status_is(400)->json_is('/error' => "'nope' is not an email address");
+    # status: the four buttons
+    $t->post_ok('/api/v1/admin/accounts/2/status' => $A => json => { status => 'suspended' })->status_is(200)->json_is('/status' => 'disabled')->json_is('/status_word' => 'suspended')->json_is('/said' => 'bob@example.com is suspended: signed out everywhere; sign-in and mail are refused until unsuspended.');
+    is $S->{accounts}{2}{status}, 'disabled';
+    $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(401, 'his tokens die with the status');
+    $t->post_ok('/api/v1/admin/accounts/2/status' => $A => json => { status => 'active' })->status_is(200)->json_like('/said' => qr/is active again/);
+    $t->post_ok('/api/v1/admin/accounts/2/status' => $A => json => { status => 'archived' })->status_is(200)->json_is('/status' => 'archived');
+    $t->get_ok('/api/v1/admin/accounts?archived=1' => $A)->json_is('/items/0/email' => 'bob@example.com')->json_is('/total' => 1);
+    $t->post_ok('/api/v1/admin/accounts/2/status' => $A => json => { status => 'active' })->status_is(200)->json_like('/said' => qr/is restored: active again, back in the lists/);
+    $t->post_ok('/api/v1/admin/accounts/2/status' => $A => json => { status => 'deleted' })->status_is(400)->json_is('/error' => 'status must be active, suspended or archived');
+    $t->post_ok('/api/v1/admin/accounts/1/status' => $A => json => { status => 'suspended' })->status_is(400)->json_is('/error' => 'you cannot suspend your own account');
+    $t->post_ok('/api/v1/admin/accounts/1/status' => $A => json => { status => 'archived' })->status_is(400)->json_is('/error' => 'you cannot archive your own account');
+    # password, or a link
+    $S->create_session(session_id => 'b' x 48, account_id => 2, client => 'x');
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { password => 'short' })->status_is(400)->json_like('/error' => qr/at least 10 characters/);
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { password => 'a long enough password' })->status_is(200)->json_is('/password_set' => Mojo::JSON->true)->json_like('/said' => qr/^Password set for bob\@example\.com; their sessions were signed out\.$/);
+    ok !$S->{sessions}{'b' x 48}, 'his session ended'; ok Hearth::Identity::Password::verify('a long enough password', $S->{hashes}{2}), 'the hash is the new password';
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { reset_link => Mojo::JSON->true })->status_is(200)->json_is('/kind' => 'reset')->json_is('/expires_in' => '2 hours')->json_like('/link' => qr{^https://login\.example\.com/reset/tokreset})->json_is('/mailed' => Mojo::JSON->false);
+    $t->post_ok("/api/v1/admin/accounts/$new->{account_id}/password" => $A => json => { reset_link => 1, mail => 1 })->status_is(200)->json_is('/kind' => 'invite', 'no password yet: an invitation')->json_is('/expires_in' => '7 days')->json_is('/mailed' => Mojo::JSON->true);
+    is $M->{sent}[-1]{to}, 'new@example.com';
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => { reset_link => 1, mail => 1 })->status_is(200)->json_is('/kind' => 'reset'); like $M->{sent}[-1]{subject}, qr/^Reset your password at example\.com$/;
+    $t->post_ok('/api/v1/admin/accounts/2/password' => $A => json => {})->status_is(400);
+    # roles
+    $t->post_ok('/api/v1/admin/accounts/2/roles' => $A => json => { role => 'admin' })->status_is(200)->json_is('/roles' => ['admin', 'user']);
+    $t->post_ok('/api/v1/admin/accounts/2/roles' => $A => json => { role => 'king' })->status_is(400)->json_is('/error' => "unknown role 'king'");
+    $t->delete_ok('/api/v1/admin/accounts/2/roles/admin' => $A)->status_is(200)->json_is('/roles' => ['user']);
+    $t->delete_ok('/api/v1/admin/accounts/1/roles/admin' => $A)->status_is(400)->json_is('/error' => 'you cannot take the admin role from your own account');
+    $t->delete_ok('/api/v1/admin/accounts/2/roles/king' => $A)->status_is(400);
+    # limits
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => '2G' })->status_is(200)->json_is('/set' => { mail => 2048 })->json_is('/limits/mail' => { limit_mb => 2048, own_limit => Mojo::JSON->true, over => Mojo::JSON->false });
+    is $Q->{f}{mail}{quotas}{2}, 2048; is $last_event->()->{event}, 'limit.set'; is $last_event->()->{account_id}, 2, 'audited on the account'; is $last_event->()->{d}{by}, 'ann@example.com';
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 'default' })->status_is(200)->json_is('/set' => { mail => 'default' })->json_is('/limits/mail/own_limit' => Mojo::JSON->false);
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 0 })->status_is(200)->json_is('/set' => { mail => 0 })->json_is('/limits/mail/limit_mb' => 0, 'unlimited');
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { drive => '1G' })->status_is(400)->json_is('/error' => "the drive feature's tables are not in this suite's database: nothing to set");
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => { mail => 'lots' })->status_is(400)->json_like('/error' => qr/^a limit looks like 500M, 2G or 1T/);
+    $t->put_ok('/api/v1/admin/accounts/2/limits' => $A => json => {})->status_is(400)->json_like('/error' => qr/give mail or drive/);
+    # delete: the address typed
+    $t->delete_ok('/api/v1/admin/accounts/2' => $A => json => { email => 'bob' })->status_is(400)->json_is('/error' => "the body's email must be the account's address, bob\@example.com, to confirm the deletion");
+    $t->delete_ok('/api/v1/admin/accounts/2' => $A => json => {})->status_is(400);
+    ok $S->{accounts}{2}, 'nothing happened';
+    $t->delete_ok('/api/v1/admin/accounts/1' => $A => json => { email => 'ann@example.com' })->status_is(400)->json_is('/error' => 'you cannot delete your own account');
+    $t->delete_ok('/api/v1/admin/accounts/2' => $A => json => { email => ' BOB@example.com ' })->status_is(200)->json_is('/deleted' => 'bob@example.com')->json_is('/account_id' => 2)->json_is('/queued' => ['mail'], 'no overview: the quota tables say which store features')->json_is('/failed' => [])
+      ->json_is('/said' => 'bob@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox is removed by the nodes within a minute: see Requests.');
+    ok !$S->{accounts}{2}, 'purged'; my ($purge) = $RQ->list(kind => 'mail.purge-account'); is_deeply $purge->{args}, { email => 'bob@example.com', account_id => 2 }; is $purge->{asked_by}, 'ann@example.com';
+    $t->get_ok('/api/v1/admin/accounts/2' => $A)->status_is(404, 'gone');
+    $t->get_ok('/api/v1/account' => $H->('bob'))->status_is(401, 'his token too');
+
+    $RQ->{facts} = [ map { { %$_ } } $rq->facts ];     # the facts the unit half fed its store, for the API's
+    # ---- the fleet: nothing yet, then an overview and facts
+    $t->get_ok('/api/v1/admin/fleet' => $A)->status_is(404)->json_like('/error' => qr/^no fleet overview yet/);
+    $t->get_ok('/api/v1/admin/fleet/nodes/node-a' => $A)->status_is(404); $t->get_ok('/api/v1/admin/fleet/problems' => $A)->status_is(404);
+    $t->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/total' => 4, 'no overview: the features the facts know');
+    $t->get_ok('/api/v1/admin/fleet/certificates' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/name' => 'suite')->json_is('/items/0/node' => 'node-a')->json_has('/nodes/1/certificates/0/days_left');
+    Hearth::Fleet::Overview::write($ov, $ENV{HEARTH_FLEET_OVERVIEW});
+    $t->get_ok('/api/v1/admin/fleet' => $A)->status_is(200)->json_is('/features' => [qw(certificates backup mail fleet drive login)])->json_is('/nodes/0/hostname' => 'node-a')->json_is('/nodes/1/features/mail/state' => 'down')->json_is('/summary/nodes' => 2)->json_is('/stale' => Mojo::JSON->false)->json_has('/age_seconds');
+    $t->get_ok('/api/v1/admin/fleet/nodes/node-b' => $A)->status_is(200)->json_is('/hostname' => 'node-b')->json_is('/counts/down' => 1)->json_is('/problem_lines' => ['node-b: mail: DOWN -- dovecot.service inactive; dovecot.service is not running']);
+    $t->get_ok('/api/v1/admin/fleet/nodes/198.51.100.1' => $A)->status_is(200)->json_is('/hostname' => 'node-a', 'by address')->json_is('/problem_lines' => []);
+    $t->get_ok('/api/v1/admin/fleet/nodes/nope' => $A)->status_is(404)->json_is('/error' => 'no such node in the overview');
+    $t->get_ok('/api/v1/admin/fleet/problems' => $A)->status_is(200)->json_is('/total' => 1)->json_like('/items/0' => qr/^node-b: mail: DOWN/)->json_is('/vips' => [])->json_is('/summary/problems' => 1);
+    $t->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/total' => 6)->json_is('/items/2/name' => 'mail')->json_is('/items/2/down' => 1)->json_is('/items/2/headline' => 'queue: 2 messages, 40 mailboxes')->json_is('/items/0/headline' => 'soonest expiry: mail.example.com in 5 days');
+    $t->get_ok('/api/v1/admin/fleet/backups' => $A)->status_is(200)->json_is('/total' => 2)->json_is('/items/0/node' => 'node-a')->json_is('/items/0/archives' => 12)->json_is('/items/1/last' => undef);
+    $t->get_ok('/api/v1/admin/fleet/mail' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/queue' => 2)->json_is('/items/0/dkim/0/selector' => 'h2026a')->json_is('/items/0/vip_holder' => Mojo::JSON->true);
+    $t->get_ok('/api/v1/admin/fleet/upgrades' => $A)->status_is(200)->json_is('/total' => 2)->json_is('/candidate' => '0.89.0')->json_is('/behind' => [], 'everyone on it by now')->json_is('/masters' => ['node-a'])->json_is('/items/0/address' => '198.51.100.1');
+    $RQ->set_facts(feature => 'node', node => 'node-a', facts => { hearthd => '0.88.5', candidate => '0.89.0', hostname => 'node-a', uptime => 400000 });
+    $t->get_ok('/api/v1/admin/fleet/upgrades' => $A)->json_is('/behind' => ['node-a']);
+
+    # ---- the requests: the queue, every kind a button queues, the purges, cancel
+    $t->get_ok('/api/v1/admin/requests' => $A)->status_is(200)->json_is('/items/0/kind' => 'mail.purge-account')->json_is('/items/0/words' => 'remove the mailbox of bob@example.com')->json_like('/items/0/asked_at' => qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/)->json_is('/items/0/state' => 'queued')->json_hasnt('/items/0/args_text');
+    my $n_before = $t->tx->res->json->{total}; is $t->tx->res->json->{in_flight}, $n_before, 'all queued';
+    $t->get_ok('/api/v1/admin/requests?state=bogus' => $A)->status_is(400)->json_like('/error' => qr/^state is one of/);
+    $t->get_ok('/api/v1/admin/requests?state=done' => $A)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0);
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'backup.run', node => 'node-a' })->status_is(201)->json_is('/kind' => 'backup.run')->json_is('/target' => 'node-a')->json_is('/args' => {})->json_is('/words' => 'back up node-a now')->json_is('/state' => 'queued')->json_has('/request_id');
+    my $rid = $t->tx->res->json->{request_id}; is $RQ->get($rid)->{asked_by}, 'ann@example.com', 'asked by the admin'; is $last_event->()->{event}, 'request.added'; is $last_event->()->{d}{kind}, 'backup.run';
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'backup.run' })->status_is(400)->json_is('/error' => 'which node? give node');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'certificates.renew', bundle => 'suite', force => Mojo::JSON->true, evil => 1 })->status_is(201)->json_is('/args' => { bundle => 'suite', force => Mojo::JSON->true })->json_is('/words' => 'renew the certificate bundle suite (forced)')->json_is('/target' => undef);
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'certificates.renew', bundle => 'no good' })->status_is(400)->json_is('/error' => "'no good' is not a bundle");
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'fleet.upgrade' })->status_is(201)->json_is('/words' => 'upgrade the fleet');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'reboot.everything' })->status_is(400)->json_is('/error' => "unknown request kind 'reboot.everything'");
+    $t->post_ok('/api/v1/admin/requests' => $A => json => {})->status_is(400)->json_like('/error' => qr/^unknown request kind ''/);
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'mail.purge-account', account => 'ann@example.com' })->status_is(400)->json_is('/error' => 'ann@example.com is still an account: delete it instead (delete-account queues the purges itself)');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'mail.purge-account' })->status_is(400)->json_is('/error' => "mail.purge-account wants account: the deleted account's address");
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'drive.purge-account', account => 'Gone@Example.com', account_id => 77 })->status_is(201)->json_is('/args' => { email => 'gone@example.com', account_id => 77 })->json_is('/words' => 'remove the drive folder of gone@example.com');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'calendar.purge-account', account => 'gone@example.com', account_id => 'x' })->status_is(400)->json_is('/error' => 'account_id is a number');
+    $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'calendar.purge-account', account => 'gone@example.com' })->status_is(201)->json_is('/args' => { email => 'gone@example.com' }, 'the id may be unknown');
+    $t->get_ok('/api/v1/admin/requests?kind=backup.run' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/request_id' => $rid);
+    $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(200)->json_is('/request_id' => $rid)->json_is('/state' => 'cancelled'); is $RQ->get($rid)->{state}, 'cancelled'; is $last_event->()->{event}, 'request.cancelled';
+    $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(409)->json_is('/error' => "request $rid is cancelled, not queued: nothing to cancel");
+    $t->post_ok('/api/v1/admin/requests/999/cancel' => $A)->status_is(404)->json_is('/error' => 'no such request');
+    $t->post_ok('/api/v1/admin/requests/x/cancel' => $A)->status_is(400);
+    $t->get_ok("/api/v1/admin/requests?state=cancelled" => $A)->json_is('/total' => 1)->json_like('/items/0/ended_at' => qr/^\d{4}/);
+    # without the queue: 503 with the page's sentence, the fleet reads still answer
+    $RQ->{tables} = 0; { no warnings 'redefine'; local *FakeRequests::table_ok = sub ($self) { $self->{tables} // 1 }; delete $app->{stores}{requests}; $app->store_for('requests', 'Hearth::Fleet::Requests', $RQ);
+        $t->get_ok('/api/v1/admin/requests' => $A)->status_is(503)->json_like('/error' => qr/^the request queue is not set up on this suite yet/);
+        $t->post_ok('/api/v1/admin/requests' => $A => json => { kind => 'fleet.upgrade' })->status_is(503);
+        $t->post_ok("/api/v1/admin/requests/$rid/cancel" => $A)->status_is(503);
+        $t->get_ok('/api/v1/admin/fleet/certificates' => $A)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0, 'no facts without the table');
+        $t->get_ok('/api/v1/admin/fleet/features' => $A)->status_is(200)->json_is('/total' => 6, 'the overview alone');
+        my $carl = $S->create(email => 'carl@example.com', roles => ['user']);
+        $t->delete_ok("/api/v1/admin/accounts/$carl" => $A => json => { email => 'carl@example.com' })->status_is(200)->json_is('/queued' => [])->json_like('/said' => qr/The mailbox and drive folder stay on the nodes \(the request queue is not set up on this suite yet\): run sudo hearth account deprovision carl\@example\.com --purge there\.$/, 'the overview names the store features (mail, drive); without the queue they stay');
+    }
+    $RQ->{tables} = 1;
+
+    # ---- the activity, everyone's or one address's
+    $t->get_ok('/api/v1/admin/activity' => $A)->status_is(200)->json_has('/items/0/words')->json_is('/items/0/event' => 'account.purged')->json_like('/total' => qr/^\d+$/);
+    my $all = $t->tx->res->json->{total};
+    $t->get_ok('/api/v1/admin/activity?q=new@example.com' => $A)->status_is(200)->json_is('/items/0/who' => 'new@example.com'); ok $t->tx->res->json->{total} < $all, 'one address: fewer';
+    ok !(grep { $_->{who} ne 'new@example.com' } @{ $t->tx->res->json->{items} }), 'all hers';
+    $t->get_ok('/api/v1/admin/activity?limit=3' => $A)->status_is(200)->json_has('/items/2')->json_hasnt('/items/3'); my $nx = $t->tx->res->json->{next}; ok $nx, 'a cursor';
+    $t->get_ok("/api/v1/admin/activity?limit=3&before=$nx" => $A)->status_is(200); ok $t->tx->res->json->{items}[0]{id} < $nx;
+    $t->get_ok('/api/v1/admin/activity' => $H->('write'))->status_is(403);
+}
 
 done_testing;

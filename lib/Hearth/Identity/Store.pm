@@ -15,6 +15,12 @@ sub find ($self, $email) {
         'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
+# ...and by id (the API names an account by its id in admin paths)
+sub find_by_id ($self, $id) {
+    return undef unless defined $id && $id =~ /^\d+$/;
+    my $a = $self->{dbh}->selectrow_hashref('SELECT email FROM identity.accounts WHERE account_id = ?', undef, $id) or return undef;
+    return $self->find($a->{email});
+}
 # the row carries archived_at since identity 009; a database not migrated yet (a login node reading ahead of the
 # leader's apply) is read without it. Checked once per handle.
 sub archived_col ($self) {
@@ -116,11 +122,11 @@ sub set_status ($self, $id, $status) {
     return 1;
 }
 
-# the display name, as the API's set-account changes it (the login page has no form for it); undef or '' clears it
+# the display name, as the API's set-account changes it (the login page has no form for it); undef or '' clears it. The
+# caller audits (account.renamed), saying through what.
 sub set_display_name ($self, $id, $name) {
     $name = undef unless defined $name && length $name;
     $self->{dbh}->do('UPDATE identity.accounts SET display_name = ?, updated_at = now() WHERE account_id = ?', undef, $name, $id);
-    $self->_audit($id, 'account.renamed', { display_name => $name });
     return 1;
 }
 
@@ -283,17 +289,29 @@ sub remove_alias ($self, $address) {
     return 1;
 }
 
-# the audit log, newest first: everything, or one account's (by id, or by the address an
-# event names -- failed sign-ins carry the email, not an account id)
-sub audit_rows ($self, %o) {
+# the audit log, newest first: everything, or one account's (by the address an event names -- failed sign-ins carry
+# the email, not an account id); before => an audit_id gives the rows older than that one (the API pages with it)
+sub _audit_where ($self, %o) {
     my (@where, @bind);
     if (defined $o{email}) {
         push @where, "(acc.email IS NOT NULL AND lower(acc.email) = lower(?) OR a.details->>'email' = lower(?))";
         push @bind, $o{email}, $o{email};
     }
+    if (defined $o{before} && $o{before} =~ /^\d+$/) { push @where, 'a.audit_id < ?'; push @bind, $o{before} + 0 }
+    return (\@where, \@bind);
+}
+sub audit_rows ($self, %o) {
+    my ($w, $b) = $self->_audit_where(%o);
+    my (@where, @bind) = (@$w, @$b);
     my $sql = 'SELECT a.audit_id, a.at, a.event, a.account_id, a.details::text AS details, acc.email FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)'
             . (@where ? ' WHERE ' . join(' AND ', @where) : '') . ' ORDER BY a.at DESC, a.audit_id DESC LIMIT ?';
     return @{ $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, @bind, $o{limit} // 50) };
+}
+# how many rows there are of the same selection (the API's envelope says the total)
+sub audit_count ($self, %o) {
+    my ($w, $b) = $self->_audit_where(%o);
+    my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.audit a LEFT JOIN identity.accounts acc USING (account_id)' . (@$w ? ' WHERE ' . join(' AND ', @$w) : ''), undef, @$b);
+    return $n + 0;
 }
 
 sub purge_sessions ($self) {

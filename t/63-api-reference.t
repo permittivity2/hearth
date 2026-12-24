@@ -52,6 +52,7 @@ if (@shipped) { check_records(@shipped) } else { pass 'no shipped ability yet: t
 # ---- a sample set, to exercise the writer and the rules on records of every shape
 my $sample = Hearth::API::App->new;
 $sample->hearth({ base_domain => 'example.com', features => {} });
+@{ $sample->abilities } = ();     # the shipped abilities are checked above; the sample set stands alone (its ids may be theirs)
 $sample->ability(id => 'sign-in', title => 'Sign in', method => 'POST', path => '/auth/login', who => 'anyone', summary => 'Get a token for the account.',
                  description => 'Makes a session and answers a token and a refresh token.',
                  params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account.', example => 'you@example.com' },
