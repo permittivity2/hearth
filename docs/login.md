@@ -64,7 +64,14 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   mail: the click-to-block link and the "Reply from the alias" line (below, "The footer link, per account"). Other
   per-account mail switches belong here as they come.
 - **Password** -- change it (the current one is required); every *other* session is signed out.
-- **Sessions** -- where you are signed in, and "sign out everywhere else".
+- **Recovery address** -- another address of yours that a forgot-password link may be mailed to (identity 010):
+  without one it goes to the mailbox here, which is what you may be locked out of when you need the link. An empty
+  box clears it; the API's `/account` sets it too.
+- **Sessions** -- where you are signed in (a session the API made says so, with the client's user agent), and
+  "sign out everywhere else".
+- **Tokens** -- the personal tokens the API minted for your account (`docs/api.md`): name, what each may do (read;
+  read and write; administer), when it was made, last used and until; *Revoke* ends one at once. Tokens are made
+  through the API itself, signed in with your password, never here.
 - The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
   admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
 
@@ -77,6 +84,8 @@ POST /account/block            address (one of yours: at your own domain, an ali
 POST /account/unblock          address (a blocked one of yours)
 POST /account/blocklink        on=1|0 (the footer in your incoming mail)
 POST /account/sessions/clear
+POST /account/recovery         recovery_email (another address of yours; empty clears it)
+POST /account/tokens/revoke    id (a personal API token's handle, as the list carries it)
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
 the SameSite=Lax cookie; anything else gets 403. Every block and unblock is an `identity.audit` event
@@ -115,8 +124,10 @@ is simply not valid.
 
 ## Forgot your password? Invitations.
 The sign-in form links to `/forgot`: give the address of the account and a one-time link to set a new
-password is mailed to it (the answer is the same whether or not the address has an account, and a client
-gets five asks per 15 minutes). The link, `login.<base_domain>/reset/<token>`, works once, for
+password is mailed to it -- or to the account's **recovery address** when one is set (the account page's
+"Recovery address"; the mail then says why it came there), since the mailbox here is what the person may be
+locked out of (the answer is the same whether or not the address has an account, and a client gets five asks
+per 15 minutes). The link, `login.<base_domain>/reset/<token>`, works once, for
 `reset_hours` (2); setting the password through it ends every session of the account. Only the SHA-256 of
 a token is stored (`identity.tokens`); expired and spent ones go with `hearth account sessions purge`.
 

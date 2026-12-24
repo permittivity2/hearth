@@ -26,7 +26,7 @@ require Hearth::Login;
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub create_session ($self, %s) { $self->{sessions}{ $s{session_id} } = { %s, expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' }; push @{ $self->{audit} }, "login.ok:$s{account_id}"; $self->_event($s{account_id}, 'login.ok', { client => $s{client} }); 1 }
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
-                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles} } }
+                               return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
     sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; delete $self->{oauth_tokens}{$_} for grep { $self->{oauth_tokens}{$_}{session_id} eq $id } keys %{ $self->{oauth_tokens} // {} }; push @{ $self->{audit} }, 'logout'; 1 }
     # OAuth2 (schema 007): clients by id, codes taken once, tokens bound to the session
@@ -100,6 +100,14 @@ require Hearth::Login;
     sub recent_token_requests ($self, $client, $minutes = 15) { return scalar grep { $_ eq ($client // '') } @{ $self->{resets} // [] } }
     sub mail_failed ($self, $id, $what, $error) { push @{ $self->{audit} }, "mail.failed:$what"; 1 }
     sub roles_of ($self, $id) { return grep { length } split /,/, $self->{accounts}{$id}{roles} // '' }
+    # the API's personal tokens (identity 010) as the account page lists and revokes them, and the recovery address
+    sub personal_tokens_of ($self, $id) { return [ map { { %$_ } } sort { $b->{created_at} cmp $a->{created_at} } grep { $_->{account_id} == $id } values %{ $self->{ptokens} // {} } ] }
+    sub revoke_personal_token ($self, $id, $tid) { my ($k) = grep { $self->{ptokens}{$_}{account_id} == $id && $self->{ptokens}{$_}{id} eq $tid } keys %{ $self->{ptokens} // {} }; return 0 unless defined $k;
+                                                    delete $self->{ptokens}{$k}; push @{ $self->{audit} }, "token.revoked:$tid"; 1 }
+    sub set_recovery_email ($self, $id, $email) { $email = defined $email ? lc($email =~ s/^\s+|\s+$//gr) : undef; $email = undef if defined $email && !length $email;
+                                                  die "a recovery address looks like name\@domain\n" if defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+                                                  die "the recovery address must be another address than the account's own\n" if defined $email && $email eq lc $self->{accounts}{$id}{email};
+                                                  $self->{accounts}{$id}{recovery_email} = $email; push @{ $self->{audit} }, (defined $email ? "recovery.set:$email" : 'recovery.cleared'); 1 }
     sub basic_ok ($self, $id, $client) { push @{ $self->{audit} }, "login.basic:$id"; 1 }
 }
 {
@@ -1032,6 +1040,51 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     is_deeply [ map { $_->{address} } @{ $ta->get_ok('/account/suggest?q=hop')->tx->res->json } ], [qw(hop@ann.home.test shop@ann.home.test shopping@ann.home.test)], 'the ones starting with the text first, then by name';
     delete $store->{aliases}{$_} for 'shop@ann.home.test', 'shopping@ann.home.test', 'other@home.test', 'hop@ann.home.test', map { "s$_\@ann.home.test" } 1 .. 12;
     $ta->app->fleet_overview_file(undef);
+}
+
+# ---- the account page's Recovery address and Tokens sections (identity 010), and the forgot flow mailing the recovery address
+{
+    my $tk = Test::Mojo->new('Hearth::Login::App'); $tk->app->hearth($t->app->hearth); $tk->app->store($store); $tk->ua->max_redirects(0);
+    my @mails;
+    $tk->app->mailer(Hearth::Mailer->new(from => 'noreply@home.test', transport => sub ($from, $to, $msg) { push @mails, { from => $from, to => $to, msg => $msg }; 1 }));
+    $store->{accounts}{1}{hash} = Hearth::Identity::Password::hash('open sesame');
+    $tk->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    my %origin = (Origin => 'https://login.home.test', Host => 'login.home.test', 'X-Forwarded-Proto' => 'https');
+    $tk->get_ok('/account')->status_is(200)->element_exists('section#recovery form[action="/account/recovery"] input[name=recovery_email][value=""]', 'the recovery box, empty')
+      ->content_like(qr/Tokens <small>\(0\)/, 'no tokens')->content_like(qr/None\. A token is made through the API itself/)->element_exists('nav a[href="#tokens"]')->element_exists('nav a[href="#recovery"]');
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'nonsense' })->status_is(400)->text_like('.error' => qr/A recovery address looks like name\@domain\./);
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => 'Ann@home.test' })->status_is(400)->text_like('.error' => qr/must be another address than the account's own\./);
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => ' Ann.Backup@elsewhere.test ' })->status_is(302)->header_is(Location => '/account');
+    is $store->{accounts}{1}{recovery_email}, 'ann.backup@elsewhere.test', 'saved, lowercased and trimmed';
+    $tk->get_ok('/account')->content_like(qr/Recovery address saved/)->element_exists('input[name=recovery_email][value="ann.backup@elsewhere.test"]', 'shown in the box');
+    # the forgot flow mails the recovery address now, and says why
+    $store->{resets} = []; @mails = ();
+    $tk->post_ok('/forgot' => { Host => 'login.home.test', 'X-Forwarded-Proto' => 'https' } => form => { email => 'ann@home.test' })->status_is(200)->text_like('.notice' => qr/If ann\@home\.test has an account here/, 'the answer gives nothing away');
+    is scalar @mails, 1, 'one mail'; is $mails[0]{to}, 'ann.backup@elsewhere.test', 'to the recovery address';
+    like $mails[0]{msg}, qr/reset the password of ann\@home\.test/, 'names the account'; like $mails[0]{msg}, qr/because this address is the recovery address of ann\@home\.test/, 'and says why it came there';
+    # cleared: back to the mailbox
+    $tk->post_ok('/account/recovery' => \%origin => form => { recovery_email => '' })->status_is(302);
+    ok !defined $store->{accounts}{1}{recovery_email}, 'cleared'; is $store->{audit}[-1], 'recovery.cleared', 'audited';
+    @mails = ();
+    $tk->post_ok('/forgot' => form => { email => 'ann@home.test' })->status_is(200); is $mails[0]{to}, 'ann@home.test', 'to the mailbox again'; unlike $mails[0]{msg}, qr/recovery address/, 'and no recovery line';
+    $tk->get_ok('/account')->content_like(qr/Recovery address cleared/);
+    # tokens: listed with name, scope in words, the dates; revoked by handle; an unknown handle (another account's) is a notice
+    $store->{ptokens}{a} = { id => 'abcdef012345', name => 'laptop script', scope => 'write', account_id => 1, created_at => '2026-12-24 10:00:00+00', last_used_at => undef, expires_at => '2027-12-24 10:00:00+00' };
+    $store->{ptokens}{b} = { id => '0123456789ab', name => 'phone', scope => 'read', account_id => 1, created_at => '2026-12-23 10:00:00+00', last_used_at => '2026-12-24 11:30:00+00', expires_at => '2027-01-23 10:00:00+00' };
+    $store->{ptokens}{c} = { id => 'cccccccccccc', name => 'not hers', scope => 'admin', account_id => 2, created_at => '2026-12-23 10:00:00+00', last_used_at => undef, expires_at => '2027-01-23 10:00:00+00' };
+    $tk->get_ok('/account')->status_is(200)->content_like(qr/Tokens <small>\(2\)/)
+      ->content_like(qr{<span class="addr">laptop script</span><small>may read and write .{1,3} made 2026-12-24 .{1,3} last used never .{1,3} until 2027-12-24</small>})
+      ->content_like(qr{<span class="addr">phone</span><small>may read .{1,3} made 2026-12-23 .{1,3} last used 2026-12-24 11:30 .{1,3} until 2027-01-23</small>})
+      ->element_exists('form[action="/account/tokens/revoke"] input[name=id][value=abcdef012345]')->content_unlike(qr/not hers/, 'another account\'s token is not listed');
+    $tk->post_ok('/account/tokens/revoke' => \%origin => form => { id => 'cccccccccccc' })->status_is(302); ok $store->{ptokens}{c}, 'another account\'s token cannot be revoked from here';
+    $tk->get_ok('/account')->content_like(qr/No such token of yours: nothing to do/);
+    $tk->post_ok('/account/tokens/revoke' => \%origin => form => { id => 'abcdef012345' })->status_is(302); ok !$store->{ptokens}{a}, 'revoked'; is $store->{audit}[-1], 'token.revoked:abcdef012345', 'audited';
+    $tk->get_ok('/account')->content_like(qr/The token is revoked: whatever held it is out of the API now/)->content_like(qr/Tokens <small>\(1\)/);
+    # a session the API made is named as such in the list, with its user agent
+    my $asid = 'api' . ('p' x 45);
+    $store->{sessions}{$asid} = { session_id => $asid, account_id => 1, client => '198.51.100.7', via => 'api', user_agent => 'curl/8.5.0', expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' };
+    $tk->get_ok('/account')->content_like(qr{another \(through the API\) .{1,3} from 198\.51\.100\.7 .{1,3} curl/8\.5\.0 .{1,3} last seen});
+    delete $store->{sessions}{$asid}; delete $store->{ptokens};
 }
 
 done_testing;
