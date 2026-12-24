@@ -80,6 +80,12 @@ sub usages ($self, $f) {
     my $rows = eval { $self->{dbh}->selectall_arrayref("SELECT account_id, bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM $f.usage", { Slice => {} }) } // [];
     return { map { $_->{account_id} => { bytes => $_->{bytes} + 0, items => $_->{items} + 0, age => $_->{age} + 0 } } @$rows };
 }
+# one account's row: { bytes, items, age (seconds since the count) }, or undef (never counted, or no usage table)
+sub usage_for ($self, $f, $id) {
+    my $items = $ITEMS{ _feature($f) };
+    my $r = eval { $self->{dbh}->selectrow_hashref("SELECT bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM $f.usage WHERE account_id = ?", undef, $id) } or return undef;
+    return { bytes => $r->{bytes} + 0, items => $r->{items} + 0, age => $r->{age} + 0 };
+}
 # the mail feature's record of one mailbox (the drive keeps its own running total through Hearth::Drive::Store)
 sub set_usage ($self, $f, $id, $bytes, $items) {
     my $col = $ITEMS{ _feature($f) };

@@ -116,6 +116,14 @@ sub set_status ($self, $id, $status) {
     return 1;
 }
 
+# the display name, as the API's set-account changes it (the login page has no form for it); undef or '' clears it
+sub set_display_name ($self, $id, $name) {
+    $name = undef unless defined $name && length $name;
+    $self->{dbh}->do('UPDATE identity.accounts SET display_name = ?, updated_at = now() WHERE account_id = ?', undef, $name, $id);
+    $self->_audit($id, 'account.renamed', { display_name => $name });
+    return 1;
+}
+
 sub grant  ($self, $id, $role) { $self->{dbh}->do('INSERT INTO identity.account_roles (account_id, role) VALUES (?, ?) ON CONFLICT DO NOTHING', undef, $id, $role); $self->_audit($id, 'role.granted', { role => $role }); 1 }
 sub revoke ($self, $id, $role) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
 
