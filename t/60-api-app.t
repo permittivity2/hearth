@@ -58,10 +58,10 @@ my $adm = $app->ability(id => 'fleet-peek', title => 'Peek at the fleet', method
                         handler => sub ($c) { my $me = $c->need_admin or return; $c->render(json => { nodes => [], by => $me->{email} }) });
 is $adm->{scope}, 'admin', 'an admin ability has the admin scope';
 $app->ability(id => 'boom', title => 'Boom', method => 'GET', path => '/test/boom', who => 'anyone', summary => 'Dies.', response => '{}', handler => sub ($c) { die "kaboom\n" });
-$app->ability(id => 'end-session', title => 'End a session', method => 'DELETE', path => '/test/sessions/:id', who => 'signed-in', summary => 'Ends one.', response => '{"ended": true}',
+$app->ability(id => 'end-test-session', title => 'End a test session', method => 'DELETE', path => '/test/sessions/:id', who => 'signed-in', summary => 'Ends one.', response => '{"ended": true}',
               params => [ { name => 'id', in => 'path', required => 1, about => 'The session.', example => 'abc' } ], handler => sub ($c) { $c->render(json => { ended => \1, id => $c->param('id') }) });
 is scalar(@{ $app->abilities }) - $n0, 6, 'six abilities recorded, in order';
-is_deeply [ map { $_->{id} } @{ $app->abilities }[ $n0 .. $#{ $app->abilities } ] ], [qw(ping whoami poke fleet-peek boom end-session)], 'the order of registration is kept';
+is_deeply [ map { $_->{id} } @{ $app->abilities }[ $n0 .. $#{ $app->abilities } ] ], [qw(ping whoami poke fleet-peek boom end-test-session)], 'the order of registration is kept';
 my %ok = (id => 'x-y', title => 'X', method => 'GET', path => '/x', who => 'anyone', summary => 's', response => '{}', handler => sub { });
 for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' already", path => '/ping' ], [ 'who is anyone, signed-in or admin', who => 'root' ],
              [ 'an ability for anyone takes no scope', scope => 'read' ], [ 'an admin ability has the scope admin', who => 'admin', scope => 'read' ],

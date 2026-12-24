@@ -58,8 +58,10 @@ token is read -- no cookie, no `?token=`, no HTTP Basic. Three kinds, all in `id
    button -- what a person sees when they wonder what still has their account. `hearth api tokens
    <email>` lists them from the terminal; `hearth api tokens revoke <email> <id>` ends one.
 
-**Scopes.** `read` < `write` < `admin`. A sign-in token is `write`; a personal token takes the scope it
-was made with (`admin` only for an administrator's account). An ability says what it needs; the guard
+**Scopes.** `read` < `write` < `admin`. A sign-in token carries the account's full power -- the person
+just typed the password: `admin` when the account holds the admin role at sign-in, `write` otherwise, and a
+refresh keeps it; a personal token takes the scope it was made with (`admin` only for an administrator, asked
+for with an admin token), the one kind narrowed by choice. An ability says what it needs; the guard
 answers `403 {"error": "this token may only read"}` or `403 {"error": "needs an admin token"}` when
 the token falls short, `401 {"error": "not signed in"}` with `WWW-Authenticate: Bearer` when there is
 no, an unknown or an expired token. Admin abilities need the `admin` role **and** an `admin`-scoped
