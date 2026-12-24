@@ -12,7 +12,7 @@ sub dbh ($self) { $self->{dbh} }
 
 sub find ($self, $email) {
     return $self->{dbh}->selectrow_hashref(
-        'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '')
+        'SELECT account_id, email, display_name, status, created_at, updated_at, disabled_at, deleted_at' . ($self->archived_col ? ', archived_at' : '') . ($self->api_cols ? ', recovery_email' : '')
         . ' FROM identity.accounts WHERE lower(email) = lower(?)', undef, $email);
 }
 # ...and by id (the API names an account by its id in admin paths)
@@ -27,6 +27,13 @@ sub archived_col ($self) {
     return $self->{archived_col} if defined $self->{archived_col};
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'accounts' AND column_name = 'archived_at'") };
     return $self->{archived_col} = $ok ? 1 : 0;
+}
+# ...and recovery_email, with sessions.via and user_agent and the token columns, since identity 010 (the API). Checked
+# once per handle.
+sub api_cols ($self) {
+    return $self->{api_cols} if defined $self->{api_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'via'") };
+    return $self->{api_cols} = $ok ? 1 : 0;
 }
 
 # the accounts: the active and disabled ones by default -- an archived account is out of the day-to-day lists, a
@@ -134,16 +141,20 @@ sub grant  ($self, $id, $role) { $self->{dbh}->do('INSERT INTO identity.account_
 sub revoke ($self, $id, $role) { $self->{dbh}->do('DELETE FROM identity.account_roles WHERE account_id = ? AND role = ?', undef, $id, $role); $self->_audit($id, 'role.revoked', { role => $role }); 1 }
 
 # ---- sessions (the login service) ----
+# via ('api') and user_agent (identity 010) are the API's: written only when given, so a page sign-in reads nothing
+# ahead of a migration
 sub create_session ($self, %s) {
-    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client) VALUES (?, ?, now() + make_interval(days => ?), ?)',
-        undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client});
-    $self->_audit($s{account_id}, 'login.ok', { client => $s{client} });
+    my $api = (defined $s{via} || defined $s{user_agent}) ? 1 : 0;
+    $self->{dbh}->do('INSERT INTO identity.sessions (session_id, account_id, expires_at, client' . ($api ? ', via, user_agent' : '') . ') VALUES (?, ?, now() + make_interval(days => ?), ?' . ($api ? ', ?, ?' : '') . ')',
+        undef, $s{session_id}, $s{account_id}, $s{days} // 30, $s{client}, ($api ? ($s{via}, $s{user_agent}) : ()));
+    $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()) });
     return 1;
 }
 # the live session with its account, or undef (expired, unknown, or the account is not active)
 sub session ($self, $id) {
-    return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $id);
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status,
+    my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
+    return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
@@ -171,7 +182,7 @@ sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throt
 sub basic_ok ($self, $id, $client) { $self->_audit($id, 'login.basic', { client => $client }); 1 }
 # an account's live sessions, newest first
 sub sessions_of ($self, $id) {
-    return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };
+    return @{ $self->{dbh}->selectall_arrayref('SELECT session_id, created_at, expires_at, last_seen_at, client' . ($self->api_cols ? ', via, user_agent' : '') . ' FROM identity.sessions WHERE account_id = ? AND expires_at > now() ORDER BY last_seen_at DESC', { Slice => {} }, $id) };
 }
 # "sign out everywhere else": every session of the account but one; returns how many went
 sub delete_other_sessions ($self, $id, $keep) {
@@ -376,6 +387,164 @@ SQL
 }
 sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, sha256_hex($raw // '')) + 0 }
 
+# ---- the API's tokens (schema 010; docs/api.md) ----
+# api.<base_domain> signs a client in for a session of its own and hands it an access token (client `hearth-api`,
+# kind access, a day by default) with a refresh token (kind refresh, the session's life) -- the page's session
+# machinery underneath, so one logout ends everything -- or a person mints a personal token (kind personal, no
+# session, a name and a scope: read, write or admin) that outlives sign-ins. Only SHA-256 hashes are stored; a token
+# is shown once. The API's daemon calls these; its handlers read the config (the lives) and pass them in.
+use constant API_CLIENT => 'hearth-api';
+
+# the token behind `Authorization: Bearer`, or undef: an access token of the API's client whose session is alive, or
+# a personal token, not expired, of an active account (its status is read every time: suspended or archived is
+# refused at once). { account_id, email, display_name, roles => [..], status, kind => 'session' | 'personal', scope,
+# token_hash, session_id (undef for personal), name (personal), expires_at }. Says when the token was last used, at
+# most once a minute (every call would be a write otherwise); a session token keeps its session's last_seen_at too.
+sub api_token_resolve ($self, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    my $t = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT) or return undef;
+SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, a.email, a.display_name, a.status,
+       coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
+  FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
+  LEFT JOIN identity.sessions s ON s.session_id = t.session_id
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind IN ('access', 'personal') AND t.expires_at > now()
+   AND (t.kind = 'personal' OR (s.session_id IS NOT NULL AND s.expires_at > now()))
+SQL
+    return undef unless ($t->{status} // '') eq 'active';
+    $t->{kind} = $t->{kind} eq 'access' ? 'session' : 'personal';
+    $t->{roles} = [ grep { length } split /,/, $t->{roles} // '' ];
+    $self->{dbh}->do("UPDATE identity.oauth_tokens SET last_used_at = now() WHERE token_hash = ? AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", undef, $t->{token_hash});
+    $self->touch_session($t->{session_id}) if $t->{kind} eq 'session';
+    return $t;
+}
+# the public handle of a personal token, as the lists and the revoke verb name it: the first 12 characters of its hash
+sub personal_token_id ($raw) { return substr(sha256_hex($raw // ''), 0, 12) }
+
+# a sign-in through the API: undef when the address and password do not match an active account (the caller counts
+# the failure, as the sign-in page does), else a new session (via 'api', with the client's address and user agent) and
+# its first pair: { token, refresh_token, expires_in, account_id, email, roles }. Options: ip, ua, token_seconds (the
+# access token's life, 86400), session_days (the session's and the refresh token's, 30).
+sub api_login ($self, $email, $password, %o) {
+    require Hearth::Identity::Password;
+    my $a = (defined $email && $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) ? $self->find($email) : undef;
+    return undef unless $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($password, $self->password_hash($a->{account_id}));
+    my ($secs, $days) = (int($o{token_seconds} // 86400) || 86400, int($o{session_days} // 30) || 30);
+    my ($sid, $access, $refresh) = (_random(48), _random(48), _random(48));
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $self->create_session(session_id => $sid, account_id => $a->{account_id}, days => $days, client => $o{ip}, via => 'api', user_agent => $o{ua});
+        $self->create_oauth_token(token => $access,  kind => 'access',  client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $secs);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => API_CLIENT, session_id => $sid, account_id => $a->{account_id}, seconds => $days * 86400);
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return { token => $access, refresh_token => $refresh, expires_in => $secs, account_id => $a->{account_id}, email => $a->{email}, roles => [ $self->roles_of($a->{account_id}) ] };
+}
+
+# A refresh token traded for a new pair, in one transaction: undef when it is unknown, expired, not the API's, its
+# session gone (a logout) or its account not active; else { token, refresh_token, expires_in, recovered }. The spent
+# token's row stays until it expires, with successor_hash and rotated_at saying what replaced it and when.
+#
+# The grace window (300 s), and why it mints rather than repeats. The old system lost 14 of 51 clients in one night
+# when a rotation's answer was dropped on the wire: the client still held the spent token, the server had forgotten it.
+# Here a spent token presented again within the window is honoured -- but only hashes are stored, so the successor
+# itself cannot be handed out again. Instead: when the successor is still alive and itself unrotated (nobody has used
+# it, so the answer that carried it was indeed lost), a NEW pair is minted, both the old row and the stale successor
+# are pointed at it (the successor marked rotated now; the old row keeps its first rotated_at, so the window never
+# stretches), and the answer says recovered. The property that matters holds: a client that lost the answer converges
+# on a working pair; a replay later than the window, of a token whose successor was used, or of a logged-out token
+# (its session is gone) fails -- and is audited as token.replayed, so a burst of them is visible.
+sub api_refresh ($self, $raw, %o) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    my $secs = int($o{token_seconds} // 86400) || 86400;
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $out = eval {
+        my $t = $dbh->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT);
+SELECT t.token_hash, t.session_id, t.account_id, t.successor_hash,
+       (t.rotated_at IS NOT NULL AND t.rotated_at > now() - interval '300 seconds') AS in_grace,
+       greatest(extract(epoch FROM s.expires_at - now())::bigint, 60) AS session_left
+  FROM identity.oauth_tokens t JOIN identity.sessions s USING (session_id) JOIN identity.accounts a ON a.account_id = t.account_id
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.expires_at > now() AND s.expires_at > now() AND a.status = 'active'
+   FOR UPDATE OF t
+SQL
+        return { none => 1 } unless $t;
+        my $recovered = 0;
+        if (defined $t->{successor_hash}) {
+            # spent already: honour it only within the window and while the successor is unused
+            my $next = $t->{in_grace} ? $dbh->selectrow_hashref('SELECT token_hash FROM identity.oauth_tokens WHERE token_hash = ? AND expires_at > now() AND successor_hash IS NULL FOR UPDATE', undef, $t->{successor_hash}) : undef;
+            unless ($next) { $self->_audit($t->{account_id}, 'token.replayed', { in_grace => ($t->{in_grace} ? 1 : 0) }); return { none => 1 } }
+            $recovered = 1;
+        }
+        my ($access, $refresh) = (_random(48), _random(48));
+        $self->create_oauth_token(token => $access,  kind => 'access',  client_id => API_CLIENT, session_id => $t->{session_id}, account_id => $t->{account_id}, seconds => $secs);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => API_CLIENT, session_id => $t->{session_id}, account_id => $t->{account_id}, seconds => $t->{session_left});
+        if ($recovered) {
+            $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ?, rotated_at = now() WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{successor_hash});
+            $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ? WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{token_hash});
+        }
+        else { $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ?, rotated_at = now() WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{token_hash}) }
+        $self->_audit($t->{account_id}, 'token.refreshed', { recovered => $recovered });
+        { token => $access, refresh_token => $refresh, expires_in => $secs, recovered => $recovered };
+    };
+    if (!$out) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    $dbh->commit;
+    return $out->{none} ? undef : $out;
+}
+
+# a sign-out through the API: the session behind an access or refresh token of the API's goes, and with it every token
+# of that session (the CASCADE). 1, or 0 when the token is not one of those (unknown, or a personal token -- those are
+# revoked, not signed out).
+sub end_session_of_token ($self, $raw) {
+    return 0 unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
+    my $t = $self->{dbh}->selectrow_hashref("SELECT session_id, account_id FROM identity.oauth_tokens WHERE token_hash = ? AND client_id = ? AND kind IN ('access', 'refresh') AND session_id IS NOT NULL", undef, sha256_hex($raw), API_CLIENT) or return 0;
+    $self->{dbh}->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $t->{session_id});
+    $self->_audit($t->{account_id}, 'logout', { via => 'api' });
+    return 1;
+}
+
+# a personal token: name (up to 64 characters), scope (read | write | admin; write by default -- the caller decides
+# who may ask for admin), days (its life, 365 by default, 3650 at most). Returns the token itself, to be shown once.
+sub create_personal_token ($self, $id, %o) {
+    my $name = ($o{name} // '') =~ s/^\s+|\s+$//gr;
+    die "a token needs a name\n" unless length $name;
+    die "a token's name is at most 64 characters\n" if length $name > 64;
+    my $scope = $o{scope} // 'write';
+    die "a token's scope is read, write or admin\n" unless $scope =~ /^(read|write|admin)$/;
+    my $days = $o{days} // 365;
+    die "a token lives between 1 and 3650 days\n" unless $days =~ /^\d+$/ && $days >= 1 && $days <= 3650;
+    my $raw = _random(48);
+    $self->{dbh}->do("INSERT INTO identity.oauth_tokens (token_hash, kind, client_id, session_id, account_id, name, scope, expires_at) VALUES (?, 'personal', ?, NULL, ?, ?, ?, now() + make_interval(days => ?))",
+        undef, sha256_hex($raw), API_CLIENT, $id, $name, $scope, $days + 0);
+    $self->_audit($id, 'token.created', { id => personal_token_id($raw), name => $name, scope => $scope, days => $days + 0 });
+    return $raw;
+}
+# the account's live personal tokens, newest first: [ { id, name, scope, created_at, last_used_at, expires_at } ]
+sub personal_tokens_of ($self, $id) {
+    return $self->{dbh}->selectall_arrayref("SELECT left(token_hash, 12) AS id, name, scope, created_at, last_used_at, expires_at FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal' AND expires_at > now() ORDER BY created_at DESC, token_hash", { Slice => {} }, $id);
+}
+# ...and one of them revoked by its handle: 1, or 0 when the account has no such token
+sub revoke_personal_token ($self, $id, $tid) {
+    return 0 unless defined $tid && $tid =~ /^[0-9a-f]{12}$/;
+    my $row = $self->{dbh}->selectrow_hashref("SELECT token_hash, name FROM identity.oauth_tokens WHERE account_id = ? AND kind = 'personal' AND left(token_hash, 12) = ?", undef, $id, $tid) or return 0;
+    $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, $row->{token_hash});
+    $self->_audit($id, 'token.revoked', { id => $tid, name => $row->{name} });
+    return 1;
+}
+
+# the recovery address: where a forgot-password link goes when set (undef or '' clears it). Another address than the
+# account's own, or there would be no point.
+sub set_recovery_email ($self, $id, $email) {
+    $email = defined $email ? lc($email =~ s/^\s+|\s+$//gr) : undef;
+    $email = undef if defined $email && !length $email;
+    die "a recovery address looks like name\@domain\n" if defined $email && $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (defined $email) { my ($own) = $self->{dbh}->selectrow_array('SELECT lower(email) FROM identity.accounts WHERE account_id = ?', undef, $id); die "the recovery address must be another address than the account's own\n" if defined $own && $own eq $email }
+    $self->{dbh}->do('UPDATE identity.accounts SET recovery_email = ?, updated_at = now() WHERE account_id = ?', undef, $email, $id);
+    $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) });
+    return 1;
+}
+
 # ---- one-time links: a password reset asked for on the sign-in page, an invitation to a new account ----
 # Only the token's SHA-256 is stored; the token travels in the mail (or is handed over) and is
 # spent on first use. One live link of a kind per account: a new one ends the earlier ones.
@@ -466,6 +635,9 @@ sub count ($self) {
     return ($all + 0, $active + 0);
 }
 
+# an event of an account's (or of nobody's: undef), with its details: what every verb here records; the API's daemon
+# records its own through this
+sub audit ($self, $id, $event, $details = {}) { $self->_audit($id, $event, $details); 1 }
 sub _audit ($self, $id, $event, $details) {
     $self->{dbh}->do('INSERT INTO identity.audit (account_id, event, details) VALUES (?, ?, ?::jsonb)', undef, $id, $event, JSON::PP->new->canonical->encode($details));
 }

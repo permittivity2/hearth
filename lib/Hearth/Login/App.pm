@@ -34,13 +34,17 @@ use Hearth::Identity::Admin ();
 # "Show all N" past that; a filter box hides rows as you type -- plain HTML, the list is complete without the script):
 # Your addresses (the masked addresses mail has come to, Block each), Blocked addresses (the block list every page
 # shares: the partial blocklist, Unblock each), Your domains (the own domain and the catch-alls whose mail reaches
-# the account), Block an address (typed in), The footer link in your mail (the per-account switch), Password, Sessions.
+# the account), Block an address (typed in), The footer link in your mail (the per-account switch), Password, Recovery
+# address (where a forgot-password link goes; identity 010), Sessions (a session the API made says so), Tokens (the
+# personal tokens the API minted for the account: name, scope, when made, last used and until; Revoke each -- docs/api.md).
 #   POST /account/password          change the password (current one required)
 #   POST /account/block             block one of your masked addresses (an address at your own domain, an alias,
 #                                   a catch-all hit): mail to it is refused from then on
 #   POST /account/unblock           let it through again
 #   POST /account/blocklink         on=1|0: the footer (block link + reply line) in your incoming mail
 #   POST /account/sessions/clear    sign out everywhere else
+#   POST /account/recovery          recovery_email: another address a forgot-password link may go to (empty clears it)
+#   POST /account/tokens/revoke     id: revoke one of the account's personal API tokens
 # Nobody makes aliases here: every account owns <local>.<domain> and any address at it is the account's
 # already (docs/mail.md, "Every account's own domain"); the page shows that domain and the masked
 # addresses mail has come to (the block links' records) with a Block/Unblock each.
@@ -210,6 +214,8 @@ sub startup ($self) {
     $act->post('/unblock')->to('main#address_unblock');
     $act->post('/blocklink')->to('main#blocklink_toggle');
     $act->post('/sessions/clear')->to('main#sessions_clear');
+    $act->post('/recovery')->to('main#recovery_set');
+    $act->post('/tokens/revoke')->to('main#token_revoke');
     $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
@@ -301,6 +307,7 @@ sub account ($c, %o) {
     my $s = $c->current;
     my $store = $c->app->store;
     my @sessions = eval { $store->sessions_of($s->{account_id}) };
+    my $tokens = eval { $store->personal_tokens_of($s->{account_id}) } // [];    # the API's personal tokens (identity 010)
     # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
     my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
     my $blocklink = defined $footer ? { on => $footer } : undef;
@@ -317,9 +324,11 @@ sub account ($c, %o) {
                { href => '#block-one', label => 'Block/Unblock an address' },
                ($blocklink ? { href => '#footer-link', label => 'The footer link in your mail' } : ()),
                { href => '#password',  label => 'Password' },
-               { href => '#sessions',  label => 'Sessions', badge => scalar @sessions });
+               { href => '#recovery',  label => 'Recovery address' },
+               { href => '#sessions',  label => 'Sessions', badge => scalar @sessions },
+               { href => '#tokens',    label => 'Tokens', badge => scalar @$tokens });
     $c->stash(s => $s, own_domain => $c->own_domain, delivering => \@delivering, blocked => \@blocked, domains => \@domains,
-              sessions => \@sessions, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
+              sessions => \@sessions, tokens => $tokens, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
               nav => \@nav, nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
@@ -424,6 +433,26 @@ sub sessions_clear ($c) {
     my $s = $c->current;
     my $n = $c->app->store->delete_other_sessions($s->{account_id}, $s->{session_id});
     $c->flash(notice => $n ? "Signed out of $n other session" . ($n == 1 ? '' : 's') . '.' : 'No other sessions.');
+    return $c->redirect_to('/account');
+}
+
+# the recovery address (identity 010): another address of the person's that a forgot-password link may go to, instead
+# of the mailbox here they may be locked out of; an empty box clears it. The store checks the shape and refuses the
+# account's own address.
+sub recovery_set ($c) {
+    my $s = $c->current;
+    my $email = $c->param('recovery_email') // '';
+    eval { $c->app->store->set_recovery_email($s->{account_id}, $email); 1 } or return $c->account(error => ucfirst($@ =~ s/\s+$//r) . '.');
+    $c->flash(notice => ($email =~ /\S/) ? 'Recovery address saved: a forgot-password link goes there from now on.' : 'Recovery address cleared: a forgot-password link goes to your mailbox here.');
+    return $c->redirect_to('/account');
+}
+
+# one of the account's personal API tokens, revoked by its handle (docs/api.md: the API mints them, this page lists
+# and revokes); an unknown handle is a plain notice, not an error
+sub token_revoke ($c) {
+    my $s = $c->current;
+    my $ok = eval { $c->app->store->revoke_personal_token($s->{account_id}, $c->param('id') // '') };
+    $c->flash(notice => $ok ? 'The token is revoked: whatever held it is out of the API now.' : 'No such token of yours: nothing to do.');
     return $c->redirect_to('/account');
 }
 
@@ -961,10 +990,13 @@ sub link_base ($c) {
     return "$scheme://$host" . (($port && $port != 80 && $port != 443) ? ":$port" : '');
 }
 
-sub reset_mail ($c, $a, $link) {
+# $recovery: the message goes to the account's recovery address, not its own, and says so
+sub reset_mail ($c, $a, $link, $recovery = 0) {
     my $bd = $c->app->base_domain;
     return (subject => "Reset your password at $bd",
-            body => "Hello,\n\nSomeone -- hopefully you -- asked to reset the password of $a->{email} at $bd.\nSet a new one here; the link works once, for " . $c->app->reset_hours . " hours:\n\n  $link\n\nIf that was not you, nothing happens: your password stays as it is.\n");
+            body => "Hello,\n\nSomeone -- hopefully you -- asked to reset the password of $a->{email} at $bd.\nSet a new one here; the link works once, for " . $c->app->reset_hours . " hours:\n\n  $link\n\n"
+                  . ($recovery ? "This message came to you because this address is the recovery address of $a->{email}.\n" : '')
+                  . "If that was not you, nothing happens: your password stays as it is.\n");
 }
 sub invite_mail ($c, $a, $link) {
     my $bd = $c->app->base_domain;
@@ -993,7 +1025,9 @@ sub forgot ($c) {
     if ($a && $a->{status} eq 'active') {
         my $raw  = $store->create_token($a->{account_id}, 'reset', $c->app->reset_hours);
         my $link = $c->link_base . "/reset/$raw";
-        eval { $c->app->mailer->send(to => $a->{email}, $c->reset_mail($a, $link)); 1 } or do {
+        # to the recovery address when one is set (identity 010): the mailbox here is what the person may be locked out of
+        my $to = (defined $a->{recovery_email} && length $a->{recovery_email}) ? $a->{recovery_email} : $a->{email};
+        eval { $c->app->mailer->send(to => $to, $c->reset_mail($a, $link, lc $to ne lc $a->{email})); 1 } or do {
             my $e = $@; $c->app->log->error("reset mail to $a->{email} failed: $e");
             eval { $store->mail_failed($a->{account_id}, 'reset', $e) };
         };
@@ -1531,7 +1565,7 @@ window.addEventListener('hashchange',show);show()})();
 %# The account page in blocks (<details>): Your addresses, Blocked addresses, Your domains, Block an address, The footer
 %# link in your mail -- each open when it has a few rows, closed with "Show all N" past that; the two lists carry a
 %# filter box. Password and Sessions are plain panels. Stash from account(): delivering, blocked, domains, own_domain,
-%# blocklink, sessions.
+%# blocklink, sessions, tokens (the API's personal tokens).
 % layout 'hearth', title => 'Your account', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
 % my $few = 8;
 % my $fmt = sub { my $x = "$_[0]"; 1 while $x =~ s/^(\d+)(\d{3})/$1,$2/; $x };
@@ -1633,14 +1667,38 @@ window.addEventListener('hashchange',show);show()})();
 </form>
 </div></section>
 
+<section class="panel" id="recovery"><div class="panel__head"><h2 class="panel__title">Recovery address</h2></div><div class="panel__body">
+<p>Where a "forgot your password" link is mailed. Without one it goes to your mailbox here -- the one you may be locked out of when you need the link. Another address of yours; leave the box empty to clear it.</p>
+<form method="post" action="/account/recovery">
+  <div class="form-row"><label class="form-label" for="recovery_email">Recovery address</label>
+  <input class="form-input" id="recovery_email" name="recovery_email" type="email" value="<%= $s->{recovery_email} // '' %>" autocomplete="email" spellcheck="false"></div>
+  <div class="form-actions"><button type="submit" class="btn">Save</button></div>
+</form>
+</div></section>
+
 <section class="panel" id="sessions"><div class="panel__head"><h2 class="panel__title">Sessions <small>(<%= scalar @$sessions %>)</small></h2></div><div class="panel__body">
 <ul class="sessions">
 % for my $x (@$sessions) {
-<li><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %> · from <%= $x->{client} // '?' %> · last seen <%= substr("$x->{last_seen_at}", 0, 16) %> · until <%= substr("$x->{expires_at}", 0, 16) %></li>
+<li><%= $x->{session_id} eq $s->{session_id} ? 'this one' : 'another' %><%= ($x->{via} // '') eq 'api' ? ' (through the API)' : '' %> · from <%= $x->{client} // '?' %><%= defined $x->{user_agent} && length $x->{user_agent} ? ' · ' . substr($x->{user_agent}, 0, 60) : '' %> · last seen <%= substr("$x->{last_seen_at}", 0, 16) %> · until <%= substr("$x->{expires_at}", 0, 16) %></li>
 % }
 </ul>
 % if (@$sessions > 1) {
 <div class="form-actions"><form method="post" action="/account/sessions/clear"><button type="submit" class="btn">Sign out everywhere else</button></form></div>
+% }
+</div></section>
+
+<section class="panel" id="tokens"><div class="panel__head"><h2 class="panel__title">Tokens <small>(<%= scalar @$tokens %>)</small></h2></div><div class="panel__body">
+<p>Personal tokens made through the API at <code>api.<%= app->base_domain %></code>: a script or an app holding one acts as you, within its scope, until it expires or you revoke it here. Revoke any you do not recognise -- whatever holds it is out at once.</p>
+% if (@$tokens) {
+<div class="rows">
+% for my $k (@$tokens) {
+%   my $may = $k->{scope} eq 'read' ? 'may read' : $k->{scope} eq 'admin' ? 'may administer' : 'may read and write';
+  <div class="item on"><div class="who"><span class="addr"><%= $k->{name} %></span><small><%= $may %> · made <%= substr("$k->{created_at}", 0, 10) %> · last used <%= $k->{last_used_at} ? substr("$k->{last_used_at}", 0, 16) : 'never' %> · until <%= substr("$k->{expires_at}", 0, 10) %></small></div>
+  <div class="acts"><form method="post" action="/account/tokens/revoke"><input type="hidden" name="id" value="<%= $k->{id} %>"><button type="submit" class="btn btn-sm btn-danger">Revoke</button></form></div></div>
+% }
+</div>
+% } else {
+<p class="text-muted">None. A token is made through the API itself, signed in with your password.</p>
 % }
 </div></section>
 </div>

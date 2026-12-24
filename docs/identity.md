@@ -100,7 +100,11 @@ before such a table reaches a database.
 active|disabled|deleted -- `009_archived.sql` adds archived and `archived_at`, timestamps), `identity.roles` (admin, user), `identity.account_roles`,
 `identity.credentials` (kind password), `identity.sessions`, `identity.audit` (every change
 to an account leaves an event; SET NULL on purge). `002_aliases.sql`: `identity.aliases` (an extra address
-that delivers to the account or forwards to an outside address; CASCADE).
+that delivers to the account or forwards to an outside address; CASCADE). `006_tokens.sql`: the one-time links
+(`identity.tokens`). `007_oauth.sql`: the suite's OAuth clients, codes and tokens. `010_api_tokens.sql`: the API's
+tokens (`docs/api.md`) -- `identity.oauth_tokens` takes the kind `personal` (no session; `name`, `scope`,
+`last_used_at`) and the refresh rotation's memory (`successor_hash`, `rotated_at`); `identity.accounts.recovery_email`
+(where a forgot-password link goes when set); `identity.sessions.via` and `user_agent` (a session the API made).
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in
