@@ -34,6 +34,7 @@ features:
                                   # answering with the addresses that answer on health_port ("Health-aware records")
     health_port: 443              # the port the nameserver probes on every public address
     health_ttl: 120               # the LUA records' ttl
+    cache_ttl: 20                 # pdns's packet and query caches, seconds; 0 = none ("Caches and a pool of dns nodes")
     listen: [203.0.113.9]         # where pdns binds (default: every global IPv4 on this node; never the
                                   # loopback, so systemd-resolved's stub on 127.0.0.53 is left alone)
     nameservers: [ns1, ns2]       # NS names under base_domain (default [ns1])
@@ -173,6 +174,21 @@ purged by the next read -- an order that died leaves nothing behind. A node with
 has no `dns` schema yet, keeps the proofs in `/var/lib/hearth/dns-challenges.yml` as before. The TTL of a proof record
 stays 60 seconds. This is what makes the suite scope of the certificates feature (docs/certificates.md, "Suite scope:
 bundles") safe with three dns nodes.
+
+## Caches and a pool of dns nodes
+
+PowerDNS keeps two caches: the answers it has built (the packet cache, `cache-ttl`) and the database lookups it has made
+(the query cache, `query-cache-ttl`, and `negquery-cache-ttl` for a name it found nothing for). hearth sets all three to
+**`features.dns.cache_ttl`** seconds, 20 by default (pdns's own default for the first two; its negative default is 60);
+`0` turns them off, so every answer is read from the database. With several dns nodes behind round-robin edges the
+caches are what can hold a proof back: the row is in the shared database the moment `challenge set` writes it, but a
+node that answered for that name a moment before keeps its older answer until the cache runs out. So the verb, having
+purged its own caches, asks every **other** dns node `fleet.dns` names (the entries that are not this node's addresses)
+to publish the same proof through its listener -- that node finds the row in place and purges its caches, and asks
+nobody further -- and the certbot hook waits 20 s more before Let's Encrypt is told to look. The dns nodes of a pool
+must allow one another's keys for this (`hearth fleet allow`, carried by `export | import`); a peer that cannot be
+asked is a line in the certbot output, not a failure, and its answer catches up when its cache expires. The cutover
+night of 2026-12-21 ran with the caches off by a hand-written drop-in for want of this; 20 s is the ordinary setting.
 
 ## How it runs
 

@@ -1,3 +1,24 @@
+hearthd (0.89.1) unstable; urgency=medium
+
+  [ dns ]
+  * PowerDNS's caches are hearth's to set: `features.dns.cache_ttl` (seconds,
+    default 20 -- pdns's own for the packet and query caches, 60 was its
+    negative one; 0 turns them off) is written into pdns.d/hearth.conf as
+    cache-ttl, query-cache-ttl and negquery-cache-ttl. The cutover night had
+    turned them off by a hand-written drop-in on the production dns trio so
+    that a DNS-01 proof written into the shared database was seen by every
+    node at once; the trio runs 20 s again since 2026-12-23 evening.
+  * A pool of dns nodes keeps its caches honest: `hearth dns challenge set|
+    clear`, having purged its own caches, asks every other dns node fleet.dns
+    names (the entries that are not this node's addresses) to publish the
+    same proof through its listener -- that node finds the row in place and
+    purges its caches, asking nobody further -- so no node answers the older
+    value while the certbot hook's 20 s settle runs out (gap 8b of the fleet
+    build gaps). A peer that cannot be asked is one line in certbot's output,
+    not a failure. The dns nodes of a pool must allow one another's keys
+    (they do on both suites). docs/dns.md, "Caches and a pool of dns nodes".
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Wed, 23 Dec 2026 21:34:21 -0600
 hearthd (0.89.0) unstable; urgency=medium
 
   [ login ]

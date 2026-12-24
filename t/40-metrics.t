@@ -334,7 +334,7 @@ SKIP: {
     unlike $dns->()->pdns_conf_text('pw'), qr/webserver/, 'off: no webserver';
     set_fleet("fleet:\n  metrics: 10.0.0.9\n  nodes: [10.0.1.5]\n"); set_metrics_feature(1);
     my $t = $dns->()->pdns_conf_text('pw');
-    like $t, qr/\nsecurity-poll-suffix=\n# metrics: \/metrics on the webserver, for the metrics node\nwebserver=yes\nwebserver-address=10\.0\.1\.5\nwebserver-port=8081\nwebserver-allow-from=127\.0\.0\.1,10\.0\.1\.5,10\.0\.0\.9\nwebserver-loglevel=none\napi=no\n$/, 'bound to the listen address that is in fleet.nodes; the node, the loopback and itself may ask' or diag $t;
+    like $t, qr/\nsecurity-poll-suffix=\n# the packet and query caches: [^\n]*\ncache-ttl=20\nquery-cache-ttl=20\nnegquery-cache-ttl=20\n# metrics: \/metrics on the webserver, for the metrics node\nwebserver=yes\nwebserver-address=10\.0\.1\.5\nwebserver-port=8081\nwebserver-allow-from=127\.0\.0\.1,10\.0\.1\.5,10\.0\.0\.9\nwebserver-loglevel=none\napi=no\n$/, 'bound to the listen address that is in fleet.nodes; the node, the loopback and itself may ask' or diag $t;
     set_scrape(1);
     like $dns->()->pdns_conf_text('pw'), qr/webserver-address=10\.0\.0\.5\n/, 'no fleet.nodes match: the first listen address';
     set_scrape(0); set_metrics_feature(1);

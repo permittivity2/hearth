@@ -94,6 +94,11 @@ sub run ($self, $verb = undef, @args) {
 sub base_domain ($self) { return lc $self->config->load->{base_domain} }
 sub ttl ($self) { return $self->fcfg->{ttl} // 300 }
 sub hostmaster ($self) { return ($self->fcfg->{hostmaster} // 'hostmaster') . '.' . $self->base_domain }
+# pdns's packet and query caches, seconds (0: none; docs/dns.md, "Caches and a pool of dns nodes"): several dns nodes serve
+# the same zones from the suite database behind round-robin edges, and a DNS-01 proof written there reaches a node whose
+# cache holds the older answer only when that expires -- or when the node that published it asks it (cmd_challenge). 20 s,
+# pdns's own default for the first two, stays under the certbot hook's settle (20 s before Let's Encrypt is told to look).
+sub cache_ttl ($self) { my $v = $self->fcfg->{cache_ttl}; return defined $v && $v =~ /^\d+$/ ? $v + 0 : 20 }
 
 # this node's global IPv4 addresses (eth order), from `ip`
 sub node_ips ($self) {
@@ -383,6 +388,7 @@ sub check ($self) {
     push @problems, 'ttl must be a whole number of seconds' if defined $f->{ttl} && $f->{ttl} !~ /^\d+$/;
     push @problems, 'health_port must be a port number (1-65535)' if defined $f->{health_port} && ($f->{health_port} !~ /^\d+$/ || $f->{health_port} < 1 || $f->{health_port} > 65535);
     push @problems, 'health_ttl must be a whole number of seconds' if defined $f->{health_ttl} && $f->{health_ttl} !~ /^\d+$/;
+    push @problems, 'cache_ttl must be a whole number of seconds (0: no caches)' if defined $f->{cache_ttl} && $f->{cache_ttl} !~ /^\d+$/;
     my $extra = $f->{records} // [];
     if (ref $extra ne 'ARRAY') { push @problems, 'records must be a list of { name, type, content }' }
     else {
@@ -484,6 +490,7 @@ sub pdns_conf_text ($self, $pw) {
     # health_aware: the LUA records (public_records) are answered only with enable-lua-records on; written whenever the
     # switch is on, so a second public address needs no further change here
     my $lua = $self->health_aware ? "# health_aware: the public names are LUA records (ifportup), docs/dns.md\nenable-lua-records=yes\n" : '';
+    my $ttl = $self->cache_ttl;
     return <<"EOT" . $lua . $self->pdns_metrics_text;
 # Managed by hearth (dns feature) -- do not edit; change features.dns and run `hearth apply`.
 launch=gpgsql
@@ -497,6 +504,10 @@ local-address=$listen
 local-port=53
 disable-axfr=yes
 security-poll-suffix=
+# the packet and query caches: features.dns.cache_ttl seconds (docs/dns.md, "Caches and a pool of dns nodes")
+cache-ttl=$ttl
+query-cache-ttl=$ttl
+negquery-cache-ttl=$ttl
 EOT
 }
 
@@ -935,7 +946,27 @@ sub cmd_challenge ($self, @args) {
     my @changed = $self->sync_zones;                    # no node asked: certbot is waiting, and the proof is this node's
     $self->runner->('pdns_control', 'purge');          # the packet and query caches: the proof must be visible now
     $self->say(($verb eq 'set' ? "published _acme-challenge.$name TXT" : "removed the _acme-challenge.$name records"), @changed);
+    $self->challenge_peers($verb, $name, $value) unless $ENV{HEARTH_FLEET_INSIDE} || $self->dry_run;
     return 0;
+}
+
+# the other dns nodes of the pool: fleet.dns without this node's own addresses (a dns node carries the same fleet.dns as the
+# rest of the suite, itself included)
+sub peer_dns_nodes ($self) {
+    my %mine = map { $_ => 1 } $self->node_ips;
+    return grep { !$mine{ s/^[^@]+@//r } } $self->fleet_dns_nodes;
+}
+# the proof is a row every dns node reads, but a peer's pdns answers from its caches for up to cache_ttl seconds: each peer
+# is asked, through its listener, to publish the same proof -- its challenge verb finds the row in place and purges its own
+# caches (and, asked from inside the fleet, asks nobody further). A peer that cannot be asked is a line in certbot's output,
+# not a failure: its answer catches up when its cache expires. The peers must allow this node's key (hearth fleet allow).
+sub challenge_peers ($self, $verb, $name, $value) {
+    for my $node ($self->peer_dns_nodes) {
+        my $r = $self->fleet_client->dns_challenge($node, $verb, $name, $value);
+        $self->say($r->{error} ? "the dns node $node did not refresh its caches ($r->{error}) -- its answer may be up to " . $self->cache_ttl . " s behind"
+                               : "caches refreshed on the dns node $node" . ($r->{node_name} ? " ($r->{node_name})" : ''));
+    }
+    return;
 }
 
 sub _run ($self, @cmd) {

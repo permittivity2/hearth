@@ -300,6 +300,20 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     ok((grep { $_->{type} eq 'TXT' && $_->{name} eq '_acme-challenge.home.test' && $_->{content} eq '"tok9"' } @{ $dbh->{records} }), 'the record is in the database now') or diag explain $dbh->{records};
     run('dns', 'challenge', 'set', 'home.test', 'tok9');
     is_deeply dns()->challenges, { 'home.test' => ['tok9'] }, 'the same value once';
+    # a pool of dns nodes: the other dns nodes fleet.dns names (not this node's own address) are asked to publish the same
+    # proof -- their caches purged; from inside the fleet (a peer asking) nobody further; a peer down is a line, not a failure
+    spew_atomic("$d/config.d/fleet.yml", "fleet:\n  dns: [10.50.0.5, 198.51.100.9]\n");
+    $fleet_client->{calls} = [];
+    ($rc, $out, $err) = run('dns', 'challenge', 'set', 'home.test', 'tok9');
+    is $rc, 0, 'set with peers' or diag $err;
+    is_deeply $fleet_client->{calls}, [ [ '198.51.100.9', 'set', 'home.test', 'tok9' ] ], 'the peer asked to publish the same proof; this node\'s own address skipped';
+    like $out, qr/^caches refreshed on the dns node 198\.51\.100\.9/m, 'says so';
+    { local $ENV{HEARTH_FLEET_INSIDE} = 1; $fleet_client->{calls} = []; run('dns', 'challenge', 'set', 'home.test', 'tok9'); is_deeply $fleet_client->{calls}, [], 'asked from inside the fleet: no peer asked' }
+    { local $fleet_client->{error} = 'no listener on 198.51.100.9:8470 (down)'; ($rc, $out) = run('dns', 'challenge', 'set', 'home.test', 'tok9'); is $rc, 0, 'a peer down: still published'; like $out, qr/^the dns node 198\.51\.100\.9 did not refresh its caches \(no listener on 198\.51\.100\.9:8470 \(down\)\) -- its answer may be up to 20 s behind$/m, '... one line about it' }
+    $fleet_client->{calls} = [];
+    run('dns', 'challenge', 'clear', 'home.test'); is_deeply $fleet_client->{calls}, [ [ '198.51.100.9', 'clear', 'home.test', undef ] ], 'clear reaches the peer too';
+    run('dns', 'challenge', 'set', 'home.test', 'tok9'); unlink "$d/config.d/fleet.yml"; $fleet_client->{calls} = [];
+    ($rc, $out) = run('--dry-run', 'dns', 'challenge', 'set', 'home.test', 'tok9'); is_deeply $fleet_client->{calls}, [], 'dry run asks no peer';
     ($rc, $out) = run('dns', 'challenge', 'clear', 'home.test');
     like $out, qr/removed the _acme-challenge\.home\.test records/, 'cleared'; is_deeply dns()->challenges, {}, 'state gone';
     ok !grep({ $_->{type} eq 'TXT' && $_->{name} =~ /_acme-challenge/ } @{ $dbh->{records} }), 'and out of the database';
@@ -810,6 +824,11 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     # pdns.conf: enable-lua-records=yes while the switch is on (a config change, so pdns restarts)
     like dns(public_ip => [@two], health_aware => 1, listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/^enable-lua-records=yes$/m, 'pdns.conf: enable-lua-records=yes';
     unlike dns(public_ip => [@two], listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/lua/, '... not without the switch';
+    # the caches: cache_ttl seconds for the packet cache and both query caches, 20 unless set, 0 turns them off
+    like dns(listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/^cache-ttl=20\nquery-cache-ttl=20\nnegquery-cache-ttl=20$/m, 'pdns.conf: the three caches at 20 s by default';
+    like dns(listen => ['10.50.0.5'], cache_ttl => 0)->pdns_conf_text('pw'), qr/^cache-ttl=0\nquery-cache-ttl=0\nnegquery-cache-ttl=0$/m, '... cache_ttl: 0 turns them off';
+    is dns(cache_ttl => 5)->cache_ttl, 5, 'cache_ttl read'; is dns(cache_ttl => 'soon')->cache_ttl, 20, '... a word falls back to 20';
+    like "@{ dns(cache_ttl => 'soon')->check->{problems} }", qr/cache_ttl must be a whole number of seconds/, 'check: cache_ttl must be a number';
     like dns(public_ip => '203.0.113.11', health_aware => 1, listen => ['10.50.0.5'])->pdns_conf_text('pw'), qr/^enable-lua-records=yes$/m, '... written with one address too (a second needs no further change)';
     $fakedb->{roles}{pdns} = 1; $fakedb->{schema} = 1;
     my $pm = dns(public_ip => [@two], health_aware => 1, listen => ['10.50.0.5']);
