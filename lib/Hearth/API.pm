@@ -1,0 +1,205 @@
+package Hearth::API;
+use v5.36;
+use parent 'Hearth::Daemon';
+use File::Path qw(make_path);
+use Hearth;
+use Hearth::DB::Client;
+use Hearth::Identity::Store;
+use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
+
+# Feature module `api`: the public API at api.<base_domain> (docs/api.md) -- what a script, a
+# phone, an AI client or another system does instead of a browser page: sign in and hold a token,
+# read and change the account's own things, and for an administrator the accounts and the fleet.
+# The daemon is Hearth::API::App behind /usr/bin/hearth-api and hearth-api.service; the daemon's
+# half (the service account, the health check, the restart after an upgrade or a config change,
+# the site) is Hearth::Daemon's. This adds what the API needs on the node:
+#
+#   - the OAuth client `hearth-api` in the identity store (identity.oauth_clients): the sign-in
+#     tokens the API mints belong to it, as the search daemon's mail tokens belong to hearth-search
+#   - the reference (Hearth::API::Reference): llms.txt, getting-started.md, one Markdown page per
+#     ability, reference.md/.json and a Claude Code skill, written from the abilities the app
+#     registers into /var/lib/hearth/api/docs on every apply (and by `hearth api docs`), where the
+#     daemon serves them at https://api.<base_domain>/
+#   - the verbs an operator wants: an account's personal tokens, and revoking one
+#
+# It needs identity (the stores it reads and writes in-process) and web (nginx) on the node; the
+# login feature need not be here -- sessions and tokens live in the database. The identity schema
+# the tokens need (identity/010) is identity's own, applied by its reconcile on every apply.
+#
+#   features:
+#     api:
+#       enabled: true
+#       listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
+#       token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives with the session
+#
+#   hearth api status | url
+#   hearth api tokens <email> [--json]       the account's personal tokens: id, name, scope, created, last used, expires
+#   hearth api tokens revoke <email> <id>    a personal token stops working now
+#   hearth api docs [--to <dir>]             write the reference from the abilities (what every apply does)
+
+use constant OAUTH_CLIENT => 'hearth-api';
+
+sub init ($self, %o) { $self->SUPER::init(%o); $self->{connect} = $o{connect}; $self->{docs_dir} = $o{docs_dir}; $self->{app} = $o{app} }
+sub default_port ($self) { return 8087 }
+sub docs_dir     ($self) { return $self->{docs_dir} // $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' }
+
+sub verbs ($self) {
+    return (
+        $self->SUPER::verbs,
+        { name => 'tokens', args => '<email> [--json]', summary => "the account's personal API tokens: id, name, scope, created, last used, expires (never the token itself)", code => 'cmd_tokens', root => 1, read => 1 },
+        { name => 'tokens', args => 'revoke <email> <id>', summary => 'a personal token stops working now (the id from the list)', code => 'cmd_tokens', root => 1 },
+        { name => 'docs', args => '[--to <dir>]', summary => 'write the reference (llms.txt, a page per ability, the skill) from the abilities, where the daemon serves it', code => 'cmd_docs', root => 1 },
+    );
+}
+
+sub dbh ($self) {
+    return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
+}
+sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
+# the application, for its abilities (the reference is written from them); a fake in tests
+sub app ($self) { return $self->{app} //= do { require Hearth::API::App; Hearth::API::App->new } }
+
+# the site: api.<base_domain>, a reverse proxy to the daemon with no auth_request (the daemon checks the token);
+# bodies up to 64 MB for the uploads a later phase relays. A request limit per client address wants a
+# limit_req_zone in nginx's http context, which the web feature has no hook for yet -- the sign-in throttle is
+# the limit for now (docs/api.md).
+sub http_sites ($self) {
+    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n" });
+}
+
+# Before the unit starts: the service account (Hearth::Daemon), the directory the reference lives in,
+# the OAuth client, the reference itself. No database yet, or an identity schema without the OAuth
+# tables: reconcile tries again, after the units.
+sub prepare ($self) {
+    my @changed = $self->SUPER::prepare;
+    push @changed, $self->ensure_docs_dir;
+    push @changed, eval { $self->register_client };
+    push @changed, eval { $self->write_docs };
+    return @changed;
+}
+sub reconcile ($self) {
+    my @changed = $self->ensure_docs_dir;
+    my @reg = eval { $self->register_client };
+    $self->say_err('api: could not register the OAuth client hearth-api: ' . errmsg($@)) if $@;
+    push @changed, @reg;
+    my @docs = eval { $self->write_docs };
+    die 'api: could not write the reference: ' . errmsg($@) . "\n" if $@;
+    push @changed, @docs;
+    return (@changed, $self->SUPER::reconcile);
+}
+
+# /var/lib/hearth/api/docs, readable by everyone (the daemon runs as hearth-api; the files hold nothing private)
+sub ensure_docs_dir ($self) {
+    my $dir = $self->docs_dir;
+    return () if -d $dir;
+    return ("would make $dir") if $self->dry_run;
+    make_path($dir, { mode => 0755 });
+    my ($parent) = $dir =~ m{^(.*)/[^/]+$};
+    chmod 0755, $dir, (defined $parent && length $parent ? $parent : ());
+    return ("made $dir (the API reference, served by the daemon)");
+}
+
+# the OAuth client the sign-in tokens belong to (identity.oauth_clients): made once the identity schema has the
+# OAuth tables, never overwritten. The client never does the code flow itself -- its secret is random and kept
+# by nobody.
+sub register_client ($self) {
+    my $id = $self->identity;
+    return () unless $id->oauth_table_ok && !$id->oauth_client(OAUTH_CLIENT);
+    return ('would register the OAuth client hearth-api (sign-in tokens)') if $self->dry_run;
+    $id->set_oauth_client(client_id => OAUTH_CLIENT, name => 'Hearth API', secret => random_token(48), redirect_uri => 'https://api.' . ($self->config->load->{base_domain} // 'localhost') . '/');
+    return ('registered the OAuth client hearth-api with the login service (sign-in tokens)');
+}
+
+# the reference, from the abilities the app registers (Hearth::API::Reference): a file is written when it
+# differs, a page whose ability is gone is removed -- so every apply keeps what the daemon serves in step with
+# the code. Returns one line when something changed, nothing otherwise.
+sub write_docs ($self, $dir = undef) {
+    $dir //= $self->docs_dir;
+    require Hearth::API::Reference;
+    my $files = Hearth::API::Reference->new(abilities => $self->app->abilities, base_domain => $self->config->load->{base_domain} // 'example.com')->files;
+    my (@wrote, @removed);
+    for my $name (sort keys %$files) {
+        my $path = "$dir/$name";
+        next if -f $path && slurp($path) eq $files->{$name};
+        push @wrote, $name;
+        next if $self->dry_run;
+        my ($sub) = $path =~ m{^(.*)/[^/]+$};
+        make_path($sub, { mode => 0755 }) unless -d $sub;
+        spew_atomic($path, $files->{$name}, 0644);
+    }
+    if (-d $dir) {
+        for my $old (map { glob("$dir/*.$_") } qw(md json txt)) {
+            my ($name) = $old =~ m{([^/]+)$};
+            next if exists $files->{$name};
+            push @removed, $name;
+            unlink $old unless $self->dry_run;
+        }
+    }
+    return () unless @wrote || @removed;
+    my $n = keys %$files;
+    return (($self->dry_run ? 'would write' : 'wrote') . " the API reference in $dir ($n files, " . scalar(@wrote) . ' changed'
+            . (@removed ? ', ' . scalar(@removed) . ' stale removed' : '') . ')');
+}
+
+sub check ($self) {
+    my $r = $self->SUPER::check;
+    push @{ $r->{problems} }, "api needs the $_ feature on this node (sudo hearth enable $_)" for grep { !$self->config->is_enabled($_) } qw(identity web);
+    my $f = $self->fcfg;
+    push @{ $r->{problems} }, 'features.api.token_seconds must be a whole number of seconds' if defined $f->{token_seconds} && (ref $f->{token_seconds} || $f->{token_seconds} !~ /^[1-9]\d*$/);
+    push @{ $r->{notes} }, 'the reference is not written yet (sudo hearth api docs)' unless -f $self->docs_dir . '/llms.txt';
+    # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
+    my $cfg = eval { $self->config->load };
+    if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && Hearth::DB::Client::secret_readable($cfg) && $self->config->is_enabled('identity')) {
+        my $ok = eval { $self->identity->oauth_table_ok };
+        push @{ $r->{problems} }, 'the OAuth client hearth-api is not registered: no sign-in token can be made (sudo hearth apply)' if $ok && !eval { $self->identity->oauth_client(OAUTH_CLIENT) };
+    }
+    return $r;
+}
+
+# forget: the reference files are made again on the next apply; the tokens are the database's
+sub data ($self) { return ({ what => 'the API reference pages', path => $self->docs_dir }) }
+
+sub status_text ($self) {
+    my $t = $self->SUPER::status_text;
+    my $n = eval { scalar @{ $self->app->abilities } };
+    return defined $n ? "$t; $n abilities" : $t;
+}
+
+sub _stamp ($t) { return defined $t && length "$t" ? substr("$t", 0, 16) : '' }
+
+sub cmd_tokens ($self, @args) {
+    $self->getopts(\@args);
+    my $usage = "usage: hearth api tokens <email> [--json]\n       hearth api tokens revoke <email> <id>\n";
+    my $sub = (@args && $args[0] eq 'revoke') ? shift @args : 'list';
+    my $email = shift @args;
+    die $usage unless defined $email && $email =~ /@/;
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    if ($sub eq 'revoke') {
+        my $id = shift @args;
+        die $usage if !defined $id || @args || $id !~ /^[0-9a-f]{8,64}$/;
+        return $self->say("would revoke the token $id of $email") // 0 if $self->dry_run;
+        $self->identity->revoke_personal_token($a->{account_id}, $id) or die "no personal token $id of $email\n";
+        $self->say("revoked: the token $id of $email no longer works");
+        return 0;
+    }
+    die $usage if @args;
+    my @rows = @{ $self->identity->personal_tokens_of($a->{account_id}) // [] };
+    if ($self->opt('json')) { $self->json([ map { my %r = %$_; $r{$_} = defined $r{$_} ? "$r{$_}" : undef for qw(created_at last_used_at expires_at); \%r } @rows ]); return 0 }
+    return $self->say("$email has no personal tokens") // 0 unless @rows;
+    $self->say(table([ 'ID', 'NAME', 'SCOPE', 'CREATED', 'LAST USED', 'EXPIRES' ],
+                     map { [ $_->{id}, $_->{name} // '', $_->{scope} // 'write', _stamp($_->{created_at}), _stamp($_->{last_used_at}) || 'never', _stamp($_->{expires_at}) || 'never' ] } @rows));
+    return 0;
+}
+
+sub cmd_docs ($self, @args) {
+    my $o = $self->getopts(\@args, 'to=s');
+    die "usage: hearth api docs [--to <dir>]\n" if @args;
+    my $dir = $o->{to} // $self->docs_dir;
+    if (defined $o->{to}) { make_path($dir, { mode => 0755 }) unless -d $dir || $self->dry_run }
+    else { $self->ensure_docs_dir }
+    my @c = $self->write_docs($dir);
+    $self->say(@c ? @c : 'the API reference in ' . $dir . ' is current (' . scalar(@{ $self->app->abilities }) . ' abilities)');
+    return 0;
+}
+
+1;

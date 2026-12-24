@@ -1,0 +1,19 @@
+name: api
+summary: The public API at api.<base_domain> -- what a script, a phone or an AI client does instead of a browser page; every answer JSON, every ability documented on the same address
+module: Hearth::API
+requires: [identity, web]
+packages: [libmojolicious-perl]
+units: [hearth-api.service]
+ports: [8087]
+footprint:
+  ram_mb: 48
+  disk_mb: 5
+# docs/api.md. The daemon (hearth-api, 127.0.0.1:8087) checks the bearer token itself: its site has no auth_request.
+#   features:
+#     api:
+#       enabled: true
+#       listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
+#       token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives as long as the session
+# the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
+metrics:
+  - { job: hearth, via: web, site: api }
