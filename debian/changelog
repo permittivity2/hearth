@@ -1,3 +1,43 @@
+hearthd (0.90.0) unstable; urgency=medium
+
+  [ api ]
+  * A new feature, `api`: the public API at api.<base_domain> (docs/api.md),
+    what a script, a phone, an AI client or another system does instead of a
+    browser page. Every answer JSON, every error {"error": "plain words"},
+    every ability under /api/v1 and documented on the same address (the
+    reference: llms.txt, getting-started.md, one Markdown page per ability
+    with cURL and Perl examples, reference.md/.json, a Claude Code skill at
+    /skill/SKILL.md). Phase one: sign in for a token and a refresh token
+    (both die with the session; a refresh rotates, and a rotation whose
+    answer was lost can be retried for five minutes), check, sign out, change
+    the password, the sessions, personal tokens with a scope (read, write,
+    admin) that the account page lists and revokes, accept an invitation; the
+    account (its domain, limits and usage, activity), the addresses and
+    blocks, the footer-link setting; for an administrator the accounts
+    (search, show, invite, status, password or reset link, roles, limits,
+    delete), the fleet (overview, nodes, problems, features, certificates,
+    backups, mail, upgrades), the requests (every button of the admin page
+    as a call) and the activity. `hearth api status|url|tokens|docs`. Off by
+    default; needs identity and web on the node; the daemon hearth-api on
+    8087 behind nginx, its site pooled by the edge like every other.
+
+  [ identity ]
+  * Schema identity/010: personal tokens and the refresh rotation on
+    identity.oauth_tokens, a recovery address on the account, the sessions
+    carry how they were made and the user agent.
+  * The admin page's logic (limits, delete, the feature cards, requests) and
+    the account page's (addresses, blocks, the footer link) live in
+    Hearth::Identity::Admin and Hearth::Identity::Account now, so the pages
+    and the API run the same code.
+
+  [ login ]
+  * The account page has a Tokens section (name, scope in words, made, last
+    used, until; Revoke) and a Recovery address section; the sessions list
+    names the ones made through the API and their user agent; a forgotten
+    password's link goes to the recovery address when one is set.
+  * Every stamp the login and the API answer is ISO 8601, UTC.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 16:17:39 -0600
 hearthd (0.89.3) unstable; urgency=medium
 
   [ metrics ]
