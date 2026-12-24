@@ -1,0 +1,207 @@
+package Hearth::API::App;
+use Mojo::Base 'Hearth::App', -signatures;
+use Carp ();
+use Mojo::File ();
+use Hearth;
+use Hearth::API::Auth;
+use Hearth::API::Account;
+use Hearth::API::Admin;
+
+# The public API, api.<base_domain> (docs/api.md): what a script, a phone, an AI client or another
+# system does instead of a browser page. JSON only: every answer is JSON, every error is
+# {"error": "plain words"} with the status that says what went wrong, the unknown path too. Runs as
+# hearth-api behind nginx (the web feature's site api.<base_domain>, no auth_request: the daemon
+# checks the token itself).
+#
+#   GET  /healthz            {"ok":true,"hearthd":"...","db":"ok","abilities":N}
+#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]}
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order
+#   GET  /                   the reference's getting-started page (Markdown); /getting-started.md, /llms.txt, /reference.md,
+#                            /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files `hearth api docs` writes under
+#                            /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are, Access-Control-Allow-Origin: *
+#   anything else            404 {"error":"no such ability"}; a handler that dies answers 500 {"error":"something went wrong ..."}
+#
+# The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
+# ?token=, no HTTP Basic. `api_current` resolves it once per request through the identity store
+# (api_token_resolve: a sign-in token of the OAuth client hearth-api, or a personal token) to
+# { account_id, email, display_name, roles, status, kind => 'session'|'personal', scope, name, ... }
+# and keeps the answer in the stash. Scopes order read < write < admin; a token's scope must be at
+# least the ability's. A bad or missing token answers nothing here; the guards do.
+#
+# The guards render the error themselves and return undef, so a handler writes
+# `my $me = $c->need('write') or return;`:
+#   $c->need($scope)    401 {"error":"not signed in"} + WWW-Authenticate: Bearer   no, unknown or expired token
+#                       403 {"error":"this token may only read"}                   a write ability, a read token
+#                       403 {"error":"needs an admin token"}                        an admin ability, a read or write token
+#   $c->need_admin      need('admin'), then 403 {"error":"needs the admin role"} unless the account holds it
+#   $c->api_error($status, 'plain words')    renders {"error": ...} and returns undef
+#   $c->audit($event, %detail)               an identity audit row for the signed-in account with via => 'api' and, for a
+#                                            personal token, token => its name; account_id => $id in %detail names another
+#                                            account (a sign-in, before there is a token). Every write audits.
+#
+# An ability is the one way a route is added, and its record is the reference (Hearth::API::Reference
+# writes the pages from $app->abilities, in the order registered):
+#
+#   $app->ability(
+#       id      => 'sign-in',          # lowercase words joined by hyphens, unique: the reference page's name
+#       title   => 'Sign in',          # plain words, a verb first
+#       method  => 'POST',             # GET POST PUT PATCH DELETE
+#       path    => '/auth/login',      # under /api/v1 (prepended here); :name placeholders -- #name for a segment that may
+#                                      # hold a dot (an address); the reference shows {name}
+#       who     => 'anyone',           # anyone | signed-in | admin
+#       scope   => 'write',            # read | write | admin: what the token must have. None for anyone; admin for admin;
+#                                      # a signed-in ability defaults to read for GET and write otherwise
+#       summary     => 'One line for the index and the top of the page.',
+#       description => 'A short paragraph: what it does, anything surprising.',
+#       params  => [ { name => 'email', in => 'body', required => 1, about => 'The address.', example => 'you@example.com' } ],
+#                                      # in: path | query | body
+#       body     => '{"items": [1]}',  # optional: a raw example body when params cannot express it
+#       response => '{"token": "..."}',   # an example answer, JSON text
+#       status   => 201,               # optional: the success status when it is not 200
+#       notes    => [ 'An unknown address answers 401, the same as a wrong password.' ],
+#       handler  => sub ($c) { my $me = $c->need('write') or return; ... },
+#   );
+#
+# ability() derives the guard from who (anyone: none; signed-in: need(scope); admin: need_admin), runs
+# it before the handler, records the ability, and refuses a second one with the same id or the same
+# method and path.
+
+has abilities => sub { [] };
+has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
+
+my %RANK = (read => 1, write => 2, admin => 3);
+sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
+# the roles of a resolved token: the store answers a list; a session row would say 'admin,user'
+sub roles_of ($me) { my $r = $me->{roles}; return ref $r eq 'ARRAY' ? @$r : grep { length } split /,/, ($r // '') }
+
+sub startup ($self) {
+    $self->hearth_startup(__PACKAGE__);
+    $self->controller_class('Hearth::API::App::Controller::Main');
+    # every error is JSON: the unknown path, and an exception in a handler (the log has the details)
+    $self->hook(before_render => sub ($c, $args) {
+        my $t = $args->{template} // '';
+        if    ($t =~ /^not_found(?:\.|$)/) { delete $args->{template}; @$args{qw(json status)} = ({ error => 'no such ability' }, 404) }
+        elsif ($t =~ /^exception(?:\.|$)/) { delete $args->{template}; @$args{qw(json status)} = ({ error => 'something went wrong on the server' }, 500) }
+    });
+    # the token (Authorization: Bearer <token>, nothing else), resolved once per request
+    $self->helper(api_current => sub ($c) {
+        my $stash = $c->stash;
+        return $stash->{api_current} if exists $stash->{api_current};
+        my ($raw) = ($c->req->headers->authorization // '') =~ /^Bearer\s+([A-Za-z0-9_.~-]{16,256})\s*$/;
+        my $me = defined $raw ? eval { $self->identity->api_token_resolve($raw) } : undef;
+        $c->app->log->error("api: the token could not be checked: $@") if $@;
+        $me = undef unless ref $me eq 'HASH' && defined $me->{account_id};
+        $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
+        return $stash->{api_current} = $me;
+    });
+    $self->helper(api_error => sub ($c, $status, $message) {
+        $c->res->headers->cache_control('no-store');
+        $c->render(json => { error => $message }, status => $status);
+        return undef;
+    });
+    $self->helper(need => sub ($c, $scope = 'read') {
+        my $me = $c->api_current;
+        unless ($me) { $c->res->headers->www_authenticate('Bearer'); return $c->api_error(401, 'not signed in') }
+        my $want = scope_rank($scope);
+        return $c->api_error(403, $want >= $RANK{admin} ? 'needs an admin token' : 'this token may only read') if scope_rank($me->{scope} // 'write') < $want;
+        return $me;
+    });
+    $self->helper(need_admin => sub ($c) {
+        my $me = $c->need('admin') or return undef;
+        return $c->api_error(403, 'needs the admin role') unless grep { $_ eq 'admin' } roles_of($me);
+        return $me;
+    });
+    # an audit row (identity.audit) for the signed-in account: via api, and the name of a personal token
+    $self->helper(audit => sub ($c, $event, %detail) {
+        my $me = $c->api_current;
+        my $id = delete $detail{account_id} // ($me ? $me->{account_id} : undef);
+        $detail{via} = 'api';
+        $detail{token} = $me->{name} if $me && ($me->{kind} // '') eq 'personal' && defined $me->{name} && length $me->{name};
+        eval { $self->identity->_audit($id, $event, \%detail); 1 } or $c->app->log->error("api: could not record $event: $@");
+        return 1;
+    });
+
+    my $r = $self->routes;
+    $r->get('/healthz')->to('main#healthz');
+    $r->get('/api/v1')->to('main#index');
+    # the abilities, in this order (the reference follows it)
+    Hearth::API::Auth->register($self);
+    Hearth::API::Account->register($self);
+    Hearth::API::Admin->register($self);
+    # the reference files, served as `hearth api docs` wrote them
+    $r->get('/')->to('main#docs', file => 'getting-started.md');
+    $r->get('/skill/SKILL.md')->to('main#docs', file => 'skill/SKILL.md');
+    $r->get('/:file' => [ file => qr/[a-z0-9][a-z0-9-]*(?:\.(?:md|json|txt))?/ ])->to('main#docs');
+}
+
+sub ability ($self, %a) {
+    my $id = $a{id} // '?';
+    my $bad = sub ($why) { Carp::croak("ability '$id': $why") };
+    for my $k (qw(id title method path who summary response)) { $bad->("$k is required") unless defined $a{$k} && length $a{$k} }
+    $bad->('handler must be a code ref') unless ref $a{handler} eq 'CODE';
+    $bad->('the id is lowercase words joined by hyphens') unless $id =~ /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+    $bad->('method must be GET, POST, PUT, PATCH or DELETE') unless $a{method} =~ /^(?:GET|POST|PUT|PATCH|DELETE)$/;
+    $bad->('path starts with / and carries no query') unless $a{path} =~ m{^/[^\s?]*$};
+    $bad->('who is anyone, signed-in or admin') unless $a{who} =~ /^(?:anyone|signed-in|admin)$/;
+    if ($a{who} eq 'anyone') { $bad->('an ability for anyone takes no scope') if defined $a{scope} }
+    elsif ($a{who} eq 'admin') { $a{scope} //= 'admin'; $bad->('an admin ability has the scope admin') unless $a{scope} eq 'admin' }
+    else { $a{scope} //= $a{method} eq 'GET' ? 'read' : 'write'; $bad->('a signed-in ability has the scope read or write') unless $a{scope} =~ /^(?:read|write)$/ }
+    $a{params} //= []; $a{notes} //= []; $a{status} //= 200;
+    $bad->('params is a list') unless ref $a{params} eq 'ARRAY';
+    $bad->('every param has a name and in: path, query or body') for grep { ref $_ ne 'HASH' || !defined $_->{name} || ($_->{in} // '') !~ /^(?:path|query|body)$/ } @{ $a{params} };
+    $bad->('notes is a list') unless ref $a{notes} eq 'ARRAY';
+    $bad->('status is an HTTP status') unless $a{status} =~ /^[1-5]\d\d$/;
+    for my $o (@{ $self->abilities }) {
+        $bad->('that id is taken') if $o->{id} eq $id;
+        $bad->("$a{method} $a{path} is '$o->{id}' already") if $o->{method} eq $a{method} && $o->{path} eq $a{path};
+    }
+    my $rec = { %a };
+    push @{ $self->abilities }, $rec;
+    my ($handler, $who, $scope) = @a{qw(handler who scope)};
+    my $m = lc $a{method};
+    $self->routes->$m('/api/v1' . $a{path})->to(cb => sub ($c) {
+        $c->res->headers->cache_control('no-store');
+        $c->stash(ability => $rec);
+        if ($who eq 'admin') { $c->need_admin or return }
+        elsif ($who eq 'signed-in') { $c->need($scope) or return }
+        return $handler->($c);
+    })->name("api-$id");
+    return $rec;
+}
+
+package Hearth::API::App::Controller::Main;
+use Mojo::Base 'Hearth::App::Controller', -signatures;
+use Mojo::File ();
+use Hearth;
+
+sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilities }) }
+
+sub index ($c) {
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION,
+        abilities => [ map { { id => $_->{id}, title => $_->{title}, method => $_->{method}, path => "/api/v1$_->{path}", who => $_->{who}, scope => $_->{scope}, summary => $_->{summary} } } @{ $c->app->abilities } ] });
+}
+
+# the reference files: only names of the shape the writer makes, read from the docs directory as they are
+my %TYPE  = (md => 'text/markdown;charset=UTF-8', json => 'application/json;charset=UTF-8', txt => 'text/plain;charset=UTF-8');
+my %FIXED = map { $_ => 1 } qw(getting-started.md llms.txt reference.md reference.json skill/SKILL.md);
+sub docs ($c) {
+    my $file = $c->stash('file') // '';
+    $file .= '.md' unless $file =~ /\./;
+    return $c->api_error(404, 'no such ability') unless $file =~ m{^(?:[a-z0-9][a-z0-9-]*\.(md|json|txt)|skill/SKILL\.(md))$};
+    my $ext = $1 // $2;
+    my $path = $c->app->docs_dir . "/$file";
+    unless (-f $path) {
+        return $c->api_error(503, 'the reference has not been written yet (sudo hearth api docs)') if $FIXED{$file};
+        return $c->api_error(404, 'no such ability');
+    }
+    my $text = eval { Mojo::File->new($path)->slurp };
+    return $c->api_error(503, 'the reference could not be read') unless defined $text;
+    my $h = $c->res->headers;
+    $h->content_type($TYPE{$ext});
+    $h->header('Access-Control-Allow-Origin' => '*');
+    $h->cache_control('public, max-age=300');
+    return $c->render(data => $text);
+}
+
+1;

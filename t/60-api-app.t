@@ -1,0 +1,152 @@
+# The API app (Hearth::API::App under Test::Mojo with a fake identity store): the ability registry,
+# the guards against a mocked token resolver, the JSON 404 and 500, the index, the audit helper, the
+# reference files served. The abilities exercised here are the test's own; the shipped ones are the
+# modules' (t/63-api-reference.t checks those).
+use v5.36;
+use Test::More;
+use File::Temp qw(tempdir);
+use File::Path qw(make_path);
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth;
+use Hearth::Util qw(spew_atomic);
+
+plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
+$ENV{MOJO_REVERSE_PROXY} = 1;
+$ENV{MOJO_LOG_LEVEL} = 'fatal';     # the test dies on purpose once (the 500); its log line is noise here
+require Hearth::API::App;
+require Mojo::JSON;
+
+{
+    package FakeStore;
+    # api_token_resolve as Hearth::Identity::Store answers it (docs/api.md): the raw token -> the account with the token's
+    # kind, scope and name; undef for a stranger. _audit as the store spells it; count_sessions for /healthz.
+    my %ann = (account_id => 1, email => 'ann@example.com', display_name => 'Ann', roles => ['user'], status => 'active', expires_at => '2027-01-01 00:00:00+00');
+    sub new { bless { tokens => {
+        ('r' x 48) => { %ann, kind => 'personal', scope => 'read',  name => 'phone', session_id => undef },
+        ('w' x 48) => { %ann, kind => 'session',  scope => 'write', name => undef,   session_id => 's1' },
+        ('a' x 48) => { %ann, kind => 'personal', scope => 'admin', name => 'ops',   session_id => undef },   # admin scope, no admin role
+        ('b' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [ 'admin', 'user' ], kind => 'personal', scope => 'admin', name => 'fleet', session_id => undef },
+        ('s' x 48) => { %ann, account_id => 2, email => 'bob@example.com', roles => 'admin,user', kind => 'session', scope => 'admin', name => undef, session_id => 's2' },   # roles as a session row spells them
+    }, audit => [], asked => [] }, shift }
+    sub api_token_resolve ($self, $raw) { push @{ $self->{asked} }, $raw; die "the database went away\n" if $raw eq ('d' x 48); my $t = $self->{tokens}{$raw} or return undef; return { %$t } }
+    sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
+    sub count_sessions ($self) { return 1 }
+}
+
+my $d = tempdir(CLEANUP => 1);
+my $t = Test::Mojo->new('Hearth::API::App');
+my $app = $t->app;
+$app->hearth({ base_domain => 'example.com', features => { api => {}, identity => {}, web => {} } });
+my $store = FakeStore->new;
+$app->identity($store);
+$app->docs_dir("$d/docs");
+my $n0 = @{ $app->abilities };
+
+# ---- ability(): registers the route, records the ability, derives the scope, refuses what is wrong
+my $ping = $app->ability(id => 'ping', title => 'Ping', method => 'GET', path => '/ping', who => 'anyone', summary => 'Says pong.', response => '{"pong": true}',
+                         handler => sub ($c) { $c->render(json => { pong => \1 }) });
+is_deeply [ @$ping{qw(scope status params notes)} ], [ undef, 200, [], [] ], 'anyone: no scope; the defaults filled in';
+my $me = $app->ability(id => 'whoami', title => 'Who am I', method => 'GET', path => '/test/me', who => 'signed-in', summary => 'The account behind the token.', response => '{"email": "you@example.com"}',
+                       handler => sub ($c) { my $me = $c->need('read') or return; $c->render(json => { email => $me->{email}, scope => $me->{scope}, kind => $me->{kind} }) });
+is $me->{scope}, 'read', 'a signed-in GET defaults to the read scope';
+my $poke = $app->ability(id => 'poke', title => 'Poke', method => 'POST', path => '/test/poke', who => 'signed-in', summary => 'Writes something.', status => 201,
+                         params => [ { name => 'what', in => 'body', required => 1, about => 'What to poke.', example => 'bear' } ], response => '{"ok": true}',
+                         handler => sub ($c) { my $me = $c->need('write') or return; $c->audit('test.poked', what => $c->req->json->{what}); $c->render(json => { ok => \1 }, status => 201) });
+is $poke->{scope}, 'write', 'a signed-in POST defaults to the write scope';
+my $adm = $app->ability(id => 'fleet-peek', title => 'Peek at the fleet', method => 'GET', path => '/test/admin/fleet', who => 'admin', summary => 'An admin ability.', response => '{"nodes": []}',
+                        handler => sub ($c) { my $me = $c->need_admin or return; $c->render(json => { nodes => [], by => $me->{email} }) });
+is $adm->{scope}, 'admin', 'an admin ability has the admin scope';
+$app->ability(id => 'boom', title => 'Boom', method => 'GET', path => '/test/boom', who => 'anyone', summary => 'Dies.', response => '{}', handler => sub ($c) { die "kaboom\n" });
+$app->ability(id => 'end-session', title => 'End a session', method => 'DELETE', path => '/test/sessions/:id', who => 'signed-in', summary => 'Ends one.', response => '{"ended": true}',
+              params => [ { name => 'id', in => 'path', required => 1, about => 'The session.', example => 'abc' } ], handler => sub ($c) { $c->render(json => { ended => \1, id => $c->param('id') }) });
+is scalar(@{ $app->abilities }) - $n0, 6, 'six abilities recorded, in order';
+is_deeply [ map { $_->{id} } @{ $app->abilities }[ $n0 .. $#{ $app->abilities } ] ], [qw(ping whoami poke fleet-peek boom end-session)], 'the order of registration is kept';
+my %ok = (id => 'x-y', title => 'X', method => 'GET', path => '/x', who => 'anyone', summary => 's', response => '{}', handler => sub { });
+for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' already", path => '/ping' ], [ 'who is anyone, signed-in or admin', who => 'root' ],
+             [ 'an ability for anyone takes no scope', scope => 'read' ], [ 'an admin ability has the scope admin', who => 'admin', scope => 'read' ],
+             [ 'a signed-in ability has the scope read or write', who => 'signed-in', scope => 'admin' ], [ 'response is required', response => undef ],
+             [ 'the id is lowercase words joined by hyphens', id => 'Bad_Id' ], [ 'method must be GET, POST, PUT, PATCH or DELETE', method => 'HEAD' ],
+             [ 'path starts with / and carries no query', path => 'x?y=1' ], [ 'every param has a name and in: path, query or body', params => [ { name => 'q', in => 'header' } ] ],
+             [ 'handler must be a code ref', handler => 'main' ], [ 'status is an HTTP status', status => 'ok' ]) {
+    my ($why, %over) = @$bad;
+    eval { $app->ability(%ok, %over) };
+    like $@, qr/\Qability '\E[^']*\Q': $why\E/, "refused: $why";
+}
+is scalar(@{ $app->abilities }) - $n0, 6, 'nothing refused was recorded';
+
+# ---- the index, the health, the unknown path
+$t->get_ok('/api/v1')->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store');
+my @idx = grep { $_->{id} =~ /^(ping|whoami|fleet-peek)$/ } @{ $t->tx->res->json->{abilities} };
+is_deeply [ map { [ @$_{qw(id method path who scope)} ] } sort { $a->{id} cmp $b->{id} } @idx ],
+          [ [ 'fleet-peek', 'GET', '/api/v1/test/admin/fleet', 'admin', 'admin' ], [ 'ping', 'GET', '/api/v1/ping', 'anyone', undef ], [ 'whoami', 'GET', '/api/v1/test/me', 'signed-in', 'read' ] ], 'the index: id, method, the full path, who, scope';
+ok exists $idx[0]{summary} && exists $idx[0]{title}, 'with title and summary';
+$t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n0 + 6);
+$t->get_ok('/api/v1/ping')->status_is(200)->json_is('/pong', Mojo::JSON->true, 'an ability for anyone needs no token');
+for my $p ('/api/v1/nothing', '/api/v1/test/me/extra', '/api/v2', '/api', '/nothing/at/all') {
+    $t->get_ok($p)->status_is(404)->content_type_like(qr{^application/json})->json_is('/error', 'no such ability', "$p: the JSON 404");
+}
+$t->post_ok('/api/v1/ping')->status_is(404)->json_is('/error', 'no such ability', 'the wrong method is no ability either');
+$t->get_ok('/api/v1/test/boom')->status_is(500)->content_type_like(qr{^application/json})->json_is('/error', 'something went wrong on the server', 'a handler that dies: a JSON 500');
+unlike $t->tx->res->body, qr/kaboom/, 'and the message stays in the log';
+
+# ---- the guards: no token, the wrong place for one, an unknown one, the scopes, the role
+$t->get_ok('/api/v1/test/me')->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer')->header_is('Cache-Control', 'no-store');
+is scalar @{ $store->{asked} }, 0, 'no header: the store is not even asked';
+$t->get_ok('/api/v1/test/me' => { Cookie => 'hearth_session=' . ('w' x 48) })->status_is(401, 'a cookie is not read');
+$t->get_ok('/api/v1/test/me?token=' . ('w' x 48))->status_is(401, '?token= is not read');
+$t->get_ok('/api/v1/test/me' => { Authorization => 'Basic ' . ('w' x 48) })->status_is(401, 'Basic is not read');
+$t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer short' })->status_is(401, 'a token too short to be one');
+is scalar @{ $store->{asked} }, 0, 'none of those reached the store';
+$t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'an unknown token');
+is_deeply $store->{asked}, [ 'z' x 48 ], 'the raw token went to the resolver, once';
+$t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('d' x 48) })->status_is(401, 'a resolver that dies: not signed in, never a 500');
+my $R = { Authorization => 'Bearer ' . ('r' x 48) };
+my $W = { Authorization => 'Bearer ' . ('w' x 48) };
+my $A = { Authorization => 'Bearer ' . ('a' x 48) };
+my $B = { Authorization => 'Bearer ' . ('b' x 48) };
+my $S = { Authorization => 'Bearer ' . ('s' x 48) };
+$t->get_ok('/api/v1/test/me' => $R)->status_is(200)->json_is('/email', 'ann@example.com')->json_is('/scope', 'read')->json_is('/kind', 'personal')->header_is('Cache-Control', 'no-store', 'a read token reads');
+$t->get_ok('/api/v1/test/me' => $W)->status_is(200)->json_is('/scope', 'write', 'a write token reads too');
+$t->post_ok('/api/v1/test/poke' => $R => json => { what => 'bear' })->status_is(403)->json_is('/error', 'this token may only read', 'a read token on a write ability');
+is scalar @{ $store->{audit} }, 0, 'nothing audited: the handler never ran';
+$t->post_ok('/api/v1/test/poke' => $W => json => { what => 'bear' })->status_is(201)->json_is('/ok', Mojo::JSON->true, 'a write token writes');
+$t->get_ok('/api/v1/test/admin/fleet' => $W)->status_is(403)->json_is('/error', 'needs an admin token', 'an admin ability with a write token');
+$t->get_ok('/api/v1/test/admin/fleet' => $R)->status_is(403)->json_is('/error', 'needs an admin token', '... or a read token');
+$t->get_ok('/api/v1/test/admin/fleet' => $A)->status_is(403)->json_is('/error', 'needs the admin role', 'an admin token of an account without the role');
+$t->get_ok('/api/v1/test/admin/fleet' => $B)->status_is(200)->json_is('/by', 'bob@example.com', 'an admin token of an administrator');
+$t->get_ok('/api/v1/test/admin/fleet' => $S)->status_is(200)->json_is('/by', 'bob@example.com', 'roles spelled as a session row has them');
+$t->get_ok('/api/v1/test/admin/fleet')->status_is(401)->json_is('/error', 'not signed in', 'no token on an admin ability: 401 first');
+$t->delete_ok('/api/v1/test/sessions/abc123' => $W)->status_is(200)->json_is('/id', 'abc123', 'a placeholder in the path');
+$t->delete_ok('/api/v1/test/sessions/abc123' => $R)->status_is(403)->json_is('/error', 'this token may only read', 'the guard runs before the handler, from the record alone');
+
+# ---- the audit helper: via api, the account, a personal token's name
+is_deeply $store->{audit}, [ { account_id => 1, event => 'test.poked', details => { via => 'api', what => 'bear' } } ], 'the poke was audited: via api, no token name for a session token';
+$t->post_ok('/api/v1/test/poke' => $B => json => { what => 'badger' })->status_is(201);
+is_deeply $store->{audit}[-1], { account_id => 2, event => 'test.poked', details => { via => 'api', what => 'badger', token => 'fleet' } }, 'a personal token: its name is in the row';
+$app->ability(id => 'anon-audit', title => 'Anonymous audit', method => 'POST', path => '/test/anon', who => 'anyone', summary => 'Audits for an account named in the detail.', response => '{}',
+              handler => sub ($c) { $c->audit('test.anon', account_id => 7, note => 'x'); $c->render(json => {}) });
+$t->post_ok('/api/v1/test/anon')->status_is(200);
+is_deeply $store->{audit}[-1], { account_id => 7, event => 'test.anon', details => { via => 'api', note => 'x' } }, 'account_id in the detail names the account (a sign-in, before there is a token)';
+
+# ---- the reference files: nothing written yet, then served as they are
+$t->get_ok('/')->status_is(503)->json_is('/error', 'the reference has not been written yet (sudo hearth api docs)', 'no reference yet: the front page says so');
+$t->get_ok('/llms.txt')->status_is(503); $t->get_ok('/skill/SKILL.md')->status_is(503); $t->get_ok('/reference.json')->status_is(503);
+$t->get_ok('/ping.md')->status_is(404)->json_is('/error', 'no such ability', 'a page that is not there');
+make_path("$d/docs/skill");
+spew_atomic("$d/docs/getting-started.md", "# Getting started\n"); spew_atomic("$d/docs/llms.txt", "# Hearth API\n- Ping\n"); spew_atomic("$d/docs/ping.md", "# Ping\n");
+spew_atomic("$d/docs/reference.json", qq({"version":"v1"}\n)); spew_atomic("$d/docs/skill/SKILL.md", "---\nname: hearth-api\n---\n"); spew_atomic("$d/docs/secret.conf", "no\n");
+$t->get_ok('/')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->header_is('Access-Control-Allow-Origin', '*')->content_is("# Getting started\n", '/ is getting-started.md');
+$t->get_ok('/getting-started.md')->status_is(200)->content_is("# Getting started\n");
+$t->get_ok('/llms.txt')->status_is(200)->content_type_is('text/plain;charset=UTF-8')->header_is('Access-Control-Allow-Origin', '*')->content_like(qr/^# Hearth API/);
+$t->get_ok('/ping.md')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_is("# Ping\n");
+$t->get_ok('/ping')->status_is(200)->content_is("# Ping\n", '/<id> is the page too');
+$t->get_ok('/reference.json')->status_is(200)->content_type_is('application/json;charset=UTF-8')->json_is('/version', 'v1');
+$t->get_ok('/skill/SKILL.md')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_like(qr/name: hearth-api/);
+$t->get_ok('/secret.conf')->status_is(404)->json_is('/error', 'no such ability', 'only .md, .json and .txt are served');
+$t->get_ok('/secret')->status_is(404)->json_is('/error', 'no such ability');
+$t->get_ok('/Ping.md')->status_is(404, 'the names are lowercase'); $t->get_ok('/skill/other.md')->status_is(404); $t->get_ok('/skill')->status_is(404);
+$t->get_ok('/..%2Fsecret.conf')->status_is(404, 'nothing climbs out of the directory');
+$t->post_ok('/ping.md')->status_is(404, 'the reference is read, not written');
+
+done_testing;

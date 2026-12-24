@@ -174,6 +174,10 @@ sudo hearth registrar ns example.org set ns1.example.org ns2.example.org
   quotas hold for both (`docs/drive.md`).
 - **Search:** `hearth enable search` puts one box at `search.<base_domain>` over notes, files, calendar and contacts,
   each asked live on the signed-in account's own behalf -- nothing indexed, nothing copied (`docs/search.md`).
+- **API:** `hearth enable api` puts the suite at `api.<base_domain>` for everything that is not a browser page -- a script,
+  a phone, an AI client: sign in and hold a token, the account's own things, and for an administrator the accounts, the
+  fleet and the admin page's buttons; every answer JSON, every ability documented on the same address with a cURL and
+  a Perl example, `llms.txt` and a Claude Code skill (`docs/api.md`).
 
 - **One look, yours to change:** every app's pages take their header (logo, the app launcher, the account
   menu), footer and stylesheet from one skin; the stock one is dark and self-contained. Drop a logo or a
