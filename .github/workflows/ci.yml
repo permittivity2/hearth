@@ -101,8 +101,28 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "Your account" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep -c "Make a random alias\|New alias\|/account/aliases" | grep -x 0 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "not under one of this suite's mail domains" >/dev/null
-          # the admin page (ann has the admin role): add an account from it
+          # the admin page (ann has the admin role) needs a second factor since 0.94.0: without one the page sends her to enrol
+          curl -s -b /tmp/jar -o /dev/null -w "%{http_code} %{redirect_url}\n" -H "Host: login.example.com" http://127.0.0.1/admin | grep -E "^30[0-9] .*(account|second-factor)" >/dev/null
+          # enrol an authenticator for ann through hearth-cli; codes come from the secret with the RFC 6238 arithmetic (one step of drift is allowed, a code is never taken twice)
+          echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 ann@example.test >/dev/null
+          hearth-cli -j 2fa enrol > /tmp/enrol.json
+          python3 -c "import json; d = json.load(open('/tmp/enrol.json')); assert d['secret'] and len(d['recovery_codes']) == 10, d; open('/tmp/totp.secret', 'w').write(d['secret'])"
+          cat > /tmp/totp.py <<'PYEOF'
+          import sys, time, hmac, hashlib, struct, base64
+          secret = open(sys.argv[1]).read().strip().upper(); key = base64.b32decode(secret + '=' * (-len(secret) % 8))
+          step = int(time.time()) // 30 + int(sys.argv[2]); h = hmac.new(key, struct.pack('>Q', step), hashlib.sha1).digest()
+          o = h[-1] & 15; print(str((struct.unpack('>I', h[o:o+4])[0] & 0x7fffffff) % 1000000).zfill(6))
+          PYEOF
+          hearth-cli 2fa confirm "$(python3 /tmp/totp.py /tmp/totp.secret 0)" | grep "enrolled" >/dev/null
+          hearth-cli 2fa status | grep -E "^enrolled\s+totp" >/dev/null
+          # the page's step-up with the next code, then the admin page opens
+          curl -fsS -b /tmp/jar -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "code=$(python3 /tmp/totp.py /tmp/totp.secret 1)" http://127.0.0.1/second-factor | grep -E "^30[0-9]" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin | grep "<h1>Admin</h1>" >/dev/null
+          # hearth-cli's step-up: the code answered on stdin buys a one-hour admin token, the next admin call needs no code
+          python3 /tmp/totp.py /tmp/totp.secret -1 | hearth-cli admin fleet show | grep -E "^from\.hostname" >/dev/null
+          hearth-cli admin status | grep "minutes left" >/dev/null
+          hearth-cli admin accounts list | grep "ann@example.test" >/dev/null
+          hearth-cli logout >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=fromadmin@example.com&name=From+Admin&password=admin-made-pass-1" http://127.0.0.1/admin/accounts | grep 302 >/dev/null
           sudo hearth account list | grep "fromadmin@example.com" >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: https://evil.example" --data "address=bad@ann.example.test" http://127.0.0.1/account/block | grep 403 >/dev/null
