@@ -425,7 +425,9 @@ build runs them too.
   guessing a password is the one thing worth hammering. A client over its rate is answered **`429`** with the JSON
   body `{"error": "too many requests"}` by nginx itself, before the daemon sees the call; the site's error log
   names the client (`limiting requests, excess: ... by zone "hearth_api"`). Behind the edges the address is the
-  client's own (the PROXY protocol). The zones live in `/etc/nginx/conf.d/hearth-limits.conf`, written by the web
+  client's own (the PROXY protocol). The count is each node's own: behind the edges a trio of API nodes lets a client
+  through at three times the rate before any one of them answers 429 -- the limit guards a node, the sign-in
+  throttle (per account and per client, in the database) guards the accounts. The zones live in `/etc/nginx/conf.d/hearth-limits.conf`, written by the web
   feature on apply.
 - The sign-in throttle, above: ten failures in fifteen minutes for an address or from a client, and the next
   attempts are refused (`429`, `Retry-After: 900`) until they age out.
