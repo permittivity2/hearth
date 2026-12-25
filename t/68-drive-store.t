@@ -1,10 +1,11 @@
 # The drive's tree in the database (schema drive 007, Hearth::Drive::Store's tree half, Hearth::Drive::Convert and the
-# verbs convert | maintenance | fsck | export) on a throwaway PostgreSQL cluster made for the test (skipped where none
-# is installed): the row model, make/child/children/resolve/path_to, names unique without regard to case and in NFC,
-# rename, move (with overwrite), trash/restore/destroy, copy, blobs written through tmp and committed, usage and find,
-# locks (depth, inherited, expiry, unlock), the conversion of a seeded tree (dry-run changes nothing; the index's rows
-# and their facts survive; fsck is clean; export equals the original tree; --back restores it exactly; a run cut short
-# is finished by the next), and the daemon's maintenance answer (503, Retry-After).
+# verbs convert | maintenance | fsck | export | import) on a throwaway PostgreSQL cluster made for the test (skipped where
+# none is installed): the row model, make/child/children/resolve/path_to, names unique without regard to case and in NFC,
+# rename, move (with overwrite), trash/restore/destroy, copy, blobs written through tmp and committed (and their modes),
+# usage and find, locks (depth, inherited, expiry, unlock), the layout (the key, the marker, a folder born converted), the
+# conversion of a seeded old-layout tree (dry-run changes nothing; the index's rows and their facts survive; fsck is clean;
+# export equals the original tree; a run cut short is finished by the next), fsck's findings and fixes, the import of a
+# tree into the rows, and the daemon's maintenance answer (503, Retry-After).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -70,6 +71,11 @@ ok $r && $r->{is_dir} && !defined $r->{parent_id} && $r->{name} eq '' && $r->{re
 is $S->root_of($ann)->{item_id}, $r->{item_id}, 'made once';
 isnt $S->root_of($bob)->{item_id}, $r->{item_id}, 'one per account';
 is_deeply [ sort keys %$r ], [ sort qw(item_id account_id parent_id name is_dir blob size mtime kind mime_type mime_subtype deleted_at deleted_from created_at rel) ], 'the row\'s keys';
+ok Hearth::Drive::Store::user_name_ok($_), "a person may call something '$_'" for 'Work', 'q3 (2).pdf', "Caf\x{e9}", 'x' x 255;
+ok !Hearth::Drive::Store::user_name_ok($_), "but not '$_'" for '.hidden', '.Trash', 'a/b', 'a\\b', '..', '', "x\x01", 'x' x 256;
+ok Hearth::Drive::Store::name_ok('.DS_Store'), 'the store itself keeps a dot name (a synced device wrote it)';
+like Hearth::Drive::Store::blob_location('/srv/x'), qr{^    location \^~ /_hearth/blob/ \{\n\s+internal;\n\s+alias /srv/x/;\n\s+etag off;\n.*add_header ETag \$upstream_http_etag;\n.*\n    \}\n\z}s, 'the one internal nginx location both sites render';
+is Hearth::Drive::Store::accel_uri({ account_id => 7, blob => 'ab12cd34-0000-4000-8000-000000000000' }), '/_hearth/blob/7/blobs/ab/ab12cd34-0000-4000-8000-000000000000', 'and the redirect into it';
 is $S->resolve($ann, '')->{item_id}, $r->{item_id}, "'' is the root"; is $S->resolve($ann, '/')->{item_id}, $r->{item_id}, "'/' too";
 my $work = $S->make_folder($r, 'Work');
 ok $work->{is_dir} && $work->{parent_id} == $r->{item_id} && $work->{rel} eq 'Work' && $work->{name} eq 'Work', 'a folder under the root';
@@ -94,6 +100,15 @@ is $S->blob_path($q3), "$sroot/$ann/blobs/" . substr($q3->{blob}, 0, 2) . "/$q3-
 is slurp($S->blob_path($q3)), 'PDF' x 10, 'the bytes are there'; ok !-e $S->tmp_path($ann, $q3->{blob}), 'and no longer in tmp';
 is $S->blob_path($rep), undef, 'a folder has no blob';
 ok -d "$sroot/$ann/tmp" && -d "$sroot/$ann/blobs", 'tmp/ and blobs/ under the account folder';
+is((stat $S->blob_path($q3))[2] & 0777, 0640, 'a blob: the daemon\'s, readable by nginx\'s group, written by nobody else'); is((stat "$sroot/$ann/blobs")[2] & 0777, 0750, 'blobs/ 0750'); is((stat($S->blob_path($q3) =~ s{/[^/]+$}{}r))[2] & 0777, 0750, 'a bucket 0750');
+is((stat "$sroot/$ann/tmp")[2] & 0777, 0700, 'tmp/ is the daemon\'s alone'); is((stat $S->lost_dir($ann))[2] & 0777, 0700, 'lost/ too');
+{   # check_modes: what is loose, and tightened with fix
+    chmod 0660, $S->blob_path($q3); chmod 0770, "$sroot/$ann/blobs";
+    is_deeply [ $S->check_modes($ann) ], [ 3, 0 ], 'three loose modes (the home made 0770 by the test, as an upgrade finds it), nothing fixed without fix';
+    is_deeply [ $S->check_modes($ann, fix => 1) ], [ 3, 3 ], 'fixed'; is_deeply [ $S->check_modes($ann) ], [ 0, 0 ], 'and tight';
+    is((stat $S->blob_path($q3))[2] & 0777, 0640); is((stat "$sroot/$ann/blobs")[2] & 0777, 0750);
+    chmod 02770, "$sroot/$ann"; $S->check_modes($ann, fix => 1); is((stat "$sroot/$ann")[2] & 07777, 02750, 'the home: tightened, the setgid bit kept');
+}
 eval { $S->new_file($rep, 'Q3.PDF', ) }; is $@, "exists\n", 'the same name in another case is taken';
 my $q3b = $S->new_file($rep, 'Q3.PDF', replace => 1);
 is $q3b->{item_id}, $q3->{item_id}, 'replace => 1 keeps the row (its id, its shares)'; isnt $q3b->{blob}, $q3->{blob}, 'with a fresh blob pending';
@@ -177,25 +192,38 @@ is_deeply $S->locks_on($a_txt, inherited => 1), [], 'an expired lock is ignored'
 $S->trash($a_txt); is $dbh->selectrow_array('SELECT count(*) FROM drive.locks WHERE item_id = ?', undef, $a_txt->{item_id}), 0, 'the trash drops the locks on an item'; $S->restore($a_txt);
 
 # ---- the layout marker ---------------------------------------------------------------------------------------------
-is $S->layout_of($ann), 'tree', 'no marker: the tree layout'; $S->set_layout($ann, 'blobs-v1'); is $S->layout_of($ann), 'blobs-v1'; is slurp("$sroot/$ann/.hearth-layout"), "blobs-v1\n"; $S->set_layout($ann, 'tree'); ok !-e "$sroot/$ann/.hearth-layout", 'tree: no marker';
+is $S->layout_of($ann), 'tree', 'a folder without the marker or the key: the old tree layout (made by make_path above, as an upgrade finds it)'; $S->set_layout($ann, 'blobs-v1'); is $S->layout_of($ann), 'blobs-v1'; is slurp("$sroot/$ann/.hearth-layout"), "blobs-v1\n"; is((stat "$sroot/$ann/.hearth-layout")[2] & 0777, 0640, 'the marker 0640'); $S->set_layout($ann, 'tree'); ok !-e "$sroot/$ann/.hearth-layout", 'tree: no marker';
 eval { $S->set_layout($ann, 'nope') }; like $@, qr/unknown layout/;
 $S->set_layout($ann, 'blobs-v1');     # which is the truth about ann's folder from here on
 
 # ==== the conversion ==============================================================================================================
-require Hearth::Drive::Convert; require Hearth::Drive::Trash; require Hearth::Drive::Find; require Hearth::Drive; require Hearth::Config; require Hearth::CLI;
+require Hearth::Drive::Convert; require Hearth::Drive; require Hearth::Config; require Hearth::CLI; require JSON::PP;
+# the old layout, as 0.98 and before left it: names on the disk, the page's trash under .Trash/ with its record, the index's rows
+sub seed_tree ($home) {
+    make_path("$home/Work/Reports", "$home/Photos", "$home/tmp", "$home/Gone", "$home/.Trash");       # 'tmp': a person's folder with one of the store's names
+    spew_atomic("$home/Work/Reports/q3.pdf", 'Q3' x 100); utime 1_600_000_000, 1_600_000_000, "$home/Work/Reports/q3.pdf";
+    spew_atomic("$home/Work/notes.txt", "notes\n"); spew_atomic("$home/Work/A.txt", 'A'); spew_atomic("$home/Work/a.txt", 'a');   # a pair differing only by case
+    spew_atomic("$home/Photos/" . encode('UTF-8', NFD("Caf\x{e9}.jpg")), 'jpg');                                                   # a decomposed name on the disk (what macOS writes)
+    spew_atomic("$home/tmp/scratch.txt", 's'); spew_atomic("$home/top.txt", 'top'); spew_atomic("$home/Gone/g.txt", 'g');
+    symlink '/etc/hostname', "$home/Work/link";                                                                                      # never shown, never followed: set aside
+    spew_atomic("$home/.Trash/old.pdf", 'old'); rename "$home/Gone", "$home/.Trash/Gone";
+    spew_atomic("$home/.Trash/.meta.json", JSON::PP->new->canonical->encode({ 'old.pdf' => { name => 'old.pdf', from => 'Work/Reports', at => time - 100 }, Gone => { name => 'Gone', from => '', at => time - 50 } }));
+    return $home;
+}
+# the 0.84.0 index's rows for a tree: one per file and folder, by rel, no parent (what the conversion matches and keeps)
+sub index_tree ($id, $home) {
+    File::Find::find({ no_chdir => 1, wanted => sub {
+        return if $_ eq $home || -l $_; my $rel = NFC(decode('UTF-8', substr($_, length($home) + 1))); return if $rel =~ /^\./;
+        my @st = stat $_; my $name = $rel =~ s{.*/}{}r;
+        $dbh->do('INSERT INTO drive.items (account_id, rel, name, is_dir, kind, size, mtime, haystack) VALUES (?, ?, ?, ?, ?, ?, ?, lower(?))', undef, $id, $rel, $name, (-d $_ ? 't' : 'f'), (-d $_ ? undef : Hearth::Drive::Extract::kind_of($name)), (-d $_ ? undef : $st[7]), $st[9], $rel);
+    } }, $home);
+}
 my $carol = $mk->('carol@home.test');
-my $home = "$sroot/$carol";
-make_path("$home/Work/Reports", "$home/Photos", "$home/tmp", "$home/Gone");       # 'tmp': a person's folder with one of the store's names
-spew_atomic("$home/Work/Reports/q3.pdf", 'Q3' x 100); utime 1_600_000_000, 1_600_000_000, "$home/Work/Reports/q3.pdf";
-spew_atomic("$home/Work/notes.txt", "notes\n"); spew_atomic("$home/Work/A.txt", 'A'); spew_atomic("$home/Work/a.txt", 'a');   # a pair differing only by case
-spew_atomic("$home/Photos/" . encode('UTF-8', NFD("Caf\x{e9}.jpg")), 'jpg');                                                   # a decomposed name on the disk (what macOS writes)
-spew_atomic("$home/tmp/scratch.txt", 's'); spew_atomic("$home/top.txt", 'top'); spew_atomic("$home/Gone/g.txt", 'g'); spew_atomic("$home/Work/Reports/old.pdf", 'old');
-symlink '/etc/hostname', "$home/Work/link";                                                                                      # never shown, never followed: set aside
-my $T = Hearth::Drive::Trash->new(home => $home); $T->add('Work/Reports/old.pdf'); $T->add('Gone');
-# the index knows the tree (0.84.0), with a fact and a haystack the conversion must keep
+my $home = seed_tree("$sroot/$carol");
 my $ix = Hearth::Drive::Index->new(dbh => $dbh); $ix->catalogue;
-ok $ix->sweep($carol, $home, extract => 0)->{ok}, 'the tree is indexed the old way first';
+index_tree($carol, $home);
 my ($q3id) = $dbh->selectrow_array("SELECT item_id FROM drive.items WHERE account_id = ? AND rel = 'Work/Reports/q3.pdf'", undef, $carol);
+ok $q3id, 'the tree is indexed the old way first';
 $dbh->do("UPDATE drive.items SET extractor_version = 1, haystack = 'work/reports/q3.pdf quarterly' WHERE item_id = ?", undef, $q3id);
 $dbh->do("INSERT INTO drive.metadata (item_id, account_id, key_id, value_text) SELECT ?, ?, key_id, 'Quarterly Plan' FROM drive.metadata_keys WHERE key_name = 'doc.title'", undef, $q3id, $carol);
 my $rows_before = $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ?', undef, $carol);
@@ -258,12 +286,13 @@ ok $t_gone && $t_gone->{is_dir}, 'the trashed folder'; is_deeply [ map { $_->{na
 is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', undef, $sh_q3), $q3id, 'the share names its row now'; ok !$S->share($sh_gone), 'the share of a path that is gone was dropped';
 is $dbh->selectrow_array('SELECT item_id FROM drive.grants WHERE grant_id = ?', undef, $gr), $S->resolve($carol, 'Work')->{item_id}, 'the grant too';
 my @lost = glob("$home/lost/*"); is scalar @lost, 1, 'the symlink was set aside under lost/'; ok -l $lost[0], 'as it was';
-is_deeply [ $S->usage($carol) ], [ 200 + 6 + 1 + 1 + 3 + 1 + 3 + 1 + 3, 9 ], 'usage: nine files, the trash included'; is $S->usage_for($carol)->{files}, 9, 'the running total was written';
+is_deeply [ $S->usage($carol) ], [ 200 + 6 + 1 + 1 + 3 + 1 + 3 + 1 + 3, 9 ], 'usage: nine files, the trash included';
+is((stat $S->blob_path($q3r))[2] & 0777, 0640, 'a moved file is 0640 now (it was 0660 in the tree)'); is((stat $home)[2] & 07777, 02750, 'the home 2750 (it was 2770)'); is_deeply [ $S->check_modes($carol) ], [ 0, 0 ], 'every mode tight after the conversion';
 ($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); like $o, qr/already in the blobs-v1 layout/, 'a second convert has nothing to do';
 # fsck is clean; the sweep walks nothing; the search's hits are kept
 ($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'fsck' or diag "$x\n$o"; like $o, qr/^carol\@home\.test: 9 files checked, 0 missing, 0 size mismatches, 0 orphan blobs, 0 stale tmp writes, 0 stray entries, 1 under lost\/ -- ok$/m, 'clean' or diag $o;
-($rc, $o, $x) = $run->('index', '--account', 'carol@home.test'); is $rc, 0, 'index on a converted account' or diag $x; like $o, qr/in the rows \(blobs-v1: nothing to walk\)/, 'the sweep does not walk'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NOT NULL', undef, $carol), 0, 'and marks nothing gone';
-is $ix->find($carol, 'q3')->{total}, 1, 'the index finds by the kept haystack'; is $ix->find($carol, 'old')->{total}, 0, 'never the trash'; is scalar @{ Hearth::Drive::Find::from_index($ix, $carol, $home, 'q3')->{hits} }, 1, 'the search keeps the hit: the rows are the truth, no name is on the disk to check';
+($rc, $o, $x) = $run->('index', '--account', 'carol@home.test'); is $rc, 0, 'index on a converted account' or diag $x; like $o, qr/^carol\@home\.test: 11 files and folders in the rows, \d+ read$/m, 'the sweep reads the rows, walks nothing' or diag $o; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NOT NULL', undef, $carol), 0, 'and marks nothing gone';
+is $ix->find($carol, 'q3')->{total}, 1, 'the index finds by the kept haystack'; is $ix->find($carol, 'old')->{total}, 0, 'never the trash'; is scalar @{ $ix->answer($carol, 'q3')->{hits} }, 1, 'the search keeps the hit: the rows are the truth, no name is on the disk to check';
 # export: the tree as it was, by names and bytes, the trash under Trash/
 ($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); is $rc, 0, 'export' or diag "$x\n$o";
 like $o, qr/^exported 9 files \(0\.0 MB\) in 5 folders and 2 trash entries from carol\@home\.test \(blobs-v1 layout\) to /m, 'the export\'s report' or diag $o;
@@ -271,40 +300,26 @@ is_deeply snapshot("$d/export"), \%expect, 'the exported tree equals the origina
 is((stat "$d/export/Work/Reports/q3.pdf")[9], 1_600_000_000, 'with the mtimes');
 ($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); like $x, qr/is not empty/, 'an export needs an empty directory';
 
-# ---- --back: the tree restored exactly
-($rc, $o, $x) = $run->('convert', '--back', '--account', 'carol@home.test'); is $rc, 0, 'convert --back' or diag "$x\n$o";
-like $o, qr/^carol\@home\.test: moved back 5 folders, 9 files \(0\.0 MB\), 2 trash entries, [\d.]+ s$/m, 'the report' or diag $o;
-is $S->layout_of($carol), 'tree', 'the marker is gone'; ok !-d "$home/blobs" && !-d "$home/tmp", 'the store\'s directories are gone'; ok -d "$home/lost", 'lost/ stays while it holds something';
-my $after = snapshot($home); delete @$after{ grep { m{^lost(?:/|$)} } keys %$after };      # lost/ (the set-aside symlink) stays, marked as the store's
-is_deeply $after, \%expect, 'the tree is back: every name and every byte';
-is((stat "$home/Work/Reports/q3.pdf")[9], 1_600_000_000, 'mtimes kept (a rename keeps them)');
-my $T2 = Hearth::Drive::Trash->new(home => $home); my %tr = map { $_->{name} => $_ } @{ $T2->list };
-is $tr{'old.pdf'}{from}, 'Work/Reports', 'the trash\'s record says where old.pdf came from'; is $tr{'Gone'}{from}, '', 'the folder came from the top'; ok $tr{'old.pdf'}{at} > time - 60, 'and when';
-is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND (parent_id IS NOT NULL OR deleted_at IS NOT NULL OR blob IS NOT NULL)', undef, $carol), 0, 'the rows are the index\'s again: no parent, no blob, no trash';
-is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND name = ?', undef, $carol, ''), 0, 'the root row is gone';
-is_deeply [ $dbh->selectrow_array('SELECT extractor_version, haystack FROM drive.items WHERE item_id = ?', undef, $q3id) ], [ 1, 'work/reports/q3.pdf quarterly' ], 'the index\'s row and its facts are still there';
-is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', undef, $sh_q3), undef, 'a share names a path again';
-my $sw2 = $ix->sweep($carol, $home, extract => 0); is_deeply [ @$sw2{qw(new gone)} ], [ 1, 0 ], 'the old sweep finds the tree as its rows say (the one new thing: the lost/ folder)' or diag explain $sw2;
-($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); like $o, qr/the tree layout, nothing to check/, 'fsck on a tree account';
-
-# ---- a conversion cut short is finished by the next
+# ---- a conversion cut short is finished by the next (dave: the same tree)
+my $dave = $mk->('dave@home.test'); my $dhome = seed_tree("$sroot/$dave"); index_tree($dave, $dhome);
 $Hearth::Drive::Convert::ABORT_AFTER = 3;
-($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); is $rc, 1, 'it stopped'; like $o, qr/the conversion stopped: aborted after 3 files .* run it again: it goes on where it stopped/, 'and says to run it again' or diag $o;
+($rc, $o, $x) = $run->('convert', '--account', 'dave@home.test'); is $rc, 1, 'it stopped'; like $o, qr/the conversion stopped: aborted after 3 files .* run it again: it goes on where it stopped/, 'and says to run it again' or diag $o;
 $Hearth::Drive::Convert::ABORT_AFTER = undef;
-is $S->layout_of($carol), 'tree', 'no marker yet'; ok((grep { -f } glob("$home/blobs/*/*")) == 3, 'three blobs so far'); ok -e "$home/Work" || -e "$home/Photos" || -e "$home/top.txt", 'part of the tree is still there';
-($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); is $rc, 0, 'the second run finishes it' or diag "$x\n$o";
-like $o, qr/^carol\@home\.test: converted \d+ folders, (\d+) files/m, 'a report'; my ($moved_now) = $o =~ /converted \d+ folders, (\d+) files/; ok $moved_now < 9 && $moved_now >= 6, "the rest of the files ($moved_now) were moved, not all nine again";
-is $S->layout_of($carol), 'blobs-v1'; is scalar(grep { -f } glob("$home/blobs/*/*")), 9, 'nine blobs in all'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $carol), 9, 'nine file rows, each once';
-($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'fsck clean after the resumed run' or diag $o;
-system('rm', '-rf', "$d/export"); ($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); is_deeply snapshot("$d/export"), \%expect, 'and the export equals the original again';
+is $S->layout_of($dave), 'tree', 'no marker yet'; ok((grep { -f } glob("$dhome/blobs/*/*")) == 3, 'three blobs so far'); ok -e "$dhome/Work" || -e "$dhome/Photos" || -e "$dhome/top.txt", 'part of the tree is still there';
+($rc, $o, $x) = $run->('convert', '--account', 'dave@home.test'); is $rc, 0, 'the second run finishes it' or diag "$x\n$o";
+like $o, qr/^dave\@home\.test: converted \d+ folders, (\d+) files/m, 'a report'; my ($moved_now) = $o =~ /converted \d+ folders, (\d+) files/; ok $moved_now < 9 && $moved_now >= 6, "the rest of the files ($moved_now) were moved, not all nine again";
+is $S->layout_of($dave), 'blobs-v1'; is scalar(grep { -f } glob("$dhome/blobs/*/*")), 9, 'nine blobs in all'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $dave), 9, 'nine file rows, each once';
+($rc, $o, $x) = $run->('fsck', '--account', 'dave@home.test'); is $rc, 0, 'fsck clean after the resumed run' or diag $o;
+system('rm', '-rf', "$d/export"); ($rc, $o, $x) = $run->('export', 'dave@home.test', "$d/export"); is_deeply snapshot("$d/export"), \%expect, 'and the export equals the original again';
 
 # ---- fsck finds and fixes; the purge drops old trash by rows
 my $orphan = "$home/blobs/ab/abababab-0000-4000-8000-000000000000"; make_path("$home/blobs/ab"); spew_atomic($orphan, 'orphan');
 spew_atomic("$home/tmp/stale", 'x'); utime time - 90000, time - 90000, "$home/tmp/stale"; spew_atomic("$home/tmp/fresh", 'y');
 my $top = $S->resolve($carol, 'top.txt'); spew_atomic($S->blob_path($top), 'top and more');
-($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 1, 'problems: exit 1'; like $o, qr/9 files checked, 0 missing, 1 size mismatch, 1 orphan blob, 1 stale tmp write, 0 stray entries, 1 under lost\/ -- --fix/, 'named by count' or diag $o;
-($rc, $o, $x) = $run->('fsck', '--fix', '--account', 'carol@home.test'); like $o, qr/3 fixed/, 'fixed' or diag $o;
-ok !-e $orphan && -e "$home/lost/abababab-0000-4000-8000-000000000000", 'the orphan blob was set aside, never deleted'; ok !-e "$home/tmp/stale" && -e "$home/tmp/fresh", 'the stale write is gone, the fresh one stays'; is $S->item($top->{item_id})->{size}, 12, 'the size set right from the bytes';
+chmod 0660, $S->blob_path($top);
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 1, 'problems: exit 1'; like $o, qr/9 files checked, 0 missing, 1 size mismatch, 1 orphan blob, 1 stale tmp write, 0 stray entries, 3 loose modes, 1 under lost\/ -- --fix/, 'named by count (the orphan written 0644, its bucket made 0770 and the blob made 0660 are the loose modes)' or diag $o;
+($rc, $o, $x) = $run->('fsck', '--fix', '--account', 'carol@home.test'); like $o, qr/2 under lost\/, 5 fixed/, 'fixed: the size, the orphan (to lost/ before the modes were looked at), the stale write, the bucket\'s and the blob\'s modes' or diag $o;
+ok !-e $orphan && -e "$home/lost/abababab-0000-4000-8000-000000000000", 'the orphan blob was set aside, never deleted'; ok !-e "$home/tmp/stale" && -e "$home/tmp/fresh", 'the stale write is gone, the fresh one stays'; is $S->item($top->{item_id})->{size}, 12, 'the size set right from the bytes'; is((stat $S->blob_path($top))[2] & 0777, 0640, 'and its mode');
 ($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'clean again' or diag $o; unlink "$home/tmp/fresh";
 $cli->{opt}{json} = 1; ($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); delete $cli->{opt}{json}; like $o, qr/"orphans" : 0/, 'fsck --json';
 $dbh->do("UPDATE drive.items SET deleted_at = now() - interval '40 days' WHERE account_id = ? AND deleted_at IS NOT NULL AND name = 'Gone'", undef, $carol);
@@ -318,27 +333,66 @@ is $dbh->selectrow_array("SELECT value FROM drive.settings WHERE key = 'maintena
 ($rc, $o, $x) = $run->('maintenance', 'off'); like $o, qr/^drive maintenance is off$/m; ok !$S->maintenance_on; ($rc, $o, $x) = $run->('maintenance', 'nope'); like $x, qr/^usage: hearth drive maintenance/;
 # everyone at once: a converted account is skipped, an empty folder gets its marker, and the summary line
 ($rc, $o, $x) = $run->('convert'); is $rc, 0, 'convert for every account' or diag "$x\n$o"; like $o, qr/ann\@home\.test: already in the blobs-v1 layout/; like $o, qr/bob\@home\.test: converted 0 folders, 0 files/; like $o, qr/^\d+ accounts?: /m, "the summary"; is $S->layout_of($bob), 'blobs-v1';
-($rc, $o, $x) = $run->('convert', '--back'); is $rc, 0, '--back for every account' or diag "$x\n$o"; is $S->layout_of($carol), 'tree'; is $S->layout_of($bob), 'tree';
-# a lock in the way
+($rc, $o, $x) = $run->('convert', '--back'); like $x, qr/unknown option '--back'/, '--back is gone: nothing serves a tree any more (export is the readable path)';
+# a lock in the way (erin: a tree folder nobody converted yet)
+my $erin = $mk->('erin@home.test'); make_path("$sroot/$erin"); spew_atomic("$sroot/$erin/e.txt", 'e');
 { my $other = $connect->(); $other->begin_work; $other->do("SELECT pg_advisory_xact_lock(hashtext('hearth.drive.convert'))");
   my $m2 = Hearth::Drive->new(cli => $cli, name => 'drive', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });
   spew_atomic("$d/hearth2.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true }, db: { lock_wait_seconds: 1 } }\n"); $m2->{config} = Hearth::Config->new(conf_path => "$d/hearth2.conf");
-  my $o2 = ''; open my $fh, '>', \$o2; local $cli->{out} = $fh; local $cli->{err} = $fh; my $rc2 = eval { $m2->run('convert', '--account', 'bob@home.test') }; my $x2 = $@; close $fh;
+  my $o2 = ''; open my $fh, '>', \$o2; local $cli->{out} = $fh; local $cli->{err} = $fh; my $rc2 = eval { $m2->run('convert', '--account', 'erin@home.test') }; my $x2 = $@; close $fh;
   like $x2, qr/waited 5 s: another node's hearth drive convert holds the lock/, 'a second convert waits its deadline and says who holds the lock'; $other->rollback; }
-is $S->layout_of($bob), 'tree', 'and did nothing';
+is $S->layout_of($erin), 'tree', 'and did nothing';
 
-# ---- the layout from the database, and a new account's folder born in the suite's layout -------------------------------
+# ---- the layout from the database, and a new account's folder born converted ----------------------------------------------
 {   my $dora = $mk->('dora@home.test');
-    is $S->suite_layout, 'tree', 'after the --back for everyone the suite\'s layout is tree again';
-    ok !$S->has_home($dora), 'dora has no folder'; is $S->layout_of($dora), 'tree', 'no folder, suite tree: tree';
-    $S->set_suite_layout('blobs-v1'); is $S->suite_layout, 'blobs-v1'; is $S->layout_of($dora), 'blobs-v1', 'no folder, suite blobs-v1: born converted';
-    is $S->layout_of($bob), 'tree', 'bob\'s existing tree folder stays a tree whatever the suite says';
+    ok !$S->has_home($dora), 'dora has no folder'; is $S->layout_of($dora), 'blobs-v1', 'no folder: born converted, whatever the rest of the suite is in';
+    is $S->layout_of($erin), 'tree', 'erin\'s existing tree folder is a tree until hearth drive convert';
     my $root = $S->root_of($dora); ok $root->{item_id}, 'the root row'; ok -d "$sroot/$dora" && -f "$sroot/$dora/.hearth-layout", 'root_of made the folder with the marker';
+    is((stat "$sroot/$dora")[2] & 0777, 0750, 'the folder 0750 (the setgid bit comes from the root, not asked for here)');
     is $S->layout_key($dora), 'blobs-v1', 'and the database key'; ok $S->has_root_row($dora); is $S->layout_of($dora), 'blobs-v1';
     unlink "$sroot/$dora/.hearth-layout"; is $S->layout_of($dora), 'blobs-v1', 'the key decides even when the marker cannot be read';
     $S->set_layout($dora, 'tree'); is $S->layout_key($dora), '', 'set_layout tree drops the key'; is $S->layout_of($dora), 'tree', 'a folder without key or marker is a tree';
-    $S->set_suite_layout('tree'); is $S->suite_layout, 'tree';
-    eval { $S->set_suite_layout('nope') }; like $@, qr/unknown layout/;
+    $S->set_layout($dora, 'blobs-v1');
+    ok !$S->can('suite_layout') && !$S->can('set_suite_layout'), 'no suite-wide layout any more: blobs-v1 is the layout';
+}
+
+# ---- import: a directory tree from another system into the rows and blobs (the verb; as the owner) ---------------------------
+{
+    my $src = "$d/src"; make_path("$src/Photos/2025", "$src/.Trash", "$src/Docs");
+    spew_atomic("$src/readme.txt", "hello\n"); spew_atomic("$src/Photos/2025/one.jpg", 'x' x 3000); spew_atomic("$src/Docs/a.txt", 'a'); spew_atomic("$src/.Trash/old.txt", 'old'); spew_atomic("$src/.hidden", 'h');
+    utime 1_600_000_000, 1_600_000_000, "$src/readme.txt";
+    symlink '/etc/hostname', "$src/Docs/hn"; symlink $sroot, "$src/out";
+    my $fay = $mk->('fay@home.test'); $S->set_quota($fay, 1);
+    $cli->{opt}{'dry-run'} = 1; ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', 'Old files'); delete $cli->{opt}{'dry-run'};
+    is $rc, 1, 'dry run: exit 1, something would be skipped' or diag $x;
+    is $o, "skipped .hidden (not a usable name)\nskipped out (a symlink: not followed)\nskipped .Trash (the page's trash)\nskipped Docs/hn (a symlink: not followed)\nwould copy 3 files (0.0 MB) and 4 folders from $src into fay\@home.test's drive (Old files), 4 skipped\n", 'dry run says what would happen (a folder\'s files first, then its folders, each in name order)' or diag $o;
+    ok !$S->has_root_row($fay) && !-d "$sroot/$fay", 'and writes nothing: no rows, no folder';
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', 'Old files'); is $rc, 1, 'imported, exit 1 for the skipped ones' or diag $x;
+    like $o, qr/\ncopied 3 files \(0\.0 MB\) and 4 folders from \Q$src\E into fay\@home\.test's drive \(Old files\), 4 skipped\nfay\@home\.test: now using 0\.0 MB of 1 MB in 3 files\n$/, 'the report and the usage against the quota' or diag $o;
+    my $rd = $S->resolve($fay, 'Old files/readme.txt'); ok $rd, 'a row'; is slurp($S->blob_path($rd)), "hello\n", 'with its bytes'; is $rd->{mtime}, 1_600_000_000, 'mtime kept'; is((stat $S->blob_path($rd))[2] & 0777, 0640, 'the blob 0640');
+    is slurp($S->blob_path($S->resolve($fay, 'Old files/Photos/2025/one.jpg'))), 'x' x 3000, 'with its path'; ok $S->resolve($fay, 'Old files/Docs')->{is_dir}, 'the folders are rows';
+    ok !$S->resolve($fay, 'Old files/.hidden') && !$S->resolve($fay, 'Old files/Docs/hn') && !$S->resolve($fay, 'Old files/out') && !$S->resolve($fay, 'Old files/.Trash'), 'nothing hidden, no symlink, no trash';
+    is $S->layout_of($fay), 'blobs-v1', 'born converted'; is_deeply [ $S->check_modes($fay) ], [ 0, 0 ], 'tight modes';
+    spew_atomic("$src/readme.txt", "changed\n");
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', 'Old files'); is $rc, 1;
+    like $o, qr/^left alone readme\.txt \(there already; --replace overwrites\)\n/m, 'a second run leaves what is there'; like $o, qr/copied 0 files \(0\.0 MB\) and 0 folders from .*, 3 left alone, 4 skipped\n/, 'and says so'; is slurp($S->blob_path($S->item($rd->{item_id}))), "hello\n", 'untouched';
+    $cli->{opt}{verbose} = 1; ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', 'Old files', '--replace'); delete $cli->{opt}{verbose};
+    like $o, qr/^copied readme\.txt$/m, 'verbose lists the files'; like $o, qr/copied 3 files .*, 4 skipped\n/, '--replace copies over'; my $rd2 = $S->item($rd->{item_id}); is slurp($S->blob_path($rd2)), "changed\n", 'replaced: the same row'; isnt $rd2->{blob}, $rd->{blob}, 'a new blob';
+    unlink "$src/Docs/hn", "$src/out", "$src/.hidden"; system('rm', '-rf', "$src/.Trash");
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src); is $rc, 0, 'nothing skipped: exit 0' or diag $x; like $o, qr/^copied 3 files .* into fay\@home\.test's drive\nfay\@home\.test: now using 0\.0 MB of 1 MB in 6 files\n$/, 'into the top of the drive'; ok $S->resolve($fay, 'readme.txt');
+    spew_atomic("$src/Docs/a.txt/x", 'x') if 0;
+    $S->set_quota($fay, 0); spew_atomic("$src/big.bin", 'b' x 1100000); $S->set_quota($fay, 1);
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', 'More'); like $o, qr/now using 1\.1 MB of 1 MB in 10 files -- OVER THE QUOTA/, 'over the quota: said, not refused'; unlink "$src/big.bin"; $S->clear_quota($fay);
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', '../x'); like $x, qr/^usage: hearth drive import: --into must name a folder/, 'no climbing out with --into';
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src, '--into', '.Trash/x'); like $x, qr/^usage: hearth drive import: --into/, 'nor into the trash';
+    ($rc, $o, $x) = $run->('import', 'nobody@home.test', $src); like $x, qr/no account nobody/, 'unknown account';
+    ($rc, $o, $x) = $run->('import', 'erin@home.test', $src); like $x, qr/erin\@home\.test's folder is still in the old tree layout: sudo hearth drive convert --account erin\@home\.test first/, 'a tree folder takes nothing until it is converted';
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', "$d/nope"); like $x, qr/is not a directory/, 'the source must be a directory';
+    ($rc, $o, $x) = $run->('import', 'fay@home.test'); like $x, qr/^usage: hearth drive import <email> <dir>/, 'usage';
+    # a file where a folder would go, and the other way round
+    spew_atomic("$src/Docs/a.txt", 'a'); make_path("$src/readme.txt.d"); rename "$src/readme.txt.d", "$src/clash" ; spew_atomic("$src/clash/inside.txt", 'i');
+    { my $r = $S->resolve($fay, 'readme.txt'); $S->rename($r, 'clash') }
+    ($rc, $o, $x) = $run->('import', 'fay@home.test', $src); like $o, qr/^skipped clash \(a file stands where the folder would go\)$/m, 'a file where a folder would go: skipped, with what is under it' or diag $o;
 }
 
 done_testing;

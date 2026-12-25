@@ -66,7 +66,7 @@ RFC 4918 class 1 and 2 (`DAV: 1, 2`, `MS-Author-Via: DAV`), everything an ordina
 - **MKCOL** (405 on a name that is taken, 409 when the folder above is missing, 415 with a body).
 - **GET and HEAD**: the daemon decides and names the file (`Content-Type`, `ETag`, `Last-Modified`,
   `Content-Disposition: inline`) and hands nginx the blob with `X-Accel-Redirect` to the site's internal
-  `/_blob/` location over the root, so **ranges, resumes and sendfile are nginx's**; the `ETag` stays the
+  `/_hearth/blob/` location over the root, so **ranges, resumes and sendfile are nginx's**; the `ETag` stays the
   daemon's, the one PROPFIND gave. A GET on a folder is a plain HTML listing.
 - **PUT** streams the body into the store's `tmp/` as it arrives and renames it into place when it is whole;
   `Content-Length` is checked against the quota first (507) and against `max_file_mb` (413); 201 for a new
@@ -117,30 +117,32 @@ nginx keeps a request-rate limit on the site (`hearth_webdav`: 50 a second per c
 With `webdav` enabled on a node, the drive site's `/dav/` location is proxied to the daemon (nginx tells it
 with `X-Hearth-Prefix: /dav`, so every href it writes carries the prefix, and a `Destination` or a tagged
 `If:` under `/dav/` is understood). A mount made against `https://drive.<base_domain>/dav/` keeps working,
-with the trash and the shared locks of the new door. `features.drive.nginx_dav: true` keeps nginx's `dav`
-module on that node for one release while the new door is tried (`hearth doctor` notes it); release 3 of
-the drive's plan drops the module and `libnginx-mod-http-dav-ext` from the drive's packages.
+with the trash and the shared locks of this door. Without the feature on the node, `/dav/` answers
+`503 WebDAV is served by the webdav feature: sudo hearth enable webdav`: nginx's `dav` module, which served the
+names on the disk until 0.98, is gone with the names (`docs/drive.md`, "The layout on disk"), and
+`libnginx-mod-http-dav-ext` is no longer among the drive's packages.
 
-An account whose files are still in the old tree layout (before `hearth drive convert` ran for it) is answered
-`503 this account's files have not been converted yet` with `Retry-After: 600`; `hearth webdav status` and the
-doctor count such accounts.
+An account whose folder is still in the old tree layout (a suite upgraded from 0.98 that never ran `hearth drive
+convert`) is answered `503 this account's files have not been converted yet` with `Retry-After: 600` -- the page
+and the API say the same of it; `hearth webdav status` and the doctor count such accounts.
 
 ## The verbs and the doctor
 
 `hearth webdav status | url` (`Hearth::Daemon`'s two): is the daemon answering, which hearthd, is its database
 there, and how many accounts are not converted. `hearth doctor` reports: the drive or web feature missing on
-the node (a problem); `features.drive.nginx_dav` still on (a note); accounts in the old layout (a note).
+the node (a problem); accounts in the old layout (a note).
 `GET /healthz` on the daemon answers `{ ok, hearthd, db, root, unconverted }`.
 
 ## What hearth writes
 
 The site `webdav.<base_domain>` (`docs/web.md`: every method proxied to `127.0.0.1:8088`, `client_max_body_size`
-from the drive's `max_file_mb`, `proxy_request_buffering off`, the request limit, and the internal location
-`/_blob/` with `alias <root>/`, `etag off` and the daemon's `ETag` added back), the `/dav/` and `/_blob/`
-locations on the drive site, a drop-in `/etc/systemd/system/hearth-webdav.service.d/hearth-root.conf` when
-`features.drive.root` is not the default (the unit runs with `ProtectSystem=strict` and may write under the
-root alone), `RequiresMountsFor=` on shared storage, and the badips rule. The daemon runs as `hearth-drive`
-in group `www-data`, like the drive's, so both daemons read and write the same blobs.
+from the drive's `max_file_mb`, `proxy_request_buffering off`, the request limit, and the one internal location
+`/_hearth/blob/` with `alias <root>/`, `etag off` and the daemon's `ETag` added back -- the same block the drive
+site carries, rendered by `Hearth::Drive::Store::blob_location`), the `/dav/` location on the drive site, a drop-in
+`/etc/systemd/system/hearth-webdav.service.d/hearth-root.conf` when `features.drive.root` is not the default (the
+unit runs with `ProtectSystem=strict` and may write under the root alone), `RequiresMountsFor=` on shared storage,
+and the badips rule. The daemon runs as `hearth-drive` in group `www-data`, like the drive's, so both daemons read
+and write the same blobs (the directories `2750`, the blobs `0640`: nginx reads them, nobody but the daemons writes).
 
 ## Metrics it exposes
 

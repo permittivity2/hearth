@@ -39,7 +39,7 @@ use Hearth::Storage;
 # <host>-<stamp> holds /etc/hearth, the stage with the database dump, the extra paths and
 # every store root reads itself. On a share bind-mounted into an unprivileged container,
 # root is a foreign user to the storage server: the mailboxes (vmail 2770, Dovecot's
-# per-domain directories 2700 under it), the drive (hearth-drive:www-data 2770) and the
+# per-domain directories 2700 under it), the drive (hearth-drive:www-data 2750) and the
 # collections (radicale 0770) open to their owner alone -- a storage server with
 # manage-gids ignores the groups a client sends, and a 2700 directory shuts the group out
 # anyway. Such a store gets an archive of its own, <host>-<store>-<stamp> (mail, drive,

@@ -1,5 +1,5 @@
-# The search: the sources (notes through a fake database handle, files in a temp
-# folder, calendar and contacts through canned Radicale answers), the page
+# The search: the sources (notes through a fake database handle, files through a canned drive
+# daemon, calendar and contacts through canned Radicale answers), the page
 # (Hearth::Search::App under Test::Mojo with fake sources) and the CLI module.
 use v5.36;
 use Test::More;
@@ -47,23 +47,32 @@ $dbh->{rows} = [ map { { note_id => $_, title => "n$_", body => '', snippet => '
 $r = Hearth::Search::Sources->new(dbh => $dbh)->notes($ann, 'n');
 is scalar @{ $r->{hits} }, 20, 'cut to the limit'; is $r->{total}, 25; ok $r->{more}, 'and says there are more'; ok !defined $r->{hits}[0]{url}, 'no notes app known: no link';
 
-# ---- files: names under the account's folder
-make_path("$d/drive/1/Photos/2026", "$d/drive/1/Docs", "$d/drive/2");
-spew_atomic("$d/drive/1/Photos/2026/holiday.jpg", 'x' x 2048); spew_atomic("$d/drive/1/Docs/Holiday plans.txt", 'y'); spew_atomic("$d/drive/1/budget.ods", 'z'); spew_atomic("$d/drive/1/.hidden-holiday", 'h');
-spew_atomic("$d/drive/2/holiday-of-bob.txt", 'b'); symlink "$d/drive/2", "$d/drive/1/link";
-$src = Hearth::Search::Sources->new(drive_root => "$d/drive", urls => { drive => 'https://drive.home.test' });
+# ---- files: the drive daemon's rows, asked as the person (a canned /api/find here; the daemon itself is t/25-drive.t's)
+my %drive_hits = (holiday => [ { name => 'holiday.jpg', rel => 'Photos/2026/holiday.jpg', is_dir => 0, size => 2048, mtime => 1_765_000_000 }, { name => 'Holiday plans.txt', rel => 'Docs/Holiday plans.txt', is_dir => 0, size => 1, mtime => 1_765_100_000 } ],
+                  'photos 2026' => [ { name => '2026', rel => 'Photos/2026', is_dir => 1, size => undef, mtime => 1_765_000_000 }, { name => 'holiday.jpg', rel => 'Photos/2026/holiday.jpg', is_dir => 0, size => 2048, mtime => 1_765_000_000 } ]);
+my @drive_asked;
+my $drive_http = sub ($method, $url, $headers, $body) {
+    push @drive_asked, $url;
+    return { status => 404, content => '' } unless $url =~ m{/api/find\?q=([^&]*)};
+    my $q = Mojo::Util::url_unescape($1); utf8::decode($q);
+    my $hits = $drive_hits{$q} // [];
+    return { status => 200, content => Mojo::JSON::encode_json({ total => scalar @$hits, more => 0, truncated => 0, indexed => 1, hits => $hits }) };
+};
+my $drive_token = sub ($a) { return ('onetoken', sub { }) };
+$src = Hearth::Search::Sources->new(drive_url => 'http://127.0.0.1:8083', http => $drive_http, token => $drive_token, urls => { drive => 'https://drive.home.test' });
 is_deeply [ $src->kinds ], ['files'];
-$r = $src->files($ann, 'holiday');
-is $r->{total}, 2, "ann's two holiday files, not bob's, not the dot file, not through the symlink";
-is_deeply [ sort map { $_->{title} } @{ $r->{hits} } ], [ 'Holiday plans.txt', 'holiday.jpg' ], 'case-insensitive';
+my $acct0 = { %$ann, session_id => 's' x 48 };
+$r = $src->files($acct0, 'holiday');
+is $r->{total}, 2, "ann's two holiday files, as the daemon answered them";
+is_deeply [ sort map { $_->{title} } @{ $r->{hits} } ], [ 'Holiday plans.txt', 'holiday.jpg' ];
 my ($h) = grep { $_->{title} eq 'holiday.jpg' } @{ $r->{hits} };
 is $h->{kind}, 'file'; is $h->{snippet}, 'in Photos/2026'; is $h->{size}, 2048; is $h->{url}, 'https://drive.home.test/d/Photos/2026/holiday.jpg', 'a download link'; like $h->{when}, qr/^\d{4}-\d\d-\d\d \d\d:\d\d$/;
-$r = $src->files($ann, 'photos 2026');
-is $r->{total}, 2, 'every word must appear somewhere in the path'; is_deeply [ sort map { $_->{kind} } @{ $r->{hits} } ], [ 'file', 'folder' ], 'folders are hits too';
+$r = $src->files($acct0, 'photos 2026');
+is $r->{total}, 2; is_deeply [ sort map { $_->{kind} } @{ $r->{hits} } ], [ 'file', 'folder' ], 'folders are hits too';
 my ($f) = grep { $_->{kind} eq 'folder' } @{ $r->{hits} }; is $f->{url}, 'https://drive.home.test/f/Photos/2026', 'a folder link'; ok !defined $f->{size};
-is $src->files($ann, 'nothing-like-this')->{total}, 0; is $src->files($ann, '  ')->{total}, 0, 'no words, no hits';
-is $src->files({ account_id => 9 }, 'holiday')->{total}, 0, 'no folder yet: nothing';
-ok !$r->{truncated}, 'a small folder is searched to the end';
+is $src->files($acct0, 'nothing-like-this')->{total}, 0; is $src->files($acct0, '  ')->{total}, 0, 'no words, no hits (and the daemon not asked)';
+ok !$r->{truncated};
+is_deeply [ Hearth::Search::Sources->new(urls => { drive => 'https://drive.home.test' })->kinds ], [], 'no drive daemon address: no files source (nothing is walked here any more)';
 
 # ---- calendar and contacts: canned Radicale answers
 my (@dav, %answer);
@@ -102,9 +111,10 @@ like $r->{calendar}{error}, qr/calendar server answered 500/, 'a failing source 
 is_deeply $r->{calendar}{hits}, [];
 # all: every source asked for, each on its own
 $answer{PROPFIND} = $ms->('<D:response><D:href>/ann%40home.test/home/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Home</D:displayname></D:prop></D:propstat></D:response>');
-$src = Hearth::Search::Sources->new(dbh => $dbh, drive_root => "$d/drive", radicale => 'http://radicale.test', http => $http);
-is_deeply [ sort keys %{ $src->all($ann, 'holiday') } ], [ 'calendar', 'contacts', 'files', 'notes' ], 'all four';
-is_deeply [ sort keys %{ $src->all($ann, 'holiday', 'files', 'notes', 'nope') } ], [ 'files', 'notes' ], 'only the ones asked for, unknown kinds ignored';
+my $both_http = sub ($method, $url, $headers, $body) { return $url =~ m{/api/find} ? $drive_http->($method, $url, $headers, $body) : $http->($method, $url, $headers, $body) };
+$src = Hearth::Search::Sources->new(dbh => $dbh, drive_url => 'http://127.0.0.1:8083', token => $drive_token, radicale => 'http://radicale.test', http => $both_http);
+is_deeply [ sort keys %{ $src->all($acct0, 'holiday') } ], [ 'calendar', 'contacts', 'files', 'notes' ], 'all four';
+is_deeply [ sort keys %{ $src->all($acct0, 'holiday', 'files', 'notes', 'nope') } ], [ 'files', 'notes' ], 'only the ones asked for, unknown kinds ignored';
 
 # ---- the page
 {
@@ -279,15 +289,6 @@ is_deeply Hearth::Search::Sources::parse_range(undef, undef), {};
     unlike $db->{sql}[3][0], qr/updated_at::date/, 'no range: no clause';
     is_deeply $rs->range, {}, 'the range is readable';
     $rs->range({ from => 'x', to => '2026-12-01' }); is_deeply $rs->range, { to => '2026-12-01' }, 'the setter validates';
-}
-{
-    use Time::Local qw(timelocal);
-    utime timelocal(0, 0, 12, 15, 10, 2026), timelocal(0, 0, 12, 15, 10, 2026), "$d/drive/1/Photos/2026/holiday.jpg";     # 2026-11-15
-    utime timelocal(0, 0, 23, 1, 11, 2026), timelocal(0, 0, 23, 1, 11, 2026), "$d/drive/1/Docs/Holiday plans.txt";          # 2026-12-01 23:00
-    my $fs = Hearth::Search::Sources->new(drive_root => "$d/drive", range => { from => '2026-11-01', to => '2026-12-01' });
-    is_deeply [ sort map { $_->{title} } @{ $fs->files($ann, 'holiday')->{hits} } ], [ 'Holiday plans.txt', 'holiday.jpg' ], 'files: both inside (the last day counts to 23:59:59)';
-    is_deeply [ map { $_->{title} } @{ Hearth::Search::Sources->new(drive_root => "$d/drive", range => { from => '2026-11-16' })->files($ann, 'holiday')->{hits} } ], [ 'Holiday plans.txt' ], 'files: from the 16th: the November one is out';
-    is_deeply [ map { $_->{title} } @{ Hearth::Search::Sources->new(drive_root => "$d/drive", range => { to => '2026-11-30' })->files($ann, 'holiday')->{hits} } ], [ 'holiday.jpg' ], 'files: until the 30th: the December one is out';
 }
 {
     my @sent;
@@ -564,7 +565,7 @@ is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like j
     is_deeply [ $nm->register_client ], [], 'no mail here: no client';
 }
 
-# ---- files: asked of the drive daemon as the person (one token for mail and files), a fallback walk without its address
+# ---- files: asked of the drive daemon as the person (one token for mail and files); without its address there is no files source
 {
     my (@req, $mint, $gone);
     my $find = { total => 22, more => 1, truncated => 1, hits => [ { name => 'findme-report.txt', rel => 'Docs/findme-report.txt', is_dir => 0, size => 2048, mtime => 1_766_000_000 },
@@ -608,9 +609,9 @@ is_deeply [ $bare->sources_here ], [], 'nothing enabled: nothing to ask'; like j
     $bad = $ds->(token => sub { die "no database\n" })->all($acct, 'x', 'files'); is $bad->{files}{error}, 'could not ask the drive', 'no token, no ask';
     $bad = $ds->(token => undef)->all($acct, 'x', 'files'); is $bad->{files}{error}, 'could not ask the drive', 'no way to make a token';
     is_deeply $ds->()->files($acct, '  '), { hits => [], total => 0, error => undef }, 'no words, nothing asked';
-    # the fallback: no address, a readable root
-    my $fb = Hearth::Search::Sources->new(drive_root => "$d/drive", urls => { drive => 'https://drive.home.test' });
-    is $fb->files($ann, 'holiday')->{total}, 2, 'no drive address: the walk here, the same answer'; is_deeply [ sort keys %{ $fb->files($ann, 'holiday')->{hits}[0] } ], [ sort keys %$h ], 'with the same hit shape';
+    # no address: no files source, and the probe says so
+    my $fb = Hearth::Search::Sources->new(urls => { drive => 'https://drive.home.test' });
+    is_deeply [ $fb->kinds ], [], 'no drive address: files are not a source here'; eval { $fb->files_probe }; like $@, qr/^no drive daemon address: the files are not searched here/, 'the probe says why';
     # the probe text
     like $ds->()->files_probe, qr{^asks the drive daemon at http://127\.0\.0\.1:8083 \(a signed-in session does the search\); /healthz answers$}, 'probe: where, and that it is alive';
     eval { $ds->(http => sub { return { status => 502, content => '' } })->files_probe }; like $@, qr/drive daemon at http:\/\/127\.0\.0\.1:8083 does not answer/, 'probe: a dead daemon';

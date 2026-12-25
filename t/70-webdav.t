@@ -5,7 +5,8 @@
 # (streamed, 201/204, quota 507, on a folder 405, a missing parent 409), DELETE to the trash, COPY and MOVE (Overwrite,
 # Depth, into itself), LOCK and UNLOCK (exclusive only, the conflict 423, the inherited infinity lock, expiry, refresh,
 # a lock on a missing name makes an empty file), the If header's forms, NFD -> NFC, the /dav prefix, the old tree
-# layout 503 -- and the feature module (the site, the drive site's /dav/ proxied to it, the checks, the bad-ips rule).
+# layout 503 -- and the feature module (the site with the one internal blob location the drive site shares, the drive
+# site's /dav/ proxied to it or answering 503 without the feature, the checks, the bad-ips rule).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -175,11 +176,11 @@ $a->put_ok('/' => 'x')->status_is(405);
 $a->put_ok('/Work/big.bin' => ('x' x (1048576 + 10)))->status_is(413, 'over max_file_mb (1 here)');
 ok !$store->resolve(1, 'Work/big.bin'), 'nothing kept of it';
 $a->put_ok('/Work/empty.txt' => '')->status_is(201, 'an empty file'); is $store->resolve(1, 'Work/empty.txt')->{size}, 0;
-$a->get_ok('/Work/report.txt')->status_is(200)->header_like('X-Accel-Redirect' => qr{^/_blob/1/blobs/[0-9a-f]{2}/[0-9a-f-]{36}$}, 'GET: nginx serves the blob')
+$a->get_ok('/Work/report.txt')->status_is(200)->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/1/blobs/[0-9a-f]{2}/[0-9a-f-]{36}$}, 'GET: nginx serves the blob (the one internal location the drive site has too)')
    ->header_is('Content-Type' => 'text/plain')->header_is(ETag => $a->tx->res->headers->etag)->header_like('Last-Modified' => qr/GMT$/)->header_like('Content-Disposition' => qr/^inline; filename="report\.txt"; filename\*=UTF-8''report\.txt$/)->content_is('');
 my $accel = $a->tx->res->headers->header('X-Accel-Redirect');
-is "$d/root$accel" =~ s{^\Q$d/root\E/_blob}{$d/root}r, $store->blob_path($row), 'the redirect names the blob under the root';
-$a->head_ok('/Work/report.txt')->status_is(200)->header_like('X-Accel-Redirect' => qr{^/_blob/});
+is "$d/root$accel" =~ s{^\Q$d/root\E/_hearth/blob}{$d/root}r, $store->blob_path($row), 'the redirect names the blob under the root';
+$a->head_ok('/Work/report.txt')->status_is(200)->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/});
 $a->get_ok('/Work/')->status_is(200)->content_type_like(qr{^text/html})->content_like(qr{<a href="/Work/report\.txt">report\.txt</a>})->content_like(qr{<title>Work</title>}, 'a folder GET is a plain listing');
 $a->get_ok('/nothing.txt')->status_is(404);
 {   # without nginx (the sandbox runner): the bytes themselves, with ranges
@@ -430,7 +431,8 @@ my ($site) = $m->http_sites;
 is $site->{name}, 'webdav'; is $site->{host}, 'webdav'; ok !$site->{auth}, 'no auth_request: the daemon checks Basic itself'; is $site->{proxy}, 'http://127.0.0.1:8088'; is $site->{metrics}, 'http://127.0.0.1:8088';
 is_deeply $site->{limit}, { zone => 'hearth_webdav', rate => '50r/s', burst => 200 }, 'a request limit per client (a PROPFIND storm), no sign-in path to single out';
 like $site->{extra}, qr/client_max_body_size 300m;\n\s+proxy_request_buffering off;/, 'big files, streamed';
-like $site->{extra}, qr{location /_blob/ \{\n\s+internal;\n\s+alias \Q$d\E/root/;\n\s+etag off;\n\s+add_header ETag \$upstream_http_etag;\n\s+\}}, 'the internal blob location over the root, the daemon\'s ETag kept';
+like $site->{extra}, qr{location \^~ /_hearth/blob/ \{\n\s+internal;\n\s+alias \Q$d\E/root/;\n\s+etag off;\n(?:\s+add_header [^\n]+\n)*\s+add_header ETag \$upstream_http_etag;}, 'the internal blob location over the root, the daemon\'s ETag kept';
+is $site->{extra}, "    client_max_body_size 300m;\n    proxy_request_buffering off;\n" . Hearth::Drive::Store::blob_location("$d/root"), 'the block is Hearth::Drive::Store\'s: the one the drive site renders too';
 is_deeply [ $m->firewall_ports ], [], 'loopback only'; is_deeply [ $m->data ], [], 'nothing of its own to forget: the files are the drive\'s';
 is_deeply $m->check->{problems}, [], 'no problems with drive and web on' or diag explain $m->check;
 {
@@ -438,10 +440,9 @@ is_deeply $m->check->{problems}, [], 'no problems with drive and web on' or diag
     my $c2 = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $cli2 = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $c2 }, 'Hearth::CLI';
     my $m2 = Hearth::WebDAV->new(cli => $cli2, name => 'webdav', config => $c2, fcfg => { enabled => 1 }, runner => $runner, http => $http); $m2->{wait_tries} = 1;
     like join("\n", @{ $m2->check->{problems} }), qr/^webdav needs the drive feature on this node \(sudo hearth enable drive\)$/m, 'without drive: a problem';
-    spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true, nginx_dav: true }, webdav: { enabled: true }, web: { enabled: true } }\n");
+    spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true }, webdav: { enabled: true }, web: { enabled: true } }\n");
     my $c3 = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $cli3 = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $c3 }, 'Hearth::CLI';
     my $m3 = Hearth::WebDAV->new(cli => $cli3, name => 'webdav', config => $c3, fcfg => { enabled => 1 }, runner => $runner, http => $http); $m3->{wait_tries} = 1;
-    like join("\n", @{ $m3->check->{notes} }), qr/features\.drive\.nginx_dav is on: drive\.example\.com\/dav\/ is still nginx's WebDAV module/, 'nginx_dav still on: a note';
     # health with unconverted accounts: a note, and status says so
     $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok","root":"ok","unconverted":2}) };
     like join("\n", @{ $m3->check->{notes} }), qr/2 accounts still in the old file layout: WebDAV answers 503 for them until sudo hearth drive convert runs/, 'unconverted accounts: a note';
@@ -454,19 +455,16 @@ like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-webdav\.service\.d\/hearth-root\.co
 @ch = $m->prepare; unlike "@ch", qr/wrote/, 'second prepare: nothing to write';
 { local $ENV{HEARTH_DRIVE_ROOT}; my @c = mod()->prepare; like "@c", qr/removed \Q$d\E\/systemd\/hearth-webdav\.service\.d\/hearth-root\.conf/, 'the default root again: the drop-in goes' }
 @ch = mod()->prepare; @ch = $m->forget; like "@ch", qr/removed .*hearth-root\.conf/, 'forget removes the drop-in';
-# the drive site: /dav/ proxied to the daemon when webdav is enabled on the node; nginx's module when it is not, or when nginx_dav says so
+# the drive site: /dav/ proxied to the daemon when webdav is enabled on the node; a 503 with the words when it is not
 my $drive = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cfg, fcfg => { enabled => 1, max_file_mb => 300 }, runner => $runner, http => $http);
 my ($dsite) = $drive->http_sites;
-like $dsite->{extra}, qr{location /dav/ \{\n\s+proxy_pass http://127\.0\.0\.1:8088;\n\s+proxy_http_version 1\.1;\n\s+proxy_request_buffering off;\n(?:\s+proxy_set_header [^\n]+\n)+\s+proxy_set_header X-Hearth-Prefix /dav;\n\s+\}}, 'the drive site\'s /dav/ goes to the webdav daemon with the prefix header';
+like $dsite->{extra}, qr{location /dav/ \{\n\s+auth_request off;\n\s+proxy_pass http://127\.0\.0\.1:8088;\n\s+proxy_http_version 1\.1;\n\s+proxy_request_buffering off;\n(?:\s+proxy_set_header [^\n]+\n)+\s+proxy_set_header X-Hearth-Prefix /dav;\n\s+\}}, 'the drive site\'s /dav/ goes to the webdav daemon with the prefix header, no auth_request (the daemon checks Basic)';
 like $dsite->{extra}, qr{location = /dav \{\n\s+return 301 /dav/;\n\s+\}}, 'and /dav without the slash is sent to /dav/';
-like $dsite->{extra}, qr{location /_blob/ \{\n\s+internal;\n\s+alias \Q$d\E/root/;}, 'with the internal blob location';
-unlike $dsite->{extra}, qr/dav_methods|dav_ext_methods|drive_auth/, 'nginx\'s dav module is out of the site';
+like $dsite->{extra}, qr{location \^~ /_hearth/blob/ \{\n\s+internal;\n\s+alias \Q$d\E/root/;}, 'with the internal blob location';
+is scalar(() = $dsite->{extra} =~ /^\s+internal;$/mg), 1, 'exactly one internal location on the drive site (the page\'s downloads and the webdav daemon\'s share it)';
+unlike $dsite->{extra}, qr/dav_methods|dav_ext_methods|drive_auth|_blob\//, 'nginx\'s dav module and the old blob locations are out of the site';
 like $dsite->{extra}, qr{location /s/ \{}, 'the public links stay';
 {
-    spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true, nginx_dav: true }, webdav: { enabled: true, listen: 'http://127.0.0.1:9999' }, web: { enabled: true } }\n");
-    my $c4 = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $cli4 = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $c4 }, 'Hearth::CLI';
-    my ($s4) = Hearth::Drive->new(cli => $cli4, name => 'drive', config => $c4, fcfg => { enabled => 1, nginx_dav => 1 }, runner => $runner, http => $http)->http_sites;
-    like $s4->{extra}, qr/dav_methods PUT DELETE MKCOL COPY MOVE;/, 'nginx_dav: true keeps nginx\'s module for one release'; unlike $s4->{extra}, qr/X-Hearth-Prefix/;
     spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true }, webdav: { enabled: true, listen: 'http://127.0.0.1:9999' }, web: { enabled: true } }\n");
     my $c5 = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $cli5 = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $c5 }, 'Hearth::CLI';
     my ($s5) = Hearth::Drive->new(cli => $cli5, name => 'drive', config => $c5, fcfg => { enabled => 1 }, runner => $runner, http => $http)->http_sites;
@@ -474,13 +472,14 @@ like $dsite->{extra}, qr{location /s/ \{}, 'the public links stay';
     spew_atomic("$d/hearth.conf", "base_domain: example.com\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true }, web: { enabled: true } }\n");
     my $c6 = Hearth::Config->new(conf_path => "$d/hearth.conf"); my $cli6 = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => $c6 }, 'Hearth::CLI';
     my ($s6) = Hearth::Drive->new(cli => $cli6, name => 'drive', config => $c6, fcfg => { enabled => 1 }, runner => $runner, http => $http)->http_sites;
-    like $s6->{extra}, qr/dav_methods PUT DELETE MKCOL COPY MOVE;/, 'without the webdav feature: nginx\'s module as before';
+    like $s6->{extra}, qr{location /dav \{\n\s+auth_request off;\n\s+default_type text/plain;\n\s+return 503 "WebDAV is served by the webdav feature: sudo hearth enable webdav\\n";\n\s+\}}, 'without the webdav feature: /dav answers 503 with the words (nginx\'s module is history)';
+    unlike $s6->{extra}, qr/dav_methods|X-Hearth-Prefix/;
 }
 # the whole site renders through the web feature's renderer (nginx syntax is checked on the node; here that the pieces land)
 {
     require Hearth::Web;
     my $conf = Hearth::Web->new(cli => $cli, name => 'web', config => $cfg, fcfg => { enabled => 1 })->render({ name => 'webdav', hosts => ['webdav.example.com'], kind => 'proxy', proxy => $site->{proxy}, auth => 0, extra => $site->{extra}, limit => $site->{limit} });
-    like $conf, qr/limit_req zone=hearth_webdav burst=200 nodelay;/, 'the limit on the site'; like $conf, qr{location /_blob/ \{}, 'the blob location'; like $conf, qr{location / \{\n\s+proxy_pass http://127\.0\.0\.1:8088;}, 'the pass';
+    like $conf, qr/limit_req zone=hearth_webdav burst=200 nodelay;/, 'the limit on the site'; like $conf, qr{location \^~ /_hearth/blob/ \{}, 'the blob location'; like $conf, qr{location / \{\n\s+proxy_pass http://127\.0\.0\.1:8088;}, 'the pass';
 }
 # bad-ips: the journal line has a rule, 20 in 10 minutes
 {

@@ -369,10 +369,9 @@ my @MAIL = (
 
 # ---- the drive, notes and search: relayed to the apps' own routes (Hearth::API::Relay; docs/api.md "Drive", "Notes", "Search") --------------
 my $RELAYED = 'The answer is the drive app\'s own, relayed as it is: its status, its JSON, its words.';
-# every item of the drive's answers carries its id (docs/drive.md "The layout on disk": on a converted account the row's own, stable
-# across renames and moves; on a folder still in the tree layout the index's row id, null until the index has seen the entry),
-# parent_id, is_dir, kind, size, modified and created (ISO 8601 UTC; created null on the tree layout, where it is not known)
-my $IDS = 'Each item carries `id` and `parent_id` -- on a converted account (`hearth drive convert`) the row\'s own, which a rename or a move never changes; on a folder still in the tree layout the index\'s row id, null until the index has seen the entry -- `is_dir`, `kind`, `size`, `modified` and `created` (ISO 8601, UTC; `created` is null on the tree layout).';
+# every item of the drive's answers carries its id (docs/drive.md "The layout on disk": the row's own, stable across renames and
+# moves), parent_id, is_dir, kind, size, modified and created (ISO 8601 UTC)
+my $IDS = 'Each item carries `id` and `parent_id` (the row\'s own, which a rename or a move never changes), `is_dir`, `kind`, `size`, `modified` and `created` (ISO 8601, UTC).';
 my $BY_ID = 'Named by `path` or by `id` (an item\'s id from drive-list or drive-find); an id that is not one of your items answers 404, whoever\'s it is.';
 my @DRIVE = (
     {
@@ -389,7 +388,7 @@ my @DRIVE = (
     {
         id => 'drive-tree', title => 'List the sub-folders', method => 'GET', path => '/drive/tree', who => 'signed-in', scope => 'read',
         summary => 'The sub-folders of a folder, and whether each has folders of its own.',
-        description => 'On a converted account each folder carries its `id`, `parent_id`, `is_dir`, `kind` ("folder"), `modified` and `created` too; a folder still in the tree layout answers name, rel and children alone.',
+        description => 'Each folder carries its `id`, `parent_id`, `is_dir`, `kind` ("folder"), `modified` and `created` too.',
         params => [ { name => 'dir', in => 'query', about => 'The folder; empty or left out for the top.', example => 'Photos' } ],
         response => '{"dir": "Photos", "folders": [{"id": 41, "parent_id": 12, "name": "2026", "rel": "Photos/2026", "children": true, "is_dir": true, "kind": "folder", "modified": "2026-12-01T09:12:44Z", "created": "2026-11-30T20:00:00Z"}, {"id": 42, "parent_id": 12, "name": "Scans", "rel": "Photos/Scans", "children": false, "is_dir": true, "kind": "folder", "modified": "2026-12-01T09:12:44Z", "created": "2026-11-30T20:00:00Z"}]}',
     },
@@ -411,7 +410,7 @@ my @DRIVE = (
                     { name => 'person', in => 'query', about => 'A person the index knows in a photo.', example => 'Ada' }, { name => 'tag', in => 'query', about => 'A tag.', example => 'beach' },
                     { name => 'since', in => 'query', about => 'Changed since this unix time.', example => '1766000000' }, { name => 'until', in => 'query', about => 'Changed until this unix time.', example => '1767000000' } ],
         response => '{"total": 1, "more": false, "truncated": false, "indexed": true, "hits": [{"id": 57, "parent_id": 12, "name": "a.jpg", "rel": "Photos/a.jpg", "is_dir": false, "size": 123456, "mtime": 1766486412, "modified": "2026-12-20T18:03:10Z", "created": "2026-12-20T18:03:10Z", "kind": "image"}]}',
-        notes => [ 'Each hit from the index carries `id` and `parent_id` (the row\'s), `modified` and `created` as drive-list says them; a hit from the walk (before the first sweep of a tree-layout folder) has neither id.' ],
+        notes => [ 'Each hit carries `id` and `parent_id` (the row\'s), `modified` and `created` as drive-list says them.' ],
     },
     {
         id => 'drive-download', title => 'Download a file', method => 'GET', path => '/drive/file', who => 'signed-in', scope => 'read',
@@ -438,22 +437,22 @@ my @DRIVE = (
         curl => "curl -s -X POST '\$b/api/v1/drive/upload' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F dir=Photos -F file=\@a.jpg -F file=\@b.jpg",
         perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/drive/upload' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {dir => 'Photos', file => {file => 'a.jpg'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
         response => '{"ok": true, "uploaded": 2, "folders": 0, "skipped": [], "notice": "2 files uploaded.", "items": [{"id": 57, "path": "Photos/a.jpg", "name": "a.jpg", "size": 123456}, {"id": 59, "path": "Photos/b.jpg", "name": "b.jpg", "size": 234567}]}',
-        notes => [ 'A body that is not multipart answers 400; a folder that is not there 404.', '`items` (the id, path, name and size of each file that went in) is answered on a converted account; a folder still in the tree layout answers the counts alone.' ],
+        notes => [ 'A body that is not multipart answers 400; a folder that is not there 404.', '`items` is the id, path, name and size of each file that went in.' ],
     },
     {
         id => 'drive-mkdir', title => 'Make a folder', method => 'POST', path => '/drive/mkdir', who => 'signed-in', scope => 'write',
         summary => 'A new folder inside one of yours.',
         params => [ { name => 'dir', in => 'body', about => 'The folder to make it in; empty for the top.', example => 'Photos' }, { name => 'name', in => 'body', required => 1, about => 'The new folder\'s name.', example => '2027' } ],
         response => '{"ok": true, "path": "Photos/2027", "id": 61, "parent_id": 12, "notice": "Folder 2027 created."}',
-        notes => [ 'A name already there answers 409 `{"error": "there is already something called 2027 here"}`; a name that will not do 400; a folder that is not there 404.', '`id` and `parent_id` are answered on a converted account.' ],
+        notes => [ 'A name already there answers 409 `{"error": "there is already something called 2027 here"}`; a name that will not do 400; a folder that is not there 404.' ],
     },
     {
         id => 'drive-rename', title => 'Rename a file or folder', method => 'POST', path => '/drive/rename', who => 'signed-in', scope => 'write',
         summary => 'A new name in the same folder.',
-        description => 'On a converted account the item keeps its id, and the links and grants on it follow (a share names its row); on a folder still in the tree layout they keep pointing at the old path, as on the page. ' . $BY_ID,
+        description => 'The item keeps its id, and the links and grants on it follow (a share names its row). ' . $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos/a.jpg' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '57' }, { name => 'name', in => 'body', required => 1, about => 'Its new name.', example => 'b.jpg' } ],
         response => '{"ok": true, "path": "Photos/b.jpg", "id": 57, "notice": "Renamed to b.jpg."}',
-        notes => [ '409 when something of that name is there already (on a converted account a name differing only by case counts as taken), 404 when the item is not, 400 for a name that will not do.' ],
+        notes => [ '409 when something of that name is there already (a name differing only by case counts as taken), 404 when the item is not, 400 for a name that will not do.' ],
     },
     {
         id => 'drive-move', title => 'Move files or folders', method => 'POST', path => '/drive/move', who => 'signed-in', scope => 'write',
@@ -461,7 +460,7 @@ my @DRIVE = (
         description => 'Each item is moved on its own; one that cannot go -- a name taken there, a folder into itself, gone meanwhile -- is in `failed` with why, the rest go. `ok` is true when at least one moved. The items are named by `paths`, by `ids`, or both.',
         params => [ { name => 'paths', in => 'body', about => 'The items to move, by path.', example => ['Photos/a.jpg', 'Photos/Scans'] }, { name => 'ids', in => 'body', about => 'The items to move, by id.', example => [57, 42] }, { name => 'to', in => 'body', required => 1, about => 'The folder to move them into; "/" or "" is the top.', example => 'Albums' } ],
         response => '{"ok": true, "done": ["Photos/a.jpg", "Photos/Scans"], "ids": [57, 42], "count": 2, "failed": [], "notice": "2 items moved to Albums."}',
-        notes => [ 'Neither paths nor ids answers 400. `ids` in the answer is on a converted account.' ],
+        notes => [ 'Neither paths nor ids answers 400. `ids` in the answer are the rows that moved.' ],
     },
     {
         id => 'drive-delete', title => 'Move to the trash', method => 'DELETE', path => '/drive/item', who => 'signed-in', scope => 'write',
@@ -469,19 +468,19 @@ my @DRIVE = (
         description => $BY_ID . ' Either may repeat for several.',
         params => [ { name => 'path', in => 'query', about => 'The file or folder; may repeat for several.', example => 'Photos/a.jpg' }, { name => 'id', in => 'query', about => 'The item\'s id instead of its path; may repeat.', example => '57' } ],
         response => '{"ok": true, "done": ["Photos/a.jpg"], "ids": [57], "count": 1, "failed": [], "notice": "a.jpg moved to the trash.", "trashed": 1}',
-        notes => [ 'One item that is not there answers 404; with several, each is reported in `done` or `failed`. `ids` in the answer is on a converted account.' ],
+        notes => [ 'One item that is not there answers 404; with several, each is reported in `done` or `failed`. `ids` in the answer are the rows that went to the trash.' ],
     },
     {
         id => 'drive-trash', title => 'List the trash', method => 'GET', path => '/drive/trash', who => 'signed-in', scope => 'read',
         summary => 'What is in the trash: each item\'s name there, its original name, where it came from, when, its kind and size.',
-        description => 'Each item carries `deleted_at` (ISO 8601, UTC; `at` is the same as a unix time), `from` (the folder it came from, as a path; "" for the top or a folder since gone), `is_dir` and `kind`. On a converted account it carries its `id` (what drive-restore and drive-destroy take: two items of one name may sit in the trash together), `deleted_from` (that folder\'s id, null when gone), `modified` and `created`; on a folder still in the tree layout `id` and `deleted_from` are null and `name` is the item\'s name in the trash.',
+        description => 'Each item carries `deleted_at` (ISO 8601, UTC; `at` is the same as a unix time), `from` (the folder it came from, as a path; "" for the top or a folder since gone), `is_dir` and `kind`. It carries its `id` (what drive-restore and drive-destroy take: two items of one name may sit in the trash together), `deleted_from` (that folder\'s id, null when gone), `modified` and `created`.',
         response => '{"items": [{"id": 57, "name": "a.jpg", "original_name": "a.jpg", "from": "Photos", "deleted_from": 12, "at": 1766486412, "deleted_at": "2026-12-23T10:00:12Z", "kind": "file", "is_dir": false, "size": 123456, "modified": "2026-12-20T18:03:10Z", "created": "2026-12-20T18:03:10Z"}], "total": 1}',
         notes => [ 'The trash is emptied of items older than features.drive.trash_days (30) by the drive\'s own timer.' ],
     },
     {
         id => 'drive-restore', title => 'Restore from the trash', method => 'POST', path => '/drive/trash/restore', who => 'signed-in', scope => 'write',
         summary => 'An item goes back where it came from (or to the top folder when that is gone).',
-        description => 'The item by `id` (from drive-trash; a converted account) or by `name`; a name the trash holds twice answers 409 and asks for the id.',
+        description => 'The item by `id` (from drive-trash) or by `name`; a name the trash holds twice answers 409 and asks for the id.',
         params => [ { name => 'name', in => 'body', about => 'The item\'s name in the trash, from drive-trash (this or id).', example => 'a.jpg' }, { name => 'id', in => 'body', about => 'The item\'s id, from drive-trash.', example => '57' } ],
         response => '{"ok": true, "id": 57, "name": "a.jpg", "restored_to": "Photos", "path": "Photos/a.jpg"}',
         notes => [ 'An item that is not in the trash answers 404 `{"error": "no such item in the trash"}`.' ],
@@ -489,7 +488,7 @@ my @DRIVE = (
     {
         id => 'drive-destroy', title => 'Delete from the trash for good', method => 'DELETE', path => '/drive/trash/#name', who => 'signed-in', scope => 'write',
         summary => 'One item of the trash is deleted for good; its files and bytes are given back.',
-        description => 'The item by its name in the trash, or -- with `id` (a converted account, where two items of one name may sit in the trash) -- by its id, the name then standing for nothing (`-` will do).',
+        description => 'The item by its name in the trash, or -- with `id` (two items of one name may sit in the trash) -- by its id, the name then standing for nothing (`-` will do).',
         params => [ { name => 'name', in => 'path', required => 1, about => 'The item\'s name in the trash (any word when id is given).', example => 'a.jpg' }, { name => 'id', in => 'query', about => 'The item\'s id, from drive-trash; it wins over the name.', example => '57' } ],
         response => '{"ok": true, "id": 57, "name": "a.jpg", "files": 1, "bytes": 123456}',
     },
@@ -501,7 +500,7 @@ my @DRIVE = (
     {
         id => 'drive-shares', title => 'List what I share', method => 'GET', path => '/drive/shares', who => 'signed-in', scope => 'read',
         summary => 'Every public link you made and every person you shared with.',
-        description => '`path` is the item\'s path as it stands now (on a converted account a share names its row and follows a rename or a move; `id` is that row, null on a folder still in the tree layout).',
+        description => '`path` is the item\'s path as it stands now (a share names its row and follows a rename or a move; `id` is that row).',
         response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "id": 12, "kind": "folder", "expires": "expires 2026-12-27 10:00", "expired": false, "downloads": 0, "since": "2026-12-20 10:00"}], "people": [{"grant_id": 3, "path": "Photos", "id": 12, "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00"}]}',
     },
     {
@@ -510,7 +509,7 @@ my @DRIVE = (
         description => $BY_ID,
         params => [ { name => 'path', in => 'body', about => 'The file or folder (this or id).', example => 'Photos' }, { name => 'id', in => 'body', about => 'The item\'s id instead of its path.', example => '12' }, { name => 'expires_days', in => 'body', about => '1, 7 (the default), 30, or 0 for a link that never expires.', example => 7 } ],
         response => '{"ok": true, "id": 12, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "expires": "expires 2026-12-27 10:00", "downloads": 0}]}',
-        notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400. `id` in the answer is on a converted account.' ],
+        notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400.' ],
     },
     {
         id => 'drive-unshare', title => 'Take a link back', method => 'DELETE', path => '/drive/shares/#token', who => 'signed-in', scope => 'write',
