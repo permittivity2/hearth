@@ -587,9 +587,9 @@ jobs:
           sudo hearth fleet status | tee /tmp/fleet-status.out | grep -E "^$(hostname -s | tr A-Z a-z) \($ip\)\s+$(hearth version | awk '{print $2}')\s+.*\s+ok" >/dev/null
           grep -x "1 node, all ok" /tmp/fleet-status.out >/dev/null
           sudo hearth fleet doctor | grep -E "^$(hostname -s | tr A-Z a-z): healthy$" >/dev/null
-          sudo hearth fleet apply | tee /tmp/fleet-apply.out | grep -E "^$(hostname -s | tr A-Z a-z): applied$" >/dev/null
+          sudo hearth fleet apply | tee /tmp/fleet-apply.out | grep -E "^$(hostname -s | tr A-Z a-z)( \((canary|wave [0-9]+|masters( [0-9]+)?|self)\))?: applied$" >/dev/null   # a row says its wave since 0.93.0
           grep -x "1 node, all ok" /tmp/fleet-apply.out >/dev/null
-          sudo hearth fleet upgrade | tee /tmp/fleet-upgrade.out | grep -E "^$(hostname -s | tr A-Z a-z): already $(hearth version | awk '{print $2}')$" >/dev/null
+          sudo hearth fleet upgrade | tee /tmp/fleet-upgrade.out | grep -E "^$(hostname -s | tr A-Z a-z)( \((canary|wave [0-9]+|masters( [0-9]+)?|self)\))?: already $(hearth version | awk '{print $2}')$" >/dev/null
           grep -x "1 node, all ok" /tmp/fleet-upgrade.out >/dev/null
           sudo journalctl -t hearth-fleet --no-pager | grep "POST /jobs/upgrade ok" >/dev/null
           sudo hearth fleet nodes | grep -E "^$ip\s+answering\s+$(hostname -s | tr A-Z a-z).example.com\s+$(hearth version | awk '{print $2}')\s+" >/dev/null
