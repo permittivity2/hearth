@@ -1,3 +1,31 @@
+hearthd (0.93.0) unstable; urgency=medium
+
+  [ fleet ]
+  * `hearth fleet upgrade` and `hearth fleet apply` run in waves: one node
+    first (the canary: the first plain pool member, or features.fleet.canary,
+    or --canary), then one node of every pool at a time, concurrently, the
+    vip holders and the database leader last in their pools, the node
+    running the command last of all. A wave never holds two members of a
+    pool (db, dns, edge, mail, webmail, calendar, drive, notes, search,
+    backupserver, metrics server, monitor), read from the nodes' status
+    answers. A failed canary stops the run before anything else; a failed
+    job finishes its wave and stops; a node not ok afterwards is asked again
+    at the end. --serial keeps the one-at-a-time walk; --parallel caps a
+    wave (10); the rows and journal lines say the wave. A 33-node roll-out
+    that took 24 minutes should take about 9.
+  * The status answer carries pools, vip_holder, db_leader and master.
+
+  [ db ]
+  * Two advisory locks make concurrent applies safe: the roles and grants
+    run under one lock on the shared database, a module's schema migrations
+    under one per module (the second node finds them recorded and runs
+    nothing). Every wait has a deadline -- features.db.lock_wait_seconds
+    (60, at least 5) -- after which the step fails with a plain error naming
+    the lock, never a hang; PostgreSQL drops an advisory lock when the
+    holder's connection ends, so a crashed hearth cannot keep one. The four
+    retries on "tuple concurrently updated" stay as the safety net.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 22:44:37 -0600
 hearthd (0.92.0) unstable; urgency=medium
 
   [ db ]
