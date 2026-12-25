@@ -613,7 +613,7 @@ jobs:
           sudo test -f /etc/hearth/fleet/master.key
           sudo hearth doctor | grep "note fleet.user/fleet.ssh are no longer used" >/dev/null
           sudo rm /etc/hearth/config.d/fleet-user.yml
-          sudo hearth fleet status >/dev/null
+          sudo hearth fleet status || { sudo hearth status; sudo hearth doctor; systemctl --failed --no-legend; exit 1; }   # on a failure, say which feature
           # the fleet overview: the timer the key tied (the box is its own master with fleet.nodes), the file for the admin
           # page (0640 root:hearth), the grid in the terminal, the page and its JSON for ann (an admin), fleet.prom for the
           # metrics server here, and the Grafana dashboard among the provisioned ones
