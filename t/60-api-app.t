@@ -81,8 +81,10 @@ for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' alread
 is scalar(@{ $app->abilities }) - $n0, 7, 'nothing refused was recorded';
 my $n1 = scalar @{ $app->abilities };     # one more test ability is added below (the scope guard); the health count is read before it
 
-# ---- the index, the health, the unknown path
-$t->get_ok('/api/v1')->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store');
+# ---- the index (behind the token, like the reference), the health, the unknown path
+$t->get_ok('/api/v1')->status_is(401)->content_type_like(qr{^application/json})->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'the catalogue too: no token, no index');
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token opens no index');
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('s' x 48) })->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store', 'an administrator\'s token: the whole index');
 my @idx = grep { $_->{id} =~ /^(ping|whoami|fleet-peek)$/ } @{ $t->tx->res->json->{abilities} };
 is_deeply [ map { [ @$_{qw(id method path who scope)} ] } sort { $a->{id} cmp $b->{id} } @idx ],
           [ [ 'fleet-peek', 'GET', '/api/v1/test/admin/fleet', 'admin', 'admin' ], [ 'ping', 'GET', '/api/v1/ping', 'anyone', undef ], [ 'whoami', 'GET', '/api/v1/test/me', 'signed-in', 'read' ] ], 'the index: id, method, the full path, who, scope';
@@ -100,8 +102,11 @@ ok $seen{whoami} && $seen{ping}, 'a plain account\'s index: the user abilities';
 $t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('s' x 48) })->status_is(200);
 %seen = map { $_->{id} => 1 } @{ $t->tx->res->json->{abilities} };
 ok $seen{'fleet-peek'}, 'an administrator\'s index (a write session token): the admin abilities too';
-$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(200);
-ok((grep { $_->{id} eq 'fleet-peek' } @{ $t->tx->res->json->{abilities} }), 'an unknown token: the full catalogue, as with none (the index is not the reference)');
+# the abilities for anyone stay reachable without a token: the door (the shipped sign-in, refresh and accept-invitation are
+# registered here too; with no body they answer 400, never 401)
+$t->post_ok('/api/v1/auth/login')->status_is(400)->json_is('/error', 'email and password are required', 'sign-in without a token: reachable, the body is what is missing');
+$t->post_ok('/api/v1/auth/refresh')->status_is(400)->json_is('/error', 'refresh_token is required', 'refresh without a token: reachable');
+$t->post_ok('/api/v1/auth/accept-invitation')->status_is(400)->json_is('/error', 'token and password are required', 'accept-invitation without a token: reachable');
 @{ $store->{asked} } = ();     # the index asked the resolver; the guard tests below count from nothing
 $t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n1);
 $t->get_ok('/api/v1/ping')->status_is(200)->json_is('/pong', Mojo::JSON->true, 'an ability for anyone needs no token');

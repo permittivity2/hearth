@@ -1270,7 +1270,7 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
         my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->ua->max_redirects(0);
         $tp->post_ok('/login' => form => { email => 'plain@home.test', password => 'open sesame' })->status_is(302);
         $tp->get_ok('/account/api')->status_is(200)->element_exists('#api-auth')->element_exists('#api-blocks')->element_exists_not('#api-admin', 'no admin group for a plain account')
-          ->content_unlike(qr/needs the one-hour admin token/, 'no group marked as needing the admin token (the step-up ability itself is everyone''s to read)')->content_unlike(qr/ADMIN_TOKEN/)->element_exists_not('details#api-fleet')->element_exists('details#api-account')
+          ->content_unlike(qr/needs the one-hour admin token/, 'no group marked as needing the admin token (the step-up ability itself is there for everyone to read)')->content_unlike(qr/ADMIN_TOKEN/)->element_exists_not('details#api-fleet')->element_exists('details#api-account')
           ->content_like(qr{hearth-cli login plain\@home\.test</code>}, 'the sign-in line as the person, no --ca on a Let\'s Encrypt suite')->content_unlike(qr/ --ca /)->content_unlike(qr/sudo hearth cert ca/);
         # the api feature elsewhere in the suite: the overview names it, the item shows
         delete $t->app->hearth->{features}{api};

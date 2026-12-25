@@ -113,8 +113,10 @@ the Activity pages show API actions like any other.
 
 ## The abilities
 
-`GET /api/v1` is the live index: `{"version": "v1", "hearthd": "...", "abilities": [{id, title,
-method, path, who, scope, summary}]}`. A placeholder in a path shows in braces, `/api/v1/blocks/{address}`,
+`GET /api/v1` is the live index, behind the token like the reference (the catalogue too: 401 without
+one) and listing what the token's account may use: `{"version": "v1", "hearthd": "...", "abilities": [{id,
+title, method, path, who, scope, summary}]}`. hearth-cli reads it right after signing in and caches it.
+ A placeholder in a path shows in braces, `/api/v1/blocks/{address}`,
 in the index as on every page, whatever the route spells it (`:name`, or `#name` for a segment that may
 hold a dot). `who` is `anyone`, `signed-in` or `admin`. Lists are envelopes,
 `{"items": [...], "total": N}`, with `"next"` when there is more. `DELETE` deletes, `PATCH` changes
@@ -171,8 +173,9 @@ https://api.<bd>/skill/SKILL.md      a Claude Code skill: ask the person for a t
 The files carry `Cache-Control: private` and no CORS header any more (nothing is public). The examples
 name `you@example.com`, `$TOKEN` and, on an admin ability, `$ADMIN_TOKEN` (the one-hour admin token),
 never a real address or token. A page whose ability is gone is removed at the next apply, in either set.
-`GET /api/v1`, the live index, stays answerable without a token -- it is the catalogue a client reads
-before it signs in -- and with a token lists the account's abilities, like `llms.txt`.
+`GET /api/v1`, the live index, is behind the token as well -- the catalogue too: 401 without one, the
+account's abilities with one, like `llms.txt`. What answers without a token is `/healthz` and the
+abilities for anyone: sign-in, refresh, accept-invitation.
 
 **The account page's API section** (`docs/login.md`, "The API"): `account.<bd>/api`, behind the session
 like the rest of the account page, renders the same records for the signed-in person -- the abilities

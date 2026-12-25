@@ -323,7 +323,7 @@ SKIP: {
     my $last_event = sub { my $e = $S->{events}[-1]; return { %$e, d => JSON::PP->new->decode($e->{details}) } };
 
     # ---- the index knows every ability of the two halves
-    $t->get_ok('/api/v1')->status_is(200);
+    $t->get_ok('/api/v1' => $H->('admin'))->status_is(200, "the index, with an administrator's token");
     my %ids = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
     ok $ids{$_}, "ability $_ in the index" for qw(account set-account activity my-addresses blocked-list block-address unblock-address block-link set-block-link
                                                    list-accounts show-account invite set-status set-password grant-role revoke-role set-limits delete-account

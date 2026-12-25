@@ -272,7 +272,7 @@ SKIP: {
     my ($ANN, $PERS, $BOB) = ('a' x 48, 'p' x 48, 'b' x 48);
     my $needed = 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
     # the index names the five abilities
-    my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1')->status_is(200)->tx->res->json->{abilities} };
+    my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1' => $auth->($ANN))->status_is(200)->tx->res->json->{abilities} };   # the index is behind the token too
     is_deeply [ map { [ @{ $idx{$_} }{qw(method path who scope)} ] } qw(admin-token second-factor enrol-totp confirm-totp remove-totp) ],
         [ [ 'POST', '/api/v1/auth/admin-token', 'signed-in', 'write' ], [ 'GET', '/api/v1/auth/second-factor', 'signed-in', 'write' ], [ 'POST', '/api/v1/auth/second-factor/totp', 'signed-in', 'write' ],
           [ 'POST', '/api/v1/auth/second-factor/totp/confirm', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/second-factor/totp', 'signed-in', 'write' ] ], 'the five abilities: method, path, who, scope';

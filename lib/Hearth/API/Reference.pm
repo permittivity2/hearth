@@ -178,7 +178,7 @@ sub llms_txt ($self) {
 
 - Getting started: $b/getting-started.md
 - Everything on one page: $b/reference.md (as data: $b/reference.json)
-- The live index: $b/api/v1
+- The live index (with the token, like every page here): $b/api/v1
 - A Claude Code skill: $b/skill/SKILL.md
 
 EOT
@@ -376,7 +376,8 @@ $skill
 
 ## 7. Everything else
 
-`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON.
+`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON
+(with the token, like every page here).
 `$b/skill/SKILL.md` -- a Claude Code skill that looks every call up here before writing it.
 EOT
 }
@@ -418,8 +419,8 @@ Rules:
   exactly that. Ask the person for the six-digit code from their authenticator app only then -- never before it is
   needed -- post it with the sign-in token, use the token it answers for the admin calls, and step up again when it
   expires; `hearth-cli` does all of this on the first admin command. Never try an admin ability with an ordinary token.
-- The live index, `$b/api/v1`, says which abilities this server has; a page that is not in `llms.txt` does not exist
-  for this account.
+- The live index, `$b/api/v1` (with the token), says which abilities this server has for this account; a page that is
+  not in `llms.txt` does not exist for it.
 EOT
 }
 
