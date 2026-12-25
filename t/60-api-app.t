@@ -1,7 +1,8 @@
 # The API app (Hearth::API::App under Test::Mojo with a fake identity store): the ability registry,
-# the guards against a mocked token resolver, the JSON 404 and 500, the index, the audit helper, the
-# reference files served. The abilities exercised here are the test's own; the shipped ones are the
-# modules' (t/63-api-reference.t checks those).
+# the guards against a mocked token resolver, the JSON 404 and 500, the index (every ability without a
+# token, the account's with one), the audit helper, the reference files served behind the token -- the
+# full set to an administrator, the user set to everyone else. The abilities exercised here are the
+# test's own; the shipped ones are the modules' (t/63-api-reference.t checks those).
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -77,8 +78,10 @@ for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' alread
 }
 is scalar(@{ $app->abilities }) - $n0, 7, 'nothing refused was recorded';
 
-# ---- the index, the health, the unknown path
-$t->get_ok('/api/v1')->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store');
+# ---- the index (behind the token, like the reference), the health, the unknown path
+$t->get_ok('/api/v1')->status_is(401)->content_type_like(qr{^application/json})->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'the catalogue too: no token, no index');
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token opens no index');
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('s' x 48) })->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store', 'an administrator\'s token: the whole index');
 my @idx = grep { $_->{id} =~ /^(ping|whoami|fleet-peek)$/ } @{ $t->tx->res->json->{abilities} };
 is_deeply [ map { [ @$_{qw(id method path who scope)} ] } sort { $a->{id} cmp $b->{id} } @idx ],
           [ [ 'fleet-peek', 'GET', '/api/v1/test/admin/fleet', 'admin', 'admin' ], [ 'ping', 'GET', '/api/v1/ping', 'anyone', undef ], [ 'whoami', 'GET', '/api/v1/test/me', 'signed-in', 'read' ] ], 'the index: id, method, the full path, who, scope';
@@ -94,11 +97,26 @@ my %path = map { $_->{id} => $_->{path} } @{ $t->tx->res->json->{abilities} };
 is $path{'end-test-session'}, '/api/v1/test/sessions/{id}', 'the index: a :id placeholder shows as {id}';
 is $path{'unblock-test-address'}, '/api/v1/test/blocks/{address}', 'the index: a #address placeholder shows as {address}';
 is_deeply [ grep { m{/[:#*][A-Za-z_]} } values %path ], [], 'no raw placeholder anywhere in the index';
+# with a token the index is the account's: a plain account sees no admin ability, an administrator every one (the token's
+# scope does not matter: it is the role that decides what one may ever use)
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200);
+my %seen = map { $_->{id} => 1 } @{ $t->tx->res->json->{abilities} };
+ok $seen{whoami} && $seen{ping}, 'a plain account\'s index: the user abilities'; ok !$seen{'fleet-peek'}, 'and no admin ability';
+$t->get_ok('/api/v1' => { Authorization => 'Bearer ' . ('s' x 48) })->status_is(200);
+%seen = map { $_->{id} => 1 } @{ $t->tx->res->json->{abilities} };
+ok $seen{'fleet-peek'}, 'an administrator\'s index (a write session token): the admin abilities too';
+# the abilities for anyone stay reachable without a token: the door (the shipped sign-in, refresh and accept-invitation are
+# registered here too; with no body they answer 400, never 401)
+$t->post_ok('/api/v1/auth/login')->status_is(400)->json_is('/error', 'email and password are required', 'sign-in without a token: reachable, the body is what is missing');
+$t->post_ok('/api/v1/auth/refresh')->status_is(400)->json_is('/error', 'refresh_token is required', 'refresh without a token: reachable');
+$t->post_ok('/api/v1/auth/accept-invitation')->status_is(400)->json_is('/error', 'token and password are required', 'accept-invitation without a token: reachable');
+@{ $store->{asked} } = ();     # the index asked the resolver; the guard tests below count from nothing
 $t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n0 + 7);
 $t->get_ok('/api/v1/ping')->status_is(200)->json_is('/pong', Mojo::JSON->true, 'an ability for anyone needs no token');
-for my $p ('/api/v1/nothing', '/api/v1/test/me/extra', '/api/v2', '/api', '/nothing/at/all') {
+for my $p ('/api/v1/nothing', '/api/v1/test/me/extra', '/api/v2', '/nothing/at/all') {
     $t->get_ok($p)->status_is(404)->content_type_like(qr{^application/json})->json_is('/error', 'no such ability', "$p: the JSON 404");
 }
+$t->get_ok('/api')->status_is(401)->json_is('/error', 'not signed in', '/api is shaped like a reference page: the token first, then the 404 (below)');
 $t->post_ok('/api/v1/ping')->status_is(404)->json_is('/error', 'no such ability', 'the wrong method is no ability either');
 $t->get_ok('/api/v1/test/boom')->status_is(500)->content_type_like(qr{^application/json})->json_is('/error', 'something went wrong on the server', 'a handler that dies: a JSON 500');
 unlike $t->tx->res->body, qr/kaboom/, 'and the message stays in the log';
@@ -143,24 +161,43 @@ $app->ability(id => 'anon-audit', title => 'Anonymous audit', method => 'POST', 
 $t->post_ok('/api/v1/test/anon')->status_is(200);
 is_deeply $store->{audit}[-1], { account_id => 7, event => 'test.anon', details => { via => 'api', note => 'x' } }, 'account_id in the detail names the account (a sign-in, before there is a token)';
 
-# ---- the reference files: nothing written yet, then served as they are
-$t->get_ok('/')->status_is(503)->json_is('/error', 'the reference has not been written yet (sudo hearth api docs)', 'no reference yet: the front page says so');
-$t->get_ok('/llms.txt')->status_is(503); $t->get_ok('/skill/SKILL.md')->status_is(503); $t->get_ok('/reference.json')->status_is(503);
-$t->get_ok('/ping.md')->status_is(404)->json_is('/error', 'no such ability', 'a page that is not there');
-make_path("$d/docs/skill");
-spew_atomic("$d/docs/getting-started.md", "# Getting started\n"); spew_atomic("$d/docs/llms.txt", "# Hearth API\n- Ping\n"); spew_atomic("$d/docs/ping.md", "# Ping\n");
-spew_atomic("$d/docs/reference.json", qq({"version":"v1"}\n)); spew_atomic("$d/docs/skill/SKILL.md", "---\nname: hearth-api\n---\n"); spew_atomic("$d/docs/secret.conf", "no\n");
-$t->get_ok('/')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->header_is('Access-Control-Allow-Origin', '*')->content_is("# Getting started\n", '/ is getting-started.md');
-$t->get_ok('/getting-started.md')->status_is(200)->content_is("# Getting started\n");
-$t->get_ok('/llms.txt')->status_is(200)->content_type_is('text/plain;charset=UTF-8')->header_is('Access-Control-Allow-Origin', '*')->content_like(qr/^# Hearth API/);
-$t->get_ok('/ping.md')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_is("# Ping\n");
-$t->get_ok('/ping')->status_is(200)->content_is("# Ping\n", '/<id> is the page too');
-$t->get_ok('/reference.json')->status_is(200)->content_type_is('application/json;charset=UTF-8')->json_is('/version', 'v1');
-$t->get_ok('/skill/SKILL.md')->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_like(qr/name: hearth-api/);
-$t->get_ok('/secret.conf')->status_is(404)->json_is('/error', 'no such ability', 'only .md, .json and .txt are served');
-$t->get_ok('/secret')->status_is(404)->json_is('/error', 'no such ability');
-$t->get_ok('/Ping.md')->status_is(404, 'the names are lowercase'); $t->get_ok('/skill/other.md')->status_is(404); $t->get_ok('/skill')->status_is(404);
-$t->get_ok('/..%2Fsecret.conf')->status_is(404, 'nothing climbs out of the directory');
-$t->post_ok('/ping.md')->status_is(404, 'the reference is read, not written');
+# ---- the reference files: behind the token (any scope), nothing written yet, then served as they are -- the full set to
+# an administrator, the user set (docs/user/) to a plain account
+for my $p ('/', '/getting-started.md', '/llms.txt', '/ping.md', '/ping', '/reference.md', '/reference.json', '/skill/SKILL.md') {
+    $t->get_ok($p)->status_is(401)->content_type_like(qr{^application/json})->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', "$p: no token, no page");
+}
+$t->get_ok('/llms.txt' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token opens no page either');
+$t->get_ok('/' => $R)->status_is(503)->json_is('/error', 'the reference has not been written yet (sudo hearth api docs)', 'no reference yet: the front page says so');
+$t->get_ok('/llms.txt' => $R)->status_is(503); $t->get_ok('/skill/SKILL.md' => $R)->status_is(503); $t->get_ok('/reference.json' => $R)->status_is(503);
+$t->get_ok('/ping.md' => $R)->status_is(404)->json_is('/error', 'no such ability', 'a page that is not there');
+make_path("$d/docs/skill"); make_path("$d/docs/user/skill");
+spew_atomic("$d/docs/getting-started.md", "# Getting started\n"); spew_atomic("$d/docs/llms.txt", "# Hearth API\n- Ping\n- Fleet peek\n"); spew_atomic("$d/docs/ping.md", "# Ping\n"); spew_atomic("$d/docs/fleet-peek.md", "# Fleet peek\n");
+spew_atomic("$d/docs/reference.json", qq({"version":"v1","view":"admin"}\n)); spew_atomic("$d/docs/skill/SKILL.md", "---\nname: hearth-api\n---\nadmin too\n"); spew_atomic("$d/docs/secret.conf", "no\n");
+spew_atomic("$d/docs/user/getting-started.md", "# Getting started (user)\n"); spew_atomic("$d/docs/user/llms.txt", "# Hearth API\n- Ping\n"); spew_atomic("$d/docs/user/ping.md", "# Ping\n");
+spew_atomic("$d/docs/user/reference.json", qq({"version":"v1","view":"user"}\n)); spew_atomic("$d/docs/user/skill/SKILL.md", "---\nname: hearth-api\n---\n");
+# a plain account (a read token is enough): the user set
+$t->get_ok('/' => $R)->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->header_is('Cache-Control', 'private, max-age=300')->content_is("# Getting started (user)\n", '/ is getting-started.md, the user set')
+  ->header_isnt('Access-Control-Allow-Origin', '*', 'no CORS header any more: nothing of the reference is public');
+$t->get_ok('/getting-started.md' => $W)->status_is(200)->content_is("# Getting started (user)\n", 'a write token of the same plain account: the same set');
+$t->get_ok('/llms.txt' => $R)->status_is(200)->content_type_is('text/plain;charset=UTF-8')->content_is("# Hearth API\n- Ping\n", 'llms.txt without the admin ability');
+$t->get_ok('/ping.md' => $R)->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_is("# Ping\n");
+$t->get_ok('/ping' => $R)->status_is(200)->content_is("# Ping\n", '/<id> is the page too');
+$t->get_ok('/fleet-peek.md' => $R)->status_is(404)->json_is('/error', 'no such ability', 'an admin ability\'s page is not there for a plain account');
+$t->get_ok('/fleet-peek.md' => $A)->status_is(404, 'nor for an admin-scoped token of an account without the role: the role decides');
+$t->get_ok('/reference.json' => $R)->status_is(200)->content_type_is('application/json;charset=UTF-8')->json_is('/view', 'user');
+$t->get_ok('/skill/SKILL.md' => $R)->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_like(qr/name: hearth-api/)->content_unlike(qr/admin too/);
+# an administrator (whatever the token's scope): the full set
+$t->get_ok('/' => $S)->status_is(200)->content_is("# Getting started\n", 'an administrator\'s write session token: the full set');
+$t->get_ok('/llms.txt' => $B)->status_is(200)->content_is("# Hearth API\n- Ping\n- Fleet peek\n", 'llms.txt with the admin ability');
+$t->get_ok('/fleet-peek.md' => $B)->status_is(200)->content_is("# Fleet peek\n", 'the admin ability\'s page');
+$t->get_ok('/reference.json' => $B)->status_is(200)->json_is('/view', 'admin');
+$t->get_ok('/skill/SKILL.md' => $B)->status_is(200)->content_like(qr/admin too/);
+# the shape of the names, with a token
+$t->get_ok('/secret.conf' => $R)->status_is(404)->json_is('/error', 'no such ability', 'only .md, .json and .txt are served');
+$t->get_ok('/secret' => $R)->status_is(404)->json_is('/error', 'no such ability');
+$t->get_ok('/Ping.md' => $R)->status_is(404, 'the names are lowercase'); $t->get_ok('/skill/other.md' => $R)->status_is(404); $t->get_ok('/skill' => $R)->status_is(404);
+$t->get_ok('/..%2Fsecret.conf' => $R)->status_is(404, 'nothing climbs out of the directory'); $t->get_ok('/user%2Fping.md' => $R)->status_is(404, 'nor into the other set by name');
+$t->post_ok('/ping.md' => $R)->status_is(404, 'the reference is read, not written');
+$t->get_ok('/api' => $R)->status_is(404)->json_is('/error', 'no such ability', '/api with a token: no such page');
 
 done_testing;

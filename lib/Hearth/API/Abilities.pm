@@ -1,0 +1,450 @@
+package Hearth::API::Abilities;
+use v5.36;
+use Carp ();
+
+# The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
+# parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
+# Hearth::API::Auth, ::Account and ::Admin register the routes from these records at the API daemon's startup
+# (Hearth::API::App's ability(), the one way a route is added), each binding the handler named after the id: the
+# ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this module too, with no API
+# running, for the account page's API section (docs/login.md): the abilities an account may use, each with its page
+# from Hearth::API::Reference. Nothing here touches a database.
+#
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, admin
+#   Hearth::API::Abilities::auth|account|admin()  one module's records
+#   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
+#                                                 administrator, the user ones (who anyone | signed-in) for everyone else
+#   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
+#   Hearth::API::Abilities::handler_of($class, $id)   the code ref $class::<id with _ for -> (dies when the module has none)
+#   Hearth::API::Abilities::apt_source($cfg)      the apt source line hearth-cli installs from (below)
+#
+# A record's fields are Hearth::API::App's (the comment over ability() there): who is anyone, signed-in or admin;
+# an admin ability runs on the one-hour admin token (POST /api/v1/auth/admin-token) of an account holding the admin
+# role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). The examples name
+# you@example.com and nothing that looks like a token: t/63 holds the rules.
+#
+# The apt source. The account page and getting-started say how to install hearth-cli: `sudo apt install hearth-cli`
+# from the suite's apt repository, the same one hearthd comes from. features.api.apt_source names its line
+# ("deb [signed-by=/etc/apt/keyrings/<name>.asc] https://<where>/apt unstable main") and features.api.apt_key_url where
+# the key the line names is published; without apt_source the line is read from this node's own apt sources: the
+# entry whose package list carries hearthd, else the first entry that is not the distribution's own archive.
+
+my @AUTH = (
+    {
+        id => 'sign-in', title => 'Sign in', method => 'POST', path => '/auth/login', who => 'anyone',
+        summary => 'Get a token for the account with its email and password.',
+        description => 'Makes a session for the account, like the sign-in page, and answers an access token with a refresh token. '
+                     . 'Send the access token as `Authorization: Bearer <token>` on every call; it lives `expires_in` seconds (a day by default), '
+                     . 'the refresh token as long as the session. The token carries the account\'s full power: scope `admin` for an administrator, `write` otherwise. '
+                     . 'The standard form works too, with no body: `Authorization: Basic base64(email:password)`, what `curl -sS -u you@example.com -X POST` sends after '
+                     . 'asking for the password (nothing on the command line or in the shell\'s history) and `curl -n` reads from a `~/.netrc` of mode 0600; when both are sent '
+                     . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account (or both in the Basic header, with no body).', example => 'you@example.com' },
+                    { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' } ],
+        response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
+        notes => [ 'An unknown address answers 401, the same as a wrong password.',
+                   'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
+                   'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
+                   'The sign-in shows in the account page\'s sessions list as one made through the API, with the client address and user agent.' ],
+    },
+    {
+        id => 'refresh-token', title => 'Refresh the token', method => 'POST', path => '/auth/refresh', who => 'anyone',
+        summary => 'Trade a refresh token for a new access token and refresh token.',
+        description => 'The refresh token is spent and a new pair minted, in one step. A client that lost the answer (the connection dropped) may '
+                     . 'present the same refresh token again within five minutes and gets a working pair, flagged `recovered`; a token that was '
+                     . 'signed out, or whose successor was already used, answers 401 and the client signs in again.',
+        params => [ { name => 'refresh_token', in => 'body', required => 1, about => 'The refresh token from sign-in or the last refresh.', example => '...' } ],
+        response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "recovered": false}',
+        notes => [ 'The new pair keeps the scope of the one it replaces.' ],
+    },
+    {
+        id => 'sign-out', title => 'Sign out', method => 'POST', path => '/auth/logout', who => 'signed-in', scope => 'read',
+        summary => 'End the token\'s session: this token, its refresh token and every other token of the session stop working.',
+        description => 'What the sign-in page\'s sign-out does for the session the token belongs to. A personal token has no session: it is revoked instead (revoke-token), and this answers 400.',
+        response => '{"ok": true}',
+        notes => [ 'Any token of the session may sign it out, whatever its scope.' ],
+    },
+    {
+        id => 'check-token', title => 'Check the token', method => 'GET', path => '/auth/introspect', who => 'signed-in', scope => 'read',
+        summary => 'What the token in the Authorization header is: whose, what kind, what scope, until when.',
+        description => 'The account behind the token with the token\'s own facts: `kind` is `session` (a sign-in token) or `personal`, `name` the personal token\'s name, `expires_at` when the token itself expires.',
+        response => '{"active": true, "account_id": 12, "email": "you@example.com", "display_name": "You", "roles": ["user"], "scope": "write", "kind": "session", "expires_at": "2026-12-25T10:00:00Z", "name": null}',
+        notes => [ 'A token that is not valid any more never gets here: the guard answers 401 `{"error": "not signed in"}`.' ],
+    },
+    {
+        id => 'change-password', title => 'Change the password', method => 'POST', path => '/auth/password', who => 'signed-in', scope => 'write',
+        summary => 'Set a new password; the current one is required.',
+        description => 'As on the account page: the current password must be right, the new one at least ten characters, and every other session of the account ends (its tokens with it). The token used here keeps working.',
+        params => [ { name => 'current', in => 'body', required => 1, about => 'The password as it is.', example => '...' },
+                    { name => 'new', in => 'body', required => 1, about => 'The new password, ten characters or more.', example => '...' } ],
+        response => '{"ok": true, "other_sessions_ended": 2}',
+        notes => [ 'A wrong current password answers 403 `{"error": "the current password is not right"}`.',
+                   'With a personal token there is no session of its own to keep: every session ends.' ],
+    },
+    {
+        id => 'list-sessions', title => 'List the sessions', method => 'GET', path => '/auth/sessions', who => 'signed-in', scope => 'read',
+        summary => 'Where the account is signed in: every live session, the API\'s and the browsers\'.',
+        description => 'Newest activity first. `id` is the handle end-session takes; `via` is `api` for a session the API made, null for a browser\'s; `current` marks the session the token used here belongs to.',
+        response => '{"items": [{"id": "3f9a1c2b7d4e", "created_at": "2026-12-24T09:00:00Z", "last_seen_at": "2026-12-24T09:30:00Z", "expires_at": "2027-01-23T09:00:00Z", "client": "203.0.113.9", "user_agent": "curl/8.5.0", "via": "api", "current": true}], "total": 1}',
+    },
+    {
+        id => 'end-session', title => 'End a session', method => 'DELETE', path => '/auth/sessions/:id', who => 'signed-in', scope => 'write',
+        summary => 'Sign one session out, by its id from the list.',
+        description => 'The session and every token of it stop working. Ending the current session is allowed; the token used here then answers 401.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The session\'s id from list-sessions.', example => '3f9a1c2b7d4e' } ],
+        response => '{"ok": true, "current": false}',
+        notes => [ 'A session that is not the account\'s, or is gone already, answers 404.' ],
+    },
+    {
+        id => 'sign-out-other-sessions', title => 'Sign out the other sessions', method => 'DELETE', path => '/auth/sessions', who => 'signed-in', scope => 'write',
+        summary => 'End every session of the account but the one this token belongs to.',
+        description => 'The account page\'s "sign out everywhere else". With a personal token (no session of its own) every session ends.',
+        response => '{"ok": true, "ended": 2}',
+    },
+    {
+        id => 'list-tokens', title => 'List the personal tokens', method => 'GET', path => '/auth/tokens', who => 'signed-in', scope => 'read',
+        summary => 'The account\'s personal tokens: name, scope, when made, last used, until when -- never the tokens themselves.',
+        description => 'Newest first. `id` is the handle revoke-token takes; `current` marks the token used for this call when it is one of them. The account page lists the same.',
+        response => '{"items": [{"id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "created_at": "2026-12-01T10:00:00Z", "last_used_at": "2026-12-24T08:00:00Z", "expires_at": "2027-12-01T10:00:00Z", "current": false}], "total": 1}',
+    },
+    {
+        id => 'create-token', title => 'Make a personal token', method => 'POST', path => '/auth/tokens', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A token of its own for a script or an app: named, scoped, with a life of its own, shown once.',
+        description => 'A personal token has no session: it keeps working after the person signs out, until it expires or is revoked (here, or on the account page). '
+                     . 'Scope `read` may only read, `write` (the default) reads and writes, `admin` runs the admin abilities -- only an administrator may ask for `admin`, and only with an admin token. '
+                     . 'A token never has more than its account, and a token cannot make one of a scope above its own.',
+        params => [ { name => 'name', in => 'body', required => 1, about => 'What holds it, in a few words (up to 64 characters).', example => 'laptop script' },
+                    { name => 'scope', in => 'body', required => 0, about => 'read, write or admin; write when left out.', example => 'write' },
+                    { name => 'expires_days', in => 'body', required => 0, about => 'Its life in days, 1 to 3650; 365 when left out.', example => 90 } ],
+        response => '{"token": "...", "id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "expires_at": "2027-03-24T10:00:00Z"}',
+        notes => [ 'Keep the token in a file of its own, mode 0600: it is not shown again.' ],
+    },
+    {
+        id => 'revoke-token', title => 'Revoke a personal token', method => 'DELETE', path => '/auth/tokens/:id', who => 'signed-in', scope => 'write',
+        summary => 'The token stops working now.',
+        description => 'By its id from the list. Revoking the token used for this call is allowed; it then answers 401.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The token\'s id from list-tokens.', example => '9c1d2e3f4a5b' } ],
+        response => '{"ok": true}',
+        notes => [ 'A token that is not the account\'s, or is gone already, answers 404.' ],
+    },
+    {
+        id => 'accept-invitation', title => 'Accept an invitation', method => 'POST', path => '/auth/accept-invitation', who => 'anyone',
+        summary => 'Set the first password of an invited account with the token from its invitation link.',
+        description => 'The invitation link an administrator sent reads login.<base_domain>/reset/<token>; its token is what goes here, with the password to set (ten characters or more). '
+                     . 'The link is spent, every session of the account ends, and the account signs in with the new password. A password-reset link\'s token works the same way.',
+        params => [ { name => 'token', in => 'body', required => 1, about => 'The token from the link.', example => '...' },
+                    { name => 'password', in => 'body', required => 1, about => 'The password to set, ten characters or more.', example => '...' } ],
+        response => '{"ok": true, "email": "you@example.com"}',
+        notes => [ 'A token that was spent, has expired or is unknown answers 410 `{"error": "this link is not valid any more"}`, so does one of an account that is not active.' ],
+    },
+);
+
+my @ACCOUNT = (
+    {
+        id => 'account', title => 'Show my account', method => 'GET', path => '/account', who => 'signed-in', scope => 'read',
+        summary => 'Who the token is: the account, its roles, limits and use.',
+        description => 'The account the token belongs to, as the account page shows it: address, display name, roles, status, since when, the recovery address, the own domain (every address at it is the account\'s), the mailbox and drive limits and what each holds (absent for a feature the suite does not run, or one that has not counted yet), and the token itself (kind, scope, name, expiry).',
+        response => '{"account_id": 12, "email": "you@example.com", "display_name": "You", "roles": ["user"], "status": "active", "created_at": "2026-12-01T09:00:00Z", "recovery_email": null, "domain": "you.example.com", "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {"mail": {"bytes": 3145728, "messages": 12, "counted_ago": 60}}, "token": {"kind": "session", "scope": "write", "name": null, "expires_at": "2026-12-25T09:00:00Z"}}',
+    },
+    {
+        id => 'set-account', title => 'Change my account', method => 'PATCH', path => '/account', who => 'signed-in', scope => 'write',
+        summary => 'Set the display name or the recovery address.',
+        description => 'A key given is set, one left out is kept; null or an empty string clears it. The recovery address is another address of yours that a forgotten-password link may go to instead of the mailbox you may be locked out of; it cannot be the account\'s own address.',
+        params => [ { name => 'display_name', in => 'body', about => 'The name shown beside the address, up to 100 characters.', example => 'You' },
+                    { name => 'recovery_email', in => 'body', about => 'Another address of yours, or null to clear it.', example => 'me@example.com' } ],
+        response => '{"account_id": 12, "email": "you@example.com", "display_name": "You", "recovery_email": "me@example.com", "changed": ["display_name", "recovery_email"]}',
+    },
+    {
+        id => 'activity', title => 'Show my activity', method => 'GET', path => '/account/activity', who => 'signed-in', scope => 'read',
+        summary => 'The account\'s audit log in words, newest first.',
+        description => 'Sign-ins and failures, password and status changes, addresses blocked and unblocked, the footer switch -- what the account page and the admin\'s Activity show for this account. Pages by id: pass the last item\'s id as `before` for the older ones.',
+        params => [ { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' },
+                    { name => 'before', in => 'query', about => 'Only rows older than this id (the last id of the previous page).', example => '1200' } ],
+        response => '{"items": [{"id": 1201, "at": "2026-12-23T10:40:12Z", "event": "login.ok", "words": "signed in", "who": "you@example.com", "client": "203.0.113.9", "details": {"client": "203.0.113.9"}}], "total": 1, "next": null}',
+    },
+    {
+        id => 'my-addresses', title => 'List my addresses', method => 'GET', path => '/addresses', who => 'signed-in', scope => 'read',
+        summary => 'The own domain and every masked address known, with whether each is blocked.',
+        description => 'Every account owns <local>.<base_domain> (you@example.com owns everything at you.example.com): the addresses listed are the ones mail has come to, as the block links recorded them, plus the alias rows an administrator made and the catch-alls pointed at you. Each says its kind (domain, alias, forward, catchall), whether it is blocked and since when, and when mail last came.',
+        response => '{"domain": "you.example.com", "items": [{"address": "shop@you.example.com", "kind": "domain", "blocked": false, "blocked_at": null, "blocked_via": null, "last_seen": "2026-12-20T10:00:00Z", "messages": 3}], "total": 1}',
+    },
+    {
+        id => 'blocked-list', title => 'List my blocked addresses', method => 'GET', path => '/blocks', who => 'signed-in', scope => 'read',
+        summary => 'The addresses of yours that refuse mail, newest block first.',
+        description => 'The block list every page shares: a blocked masked address is refused at the mail server\'s door. Each says when and through what it was blocked (page, block_link, cli, api).',
+        response => '{"items": [{"address": "deals@you.example.com", "kind": "domain", "blocked": true, "blocked_at": "2026-12-10T09:30:00Z", "blocked_via": "api", "last_seen": null, "messages": null}], "total": 1}',
+    },
+    {
+        id => 'block-address', title => 'Block an address', method => 'POST', path => '/blocks', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'Block one of your masked addresses: mail to it is refused from now on.',
+        description => 'An address at your own domain, one your catch-all takes, or an alias of yours. Your own address cannot be blocked (400); an address that is not yours answers 404; one blocked already answers 200 and changes nothing.',
+        params => [ { name => 'address', in => 'body', required => 1, about => 'The masked address.', example => 'deals@you.example.com' } ],
+        response => '{"address": "deals@you.example.com", "blocked": true, "how": "added"}',
+        notes => [ '`how` is `added` for an address that had no row (the own domain, a catch-all hit), `paused` for an alias row, `already` when it was blocked before.' ],
+    },
+    {
+        id => 'unblock-address', title => 'Unblock an address', method => 'DELETE', path => '/blocks/#address', who => 'signed-in', scope => 'write',
+        summary => 'Let mail through to a blocked address of yours again.',
+        description => 'The paused row of yours is resumed. An address that is not blocked, or not yours, answers 404.',
+        params => [ { name => 'address', in => 'path', required => 1, about => 'The blocked address.', example => 'deals@you.example.com' } ],
+        response => '{"address": "deals@you.example.com", "blocked": false}',
+    },
+    {
+        id => 'block-link', title => 'Show the footer switch', method => 'GET', path => '/settings/block-link', who => 'signed-in', scope => 'read',
+        summary => 'Whether your incoming mail carries the footer: the block link and the reply line.',
+        description => 'On by default. A message to one of your masked addresses gets a short footer -- a link that blocks that address in one step, and the line saying a reply goes out from the address the message came to. Off, the footer is gone and new masked addresses are no longer recorded for the addresses list. A suite without the mail feature\'s tables answers 404.',
+        response => '{"enabled": true}',
+    },
+    {
+        id => 'set-block-link', title => 'Set the footer switch', method => 'PUT', path => '/settings/block-link', who => 'signed-in', scope => 'write',
+        summary => 'Turn the footer in your incoming mail on or off.',
+        description => 'The same switch as the account page\'s; the change is audited. Addresses can still be blocked here with the footer off.',
+        params => [ { name => 'enabled', in => 'body', required => 1, about => 'true or false.', example => 'false' } ],
+        response => '{"enabled": false}',
+    },
+);
+
+my @ADMIN = (
+# ---- accounts -------------------------------------------------------------------------------------------------
+    {
+        id => 'list-accounts', title => 'Find accounts', method => 'GET', path => '/admin/accounts', who => 'admin',
+        summary => 'Search the accounts by address or name, or list them by status.',
+        description => 'With q, the search the admin page\'s box uses: accounts whose address or name contains the text, the ones whose address starts with it first (deprovisioned accounts only with all=1). Without q: the active and suspended accounts; archived=1 the archived ones alone; all=1 everyone. The page itself never lists every account -- that list grows for ever -- so prefer q.',
+        params => [ { name => 'q', in => 'query', about => 'Text of an address or a name.', example => 'ann' }, { name => 'archived', in => 'query', about => '1: the archived accounts alone.', example => '1' },
+                    { name => 'all', in => 'query', about => '1: every account, deprovisioned ones too.', example => '1' }, { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' } ],
+        response => '{"items": [{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["admin", "user"], "created_at": "2026-12-01T09:00:00Z"}], "total": 1, "counts": {"active": 8, "disabled": 1, "archived": 0, "deleted": 2}}',
+    },
+    {
+        id => 'show-account', title => 'Show an account', method => 'GET', path => '/admin/accounts/#id', who => 'admin',
+        summary => 'What the admin page shows of one account.',
+        description => 'Who it is, its status in words with its stamp, roles, since when, the last sign-in, open sessions, whether a password is set, the recovery address, its own domain and how many addresses and blocks it has, its mailbox and drive limits and use, and its ten most recent audit rows.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "display_name": "Ann", "status": "active", "status_word": "active", "roles": ["user"], "created_at": "2026-12-01T09:00:00Z", "recovery_email": null, "disabled_at": null, "archived_at": null, "has_password": true, "sessions": 1, "last_login": "2026-12-23T10:40:12Z", "domain": "ann.example.com", "addresses": 4, "blocked": 1, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {}, "recent": []}',
+    },
+    {
+        id => 'invite', title => 'Invite someone', method => 'POST', path => '/admin/accounts/invite', who => 'admin', status => 201,
+        summary => 'A new account without a password, and its invitation link.',
+        description => 'The account is made at once (active, the user role, the admin role too with admin: true); the person sets a password through the link, which works once, for features.login.invite_days days. The link is mailed to the new address unless link: true asks for it in the answer instead (hand it over yourself); mail: true with link: true does both. An address that exists already answers 409.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The new account\'s address.', example => 'new@example.com' }, { name => 'name', in => 'body', about => 'The display name.', example => 'New Person' },
+                    { name => 'admin', in => 'body', about => 'true: the admin role too.', example => 'false' }, { name => 'link', in => 'body', about => 'true: answer the invitation link instead of mailing it.', example => 'true' },
+                    { name => 'mail', in => 'body', about => 'With link: true, mail it as well.', example => 'false' } ],
+        response => '{"account_id": 13, "email": "new@example.com", "display_name": "New Person", "roles": ["user"], "link": "https://login.example.com/reset/...", "mailed": false, "expires_in_days": 7}',
+    },
+    {
+        id => 'set-status', title => 'Suspend, archive or restore an account', method => 'POST', path => '/admin/accounts/#id/status', who => 'admin',
+        summary => 'What the page\'s Suspend/Unsuspend and Archive/Restore buttons do.',
+        description => 'suspended: signed out everywhere; sign-in, IMAP, SMTP and delivery to it and its addresses are refused; everything kept. archived: the same lock, meant to stay, out of the day-to-day lists. active: back in. You cannot suspend or archive your own account (400).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'status', in => 'body', required => 1, about => 'active, suspended or archived.', example => 'suspended' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "status": "disabled", "status_word": "suspended", "said": "ann@example.com is suspended: signed out everywhere; sign-in and mail are refused until unsuspended."}',
+    },
+    {
+        id => 'set-password', title => 'Set a password or make a reset link', method => 'POST', path => '/admin/accounts/#id/password', who => 'admin',
+        summary => 'Set an account\'s password (their sessions end), or answer a reset link.',
+        description => 'With password: set, at least 10 characters, every session of the account signed out. With reset_link: true, a link the person sets a new password through -- a reset link (features.login.reset_hours) for an account with a password, an invitation link (invite_days) for one without; mail: true mails it to them as well. The link is answered either way.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'password', in => 'body', about => 'The new password, 10 characters or more.', example => 'a long new password' },
+                    { name => 'reset_link', in => 'body', about => 'true: make a link instead.', example => 'true' }, { name => 'mail', in => 'body', about => 'With reset_link: mail it too.', example => 'false' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "link": "https://login.example.com/reset/...", "kind": "reset", "expires_in": "2 hours", "mailed": false}',
+    },
+    {
+        id => 'grant-role', title => 'Grant a role', method => 'POST', path => '/admin/accounts/#id/roles', who => 'admin',
+        summary => 'Give an account a role (admin, user).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'role', in => 'body', required => 1, about => 'One of the known roles.', example => 'admin' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "roles": ["admin", "user"]}',
+    },
+    {
+        id => 'revoke-role', title => 'Revoke a role', method => 'DELETE', path => '/admin/accounts/#id/roles/:role', who => 'admin',
+        summary => 'Take a role from an account.',
+        description => 'You cannot take the admin role from your own account (400).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'role', in => 'path', required => 1, about => 'The role.', example => 'admin' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "roles": ["user"]}',
+    },
+    {
+        id => 'set-limits', title => 'Set the mailbox and drive limits', method => 'PUT', path => '/admin/accounts/#id/limits', who => 'admin',
+        summary => 'An account\'s mailbox or drive folder limit, as the page takes them.',
+        description => 'Each key given is set: a size ("500M", "2G", "1.5T", a bare number of MB), 0 or "unlimited" for none, "default" for the suite\'s. Dovecot reads a mailbox limit at the next sign-in or delivery, the drive at once. A feature whose tables are not in the suite\'s database answers 400.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'mail', in => 'body', about => 'The mailbox limit.', example => '2G' }, { name => 'drive', in => 'body', about => 'The drive folder limit.', example => 'default' } ],
+        response => '{"account_id": 12, "email": "ann@example.com", "set": {"mail": 2048}, "limits": {"mail": {"limit_mb": 2048, "own_limit": true, "over": false}}, "usage": {}}',
+    },
+    {
+        id => 'delete-account', title => 'Delete an account', method => 'DELETE', path => '/admin/accounts/#id', who => 'admin',
+        summary => 'Delete an account for good, the address typed in the body to confirm.',
+        description => 'What the page\'s Delete does: the identity rows go now (status deleted, every session ended, the credentials dropped, the account row purged with its aliases, roles and tokens), and one request per store feature the suite has asks the nodes to remove the mailbox, the drive folder and the calendars within a minute (see list-requests). The body\'s email must be the account\'s address (400 otherwise); your own account cannot be deleted (400). Without the request queue the files stay and the answer names the command.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The account id, or its address.', example => '12' }, { name => 'email', in => 'body', required => 1, about => 'The account\'s address, typed to confirm.', example => 'ann@example.com' } ],
+        response => '{"deleted": "ann@example.com", "account_id": 12, "queued": ["mail", "drive"], "failed": [], "said": "ann@example.com is deleted: the account, its addresses, roles and sessions are gone now. The mailbox and drive folder are removed by the nodes within a minute: see Requests."}',
+    },
+# ---- the fleet -------------------------------------------------------------------------------------------------
+    {
+        id => 'fleet', title => 'Show the fleet', method => 'GET', path => '/admin/fleet', who => 'admin',
+        summary => 'The fleet overview: every node, every feature on it, ok/problem/down.',
+        description => 'What login.<base_domain>/admin/fleet.json answers: the overview a master\'s hearth-fleet-refresh.timer keeps every minute in the suite\'s database (nodes, features, summary, who wrote it and when), with age_seconds and stale (older than three minutes). 404 until a master has written one.',
+        response => '{"features": ["db", "login", "mail"], "nodes": [{"node": "198.51.100.1", "hostname": "node-a", "hearthd": "0.89.0", "reachable": true, "features": {"mail": {"state": "ok", "problems": [], "notes": []}}}], "summary": {"nodes": 1, "reachable": 1, "unreachable": 0, "features": 3, "problems": 0, "nodes_with_problems": 0}, "generated_at": 1766486412, "written_by": "node-a", "age_seconds": 40, "stale": false}',
+    },
+    {
+        id => 'fleet-node', title => 'Show one node', method => 'GET', path => '/admin/fleet/nodes/#name', who => 'admin',
+        summary => 'One node\'s row of the overview, with its problem lines.',
+        params => [ { name => 'name', in => 'path', required => 1, about => 'The node\'s hostname or address.', example => 'node-a' } ],
+        response => '{"node": "198.51.100.1", "hostname": "node-a", "hearthd": "0.89.0", "reachable": true, "features": {"mail": {"state": "ok", "problems": [], "notes": []}}, "counts": {"ok": 3, "problem": 0, "down": 0}, "problems": [], "problem_lines": []}',
+    },
+    {
+        id => 'fleet-problems', title => 'List the fleet\'s problems', method => 'GET', path => '/admin/fleet/problems', who => 'admin',
+        summary => 'Everything that is not ok, node by node, in words; and the floating addresses.',
+        response => '{"items": ["node-b: mail: DOWN -- dovecot.service inactive"], "total": 1, "vips": [{"feature": "mail", "address": "198.51.100.241", "holders": ["node-a"], "members": ["node-a", "node-b"]}], "summary": {"nodes": 2, "reachable": 2, "unreachable": 0, "features": 3, "problems": 1, "nodes_with_problems": 1}}',
+    },
+    {
+        id => 'fleet-features', title => 'List the features', method => 'GET', path => '/admin/fleet/features', who => 'admin',
+        summary => 'One card per feature of the suite: nodes, ok/problem/down, the first problem, a headline from the facts.',
+        response => '{"items": [{"name": "certificates", "nodes": 2, "ok": 2, "problem": 0, "down": 0, "first_problem": null, "headline": "soonest expiry: mail.example.com in 5 days", "href": "/admin/features/certificates"}], "total": 1}',
+    },
+    {
+        id => 'fleet-certificates', title => 'Show the certificates', method => 'GET', path => '/admin/fleet/certificates', who => 'admin',
+        summary => 'The suite\'s certificate bundles and every node\'s installed certificates, from the facts.',
+        response => '{"items": [{"name": "suite", "domains": ["example.com"], "days_left": 40, "ordered_by": "node-a", "ordered_at": 1762000000, "node": "node-a"}], "total": 1, "nodes": [{"node": "node-a", "at": 1766486412, "certificates": [{"names": ["login.example.com"], "issuer": "Hearth CA", "days_left": 40, "bundle": "suite"}], "error": null}]}',
+    },
+    {
+        id => 'fleet-backups', title => 'Show the backups', method => 'GET', path => '/admin/fleet/backups', who => 'admin',
+        summary => 'Per node: the last archive, the repository, how many archives, the next run.',
+        response => '{"items": [{"node": "node-a", "at": 1766486412, "repository": "ssh://backups/./node-a", "last": {"at": 1766480000, "archive": "node-a-2026-12-23", "ok": true, "bytes": 5242880}, "archives": 12, "next": 1766566412}], "total": 1}',
+    },
+    {
+        id => 'fleet-mail', title => 'Show the mail nodes', method => 'GET', path => '/admin/fleet/mail', who => 'admin',
+        summary => 'Per mail node: the queue, the mailboxes and when their use was counted, the DKIM selectors, who holds the vip.',
+        response => '{"items": [{"node": "node-a", "at": 1766486412, "queue": 2, "mailboxes": 40, "usage_counted_at": 1766486100, "storage": "shared", "vip_holder": true, "dkim": [{"selector": "h2026a", "domain": "example.com", "state": "signing", "signing": true, "key": true}]}], "total": 1}',
+    },
+    {
+        id => 'fleet-upgrades', title => 'Show the hearthd versions', method => 'GET', path => '/admin/fleet/upgrades', who => 'admin',
+        summary => 'Every node\'s hearthd and the version the apt repository offers; the nodes behind it.',
+        description => 'When candidate is newer than some node\'s hearthd, add-request with kind fleet.upgrade is what the page\'s Upgrade the fleet button does: a master runs the roll-out.',
+        response => '{"items": [{"node": "node-a", "hearthd": "0.88.5", "candidate": "0.89.0", "uptime": 400000}], "total": 1, "candidate": "0.89.0", "behind": ["node-a"], "masters": ["node-a"]}',
+    },
+# ---- the requests ------------------------------------------------------------------------------------------------
+    {
+        id => 'list-requests', title => 'List the requests', method => 'GET', path => '/admin/requests', who => 'admin',
+        summary => 'The queue of requests the buttons make, newest first: queued, running, done, failed, cancelled.',
+        description => 'Every button of the admin page writes a row here and a node takes it within a minute (docs/fleet.md "Admin requests and facts"). Each row: what was asked (words), by whom and when, its state, the node that took it, the result.',
+        params => [ { name => 'state', in => 'query', about => 'queued, running, done, failed or cancelled.', example => 'queued' }, { name => 'kind', in => 'query', about => 'One kind.', example => 'backup.run' }, { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' } ],
+        response => '{"items": [{"request_id": 7, "kind": "backup.run", "args": {}, "target": "node-a", "asked_by": "ann@example.com", "asked_at": "2026-12-23T10:40:12Z", "state": "done", "node": "node-a", "started_at": "2026-12-23T10:41:00Z", "ended_at": "2026-12-23T10:43:10Z", "result": "archive node-a-2026-12-23 written", "words": "back up node-a now"}], "total": 1, "in_flight": 0}',
+    },
+    {
+        id => 'add-request', title => 'Ask the fleet for something', method => 'POST', path => '/admin/requests', who => 'admin', status => 201,
+        summary => 'Queue a request: what every button of the admin page does.',
+        description => 'kind fleet.upgrade (a master runs hearth fleet upgrade), certificates.renew with bundle and force (a dns node reissues the bundle; without a bundle, every one that is due), backup.run with node (that node backs up now), or mail.purge-account, drive.purge-account, calendar.purge-account with account (the address of an account deleted already) and account_id -- the removal of what a deleted account left on the nodes, which delete-account queues by itself. A node that serves the kind takes it within a minute; a kind nobody serves fails after an hour.',
+        params => [ { name => 'kind', in => 'body', required => 1, about => 'The request kind.', example => 'backup.run' }, { name => 'bundle', in => 'body', about => 'certificates.renew: the bundle name.', example => 'suite' },
+                    { name => 'force', in => 'body', about => 'certificates.renew: reissue though it is not due.', example => 'true' }, { name => 'node', in => 'body', about => 'backup.run: the node (hostname).', example => 'node-a' },
+                    { name => 'account', in => 'body', about => '*.purge-account: the deleted account\'s address.', example => 'gone@example.com' }, { name => 'account_id', in => 'body', about => '*.purge-account: its id, when known (the drive folder is named by it).', example => '12' } ],
+        response => '{"request_id": 8, "kind": "backup.run", "args": {}, "target": "node-a", "words": "back up node-a now", "state": "queued"}',
+        notes => [ 'A purge of an account that still exists is refused (400): delete it instead, which queues the purges itself.' ],
+    },
+    {
+        id => 'cancel-request', title => 'Cancel a request', method => 'POST', path => '/admin/requests/:id/cancel', who => 'admin',
+        summary => 'Cancel a queued request; one running or finished cannot be (409).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The request id.', example => '8' } ],
+        response => '{"request_id": 8, "state": "cancelled"}',
+    },
+# ---- the activity ------------------------------------------------------------------------------------------------
+    {
+        id => 'admin-activity', title => 'Show the activity', method => 'GET', path => '/admin/activity', who => 'admin',
+        summary => 'The identity audit log in words, newest first: everyone\'s, or one address\'s.',
+        params => [ { name => 'q', in => 'query', about => 'One address: its events alone (failed sign-ins name the address they were for).', example => 'ann@example.com' },
+                    { name => 'limit', in => 'query', about => 'How many, 50 by default, 500 at most.', example => '50' }, { name => 'before', in => 'query', about => 'Only rows older than this id.', example => '1200' } ],
+        response => '{"items": [{"id": 1201, "at": "2026-12-23T10:40:12Z", "event": "account.disabled", "words": "suspended", "who": "bob@example.com", "client": "", "details": {}}], "total": 1, "next": null}',
+    },
+);
+
+# a record as a reader sees it: a copy, with what a record may leave out filled in the way Hearth::API::App's ability()
+# fills it -- the scope from who and the method (admin: admin; signed-in: read for a GET, write otherwise; anyone: none),
+# status 200, no parameters, no notes
+sub complete ($r) {
+    my %a = %$r;
+    $a{scope} //= $a{who} eq 'admin' ? 'admin' : $a{who} eq 'signed-in' ? ($a{method} eq 'GET' ? 'read' : 'write') : undef;
+    delete $a{scope} unless defined $a{scope};
+    $a{status} //= 200; $a{params} //= []; $a{notes} //= [];
+    return \%a;
+}
+sub auth    { return map { complete($_) } @AUTH }
+sub account { return map { complete($_) } @ACCOUNT }
+sub admin   { return map { complete($_) } @ADMIN }
+sub all     { return (auth(), account(), admin()) }
+
+sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
+sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }
+
+# the handler of an ability in the module that registers it: the sub named after the id (block-address -> block_address)
+sub handler_of ($class, $id) {
+    my $name = ($id // '') =~ tr/-/_/r;
+    my $code = $class->can($name) or Carp::croak("$class has no handler $name for the ability '$id'");
+    return $code;
+}
+
+# ---- the apt source hearth-cli installs from ------------------------------------------------------------------------
+
+# features.api.apt_source when set, else the node's own line for the repository hearthd came from (undef when none can
+# be told -- the page then says the administrator names it). %o: dir (the apt directory, /etc/apt), lists
+# (/var/lib/apt/lists), for the tests.
+sub apt_source ($cfg, %o) {
+    my $f = ref $cfg eq 'HASH' && ref $cfg->{features}{api} eq 'HASH' ? $cfg->{features}{api} : {};
+    return "$f->{apt_source}" =~ s/^\s+|\s+$//gr if defined $f->{apt_source} && !ref $f->{apt_source} && "$f->{apt_source}" =~ /\S/;
+    return node_apt_source(%o);
+}
+sub apt_key_url ($cfg) {
+    my $f = ref $cfg eq 'HASH' && ref $cfg->{features}{api} eq 'HASH' ? $cfg->{features}{api} : {};
+    return (defined $f->{apt_key_url} && !ref $f->{apt_key_url} && "$f->{apt_key_url}" =~ m{^https?://\S+$}) ? "$f->{apt_key_url}" : undef;
+}
+# the keyring path a source line names (signed-by=...), or undef
+sub apt_keyring_of ($line) { my ($k) = ($line // '') =~ /\bsigned-by=([^\s\],]+)/i; return $k }
+
+# the sources this node has, as one-line entries: /etc/apt/sources.list, sources.list.d/*.list (one-line format) and
+# *.sources (deb822; an inline key cannot be put on one line, so such a stanza is skipped). Each: { line, host, path,
+# suites, components }. The distribution's own archives are told by their host.
+my $OS_HOST = qr/(?:^|\.)(?:ubuntu|debian|canonical)\.(?:com|org|net)$/i;
+sub node_apt_sources (%o) {
+    my $dir = $o{dir} // $ENV{HEARTH_APT_DIR} // '/etc/apt';
+    my @entries;
+    my $one = sub ($line) {
+        my ($opts, $uri, $suite, @comps) = $line =~ /^deb\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)\s*(.*)$/ ? ($1, $2, $3, split ' ', $4 // '') : return;
+        my ($host, $path) = $uri =~ m{^[a-z][a-z0-9+.-]*://([^/\s]+)(/[^\s]*)?$} or return;
+        push @entries, { line => "deb " . (defined $opts && length $opts ? "[$opts] " : '') . "$uri $suite" . (@comps ? ' ' . join(' ', @comps) : ''),
+                         host => lc $host, path => ($path // '/') =~ s{/+$}{}r, suites => [$suite], components => \@comps };
+    };
+    for my $f (grep { -f } "$dir/sources.list", sort glob("$dir/sources.list.d/*.list")) {
+        open my $fh, '<', $f or next;
+        while (my $l = <$fh>) { $l =~ s/^\s+|\s+$//g; $one->($l) if $l =~ /^deb\s/ }
+        close $fh;
+    }
+    for my $f (sort glob("$dir/sources.list.d/*.sources")) {
+        open my $fh, '<', $f or next;
+        my $text = do { local $/; <$fh> }; close $fh;
+        for my $stanza (split /\n\s*\n/, $text) {
+            my %h;
+            for my $l (split /\n/, $stanza) { next if $l =~ /^\s*#/; if ($l =~ /^([A-Za-z-]+):\s*(.*)$/) { $h{lc $1} = $2 } }
+            next unless ($h{types} // 'deb') =~ /\bdeb\b/ && defined $h{uris} && defined $h{suites};
+            next if defined $h{'signed-by'} && $h{'signed-by'} !~ m{^/};     # an inline key: nothing a one-line entry can carry
+            my $opts = defined $h{'signed-by'} ? "signed-by=$h{'signed-by'}" : '';
+            for my $uri (split ' ', $h{uris}) { for my $suite (split ' ', $h{suites}) { $one->("deb " . ($opts ? "[$opts] " : '') . "$uri $suite " . ($h{components} // '')) } }
+        }
+    }
+    return @entries;
+}
+# the apt list file of an entry, as apt names it (host and path with / as _, then the suite, component and architecture),
+# holds "Package: hearthd" when the repository carries hearthd
+sub entry_has_hearthd ($e, $lists) {
+    my $stem = ($e->{host} . $e->{path}) =~ s{/}{_}gr;
+    for my $suite (@{ $e->{suites} }) {
+        for my $comp (@{ $e->{components} }) {
+            for my $f (glob("$lists/${stem}_dists_${suite}_${comp}_binary-*_Packages")) {
+                open my $fh, '<', $f or next;
+                while (my $l = <$fh>) { if ($l eq "Package: hearthd\n") { close $fh; return 1 } }
+                close $fh;
+            }
+        }
+    }
+    return 0;
+}
+sub node_apt_source (%o) {
+    my $lists = $o{lists} // $ENV{HEARTH_APT_LISTS} // '/var/lib/apt/lists';
+    my @third = grep { $_->{host} !~ $OS_HOST } node_apt_sources(%o);
+    my ($with) = grep { entry_has_hearthd($_, $lists) } @third;
+    my $e = $with // $third[0] or return undef;
+    return $e->{line};
+}
+
+1;

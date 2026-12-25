@@ -7,6 +7,7 @@ use Hearth::API::Auth;
 use Hearth::API::Account;
 use Hearth::API::Admin;
 use Hearth::API::Reference ();
+use Hearth::API::Abilities ();
 
 # The public API, api.<base_domain> (docs/api.md): what a script, a phone, an AI client or another
 # system does instead of a browser page. JSON only: every answer is JSON, every error is
@@ -15,12 +16,18 @@ use Hearth::API::Reference ();
 # checks the token itself).
 #
 #   GET  /healthz            {"ok":true,"hearthd":"...","db":"ok","abilities":N}
-#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary,params}]} -- path
-#                            as the reference shows it, a placeholder in braces (/api/v1/blocks/{address}); params [{name,in,required,about}]
-#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order
-#   GET  /                   the reference's getting-started page (Markdown); /getting-started.md, /llms.txt, /reference.md,
-#                            /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files `hearth api docs` writes under
-#                            /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are, Access-Control-Allow-Origin: *
+#   GET  /api/v1             the index, behind the token like the reference (any scope; 401 without one): {"version":"v1",
+#                            "hearthd":"...","abilities":[{id,title,method,path,who,scope,summary,params}]} -- what the token's
+#                            account may use (no admin ability for a plain account); path as the reference shows it, a placeholder
+#                            in braces (/api/v1/blocks/{address}); params [{name,in,required,about}], enough to build the call.
+#                            hearth-cli reads it right after signing in and builds its command tree from it (index_record below).
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order,
+#                            from the records of Hearth::API::Abilities (the contract; the handlers are named after the ids)
+#   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one): getting-started.md,
+#                            /llms.txt, /reference.md, /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files
+#                            `hearth api docs` writes under /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are:
+#                            the full set to an account with the admin role, the set under docs/user/ (no admin ability) to
+#                            everyone else -- so a page lists what the asker may use, and nothing of the reference is public
 #   anything else            404 {"error":"no such ability"}; a handler that dies answers 500 {"error":"something went wrong ..."}
 #
 # The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
@@ -192,20 +199,29 @@ use Hearth;
 
 sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilities }) }
 
+# the index: behind the token like every page of the reference (the catalogue is nobody's to read unsigned; hearth-cli
+# fetches it once signed in), and the abilities the token's account may use -- the admin ones only for an account
+# holding the admin role
 sub index ($c) {
     $c->res->headers->cache_control('no-store');
-    return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION, abilities => [ map { Hearth::API::App::index_record($_) } @{ $c->app->abilities } ] });
+    my $me = $c->need('read') or return;
+    my @abil = grep { $_->{who} ne 'admin' || Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) } @{ $c->app->abilities };
+    return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION, abilities => [ map { Hearth::API::App::index_record($_) } @abil ] });
 }
 
-# the reference files: only names of the shape the writer makes, read from the docs directory as they are
+# the reference files, behind the token like every ability (any scope: a read token is enough; 401 JSON without one): only
+# names of the shape the writer makes, read as they are from the docs directory -- the full set for an account with the
+# admin role, the set under user/ (written without the admin abilities) for everyone else, so a plain account never
+# learns a page that is not for it (404, as for a page that does not exist)
 my %TYPE  = (md => 'text/markdown;charset=UTF-8', json => 'application/json;charset=UTF-8', txt => 'text/plain;charset=UTF-8');
 my %FIXED = map { $_ => 1 } qw(getting-started.md llms.txt reference.md reference.json skill/SKILL.md);
 sub docs ($c) {
+    my $me = $c->need('read') or return;
     my $file = $c->stash('file') // '';
     $file .= '.md' unless $file =~ /\./;
     return $c->api_error(404, 'no such ability') unless $file =~ m{^(?:[a-z0-9][a-z0-9-]*\.(md|json|txt)|skill/SKILL\.(md))$};
     my $ext = $1 // $2;
-    my $path = $c->app->docs_dir . "/$file";
+    my $path = $c->app->docs_dir . (Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) ? '' : '/user') . "/$file";
     unless (-f $path) {
         return $c->api_error(503, 'the reference has not been written yet (sudo hearth api docs)') if $FIXED{$file};
         return $c->api_error(404, 'no such ability');
@@ -214,8 +230,7 @@ sub docs ($c) {
     return $c->api_error(503, 'the reference could not be read') unless defined $text;
     my $h = $c->res->headers;
     $h->content_type($TYPE{$ext});
-    $h->header('Access-Control-Allow-Origin' => '*');
-    $h->cache_control('public, max-age=300');
+    $h->cache_control('private, max-age=300');
     return $c->render(data => $text);
 }
 

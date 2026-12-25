@@ -3,10 +3,15 @@ use v5.36;
 use JSON::PP ();
 use Mojo::Util ();
 use Hearth;
+use Hearth::API::Abilities ();
 
-# The reference of the API, written from the ability records (Hearth::API::App's ability()): the
-# files `hearth api docs` -- and every apply -- put under /var/lib/hearth/api/docs, which the daemon
-# serves at https://api.<base_domain>/ as they are (docs/api.md, "The reference").
+# The reference of the API, written from the ability records (Hearth::API::Abilities; the live app's records in
+# Hearth::API::App): the files `hearth api docs` -- and every apply -- put under /var/lib/hearth/api/docs, which the
+# daemon serves at https://api.<base_domain>/ as they are, behind the same token as the API (docs/api.md, "The
+# reference"). Two sets are written: everything, served to an account with the admin role, and under user/ the same
+# files from the records without the admin abilities, served to everyone else -- the writer takes the list it is given
+# and knows nothing of the two. The login daemon renders the same pages into the account page's API section
+# (Hearth::Login::App, docs/login.md).
 #
 #   llms.txt            one line per ability -- title, method, path, who, a link to its page -- the index an AI client reads first
 #   getting-started.md  how to get a token, the Bearer header, 401 -> refresh, the statuses, the throttle
@@ -17,10 +22,16 @@ use Hearth;
 #
 # The examples hold no real address or token: you@example.com, $TOKEN.
 #
-#   Hearth::API::Reference->new(abilities => [ ... ], base_domain => 'example.com')->files   # { 'llms.txt' => "...", ... }
+#   Hearth::API::Reference->new(abilities => [ ... ], base_domain => 'example.com',
+#                               apt_source => 'deb ...', apt_key_url => 'https://...', own_ca => 0)->files   # { 'llms.txt' => "...", ... }
+#
+# apt_source is the suite's apt line hearth-cli installs from (Hearth::API::Abilities::apt_source), apt_key_url where the
+# key it names is published, own_ca whether the suite signs its certificates with its own authority (hearth-cli then
+# needs the certificate: --ca). install_lines() is the shell block getting-started and the account page share.
 
 sub new ($class, %o) {
-    return bless { abilities => $o{abilities} // [], base_domain => $o{base_domain} // 'example.com', version => $o{version} // $Hearth::VERSION }, $class;
+    return bless { abilities => $o{abilities} // [], base_domain => $o{base_domain} // 'example.com', version => $o{version} // $Hearth::VERSION,
+                   apt_source => $o{apt_source}, apt_key_url => $o{apt_key_url}, own_ca => $o{own_ca} ? 1 : 0 }, $class;
 }
 sub abilities ($self) { return @{ $self->{abilities} } }
 sub host ($self) { return 'api.' . $self->{base_domain} }
@@ -40,10 +51,12 @@ sub files ($self) {
 sub show_path ($a) { return '/api/v1' . ($a->{path} =~ s/[:#*]([A-Za-z_]\w*)/{$1}/gr) }
 sub who_text ($a) {
     return 'anyone, no token needed' if $a->{who} eq 'anyone';
-    return 'an administrator, with an admin token' if $a->{who} eq 'admin';
+    return 'an administrator, with the one-hour admin token' if $a->{who} eq 'admin';
     return "a signed-in account, with a token of scope $a->{scope} or above";
 }
 sub params_in ($a, $in) { return grep { ($_->{in} // '') eq $in } @{ $a->{params} // [] } }
+# the shell variable an example holds the token in: ADMIN_TOKEN on an admin ability (the one-hour admin token), TOKEN otherwise
+sub token_var ($a) { return $a->{who} eq 'admin' ? 'ADMIN_TOKEN' : 'TOKEN' }
 # an example value as JSON (a number stays a number, a string is quoted; "..." when the record gives none)
 sub json_value ($v) { return JSON::PP->new->canonical->allow_nonref->encode($v // '...') }
 sub json ($data) { return JSON::PP->new->canonical->pretty->encode($data) =~ s/\n\z//r }
@@ -79,7 +92,7 @@ sub body_file ($a) { my ($w) = reverse grep { /^[a-z]/ } split m{/}, $a->{path};
 
 sub curl_example ($self, $a) {
     my @l = ("curl -s" . ($a->{method} eq 'GET' ? '' : " -X $a->{method}") . " '" . $self->base . example_path($a) . "'");
-    push @l, q(-H "Authorization: Bearer $TOKEN") unless $a->{who} eq 'anyone';
+    push @l, '-H "Authorization: Bearer $' . token_var($a) . '"' unless $a->{who} eq 'anyone';
     my $lead = '';
     if (defined(my $body = example_body($a))) {
         push @l, q(-H 'Content-Type: application/json');
@@ -95,7 +108,7 @@ sub curl_example ($self, $a) {
 sub perl_example ($self, $a) {
     my $m = lc $a->{method};
     my $url = $self->base . example_path($a);
-    my $hdr = $a->{who} eq 'anyone' ? '' : ' => {Authorization => "Bearer $ENV{TOKEN}"}';
+    my $hdr = $a->{who} eq 'anyone' ? '' : ' => {Authorization => "Bearer $ENV{' . token_var($a) . '}"}';
     my $body = example_body($a);
     my ($read, $json) = ('', '');
     if (defined $body && holds_password($a)) {
@@ -159,12 +172,13 @@ sub llms_txt ($self) {
 
 > One address, $b/api/v1, for everything a script, a phone or an AI client does instead of a browser page.
 > Every answer is JSON; every error is {"error": "plain words"} with the status that says what went wrong. A call
-> carries `Authorization: Bearer <token>` and nothing else is read. Read getting-started.md first, then the page of
+> carries `Authorization: Bearer <token>` and nothing else is read -- the pages of this reference too: they answer
+> to the same token, and list what the token's account may use. Read getting-started.md first, then the page of
 > each ability before calling it.
 
 - Getting started: $b/getting-started.md
 - Everything on one page: $b/reference.md (as data: $b/reference.json)
-- The live index: $b/api/v1
+- The live index (with the token, like every page here): $b/api/v1
 - A Claude Code skill: $b/skill/SKILL.md
 
 EOT
@@ -197,8 +211,34 @@ sub reference_json ($self) {
     return json({ version => 'v1', hearthd => $self->{version}, base => $self->base . '/api/v1', abilities => \@a }) . "\n";
 }
 
+# the shell block that installs hearth-cli, the suite's command-line client (`sudo apt install hearth-cli` from the
+# suite's own apt repository, the one hearthd comes from): lines, for getting-started and the account page alike. The key
+# the apt line names is downloaded when its URL is known (features.api.apt_key_url), else named for the administrator to
+# hand over. Without an apt source (features.api.apt_source unset and none readable on the node) one line says so.
+sub install_lines ($self) {
+    my $src = $self->{apt_source};
+    return ("# the suite's apt source is not named yet (features.api.apt_source): ask your administrator for its line, then", 'sudo apt install hearth-cli') unless defined $src && length $src;
+    my $keyring = Hearth::API::Abilities::apt_keyring_of($src);
+    my @l = ('sudo install -d /etc/apt/keyrings');
+    if (defined $keyring && defined $self->{apt_key_url}) { push @l, "curl -fsSL '$self->{apt_key_url}' | sudo tee $keyring >/dev/null" }
+    elsif (defined $keyring) { push @l, "# $keyring: the key the packages are signed with -- copy it from a machine of the suite, or ask your administrator for it" }
+    push @l, "echo '$src' | sudo tee /etc/apt/sources.list.d/hearth.list >/dev/null", 'sudo apt update && sudo apt install hearth-cli';
+    return @l;
+}
+# signing in with hearth-cli: the address; a suite on its own authority adds its certificate
+sub login_line ($self, $email = 'you@example.com') { return "hearth-cli login $email" . ($self->{own_ca} ? ' --ca <the suite CA certificate>' : '') }
+# the Claude Code skill, installed with the token: the file is behind the token like every page
+sub skill_lines ($self) {
+    my $b = $self->base;
+    return ('mkdir -p ~/.claude/skills/hearth-api', "curl -sS -K ~/.config/hearth-api/curlrc '$b/skill/SKILL.md' > ~/.claude/skills/hearth-api/SKILL.md");
+}
+
 sub getting_started ($self) {
     my ($b, $h) = ($self->base, $self->host);
+    my $install = join "\n", $self->install_lines;
+    my $login = $self->login_line;
+    my $skill = join "\n", $self->skill_lines;
+    my $ca = $self->{own_ca} ? "\nThis suite signs its certificates with its own authority: `--ca` names its certificate, which your administrator\nprints with `sudo hearth cert ca` on a node (curl takes the same file with `--cacert`).\n" : '';
     return <<"EOT";
 # Getting started with the Hearth API at $h
 
@@ -207,7 +247,8 @@ one of its mail domains; an account of another suite signs in at that suite's ow
 JSON. Every error is JSON too, `{"error": "plain words"}`, with the status that says what went wrong (below). Lists
 come as `{"items": [...], "total": N}`, with `"next"` when there is more to fetch. Times are ISO 8601, UTC.
 `$b/llms.txt` lists every ability; each has a page, `$b/<id>.md`, with its parameters, an example answer, and a cURL
-and a Perl example written for it.
+and a Perl example written for it. The reference answers to the same token as the API (section 2), and lists what
+your account may use: an administrator sees the admin abilities, everyone else does not.
 
 ## 1. Get a token
 
@@ -268,6 +309,9 @@ template. Fine inside a script that reads the token from a file; at a prompt, pr
 curl -s '$b/api/v1/account' -H "Authorization: Bearer \$TOKEN"
 ```
 
+The pages of this reference want the header too -- `curl -s -K hearth.curlrc '$b/llms.txt'`; without a token they
+answer 401 like any ability.
+
 ## 3. When a call answers 401
 
 The token has expired or was revoked. With a sign-in token, refresh:
@@ -280,13 +324,40 @@ The answer is a new pair and the old refresh token is spent. A refresh whose ans
 may be repeated within five minutes and gets a working pair back, flagged `"recovered": true`. After a sign-out there is
 nothing to refresh: sign in again. A personal token is not refreshed: make a new one.
 
-## 4. Scopes
+## 4. Scopes, and the admin token
 
-A token has a scope: `read` < `write` < `admin`. A sign-in token is `write`; a personal token takes the scope it was
-made with. An ability says what it needs: `read` for looking, `write` for changing, `admin` for the administrator's
-abilities, which also need the account to hold the admin role. A token never has more than its account.
+A token has a scope: `read` < `write`. A sign-in token is `write` -- an administrator's too; a personal token takes the
+scope it was made with, `write` at most. An ability says what it needs: `read` for looking, `write` for changing.
 
-## 5. The statuses
+The administrator's abilities (the `admin` group of `llms.txt`, listed for an account holding the admin role) run on a
+third kind, the **one-hour admin token**: `POST $b/api/v1/auth/admin-token`, with your sign-in token in the header and
+the code from your authenticator app in the body (`{"code": "123456"}`, or `{"recovery_code": "..."}`), answers
+`{"token": "...", "expires_in": 3600, "scope": "admin"}`. Send that token on the admin calls -- their examples write it
+as `\$ADMIN_TOKEN` -- and step up again when the hour is over. An administrator without a second factor enrolled (the
+Security section of the account page) gets 403 and a sentence saying so. hearth-cli asks for the code by itself.
+
+## 5. hearth-cli, and a Claude Code skill
+
+`hearth-cli` is the suite's command-line client: one subcommand per ability, built from the index, so `hearth-cli account
+show` and `hearth-cli blocks add deals\@you.example.com` need no reading here. It comes from the suite's own apt
+repository, the one `hearthd` comes from:
+
+```sh
+$install
+$login
+```
+$ca
+`hearth-cli` asks for the password (never an argument), keeps the token in a file of mode 0600, refreshes it, and steps
+up for the admin abilities with your authenticator code.
+
+For Claude Code, `$b/skill/SKILL.md` is a skill that looks every call up here before writing it. It is behind the
+token like every page, so fetch it with your curl config file (section 2) into your skills directory:
+
+```sh
+$skill
+```
+
+## 6. The statuses
 
 | Status | Meaning |
 |---|---|
@@ -301,9 +372,10 @@ abilities, which also need the account to hold the admin role. A token never has
 | 429 | too many failed sign-ins: wait `Retry-After` seconds |
 | 5xx | the server's fault; its log has the details |
 
-## 6. Everything else
+## 7. Everything else
 
-`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON.
+`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON
+(with the token, like every page here).
 `$b/skill/SKILL.md` -- a Claude Code skill that looks every call up here before writing it.
 EOT
 }
@@ -314,27 +386,37 @@ sub skill_md ($self) {
 ---
 name: hearth-api
 description: Use the Hearth API at $h -- sign in and hold a token, read and change the account's addresses, blocks and settings, list and end sessions, and as an administrator the accounts, the fleet and its requests. Use when asked to script, automate or look something up against $h; look every call up at $b/llms.txt and the ability's own page before writing it.
-allowed-tools: WebFetch(domain:$h)
+allowed-tools: Bash(curl:*)
 ---
 
 # Hearth API at $h
 
+The API and its reference answer only to a call that carries a token, `Authorization: Bearer <token>`. Before
+anything else, make sure the person has one at hand: a personal token of scope `read` is enough to read the reference
+(they make one with `hearth-cli` or `POST $b/api/v1/auth/tokens`, signed in), and the calls themselves need the scope
+the page names. Have them keep it in a curl config file only they can read, `~/.config/hearth-api/curlrc` (mode 0600),
+holding one line, `header = "Authorization: Bearer <token>"` -- `$b/getting-started.md`, section 2, shows how to write
+it -- and fetch every page and make every call with `curl -sS -K ~/.config/hearth-api/curlrc <url>`, so the token is
+never on a command line. Never ask for the token to be pasted into the conversation, never print one, never put one
+in a URL or a log.
+
 Before writing any call:
 
-1. Fetch `$b/llms.txt`: the abilities with their method, path and who may call them.
+1. Fetch `$b/llms.txt`: the abilities the person's account may use, with their method, path and who may call them.
 2. Fetch the ability's page, `$b/<id>.md`: parameters, an example answer, the notes, a cURL and a Perl example. Never
    guess a path or a field; the page is the contract.
 3. Read `$b/getting-started.md` once for the token, the Bearer header, the refresh and the statuses.
 
 Rules:
 
-- Every call carries `Authorization: Bearer \$TOKEN`, the token from a file the person keeps (mode 0600). Never put a
-  token in a URL, a log, or a command line others can read; never print one.
 - Every answer is JSON; on an error read `error` and stop. Do not retry a 4xx blindly. A 401 on a sign-in token means
   refresh (`POST /api/v1/auth/refresh`); on a personal token, ask the person for a new one.
 - Lists come as `{"items": [...], "total": N}`; follow `next` when it is there.
-- Admin abilities need an admin token of an administrator; do not try them with an ordinary token.
-- The live index, `$b/api/v1`, says which abilities this server has; a page that is not in `llms.txt` does not exist.
+- The admin abilities (the `admin` group, listed only for an administrator) run on the one-hour admin token from
+  `POST /api/v1/auth/admin-token` (getting-started.md, section 4): ask the person to step up -- `hearth-cli` does it
+  on the first admin command -- and never try them with an ordinary token.
+- The live index, `$b/api/v1` (with the token), says which abilities this server has for this account; a page that is
+  not in `llms.txt` does not exist for it.
 EOT
 }
 

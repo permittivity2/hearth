@@ -409,13 +409,10 @@ SKIP: {
     my %from = ('X-Forwarded-For' => '203.0.113.9', 'User-Agent' => 'curl/8.5.0');
     my $auth = sub ($tok) { return { Authorization => "Bearer $tok", %from } };
 
-    # the index names the twelve abilities with their who and scope, a placeholder in braces
-    my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1')->status_is(200)->tx->res->json->{abilities} };
-    is_deeply [ map { [ @{ $idx{$_} }{qw(method path who scope)} ] } qw(sign-in refresh-token sign-out check-token change-password list-sessions end-session sign-out-other-sessions list-tokens create-token revoke-token accept-invitation) ],
-        [ [ 'POST', '/api/v1/auth/login', 'anyone', undef ], [ 'POST', '/api/v1/auth/refresh', 'anyone', undef ], [ 'POST', '/api/v1/auth/logout', 'signed-in', 'read' ], [ 'GET', '/api/v1/auth/introspect', 'signed-in', 'read' ],
-          [ 'POST', '/api/v1/auth/password', 'signed-in', 'write' ], [ 'GET', '/api/v1/auth/sessions', 'signed-in', 'read' ], [ 'DELETE', '/api/v1/auth/sessions/{id}', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/sessions', 'signed-in', 'write' ],
-          [ 'GET', '/api/v1/auth/tokens', 'signed-in', 'read' ], [ 'POST', '/api/v1/auth/tokens', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/tokens/{id}', 'signed-in', 'write' ], [ 'POST', '/api/v1/auth/accept-invitation', 'anyone', undef ] ],
-        'the twelve abilities: method, path, who, scope';
+    # the index is behind the token like the reference (the catalogue too): nothing without one; the door stays open
+    $t->get_ok('/api/v1')->status_is(401)->json_is('/error', 'not signed in', 'the index wants a token');
+    $t->post_ok('/api/v1/auth/login' => \%from)->status_is(400, 'the sign-in is reachable without one'); $t->post_ok('/api/v1/auth/refresh' => \%from)->status_is(400); $t->post_ok('/api/v1/auth/accept-invitation' => \%from)->status_is(400);
+
 
     # ---- sign-in: the shapes, the throttle
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'ann@example.com' })->status_is(400)->json_is('/error', 'email and password are required');
@@ -442,6 +439,13 @@ SKIP: {
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => ' Ann@example.com ', password => 'open sesame' })->status_is(200)->json_is('/email', 'ann@example.com')->json_is('/account_id', 1)
       ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'admin')->json_is('/expires_in', 3600)->json_is('/token_type', 'Bearer')->header_is('Cache-Control', 'no-store');
     my $in = $t->tx->res->json; like $in->{token}, qr/^[A-Za-z0-9]{48}$/, 'a token'; like $in->{refresh_token}, qr/^[A-Za-z0-9]{48}$/, 'a refresh token';
+    # the index, with the token: the twelve abilities with their who and scope, a placeholder in braces
+    my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1' => $auth->($in->{token}))->status_is(200)->tx->res->json->{abilities} };
+    is_deeply [ map { [ @{ $idx{$_} }{qw(method path who scope)} ] } qw(sign-in refresh-token sign-out check-token change-password list-sessions end-session sign-out-other-sessions list-tokens create-token revoke-token accept-invitation) ],
+        [ [ 'POST', '/api/v1/auth/login', 'anyone', undef ], [ 'POST', '/api/v1/auth/refresh', 'anyone', undef ], [ 'POST', '/api/v1/auth/logout', 'signed-in', 'read' ], [ 'GET', '/api/v1/auth/introspect', 'signed-in', 'read' ],
+          [ 'POST', '/api/v1/auth/password', 'signed-in', 'write' ], [ 'GET', '/api/v1/auth/sessions', 'signed-in', 'read' ], [ 'DELETE', '/api/v1/auth/sessions/{id}', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/sessions', 'signed-in', 'write' ],
+          [ 'GET', '/api/v1/auth/tokens', 'signed-in', 'read' ], [ 'POST', '/api/v1/auth/tokens', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/tokens/{id}', 'signed-in', 'write' ], [ 'POST', '/api/v1/auth/accept-invitation', 'anyone', undef ] ],
+        'the twelve abilities: method, path, who, scope';
     is_deeply $fs->{logins}[-1], { email => 'Ann@example.com', ip => '203.0.113.9', ua => 'curl/8.5.0', token_seconds => 3600, session_days => 7 }, 'the store got the client address, the user agent, token_seconds (features.api) and session_days (features.login)';
     is_deeply $fs->{audit}[-1], { account_id => 1, event => 'login.ok', details => { client => '203.0.113.9', via => 'api' } }, 'the sign-in audited via the API (by the store)';
     my ($A, $R) = @$in{qw(token refresh_token)};
