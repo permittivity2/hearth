@@ -18,14 +18,26 @@ use Fcntl qw(O_RDONLY);
 # is valid UTF-8 is flagged so (EFS), so "Café/menü.txt" unpacks as written. A folder's entries
 # are its name and everything under it, in the listing's order; dot entries (the page's trash
 # among them) and symlinks are left out, as the page leaves them out.
+#
+# A converted account (docs/drive.md, "The layout on disk") has no folders on the disk to walk: the caller plans the
+# entries itself from the rows and hands them over as
+#   Hearth::Drive::Zip->new(entries => [ { path => '<blob>', name => 'a.txt', size => 3, mtime => ... }, { name => 'Sub/', dir => 1, mtime => ... } ])
+# -- in order, a folder before what is under it, names in UTF-8 bytes; plan() then only sums them.
 
-sub new ($class, %o) { return bless { items => $o{items} // [], stored => $o{stored} // sub { 0 }, chunk => $o{chunk} // 262144, buf => '' }, $class }
+sub new ($class, %o) { return bless { items => $o{items} // [], given => $o{entries}, stored => $o{stored} // sub { 0 }, chunk => $o{chunk} // 262144, buf => '' }, $class }
 
 # the entries in order -- a folder, then what is under it -- and the totals: (files, bytes)
 sub plan ($self) {
     return @{ $self->{totals} } if $self->{totals};
     my @entries;
     my ($files, $bytes) = (0, 0);
+    if (my $given = $self->{given}) {
+        for my $e (@$given) { push @entries, { %$e }; next if $e->{dir}; $files++; $bytes += $e->{size} // (-s $e->{path} // 0) }
+        $self->{entries} = \@entries;
+        $self->{totals} = [ $files, $bytes ];
+        $self->{zip64} = ($bytes > 0xFFFF_FFFF || @entries > 0xFFFF) ? 1 : 0;
+        return ($files, $bytes);
+    }
     my $walk;
     $walk = sub ($path, $name) {
         my @st = lstat $path or return;

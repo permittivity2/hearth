@@ -31,6 +31,8 @@ sub find ($home, $q, %o) {
     my @hits;
     my %r = (total => 0, more => 0, truncated => 0, indexed => 0, hits => \@hits);
     return \%r unless @words && -d $home;
+    # a folder in the blobs-v1 layout has no names on the disk (bytes under ids): nothing to walk -- the rows answer (from_index)
+    if (-f "$home/.hearth-layout") { $r{layout} = 'blobs-v1'; $r{needs_index} = 1; return \%r }
     if (grep { defined $o{$_} && length $o{$_} } qw(camera person tag)) { $r{needs_index} = 1; return \%r }
     my ($t0, $t1) = @o{qw(since until)};
     ($t0, $t1) = (defined $o{taken_from} ? $o{taken_from} : $t0, defined $o{taken_to} ? $o{taken_to} : $t1) if defined $o{taken_from} || defined $o{taken_to};
@@ -64,12 +66,15 @@ sub find ($home, $q, %o) {
 }
 # the index's answer, minus what is no longer on disk (a file trashed or moved since the sweep must not be offered):
 # each hit is stat'ed -- at most `limit` of them -- and a missing one is marked gone for the next ask
+# (an account in the blobs-v1 layout -- <home>/.hearth-layout says so -- has no names on the disk to check against: its
+# rows are the truth, every hit is kept)
 sub from_index ($index, $id, $home, $q, %o) {
     my $limit = $o{limit} // 20;
     my $r = $index->find($id, $q, %o, limit => $limit);
     my (@keep, @dead);
+    my $rows_are_truth = -f "$home/.hearth-layout" ? 1 : 0;
     for my $h (@{ $r->{hits} }) {
-        if (-e "$home/" . Encode::encode('UTF-8', $h->{rel}) || -e "$home/$h->{rel}") { push @keep, $h } else { push @dead, $h->{rel} }
+        if ($rows_are_truth || -e "$home/" . Encode::encode('UTF-8', $h->{rel}) || -e "$home/$h->{rel}") { push @keep, $h } else { push @dead, $h->{rel} }
     }
     $index->forget($id, $_) for @dead;
     $r->{hits} = \@keep;

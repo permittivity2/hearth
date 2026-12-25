@@ -198,6 +198,19 @@ with a person of the suite), `DELETE /drive/grants/{grant_id}`, `GET /drive/shar
 (`Accept: application/json`): `mkdir` and `rename` `{ok, path, notice}`, the trash actions, `GET /trash`,
 `/shares` and `/shared` as lists, and a refusal as `{error}` with its status (409 for a name taken).
 
+**Ids.** Every item the drive abilities answer carries `id`, `parent_id`, `is_dir`, `kind`, `size`, `modified` and
+`created` (ISO 8601, UTC): on a converted account (`hearth drive convert`, `docs/drive.md` "The layout on disk") the
+row's own id, which a rename or a move never changes; on a folder still in the tree layout the index's row id, null
+until the index has seen the entry, and `created` null. `drive-item`, `drive-download`, `drive-rename`,
+`drive-delete`, `drive-share` and `drive-grant` take `id` beside `path`, `drive-move` and `drive-zip` `ids` beside
+`paths`, `drive-restore` and `drive-destroy` `id` beside the trash name (two items of one name may sit in a
+converted account's trash; a name the trash holds twice answers 409 and asks for the id); an id that is not one of
+your live items answers 404, whoever's it is. `drive-trash` rows carry `deleted_at` and `deleted_from` (the folder's
+id); `drive-shares` and `drive-shared` carry the item's id and its current path; the account answer carries
+`drive.webdav_url`, where a device mounts the folder (the `webdav` feature's address). In hearth-cli: `drive show
+--id 57`, `drive get --id 57`, `drive rename --id 57 b.jpg`, `drive restore --id 57`, `drive destroy - --id 57`;
+`drive ls` prints the id first.
+
 **Notes** (`Hearth::API::Notes`; `docs/notes.md`): `GET /notes[?q=&notebook=&folder=&pinned=1&trash=1]`, `POST
 /notes {title, body, format, notebook, folder, pinned}` (201), `GET /notes/export` (every note as one JSON
 download), `GET /notes/{id}`, `PUT /notes/{id} {title, body, revision, ...}` (409 with the current note when the

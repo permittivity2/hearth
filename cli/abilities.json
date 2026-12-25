@@ -687,6 +687,12 @@
           "in" : "query",
           "name" : "viewable",
           "required" : false
+        },
+        {
+          "about" : "1: the dot names too (._*, .DS_Store), which the page leaves out.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/list",
@@ -717,10 +723,16 @@
       "method" : "GET",
       "params" : [
         {
-          "about" : "The file or folder inside your drive.",
+          "about" : "The file or folder inside your drive (this or id).",
           "in" : "query",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id instead of its path.",
+          "in" : "query",
+          "name" : "id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/item",
@@ -793,10 +805,16 @@
       "method" : "GET",
       "params" : [
         {
-          "about" : "The file inside your drive.",
+          "about" : "The file inside your drive (this or id).",
           "in" : "query",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The file's id instead of its path.",
+          "in" : "query",
+          "name" : "id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/file",
@@ -868,10 +886,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The file or folder.",
+          "about" : "The file or folder (this or id).",
           "in" : "body",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id instead of its path.",
+          "in" : "body",
+          "name" : "id",
+          "required" : false
         },
         {
           "about" : "Its new name.",
@@ -891,10 +915,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The items to move.",
+          "about" : "The items to move, by path.",
           "in" : "body",
           "name" : "paths",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The items to move, by id.",
+          "in" : "body",
+          "name" : "ids",
+          "required" : false
         },
         {
           "about" : "The folder to move them into; \"/\" or \"\" is the top.",
@@ -917,7 +947,13 @@
           "about" : "The file or folder; may repeat for several.",
           "in" : "query",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id instead of its path; may repeat.",
+          "in" : "query",
+          "name" : "id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/item",
@@ -941,10 +977,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The item's name in the trash, from drive-trash.",
+          "about" : "The item's name in the trash, from drive-trash (this or id).",
           "in" : "body",
           "name" : "name",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id, from drive-trash.",
+          "in" : "body",
+          "name" : "id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/trash/restore",
@@ -958,10 +1000,16 @@
       "method" : "DELETE",
       "params" : [
         {
-          "about" : "The item's name in the trash.",
+          "about" : "The item's name in the trash (any word when id is given).",
           "in" : "path",
           "name" : "name",
           "required" : true
+        },
+        {
+          "about" : "The item's id, from drive-trash; it wins over the name.",
+          "in" : "query",
+          "name" : "id",
+          "required" : false
         }
       ],
       "path" : "/api/v1/drive/trash/{name}",
@@ -995,10 +1043,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The file or folder.",
+          "about" : "The file or folder (this or id).",
           "in" : "body",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id instead of its path.",
+          "in" : "body",
+          "name" : "id",
+          "required" : false
         },
         {
           "about" : "1, 7 (the default), 30, or 0 for a link that never expires.",
@@ -1035,10 +1089,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The file or folder.",
+          "about" : "The file or folder (this or id).",
           "in" : "body",
           "name" : "path",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The item's id instead of its path.",
+          "in" : "body",
+          "name" : "id",
+          "required" : false
         },
         {
           "about" : "An address of the account to share with.",
@@ -1085,10 +1145,16 @@
       "method" : "POST",
       "params" : [
         {
-          "about" : "The files and folders to put in the zip.",
+          "about" : "The files and folders to put in the zip, by path.",
           "in" : "body",
           "name" : "paths",
-          "required" : true
+          "required" : false
+        },
+        {
+          "about" : "The files and folders, by id.",
+          "in" : "body",
+          "name" : "ids",
+          "required" : false
         },
         {
           "about" : "The folder they are looked at from (names inside the zip are relative to it); empty for the top.",

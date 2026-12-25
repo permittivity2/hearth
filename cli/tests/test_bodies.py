@@ -29,10 +29,12 @@ def test_the_new_groups_are_named_as_the_contract_lists_them():
 def test_the_arguments_read_as_a_command_line():
     cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
     assert cmds["search"].usage_words() == "search <q>... [--in <value>] [--from <value>] [--to <value>]"
-    assert cmds["drive-move"].usage_words() == "drive mv <paths>... <to>"
-    assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--viewable <value>]"   # the drive app's own filter rides along
+    assert cmds["drive-move"].usage_words() == "drive mv <paths>... <to> [--ids <value>]"
+    assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--viewable <value>] [--all <value>]"   # the drive app's own filters ride along
     assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--tree <value>] [--folder <value>]"
-    assert cmds["drive-download"].usage_words() == "drive get <path> [-o <file>]"
+    assert cmds["drive-download"].usage_words() == "drive get [<path>] [--id <value>] [-o <file>]"
+    assert cmds["drive-item"].usage_words() == "drive show [<path>] [--id <value>]", "an item by its id (the drive's row model)"
+    assert cmds["drive-restore"].usage_words() == "drive restore [<name>] [--id <value>]"
     assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
     assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
     assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
@@ -146,7 +148,7 @@ def test_drive_mv_rm_mkdir_and_the_rest(signed_in, run):
     code, out, err = run("drive", "rm", "Documents/a.jpg")
     assert code == 0 and api.log[-1][:2] == ("DELETE", "/api/v1/drive/item") and api.log[-1][4] == {"path": "Documents/a.jpg"}
     code, out, err = run("drive", "trash")
-    assert out.splitlines()[0].split() == ["NAME", "SIZE", "KIND"] and "a.jpg" in out
+    assert out.splitlines()[0].split() == ["NAME", "SIZE", "KIND", "DELETED_AT"] and "a.jpg" in out
     code, out, err = run("drive", "mkdir", "Trip", "--dir", "Photos")
     assert code == 0 and api.log[-1][3] == {"dir": "Photos", "name": "Trip"}
     code, out, err = run("drive", "tree", "Photos")

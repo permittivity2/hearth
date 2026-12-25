@@ -160,6 +160,7 @@ sub sites ($self) {
                 push @problems, "site $hs->{name}: limit is for a proxied site (proxy:)" if defined $hs->{limit} && !@lp && $kind ne 'proxy';
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
+                           (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
                            (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()) };
             }
@@ -434,9 +435,11 @@ EOT
     my $nested = join '', map { "        location $_ {\n" . $path_lines->($_, '            ') . "        }\n" } grep { $_ ne '/' } sort keys %path;
     # a redirect site: one answer, on plain HTTP and TLS alike
     my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
-    # the pass to the daemon, as location / has it and every location of the site's own that passes too (a limited path)
+    # the pass to the daemon, as location / has it and every location of the site's own that passes too (a limited path); a
+    # module's own request headers for its daemon (proxy_headers: the drive tells its daemon the request came through nginx)
+    my $own_hdr = join '', map { "        proxy_set_header $_ \"$site->{proxy_headers}{$_}\";\n" } sort keys %{ $site->{proxy_headers} // {} };
     my $proxy = $site->{kind} ne 'proxy' ? '' : "        proxy_pass $site->{proxy};\n$auth_hdr\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Real-IP \$remote_addr;\n"
-              . "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto \$scheme;\n        proxy_set_header X-Forwarded-Host \$host;\n";
+              . "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto \$scheme;\n        proxy_set_header X-Forwarded-Host \$host;\n$own_hdr";
     # a request-rate limit (limit): the site's zone on every request, a client over it answered 429 as JSON by nginx itself (the
     # sites that ask are the daemons' APIs), and a location of its own for each path with a limit on top -- nginx takes a
     # location's own limit_req in place of the server's, so the site's is said again there; the location passes to the daemon

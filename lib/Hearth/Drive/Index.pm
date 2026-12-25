@@ -2,6 +2,7 @@ package Hearth::Drive::Index;
 use v5.36;
 use Encode ();
 use POSIX ();
+use Hearth::Util ();
 use Hearth::Drive::Extract qw(extract best_created_at keys_catalogue mime_of kind_of is_sensitive);
 
 # The drive's own index of what each account has (schema drive, 005): one row per file and folder
@@ -152,6 +153,40 @@ SQL
     return \%n;
 }
 
+# An account in the blobs-v1 layout (docs/drive.md, "The layout on disk"): the rows ARE the tree, there is nothing to walk --
+# and the walk above must never run over blobs/ (it would index the uuids as files and mark every real row gone). What is
+# left for the nightly sweep is the extractor: every live file row read with an older Hearth::Drive::Extract::EXTRACTOR_VERSION
+# (or none yet) is read from its blob (full => 1: every one). The same bookkeeping in drive.sweeps; the same answer shape.
+sub sweep_rows ($self, $id, $store, %o) {
+    my $dbh = $self->{dbh};
+    my $log = $o{log} // sub { };
+    $self->catalogue;
+    $dbh->do("INSERT INTO drive.sweeps (account_id, started_at, finished_at, ok, error) VALUES (?, now(), NULL, NULL, NULL) ON CONFLICT (account_id) DO UPDATE SET started_at = now(), finished_at = NULL, ok = NULL, error = NULL", undef, $id);
+    my %n = (seen => 0, new => 0, changed => 0, gone => 0, extracted => 0, pending => 0, skipped => 0, layout => 'blobs-v1');
+    my $ok = eval {
+        ($n{seen}) = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE '.Trash/%'", undef, $id);
+        my $todo = $dbh->selectall_arrayref('SELECT item_id, rel, name, blob::text AS blob FROM drive.items WHERE account_id = ? AND NOT is_dir AND blob IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE ' . "'.Trash/%'" . ($o{full} ? '' : ' AND (extractor_version IS NULL OR extractor_version < ' . Hearth::Drive::Extract::EXTRACTOR_VERSION . ')') . ' ORDER BY item_id', { Slice => {} }, $id);
+        my $c = 0;
+        $dbh->begin_work;
+        for my $t (@$todo) {
+            if ((defined $o{max_extract} && $n{extracted} >= $o{max_extract}) || ($o{deadline} && time > $o{deadline})) { $n{pending}++; next }
+            my $path = $store->blob_path_of($id, $t->{blob});
+            unless (defined $path && -f $path) { $n{pending}++; next }        # a blob that is not there: fsck's to report, not the sweep's to mark
+            $dbh->pg_savepoint('f');
+            eval { $self->_read($id, $t->{item_id}, $t->{rel}, $t->{name}, $path); 1 } or do { eval { $dbh->pg_rollback_to('f') }; next };
+            $dbh->pg_release('f');
+            $n{extracted}++;
+            if (++$c % BATCH == 0) { $dbh->commit; $dbh->begin_work; $log->(sprintf('extracted %d of %d', $n{extracted}, scalar @$todo)) }
+        }
+        $dbh->commit;
+        1;
+    };
+    my $err = $ok ? undef : do { my $e = $@; eval { $dbh->rollback unless $dbh->{AutoCommit} }; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e };
+    $dbh->do('UPDATE drive.sweeps SET finished_at = now(), ok = ?, seen = ?, changed = ?, gone = ?, extracted = ?, error = ? WHERE account_id = ?', undef, ($ok ? 't' : 'f'), $n{seen}, 0, 0, $n{extracted}, $err, $id);
+    @n{qw(ok error)} = ($ok ? 1 : 0, $err);
+    return \%n;
+}
+
 # read one file (the sweep's and an upload's): extract, then write the facts and the row's summary. Extract never dies.
 sub _read ($self, $id, $item, $rel, $name, $path) {
     my $mime = mime_of($name);
@@ -211,6 +246,37 @@ SQL
     return $ok ? 1 : 0;
 }
 
+# an upload on a converted account (docs/drive.md "The layout on disk"): the row is there already (Hearth::Drive::Store::new_file
+# + commit_blob made it), its bytes are at $path (the blob); what is left is the extractor, now, as record_file does for a path
+sub record_row ($self, $row, $path) {
+    my $dbh = $self->{dbh};
+    return 0 unless ref $row eq 'HASH' && defined $row->{item_id} && defined $path && -f $path;
+    $dbh->begin_work;
+    my $ok = eval { $self->_read($row->{account_id}, $row->{item_id}, $row->{rel}, $row->{name}, $path); 1 };
+    $ok ? $dbh->commit : eval { $dbh->rollback };
+    return $ok ? 1 : 0;
+}
+
+# the index's row ids of paths on an account still in the tree layout (the API's `id` there): { rel => item_id } for the
+# rels the index knows (gone ones left out); a converted account's rows are the tree itself and are not asked here
+sub ids_by_rel ($self, $id, $rels) {
+    return {} unless @{ $rels // [] };
+    my %out;
+    for (my $i = 0; $i < @$rels; $i += 1000) {
+        my @chunk = @$rels[ $i .. ($i + 999 > $#$rels ? $#$rels : $i + 999) ];
+        my $rows = $self->{dbh}->selectall_arrayref('SELECT rel, item_id FROM drive.items WHERE account_id = ? AND gone_at IS NULL AND rel = ANY(?::text[])', undef, $id, \@chunk);
+        $out{ $_->[0] } = $_->[1] + 0 for @$rows;
+    }
+    return \%out;
+}
+# the other way: the live rels of the index's rows by id (the API's `id=` on a tree-layout account): { item_id => rel }
+sub rels_by_id ($self, $id, $ids) {
+    my @ok = grep { defined && /^\d+$/ } @{ $ids // [] };
+    return {} unless @ok;
+    my $rows = $self->{dbh}->selectall_arrayref('SELECT item_id, rel FROM drive.items WHERE account_id = ? AND gone_at IS NULL AND item_id = ANY(?::bigint[])', undef, $id, '{' . join(',', @ok) . '}');
+    return { map { $_->[0] + 0 => $_->[1] } @$rows };
+}
+
 # the page deleted, trashed, renamed or moved something: the index follows at once (a folder takes what is under it)
 sub forget ($self, $id, $rel) {
     my $like = _like_esc($rel) . '/%';
@@ -244,7 +310,7 @@ sub _like_esc ($s) { return $s =~ s/([\\%_])/\\$1/gr }
 sub find ($self, $id, $q, %o) {
     my $dbh = $self->{dbh};
     my (@w, @b) = ();
-    push @w, 'i.account_id = ?', 'i.gone_at IS NULL'; push @b, $id;
+    push @w, 'i.account_id = ?', 'i.gone_at IS NULL', 'i.deleted_at IS NULL', "i.rel NOT LIKE '.Trash/%'"; push @b, $id;    # (the trash is rows since 007: never a hit)
     for my $word (grep { length } split /\s+/, lc($q // '')) { push @w, "i.haystack LIKE ? ESCAPE '\\'"; push @b, '%' . _like_esc($word) . '%' }
     if (defined $o{since})   { push @w, 'i.mtime >= ?'; push @b, $o{since} }
     if (defined $o{until})   { push @w, 'i.mtime <= ?'; push @b, $o{until} }
@@ -268,8 +334,8 @@ sub find ($self, $id, $q, %o) {
     my $limit = $o{limit} // 20;
     my ($total) = $dbh->selectrow_array("SELECT count(*) FROM drive.items i WHERE $where", undef, @b);
     my $rows = $dbh->selectall_arrayref(<<"SQL", { Slice => {} }, @b, $limit + 1);
-SELECT i.item_id, i.rel, i.name, i.is_dir, i.kind, i.size, i.mtime, extract(epoch FROM i.content_created_at)::bigint AS taken_epoch,
-       to_char(i.content_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS taken
+SELECT i.item_id, i.parent_id, i.rel, i.name, i.is_dir, i.kind, i.size, i.mtime, extract(epoch FROM i.content_created_at)::bigint AS taken_epoch,
+       to_char(i.content_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS taken, extract(epoch FROM i.created_at)::bigint AS created_at
   FROM drive.items i WHERE $where
  ORDER BY coalesce(extract(epoch FROM i.content_created_at)::bigint, i.mtime) DESC, i.rel LIMIT ?
 SQL
@@ -283,8 +349,11 @@ SELECT m.item_id, k.key_name, m.value_text, m.value_num FROM drive.metadata m JO
 SQL
         for my $r (@$m) { $by{ $r->{item_id} }{facts}{ $r->{key_name} } = defined $r->{value_text} ? $r->{value_text} : $r->{value_num} + 0 }
     }
-    return { total => $total + 0, more => $more, truncated => 0, hits => [ map { { name => $_->{name}, rel => $_->{rel}, is_dir => ($_->{is_dir} ? 1 : 0), size => (defined $_->{size} && !$_->{is_dir} ? $_->{size} + 0 : undef),
-        mtime => $_->{mtime} + 0, kind => $_->{kind}, taken => $_->{taken}, taken_epoch => (defined $_->{taken_epoch} ? $_->{taken_epoch} + 0 : undef), facts => ($_->{facts} // {}) } } @$rows ] };
+    # id and parent_id are the rows' own; on a converted account (parent_id set) created is the row's, on a tree-layout account
+    # the index's rows have no parent and created is not known (the row dates from the sweep that saw the file, not the file)
+    return { total => $total + 0, more => $more, truncated => 0, hits => [ map { { id => $_->{item_id} + 0, parent_id => (defined $_->{parent_id} ? $_->{parent_id} + 0 : undef), name => $_->{name}, rel => $_->{rel}, is_dir => ($_->{is_dir} ? 1 : 0), size => (defined $_->{size} && !$_->{is_dir} ? $_->{size} + 0 : undef),
+        mtime => $_->{mtime} + 0, modified => Hearth::Util::iso_time($_->{mtime}), created => (defined $_->{parent_id} && defined $_->{created_at} ? Hearth::Util::iso_time($_->{created_at}) : undef),
+        kind => $_->{kind}, taken => $_->{taken}, taken_epoch => (defined $_->{taken_epoch} ? $_->{taken_epoch} + 0 : undef), facts => ($_->{facts} // {}) } } @$rows ] };
 }
 
 # ---- reading: one file's facts, the account's status ----------------------------------------------------------------------------
