@@ -2,15 +2,22 @@
 
 `GET https://api.<bd>/api/v1` lists every ability of the suite as {id, title, method, path, who, scope, summary,
 params}. Each becomes one subcommand here, placed in a group: `hearth-cli blocks add deals@you.example.com` is the
-ability `block-address`, `hearth-cli admin fleet show` is `fleet`. NAMES below says where the ids that would read
-badly as commands go; an id it does not know is placed by its path (the first word, or the first two under admin)
-and named by what is left of the id once the group's word is taken out -- so an ability a newer hearthd adds shows
-up here without a change to hearth-cli. That is the point of building the tree from the index.
+ability `block-address`, `hearth-cli admin fleet show` is `fleet`, `hearth-cli drive put --dir Photos a.jpg` is
+`drive-upload`. NAMES below says where the ids that would read badly as commands go; an id it does not know is
+placed by its path (the first word, or the first two under admin) and named by what is left of the id once the
+group's word is taken out -- so an ability a newer hearthd adds shows up here without a change to hearth-cli. That
+is the point of building the tree from the index.
 
 A path placeholder ({address}) is a positional argument; a required body field is one too (block-address's
 `address`); the other body fields and the query parameters are `--name value` options; a field that holds a
-password is asked for at the prompt, never taken from the command line. `--body` sends a raw JSON body for a
-case the options cannot express.
+password is asked for at the prompt, never taken from the command line. ARGUMENTS below overrides that rule for the
+few commands where it would read badly (`search <words>`, `drive mv <paths>... <to>`, `mail send --to a --to b`).
+A field named text, body or content takes `@file` (the file's contents) or `-` (standard input) in place of the
+words. `--body` sends a raw JSON body for a case the options cannot express, `--body-file <path>` reads one.
+
+An ability whose answer is a file (a download, a zip, an attachment, the notes export) is saved to a file: `-o
+<path>`, else the name the server gives in Content-Disposition; `-o -` writes the bytes to standard output. An
+upload (drive-upload) takes local files and folders and streams them as multipart.
 
 The index comes from the profile's cache (store.load_index): what the sign-in fetched with the account's token --
 GET /api/v1 answers a bearer alone and lists the abilities that account may use, so a plain account's tree has no
@@ -28,7 +35,7 @@ INSTALLED_INDEX = Path("/usr/share/hearth-cli/abilities.json")
 REPO_INDEX = Path(__file__).resolve().parent.parent / "abilities.json"
 
 # Where an id goes: the group words then the command. None: a built-in command of hearth-cli covers it (login,
-# logout, whoami), so it is not generated.
+# logout, whoami), so it is not generated. A one-word tuple is a command at the top of the tree (search).
 NAMES = {
     "sign-in": None, "refresh-token": None, "sign-out": None, "check-token": None,
     "change-password": ("password", "change"),
@@ -39,6 +46,23 @@ NAMES = {
     "my-addresses": ("addresses", "list"),
     "blocked-list": ("blocks", "list"), "block-address": ("blocks", "add"), "unblock-address": ("blocks", "remove"),
     "block-link": ("footer", "show"), "set-block-link": ("footer", "set"),
+    # the drive: files and folders, the trash, shares by link and with a person
+    "drive-list": ("drive", "ls"), "drive-tree": ("drive", "tree"), "drive-item": ("drive", "show"), "drive-find": ("drive", "find"),
+    "drive-download": ("drive", "get"), "drive-upload": ("drive", "put"), "drive-mkdir": ("drive", "mkdir"), "drive-move": ("drive", "mv"),
+    "drive-rename": ("drive", "rename"), "drive-delete": ("drive", "rm"), "drive-trash": ("drive", "trash"), "drive-restore": ("drive", "restore"),
+    "drive-destroy": ("drive", "destroy"), "drive-empty-trash": ("drive", "empty-trash"), "drive-shares": ("drive", "shares"),
+    "drive-share": ("drive", "share"), "drive-unshare": ("drive", "unshare"), "drive-grant": ("drive", "grant"),
+    "drive-revoke-grant": ("drive", "revoke-grant"), "drive-shared": ("drive", "shared"), "drive-zip": ("drive", "zip"),
+    # the notes
+    "notes-list": ("notes", "ls"), "notes-create": ("notes", "new"), "notes-get": ("notes", "show"), "notes-update": ("notes", "edit"),
+    "notes-delete": ("notes", "rm"), "notes-restore": ("notes", "restore"), "notes-versions": ("notes", "versions"),
+    "notebooks": ("notes", "notebooks"), "notes-export": ("notes", "export"),
+    # the search: one command at the top of the tree
+    "search": ("search",),
+    # mail, as the person: IMAP and SMTP behind the API
+    "mailboxes": ("mail", "boxes"), "mail-list": ("mail", "ls"), "mail-read": ("mail", "read"), "mail-attachment": ("mail", "attachment"),
+    "mail-send": ("mail", "send"), "mail-move": ("mail", "mv"), "mail-flag": ("mail", "flag"), "mail-delete": ("mail", "rm"), "mail-usage": ("mail", "usage"),
+    # the administrator's
     "list-accounts": ("admin", "accounts", "list"), "show-account": ("admin", "accounts", "show"), "invite": ("admin", "accounts", "invite"),
     "set-status": ("admin", "accounts", "status"), "set-password": ("admin", "accounts", "password"),
     "grant-role": ("admin", "accounts", "grant-role"), "revoke-role": ("admin", "accounts", "revoke-role"),
@@ -62,10 +86,43 @@ GROUP_HELP = {
     ("tokens",): "your personal API tokens (for a script or an app)",
     ("password",): "your password",
     ("invitation",): "an invitation or reset link",
+    ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
+    ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
+    ("mail",): "your mail, as you: mailboxes, messages, one message and its attachments, send, move, flag, trash, usage",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
     ("admin", "requests"): "the requests the admin page's buttons make: list, add, cancel",
+}
+
+# How a few commands take their arguments, where the record's rule (a required body field is a positional, the
+# rest are options) would read badly on a command line: the parameters named here are the positionals, in this
+# order -- "1" one value, "?" one that may be left out, "+" several (a list field gets them as a list, a plain
+# field as the words joined) -- and every other parameter of the record is an option, required when the record says
+# so. An empty list: options only (mail send --to a@b --to c@d --subject ... --text @file). A name the record does
+# not carry is still a positional (drive put's local files are no parameter of the API).
+ARGUMENTS = {
+    "search": [("q", "+")],
+    "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "1")],
+    "drive-download": [("path", "1")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
+    "drive-move": [("paths", "+"), ("to", "1")], "drive-zip": [("paths", "+")], "drive-delete": [("path", "1")],
+    "drive-share": [("path", "1")], "drive-grant": [("path", "1"), ("email", "1")],
+    "notes-create": [("title", "1")], "notes-update": [],
+    "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
+}
+# fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
+LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc")}
+# a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
+TEXT_FIELDS = ("text", "body", "content")
+# abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export"}
+# abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
+MULTIPART = {"drive-upload"}
+# the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
+TABLE_COLUMNS = {
+    "mail-list": ("uid", "date", "from", "subject"),
+    "drive-list": ("name", "size", "kind"), "drive-find": ("name", "size", "kind"), "drive-trash": ("name", "size", "kind"),
+    "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}
@@ -108,6 +165,17 @@ def is_secret(param):
     return "password" in text
 
 
+def is_list(ability_id, param):
+    """A field that takes several values: named in LIST_FIELDS, or one whose record says so."""
+    if (ability_id, param["name"]) in LIST_FIELDS:
+        return True
+    return bool(re.search(r"\b(?:a list of|one or more|repeatable)\b", (param.get("about") or "").lower()))
+
+
+def is_text(param):
+    return param.get("in") == "body" and param["name"] in TEXT_FIELDS
+
+
 def _variants(word):
     out = {word}
     if word.endswith("ies"):
@@ -137,23 +205,47 @@ def fallback_words(ability):
 
 
 class Command:
-    """One generated subcommand: its words in the tree and what the call is made of."""
+    """One generated subcommand: its words in the tree and what the call is made of.
+
+    positionals and options are parameter records with two more keys: `nargs` ("1", "?" or "+") and `list` (the
+    value is a list). A positional may be a query parameter (search's q) -- build_call routes it by `in`."""
 
     def __init__(self, words, ability):
         self.words = tuple(words)
         self.ability = ability
+        ability_id = ability["id"]
         params = ability.get("params") or []
         self.path_params = placeholders(ability["path"])
         by_name = {p["name"]: p for p in params}
         self.path_param_records = [by_name.get(n, {"name": n, "in": "path", "required": True}) for n in self.path_params]
-        body = [p for p in params if p.get("in") == "body"]
-        self.secret_required = [p for p in body if is_secret(p) and p.get("required")]
-        self.secret_optional = [p for p in body if is_secret(p) and not p.get("required")]
-        self.positionals = [p for p in body if not is_secret(p) and p.get("required")]
-        self.options = [p for p in body if not is_secret(p) and not p.get("required")]
-        self.query = [p for p in params if p.get("in") == "query"]
-        # --body makes sense where a body can go: any POST, PUT or PATCH, and a DELETE whose record names body fields
-        self.takes_body = ability["method"] in ("POST", "PUT", "PATCH") or (ability["method"] == "DELETE" and bool(body))
+        fields = [p for p in params if p.get("in") in ("body", "query") and p["name"] not in self.path_params]
+        self.secret_required = [p for p in fields if is_secret(p) and p.get("required")]
+        self.secret_optional = [p for p in fields if is_secret(p) and not p.get("required")]
+        plain = [dict(p, list=is_list(ability_id, p)) for p in fields if not is_secret(p)]
+        spec = ARGUMENTS.get(ability_id)
+        if spec is None:
+            self.positionals = [dict(p, nargs="+" if p["list"] else "1") for p in plain if p.get("in") == "body" and p.get("required")]
+            self.options = [dict(p, required=False) for p in plain if not (p.get("in") == "body" and p.get("required"))]
+        else:
+            names = {name for name, _ in spec}
+            known = {p["name"]: p for p in plain}
+            self.positionals = [dict(known.get(name, {"name": name, "in": "body", "required": nargs != "?", "about": "", "list": nargs == "+"}), nargs=nargs)
+                                for name, nargs in spec]
+            rest = [dict(p, required=bool(p.get("required"))) for p in plain if p["name"] not in names]
+            self.options = [p for p in rest if p["required"]] + [p for p in rest if not p["required"]]
+        self.multipart = ability_id in MULTIPART
+        self.bytes = ability_id in BYTES
+        self.columns = TABLE_COLUMNS.get(ability_id)
+        # --body makes sense where a body can go: any POST, PUT or PATCH, and a DELETE whose record names body fields;
+        # a field named body (the notes') takes the plain --body, and the raw JSON body is --body-file alone there
+        body = [p for p in fields if p.get("in") == "body"]
+        self.takes_body = (ability["method"] in ("POST", "PUT", "PATCH") or (ability["method"] == "DELETE" and bool(body))) and not self.multipart
+        self.raw_body_option = self.takes_body and "body" not in {p["name"] for p in self.options}
+
+    @property
+    def query(self):
+        """The options that travel as query parameters."""
+        return [p for p in self.options if p.get("in") == "query"]
 
     @property
     def group(self):
@@ -167,10 +259,21 @@ class Command:
         """The command as the man page and the help show it: words, positionals, options."""
         parts = list(self.words)
         parts += [f"<{n}>" for n in self.path_params]
-        parts += [f"<{p['name']}>" for p in self.positionals]
-        parts += [f"[{option_name(p)} <value>]" for p in self.options + self.query]
+        parts += [positional_usage(p) for p in self.positionals]
+        parts += [f"{option_name(p)} <value>" if p.get("required") else f"[{option_name(p)} <value>]" for p in self.options]
         parts += [f"[{option_name(p)}]" for p in self.secret_optional]
+        if self.bytes:
+            parts.append("[-o <file>]")
         return " ".join(parts)
+
+
+def positional_usage(p):
+    word = f"<{p['name']}>"
+    if p["nargs"] == "+":
+        return f"{word}..."
+    if p["nargs"] == "?":
+        return f"[{word}]"
+    return word
 
 
 def option_name(param):
@@ -232,30 +335,55 @@ def convert(value, param):
     return value
 
 
-def build_call(cmd, args, read_secret):
-    """(method, path, query, body) for a parsed command line. read_secret(prompt) asks for a password field."""
+def value_of(p, raw, read_text):
+    """The field's value from what argparse parsed: a list for a list field (each converted), the words joined for a
+    plain "+" positional, the file or standard input for a text field given as @file or -, else converted."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        if p.get("list"):
+            return [convert(v, p) for v in raw]
+        raw = " ".join(raw)
+    if is_text(p):
+        return read_text(raw)
+    return convert(raw, p)
+
+
+def build_call(cmd, args, read_secret, read_text=lambda s: s):
+    """(method, path, query, body) for a parsed command line. read_secret(prompt) asks for a password field;
+    read_text(value) turns @file and - into the text they stand for."""
     path = cmd.ability["path"]
     for name in cmd.path_params:
         value = getattr(args, dest({"name": name}, "a"))
         path = path.replace("{" + name + "}", str(value))
-    query = {}
-    for p in cmd.query:
-        value = getattr(args, dest(p, "q"), None)
-        if value is not None:
-            query[p["name"]] = value
-    body = {}
+    query, body = {}, {}
     raw = getattr(args, "raw_body", None)
     if raw:
         body.update(raw)
+    # a field given as null is sent as null (account set --recovery-email null clears it); one not given is left out
     for p in cmd.positionals:
-        body[p["name"]] = convert(getattr(args, dest(p, "a")), p)
+        raw = getattr(args, dest(p, "a"), None)
+        if raw is not None or p["nargs"] != "?":
+            (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
     for p in cmd.options:
-        value = getattr(args, dest(p, "o"), None)
-        if value is not None:
-            body[p["name"]] = convert(value, p)
+        raw = getattr(args, dest(p, "o"), None)
+        if raw is not None:
+            (query if p.get("in") == "query" else body)[p["name"]] = value_of(p, raw, read_text)
     for p in cmd.secret_required:
         body[p["name"]] = read_secret(f"{SECRET_PROMPTS.get(p['name'], p['name'])}: ")
     for p in cmd.secret_optional:
         if getattr(args, dest(p, "s"), False):
             body[p["name"]] = read_secret(f"{SECRET_PROMPTS.get(p['name'], p['name'])}: ")
+    # a query value is text on the wire: a number or a boolean the conversion made goes back to words; a list is the
+    # parameter repeated (in=notes&in=files)
+    query = {k: ([_query_text(x) for x in v if x is not None] if isinstance(v, list) else _query_text(v)) for k, v in query.items() if v is not None}
     return cmd.ability["method"], path, query, body
+
+
+def _query_text(v):
+    return "1" if v is True else "0" if v is False else str(v)
+
+
+def missing_required(cmd, query, body):
+    """The required options a command line left out (the raw body may have carried them): their option names."""
+    return [option_name(p) for p in cmd.options if p.get("required") and p["name"] not in (query if p.get("in") == "query" else body)]

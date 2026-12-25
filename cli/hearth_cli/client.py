@@ -1,17 +1,24 @@
 """The HTTP side: one Client for the calls, one Session for the tokens around them.
 
 Client sends a request to the API and answers (status, body, headers) or raises ApiError with the server's own
-words (`error` in the JSON answer; never a whole HTML page). Session owns a profile's tokens: it picks the token
-a call needs, refreshes a sign-in token once on a 401 and retries, steps up to the one-hour admin token for an
-admin ability -- asking the authenticator code through the callable it was given -- and saves whatever changed.
-The orchestration lives here, not in the command code, so every generated command behaves alike.
+words (`error` in the JSON answer; never a whole HTML page). The body is the decoded JSON -- or, when the answer is
+a file (a Content-Type that is not JSON, or a Content-Disposition that says attachment), a Bytes that streams it,
+so a download is never held in memory. A request body may be a MultipartBody: the files are streamed from disk
+with the Content-Length told up front, and the body rewinds for a retry. Session owns a profile's tokens: it picks
+the token a call needs, refreshes a sign-in token once on a 401 and retries, steps up to the one-hour admin token
+for an admin ability -- asking the authenticator code through the callable it was given -- and saves whatever
+changed. The orchestration lives here, not in the command code, so every generated command behaves alike.
 """
 
 import base64
+import mimetypes
+import os
 import platform
 import re
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 
 import requests
 
@@ -21,6 +28,9 @@ from . import __version__, store
 # of them should fail over in seconds, not wait the whole read timeout on each.
 CONNECT_TIMEOUT = 3.05
 READ_TIMEOUT = 30
+# a call that carries or fetches a file: the server answers an upload once it has placed every file
+BODY_TIMEOUT = 120
+CHUNK = 65536
 USER_AGENT = f"hearth-cli/{__version__} ({platform.system()} {platform.release()})"
 # an admin token is taken as expired this long before the server would say so, so a call does not die on the edge
 EXPIRY_MARGIN = 30
@@ -60,29 +70,152 @@ def parse_time(text):
         return None
 
 
+def disposition_filename(value):
+    """The file name a Content-Disposition header carries (filename*=UTF-8''... or filename="..."), as a bare name
+    with no directory in it; None when the header names none."""
+    if not value:
+        return None
+    m = Message()
+    m["Content-Disposition"] = value
+    name = m.get_filename()
+    if not name:
+        return None
+    name = os.path.basename(name.replace("\\", "/")).strip()
+    return name if name and name not in (".", "..") else None
+
+
+def is_file_answer(headers, status=200):
+    """Whether an answer is a file rather than JSON: a Content-Type that is not JSON, or an attachment. An answer
+    with nothing in it (204, or no type and no length) is no file: it is an empty JSON answer."""
+    ctype = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    disposition = (headers.get("Content-Disposition") or "").strip().lower()
+    if disposition.startswith("attachment"):
+        return True
+    if status == 204 or (not ctype and (headers.get("Content-Length") or "0") == "0"):
+        return False
+    return ctype != "application/json"
+
+
+class Bytes:
+    """A file answer, streamed: the name the server gave (None when it gave none), the content type, the length when
+    told, and chunks() to read it once."""
+
+    def __init__(self, resp):
+        self.resp = resp
+        self.filename = disposition_filename(resp.headers.get("Content-Disposition"))
+        self.content_type = (resp.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip()
+        try:
+            self.length = int(resp.headers.get("Content-Length"))
+        except (TypeError, ValueError):
+            self.length = None
+
+    def chunks(self):
+        try:
+            yield from self.resp.iter_content(CHUNK)
+        except requests.exceptions.RequestException as e:
+            raise ApiError(0, f"the download broke off: {_reason(e)}") from e
+        finally:
+            self.resp.close()
+
+
+class MultipartBody:
+    """A multipart/form-data body streamed from disk: fields (name, value) and files (field, local path, name on the
+    form), the whole length known from the files' sizes, so the request carries Content-Length and no copy of the
+    files is ever held. read() hands it out in pieces, as the HTTP layer asks; rewind() starts over for a retry."""
+
+    def __init__(self, fields=(), files=()):
+        self.boundary = "hearth-cli-" + secrets.token_hex(16)
+        self.content_type = f"multipart/form-data; boundary={self.boundary}"
+        self.parts = []
+        for name, value in fields:
+            head = f'--{self.boundary}\r\nContent-Disposition: form-data; name="{_quote(name)}"\r\n\r\n'.encode()
+            self.parts.append((head, str(value).encode("utf-8"), None, 0))
+        for field, path, filename in files:
+            size = os.stat(path).st_size
+            mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            head = (f'--{self.boundary}\r\nContent-Disposition: form-data; name="{_quote(field)}"; filename="{_quote(filename)}"\r\n'
+                    f"Content-Type: {mime}\r\n\r\n").encode("utf-8")
+            self.parts.append((head, None, path, size))
+        self.tail = f"--{self.boundary}--\r\n".encode()
+        self.length = sum(len(h) + (len(v) if v is not None else s) + 2 for h, v, _, s in self.parts) + len(self.tail)
+        self.rewind()
+
+    def __len__(self):
+        return self.length
+
+    def rewind(self):
+        self._pieces = self._generate()
+        self._buffer = b""
+
+    def _generate(self):
+        for head, value, path, size in self.parts:
+            yield head
+            if value is not None:
+                yield value
+            else:
+                sent = 0
+                with open(path, "rb") as f:
+                    while sent < size:
+                        block = f.read(min(CHUNK, size - sent))
+                        if not block:
+                            break
+                        sent += len(block)
+                        yield block
+                if sent < size:
+                    yield b"\0" * (size - sent)   # the file shrank under us: the length promised is kept
+            yield b"\r\n"
+        yield self.tail
+
+    def __iter__(self):
+        return self._pieces
+
+    def read(self, n=-1):
+        while n < 0 or len(self._buffer) < n:
+            try:
+                self._buffer += next(self._pieces)
+            except StopIteration:
+                break
+        if n < 0:
+            out, self._buffer = self._buffer, b""
+        else:
+            out, self._buffer = self._buffer[:n], self._buffer[n:]
+        return out
+
+
+def _quote(text):
+    return str(text).replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
 class Client:
     def __init__(self, api, ca=None, timeout=READ_TIMEOUT):
         self.api = api.rstrip("/")
         self.ca = ca
         self.timeout = timeout
 
-    def request(self, method, path, token=None, basic=None, json=None, params=None):
+    def request(self, method, path, token=None, basic=None, json=None, params=None, data=None, accept=None):
         """One call under /api/v1 (path starts with /api/v1/...). token puts a Bearer header on it; basic, a pair
-        (email, password), the Basic header the sign-in takes. Answers (status, body, headers); the body is the
-        decoded JSON, {} when there was none. A status outside 2xx raises ApiError."""
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        (email, password), the Basic header the sign-in takes; json a JSON body, data a MultipartBody. Answers
+        (status, body, headers); the body is the decoded JSON, {} when there was none, or a Bytes when the answer is
+        a file. A status outside 2xx raises ApiError."""
+        headers = {"User-Agent": USER_AGENT, "Accept": accept or "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         elif basic:
             raw = f"{basic[0]}:{basic[1]}".encode("utf-8")
             headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        if data is not None:
+            headers["Content-Type"] = data.content_type
+            data.rewind()
+        timeout = BODY_TIMEOUT if data is not None else self.timeout
         try:
-            resp = requests.request(method, self.api + path, headers=headers, json=json, params=params,
-                                    timeout=(CONNECT_TIMEOUT, self.timeout), verify=self.ca if self.ca else True)
+            resp = requests.request(method, self.api + path, headers=headers, json=json, data=data, params=params,
+                                    timeout=(CONNECT_TIMEOUT, timeout), verify=self.ca if self.ca else True, stream=True)
         except requests.exceptions.SSLError as e:
             raise ApiError(0, f"the certificate of {self.api} could not be verified ({_reason(e)}); a suite with its own CA needs --ca <file> at login") from e
         except requests.exceptions.RequestException as e:
             raise ApiError(0, f"could not reach {self.api}: {_reason(e)}") from e
+        if resp.ok and is_file_answer(resp.headers, resp.status_code):
+            return resp.status_code, Bytes(resp), dict(resp.headers)
         try:
             body = resp.json() if resp.content else {}
         except ValueError:
@@ -238,9 +371,10 @@ class Session:
         return self.client.request(method, path, token=token, **kw)
 
     # ---- the one entry point the commands use
-    def call(self, method, path, who="signed-in", json=None, params=None):
-        """Sends the call with the token it needs and answers (status, body, headers)."""
-        kw = {"json": json, "params": params}
+    def call(self, method, path, who="signed-in", json=None, params=None, data=None, accept=None):
+        """Sends the call with the token it needs and answers (status, body, headers); the body is a Bytes when the
+        answer is a file. data is a MultipartBody (an upload); accept the Accept header when not JSON alone."""
+        kw = {"json": json, "params": params, "data": data, "accept": accept}
         if who == "anyone":
             return self.client.request(method, path, **kw)
         if who == "admin" and self.offers_step_up:

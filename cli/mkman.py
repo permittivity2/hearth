@@ -48,21 +48,29 @@ WHO = {"anyone": "no token needed", "admin": "an administrator, with the admin t
 def command_entry(cmd):
     a = cmd.ability
     words = " ".join(cmd.words)
-    args = " ".join([f"<{n}>" for n in cmd.path_params] + [f"<{p['name']}>" for p in cmd.positionals])
+    args = " ".join([f"<{n}>" for n in cmd.path_params] + [abilities.positional_usage(p) for p in cmd.positionals])
     term = bold(f"hearth-cli {words}") + (" " + italic(args) if args else "")
-    opts = [(abilities.option_name(p) + " <value>", p.get("about") or "") for p in cmd.options + cmd.query]
+    opts = [(abilities.option_name(p) + " <value>", (p.get("about") or "") + (" Required." if p.get("required") else "") + (" Several: repeat the option." if p.get("list") else "")
+             + (" @file reads a file, - standard input." if abilities.is_text(p) else "")) for p in cmd.options]
     opts += [(abilities.option_name(p), (p.get("about") or "") + " Asked for at the prompt.") for p in cmd.secret_optional]
     who = WHO.get(a.get("who"), f"a signed-in account, scope {a.get('scope') or 'read'}")
     text = f".TP\n{term}\n{esc(a['title'])}: {esc(a['summary'])} ({esc(a['method'])} {esc(a['path'])}; {esc(who)}.)\n"
     for p in cmd.path_param_records + cmd.positionals:
-        if p.get("about"):
-            text += f".RS\n{italic('<' + p['name'] + '>')}: {esc(p['about'])}\n.RE\n"
+        about = p.get("about") or ("local files and folders; a folder goes up whole, with its path" if cmd.multipart else "")
+        if abilities.is_text(p):
+            about += " @file reads a file, - standard input."
+        if about:
+            text += f".RS\n{italic('<' + p['name'] + '>')}: {esc(about.strip())}\n.RE\n"
     for name, about in opts:
-        text += f".RS\n{bold(name)}: {esc(about)}\n.RE\n"
+        text += f".RS\n{bold(name)}: {esc(about.strip())}\n.RE\n"
     for p in cmd.secret_required:
         text += f".RS\nThe {esc(abilities.SECRET_PROMPTS.get(p['name'], p['name']))} is asked for at the prompt.\n.RE\n"
     if cmd.takes_body:
-        text += ".RS\n" + bold("--body <json>") + ": a raw JSON body (@file reads one, \\- standard input); fields given as options are set over it.\n.RE\n"
+        if cmd.raw_body_option:
+            text += ".RS\n" + bold("--body <json>") + ": a raw JSON body (@file reads one, \\- standard input); fields given as options are set over it.\n.RE\n"
+        text += ".RS\n" + bold("--body-file <path>") + ": a raw JSON body from a file; fields given as options are set over it.\n.RE\n"
+    if cmd.bytes:
+        text += ".RS\n" + bold("-o <file>") + ": where to save the file (default: the name the server gives, in the current directory; \\- for standard output).\n.RE\n"
     return text
 
 
@@ -76,11 +84,11 @@ def manpage(version, index=None):
     out += ".B hearth\\-cli\n[\\fB\\-j\\fR] [\\fB\\-p\\fR \\fI<bd>\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n"
     out += ".B hearth\\-cli login\n[\\fB\\-\\-profile\\fR \\fI<bd>\\fR] [\\fB\\-\\-api\\fR \\fI<url>\\fR] [\\fB\\-\\-ca\\fR \\fI<file>\\fR] \\fI<email>\\fR\n.br\n"
     out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR\n.br\n"
-    out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR]\n"
+    out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR] [\\fB\\-\\-body\\-file\\fR \\fI<path>\\fR] [\\fB\\-o\\fR \\fI<file>\\fR]\n"
     out += section("DESCRIPTION")
     out += para("hearth-cli talks to the API of a Hearth suite, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
-                "Sign in once; from then on every ability the suite offers is a command, grouped by what it is about (account, blocks, sessions, admin fleet ...), "
-                "with a table by default and the server's JSON with -j.")
+                "Sign in once; from then on every ability the suite offers is a command, grouped by what it is about (account, blocks, sessions, drive, notes, mail, "
+                "admin fleet ...), with a table by default and the server's JSON with -j.")
     out += para("The command tree is not written by hand. The suite's index, GET /api/v1, lists every ability the signed-in account may use with its "
                 "method, path, who may call it and its parameters -- an administrator's index has the admin abilities, a plain account's has none, and the "
                 "server answers it to a token alone; hearth-cli fetches it right after the sign-in (and on hearth-cli update, and by itself when a day old), "
@@ -88,6 +96,14 @@ def manpage(version, index=None):
                 "is one too, the other fields and the query parameters are --name value options, a password is asked for at the prompt. So an ability a newer "
                 "hearthd adds appears without a new hearth-cli, and before a sign-in only login, profile and --help are there. The sections below list every "
                 "ability the hearthd this package was built from has; an account's own tree holds the ones it may use.")
+    out += para("Files and prose. An ability whose answer is a file -- a download from the drive (drive get), a zip of several items (drive zip), an "
+                "attachment of a message (mail attachment), the export of the notes -- is saved to a file: -o <path> says where, else the name the server "
+                "gives goes in the current directory (never over a file that is there), and -o - writes the bytes to standard output for a pipe; one line "
+                "says what was saved and how big it is. drive put <file or folder>... streams local files up as multipart, a folder whole with its files "
+                "under their paths, in requests of at most 48 MB of files. A field of prose (mail send --text, notes new --body) takes @file for a "
+                "file's contents or - for standard input in place of the words. A field that takes several values is repeated (mail send --to a@example.com "
+                "--to b@example.com) or, as an argument, listed (drive mv <paths>... <to>). --body <json> sends a raw JSON body where the options cannot "
+                "say it (@file reads one, - standard input), --body-file <path> reads one from a file; a field given as an option is set over it.")
     out += section("OPTIONS")
     out += item(bold("-j") + ", " + bold("--json"), "Print the answer as the server sent it, JSON, pretty, nothing else: for jq or another program. A global option: it goes before the command.")
     out += item(bold("-p") + ", " + bold("--profile") + " " + italic("<bd>"), "The suite to talk to, by its base domain. Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
@@ -126,6 +142,10 @@ def manpage(version, index=None):
     out += item(bold("hearth-cli 2fa enrol"), "Enrol an authenticator app: the key, the otpauth URI, a QR code when python3-qrcode is installed, the recovery codes (shown once).")
     out += item(bold("hearth-cli 2fa confirm") + " [" + italic("<code>") + "]", "Confirm the enrolment with a code the app shows (asked for when left out).")
     out += item(bold("hearth-cli 2fa disable"), "Turn the second factor off; a current code is asked for.")
+    # the abilities that are a command of their own at the top of the tree (search)
+    for c in cmds:
+        if c.group == ():
+            out += command_entry(c)
     for g in abilities.groups(cmds):
         here = [c for c in cmds if c.group == g]
         if not here:
@@ -135,9 +155,11 @@ def manpage(version, index=None):
         for c in here:
             out += command_entry(c)
     out += section("OUTPUT")
-    out += para("A list comes as a table, one row per item, the envelope's other numbers (total ...) underneath; a single thing as its facts, one per line, "
-                "nested ones as limits.mail.limit_mb; yes and no for true and false, - for null. -j prints the JSON answer as it came. An error is one line on "
-                "standard error in the server's words (with -j, {\"error\": ...}).")
+    out += para("A list comes as a table, one row per item, the envelope's other numbers (total ...) underneath -- a list of messages shows uid, date, from "
+                "and subject, a list of files name, size and kind (-j has every field); a single thing as its facts, one per line, nested ones as "
+                "limits.mail.limit_mb, a text of several lines (a note's body, a message's text) last as a block; yes and no for true and false, - for null, "
+                "a size as 1.2 MB. A file answer is saved and one line says 'saved <name> (<size>)'. -j prints the JSON answer as it came (for a saved "
+                "file: {\"saved\", \"bytes\", \"content_type\"}). An error is one line on standard error in the server's words (with -j, {\"error\": ...}).")
     out += section("FILES")
     out += item(italic("~/.config/hearth-cli/config.yml"), "The profile in use and one entry per suite: api, email, ca. Mode 0600.")
     out += item(italic("~/.config/hearth-cli/tokens/<bd>.json"), "The profile's tokens: token, refresh_token, expires_at, admin_token, admin_expires_at. Mode 0600.")
@@ -150,13 +172,18 @@ def manpage(version, index=None):
     out += item(bold("XDG_CACHE_HOME"), "Where the cache lives, as for every program (default ~/.cache).")
     out += section("EXIT STATUS")
     out += item("0", "Done.")
-    out += item("1", "An error: the server refused, could not be reached, or something here was wrong; the line on standard error says what.")
+    out += item("1", "An error: the server refused, could not be reached, or something here was wrong; the line on standard error says what. An upload that skipped a file ends with 1 too, after the line that says which.")
     out += item("2", "The command line could not be understood.")
     out += item("130", "Interrupted.")
     out += section("EXAMPLES")
     out += ".nf\n"
     for line in ("hearth-cli login you@example.com", "hearth-cli whoami", "hearth-cli account show", "hearth-cli blocks add deals@you.example.com",
                  "hearth-cli blocks remove deals@you.example.com", "hearth-cli -j sessions list | jq -r '.items[] | .client'", "hearth-cli tokens create \"laptop script\" --scope read --expires-days 90",
+                 "hearth-cli drive ls Photos", "hearth-cli drive put --dir Photos ./a.jpg ./b.jpg", "hearth-cli drive put ./Trip", "hearth-cli drive get Photos/a.jpg -o /tmp/a.jpg",
+                 "hearth-cli drive zip Photos Documents/plan.md -o bundle.zip", "hearth-cli drive mv Photos/a.jpg Photos/b.jpg Archive",
+                 "hearth-cli notes new \"Shopping\" --body @list.md", "hearth-cli notes ls --notebook Home", "hearth-cli notes export -o - | jq length",
+                 "hearth-cli search garden plans", "hearth-cli mail ls", "hearth-cli mail read 4123", "hearth-cli mail attachment 4123 1",
+                 "hearth-cli mail send --to ann@example.com --subject \"The plan\" --text @plan.txt",
                  "hearth-cli admin accounts list --q ann", "hearth-cli admin fleet show", "hearth-cli admin requests add backup.run --node node-a",
                  "hearth-cli login --api https://api.example.com --ca /etc/hearth/ca/ca.crt you@example.com", "hearth-cli -p other.example.com account show"):
         out += esc(line) + "\n"

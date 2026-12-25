@@ -183,10 +183,10 @@ def test_a_stale_index_is_fetched_before_the_tree_is_built(signed_in, run, monke
 
 def test_a_new_ability_in_the_index_is_a_command_without_a_cli_change(signed_in, run):
     index = store.load_index("example.com")
-    index["abilities"].append({"id": "list-notes", "title": "List the notes", "method": "GET", "path": "/api/v1/notes", "who": "signed-in", "scope": "read",
-                               "summary": "Every note.", "params": [{"name": "q", "in": "query", "required": False, "about": "Words."}]})
+    index["abilities"].append({"id": "list-things", "title": "List the things", "method": "GET", "path": "/api/v1/things", "who": "signed-in", "scope": "read",
+                               "summary": "Every thing.", "params": [{"name": "q", "in": "query", "required": False, "about": "Words."}]})
     store.save_index("example.com", index)
-    code, out, err = run("notes", "list", "--q", "x")
+    code, out, err = run("things", "list", "--q", "x")
     # the fake does not serve it, which is the server's answer to relay; the command existed and was sent
     assert code == 1 and err.strip() == "hearth-cli: no such ability"
-    assert signed_in.log[-1][:2] == ("GET", "/api/v1/notes") and signed_in.log[-1][4] == {"q": "x"}
+    assert signed_in.log[-1][:2] == ("GET", "/api/v1/things") and signed_in.log[-1][4] == {"q": "x"}

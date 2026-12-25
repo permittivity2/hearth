@@ -1,16 +1,25 @@
 """A fake Hearth API in-process, as the server answers today and as the night contract describes the second factor
 (section 1): the index, the sign-in by Basic, refresh, introspect, the account, blocks, sessions, personal tokens,
-the admin guard, the admin step-up and the 2fa abilities. The `api` fixture is a server whose index lists
-/auth/admin-token (the step-up exists); `api_today` one without it, like a hearthd before the second factor.
+the admin guard, the admin step-up and the 2fa abilities -- and the second phase's drive, notes, search and mail
+abilities (PHASE2_ABILITIES, the records as the contract spells them; they are added to the index when the shipped
+copy does not carry them yet, so the tests run before and after the server grows them): the drive keeps files in
+memory, takes a multipart upload apart (parse_multipart), answers a download and a zip as bytes with a
+Content-Disposition, the notes answer {notes: [...]} as the app does, the search one table per source, the mail a
+list of headers, one message with its text and attachments, and a send that records what was sent. The `api`
+fixture is a server whose index lists /auth/admin-token (the step-up exists); `api_today` one without it, like a
+hearthd before the second factor.
 
-Every request is kept in api.log as (method, path, headers, body) so a test can check what hearth-cli sent. Nothing
-here touches the real home: `home` points HEARTH_CLI_CONFIG and XDG_CACHE_HOME into a temporary directory. `run`
-calls hearth-cli's main with an argument list and answers (exit code, stdout, stderr); `secrets` is the queue of
-answers to every prompt (a password, a code), in order."""
+Every request is kept in api.log as (method, path, headers, body, query) so a test can check what hearth-cli sent;
+an upload's body is {"fields": [...], "files": [{"name", "filename", "content_type", "data"}]}. Nothing here
+touches the real home: `home` points HEARTH_CLI_CONFIG and XDG_CACHE_HOME into a temporary directory. `run` calls
+hearth-cli's main with an argument list and answers (exit code, stdout, stderr); `secrets` is the queue of answers
+to every prompt (a password, a code), in order."""
 
 import base64
 import collections
 import json
+import mimetypes
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +40,105 @@ STEP_UP_ABILITIES = [
 ]
 
 
+def _p(name, where, required=False, about=""):
+    return {"name": name, "in": where, "required": required, "about": about}
+
+
+def _a(id, title, method, path, summary, params=(), scope=None):
+    return {"id": id, "title": title, "method": method, "path": "/api/v1" + path, "who": "signed-in", "scope": scope or ("read" if method == "GET" else "write"),
+            "summary": summary, "params": list(params)}
+
+
+# the drive, notes, search and mail abilities as the second phase's contract spells them (section 2)
+PHASE2_ABILITIES = [
+    _a("drive-list", "List a folder", "GET", "/drive/list", "The files of a folder of your drive.", [_p("path", "query", about="The folder, from the root; empty for the root.")]),
+    _a("drive-tree", "The folders under one", "GET", "/drive/tree", "The folders inside a folder.", [_p("dir", "query", about="The folder.")]),
+    _a("drive-item", "One item", "GET", "/drive/item", "The facts of one file or folder.", [_p("path", "query", True, "The file or folder.")]),
+    _a("drive-find", "Find files", "GET", "/drive/find", "Files by name and facts.", [_p("q", "query", True, "The words."), _p("limit", "query", about="At most this many.")]),
+    _a("drive-download", "Download a file", "GET", "/drive/file", "The bytes of a file.", [_p("path", "query", True, "The file.")]),
+    _a("drive-upload", "Upload files", "POST", "/drive/upload", "Files into a folder, multipart.",
+       [_p("dir", "body", about="The folder to put them in."), _p("file", "body", True, "The file, or several."), _p("tree", "body", about="1 when the names carry their paths.")]),
+    _a("drive-mkdir", "Make a folder", "POST", "/drive/mkdir", "A new folder.", [_p("dir", "body", True, "The folder to make it in."), _p("name", "body", True, "Its name.")]),
+    _a("drive-rename", "Rename", "POST", "/drive/rename", "A new name for a file or folder.", [_p("path", "body", True, "The item."), _p("name", "body", True, "The new name.")]),
+    _a("drive-move", "Move", "POST", "/drive/move", "Items into another folder.", [_p("paths", "body", True, "The items, a list of paths."), _p("to", "body", True, "The folder.")]),
+    _a("drive-delete", "Trash an item", "DELETE", "/drive/item", "The item goes to the trash.", [_p("path", "query", True, "The item.")]),
+    _a("drive-trash", "The trash", "GET", "/drive/trash", "What is in the trash."),
+    _a("drive-restore", "Restore from the trash", "POST", "/drive/trash/restore", "An item back where it was.", [_p("name", "body", True, "Its name in the trash.")]),
+    _a("drive-destroy", "Destroy", "DELETE", "/drive/trash/{name}", "One item of the trash, for good.", [_p("name", "path", True, "Its name in the trash.")]),
+    _a("drive-empty-trash", "Empty the trash", "POST", "/drive/trash/empty", "Everything in the trash, for good."),
+    _a("drive-shares", "Your share links", "GET", "/drive/shares", "Every link you made."),
+    _a("drive-share", "Share by link", "POST", "/drive/shares", "A link to an item.", [_p("path", "body", True, "The item."), _p("expires_days", "body", about="Days until the link dies.")]),
+    _a("drive-unshare", "Revoke a link", "DELETE", "/drive/shares/{token}", "The link stops working.", [_p("token", "path", True, "The link's token.")]),
+    _a("drive-grant", "Share with a person", "POST", "/drive/grants", "An item for an account of the suite.", [_p("path", "body", True, "The item."), _p("email", "body", True, "The person.")]),
+    _a("drive-revoke-grant", "Revoke a grant", "DELETE", "/drive/grants/{grant_id}", "The person loses it.", [_p("grant_id", "path", True, "The grant.")]),
+    _a("drive-shared", "Shared with you", "GET", "/drive/shared", "What others shared with you."),
+    _a("drive-zip", "A zip of several items", "POST", "/drive/zip", "The items as one zip, streamed.", [_p("paths", "body", True, "The items, a list of paths.")]),
+    _a("notes-list", "List the notes", "GET", "/notes", "Your notes, newest first.",
+       [_p("q", "query", about="Words."), _p("notebook", "query"), _p("folder", "query"), _p("pinned", "query", about="1 for the pinned ones."), _p("trash", "query", about="1 for the trash.")]),
+    _a("notes-create", "Make a note", "POST", "/notes", "A new note.",
+       [_p("title", "body", True, "The title."), _p("body", "body", True, "The text."), _p("format", "body", about="markdown, text, html or wiki."), _p("notebook", "body"), _p("folder", "body"), _p("pinned", "body", about="true or false.")]),
+    _a("notes-get", "One note", "GET", "/notes/{id}", "The note with its body.", [_p("id", "path", True, "The note.")]),
+    _a("notes-update", "Save a note", "PUT", "/notes/{id}", "The note's title and body, against the revision you read.",
+       [_p("id", "path", True, "The note."), _p("title", "body", True), _p("body", "body", True, "The text."), _p("revision", "body", True, "The revision you read."), _p("format", "body"), _p("notebook", "body"), _p("folder", "body"), _p("pinned", "body", about="true or false.")]),
+    _a("notes-delete", "Trash a note", "DELETE", "/notes/{id}", "The note goes to the trash.", [_p("id", "path", True, "The note.")]),
+    _a("notes-restore", "Restore a note", "POST", "/notes/{id}/restore", "Out of the trash.", [_p("id", "path", True, "The note.")]),
+    _a("notes-versions", "A note's versions", "GET", "/notes/{id}/versions", "Every saved version.", [_p("id", "path", True, "The note.")]),
+    _a("notebooks", "The notebooks", "GET", "/notebooks", "Your notebooks and their folders."),
+    _a("notes-export", "Export the notes", "GET", "/notes/export", "Every note, trash included, as one JSON file."),
+    _a("search", "Search", "GET", "/search", "One search over notes, files, calendar, contacts and mail.",
+       [_p("q", "query", True, "The words."), _p("in", "query", about="The sources to ask, one or more of notes, files, calendar, contacts, mail."), _p("from", "query", about="A date."), _p("to", "query", about="A date.")]),
+    _a("mailboxes", "The mailboxes", "GET", "/mail/mailboxes", "Your mailboxes with their counts."),
+    _a("mail-list", "List messages", "GET", "/mail/messages", "The headers of a mailbox, newest first.",
+       [_p("mailbox", "query", about="INBOX unless said."), _p("limit", "query"), _p("before", "query", about="Older than this uid."), _p("q", "query", about="Words to search for.")]),
+    _a("mail-read", "Read a message", "GET", "/mail/messages/{uid}", "The headers, the text and the attachments' names.", [_p("uid", "path", True, "The message."), _p("mailbox", "query")]),
+    _a("mail-attachment", "An attachment", "GET", "/mail/messages/{uid}/attachments/{n}", "The bytes of one attachment.", [_p("uid", "path", True), _p("n", "path", True, "Which one, from 1."), _p("mailbox", "query")]),
+    _a("mail-send", "Send a message", "POST", "/mail/send", "A message from you, through the suite.",
+       [_p("to", "body", True, "The recipients."), _p("cc", "body"), _p("bcc", "body"), _p("subject", "body", True), _p("text", "body", True, "The text."), _p("from", "body", about="One of your own addresses.")]),
+    _a("mail-move", "Move a message", "POST", "/mail/messages/{uid}/move", "Into another mailbox.", [_p("uid", "path", True), _p("mailbox", "body", about="Where it is; INBOX unless said."), _p("to", "body", True, "Where it goes.")]),
+    _a("mail-flag", "Flag a message", "POST", "/mail/messages/{uid}/flags", "Seen or flagged, on or off.", [_p("uid", "path", True), _p("seen", "body", about="true or false."), _p("flagged", "body", about="true or false."), _p("mailbox", "body")]),
+    _a("mail-delete", "Trash a message", "DELETE", "/mail/messages/{uid}", "Into the Trash.", [_p("uid", "path", True), _p("mailbox", "query")]),
+    _a("mail-usage", "Mail usage", "GET", "/mail/usage", "How full the mailbox is."),
+]
+
+
+def phase2_index():
+    """The shipped index with the second phase's records added where the shipped copy lacks them."""
+    shipped = abilities.shipped_index()["abilities"]
+    have = {a["id"] for a in shipped}
+    return {"version": "v1", "abilities": shipped + [a for a in PHASE2_ABILITIES if a["id"] not in have]}
+
+
+def parse_multipart(content_type, raw):
+    """A multipart/form-data body as (fields, files): fields are (name, text) pairs, files dicts with name, filename,
+    content_type and data. Strict about the shape hearth-cli sends (CRLF everywhere, a final --boundary--)."""
+    m = re.search(r'boundary=("?)([^";]+)\1', content_type)
+    if not m:
+        raise ValueError("no boundary")
+    delim = b"--" + m.group(2).encode()
+    chunks = raw.split(delim)
+    if chunks[0] != b"" or chunks[-1] != b"--\r\n":
+        raise ValueError("the body does not start with the boundary or end with the closing one")
+    fields, files = [], []
+    for part in chunks[1:-1]:
+        if not (part.startswith(b"\r\n") and part.endswith(b"\r\n")):
+            raise ValueError("a part is not framed by CRLF")
+        head, sep, data = part[2:-2].partition(b"\r\n\r\n")
+        if not sep:
+            raise ValueError("a part has no blank line after its headers")
+        headers = {}
+        for line in head.decode("utf-8").split("\r\n"):
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        cd = headers.get("content-disposition", "")
+        name = re.search(r'name="((?:[^"\\]|\\.)*)"', cd).group(1)
+        fn = re.search(r'filename="((?:[^"\\]|\\.)*)"', cd)
+        if fn:
+            files.append({"name": name, "filename": re.sub(r"\\(.)", r"\1", fn.group(1)), "content_type": headers.get("content-type"), "data": data})
+        else:
+            fields.append((name, data.decode("utf-8")))
+    return fields, files
+
+
 class FakeApi:
     def __init__(self, step_up=True):
         self.step_up = step_up
@@ -48,13 +156,25 @@ class FakeApi:
         self.expire_next_bearer = False
         self.n = 0
         self.index_calls = 0
+        # the second phase: a drive of files (rel -> bytes) and folders per account, notes, mail
+        self.files = collections.defaultdict(dict)
+        self.folders = collections.defaultdict(lambda: {"Photos", "Documents"})
+        self.trash = collections.defaultdict(list)
+        self.uploads = []
+        self.notes = collections.defaultdict(list)
+        self.sent = []
+        self.mail = {4123: {"uid": 4123, "date": "2026-12-24T09:12:00Z", "from": "Ann Other <other@example.com>", "to": ["ann@example.com"], "subject": "The plan",
+                            "flags": ["\\Seen"], "size": 48213, "has_attachments": True, "text": "Here is the plan.\n\nSee the attachment.\n",
+                            "attachments": [{"n": 1, "name": "plan.pdf", "size": 44100, "content_type": "application/pdf", "data": b"%PDF-1.4 fake\r\n\x00\x01 plan"}]},
+                     4124: {"uid": 4124, "date": "2026-12-24T10:30:00Z", "from": "shop@example.com", "to": ["ann@example.com"], "subject": "Your order",
+                            "flags": [], "size": 2210, "has_attachments": False, "text": "Shipped.\n", "attachments": []}}
 
     def index(self, roles):
         """The index as the account sees it: the admin abilities only for an account holding the admin role."""
         # the shipped index carries the step-up abilities since the server grew them; a hearthd from before
         # the second factor (api_today) is the shipped index without them
         step_up_ids = {a["id"] for a in STEP_UP_ABILITIES} | {"remove-totp"}
-        shipped = abilities.shipped_index()["abilities"]
+        shipped = phase2_index()["abilities"]
         base = shipped if self.step_up else [a for a in shipped if a["id"] not in step_up_ids]
         return {"version": "v1", "hearthd": "9.9.9-fake", "abilities": [a for a in base if a["who"] != "admin" or "admin" in roles]}
 
@@ -73,6 +193,18 @@ class FakeApi:
                 "account_id": acct["id"], "email": email, "roles": acct["roles"], "scope": "write"}
 
 
+def _note_json(n, preview=False):
+    out = {k: n[k] for k in ("note_id", "title", "format", "notebook", "folder", "pinned", "revision", "created_at", "updated_at")}
+    if n.get("deleted_at"):
+        out["deleted_at"] = n["deleted_at"]
+    if preview:
+        out["preview"] = n["body"][:80]
+        out["size"] = len(n["body"])
+    else:
+        out["body"] = n["body"]
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     api = None
 
@@ -89,10 +221,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def body(self):
+    def answer_bytes(self, data, filename, content_type, disposition="attachment"):
+        """A file answer as the apps send one: the bytes with their type and a Content-Disposition naming them
+        (filename=None: no Content-Disposition at all)."""
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        if filename:
+            self.send_header("Content-Disposition", f"{disposition}; filename=\"{filename}\"; filename*=UTF-8''{filename}")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def raw_body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b""
-        return json.loads(raw) if raw else {}
+        return self.rfile.read(n) if n else b""
 
     def bearer(self):
         auth = self.headers.get("Authorization") or ""
@@ -117,7 +259,17 @@ class Handler(BaseHTTPRequestHandler):
         api = self.api
         parts = urlsplit(self.path)
         path, query = parts.path, {k: v[0] for k, v in parse_qs(parts.query).items()}
-        body = self.body()
+        raw = self.raw_body()
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.startswith("multipart/form-data"):
+            try:
+                fields, files = parse_multipart(ctype, raw)
+            except ValueError as e:
+                api.log.append((method, path, dict(self.headers), {"error": str(e)}, query))
+                return self.answer(400, {"error": f"the multipart body will not do: {e}"})
+            body = {"fields": fields, "files": files}
+        else:
+            body = json.loads(raw) if raw else {}
         api.log.append((method, path, dict(self.headers), body, query))
         if method == "POST" and path == "/api/v1/auth/login":
             auth = self.headers.get("Authorization") or ""
@@ -208,8 +360,250 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"nodes": [{"name": "node-a", "ok": True}], "generated_at": "2026-12-24T10:00:00Z", "by": email})
         if method == "POST" and path == "/api/v1/admin/requests":
             return self.answer(201, {"request_id": 8, "kind": body.get("kind"), "args": {k: v for k, v in body.items() if k != "kind"}, "state": "queued"})
+        if path.startswith("/api/v1/drive/"):
+            return self.drive(method, path, query, body, email)
+        if path.startswith("/api/v1/notes") or path == "/api/v1/notebooks":
+            return self.notes(method, path, query, body, email)
+        if path == "/api/v1/search":
+            return self.search(method, query, email)
+        if path.startswith("/api/v1/mail/"):
+            return self.mail(method, path, query, body, email)
         if api.step_up and path.startswith("/api/v1/auth/second-factor") or path == "/api/v1/auth/admin-token":
             return self.second_factor(method, path, body, me, email)
+        return self.answer(404, {"error": "no such ability"})
+
+    # ---- the drive: files in memory, folders as a set, the trash as a list
+    def drive(self, method, path, query, body, email):
+        api = self.api
+        files, folders = api.files[email], api.folders[email]
+
+        def item(rel):
+            data = files[rel]
+            return {"name": rel.rsplit("/", 1)[-1], "rel": rel, "kind": (mimetypes.guess_type(rel)[0] or "file").split("/")[0], "size": len(data)}
+
+        def ensure(folder):
+            made = 0
+            so_far = ""
+            for part in folder.split("/"):
+                if ":" in part:
+                    return None, made
+                so_far = f"{so_far}/{part}" if so_far else part
+                if so_far not in folders:
+                    folders.add(so_far)
+                    made += 1
+            return so_far, made
+
+        if method == "GET" and path == "/api/v1/drive/list":
+            d = (query.get("path") or "").strip("/")
+            if d and d not in folders:
+                return self.answer(404, {"error": "no such folder"})
+            items = [item(r) for r in sorted(files) if r.rsplit("/", 1)[0] == d or ("/" not in r and d == "")]
+            return self.answer(200, {"total": len(items), "truncated": False, "items": items})
+        if method == "GET" and path == "/api/v1/drive/tree":
+            d = (query.get("dir") or "").strip("/")
+            subs = sorted(f for f in folders if (f.rsplit("/", 1)[0] if "/" in f else "") == d)
+            return self.answer(200, {"dir": d, "folders": [{"name": f.rsplit("/", 1)[-1], "rel": f, "children": any(x.startswith(f + "/") for x in folders)} for f in subs]})
+        if method == "GET" and path == "/api/v1/drive/item":
+            rel = (query.get("path") or "").strip("/")
+            if rel in files:
+                return self.answer(200, dict(item(rel), modified="2026-12-24T12:00:00Z"))
+            if rel in folders:
+                return self.answer(200, {"name": rel.rsplit("/", 1)[-1], "rel": rel, "kind": "folder", "items": sum(1 for r in files if r.startswith(rel + "/"))})
+            return self.answer(404, {"error": "no such file or folder"})
+        if method == "GET" and path == "/api/v1/drive/find":
+            q = (query.get("q") or "").lower()
+            items = [item(r) for r in sorted(files) if q in r.lower()]
+            return self.answer(200, {"total": len(items), "items": items})
+        if method == "GET" and path == "/api/v1/drive/file":
+            rel = (query.get("path") or "").strip("/")
+            if rel not in files:
+                return self.answer(404, {"error": "no such file"})
+            name = rel.rsplit("/", 1)[-1]
+            # a file called noname.* is answered with no Content-Disposition: the client names it by the path asked for
+            return self.answer_bytes(files[rel], None if name.startswith("noname.") else name, mimetypes.guess_type(name)[0] or "application/octet-stream")
+        if method == "POST" and path == "/api/v1/drive/upload":
+            fields, ups = body.get("fields") or [], body.get("files") or []
+            form = {}
+            for k, v in fields:
+                form.setdefault(k, []).append(v)
+            d = (form.get("dir") or [""])[0].strip("/")
+            if d and d not in folders:
+                return self.answer(404, {"error": "no such folder"})
+            tree = (form.get("tree") or ["0"])[0] == "1"
+            n, made, skipped = 0, 0, []
+            api.uploads.append({"dir": d, "tree": tree, "fields": fields, "files": [{k: v for k, v in u.items() if k != "data"} for u in ups]})
+            for folder in (form.get("folder") or []) if tree else []:
+                placed, m = ensure(f"{d}/{folder}" if d else folder)
+                made += m
+                if placed is None:
+                    skipped.append(f"{folder} (not a usable name)")
+            for u in ups:
+                if u["name"] != "file":
+                    continue
+                sub, _, name = u["filename"].rpartition("/") if tree else ("", "", u["filename"].rsplit("/", 1)[-1])
+                into = d
+                if sub:
+                    into, m = ensure(f"{d}/{sub}" if d else sub)
+                    made += m
+                    if into is None:
+                        skipped.append(f"{sub}/{name} (not a usable name)")
+                        continue
+                if ":" in name:
+                    skipped.append(f"{name} (not a usable name)")
+                    continue
+                files[f"{into}/{name}" if into else name] = u["data"]
+                n += 1
+            return self.answer(200, {"ok": True, "uploaded": n, "folders": made, "skipped": skipped, "notice": f"{n} files uploaded."})
+        if method == "POST" and path == "/api/v1/drive/mkdir":
+            d = (body.get("dir") or "").strip("/")
+            name = body.get("name") or ""
+            if not name or "/" in name:
+                return self.answer(400, {"error": "That folder name will not do."})
+            folders.add(f"{d}/{name}" if d else name)
+            return self.answer(200, {"ok": True, "dir": f"{d}/{name}" if d else name})
+        if method == "POST" and path == "/api/v1/drive/move":
+            to = (body.get("to") or "").strip("/")
+            done = []
+            for rel in body.get("paths") or []:
+                if rel in files:
+                    files[f"{to}/{rel.rsplit('/', 1)[-1]}" if to else rel.rsplit("/", 1)[-1]] = files.pop(rel)
+                    done.append(rel)
+            return self.answer(200, {"ok": bool(done), "done": done, "count": len(done), "failed": []})
+        if method == "DELETE" and path == "/api/v1/drive/item":
+            rel = (query.get("path") or "").strip("/")
+            if rel not in files:
+                return self.answer(404, {"error": "no such file or folder"})
+            api.trash[email].append({"name": rel.rsplit("/", 1)[-1], "size": len(files[rel]), "kind": "file", "was": rel, "deleted_at": "2026-12-24T13:00:00Z", "data": files.pop(rel)})
+            return self.answer(200, {"ok": True, "done": [rel], "count": 1, "failed": []})
+        if method == "GET" and path == "/api/v1/drive/trash":
+            items = [{k: v for k, v in t.items() if k != "data"} for t in api.trash[email]]
+            return self.answer(200, {"items": items, "total": len(items)})
+        if method == "POST" and path == "/api/v1/drive/zip":
+            paths = body.get("paths") or []
+            missing = [p for p in paths if p.strip("/") not in files and p.strip("/") not in folders]
+            if missing or not paths:
+                return self.answer(404, {"error": "no such file or folder: " + ", ".join(missing)})
+            data = b"PK\x03\x04fake zip of " + ", ".join(paths).encode() + b"\r\n\x00"
+            return self.answer_bytes(data, "drive-2026-12-24.zip", "application/zip")
+        # restore, destroy, empty, the shares and grants: the call is recorded and acknowledged
+        return self.answer(200, {"ok": True, "path": path, "method": method, "body": body})
+
+    # ---- the notes, as the notes app answers: {notes: [...]}, one note, {versions}, {notebooks}, the export as a file
+    def notes(self, method, path, query, body, email):
+        api = self.api
+        notes = api.notes[email]
+        if method == "GET" and path == "/api/v1/notes/export":
+            return self.answer_bytes(json.dumps([_note_json(n) for n in notes]).encode(), "notes-2026-12-24.json", "application/json")
+        if method == "GET" and path == "/api/v1/notebooks":
+            names = sorted({n["notebook"] for n in notes if not n.get("deleted_at")})
+            return self.answer(200, {"notebooks": [{"name": nb, "notes": sum(1 for n in notes if n["notebook"] == nb), "folders": []} for nb in names]})
+        if path == "/api/v1/notes":
+            if method == "GET":
+                trash = query.get("trash") == "1"
+                rows = [n for n in notes if bool(n.get("deleted_at")) == trash and (not query.get("notebook") or n["notebook"] == query["notebook"])
+                        and (not query.get("q") or query["q"].lower() in (n["title"] + n["body"]).lower())]
+                return self.answer(200, {"notes": [_note_json(n, preview=True) for n in rows]})
+            if method == "POST":
+                if not body.get("title") or body.get("body") is None:
+                    return self.answer(400, {"error": "title and body are required"})
+                n = {"note_id": len(notes) + 1, "title": body["title"], "body": body["body"], "format": body.get("format") or "markdown", "notebook": body.get("notebook") or "Notes",
+                     "folder": body.get("folder") or "", "pinned": bool(body.get("pinned")), "revision": 1, "created_at": "2026-12-24T14:00:00Z", "updated_at": "2026-12-24T14:00:00Z"}
+                notes.append(n)
+                return self.answer(201, _note_json(n))
+        m = re.fullmatch(r"/api/v1/notes/(\d+)(/restore|/versions)?", path)
+        if not m:
+            return self.answer(404, {"error": "no such ability"})
+        n = next((x for x in notes if x["note_id"] == int(m.group(1))), None)
+        if not n:
+            return self.answer(404, {"error": "no such note"})
+        if m.group(2) == "/versions" and method == "GET":
+            return self.answer(200, {"versions": [{"version_id": 10 + i, "revision": i + 1, "title": n["title"], "format": n["format"], "size": len(n["body"]), "saved_at": n["updated_at"]} for i in range(n["revision"])]})
+        if m.group(2) == "/restore" and method == "POST":
+            n.pop("deleted_at", None)
+            return self.answer(200, _note_json(n))
+        if m.group(2):
+            return self.answer(404, {"error": "no such ability"})
+        if method == "GET":
+            return self.answer(200, _note_json(n))
+        if method == "PUT":
+            if body.get("revision") != n["revision"]:
+                return self.answer(409, {"error": "stale revision", "current": _note_json(n)})
+            n.update({k: body[k] for k in ("title", "body", "format", "notebook", "folder") if body.get(k) is not None})
+            n["revision"] += 1
+            n["updated_at"] = "2026-12-24T15:00:00Z"
+            return self.answer(200, _note_json(n))
+        if method == "DELETE":
+            n["deleted_at"] = "2026-12-24T16:00:00Z"
+            return self.answer(200, {"ok": True, "trashed": n["note_id"]})
+        return self.answer(404, {"error": "no such ability"})
+
+    # ---- the search: one table per source
+    def search(self, method, query, email):
+        q = query.get("q") or ""
+        if not q:
+            return self.answer(400, {"error": "q is required"})
+        kinds = [k for k in (query.get("in") or "notes,files").split(",") if k]
+        hits = [{"kind": "note", "title": n["title"], "snippet": n["body"][:60], "note_id": n["note_id"]} for n in self.api.notes[email] if q.lower() in (n["title"] + n["body"]).lower()]
+        files = [{"kind": "file", "title": r.rsplit("/", 1)[-1], "rel": r} for r in self.api.files[email] if q.lower() in r.lower()]
+        results = {}
+        if "notes" in kinds:
+            results["notes"] = {"hits": hits, "total": len(hits), "error": None}
+        if "files" in kinds:
+            results["files"] = {"hits": files, "total": len(files), "error": None}
+        return self.answer(200, {"q": q, "sources": kinds, "range": None, "results": results})
+
+    # ---- the mail: two messages in the INBOX, a send that records
+    def mail(self, method, path, query, body, email):
+        api = self.api
+        if method == "GET" and path == "/api/v1/mail/mailboxes":
+            return self.answer(200, {"items": [{"name": "INBOX", "messages": len(api.mail), "unseen": 1}, {"name": "Sent", "messages": 0, "unseen": 0}, {"name": "Trash", "messages": 0, "unseen": 0}], "total": 3})
+        if method == "GET" and path == "/api/v1/mail/messages":
+            rows = [{k: v for k, v in m.items() if k not in ("text", "attachments")} for m in sorted(api.mail.values(), key=lambda m: -m["uid"])]
+            if query.get("q"):
+                rows = [r for r in rows if query["q"].lower() in r["subject"].lower()]
+            return self.answer(200, {"items": rows[:int(query.get("limit") or 50)], "total": len(rows), "mailbox": query.get("mailbox") or "INBOX"})
+        if method == "GET" and path == "/api/v1/mail/usage":
+            return self.answer(200, {"used_mb": 12, "limit_mb": 1048576, "messages": len(api.mail), "percent": 0})
+        if method == "POST" and path == "/api/v1/mail/send":
+            if not body.get("to") or not isinstance(body["to"], list):
+                return self.answer(400, {"error": "to must be a list of addresses"})
+            if not body.get("subject") or body.get("text") is None:
+                return self.answer(400, {"error": "subject and text are required"})
+            own = email.split("@")[0] + ".example.com"
+            frm = body.get("from") or email
+            if frm != email and not frm.endswith("@" + own):
+                return self.answer(400, {"error": f"{frm} is not one of your addresses"})
+            api.sent.append(body)
+            return self.answer(202, {"ok": True, "message_id": f"<{len(api.sent)}.fake@example.com>", "from": frm, "to": body["to"], "queued": True})
+        m = re.fullmatch(r"/api/v1/mail/messages/(\d+)(?:/(move|flags)|/attachments/(\d+))?", path)
+        if not m:
+            return self.answer(404, {"error": "no such ability"})
+        msg = api.mail.get(int(m.group(1)))
+        if not msg:
+            return self.answer(404, {"error": "no such message"})
+        if m.group(3):
+            att = next((a for a in msg["attachments"] if a["n"] == int(m.group(3))), None)
+            if not att:
+                return self.answer(404, {"error": "no such attachment"})
+            return self.answer_bytes(att["data"], att["name"], att["content_type"])
+        if m.group(2) == "move" and method == "POST":
+            return self.answer(200, {"ok": True, "uid": msg["uid"], "mailbox": body.get("mailbox") or "INBOX", "to": body.get("to")})
+        if m.group(2) == "flags" and method == "POST":
+            flags = set(msg["flags"])
+            for key, flag in (("seen", "\\Seen"), ("flagged", "\\Flagged")):
+                if body.get(key) is True:
+                    flags.add(flag)
+                elif body.get(key) is False:
+                    flags.discard(flag)
+            msg["flags"] = sorted(flags)
+            return self.answer(200, {"ok": True, "uid": msg["uid"], "flags": msg["flags"]})
+        if m.group(2):
+            return self.answer(404, {"error": "no such ability"})
+        if method == "GET":
+            return self.answer(200, {**{k: v for k, v in msg.items() if k != "attachments"}, "mailbox": query.get("mailbox") or "INBOX",
+                                     "attachments": [{k: v for k, v in a.items() if k != "data"} for a in msg["attachments"]]})
+        if method == "DELETE":
+            return self.answer(200, {"ok": True, "uid": msg["uid"], "from_mailbox": query.get("mailbox") or "INBOX", "to": "Trash"})
         return self.answer(404, {"error": "no such ability"})
 
     def second_factor(self, method, path, body, me, email):
@@ -282,6 +676,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.delenv("HEARTH_CLI_PROFILE", raising=False)
     monkeypatch.delenv("_ARGCOMPLETE", raising=False)
+    # the repo's copy of the index, never one a hearth-cli installed on this box carries
+    monkeypatch.setattr(abilities, "INSTALLED_INDEX", tmp_path / "no-installed-index.json")
     return tmp_path
 
 

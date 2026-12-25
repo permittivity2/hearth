@@ -41,10 +41,10 @@ def test_fallback_naming_places_an_unknown_ability_by_its_path():
 
 def test_two_ids_on_the_same_words_both_stay_reachable():
     index = {"abilities": [
-        {"id": "list-notes", "title": "", "method": "GET", "path": "/api/v1/notes", "who": "signed-in", "scope": "read", "summary": "", "params": []},
-        {"id": "notes-list", "title": "", "method": "GET", "path": "/api/v1/notes/all", "who": "signed-in", "scope": "read", "summary": "", "params": []},
+        {"id": "list-things", "title": "", "method": "GET", "path": "/api/v1/things", "who": "signed-in", "scope": "read", "summary": "", "params": []},
+        {"id": "things-list", "title": "", "method": "GET", "path": "/api/v1/things/all", "who": "signed-in", "scope": "read", "summary": "", "params": []},
     ]}
-    assert [c.words for c in abilities.commands(index)] == [("notes", "list"), ("notes", "notes-list")]
+    assert [c.words for c in abilities.commands(index)] == [("things", "list"), ("things", "things-list")]
 
 
 def test_hidden_paths_are_not_generated():
