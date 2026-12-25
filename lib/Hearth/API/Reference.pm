@@ -773,9 +773,17 @@ sub search_index_json ($self) {
     return JSON::PP->new->canonical->encode([ map { { id => $_->{id}, title => $_->{title}, group => group_of($_), method => $_->{method}, path => show_path($_), who => $_->{who} } } $self->abilities ]);
 }
 
-# the side nav: the search box and one link per ability under its family; $current marks one
+# the search box: one in the side nav, one in the phone's bar (the script keeps the two equal)
+sub search_box { return qq(<input class="form-input ref-search" type="search" placeholder="Find an ability" aria-label="Find an ability" autocomplete="off">\n) }
+# the bar at the top of the page on a phone (the skin shows it under 861px only): the button that opens the side nav
+# as a drawer -- the skin's pane pattern, the checkbox #pane-toggle before .app__body -- and the search box beside it
+sub pane_bar { return '<div class="pane-bar"><label for="pane-toggle" class="btn btn-ghost btn-sm">&#9776; Abilities</label>' . search_box() . "</div>\n" }
+
+# the side nav: the search box and one link per ability under its family; $current marks one. On a desktop it sticks
+# beside the page and scrolls on its own (sidenav--page); on a phone it is a drawer the bar's button opens and the
+# backdrop after it closes
 sub html_nav ($self, $current = undef) {
-    my $h = qq(<nav class="sidenav ref-nav" aria-label="Abilities">\n<input class="form-input ref-search" type="search" placeholder="Find an ability" aria-label="Find an ability" autocomplete="off">\n<div class="ref-count text-muted"></div>\n);
+    my $h = qq(<nav class="sidenav sidenav--tree sidenav--page ref-nav" id="pane" aria-label="Abilities">\n) . search_box() . qq(<div class="ref-count text-muted"></div>\n);
     for my $g ($self->groups) {
         $h .= '<div class="sidenav__group ref-nav__group" data-group="' . esc($g->[0]) . '">' . esc($g->[0]) . ' <span class="badge">' . scalar(@{ $g->[1] }) . "</span></div>\n";
         for my $a (@{ $g->[1] }) {
@@ -783,7 +791,7 @@ sub html_nav ($self, $current = undef) {
             $h .= qq(<a class="$cls" data-id=") . esc($a->{id}) . '" href="/reference/' . esc($a->{id}) . '">' . method_tag($a->{method}) . ' ' . esc($a->{title}) . "</a>\n";
         }
     }
-    $h .= qq(<div class="sidenav__foot"><a class="sidenav__item" href="/getting-started">Getting started</a><a class="sidenav__item" href="/apps-and-ai-clients">Apps and AI clients</a><a class="sidenav__item" href="/llms.txt">llms.txt</a><a class="sidenav__item" href="/reference.md">reference.md</a><a class="sidenav__item" href="/reference.json">reference.json</a><a class="sidenav__item" href="/skill/SKILL.md">The Claude Code skill</a></div>\n</nav>\n);
+    $h .= qq(<div class="sidenav__foot"><a class="sidenav__item" href="/getting-started">Getting started</a><a class="sidenav__item" href="/apps-and-ai-clients">Apps and AI clients</a><a class="sidenav__item" href="/llms.txt">llms.txt</a><a class="sidenav__item" href="/reference.md">reference.md</a><a class="sidenav__item" href="/reference.json">reference.json</a><a class="sidenav__item" href="/skill/SKILL.md">The Claude Code skill</a></div>\n</nav>\n<label for="pane-toggle" class="pane-backdrop" aria-hidden="true"></label>\n);
     return $h;
 }
 
@@ -832,7 +840,7 @@ sub html_index ($self, %o) {
     my $n = scalar $self->abilities;
     my @g = $self->groups;
     my $html = $self->html_nav;
-    $html .= qq(<main class="app__main ref-main">\n<h1>The API <small>$h</small></h1>\n);
+    $html .= qq(<main class="app__main ref-main">\n) . pane_bar() . qq(<h1>The API <small>$h</small></h1>\n);
     $html .= '<p class="lead">Everything a script, a phone or an AI client does instead of a browser page, at <code>' . esc($b) . '/api/v1</code>: every answer JSON, every error a sentence. '
            . ($o{admin} ? "You are an administrator: the <code>admin</code> family is listed, and runs on the one-hour admin token." : "The abilities your account may use are listed; the administrator's are not.")
            . " $n abilities in " . scalar(@g) . ' families' . (length $who ? ', as <strong>' . esc($who) . '</strong>' : '') . ".</p>\n";
@@ -852,13 +860,13 @@ sub html_index ($self, %o) {
 sub html_page ($self, $a) {
     my $g = group_of($a);
     my $html = $self->html_nav($a->{id});
-    $html .= qq(<main class="app__main ref-main ref-main--one">\n<div class="breadcrumb"><a href="/">The API</a><span class="breadcrumb__sep">/</span><a href="/#g-) . esc($g) . '">' . esc($g) . '</a><span class="breadcrumb__sep">/</span>' . esc($a->{id}) . "</div>\n";
+    $html .= qq(<main class="app__main ref-main ref-main--one">\n) . pane_bar() . qq(<div class="breadcrumb"><a href="/">The API</a><span class="breadcrumb__sep">/</span><a href="/#g-) . esc($g) . '">' . esc($g) . '</a><span class="breadcrumb__sep">/</span>' . esc($a->{id}) . "</div>\n";
     $html .= '<h1>' . esc($a->{title}) . "</h1>\n" . $self->html_section($a) . "</main>\n" . $self->index_script;
     return $html;
 }
 # a fixed page (getting-started, apps-and-ai-clients) rendered from its Markdown, with the same side nav
 sub html_markdown ($self, $md) {
-    return $self->html_nav . qq(<main class="app__main ref-main ref-main--prose">\n) . Hearth::Markdown::markdown($md) . "</main>\n" . $self->index_script;
+    return $self->html_nav . qq(<main class="app__main ref-main ref-main--prose">\n) . pane_bar() . Hearth::Markdown::markdown($md) . "</main>\n" . $self->index_script;
 }
 
 # the page's own rules, against the skin's variables, and the script behind the search box, the tabs and the copy button
@@ -873,6 +881,7 @@ details.ref-ability{border-top:1px solid var(--border);padding:var(--space-2) 0}
 details.ref-ability>summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-2) var(--space-3);cursor:pointer;min-height:40px;list-style:none}
 details.ref-ability>summary::-webkit-details-marker{display:none}details.ref-ability>summary::before{content:"\25B8";color:var(--text-muted);transition:transform .15s}details.ref-ability[open]>summary::before{transform:rotate(90deg)}
 details.ref-ability>summary small{color:var(--text-muted);flex:1 1 20rem}details.ref-ability>summary .ref-own{color:var(--text-muted);text-decoration:none}
+details.ref-ability>summary code,.ref-call code{overflow-wrap:anywhere}
 .ref-body{padding:var(--space-2) 0 var(--space-4) var(--space-4)}.ref-body h3,.ref-main--one h3{font-size:var(--app-md);margin:var(--space-4) 0 var(--space-2)}
 .ref-call{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);padding:var(--space-2) var(--space-3);background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md)}
 .ref-call .ref-who{color:var(--text-secondary);font-size:var(--app-sm)}.ref-call .ref-md{margin-left:auto;font-size:var(--app-xs);color:var(--text-muted)}
@@ -880,36 +889,41 @@ details.ref-ability>summary small{color:var(--text-muted);flex:1 1 20rem}details
 .ref-pre{overflow:auto;padding:var(--space-3);background:var(--black-secondary,var(--surface));border:1px solid var(--border);border-radius:var(--radius-sm);font-size:var(--app-xs);line-height:1.5;margin:0 0 var(--space-3);white-space:pre}
 .ref-errors td.num{width:4em}
 .ref-ex{border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden}.ref-ex .ref-pre{border:none;border-radius:0;margin:0}
-.ref-tabs{display:flex;align-items:center;gap:var(--space-1);padding:var(--space-1) var(--space-2);background:var(--surface);border-bottom:1px solid var(--border)}
+.ref-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1);padding:var(--space-1) var(--space-2);background:var(--surface);border-bottom:1px solid var(--border)}
 .ref-tab{background:none;border:1px solid transparent;border-radius:var(--radius-sm);color:var(--text-secondary);padding:.3em .7em;cursor:pointer;font:inherit;font-size:var(--app-sm)}.ref-tab.is-active{background:var(--black-secondary,var(--bg));color:var(--text-primary);border-color:var(--border)}.ref-tab[data-none]{color:var(--text-muted);font-style:italic}
 html.js .ref-pane--hidden{display:none}
 .ref-nav .ref-search{width:100%;margin-bottom:var(--space-2)}.ref-count{font-size:var(--app-xs);margin-bottom:var(--space-2);min-height:1em}.ref-nav__item{display:flex;gap:var(--space-2);align-items:center;font-size:var(--app-sm)}
 .ref-nav .sidenav__group{display:flex;align-items:center}.ref-nav .sidenav__group .badge{margin-left:auto}
-@media (max-width:860px){.ref-nav{max-height:none}.ref-body{padding-left:0}}
+.ref-nav>*{flex-shrink:0}
+@media (min-width:861px) and (pointer:fine){.ref-nav .sidenav__item{min-height:32px}}
+@media (max-width:860px){.ref-body{padding-left:0}.pane-bar .ref-search{flex:1 1 auto;min-width:0}.ref-main h1 small{display:block;margin-left:0}}
 CSS
 }
 sub html_script {
     return <<'JS';
 (function () {
   document.documentElement.classList.add('js');
-  var box = document.querySelector('.ref-search'), count = document.querySelector('.ref-count'), none = document.querySelector('.ref-none');
+  // two search boxes (the side nav's and the phone bar's) and two counts: typing in one is typing in both
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('.ref-search')), counts = Array.prototype.slice.call(document.querySelectorAll('.ref-count')), none = document.querySelector('.ref-none');
   var items = Array.prototype.slice.call(document.querySelectorAll('details.ref-ability'));
   var links = Array.prototype.slice.call(document.querySelectorAll('.ref-nav__item'));
   var groups = Array.prototype.slice.call(document.querySelectorAll('.ref-group, .ref-nav__group'));
   var index = []; try { index = JSON.parse(document.getElementById('ref-index').textContent) } catch (e) {}
   var keyOf = {}; index.forEach(function (a) { keyOf[a.id] = (a.id + ' ' + a.title + ' ' + a.path + ' ' + a.group + ' ' + a.method).toLowerCase() });
-  function filter() {
-    var words = (box.value || '').toLowerCase().split(/\s+/).filter(Boolean), shown = {}, n = 0;
+  function filter(src) {
+    var q = src ? src.value : (boxes[0] ? boxes[0].value : '');
+    boxes.forEach(function (b) { if (b !== src && b.value !== q) b.value = q });
+    var words = (q || '').toLowerCase().split(/\s+/).filter(Boolean), shown = {}, n = 0;
     index.forEach(function (a) { shown[a.id] = words.every(function (w) { return keyOf[a.id].indexOf(w) >= 0 }); if (shown[a.id]) n++ });
     items.forEach(function (d) { d.hidden = !shown[d.id] });
     links.forEach(function (l) { l.hidden = !shown[l.getAttribute('data-id')] });
     var byGroup = {}; index.forEach(function (a) { if (shown[a.id]) byGroup[a.group] = true });
     groups.forEach(function (g) { g.hidden = !byGroup[g.getAttribute('data-group')] });
-    if (count) count.textContent = words.length ? n + ' of ' + index.length : '';
+    counts.forEach(function (c) { c.textContent = words.length ? n + ' of ' + index.length : '' });
     if (none) none.hidden = n > 0;
     if (words.length && n === 1) items.forEach(function (d) { if (!d.hidden) d.open = true });
   }
-  if (box) { box.addEventListener('input', filter); box.addEventListener('keydown', function (e) { if (e.key === 'Escape') { box.value = ''; filter() } }) }
+  boxes.forEach(function (b) { b.addEventListener('input', function () { filter(b) }); b.addEventListener('keydown', function (e) { if (e.key === 'Escape') { b.value = ''; filter(b) } }) });
   document.addEventListener('click', function (e) {
     var tab = e.target.closest('.ref-tab');
     if (tab) {

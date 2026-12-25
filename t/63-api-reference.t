@@ -362,6 +362,10 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     # a user's token, in a browser: the index with the user's families and not the admin's
     $t->get_ok('/' => { %HTML, Authorization => $U })->status_is(200)->content_type_like(qr{^text/html})->header_like(Vary => qr/Accept/)->header_is('Cache-Control', 'private, no-store')
       ->text_like('h1' => qr/The API/)->element_exists('nav.ref-nav input.ref-search', 'the search box')->element_exists('script#ref-index', 'the search index')
+      # a phone: the side nav is the skin's drawer, ticked open by the bar's button and closed by the backdrop; the search box is in the bar too
+      ->element_exists('body.has-pane > input#pane-toggle.sidenav-toggle ~ .app__body > nav.ref-nav.sidenav--page', 'the side nav behind the pane checkbox before the body')
+      ->element_exists('.app__body > label.pane-backdrop[for=pane-toggle]', 'the backdrop that closes the drawer')->element_exists('main > .pane-bar > label[for=pane-toggle]', 'the bar button that opens it')
+      ->element_exists('main > .pane-bar > input.ref-search', 'the search box in the bar as well')
       ->element_exists_not('#g-admin', 'no admin family for a user')->element_exists_not('#fleet', 'no admin ability')->content_like(qr/as <strong>ann\@example\.com<\/strong>/, 'as the person')
       ->content_like(qr/The abilities your account may use are listed; the administrator's are not\./)->element_exists('header.topbar', 'the suite\'s header')->content_like(qr/_theme\/theme\.css/, 'the skin\'s stylesheet');
     my $dom = $t->tx->res->dom;
@@ -384,7 +388,8 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     $t->get_ok('/reference' => { %HTML, Cookie => $C })->status_is(200)->text_like('h1' => qr/The API/, '/reference is the index too');
     # one ability's page: the three examples and the MCP call; an admin page does not exist for a user
     $t->get_ok('/reference/drive-list' => { %HTML, Authorization => $U })->status_is(200)->text_is('h1', 'List a folder')->element_exists('.ref-nav__item.is-active[data-id=drive-list]', 'marked in the side nav')
-      ->element_exists('.ref-pane[data-pane=curl]')->element_exists('.ref-pane[data-pane=cli]')->element_exists('.ref-pane[data-pane=perl]')->element_exists('.ref-pane[data-pane=mcp]')->element_exists('.breadcrumb a[href="/#g-drive"]');
+      ->element_exists('.ref-pane[data-pane=curl]')->element_exists('.ref-pane[data-pane=cli]')->element_exists('.ref-pane[data-pane=perl]')->element_exists('.ref-pane[data-pane=mcp]')->element_exists('.breadcrumb a[href="/#g-drive"]')
+      ->element_exists('main > .pane-bar > label[for=pane-toggle]', 'the phone bar on one page too');
     $t->get_ok('/reference/fleet' => { %HTML, Authorization => $U })->status_is(404)->content_type_like(qr{^text/html})->text_is('h1', 'No such ability', 'an admin page is not there for a user, as a page');
     $t->get_ok('/reference/fleet' => { %HTML, Authorization => $A })->status_is(200)->text_is('h1', 'Show the fleet');
     $t->get_ok('/reference/no-such' => { %HTML, Cookie => $D })->status_is(404);
@@ -396,7 +401,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     $t->get_ok('/drive-list.md' => { Cookie => $C })->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_is("# List a folder (user file)\n", 'the cookie opens the Markdown too, the user set');
     $t->get_ok('/drive-list.md' => { Cookie => $D })->status_is(200)->content_is("# List a folder (admin file)\n", 'the administrator\'s cookie: the full set');
     $t->get_ok('/llms.txt' => { Cookie => $C })->status_is(200)->content_is("# Hearth API\n"); $t->get_ok('/llms.txt')->status_is(401, 'no cookie, no token: 401');
-    $t->get_ok('/getting-started' => { %HTML, Cookie => $C })->status_is(200)->content_type_like(qr{^text/html})->text_is('main h1', 'Getting started')->element_exists('main pre code', 'rendered from the Markdown, in the chrome');
+    $t->get_ok('/getting-started' => { %HTML, Cookie => $C })->status_is(200)->content_type_like(qr{^text/html})->text_is('main h1', 'Getting started')->element_exists('main pre code', 'rendered from the Markdown, in the chrome')->element_exists('main > .pane-bar', 'and the phone bar');
     $t->get_ok('/getting-started' => { Cookie => $C })->status_is(200)->content_type_is('text/markdown;charset=UTF-8', 'not a browser: the Markdown as ever');
     $t->get_ok('/apps-and-ai-clients' => { %HTML, Cookie => $C })->status_is(503, 'a prose page not written yet says so');
 }

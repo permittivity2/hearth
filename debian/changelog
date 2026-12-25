@@ -1,3 +1,20 @@
+hearthd (0.102.0) unstable; urgency=medium
+
+  [ api ]
+  * The reference's browser view on a phone: the side nav had become one
+    sideways row of 120 links with the search box stretched into a tall
+    bar beside it, the page below. It is now the skin's drawer, as the
+    admin and account pages have it: a bar at the top with an Abilities
+    button that opens the list over the page (the backdrop closes it) and
+    the search box beside the button, so finding an ability needs no
+    drawer at all; the two search boxes are one. On a desktop the nav
+    sticks beside the page and scrolls on its own; long titles no longer
+    shrink into each other there. The example tabs wrap, paths break
+    inside a summary, the host under the heading on narrow screens.
+    docs/api.md says so; t/63 asserts the markup.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 16:38:08 -0600
+
 hearthd (0.101.0) unstable; urgency=medium
 
   [ api ]

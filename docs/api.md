@@ -499,7 +499,8 @@ builds its tree from.
 the shared skin, the header with the launcher and the account menu), for a browser that carries the session
 cookie or a bearer -- `Accept: text/html` tells a browser from curl; a browser without a session is sent to the
 login and back. `https://api.<bd>/` (and `/reference`) is the reference as one page: a side nav with a search box
-over ids, titles and paths (plain script, inline; nothing is fetched from outside the suite) and a table of
+over ids, titles and paths (plain script, inline; nothing is fetched from outside the suite; on a phone the nav
+is a drawer behind an Abilities button, with the search box in the bar beside it) and a table of
 contents by family, every ability a section that opens on its parameters, answer, errors and notes with the
 four examples in tabs (cURL, hearth-cli, Perl, MCP) and a Copy button; `/reference/<id>` (and `/<id>`) one
 ability on its own; `/getting-started` and `/apps-and-ai-clients` the prose pages rendered from their Markdown.

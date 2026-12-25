@@ -355,8 +355,11 @@ sub reference_for ($c, $me) {
 sub html_render ($c, $title, $body, $status = 200) {
     $c->res->headers->cache_control('private, no-store');
     return $c->render(inline => <<'EOT', title => $title, body => $body, style => Hearth::API::Reference::html_style(), script => Hearth::API::Reference::html_script(), status => $status, format => 'html');
-<!doctype html><html lang="en"><head><%= theme_head $title %><style><%== $style %></style></head><body class="app">
+<!doctype html><html lang="en"><head><%= theme_head $title %><style><%== $style %></style></head><body class="app has-pane">
 <%= theme_header app => 'API', home => '/', links => [ { href => '/getting-started', label => 'Getting started' } ] %>
+%# the skin's pane pattern (the admin and account pages, the notes): on a phone the side nav is a drawer shown while this
+%# checkbox is ticked by the bar's button in the page, and closed by the backdrop after the nav
+<input type="checkbox" id="pane-toggle" class="sidenav-toggle sr-only" aria-label="Show the abilities">
 <div class="app__body"><%== $body %></div>
 <%= theme_footer %>
 <script><%== $script %></script></body></html>
