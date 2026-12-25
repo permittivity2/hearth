@@ -199,7 +199,7 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
 }
 
 # ---- fleet upgrade: the job on each node, version before and after, the postinst's lines from the job log;
-# stops at a failing node. fleet apply.
+# stops at a failing node. fleet apply. All of it --serial (the default is waves: t/65-fleet-waves.t).
 {
     spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\nfleet:\n  nodes: [10.0.0.5, 10.0.0.6]\n");
     my (%ver, %fail);
@@ -213,6 +213,7 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     $fake->{jobs} = { map { $_ => { upgrade => $upgrade->($_), apply => { state => 'done', rc => 0, log => "  nothing to change\n" } } } qw(10.0.0.5 10.0.0.6) };
     %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0'); $fake->{calls} = [];
     my $fu = Hearth::Fleet->new(cli => bless({ out => \*STDOUT, err => \*STDERR, opt => {}, node => bless({}, 'FakeNode') }, 'Hearth::CLI'), client => $fake, sleep => sub { });
+    $fu->{serial} = 1;      # today's walk, one node after the other: what these tests were written against (the waves: t/65-fleet-waves.t)
     my @rows = $fu->upgrade;
     is scalar @rows, 2, 'both nodes'; is_deeply [ map { "$_->{was}->$_->{now}" } @rows ], [ '0.24.0->0.25.0', '0.24.0->0.25.0' ], 'versions before and after';
     is_deeply $rows[0]{changed}, [ '  login: restarted hearth-login (ran 0.24.0, now 0.25.0)' ], 'what the upgrade applied, from the job log';
@@ -268,7 +269,7 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
     # through the CLI
     {
         %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
-        my ($rc, $out, $err) = run('fleet', 'upgrade');
+        my ($rc, $out, $err) = run('fleet', 'upgrade', '--serial');
         is $rc, 0, 'fleet upgrade ok' or diag $err;
         # the rows went to the journal as they came, then the summary (the roll-out of 2026-12-23 left no trace: gap 37)
         {
@@ -277,39 +278,39 @@ is $rc, 1, 'no nodes configured'; like $err, qr/no nodes listed/, 'says so';
             local *Sys::Syslog::openlog = sub { $opened++ }; local *Sys::Syslog::syslog = sub ($pri, $fmt, @a) { push @log, sprintf $fmt, @a };
             local $Hearth::CLI::JOURNAL = 1;
             %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
-            my ($rc2, $out2) = run('fleet', 'upgrade');
+            my ($rc2, $out2) = run('fleet', 'upgrade', '--serial');
             is $rc2, 0; is $opened, 1, 'the journal opened once';
             is_deeply \@log, [ 'fleet upgrade: starting on 2 nodes: 10.0.0.5 10.0.0.6', 'fleet upgrade: host-5: 0.24.0 -> 0.25.0', 'fleet upgrade: host-6: already 0.25.0', 'fleet upgrade: 2 nodes, all ok' ], 'one journal line per node and the summary' or diag explain \@log;
             like $out2, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n2 nodes, all ok$/m, 'the terminal shows the same rows and the summary' or diag $out2;
             @log = (); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
-            ($rc2, $out2) = run('--json', 'fleet', 'upgrade');
+            ($rc2, $out2) = run('--json', 'fleet', 'upgrade', '--serial');
             is_deeply \@log, [], '--json: nothing to the journal';
         }
         %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.25.0');
-        ($rc, $out, $err) = run('fleet', 'upgrade');
+        ($rc, $out, $err) = run('fleet', 'upgrade', '--serial');
         is $rc, 0, 'fleet upgrade ok (again)' or diag $err;
         like $out, qr/^host-5: 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nhost-6: already 0\.25\.0\n/, 'the report' or diag $out;
         like $out, qr/^2 nodes, all ok$/m, 'summary';
         %fail = ('10.0.0.6' => 1); %ver = ('10.0.0.5' => '0.25.0', '10.0.0.6' => '0.24.0');
-        ($rc, $out, $err) = run('fleet', 'upgrade');
+        ($rc, $out, $err) = run('fleet', 'upgrade', '--serial');
         is $rc, 1, 'a failure exits 1'; like $out, qr/^host-6: FAILED: upgrade failed: exit 100: Reading package lists\.\.\. \| E: Unable to locate package hearthd\n1 of 2 nodes not ok: host-6$/m, 'failure reported, the summary names the node';
         # the first node's upgrade fails: the roll-out stops there, and the summary names what was left untouched
         %fail = ('10.0.0.5' => 1); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0');
-        ($rc, $out, $err) = run('fleet', 'upgrade');
+        ($rc, $out, $err) = run('fleet', 'upgrade', '--serial');
         is $rc, 1; like $out, qr/^host-5: FAILED: upgrade failed: exit 100: .*\n1 of 1 node not ok: host-5 -- stopped there, the rest untouched: 10\.0\.0\.6$/m, 'stopped at a failed upgrade: the rest named' or diag $out;
         is $ver{'10.0.0.6'}, '0.24.0', '... and not touched';
         # a node that cannot be reached is reported, the rest upgraded; the summary names it, nothing is "untouched"
         {
             %fail = (); %ver = ('10.0.0.5' => '0.24.0', '10.0.0.6' => '0.24.0');
             local $fake->{answers}{'10.0.0.5'} = { error => 'cannot connect to 10.0.0.5:8470: the listener did not finish the TLS handshake in 10 s -- busy? (SSL wants a read first) (tried 3 times)' };
-            ($rc, $out, $err) = run('fleet', 'upgrade');
+            ($rc, $out, $err) = run('fleet', 'upgrade', '--serial');
             is $rc, 1, 'an unreachable node: exit 1'; like $out, qr/^10\.0\.0\.5: FAILED: cannot connect to 10\.0\.0\.5:8470: .*\nhost-6: 0\.24\.0 -> 0\.25\.0\n.*\n1 of 2 nodes not ok: 10\.0\.0\.5$/m, 'reported, the next node upgraded, the summary names it' or diag $out;
             unlike $out, qr/stopped there/, 'nothing was left untouched';
         }
         %fail = ();
-        ($rc, $out, $err) = run('fleet', 'apply');
+        ($rc, $out, $err) = run('fleet', 'apply', '--serial');
         is $rc, 0, 'fleet apply ok'; like $out, qr/^host-5: applied\n  nothing to change\nhost-6: applied\n  nothing to change\n2 nodes, all ok$/m, 'apply report' or diag $out;
-        ($rc, $out, $err) = run('--json', 'fleet', 'apply');
+        ($rc, $out, $err) = run('--json', 'fleet', 'apply', '--serial');
         like $out, qr/"job" : "20260101-120000-abcdef"/, 'json rows carry the job id';
     }
 }

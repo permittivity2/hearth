@@ -321,8 +321,10 @@ sub cmd_status ($self, $name = undef, @rest) {
     $bad++ if @vip_problems || grep { !$_->{active} } @vips;
 
     if ($self->{opt}{json}) {
+        require Hearth::Fleet;
         print {$self->{out}} JSON::PP->new->canonical->pretty->encode({
             hearth => $Hearth::VERSION, hostname => $self->node->hostname, base_domain => $cfg->{base_domain},
+            %{ Hearth::Fleet::node_roles($cfg, \@rows, \@vips) },    # pools, vip_holder, db_leader, master: what a roll-out in waves plans by (docs/fleet.md "Upgrading the fleet")
             ram_mb => $mem, ram_needed_mb => $fp->{ram_mb}, ram_avail_mb => $self->node->mem_avail_mb, disk_avail_mb => $disk,
             uptime_seconds => $self->node->uptime_seconds,    # the fleet overview shows these per node (docs/fleet.md)
             features => \@rows, warnings => \@warn, ok => ($bad ? JSON::PP::false : JSON::PP::true),
@@ -387,9 +389,13 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
     if ($what =~ /^(?:help|-h|--help)$/) { $self->say($fleet->usage_text); return 0 }
     if ($what =~ /^(?:overview|key|allow|deny|nodes|ask|run|exec|job|trust|forget|dns-challenge|requests)$/) { my $m = 'cmd_' . ($what =~ tr/-/_/r); return $fleet->$m(@nodes) // 0 }
     die "usage: hearth fleet status|doctor|upgrade|apply [<node>...] | overview | key | allow | deny | nodes | ask | run | exec | job | trust | forget | dns-challenge | requests   (hearth fleet help)\n" unless $what =~ /^(?:status|doctor|upgrade|apply)$/;
+    my %ro = ($what eq 'upgrade' || $what eq 'apply') ? _rollout_options($what, \@nodes) : ();     # --serial, --parallel <n>, --canary <node>, taken out of @nodes
     if (my ($bad) = grep { /^--?[^-]/ } @nodes) { die "usage: hearth fleet $what: unknown option '$bad'\n" }
     if ($what eq 'upgrade' || $what eq 'apply') {
         $self->need_root("fleet $what");
+        $fleet->{serial} = 1 if $ro{serial};
+        $fleet->{cap} = $ro{parallel} if defined $ro{parallel};
+        $fleet->{canary} = $fleet->resolve_node($ro{canary}) if defined $ro{canary};
         # A roll-out over 33 nodes runs half an hour and outlives the session it was started from: a lost ssh session (SIGHUP,
         # then SIGPIPE on the next print) must not end it between two nodes -- the production roll-out of 2026-12-23 died with
         # its session after 24 nodes and, the rows being printed at the end, said nothing (gap 37). Each row is printed as it
@@ -400,13 +406,15 @@ sub cmd_fleet ($self, $what = 'status', @nodes) {
         my $jl = sub (@l) { return unless $journal; require Sys::Syslog; Sys::Syslog::openlog('hearth', 'ndelay,pid', 'daemon') unless $self->{syslog}++; Sys::Syslog::syslog('info', '%s', "fleet $what: $_") for @l };
         my @all = map { Hearth::Fleet::Client::host_of($_) } (@nodes ? @nodes : $fleet->nodes);
         $jl->('starting on ' . scalar(@all) . ' node' . (@all == 1 ? '' : 's') . ": @all") unless $self->{opt}{json};
+        # the plan, one line per wave, before the first job starts: the operator sees what is in flight, the journal keeps it
+        $fleet->{on_plan} = sub ($plan, $order) { return if $self->{opt}{json}; for my $l (_fleet_plan_lines($plan, $order)) { $self->say($l); $jl->($l) } };
         $fleet->{on_row} = sub ($r) { return if $self->{opt}{json}; my @l = $self->_fleet_row_lines($what, $r); $self->say(@l); $jl->($l[0]) };
         my @rows = $what eq 'upgrade' ? $fleet->upgrade(@nodes) : $fleet->apply_all(@nodes);
         my $bad = grep { $_->{error} || !$_->{ok} } @rows;
         if ($self->{opt}{json}) { print {$self->{out}} JSON::PP->new->canonical->pretty->encode(\@rows); return $bad ? 1 : 0 }
         my $n = scalar @rows;
         my @failed = map { $_->{hostname} // $_->{node} } grep { $_->{error} || !$_->{ok} } @rows;
-        my @left = ($what eq 'upgrade' && $bad && @rows < @all) ? @all[ scalar(@rows) .. $#all ] : ();    # the roll-out stopped at a failed upgrade
+        my @left = @{ $fleet->{left} // [] };    # the roll-out stopped at a failed job: what was never started
         my $summary = $bad ? "$bad of $n node" . ($n == 1 ? '' : 's') . ' not ok: ' . join(', ', @failed) . (@left ? ' -- stopped there, the rest untouched: ' . join(', ', @left) : '') : "$n node" . ($n == 1 ? '' : 's') . ', all ok';
         $self->say($summary); $jl->($summary);
         return $bad ? 1 : 0;
@@ -465,9 +473,41 @@ sub _logs_options (@rest) {
     return @jopt;
 }
 
-# the lines of one fleet upgrade|apply row: the node's verdict, then what it applied, indented
+# fleet upgrade|apply's own options, taken out of the node list: --serial (one node after the other, in fleet.nodes order),
+# --parallel <n> (nodes at most in one wave), --canary <node> (the node upgraded first, alone)
+sub _rollout_options ($what, $args) {
+    my (%o, @rest);
+    while (@$args) {
+        my $a = shift @$args;
+        if ($a eq '--serial') { $o{serial} = 1 }
+        elsif ($a =~ /^--parallel(?:=(.*))?$/) {
+            my $v = defined $1 ? $1 : shift @$args;
+            die "usage: hearth fleet $what --parallel <n>: a whole number of nodes, at least 1\n" unless defined $v && $v =~ /^\d+$/ && $v > 0;
+            $o{parallel} = $v;
+        }
+        elsif ($a =~ /^--canary(?:=(.*))?$/) {
+            my $v = defined $1 ? $1 : shift @$args;
+            die "usage: hearth fleet $what --canary <node>: the node upgraded first, alone (an address of fleet.nodes, or a node's name)\n" unless defined $v && length $v && $v !~ /^-/;
+            $o{canary} = $v;
+        }
+        else { push @rest, $a }
+    }
+    @$args = @rest;
+    return %o;
+}
+# the plan of a roll-out in waves, one line per wave: "canary: a", "wave 1: b, c, d", "wave 4 (status unknown, alone): e", "masters: f", "self: g"
+sub _fleet_plan_lines ($plan, $order) {
+    my $names = ref $plan->{names} eq 'HASH' ? $plan->{names} : {};
+    return map {
+        my ($label, $nodes, $why) = @$_;
+        Hearth::Fleet::wave_word($label) . ($why ? ' (status unknown, alone)' : '') . ': ' . join(', ', map { $names->{$_} // Hearth::Fleet::Client::host_of($_) } @$nodes)
+    } @$order;
+}
+
+# the lines of one fleet upgrade|apply row: the node's verdict (with its wave), then what it applied, indented
 sub _fleet_row_lines ($self, $what, $r) {
-    my $name = $r->{hostname} // $r->{node};
+    my $name = ($r->{hostname} // $r->{node}) . (defined $r->{wave} ? ' (' . Hearth::Fleet::wave_word($r->{wave}) . ')' : '');
+    return ("$name: ok now ($r->{now}), asked again at the end of the run") if $r->{recheck};
     return ("$name: FAILED: $r->{error}") if $r->{error};
     return ("$name: " . (($r->{was} // '?') eq ($r->{now} // '?') ? "already $r->{now}" : "$r->{was} -> $r->{now}") . ($r->{ok} ? '' : ' (NOT ok afterwards: hearth fleet doctor)'), map { '  ' . ($_ =~ s/^\s+//r) } @{ $r->{changed} // [] }) if $what eq 'upgrade';
     return ("$name: applied" . ($r->{ok} ? '' : ' with errors'), map { '  ' . ($_ =~ s/^\s+//r) } grep { /\S/ } split /\n/, $r->{out} // '');
@@ -619,8 +659,11 @@ usage: hearth <command> [options]
   fleet overview [--json|--cached]   the fleet grid: every node, every feature, ok/PROBLEM/down (what the admin page shows;
                          --write is what hearth-fleet-refresh.timer runs every minute on a master: it keeps the
                          overview in the suite's database and in a file; --cached, or a node that asks no nodes, reads that)
-  fleet upgrade [<node>...]   the hearthd upgrade on every node as a job, one after the other (stops at a failure)
-  fleet apply [<node>...]     hearth apply on every node as a job
+  fleet upgrade [--serial] [--parallel <n>] [--canary <node>] [<node>...]
+                         the hearthd upgrade on every node as a job: one node first (the canary), then waves of one node
+                         per pool at once, the masters after, this node last; stops at a failed upgrade (--serial: one
+                         node after the other in fleet.nodes order; --parallel <n>: at most n nodes in a wave)
+  fleet apply [--serial] [--parallel <n>] [--canary <node>] [<node>...]   hearth apply on every node as a job, in the same waves
   fleet key              this node's master key (made once, root only); prints the line the nodes allow
   fleet allow "<line>" --from <addr>   let that master ask this node (hearth fleet allow lists them; deny removes one)
   fleet nodes            every node's fleet listener: answering, its certificate name, hearthd, last contact

@@ -331,7 +331,7 @@ unlike slurp("$root/systemd/hearth-fleet-requests.timer"), qr/^\[Install\]/m, 'n
     is_deeply [ $mod->units ], ['hearth-fleet-requests.timer'], 'with a database block: the requests timer is the feature\'s (no master key: not the refresh timer)';
     is_deeply [ $mod->_requests_timer_off ], [], 'nothing to stop where it belongs';
     is_deeply $mod->admin_facts, { hearthd => $Hearth::VERSION, candidate => undef, master => JSON::PP::false, nodes => undef }, 'fleet facts, not a master: no node count (apt-cache faked silent)' or diag explain $mod->admin_facts;
-    is_deeply [ $mod->admin_requests ], [ 'fleet.upgrade', { summary => 'upgrade hearthd on every node of the fleet, one after the other (what hearth fleet upgrade does, started as a unit of its own on a master)', code => 'request_upgrade' } ], 'declares fleet.upgrade';
+    is_deeply [ $mod->admin_requests ], [ 'fleet.upgrade', { summary => 'upgrade hearthd on every node of the fleet -- one node first, then waves of one node per pool (what hearth fleet upgrade does, started as a unit of its own on a master)', code => 'request_upgrade' } ], 'declares fleet.upgrade';
     ok !$mod->serves_requests, 'not a master: does not serve it';
     eval { $mod->request_upgrade({}) }; like $@, qr/^fleet\.upgrade: this node asks no nodes \(no master key here \(sudo hearth fleet key makes one\)\)$/, 'asked anyway: dies with the reason' or diag $@;
     # a master: a key and fleet.nodes

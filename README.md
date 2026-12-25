@@ -40,7 +40,7 @@ Day two, from any node:
 ```sh
 sudo hearth doctor                 # every check, exit 1 if anything is wrong (the monitor feature mails you when this changes)
 sudo hearth fleet status           # every node in fleet.nodes in one table; hearth fleet doctor for their checks
-sudo hearth fleet upgrade          # the hearthd upgrade on every node in turn, as a job there (each upgrade applies itself)
+sudo hearth fleet upgrade          # the hearthd upgrade on every node as a job there: one node first, then waves of one node per pool (each upgrade applies itself)
 sudo hearth backup drill           # extract the latest archive and read the database dump back
 sudo hearth account audit --last 20  # who signed in, what failed, what changed
 hearth logs mail -f                # a feature's journal
