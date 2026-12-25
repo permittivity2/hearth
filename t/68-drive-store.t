@@ -228,7 +228,7 @@ is_deeply [ map { $_->{name} } grep { $_->{name} =~ /^(?:convert|maintenance|fsc
 
 # ---- dry run: the report, and nothing changed
 $cli->{opt}{'dry-run'} = 1;
-my ($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); delete $cli->{opt}{'dry-run'};
+my ($o, $x); ($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); delete $cli->{opt}{'dry-run'};
 is $rc, 0, 'convert --dry-run' or diag $x;
 like $o, qr/^carol\@home\.test: would convert 5 folders, 9 files \(0\.0 MB\), 2 trash entries, 2 renames, 1 set aside under lost\/$/m, 'the dry run\'s report: folders, files, bytes, trash, renames' or diag $o;
 like $o, qr/would rename tmp -> tmp \(2\) \(the name is the store's\)/, 'a folder with the store\'s name is listed'; like $o, qr/would rename Work\/a\.txt -> a \(2\)\.txt \(a name differing only by case/, 'the case pair\'s second is listed';
@@ -243,8 +243,8 @@ like $o, qr/maintenance is off/, 'it says when maintenance is off';
 is $S->layout_of($carol), 'blobs-v1', 'the marker is written'; ok !-e "$home/Work" && !-e "$home/.Trash" && !-e "$home/Photos", 'no names on the disk any more';
 is_deeply snapshot($home, store => 1), {}, 'nothing but the store under the folder';
 my @blobs = glob("$home/blobs/*/*"); is scalar @blobs, 9, 'nine blobs'; ok !grep({ m{/[^/]*[^0-9a-f/-][^/]*$} } @blobs), 'named by uuid alone';
-my $q3 = $S->resolve($carol, 'Work/Reports/q3.pdf'); ok $q3, 'the file is a row at its path';
-is $q3->{item_id}, $q3id, 'the index\'s row was kept'; is $q3->{mtime}, 1_600_000_000, 'with its mtime'; is $q3->{size}, 200; is slurp($S->blob_path($q3)), 'Q3' x 100, 'and its bytes under the blob';
+my $q3r = $S->resolve($carol, 'Work/Reports/q3.pdf'); ok $q3r, 'the file is a row at its path';
+is $q3r->{item_id}, $q3id, 'the index\'s row was kept'; is $q3r->{mtime}, 1_600_000_000, 'with its mtime'; is $q3r->{size}, 200; is slurp($S->blob_path($q3r)), 'Q3' x 100, 'and its bytes under the blob';
 is_deeply [ $dbh->selectrow_array('SELECT extractor_version, haystack FROM drive.items WHERE item_id = ?', undef, $q3id) ], [ 1, 'work/reports/q3.pdf quarterly' ], 'the extractor version and the haystack survive';
 is $dbh->selectrow_array('SELECT value_text FROM drive.metadata WHERE item_id = ?', undef, $q3id), 'Quarterly Plan', 'the facts survive (no re-extraction)';
 is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND deleted_at IS NULL AND name <> ?', undef, $carol, ''), 0, 'no index-only row is left';
@@ -293,7 +293,7 @@ $Hearth::Drive::Convert::ABORT_AFTER = 3;
 $Hearth::Drive::Convert::ABORT_AFTER = undef;
 is $S->layout_of($carol), 'tree', 'no marker yet'; ok((grep { -f } glob("$home/blobs/*/*")) == 3, 'three blobs so far'); ok -e "$home/Work" || -e "$home/Photos" || -e "$home/top.txt", 'part of the tree is still there';
 ($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); is $rc, 0, 'the second run finishes it' or diag "$x\n$o";
-like $o, qr/^carol\@home\.test: converted \d+ folders, (\d+) files/m, 'a report'; my ($rest) = $o =~ /converted \d+ folders, (\d+) files/; ok $rest < 9 && $rest >= 6, "the rest of the files ($rest) were moved, not all nine again";
+like $o, qr/^carol\@home\.test: converted \d+ folders, (\d+) files/m, 'a report'; my ($moved_now) = $o =~ /converted \d+ folders, (\d+) files/; ok $moved_now < 9 && $moved_now >= 6, "the rest of the files ($moved_now) were moved, not all nine again";
 is $S->layout_of($carol), 'blobs-v1'; is scalar(grep { -f } glob("$home/blobs/*/*")), 9, 'nine blobs in all'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $carol), 9, 'nine file rows, each once';
 ($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'fsck clean after the resumed run' or diag $o;
 system('rm', '-rf', "$d/export"); ($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); is_deeply snapshot("$d/export"), \%expect, 'and the export equals the original again';
@@ -317,7 +317,7 @@ is scalar @{ $S->children($carol, trashed => 1) }, 1, 'one trash entry left (the
 is $dbh->selectrow_array("SELECT value FROM drive.settings WHERE key = 'maintenance'"), 'on', 'a row every node reads'; like join("\n", @{ $m->check->{notes} }), qr/in maintenance/, 'the doctor notes it';
 ($rc, $o, $x) = $run->('maintenance', 'off'); like $o, qr/^drive maintenance is off$/m; ok !$S->maintenance_on; ($rc, $o, $x) = $run->('maintenance', 'nope'); like $x, qr/^usage: hearth drive maintenance/;
 # everyone at once: a converted account is skipped, an empty folder gets its marker, and the summary line
-($rc, $o, $x) = $run->('convert'); is $rc, 0, 'convert for every account' or diag "$x\n$o"; like $o, qr/ann\@home\.test: already in the blobs-v1 layout/; like $o, qr/bob\@home\.test: converted 0 folders, 0 files/; like $o, qr/^\d+ accounts: /m, 'the summary'; is $S->layout_of($bob), 'blobs-v1';
+($rc, $o, $x) = $run->('convert'); is $rc, 0, 'convert for every account' or diag "$x\n$o"; like $o, qr/ann\@home\.test: already in the blobs-v1 layout/; like $o, qr/bob\@home\.test: converted 0 folders, 0 files/; like $o, qr/^\d+ accounts?: /m, "the summary"; is $S->layout_of($bob), 'blobs-v1';
 ($rc, $o, $x) = $run->('convert', '--back'); is $rc, 0, '--back for every account' or diag "$x\n$o"; is $S->layout_of($carol), 'tree'; is $S->layout_of($bob), 'tree';
 # a lock in the way
 { my $other = $connect->(); $other->begin_work; $other->do("SELECT pg_advisory_xact_lock(hashtext('hearth.drive.convert'))");

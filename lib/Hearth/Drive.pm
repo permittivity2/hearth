@@ -730,7 +730,7 @@ sub cmd_convert ($self, @args) {
         $sum{accounts}++; $sum{$_} += $r->{$_} for qw(folders files bytes trash); $sum{renames} += @{ $r->{renames} // [] };
     }
     $self->_convert_unlock;
-    $self->say(sprintf('%d accounts: %s folders, %s files (%.1f MB), %s trash entries%s', $sum{accounts}, _n($sum{folders}), _n($sum{files}), $sum{bytes} / 1048576, _n($sum{trash}), $sum{renames} ? ", $sum{renames} renames" : '')) if @rows > 1;
+    $self->say(sprintf('%d account%s: %s folder%s, %s file%s (%.1f MB), %s trash entr%s%s', $sum{accounts}, $sum{accounts} == 1 ? '' : 's', _n($sum{folders}), $sum{folders} == 1 ? '' : 's', _n($sum{files}), $sum{files} == 1 ? '' : 's', $sum{bytes} / 1048576, _n($sum{trash}), $sum{trash} == 1 ? 'y' : 'ies', $sum{renames} ? ", $sum{renames} rename" . ($sum{renames} == 1 ? '' : 's') : '')) if @rows > 1;
     $self->say('next: hearth drive fsck, then hearth drive maintenance off') if !$dry && !$o->{back} && $sum{accounts};
     $self->json(\@rows) if $self->opt('json');
     return $bad ? 1 : 0;

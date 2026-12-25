@@ -60,7 +60,7 @@ sub count_folder ($path) {
     return (1, -s $path) if -f $path;
     return (0, 0) unless -d $path;
     my ($files, $bytes) = (0, 0);
-    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; return if m{/\.Trash/\.meta\.json$}; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);
+    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; return if m{/\.Trash/\.meta\.json$} || m{/\.hearth-(?:layout|store)$}; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);   # (nor the blobs-v1 layout's own markers)
     return ($files, $bytes);
 }
 # the row: { bytes, files, age (seconds since the count), stale } or undef
