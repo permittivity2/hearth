@@ -15,6 +15,9 @@ use Hearth::Quotas ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
 use Hearth::Identity::TOTP ();
+use Hearth::API::Abilities ();
+use Hearth::API::Reference ();
+use Hearth::Markdown ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -56,6 +59,10 @@ use Hearth::Identity::TOTP ();
 #   GET  /second-factor             the code form (?next=/admin/... to go back to)
 #   POST /second-factor             code (six digits from the app, or a recovery code) -> the session's second_factor_at is
 #                                   now, back to next; a wrong code 401 and the form, five wrong in ten minutes 429
+#   GET  /account/api               the API as this account may use it (docs/login.md "The API"): the abilities from
+#                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
+#                                   needing the one-hour admin token -- each with its page (Hearth::API::Reference), how to install
+#                                   hearth-cli from the suite's apt source, a token from a shell, the Claude Code skill
 # Nobody makes aliases here: every account owns <local>.<domain> and any address at it is the account's
 # already (docs/mail.md, "Every account's own domain"); the page shows that domain and the masked
 # addresses mail has come to (the block links' records) with a Block/Unblock each.
@@ -221,6 +228,7 @@ sub startup ($self) {
     # the account page and its actions: signed in, and the POSTs from a page of ours
     my $me = $r->under('/account')->to('main#signed_in');
     $me->get('/')->to('main#account');
+    $me->get('/api')->to('main#account_api');
     my $act = $me->under('/')->to('main#same_origin');
     $act->post('/password')->to('main#password');
     $act->post('/block')->to('main#address_block');
@@ -325,42 +333,56 @@ sub same_origin ($c) {
 sub account ($c, %o) {
     my $s = $c->current;
     my $store = $c->app->store;
-    my @sessions = eval { $store->sessions_of($s->{account_id}) };
-    my $tokens = eval { $store->personal_tokens_of($s->{account_id}) } // [];    # the API's personal tokens (identity 010)
+    my %d = $c->account_data;
     # the second factor (identity 011): the enrolled app, or a pending enrolment with its key for the QR; the last step-ups
     my $sf = $c->factor_of($s->{account_id});
     my $pending = ($sf && !$sf->{confirmed}) ? eval { $store->pending_totp($s->{account_id}) } : undef;
+    my $otpauth = defined $pending ? Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain) : undef;
     my @step_ups = ($sf && $sf->{confirmed}) ? map { audit_row($_) } eval { $store->step_ups($s->{email}, 5) } : ();
     # the Tokens block says what the identity 011 migration did to a personal token of scope admin, while that row is recent
     my @revoked_admin = grep { ($_->{detail}{reason} // '') =~ /admin token/ } map { audit_row($_) } eval { $store->audit_rows(email => $s->{email}, event => 'token.revoked', limit => 20) };
-    # the click-to-block link (the mail feature): only when the suite has its table; a row = opted out
-    my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
-    my $blocklink = defined $footer ? { on => $footer } : undef;
-    my @masked = $c->masked_addresses;
-    # the blocks: Your addresses (delivering; an administrator's catch-all row is a domain, below), Blocked addresses, Your domains
-    my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
-    my @blocked = blocked_rows(@masked);
-    my @domains = $c->domains_of;
-    # the menu at the left: one item per block, with its count; the first is marked, the page's script moves the mark to
-    # the block chosen and opens it (the layout draws the menu from `nav`, as the admin pages')
-    my @nav = ({ href => '#addresses', label => 'Your addresses', badge => scalar @delivering, active => 1 },
-               { href => '#blocked',   label => 'Blocked addresses', badge => scalar @blocked },
-               { href => '#domains',   label => 'Your domains', badge => scalar @domains },
-               { href => '#block-one', label => 'Block/Unblock an address' },
-               ($blocklink ? { href => '#footer-link', label => 'The footer link in your mail' } : ()),
-               { href => '#password',  label => 'Password' },
-               { href => '#security',  label => 'Security' },
-               { href => '#recovery',  label => 'Recovery address' },
-               { href => '#sessions',  label => 'Sessions', badge => scalar @sessions },
-               { href => '#tokens',    label => 'Tokens', badge => scalar @$tokens });
-    $c->stash(s => $s, own_domain => $c->own_domain, delivering => \@delivering, blocked => \@blocked, domains => \@domains,
-              sessions => \@sessions, tokens => $tokens, blocklink => $blocklink, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
-              sf => $sf, pending_key => $pending, otpauth => (defined $pending ? Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain) : undef),
-              qr => (defined $pending ? qr_data_uri(Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain)) : undef),
+    $c->stash(s => $s, own_domain => $c->own_domain, %d, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
+              sf => $sf, pending_key => $pending, otpauth => $otpauth, qr => (defined $otpauth ? qr_data_uri($otpauth) : undef),
               recovery_codes => $o{recovery_codes}, recovery_left => (($sf && $sf->{confirmed}) ? eval { $store->recovery_codes_left($s->{account_id}) } // 0 : 0),
               step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
-              nav => \@nav, nav_label => 'Your account', nav_anchors => 1);
+              nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
+}
+
+# what the account page's blocks and the bar at the left show: the masked addresses split into the delivering ones
+# (an administrator's catch-all row is a domain, not an address) and the blocked ones, the domains, the sessions, the
+# API's personal tokens (identity 010), and the click-to-block footer switch -- undef when the suite has no mail table
+# for it; a row there = opted out
+sub account_data ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my @sessions = eval { $store->sessions_of($s->{account_id}) };
+    my $tokens = eval { $store->personal_tokens_of($s->{account_id}) } // [];
+    my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
+    my @masked = $c->masked_addresses;
+    my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
+    return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens,
+            blocklink => (defined $footer ? { on => $footer } : undef));
+}
+# the menu at the left: one item per block, with its count. On the account page itself the items are anchors and the first
+# is marked -- the page's script moves the mark to the block chosen and opens it (the layout draws the menu from `nav`, as
+# the admin pages'); on the API page they lead back to the account page's blocks and the API item is the one marked. The
+# API item shows when the suite runs the api feature.
+sub account_nav ($c, $d, $active = 'addresses') {
+    my $to = sub ($id) { $active eq 'api' ? "/account#$id" : "#$id" };
+    my @nav = ({ key => 'addresses',  href => $to->('addresses'),   label => 'Your addresses', badge => scalar @{ $d->{delivering} } },
+               { key => 'blocked',    href => $to->('blocked'),     label => 'Blocked addresses', badge => scalar @{ $d->{blocked} } },
+               { key => 'domains',    href => $to->('domains'),     label => 'Your domains', badge => scalar @{ $d->{domains} } },
+               { key => 'block-one',  href => $to->('block-one'),   label => 'Block/Unblock an address' },
+               ($d->{blocklink} ? { key => 'footer-link', href => $to->('footer-link'), label => 'The footer link in your mail' } : ()),
+               { key => 'password',   href => $to->('password'),    label => 'Password' },
+               { key => 'security',   href => $to->('security'),    label => 'Security' },
+               { key => 'recovery',   href => $to->('recovery'),    label => 'Recovery address' },
+               { key => 'sessions',   href => $to->('sessions'),    label => 'Sessions', badge => scalar @{ $d->{sessions} } },
+               { key => 'tokens',     href => $to->('tokens'),      label => 'Tokens', badge => scalar @{ $d->{tokens} } },
+               ($c->api_in_suite ? { key => 'api', href => '/account/api', label => 'API' } : ()));
+    $_->{active} = $_->{key} eq $active ? 1 : 0 for @nav;
+    return \@nav;
 }
 
 # the blocked ones among the masked addresses, newest block first (Hearth::Identity::Account)
@@ -579,6 +601,41 @@ sub totp_off ($c) {
     $store->remove_second_factor($s->{account_id}, via => 'page');
     $c->flash(notice => 'The authenticator app is turned off and its recovery codes are void.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' Set one up again before using the admin page.' : ''));
     return $c->redirect_to('/account#security');
+}
+
+# GET /account/api: the API as this account may use it (docs/login.md "The API"). The abilities are Hearth::API::Abilities'
+# records -- the contract the API daemon registers from; nothing is asked of the daemon, which may run on another node --
+# the user ones for everyone and the admin group for an account holding the admin role, grouped as llms.txt groups them,
+# each with its page (Hearth::API::Reference) rendered from its Markdown. Over them: hearth-cli from the suite's apt source
+# (features.api.apt_source, else the line this node installed hearthd from), a token from a shell, the Claude Code skill.
+sub account_api ($c) {
+    my $s = $c->current;
+    my $cfg = $c->app->hearth;
+    my $own_ca = api_own_ca($cfg);
+    my @abil = Hearth::API::Abilities::visible($s->{roles});
+    my $ref = Hearth::API::Reference->new(abilities => \@abil, base_domain => $c->app->base_domain, own_ca => $own_ca,
+                                          apt_source => Hearth::API::Abilities::apt_source($cfg), apt_key_url => Hearth::API::Abilities::apt_key_url($cfg));
+    my @groups;
+    for my $g ($ref->groups) {
+        # the page without its title line (the row carries it) and its "Back to" foot, as HTML
+        my @items = map { my $md = $ref->page($_) =~ s/\A# [^\n]*\n\n//r =~ s/\nBack to \[the index\][^\n]*\n\z//r;
+                          +{ %$_, path_shown => Hearth::API::Reference::show_path($_), html => Hearth::Markdown::markdown($md) } } @{ $g->[1] };
+        push @groups, { name => $g->[0], admin => ($items[0]{who} eq 'admin' ? 1 : 0), abilities => \@items };
+    }
+    my %d = $c->account_data;
+    $c->stash(s => $s, groups => \@groups, ref => $ref, install => [ $ref->install_lines ], login_line => $ref->login_line($s->{email}), skill => [ $ref->skill_lines ],
+              own_ca => $own_ca, api_on => $c->api_in_suite, own_domain => $c->own_domain, nav => $c->account_nav(\%d, 'api'), nav_label => 'Your account');
+    return $c->render('account_api');
+}
+# the suite signs its certificates with its own authority unless the certificates feature says letsencrypt: hearth-cli
+# and curl then need the CA certificate
+sub api_own_ca ($cfg) { my $f = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {}; return ($f->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1 }
+# does the suite run the API: the feature on this node, or on a node of the fleet overview (read from the suite's database)
+sub api_in_suite ($c) {
+    my $f = $c->app->hearth->{features}{api};
+    return 1 if ref $f eq 'HASH' && Hearth::Util::bool($f->{enabled});
+    my $ov = eval { $c->fleet_overview } or return 0;
+    return (grep { $_ eq 'api' } @{ $ov->{features} // [] }) ? 1 : 0;
 }
 
 # ---- the admin page ---------------------------------------------------------------------
@@ -1474,6 +1531,17 @@ details.block .more{flex:none;font-size:var(--app-sm);color:var(--text-muted);wh
 details.block[open] .when-closed,details.block:not([open]) .when-open{display:none}
 .page-actions{margin:var(--space-6) 0 0}.rows .nomatch{padding:var(--space-3) 0}
 @media (max-width:860px){.item .acts{margin-left:0;width:100%}.form-actions{flex-wrap:wrap}details.block>summary{padding:var(--space-3) var(--space-4)}}
+/* the account page's API section: the getting-started panel, one panel per group of abilities, each ability a row that opens
+   on its page (rendered from the reference's Markdown: a parameters table, the example body and answer, the cURL and Perl) */
+.api h3{margin:var(--space-4) 0 var(--space-2);font-size:var(--app-md)}.api .panel__body h3:first-child{margin-top:0}
+.api pre{overflow:auto;padding:var(--space-3);background:var(--black-secondary);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:var(--app-xs);line-height:1.5;margin:0 0 var(--space-3)}
+.api-group .panel__head{flex-wrap:wrap;gap:var(--space-2)}.api-group .pill{margin-left:auto}
+details.api-ability{border-top:1px solid var(--border);padding:var(--space-2) 0}details.api-ability:first-of-type{border-top:none}
+details.api-ability>summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-2) var(--space-3);cursor:pointer;min-height:40px;list-style:none}
+details.api-ability>summary::-webkit-details-marker{display:none}details.api-ability>summary::before{content:"\25B8";color:var(--text-muted);transition:transform .15s}details.api-ability[open]>summary::before{transform:rotate(90deg)}
+details.api-ability>summary small{color:var(--text-muted);flex:1 1 20rem}
+.api-page{padding:var(--space-2) 0 var(--space-3)}.api-page h2{font-size:var(--app-md);margin:var(--space-4) 0 var(--space-2)}.api-page p,.api-page li{color:var(--text-secondary)}.api-page p{margin:0 0 var(--space-3)}
+.api-page table{width:100%;border-collapse:collapse;font-size:var(--app-sm);margin-bottom:var(--space-3)}.api-page th,.api-page td{text-align:left;vertical-align:top;padding:var(--space-2);border-bottom:1px solid var(--border)}
 /* the fleet grid (admin/fleet, and its compact form on admin): rows the nodes, columns the features; the status
    colours are the skin's tokens, and every cell also says its state in a word -- never a colour alone */
 .fleet .panel__head{flex-wrap:wrap}.fleet__age{margin-left:auto;font-size:var(--app-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}.fleet__age.is-stale{color:var(--warning)}
@@ -1887,7 +1955,7 @@ window.addEventListener('hashchange',show);show()})();
 </div></section>
 
 <section class="panel" id="tokens"><div class="panel__head"><h2 class="panel__title">Tokens <small>(<%= scalar @$tokens %>)</small></h2></div><div class="panel__body">
-<p>Personal tokens made through the API at <code>api.<%= app->base_domain %></code>: a script or an app holding one acts as you, within its scope, until it expires or you revoke it here. Revoke any you do not recognise -- whatever holds it is out at once. No personal token runs the admin abilities: those take a one-hour admin token, minted with a code from your authenticator app (Security, above).</p>
+<p>Personal tokens made through the API at <code>api.<%= app->base_domain %></code> (<a href="/account/api">what it offers you</a>): a script or an app holding one acts as you, within its scope, until it expires or you revoke it here. Revoke any you do not recognise -- whatever holds it is out at once. No personal token runs the admin abilities: those take a one-hour admin token, minted with a code from your authenticator app (Security, above).</p>
 % if (@$revoked_admin) {
 <p class="banner banner--info">On <%= when_text($revoked_admin->[0]{at}) %> <%= @$revoked_admin == 1 ? 'your personal token ' . (defined $revoked_admin->[0]{detail}{name} ? "\"$revoked_admin->[0]{detail}{name}\" " : '') . 'of scope admin was' : scalar(@$revoked_admin) . ' personal tokens of scope admin were' %> revoked by the upgrade: admin abilities run on the one-hour admin token now.</p>
 % }
@@ -1903,6 +1971,51 @@ window.addEventListener('hashchange',show);show()})();
 <p class="text-muted">None. A token is made through the API itself, signed in with your password.</p>
 % }
 </div></section>
+</div>
+
+@@ account_api.html.ep
+%# The API section of the account page (docs/login.md "The API"): what the API is, how to get hearth-cli and a token and the
+%# Claude Code skill, then the abilities this account may use from Hearth::API::Abilities, grouped as llms.txt groups them,
+%# each a row that opens on its page (Hearth::API::Reference's Markdown, rendered). The admin group is marked as needing the
+%# one-hour admin token. Stash from account_api(): groups, ref, install, login_line, skill, own_ca, api_on, own_domain.
+% layout 'hearth', title => 'The API', app_name => 'Account', menu_email => $s->{email}, links => (Hearth::Login::App::Controller::Main::is_admin($s) ? [ { href => '/admin', label => 'Admin' } ] : []);
+% my $b = $ref->base;
+<div class="wide api">
+<h1>The API <small><%= $ref->host %></small></h1>
+% unless ($api_on) {
+<p class="banner banner--error error">This suite does not run the API yet: nothing answers at <%= $ref->host %>. Below is what it offers once an administrator enables the api feature.</p>
+% }
+<p class="lead">Everything you do on these pages, a script, a phone or an AI client can do for you over HTTPS at <code><%= $b %>/api/v1</code>: sign in with your address and password, hold a token, and call the abilities below -- every answer is JSON, every error a sentence. This page lists the abilities your account may use, each with its parameters and a ready-to-run example; the same reference answers at <code><%= $b %>/llms.txt</code> to a call that carries your token.</p>
+
+<section class="panel" id="api-start"><div class="panel__head"><h2 class="panel__title">Getting started</h2></div><div class="panel__body">
+<h3>hearth-cli, the command line</h3>
+<p>One command per ability -- <code>hearth-cli account show</code>, <code>hearth-cli blocks add shop@<%= $own_domain // 'you.example.com' %></code> -- from the suite's own apt repository, the one Hearth itself comes from. It asks for your password, keeps the token in a file only you can read, and refreshes it.</p>
+<pre><code><%= join "\n", @$install, $login_line %></code></pre>
+% if ($own_ca) {
+<p>This suite signs its certificates with its own authority: <code>--ca</code> names its certificate, which an administrator prints with <code>sudo hearth cert ca</code> on a node of the suite.</p>
+% }
+<h3>From a shell</h3>
+<p>Sign in -- curl asks for the password; nothing goes on the command line -- then send the token as a header on every call, from a curl config file only you can read. <code><%= $b %>/getting-started.md</code> (with the token) walks through the rest: the refresh, the statuses, a personal token for a script.</p>
+<pre><code>umask 077; curl -sS -u <%= $s->{email} %> -X POST '<%= $b %>/api/v1/auth/login' > session.json
+printf 'header = "Authorization: Bearer %s"\n' "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' < session.json)" > ~/.config/hearth-api/curlrc
+curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
+<h3>In Claude Code</h3>
+<p>A skill that looks every call up in this reference before writing it. It is behind your token like every page: fetch it with the curl config file above into your skills directory.</p>
+<pre><code><%= join "\n", @$skill %></code></pre>
+</div></section>
+
+% for my $g (@$groups) {
+<section class="panel api-group<%= $g->{admin} ? ' api-group--admin' : '' %>" id="api-<%= $g->{name} %>"><div class="panel__head"><h2 class="panel__title"><%= $g->{name} %> <small>(<%= scalar @{ $g->{abilities} } %>)</small></h2><% if ($g->{admin}) { %><span class="pill pill--warn">needs the one-hour admin token</span><% } %></div><div class="panel__body">
+% if ($g->{admin}) {
+<p>The administrator's abilities. They run on the one-hour admin token -- <code>POST <%= $b %>/api/v1/auth/admin-token</code> with your sign-in token and the code from your authenticator app -- never on a sign-in or a personal token; the examples write it as <code>$ADMIN_TOKEN</code>. hearth-cli asks for the code by itself.</p>
+% }
+% for my $a (@{ $g->{abilities} }) {
+<details class="api-ability" id="api-<%= $a->{id} %>"><summary><b><%= $a->{title} %></b> <code><%= $a->{method} %> <%= $a->{path_shown} %></code><small><%= $a->{summary} %></small></summary>
+<div class="api-page"><%== $a->{html} %></div>
+</details>
+% }
+</div></section>
+% }
 </div>
 
 @@ admin_banners.html.ep

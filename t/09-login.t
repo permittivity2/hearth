@@ -1235,4 +1235,53 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     unlike join("\n", @{ $login_cfg->({ admin_second_factor => 'true' })->check->{notes} }, @{ $login_cfg->({})->check->{notes} }), qr/switched off/, 'on, or unsaid: nothing';
 }
 
+# ---- the API section of the account page (docs/login.md "The API"): the bar's API item when the suite runs the api
+# feature; /account/api lists the abilities the account may use from Hearth::API::Abilities -- the admin group only for
+# an administrator, marked as needing the one-hour admin token -- with the install block for hearth-cli from the suite's
+# apt source, a token from a shell, and the Claude Code skill
+{
+    $ENV{HEARTH_APT_DIR} = "$d/apt"; $ENV{HEARTH_APT_LISTS} = "$d/lists"; mkdir "$d/apt"; mkdir "$d/lists";    # never this machine's apt sources
+    my $tk = Test::Mojo->new('Hearth::Login::App'); $tk->app->hearth($t->app->hearth); $tk->app->store($store); $tk->ua->max_redirects(0);
+    $tk->get_ok('/account/api')->status_is(302)->header_is(Location => '/login?next=%2Faccount%2Fapi', 'signed out: to the form, and back here after');
+    $tk->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302);
+    # no api feature anywhere (no overview either): no item in the bar; the page still answers and says so
+    $tk->get_ok('/account')->status_is(200)->element_exists_not('a.sidenav__item[href="/account/api"]', 'no API item: the suite does not run the api feature');
+    $tk->get_ok('/account/api')->status_is(200)->text_like('h1' => qr/The API/)->content_like(qr/This suite does not run the API yet: nothing answers at api\.home\.test/, 'the page says the API is not there yet');
+    {
+        local $t->app->hearth->{features}{api} = { enabled => JSON::PP::true, apt_source => 'deb [signed-by=/etc/apt/keyrings/suite.asc] https://apt.home.test/apt unstable main', apt_key_url => 'https://apt.home.test/apt/suite.asc' };
+        $tk->get_ok('/account')->status_is(200)->text_is('a.sidenav__item[href="/account/api"]' => 'API', 'the bar gains API once the feature runs here')
+          ->element_exists('a.sidenav__item.is-active[href="#addresses"]', 'the first block stays the marked one on the account page')->element_exists('#tokens a[href="/account/api"]', 'the Tokens block points at it');
+        # ann is an administrator: every group, the admin one marked
+        $tk->get_ok('/account/api')->status_is(200)->text_like(q{h1} => qr/The API/)->text_is(q{h1 small} => q{api.home.test})->content_unlike(qr/does not run the API yet/)
+          ->element_exists('a.sidenav__item.is-active[href="/account/api"]', 'the API item is the marked one here')->element_exists('a.sidenav__item[href="/account#addresses"]', 'the other items lead back to the account page\'s blocks')
+          ->element_exists('#api-auth')->element_exists('#api-account')->element_exists('#api-blocks')->element_exists('#api-admin', 'the admin group')
+          ->text_is('#api-admin .pill' => 'needs the one-hour admin token', 'marked as needing the one-hour admin token')->content_like(qr{POST https://api\.home\.test/api/v1/auth/admin-token}, 'and how to get it')
+          ->element_exists('details#api-sign-in')->element_exists('details#api-block-address')->element_exists('details#api-fleet', 'one row per ability')
+          ->content_like(qr{<code>POST /api/v1/blocks</code>}, 'method and path')->content_like(qr{<code>DELETE /api/v1/blocks/\{address\}</code>}, 'a placeholder in braces')
+          ->content_like(qr{<td><code>address</code></td>}, 'the parameters table, rendered')->content_like(qr{curl -s -X POST &#39;https://api\.home\.test/api/v1/blocks&#39;}, 'a cURL example')
+          ->content_like(qr/Bearer \$ADMIN_TOKEN/, 'the admin examples hold the admin token')
+          ->content_like(qr{<pre><code>sudo install -d /etc/apt/keyrings\ncurl -fsSL &#39;https://apt\.home\.test/apt/suite\.asc&#39; \| sudo tee /etc/apt/keyrings/suite\.asc &gt;/dev/null\necho &#39;deb \[signed-by=/etc/apt/keyrings/suite\.asc\] https://apt\.home\.test/apt unstable main&#39; \| sudo tee /etc/apt/sources\.list\.d/hearth\.list &gt;/dev/null\nsudo apt update &amp;&amp; sudo apt install hearth-cli\nhearth-cli login ann\@home\.test --ca &lt;the suite CA certificate&gt;</code></pre>}, 'the install block: the key, the apt line, the install, the sign-in with the suite CA (no letsencrypt here)')
+          ->content_like(qr{sudo hearth cert ca}, 'where the CA certificate comes from')
+          ->content_like(qr{curl -sS -u ann\@home\.test -X POST 'https://api\.home\.test/api/v1/auth/login' > session\.json}, 'a token from a shell, as the person')
+          ->content_like(qr{curl -sS -K ~/\.config/hearth-api/curlrc &#39;https://api\.home\.test/skill/SKILL\.md&#39; &gt; ~/\.claude/skills/hearth-api/SKILL\.md}, 'the skill, fetched with the token')
+          ->content_like(qr{hearth-cli blocks add shop\@ann\.home\.test}, 'an example command at the own domain');
+        # a plain account: the user groups alone, no mark, no CA word on a letsencrypt suite
+        local $t->app->hearth->{features}{certificates} = { manager => 'letsencrypt' };
+        my $tp = Test::Mojo->new('Hearth::Login::App'); $tp->app->hearth($t->app->hearth); $tp->app->store($store); $tp->ua->max_redirects(0);
+        $tp->post_ok('/login' => form => { email => 'plain@home.test', password => 'open sesame' })->status_is(302);
+        $tp->get_ok('/account/api')->status_is(200)->element_exists('#api-auth')->element_exists('#api-blocks')->element_exists_not('#api-admin', 'no admin group for a plain account')
+          ->content_unlike(qr/needs the one-hour admin token/, 'no group marked as needing the admin token (the step-up ability itself is everyone''s to read)')->content_unlike(qr/ADMIN_TOKEN/)->element_exists_not('details#api-fleet')->element_exists('details#api-account')
+          ->content_like(qr{hearth-cli login plain\@home\.test</code>}, 'the sign-in line as the person, no --ca on a Let\'s Encrypt suite')->content_unlike(qr/ --ca /)->content_unlike(qr/sudo hearth cert ca/);
+        # the api feature elsewhere in the suite: the overview names it, the item shows
+        delete $t->app->hearth->{features}{api};
+        $tk->get_ok('/account')->status_is(200)->element_exists_not('a.sidenav__item[href="/account/api"]');
+        $tk->app->fleet_store(FakeFleetStore->new({ json => JSON::PP->new->encode({ features => [qw(api login web)], nodes => [], summary => {}, generated_at => time, written_at => time }), by_host => 'node-a', written_at => time }));
+        $tk->get_ok('/account')->status_is(200)->text_is('a.sidenav__item[href="/account/api"]' => 'API', 'a node of the overview runs the api: the item shows');
+        $tk->app->fleet_store(undef);
+        # no apt source anywhere: the block says who names it
+        local $t->app->hearth->{features}{api} = { enabled => JSON::PP::true };
+        $tk->get_ok('/account/api')->status_is(200)->content_like(qr{# the suite&#39;s apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli}, 'no apt source known: the install block says so');
+    }
+}
+
 done_testing;
