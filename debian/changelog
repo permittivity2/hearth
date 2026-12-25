@@ -1,3 +1,48 @@
+hearthd (0.94.0) unstable; urgency=medium
+
+  [ cli ]
+  * A second package, hearth-cli: the API's client, in Python, built from
+    cli/ beside hearthd. Every ability of the API is a command, generated
+    from the ability index the account may see (new abilities appear
+    without a change to the client): account, addresses, blocks, footer,
+    sessions, tokens, password, invitation, and for an administrator the
+    admin accounts, fleet, requests and activity groups. Profiles per base
+    domain under ~/.config/hearth-cli (0600), the sign-in and refresh tokens
+    stored and refreshed on a 401, the one-hour admin token asked for with
+    the authenticator code when an admin ability needs it, -j for the raw
+    answer, bash completion by argcomplete, the man page hearth-cli(1) with
+    every command. The CI installs it and signs in with it.
+
+  [ api ]
+  * The reference is per login and nothing of it is public: every reference
+    path and the ability index GET /api/v1 answer 401 without a bearer token
+    and, with one, only the abilities that account's role may use (sign-in,
+    refresh and accepting an invitation stay open). The account page gained
+    "API": the install block for hearth-cli (features.api.apt_key_url for a
+    copy-paste key line), hearth-cli login, the account's abilities by group,
+    the admin group marked as needing the one-hour admin token, the Claude
+    Code skill fetched with a token. The ability records live in
+    Hearth::API::Abilities, shared by the API and the login daemon; the index
+    carries each ability's parameters.
+
+  [ login, identity ]
+  * The second factor: an authenticator app (TOTP, RFC 6238) enrolled on the
+    account page's new Security block (a QR code, the key in letters, one
+    code to confirm, ten recovery codes shown once) or over the API
+    (/auth/second-factor, .../totp, .../totp/confirm, DELETE .../totp). An
+    administrator's abilities -- the admin page and every admin ability of
+    the API -- need it: the page sends an admin without a fresh proof to
+    /second-factor (or to enrol), and the API hands out a one-hour admin
+    token for a code (POST /auth/admin-token; five wrong codes in ten
+    minutes answer 429). A sign-in token is scope write for every account
+    from now on and personal tokens cap at write; admin-scoped personal
+    tokens from before are revoked by the migration (identity/011), with an
+    audit row each. The secret is sealed under the login secret (AES-256-GCM);
+    a code is never accepted twice. `hearth account 2fa status|reset <email>`
+    on the operator's box (a reset mails the person).
+    features.login.admin_second_factor (default on) switches the gate.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 00:13:55 -0600
 hearthd (0.93.0) unstable; urgency=medium
 
   [ fleet ]

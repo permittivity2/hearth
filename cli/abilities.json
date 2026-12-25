@@ -141,7 +141,7 @@
           "required" : true
         },
         {
-          "about" : "read, write or admin; write when left out.",
+          "about" : "read or write; write when left out.",
           "in" : "body",
           "name" : "scope",
           "required" : false
@@ -198,6 +198,89 @@
       "summary" : "Set the first password of an invited account with the token from its invitation link.",
       "title" : "Accept an invitation",
       "who" : "anyone"
+    },
+    {
+      "id" : "admin-token",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The six digits the authenticator app shows now.",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "One of the recovery codes instead, used once.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/admin-token",
+      "scope" : "write",
+      "summary" : "Step up: a code from the authenticator app (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.",
+      "title" : "Get the one-hour admin token",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "second-factor",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/second-factor",
+      "scope" : "write",
+      "summary" : "Whether this account needs a second factor, what is enrolled, and how many recovery codes are left.",
+      "title" : "Show my second factor",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "enrol-totp",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/auth/second-factor/totp",
+      "scope" : "write",
+      "summary" : "Start enrolling an authenticator app: the key for it, the otpauth link a QR carries, and ten recovery codes -- shown once.",
+      "title" : "Enrol an authenticator app",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "confirm-totp",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The six digits the app shows now.",
+          "in" : "body",
+          "name" : "code",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/second-factor/totp/confirm",
+      "scope" : "write",
+      "summary" : "The first code from the app proves it has the key; the factor counts from now on.",
+      "title" : "Confirm the authenticator app",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "remove-totp",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The six digits the app shows now (not needed with the admin token).",
+          "in" : "body",
+          "name" : "code",
+          "required" : false
+        },
+        {
+          "about" : "A recovery code instead.",
+          "in" : "body",
+          "name" : "recovery_code",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/second-factor/totp",
+      "scope" : "write",
+      "summary" : "The app and its recovery codes stop counting: with the admin token, or with a current code.",
+      "title" : "Turn the authenticator app off",
+      "who" : "signed-in"
     },
     {
       "id" : "account",

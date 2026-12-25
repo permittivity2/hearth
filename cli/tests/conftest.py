@@ -51,7 +51,11 @@ class FakeApi:
 
     def index(self, roles):
         """The index as the account sees it: the admin abilities only for an account holding the admin role."""
-        base = abilities.shipped_index()["abilities"] + (STEP_UP_ABILITIES if self.step_up else [])
+        # the shipped index carries the step-up abilities since the server grew them; a hearthd from before
+        # the second factor (api_today) is the shipped index without them
+        step_up_ids = {a["id"] for a in STEP_UP_ABILITIES} | {"remove-totp"}
+        shipped = abilities.shipped_index()["abilities"]
+        base = shipped if self.step_up else [a for a in shipped if a["id"] not in step_up_ids]
         return {"version": "v1", "hearthd": "9.9.9-fake", "abilities": [a for a in base if a["who"] != "admin" or "admin" in roles]}
 
     def mint(self, email, kind, scope):
