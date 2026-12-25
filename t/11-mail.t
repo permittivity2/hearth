@@ -491,7 +491,9 @@ sub count_dirs { my $n = 0; for my $dom (grep { -d && !m{/\.[^/]*$} } glob "$d/v
 {
     $fdbh->{counted_at} = 1_796_600_000;
     my $f = mail(domains => ['other.example'], dkim_next => 'hearth2', dkim_retiring => { selector => 'hearth0', since => 1_796_000_000 })->admin_facts;
-    is_deeply [ sort keys %$f ], [qw(dkim mailboxes queue storage usage_counted_at)], 'the keys (no vip_holder without a vip)' or diag explain $f;
+    is_deeply [ sort keys %$f ], [qw(dkim dmarc_policy mail_host mailboxes queue storage usage_counted_at)], 'the keys (no vip_holder without a vip)' or diag explain $f;
+    is $f->{mail_host}, 'mail.home.test', 'the mail host the records should name'; is $f->{dmarc_policy}, 'none', 'and the DMARC policy';
+    ok exists $f->{dkim}[0]{public}, 'a selector row carries the public key (null before the key exists) for the API\'s DNS check';
     is $f->{queue}, 0, 'queue: postqueue says empty'; is $f->{mailboxes}, count_dirs(), 'mailboxes: counted under the root'; is $f->{storage}, 'local', 'storage'; is $f->{usage_counted_at}, 1_796_600_000, 'when the usage was last counted (mail.usage)';
     is_deeply [ map { "$_->{domain} $_->{selector} $_->{state}" } @{ $f->{dkim} } ], [ 'home.test hearth1 signing', 'home.test hearth2 next', 'home.test hearth0 retiring', 'other.example hearth1 signing', 'other.example hearth2 next', 'other.example hearth0 retiring' ], 'dkim: every selector of every domain with its state';
     ok JSON::PP::is_bool($f->{dkim}[0]{signing}) && $f->{dkim}[0]{signing} && !$f->{dkim}[1]{signing}, 'signing: a JSON bool, true for the current selector';

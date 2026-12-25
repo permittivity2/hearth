@@ -35,10 +35,14 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
 # ---- the contract: Hearth::API::Abilities holds every record, in order, and says which an account may use
 {
     my @all = Hearth::API::Abilities::all();
-    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, drive, notes, search, admin';
+    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::calendar()) + scalar(Hearth::API::Abilities::contacts()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, drive, notes, calendar, contacts, search, admin';
+    is scalar(Hearth::API::Abilities::calendar()), 12, 'twelve calendar abilities'; is scalar(Hearth::API::Abilities::contacts()), 15, 'fifteen contacts abilities';
     my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
     ok $order{'mailboxes'} > $order{'set-block-link'} && $order{'drive-list'} > $order{'mail-usage'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'mail and the relayed groups sit between the account and the admin';
     ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';
+    ok $order{'calendars'} > $order{'notebooks'} && $order{'address-books'} > $order{'dismiss-suggestion'} && $order{'search'} > $order{'contacts-vcard'}, 'the calendar and the contacts sit between the notes and the search';
+    ok $order{'contacts-trash'} < $order{'contacts-get'} && $order{'contacts-labels'} < $order{'contacts-get'} && $order{'address-books'} < $order{'contacts-get'} && $order{'contacts-import'} < $order{'contacts-get'}, 'books, trash, labels and import are registered before contacts-get: never read as a uid';
+    ok((grep { $_->{id} eq 'list-domains' && $_->{who} eq 'admin' } @all), 'the mail domains are the administrator\'s');
     is_deeply [ map { $_->{id} } @all[0 .. 2] ], [qw(sign-in refresh-token sign-out)], 'in the order the reference shows: the door first';
     ok((grep { $_->{id} eq 'fleet' && $_->{who} eq 'admin' } @all), 'the admin abilities are among them');
     ok !exists $all[0]{handler}, 'a record carries no code';
@@ -48,7 +52,7 @@ $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview
     is scalar(Hearth::API::Abilities::visible(['admin'])), scalar @all, 'roles as a list too'; is scalar(Hearth::API::Abilities::visible()), scalar @user, 'no roles: the user set';
     ok Hearth::API::Abilities::is_admin('admin,user'); ok !Hearth::API::Abilities::is_admin('user'); ok !Hearth::API::Abilities::is_admin(undef);
     # the handlers: every shipped record has its sub, named after the id, in the module that registers it
-    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ mail => 'Hearth::API::Mail' ], [ drive => 'Hearth::API::Drive' ], [ notes => 'Hearth::API::Notes' ], [ search => 'Hearth::API::Search' ], [ admin => 'Hearth::API::Admin' ]) {
+    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ mail => 'Hearth::API::Mail' ], [ drive => 'Hearth::API::Drive' ], [ notes => 'Hearth::API::Notes' ], [ calendar => 'Hearth::API::Calendar' ], [ contacts => 'Hearth::API::Contacts' ], [ search => 'Hearth::API::Search' ], [ admin => 'Hearth::API::Admin' ]) {
         my ($list, $class) = @$pair;
         is ref Hearth::API::Abilities::handler_of($class, $_->{id}), 'CODE', "$class has a handler for $_->{id}" for Hearth::API::Abilities->can($list)->();
     }

@@ -1774,18 +1774,21 @@ sub queue_count ($self) {
 # ---- the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md) -----------------
 # admin_facts, cheap and local (asked every minute): queue (postqueue's count), mailboxes (as `hearth mail status`
 # counts them), usage_counted_at (epoch of the newest mail.usage row: when the vip holder last asked Dovecot), dkim
-# ([ { selector, domain, state (signing|next|retiring), signing (bool), key (bool: its private key is on this node) } ]
-# -- `published` is not among them: only a DNS lookup can tell, and the facts never ask the network; `hearth mail
-# dkim` does), vip_holder (bool, only when features.mail.vip is set), storage (local|shared).
+# ([ { selector, domain, state (signing|next|retiring), signing (bool), key (bool: its private key is on this node),
+# public (the key's base64 body, so the API's show-domain can compare it with the record DNS publishes) } ] -- `published`
+# is not among them: only a DNS lookup can tell, and the facts never ask the network; `hearth mail dkim` does, and the
+# API's admin domains do on the API node), mail_host and dmarc_policy (what the records should say), vip_holder (bool,
+# only when features.mail.vip is set), storage (local|shared).
 # admin_requests: mail.purge-account { email, account_id } -- the maildir and its index go, as account_purge does.
 sub admin_facts ($self) {
-    my %f = (queue => $self->queue_count, mailboxes => $self->mailbox_count, storage => ($self->storage_shared ? 'shared' : 'local'));
+    my %f = (queue => $self->queue_count, mailboxes => $self->mailbox_count, storage => ($self->storage_shared ? 'shared' : 'local'), mail_host => $self->mail_host, dmarc_policy => $self->dmarc_policy);
     my $q = eval { $self->quotas };
     $f{usage_counted_at} = ($q && eval { $q->usage_ok('mail') }) ? $q->last_counted('mail') : undef;
     my ($cur, $next, $ret) = ($self->dkim_selector, $self->dkim_next, $self->dkim_retiring);
     $f{dkim} = [ $self->dkim ? (map { my $zone = $_; map { my $sel = $_;
                      { selector => $sel, domain => $zone, state => ($sel eq $cur ? 'signing' : (defined $next && $sel eq $next) ? 'next' : 'retiring'),
-                       signing => ($sel eq $cur ? JSON::PP::true : JSON::PP::false), key => (-f $self->dkim_dir . "/$zone/$sel.private" ? JSON::PP::true : JSON::PP::false) } } $self->dkim_selectors } $self->domains) : () ];
+                       signing => ($sel eq $cur ? JSON::PP::true : JSON::PP::false), key => (-f $self->dkim_dir . "/$zone/$sel.private" ? JSON::PP::true : JSON::PP::false),
+                       public => $self->dkim_public_key($zone, $sel) } } $self->dkim_selectors } $self->domains) : () ];
     $f{vip_holder} = ($self->vip_held ? JSON::PP::true : JSON::PP::false) if defined $self->vip;
     return \%f;
 }

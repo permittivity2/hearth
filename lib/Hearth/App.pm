@@ -131,7 +131,8 @@ use Mojo::Base 'Mojolicious::Controller', -signatures;
 use Mojo::Util ();
 use Hearth;
 
-sub is_api ($c) { return $c->req->url->path->to_string =~ m{^/api(?:/|$)} ? 1 : 0 }
+# an API route of an app: /api/... (notes, drive, search, contacts), or /app/api/... (the calendar's web view lives under /app/)
+sub is_api ($c) { return $c->req->url->path->to_string =~ m{^(?:/app)?/api(?:/|$)} ? 1 : 0 }
 
 # under('/'): a session, or off to the login (and back here afterwards); the API gets a 401. An API token of scope
 # read on anything but a GET or HEAD: 403 JSON (docs/api.md "Scopes"), whatever the route

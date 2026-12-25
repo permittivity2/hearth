@@ -35,6 +35,27 @@ use Hearth::Calendar::ICal qw(system_timezone valid_timezone);
 #   POST /app/ai/propose                text=...  the proposed event's fields, for the new-event form
 #   POST /app/ai/research               about=, query=, text=  facts from the web about a proposal ("find out more")
 #   POST /app/ai/relate                 query=...  the account's events related to it by meaning (for the search's Ask mode)
+#   The JSON family, /app/api/... (docs/calendar.md "The JSON routes"): what the pages do, as JSON -- for the API (Hearth::API::Calendar
+#   relays /api/v1/calendar/... here with the caller's token; nginx's auth_request names the account as for a page) and for a
+#   script of one's own. Times go out as ISO 8601 with the offset of the account's zone (2026-01-20T16:00:00+01:00), a whole-day
+#   event as dates with the end exclusive, as iCalendar has it (one day on the 15th: start 2026-01-15, end 2026-01-16); they come
+#   in the same way -- an offset or Z is honoured, none means the account's zone -- or as dates for a whole-day event. An error is
+#   {"error": "..."} with 400, 404, 409 (changed meanwhile; the stored version in `current`) or 503 (Radicale did not answer).
+#   GET    /app/api/calendars                      { items: [ { slug, name, color } ], total, timezone }
+#   POST   /app/api/calendars {name}               201 { slug, name } (MKCALENDAR, as the page's form)
+#   GET    /app/api/events?from=&to=&calendar=      { items: [ event ], total, from, to, timezone, errors }: every occurrence touching the days
+#                                                  from..to (dates, both included; today and 30 days on when left out), one row each; an
+#                                                  occurrence of a series (not its first) carries recurrence_id, the key ?recurrence_id= takes
+#   POST   /app/api/events {calendar, title, start, end, all_day, location, description, repeat}   201 the event (the first calendar when none named)
+#   GET    /app/api/events/<cal>/<file>[?recurrence_id=]   the event, or one occurrence of the series (its own fields when a client changed it)
+#   PATCH  /app/api/events/<cal>/<file>[?recurrence_id=]   {title, start, end, all_day, location, description, repeat, etag}: a key left out is kept
+#                                                  (a start given alone moves the end with it); with recurrence_id the one occurrence changes
+#                                                  (a RECURRENCE-ID override), else the series; etag given and stale: 409
+#   DELETE /app/api/events/<cal>/<file>[?recurrence_id=]   the event (a whole series), or one occurrence (an EXDATE on the master)
+#   GET    /app/api/settings                       { timezone, week_start, mail_links: { enabled, auto_propose } | null, ai }
+#   PUT    /app/api/settings {mail_links}          the same, after the switch (auto_propose is agreed to on the page, where the notice is)
+#   GET    /app/api/suggestions                    { items: [ { token, title, when, where, kind, why, confidence, sender, subject, dated } ], total }
+#   POST   /app/api/suggestions/<token>/save       201 the event made in the first calendar;  POST .../dismiss  { ok }
 # Times are shown and typed in features.calendar.timezone (default: the machine's zone); a new
 # event is written with that TZID, an edited one keeps the zone it had. A recurring event is
 # shown on each of its days (Hearth::Calendar::RRule: the common rules; a rule it does not expand
@@ -112,6 +133,19 @@ sub startup ($self) {
     $act->post('/suggestions/:token/save' => $tok)->to('main#suggestion_save');
     $act->post('/suggestions/:token/dismiss' => $tok)->to('main#suggestion_dismiss');
     $act->post('/settings')->to('main#settings_save');
+    # the JSON family under /app/api/ (the API's calendar abilities relay here; a script of one's own may call it with a token)
+    $me->get('/api/calendars')->to('main#api_calendars');
+    $me->get('/api/events')->to('main#api_events');
+    $me->get('/api/events/#cal/#file')->to('main#api_event');
+    $me->get('/api/settings')->to('main#api_settings');
+    $me->get('/api/suggestions')->to('main#api_suggestions');
+    $act->post('/api/calendars')->to('main#api_mkcalendar');
+    $act->post('/api/events')->to('main#api_create');
+    $act->patch('/api/events/#cal/#file')->to('main#api_update');
+    $act->delete('/api/events/#cal/#file')->to('main#api_remove');
+    $act->put('/api/settings')->to('main#api_settings_set');
+    $act->post('/api/suggestions/:token/save' => $tok)->to('main#api_suggestion_save');
+    $act->post('/api/suggestions/:token/dismiss' => $tok)->to('main#api_suggestion_dismiss');
     # the links by job state, with the daemon's own counters at /metrics (Hearth::App::Metrics appends this)
     $self->{hearth_metrics}{extra} = sub {
         my $store = eval { $self->store_for('calendar_links', 'Hearth::Calendar::MailLinks') } or return '';
@@ -129,6 +163,7 @@ use Hearth::Calendar::RRule;
 use Hearth::Calendar::ICal qw(parse_vobject parse_props escape unescape parse_dt fmt_dt dt_line parse_duration fold
                               days_from_ymd ymd_from_days weekday days_in_month local_epoch epoch_local valid_timezone wall_add wall_key);
 use Hearth::Util qw(random_token);
+use Time::Local ();
 
 sub healthz ($c) {
     $c->res->headers->cache_control('no-store');
@@ -265,7 +300,7 @@ sub place ($c, $base, $ev, $wall, $dur, $from_days, $to_days, %flags) {
     return map { {
         %$base, %flags, day => $_, allday => $allday, start => $s, end => $e, cont => ($_ > $sd ? 1 : 0), last => ($_ == $last ? 1 : 0), days => $last - $sd + 1, nth => $_ - $sd + 1,
         time => ($allday ? undef : sprintf('%02d:%02d', @$s[3, 4])), end_time => ($allday ? undef : sprintf('%02d:%02d', @$e[3, 4])), sort => ($allday ? '0' : sprintf('1%02d%02d', @$s[3, 4])),
-        title => (length $title ? $title : '(no title)'), location => _trim(unescape($p->{LOCATION}[0]{value})), uid => ($p->{UID}[0]{value} // ''),
+        title => (length $title ? $title : '(no title)'), location => _trim(unescape($p->{LOCATION}[0]{value})), description => _trim(unescape($p->{DESCRIPTION}[0]{value})), uid => ($p->{UID}[0]{value} // ''),
     } } $lo .. $hi;
 }
 # ---- the pages ------------------------------------------------------------------------------------
@@ -462,8 +497,7 @@ sub _item ($c, $slug = $c->param('cal'), $file = $c->param('file')) {
 # ?r=<key> (a form field on POST): one occurrence of the series, named by its original start as the views key it --
 # 20260113T100000 in the master's own wall clock, 20260113 for whole days. It is one when a client (or this page)
 # wrote an override for it, or when the rule puts an occurrence there; (undef, undef) when no r was given
-sub _occurrence ($c, $it) {
-    my $key = $c->param('r') // '';
+sub _occurrence ($c, $it, $key = $c->param('r') // '') {
     return (undef, undef) unless length $key;
     my ($m, $tz) = ($it->{master}, $c->tz);
     my $dt = $key =~ ($m->{start}{time} ? qr/^\d{8}T\d{6}$/ : qr/^\d{8}$/) ? parse_dt($key) : undef;
@@ -839,38 +873,49 @@ sub mail_propose ($c) {
 }
 
 # ---- Suggestions: the proposals the runner made, waiting for Save or Dismiss ---------------------------------
+# the rows of the Suggestions page (and of the JSON route): one per proposal waiting, the form's reading of it
+sub _suggestion_items ($c, $list) {
+    my @items;
+    for my $r (@{ $list // [] }) {
+        my $f = Hearth::Calendar::AI::to_form($r->{proposal}, $c->tz);
+        push @items, { token => $r->{token}, subject => $r->{subject} // '', sender => $r->{sender} // '', title => $f->{title}, kind => $r->{proposal}{kind}, why => $r->{proposal}{why},
+                       confidence => $r->{proposal}{confidence}, when => length $f->{start_date} ? $f->{start_date} . ($f->{allday} ? '' : " $f->{start_time}") : '', where => $f->{location}, dated => (length $f->{start_date} ? 1 : 0) };
+    }
+    return \@items;
+}
 sub suggestions ($c) {
     return $c->_page(sub {
         my $id = $c->my_id;
         my $list = defined $id ? eval { $c->mail_links->suggestions($id) } : undef;
-        my @items;
-        for my $r (@{ $list // [] }) {
-            my $f = Hearth::Calendar::AI::to_form($r->{proposal}, $c->tz);
-            push @items, { token => $r->{token}, subject => $r->{subject} // '', sender => $r->{sender} // '', title => $f->{title}, kind => $r->{proposal}{kind}, why => $r->{proposal}{why},
-                           confidence => $r->{proposal}{confidence}, when => length $f->{start_date} ? $f->{start_date} . ($f->{allday} ? '' : " $f->{start_time}") : '', where => $f->{location}, dated => (length $f->{start_date} ? 1 : 0) };
-        }
+        my @items = @{ $c->_suggestion_items($list) };
         $c->_common;
         $c->stash(items => \@items, unavailable => (defined $list ? 0 : 1), cals => $c->cals, view => 'suggestions');
         return $c->render('suggestions');
     });
 }
 # Save: the event as proposed, in the first calendar (the account can still change everything by opening the link); 409 once this account made one
+# a suggestion saved as an event in the first calendar: ({ cal, uid, title }, undef) or (undef, 'why', $status)
+sub _save_suggestion ($c, $id, $token) {
+    my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
+    return (undef, $NOT_VALID, 404) unless $row && ref $row->{proposal} eq 'HASH';
+    my $made = eval { $c->mail_links->events_for($token, $id) } // [];
+    return (undef, 'You already made an event from that mail.', 409) if @$made;
+    my $form = Hearth::Calendar::AI::to_form($row->{proposal}, $c->tz);
+    my $cal = $c->cals->[0];
+    my %f = $c->_validate(cal => $cal->{slug}, title => $form->{title}, start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time},
+                          location => $form->{location}, notes => $form->{notes}, repeat => 'none', back => '', allday => $form->{allday});
+    return (undef, "The proposal cannot be saved as it is ($f{error}) Open it to fix it.", 400) if $f{error};
+    my ($r, $uid, $err) = $c->_put_new($cal, %f);
+    return (undef, $err, 503) if $err;
+    $c->_mail_event($token, $cal->{slug}, "$uid.ics", $uid);
+    return ({ cal => $cal, uid => $uid, title => $f{title} }, undef);
+}
 sub suggestion_save ($c) {
     return $c->_page(sub {
-        my ($id, $token) = ($c->my_id, $c->param('token'));
-        my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
-        return $c->render(text => "$NOT_VALID\n", status => 404) unless $row && ref $row->{proposal} eq 'HASH';
-        my $made = eval { $c->mail_links->events_for($token, $id) } // [];
-        if (@$made) { $c->flash(error => 'You already made an event from that mail.'); return $c->redirect_to('/app/suggestions') }
-        my $form = Hearth::Calendar::AI::to_form($row->{proposal}, $c->tz);
-        my $cal = $c->cals->[0];
-        my %f = $c->_validate(cal => $cal->{slug}, title => $form->{title}, start_date => $form->{start_date}, start_time => $form->{start_time}, end_date => $form->{end_date}, end_time => $form->{end_time},
-                              location => $form->{location}, notes => $form->{notes}, repeat => 'none', back => '', allday => $form->{allday});
-        if ($f{error}) { $c->flash(error => "The proposal cannot be saved as it is ($f{error}) Open it to fix it."); return $c->redirect_to('/app/suggestions') }
-        my ($r, $uid, $err) = $c->_put_new($cal, %f);
+        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'));
+        return $c->render(text => "$err\n", status => 404) if $err && $status == 404;
         if ($err) { $c->flash(error => $err); return $c->redirect_to('/app/suggestions') }
-        $c->_mail_event($token, $cal->{slug}, "$uid.ics", $uid);
-        $c->flash(notice => 'Added "' . $f{title} . '" to ' . $cal->{name} . '.');
+        $c->flash(notice => 'Added "' . $made->{title} . '" to ' . $made->{cal}{name} . '.');
         return $c->redirect_to('/app/suggestions');
     });
 }
@@ -920,6 +965,280 @@ sub settings_save ($c) {
     $c->flash(notice => 'Saved.');
     return $c->redirect_to('/app/settings');
 }
+
+# ---- the JSON family, /app/api/... (the header above; docs/calendar.md "The JSON routes") ------------------------------------
+# What the pages do, answered as JSON for the API's relay and for a script with a token: the same CalDAV reads and writes as
+# the account, the same checks (_validate), the same files written (_put_new, _rewrite, _override, _exclude) -- so a phone, the
+# page and a call never disagree. Nothing is rendered through the templates; every answer is JSON, every error { error }.
+sub _b ($v) { return $v ? \1 : \0 }
+sub _jerr ($c, $status, $msg, %more) { $c->res->headers->cache_control('no-store'); $c->render(json => { error => $msg, %more }, status => $status); return undef }
+sub _jbody ($c) {
+    my $raw = $c->req->body // '';
+    return {} unless $raw =~ /\S/;
+    my $j = eval { $c->req->json };
+    return $j if ref $j eq 'HASH';
+    return $c->_jerr(400, 'the body must be a JSON object');
+}
+# the calendars first, as the pages have it: a Radicale that will not answer is a 503 in words
+sub _api_page ($c, $code) {
+    my $cals = eval { $c->cals };
+    return $c->_jerr(503, 'The calendar server did not answer: ' . _clean($@)) unless $cals;
+    $c->res->headers->cache_control('no-store');
+    return $code->();
+}
+# a wall clock of the account's zone as ISO 8601: a date for [y, m, d], else the date-time with the zone's offset at that moment
+sub _iso_dt ($tz, @w) {
+    return sprintf('%04d-%02d-%02d', @w[0 .. 2]) if @w <= 3;
+    my @t = (@w, 0, 0, 0)[0 .. 5];
+    my $epoch = local_epoch($tz, @t);
+    my $off = Time::Local::timegm_posix($t[5], $t[4], $t[3], $t[2], $t[1] - 1, $t[0] - 1900) - $epoch;
+    return sprintf('%04d-%02d-%02dT%02d:%02d:%02d%s%02d:%02d', @t, ($off < 0 ? '-' : '+'), int(abs($off) / 3600), int((abs($off) % 3600) / 60));
+}
+# an ISO 8601 date or date-time from a client -> [y, m, d] for a day, [y, m, d, H, M, S] in the account's zone otherwise (an offset
+# or Z is honoured, none means the account's zone), or undef when it is not one
+sub _from_iso ($tz, $s) {
+    $s = _trim($s);
+    if ($s =~ /^(\d{4})-(\d\d)-(\d\d)$/) { return ($2 >= 1 && $2 <= 12 && $3 >= 1 && $3 <= days_in_month($1, $2)) ? [ $1 + 0, $2 + 0, $3 + 0 ] : undef }
+    my ($y, $m, $d, $H, $M, $S, $z) = $s =~ /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$/ or return undef;
+    return undef unless $m >= 1 && $m <= 12 && $d >= 1 && $d <= days_in_month($y, $m) && $H <= 23 && $M <= 59 && ($S // 0) <= 59;
+    my @w = ($y + 0, $m + 0, $d + 0, $H + 0, $M + 0, ($S // 0) + 0);
+    return \@w unless defined $z;
+    my $off = 0;
+    if (my ($sg, $oh, $om) = $z =~ /^([+-])(\d\d):?(\d\d)$/) { $off = ($sg eq '-' ? -1 : 1) * ($oh * 3600 + $om * 60) }
+    return epoch_local($tz, Time::Local::timegm_posix($w[5], $w[4], $w[3], $w[2], $w[1] - 1, $w[0] - 1900) - $off);
+}
+# an iCalendar UTC stamp (20260101T093000Z) as ISO 8601, or undef
+sub _stamp_iso ($v) { return defined $v && $v =~ /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/ ? "$1-$2-$3T$4:$5:$6Z" : undef }
+sub _ymd (@w) { return sprintf('%04d-%02d-%02d', @w[0 .. 2]) }
+# one occurrence of the range listing (an entry of entries(), the first day of it) as the API's row
+sub _row_json ($c, $e) {
+    my $tz = $c->tz;
+    return { calendar => $e->{cal}{slug}, calendar_name => $e->{cal}{name}, color => $e->{cal}{color}, file => $e->{file}, uid => $e->{uid}, etag => $e->{etag},
+             title => $e->{title}, location => $e->{location}, description => $e->{description} // '',
+             start => _iso_dt($tz, @{ $e->{start} }), end => _iso_dt($tz, @{ $e->{end} }), all_day => _b($e->{allday}),
+             recurring => _b($e->{recurring}), recurrence_id => $e->{rid}, changed => _b($e->{instance}) };
+}
+# one stored event (or one occurrence of a series) as the API shows it: the form's reading of it (_fill), in ISO 8601
+sub _event_json ($c, $it, $occ = undef) {
+    my %f = $c->_fill($it, $occ);
+    my $tz = $c->tz;
+    my @sd = split /-/, $f{start_date}; my @ed = split /-/, $f{end_date};
+    my ($start, $end);
+    if ($f{allday}) { $start = _iso_dt($tz, @sd); $end = _iso_dt($tz, ymd_from_days(days_from_ymd(@ed) + 1)) }
+    else { $start = _iso_dt($tz, @sd, split(/:/, $f{start_time}), 0); $end = _iso_dt($tz, @ed, split(/:/, $f{end_time}), 0) }
+    my $m = $it->{master};
+    my $p = ($occ && $occ->{override}) ? $occ->{override}{props} : $m->{props};
+    my $seq = $p->{SEQUENCE}[0]{value} // 0;
+    return { calendar => $it->{cal}{slug}, calendar_name => $it->{cal}{name}, color => $it->{cal}{color}, file => $it->{file}, uid => ($m->{props}{UID}[0]{value} // ''), etag => $it->{etag},
+             title => $f{title}, location => $f{location}, description => $f{notes}, start => $start, end => $end, all_day => _b($f{allday}),
+             recurring => _b($f{recurring}), repeat => ($f{repeat} eq 'keep' ? 'custom' : $f{repeat}), rrule => $m->{props}{RRULE}[0]{value},
+             changed_occurrences => ($it->{instances} // 0) + 0, excluded_occurrences => ($it->{excluded} // 0) + 0,
+             recurrence_id => ($occ ? $occ->{key} : undef), changed => _b($occ && $occ->{override}),
+             sequence => ($seq =~ /^\d+$/ ? $seq + 0 : 0),
+             created => _stamp_iso($p->{CREATED}[0]{value}), last_modified => _stamp_iso($p->{'LAST-MODIFIED'}[0]{value}) };
+}
+# the form's fields from a JSON body -- title, location, description, repeat (none|daily|weekly|monthly|yearly|custom), all_day, start and
+# end as ISO 8601 -- over the stored event's fields (%have, from _fill: a key left out keeps its value; a start given alone moves the
+# end with it, the length kept); nothing stored for a new event (then start is required, an end left out is an hour or a day on).
+# Checked by _validate as the form is; error => why not.
+sub _json_fields ($c, $b, %have) {
+    my $tz = $c->tz;
+    my %f = (title => $have{title} // '', location => $have{location} // '', notes => $have{notes} // '', repeat => ($have{repeat} // 'none'), back => '');
+    for my $k ([ title => 'title' ], [ location => 'location' ], [ description => 'notes' ], [ repeat => 'repeat' ]) {
+        next unless exists $b->{ $k->[0] };
+        my $v = $b->{ $k->[0] };
+        return (error => "$k->[0] is text") if ref $v;
+        $f{ $k->[1] } = $k->[1] eq 'notes' ? (($v // '') =~ s/\r\n?/\n/gr =~ s/^\s+|\s+$//gr) : _trim($v);
+    }
+    $f{repeat} = 'keep' if $f{repeat} eq 'custom';
+    my ($s, $e);
+    if (exists $b->{start}) { return (error => 'start is not a date (YYYY-MM-DD) or a date-time (YYYY-MM-DDTHH:MM[:SS][Z|+HH:MM])') unless !ref $b->{start} && ($s = _from_iso($tz, $b->{start} // '')) }
+    if (exists $b->{end} && defined $b->{end} && length $b->{end}) { return (error => 'end is not a date (YYYY-MM-DD) or a date-time (YYYY-MM-DDTHH:MM[:SS][Z|+HH:MM])') unless !ref $b->{end} && ($e = _from_iso($tz, $b->{end})) }
+    # the stored event's start and end as wall clocks of the account's zone (a whole day's end exclusive, as iCalendar has it)
+    my ($hs, $he);
+    if (%have) {
+        my @sd = split /-/, $have{start_date}; my @ed = split /-/, $have{end_date};
+        if ($have{allday}) { $hs = [@sd]; $he = [ ymd_from_days(days_from_ymd(@ed) + 1) ] }
+        else { $hs = [ @sd, split(/:/, $have{start_time}), 0 ]; $he = [ @ed, split(/:/, $have{end_time}), 0 ] }
+    }
+    return (error => 'start is required: a date (YYYY-MM-DD) for a whole day, else a date-time') unless $s || $hs;
+    my $allday = exists $b->{all_day} ? ($b->{all_day} ? 1 : 0) : $s ? (@$s == 3 ? 1 : 0) : ($have{allday} ? 1 : 0);
+    my $at = sub ($w) { return $allday ? [ @$w[0 .. 2] ] : [ (@$w, 0, 0, 0)[0 .. 5] ] };        # a wall clock in the mode: a date, or a date-time (a date read as midnight)
+    $s = $at->($s // $hs);
+    if ($e) { $e = $at->($e) }
+    elsif ($he && $hs) {
+        # the end moves with the start, the length kept (a timed event made a whole day is a day long)
+        my $o = $at->($hs); my $oe = $at->($he);
+        my $days = days_from_ymd(@$oe[0 .. 2]) - days_from_ymd(@$o[0 .. 2]); $days = 1 if $days < 1;
+        $e = $allday ? [ ymd_from_days(days_from_ymd(@$s) + $days) ] : epoch_local($tz, local_epoch($tz, @$s) + (local_epoch($tz, @$oe) - local_epoch($tz, @$o)));
+    }
+    else { $e = $allday ? [ ymd_from_days(days_from_ymd(@$s) + 1) ] : epoch_local($tz, local_epoch($tz, @$s) + 3600) }
+    if ($allday) { @f{qw(start_date start_time end_date end_time)} = (_ymd(@$s), '', _ymd(ymd_from_days(days_from_ymd(@$e) - 1)), '') }
+    else { @f{qw(start_date start_time end_date end_time)} = (_ymd(@$s), sprintf('%02d:%02d', @$s[3, 4]), _ymd(@$e), sprintf('%02d:%02d', @$e[3, 4])) }
+    return $c->_validate(%f, allday => $allday);
+}
+# the event a JSON route names: _item on the path's calendar and file, with the occurrence ?recurrence_id= names; answers the
+# 404 or 503 itself and returns nothing then
+sub _api_item ($c) {
+    my ($it, $err) = $c->_item;
+    return $c->_jerr(($err =~ /did not answer/ ? 503 : 404), $err) unless $it;
+    my $key = $c->param('recurrence_id') // '';
+    my ($occ, $oerr) = $c->_occurrence($it, $key);
+    return $c->_jerr(404, $oerr) if $oerr;
+    return ($it, $occ);
+}
+
+sub api_calendars ($c) {
+    return $c->_api_page(sub {
+        my @items = map { { slug => $_->{slug}, name => $_->{name}, color => $_->{color} } } @{ $c->cals };
+        return $c->render(json => { items => \@items, total => scalar @items, timezone => $c->tz });
+    });
+}
+sub api_mkcalendar ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my $name = _trim($b->{name}); $name =~ s/\s+/ /g;
+        return $c->_jerr(400, 'A name of 1 to 100 characters is needed.') unless length $name && length $name <= 100;
+        my $slug = lc($name) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+        $slug = substr($slug, 0, 60) || 'calendar';
+        my %taken = map { $_->{slug} => 1 } @{ $c->cals };
+        my $try = $slug; my $i = 1;
+        $try = $slug . '-' . ++$i while $taken{$try};
+        my $r = eval { $c->app->dav->mkcalendar($c->me, Hearth::Calendar::DAV::user_path($c->me) . Hearth::Calendar::DAV::esc($try) . '/', $name) };
+        return $c->_jerr(503, 'The calendar server did not answer: ' . _clean($@)) unless $r;
+        return $c->_jerr(409, 'A calendar by that name is there already.') if $r->{exists};
+        return $c->render(json => { slug => $try, name => $name }, status => 201);
+    });
+}
+sub api_events ($c) {
+    return $c->_api_page(sub {
+        my $tz = $c->tz;
+        my $t = $c->today;
+        my ($from, $to) = (days_from_ymd(@$t[0 .. 2]), days_from_ymd(@$t[0 .. 2]) + 30);
+        for my $k ([ from => \$from ], [ to => \$to ]) {
+            my $v = $c->param($k->[0]); next unless defined $v && length $v;
+            my $w = _from_iso($tz, $v) or return $c->_jerr(400, "$k->[0] is not a date (YYYY-MM-DD)");
+            ${ $k->[1] } = days_from_ymd(@$w[0 .. 2]);
+        }
+        return $c->_jerr(400, 'to is before from') if $to < $from;
+        return $c->_jerr(400, 'the range is 400 days at most') if $to - $from > 400;
+        my $cals = $c->cals;
+        if (defined(my $slug = $c->param('calendar'))) { my $cal = $c->_cal($slug) or return $c->_jerr(404, 'No such calendar.'); $cals = [$cal] }
+        my ($entries, $errors) = $c->entries($cals, $from, $to);
+        # one row per occurrence: the entries are one per day covered, the earliest in the range first
+        my (%seen, @items);
+        for my $e (@$entries) { next if $seen{ join "\0", $e->{cal}{slug}, $e->{file}, $e->{rid} // '' }++; push @items, $c->_row_json($e) }
+        return $c->render(json => { items => \@items, total => scalar @items, from => _ymd(ymd_from_days($from)), to => _ymd(ymd_from_days($to)), timezone => $tz, errors => $errors });
+    });
+}
+sub api_event ($c) {
+    return $c->_api_page(sub {
+        my ($it, $occ) = $c->_api_item; return unless $it;
+        return $c->render(json => $c->_event_json($it, $occ));
+    });
+}
+sub api_create ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my $cal = defined $b->{calendar} && length $b->{calendar} ? $c->_cal($b->{calendar}) : $c->cals->[0];
+        return $c->_jerr(404, defined $b->{calendar} ? 'No such calendar.' : 'No calendar yet: make one first (POST /app/api/calendars).') unless $cal;
+        my %f = $c->_json_fields($b);
+        return $c->_jerr(400, $f{error}) if $f{error};
+        my ($r, $uid, $err) = $c->_put_new($cal, %f);
+        return $c->_jerr(503, $err) if $err;
+        my ($it) = $c->_item($cal->{slug}, "$uid.ics");
+        return $c->render(json => ($it ? $c->_event_json($it) : { calendar => $cal->{slug}, file => "$uid.ics", uid => $uid }), status => 201);
+    });
+}
+sub api_update ($c) {
+    return $c->_api_page(sub {
+        my ($it, $occ) = $c->_api_item; return unless $it;
+        my $b = $c->_jbody // return;
+        my %have = $c->_fill($it, $occ);
+        my %f = $c->_json_fields($b, %have);
+        return $c->_jerr(400, $f{error}) if $f{error};
+        my $etag = defined $b->{etag} && length $b->{etag} ? "$b->{etag}" : $it->{etag};
+        my $r = eval { $c->app->dav->put($c->me, $it->{href}, ($occ ? $c->_override($it, $occ, %f) : $c->_rewrite($it, %f)), etag => $etag) };
+        return $c->_jerr(503, 'The calendar server refused the change: ' . _clean($@)) unless $r;
+        return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before changing it.', current => $c->_event_json($it, $occ)) if $r->{stale};
+        my ($fresh) = $c->_item($it->{cal}{slug}, $it->{file});
+        my ($focc) = $fresh && $occ ? $c->_occurrence($fresh, $occ->{key}) : ();
+        return $c->render(json => $fresh ? $c->_event_json($fresh, $focc) : { ok => \1 });
+    });
+}
+sub api_remove ($c) {
+    return $c->_api_page(sub {
+        my ($it, $err) = $c->_item;
+        return $c->render(json => { ok => \1, gone => \1 }) if !$it && $err eq 'No such event.';
+        return $c->_jerr(($err =~ /did not answer/ ? 503 : 404), $err) unless $it;
+        my $key = $c->param('recurrence_id') // '';
+        my $etag = $c->param('etag');
+        if (length $key) {
+            my ($occ, $oerr) = $c->_occurrence($it, $key);
+            return $c->_jerr(404, $oerr) if $oerr;
+            my $r = eval { $c->app->dav->put($c->me, $it->{href}, $c->_exclude($it, $occ), etag => (defined $etag && length $etag ? $etag : $it->{etag})) };
+            return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
+            return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before deleting it.') if $r->{stale};
+            return $c->render(json => { ok => \1, deleted => 'occurrence', recurrence_id => $key });
+        }
+        my $r = eval { $c->app->dav->delete($c->me, $it->{href}, (defined $etag && length $etag ? (etag => $etag) : ())) };
+        return $c->_jerr(503, 'The calendar server refused: ' . _clean($@)) unless $r;
+        return $c->_jerr(409, 'This event was changed somewhere else after you read it; read it again before deleting it.') if $r->{stale};
+        return $c->render(json => { ok => \1, deleted => ($it->{master}{props}{RRULE} ? 'series' : 'event') });
+    });
+}
+# the settings: the suite's zone and week start (features.calendar), the account's mail-links switches (null when the table is not there)
+sub _settings_json ($c) {
+    my $id = $c->my_id;
+    my $s = defined $id ? eval { $c->mail_links->settings($id) } : undef;
+    my $ai = $c->app->ai_enabled && $c->app->ai->configured ? 1 : 0;
+    my $sha = Hearth::Calendar::AI::Consent::notice_sha256('auto');
+    return { timezone => $c->tz, week_start => ($c->app->week_start ? 'sunday' : 'monday'), ai => _b($ai),
+             mail_links => ($s ? { enabled => _b($s->{mail_links_enabled}), auto_propose => _b($s->{auto_propose} && ($s->{auto_consent} // '') eq $sha) } : undef) };
+}
+sub api_settings ($c) { $c->res->headers->cache_control('no-store'); return $c->render(json => $c->_settings_json) }
+sub api_settings_set ($c) {
+    my $b = $c->_jbody // return;
+    my $id = $c->my_id // return $c->_jerr(403, 'No account for this request.');
+    return $c->_jerr(400, 'mail_links is required: true or false') unless exists $b->{mail_links};
+    return $c->_jerr(400, 'auto_propose is agreed to on the calendar\'s settings page, where the notice is; it cannot be turned on here') if $b->{auto_propose};
+    my $ok = eval {
+        my $store = $c->mail_links;
+        if ($b->{mail_links}) { $store->set_links($id, 1) }
+        else { $store->set_links($id, 0); $store->set_auto($id, undef) }
+        1;
+    };
+    return $c->_jerr(503, 'The database did not answer; try again in a moment.') unless $ok;
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => $c->_settings_json);
+}
+sub api_suggestions ($c) {
+    $c->res->headers->cache_control('no-store');
+    return $c->_jerr(404, 'the calendar\'s AI is not turned on (features.calendar.ai.enabled): there are no suggestions') unless $c->app->ai_enabled;
+    my $id = $c->my_id;
+    my $list = defined $id ? eval { $c->mail_links->suggestions($id) } : undef;
+    return $c->_jerr(503, 'The suggestions are not available right now (the database did not answer).') unless $list;
+    my $items = $c->_suggestion_items($list);
+    return $c->render(json => { items => $items, total => scalar @$items });
+}
+sub api_suggestion_save ($c) {
+    return $c->_api_page(sub {
+        return $c->_jerr(404, 'No calendar yet: make one first (POST /app/api/calendars).') unless @{ $c->cals };
+        my ($made, $err, $status) = $c->_save_suggestion($c->my_id, $c->param('token'));
+        return $c->_jerr($status, $err) if $err;
+        my ($it) = $c->_item($made->{cal}{slug}, "$made->{uid}.ics");
+        return $c->render(json => ($it ? $c->_event_json($it) : { calendar => $made->{cal}{slug}, file => "$made->{uid}.ics", uid => $made->{uid}, title => $made->{title} }), status => 201);
+    });
+}
+sub api_suggestion_dismiss ($c) {
+    $c->res->headers->cache_control('no-store');
+    my ($id, $token) = ($c->my_id, $c->param('token'));
+    my $row = defined $id ? eval { $c->mail_links->link_for($token, $id) } : undef;
+    return $c->_jerr(404, $NOT_VALID) unless $row;
+    eval { $c->mail_links->dismiss($token, $id, Hearth::Calendar::MailExtract::sender_address($row->{sender})) };
+    return $c->render(json => { ok => \1, token => $token });
+}
+
 1;
 
 package Hearth::Calendar::App;   # the templates below belong to the app class, not the controller

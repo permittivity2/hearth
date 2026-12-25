@@ -57,6 +57,16 @@ NAMES = {
     "notes-list": ("notes", "ls"), "notes-create": ("notes", "new"), "notes-get": ("notes", "show"), "notes-update": ("notes", "edit"),
     "notes-delete": ("notes", "rm"), "notes-restore": ("notes", "restore"), "notes-versions": ("notes", "versions"),
     "notebooks": ("notes", "notebooks"), "notes-export": ("notes", "export"),
+    # the calendar (cal): calendars, events in a range, one event, add, change, delete, the settings, the AI's suggestions
+    "calendars": ("cal", "ls"), "calendar-create": ("cal", "mkcal"), "calendar-events": ("cal", "events"), "calendar-event": ("cal", "show"),
+    "calendar-add": ("cal", "new"), "calendar-update": ("cal", "edit"), "calendar-delete": ("cal", "rm"),
+    "calendar-settings": ("cal", "settings"), "set-calendar-settings": ("cal", "set"),
+    "calendar-suggestions": ("cal", "suggestions"), "save-suggestion": ("cal", "save-suggestion"), "dismiss-suggestion": ("cal", "dismiss-suggestion"),
+    # the contacts: the address books, the list, one card, add, change, trash and restore, labels, favorites, the .vcf, an import
+    "address-books": ("contacts", "books"), "contacts-list": ("contacts", "ls"), "contacts-get": ("contacts", "show"), "contacts-create": ("contacts", "new"),
+    "contacts-update": ("contacts", "edit"), "contacts-delete": ("contacts", "rm"), "contacts-trash": ("contacts", "trash"), "contacts-restore": ("contacts", "restore"),
+    "contacts-labels": ("contacts", "labels"), "contacts-label": ("contacts", "label"), "contacts-unlabel": ("contacts", "unlabel"),
+    "contacts-star": ("contacts", "star"), "contacts-unstar": ("contacts", "unstar"), "contacts-vcard": ("contacts", "vcard"), "contacts-import": ("contacts", "import"),
     # the search: one command at the top of the tree
     "search": ("search",),
     # mail, as the person: IMAP and SMTP behind the API
@@ -72,6 +82,7 @@ NAMES = {
     "fleet-backups": ("admin", "fleet", "backups"), "fleet-mail": ("admin", "fleet", "mail"), "fleet-upgrades": ("admin", "fleet", "upgrades"),
     "list-requests": ("admin", "requests", "list"), "add-request": ("admin", "requests", "add"), "cancel-request": ("admin", "requests", "cancel"),
     "admin-activity": ("admin", "activity"),
+    "list-domains": ("admin", "domains"), "show-domain": ("admin", "domain"),
 }
 
 # abilities whose paths start with these are built-ins of their own (2fa ..., the admin step-up): not generated
@@ -89,6 +100,8 @@ GROUP_HELP = {
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
     ("notes",): "your notes: list, new, show, edit, trash and restore, versions, notebooks, an export",
     ("mail",): "your mail, as you: mailboxes, messages, one message and its attachments, send, move, flag, trash, usage",
+    ("cal",): "your calendar: the calendars, the events of a range of days, one event, new, edit, rm (a series or one occurrence), the settings, the AI's suggestions",
+    ("contacts",): "your contacts: the address books, the list, one card, new, edit, rm and restore, labels, favorites, the .vcf of one, an import",
     ("admin",): "the administrator's abilities (they run on the one-hour admin token)",
     ("admin", "accounts"): "the accounts: find, show, invite, status, password, roles, limits, delete",
     ("admin", "fleet"): "the fleet: the overview, one node, problems, features, certificates, backups, mail, versions",
@@ -109,13 +122,17 @@ ARGUMENTS = {
     "drive-share": [("path", "1")], "drive-grant": [("path", "1"), ("email", "1")],
     "notes-create": [("title", "1")], "notes-update": [],
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
+    "calendar-add": [("title", "1")], "calendar-update": [], "calendar-create": [("name", "1")],
+    "contacts-create": [], "contacts-update": [], "contacts-label": [("labels", "+")], "contacts-import": [("text", "1")],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
-LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc")}
+LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc"),
+               ("contacts-create", "emails"), ("contacts-create", "tels"), ("contacts-create", "urls"), ("contacts-create", "labels"),
+               ("contacts-update", "emails"), ("contacts-update", "tels"), ("contacts-update", "urls"), ("contacts-update", "labels"), ("contacts-label", "labels")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
-BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export"}
+BYTES = {"drive-download", "drive-zip", "mail-attachment", "notes-export", "contacts-vcard"}
 # abilities that take files: the positionals are local paths, streamed as multipart; the other fields are form fields
 MULTIPART = {"drive-upload"}
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
@@ -123,6 +140,11 @@ TABLE_COLUMNS = {
     "mail-list": ("uid", "date", "from", "subject"),
     "drive-list": ("name", "kind", "size", "modified"), "drive-find": ("name", "size", "kind"), "drive-trash": ("name", "size", "kind"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
+    "calendars": ("slug", "name", "color"), "calendar-events": ("start", "end", "title", "calendar", "location", "recurrence_id"),
+    "calendar-suggestions": ("token", "when", "title", "where", "sender"),
+    "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
+    "contacts-labels": ("name", "count"),
+    "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}

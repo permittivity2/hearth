@@ -1339,6 +1339,819 @@
       "who" : "signed-in"
     },
     {
+      "id" : "calendars",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/calendar/calendars",
+      "scope" : "read",
+      "summary" : "The account's calendars: slug, name, colour.",
+      "title" : "List my calendars",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "Its name, 1 to 100 characters; the slug is made from it.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/calendars",
+      "scope" : "write",
+      "summary" : "A new calendar, named; a phone synced to the account sees it too.",
+      "title" : "Make a calendar",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-events",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The first day (YYYY-MM-DD); today when left out.",
+          "in" : "query",
+          "name" : "from",
+          "required" : false
+        },
+        {
+          "about" : "The last day, included; thirty days after from when left out.",
+          "in" : "query",
+          "name" : "to",
+          "required" : false
+        },
+        {
+          "about" : "One calendar, by its slug; every one when left out.",
+          "in" : "query",
+          "name" : "calendar",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events",
+      "scope" : "read",
+      "summary" : "Every occurrence in a range of days, one row each; a series shows on each of its days.",
+      "title" : "List events",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-add",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The calendar's slug; the first calendar when left out.",
+          "in" : "body",
+          "name" : "calendar",
+          "required" : false
+        },
+        {
+          "about" : "The title.",
+          "in" : "body",
+          "name" : "title",
+          "required" : true
+        },
+        {
+          "about" : "When it starts: a date-time, or a date for a whole day.",
+          "in" : "body",
+          "name" : "start",
+          "required" : true
+        },
+        {
+          "about" : "When it ends (exclusive for a whole day); an hour or a day after the start when left out.",
+          "in" : "body",
+          "name" : "end",
+          "required" : false
+        },
+        {
+          "about" : "true for a whole-day event (a date as start says the same).",
+          "in" : "body",
+          "name" : "all_day",
+          "required" : false
+        },
+        {
+          "about" : "Where.",
+          "in" : "body",
+          "name" : "location",
+          "required" : false
+        },
+        {
+          "about" : "The notes of the event.",
+          "in" : "body",
+          "name" : "description",
+          "required" : false
+        },
+        {
+          "about" : "none (the default), daily, weekly, monthly or yearly.",
+          "in" : "body",
+          "name" : "repeat",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events",
+      "scope" : "write",
+      "summary" : "A new event in one of your calendars, written over CalDAV as a phone would.",
+      "title" : "Add an event",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-event",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The event's file, from calendar-events.",
+          "in" : "path",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "One occurrence of a series, by its key from calendar-events.",
+          "in" : "query",
+          "name" : "recurrence_id",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events/{calendar}/{file}",
+      "scope" : "read",
+      "summary" : "One event with every field, or one occurrence of a series.",
+      "title" : "Show an event",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-update",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The event's file.",
+          "in" : "path",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "One occurrence of a series, by its key.",
+          "in" : "query",
+          "name" : "recurrence_id",
+          "required" : false
+        },
+        {
+          "about" : "The title.",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "When it starts.",
+          "in" : "body",
+          "name" : "start",
+          "required" : false
+        },
+        {
+          "about" : "When it ends.",
+          "in" : "body",
+          "name" : "end",
+          "required" : false
+        },
+        {
+          "about" : "true or false.",
+          "in" : "body",
+          "name" : "all_day",
+          "required" : false
+        },
+        {
+          "about" : "Where.",
+          "in" : "body",
+          "name" : "location",
+          "required" : false
+        },
+        {
+          "about" : "The notes.",
+          "in" : "body",
+          "name" : "description",
+          "required" : false
+        },
+        {
+          "about" : "none, daily, weekly, monthly, yearly, or custom to keep a rule of a client's own.",
+          "in" : "body",
+          "name" : "repeat",
+          "required" : false
+        },
+        {
+          "about" : "The etag you read; a stale one answers 409.",
+          "in" : "body",
+          "name" : "etag",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events/{calendar}/{file}",
+      "scope" : "write",
+      "summary" : "Change what is given of an event, or of one occurrence of a series; the rest stays.",
+      "title" : "Change an event",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The calendar's slug.",
+          "in" : "path",
+          "name" : "calendar",
+          "required" : true
+        },
+        {
+          "about" : "The event's file.",
+          "in" : "path",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "One occurrence of a series, by its key.",
+          "in" : "query",
+          "name" : "recurrence_id",
+          "required" : false
+        },
+        {
+          "about" : "The etag you read.",
+          "in" : "query",
+          "name" : "etag",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/calendar/events/{calendar}/{file}",
+      "scope" : "write",
+      "summary" : "Delete an event (a whole series), or take one occurrence out of a series.",
+      "title" : "Delete an event",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-settings",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/calendar/settings",
+      "scope" : "read",
+      "summary" : "The zone and the week start the suite's calendar uses, and the account's mail-links switches.",
+      "title" : "Show my calendar settings",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "set-calendar-settings",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "true or false.",
+          "in" : "body",
+          "name" : "mail_links",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/settings",
+      "scope" : "write",
+      "summary" : "Turn the \"Add this to your calendar\" line in your incoming mail on or off.",
+      "title" : "Set my calendar settings",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "calendar-suggestions",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/calendar/suggestions",
+      "scope" : "read",
+      "summary" : "The events the AI found in your incoming mail, waiting for you to save or dismiss them.",
+      "title" : "List the suggestions",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "save-suggestion",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The suggestion's token from calendar-suggestions.",
+          "in" : "path",
+          "name" : "token",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/suggestions/{token}/save",
+      "scope" : "write",
+      "summary" : "The suggested event goes into your first calendar as proposed.",
+      "title" : "Save a suggestion",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "dismiss-suggestion",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The suggestion's token.",
+          "in" : "path",
+          "name" : "token",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/calendar/suggestions/{token}/dismiss",
+      "scope" : "write",
+      "summary" : "Drop a suggestion; mail from that sender is asked about less often the more you dismiss.",
+      "title" : "Dismiss a suggestion",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "address-books",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/contacts/books",
+      "scope" : "read",
+      "summary" : "The account's address books with how many contacts each holds, and the trash.",
+      "title" : "List my address books",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "Words to search for.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "One label.",
+          "in" : "query",
+          "name" : "label",
+          "required" : false
+        },
+        {
+          "about" : "1: the favorites alone.",
+          "in" : "query",
+          "name" : "starred",
+          "required" : false
+        },
+        {
+          "about" : "How many, 100 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Skip this many (the previous answer's `next`).",
+          "in" : "query",
+          "name" : "offset",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts",
+      "scope" : "read",
+      "summary" : "The contacts, alphabetical by name, a hundred at a time; by words, by label, or the favorites.",
+      "title" : "List my contacts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The first name.",
+          "in" : "body",
+          "name" : "given",
+          "required" : false
+        },
+        {
+          "about" : "The last name.",
+          "in" : "body",
+          "name" : "family",
+          "required" : false
+        },
+        {
+          "about" : "A prefix (Dr).",
+          "in" : "body",
+          "name" : "prefix",
+          "required" : false
+        },
+        {
+          "about" : "A middle name.",
+          "in" : "body",
+          "name" : "additional",
+          "required" : false
+        },
+        {
+          "about" : "A suffix.",
+          "in" : "body",
+          "name" : "suffix",
+          "required" : false
+        },
+        {
+          "about" : "The name as one piece, when the parts are not given.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "A nickname.",
+          "in" : "body",
+          "name" : "nickname",
+          "required" : false
+        },
+        {
+          "about" : "The company.",
+          "in" : "body",
+          "name" : "org",
+          "required" : false
+        },
+        {
+          "about" : "The job title.",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "YYYY-MM-DD, or --MM-DD without the year.",
+          "in" : "body",
+          "name" : "birthday",
+          "required" : false
+        },
+        {
+          "about" : "Notes.",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        },
+        {
+          "about" : "A list of addresses, or of {value, type: home|work|other, pref}.",
+          "in" : "body",
+          "name" : "emails",
+          "required" : false
+        },
+        {
+          "about" : "A list of numbers, or of {value, type: cell|home|work|main|fax|pager|other, pref}.",
+          "in" : "body",
+          "name" : "tels",
+          "required" : false
+        },
+        {
+          "about" : "A list of websites, or of {value, type}.",
+          "in" : "body",
+          "name" : "urls",
+          "required" : false
+        },
+        {
+          "about" : "A list of {street, city, region, code, country, type: home|work|other}.",
+          "in" : "body",
+          "name" : "addresses",
+          "required" : false
+        },
+        {
+          "about" : "A list of labels (the vCard's categories; a phone shows them as groups).",
+          "in" : "body",
+          "name" : "labels",
+          "required" : false
+        },
+        {
+          "about" : "true: a favorite.",
+          "in" : "body",
+          "name" : "starred",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts",
+      "scope" : "write",
+      "summary" : "A new card in your first address book (made as \"Contacts\" when you have none), written over CardDAV as a phone would.",
+      "title" : "Add a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-trash",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/contacts/trash",
+      "scope" : "read",
+      "summary" : "The contacts in the trash, newest deletion first, with when each was deleted.",
+      "title" : "List the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-labels",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/contacts/labels",
+      "scope" : "read",
+      "summary" : "Every label in use with how many contacts carry it.",
+      "title" : "List my labels",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-import",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The contents of the .vcf or .csv.",
+          "in" : "body",
+          "name" : "text",
+          "required" : false
+        },
+        {
+          "about" : "The address book's slug; the first one when left out.",
+          "in" : "body",
+          "name" : "book",
+          "required" : false
+        },
+        {
+          "about" : "The file's name, when the text could be either kind (a .csv is read as Google's export).",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/import",
+      "scope" : "write",
+      "summary" : "Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book.",
+      "title" : "Import contacts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-get",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The contact's uid from contacts-list.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}",
+      "scope" : "read",
+      "summary" : "One card with every field the page knows -- or the card itself as a .vcf with `Accept: text/vcard`.",
+      "title" : "Show a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-update",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The first name.",
+          "in" : "body",
+          "name" : "given",
+          "required" : false
+        },
+        {
+          "about" : "The last name.",
+          "in" : "body",
+          "name" : "family",
+          "required" : false
+        },
+        {
+          "about" : "A prefix (Dr).",
+          "in" : "body",
+          "name" : "prefix",
+          "required" : false
+        },
+        {
+          "about" : "A middle name.",
+          "in" : "body",
+          "name" : "additional",
+          "required" : false
+        },
+        {
+          "about" : "A suffix.",
+          "in" : "body",
+          "name" : "suffix",
+          "required" : false
+        },
+        {
+          "about" : "The name as one piece, when the parts are not given.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "A nickname.",
+          "in" : "body",
+          "name" : "nickname",
+          "required" : false
+        },
+        {
+          "about" : "The company.",
+          "in" : "body",
+          "name" : "org",
+          "required" : false
+        },
+        {
+          "about" : "The job title.",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "YYYY-MM-DD, or --MM-DD without the year.",
+          "in" : "body",
+          "name" : "birthday",
+          "required" : false
+        },
+        {
+          "about" : "Notes.",
+          "in" : "body",
+          "name" : "note",
+          "required" : false
+        },
+        {
+          "about" : "A list of addresses, or of {value, type: home|work|other, pref}.",
+          "in" : "body",
+          "name" : "emails",
+          "required" : false
+        },
+        {
+          "about" : "A list of numbers, or of {value, type: cell|home|work|main|fax|pager|other, pref}.",
+          "in" : "body",
+          "name" : "tels",
+          "required" : false
+        },
+        {
+          "about" : "A list of websites, or of {value, type}.",
+          "in" : "body",
+          "name" : "urls",
+          "required" : false
+        },
+        {
+          "about" : "A list of {street, city, region, code, country, type: home|work|other}.",
+          "in" : "body",
+          "name" : "addresses",
+          "required" : false
+        },
+        {
+          "about" : "A list of labels (the vCard's categories; a phone shows them as groups).",
+          "in" : "body",
+          "name" : "labels",
+          "required" : false
+        },
+        {
+          "about" : "true: a favorite.",
+          "in" : "body",
+          "name" : "starred",
+          "required" : false
+        },
+        {
+          "about" : "The etag you read; a stale one answers 409.",
+          "in" : "body",
+          "name" : "etag",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}",
+      "scope" : "write",
+      "summary" : "Change what is given of a card; the rest stays, a phone's own fields too.",
+      "title" : "Change a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}",
+      "scope" : "write",
+      "summary" : "The card moves to the Trash address book; contacts-restore brings it back within features.contacts.trash_days (30).",
+      "title" : "Move a contact to the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-restore",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The contact's uid, from contacts-trash.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/restore",
+      "scope" : "write",
+      "summary" : "A card comes back from the trash into your first address book.",
+      "title" : "Restore a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-label",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "A list of labels to add (1 to 100 characters each).",
+          "in" : "body",
+          "name" : "labels",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/labels",
+      "scope" : "write",
+      "summary" : "Add one or more labels to a card; the ones it has stay.",
+      "title" : "Label a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-unlabel",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The label.",
+          "in" : "path",
+          "name" : "label",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/labels/{label}",
+      "scope" : "write",
+      "summary" : "The card loses one label; the label stays on every other card that carries it.",
+      "title" : "Take a label off a contact",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-star",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/star",
+      "scope" : "write",
+      "summary" : "The card joins the Favorites (the label Starred, which a phone shows as a group).",
+      "title" : "Make a contact a favorite",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-unstar",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/star",
+      "scope" : "write",
+      "summary" : "The card leaves the Favorites.",
+      "title" : "Take a contact out of the favorites",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "contacts-vcard",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The contact's uid.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/contacts/{uid}/vcard",
+      "scope" : "read",
+      "summary" : "The card itself, as the address book stores it: text/vcard, a download.",
+      "title" : "Download a contact as a .vcf",
+      "who" : "signed-in"
+    },
+    {
       "id" : "search",
       "method" : "GET",
       "params" : [
@@ -1800,6 +2613,40 @@
       "scope" : "admin",
       "summary" : "Cancel a queued request; one running or finished cannot be (409).",
       "title" : "Cancel a request",
+      "who" : "admin"
+    },
+    {
+      "id" : "list-domains",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "1: look the records up in DNS for every domain (a few seconds for many domains).",
+          "in" : "query",
+          "name" : "check",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/domains",
+      "scope" : "admin",
+      "summary" : "The suite's mail domains: accounts and addresses at each, the DKIM keys as the mail nodes report them, and with check=1 what DNS publishes.",
+      "title" : "List the mail domains",
+      "who" : "admin"
+    },
+    {
+      "id" : "show-domain",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The domain.",
+          "in" : "path",
+          "name" : "domain",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/domains/{domain}",
+      "scope" : "admin",
+      "summary" : "One mail domain with its counts, its DKIM keys and what DNS publishes for it now.",
+      "title" : "Show a mail domain",
       "who" : "admin"
     },
     {

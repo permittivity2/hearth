@@ -18,7 +18,7 @@ use Hearth::Fleet::Overview ();
 #   kinds()  button_kinds()  request_words($kind, \%args, $target)  args_text(\%args)  request_row($row)
 #   target($store, $email)                                          the account an admin action names, or undef
 #   request_args($kind, sub ($field) { ... })                       (\%args, $target) for a kind a button queues; dies in words
-#   feature_cards($ov, \@facts)  facts_headline($feature, \@facts)  certificates(\@facts)  backups(\@facts)  mail(\@facts)
+#   feature_cards($ov, \@facts)  facts_headline($feature, \@facts)  certificates(\@facts)  backups(\@facts)  mail(\@facts)  domain($d, \@facts, $counts)
 #   upgrades($ov, \@facts)       store_features($ov, $quotas)
 #   account_limits($quotas, $account_id)                            { mail => { limit_mb, quota_mb, default_mb, bytes, items, counted_ago, over }, drive => ... }
 #   set_limit($quotas, $feature, $account_id, $size)                { mb => N } or { default => 1, default_mb => N }; dies in words
@@ -323,6 +323,31 @@ sub certificates ($facts) {
 sub backups ($facts) { return map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } _facts($facts, 'backup') }
 # per node: the queue, the mailboxes and when their use was counted, the DKIM selectors, the vip
 sub mail ($facts) { return map { { node => $_->{node}, at => $_->{at}, %{ $_->{facts} // {} } } } _facts($facts, 'mail') }
+# one mail domain as the API's list-domains and show-domain give it: the counts the identity store made (domain_counts: accounts
+# and alias rows by the domain of the address) for the domain and the own domains under it, the DKIM selectors every mail node
+# reports for it (one row per selector: its state, which nodes hold the key, whether every node does, the key itself for a DNS
+# check), the mail host and the DMARC policy the nodes are set to. `published` is null here: only a DNS lookup can say.
+sub domain ($domain, $facts, $counts, %o) {
+    my $d = lc $domain;
+    my %n = (accounts => 0, aliases => 0, blocked => 0);
+    for my $k (keys %{ $counts // {} }) {
+        next unless $k eq $d || $k =~ /\.\Q$d\E$/;
+        $n{$_} += $counts->{$k}{$_} // 0 for keys %n;
+    }
+    my (%sel, @order, $host, $policy);
+    for my $r (_facts($facts, 'mail')) {
+        my $f = $r->{facts} // {};
+        $host //= $f->{mail_host}; $policy //= $f->{dmarc_policy};
+        for my $k (grep { lc($_->{domain} // '') eq $d } @{ $f->{dkim} // [] }) {
+            my $row = $sel{ $k->{selector} } //= do { push @order, $k->{selector}; { selector => $k->{selector}, state => $k->{state}, signing => ($k->{signing} ? JSON::PP::true : JSON::PP::false), nodes => [], missing => [], public => undef, published => undef } };
+            push @{ $k->{key} ? $row->{nodes} : $row->{missing} }, $r->{node};
+            $row->{public} //= $k->{public} if defined $k->{public} && length $k->{public};
+        }
+    }
+    my @dkim = map { my $r = $sel{$_}; +{ %$r, nodes => [ sort @{ $r->{nodes} } ], missing => [ sort @{ $r->{missing} } ], key_everywhere => (@{ $r->{missing} } ? JSON::PP::false : JSON::PP::true) } } @order;
+    my ($signing) = map { $_->{selector} } grep { $_->{signing} } @dkim;
+    return { domain => $d, base => (($o{base} // '') eq $d ? JSON::PP::true : JSON::PP::false), %n, mail_host => $host, dmarc_policy => $policy, dkim_selector => $signing, dkim => \@dkim };
+}
 # every node's hearthd and the apt candidate (node facts; the overview's version when a node has written no facts), the
 # newest candidate, the nodes behind it, and the masters that would run the roll-out:
 # { nodes => [...], candidate, behind => [...], masters => [...] }
