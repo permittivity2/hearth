@@ -30,11 +30,11 @@ def test_the_arguments_read_as_a_command_line():
     cmds = {c.ability["id"]: c for c in abilities.commands(phase2_index())}
     assert cmds["search"].usage_words() == "search <q>... [--in <value>] [--from <value>] [--to <value>]"
     assert cmds["drive-move"].usage_words() == "drive mv <paths>... <to>"
-    assert cmds["drive-list"].usage_words() == "drive ls [<path>]"
-    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--tree <value>]"
+    assert cmds["drive-list"].usage_words() == "drive ls [<path>] [--viewable <value>]"   # the drive app's own filter rides along
+    assert cmds["drive-upload"].usage_words() == "drive put <file>... [--dir <value>] [--tree <value>] [--folder <value>]"
     assert cmds["drive-download"].usage_words() == "drive get <path> [-o <file>]"
-    assert cmds["mail-send"].usage_words() == "mail send --to <value> --subject <value> --text <value> [--cc <value>] [--bcc <value>] [--from <value>]"
-    assert cmds["notes-create"].usage_words() == "notes new <title> --body <value> [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
+    assert cmds["mail-send"].usage_words() == "mail send --to <value> [--cc <value>] [--bcc <value>] [--subject <value>] [--text <value>] [--from <value>] [--in-reply-to <value>]"
+    assert cmds["notes-create"].usage_words() == "notes new <title> [--body <value>] [--format <value>] [--notebook <value>] [--folder <value>] [--pinned <value>]"
     assert cmds["mail-list"].usage_words() == "mail ls [<mailbox>] [--limit <value>] [--before <value>] [--q <value>]"
     assert not cmds["notes-create"].raw_body_option and cmds["notes-create"].takes_body, "the note's body is --body; the raw JSON is --body-file alone"
     assert cmds["drive-move"].raw_body_option and not cmds["drive-upload"].takes_body
