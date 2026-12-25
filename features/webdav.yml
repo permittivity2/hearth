@@ -1,0 +1,18 @@
+name: webdav
+summary: WebDAV at webdav.<base_domain> -- the drive's files for Finder, Explorer, GNOME, KDE and the phones, served by Hearth itself (a personal API token works as the password)
+module: Hearth::WebDAV
+requires: [drive]
+packages: [libmojolicious-perl, libxml-libxml-perl]
+units: [hearth-webdav.service]
+ports: [8088]
+footprint:
+  ram_mb: 48
+  disk_mb: 5
+# docs/webdav.md. The daemon (hearth-webdav, 127.0.0.1:8088, user hearth-drive) checks HTTP Basic itself: its site has no auth_request.
+#   features:
+#     webdav:
+#       enabled: true
+#       listen: http://127.0.0.1:8088   # where the daemon listens (loopback; nginx proxies to it)
+# the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
+metrics:
+  - { job: hearth, via: web, site: webdav }

@@ -193,7 +193,7 @@ use constant IP => '(?<ip>[0-9A-Fa-f.:]+)';
 # a Hearth daemon's journal line: Mojolicious' own prefix ([time] [pid] [level]), the words the daemon wrote, the
 # client address as the last word after "from"; what the client typed is one word (Hearth::Util::one_line)
 use constant DAEMON_PREFIX => '^(?:\[[^\]]*\] ){0,3}';
-my %DAEMON_LINE = (throttled => 'sign-in throttled for \S+', failed => 'sign-in failed for \S+', refused => 'token refused');
+my %DAEMON_LINE = (throttled => 'sign-in throttled for \S+', failed => 'sign-in failed for \S+', refused => 'token refused', webdav => 'webdav sign-in failed for \S+');
 sub daemon_match ($kind) { return DAEMON_PREFIX . $DAEMON_LINE{$kind} . ' from ' . IP . '$' }
 
 sub is_on ($self, $feature) { my $cli = $self->cli or return 0; return eval { $cli->config->is_enabled($feature) } ? 1 : 0 }
@@ -206,7 +206,7 @@ sub _rule (%r) {
 }
 
 sub rules_text ($self) {
-    my @parts = grep { length } ($self->web_rules, $self->login_rules, $self->api_rules, $self->mail_rules);
+    my @parts = grep { length } ($self->web_rules, $self->login_rules, $self->api_rules, $self->webdav_rules, $self->mail_rules);
     return '' unless @parts;
     return HDR . "# What this node's logs can show, for bad-ips's role mode (docs/badips.md, \"Where to run it\"); a\n# section with a shipped rule's name (60-rules.conf) replaces that rule whole.\n\n" . join("\n", @parts);
 }
@@ -243,6 +243,15 @@ sub api_rules ($self) {
     return $self->_signin_rules('hearth-api', 'api') . "\n"
          . _rule(name => 'hearth-api-token-refused', why => 'tokens the API refused: unknown, expired, revoked or guessed (hearth-api.service)',
                  journal => 'hearth-api.service', match => daemon_match('refused'), count => 30, window => 600, ban => 3600, service => 'api');
+}
+# the webdav feature: its daemon checks HTTP Basic itself (a password at the login service, or a personal API token) and
+# writes `webdav sign-in failed for <addr> from <client>` for every request whose credential opened no account
+# (Hearth::WebDAV::App; docs/webdav.md "Who is asking") -- the login's throttle still stands behind a password, so the
+# count here is the slower line, like the login's own
+sub webdav_rules ($self) {
+    return '' unless $self->is_on('webdav');
+    return _rule(name => 'hearth-webdav-failed', why => 'failed WebDAV sign-ins: a wrong password or a token that is none (hearth-webdav.service)',
+                 journal => 'hearth-webdav.service', match => daemon_match('webdav'), count => 20, window => 600, ban => 3600, service => 'webdav');
 }
 sub _signin_rules ($self, $daemon, $service) {
     return _rule(name => "$daemon-throttled", why => "sign-ins the ${service}'s own throttle refused: ten failures already for that address or from that client ($daemon.service)",

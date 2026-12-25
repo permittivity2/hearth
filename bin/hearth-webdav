@@ -1,0 +1,47 @@
+#!/usr/bin/perl
+# hearth-webdav -- Hearth's WebDAV server, webdav.<base_domain> (a Mojolicious application).
+# `hearth-webdav daemon` listens where features.webdav.listen says (default
+# http://127.0.0.1:8088); hearth-webdav.service runs it as hearth-drive.
+use v5.36;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Mojolicious::Commands;
+use Hearth::Config;
+
+if (@ARGV && $ARGV[0] eq 'daemon' && !grep { /^(?:-l|--listen)(?:=|$)/ } @ARGV) {
+    my $f = eval { Hearth::Config->new->load->{features}{webdav} };
+    push @ARGV, '-l', ((ref $f eq 'HASH' ? $f->{listen} : undef) // 'http://127.0.0.1:8088');
+}
+Mojolicious::Commands->start_app('Hearth::WebDAV::App');
+
+__END__
+
+=head1 NAME
+
+hearth-webdav - Hearth's WebDAV server
+
+=head1 SYNOPSIS
+
+  hearth-webdav daemon [-l http://127.0.0.1:8088]
+  hearth-webdav routes | version
+
+=head1 DESCRIPTION
+
+A small Mojolicious application: the drive's files as a WebDAV share (RFC 4918
+class 1 and 2 -- OPTIONS, PROPFIND, PROPPATCH, MKCOL, GET, HEAD, PUT, DELETE,
+COPY, MOVE, LOCK, UNLOCK) over the rows and blobs of the drive feature, for
+Finder, Explorer, GNOME Files, Dolphin and the phones' file managers. Every
+request carries HTTP Basic: the account's address and password, checked at the
+login service, or a personal API token as the password (a C<read> token mounts
+read-only). It is normally run by B<hearth-webdav.service> as the user
+B<hearth-drive> (group hearth), listening where C<features.webdav.listen> says,
+fronted by the web feature at C<webdav.E<lt>base_domainE<gt>> and at
+C<drive.E<lt>base_domainE<gt>/dav/>. Enable it with C<hearth enable webdav>.
+
+Routes: C</> and everything under it (the share), C</healthz>, C</metrics>.
+
+=head1 SEE ALSO
+
+hearth(8), hearth-drive(8), F</usr/share/doc/hearthd/webdav.md>
+
+=cut

@@ -9,3 +9,4 @@ debian/hearth-contacts.8
 debian/hearth-fleet.8
 debian/hearth-ai.8
 debian/hearth-api.8
+debian/hearth-webdav.8
