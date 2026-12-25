@@ -326,6 +326,13 @@ ok $xp->findnodes('//D:propstat[contains(D:status,"200")]/D:prop/Z:Win32LastModi
 is $store->resolve(1, 'Work/report.txt')->{name}, 'report.txt', 'nothing stored';
 req($a, PROPPATCH => '/Work/report.txt', {}, 'junk')->status_is(400); req($a, PROPPATCH => '/Work/report.txt', {}, '<D:propertyupdate xmlns:D="DAV:"/>')->status_is(400); req($a, PROPPATCH => '/nothing', {}, '<D:propertyupdate xmlns:D="DAV:"/>')->status_is(404);
 
+# ---- the content type from the row: both halves, a whole one, the type half alone (the name decides then), nothing known
+is Hearth::WebDAV::App::content_type_of({ name => 'a.txt', mime_type => 'text', mime_subtype => 'plain' }), 'text/plain', 'type and subtype joined';
+is Hearth::WebDAV::App::content_type_of({ name => 'a.bin', mime_type => 'image/png' }), 'image/png', 'a whole type stays';
+is Hearth::WebDAV::App::content_type_of({ name => 'notes.txt', mime_type => 'text' }), 'text/plain', 'the type half alone: the name says the rest';
+is Hearth::WebDAV::App::content_type_of({ name => 'photo.JPG', mime_type => undef }), 'image/jpeg', 'nothing on the row: the name';
+is Hearth::WebDAV::App::content_type_of({ name => 'blob.xyz123' }), 'application/octet-stream', 'an unknown name: octet-stream';
+
 # ---- the quota: 507 before the body is kept
 {
     my $q = fresh(as => $ann, drive => { quota => '1M' });

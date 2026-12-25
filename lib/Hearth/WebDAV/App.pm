@@ -165,12 +165,12 @@ sub maintenance ($self) {
     $self->{maintenance} = { on => $on, until => time + $self->maintenance_ttl };
     return $on;
 }
-# how many accounts' files are still in the old layout (the health check and the doctor), remembered a minute
+# how many accounts' files are still in the old layout (the health check and the doctor), remembered 15 s
 sub unconverted ($self) {
     my $u = $self->{unconverted};
     return $u->{n} if $u && $u->{until} > time;
     my $n = eval { scalar grep { $self->store->layout_of($_->{account_id}) eq 'tree' } grep { ($_->{status} // '') eq 'active' } @{ $self->identity->list } } // 0;
-    $self->{unconverted} = { n => $n, until => time + 60 };
+    $self->{unconverted} = { n => $n, until => time + 15 };
     return $n;
 }
 
@@ -192,12 +192,14 @@ sub href ($self, $prefix, $parts, $is_dir = 0) {
     $h .= '/' if $is_dir && @$parts;
     return $h;
 }
-# the row's type and subtype (Hearth::Drive::Store keeps them apart; a mime_type with a slash is whole already)
+# the row's type and subtype (Hearth::Drive::Store keeps them apart; a mime_type with a slash is whole already); a row that
+# carries the type half alone (the Store's row columns leave mime_subtype out) gets the type its name says, as the index does
 sub content_type_of ($item) {
     my $t = $item->{mime_type};
-    return 'application/octet-stream' unless defined $t && length $t;
-    return $t if $t =~ m{/};
-    return defined $item->{mime_subtype} && length $item->{mime_subtype} ? "$t/$item->{mime_subtype}" : $t;
+    return $t if defined $t && $t =~ m{/};
+    return "$t/$item->{mime_subtype}" if defined $t && length $t && defined $item->{mime_subtype} && length $item->{mime_subtype};
+    my $m = eval { require Hearth::Drive::Extract; Hearth::Drive::Extract::mime_of($item->{name}) };
+    return defined $m && $m =~ m{/} ? $m : 'application/octet-stream';
 }
 sub etag_of ($item) { return $item->{is_dir} ? qq{"d$item->{item_id}-} . ($item->{mtime} // 0) . '"' : qq{"$item->{blob}-} . ($item->{mtime} // 0) . '"' }
 # an epoch from what a store gives: a number, or the database's timestamp text
