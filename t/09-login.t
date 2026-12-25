@@ -39,6 +39,7 @@ require Hearth::Login;
     sub delete_oauth_token ($self, $raw) { return delete $self->{oauth_tokens}{ $raw // '' } ? 1 : 0 }
     sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; $self->_event(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
     sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
+    sub recent_failures_from ($self, $client, $minutes = 15) { return scalar grep { $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
     sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; $self->_event($id, 'password.set', {}); 1 }
@@ -131,6 +132,9 @@ my $t = Test::Mojo->new('Hearth::Login::App');
 $t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } });
 $t->app->store($store);
 $t->ua->max_redirects(0);
+# one journal line per refused sign-in, the client address its last word (docs/login.md, "Brute force"): the badips
+# feature's rules read them
+my @warned; my $watch = sub ($app) { $app->log->level('warn')->unsubscribe('message')->on(message => sub ($log, $level, @lines) { push @warned, join(' ', @lines) if $level eq 'warn' }) }; $watch->($t->app);   # Mojolicious quiets the log under a test harness
 
 $t->get_ok('/healthz')->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/hearthd' => $Hearth::VERSION)->json_is('/db' => 'ok');
 $t->get_ok('/')->status_is(302)->header_is(Location => '/login');
@@ -139,10 +143,32 @@ $t->get_ok('/whoami')->status_is(401)->json_is('/error' => 'not signed in');
 
 $t->post_ok('/login' => form => { email => 'ann@home.test', password => 'wrong' })->status_is(401)->text_like('.error' => qr/do not match/);
 is $store->{audit}[-1], 'login.failed:ann@home.test', 'failed login audited';
+is $warned[-1], 'sign-in failed for ann@home.test from 127.0.0.1', 'one journal line, the client address last';
 $t->post_ok('/login' => form => { email => 'off@home.test', password => 'open sesame' })->status_is(401);
 is $store->{audit}[-1], 'login.failed:off@home.test', 'disabled account cannot sign in';
 $t->post_ok('/login' => form => { email => 'nobody@home.test', password => 'open sesame' })->status_is(401);
 $t->post_ok('/login' => form => { email => 'garbage', password => 'x' })->status_is(401);
+$t->post_ok('/login' => form => { email => "x from 198.51.100.1\tor so", password => 'x' })->status_is(401);
+is $warned[-1], 'sign-in failed for x?from?198.51.100.1?or?so from 127.0.0.1', 'what was typed is one word in the line: the client address stays the last word';
+{   # the rendered badips rule reads these lines as the journal holds them (Mojolicious' prefix, then the words)
+    require Hearth::BadIPs;
+    my $line = $t->app->log->format->(time, 'warn', $warned[-1]); chomp $line;
+    like $line, qr/^\[[^\]]+\] \[\d+\] \[warn\] sign-in failed for /, 'the line as the journal gets it';
+    ok $line =~ /${\ Hearth::BadIPs::daemon_match('failed') }/ && $+{ip} eq '127.0.0.1', 'the badips rule for failed sign-ins takes the client address from it';
+}
+push @{ $store->{failures} }, [ 'ann@home.test', '127.0.0.1' ] for 1 .. 10;
+$t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(429)->header_is('Retry-After' => 900);
+is $store->{audit}[-1], 'login.throttled:ann@home.test', "the form's throttle is audited";
+is $warned[-1], 'sign-in throttled for ann@home.test from 127.0.0.1', 'and written to the journal';
+ok $warned[-1] =~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $+{ip} eq '127.0.0.1', 'the badips rule for throttled sign-ins reads it';
+$store->{failures} = [];
+# the account under attack from elsewhere: its owner is throttled too (the count is for the address OR the client), but
+# their own address has not failed -- the line says refused, not throttled, and no badips rule counts it
+push @{ $store->{failures} }, [ 'ann@home.test', '198.51.100.7' ] for 1 .. 10;
+$t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(429)->header_is('Retry-After' => 900);
+is $warned[-1], 'sign-in refused for ann@home.test from 127.0.0.1: the account is throttled', "the owner's attempt is refused, not throttled: their address is not the guesser";
+ok $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('failed') }/, 'and no badips rule reads it';
+$store->{failures} = [];
 
 $t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame', next => '/apps/wiki' })->status_is(302)->header_is(Location => '/apps/wiki');
 my $cookie = $t->tx->res->cookie('hearth_session');
@@ -195,6 +221,7 @@ $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
 # /auth: for nginx's auth_request on a site with auth: basic -- cookie, bearer or HTTP Basic
 {
     my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0);
+    $watch->($ta->app);
     $ta->get_ok('/auth')->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"')->json_is('/error' => 'not signed in');
     $ta->get_ok('/auth' => { Cookie => "hearth_session=$sid" })->status_is(200)->header_is('X-Remote-User' => 'ann@home.test')->header_is('X-Hearth-Account' => 1)->json_is('/via' => 'session');
     $ta->get_ok('/auth' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/via' => 'session');
@@ -208,6 +235,7 @@ $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
     is @{ $store->{audit} }, $n + 1, 'the second check within 10 minutes is remembered, not audited again';
     $ta->get_ok('/auth' => $basic->('ann@home.test', 'wrong'))->status_is(401)->header_is('WWW-Authenticate' => 'Basic realm="home.test"');
     is $store->{audit}[-1], 'login.failed:ann@home.test', 'a wrong password counts as a failed sign-in';
+    is $warned[-1], 'sign-in failed for ann@home.test from 127.0.0.1', 'and is written to the journal';
     $ta->get_ok('/auth' => $basic->('off@home.test', 'open sesame'))->status_is(401, 'a disabled account cannot sign in');
     $ta->get_ok('/auth' => $basic->('nobody@home.test', 'open sesame'))->status_is(401);
     $ta->get_ok('/auth' => { Authorization => 'Basic not-base64!' })->status_is(401, 'garbage is a stranger');
@@ -216,6 +244,11 @@ $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
     push @{ $store->{failures} }, [ 'ann@home.test', '127.0.0.1' ] for 1 .. 10;
     $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(429)->header_is('Retry-After' => 900);
     is $store->{audit}[-1], 'login.throttled:ann@home.test', 'throttled is audited';
+    is $warned[-1], 'sign-in throttled for ann@home.test from 127.0.0.1', 'and written to the journal';
+    $store->{failures} = [];
+    push @{ $store->{failures} }, [ 'ann@home.test', '198.51.100.7' ] for 1 .. 10;
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(429, 'the account under attack from elsewhere: the owner waits too');
+    is $warned[-1], 'sign-in refused for ann@home.test from 127.0.0.1: the account is throttled', 'but the line is refused, not throttled: their address is not banned';
     $store->{failures} = [];
     # a disabled account is refused at once, even with the password remembered
     $store->{accounts}{1}{status} = 'disabled';

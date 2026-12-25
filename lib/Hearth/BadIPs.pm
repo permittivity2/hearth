@@ -31,9 +31,10 @@ use Hearth::Exporters ();
 # Files under /usr/local/etc/badips.d/ (root:badips 0640): 94-role.conf (the
 # name the fleet's orchestrator uses too, so hearth replaces its file on a node
 # that had one), 95-hearth-never-block.conf, 96-hearth-db.conf (only when the
-# role uses the list), 97-hearth-rules.conf (the shipped nginx rules pointed at
-# the web feature's logs). The package's own 10-80 files stay as shipped; the
-# fleet orchestrator's 95-fleet.conf / 96-fleet-db.conf leftovers are removed
+# role uses the list), 97-hearth-rules.conf (the rules for what this node runs: the nginx
+# rules over every site's log, the login and api daemons' journals, the mail rules in
+# Hearth's terms; none for a node with none of those). The package's own 10-80 files
+# stay as shipped; the fleet orchestrator's 95-fleet.conf / 96-fleet-db.conf leftovers are removed
 # (they would set the same keys twice, which bad-ips refuses). There is no
 # /usr/local/etc/badips.conf: that file means standalone mode, and the role
 # file -- written before the package is installed -- keeps its postinst from
@@ -102,7 +103,7 @@ sub firewall  ($self) {
     return undef unless eval { $cli->config->is_enabled('firewall') };
     return eval { $cli->module('firewall') };
 }
-sub web_enabled ($self) { my $cli = $self->cli or return 0; return eval { $cli->config->is_enabled('web') } ? 1 : 0 }
+sub web_enabled ($self) { return $self->is_on('web') }
 
 sub _valid_net ($n) {
     return 0 unless defined $n && length $n;
@@ -180,17 +181,103 @@ sub db_text ($self, $pw) {
     return HDR . "# The shared ban list: the suite database, schema badips, as the badips login.\n[global]\n"
          . "db_host = $s->{host}\ndb_port = $s->{port}\ndb_name = $s->{name}\ndb_user = badips\ndb_password = $pw\ndb_schema = badips\ndb_ssl_mode = prefer\n";
 }
-# the shipped nginx rules, pointed at the web feature's logs: the landing site is the
-# default server, so its log is the catch-all (a rule section replaces the shipped one whole)
+# ---- the rules -------------------------------------------------------------------------------
+# What this node's own logs can show, as [rule:*] sections for bad-ips's role mode (docs/badips.md, "Where
+# to run it"). The package's 60-rules.conf has the ssh rules, and the mail rules in its own words; a section
+# here with a shipped rule's name replaces that rule whole (the file's own convention). Every pattern pins the
+# client address to a fixed place in the line -- the last word of a Hearth daemon's line, the bracketed address
+# Postfix writes, the last rip= Dovecot writes, the first field of nginx's log -- so nothing a client types (an
+# email address, a user name, a URL) can plant one.
+
+use constant IP => '(?<ip>[0-9A-Fa-f.:]+)';
+# a Hearth daemon's journal line: Mojolicious' own prefix ([time] [pid] [level]), the words the daemon wrote, the
+# client address as the last word after "from"; what the client typed is one word (Hearth::Util::one_line)
+use constant DAEMON_PREFIX => '^(?:\[[^\]]*\] ){0,3}';
+my %DAEMON_LINE = (throttled => 'sign-in throttled for \S+', failed => 'sign-in failed for \S+', refused => 'token refused');
+sub daemon_match ($kind) { return DAEMON_PREFIX . $DAEMON_LINE{$kind} . ' from ' . IP . '$' }
+
+sub is_on ($self, $feature) { my $cli = $self->cli or return 0; return eval { $cli->config->is_enabled($feature) } ? 1 : 0 }
+
+# one [rule:NAME] section in the shipped file's layout, a comment line before it saying what it catches
+sub _rule (%r) {
+    return "# $r{why}\n[rule:$r{name}]\n"
+         . (defined $r{journal} ? "journal = $r{journal}\n" : "source  = $r{source}\nformat  = $r{format}\n")
+         . "match   = $r{match}\ncount   = $r{count}\nwindow  = $r{window}\nban     = $r{ban}\nservice = $r{service}\n";
+}
+
 sub rules_text ($self) {
-    return '' unless $self->web_enabled;
-    return HDR . "# The shipped nginx rules (60-rules.conf), with the web feature's logs: the landing\n# site is nginx's default server, so its log is the catch-all.\n"
-         . "[rule:nginx-probe]\nsource  = /var/log/nginx/access.log, /var/log/nginx/hearth-landing.access.log\nformat  = nginx\n"
-         . 'match   = ^(?<ip>[0-9A-Fa-f.:]+) \S+ \S+ \[[^\]]+\] "[A-Z]+ /(?:[A-Za-z0-9_.-]+/)?(?:\.env|\.git/|wp-login\.php|xmlrpc\.php|(?i:phpmyadmin)|cgi-bin/|vendor/phpunit|\.aws/|actuator|boaform|HNAP1)' . "\n"
-         . "count   = 3\nwindow  = 600\nban     = 604800\nservice = http\n\n"
-         . "[rule:nginx-catchall-flood]\nsource  = /var/log/nginx/hearth-landing.access.log\nformat  = nginx\n"
-         . 'match   = ^(?<ip>[0-9A-Fa-f.:]+) \S+ \S+ \[[^\]]+\] "[^"]*" 404(?=\s)' . "\n"
-         . "count   = 50\nwindow  = 600\nban     = 86400\nservice = http\n";
+    my @parts = grep { length } ($self->web_rules, $self->login_rules, $self->api_rules, $self->mail_rules);
+    return '' unless @parts;
+    return HDR . "# What this node's logs can show, for bad-ips's role mode (docs/badips.md, \"Where to run it\"); a\n# section with a shipped rule's name (60-rules.conf) replaces that rule whole.\n\n" . join("\n", @parts);
+}
+
+# the web feature: the shipped nginx rules over every site's log this node writes -- the probe over all of them
+# (and nginx's own access.log), the "not found" flood over the default server's log alone: that is the catch-all
+# for names that are no site's (the landing, unless configured otherwise), and nothing a visitor of a real site does
+# lands there
+sub web_rules ($self) {
+    return '' unless $self->is_on('web');
+    my $web = eval { $self->cli->module('web') } or return '';
+    my @logs = eval { $web->site_logs };
+    @logs = ({ name => 'landing', log => $web->access_log('landing'), default => 1 }) unless @logs;   # the site list failed: the landing at least
+    my @probe = ('/var/log/nginx/access.log', map { $_->{log} } sort { $a->{name} cmp $b->{name} } @logs);
+    my ($catchall) = grep { $_->{default} } @logs;
+    my $nginx = '^' . IP . ' \S+ \S+ \[[^\]]+\] ';
+    return _rule(name => 'nginx-probe', why => "bots probing for files no visitor asks for (the shipped rule, over every site's log here)",
+                 source => join(', ', @probe), format => 'nginx',
+                 match => $nginx . '"[A-Z]+ /(?:[A-Za-z0-9_.-]+/)?(?:\.env|\.git/|wp-login\.php|xmlrpc\.php|(?i:phpmyadmin)|cgi-bin/|vendor/phpunit|\.aws/|actuator|boaform|HNAP1)',
+                 count => 3, window => 600, ban => 604800, service => 'http')
+         . ($catchall ? "\n" . _rule(name => 'nginx-catchall-flood', why => "\"not found\" floods in the default server's log ($catchall->{name}), where names that are no site's land",
+                                     source => $catchall->{log}, format => 'nginx', match => $nginx . '"[^"]*" 404(?=\s)', count => 50, window => 600, ban => 86400, service => 'http')
+                      : '');
+}
+
+# the login feature: its daemon writes one journal line per refused sign-in (Hearth::Login::App; docs/login.md,
+# "Brute force"). A throttled line means the login's own throttle has already seen max_failures (ten) for that
+# address or from that client, so one is enough; plain failures are counted slower than the throttle, which stays
+# the first line of defence. The api feature's daemon writes the same lines (Hearth::API::Auth), and one more for
+# a credential sent with a call that opened nothing: an unknown, expired or revoked token, or a guess (Hearth::API::App).
+sub login_rules ($self) { return $self->is_on('login') ? $self->_signin_rules('hearth-login', 'login') : '' }
+sub api_rules ($self) {
+    return '' unless $self->is_on('api');
+    return $self->_signin_rules('hearth-api', 'api') . "\n"
+         . _rule(name => 'hearth-api-token-refused', why => 'tokens the API refused: unknown, expired, revoked or guessed (hearth-api.service)',
+                 journal => 'hearth-api.service', match => daemon_match('refused'), count => 30, window => 600, ban => 3600, service => 'api');
+}
+sub _signin_rules ($self, $daemon, $service) {
+    return _rule(name => "$daemon-throttled", why => "sign-ins the ${service}'s own throttle refused: ten failures already for that address or from that client ($daemon.service)",
+                 journal => "$daemon.service", match => daemon_match('throttled'), count => 1, window => 900, ban => 3600, service => $service)
+         . "\n"
+         . _rule(name => "$daemon-failed", why => "failed sign-ins at the ${service}, counted slower than its throttle, which stays the first line ($daemon.service)",
+                 journal => "$daemon.service", match => daemon_match('failed'), count => 20, window => 600, ban => 3600, service => $service);
+}
+
+# the mail feature: the shipped Postfix and Dovecot rules in Hearth's terms. Hearth names its Postfix listeners
+# (postfix/submission, postfix/edge, postfix/edge-submission: Hearth::Mail::master_services) and the shipped rules
+# know only postfix/smtpd, postfix/submission/smtpd and postfix/smtps/smtpd, so the internet-facing listeners of a
+# mail pool would never count. Read from /var/log/mail.log where rsyslog writes it (Ubuntu's default; RFC 3339
+# stamps), else from the two units' journals, where the pattern sees the bare message.
+sub mail_rules ($self) {
+    return '' unless $self->is_on('mail');
+    require Hearth::Mail;
+    my $log = Hearth::Mail::mail_log();
+    my $file = -f $log ? 1 : 0;
+    my %pf = $file ? (source => $log, format => 'rfc3339') : (journal => 'postfix.service');
+    my %dc = $file ? (source => $log, format => 'rfc3339') : (journal => 'dovecot.service');
+    my $smtpd   = $file ? '^\S+ \S+ postfix/(?:[A-Za-z0-9_-]+/)?smtpd\[\d+\]: ' : '^';
+    my $dovecot = $file ? '^\S+ \S+ dovecot: ' : '^';
+    my $client  = '[^\s\[\]]+\[' . IP . '\]';
+    my $auth    = $smtpd . 'warning: ' . $client . ': SASL \S+ authentication failed';
+    my $where   = $file ? $log : 'the journal';
+    return join "\n",
+        _rule(name => 'postfix-auth', why => "failed SMTP logins on every Postfix listener Hearth names ($where)", %pf, match => $auth, count => 5, window => 600, ban => 3600, service => 'smtp'),
+        _rule(name => 'postfix-auth-slow', why => 'the same over a day, for patient guessers', %pf, match => $auth, count => 10, window => 86400, ban => 86400, service => 'smtp'),
+        _rule(name => 'postfix-abuse', why => 'SMTP abuse: non-SMTP traffic, pipelining before the greeting, open-relay attempts', %pf,
+              match => $smtpd . '(?:improper command pipelining after \S+ from ' . $client . ':|warning: non-SMTP command from ' . $client . ':|NOQUEUE: reject: RCPT from ' . $client . ': 554 5\.7\.1 <[^>]*>: Relay access denied;)',
+              count => 3, window => 600, ban => 86400, service => 'smtp'),
+        _rule(name => 'dovecot-auth', why => 'failed IMAP/POP3 logins, a line weighted by its attempts; the address is the last rip=, which Dovecot writes', %dc,
+              match => $dovecot . '(?:imap|pop3|submission|managesieve)-login: [^(]*\(auth failed, (?<n>\d+) attempts? in \d+ secs?\).*, rip=' . IP . ', lip=',
+              count => 5, window => 600, ban => 3600, service => 'imap');
 }
 
 sub _ours ($text) { return ($text // '') =~ /^# Managed by hearth \(badips feature\)/m ? 1 : 0 }

@@ -180,6 +180,17 @@ sub sites ($self) {
     return (\@kept, \@problems);
 }
 
+# a site's logs, one pair per site named after it (the landing's is nginx's default server's: every request for
+# a name that is no site's lands there too)
+sub access_log ($self, $name) { return "/var/log/nginx/hearth-$name.access.log" }
+sub error_log  ($self, $name) { return "/var/log/nginx/hearth-$name.error.log" }
+# every site's access log for whoever reads them (the badips feature's rules): name, path, whether the site is
+# nginx's default server (the catch-all: requests for names that are no site's land in its log)
+sub site_logs ($self) {
+    my ($sites) = $self->sites;
+    return map { { name => $_->{name}, log => $self->access_log($_->{name}), default => ($_->{default} ? 1 : 0) } } @$sites;
+}
+
 # auth: true (1) -- the session cookie, strangers sent to the login page; basic -- the cookie
 # or HTTP Basic (email + password, checked by the login service), strangers get a 401 with
 # WWW-Authenticate, as a phone's calendar client expects; false (0) -- open. undef: not a value.
@@ -272,6 +283,7 @@ sub vip_hosts ($self) { return () }
 
 sub render ($self, $site) {
     my $name = $site->{name};
+    my ($access_log, $error_log) = ($self->access_log($name), $self->error_log($name));
     my $server_name = join ' ', @{ $site->{hosts} };
     my $default = $site->{default} ? ' default_server' : '';
     # behind the login: nginx asks the login service who this is (auth_request),
@@ -413,15 +425,15 @@ EOT
         $redirect =~ s/^(    server_name) .*;$/$1 $nr->{to};/m;
         my $scheme = $tls && $site->{https_redirect} ? 'https' : '$scheme';
         my $plain = "    listen 80;\n    listen [::]:80;\n" . ($ssl =~ s/ default_server;/;/gr);
-        $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log /var/log/nginx/hearth-$name.access.log;\n    error_log  /var/log/nginx/hearth-$name.error.log;\n    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
+        $redirect = "server {\n$plain    server_name $nr->{from};\n    access_log $access_log;\n    error_log  $error_log;\n    return 301 $scheme://$nr->{to}\$request_uri;\n}\n$redirect";
     }
     return <<"EOT";
 # Managed by hearth (web feature) -- do not edit. Change features.web.sites.$name
 # in /etc/hearth/config.d/ and run \`hearth apply\`; \`hearth web render $name\` shows the result.
 ${redirect}server {
 $listen$ssl    server_name $server_name;
-    access_log /var/log/nginx/hearth-$name.access.log;
-    error_log  /var/log/nginx/hearth-$name.error.log;
+    access_log $access_log;
+    error_log  $error_log;
 $headers$body}
 EOT
 }

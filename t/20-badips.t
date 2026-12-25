@@ -18,7 +18,7 @@ my $d = tempdir(CLEANUP => 1);
 mkdir "$d/$_" for qw(config.d features secrets badips.d share geo);
 spew_atomic("$d/geo/UPDATED", "2026-12-05 04:31:07\nIP geolocation by DB-IP (https://db-ip.com), CC BY 4.0\n");
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
-spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(badips firewall web db);
+spew_atomic("$d/features/$_.yml", slurp("$root/features/$_.yml")) for qw(badips firewall web db identity login api mail);
 spew_atomic("$d/config.d/badips.yml", "features:\n  badips:\n    enabled: true\n");
 spew_atomic("$d/config.d/database.yml", "database:\n  host: 10.50.0.5\n  port: 5432\n  name: hearth\n  user: hearth\n");
 spew_atomic("$d/share/schema.sql", "CREATE TABLE IF NOT EXISTS jailed_ips (id bigserial PRIMARY KEY);\n");
@@ -86,11 +86,64 @@ like bi(fcfg => { role => 'report' })->role_text, qr/\nrole = report\nmetrics_di
 like bi(fcfg => { role => 'off' })->role_text, qr/\nrole = off\n/, 'off';
 like $n->never_text, qr/\[global\]\nnever_block_cidrs = 127\.0\.0\.0\/8,10\.0\.0\.0\/8,.*,198\.51\.100\.7\nnever_block_cidrs_v6 = ::1\/128,.*,2001:db8:2::\/48\n$/, 'never-block file';
 like $n->db_text('s3cret'), qr/\[global\]\ndb_host = 10\.50\.0\.5\ndb_port = 5432\ndb_name = hearth\ndb_user = badips\ndb_password = s3cret\ndb_schema = badips\ndb_ssl_mode = prefer\n$/, 'db file';
-is $n->rules_text, '', 'no rules file without the web feature';
+is $n->rules_text, '', 'no rules file on a node with neither web, login, api nor mail';
 spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
 my $rt = bi()->rules_text;
 like $rt, qr/\[rule:nginx-probe\]\nsource  = \/var\/log\/nginx\/access\.log, \/var\/log\/nginx\/hearth-landing\.access\.log\nformat  = nginx\nmatch   = .*\ncount   = 3\nwindow  = 600\nban     = 604800\nservice = http\n/, 'the shipped probe rule, whole, on the web feature\'s logs';
 like $rt, qr/\[rule:nginx-catchall-flood\]\nsource  = \/var\/log\/nginx\/hearth-landing\.access\.log\n.*\ncount   = 50\nwindow  = 600\nban     = 86400\nservice = http\n$/s, 'the catch-all flood rule on the landing site\'s log';
+unlike $rt, qr/journal =|postfix|dovecot/, 'nothing for daemons this node does not run';
+# a login + api node (the production login trio): every site's log under the probe, and the daemons' journals
+spew_atomic("$d/config.d/$_.yml", "features:\n  $_:\n    enabled: true\n") for qw(identity login api);
+$rt = bi()->rules_text;
+like $rt, qr/\[rule:nginx-probe\]\nsource  = \/var\/log\/nginx\/access\.log, \/var\/log\/nginx\/hearth-account\.access\.log, \/var\/log\/nginx\/hearth-api\.access\.log, \/var\/log\/nginx\/hearth-landing\.access\.log, \/var\/log\/nginx\/hearth-login\.access\.log\n/,
+    'the probe reads every site\'s log the web feature writes here (asked of the web module, by name)';
+like $rt, qr/\[rule:nginx-catchall-flood\]\nsource  = \/var\/log\/nginx\/hearth-landing\.access\.log\n/, 'the flood stays on the landing, the default server';
+for my $daemon (qw(hearth-login hearth-api)) {
+    my $service = $daemon =~ s/^hearth-//r;
+    like $rt, qr/\[rule:\Q$daemon\E-throttled\]\njournal = \Q$daemon\E\.service\nmatch   = \Q${\ Hearth::BadIPs::daemon_match('throttled') }\E\ncount   = 1\nwindow  = 900\nban     = 3600\nservice = \Q$service\E\n/, "$daemon: one throttle line (ten failures already) bans";
+    like $rt, qr/\[rule:\Q$daemon\E-failed\]\njournal = \Q$daemon\E\.service\nmatch   = \Q${\ Hearth::BadIPs::daemon_match('failed') }\E\ncount   = 20\nwindow  = 600\nban     = 3600\nservice = \Q$service\E\n/, "$daemon: twenty failures in ten minutes, slower than the throttle";
+}
+like $rt, qr/\[rule:hearth-api-token-refused\]\njournal = hearth-api\.service\nmatch   = \Q${\ Hearth::BadIPs::daemon_match('refused') }\E\ncount   = 30\nwindow  = 600\nban     = 3600\nservice = api\n/, 'refused tokens: thirty in ten minutes';
+is scalar(() = $rt =~ /^\[rule:/mg), 7, 'seven rules, each once';
+# the lines the daemons write (Hearth::Login::App, Hearth::API::Auth, Hearth::API::App) as the journal holds them --
+# Mojolicious' prefix, then the words: the rendered patterns take the client address and nothing else
+my $prefix = '[2026-12-24 15:45:17.27445] [65551] [warn] ';
+my ($m) = $rt =~ /\[rule:hearth-login-failed\]\njournal = [^\n]+\nmatch   = ([^\n]+)\n/;
+ok "${prefix}sign-in failed for ann\@home.test from 203.0.113.9" =~ /$m/ && $+{ip} eq '203.0.113.9', 'a failed sign-in: the client address';
+ok "${prefix}sign-in failed for x?from?198.51.100.1 from 203.0.113.9" =~ /$m/ && $+{ip} eq '203.0.113.9', 'an address typed into the email field (one word by then) is not the client';
+ok "${prefix}sign-in failed for ann\@home.test from 2001:db8::9" =~ /$m/ && $+{ip} eq '2001:db8::9', 'IPv6';
+ok "${prefix}sign-in throttled for ann\@home.test from 203.0.113.9" !~ /$m/, 'a throttle line is the other rule\'s';
+($m) = $rt =~ /\[rule:hearth-api-token-refused\]\njournal = [^\n]+\nmatch   = ([^\n]+)\n/;
+ok "${prefix}token refused from 203.0.113.9" =~ /$m/ && $+{ip} eq '203.0.113.9', 'a refused token: the client address';
+ok "${prefix}api: the token could not be checked: timeout from 203.0.113.9" !~ /$m/, 'another line that ends in an address is not counted';
+# a mail node: the shipped Postfix rules know only postfix/smtpd, postfix/submission/smtpd and postfix/smtps/smtpd, and
+# Hearth's listeners are postfix/submission, postfix/edge and postfix/edge-submission -- so the mail rules come in
+# Hearth's terms, reading /var/log/mail.log where rsyslog writes it, else the two units' journals
+unlink "$d/config.d/$_.yml" for qw(web identity login api);
+spew_atomic("$d/config.d/mail.yml", "features:\n  mail:\n    enabled: true\n");
+{
+    local $ENV{HEARTH_MAIL_LOG} = "$d/mail.log";
+    $rt = bi()->rules_text;
+    like $rt, qr/\[rule:postfix-auth\]\njournal = postfix\.service\nmatch   = \^warning: /, 'no mail.log: the Postfix rules read the unit\'s journal (the bare message)';
+    like $rt, qr/\[rule:dovecot-auth\]\njournal = dovecot\.service\nmatch   = \^\(\?:imap/, 'and the Dovecot rule its unit\'s';
+    unlike $rt, qr/nginx|hearth-login|hearth-api/, 'nothing of web, login or api on a mail node';
+    spew_atomic("$d/mail.log", '');
+    $rt = bi()->rules_text;
+    for my $r (qw(postfix-auth postfix-auth-slow postfix-abuse dovecot-auth)) { like $rt, qr/\[rule:\Q$r\E\]\nsource  = \Q$d\E\/mail\.log\nformat  = rfc3339\n/, "$r reads mail.log with RFC 3339 stamps" }
+    like $rt, qr/\[rule:postfix-auth\]\n.*?\ncount   = 5\nwindow  = 600\nban     = 3600\nservice = smtp\n/s, 'the shipped counts kept';
+    like $rt, qr/\[rule:dovecot-auth\]\n.*?\ncount   = 5\nwindow  = 600\nban     = 3600\nservice = imap\n/s, 'for Dovecot too';
+    my ($pa) = $rt =~ /\[rule:postfix-auth\]\nsource  = [^\n]+\nformat  = rfc3339\nmatch   = ([^\n]+)\n/;
+    my $stamp = '2026-12-24T17:40:44.027145-06:00 hearth-pmail81';
+    for my $svc (qw(postfix/smtpd postfix/submission/smtpd postfix/edge/smtpd postfix/edge-submission/smtpd)) {
+        ok "$stamp ${svc}[68269]: warning: unknown[203.0.113.9]: SASL LOGIN authentication failed: UGFzc3dvcmQ6" =~ /$pa/ && $+{ip} eq '203.0.113.9', "$svc: a SASL failure counts, the client taken from Postfix's brackets";
+    }
+    ok "$stamp postfix/edge/smtpd[68269]: warning: hostname 203.0.113.9 does not resolve to address 198.51.100.1" !~ /$pa/, 'a warning that is no failed login is not counted';
+    my ($da) = $rt =~ /\[rule:dovecot-auth\]\nsource  = [^\n]+\nformat  = rfc3339\nmatch   = ([^\n]+)\n/;
+    ok "$stamp dovecot: imap-login: Login aborted: Connection closed (auth failed, 3 attempts in 12 secs) (auth_failed): user=<rip=198.51.100.1>, method=PLAIN, rip=203.0.113.9, lip=10.12.0.81, TLS, session=<abc>" =~ /$da/
+        && $+{ip} eq '203.0.113.9' && $+{n} == 3, 'Dovecot 2.4: the attempts weigh the line, the last rip= is the client';
+}
+unlink "$d/config.d/mail.yml";
+spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n");
 
 # ---- pre_install: the role file before the package
 @cmds = ();

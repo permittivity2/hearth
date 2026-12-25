@@ -8,7 +8,7 @@ use POSIX ();
 use Time::Local ();
 use Fcntl qw(:flock);
 
-our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers);
+our @EXPORT_OK = qw(run_cmd bool slurp spew_atomic lock_file table read_secret write_secret valid_domain valid_hostname valid_ipv4 errmsg http_get parse_size size_text bytes_text DEFAULT_QUOTA random_token same_string redact metrics_node fleet_dns_node fleet_dns_nodes own_domain node_label in_container cert_covers one_line throttle_words);
 
 # Every account owns a domain: its address with the @ turned into a dot (ann@example.com owns
 # ann.example.com), and any address at it is the account's (docs/mail.md, "Every account's own
@@ -83,6 +83,22 @@ sub fleet_dns_nodes ($cfg) {
     return grep { !$seen{$_}++ } map { s/^\s+|\s+$//gr } grep { defined && !ref && /\S/ } (ref $n eq 'ARRAY' ? @$n : ($n));
 }
 sub fleet_dns_node ($cfg) { my @n = fleet_dns_nodes($cfg); return @n ? $n[0] : undef }
+
+# something a client typed, made fit for one log line: every run of whitespace or control characters becomes one
+# "?" (so the line stays one line and a word stays one word), at most $max characters, "(none)" when empty. The
+# daemons write a sign-in failure to the journal this way (docs/badips.md: the badips rules read the address after it).
+sub one_line ($s, $max = 120) {
+    my $t = $s // q{};
+    $t =~ s/[\s\p{Cc}]+/?/g;
+    $t = substr($t, 0, $max) if length $t > $max;
+    return length $t ? $t : q{(none)};
+}
+# the journal line for a sign-in refused while the throttle is in force: "throttled" only when this client's own
+# failures reached the limit (the badips rules ban on that word), else "refused" -- the account is under attack from
+# elsewhere and the person at this address is not the guesser; no rule counts that line
+sub throttle_words ($email, $client, $client_hit) {
+    return $client_hit ? 'sign-in throttled for ' . one_line($email) . " from $client" : 'sign-in refused for ' . one_line($email) . " from $client: the account is throttled";
+}
 
 # equal strings, in time that does not depend on where they differ (secrets, token hashes)
 sub same_string ($a, $b) {

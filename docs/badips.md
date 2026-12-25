@@ -37,11 +37,58 @@ Under `/usr/local/etc/badips.d/`, root:badips 0640, alongside the package's own 
   it is on another node). Not written for `role: off`. Every node that bans carries the same
   `badips.password` (`hearth export | hearth import`): one whose file does not open the existing role
   is told to import it, never to overwrite it (`docs/db.md`, "Roles of the features on a shared database").
-- `97-hearth-rules.conf` -- when the web feature is on: the shipped nginx rules pointed at its logs
-  (the landing site is nginx's default server, so its log is the catch-all).
+- `97-hearth-rules.conf` -- the rules for what this node runs ("Where to run it", below): the nginx rules
+  over every site's log the web feature writes, the login and api daemons' journals, the Postfix and
+  Dovecot rules in Hearth's terms when mail is on. No file on a node with none of those.
 
 After writing, `bad_ips --test-config` must accept the result or the apply stops with its words.
 A changed file restarts the daemon.
+
+## Where to run it
+The edges pass 443, 25, 143 and 993 through as TCP streams and see no application traffic: an edge alone
+detects nothing (three production days, no ban). Run it on **every node that sees sign-ins**, in the
+`report` role, and keep `block` on the edges: a report from any node lands in the shared list, and every
+blocking node drops the address within a minute. In the `report` role bad-ips touches no firewall, so a
+node behind the edges needs no interface list -- `features.badips.enabled: true` and `role: report` in
+`/etc/hearth/config.d/badips.yml`, then `hearth enable badips` (or `hearth apply`); the `badips.password`
+travels with `hearth export | hearth import` like every suite secret, so a pool member joins with it.
+
+What a node detects follows from the features it runs; `97-hearth-rules.conf` carries the rules:
+- **web** -- the shipped nginx rules over every site's log the web feature writes here (asked of the web
+  module by name: `/var/log/nginx/hearth-<site>.access.log`): probes for files no visitor asks for
+  (`.env`, `wp-login.php`, ...; 3 in 10 minutes bans a week) and "not found" floods in the default
+  server's log -- the landing's, the catch-all for names that are no site's (50 in 10 minutes, a day).
+- **login** -- the daemon writes one journal line per refused sign-in, the form's and HTTP Basic's
+  through `/auth` alike: `sign-in failed for <address> from <client>` and `sign-in throttled for <address>
+  from <client>`, at warn level in `hearth-login.service`'s journal (docs/login.md, "Brute force"). A
+  throttled line means ten failures already came **from that client**, so **one** throttled line in 15
+  minutes bans for an hour (an account under attack from elsewhere is throttled for its owner too, but the
+  owner's own attempt writes `sign-in refused for <address> from <client>: the account is throttled`, which no
+  rule counts -- the victim's address is never banned); plain failures ban at 20 in 10
+  minutes (an hour), slower than the throttle, which stays the first line of defence. What was typed into
+  the email field is one word in the line (whitespace replaced) and the client's address is always its last
+  word, so nothing typed can plant one.
+- **api** -- the same two lines from `hearth-api.service` (docs/api.md, "Tokens"), and `token refused from
+  <client>` when a call carried a credential that opened nothing -- an unknown, expired, revoked or guessed
+  token; nothing is written for a call without any: 30 in 10 minutes bans for an hour.
+- **mail** -- the shipped Postfix and Dovecot rules in Hearth's terms. Hearth names its Postfix listeners
+  `postfix/submission`, `postfix/edge` and `postfix/edge-submission`, and the shipped rules know only
+  `postfix/smtpd`, `postfix/submission/smtpd` and `postfix/smtps/smtpd`, so the internet-facing listeners of
+  a mail pool would never count: hearth writes `postfix-auth`, `postfix-auth-slow`, `postfix-abuse` and
+  `dovecot-auth` anew under their names (a later section with a shipped rule's name replaces it whole) --
+  SASL failures on any listener (5 in 10 minutes bans an hour; 10 in a day, a day), SMTP abuse (non-SMTP
+  traffic, pipelining before the greeting, relay attempts: 3 in 10 minutes, a day), Dovecot's failed logins
+  weighted by their attempts (5 in 10 minutes, an hour). They read `/var/log/mail.log` where rsyslog writes
+  it (Ubuntu's default, RFC 3339 stamps); without the file, the journals of `postfix.service` and
+  `dovecot.service`.
+- **webmail** -- Roundcube signs in through the suite login, so its failures are the login nodes' to see;
+  a webmail node contributes the nginx rules over its sites.
+- ssh, everywhere: the package's own rules on `ssh.service`'s journal, untouched.
+
+A node with none of these features gets no rules file of hearth's. `hearth badips status` on a reporting
+node counts what it reported (`N reported from here`); the drop happens at the edges, the one place it
+does anything. Who is never banned is as above -- the private ranges, the fleet, the firewall's networks,
+the database host: a failure from one of those is counted and skipped, never reported.
 
 ## With the firewall feature
 bad-ips keeps its own table (`inet badips`) and the firewall feature its own (`inet hearth`), so

@@ -372,6 +372,7 @@ SKIP: {
                                                             $self->_audit($id, 'sessions.cleared', { count => scalar @gone, %o }) if @gone; return scalar @gone }
         sub sessions_of ($self, $id) { return map { { %$_ } } sort { $b->{last_seen_at} <=> $a->{last_seen_at} || $a->{session_id} cmp $b->{session_id} } grep { $_->{account_id} == $id } values %{ $self->{sessions} } }
         sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} } }
+        sub recent_failures_from ($self, $client, $minutes = 15) { return scalar grep { $_->[1] eq ($client // '') } @{ $self->{failures} } }
         sub login_failed ($self, $email, $client) { push @{ $self->{failures} }, [ lc $email, $client ]; $self->_audit(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
         sub login_throttled ($self, $email, $client) { $self->{throttled}++; $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
         sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
@@ -401,6 +402,9 @@ SKIP: {
     my $t = Test::Mojo->new('Hearth::API::App');
     $t->app->hearth({ base_domain => 'example.com', features => { api => { token_seconds => 3600 }, login => { session_days => 7, max_failures => 3 }, identity => {}, web => {} } });
     $t->app->identity($fs);
+    # one journal line per refused sign-in and per refused token, the client address its last word (docs/api.md): the badips
+    # feature's rules read them
+    my @warned; $t->app->log->level('warn')->unsubscribe('message')->on(message => sub ($log, $level, @lines) { push @warned, join(' ', @lines) if $level eq 'warn' });   # the harness quiets the log: raise it, keep stderr quiet
     my $T = Mojo::JSON->true; my $F = Mojo::JSON->false;
     my %from = ('X-Forwarded-For' => '203.0.113.9', 'User-Agent' => 'curl/8.5.0');
     my $auth = sub ($tok) { return { Authorization => "Bearer $tok", %from } };
@@ -418,12 +422,22 @@ SKIP: {
     $t->post_ok('/api/v1/auth/login' => \%from => 'not json')->status_is(400)->json_is('/error', 'the body must be a JSON object');
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'ann@example.com', password => 'wrong' })->status_is(401)->json_is('/error', 'that email and password do not match an active account')->header_is('Cache-Control', 'no-store');
     is_deeply $fs->{failures}[-1], [ 'ann@example.com', '203.0.113.9' ], 'the failure counted for the address and the real client address (X-Forwarded-For)';
+    is $warned[-1], 'sign-in failed for ann@example.com from 203.0.113.9', 'and one journal line, the real client address last';
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'off@example.com', password => 'open sesame' })->status_is(401, 'a disabled account: the same answer');
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'nobody@example.com', password => 'open sesame' })->status_is(401, 'an unknown address: the same answer');
     is scalar @{ $fs->{failures} }, 3, 'three failures from this client';
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'ann@example.com', password => 'open sesame' })->status_is(429)->header_is('Retry-After', 900)
       ->json_is('/error', 'too many failed sign-ins for this address or from here; wait 15 minutes', 'the throttle (max_failures from features.login), before the password is looked at');
     is $fs->{throttled}, 1, 'audited as throttled'; is scalar @{ $fs->{logins} }, 3, 'the store was not asked to sign in';
+    is $warned[-1], 'sign-in throttled for ann@example.com from 203.0.113.9', 'the throttle writes its own journal line';
+    { require Hearth::BadIPs; ok $warned[-1] =~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $+{ip} eq '203.0.113.9', 'which the badips rule reads' }
+    $fs->{failures} = [];
+    # bob's account under attack from elsewhere: bob is throttled too, but his own address has not failed -- the line says
+    # refused, not throttled, so no badips rule bans him
+    $fs->{failures} = [ map { [ 'bob@example.com', '198.51.100.7' ] } 1 .. 3 ];
+    $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'bob@example.com', password => 'open sesame' })->status_is(429);
+    is $warned[-1], 'sign-in refused for bob@example.com from 203.0.113.9: the account is throttled', "the owner's attempt: refused, not throttled";
+    ok $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('throttled') }/, 'and the badips rule does not read it';
     $fs->{failures} = [];
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => ' Ann@example.com ', password => 'open sesame' })->status_is(200)->json_is('/email', 'ann@example.com')->json_is('/account_id', 1)
       ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'admin')->json_is('/expires_in', 3600)->json_is('/token_type', 'Bearer')->header_is('Cache-Control', 'no-store');
@@ -438,6 +452,12 @@ SKIP: {
     $t->get_ok('/api/v1/auth/introspect' => $auth->($A))->status_is(200)->json_is('/active', $T)->json_is('/account_id', 1)->json_is('/email', 'ann@example.com')->json_is('/display_name', 'Ann')
       ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'admin')->json_is('/kind', 'session')->json_is('/name', undef)->json_like('/expires_at', qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'ISO 8601 UTC');
     $t->get_ok('/api/v1/auth/introspect')->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'no token');
+    is scalar(grep { /^token refused/ } @warned), 0, 'a call without any credential writes no journal line';
+    $t->get_ok('/api/v1/auth/introspect' => $auth->('x' x 48))->status_is(401)->json_is('/error', 'not signed in');
+    is_deeply [ grep { /^token refused/ } @warned ], [ 'token refused from 203.0.113.9' ], 'a token that opens nothing: one journal line with the client address';
+    $t->get_ok('/api/v1/auth/introspect' => { Authorization => 'Basic bm90OmhlcmU=', %from })->status_is(401);
+    is scalar(grep { /^token refused/ } @warned), 2, 'any credential that opens nothing, once per request';
+    ok $warned[-1] =~ /${\ Hearth::BadIPs::daemon_match('refused') }/ && $+{ip} eq '203.0.113.9', 'the badips rule reads it';
     $t->get_ok('/api/v1/auth/introspect' => $auth->('x' x 48))->status_is(401)->json_is('/error', 'not signed in', 'an unknown token');
     $t->get_ok('/api/v1/auth/introspect' => $auth->($R))->status_is(401, 'a refresh token opens no door');
     $t->get_ok('/api/v1/auth/introspect' => { Authorization => "Basic abc" })->status_is(401, 'HTTP Basic is not accepted');
