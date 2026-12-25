@@ -1,5 +1,6 @@
 package Hearth::API::Auth;
 use v5.36;
+use Hearth::API::Abilities ();
 use Digest::SHA qw(sha256_hex);
 use POSIX ();
 use Time::Local ();
@@ -8,10 +9,11 @@ use Hearth::Identity::Password;
 use Hearth::Util ();
 
 # The door of the API (docs/api.md, "Tokens"): sign in and hold a token, refresh it, sign out, see what the
-# token is, change the password, the sessions and the personal tokens, accept an invitation. register($app)
-# adds the abilities with $app->ability(...) -- Hearth::API::App's one way to add a route; the record is the
-# reference -- and every one of them calls the identity store's functions (Hearth::Identity::Store, "the API's
-# tokens"), the same code the sign-in page and the account page run.
+# token is, change the password, the sessions and the personal tokens, accept an invitation. The records are
+# Hearth::API::Abilities' (auth(): the contract, and the reference); register($app) adds each with
+# $app->ability(...) -- Hearth::API::App's one way to add a route -- bound to the handler here named after its
+# id (sign-in -> sign_in). Every handler calls the identity store's functions (Hearth::Identity::Store, "the
+# API's tokens"), the same code the sign-in page and the account page run.
 #
 #   POST   /api/v1/auth/login              sign-in                  {email, password} -> {token, refresh_token, expires_in, account_id,
 #                                                                   email, roles, scope}; 401 when they do not match an active account,
@@ -41,113 +43,8 @@ use Hearth::Util ();
 my $BEARER = qr/^Bearer\s+([A-Za-z0-9_.~-]{16,256})\s*$/;
 
 sub register ($class, $app) {
-    $app->ability(
-        id => 'sign-in', title => 'Sign in', method => 'POST', path => '/auth/login', who => 'anyone',
-        summary => 'Get a token for the account with its email and password.',
-        description => 'Makes a session for the account, like the sign-in page, and answers an access token with a refresh token. '
-                     . 'Send the access token as `Authorization: Bearer <token>` on every call; it lives `expires_in` seconds (a day by default), '
-                     . 'the refresh token as long as the session. The token carries the account\'s full power: scope `admin` for an administrator, `write` otherwise. '
-                     . 'The standard form works too, with no body: `Authorization: Basic base64(email:password)`, what `curl -sS -u you@example.com -X POST` sends after '
-                     . 'asking for the password (nothing on the command line or in the shell\'s history) and `curl -n` reads from a `~/.netrc` of mode 0600; when both are sent '
-                     . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
-        params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account (or both in the Basic header, with no body).', example => 'you@example.com' },
-                    { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' } ],
-        response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
-        notes => [ 'An unknown address answers 401, the same as a wrong password.',
-                   'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
-                   'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
-                   'The sign-in shows in the account page\'s sessions list as one made through the API, with the client address and user agent.' ],
-        handler => \&sign_in);
-    $app->ability(
-        id => 'refresh-token', title => 'Refresh the token', method => 'POST', path => '/auth/refresh', who => 'anyone',
-        summary => 'Trade a refresh token for a new access token and refresh token.',
-        description => 'The refresh token is spent and a new pair minted, in one step. A client that lost the answer (the connection dropped) may '
-                     . 'present the same refresh token again within five minutes and gets a working pair, flagged `recovered`; a token that was '
-                     . 'signed out, or whose successor was already used, answers 401 and the client signs in again.',
-        params => [ { name => 'refresh_token', in => 'body', required => 1, about => 'The refresh token from sign-in or the last refresh.', example => '...' } ],
-        response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "recovered": false}',
-        notes => [ 'The new pair keeps the scope of the one it replaces.' ],
-        handler => \&refresh);
-    $app->ability(
-        id => 'sign-out', title => 'Sign out', method => 'POST', path => '/auth/logout', who => 'signed-in', scope => 'read',
-        summary => 'End the token\'s session: this token, its refresh token and every other token of the session stop working.',
-        description => 'What the sign-in page\'s sign-out does for the session the token belongs to. A personal token has no session: it is revoked instead (revoke-token), and this answers 400.',
-        response => '{"ok": true}',
-        notes => [ 'Any token of the session may sign it out, whatever its scope.' ],
-        handler => \&sign_out);
-    $app->ability(
-        id => 'check-token', title => 'Check the token', method => 'GET', path => '/auth/introspect', who => 'signed-in', scope => 'read',
-        summary => 'What the token in the Authorization header is: whose, what kind, what scope, until when.',
-        description => 'The account behind the token with the token\'s own facts: `kind` is `session` (a sign-in token) or `personal`, `name` the personal token\'s name, `expires_at` when the token itself expires.',
-        response => '{"active": true, "account_id": 12, "email": "you@example.com", "display_name": "You", "roles": ["user"], "scope": "write", "kind": "session", "expires_at": "2026-12-25T10:00:00Z", "name": null}',
-        notes => [ 'A token that is not valid any more never gets here: the guard answers 401 `{"error": "not signed in"}`.' ],
-        handler => \&check_token);
-    $app->ability(
-        id => 'change-password', title => 'Change the password', method => 'POST', path => '/auth/password', who => 'signed-in', scope => 'write',
-        summary => 'Set a new password; the current one is required.',
-        description => 'As on the account page: the current password must be right, the new one at least ten characters, and every other session of the account ends (its tokens with it). The token used here keeps working.',
-        params => [ { name => 'current', in => 'body', required => 1, about => 'The password as it is.', example => '...' },
-                    { name => 'new', in => 'body', required => 1, about => 'The new password, ten characters or more.', example => '...' } ],
-        response => '{"ok": true, "other_sessions_ended": 2}',
-        notes => [ 'A wrong current password answers 403 `{"error": "the current password is not right"}`.',
-                   'With a personal token there is no session of its own to keep: every session ends.' ],
-        handler => \&change_password);
-    $app->ability(
-        id => 'list-sessions', title => 'List the sessions', method => 'GET', path => '/auth/sessions', who => 'signed-in', scope => 'read',
-        summary => 'Where the account is signed in: every live session, the API\'s and the browsers\'.',
-        description => 'Newest activity first. `id` is the handle end-session takes; `via` is `api` for a session the API made, null for a browser\'s; `current` marks the session the token used here belongs to.',
-        response => '{"items": [{"id": "3f9a1c2b7d4e", "created_at": "2026-12-24T09:00:00Z", "last_seen_at": "2026-12-24T09:30:00Z", "expires_at": "2027-01-23T09:00:00Z", "client": "203.0.113.9", "user_agent": "curl/8.5.0", "via": "api", "current": true}], "total": 1}',
-        handler => \&list_sessions);
-    $app->ability(
-        id => 'end-session', title => 'End a session', method => 'DELETE', path => '/auth/sessions/:id', who => 'signed-in', scope => 'write',
-        summary => 'Sign one session out, by its id from the list.',
-        description => 'The session and every token of it stop working. Ending the current session is allowed; the token used here then answers 401.',
-        params => [ { name => 'id', in => 'path', required => 1, about => 'The session\'s id from list-sessions.', example => '3f9a1c2b7d4e' } ],
-        response => '{"ok": true, "current": false}',
-        notes => [ 'A session that is not the account\'s, or is gone already, answers 404.' ],
-        handler => \&end_session);
-    $app->ability(
-        id => 'sign-out-other-sessions', title => 'Sign out the other sessions', method => 'DELETE', path => '/auth/sessions', who => 'signed-in', scope => 'write',
-        summary => 'End every session of the account but the one this token belongs to.',
-        description => 'The account page\'s "sign out everywhere else". With a personal token (no session of its own) every session ends.',
-        response => '{"ok": true, "ended": 2}',
-        handler => \&sign_out_others);
-    $app->ability(
-        id => 'list-tokens', title => 'List the personal tokens', method => 'GET', path => '/auth/tokens', who => 'signed-in', scope => 'read',
-        summary => 'The account\'s personal tokens: name, scope, when made, last used, until when -- never the tokens themselves.',
-        description => 'Newest first. `id` is the handle revoke-token takes; `current` marks the token used for this call when it is one of them. The account page lists the same.',
-        response => '{"items": [{"id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "created_at": "2026-12-01T10:00:00Z", "last_used_at": "2026-12-24T08:00:00Z", "expires_at": "2027-12-01T10:00:00Z", "current": false}], "total": 1}',
-        handler => \&list_tokens);
-    $app->ability(
-        id => 'create-token', title => 'Make a personal token', method => 'POST', path => '/auth/tokens', who => 'signed-in', scope => 'write', status => 201,
-        summary => 'A token of its own for a script or an app: named, scoped, with a life of its own, shown once.',
-        description => 'A personal token has no session: it keeps working after the person signs out, until it expires or is revoked (here, or on the account page). '
-                     . 'Scope `read` may only read, `write` (the default) reads and writes, `admin` runs the admin abilities -- only an administrator may ask for `admin`, and only with an admin token. '
-                     . 'A token never has more than its account, and a token cannot make one of a scope above its own.',
-        params => [ { name => 'name', in => 'body', required => 1, about => 'What holds it, in a few words (up to 64 characters).', example => 'laptop script' },
-                    { name => 'scope', in => 'body', required => 0, about => 'read, write or admin; write when left out.', example => 'write' },
-                    { name => 'expires_days', in => 'body', required => 0, about => 'Its life in days, 1 to 3650; 365 when left out.', example => 90 } ],
-        response => '{"token": "...", "id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "expires_at": "2027-03-24T10:00:00Z"}',
-        notes => [ 'Keep the token in a file of its own, mode 0600: it is not shown again.' ],
-        handler => \&create_token);
-    $app->ability(
-        id => 'revoke-token', title => 'Revoke a personal token', method => 'DELETE', path => '/auth/tokens/:id', who => 'signed-in', scope => 'write',
-        summary => 'The token stops working now.',
-        description => 'By its id from the list. Revoking the token used for this call is allowed; it then answers 401.',
-        params => [ { name => 'id', in => 'path', required => 1, about => 'The token\'s id from list-tokens.', example => '9c1d2e3f4a5b' } ],
-        response => '{"ok": true}',
-        notes => [ 'A token that is not the account\'s, or is gone already, answers 404.' ],
-        handler => \&revoke_token);
-    $app->ability(
-        id => 'accept-invitation', title => 'Accept an invitation', method => 'POST', path => '/auth/accept-invitation', who => 'anyone',
-        summary => 'Set the first password of an invited account with the token from its invitation link.',
-        description => 'The invitation link an administrator sent reads login.<base_domain>/reset/<token>; its token is what goes here, with the password to set (ten characters or more). '
-                     . 'The link is spent, every session of the account ends, and the account signs in with the new password. A password-reset link\'s token works the same way.',
-        params => [ { name => 'token', in => 'body', required => 1, about => 'The token from the link.', example => '...' },
-                    { name => 'password', in => 'body', required => 1, about => 'The password to set, ten characters or more.', example => '...' } ],
-        response => '{"ok": true, "email": "you@example.com"}',
-        notes => [ 'A token that was spent, has expired or is unknown answers 410 `{"error": "this link is not valid any more"}`, so does one of an account that is not active.' ],
-        handler => \&accept_invitation);
+    # the records are Hearth::API::Abilities' (the contract); the handler of each is the sub here named after its id
+    $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::auth();
     return;
 }
 
@@ -230,7 +127,7 @@ sub sign_in ($c) {
                                 account_id => $in->{account_id} + 0, email => $in->{email}, roles => $in->{roles}, scope => $in->{scope} });
 }
 
-sub refresh ($c) {
+sub refresh_token ($c) {
     my $b = body($c) or return;
     my $raw = str($b, 'refresh_token');
     return $c->api_error(400, 'refresh_token is required') unless length $raw;
@@ -284,7 +181,7 @@ sub end_session ($c) {
     return $c->api_error(404, 'no such session of yours') unless $s && $store->delete_session($s->{session_id}, via_of($me));
     return $c->render(json => { ok => \1, current => bool(defined $me->{session_id} && $s->{session_id} eq $me->{session_id}) });
 }
-sub sign_out_others ($c) {
+sub sign_out_other_sessions ($c) {
     my $me = $c->api_current;
     my $n = $c->app->identity->delete_other_sessions($me->{account_id}, $me->{session_id} // '', via_of($me));
     return $c->render(json => { ok => \1, ended => $n + 0 });

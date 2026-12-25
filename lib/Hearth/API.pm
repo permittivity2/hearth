@@ -19,7 +19,9 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #   - the reference (Hearth::API::Reference): llms.txt, getting-started.md, one Markdown page per
 #     ability, reference.md/.json and a Claude Code skill, written from the abilities the app
 #     registers into /var/lib/hearth/api/docs on every apply (and by `hearth api docs`), where the
-#     daemon serves them at https://api.<base_domain>/
+#     daemon serves them at https://api.<base_domain>/ behind the token -- twice: everything, for
+#     an account with the admin role, and under docs/user/ the same files without the admin
+#     abilities, for everyone else (nothing of the reference is public)
 #   - the verbs an operator wants: an account's personal tokens, and revoking one
 #
 # It needs identity (the stores it reads and writes in-process) and web (nginx) on the node; the
@@ -31,6 +33,10 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #       enabled: true
 #       listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
 #       token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives with the session
+#       apt_source: "deb [signed-by=/etc/apt/keyrings/<name>.asc] https://<where>/apt unstable main"
+#                                       # the suite's apt line hearth-cli installs from, shown on the account page and in
+#                                       # getting-started; when unset, the line this node installed hearthd from
+#       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published (the page shows the download)
 #
 #   hearth api status | url
 #   hearth api tokens <email> [--json]       the account's personal tokens: id, name, scope, created, last used, expires
@@ -48,7 +54,7 @@ sub verbs ($self) {
         $self->SUPER::verbs,
         { name => 'tokens', args => '<email> [--json]', summary => "the account's personal API tokens: id, name, scope, created, last used, expires (never the token itself)", code => 'cmd_tokens', root => 1, read => 1 },
         { name => 'tokens', args => 'revoke <email> <id>', summary => 'a personal token stops working now (the id from the list)', code => 'cmd_tokens', root => 1 },
-        { name => 'docs', args => '[--to <dir>]', summary => 'write the reference (llms.txt, a page per ability, the skill) from the abilities, where the daemon serves it', code => 'cmd_docs', root => 1 },
+        { name => 'docs', args => '[--to <dir>]', summary => 'write the reference (llms.txt, a page per ability, the skill; the full set and, under user/, the one without the admin abilities) from the abilities, where the daemon serves it behind the token', code => 'cmd_docs', root => 1 },
     );
 }
 
@@ -115,8 +121,12 @@ sub register_client ($self) {
 # the code. Returns one line when something changed, nothing otherwise.
 sub write_docs ($self, $dir = undef) {
     $dir //= $self->docs_dir;
-    require Hearth::API::Reference;
-    my $files = Hearth::API::Reference->new(abilities => $self->app->abilities, base_domain => $self->config->load->{base_domain} // 'example.com')->files;
+    my @all = @{ $self->app->abilities };
+    # two sets from one writer: everything (the administrator's view), and under user/ the same files from the records
+    # without the admin abilities (everyone else's) -- the daemon picks the set by the token's account
+    my $files = $self->reference(\@all)->files;
+    my $user = $self->reference([ grep { $_->{who} ne 'admin' } @all ])->files;
+    $files->{"user/$_"} = $user->{$_} for keys %$user;
     my (@wrote, @removed);
     for my $name (sort keys %$files) {
         my $path = "$dir/$name";
@@ -128,8 +138,8 @@ sub write_docs ($self, $dir = undef) {
         spew_atomic($path, $files->{$name}, 0644);
     }
     if (-d $dir) {
-        for my $old (map { glob("$dir/*.$_") } qw(md json txt)) {
-            my ($name) = $old =~ m{([^/]+)$};
+        for my $old (map { (glob("$dir/*.$_"), glob("$dir/user/*.$_")) } qw(md json txt)) {
+            my ($name) = $old =~ m{((?:user/)?[^/]+)$};
             next if exists $files->{$name};
             push @removed, $name;
             unlink $old unless $self->dry_run;
@@ -141,11 +151,26 @@ sub write_docs ($self, $dir = undef) {
             . (@removed ? ', ' . scalar(@removed) . ' stale removed' : '') . ')');
 }
 
+# the writer for a list of records, with what the suite's config says of hearth-cli's apt source and the certificates
+# (Hearth::API::Reference: getting-started's install block, the skill)
+sub reference ($self, $abilities) {
+    require Hearth::API::Reference;
+    require Hearth::API::Abilities;
+    my $cfg = $self->config->load;
+    my $certs = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {};
+    return Hearth::API::Reference->new(abilities => $abilities, base_domain => $cfg->{base_domain} // 'example.com',
+                                       apt_source => Hearth::API::Abilities::apt_source($cfg), apt_key_url => Hearth::API::Abilities::apt_key_url($cfg),
+                                       own_ca => (($certs->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1));
+}
+
 sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "api needs the $_ feature on this node (sudo hearth enable $_)" for grep { !$self->config->is_enabled($_) } qw(identity web);
     my $f = $self->fcfg;
     push @{ $r->{problems} }, 'features.api.token_seconds must be a whole number of seconds' if defined $f->{token_seconds} && (ref $f->{token_seconds} || $f->{token_seconds} !~ /^[1-9]\d*$/);
+    push @{ $r->{problems} }, 'features.api.apt_source is one apt line: deb [signed-by=<keyring>] <url> <suite> <component>' if defined $f->{apt_source} && (ref $f->{apt_source} || $f->{apt_source} !~ /^\s*deb\s+(?:\[[^\]]*\]\s+)?\S+:\/\/\S+\s+\S+/);
+    push @{ $r->{problems} }, 'features.api.apt_key_url is an http(s) URL' if defined $f->{apt_key_url} && (ref $f->{apt_key_url} || $f->{apt_key_url} !~ m{^https?://\S+$});
+    push @{ $r->{notes} }, 'no apt source for hearth-cli is known here: set features.api.apt_source so the account page and getting-started can say where it comes from' if !defined $f->{apt_source} && !defined eval { require Hearth::API::Abilities; Hearth::API::Abilities::node_apt_source() };
     push @{ $r->{notes} }, 'the reference is not written yet (sudo hearth api docs)' unless -f $self->docs_dir . '/llms.txt';
     # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
     my $cfg = eval { $self->config->load };

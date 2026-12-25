@@ -72,6 +72,18 @@ that block and marks the item, and the address bar's `#blocked` does the same on
 - **Tokens** -- the personal tokens the API minted for your account (`docs/api.md`): name, what each may do (read;
   read and write; administer), when it was made, last used and until; *Revoke* ends one at once. Tokens are made
   through the API itself, signed in with your password, never here.
+- **API** (`/account/api`, its own page; the item shows when the suite runs the api feature -- here, or on a node
+  of the fleet overview) -- the API as this account may use it, from the same records the API daemon registers
+  (`Hearth::API::Abilities`; nothing is asked of the daemon): two sentences on what it is, then *Getting started*
+  -- `sudo apt install hearth-cli` with the suite's apt line and its key (`features.api.apt_source`,
+  `apt_key_url`; `docs/api.md`), `hearth-cli login <your address>` (`--ca` on a suite that signs with its own
+  authority, with where the certificate comes from), a token from a shell with curl (sign in as you, the token in a
+  curl config file), and the Claude Code skill fetched with the token -- and the abilities grouped as `llms.txt`
+  groups them (auth, account, addresses, blocks, settings; **admin** for an administrator only, marked *needs the
+  one-hour admin token* with how to get one), each a row that opens on its page: the parameters table, the example
+  body and answer, the notes, a cURL and a Perl example, rendered from the reference's Markdown
+  (`Hearth::API::Reference`, `Hearth::Markdown`). The page's bar marks *API*; its other items lead back to the
+  account page's blocks.
 - The suite's apps are in the header's launcher, as on every page (`docs/theme.md`); an account with the
   admin role also finds the admin page there, and the metrics site when the metrics feature runs somewhere.
 
@@ -86,6 +98,7 @@ POST /account/blocklink        on=1|0 (the footer in your incoming mail)
 POST /account/sessions/clear
 POST /account/recovery         recovery_email (another address of yours; empty clears it)
 POST /account/tokens/revoke    id (a personal API token's handle, as the list carries it)
+GET  /account/api              the API section: the abilities this account may use, hearth-cli, a token, the skill (signed in)
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
 the SameSite=Lax cookie; anything else gets 403. Every block and unblock is an `identity.audit` event

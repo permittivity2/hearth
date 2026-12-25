@@ -8,7 +8,8 @@ in and holds a token; reads and changes the account's own things; and, for an ad
 accounts, the roles, the limits, the fleet's state and the buttons of the admin page. Everything is
 versioned under `/api/v1`, every answer is JSON, every error is `{"error": "plain words"}` with the
 status that says what went wrong (the unknown path too: `404 {"error": "no such ability"}`), and
-every ability is documented **on the same address** with a ready-to-run example.
+every ability is documented **on the same address** with a ready-to-run example -- behind the same
+token, and for the asker alone: the reference is a per-login thing, nothing of it is public.
 
 Browser apps never carry a token (they ride the login's cookie as before); everything else holds a
 token in a file of its own, mode 0600. The daemon reads and writes the identity store in-process --
@@ -22,6 +23,10 @@ features:
     enabled: true
     listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
     token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives as long as the session
+    apt_source: "deb [signed-by=/etc/apt/keyrings/<name>.asc] https://<where>/apt unstable main"
+                                    # the suite's apt line hearth-cli installs from (the account page, getting-started);
+                                    # unset: the line this node installed hearthd from, read from its apt sources
+    apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published: the install block downloads it
 ```
 
 ## Placement
@@ -110,31 +115,55 @@ XOAUTH2, the drive, notes and search relayed to their daemons with the account's
 and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a consent screen, and
 MCP at `api.<base_domain>/mcp`.
 
-**In code** (`lib/Hearth/API/App.pm`): an ability is registered with `$app->ability(id, title,
-method, path, who, scope, summary, description, params, body, response, status, notes, handler)`, the
-one way a route is added; `ability()` prepends `/api/v1`, derives the guard from `who`, and keeps the
-record. `Hearth::API::Auth`, `::Account` and `::Admin` register theirs at startup, in that order. The
-tests hold the old reference rule: a route without a record, or a record whose `who` disagrees with
-its `scope`, fails the build; no example may carry an address outside `example.com` or anything that
-looks like a token.
+**In code**: the records -- id, title, method, path, who, scope, summary, description, params, body,
+response, status, notes -- live in **`Hearth::API::Abilities`**, the contract, with no code attached, so
+the login daemon can read them for the account page with no API running (`visible(@roles)` is what an
+account may use: everything for the admin role, the user abilities for everyone else). At the API
+daemon's startup `Hearth::API::Auth`, `::Account` and `::Admin` register them, in that order, with
+`$app->ability(%record, handler => ...)` (`lib/Hearth/API/App.pm`: the one way a route is added;
+`ability()` prepends `/api/v1`, derives the guard from `who`, keeps the record), each binding the handler
+named after the id in its own module: `block-address` runs `Hearth::API::Account::block_address`, and a
+record without its sub fails the startup. The tests hold the old reference rule: a route without a
+record, or a record whose `who` disagrees with its `scope`, fails the build; no example may carry an
+address outside `example.com` or anything that looks like a token.
 
 ## The reference
 
-The records are the documentation. `hearth api docs` -- and every `hearth apply` -- writes from them
-into `/var/lib/hearth/api/docs`, which the daemon serves as it is:
+The records are the documentation, and the reference is **per login, behind the token**: every page
+answers only to a call that carries `Authorization: Bearer <token>` (any scope -- a read token is
+enough; without one, `401 {"error": "not signed in"}` like any ability), and what it lists is what the
+token's account may use. An account holding the admin role gets everything; everyone else gets the user
+abilities, and an admin ability's page does not exist for them (404). `hearth api docs` -- and every
+`hearth apply` -- writes both sets from the records into `/var/lib/hearth/api/docs`: the full one at the
+top, the user one under `user/`; the daemon picks the set by the token's account and serves the file as
+it is:
 
 ```
-https://api.<bd>/                    getting-started.md: the token, the Bearer header, 401 -> refresh, the statuses, the throttle
+https://api.<bd>/                    getting-started.md: the token, the Bearer header, 401 -> refresh, the admin token, hearth-cli, the statuses
 https://api.<bd>/llms.txt            one line per ability -- title, method, path, who, a link -- what an AI client reads first
 https://api.<bd>/<id>.md             one page per ability: who, parameters, example body and answer, notes, a cURL and a Perl example
 https://api.<bd>/reference.md        every ability on one page;  /reference.json  the records as data
-https://api.<bd>/skill/SKILL.md      a Claude Code skill: look every call up here before writing it (allowed-tools: WebFetch(domain:api.<bd>))
+https://api.<bd>/skill/SKILL.md      a Claude Code skill: ask the person for a token, keep it in a curl config file, look every call up here
+                                     before writing it (allowed-tools: Bash(curl:*) -- WebFetch cannot send the header)
 ```
 
-The text files (`.md`, `.json`, `.txt`) carry `Access-Control-Allow-Origin: *`; the API itself sends
-no CORS header. The examples name `you@example.com` and `$TOKEN`, never a real address or token. A
-page whose ability is gone is removed at the next apply. Pages with the shared theme come later;
-Markdown is what a client, and a person in a terminal, wants first.
+The files carry `Cache-Control: private` and no CORS header any more (nothing is public). The examples
+name `you@example.com`, `$TOKEN` and, on an admin ability, `$ADMIN_TOKEN` (the one-hour admin token),
+never a real address or token. A page whose ability is gone is removed at the next apply, in either set.
+`GET /api/v1`, the live index, stays answerable without a token -- it is the catalogue a client reads
+before it signs in -- and with a token lists the account's abilities, like `llms.txt`.
+
+**The account page's API section** (`docs/login.md`, "The API"): `account.<bd>/api`, behind the session
+like the rest of the account page, renders the same records for the signed-in person -- the abilities
+they may use, grouped as `llms.txt` groups them, each opening on its page (parameters, examples), the
+admin group marked *needs the one-hour admin token* for an administrator -- with the way in: `sudo apt
+install hearth-cli` from the suite's apt source (`features.api.apt_source`, above; when unset, the line
+the node itself installed hearthd from, read from `/etc/apt`: the entry whose package list carries
+hearthd, else the first that is not the distribution's), the key the line names (`apt_key_url` when
+set, else named for the administrator to hand over), `hearth-cli login <email>` (`--ca` on a suite that
+signs with its own authority), a token from a shell, and the Claude Code skill fetched with the token.
+Getting started carries the same install block. The login daemon loads `Hearth::API::Abilities` and
+`Hearth::API::Reference` for it and asks the API daemon nothing.
 
 Getting started opens by saying whose accounts this `api.<bd>` serves (addresses under `<bd>` and its mail
 domains; an account of another suite signs in at that suite's own api host), and never puts a password or a
@@ -161,12 +190,15 @@ examples read the body from such a file as well.
 hearth api status | url
 hearth api tokens <email> [--json]       the account's personal tokens: id, name, scope, created, last used, expires (never the token)
 hearth api tokens revoke <email> <id>    a personal token stops working now
-hearth api docs [--to <dir>]             write the reference from the abilities (what every apply does; --to writes a copy elsewhere)
+hearth api docs [--to <dir>]             write the reference from the abilities -- the full set and, under user/, the one without the
+                                         admin abilities (what every apply does; --to writes a copy elsewhere)
 ```
 
 `hearth doctor` names what is missing: identity or web not enabled here, the OAuth client `hearth-api`
 not registered (an apply makes it once the identity schema has the OAuth tables), a reference not yet
-written, a `token_seconds` that is not a number.
+written, a `token_seconds` that is not a number, an `apt_source` that is not an apt line or an
+`apt_key_url` that is not a URL; a note when no apt source for hearth-cli can be told (none in the config,
+none readable on the node).
 
 ## Metrics it exposes
 

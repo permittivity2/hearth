@@ -14,6 +14,9 @@ footprint:
 #       enabled: true
 #       listen: http://127.0.0.1:8087   # where the daemon listens (loopback; nginx proxies to it)
 #       token_seconds: 86400            # how long a sign-in token lives (a day); the refresh token lives as long as the session
+#       apt_source: "deb [signed-by=...] https://<where>/apt unstable main"   # the suite's apt line hearth-cli installs from (the
+#                                       # account page, getting-started); unset: the line this node installed hearthd from
+#       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published
 # the daemon's own counters at /metrics on its site, through nginx, for the metrics node (docs/metrics-exposed.md)
 metrics:
   - { job: hearth, via: web, site: api }
