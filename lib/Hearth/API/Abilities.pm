@@ -262,7 +262,7 @@ my @MAIL = (
         description => 'INBOX first, then Drafts, Sent, Archive, Junk and Trash, then the rest by name. `role` names the special folders (inbox, drafts, sent, archive, junk, trash; null for an ordinary one) whatever they are called on the server, so a client finds the Trash without guessing. Names are the folder names a mail client shows (decoded); pass them back as they are.',
         response => '{"items": [{"name": "INBOX", "role": "inbox", "messages": 120, "unseen": 3}, {"name": "Trash", "role": "trash", "messages": 7, "unseen": 0}], "total": 2}',
         notes => [ 'The API opens the mailbox as you, over IMAP with a token it mints for the call and deletes after it; nothing of your mail is kept on the API node.',
-                   'Without a mail server known to the node (features.api.mail_host) every mail ability answers 503; a mailbox that cannot be opened answers 502 with the reason.' ],
+                   'The node finds the mail server by itself (the fleet overview says which node holds the mail vip; features.api.mail_host names one by hand); with none known every mail ability answers 503, and a mailbox that cannot be opened answers 502 with the reason.' ],
     },
     {
         id => 'mail-list', title => 'List messages', method => 'GET', path => '/mail/messages', who => 'signed-in', scope => 'read',

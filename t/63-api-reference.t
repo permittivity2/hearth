@@ -30,6 +30,7 @@ my $d = tempdir(CLEANUP => 1);
 # the node's apt sources, faked: the test must not read this machine's (the install block depends on them)
 $ENV{HEARTH_APT_DIR} = "$d/apt"; $ENV{HEARTH_APT_LISTS} = "$d/lists";
 mkdir "$d/apt"; mkdir "$d/apt/sources.list.d"; mkdir "$d/lists";
+$ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";     # the fleet overview the mail settings read when nothing names a mail server: a test's, never this box's
 
 # ---- the contract: Hearth::API::Abilities holds every record, in order, and says which an account may use
 {
@@ -315,9 +316,21 @@ is_deeply [ grep { !/apt source|mail server/ } @{ $m->check->{notes} } ], [], 't
 { my $bare = FakeIdentity->new; like join("\n", @{ mod(identity => $bare)->check->{problems} }), qr/the OAuth client hearth-api is not registered: no sign-in token can be made \(sudo hearth apply\)/, 'check: the client is missing' }
 like join("\n", @{ mod(fcfg => { token_seconds => 'a day' })->check->{problems} }), qr/features\.api\.token_seconds must be a whole number of seconds/, 'check: token_seconds';
 is_deeply mod(fcfg => { token_seconds => 3600 })->check->{problems}, [], 'a number is fine';
-# the mail abilities' server (Hearth::API::Mail::settings): named, derived from the mail feature here, or missing -- a note, never a problem
-like join("\n", @{ $m->check->{notes} }), qr/^no mail server is known here: the mail abilities answer 503 until features\.api\.mail_host names one/m, 'check notes a node that knows no mail server';
+# the mail abilities' server (Hearth::API::Mail::settings): named, derived from the mail feature here, read from the fleet overview,
+# or missing -- a note, never a problem
+Hearth::API::Mail::forget_fleet();
+like join("\n", @{ $m->check->{notes} }), qr/^no mail server is known here: the fleet overview names no mail node, so the mail abilities answer 503 until one appears there or features\.api\.mail_host names one/m, 'check notes a node that knows no mail server and has no overview';
 { my $mm = mod(fcfg => { mail_host => '198.51.100.141' }); unlike join("\n", @{ $mm->check->{notes} }), qr/no mail server/, 'a mail_host: no note'; is_deeply $mm->check->{problems}, [], 'and an address is fine'; like $mm->status_text, qr/; mail via 198\.51\.100\.141$/, 'status says where the mail is' }
+{
+    # a master's overview file names the mail pool (no database can be reached in this test): the note goes, status says the vip
+    spew_atomic("$d/fleet-overview.json", JSON::PP->new->encode({ generated_at => time, features => [qw(mail web)], nodes => [
+        { node => '198.51.100.21', hostname => 'mail-a', reachable => JSON::PP::true, features => { mail => { state => 'ok' } }, vips => [ { feature => 'mail', address => '198.51.100.241', held => JSON::PP::true } ] } ] }));
+    Hearth::API::Mail::forget_fleet();
+    my $mo = mod();
+    unlike join("\n", @{ $mo->check->{notes} }), qr/no mail server/, 'the fleet overview names a mail node: no note';
+    like $mo->status_text, qr/; mail via 198\.51\.100\.241$/, 'status: mail via the mail vip the overview names';
+    unlink "$d/fleet-overview.json"; Hearth::API::Mail::forget_fleet();
+}
 like join("\n", @{ mod(fcfg => { mail_host => 'not a host!' })->check->{problems} }), qr/features\.api\.mail_host 'not a host!' is not an IPv4 address or a host name/, 'check: mail_host';
 like join("\n", @{ mod(fcfg => { mail_name => 'IMAP' })->check->{problems} }), qr/features\.api\.mail_name 'IMAP' is not a host name/, 'check: mail_name';
 like join("\n", @{ mod(fcfg => { smtp_name => [1] })->check->{problems} }), qr/features\.api\.smtp_name 'ARRAY/, 'check: smtp_name';
