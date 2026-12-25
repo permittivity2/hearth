@@ -73,7 +73,8 @@ SKIP: {   # the real parser, where apt is: the file as the only part of a config
 my ($depends) = slurp("$root/debian/control") =~ /^Depends:((?:[^\n]*\n)(?: [^\n]*\n)*)/m;
 like $depends, qr/\bunattended-upgrades\b/, 'hearthd depends on unattended-upgrades';
 like slurp("$root/debian/hearthd.install"), qr{^etc/apt/apt\.conf\.d/52hearth-unattended-upgrades etc/apt/apt\.conf\.d$}m, 'installed to /etc/apt/apt.conf.d';
-like slurp("$root/debian/postinst"), qr/^\s+if \[ -z "\$2" \]; then\n\s+systemctl enable --now apt-daily\.timer apt-daily-upgrade\.timer >\/dev\/null 2>&1 \|\| true\n\s+fi$/m, 'a first install enables apt\'s two timers, quietly';
+unlike slurp("$root/debian/postinst"), qr/systemctl (?:enable|start) --now apt-daily/, 'the postinst does not start the apt timers (a fresh box would run its first unattended-upgrade at once and hold the dpkg lock)';
+like slurp("$root/debian/postinst"), qr/apt's own two timers, which the apt package enables/, 'the postinst says why it leaves the timers alone';
 
 # ---- Hearth::Node reads what the machinery leaves behind --------------------------------------------------------
 my (@cmds, $apt_out); my $apt_rc = 0; my %pkg = ('unattended-upgrades' => '2.12ubuntu9');

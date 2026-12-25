@@ -1,3 +1,14 @@
+hearthd (0.91.1) unstable; urgency=medium
+
+  [ node ]
+  * The first install no longer starts apt's timers itself: `systemctl enable
+    --now apt-daily-upgrade.timer` on a fresh box fired the first
+    unattended-upgrade at once, and it held the dpkg lock past hearth's
+    ten-minute wait while a feature's packages were installing (the 0.91.0
+    install test). The apt package enables the timers; a box whose timers
+    never run gets the doctor's note.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 18:40:30 -0600
 hearthd (0.91.0) unstable; urgency=medium
 
   [ badips ]

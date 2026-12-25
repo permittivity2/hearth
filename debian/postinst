@@ -39,10 +39,10 @@ case "$1" in
             fi
             # The operating system's security updates apply themselves nightly: unattended-upgrades (a dependency)
             # under the apt configuration hearthd ships (/etc/apt/apt.conf.d/52hearth-unattended-upgrades), run by
-            # apt's own two timers. The apt package enables them; a first install says so once more, in case.
-            if [ -z "$2" ]; then
-                systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
-            fi
+            # apt's own two timers, which the apt package enables. Nothing starts them here: `systemctl enable --now`
+            # on a fresh box fired apt-daily-upgrade at once (a persistent timer with no last run), and that first
+            # unattended-upgrade held the dpkg lock past hearth's ten-minute wait while a feature was installing.
+            # A box whose timers never run gets the doctor's note instead.
             if [ -n "$2" ]; then
                 # Upgrade: render what the new code renders differently (configs,
                 # schema migrations) and restart the daemons that need it -- without
