@@ -111,7 +111,7 @@ sub index_store ($self) { return $self->{index}   //= Hearth::Drive::Index->new(
 # the schema (drive.quotas, shares, usage): before the daemon first starts, and on every apply
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     if ($self->dry_run) { my @p = $schema->pending('drive'); return @p ? ('would migrate drive to ' . sprintf('%03d', $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply('drive');

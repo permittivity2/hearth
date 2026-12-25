@@ -70,7 +70,7 @@ sub sources_here ($self) {
 
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     if ($self->dry_run) { my @p = $schema->pending('search'); return @p ? ('would migrate search to ' . sprintf('%03d', $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply('search');

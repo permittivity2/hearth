@@ -616,7 +616,8 @@ sub data ($self) {
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
     require Hearth::DB::Schema;
-    my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($self->config->load));
+    my $cfg = $self->config->load;
+    my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($cfg), cfg => $cfg);
     if ($self->dry_run) { my @p = $schema->pending("dns"); return @p ? ("would migrate dns to " . sprintf("%03d", $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply("dns");

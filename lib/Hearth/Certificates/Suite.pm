@@ -107,7 +107,8 @@ sub migrate ($self) {
     my $c = $self->certs;
     return $c->{migrate}->($self) if $c->{migrate};
     require Hearth::DB::Schema; require Hearth::DB::Client;
-    my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($c->config->load));
+    my $cfg = $c->config->load;
+    my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($cfg), cfg => $cfg);
     if ($c->dry_run) { my @p = $schema->pending('certificates'); return @p ? ('would migrate certificates to ' . sprintf('%03d', $p[-1]{version})) : () }
     $schema->ensure;
     my @d = $schema->apply('certificates');

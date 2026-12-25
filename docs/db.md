@@ -252,11 +252,46 @@ On the node of the cluster the db feature's own doctor speaks instead.
 `sudo hearth db psql --superuser` opens the same connection by hand: the local cluster over the socket, or
 the configured database as postgres over the network.
 
-**Two nodes applying at once** (a pool's members, `hearth fleet apply`) run their GRANT and role statements on the one
-database at the same moment, and PostgreSQL refuses the loser of a race on a catalog row with `tuple concurrently
-updated`. Such a statement is not wrong, only early: hearth runs it again after a short wait (0.5 s, 1 s, ...), up to four
-times, before it is an error -- and the error then says so (`another node was changing the same catalog row at the same
-moment, 4 retries; run hearth apply again`). Nothing else is retried.
+**Two nodes applying at once** (a pool's members, `hearth fleet apply`, a fleet upgrade in waves) would run their GRANT
+and role statements on the one database at the same moment, and PostgreSQL refuses the loser of a race on a catalog
+row with `tuple concurrently updated` (seen on two mail nodes). So they take turns: **two database locks**, both
+PostgreSQL advisory locks, both held for one transaction.
+
+- **The catalog lock.** Every statement a node runs as the superuser -- a role, a grant, a feature's schema -- goes in one
+  transaction that first takes `pg_advisory_xact_lock(hashtext('hearth.catalog'))`, one key, so ten nodes applying at
+  once queue for seconds instead of racing. An advisory lock lives in the database the session is connected to, which
+  is the database whose catalog the statements change: roles and their memberships (the cluster's shared catalogs)
+  run connected to `postgres`, a schema's grants and tables connected to the suite's database, so every node changing
+  the same rows waits at the same lock. (`CREATE DATABASE` cannot run inside a transaction and is run after it,
+  unlocked: a database is made once, by one node.)
+- **The migration lock.** Each schema migration runs in a transaction that first takes
+  `pg_advisory_xact_lock(hashtext('hearth.schema.<module>'))` and then asks again whether its version is recorded: a
+  node that waited at the lock while another node applied the file finds it there and leaves it. Ten nodes migrating
+  `identity` at once are one that migrates and nine that find nothing to do. The bookkeeping table itself is made under
+  `hashtext('hearth.schema')`.
+
+A lock is released when its transaction ends, by `COMMIT` or by the rollback that follows an error, and PostgreSQL
+drops every advisory lock when the holder's connection ends -- a `hearth apply` that crashed or was killed holds
+nothing. And **no wait is open-ended**: `features.db.lock_wait_seconds` (default 60, at least 5) is set on the
+transaction as PostgreSQL's `lock_timeout`, so the server itself cancels a longer wait, and the apply reports that
+step as failed with a plain error -- `waited 60 s for the database lock on the roles and grants, another node's hearth
+apply holds it -- run hearth apply again, or raise features.db.lock_wait_seconds` (or `... on the schema migrations of
+identity, ...`). Nothing hangs; a bad run of code can hold a lock for the life of one connection, never longer. The same
+deadline covers a migration's own statement waiting on a table some connection holds (`schema identity: migration
+003_x failed: waited 60 s for a lock on a table another connection holds -- ...`). To see who holds one:
+`SELECT * FROM pg_locks WHERE locktype = 'advisory'` as the superuser; the key of the catalog lock is
+`SELECT hashtext('hearth.catalog')`.
+
+```yaml
+features:
+  db:
+    lock_wait_seconds: 60    # how long an apply waits for another node's apply at a database lock (default 60, at least 5)
+```
+
+The retry stays as the belt to the braces: a statement that still meets `tuple concurrently updated` is not wrong, only
+early, and hearth runs it again after a short wait (0.5 s, 1 s, ...), up to four times, before it is an error -- and the
+error then says so (`another node was changing the same catalog row at the same moment, 4 retries; run hearth apply
+again`). Nothing else is retried; a wait that ran its deadline out is not a race and is not retried.
 
 ## Verbs
 
@@ -278,7 +313,9 @@ A module ships `/usr/share/hearth/schema/<module>/NNN_<slug>.sql` (001, 002, ...
 applied once, in order, in its own transaction, and recorded in `schema_migrations (module,
 version, name, applied_at)`. Never edit an applied file -- add the next number. `hearth apply`
 and `hearth db migrate` apply what is pending; a failure stops at the last good version and names
-the file. Modules are applied with `identity` first, then the rest in name order: every other schema
+the file. Each file's transaction takes the module's advisory lock first and re-reads the bookkeeping
+under it, so nodes migrating at once do not run a file twice ("Two nodes applying at once", above).
+Modules are applied with `identity` first, then the rest in name order: every other schema
 may reference `identity.accounts` (the §K rule), so on a fresh database it has to be there already.
 The schemas today: `identity` (accounts, roles, credentials, sessions, aliases, tokens, OAuth clients),
 `mail` (quotas, block links), `notes`, `drive` (quotas, shares, grants) -- what belongs to an account

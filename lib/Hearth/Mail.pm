@@ -95,7 +95,7 @@ sub quota_table_ok ($self) {
 }
 # apply the mail schema's pending migrations when the database is reachable
 sub ensure_schema ($self) {
-    my @done = eval { ($self->{migrate} // sub { Hearth::DB::Schema->new(dbh => $self->dbh)->apply('mail') })->() };
+    my @done = eval { ($self->{migrate} // sub { Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load)->apply('mail') })->() };
     delete $self->{quota_table_ok} if @done;
     return @done ? ('mail schema migrated to ' . sprintf('%03d', $done[-1]{version})) : ();
 }

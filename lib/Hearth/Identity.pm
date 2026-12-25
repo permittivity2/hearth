@@ -54,7 +54,7 @@ sub store ($self) { return $self->{store} //= Hearth::Identity::Store->new(dbh =
 # Apply identity's own migrations once there is a database (db may have been
 # enabled after identity).
 sub reconcile ($self) {
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     $schema->ensure;
     my @d = $schema->apply('identity');
     return @d ? ('migrated identity to ' . sprintf('%03d', $d[-1]{version})) : ();

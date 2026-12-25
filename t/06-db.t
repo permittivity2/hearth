@@ -53,15 +53,23 @@ like join("\n", Hearth::DB::Client::validate({ port => 70000, name => 'Bad Name'
 # ---- schema migrations against a fake handle
 {
     package FakeDBH;
-    sub new { bless { rows => [], sql => [], tx => 0, fail_on => undef, rolled => 0 }, shift }
+    sub new { bless { rows => [], sql => [], locks => [], tx => 0, fail_on => undef, rolled => 0 }, shift }
     sub do ($self, $sql, $attr = undef, @bind) {
         push @{ $self->{sql} }, $sql;
-        die "boom: bad sql\n" if $self->{fail_on} && $sql =~ /\Q$self->{fail_on}\E/;
+        die $self->{fail_with} // "boom: bad sql\n" if $self->{fail_on} && $sql =~ /\Q$self->{fail_on}\E/;
+        if ($sql =~ /pg_advisory_xact_lock/) {
+            push @{ $self->{locks} }, $bind[0];
+            die "DBD::Pg::db do failed: ERROR:  canceling statement due to lock timeout\n" if $self->{lock_held};   # another node holds it past the deadline
+            $self->{on_lock}->($self, $bind[0]) if $self->{on_lock};                                                 # what another node did while this one waited
+        }
         if ($sql =~ /^INSERT INTO schema_migrations/) { push @{ $self->{pending_rows} }, { module => $bind[0], version => $bind[1], name => $bind[2] } }
         return 1;
     }
     sub selectall_arrayref ($self, $sql, $attr, @bind) { return [ grep { $_->{module} eq $bind[0] } @{ $self->{rows} } ] }
-    sub selectrow_array ($self, $sql) { return ('PostgreSQL 18.1 on x86_64, compiled by gcc') }
+    sub selectrow_array ($self, $sql, $attr = undef, @bind) {
+        return scalar(grep { $_->{module} eq $bind[0] && $_->{version} == $bind[1] } @{ $self->{rows} }) if $sql =~ /^SELECT count\(\*\) FROM schema_migrations/;   # the re-read under the lock
+        return ('PostgreSQL 18.1 on x86_64, compiled by gcc');
+    }
     sub begin_work ($self) { $self->{tx}++; $self->{pending_rows} = [] }
     sub commit ($self) { push @{ $self->{rows} }, @{ delete $self->{pending_rows} // [] }; $self->{tx}-- }
     sub rollback ($self) { delete $self->{pending_rows}; $self->{rolled}++; $self->{tx}-- }
@@ -72,7 +80,9 @@ spew_atomic("$d/schema/demo/002_more.sql", "ALTER TABLE demo_things ADD COLUMN n
 my $dbh = FakeDBH->new;
 my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$d/schema");
 ok $schema->ensure, 'ensure runs';
-like $dbh->{sql}[0], qr/CREATE TABLE IF NOT EXISTS schema_migrations/, 'bookkeeping table';
+is $dbh->{sql}[0], "SET LOCAL lock_timeout = '60s'", 'the deadline first (features.db.lock_wait_seconds, 60 by default), on the transaction only';
+is $dbh->{sql}[1], 'SELECT pg_advisory_xact_lock(hashtext(?))', 'then the lock'; is_deeply $dbh->{locks}, ['hearth.schema'], '... on the bookkeeping table';
+like $dbh->{sql}[2], qr/CREATE TABLE IF NOT EXISTS schema_migrations/, 'bookkeeping table';
 is_deeply [ map { $_->{version} } $schema->available('demo') ], [ 1, 2 ], 'migrations found in order';
 is_deeply [ $schema->modules ], ['demo'], 'modules with migrations';
 {
@@ -83,6 +93,7 @@ is_deeply [ $schema->modules ], ['demo'], 'modules with migrations';
 }
 my @done = $schema->apply('demo');
 is scalar @done, 2, 'both applied';
+is_deeply $dbh->{locks}, [ 'hearth.schema', ('hearth.schema.demo') x 2 ], 'each file under the module\'s lock, in its own transaction';
 is_deeply [ map { $_->{version} } $schema->applied('demo') ], [ 1, 2 ], 'recorded';
 ok((grep { /CREATE TABLE demo_things/ } @{ $dbh->{sql} }), 'migration sql ran');
 is scalar($schema->pending('demo')), 0, 'nothing pending';
@@ -97,6 +108,36 @@ unlink "$d/schema/demo/003_bad.sql";
 spew_atomic("$d/schema/demo/002_dup.sql", "x");
 like exception(sub { $schema->available('demo') }), qr/two migrations numbered 002/, 'duplicate numbers refused';
 unlink "$d/schema/demo/002_dup.sql";
+
+# ---- the locks: many nodes migrating at once (docs/db.md "Two nodes applying at once")
+{
+    is Hearth::DB::Schema::lock_wait_seconds(undef), 60, 'lock_wait_seconds: 60 by default';
+    is Hearth::DB::Schema::lock_wait_seconds({ features => { db => { lock_wait_seconds => 120 } } }), 120, '... from features.db.lock_wait_seconds';
+    is Hearth::DB::Schema::lock_wait_seconds({ features => { db => { lock_wait_seconds => 2 } } }), 5, '... never under 5';
+    is Hearth::DB::Schema::lock_wait_seconds({ features => { db => { lock_wait_seconds => 'soon' } } }), 60, '... a word is the default (check says so)';
+    is Hearth::DB::Schema->new(dbh => undef, cfg => { features => { db => { lock_wait_seconds => 7 } } })->lock_wait, 7, 'the object takes it from the config';
+    is Hearth::DB::Schema->new(dbh => undef, cfg => { base_domain => 'home.test' })->lock_wait, 60, '... and the default without the feature in it';
+    # a second node: it saw the same pending file, waited at the lock while the first node applied it, and finds it recorded
+    spew_atomic("$d/schema/demo/003_later.sql", "ALTER TABLE demo_things ADD COLUMN later text;\n");
+    my $other = FakeDBH->new; $other->{rows} = [ @{ $dbh->{rows} } ];      # the same database: 001 and 002 recorded
+    $other->{on_lock} = sub ($h, $key) { push @{ $h->{rows} }, { module => 'demo', version => 3, name => 'later' } if $key eq 'hearth.schema.demo' && !$h->{other_done}++ };
+    my $second = Hearth::DB::Schema->new(dbh => $other, dir => "$d/schema");
+    is scalar($second->pending('demo')), 1, 'the second node sees 003 pending before the lock';
+    is_deeply [ $second->apply('demo') ], [], 'under the lock it re-reads, finds 003 recorded by the other node: nothing applied';
+    ok !(grep { /ADD COLUMN later/ } @{ $other->{sql} }), 'the migration SQL did not run here';
+    is $other->{rolled}, 1, 'the transaction was rolled back'; is $other->{tx}, 0, 'balanced';
+    is_deeply [ map { $_->{version} } $second->applied('demo') ], [ 1, 2, 3 ], 'and 003 is recorded once';
+    # the deadline: the lock is held past lock_wait_seconds
+    my $held = FakeDBH->new; $held->{rows} = [ @{ $dbh->{rows} } ]; $held->{lock_held} = 1;
+    my $late = Hearth::DB::Schema->new(dbh => $held, dir => "$d/schema", lock_wait => 5);
+    is exception(sub { $late->apply('demo') }), "waited 5 s for the database lock on the schema migrations of demo, another node's hearth apply holds it -- run hearth apply again, or raise features.db.lock_wait_seconds\n", 'a wait past the deadline is the plain error';
+    is $held->{sql}[0], "SET LOCAL lock_timeout = '5s'", 'the deadline was PostgreSQL\'s too'; is $held->{tx}, 0, 'rolled back';
+    like exception(sub { $late->ensure }), qr/^waited 5 s for the database lock on the schema bookkeeping table, another node's hearth apply holds it/, 'the bookkeeping table is made under a lock of its own';
+    # a migration's own statement that waited the deadline out (a table some connection holds)
+    my $tbl = FakeDBH->new; $tbl->{rows} = [ @{ $dbh->{rows} } ]; $tbl->{fail_on} = 'ADD COLUMN later'; $tbl->{fail_with} = "DBD::Pg::db do failed: ERROR:  canceling statement due to lock timeout\n";
+    is exception(sub { Hearth::DB::Schema->new(dbh => $tbl, dir => "$d/schema", lock_wait => 9)->apply('demo') }), "schema demo: migration 003_later failed: waited 9 s for a lock on a table another connection holds -- run hearth apply again, or raise features.db.lock_wait_seconds\n", '... names the file and says the same';
+    unlink "$d/schema/demo/003_later.sql";
+}
 
 # ---- the module: clusters, status_text, check, reconcile
 my @cmds;
@@ -157,13 +198,14 @@ like "@ch", qr/wrote \Q$d\E\/secrets\/db\.superuser\.password \(the cluster's su
 my $supw = slurp("$d/secrets/db.superuser.password") =~ s/\s+$//r;
 like $supw, qr/^[A-Za-z0-9]{32}$/, 'random superuser password'; is((stat "$d/secrets/db.superuser.password")[2] & 0777, 0600, 'superuser password file 0600');
 my ($sucmd) = grep { ($_->{stdin} // '') =~ /ALTER ROLE postgres/ } @cmds;
-is $sucmd->{stdin}, "ALTER ROLE postgres WITH PASSWORD '$supw';\n", 'set on the postgres role over the socket, the password on stdin';
+is $sucmd->{stdin}, locked("ALTER ROLE postgres WITH PASSWORD '$supw';\n"), 'set on the postgres role over the socket, the password on stdin, under the catalog lock';
 is_deeply [ @{ $sucmd->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser'; unlike "@{ $sucmd->{argv} }", qr/\Q$supw\E/, 'never on the command line';
 ok !defined $sucmd->{pgpassword}, 'the local path never sets PGPASSWORD';
 is_deeply [ @{ $psql->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser';
 unlike "@{ $psql->{argv} }", qr/\Q$pw\E/, 'password NOT on the command line';
 like $psql->{stdin}, qr/ALTER ROLE hearth WITH LOGIN PASSWORD '\Q$pw\E'/, 'password on stdin';
 like $psql->{stdin}, qr/CREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8'/, 'database created from template0 as UTF-8 whatever the cluster default';
+like $psql->{stdin}, qr/^BEGIN;\nSET LOCAL lock_timeout = '60s';\nSELECT pg_advisory_xact_lock\(hashtext\('hearth\.catalog'\)\) AS locked \\gset\n.*GRANT pg_read_all_data TO hearth;\nCOMMIT;\nCREATE DATABASE hearth /s, 'the role and the grant in one transaction under the catalog lock; CREATE DATABASE after the COMMIT (it cannot run in a transaction)';
 ok -f "$d/config.d/database.yml", 'database drop-in written';
 is_deeply $cfg->load->{database}, { host => '127.0.0.1', port => 5432, name => 'hearth', user => 'hearth', password_file => "$d/secrets/db.password" }, 'database block in the effective config';
 is_deeply $mod->check->{problems}, [], 'no problems after provisioning' or diag explain $mod->check;
@@ -197,6 +239,9 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     my $mc = sub (%f) { Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, %f }, runner => $runner, connect => sub { $fake }, journal => sub (@l) { push @journal, @l }) };
     like join("\n", @{ $mc->(max_connections => 'lots')->check->{problems} }), qr/^max_connections must be a whole number of connections, at least 10 \(the default is 200: about three per node of the suite, plus the roles\)$/m, 'a bad value is a problem';
     like join("\n", @{ $mc->(max_connections => 5)->check->{problems} }), qr/max_connections must be a whole number/, 'too small too';
+    like join("\n", @{ $mc->(lock_wait_seconds => 'soon')->check->{problems} }), qr/^lock_wait_seconds must be a whole number of seconds, at least 5 \(the default is 60: how long an apply waits at a database lock that another node holds\)$/m, 'lock_wait_seconds: a word is a problem';
+    like join("\n", @{ $mc->(lock_wait_seconds => 2)->check->{problems} }), qr/lock_wait_seconds must be a whole number/, 'under 5 too';
+    is $mc->(lock_wait_seconds => 90)->lock_wait_seconds, 90, 'a good value is the deadline';
     is $mc->(max_connections => 300)->max_connections, 300, 'the value'; is $mc->()->max_connections, 200, 'the default';
     @cmds = ();
     my @ch = $mc->(max_connections => 300)->reconcile;
@@ -318,6 +363,8 @@ world(only => undef, modules => sub ($n) { $n eq 'aaa' ? $collector : $demo })->
 is_deeply \@Hearth::Module::DemoDB::CALLS, [ 'reconcile', 'collector' ], 'the collector reconciles after the feature that sorts before it';
 
 sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
+# what superuser SQL looks like on psql's stdin: one transaction under the catalog lock, with the deadline (Hearth::DB::_under_catalog_lock)
+sub locked ($sql, $wait = 60) { return "BEGIN;\nSET LOCAL lock_timeout = '${wait}s';\nSELECT pg_advisory_xact_lock(hashtext('hearth.catalog')) AS locked \\gset\n${sql}COMMIT;\n" }
 
 # ---- liveness: postgresql running with no cluster online, or unreachable as the suite role
 {
@@ -390,6 +437,20 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     $rm->superuser_sql("CREATE SCHEMA x;\n", 'hearth');
     is_deeply $cmds[-1]{argv}, [ 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', '203.0.113.30', '-p', 5432, '-U', 'postgres', '-d', 'hearth', '-f', '-' ], 'psql over the network as postgres, the SQL on stdin';
     is $cmds[-1]{pgpassword}, 'su-secret', 'the superuser password in that child\'s environment';
+    is $cmds[-1]{stdin}, locked("CREATE SCHEMA x;\n"), 'the SQL in one transaction: the deadline, the catalog lock (hearth.catalog), the statements, COMMIT';
+    $rm->superuser_sql("CREATE DATABASE roundcube OWNER roundcube TEMPLATE template0;\n");
+    is $cmds[-1]{stdin}, "CREATE DATABASE roundcube OWNER roundcube TEMPLATE template0;\n", 'CREATE DATABASE alone: no transaction, no lock (PostgreSQL refuses it inside one)';
+    $rm->superuser_sql("CREATE ROLE rc LOGIN;\nCREATE DATABASE rc OWNER rc;\n");
+    is $cmds[-1]{stdin}, locked("CREATE ROLE rc LOGIN;\n") . "CREATE DATABASE rc OWNER rc;\n", '... with other statements: those under the lock, the database after the COMMIT';
+    {
+        my $rw = Hearth::DB->new(cli => cli_stub($cfgr), name => 'db', config => $cfgr, fcfg => { lock_wait_seconds => 7 }, runner => $runner, sleep => sub { die "no wait\n" });
+        $rw->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\n", 'hearth');
+        is $cmds[-1]{stdin}, locked("GRANT USAGE ON SCHEMA identity TO mail;\n", 7), 'features.db.lock_wait_seconds is the transaction\'s lock_timeout';
+        @cmds = ();
+        local $remote{rc} = 3; local $remote{err} = "psql:<stdin>:3: ERROR:  canceling statement due to lock timeout\n";
+        is exception(sub { $rw->superuser_sql("GRANT USAGE ON SCHEMA identity TO mail;\n", 'hearth') }), "waited 7 s for the database lock on the roles and grants, another node's hearth apply holds it -- run hearth apply again, or raise features.db.lock_wait_seconds\n", 'the wait ran out: the plain error, which lock, what to do';
+        is scalar(grep { $_->{argv}[0] eq 'psql' } @cmds), 1, '... once: a deadline is not a race, no retry';
+    }
     unlike "@{ $cmds[-1]{argv} }", qr/su-secret/, 'never on the command line'; ok !exists $ENV{PGPASSWORD}, 'and gone from ours afterwards';
     is $rm->superuser_value("SELECT count(*) FROM pg_roles WHERE rolname = 'pdns'"), '0', 'a value the same way';
     is_deeply [ @{ $cmds[-1]{argv} }[0 .. 10] ], [ 'psql', '-X', '-At', '-h', '203.0.113.30', '-p', 5432, '-U', 'postgres', '-d', 'postgres' ], 'the value query over the network';
@@ -414,7 +475,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     # ensure_role: made with this node's password when it is missing there
     @cmds = ();
     is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef, sql => "ALTER ROLE pdns SET search_path = pdns;\n") ], ['created database role pdns on 203.0.113.30'], 'remote: the role is made';
-    is $cmds[-1]{stdin}, "CREATE ROLE pdns LOGIN PASSWORD 'rolepw';\nALTER ROLE pdns SET search_path = pdns;\n", 'the password on stdin, the extra SQL after it';
+    is $cmds[-1]{stdin}, locked("CREATE ROLE pdns LOGIN PASSWORD 'rolepw';\nALTER ROLE pdns SET search_path = pdns;\n"), 'the password on stdin, the extra SQL after it, under the lock';
     # exists and this node's file opens it: nothing -- a file just made here included (never ALTER ROLE on a database elsewhere)
     @cmds = (); @tried = ();
     is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], [], 'remote: exists and opens: nothing to do';
@@ -448,7 +509,7 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
       is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], ['created database role pdns'], 'local: made';
       is_deeply [ @{ $cmds[-1]{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'via runuser as before'; ok !defined $cmds[-1]{pgpassword}, 'no PGPASSWORD on the local path';
       is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', new => 1, file => $rolef) ], ['set the pdns role password'], 'local: a new file sets the password of a role that exists (the other nodes import from here)';
-      like $cmds[-1]{stdin}, qr/^ALTER ROLE pdns WITH LOGIN PASSWORD 'rolepw';\n$/, 'by ALTER ROLE on stdin';
+      is $cmds[-1]{stdin}, locked("ALTER ROLE pdns WITH LOGIN PASSWORD 'rolepw';\n"), 'by ALTER ROLE on stdin';
       is_deeply [ $rm->ensure_role('pdns', password => 'rolepw', file => $rolef) ], [], 'local: exists, the file is not new: nothing';
       is_deeply [ $rm->role_doctor('pdns', file => $rolef) ], [], 'doctor: nothing on the node of the cluster (its own doctor speaks)';
     }

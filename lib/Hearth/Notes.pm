@@ -90,7 +90,7 @@ sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new
 # (reconcile) for the migrations a newer hearthd brings
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     if ($self->dry_run) {
         my @p = $schema->pending('notes');
         return @p ? ('would migrate notes to ' . sprintf('%03d', $p[-1]{version})) : ();

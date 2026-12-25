@@ -107,7 +107,10 @@ sub rest_replica ($lag = 0) {
     sub new { bless { rows => [], sql => [] }, shift }
     sub do ($self, $sql, $attr = undef, @bind) { push @{ $self->{sql} }, $sql; push @{ $self->{pending} }, { module => $bind[0], version => $bind[1], name => $bind[2] } if $sql =~ /^INSERT INTO schema_migrations/; 1 }
     sub selectall_arrayref ($self, $sql, $attr, @bind) { return [ grep { $_->{module} eq $bind[0] } @{ $self->{rows} } ] }
-    sub selectrow_array ($self, $sql) { return ('PostgreSQL 18.1 on x86_64') }
+    sub selectrow_array ($self, $sql, $attr = undef, @bind) {
+        return scalar(grep { $_->{module} eq $bind[0] && $_->{version} == $bind[1] } @{ $self->{rows} }) if $sql =~ /^SELECT count\(\*\) FROM schema_migrations/;   # the re-read under the migration lock
+        return ('PostgreSQL 18.1 on x86_64');
+    }
     sub begin_work ($self) { $self->{pending} = [] }
     sub commit ($self) { push @{ $self->{rows} }, @{ delete $self->{pending} // [] } }
     sub rollback ($self) { delete $self->{pending} }
@@ -630,7 +633,7 @@ rest_leader();
                      'created role hearth', 'granted the role pg_read_all_data (dumps read every schema)', 'created database hearth', 'database: block written (config.d/database.yml)', 'migrated demo to 001' ],
               'systemd: reconcile reports exactly what it did before (plus the read-all grant since 0.62.1 and the superuser password since 0.64)';
     my ($supw) = grep { ($_->{stdin} // '') =~ /ALTER ROLE postgres/ } @cmds;
-    is $supw->{stdin}, 'ALTER ROLE postgres WITH PASSWORD \'' . (slurp($suf) =~ s/\s+$//r) . "';\n", 'systemd: the superuser password set over the socket, on stdin';
+    is $supw->{stdin}, "BEGIN;\nSET LOCAL lock_timeout = '60s';\nSELECT pg_advisory_xact_lock(hashtext('hearth.catalog')) AS locked \\gset\nALTER ROLE postgres WITH PASSWORD '" . (slurp($suf) =~ s/\s+$//r) . "';\nCOMMIT;\n", 'systemd: the superuser password set over the socket, on stdin, under the catalog lock';
     is_deeply [ @{ $supw->{argv} }[0 .. 4] ], [ 'runuser', '-u', 'postgres', '--', 'psql' ], 'systemd: via runuser like everything else here';
     my @t = localtime; my $today = sprintf '%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3];
     is slurp("$d/config.d/database.yml"), "# $d/config.d/database.yml -- written by hearth on $today.\n"
@@ -639,7 +642,7 @@ rest_leader();
     is $connects[-1]{host}, '127.0.0.1', 'systemd: connects to the local cluster as before';
     my ($psql) = grep { $_->{argv}[0] eq 'runuser' && ($_->{stdin} // '') =~ /CREATE ROLE hearth/ } @cmds;
     is_deeply $psql->{argv}, [ 'runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', 5432, '-d', 'postgres', '-f', '-' ], 'systemd: the superuser psql command as before';
-    like $psql->{stdin}, qr/^CREATE ROLE hearth LOGIN;\nALTER ROLE hearth WITH LOGIN PASSWORD '[A-Za-z0-9]{32}';\nGRANT pg_read_all_data TO hearth;\nCREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8' LC_CTYPE 'C\.UTF-8';\n$/, 'systemd: the SQL as before, plus the read-all grant';
+like $psql->{stdin}, qr/^BEGIN;\nSET LOCAL lock_timeout = '60s';\nSELECT pg_advisory_xact_lock\(hashtext\('hearth\.catalog'\)\) AS locked \\gset\nCREATE ROLE hearth LOGIN;\nALTER ROLE hearth WITH LOGIN PASSWORD '[A-Za-z0-9]{32}';\nGRANT pg_read_all_data TO hearth;\nCOMMIT;\nCREATE DATABASE hearth OWNER hearth TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C\.UTF-8' LC_CTYPE 'C\.UTF-8';\n$/, 'systemd: the SQL as before under the catalog lock, plus the read-all grant; CREATE DATABASE after the COMMIT';
     my $after = $snapshot->();
     is_deeply [ sort grep { !exists $before->{$_} } keys %$after ], [ "$d/config.d/database.yml", $pwf, $suf ], 'systemd: reconcile made exactly the two files it always made, plus the superuser password';
     is_deeply [ $one->reconcile ], [], 'systemd: a second reconcile changes nothing';

@@ -36,6 +36,18 @@ use Hearth::DB::Cluster ();
 # connection slots are reserved"). features.db.max_connections, default 200, goes into the single node's
 # conf.d file and into the Patroni cluster's shared configuration; the doctor counts the connections in use
 # by role and by client node and speaks at 80 % (a note) and 95 % (a problem); db.prom carries the numbers.
+#
+# The catalog lock (docs/db.md, "Two nodes applying at once"): every statement a node runs as the superuser --
+# roles, grants, a feature's schema -- goes through superuser_sql, which runs it in one transaction that first
+# takes pg_advisory_xact_lock(hashtext('hearth.catalog')), one key, so ten nodes applying at once queue for
+# seconds instead of racing on a catalog row (the retry below stays, as the belt to the braces). An advisory lock
+# lives in the database the session is connected to, which here is the database whose catalog the statements
+# change: roles and their grants (the cluster's shared catalogs) run connected to postgres, a schema's grants and
+# tables connected to the suite's database -- every node that changes the same rows waits at the same lock.
+# The lock is the transaction's: COMMIT releases it, psql's exit on an error rolls it back, and PostgreSQL drops
+# every advisory lock when the holder's connection ends, so a hearth that crashed or was killed holds nothing.
+# No wait is open-ended: features.db.lock_wait_seconds (default 60, at least 5) is set on the transaction as
+# lock_timeout, PostgreSQL itself cancels a longer wait, and the error says which lock and what to do.
 
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/db.password' }
@@ -73,6 +85,8 @@ sub patroni ($self) { return $self->manager eq 'patroni' ? 1 : 0 }
 sub db_cfg ($self) { return $self->config->load->{database} }
 # features.db.max_connections, or the default; check() says when the value is not a number
 sub max_connections ($self) { my $v = $self->fcfg->{max_connections}; return (defined $v && $v =~ /^\d+$/ && $v >= MAX_CONNECTIONS_MIN) ? $v + 0 : MAX_CONNECTIONS_DEFAULT }
+# features.db.lock_wait_seconds: how long a node waits at a database lock another node's apply holds (Hearth::DB::Schema: default 60, at least 5)
+sub lock_wait_seconds ($self) { return Hearth::DB::Schema::lock_wait_seconds({ features => { db => $self->fcfg } }) }
 # one line into the journal (ident hearth, as the fleet's lines: journalctl -t hearth)
 sub journal ($self, @l) {
     return $self->{journal}->(@l) if $self->{journal};
@@ -130,6 +144,8 @@ sub check ($self) {
     push @problems, 'allow lists networks but listen names no address: nobody can reach the cluster from outside' if scalar($self->allow_nets) && !scalar($self->listen_addrs) && !$self->patroni;
     push @problems, 'max_connections must be a whole number of connections, at least ' . MAX_CONNECTIONS_MIN . ' (the default is ' . MAX_CONNECTIONS_DEFAULT . ': about three per node of the suite, plus the roles)'
         if defined $self->fcfg->{max_connections} && ($self->fcfg->{max_connections} !~ /^\d+$/ || $self->fcfg->{max_connections} < MAX_CONNECTIONS_MIN);
+    push @problems, 'lock_wait_seconds must be a whole number of seconds, at least ' . Hearth::DB::Schema::LOCK_WAIT_MIN . ' (the default is ' . Hearth::DB::Schema::LOCK_WAIT_DEFAULT . ': how long an apply waits at a database lock that another node holds)'
+        if defined $self->fcfg->{lock_wait_seconds} && ($self->fcfg->{lock_wait_seconds} !~ /^\d+$/ || $self->fcfg->{lock_wait_seconds} < Hearth::DB::Schema::LOCK_WAIT_MIN);
     my ($cp, $cn) = Hearth::DB::Cluster::check($self);
     push @problems, @$cp;
     push @notes, @$cn;
@@ -555,7 +571,7 @@ sub _migrate ($self, $port, $pw, $new_pw, $have_role, $connect) {
         $dbh = $connect->();
     }
     die $@ unless $dbh;
-    my $schema = Hearth::DB::Schema->new(dbh => $dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $dbh, cfg => $self->config->load);
     $schema->ensure;
     my $applied = $schema->apply_all;
     push @changed, map { "migrated $_ to " . sprintf('%03d', $applied->{$_}[-1]{version}) } sort keys %$applied;
@@ -642,11 +658,32 @@ sub _retry_sql ($self, $run) {
     return @r;
 }
 
-# run SQL as the postgres superuser (SQL on stdin, never argv); dies with the reason when the superuser is out of reach
+# The catalog lock around the SQL (the header above; docs/db.md "Two nodes applying at once"): one transaction that
+# sets the deadline, takes pg_advisory_xact_lock(hashtext('hearth.catalog')) and runs the statements; COMMIT
+# releases the lock. psql keeps the lock's row instead of printing it (\gset), so the SQL's own output stays the
+# output; ON_ERROR_STOP ends psql at the first error and the open transaction rolls back with its connection.
+# CREATE DATABASE and DROP DATABASE cannot run inside a transaction block (PostgreSQL's rule): such a line -- one
+# line, as the callers write it -- goes after the COMMIT, unlocked. A database is made once, by one node, and the
+# role that owns it was made in the locked part before it.
+use constant CATALOG_LOCK_SQL => "SELECT pg_advisory_xact_lock(hashtext('hearth.catalog')) AS locked \\gset\n";
+sub _under_catalog_lock ($sql, $wait) {
+    my (@tx, @after);
+    push @{ /^\s*(?:CREATE|DROP)\s+DATABASE\b/i ? \@after : \@tx }, $_ for split /^/m, $sql;
+    my $tx = join '', @tx;
+    return join('', @after) unless $tx =~ /\S/;
+    $tx .= "\n" unless $tx =~ /\n\z/;
+    return "BEGIN;\nSET LOCAL lock_timeout = '${wait}s';\n" . CATALOG_LOCK_SQL . $tx . "COMMIT;\n" . join('', @after);
+}
+sub _lock_wait_error ($wait) { return Hearth::DB::Schema::lock_wait_error($wait, 'the roles and grants') }
+
+# run SQL as the postgres superuser (SQL on stdin, never argv), under the catalog lock; dies with the reason when the
+# superuser is out of reach, and with the plain lock error when the wait for another node's apply ran out
 sub superuser_sql ($self, $sql, $db = 'postgres') {
     my ($su, $why) = $self->superuser_access;
     die "cannot run SQL as the database superuser: $why\n" unless $su;
-    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->_psql($su, [ '-q', '-v', 'ON_ERROR_STOP=1' ], $db, [ '-f', '-' ], { stdin => $sql }) });
+    my $wait = $self->lock_wait_seconds;
+    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->_psql($su, [ '-q', '-v', 'ON_ERROR_STOP=1' ], $db, [ '-f', '-' ], { stdin => _under_catalog_lock($sql, $wait) }) });
+    die _lock_wait_error($wait) . "\n" if $rc != 0 && Hearth::DB::Schema::lock_timed_out($err || $out);
     die "superuser SQL failed: " . _no_passwords(errmsg($err || $out)) . ( _sql_racy($err || $out) ? ' (another node was changing the same catalog row at the same moment, ' . SQL_RETRIES . ' retries; run hearth apply again)' : '') . "\n" if $rc != 0;
     return $out;
 }
@@ -731,8 +768,11 @@ sub _exists ($self, $port) {
     return ($v[0] // 0, $v[1] // 0, $v[2] // 0);   # (role exists, database exists, role is in pg_read_all_data)
 }
 
+# the local cluster's superuser over the socket (provisioning the suite's own role and database): the same catalog lock
 sub _superuser_sql ($self, $port, $sql) {
-    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => $sql }) });
+    my $wait = $self->lock_wait_seconds;
+    my ($rc, $out, $err) = $self->_retry_sql(sub { $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-p', $port, '-d', 'postgres', '-f', '-', { stdin => _under_catalog_lock($sql, $wait) }) });
+    die _lock_wait_error($wait) . "\n" if $rc != 0 && Hearth::DB::Schema::lock_timed_out($err || $out);
     die "superuser SQL on the local cluster failed: " . _no_passwords(errmsg($err || $out)) . "\n" if $rc != 0;
     return 1;
 }
@@ -868,7 +908,7 @@ sub cmd_migrate ($self, @args) {
     my ($module) = @args;
     die "usage: hearth db migrate [<module>]\n" if @args > 1;
     die "this node is not the cluster's leader: run the migrations on the leader (hearth db status names it)\n" if $self->patroni && !Hearth::DB::Cluster::is_leader($self);
-    my $schema = Hearth::DB::Schema->new(dbh => $self->connect);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->connect, cfg => $self->config->load);
     $schema->ensure;
     my $applied = defined $module ? { $module => [ $schema->apply($module) ] } : $schema->apply_all;
     my @lines = map { my $m = $_; map { sprintf '  %s: %03d_%s', $m, $_->{version}, $_->{name} } @{ $applied->{$m} } } sort keys %$applied;

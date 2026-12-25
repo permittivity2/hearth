@@ -163,7 +163,7 @@ sub vip_hosts ($self) {
 # not there (yet) is not an apply's failure: the error is kept, and `check` says so when the calendar's AI is on.
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     if ($self->dry_run) {
         my @p = $schema->pending('calendar');
         return @p ? ('would migrate calendar to ' . sprintf('%03d', $p[-1]{version})) : ();

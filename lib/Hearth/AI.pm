@@ -107,7 +107,7 @@ sub store ($self) { return $self->{store} //= Hearth::AI::Store->new(dbh => $sel
 
 sub migrate ($self) {
     return $self->{migrate}->($self) if $self->{migrate};
-    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh);
+    my $schema = Hearth::DB::Schema->new(dbh => $self->dbh, cfg => $self->config->load);
     if ($self->dry_run) {
         my @p = $schema->pending('ai');
         return @p ? ('would migrate ai to ' . sprintf('%03d', $p[-1]{version})) : ();

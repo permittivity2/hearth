@@ -82,7 +82,8 @@ sub migrate ($self) {
     return () unless $self->has_database;
     my @out = eval {
         require Hearth::DB::Schema;
-        my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($self->config->load));
+        my $cfg = $self->config->load;
+        my $schema = Hearth::DB::Schema->new(dbh => Hearth::DB::Client->connect($cfg), cfg => $cfg);
         if ($self->dry_run) { my @p = $schema->pending('fleet'); return @p ? ('would migrate fleet to ' . sprintf('%03d', $p[-1]{version})) : () }
         $schema->ensure;
         my @d = $schema->apply('fleet');
