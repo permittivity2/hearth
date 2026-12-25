@@ -365,6 +365,16 @@ req($a, MKCOL => '/dav')->status_is(201, 'a folder named dav on the webdav site 
 req($p, PROPFIND => '/dav/dav/', { Depth => 0 })->status_is(207); is_deeply hrefs($p), ['/dav/dav/'], 'and through the prefix it is /dav/dav/';
 req(fresh(as => $ann, prefix => '/evil'), PROPFIND => '/', { Depth => 0 })->status_is(207); is_deeply hrefs($p), ['/dav/dav/'], 'a prefix nginx would never set is ignored';
 
+# ---- maintenance (hearth drive maintenance on): 503 with the store's words, every method
+$store->set_maintenance(1);
+{
+    my $mt = fresh(as => $ann);
+    req($mt, PROPFIND => '/', { Depth => 0 })->status_is(503)->header_is('Retry-After' => 120)->content_like(qr/^Drive is being upgraded, back in a few minutes/);
+    $mt->put_ok('/Work/during.txt' => 'x')->status_is(503)->header_is('Retry-After' => 120, 'a PUT too, its body drained'); ok !$store->resolve(1, 'Work/during.txt'), 'nothing written';
+    $store->set_maintenance(0); $mt->app->{maintenance} = undef;
+    req($mt, PROPFIND => '/', { Depth => 0 })->status_is(207, 'off again: answers');
+}
+
 # ---- the old layout: 503 until the conversion
 $store->set_layout(2, 'tree');
 my $bob = fresh(as => basic('bob@example.com', 'bobpw'));

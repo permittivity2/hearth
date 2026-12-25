@@ -11,7 +11,9 @@ use Unicode::Normalize qw(NFC);
 # construction. Nothing under t/ is shipped.
 #
 # An item is a hashref row: { item_id, account_id, parent_id, name, is_dir (0|1), blob (uuid|undef), size, mtime (epoch),
-# kind, mime_type, deleted_at, deleted_from, created_at }. Names are kept in NFC and compared without regard to case.
+# kind, mime_type (the type half), mime_subtype, deleted_at (epoch), deleted_from, created_at (epoch) }, as the real Store
+# gives it. Names are kept in NFC and compared without regard to case. lock() dies "locked\n" like the real one; a
+# maintenance flag answers maintenance_on.
 
 sub new ($class, %o) {
     die "FakeDriveStore->new needs root => <dir>\n" unless defined $o{root};
@@ -53,7 +55,7 @@ sub _insert ($self, %r) {
     my $id = ++$self->{seq};
     my $now = $self->_now;
     my $row = { item_id => $id, account_id => $r{account_id}, parent_id => $r{parent_id}, name => NFC($r{name}), is_dir => $r{is_dir} ? 1 : 0,
-                blob => $r{blob}, size => $r{size} // 0, mtime => $r{mtime} // $now, kind => $r{kind}, mime_type => $r{mime_type},
+                blob => $r{blob}, size => $r{size} // 0, mtime => $r{mtime} // $now, kind => $r{kind}, mime_type => $r{mime_type}, mime_subtype => $r{mime_subtype},
                 deleted_at => undef, deleted_from => undef, created_at => $now };
     $self->{rows}{$id} = $row;
     return $row;
@@ -108,7 +110,7 @@ sub new_file ($self, $parent, $name, %o) {
     my $have = $self->child($parent->{item_id}, $name);
     die "exists\n" if $have && ($have->{is_dir} || !$o{replace});
     my $uuid = _uuid();
-    my $row = $have ? { %$have, blob => $uuid } : $self->_insert(account_id => $parent->{account_id}, parent_id => $parent->{item_id}, name => $name, is_dir => 0, blob => $uuid, kind => _kind($name), mime_type => _mime($name));
+    my $row = $have ? { %$have, blob => $uuid } : $self->_insert(account_id => $parent->{account_id}, parent_id => $parent->{item_id}, name => $name, is_dir => 0, blob => $uuid, kind => _kind($name), _mime_cols($name));
     $self->{pending}{$uuid} = { item_id => $row->{item_id}, replace => ($have ? 1 : 0) };
     return $row;
 }
@@ -126,7 +128,7 @@ sub commit_blob ($self, $row) {
     my $old = $live->{blob};
     unlink $self->blob_path($live) if $p->{replace} && defined $old && $old ne $row->{blob};
     @$live{qw(blob size mtime)} = ($row->{blob}, $st[7], $st[9]);
-    $live->{kind} = _kind($live->{name}); $live->{mime_type} = _mime($live->{name});
+    $live->{kind} = _kind($live->{name}); my %m = _mime_cols($live->{name}); @$live{qw(mime_type mime_subtype)} = @m{qw(mime_type mime_subtype)};
     $self->{rows}{ $live->{parent_id} }{mtime} = $self->_now if defined $live->{parent_id} && $self->{rows}{ $live->{parent_id} };
     return $live;
 }
@@ -143,16 +145,18 @@ sub rename ($self, $item, $new_name) {
     my $have = $self->child($item->{parent_id}, $new_name);
     die "exists\n" if $have && $have->{item_id} != $item->{item_id};
     $item->{name} = NFC($new_name);
-    $item->{kind} = _kind($new_name), $item->{mime_type} = _mime($new_name) unless $item->{is_dir};
+    unless ($item->{is_dir}) { $item->{kind} = _kind($new_name); my %m = _mime_cols($new_name); @$item{qw(mime_type mime_subtype)} = @m{qw(mime_type mime_subtype)} }
     return $item;
 }
 sub move ($self, $item, $new_parent, %o) {
-    $self->_note('move', $item->{item_id}, $new_parent->{item_id}, $o{overwrite} ? 'overwrite' : ());
-    die "into itself\n" if $self->_under($new_parent, $item);
-    if (my $have = $self->child($new_parent->{item_id}, $item->{name})) {
-        if ($have->{item_id} != $item->{item_id}) { die "exists\n" unless $o{overwrite}; $self->trash($have) }
+    $self->_note('move', $item->{item_id}, $new_parent->{item_id}, (defined $o{name} ? ("name=$o{name}") : ()), $o{overwrite} ? 'overwrite' : ());
+    die "a folder cannot be moved into itself\n" if $self->_under($new_parent, $item);
+    my $n = defined $o{name} ? NFC($o{name}) : $item->{name};
+    if (my $have = $self->child($new_parent->{item_id}, $n)) {
+        if ($have->{item_id} != $item->{item_id}) { die "exists\n" unless $o{overwrite}; die "a folder is in the way\n" if $have->{is_dir} && !$item->{is_dir}; $self->trash($have) }
     }
     $item->{parent_id} = $new_parent->{item_id};
+    $item->{name} = $n;
     $new_parent->{mtime} = $self->_now;
     return $item;
 }
@@ -187,7 +191,7 @@ sub copy ($self, $item, $new_parent, $name) {
         $self->copy($_, $new, $_->{name}) for @{ $self->children($item->{item_id}) };
     }
     else {
-        $new = $self->_insert(account_id => $new_parent->{account_id}, parent_id => $new_parent->{item_id}, name => $name, is_dir => 0, blob => _uuid(), size => $item->{size}, mtime => $item->{mtime}, kind => $item->{kind}, mime_type => $item->{mime_type});
+        $new = $self->_insert(account_id => $new_parent->{account_id}, parent_id => $new_parent->{item_id}, name => $name, is_dir => 0, blob => _uuid(), size => $item->{size}, mtime => $item->{mtime}, kind => $item->{kind}, mime_type => $item->{mime_type}, mime_subtype => $item->{mime_subtype});
         my $dest = $self->blob_path($new);
         make_path($dest =~ s{/[^/]+$}{}r);
         File::Copy::copy($self->blob_path($item), $dest) or die "copy: $!\n";
@@ -202,6 +206,8 @@ sub usage ($self, $account_id) {
     return ($b, scalar @f);
 }
 sub quota_for ($self, $account_id) { return $self->{quotas}{$account_id} }    # MB, or undef for the default
+sub maintenance_on ($self) { return $self->{maintenance} ? 1 : 0 }
+sub set_maintenance ($self, $on) { $self->{maintenance} = $on ? 1 : 0; return 1 }
 sub set_quota ($self, $account_id, $mb) { $self->{quotas}{$account_id} = $mb; return 1 }
 sub find ($self, $account_id, $q, %o) { my $f = _fold($q); return [ grep { $_->{account_id} == $account_id && index(_fold($_->{name}), $f) >= 0 } $self->_live ] }
 
@@ -209,6 +215,8 @@ sub find ($self, $account_id, $q, %o) { my $f = _fold($q); return [ grep { $_->{
 sub _purge_locks ($self) { my $now = $self->_now; delete $self->{locks}{$_} for grep { $self->{locks}{$_}{expires_at} <= $now } keys %{ $self->{locks} }; return }
 sub lock ($self, $item, %o) {
     $self->_note('lock', $item->{item_id}, $o{depth} // 0, $o{timeout});
+    die "locked\n" if @{ $self->locks_on($item, inherited => 1) };
+    if (($o{depth} // 0) eq 'infinity' && $item->{is_dir}) { for my $l (values %{ $self->{locks} }) { my $on = $self->{rows}{ $l->{item_id} }; die "locked\n" if $on && $on->{item_id} != $item->{item_id} && $self->_under($on, $item) } }
     my $token = _uuid();
     my $l = { token => $token, item_id => $item->{item_id}, account_id => $item->{account_id}, owner => $o{owner}, depth => (($o{depth} // 0) eq 'infinity' ? 'infinity' : 0), expires_at => $self->_now + ($o{timeout} // 600) };
     $self->{locks}{$token} = $l;
@@ -241,6 +249,7 @@ my %MIME = (txt => 'text/plain', md => 'text/markdown', html => 'text/html', htm
             mp4 => 'video/mp4', mov => 'video/quicktime', mp3 => 'audio/mpeg', m4a => 'audio/mp4', doc => 'application/msword', docx => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
 sub _ext ($n) { return lc(($n // '') =~ /\.([A-Za-z0-9]+)$/ ? $1 : '') }
 sub _mime ($n) { return $MIME{ _ext($n) } // 'application/octet-stream' }
+sub _mime_cols ($n) { my ($t, $s) = split m{/}, _mime($n), 2; return (mime_type => $t, mime_subtype => $s) }
 sub _kind ($n) { my $m = _mime($n); return $m =~ m{^image/} ? 'image' : $m =~ m{^video/} ? 'video' : $m eq 'application/pdf' ? 'pdf' : $m =~ m{^text/} ? 'text' : undef }
 
 1;

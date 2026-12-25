@@ -45,12 +45,15 @@ has accel          => sub { defined $ENV{HEARTH_WEBDAV_ACCEL} ? $ENV{HEARTH_WEBD
 has who_ttl        => 60;        # seconds an answer about a credential is kept
 has lock_default   => 600;       # seconds a lock lives when the client asks for none
 has lock_max       => 3600;      # ... and the most it may ask for
-has layout_ttl     => 60;        # seconds an account's layout marker is remembered
+has layout_ttl     => 10;        # seconds an account's layout marker is remembered (a conversion just done shows within it)
+has maintenance_ttl => 5;        # seconds the store's maintenance flag is remembered
 has owner_max      => 1024;      # the most of a lock's owner string that is kept
 has walk_max       => 5000;      # the most rows a lock check walks under a folder before it gives up looking
 
 use constant PREFIXES => { '' => 1, '/dav' => 1 };    # what X-Hearth-Prefix may say (nginx sets it on drive.<bd>/dav/)
 use constant NOT_CONVERTED => "this account's files have not been converted yet";
+use constant MAINTENANCE_TEXT => 'Drive is being upgraded, back in a few minutes';     # Hearth::Drive::Store::MAINTENANCE_TEXT, the same words
+use constant MAINTENANCE_RETRY => 120;
 use constant ESCAPE => '^A-Za-z0-9\-._~!$&\'()*+,;=:@';    # RFC 3986 pchar: what stays as it is in an href
 
 sub fcfg ($self) { return $self->feature('webdav') }
@@ -154,6 +157,14 @@ sub layout ($self, $account_id) {
     $c->{$account_id} = { layout => $l, until => time + $self->layout_ttl };
     return $l;
 }
+# is the drive in maintenance (hearth drive maintenance on: the store's flag, every node reads it)? remembered maintenance_ttl seconds
+sub maintenance ($self) {
+    my $m = $self->{maintenance};
+    return $m->{on} if $m && $m->{until} > time;
+    my $on = $self->store->can('maintenance_on') ? (eval { $self->store->maintenance_on } ? 1 : 0) : 0;
+    $self->{maintenance} = { on => $on, until => time + $self->maintenance_ttl };
+    return $on;
+}
 # how many accounts' files are still in the old layout (the health check and the doctor), remembered a minute
 sub unconverted ($self) {
     my $u = $self->{unconverted};
@@ -180,6 +191,13 @@ sub href ($self, $prefix, $parts, $is_dir = 0) {
     my $h = $prefix . '/' . join('/', map { url_escape(encode('UTF-8', $_), ESCAPE) } @$parts);
     $h .= '/' if $is_dir && @$parts;
     return $h;
+}
+# the row's type and subtype (Hearth::Drive::Store keeps them apart; a mime_type with a slash is whole already)
+sub content_type_of ($item) {
+    my $t = $item->{mime_type};
+    return 'application/octet-stream' unless defined $t && length $t;
+    return $t if $t =~ m{/};
+    return defined $item->{mime_subtype} && length $item->{mime_subtype} ? "$t/$item->{mime_subtype}" : $t;
 }
 sub etag_of ($item) { return $item->{is_dir} ? qq{"d$item->{item_id}-} . ($item->{mtime} // 0) . '"' : qq{"$item->{blob}-} . ($item->{mtime} // 0) . '"' }
 # an epoch from what a store gives: a number, or the database's timestamp text
@@ -228,7 +246,8 @@ sub put_begin ($self, $tx) {
     my $who = $self->who($req, $tx->remote_address);
     return $fail->($who->{status}, $self->fail_text($who), who => $who) if $who->{status};
     return $fail->(403, Hearth::App::READ_ONLY_TOKEN) if $who->{scope} eq 'read';
-    return $fail->(503, NOT_CONVERTED) if $self->layout($who->{account_id}) ne 'blobs-v1';
+    return $fail->(503, MAINTENANCE_TEXT, retry => MAINTENANCE_RETRY) if $self->maintenance;
+    return $fail->(503, NOT_CONVERTED, retry => 600) if $self->layout($who->{account_id}) ne 'blobs-v1';
     my ($parts, $why) = $self->parse_path($req->url->path->to_string, $prefix);
     return $fail->(400, $why) unless $parts;
     return $fail->(405, 'the root is a folder') unless @$parts;
@@ -357,7 +376,7 @@ sub props_of ($self, $item, $prefix, $parts, $who, %o) {
     $p{supportedlock} = '<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>';
     $p{lockdiscovery} = join '', map { $_->{item_id} == $item->{item_id} ? $self->activelock_xml($_, $prefix, $parts, $item->{is_dir}) : $self->activelock_xml($_, $prefix, $self->lockroot_parts($_, $item->{account_id}, $parts), 1) } @{ (eval { $self->store->locks_on($item, inherited => 1) }) // [] };
     if ($item->{is_dir}) { $p{getcontenttype} = 'httpd/unix-directory' }
-    else { $p{getcontentlength} = $item->{size} // 0; $p{getcontenttype} = xml_escape($item->{mime_type} // 'application/octet-stream') }
+    else { $p{getcontentlength} = $item->{size} // 0; $p{getcontenttype} = xml_escape(content_type_of($item)) }
     if ($item->{is_dir} && $o{quota}) {    # the folder's quota: what the account uses and what is left (RFC 4331; Finder shows free space)
         my ($used) = eval { $self->store->usage($who->{account_id}) };
         my $limit = $self->limit_bytes($who->{account_id});
@@ -453,6 +472,7 @@ sub dispatch ($c) {
     return $c->plain(405, "$m is not a WebDAV method here", Allow => join(', ', @{ +DAV_METHODS })) unless grep { $_ eq $m } @{ +DAV_METHODS };
     my $who = $c->who or return;
     $c->stash(who => $who, prefix => $c->app->prefix_of($c->req));
+    return $c->plain(503, Hearth::WebDAV::App::MAINTENANCE_TEXT, 'Retry-After' => Hearth::WebDAV::App::MAINTENANCE_RETRY) if $c->app->maintenance;
     return $c->plain(503, Hearth::WebDAV::App::NOT_CONVERTED, 'Retry-After' => 600) if $c->app->layout($who->{account_id}) ne 'blobs-v1';
     return $c->plain(403, Hearth::App::READ_ONLY_TOKEN) if $who->{scope} eq 'read' && $m !~ /^(?:GET|HEAD|PROPFIND|OPTIONS)$/;
     my ($parts, $why) = $c->app->parse_path($c->req->url->path->to_string, $c->stash('prefix'));
@@ -573,7 +593,7 @@ sub mkcol ($c) {
     return $c->plain(405, 'something of that name is there already') if $c->item;
     my $parent = $c->parent or return $c->plain(409, 'the folder this would go in does not exist');
     $c->may_write(undef, $parent) or return;
-    eval { $c->app->store->make_folder($parent, $parts->[-1]) } or return $c->plain(($@ // '') =~ /^exists/ ? 405 : 500, 'the folder could not be made: ' . errmsg($@));
+    eval { $c->app->store->make_folder($parent, $parts->[-1]) } or return $c->plain(($@ // '') =~ /^exists/ ? 405 : ($@ // '') =~ /^bad name/ ? 400 : 500, 'the folder could not be made: ' . errmsg($@));
     return $c->plain(201, 'Created');
 }
 
@@ -592,7 +612,7 @@ sub get ($c) {
         return $c->render(text => '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' . xml_escape($title) . '</title></head><body><h1>' . xml_escape($title) . "</h1>\n<ul>\n" . join("\n", @rows) . "\n</ul>\n<p>A WebDAV share: mount it with a file manager (docs/webdav.md).</p></body></html>\n", status => 200);
     }
     my $name = $item->{name} // 'file';
-    $h->content_type($item->{mime_type} // 'application/octet-stream');
+    $h->content_type(Hearth::WebDAV::App::content_type_of($item));
     $h->header('X-Content-Type-Options' => 'nosniff');
     $h->last_modified(Mojo::Date->new(Hearth::WebDAV::App::epoch($item->{mtime}) // time));
     $h->content_disposition('inline; filename="' . (encode('UTF-8', $name) =~ s/[^\x20-\x7e]|["\\]/_/gr) . "\"; filename*=UTF-8''" . Mojo::Util::url_escape(encode('UTF-8', $name)));
@@ -618,7 +638,7 @@ sub put ($c) {
     if (my $e = $put->{error}) {
         my ($status, $text, %more) = @$e;
         return $c->refuse($more{who}) if $more{who};
-        return $c->plain($status, $text);
+        return $c->plain($status, $text, ($more{retry} ? ('Retry-After' => $more{retry}) : ()));
     }
     my $row = $put->{row} or return $c->plain(500, 'the upload was not prepared');
     $put->{done} = 1;
@@ -673,14 +693,14 @@ sub _copy_move ($c, $moving) {
     if ($have) { eval { $store->trash($have) } or return $c->plain(500, 'the destination could not be replaced: ' . errmsg($@)) }
     my $ok = eval {
         if ($moving) {
-            $store->move($item, $dparent) unless defined $item->{parent_id} && $item->{parent_id} == $dparent->{item_id};
-            $store->rename($item, $dest->[-1]) unless $item->{name} eq $dest->[-1];
+            if (defined $item->{parent_id} && $item->{parent_id} == $dparent->{item_id}) { $store->rename($item, $dest->[-1]) unless $item->{name} eq $dest->[-1] }
+            else { $store->move($item, $dparent, name => $dest->[-1]) }
         }
         elsif ($item->{is_dir} && $depth eq '0') { $store->make_folder($dparent, $dest->[-1]) }
         else { $store->copy($item, $dparent, $dest->[-1]) }
         1;
     };
-    return $c->plain(($@ // '') =~ /^exists/ ? 412 : ($@ // '') =~ /itself/ ? 403 : 500, "the $verb failed: " . errmsg($@)) unless $ok;
+    return $c->plain(($@ // '') =~ /^exists/ ? 412 : ($@ // '') =~ /itself|same account|in the way/ ? 403 : ($@ // '') =~ /^bad name/ ? 400 : 500, "the $verb failed: " . errmsg($@)) unless $ok;
     return $c->plain($have || $same ? 204 : 201, $have || $same ? 'No Content' : 'Created');
 }
 
@@ -743,7 +763,8 @@ sub lock ($c) {
     if (my $l = $app->lock_blocks($if, $item, inherited => 1)) { return $c->plain(423, 'that ' . ($item->{is_dir} ? 'folder' : 'file') . ' is locked already') }
     if ($depth eq 'infinity' && $item->{is_dir} && $app->lock_under($item, $if)) { return $c->plain(423, 'something in that folder is locked already') }
     if (my @mine = @{ $app->store->locks_on($item) }) { return $c->plain(423, 'that ' . ($item->{is_dir} ? 'folder' : 'file') . ' is locked already') }
-    my $lock = eval { $app->store->lock($item, owner => $owner, depth => $depth, timeout => $timeout) } or return $c->plain(500, 'the lock could not be taken: ' . errmsg($@));
+    my $lock = eval { $app->store->lock($item, owner => $owner, depth => $depth, timeout => $timeout) }
+        or return $c->plain(($@ // '') =~ /^locked/ ? 423 : 500, ($@ // '') =~ /^locked/ ? 'that ' . ($item->{is_dir} ? 'folder' : 'file') . ' is locked already' : 'the lock could not be taken: ' . errmsg($@));
     Hearth::App::Metrics::count($app, 'hearth_webdav_locks_total');
     my $active = { token => $lock->{token}, item_id => $item->{item_id}, owner => $owner, depth => $depth, expires_at => $lock->{expires_at} };
     $c->res->headers->header('Lock-Token' => '<' . Hearth::WebDAV::App::token_out($lock->{token}) . '>');
