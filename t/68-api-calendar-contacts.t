@@ -564,6 +564,9 @@ $app->hearth({ base_domain => 'example.com', features => { api => {}, identity =
 spew_atomic("$d/resolv.conf", "nameserver 127.0.0.53\n");
 delete $_->{public} for map { @{ $_->{facts}{dkim} } } @{ $rq->{facts} }[0, 1];
 $t->get_ok('/api/v1/admin/domains/example.com' => \%admin)->status_is(200)->json_is('/dkim/0/published' => undef)->json_is('/dkim/0/record_present' => Mojo::JSON->true, 'no key in the facts: the record is seen, whether it matches cannot be said');
+# a null MX ("0 .") comes out of the probe with the root as nothing: spelt as the RFC does
+{ local $app->{dns_probe} = sub ($server, $name, $type) { return { answers => [ { type => 'MX', data => '0 ' }, { type => 'TXT', data => '"x"' } ] } };
+  is_deeply Hearth::API::Admin::dns_txt($app, '127.0.0.53', 'example.com', 'MX'), ['0 .'], 'the null MX is "0 ."'; is_deeply Hearth::API::Admin::dns_txt($app, '127.0.0.53', 'example.com', 'TXT'), ['x'], 'a TXT: the strings joined'; }
 # Hearth::Identity::Admin::domain on its own: nothing known
 is_deeply Hearth::Identity::Admin::domain('x.example', [], {}, base => 'x.example'), { domain => 'x.example', base => JSON::PP::true, accounts => 0, aliases => 0, blocked => 0, mail_host => undef, dmarc_policy => undef, dkim_selector => undef, dkim => [] }, 'no facts, no counts: zeros and nulls';
 

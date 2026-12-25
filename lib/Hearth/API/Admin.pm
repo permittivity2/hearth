@@ -307,7 +307,8 @@ sub dns_txt ($app, $server, $name, $type) {
     my $probe = $app->{dns_probe} // sub ($server, $name, $type) { require Hearth::DNS::Probe; return Hearth::DNS::Probe::query($server, $name, $type, 2) };
     my $r = $probe->($server, $name, $type);
     my @d = map { $_->{data} // '' } grep { ($_->{type} // '') eq $type } @{ $r->{answers} // [] };
-    return $type eq 'TXT' ? [ map { join '', /"([^"]*)"/g } @d ] : \@d;
+    return [ map { join '', /"([^"]*)"/g } @d ] if $type eq 'TXT';
+    return [ map { s/^(\d+)\s*$/$1 ./r } @d ];        # a null MX ("0 .") comes out of the probe with the root as nothing: spelt as the RFC does
 }
 # what DNS publishes for a domain now: the MX records, the SPF and DMARC TXTs, and per DKIM selector whether the key the mail
 # nodes report is the one out there; { resolver, checked_at, mx, spf, dmarc, error } and `published` set on the selector rows
