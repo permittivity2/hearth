@@ -1,3 +1,34 @@
+hearthd (0.101.0) unstable; urgency=medium
+
+  [ api ]
+  * Phase 5, the reference polished: every ability's page carries who may
+    call it, a typed parameter table, the errors, and four worked examples
+    written from its record -- cURL, hearth-cli (the exact line; "Not in
+    hearth-cli" where none), Perl (Mojo::UserAgent) and MCP (the tool and
+    a tools/call body). llms.txt names each ability's hearth-cli words and
+    MCP tool; reference.json carries them as data; getting-started shows
+    the three ways in (curl, hearth-cli, an app over OAuth and MCP), the
+    one-token rule and the limits; the Claude Code skill lists the
+    families and when to use MCP instead.
+  * A browser view of the reference at api.<base_domain>/ in the suite's
+    look, behind the suite sign-in (the cookie or a bearer): a side nav
+    with a search box, the families with counts, every ability a section
+    with the four examples in tabs, filtered by the role as the files are;
+    /reference/<id> for one ability; a stranger in a browser is sent to
+    the login, curl keeps its 401. Rendered live from the records, never
+    from the Markdown, so the two cannot drift.
+  * developer.<base_domain> answers every path with a 301 to
+    https://api.<base_domain>/ (old links keep landing somewhere).
+  * The account page links "the API reference, as you" and "Apps and AI
+    clients".
+  * hearth-cli's command mapping exists in Perl too (Hearth::API::CLI) for
+    the pages; the tests run the Python over the same index and fail on
+    any difference.
+
+  [ web ]
+  * A redirect site may drop the request path (keep_path: 0).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 14:55:09 -0600
 hearthd (0.100.0) unstable; urgency=medium
 
   [ drive ]
