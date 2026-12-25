@@ -316,8 +316,8 @@ SKIP: {
     my %tok = (read => 'r' x 48, write => 'w' x 48, admin => 'a' x 48, bobadmin => 'b' x 48, bob => 'c' x 48);
     $S->{api_tokens} = { $tok{read}  => { account_id => 1, kind => 'personal', scope => 'read',  name => 'phone', session_id => undef, expires_at => '2027-06-01 00:00:00+00' },
                          $tok{write} => { account_id => 1, kind => 'session',  scope => 'write', name => undef,   session_id => 's1', expires_at => '2026-12-25 09:00:00+00' },
-                         $tok{admin} => { account_id => 1, kind => 'personal', scope => 'admin', name => 'ops',   session_id => undef, expires_at => undef },
-                         $tok{bobadmin} => { account_id => 2, kind => 'personal', scope => 'admin', name => 'fleet', session_id => undef },
+                         $tok{admin} => { account_id => 1, kind => 'admin',    scope => 'admin', name => undef,   session_id => 's1', expires_at => '2026-12-24 10:00:00+00' },   # the one-hour admin token of the step-up
+                         $tok{bobadmin} => { account_id => 2, kind => 'admin', scope => 'admin', name => undef, session_id => 's2' },   # an admin token of an account without the role (the role went after the step-up)
                          $tok{bob}   => { account_id => 2, kind => 'session',  scope => 'write', name => undef,   session_id => 's2' } };
     my $H = sub ($which) { return { Authorization => "Bearer $tok{$which}" } };
     my $last_event = sub { my $e = $S->{events}[-1]; return { %$e, d => JSON::PP->new->decode($e->{details}) } };
@@ -393,8 +393,12 @@ SKIP: {
     $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => { enabled => Mojo::JSON->false })->status_is(200)->json_is('/enabled' => Mojo::JSON->false);
     is $BL->{optout}{1}, 1, 'the opt-out row'; is $last_event->()->{event}, 'blocklink.off'; is $last_event->()->{d}{via}, 'api'; ok !exists $last_event->()->{d}{token}, 'a session token has no name';
     $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->json_is('/enabled' => Mojo::JSON->false);
-    $t->put_ok('/api/v1/settings/block-link' => $H->('admin') => json => { enabled => 'true' })->status_is(200)->json_is('/enabled' => Mojo::JSON->true, 'the word true works too');
+    $t->put_ok('/api/v1/settings/block-link' => $H->('read') => json => { enabled => 'true' })->status_is(403);
+    $S->{api_tokens}{ 'n' x 48 } = { account_id => 1, kind => 'personal', scope => 'write', name => 'ops', session_id => undef };
+    $t->put_ok('/api/v1/settings/block-link' => { Authorization => 'Bearer ' . ('n' x 48) } => json => { enabled => 'true' })->status_is(200)->json_is('/enabled' => Mojo::JSON->true, 'the word true works too');
     is $last_event->()->{d}{token}, 'ops', 'a personal token is named in the audit';
+    $t->put_ok('/api/v1/settings/block-link' => $H->('admin') => json => { enabled => 'true' })->status_is(200, 'the admin token writes like a write token');
+    ok !exists $last_event->()->{d}{token}, 'and has no name in the audit';
     $t->put_ok('/api/v1/settings/block-link' => $H->('write') => json => {})->status_is(400)->json_is('/error' => 'enabled must be true or false');
     $BL->{tables} = 0;
     $t->get_ok('/api/v1/settings/block-link' => $H->('read'))->status_is(404)->json_is('/error' => 'the block link is not set up in this suite');
@@ -403,10 +407,11 @@ SKIP: {
 
     # ---- admin: the guards
     $t->get_ok('/api/v1/admin/accounts')->status_is(401);
-    $t->get_ok('/api/v1/admin/accounts' => $H->('read'))->status_is(403)->json_is('/error' => 'needs an admin token');
-    $t->get_ok('/api/v1/admin/accounts' => $H->('write'))->status_is(403)->json_is('/error' => 'needs an admin token', 'an admin\'s write token is not enough');
-    $t->get_ok('/api/v1/admin/accounts' => $H->('bobadmin'))->status_is(403)->json_is('/error' => 'needs the admin role', 'an admin-scoped token of a plain account');
-    $t->post_ok('/api/v1/admin/requests' => $H->('bob') => json => { kind => 'fleet.upgrade' })->status_is(403)->json_is('/error' => 'needs an admin token');
+    my $needed = 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
+    $t->get_ok('/api/v1/admin/accounts' => $H->('read'))->status_is(403)->json_is('/error' => $needed)->json_is('/how' => '/auth/admin-token', 'an admin\'s read token: the step-up\'s token is what it lacks');
+    $t->get_ok('/api/v1/admin/accounts' => $H->('write'))->status_is(403)->json_is('/error' => $needed, 'an admin\'s write token is not enough');
+    $t->get_ok('/api/v1/admin/accounts' => $H->('bobadmin'))->status_is(403)->json_is('/error' => 'needs the admin role', 'an admin token of a plain account');
+    $t->post_ok('/api/v1/admin/requests' => $H->('bob') => json => { kind => 'fleet.upgrade' })->status_is(403)->json_is('/error' => 'needs the admin role');
     my $A = $H->('admin');
     # ---- accounts: search and lists
     $t->get_ok('/api/v1/admin/accounts' => $A)->status_is(200)->json_is('/total' => 3)->json_is('/items/0/email' => 'ann@example.com')->json_is('/items/0/roles' => ['admin', 'user'])->json_is('/items/0/created_at' => '2026-12-01T09:00:00Z')
@@ -543,7 +548,7 @@ SKIP: {
     {
         my $t2 = Test::Mojo->new('Hearth::API::App'); my $app2 = $t2->app;
         $app2->hearth({ base_domain => 'example.com', features => { api => {}, identity => {}, web => {} } });
-        my $S2 = FakeStore->new; $S2->{api_tokens} = { $tok{admin} => { account_id => 1, kind => 'personal', scope => 'admin', name => 'ops' } }; $app2->identity($S2);
+        my $S2 = FakeStore->new; $S2->{api_tokens} = { $tok{admin} => { account_id => 1, kind => 'admin', scope => 'admin', name => undef, session_id => 's1' } }; $app2->identity($S2);
         $S2->add_alias(1, 'sales@example.com');
         $t2->get_ok('/api/v1/account' => $A)->status_is(200)->json_is('/limits' => {})->json_is('/usage' => {});
         $t2->get_ok('/api/v1/addresses' => $A)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/address' => 'sales@example.com');

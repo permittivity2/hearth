@@ -147,6 +147,9 @@ sub check ($self) {
     my $f = $self->fcfg;
     push @{ $r->{problems} }, 'features.api.token_seconds must be a whole number of seconds' if defined $f->{token_seconds} && (ref $f->{token_seconds} || $f->{token_seconds} !~ /^[1-9]\d*$/);
     push @{ $r->{notes} }, 'the reference is not written yet (sudo hearth api docs)' unless -f $self->docs_dir . '/llms.txt';
+    # the second factor's app keys are sealed under the suite's login secret (docs/login.md "The second factor"): without it here
+    # no step-up can be checked on this node
+    push @{ $r->{notes} }, 'no login secret here (' . Hearth::Daemon::secrets_dir() . '/login.secret): the second factor and the admin step-up cannot be checked on this node until hearth export | import brings it' unless -f Hearth::Daemon::secrets_dir() . '/login.secret';
     # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
     my $cfg = eval { $self->config->load };
     if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && Hearth::DB::Client::secret_readable($cfg) && $self->config->is_enabled('identity')) {

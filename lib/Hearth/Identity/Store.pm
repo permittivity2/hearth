@@ -3,11 +3,13 @@ use v5.36;
 use Digest::SHA qw(sha256_hex);
 use JSON::PP ();
 use Hearth::Util ();
+use Hearth::Identity::TOTP ();
 
 # The SQL behind `hearth account`. One object per database handle; every method
 # is one small statement or transaction. Emails are matched case-insensitively.
 
-sub new ($class, %o) { return bless { dbh => $o{dbh} }, $class }
+# key => the login secret (the tests): what the second factor's app keys are sealed with; read from its file otherwise
+sub new ($class, %o) { return bless { dbh => $o{dbh}, key => $o{key} }, $class }
 sub dbh ($self) { $self->{dbh} }
 
 sub find ($self, $email) {
@@ -34,6 +36,12 @@ sub api_cols ($self) {
     return $self->{api_cols} if defined $self->{api_cols};
     my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'via'") };
     return $self->{api_cols} = $ok ? 1 : 0;
+}
+# ...and sessions.second_factor_at (the second factor's tables with it) since identity 011. Checked once per handle.
+sub sf_cols ($self) {
+    return $self->{sf_cols} if defined $self->{sf_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'sessions' AND column_name = 'second_factor_at'") };
+    return $self->{sf_cols} = $ok ? 1 : 0;
 }
 
 # the accounts: the active and disabled ones by default -- an archived account is out of the day-to-day lists, a
@@ -154,11 +162,13 @@ sub create_session ($self, %s) {
     $self->_audit($s{account_id}, 'login.ok', { client => $s{client}, (defined $s{via} ? (via => $s{via}) : ()) });
     return 1;
 }
-# the live session with its account, or undef (expired, unknown, or the account is not active)
+# the live session with its account, or undef (expired, unknown, or the account is not active); second_factor_epoch
+# (identity 011) says when the session last proved the second factor, as unix seconds, undef when it never did
 sub session ($self, $id) {
     my $recovery = $self->api_cols ? 'a.recovery_email, ' : '';
+    my $sf = $self->sf_cols ? 'extract(epoch FROM s.second_factor_at)::bigint AS second_factor_epoch, ' : '';
     return $self->{dbh}->selectrow_hashref(<<"SQL", undef, $id);
-SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery
+SELECT s.session_id, s.account_id, s.expires_at, s.created_at, s.last_seen_at, s.client, a.email, a.display_name, a.status, $recovery$sf
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.sessions s JOIN identity.accounts a USING (account_id)
  WHERE s.session_id = ? AND s.expires_at > now() AND a.status = 'active'
@@ -314,13 +324,15 @@ sub remove_alias ($self, $address) {
 }
 
 # the audit log, newest first: everything, or one account's (by the address an event names -- failed sign-ins carry
-# the email, not an account id); before => an audit_id gives the rows older than that one (the API pages with it)
+# the email, not an account id); before => an audit_id gives the rows older than that one (the API pages with it);
+# event => one event alone (the account page's last step-ups)
 sub _audit_where ($self, %o) {
     my (@where, @bind);
     if (defined $o{email}) {
         push @where, "(acc.email IS NOT NULL AND lower(acc.email) = lower(?) OR a.details->>'email' = lower(?))";
         push @bind, $o{email}, $o{email};
     }
+    if (defined $o{event}) { push @where, 'a.event = ?'; push @bind, $o{event} }
     if (defined $o{before} && $o{before} =~ /^\d+$/) { push @where, 'a.audit_id < ?'; push @bind, $o{before} + 0 }
     return (\@where, \@bind);
 }
@@ -403,19 +415,25 @@ SQL
 }
 sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, sha256_hex($raw // '')) + 0 }
 
-# ---- the API's tokens (schema 010; docs/api.md) ----
+# ---- the API's tokens (schema 010 and 011; docs/api.md) ----
 # api.<base_domain> signs a client in for a session of its own and hands it an access token (client `hearth-api`,
-# kind access, a day by default) with a refresh token (kind refresh, the session's life) -- the page's session
-# machinery underneath, so one logout ends everything -- or a person mints a personal token (kind personal, no
-# session, a name and a scope: read, write or admin) that outlives sign-ins. Only SHA-256 hashes are stored; a token
-# is shown once. The API's daemon calls these; its handlers read the config (the lives) and pass them in.
+# kind access, scope write, a day by default) with a refresh token (kind refresh, the session's life) -- the page's
+# session machinery underneath, so one logout ends everything -- or a person mints a personal token (kind personal, no
+# session, a name and a scope: read or write) that outlives sign-ins. An administrator steps up with the second factor
+# (below) for an admin token (kind admin, scope admin, an hour, the same session): the one token the admin abilities
+# take. Only SHA-256 hashes are stored; a token is shown once. The API's daemon calls these; its handlers read the
+# config (the lives) and pass them in.
 use constant API_CLIENT => 'hearth-api';
+use constant ADMIN_TOKEN_SECONDS => 3600;     # the admin token's life, and how long a session's step-up holds on the admin page
+use constant ADMIN_NOT_PERSONAL => 'admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token';
+use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten minutes before the next try is refused (the second factor, below)
 
-# the token behind `Authorization: Bearer`, or undef: an access token of the API's client whose session is alive, or
-# a personal token, not expired, of an active account (its status is read every time: suspended or archived is
-# refused at once). { account_id, email, display_name, roles => [..], status, kind => 'session' | 'personal', scope,
-# token_hash, session_id (undef for personal), name (personal), expires_at }. Says when the token was last used, at
-# most once a minute (every call would be a write otherwise); a session token keeps its session's last_seen_at too.
+# the token behind `Authorization: Bearer`, or undef: an access or admin token of the API's client whose session is
+# alive, or a personal token, not expired, of an active account (its status is read every time: suspended or archived
+# is refused at once). { account_id, email, display_name, roles => [..], status, kind => 'session' | 'personal' |
+# 'admin', scope, token_hash, session_id (undef for personal), name (personal), expires_at }. Says when the token was
+# last used, at most once a minute (every call would be a write otherwise); a session token keeps its session's
+# last_seen_at too.
 sub api_token_resolve ($self, $raw) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
     my $t = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT) or return undef;
@@ -423,14 +441,14 @@ SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expi
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
   LEFT JOIN identity.sessions s ON s.session_id = t.session_id
- WHERE t.token_hash = ? AND t.client_id = ? AND t.kind IN ('access', 'personal') AND t.expires_at > now()
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind IN ('access', 'personal', 'admin') AND t.expires_at > now()
    AND (t.kind = 'personal' OR (s.session_id IS NOT NULL AND s.expires_at > now()))
 SQL
     return undef unless ($t->{status} // '') eq 'active';
-    $t->{kind} = $t->{kind} eq 'access' ? 'session' : 'personal';
+    $t->{kind} = $t->{kind} eq 'access' ? 'session' : $t->{kind};
     $t->{roles} = [ grep { length } split /,/, $t->{roles} // '' ];
     $self->{dbh}->do("UPDATE identity.oauth_tokens SET last_used_at = now() WHERE token_hash = ? AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", undef, $t->{token_hash});
-    $self->touch_session($t->{session_id}) if $t->{kind} eq 'session';
+    $self->touch_session($t->{session_id}) if $t->{kind} ne 'personal';
     return $t;
 }
 # the public handle of a personal token, as the lists and the revoke verb name it: the first 12 characters of its hash
@@ -440,9 +458,8 @@ sub personal_token_id ($raw) { return substr(sha256_hex($raw // ''), 0, 12) }
 # the failure, as the sign-in page does), else a new session (via 'api', with the client's address and user agent) and
 # its first pair: { token, refresh_token, expires_in, account_id, email, roles, scope }. Options: ip, ua, token_seconds
 # (the access token's life, 86400), session_days (the session's and the refresh token's, 30).
-# The scope of a sign-in token is the account's full power -- the person just typed the password: admin when the
-# account holds the admin role at sign-in, write otherwise (only a personal token is narrowed, by choice); a refresh
-# keeps it.
+# A sign-in token has the scope write, an administrator's too: the admin abilities take the one-hour admin token the
+# step-up mints (admin_step_up), never a token that lives a day on a password alone. A refresh keeps the scope.
 sub api_login ($self, $email, $password, %o) {
     require Hearth::Identity::Password;
     my $a = (defined $email && $email =~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/) ? $self->find($email) : undef;
@@ -450,7 +467,7 @@ sub api_login ($self, $email, $password, %o) {
     my ($secs, $days) = (int($o{token_seconds} // 86400) || 86400, int($o{session_days} // 30) || 30);
     my ($sid, $access, $refresh) = (_random(48), _random(48), _random(48));
     my @roles = $self->roles_of($a->{account_id});
-    my $scope = (grep { $_ eq 'admin' } @roles) ? 'admin' : 'write';
+    my $scope = 'write';
     my $dbh = $self->{dbh};
     $dbh->begin_work;
     eval {
@@ -515,25 +532,27 @@ SQL
     return $out->{none} ? undef : $out;
 }
 
-# a sign-out through the API: the session behind an access or refresh token of the API's goes, and with it every token
-# of that session (the CASCADE). 1, or 0 when the token is not one of those (unknown, or a personal token -- those are
-# revoked, not signed out).
+# a sign-out through the API: the session behind an access, admin or refresh token of the API's goes, and with it every
+# token of that session (the CASCADE). 1, or 0 when the token is not one of those (unknown, or a personal token --
+# those are revoked, not signed out).
 sub end_session_of_token ($self, $raw) {
     return 0 unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
-    my $t = $self->{dbh}->selectrow_hashref("SELECT session_id, account_id FROM identity.oauth_tokens WHERE token_hash = ? AND client_id = ? AND kind IN ('access', 'refresh') AND session_id IS NOT NULL", undef, sha256_hex($raw), API_CLIENT) or return 0;
+    my $t = $self->{dbh}->selectrow_hashref("SELECT session_id, account_id FROM identity.oauth_tokens WHERE token_hash = ? AND client_id = ? AND kind IN ('access', 'refresh', 'admin') AND session_id IS NOT NULL", undef, sha256_hex($raw), API_CLIENT) or return 0;
     $self->{dbh}->do('DELETE FROM identity.sessions WHERE session_id = ?', undef, $t->{session_id});
     $self->_audit($t->{account_id}, 'logout', { via => 'api' });
     return 1;
 }
 
-# a personal token: name (up to 64 characters), scope (read | write | admin; write by default -- the caller decides
-# who may ask for admin), days (its life, 365 by default, 3650 at most). Returns the token itself, to be shown once.
+# a personal token: name (up to 64 characters), scope (read | write; write by default -- admin is refused: admin
+# abilities run on the one-hour admin token, never on a token that outlives sign-ins), days (its life, 365 by default,
+# 3650 at most). Returns the token itself, to be shown once.
 sub create_personal_token ($self, $id, %o) {
     my $name = ($o{name} // '') =~ s/^\s+|\s+$//gr;
     die "a token needs a name\n" unless length $name;
     die "a token's name is at most 64 characters\n" if length $name > 64;
     my $scope = $o{scope} // 'write';
-    die "a token's scope is read, write or admin\n" unless $scope =~ /^(read|write|admin)$/;
+    die ADMIN_NOT_PERSONAL . "\n" if $scope eq 'admin';
+    die "a token's scope is read or write\n" unless $scope =~ /^(read|write)$/;
     my $days = $o{days} // 365;
     die "a token lives between 1 and 3650 days\n" unless $days =~ /^\d+$/ && $days >= 1 && $days <= 3650;
     my $raw = _random(48);
@@ -566,6 +585,145 @@ sub set_recovery_email ($self, $id, $email) {
     $self->_audit($id, defined $email ? 'recovery.set' : 'recovery.cleared', { (defined $email ? (address => $email) : ()) });
     return 1;
 }
+
+# ---- the second factor and the admin step-up (schema 011; docs/login.md "The second factor") ----
+# An authenticator app (TOTP, RFC 6238: Hearth::Identity::TOTP) per account, with ten one-time recovery codes. The
+# app's key is kept sealed under the suite's login secret -- /etc/hearth/secrets/login.secret, which every login and
+# api node holds (hearth export | import carries it) -- so a copy of the database alone gives up no keys; the recovery
+# codes are hashed like the other one-time secrets. An unconfirmed enrolment counts for nothing until the first code
+# proves the app has the key. An administrator proves the factor to step up: sessions.second_factor_at says when the
+# session last did (the admin page asks again after an hour), and the API's admin abilities take the one-hour admin
+# token the step-up mints. Wrong codes are audit rows (second_factor.failed); the throttle counts them, like the
+# sign-in's. The daemons and `hearth account 2fa` call these.
+
+# the key the app keys are sealed with: the login secret, read once per store (a test hands one in: key => '...')
+sub second_factor_key ($self) {
+    return $self->{key} if defined $self->{key};
+    my $f = ($ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets') . '/login.secret';
+    return $self->{key} = Hearth::Util::read_secret($f);
+}
+# the account's authenticator app, confirmed or pending, or undef when none is enrolled: { kind, enrolled_at,
+# confirmed_at, last_used_at, confirmed => 1|0 } -- never the key
+sub second_factor_of ($self, $id) {
+    my $f = $self->{dbh}->selectrow_hashref("SELECT kind, enrolled_at, confirmed_at, last_used_at FROM identity.second_factors WHERE account_id = ? AND kind = 'totp'", undef, $id) or return undef;
+    $f->{confirmed} = defined $f->{confirmed_at} ? 1 : 0;
+    return $f;
+}
+# the key of an enrolment not yet confirmed (the page shows its QR again), or undef
+sub pending_totp ($self, $id) {
+    my ($sealed) = $self->{dbh}->selectrow_array("SELECT secret FROM identity.second_factors WHERE account_id = ? AND kind = 'totp' AND confirmed_at IS NULL", undef, $id);
+    return defined $sealed ? Hearth::Identity::TOTP::unseal($sealed, $self->second_factor_key) : undef;
+}
+# start enrolling an authenticator app: a new key, sealed, in an unconfirmed row (an earlier unconfirmed one is
+# replaced), and ten fresh recovery codes (the earlier ones go). Refused while a confirmed app is enrolled: turn that
+# one off first (an attacker holding a token must not swap the factor). Returns { secret => the base32 key,
+# recovery_codes => [ten] }, shown once.
+sub enrol_totp ($self, $id) {
+    my $cur = $self->second_factor_of($id);
+    die "a second factor is enrolled already: turn it off first\n" if $cur && $cur->{confirmed};
+    my $secret = Hearth::Identity::TOTP::new_secret();
+    my $sealed = Hearth::Identity::TOTP::seal($secret, $self->second_factor_key);
+    my @codes = map { Hearth::Identity::TOTP::recovery_code() } 1 .. 10;
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $dbh->do(<<'SQL', undef, $id, $sealed);
+INSERT INTO identity.second_factors (account_id, kind, secret, enrolled_at, confirmed_at, last_used_at, last_code_at) VALUES (?, 'totp', ?, now(), NULL, NULL, NULL)
+ON CONFLICT (account_id, kind) DO UPDATE SET secret = EXCLUDED.secret, enrolled_at = now(), confirmed_at = NULL, last_used_at = NULL, last_code_at = NULL
+SQL
+        $dbh->do('DELETE FROM identity.recovery_codes WHERE account_id = ?', undef, $id);
+        $dbh->do('INSERT INTO identity.recovery_codes (code_hash, account_id) VALUES (?, ?)', undef, _recovery_hash($id, $_), $id) for @codes;
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return { secret => $secret, recovery_codes => \@codes };
+}
+# the first code from the app confirms the enrolment: 1 and the factor counts from now on (audited), 0 when the code is
+# wrong or nothing is pending
+sub confirm_totp ($self, $id, $code, %o) {
+    my $row = $self->{dbh}->selectrow_hashref("SELECT secret FROM identity.second_factors WHERE account_id = ? AND kind = 'totp' AND confirmed_at IS NULL", undef, $id) or return 0;
+    my $step = Hearth::Identity::TOTP::verify(Hearth::Identity::TOTP::unseal($row->{secret}, $self->second_factor_key), $code, $o{time} // time) // return 0;
+    $self->{dbh}->do("UPDATE identity.second_factors SET confirmed_at = now(), last_used_at = now(), last_code_at = ? WHERE account_id = ? AND kind = 'totp'", undef, $step, $id);
+    $self->_audit($id, 'second_factor.enrolled', { kind => 'totp', _via(%o) });
+    return 1;
+}
+# a code from the confirmed app: 1 when it is right for this half-minute (one step of drift either way) and was not
+# accepted before -- the row's last_code_at moves to the code's step in the same statement, so two requests with one
+# code cannot both pass -- else 0. Nothing is audited here: the caller records the failure (second_factor_failed) or
+# what the success bought (admin_step_up).
+sub verify_totp ($self, $id, $code, %o) {
+    my $row = $self->{dbh}->selectrow_hashref("SELECT secret, last_code_at FROM identity.second_factors WHERE account_id = ? AND kind = 'totp' AND confirmed_at IS NOT NULL", undef, $id) or return 0;
+    my $step = Hearth::Identity::TOTP::verify(Hearth::Identity::TOTP::unseal($row->{secret}, $self->second_factor_key), $code, $o{time} // time, $row->{last_code_at}) // return 0;
+    my $n = $self->{dbh}->do("UPDATE identity.second_factors SET last_used_at = now(), last_code_at = ? WHERE account_id = ? AND kind = 'totp' AND (last_code_at IS NULL OR last_code_at < ?)", undef, $step, $id, $step);
+    return ($n && $n ne '0E0') ? 1 : 0;
+}
+sub _recovery_hash ($id, $code) { return sha256_hex("$id\n" . Hearth::Identity::TOTP::normalize_recovery($code)) }
+# how many of the account's recovery codes are unspent
+sub recovery_codes_left ($self, $id) {
+    my ($n) = $self->{dbh}->selectrow_array('SELECT count(*) FROM identity.recovery_codes WHERE account_id = ? AND used_at IS NULL', undef, $id);
+    return $n + 0;
+}
+# a recovery code typed in place of the app's: spent in the same statement that checks it (1), or 0 -- only while a
+# confirmed app is enrolled (the codes belong to it). Audited, with how many are left.
+sub spend_recovery_code ($self, $id, $code, %o) {
+    return 0 unless length Hearth::Identity::TOTP::normalize_recovery($code);
+    my $f = $self->second_factor_of($id); return 0 unless $f && $f->{confirmed};
+    my $n = $self->{dbh}->do('UPDATE identity.recovery_codes SET used_at = now() WHERE code_hash = ? AND account_id = ? AND used_at IS NULL', undef, _recovery_hash($id, $code), $id);
+    return 0 unless $n && $n ne '0E0';
+    $self->_audit($id, 'recovery_code.used', { left => $self->recovery_codes_left($id), _via(%o) });
+    return 1;
+}
+# what a person typed, taken as the app's code (six digits) or a recovery code (anything else): 'totp', 'recovery' or
+# undef. The one door the API and the page use; the caller records a failure with second_factor_failed.
+sub second_factor_ok ($self, $id, $code, %o) {
+    return undef unless defined $code && $code =~ /\S/;
+    return $self->verify_totp($id, $code, %o) ? 'totp' : undef if Hearth::Identity::TOTP::normalize($code) =~ /^\d{6}$/;
+    return $self->spend_recovery_code($id, $code, %o) ? 'recovery' : undef;
+}
+# the factor and its recovery codes go: a person turning it off (via page|api, audited second_factor.removed), or an
+# operator resetting it (reset => 1: second_factor.reset, the person told by the caller). 1, or 0 when nothing was enrolled.
+sub remove_second_factor ($self, $id, %o) {
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $n = eval {
+        my $n = $dbh->do("DELETE FROM identity.second_factors WHERE account_id = ?", undef, $id);
+        $n = 0 if !$n || $n eq '0E0';
+        $dbh->do('DELETE FROM identity.recovery_codes WHERE account_id = ?', undef, $id);
+        $dbh->do('UPDATE identity.sessions SET second_factor_at = NULL WHERE account_id = ?', undef, $id);
+        $self->_audit($id, $o{reset} ? 'second_factor.reset' : 'second_factor.removed', { _via(%o) }) if $n;
+        $dbh->commit;
+        $n + 0;
+    };
+    if (!defined $n) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    return $n ? 1 : 0;
+}
+# the step-up, once the code was right: the session's second_factor_at is now (the admin page's gate reads it), and --
+# unless token => 0 (the page needs none) -- an admin token of the API's client is minted on the same session:
+# kind admin, scope admin, ADMIN_TOKEN_SECONDS, dying with the session like an access token. Audited admin.step_up
+# with method (totp | recovery | none, when the suite asks for no factor) and via. Returns { token, expires_in,
+# expires_at (epoch) } -- token undef when none was asked for.
+sub admin_step_up ($self, $id, $session_id, %o) {
+    my $secs = ADMIN_TOKEN_SECONDS;
+    my $raw = (exists $o{token} && !$o{token}) ? undef : _random(48);
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $dbh->do('UPDATE identity.sessions SET second_factor_at = now() WHERE session_id = ?', undef, $session_id);
+        $self->create_oauth_token(token => $raw, kind => 'admin', client_id => API_CLIENT, session_id => $session_id, account_id => $id, seconds => $secs, scope => 'admin') if defined $raw;
+        $self->_audit($id, 'admin.step_up', { method => $o{method} // 'totp', (defined $raw ? (token => 'admin', seconds => $secs) : ()), _via(via => $o{via}), (defined $o{client} ? (client => $o{client}) : ()) });
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return { token => $raw, expires_in => $secs, expires_at => time + $secs };
+}
+# wrong codes for the account in the last N minutes (the throttle: SECOND_FACTOR_TRIES, then the next try is refused)
+sub second_factor_tries ($self, $id, $minutes = 10) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'second_factor.failed' AND account_id = ? AND at > now() - make_interval(mins => ?)", undef, $id, $minutes);
+    return $n + 0;
+}
+sub second_factor_failed ($self, $id, %o) { $self->_audit($id, 'second_factor.failed', { (defined $o{client} ? (client => $o{client}) : ()), _via(%o) }); 1 }
+# the account's last step-ups, newest first (the Security block shows them)
+sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $email, event => 'admin.step_up', limit => $limit) }
 
 # ---- one-time links: a password reset asked for on the sign-in page, an invitation to a new account ----
 # Only the token's SHA-256 is stored; the token travels in the mail (or is handed over) and is

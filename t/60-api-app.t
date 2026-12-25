@@ -25,9 +25,11 @@ require Mojo::JSON;
     sub new { bless { tokens => {
         ('r' x 48) => { %ann, kind => 'personal', scope => 'read',  name => 'phone', session_id => undef },
         ('w' x 48) => { %ann, kind => 'session',  scope => 'write', name => undef,   session_id => 's1' },
-        ('a' x 48) => { %ann, kind => 'personal', scope => 'admin', name => 'ops',   session_id => undef },   # admin scope, no admin role
-        ('b' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [ 'admin', 'user' ], kind => 'personal', scope => 'admin', name => 'fleet', session_id => undef },
-        ('s' x 48) => { %ann, account_id => 2, email => 'bob@example.com', roles => 'admin,user', kind => 'session', scope => 'admin', name => undef, session_id => 's2' },   # roles as a session row spells them
+        ('a' x 48) => { %ann, kind => 'admin', scope => 'admin', name => undef, session_id => 's1' },   # the admin token of an account without the admin role
+        ('b' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [ 'admin', 'user' ], kind => 'admin', scope => 'admin', name => undef, session_id => 's2' },
+        ('s' x 48) => { %ann, account_id => 2, email => 'bob@example.com', roles => 'admin,user', kind => 'admin', scope => 'admin', name => undef, session_id => 's2' },   # roles as a session row spells them
+        ('x' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [ 'admin', 'user' ], kind => 'session', scope => 'write', name => undef, session_id => 's2' },   # an administrator's sign-in token
+        ('p' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [ 'admin', 'user' ], kind => 'personal', scope => 'write', name => 'fleet', session_id => undef },   # ... and personal token
     }, audit => [], asked => [] }, shift }
     sub api_token_resolve ($self, $raw) { push @{ $self->{asked} }, $raw; die "the database went away\n" if $raw eq ('d' x 48); my $t = $self->{tokens}{$raw} or return undef; return { %$t } }
     sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
@@ -76,6 +78,7 @@ for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' alread
     like $@, qr/\Qability '\E[^']*\Q': $why\E/, "refused: $why";
 }
 is scalar(@{ $app->abilities }) - $n0, 7, 'nothing refused was recorded';
+my $n1 = scalar @{ $app->abilities };     # one more test ability is added below (the scope guard); the health count is read before it
 
 # ---- the index, the health, the unknown path
 $t->get_ok('/api/v1')->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store');
@@ -88,7 +91,7 @@ my %path = map { $_->{id} => $_->{path} } @{ $t->tx->res->json->{abilities} };
 is $path{'end-test-session'}, '/api/v1/test/sessions/{id}', 'the index: a :id placeholder shows as {id}';
 is $path{'unblock-test-address'}, '/api/v1/test/blocks/{address}', 'the index: a #address placeholder shows as {address}';
 is_deeply [ grep { m{/[:#*][A-Za-z_]} } values %path ], [], 'no raw placeholder anywhere in the index';
-$t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n0 + 7);
+$t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n1);
 $t->get_ok('/api/v1/ping')->status_is(200)->json_is('/pong', Mojo::JSON->true, 'an ability for anyone needs no token');
 for my $p ('/api/v1/nothing', '/api/v1/test/me/extra', '/api/v2', '/api', '/nothing/at/all') {
     $t->get_ok($p)->status_is(404)->content_type_like(qr{^application/json})->json_is('/error', 'no such ability', "$p: the JSON 404");
@@ -118,11 +121,21 @@ $t->get_ok('/api/v1/test/me' => $W)->status_is(200)->json_is('/scope', 'write', 
 $t->post_ok('/api/v1/test/poke' => $R => json => { what => 'bear' })->status_is(403)->json_is('/error', 'this token may only read', 'a read token on a write ability');
 is scalar @{ $store->{audit} }, 0, 'nothing audited: the handler never ran';
 $t->post_ok('/api/v1/test/poke' => $W => json => { what => 'bear' })->status_is(201)->json_is('/ok', Mojo::JSON->true, 'a write token writes');
-$t->get_ok('/api/v1/test/admin/fleet' => $W)->status_is(403)->json_is('/error', 'needs an admin token', 'an admin ability with a write token');
-$t->get_ok('/api/v1/test/admin/fleet' => $R)->status_is(403)->json_is('/error', 'needs an admin token', '... or a read token');
+# the admin abilities (docs/api.md "Tokens"): the role first, then the token must be the step-up's one-hour admin token --
+# an administrator's sign-in or personal token hears where to get one
+my $needed = 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
+$t->get_ok('/api/v1/test/admin/fleet' => $W)->status_is(403)->json_is('/error', 'needs the admin role', 'an admin ability with a plain account\'s write token: the role is what it lacks');
+$t->get_ok('/api/v1/test/admin/fleet' => $R)->status_is(403)->json_is('/error', 'needs the admin role', '... or read token');
 $t->get_ok('/api/v1/test/admin/fleet' => $A)->status_is(403)->json_is('/error', 'needs the admin role', 'an admin token of an account without the role');
-$t->get_ok('/api/v1/test/admin/fleet' => $B)->status_is(200)->json_is('/by', 'bob@example.com', 'an admin token of an administrator');
+$t->get_ok('/api/v1/test/admin/fleet' => { Authorization => 'Bearer ' . ('x' x 48) })->status_is(403)->json_is('/error', $needed)->json_is('/how', '/auth/admin-token', 'an administrator\'s sign-in token (write): the one-hour admin token is what it lacks, and how says where');
+$t->get_ok('/api/v1/test/admin/fleet' => { Authorization => 'Bearer ' . ('p' x 48) })->status_is(403)->json_is('/error', $needed, '... an administrator\'s personal token too');
+$t->get_ok('/api/v1/test/admin/fleet' => $B)->status_is(200)->json_is('/by', 'bob@example.com', 'the admin token of an administrator');
 $t->get_ok('/api/v1/test/admin/fleet' => $S)->status_is(200)->json_is('/by', 'bob@example.com', 'roles spelled as a session row has them');
+# the scope guard alone says the same of scope admin
+$app->ability(id => 'admin-scope', title => 'Admin scope', method => 'GET', path => '/test/scope-admin', who => 'signed-in', scope => 'write', summary => 'Asks for scope admin itself.', response => '{}',
+              handler => sub ($c) { my $me = $c->need('admin') or return; $c->render(json => { ok => \1 }) });
+$t->get_ok('/api/v1/test/scope-admin' => { Authorization => 'Bearer ' . ('x' x 48) })->status_is(403)->json_is('/error', $needed)->json_is('/how', '/auth/admin-token', 'need(admin) on a write token');
+$t->get_ok('/api/v1/test/scope-admin' => $B)->status_is(200, 'and passes the admin token');
 $t->get_ok('/api/v1/test/admin/fleet')->status_is(401)->json_is('/error', 'not signed in', 'no token on an admin ability: 401 first');
 $t->delete_ok('/api/v1/test/sessions/abc123' => $W)->status_is(200)->json_is('/id', 'abc123', 'a placeholder in the path');
 $t->delete_ok('/api/v1/test/blocks/shop.you@example.com' => $W)->status_is(200)->json_is('/address', 'shop.you@example.com', 'a #address placeholder takes a segment with dots');
@@ -130,8 +143,10 @@ $t->delete_ok('/api/v1/test/sessions/abc123' => $R)->status_is(403)->json_is('/e
 
 # ---- the audit helper: via api, the account, a personal token's name
 is_deeply $store->{audit}, [ { account_id => 1, event => 'test.poked', details => { via => 'api', what => 'bear' } } ], 'the poke was audited: via api, no token name for a session token';
-$t->post_ok('/api/v1/test/poke' => $B => json => { what => 'badger' })->status_is(201);
+$t->post_ok('/api/v1/test/poke' => { Authorization => 'Bearer ' . ('p' x 48) } => json => { what => 'badger' })->status_is(201);
 is_deeply $store->{audit}[-1], { account_id => 2, event => 'test.poked', details => { via => 'api', what => 'badger', token => 'fleet' } }, 'a personal token: its name is in the row';
+$t->post_ok('/api/v1/test/poke' => $B => json => { what => 'badger' })->status_is(201);
+is_deeply $store->{audit}[-1], { account_id => 2, event => 'test.poked', details => { via => 'api', what => 'badger' } }, 'the admin token: no name, like a session token';
 $app->ability(id => 'anon-audit', title => 'Anonymous audit', method => 'POST', path => '/test/anon', who => 'anyone', summary => 'Audits for an account named in the detail.', response => '{}',
               handler => sub ($c) { $c->audit('test.anon', account_id => 7, note => 'x'); $c->render(json => {}) });
 $t->post_ok('/api/v1/test/anon')->status_is(200);

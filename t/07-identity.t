@@ -87,6 +87,11 @@ like exception(sub { Hearth::Identity::Password::hash('') }), qr/must not be emp
     sub password_hash ($self, $id) { return $self->{accounts}{$id}{hash} }
     sub create_token ($self, $id, $kind, $hours) { my $raw = "tok$kind" . ++$self->{ntok} . ('x' x 30); $self->{tokens}{$raw} = { account_id => $id, kind => $kind, hours => $hours }; $self->_rec('create_token', $id, $kind, $hours); return $raw }
     sub mail_failed ($self, $id, $what, $error) { $self->_rec('mail_failed', $id, $what); 1 }
+    # the second factor (identity 011) as `hearth account 2fa` reads and resets it
+    sub second_factor_of ($self, $id) { my $f = $self->{factors}{$id} or return undef; return { %$f, confirmed => defined $f->{confirmed_at} ? 1 : 0 } }
+    sub recovery_codes_left ($self, $id) { return $self->{factors}{$id}{left} // 0 }
+    sub step_ups ($self, $email, $limit = 5) { return ({ audit_id => 9, at => '2026-12-24 10:00:00+00', event => 'admin.step_up', details => '{"client":"203.0.113.9","method":"totp","via":"api"}', email => $email }) }
+    sub remove_second_factor ($self, $id, %o) { $self->_rec('remove_second_factor', $id, $o{reset} ? 'reset' : 'removed', $o{via}); return delete $self->{factors}{$id} ? 1 : 0 }
     sub owned_rows ($self, $id) { return [ map { { %$_, rows => ($id ? 2 : 0) } } @{ $self->{walk} } ] }
     sub schema_offenders ($self) { return $self->{offenders} }
     sub purge ($self, $id) { delete $self->{accounts}{$id}; $self->_rec('purge', $id); 1 }
@@ -366,6 +371,31 @@ our $mailer = Hearth::Mailer->new(from => 'noreply@example.test', transport => s
     like $out, qr/^created 0 accounts, 7 existed, 0 aliases added, 3 lines skipped$/m, 'a second import changes nothing';
     { open my $in, '<', \"\n"; local *STDIN = $in; ($rc, $out, $err) = run('account', 'import', 'extra') }
     is $rc, 2, 'usage'; like $err, qr/usage: hearth account import/, 'usage text';
+}
+
+# ---- the second factor from the terminal: status, and the operator's reset (audited by the store, the person mailed)
+{
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    is $rc, 0, '2fa status ok' or diag $err; like $out, qr/^ann\@example\.test: no second factor enrolled$/m, 'none enrolled';
+    my $ann = $store->find('ann@example.test');
+    ($rc, $out, $err) = run('account', '2fa', 'reset', 'ann@example.test');
+    is $rc, 1, 'nothing to reset: refused'; like $err, qr/ann\@example\.test has no second factor to reset/;
+    $store->{factors}{ $ann->{account_id} } = { kind => 'totp', enrolled_at => '2026-12-24 09:00:00+00', confirmed_at => undef, last_used_at => undef };
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    like $out, qr/an authenticator app enrolment was started 2026-12-24 09:00:00\+00 and not confirmed yet/, 'a pending enrolment says so';
+    $store->{factors}{ $ann->{account_id} } = { kind => 'totp', enrolled_at => '2026-12-24 09:00:00+00', confirmed_at => '2026-12-24 09:01:00+00', last_used_at => '2026-12-24 10:00:00+00', left => 9 };
+    ($rc, $out, $err) = run('account', '2fa', 'status', 'ann@example.test');
+    like $out, qr/^ann\@example\.test: authenticator app since 2026-12-24 09:00:00\+00, last used 2026-12-24 10:00:00\+00, 9 recovery codes left\n  step-up 2026-12-24 10:00:00 via api from 203\.0\.113\.9$/m, 'the app, the codes left, the last step-ups' or diag $out;
+    ($rc, $out, $err) = run('--json', 'account', '2fa', 'status', 'ann@example.test');
+    my $j = JSON::PP->new->decode($out); is $j->{recovery_codes_left}, 9; is $j->{factor}{confirmed}, 1; is scalar @{ $j->{step_ups} }, 1, '--json: the same as data';
+    @mails = ();
+    ($rc, $out, $err) = run('account', '2fa', 'reset', 'ann@example.test');
+    is $rc, 0, 'reset ok' or diag $err; like $out, qr/the second factor of ann\@example\.test was reset; they enrol again on the account page \(Security\)/, 'says what happened';
+    is_deeply $store->{calls}[-1], [ 'remove_second_factor', $ann->{account_id}, 'reset', 'cli' ], 'the store removed it as a reset, via cli';
+    is scalar @mails, 1, 'the person is mailed'; is $mails[0]{to}, 'ann@example.test'; like $mails[0]{msg}, qr/^Subject: Your second factor at home\.test was reset\r$/m; like $mails[0]{msg}, qr/set up an authenticator app again at https:\/\/login\.example\.test\/account#security/, 'and told where to enrol again';
+    ok !$store->{factors}{ $ann->{account_id} }, 'gone';
+    ($rc, $out, $err) = run('account', '2fa', 'status'); is $rc, 2, 'usage'; like $err, qr/usage: hearth account 2fa status\|reset <email>/;
+    ($rc, $out, $err) = run('account', '2fa', 'frob', 'ann@example.test'); is $rc, 2, 'an unknown action is usage too';
 }
 
 done_testing;

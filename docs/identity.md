@@ -105,9 +105,24 @@ that delivers to the account or forwards to an outside address; CASCADE). `006_t
 tokens (`docs/api.md`) -- `identity.oauth_tokens` takes the kind `personal` (no session; `name`, `scope`,
 `last_used_at`) and the refresh rotation's memory (`successor_hash`, `rotated_at`); `identity.accounts.recovery_email`
 (where a forgot-password link goes when set); `identity.sessions.via` and `user_agent` (a session the API made).
+`011_second_factor.sql`: the second factor (`docs/login.md`, "The second factor") -- `identity.second_factors` (an
+account's authenticator app: the key sealed under the suite's login secret, enrolled, confirmed, last used, the time
+step of the last accepted code), `identity.recovery_codes` (ten one-time codes, hashed, each spent once),
+`identity.sessions.second_factor_at` (when the session last proved the factor), and `identity.oauth_tokens` takes the
+kind `admin` (the API's one-hour admin token); personal tokens of scope admin are revoked by it, each leaving an audit row.
 
 ## The audit log
 Every sign-in, failure, throttle, password change, role change, alias change and status change is a row in
 `identity.audit`. `sudo hearth account audit [<email>] [--last <count>]` shows them newest first (default 50;
 `--json` for the raw rows), for everyone or for one address -- failed sign-ins name the address they were
-for even though no account is linked.
+for even though no account is linked. The second factor's events: `second_factor.enrolled`, `second_factor.removed`
+(the person turned it off), `second_factor.reset` (an operator did), `second_factor.failed` (a wrong code; five in ten
+minutes and the account's next try is refused), `recovery_code.used` (with how many are left), `admin.step_up` (the
+method -- totp or recovery -- and via api or page).
+
+## The second factor from the terminal
+```
+sudo hearth account 2fa status <email>     the authenticator app (since when, last used), recovery codes left, the last step-ups
+sudo hearth account 2fa reset <email>      remove the app and its codes: for an administrator locked out of their app; audited
+                                           (second_factor.reset), the person mailed; they enrol again on the account page
+```

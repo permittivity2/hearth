@@ -40,7 +40,7 @@ sub files ($self) {
 sub show_path ($a) { return '/api/v1' . ($a->{path} =~ s/[:#*]([A-Za-z_]\w*)/{$1}/gr) }
 sub who_text ($a) {
     return 'anyone, no token needed' if $a->{who} eq 'anyone';
-    return 'an administrator, with an admin token' if $a->{who} eq 'admin';
+    return 'an administrator, with the one-hour admin token (admin-token)' if $a->{who} eq 'admin';
     return "a signed-in account, with a token of scope $a->{scope} or above";
 }
 sub params_in ($a, $in) { return grep { ($_->{in} // '') eq $in } @{ $a->{params} // [] } }
@@ -280,11 +280,16 @@ The answer is a new pair and the old refresh token is spent. A refresh whose ans
 may be repeated within five minutes and gets a working pair back, flagged `"recovered": true`. After a sign-out there is
 nothing to refresh: sign in again. A personal token is not refreshed: make a new one.
 
-## 4. Scopes
+## 4. Scopes, and the admin token
 
-A token has a scope: `read` < `write` < `admin`. A sign-in token is `write`; a personal token takes the scope it was
-made with. An ability says what it needs: `read` for looking, `write` for changing, `admin` for the administrator's
-abilities, which also need the account to hold the admin role. A token never has more than its account.
+A token has a scope: `read` < `write` < `admin`. A sign-in token is `write`, an administrator's too; a personal token
+is `read` or `write`. An ability says what it needs: `read` for looking, `write` for changing, `admin` for the
+administrator's abilities. Those take one token only: the **one-hour admin token** from `POST $b/api/v1/auth/admin-token`,
+asked for with a sign-in token of an account that holds the admin role and `{"code": "123456"}` from the authenticator
+app (or `{"recovery_code": "..."}`); when the hour is up, step up again. An administrator without an authenticator app
+enrols one first (`POST $b/api/v1/auth/second-factor/totp`, then `.../totp/confirm` with the app's first code -- or on the
+account page's Security block). A wrong code is 401; five wrong codes in ten minutes, and the account answers 429
+for a while.
 
 ## 5. The statuses
 
@@ -294,7 +299,7 @@ abilities, which also need the account to hold the admin role. A token never has
 | 201 | made |
 | 400 | the request was wrong; `error` says what |
 | 401 | not signed in: no, unknown or expired token (the answer carries `WWW-Authenticate: Bearer`) |
-| 403 | the token may not do this (its scope), or the account lacks the admin role |
+| 403 | the token may not do this (its scope, or an admin ability without the one-hour admin token: `how` says where to get it), or the account lacks the admin role |
 | 404 | no such ability, or no such thing of yours |
 | 409 | it exists already |
 | 410 | a link or an invitation that was spent or has expired |
@@ -333,7 +338,9 @@ Rules:
 - Every answer is JSON; on an error read `error` and stop. Do not retry a 4xx blindly. A 401 on a sign-in token means
   refresh (`POST /api/v1/auth/refresh`); on a personal token, ask the person for a new one.
 - Lists come as `{"items": [...], "total": N}`; follow `next` when it is there.
-- Admin abilities need an admin token of an administrator; do not try them with an ordinary token.
+- Admin abilities need the one-hour admin token: on a 403 whose `how` is `/auth/admin-token`, ask the person for the
+  six-digit code from their authenticator app, `POST $b/api/v1/auth/admin-token` with it and the sign-in token, use the
+  token it answers for the admin calls, and step up again when it expires. Never ask for the code before it is needed.
 - The live index, `$b/api/v1`, says which abilities this server has; a page that is not in `llms.txt` does not exist.
 EOT
 }

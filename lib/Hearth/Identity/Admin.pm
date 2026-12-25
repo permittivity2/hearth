@@ -98,6 +98,8 @@ sub event_words ($event, $d) {
         'alias.added' => 'address added', 'alias.removed' => 'address removed', 'alias.enabled' => 'address resumed', 'alias.disabled' => 'address paused',
         'alias.blocked' => 'address blocked', 'alias.unblocked' => 'address unblocked', 'token.reset' => 'reset link made', 'token.invite' => 'invitation made',
         'logout' => 'signed out',
+        'second_factor.enrolled' => 'authenticator app enrolled', 'second_factor.removed' => 'authenticator app turned off', 'second_factor.reset' => 'second factor reset by an operator',
+        'second_factor.failed' => 'a second-factor code was wrong', 'recovery_code.used' => 'a recovery code was used', 'admin.step_up' => 'stepped up as administrator',
     );
     my $w = $w{$event} // $event;
     $w = ($event eq 'role.granted' ? 'role granted' : 'role revoked') . (defined $d->{role} ? ": $d->{role}" : '') if $event =~ /^role\.(granted|revoked)$/;
@@ -107,6 +109,9 @@ sub event_words ($event, $d) {
     $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the suite's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
     $w .= " ($d->{kind}" . (defined $d->{request_id} ? " #$d->{request_id}" : '') . ')' if $event =~ /^request\./ && defined $d->{kind};
     $w .= " ($d->{name})" if $event =~ /^token\.(created|revoked)$/ && defined $d->{name};
+    $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
+    $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
+    $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};
     $w = 'a mail could not be sent' . (defined $d->{what} ? " ($d->{what})" : '') . (defined $d->{error} ? ": $d->{error}" : '') if $event eq 'mail.failed';
     $w .= " through the API" . (defined $d->{token} ? " (token $d->{token})" : '') if ($d->{via} // '') eq 'api' && $event !~ /^alias\.blocked$/;
     return $w;

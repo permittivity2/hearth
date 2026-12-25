@@ -15,6 +15,7 @@ plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)
 $ENV{MOJO_REVERSE_PROXY} = 1;   # as hearth-login.service runs it: the client address comes from nginx's X-Forwarded-For
 require Hearth::Login::App;
 require Hearth::Login;
+require Hearth::Identity::TOTP;
 
 {
     package FakeStore;
@@ -56,6 +57,7 @@ require Hearth::Login;
     sub _event ($self, $id, $event, $d = {}) { my $k = ++$self->{nev}; push @{ $self->{events} }, { audit_id => $k, at => sprintf('2026-12-23 %02d:%02d:00+00', int($k / 60) % 24, $k % 60), event => $event, account_id => $id, details => JSON::PP->new->canonical->encode($d), email => (defined $id && $self->{accounts}{$id} ? $self->{accounts}{$id}{email} : undef) } }
     sub audit_rows ($self, %o) { my @r = reverse @{ $self->{events} // [] };
                                  @r = grep { (defined $_->{email} && lc $_->{email} eq lc $o{email}) || (JSON::PP->new->decode($_->{details})->{email} // '') eq lc $o{email} } @r if defined $o{email};
+                                 @r = grep { $_->{event} eq $o{event} } @r if defined $o{event};
                                  splice @r, $o{limit} if defined $o{limit} && @r > $o{limit}; return map { { %$_ } } @r }
     sub known_roles ($self) { return ({ role => 'admin', description => 'may administer' }, { role => 'user', description => 'ordinary' }) }
     sub create ($self, %a) { die "duplicate key value violates unique constraint\n" if $self->find($a{email}); my $id = 1 + (sort { $b <=> $a } keys %{ $self->{accounts} })[0];
@@ -110,6 +112,25 @@ require Hearth::Login;
                                                   die "the recovery address must be another address than the account's own\n" if defined $email && $email eq lc $self->{accounts}{$id}{email};
                                                   $self->{accounts}{$id}{recovery_email} = $email; push @{ $self->{audit} }, (defined $email ? "recovery.set:$email" : 'recovery.cleared'); 1 }
     sub basic_ok ($self, $id, $client) { push @{ $self->{audit} }, "login.basic:$id"; 1 }
+    # the second factor (identity 011) as the page uses it: the app's key kept plain here, the codes checked with the real
+    # arithmetic (Hearth::Identity::TOTP), the recovery codes spent once, the session's proof a unix time
+    sub second_factor_of ($self, $id) { my $f = $self->{factors}{$id} or return undef; return { kind => 'totp', enrolled_at => $f->{enrolled_at}, confirmed_at => $f->{confirmed_at}, last_used_at => $f->{last_used_at}, confirmed => defined $f->{confirmed_at} ? 1 : 0 } }
+    sub pending_totp ($self, $id) { my $f = $self->{factors}{$id}; return ($f && !defined $f->{confirmed_at}) ? $f->{secret} : undef }
+    sub enrol_totp ($self, $id) { my $cur = $self->{factors}{$id}; die "a second factor is enrolled already: turn it off first\n" if $cur && defined $cur->{confirmed_at};
+                                  my @codes = map { Hearth::Identity::TOTP::recovery_code() } 1 .. 10;
+                                  $self->{factors}{$id} = { secret => Hearth::Identity::TOTP::new_secret(), enrolled_at => '2026-12-24 09:00:00+00', confirmed_at => undef, last_used_at => undef, last_step => undef, codes => { map { Hearth::Identity::TOTP::normalize_recovery($_) => 0 } @codes } };
+                                  push @{ $self->{audit} }, "2fa.enrol:$id"; return { secret => $self->{factors}{$id}{secret}, recovery_codes => \@codes } }
+    sub confirm_totp ($self, $id, $code, %o) { my $f = $self->{factors}{$id}; return 0 unless $f && !defined $f->{confirmed_at}; my $step = Hearth::Identity::TOTP::verify($f->{secret}, $code, time) // return 0;
+                                               @$f{qw(confirmed_at last_used_at last_step)} = ('2026-12-24 09:01:00+00', '2026-12-24 09:01:00+00', $step); $self->_event($id, 'second_factor.enrolled', { kind => 'totp', via => $o{via} }); push @{ $self->{audit} }, "second_factor.enrolled:$id"; 1 }
+    sub second_factor_ok ($self, $id, $code, %o) { my $f = $self->{factors}{$id}; return undef unless $f && defined $f->{confirmed_at};
+                                                   if (Hearth::Identity::TOTP::normalize($code) =~ /^\d{6}$/) { my $step = Hearth::Identity::TOTP::verify($f->{secret}, $code, time, $f->{last_step}) // return undef; $f->{last_step} = $step; $f->{last_used_at} = '2026-12-24 10:00:00+00'; return 'totp' }
+                                                   my $k = Hearth::Identity::TOTP::normalize_recovery($code); return undef unless exists $f->{codes}{$k} && !$f->{codes}{$k}; $f->{codes}{$k} = 1; $self->_event($id, 'recovery_code.used', { left => $self->recovery_codes_left($id) }); return 'recovery' }
+    sub recovery_codes_left ($self, $id) { my $f = $self->{factors}{$id} or return 0; return scalar grep { !$_ } values %{ $f->{codes} } }
+    sub remove_second_factor ($self, $id, %o) { delete $self->{factors}{$id} or return 0; delete $_->{second_factor_epoch} for grep { $_->{account_id} == $id } values %{ $self->{sessions} }; $self->_event($id, $o{reset} ? 'second_factor.reset' : 'second_factor.removed', { via => $o{via} }); push @{ $self->{audit} }, "second_factor.removed:$id"; 1 }
+    sub admin_step_up ($self, $id, $sid, %o) { $self->{sessions}{$sid}{second_factor_epoch} = time; $self->_event($id, 'admin.step_up', { method => $o{method}, via => $o{via}, client => $o{client} }); push @{ $self->{audit} }, "admin.step_up:$id:$o{method}:" . ($o{token} // 1); return { token => undef, expires_in => 3600, expires_at => time + 3600 } }
+    sub second_factor_tries ($self, $id, $minutes = 10) { return scalar @{ $self->{sf_fails}{$id} // [] } }
+    sub second_factor_failed ($self, $id, %o) { push @{ $self->{sf_fails}{$id} }, $o{client}; $self->_event($id, 'second_factor.failed', { client => $o{client}, via => $o{via} }); push @{ $self->{audit} }, "second_factor.failed:$id"; 1 }
+    sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $email, event => 'admin.step_up', limit => $limit) }
 }
 {
     package FakeRequests;
@@ -129,7 +150,9 @@ require Hearth::Login;
 
 my $store = FakeStore->new;
 my $t = Test::Mojo->new('Hearth::Login::App');
-$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } });
+# the second factor's gate on the admin page is off here, so the admin pages below run on the password alone; the block at the
+# end switches it on and walks it
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7, admin_second_factor => JSON::PP::false } } });
 $t->app->store($store);
 $t->ua->max_redirects(0);
 # one journal line per refused sign-in, the client address its last word (docs/login.md, "Brute force"): the badips
@@ -329,7 +352,7 @@ is_deeply $t->app->mail_domains, ['home.test', 'other.example'], 'mail domains: 
 $t->app->hearth({ base_domain => 'other.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
 $t->get_ok('/account')->status_is(200)->content_like(qr/Your address is not under one of this suite's mail domains, so no domain of your own is served here/)->content_like(qr/None seen yet\./);
 $t->post_ok('/account/block' => { Origin => 'http://login.other.test' } => form => { address => 'shop@ann.home.test' })->status_is(400)->text_like('.error' => qr/shop\@ann\.home\.test is not one of your addresses\./, 'no own domain: nothing at it is hers');
-$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7 } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
+$t->app->hearth({ base_domain => 'home.test', features => { login => { session_days => 7, admin_second_factor => JSON::PP::false } } }); delete $t->app->{$_} for qw(mail_domains base_domain);
 # not from a page of ours: refused
 $t->post_ok('/account/block' => form => { address => 'x@ann.home.test' })->status_is(403)->content_like(qr/did not come from a page of home\.test/);
 $t->post_ok('/account/block' => { Origin => 'https://evil.test' } => form => { address => 'x@ann.home.test' })->status_is(403);
@@ -1118,6 +1141,98 @@ $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok
     $store->{sessions}{$asid} = { session_id => $asid, account_id => 1, client => '198.51.100.7', via => 'api', user_agent => 'curl/8.5.0', expires_at => '2027-01-01 00:00:00+00', created_at => 'now', last_seen_at => 'now' };
     $tk->get_ok('/account')->content_like(qr{another \(through the API\) .{1,3} from 198\.51\.100\.7 .{1,3} curl/8\.5\.0 .{1,3} last seen});
     delete $store->{sessions}{$asid}; delete $store->{ptokens};
+}
+
+# ---- the second factor (docs/login.md "The second factor"): the Security block, the step-up form, the admin page's gate
+{
+    my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0); $watch->($t2->app);
+    local $t2->app->hearth->{features}{login}{admin_second_factor} = JSON::PP::true;     # on, as it is by default
+    ok $t2->app->admin_second_factor, 'the switch reads on';
+    $store->{accounts}{$_}{hash} = Hearth::Identity::Password::hash('open sesame') for grep { $store->{accounts}{$_}{email} =~ /^(ann|bob)@/ } keys %{ $store->{accounts} }; delete $store->{factors}; $store->{sf_fails} = {};
+    $t2->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(302); my $sid = $t2->tx->res->cookie('hearth_session')->value;
+    $store->{accounts}{77} = { account_id => 77, email => 'dan@home.test', display_name => 'Dan', status => 'active', roles => 'user', hash => Hearth::Identity::Password::hash('open sesame'), created_at => '2026-12-01 09:00:00+00' };   # a plain user
+    my $tb = Test::Mojo->new('Hearth::Login::App'); $tb->app->hearth($t->app->hearth); $tb->app->store($store); $tb->ua->max_redirects(0);
+    $tb->post_ok('/login' => form => { email => 'dan@home.test', password => 'open sesame' })->status_is(302);
+    # ann (admin) without a factor: the admin page sends her to enrol, with a sentence why; so does the code form
+    $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/account#security', 'no factor: to the Security block');
+    $t2->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^The admin page needs a second factor: set up an authenticator app here first\.$/)
+      ->element_exists('nav.sidenav--page a[href="#security"]', 'Security in the bar')->element_exists('#security form[action="/account/second-factor/totp"] button', 'the set-up button')
+      ->content_like(qr/As an administrator you need one: the admin page and the API(?:&#39;|')s admin abilities ask for a six-digit code/, 'and why');
+    $t2->get_ok('/second-factor')->status_is(302)->header_is(Location => '/account#security', 'the code form without a factor: enrol first');
+    $t2->get_ok('/admin/fleet.json')->status_is(302, 'every admin path is gated');
+    # enrol: the page shows the key, the otpauth link, the ten recovery codes -- once -- and the confirm box
+    $t2->post_ok('/account/second-factor/totp' => \%origin)->status_is(200)->text_like('.notice' => qr/Scan the code with your authenticator app/)
+      ->element_exists('#security code.key')->element_exists('#security pre.codes')->element_exists('#security form[action="/account/second-factor/confirm"] input[name=code][autocomplete=one-time-code]')
+      ->element_exists('#security a[href^="otpauth://totp/home.test:ann@home.test?secret="]', 'the otpauth link names the suite and the account');
+    my $f = $store->{factors}{1}; ok $f && !defined $f->{confirmed_at}, 'a pending enrolment in the store';
+    is scalar(keys %{ $f->{codes} }), 10, 'ten recovery codes'; my ($key_shown) = $t2->tx->res->dom->at('#security code.key')->text =~ /^([A-Z2-7 ]+)$/; is(($key_shown // '') =~ s/ //gr, $f->{secret}, 'the key shown in groups is the one enrolled');
+    my @codes_shown = split /\n/, $t2->tx->res->dom->at('#security pre.codes')->text; is scalar @codes_shown, 10; ok((grep { exists $f->{codes}{ Hearth::Identity::TOTP::normalize_recovery($_) } } @codes_shown) == 10, 'the codes shown are the ones kept');
+    $t2->get_ok('/account')->status_is(200)->element_exists('#security code.key', 'the key is shown again while pending')->element_exists_not('#security pre.codes', 'the recovery codes are not');
+    $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/account#security', 'a pending enrolment counts for nothing yet');
+    # confirm: a wrong code is refused (and counted), the right one enrols
+    $t2->post_ok('/account/second-factor/confirm' => \%origin => form => { code => '000000' })->status_is(400)->text_like('.error' => qr/^That code is not right\./);
+    is $store->{audit}[-1], 'second_factor.failed:1', 'the wrong code is an audit row'; like $warned[-1], qr/^second-factor code wrong for ann\@home\.test from 127\.0\.0\.1$/, 'and a journal line';
+    my $code = Hearth::Identity::TOTP::code($f->{secret});
+    $t2->post_ok('/account/second-factor/confirm' => \%origin => form => { code => "$code" })->status_is(302)->header_is(Location => '/account#security');
+    ok defined $store->{factors}{1}{confirmed_at}, 'confirmed'; is $store->{audit}[-1], 'second_factor.enrolled:1';
+    $t2->get_ok('/account')->status_is(200)->text_like('.notice' => qr/^Your authenticator app is enrolled\. The admin page asks for a code from it once an hour\.$/)
+      ->content_like(qr/An authenticator app is enrolled since 2026-12-24 09:00/)->content_like(qr/10 recovery codes left/)->element_exists('#security form[action="/account/second-factor/off"] input[name=code]')->element_exists_not('#security code.key');
+    # the gate: her session has not proved it -> the code form, and back to where she was going
+    $t2->get_ok('/admin/accounts?q=bob')->status_is(302)->header_is(Location => '/second-factor?next=%2Fadmin%2Faccounts%3Fq%3Dbob', 'a stale session goes to the code form, with where it was going');
+    $t2->get_ok('/second-factor?next=/admin/accounts?q=bob')->status_is(200)->text_like('h1' => qr/^Confirm it is you$/)->element_exists('form[action="/second-factor"] input[name=code][autocomplete=one-time-code]')
+      ->element_exists('input[name=next][value="/admin/accounts?q=bob"]');
+    $store->{sf_fails} = {};
+    $t2->post_ok('/second-factor' => \%origin => form => { code => '123456', next => '/admin/accounts?q=bob' })->status_is(401)->text_like('.error' => qr/^That code is not right\./);
+    is $store->{audit}[-1], 'second_factor.failed:1';
+    $t2->post_ok('/second-factor' => \%origin => form => { code => "$code", next => '/admin' })->status_is(401, 'the code that confirmed the enrolment is spent: a code is accepted once');
+    push @{ $store->{sf_fails}{1} }, '127.0.0.1' for 1 .. 3;      # five wrong codes in all
+    $t2->post_ok('/second-factor' => \%origin => form => { code => "$code", next => '/admin' })->status_is(429)->header_is('Retry-After' => 600)->text_like('.error' => qr/^Too many wrong codes\. Wait ten minutes/);
+    like $warned[-1], qr/^second-factor code refused for ann\@home\.test from 127\.0\.0\.1: too many wrong codes$/, 'the throttle writes its line';
+    $store->{sf_fails} = {};
+    # a recovery code works in place of the app, once; the step-up is audited and the page it was going to opens
+    my ($rc) = @codes_shown;
+    $t2->post_ok('/second-factor' => \%origin => form => { code => lc($rc) . ' ', next => '/admin/accounts?q=bob' })->status_is(302)->header_is(Location => '/admin/accounts?q=bob', 'a recovery code, case and spaces ignored');
+    is $store->{audit}[-1], 'admin.step_up:1:recovery:0', 'the step-up audited with the method; no token for the page';
+    ok $store->{sessions}{$sid}{second_factor_epoch} > time - 5, 'the session proved it now';
+    $t2->get_ok('/admin/accounts?q=bob')->status_is(200, 'and the admin page opens');
+    $t2->get_ok('/admin')->status_is(200)->text_like('h1' => qr/^Admin$/);
+    $t2->get_ok('/account')->content_like(qr/9 recovery codes left/)->content_like(qr/<h3>Last step-ups<\/h3>\s*<ul class="sessions">\s*<li>2026-12-23 \d\d:\d\d .{1,3} on the admin page with a recovery code .{1,3} from 127\.0\.0\.1<\/li>/, 'the Security block lists the step-up');
+    $t2->get_ok('/admin/accounts/show?email=ann%40home.test')->status_is(200)->content_like(qr/<dt>Second factor<\/dt><dd>authenticator app since 2026-12-24 09:00, last used 2026-12-24 09:01/, 'the admin page says who has what enrolled');
+    # the same code twice, and a spent recovery code: refused; an hour later the gate asks again
+    $store->{sessions}{$sid}{second_factor_epoch} = time - 3601;
+    $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/second-factor?next=%2Fadmin', 'an hour on: asked again');
+    $t2->post_ok('/second-factor' => \%origin => form => { code => $rc, next => '/admin' })->status_is(401, 'a spent recovery code is refused');
+    my $code2 = Hearth::Identity::TOTP::code($store->{factors}{1}{secret}, time + 30);     # the next step's code (one step of drift is taken), so it differs from the spent one: never the same step twice
+    $store->{factors}{1}{last_step} = undef;
+    $t2->post_ok('/second-factor' => \%origin => form => { code => $code2, next => 'https://elsewhere.example/' })->status_is(302)->header_is(Location => '/admin', 'a next that is not under /admin: the admin home');
+    is $store->{audit}[-1], 'admin.step_up:1:totp:0';
+    $t2->post_ok('/second-factor' => \%origin => form => { code => $code2, next => '/admin' })->status_is(401, 'the same code again: refused');
+    # a plain user: the admin page is still 403 (the role comes first), the code form sends him to enrol
+    $tb->get_ok('/admin')->status_is(403); $tb->get_ok('/second-factor')->status_is(302)->header_is(Location => '/account#security');
+    # the Tokens block says what the migration did to a personal token of scope admin
+    $store->_event(1, 'token.revoked', { id => 'abcdef012345', name => 'ops', reason => 'admin abilities run on the one-hour admin token now' });
+    $t2->get_ok('/account')->content_like(qr/your personal token (?:&quot;|")ops(?:&quot;|") of scope admin was revoked by the upgrade: admin abilities run on the one-hour admin token now\./, 'the Tokens block says so');
+    # turn it off: a wrong code, then the right one; the gate asks to enrol again
+    $store->{sf_fails} = {};
+    $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => '999999' })->status_is(400)->text_like('.error' => qr/^That code is not right/);
+    my ($rc2) = grep { !$store->{factors}{1}{codes}{ Hearth::Identity::TOTP::normalize_recovery($_) } } @codes_shown;
+    $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => $rc2 })->status_is(302)->header_is(Location => '/account#security');
+    ok !$store->{factors}{1}, 'gone'; is $store->{audit}[-1], 'second_factor.removed:1';
+    $t2->get_ok('/account')->text_like('.notice' => qr/^The authenticator app is turned off and its recovery codes are void\. Set one up again before using the admin page\.$/);
+    $t2->get_ok('/admin')->status_is(302)->header_is(Location => '/account#security', 'no factor again: enrol');
+    $t2->post_ok('/account/second-factor/off' => \%origin => form => { code => 'x' })->status_is(400)->text_like('.error' => qr/^No authenticator app is enrolled\.$/);
+    # the switch off: an administrator without a factor uses the admin page, and the Security block says a plain thing
+    $t2->app->hearth->{features}{login}{admin_second_factor} = JSON::PP::false; delete $t2->app->{admin_second_factor};
+    ok !$t2->app->admin_second_factor, 'the switch reads off';
+    $t2->get_ok('/admin')->status_is(200, 'the admin page runs on the password alone');
+    $t2->get_ok('/account')->content_like(qr/Second factor: none\. An authenticator app on your phone adds a six-digit code/, 'and the Security block says a plain thing');
+}
+# Hearth::Login's check reads the switch
+{
+    my $login_cfg = sub ($fcfg) { return Hearth::Login->new(cli => $cli, name => 'login', config => $cfg, fcfg => { enabled => 1, %$fcfg }, runner => $runner, http => $http) };
+    like join("\n", @{ $login_cfg->({ admin_second_factor => 'maybe' })->check->{problems} }), qr/admin_second_factor must be true or false \(got 'maybe'\)/, 'check: the switch takes true or false';
+    like join("\n", @{ $login_cfg->({ admin_second_factor => 'false' })->check->{notes} }), qr/the second factor is switched off for administrators/, 'check notes a suite that switched it off';
+    unlike join("\n", @{ $login_cfg->({ admin_second_factor => 'true' })->check->{notes} }, @{ $login_cfg->({})->check->{notes} }), qr/switched off/, 'on, or unsaid: nothing';
 }
 
 done_testing;

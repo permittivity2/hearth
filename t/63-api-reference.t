@@ -105,7 +105,7 @@ like $p, qr{curl -s -X DELETE 'https://api\.example\.com/api/v1/auth/sessions/ab
 $p = $files->{'unblock-address.md'};
 like $p, qr{curl -s -X DELETE 'https://api\.example\.com/api/v1/blocks/shop\.you\@example\.com'}, 'the relaxed placeholder filled in too';
 $p = $files->{'add-request.md'};
-like $p, qr/-- an administrator, with an admin token$/m; like $p, qr/Answer \(`201`\)/, 'the success status when it is not 200';
+like $p, qr/-- an administrator, with the one-hour admin token \(admin-token\)$/m; like $p, qr/Answer \(`201`\)/, 'the success status when it is not 200';
 like $p, qr/Request body:\n\n```json\n\{"kind": "backup\.run", "node": "web1"\}\n```/, 'a raw example body is used as given';
 like $p, qr/^## Parameters\n\nNone\.$/m, 'no parameters: the section says so';
 like $p, qr/-d '\{"kind":"backup\.run","node":"web1"\}'/, 'and put on one line for the shell';
@@ -174,6 +174,7 @@ if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/,
     sub revoke_personal_token ($s, $id, $tid) { my $n = @{ $s->{tokens}{$id} // [] }; @{ $s->{tokens}{$id} } = grep { $_->{id} ne $tid } @{ $s->{tokens}{$id} // [] }; push @{ $s->{revoked} }, [ $id, $tid ]; return $n != @{ $s->{tokens}{$id} } ? 1 : 0 }
 }
 mkdir "$d/secrets"; chmod 0700, "$d/secrets"; spew_atomic("$d/secrets/db.password", "pw\n", 0600); $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
+spew_atomic("$d/secrets/login.secret", ('s' x 64) . "\n", 0600);    # the second factor's keys are sealed under it: check notes its absence
 my %health;
 my $runner = sub (@cmd) { pop @cmd if ref $cmd[-1]; return (0, '', '') };
 my $httpd = sub ($url) { return $health{res} // { success => 0, status => 599, reason => 'Internal Exception', content => 'Connection refused' } };
@@ -217,7 +218,8 @@ unlink "$d/docs2/llms.txt";
 is_deeply [ $m2->reconcile ], ["wrote the API reference in $d/docs2 (10 files, 1 changed)"], 'reconcile puts a missing file back';
 # check
 is_deeply $m->check->{problems}, [], 'all well: no problem' or diag explain $m->check;
-is_deeply $m->check->{notes}, [], 'the reference is written: no note';
+is_deeply $m->check->{notes}, [], 'the reference is written, the login secret here: no note';
+{ unlink "$d/secrets/login.secret"; like join("\n", @{ $m->check->{notes} }), qr/^no login secret here \(\Q$d\E\/secrets\/login\.secret\): the second factor and the admin step-up cannot be checked on this node until hearth export \| import brings it$/m, 'check notes a missing login secret'; spew_atomic("$d/secrets/login.secret", ('s' x 64) . "\n", 0600) }
 { my $m3 = mod(); $m3->{docs_dir} = "$d/nowhere"; like join("\n", @{ $m3->check->{notes} }), qr/the reference is not written yet \(sudo hearth api docs\)/, 'check notes a missing reference' }
 { my $bare = FakeIdentity->new; like join("\n", @{ mod(identity => $bare)->check->{problems} }), qr/the OAuth client hearth-api is not registered: no sign-in token can be made \(sudo hearth apply\)/, 'check: the client is missing' }
 like join("\n", @{ mod(fcfg => { token_seconds => 'a day' })->check->{problems} }), qr/features\.api\.token_seconds must be a whole number of seconds/, 'check: token_seconds';
