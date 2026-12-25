@@ -9,6 +9,7 @@ use Hearth::Identity::Store;
 use Hearth::Drive::Store;
 use Hearth::Drive::Trash;
 use Hearth::Drive::Index;
+use Hearth::Drive::Convert;
 use POSIX ();
 use Hearth::Storage;
 use Hearth::VIP;
@@ -56,6 +57,12 @@ use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text DEFAULT_
 #   hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep over every account's files (the nightly timer):
 #                                      what is new, changed or gone, and what the files say about themselves (camera, date, people,
 #                                      tags, a document's title ...), into drive.items and drive.metadata (docs/drive.md, "Metadata and the index")
+#   hearth drive convert [--account <email>] [--dry-run] [--back]   move the accounts' folders to the blobs-v1 layout (bytes under ids on
+#                                      the disk, the names and the tree in drive.items; docs/drive.md "The layout on disk") -- or back
+#   hearth drive maintenance on|off|status   while on, the page and the API answer 503 "back in a few minutes" (for the conversion)
+#   hearth drive fsck [--fix] [--account <email>] [--json]   every file row has its blob and the size matches, every blob has a row;
+#                                      --fix removes stale tmp/ writes and sets orphan blobs aside under lost/ (never deletes them)
+#   hearth drive export <email> <dir>  the account's files as files, with their names, the trash under Trash/
 #
 # The quota holds for both doors: the page refuses an upload that would go over, and
 # every WebDAV request is checked by the daemon first (nginx's auth_request goes to
@@ -98,6 +105,10 @@ sub verbs ($self) {
         { name => 'index', args => '[--account <email>] [--full] [--status] [--json]', summary => 'sweep the files: index what is new or changed and read what the files say about themselves (what the nightly timer runs); --status shows it', code => 'cmd_index', root => 1 },
         { name => 'purge', summary => 'drop what has sat in the trash longer than trash_days, and expired links (what the timer runs)', code => 'cmd_purge', root => 1 },
         { name => 'import', args => '<email> <dir> [--into <subfolder>] [--replace] [--dry-run]', summary => 'copy a directory tree into the account\'s folder: paths and mtimes kept, owner and modes made the daemon\'s; what is there already is left alone', code => 'cmd_import', root => 1 },
+        { name => 'convert', args => '[--account <email>] [--dry-run] [--back]', summary => 'move the folders to the blobs-v1 layout (the bytes under ids on the disk, the names and the tree in the database) -- or back with --back; one node at a time, resumable', code => 'cmd_convert', root => 1 },
+        { name => 'maintenance', args => '<on|off|status>', summary => 'while on, the page and the API answer 503 "Drive is being upgraded, back in a few minutes" (for the conversion)', code => 'cmd_maintenance', root => 1 },
+        { name => 'fsck', args => '[--fix] [--account <email>] [--json]', summary => 'the blobs against the rows: every file has its bytes and the size matches, every blob has a row; --fix drops stale tmp writes and sets orphan blobs aside under lost/', code => 'cmd_fsck', root => 1 },
+        { name => 'export', args => '<email> <dir>', summary => 'write the account\'s files as files under <dir>, with their names, the trash under Trash/', code => 'cmd_export', root => 1 },
     );
 }
 
@@ -105,7 +116,7 @@ sub dbh ($self) {
     return $self->{dbh} //= $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load);
 }
 sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
-sub store    ($self) { return $self->{store}    //= Hearth::Drive::Store->new(dbh => $self->dbh) }
+sub store    ($self) { return $self->{store}    //= Hearth::Drive::Store->new(dbh => $self->dbh, root => $self->root) }
 sub index_store ($self) { return $self->{index}   //= Hearth::Drive::Index->new(dbh => $self->dbh) }
 
 # the schema (drive.quotas, shares, usage): before the daemon first starts, and on every apply
@@ -285,6 +296,7 @@ sub check ($self) {
             if defined $gid && ($st[5] != $gid || ($st[2] & 07777) != 02770);
     }
     push @{ $r->{notes} }, @{ $s{notes} };
+    push @{ $r->{notes} }, 'the drive is in maintenance: the page and the API answer 503 until `hearth drive maintenance off`' if eval { $self->store->maintenance_on };
     my ($bad, $notes) = $self->index_health;
     push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;
     return $r;
@@ -394,9 +406,16 @@ sub _n ($n) { my $t = reverse int($n // 0); $t =~ s/(\d{3})(?=\d)/$1,/g; return 
 # The result comes back over a pipe as one JSON line. Not root (a test, a lab): the sweep runs here. One sweeper per account at
 # a time across the pool: a session advisory lock on the shared database, so two drive nodes never sweep the same folder.
 sub new_dbh ($self) { return $self->{connect} ? $self->{connect}->($self->config->load) : Hearth::DB::Client->connect($self->config->load) }
-sub _as_owner ($self, $code) {
+# fresh => 1: the work gets a connection of its own even in-process (the caller's handle holds a transaction -- the convert's lock)
+sub _as_owner ($self, $code, %o) {
     my ($uid, $gid) = $self->owner_ids;
-    return $code->($self->dbh) if $> != 0 || !defined $uid || !defined $gid || $uid == 0;
+    if ($> != 0 || !defined $uid || !defined $gid || $uid == 0) {
+        return $code->($self->dbh) unless $o{fresh};
+        my $dbh = $self->new_dbh;
+        my $r = $code->($dbh);
+        eval { $dbh->disconnect } unless $dbh == $self->dbh;
+        return $r;
+    }
     pipe(my $rd, my $wr) or die "pipe: $!\n";
     my $pid = fork // die "fork: $!\n";
     if (!$pid) {
@@ -455,10 +474,20 @@ sub cmd_index ($self, @args) {
         my ($got) = $self->dbh->selectrow_array('SELECT pg_try_advisory_lock(?::bigint)', undef, $lock);
         unless ($got) { $self->say("$a->{email}: another node is sweeping it"); next }
         my $home = $self->folder($id);
-        my $r = eval { $self->_as_owner(sub ($dbh) { Hearth::Drive::Index->new(dbh => $dbh)->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") }) }) } // { ok => 0, error => errmsg($@) };
+        # (the layout is read in the child: on shared storage only the owner can see the marker) -- a converted account has no
+        # tree to walk; its rows are the tree, and what is left for the sweep is the extractor over them (Index::sweep_rows)
+        my $r = eval { $self->_as_owner(sub ($dbh) {
+            my $ix = Hearth::Drive::Index->new(dbh => $dbh);
+            my $store = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root);
+            return $store->layout_of($id) eq 'blobs-v1' ? $ix->sweep_rows($id, $store, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") })
+                                                        : $ix->sweep($id, $home, full => ($o->{full} ? 1 : 0), log => sub { $self->say("$a->{email}: $_[0]") });
+        }) } // { ok => 0, error => errmsg($@) };
         $self->dbh->do('SELECT pg_advisory_unlock(?::bigint)', undef, $lock);
         push @rows, { email => $a->{email}, %$r };
         if ($r->{ok} && $r->{skipped}) { $none++ }
+        elsif ($r->{ok} && ($r->{layout} // '') eq 'blobs-v1') {
+            $self->say(sprintf('%s: %s file%s and folder%s in the rows (blobs-v1: nothing to walk), %s read%s', $a->{email}, _n($r->{seen}), $r->{seen} == 1 ? '' : 's', $r->{seen} == 1 ? '' : 's', _n($r->{extracted}), $r->{pending} ? ", $r->{pending} waiting" : ''));
+        }
         elsif ($r->{ok}) {
             $self->say(sprintf('%s: %s file%s and folder%s seen, %s new, %s changed, %s gone, %s read%s', $a->{email}, _n($r->{seen}), $r->{seen} == 1 ? '' : 's', $r->{seen} == 1 ? '' : 's', _n($r->{new}), _n($r->{changed}), _n($r->{gone}), _n($r->{extracted}), $r->{pending} ? ", $r->{pending} waiting" : ''));
         }
@@ -555,6 +584,18 @@ sub cmd_purge ($self, @args) {
         ($items, $bytes, $folders) = ($items + $i, $bytes + $b, $folders + 1);
         $self->store->add_usage($a->{account_id}, -$b, -$f) if $table_ok && !$self->dry_run;
     }
+    # a converted account's trash is rows (007): what is older goes with its blobs, as the owner (only the owner may unlink on shared storage)
+    if ($table_ok && eval { $self->store->tree_ok }) {
+        my %email = map { $_->{account_id} => $_->{email} } @{ $self->identity->list(all => 1) };
+        for my $id (@{ $self->store->accounts_with_old_trash($days) }) {
+            my $dry = $self->dry_run;
+            my $r = eval { $self->_as_owner(sub ($dbh) { my ($i, $f, $b) = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root)->purge_trash($id, $days, dry_run => $dry); return { ok => 1, items => $i, files => $f, bytes => $b } }) } // { ok => 0, error => errmsg($@) };
+            unless ($r->{ok}) { $self->say_err(($email{$id} // "account $id") . ': the trash purge failed: ' . ($r->{error} // 'unknown')); next }
+            next unless $r->{items};
+            ($items, $bytes, $folders) = ($items + $r->{items}, $bytes + $r->{bytes}, $folders + 1);
+            $self->store->add_usage($id, -$r->{bytes}, -$r->{files}) unless $dry;
+        }
+    }
     my $links = $table_ok ? ($self->dry_run ? scalar grep { $_->{expired} } @{ $self->store->all_shares } : $self->store->drop_expired_shares) : 0;
     $self->say(sprintf('%s %d item%s (%.1f MB) from the trash of %d account%s (older than %d day%s), and %d expired link%s', $self->dry_run ? 'would drop' : 'dropped',
                        $items, $items == 1 ? '' : 's', $bytes / 1048576, $folders, $folders == 1 ? '' : 's', $days, $days == 1 ? '' : 's', $links, $links == 1 ? '' : 's'));
@@ -631,6 +672,125 @@ sub cmd_import ($self, @args) {
                            $limit && $u->{bytes} > $limit * 1048576 ? ' -- OVER THE QUOTA: uploads are refused until room is made or the quota raised' : ''));
     }
     return $n{skipped} ? 1 : 0;
+}
+
+# ---- the layout on disk: convert | maintenance | fsck | export (docs/drive.md, "The layout on disk") -----------------------------
+# Hearth::Drive::Convert does the work, one account at a time, AS THE FOLDER'S OWNER (the fork above: on shared storage root
+# reads nothing). One conversion per suite at a time: the parent holds pg_advisory_xact_lock(hashtext('hearth.drive.convert'))
+# in a transaction of its own for the whole run (PostgreSQL drops it when the connection ends, so a killed run holds nothing);
+# a second node's convert waits features.db.lock_wait_seconds at it and then says who holds it. Reports are counts; the one
+# exception is the renames (a name that differed only by case from another in its folder), which the operator must know.
+sub _accounts_arg ($self, $email) {
+    return defined $email ? ($self->identity->find($email) // die "no account $email\n") : grep { $_->{status} ne 'deleted' } @{ $self->identity->list(all => 1) };
+}
+sub _convert_lock ($self) {
+    my $dbh = $self->dbh;
+    my $wait = Hearth::DB::Schema::lock_wait_seconds($self->config->load);
+    $dbh->begin_work;
+    $dbh->do("SET LOCAL lock_timeout = '${wait}s'");
+    eval { $dbh->do("SELECT pg_advisory_xact_lock(hashtext('hearth.drive.convert'))"); 1 }
+        or do { my $e = $@; eval { $dbh->rollback }; die "waited $wait s: another node's hearth drive convert holds the lock -- let it finish, or raise features.db.lock_wait_seconds\n" if Hearth::DB::Schema::lock_timed_out($e); die $e };
+    return 1;
+}
+sub _convert_unlock ($self) { eval { $self->dbh->commit }; return 1 }
+sub _report_line ($email, $r, $back = 0, $dry = 0) {
+    return "$email: $r->{skipped}" if $r->{skipped};
+    my $verb = $dry ? ($back ? 'would move back' : 'would convert') : ($back ? 'moved back' : 'converted');
+    my $line = sprintf('%s: %s %s folder%s, %s file%s (%s), %s trash entr%s', $email, $verb, _n($r->{folders}), $r->{folders} == 1 ? '' : 's', _n($r->{files}), $r->{files} == 1 ? '' : 's', sprintf('%.1f MB', $r->{bytes} / 1048576), _n($r->{trash}), $r->{trash} == 1 ? 'y' : 'ies');
+    $line .= sprintf(', %d rename%s', scalar @{ $r->{renames} }, @{ $r->{renames} } == 1 ? '' : 's') if $r->{renames} && @{ $r->{renames} };
+    $line .= ", $r->{set_aside} set aside under lost/" if $r->{set_aside};
+    $line .= ", $r->{missing} missing" if $r->{missing};
+    $line .= ", $r->{shares_dropped} link" . ($r->{shares_dropped} == 1 ? '' : 's') . ' dropped' if $r->{shares_dropped};
+    $line .= ", $r->{grants_dropped} grant" . ($r->{grants_dropped} == 1 ? '' : 's') . ' dropped' if $r->{grants_dropped};
+    $line .= ", $r->{leftovers} entr" . ($r->{leftovers} == 1 ? 'y' : 'ies') . ' could not be removed' if $r->{leftovers};
+    $line .= $dry ? '' : ", $r->{seconds} s";
+    return $line;
+}
+sub cmd_convert ($self, @args) {
+    my $o = $self->getopts(\@args, 'account=s', 'back');
+    die "usage: hearth drive convert [--account <email>] [--dry-run] [--back]\n" if @args;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->tree_ok;
+    my @accounts = $self->_accounts_arg($o->{account});
+    my $dry = $self->dry_run;
+    $self->say('maintenance is off: the page and WebDAV are answering while the files move (sudo hearth drive maintenance on first, unless this is a quiet hour)') if !$dry && !$self->store->maintenance_on;
+    $self->_convert_lock;
+    my ($bad, @rows) = (0);
+    my %sum = (folders => 0, files => 0, bytes => 0, trash => 0, renames => 0, accounts => 0);
+    for my $a (@accounts) {
+        my $id = $a->{account_id};
+        my $r = eval { $self->_as_owner(sub ($dbh) {
+            my $store = Hearth::Drive::Store->new(dbh => $dbh, root => $self->root);
+            return $o->{back} ? Hearth::Drive::Convert::back($store, $id, dry_run => $dry) : Hearth::Drive::Convert::convert($store, $id, dry_run => $dry);
+        }, fresh => 1) } // { ok => 0, error => errmsg($@) };
+        push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
+        unless ($r->{ok}) { $bad++; $self->say_err("$a->{email}: the conversion stopped: " . ($r->{error} // 'unknown') . ($o->{back} ? '' : ' -- run it again: it goes on where it stopped')); next }
+        $self->say(_report_line($a->{email}, $r, $o->{back}, $dry));
+        $self->say(sprintf('  %s %s -> %s (%s)', $dry ? 'would rename' : 'renamed', $_->[0], $_->[1], $_->[2])) for @{ $r->{renames} // [] };
+        next if $r->{skipped};
+        $sum{accounts}++; $sum{$_} += $r->{$_} for qw(folders files bytes trash); $sum{renames} += @{ $r->{renames} // [] };
+    }
+    $self->_convert_unlock;
+    $self->say(sprintf('%d accounts: %s folders, %s files (%.1f MB), %s trash entries%s', $sum{accounts}, _n($sum{folders}), _n($sum{files}), $sum{bytes} / 1048576, _n($sum{trash}), $sum{renames} ? ", $sum{renames} renames" : '')) if @rows > 1;
+    $self->say('next: hearth drive fsck, then hearth drive maintenance off') if !$dry && !$o->{back} && $sum{accounts};
+    $self->json(\@rows) if $self->opt('json');
+    return $bad ? 1 : 0;
+}
+
+sub cmd_maintenance ($self, @args) {
+    $self->getopts(\@args);
+    my ($what) = @args;
+    die "usage: hearth drive maintenance on|off|status\n" if @args != 1 || $what !~ /^(?:on|off|status)$/;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->table_ok;
+    if ($what ne 'status') { $self->store->set_maintenance($what eq 'on' ? 1 : 0) unless $self->dry_run }
+    my $on = $self->dry_run && $what ne 'status' ? ($what eq 'on' ? 1 : 0) : $self->store->maintenance_on;
+    if ($self->opt('json')) { $self->json({ maintenance => ($on ? JSON::PP::true() : JSON::PP::false()) }); return 0 }
+    $self->say($on ? 'drive maintenance is on: the page and the API answer 503 "' . Hearth::Drive::Store::MAINTENANCE_TEXT . '" (Retry-After ' . Hearth::Drive::Store::MAINTENANCE_RETRY . ' s) on every drive node within five seconds'
+                   : 'drive maintenance is off');
+    return 0;
+}
+
+sub cmd_fsck ($self, @args) {
+    my $o = $self->getopts(\@args, 'fix', 'account=s');
+    die "usage: hearth drive fsck [--fix] [--account <email>] [--json]\n" if @args;
+    die "the drive schema is not in place yet (sudo hearth apply)\n" unless $self->store->tree_ok;
+    my @accounts = $self->_accounts_arg($o->{account});
+    my $fix = ($o->{fix} && !$self->dry_run) ? 1 : 0;
+    my ($bad, @rows) = (0);
+    for my $a (@accounts) {
+        my $id = $a->{account_id};
+        my $r = eval { $self->_as_owner(sub ($dbh) { my $f = Hearth::Drive::Convert::fsck(Hearth::Drive::Store->new(dbh => $dbh, root => $self->root), $id, fix => $fix); $f->{ok} //= 1; $f }) } // { ok => 0, error => errmsg($@) };
+        push @rows, { email => $a->{email}, account_id => $id + 0, %$r };
+        if (defined $r->{error}) { $bad++; $self->say_err("$a->{email}: the check failed: $r->{error}"); next }
+        next if ($r->{layout} // '') eq 'none';
+        if ($r->{layout} ne 'blobs-v1') { $self->say("$a->{email}: the tree layout, nothing to check") if $o->{account}; next }
+        $bad++ unless $r->{ok};
+        $self->say(sprintf('%s: %s file%s checked, %d missing, %d size mismatch%s, %d orphan blob%s, %d stale tmp write%s, %d stray entr%s%s%s%s', $a->{email}, _n($r->{files}), $r->{files} == 1 ? '' : 's', $r->{missing}, $r->{size_mismatch}, $r->{size_mismatch} == 1 ? '' : 'es',
+                           $r->{orphans}, $r->{orphans} == 1 ? '' : 's', $r->{tmp_old}, $r->{tmp_old} == 1 ? '' : 's', $r->{strays}, $r->{strays} == 1 ? 'y' : 'ies', $r->{lost} ? ", $r->{lost} under lost/" : '', $r->{fixed} ? ", $r->{fixed} fixed" : '', $r->{ok} ? ' -- ok' : ($fix ? '' : ' -- --fix sets orphans aside and drops stale writes')));
+    }
+    $self->say('nothing to check: no account is in the blobs-v1 layout yet (hearth drive convert)') unless grep { ($_->{layout} // '') eq 'blobs-v1' } @rows;
+    $self->json(\@rows) if $self->opt('json');
+    return $bad ? 1 : 0;
+}
+
+sub cmd_export ($self, @args) {
+    $self->getopts(\@args);
+    my ($email, $dest) = @args;
+    die "usage: hearth drive export <email> <dir>\n" if @args != 2 || $email !~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/ || $dest !~ m{^/};
+    my $a = $self->identity->find($email) or die "no account $email\n";
+    die "$dest exists and is not a directory\n" if -e $dest && !-d $dest;
+    if (-d $dest) { opendir my $dh, $dest or die "cannot read $dest: $!\n"; my @e = grep { $_ ne '.' && $_ ne '..' } readdir $dh; closedir $dh; die "$dest is not empty\n" if @e }
+    if ($self->dry_run) { $self->say("would write the files of $email under $dest"); return 0 }
+    unless (-d $dest) { make_path($dest); chmod 0700, $dest }
+    # the owner does the reading and so the writing: the directory is made over to it
+    my ($uid, $gid) = $self->owner_ids;
+    chown $uid, $gid, $dest if $> == 0 && defined $uid && defined $gid && $uid != 0;
+    my $id = $a->{account_id};
+    my $r = eval { $self->_as_owner(sub ($dbh) { my $e = Hearth::Drive::Convert::export(Hearth::Drive::Store->new(dbh => $dbh, root => $self->root), $id, $dest); $e->{ok} = 1; $e }) } // { ok => 0, error => errmsg($@) };
+    die "the export failed: " . ($r->{error} // 'unknown') . "\n" unless $r->{ok};
+    if ($self->opt('json')) { $self->json({ email => $email, dir => $dest, %$r }); return 0 }
+    $self->say(sprintf('exported %s file%s (%.1f MB) in %s folder%s and %s trash entr%s from %s (%s layout) to %s%s', _n($r->{files}), $r->{files} == 1 ? '' : 's', $r->{bytes} / 1048576, _n($r->{folders}), $r->{folders} == 1 ? '' : 's', _n($r->{trash}), $r->{trash} == 1 ? 'y' : 'ies', $email, $r->{layout}, $dest,
+                       $r->{missing} ? " -- $r->{missing} file" . ($r->{missing} == 1 ? ' has' : 's have') . ' no bytes in the store (hearth drive fsck)' : ''));
+    return $r->{missing} ? 1 : 0;
 }
 
 # ---- hearth account deprovision --purge, and the admin page's drive.purge-account: the account's folder --------------------

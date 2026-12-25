@@ -152,6 +152,40 @@ SQL
     return \%n;
 }
 
+# An account in the blobs-v1 layout (docs/drive.md, "The layout on disk"): the rows ARE the tree, there is nothing to walk --
+# and the walk above must never run over blobs/ (it would index the uuids as files and mark every real row gone). What is
+# left for the nightly sweep is the extractor: every live file row read with an older Hearth::Drive::Extract::EXTRACTOR_VERSION
+# (or none yet) is read from its blob (full => 1: every one). The same bookkeeping in drive.sweeps; the same answer shape.
+sub sweep_rows ($self, $id, $store, %o) {
+    my $dbh = $self->{dbh};
+    my $log = $o{log} // sub { };
+    $self->catalogue;
+    $dbh->do("INSERT INTO drive.sweeps (account_id, started_at, finished_at, ok, error) VALUES (?, now(), NULL, NULL, NULL) ON CONFLICT (account_id) DO UPDATE SET started_at = now(), finished_at = NULL, ok = NULL, error = NULL", undef, $id);
+    my %n = (seen => 0, new => 0, changed => 0, gone => 0, extracted => 0, pending => 0, skipped => 0, layout => 'blobs-v1');
+    my $ok = eval {
+        ($n{seen}) = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE '.Trash/%'", undef, $id);
+        my $todo = $dbh->selectall_arrayref('SELECT item_id, rel, name, blob::text AS blob FROM drive.items WHERE account_id = ? AND NOT is_dir AND blob IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE ' . "'.Trash/%'" . ($o{full} ? '' : ' AND (extractor_version IS NULL OR extractor_version < ' . Hearth::Drive::Extract::EXTRACTOR_VERSION . ')') . ' ORDER BY item_id', { Slice => {} }, $id);
+        my $c = 0;
+        $dbh->begin_work;
+        for my $t (@$todo) {
+            if ((defined $o{max_extract} && $n{extracted} >= $o{max_extract}) || ($o{deadline} && time > $o{deadline})) { $n{pending}++; next }
+            my $path = $store->blob_path_of($id, $t->{blob});
+            unless (defined $path && -f $path) { $n{pending}++; next }        # a blob that is not there: fsck's to report, not the sweep's to mark
+            $dbh->pg_savepoint('f');
+            eval { $self->_read($id, $t->{item_id}, $t->{rel}, $t->{name}, $path); 1 } or do { eval { $dbh->pg_rollback_to('f') }; next };
+            $dbh->pg_release('f');
+            $n{extracted}++;
+            if (++$c % BATCH == 0) { $dbh->commit; $dbh->begin_work; $log->(sprintf('extracted %d of %d', $n{extracted}, scalar @$todo)) }
+        }
+        $dbh->commit;
+        1;
+    };
+    my $err = $ok ? undef : do { my $e = $@; eval { $dbh->rollback unless $dbh->{AutoCommit} }; $e =~ s/\s+/ /g; $e =~ s/\s*at \S+ line \d+\.?\s*$//; $e };
+    $dbh->do('UPDATE drive.sweeps SET finished_at = now(), ok = ?, seen = ?, changed = ?, gone = ?, extracted = ?, error = ? WHERE account_id = ?', undef, ($ok ? 't' : 'f'), $n{seen}, 0, 0, $n{extracted}, $err, $id);
+    @n{qw(ok error)} = ($ok ? 1 : 0, $err);
+    return \%n;
+}
+
 # read one file (the sweep's and an upload's): extract, then write the facts and the row's summary. Extract never dies.
 sub _read ($self, $id, $item, $rel, $name, $path) {
     my $mime = mime_of($name);
@@ -244,7 +278,7 @@ sub _like_esc ($s) { return $s =~ s/([\\%_])/\\$1/gr }
 sub find ($self, $id, $q, %o) {
     my $dbh = $self->{dbh};
     my (@w, @b) = ();
-    push @w, 'i.account_id = ?', 'i.gone_at IS NULL'; push @b, $id;
+    push @w, 'i.account_id = ?', 'i.gone_at IS NULL', 'i.deleted_at IS NULL', "i.rel NOT LIKE '.Trash/%'"; push @b, $id;    # (the trash is rows since 007: never a hit)
     for my $word (grep { length } split /\s+/, lc($q // '')) { push @w, "i.haystack LIKE ? ESCAPE '\\'"; push @b, '%' . _like_esc($word) . '%' }
     if (defined $o{since})   { push @w, 'i.mtime >= ?'; push @b, $o{since} }
     if (defined $o{until})   { push @w, 'i.mtime <= ?'; push @b, $o{until} }

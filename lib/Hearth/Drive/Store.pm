@@ -28,6 +28,12 @@ sub table_ok ($self) {
     return $ok ? 1 : 0;
 }
 
+# is the tree (007: drive.locks is its newest table) in place?
+sub tree_ok ($self) {
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT to_regclass('drive.locks') IS NOT NULL") };
+    return $ok ? 1 : 0;
+}
+
 # ---- quotas ---------------------------------------------------------------------------
 sub quota_for ($self, $id) {
     my ($mb) = $self->{dbh}->selectrow_array('SELECT quota_mb FROM drive.quotas WHERE account_id = ?', undef, $id);
@@ -496,6 +502,28 @@ sub find ($self, $id, $q, %o) {
     my $limit = int($o{limit} // 500);
     return [ map { _fix($_) } @{ $self->{dbh}->selectall_arrayref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND rel NOT LIKE '.Trash/%' AND name ILIKE ? ESCAPE '\\' ORDER BY is_dir DESC, lower(name), name LIMIT ?",
                                                                     { Slice => {} }, $id, '%' . _like_esc(NFC($q // '')) . '%', $limit) } ];
+}
+
+# what has sat in the trash longer than $days goes for good (the timer's purge for a converted account); dry_run => 1 counts.
+# Returns (items, files, bytes).
+sub purge_trash ($self, $id, $days, %o) {
+    my $old = $self->{dbh}->selectall_arrayref("SELECT item_id FROM drive.items WHERE account_id = ? AND deleted_at IS NOT NULL AND deleted_at <= now() - make_interval(days => ?) ORDER BY deleted_at", undef, $id, int $days);
+    my ($items, $files, $bytes) = (0, 0, 0);
+    for my $r (@$old) {
+        $items++;
+        if ($o{dry_run}) {
+            my ($b, $f) = $self->{dbh}->selectrow_array('SELECT coalesce(sum(size), 0), count(*) FROM drive.items WHERE item_id = ANY(?::bigint[]) AND blob IS NOT NULL', undef, '{' . join(',', @{ $self->_subtree_ids($r->[0]) }) . '}');
+            ($files, $bytes) = ($files + $f, $bytes + $b);
+            next;
+        }
+        my ($f, $b) = $self->destroy($r->[0]);
+        ($files, $bytes) = ($files + $f, $bytes + $b);
+    }
+    return ($items, $files, $bytes);
+}
+# the accounts with something in the trash older than $days (so the purge forks for those alone)
+sub accounts_with_old_trash ($self, $days) {
+    return [ map { $_->[0] + 0 } @{ $self->{dbh}->selectall_arrayref("SELECT DISTINCT account_id FROM drive.items WHERE deleted_at IS NOT NULL AND deleted_at <= now() - make_interval(days => ?) ORDER BY 1", undef, int $days) } ];
 }
 
 # ---- locks (drive.locks): WebDAV's, shared by the pool ------------------------------------------------------------

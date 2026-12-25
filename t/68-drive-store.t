@@ -179,5 +179,152 @@ $S->trash($a_txt); is $dbh->selectrow_array('SELECT count(*) FROM drive.locks WH
 # ---- the layout marker ---------------------------------------------------------------------------------------------
 is $S->layout_of($ann), 'tree', 'no marker: the tree layout'; $S->set_layout($ann, 'blobs-v1'); is $S->layout_of($ann), 'blobs-v1'; is slurp("$sroot/$ann/.hearth-layout"), "blobs-v1\n"; $S->set_layout($ann, 'tree'); ok !-e "$sroot/$ann/.hearth-layout", 'tree: no marker';
 eval { $S->set_layout($ann, 'nope') }; like $@, qr/unknown layout/;
+$S->set_layout($ann, 'blobs-v1');     # which is the truth about ann's folder from here on
+
+# ==== the conversion ==============================================================================================================
+require Hearth::Drive::Convert; require Hearth::Drive::Trash; require Hearth::Drive::Find; require Hearth::Drive; require Hearth::Config; require Hearth::CLI;
+my $carol = $mk->('carol@home.test');
+my $home = "$sroot/$carol";
+make_path("$home/Work/Reports", "$home/Photos", "$home/tmp", "$home/Gone");       # 'tmp': a person's folder with one of the store's names
+spew_atomic("$home/Work/Reports/q3.pdf", 'Q3' x 100); utime 1_600_000_000, 1_600_000_000, "$home/Work/Reports/q3.pdf";
+spew_atomic("$home/Work/notes.txt", "notes\n"); spew_atomic("$home/Work/A.txt", 'A'); spew_atomic("$home/Work/a.txt", 'a');   # a pair differing only by case
+spew_atomic("$home/Photos/" . encode('UTF-8', NFD("Caf\x{e9}.jpg")), 'jpg');                                                   # a decomposed name on the disk (what macOS writes)
+spew_atomic("$home/tmp/scratch.txt", 's'); spew_atomic("$home/top.txt", 'top'); spew_atomic("$home/Gone/g.txt", 'g'); spew_atomic("$home/Work/Reports/old.pdf", 'old');
+symlink '/etc/hostname', "$home/Work/link";                                                                                      # never shown, never followed: set aside
+my $T = Hearth::Drive::Trash->new(home => $home); $T->add('Work/Reports/old.pdf'); $T->add('Gone');
+# the index knows the tree (0.84.0), with a fact and a haystack the conversion must keep
+my $ix = Hearth::Drive::Index->new(dbh => $dbh); $ix->catalogue;
+ok $ix->sweep($carol, $home, extract => 0)->{ok}, 'the tree is indexed the old way first';
+my ($q3id) = $dbh->selectrow_array("SELECT item_id FROM drive.items WHERE account_id = ? AND rel = 'Work/Reports/q3.pdf'", undef, $carol);
+$dbh->do("UPDATE drive.items SET extractor_version = 1, haystack = 'work/reports/q3.pdf quarterly' WHERE item_id = ?", undef, $q3id);
+$dbh->do("INSERT INTO drive.metadata (item_id, account_id, key_id, value_text) SELECT ?, ?, key_id, 'Quarterly Plan' FROM drive.metadata_keys WHERE key_name = 'doc.title'", undef, $q3id, $carol);
+my $rows_before = $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ?', undef, $carol);
+my $sh_q3 = $S->create_share($carol, 'Work/Reports/q3.pdf', 'file'); my $sh_gone = $S->create_share($carol, 'Nope/gone.txt', 'file'); my $gr = $S->create_grant($carol, 'Work', 'folder', $bob, 'bob@home.test');
+# a picture of the tree: path (NFC characters) => bytes, or 'DIR'; .Trash's record left out, the trash as Trash/
+sub snapshot ($dir, %o) {
+    my %s;
+    File::Find::find({ no_chdir => 1, wanted => sub {
+        return if $_ eq $dir;
+        my $rel = NFC(decode('UTF-8', substr($_, length($dir) + 1)));
+        return if $rel eq '.Trash/.meta.json' || $rel eq '.hearth-layout' || $rel =~ m{^(?:blobs|tmp|lost)(?:/|$)} && $o{store};
+        if (-l $_) { $s{$rel} = 'LINK'; return }
+        $rel =~ s{^\.Trash}{Trash};
+        $s{$rel} = -d $_ ? 'DIR' : slurp($_);
+    } }, $dir);
+    return \%s;
+}
+my $orig = snapshot($home);
+is $orig->{'Trash/old.pdf'}, 'old', 'the seed: a trashed file'; is $orig->{'Trash/Gone/g.txt'}, 'g', 'and a trashed folder'; is $orig->{'Work/link'}, 'LINK';
+# what the tree looks like after the conversion's renames: the case pair's second, the folder with the store's name; the symlink set aside
+my %expect = %$orig; delete $expect{'Work/link'}; $expect{'Work/a (2).txt'} = delete $expect{'Work/a.txt'}; $expect{'tmp (2)'} = delete $expect{'tmp'}; $expect{'tmp (2)/scratch.txt'} = delete $expect{'tmp/scratch.txt'};
+
+# the verb, as a module (not root: the work runs in-process, with a connection of its own beside the one holding the lock)
+$ENV{HEARTH_DRIVE_ROOT} = $sroot; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true, trash_days: 30 } }\n");
+my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, 'Hearth::CLI';
+my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cli->{config}, fcfg => { enabled => 1, trash_days => 30 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });
+my $run = sub (@argv) { my $o = ''; open my $fh, '>', \$o; $cli->{out} = $fh; $cli->{err} = $fh; my $rc = eval { $m->run(@argv) }; my $x = $@; close $fh; $cli->{out} = \*STDOUT; $cli->{err} = \*STDERR; return ($rc, $o, $x) };
+is_deeply [ map { $_->{name} } grep { $_->{name} =~ /^(?:convert|maintenance|fsck|export)$/ } $m->verbs ], [qw(convert maintenance fsck export)], 'the four verbs';
+
+# ---- dry run: the report, and nothing changed
+$cli->{opt}{'dry-run'} = 1;
+my ($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); delete $cli->{opt}{'dry-run'};
+is $rc, 0, 'convert --dry-run' or diag $x;
+like $o, qr/^carol\@home\.test: would convert 5 folders, 9 files \(0\.0 MB\), 2 trash entries, 2 renames, 1 set aside under lost\/$/m, 'the dry run\'s report: folders, files, bytes, trash, renames' or diag $o;
+like $o, qr/would rename tmp -> tmp \(2\) \(the name is the store's\)/, 'a folder with the store\'s name is listed'; like $o, qr/would rename Work\/a\.txt -> a \(2\)\.txt \(a name differing only by case/, 'the case pair\'s second is listed';
+is_deeply snapshot($home), $orig, 'a dry run changes nothing on the disk'; ok !-e "$home/.hearth-layout" && !-d "$home/blobs", 'no marker, no store';
+is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NOT NULL', undef, $carol), 0, 'and nothing in the rows';
+
+# ---- the conversion
+($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test');
+is $rc, 0, 'convert' or diag "$x\n$o";
+like $o, qr/^carol\@home\.test: converted 5 folders, 9 files \(0\.0 MB\), 2 trash entries, 2 renames, 1 set aside under lost\/, 1 link dropped, [\d.]+ s$/m, 'the report' or diag $o;
+like $o, qr/maintenance is off/, 'it says when maintenance is off';
+is $S->layout_of($carol), 'blobs-v1', 'the marker is written'; ok !-e "$home/Work" && !-e "$home/.Trash" && !-e "$home/Photos", 'no names on the disk any more';
+is_deeply snapshot($home, store => 1), {}, 'nothing but the store under the folder';
+my @blobs = glob("$home/blobs/*/*"); is scalar @blobs, 9, 'nine blobs'; ok !grep({ m{/[^/]*[^0-9a-f/-][^/]*$} } @blobs), 'named by uuid alone';
+my $q3 = $S->resolve($carol, 'Work/Reports/q3.pdf'); ok $q3, 'the file is a row at its path';
+is $q3->{item_id}, $q3id, 'the index\'s row was kept'; is $q3->{mtime}, 1_600_000_000, 'with its mtime'; is $q3->{size}, 200; is slurp($S->blob_path($q3)), 'Q3' x 100, 'and its bytes under the blob';
+is_deeply [ $dbh->selectrow_array('SELECT extractor_version, haystack FROM drive.items WHERE item_id = ?', undef, $q3id) ], [ 1, 'work/reports/q3.pdf quarterly' ], 'the extractor version and the haystack survive';
+is $dbh->selectrow_array('SELECT value_text FROM drive.metadata WHERE item_id = ?', undef, $q3id), 'Quarterly Plan', 'the facts survive (no re-extraction)';
+is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND deleted_at IS NULL AND name <> ?', undef, $carol, ''), 0, 'no index-only row is left';
+ok $S->resolve($carol, 'Work/A.txt') && $S->resolve($carol, 'Work/a (2).txt'), 'the case pair: A.txt and a (2).txt'; ok !$S->resolve($carol, 'Work/a.txt') || $S->resolve($carol, 'Work/a.txt')->{name} eq 'A.txt', 'a.txt resolves to A.txt now';
+is slurp($S->blob_path($S->resolve($carol, 'Work/a (2).txt'))), 'a', 'the renamed one kept its bytes';
+my $cafe2 = $S->resolve($carol, "Photos/Caf\x{e9}.jpg"); ok $cafe2, 'the decomposed name is a row in NFC'; is $cafe2->{name}, NFC("Caf\x{e9}.jpg"); ok $S->resolve($carol, NFD("Photos/Caf\x{e9}.jpg")), 'found by the decomposed form too';
+ok $S->resolve($carol, 'tmp (2)/scratch.txt'), 'the person\'s tmp folder lives on as tmp (2)';
+my $trash = $S->children($carol, trashed => 1); is scalar @$trash, 2, 'two trash entries'; my ($t_old) = grep { $_->{name} eq 'old.pdf' } @$trash; my ($t_gone) = grep { $_->{name} eq 'Gone' } @$trash;
+ok $t_old && $t_old->{deleted_from} == $S->resolve($carol, 'Work/Reports')->{item_id}, 'the trashed file remembers its folder'; is slurp($S->blob_path($t_old)), 'old';
+ok $t_gone && $t_gone->{is_dir}, 'the trashed folder'; is_deeply [ map { $_->{name} } @{ $S->children($t_gone) } ], ['g.txt'], 'with its child attached'; is $S->path_to($S->children($t_gone)->[0]), 'Gone/g.txt';
+is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', undef, $sh_q3), $q3id, 'the share names its row now'; ok !$S->share($sh_gone), 'the share of a path that is gone was dropped';
+is $dbh->selectrow_array('SELECT item_id FROM drive.grants WHERE grant_id = ?', undef, $gr), $S->resolve($carol, 'Work')->{item_id}, 'the grant too';
+my @lost = glob("$home/lost/*"); is scalar @lost, 1, 'the symlink was set aside under lost/'; ok -l $lost[0], 'as it was';
+is_deeply [ $S->usage($carol) ], [ 200 + 6 + 1 + 1 + 3 + 1 + 3 + 1 + 3, 9 ], 'usage: nine files, the trash included'; is $S->usage_for($carol)->{files}, 9, 'the running total was written';
+($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); like $o, qr/already in the blobs-v1 layout/, 'a second convert has nothing to do';
+# fsck is clean; the sweep walks nothing; the search's hits are kept
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'fsck' or diag "$x\n$o"; like $o, qr/^carol\@home\.test: 9 files checked, 0 missing, 0 size mismatches, 0 orphan blobs, 0 stale tmp writes, 0 stray entries, 1 under lost\/ -- ok$/m, 'clean' or diag $o;
+($rc, $o, $x) = $run->('index', '--account', 'carol@home.test'); is $rc, 0, 'index on a converted account' or diag $x; like $o, qr/in the rows \(blobs-v1: nothing to walk\)/, 'the sweep does not walk'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NOT NULL', undef, $carol), 0, 'and marks nothing gone';
+is $ix->find($carol, 'q3')->{total}, 1, 'the index finds by the kept haystack'; is $ix->find($carol, 'old')->{total}, 0, 'never the trash'; is scalar @{ Hearth::Drive::Find::from_index($ix, $carol, $home, 'q3')->{hits} }, 1, 'the search keeps the hit: the rows are the truth, no name is on the disk to check';
+# export: the tree as it was, by names and bytes, the trash under Trash/
+($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); is $rc, 0, 'export' or diag "$x\n$o";
+like $o, qr/^exported 9 files \(0\.0 MB\) in 5 folders and 2 trash entries from carol\@home\.test \(blobs-v1 layout\) to /m, 'the export\'s report' or diag $o;
+is_deeply snapshot("$d/export"), \%expect, 'the exported tree equals the original (minus the symlink, with the two renames)';
+is((stat "$d/export/Work/Reports/q3.pdf")[9], 1_600_000_000, 'with the mtimes');
+($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); like $x, qr/is not empty/, 'an export needs an empty directory';
+
+# ---- --back: the tree restored exactly
+($rc, $o, $x) = $run->('convert', '--back', '--account', 'carol@home.test'); is $rc, 0, 'convert --back' or diag "$x\n$o";
+like $o, qr/^carol\@home\.test: moved back 5 folders, 9 files \(0\.0 MB\), 2 trash entries, [\d.]+ s$/m, 'the report' or diag $o;
+is $S->layout_of($carol), 'tree', 'the marker is gone'; ok !-d "$home/blobs" && !-d "$home/tmp", 'the store\'s directories are gone'; ok -d "$home/lost", 'lost/ stays while it holds something';
+my $after = snapshot($home); delete @$after{ grep { m{^lost(?:/|$)} } keys %$after };      # lost/ (the set-aside symlink) stays, marked as the store's
+is_deeply $after, \%expect, 'the tree is back: every name and every byte';
+is((stat "$home/Work/Reports/q3.pdf")[9], 1_600_000_000, 'mtimes kept (a rename keeps them)');
+my $T2 = Hearth::Drive::Trash->new(home => $home); my %tr = map { $_->{name} => $_ } @{ $T2->list };
+is $tr{'old.pdf'}{from}, 'Work/Reports', 'the trash\'s record says where old.pdf came from'; is $tr{'Gone'}{from}, '', 'the folder came from the top'; ok $tr{'old.pdf'}{at} > time - 60, 'and when';
+is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND (parent_id IS NOT NULL OR deleted_at IS NOT NULL OR blob IS NOT NULL)', undef, $carol), 0, 'the rows are the index\'s again: no parent, no blob, no trash';
+is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND name = ?', undef, $carol, ''), 0, 'the root row is gone';
+is_deeply [ $dbh->selectrow_array('SELECT extractor_version, haystack FROM drive.items WHERE item_id = ?', undef, $q3id) ], [ 1, 'work/reports/q3.pdf quarterly' ], 'the index\'s row and its facts are still there';
+is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', undef, $sh_q3), undef, 'a share names a path again';
+my $sw2 = $ix->sweep($carol, $home, extract => 0); is_deeply [ @$sw2{qw(new gone)} ], [ 1, 0 ], 'the old sweep finds the tree as its rows say (the one new thing: the lost/ folder)' or diag explain $sw2;
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); like $o, qr/the tree layout, nothing to check/, 'fsck on a tree account';
+
+# ---- a conversion cut short is finished by the next
+$Hearth::Drive::Convert::ABORT_AFTER = 3;
+($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); is $rc, 1, 'it stopped'; like $o, qr/the conversion stopped: aborted after 3 files .* run it again: it goes on where it stopped/, 'and says to run it again' or diag $o;
+$Hearth::Drive::Convert::ABORT_AFTER = undef;
+is $S->layout_of($carol), 'tree', 'no marker yet'; ok((grep { -f } glob("$home/blobs/*/*")) == 3, 'three blobs so far'); ok -e "$home/Work" || -e "$home/Photos" || -e "$home/top.txt", 'part of the tree is still there';
+($rc, $o, $x) = $run->('convert', '--account', 'carol@home.test'); is $rc, 0, 'the second run finishes it' or diag "$x\n$o";
+like $o, qr/^carol\@home\.test: converted \d+ folders, (\d+) files/m, 'a report'; my ($rest) = $o =~ /converted \d+ folders, (\d+) files/; ok $rest < 9 && $rest >= 6, "the rest of the files ($rest) were moved, not all nine again";
+is $S->layout_of($carol), 'blobs-v1'; is scalar(grep { -f } glob("$home/blobs/*/*")), 9, 'nine blobs in all'; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $carol), 9, 'nine file rows, each once';
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'fsck clean after the resumed run' or diag $o;
+system('rm', '-rf', "$d/export"); ($rc, $o, $x) = $run->('export', 'carol@home.test', "$d/export"); is_deeply snapshot("$d/export"), \%expect, 'and the export equals the original again';
+
+# ---- fsck finds and fixes; the purge drops old trash by rows
+my $orphan = "$home/blobs/ab/abababab-0000-4000-8000-000000000000"; make_path("$home/blobs/ab"); spew_atomic($orphan, 'orphan');
+spew_atomic("$home/tmp/stale", 'x'); utime time - 90000, time - 90000, "$home/tmp/stale"; spew_atomic("$home/tmp/fresh", 'y');
+my $top = $S->resolve($carol, 'top.txt'); spew_atomic($S->blob_path($top), 'top and more');
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 1, 'problems: exit 1'; like $o, qr/9 files checked, 0 missing, 1 size mismatch, 1 orphan blob, 1 stale tmp write, 0 stray entries, 1 under lost\/ -- --fix/, 'named by count' or diag $o;
+($rc, $o, $x) = $run->('fsck', '--fix', '--account', 'carol@home.test'); like $o, qr/3 fixed/, 'fixed' or diag $o;
+ok !-e $orphan && -e "$home/lost/abababab-0000-4000-8000-000000000000", 'the orphan blob was set aside, never deleted'; ok !-e "$home/tmp/stale" && -e "$home/tmp/fresh", 'the stale write is gone, the fresh one stays'; is $S->item($top->{item_id})->{size}, 12, 'the size set right from the bytes';
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); is $rc, 0, 'clean again' or diag $o; unlink "$home/tmp/fresh";
+$cli->{opt}{json} = 1; ($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); delete $cli->{opt}{json}; like $o, qr/"orphans" : 0/, 'fsck --json';
+$dbh->do("UPDATE drive.items SET deleted_at = now() - interval '40 days' WHERE account_id = ? AND deleted_at IS NOT NULL AND name = 'Gone'", undef, $carol);
+my $gone_blob = $S->blob_path($S->children($S->resolve($carol, 'Work') // $t_gone)->[0]) if 0;
+my ($g_blob) = map { $S->blob_path($_) } @{ $S->children((grep { $_->{name} eq 'Gone' } @{ $S->children($carol, trashed => 1) })[0]) };
+($rc, $o, $x) = $run->('purge'); is $rc, 0, 'purge' or diag $x; like $o, qr/dropped 1 item \(0\.0 MB\) from the trash of 1 account/, 'the old trash entry went' or diag $o;
+is scalar @{ $S->children($carol, trashed => 1) }, 1, 'one trash entry left (the young one)'; ok !-e $g_blob, 'the trashed folder\'s file blob is gone too';
+# maintenance
+($rc, $o, $x) = $run->('maintenance', 'status'); like $o, qr/^drive maintenance is off$/m; ($rc, $o, $x) = $run->('maintenance', 'on'); like $o, qr/^drive maintenance is on: the page and the API answer 503/m, 'on'; ok $S->maintenance_on;
+is $dbh->selectrow_array("SELECT value FROM drive.settings WHERE key = 'maintenance'"), 'on', 'a row every node reads'; like join("\n", @{ $m->check->{notes} }), qr/in maintenance/, 'the doctor notes it';
+($rc, $o, $x) = $run->('maintenance', 'off'); like $o, qr/^drive maintenance is off$/m; ok !$S->maintenance_on; ($rc, $o, $x) = $run->('maintenance', 'nope'); like $x, qr/^usage: hearth drive maintenance/;
+# everyone at once: a converted account is skipped, an empty folder gets its marker, and the summary line
+($rc, $o, $x) = $run->('convert'); is $rc, 0, 'convert for every account' or diag "$x\n$o"; like $o, qr/ann\@home\.test: already in the blobs-v1 layout/; like $o, qr/bob\@home\.test: converted 0 folders, 0 files/; like $o, qr/^\d+ accounts: /m, 'the summary'; is $S->layout_of($bob), 'blobs-v1';
+($rc, $o, $x) = $run->('convert', '--back'); is $rc, 0, '--back for every account' or diag "$x\n$o"; is $S->layout_of($carol), 'tree'; is $S->layout_of($bob), 'tree';
+# a lock in the way
+{ my $other = $connect->(); $other->begin_work; $other->do("SELECT pg_advisory_xact_lock(hashtext('hearth.drive.convert'))");
+  my $m2 = Hearth::Drive->new(cli => $cli, name => 'drive', config => Hearth::Config->new(conf_path => "$d/hearth.conf"), fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, connect => sub { $connect->() }, migrate => sub { () });
+  spew_atomic("$d/hearth2.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true }, db: { lock_wait_seconds: 1 } }\n"); $m2->{config} = Hearth::Config->new(conf_path => "$d/hearth2.conf");
+  my $o2 = ''; open my $fh, '>', \$o2; local $cli->{out} = $fh; local $cli->{err} = $fh; my $rc2 = eval { $m2->run('convert', '--account', 'bob@home.test') }; my $x2 = $@; close $fh;
+  like $x2, qr/waited 5 s: another node's hearth drive convert holds the lock/, 'a second convert waits its deadline and says who holds the lock'; $other->rollback; }
+is $S->layout_of($bob), 'tree', 'and did nothing';
 
 done_testing;
