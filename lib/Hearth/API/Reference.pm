@@ -178,7 +178,7 @@ sub llms_txt ($self) {
 
 - Getting started: $b/getting-started.md
 - Everything on one page: $b/reference.md (as data: $b/reference.json)
-- The live index: $b/api/v1
+- The live index (with the token, like every page here): $b/api/v1
 - A Claude Code skill: $b/skill/SKILL.md
 
 EOT
@@ -374,7 +374,8 @@ $skill
 
 ## 7. Everything else
 
-`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON.
+`$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON
+(with the token, like every page here).
 `$b/skill/SKILL.md` -- a Claude Code skill that looks every call up here before writing it.
 EOT
 }
@@ -414,8 +415,8 @@ Rules:
 - The admin abilities (the `admin` group, listed only for an administrator) run on the one-hour admin token from
   `POST /api/v1/auth/admin-token` (getting-started.md, section 4): ask the person to step up -- `hearth-cli` does it
   on the first admin command -- and never try them with an ordinary token.
-- The live index, `$b/api/v1`, says which abilities this server has; a page that is not in `llms.txt` does not exist
-  for this account.
+- The live index, `$b/api/v1` (with the token), says which abilities this server has for this account; a page that is
+  not in `llms.txt` does not exist for it.
 EOT
 }
 

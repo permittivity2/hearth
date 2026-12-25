@@ -16,9 +16,10 @@ use Hearth::API::Abilities ();
 # checks the token itself).
 #
 #   GET  /healthz            {"ok":true,"hearthd":"...","db":"ok","abilities":N}
-#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]} -- path
-#                            as the reference shows it, a placeholder in braces (/api/v1/blocks/{address})
-#                            with a token, the index is what the token's account may use (no admin ability for a plain account)
+#   GET  /api/v1             the index, behind the token like the reference (any scope; 401 without one): {"version":"v1",
+#                            "hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]} -- what the token's account
+#                            may use (no admin ability for a plain account); path as the reference shows it, a placeholder in
+#                            braces (/api/v1/blocks/{address}). hearth-cli reads it right after signing in.
 #   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order,
 #                            from the records of Hearth::API::Abilities (the contract; the handlers are named after the ids)
 #   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one): getting-started.md,
@@ -190,12 +191,13 @@ use Hearth;
 
 sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilities }) }
 
-# the index: every ability without a token (the catalogue a client reads before it signs in); with one, the abilities the
-# token's account may use -- the admin ones only for an account holding the admin role
+# the index: behind the token like every page of the reference (the catalogue is nobody's to read unsigned; hearth-cli
+# fetches it once signed in), and the abilities the token's account may use -- the admin ones only for an account
+# holding the admin role
 sub index ($c) {
     $c->res->headers->cache_control('no-store');
-    my $me = $c->api_current;
-    my @abil = grep { !$me || $_->{who} ne 'admin' || Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) } @{ $c->app->abilities };
+    my $me = $c->need('read') or return;
+    my @abil = grep { $_->{who} ne 'admin' || Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) } @{ $c->app->abilities };
     return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION,
         abilities => [ map { { id => $_->{id}, title => $_->{title}, method => $_->{method}, path => Hearth::API::Reference::show_path($_), who => $_->{who}, scope => $_->{scope}, summary => $_->{summary} } } @abil ] });
 }
