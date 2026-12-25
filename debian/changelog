@@ -1,3 +1,34 @@
+hearthd (0.97.0) unstable; urgency=medium
+
+  [ api ]
+  * Phase 3: the calendar and the contacts over the API, and the
+    administrator's mail domains. Calendar (12 abilities, relayed to a
+    calendar node): calendars list and create, the events of a range as
+    one row per occurrence (ISO 8601 with the zone's offset; whole days as
+    dates, end exclusive), one event or one occurrence, add, change
+    (PATCH with If-Match; 409 with the current state on a stale etag),
+    delete (an occurrence of a series on its own: an override or an
+    exclusion), the settings, the AI's suggestions (list, save, dismiss).
+    Contacts (15): address books, a paged list with q/label/starred, a
+    card as JSON or text/vcard, create, change, trash and restore, labels,
+    star, import (vCard body, file or text). Admin (2, the one-hour admin
+    token): list-domains (accounts and alias counts, DKIM selectors and
+    whether each key is published; ?check=1 asks DNS) and show-domain
+    (always asks DNS: MX, SPF, DMARC, DKIM).
+  * hearth-cli: the groups `cal`, `contacts` and `admin domains|domain`;
+    116 abilities in the index.
+
+  [ calendar ]
+  * JSON routes under calendar.<base_domain>/app/api/ for the API.
+
+  [ contacts ]
+  * JSON routes under contacts.<base_domain>/api/ for the API.
+
+  [ mail ]
+  * The facts carry each DKIM selector's public key, the mail host and
+    the DMARC policy, for the admin's domain view.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 08:49:44 -0600
 hearthd (0.96.0) unstable; urgency=medium
 
   [ drive ]
