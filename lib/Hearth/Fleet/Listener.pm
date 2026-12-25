@@ -33,6 +33,8 @@ use Hearth::Util qw(slurp valid_ipv4 node_label cert_covers);
 #                                #  else the first global IPv4)
 #       port: 8470
 #       cache_seconds: 30        # a status/doctor answer is served to every master asking within this window (0: never)
+#       canary: 203.0.113.9      # hearth fleet upgrade|apply: the node upgraded first, alone (default: the first plain pool member)
+#       parallel: 10             # ... and how many nodes at most in one wave after it (docs/fleet.md "Upgrading the fleet")
 #       overview: true           # refresh the fleet overview here (default: where the login feature or the metrics
 #                                #  server is; a master key alone does not make a node ask the fleet every minute)
 #   fleet:
@@ -171,11 +173,11 @@ sub admin_facts ($self) {
     return { hearthd => $Hearth::VERSION, candidate => Hearth::Fleet::apt_candidate_of($self->runner), master => ($master ? JSON::PP::true : JSON::PP::false),
              nodes => ($master ? scalar(ref $n eq 'ARRAY' ? @$n : defined $n ? 1 : 0) : undef) };
 }
-sub admin_requests ($self) { return ('fleet.upgrade' => { summary => 'upgrade hearthd on every node of the fleet, one after the other (what hearth fleet upgrade does, started as a unit of its own on a master)', code => 'request_upgrade' }) }
+sub admin_requests ($self) { return ('fleet.upgrade' => { summary => 'upgrade hearthd on every node of the fleet -- one node first, then waves of one node per pool (what hearth fleet upgrade does, started as a unit of its own on a master)', code => 'request_upgrade' }) }
 sub serves_requests ($self) { return $self->is_master }
 sub not_master_why ($self) { return -f $self->master_key_file ? 'fleet.nodes is not set in the config' : 'no master key here (sudo hearth fleet key makes one)' }
 # the roll-out as a transient unit, so it outlives this worker's run (half an hour over 33 nodes) and the page gets its answer at
-# once; its rows go to the journal (hearth fleet upgrade writes them, ident hearth) and to a log file of its own. One at a time.
+# once; its rows go to the journal (hearth fleet upgrade writes them, ident hearth) and to a log file of its own. One roll-out at a time.
 sub request_upgrade ($self, $args) {
     die "fleet.upgrade: this node asks no nodes (" . $self->not_master_why . ")\n" unless $self->is_master;
     my ($rc, $out) = $self->runner->('systemctl', 'list-units', '--plain', '--no-legend', '--state=active,activating', 'hearth-upgrade-*');
@@ -254,6 +256,9 @@ sub check ($self) {
     push @problems, "address must be an IPv4 address (got '" . $self->address . "')" unless valid_ipv4($self->address);
     push @problems, "port must be a number (got '" . $self->port . "')" unless $self->port =~ /^\d+$/;
     push @problems, "cache_seconds must be a whole number of seconds (got '" . $self->cache_seconds . "'; the listener uses 30)" if defined $self->cache_seconds && (ref $self->cache_seconds || $self->cache_seconds !~ /^\d+$/);
+    # the roll-out in waves (Hearth::Fleet::plan_waves; docs/fleet.md "Upgrading the fleet"): how many nodes at most in one wave, and the node upgraded first
+    push @problems, "parallel must be a whole number of nodes, at least 1 (got '" . (ref $self->fcfg->{parallel} ? 'a list' : $self->fcfg->{parallel}) . "'; hearth fleet upgrade uses 10)" if defined $self->fcfg->{parallel} && (ref $self->fcfg->{parallel} || $self->fcfg->{parallel} !~ /^[1-9]\d*$/);
+    push @problems, "canary must name one node (an address of fleet.nodes, or a node's name)" if defined $self->fcfg->{canary} && (ref $self->fcfg->{canary} || $self->fcfg->{canary} !~ /\S/);
     my $name = $self->node_name;
     if (!-f $self->cert_file || !-f $self->key_file) { push @notes, 'no certificate yet (hearth apply issues one)' }
     else {

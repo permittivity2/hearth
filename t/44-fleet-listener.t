@@ -648,6 +648,12 @@ is_deeply [ map { $_->{label} } @{ $app->masters } ], ['master'], 'a junk entry 
     # cache_seconds is checked
     like join('|', @{ Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, cache_seconds => 'soon' }, runner => $runner, probe => sub ($m) { $probe })->check->{problems} }),
         qr/cache_seconds must be a whole number of seconds \(got 'soon'; the listener uses 30\)/, 'a cache_seconds that is not a number is a problem';
+    # so are the roll-out's parallel and canary (hearth fleet upgrade in waves, docs/fleet.md "Upgrading the fleet")
+    my $fc_problems = sub (%fc) { join '|', @{ Hearth::Fleet::Listener->new(cli => $cli, name => 'fleet', config => $cli->config, fcfg => { enabled => 1, %fc }, runner => $runner, probe => sub ($m) { $probe })->check->{problems} } };
+    like $fc_problems->(parallel => 0), qr/parallel must be a whole number of nodes, at least 1 \(got '0'; hearth fleet upgrade uses 10\)/, 'parallel 0 is a problem';
+    like $fc_problems->(parallel => [ 3 ]), qr/parallel must be a whole number of nodes, at least 1 \(got 'a list'/, 'a list is too';
+    unlike $fc_problems->(parallel => 3, canary => '203.0.113.9'), qr/parallel|canary/, 'parallel 3 and a canary address: fine';
+    like $fc_problems->(canary => ''), qr/canary must name one node \(an address of fleet\.nodes, or a node's name\)/, 'an empty canary is a problem';
     # a master that refreshes the overview (the login feature is here): the overview it writes is checked
     $c = $mod->check;
     is_deeply $c->{problems}, ['fleet.masters: entry 2: key is not a \'hearth-key ed25519 <base64> <label>\' line'], 'healthy but for the bad entry';

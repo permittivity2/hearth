@@ -13,7 +13,7 @@ sudo hearth fleet key                          # on the node that asks (the mast
 sudo hearth fleet allow "hearth-key ed25519 <base64> node1" --from 203.0.113.9    # on every node it asks
 sudo hearth fleet status                       # from the master: every node in fleet.nodes, one table
 sudo hearth fleet doctor                       # hearth doctor on every node
-sudo hearth fleet upgrade                      # the hearthd upgrade on every node, one after the other
+sudo hearth fleet upgrade                      # the hearthd upgrade on every node: one node first, then waves of one node per pool (--serial: one after the other)
 sudo hearth fleet apply                        # hearth apply on every node
 sudo hearth fleet nodes                        # every node: listener, certificate name, version, last contact
 sudo hearth fleet ask 203.0.113.10 status      # one node's hearth status --json, as it printed it
@@ -134,14 +134,19 @@ when it changes on disk, so `hearth fleet allow` and `deny` take effect at once,
 hearth fleet status [<node>...]        every node in fleet.nodes: version, enabled set, state, in one table (exit 1 if one is not ok)
 hearth fleet doctor [<node>...]        hearth doctor on every node; an unreachable node is not ok
 hearth fleet overview [--json] [--cached | --write]   the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (see "The fleet screen")
-hearth fleet upgrade [<node>...]       the hearthd upgrade on every node as a job, one after the other, version before and
-                                       after and what it applied (the postinst's apply, then a full hearth apply that installs
-                                       what a feature newly needs); a node that cannot be reached is reported and skipped, the
-                                       roll-out stops at the first node whose upgrade itself fails (the summary names the
-                                       failed nodes and what was left untouched; exit 1). Each node's line is printed as its
-                                       job ends and written to the journal (journalctl -t hearth); the roll-out outlives the
-                                       ssh session it was started from (a lost session does not end it between two nodes)
-hearth fleet apply [<node>...]         hearth apply on every node as a job, its output under the node
+hearth fleet upgrade [--serial] [--parallel <n>] [--canary <node>] [<node>...]
+                                       the hearthd upgrade on every node as a job: one node first (the canary), then waves of
+                                       one node per pool at once, the masters after, this node last ("Upgrading the fleet"
+                                       below); each node's version before and after and what it applied (the postinst's
+                                       apply, then a full hearth apply that installs what a feature newly needs); a node that
+                                       cannot be reached is reported and skipped, the roll-out stops at a node whose upgrade
+                                       itself fails (the summary names the failed nodes and what was left untouched; exit 1).
+                                       --serial: one node after the other in fleet.nodes order, no canary; --parallel <n>: at
+                                       most n nodes in a wave (default 10); --canary <node>: that node first. Each node's line
+                                       is printed as its job ends and written to the journal (journalctl -t hearth); the
+                                       roll-out outlives the ssh session it was started from
+hearth fleet apply [--serial] [--parallel <n>] [--canary <node>] [<node>...]
+                                       hearth apply on every node as a job, in the same waves, its output under the node
 hearth fleet key [--line|--json]       this node's master key (made once, root only); prints the line and the allow command;
                                        allows the key here when this node's fleet address is in fleet.nodes (it asks itself too).
                                        --line prints the bare `hearth-key ed25519 ... <label>` line and nothing else on stdout, for
@@ -180,6 +185,84 @@ is reported with the reason (`hearth edge status`, `hearth metrics targets --ref
 A connect that fails for a moment -- the listener was busy and did not answer the TLS handshake in time
 (`SSL wants a read first`), the connection reset -- is tried again 1 s and then 2 s later before the node
 is called unreachable (`... (tried 3 times)`); refused, no route or no answer at all are final at once.
+
+## Upgrading the fleet: a canary, then waves
+
+`hearth fleet upgrade` runs the hearthd upgrade on every node of `fleet.nodes` as a job through its listener. Since
+every pool of a suite is spread over several nodes, the nodes are upgraded **in waves of one node per pool at once**
+rather than one after the other; `hearth fleet apply` walks the same waves (an apply storm has the same hazards and
+the same payoff). The roll-out:
+
+1. **The status pass.** Every node's `hearth --json status` is asked at once (as the fleet overview does). Four
+   fields in it are what the plan goes by: **`pools`** -- the pooled features enabled on the node, among `db dns edge
+   mail webmail calendar drive notes search backupserver metrics-server monitor` (the metrics server only when
+   `features.metrics.server` is on); **`vip_holder`** -- 1 when the node holds a floating address right now
+   (`features.<f>.vip`, `docs/redundancy.md`); **`db_leader`** -- 1 on the leader of the database cluster (Patroni's
+   role for that member); **`master`** -- 1 when the node asks the fleet (a master key and `fleet.nodes`). The
+   listener serves a status up to `cache_seconds` old (30 s), so a vip that moved in the last half minute is placed
+   as it was -- it still lands in a wave of its own pool, only not necessarily the last.
+2. **The canary**: one node, alone, first. `--canary <node>` names it (an address of `fleet.nodes`, or the name the
+   fleet screen shows), else `features.fleet.canary`, else it is the first node of `fleet.nodes` that is a plain pool
+   member: its status read, no floating address held, not the database leader, not a master, and not the node the
+   command runs on. It is upgraded as every node is (the job, then its status asked up to eight times, two seconds
+   apart, until it says ok). If its job FAILED, or it is not ok afterwards, or it could not be reached, the run ends
+   there: nothing else has been touched.
+3. **The waves.** The other members -- every node that is not a master -- are dealt, in `fleet.nodes` order, into
+   waves so that **no wave holds two nodes of one pool**: each goes into the first wave that holds none of its pools
+   and has room (`--parallel <n>`, else `features.fleet.parallel`, default 10 nodes). A pool is the nodes that share a
+   pooled feature; `login`, `identity`, `web`, `fleet`, `firewall`, `certificates`, `backup`, `badips` and the metrics
+   client are on too many nodes to be pool keys -- a wave restarting one login node of each trio leaves the other
+   login nodes up. Within a pool, the **vip holder** and the **database leader** go into the last wave of their pool
+   (the first wave after every wave that holds a member of it), so the pool's other members are already up on the new
+   version when the address moves. The nodes of a wave run **at the same time**: one forked child per node does the
+   per-node routine (status, the job, status again) and hands its row back over a pipe; the parent prints each row
+   as it arrives, in the order the nodes finish, and writes it to the journal then.
+4. **A node whose status could not be read** in the status pass is kept apart: it gets a wave of its own after the
+   waves, never beside another node (its pools are unknown). It may be back by then; if not, it is reported as
+   unreachable and skipped, as always.
+5. **The masters** -- the nodes with a master key and `fleet.nodes`: the operator's box, the metrics server, and on a
+   suite with edges and dns nodes those too, since they ask the fleet for routes and records -- come after the
+   waves, dealt into waves of their own by the same pool rule (three edges never restart together), and **the node
+   the command runs on is last of all** (its own listener restarts under it, as before).
+
+**The failure policy.** A job that **FAILED** (the package did not install, the apply died) lets its wave finish --
+the other nodes of the wave are already in flight -- and **stops the run**: nothing after that wave is started, the
+summary names what was left untouched (`1 of 12 nodes not ok: node58 -- stopped there, the rest untouched: node59,
+...`), exit 1. A node that is merely **not ok right after its upgrade** (a daemon slow to come back) does not stop the
+run; it is asked once more at the end, and when it answers ok then, its line is printed again (`node57 (wave 1): ok
+now (0.92.0), asked again at the end of the run`). An **unreachable** node is reported and skipped. In waves,
+`hearth fleet apply` stops at a failed apply the same way (a config that fails on one node will fail on the next);
+with `--serial` it reports the failure and walks on, as it always did.
+
+**The output.** The plan first, one line per wave -- `canary: node54`, `wave 1: node55, node57, node64, ...`,
+`wave 4 (status unknown, alone): 203.0.113.30`, `masters: node95`, `self: node97` -- then one line per node as it
+finishes, its wave in brackets (`node57 (wave 1): 0.91.1 -> 0.92.0`, the apply lines indented under it), the summary
+last. Every one of those lines goes to the journal too (`journalctl -t hearth`); `--json` prints the rows, each with
+its `wave` (`canary`, `1`, `2`, ..., `masters`, `self`).
+
+```sh
+sudo hearth fleet upgrade                        # a canary, then waves; the masters after; this node last
+sudo hearth fleet upgrade --parallel 3           # at most three nodes in a wave
+sudo hearth fleet upgrade --canary node55        # that node first, alone
+sudo hearth fleet upgrade --serial               # the old walk: one node after the other, in fleet.nodes order, no canary
+sudo hearth fleet apply --parallel 1             # the same plan, one node per wave
+```
+
+**Time.** On a suite of 33 nodes -- ten trios (notes, drive, calendar, search, db, dns, mail, webmail, edges, a
+login trio), a backup server, a metrics/monitor node and the operator's box -- the serial walk took 24 minutes: 26
+nodes at 15-30 s each, and the three edges, the three dns nodes and the metrics node at about two minutes each (the
+edge asks every node for its routes and re-renders nginx and the firewall; the dns node refreshes every node's
+records and checks the certificate bundles). In waves: the canary ~25 s, three waves of the trios at ~30 s each
+(the slowest member sets a wave's pace), then the masters -- the edges and dns nodes, three waves of ~2 min -- and
+the operator's box: **about 9 minutes**. Where the edges and dns nodes are not masters they ride in the trios'
+waves and each of those takes ~2 min instead: about the same total.
+
+**Before ten nodes apply at once.** Two nodes applying at the same moment on the shared database used to race:
+their GRANT and role statements collided ("tuple concurrently updated") and a module's schema migrations had no
+lock. A roll-out in waves is only safe with the **database locks** -- an advisory lock around the catalog work and
+one per module around the migrations, so ten appliers queue for seconds and nine find nothing left to migrate
+(`docs/db.md`, "Two nodes applying at once"). On a fleet whose nodes run a hearthd without them, use `--serial` for
+that one roll-out.
 
 ## One hearth: a verb for a feature this node does not run goes to a node that does
 
@@ -481,6 +564,8 @@ features:
                                #  node's, else the address on the metrics node's network, else the first global IPv4)
     port: 8470
     cache_seconds: 30          # a status/doctor answer is served to every master asking within this window (0: never)
+    canary: 203.0.113.9        # hearth fleet upgrade|apply: the node upgraded first, alone (default: the first plain pool member of fleet.nodes)
+    parallel: 10               # ... and how many nodes at most in one wave after it ("Upgrading the fleet")
     overview: true             # refresh the fleet overview here (default: where the metrics server or the login feature
                                #  server is; false turns the timer off even there)
 fleet:
@@ -537,7 +622,8 @@ site names reached at it (`hosts`, what the edge sends there: `docs/edge.md`), a
 the fleet overview keeps that list per node (`nodes[].vips`) for the fleet screen and `hearth fleet overview
 --json`. A vip's trouble -- keepalived not running, the holder flag disagreeing with the interface, a vip that
 cannot be floated on the node -- comes through `hearth fleet doctor` as `<feature>: vip <address>: ...` lines,
-so the grid files them under the feature.
+so the grid files them under the feature. Beside `vips`, the status answer carries the four fields a roll-out in
+waves plans by -- `pools`, `vip_holder`, `db_leader`, `master` ("Upgrading the fleet" above).
 
 ## Files
 

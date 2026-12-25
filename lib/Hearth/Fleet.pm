@@ -11,6 +11,9 @@ use Hearth ();
 use POSIX ();
 use Fcntl qw(LOCK_EX LOCK_NB);
 use File::Path ();
+use IO::Select ();
+
+use constant PARALLEL => 10;    # nodes asked (or upgraded, in one wave) at once: a dead node costs its timeout once, not once per node
 use Hearth::Util qw(table slurp errmsg valid_ipv4 valid_hostname node_label);
 
 # `hearth fleet ...`: the fleet-wide half of "off is asserted" -- every node's enabled set,
@@ -64,8 +67,8 @@ sub verbs ($self) {
         { name => 'status', args => '[<node>...]', summary => 'every node in fleet.nodes through its listener: version, enabled set, state, in one table', read => 1 },
         { name => 'doctor', args => '[<node>...]', summary => 'hearth doctor on every node, through its listener', read => 1 },
         { name => 'overview', args => '[--json] [--cached|--write]', summary => 'the fleet grid: every node, every feature, ok/PROBLEM/DOWN/- (status and doctor of every node in one pass; --cached: what the masters last kept -- the suite\'s database, else the file here; --write: ask and keep it, what hearth-fleet-refresh.timer runs)', read => 1 },
-        { name => 'upgrade', args => '[<node>...]', summary => 'the hearthd upgrade on every node as a job, one after the other (a node that cannot be reached is skipped; stops at a failed upgrade)', root => 1 },
-        { name => 'apply', args => '[<node>...]', summary => 'hearth apply on every node as a job', root => 1 },
+        { name => 'upgrade', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'the hearthd upgrade on every node as a job: a canary first, then waves of one node per pool at once, the masters after, this node last (a node that cannot be reached is skipped; stops at a failed upgrade; --serial: one after the other in fleet.nodes order)', root => 1 },
+        { name => 'apply', args => '[--serial] [--parallel <n>] [--canary <node>] [<node>...]', summary => 'hearth apply on every node as a job, in the same waves (--serial: one after the other)', root => 1 },
         { name => 'key', args => '[--json|--line]', summary => 'this node\'s master key (made once, root only); prints the line the nodes allow (--line: that line alone, for scripts)', root => 1 },
         { name => 'allow', args => '"<hearth-key line>" --from <addr>[,<addr>...]', summary => 'let that master ask this node from those addresses (and open the firewall to them)', root => 1 },
         { name => 'allow', args => '[--json]', summary => 'the masters this node answers to, and when each last asked', read => 1 },
@@ -109,62 +112,248 @@ sub _ask_again ($self, $node, $what, $tries = 15) {
     return $a;
 }
 
-# `hearth fleet upgrade`: the hearthd upgrade on every node as a job, one after the other, each node's
-# version before and after. A node that cannot be reached -- before, or when its job is to start (the row
-# says why) -- is reported and the next one is upgraded; the roll-out stops at the first node whose upgrade
-# itself FAILED (do not roll a broken upgrade across the fleet), and the summary says what was left untouched.
-# The upgrade applies itself on the node (the postinst, then the job's full hearth apply, which installs what a
-# feature newly needs); the apply lines are read from the job log. Every row is handed to $self->{on_row} the moment
-# it is made (the CLI prints it and writes it to the journal then, not at the end: a roll-out of 33 nodes runs half an
-# hour, and the one of 2026-12-23 died with its ssh session after 24 nodes having said nothing -- gap 37).
-sub upgrade ($self, @nodes) {
-    @nodes = $self->nodes unless @nodes;
-    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet upgrade <node>...)\n" unless @nodes;
-    my @rows;
-    for my $node (@nodes) {
-        my $host = Hearth::Fleet::Client::host_of($node);
-        my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, $self->_row({ node => $host, error => $before->{error}, unreachable => 1 }); next }
-        my $j = $self->client->run($node, 'upgrade', $self->{sleep} ? (sleep => $self->{sleep}) : ());
-        if ($j->{error} && !$j->{job}) {      # the job never started: the listener went away between the two asks
-            push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, error => "the upgrade was not started: $j->{error}", unreachable => 1 });
-            next;
-        }
-        if ($j->{error} || ($j->{state} // '') ne 'done') {
-            push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, job => $j->{job},
-                                      error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) });
-            last;
-        }
-        # the node's daemons were just restarted by the postinst: give them a moment before judging "ok afterwards"
-        my $after;
-        for my $try (1 .. 8) {
-            $after = $self->_ask_again($node, 'status');
-            last if $after->{ok} && !$after->{error};
-            $self->{sleep} ? $self->{sleep}->(2) : sleep 2;
-        }
-        push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} && !$after->{error} ? 1 : 0), job => $j->{job},
-                                  changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $j->{log} // '' ] });   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
-    }
-    return @rows;
-}
+# `hearth fleet upgrade`: the hearthd upgrade on every node as a job -- a canary first, then waves of one node per pool
+# (plan_waves below; docs/fleet.md "Upgrading the fleet"), or one node after the other in fleet.nodes order with
+# $self->{serial} (--serial). Each node: its version before and after, what its apply changed. A node that cannot be
+# reached -- before, or when its job is to start (the row says why) -- is reported and the roll-out goes on; it stops
+# at a node whose upgrade itself FAILED (do not roll a broken upgrade across the fleet): the wave in flight ends, nothing
+# after it is started, and $self->{left} names what was left untouched for the summary. The upgrade applies itself on
+# the node (the postinst, then the job's full hearth apply, which installs what a feature newly needs); the apply lines
+# are read from the job log. Every row is handed to $self->{on_row} the moment it is made (the CLI prints it and writes
+# it to the journal then, not at the end: a roll-out of 33 nodes ran half an hour serially, and the one of 2026-12-23
+# died with its ssh session after 24 nodes having said nothing -- gap 37).
+sub upgrade ($self, @nodes) { return $self->_rollout('upgrade', @nodes) }
+
+# `hearth fleet apply`: hearth apply on every node as a job (after a config change pushed around), in the same waves;
+# serially (--serial) a failed apply is reported and the walk goes on, as it always did
+sub apply_all ($self, @nodes) { return $self->_rollout('apply', @nodes) }
+
 # a row of upgrade/apply_all, handed to on_row as it is made
 sub _row ($self, $r) { $self->{on_row}->($r) if ref $self->{on_row} eq 'CODE'; return $r }
 # the last lines of a job log, for an error line
 sub _tail ($log) { my @l = grep { /\S/ } split /\n/, $log // ''; splice @l, 0, @l - 3 if @l > 3; return @l ? ': ' . join(' | ', map { s/^\s+//r } @l) : '' }
 
-# `hearth fleet apply`: hearth apply on every node as a job (after a config change pushed around)
-sub apply_all ($self, @nodes) {
+# one node's upgrade, as a row: { node, hostname, was, now, ok, job, changed } -- or { node, error, unreachable } when the
+# node could not be asked or its job not started, or { node, error, job } when the job ran and FAILED
+sub _upgrade_node ($self, $node) {
+    my $host = Hearth::Fleet::Client::host_of($node);
+    my $before = $self->ask($node, 'status');
+    return { node => $host, error => $before->{error}, unreachable => 1 } if $before->{error};
+    my $j = $self->client->run($node, 'upgrade', $self->{sleep} ? (sleep => $self->{sleep}) : ());
+    # the job never started: the listener went away between the two asks
+    return { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, error => "the upgrade was not started: $j->{error}", unreachable => 1 } if $j->{error} && !$j->{job};
+    return { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, job => $j->{job},
+             error => 'upgrade failed: ' . ($j->{error} // ("exit " . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : '') . _tail($j->{log}))) }
+        if $j->{error} || ($j->{state} // '') ne 'done';
+    # the node's daemons were just restarted by the postinst: give them a moment before judging "ok afterwards"
+    my $after;
+    for my $try (1 .. 8) {
+        $after = $self->_ask_again($node, 'status');
+        last if $after->{ok} && !$after->{error};
+        $self->{sleep} ? $self->{sleep}->(2) : sleep 2;
+    }
+    return { node => $host, hostname => $before->{hostname}, was => $before->{hearth}, now => $after->{hearth}, ok => ($after->{ok} && !$after->{error} ? 1 : 0), job => $j->{job},
+             changed => [ grep { /^  [a-z][a-z0-9-]*: / } split /\n/, $j->{log} // '' ] };   # the postinst's apply lines ("  login: restarted ..."), not apt's own indented package list
+}
+
+# one node's apply, as a row: { node, hostname, ok, out, job, error? } -- { node, error, unreachable } when it could not be asked
+sub _apply_node ($self, $node) {
+    my $host = Hearth::Fleet::Client::host_of($node);
+    my $before = $self->ask($node, 'status');
+    return { node => $host, error => $before->{error}, unreachable => 1 } if $before->{error};
+    my $j = $self->client->run($node, 'apply', $self->{sleep} ? (sleep => $self->{sleep}) : ());
+    my $ok = !$j->{error} && ($j->{state} // '') eq 'done';
+    return { node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job}, ($j->{error} && !$j->{job} ? (unreachable => 1) : ()),
+             error => ($ok ? undef : $j->{error} // ('hearth apply exited ' . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : ''))) };
+}
+sub _one_node ($self, $what, $node) { return $what eq 'upgrade' ? $self->_upgrade_node($node) : $self->_apply_node($node) }
+# a row that says the job ran and failed (not one skipped because the node could not be reached)
+sub _failed ($r) { return $r->{error} && !$r->{unreachable} ? 1 : 0 }
+
+# ---- the roll-out in waves: a canary, then one node of every pool at a time ------------------------------
+
+# The pooled features: a pool is the nodes that share one of these, and no wave of a roll-out restarts two of them
+# (docs/fleet.md "Upgrading the fleet"). login, identity, web, fleet, firewall, certificates, backup, badips and the
+# metrics client are on too many nodes to be pool keys; the metrics SERVER is one (metrics-server).
+use constant POOLED => qw(db dns edge mail webmail calendar drive notes search backupserver metrics-server monitor);
+
+# what the planner reads from a node's status answer -- hearth --json status carries these (Hearth::CLI::cmd_status):
+#   pools       the pooled features enabled on the node (metrics-server when features.metrics.server is on)
+#   vip_holder  1 when the node holds a floating address right now (features.<f>.vip, docs/redundancy.md)
+#   db_leader   1 when the node leads the database cluster (Patroni's role for this member)
+#   master      1 when the node asks the fleet (a master key here and fleet.nodes in its config)
+# $rows are cmd_status's feature rows, $vips its Hearth::VIP::status list.
+sub node_roles ($cfg, $rows, $vips) {
+    my %on = map { $_->{name} => $_ } grep { ref $_ eq 'HASH' && defined $_->{name} && Hearth::Util::bool($_->{enabled}) } @$rows;
+    my $m = ref $cfg->{features} eq 'HASH' && ref $cfg->{features}{metrics} eq 'HASH' ? $cfg->{features}{metrics} : {};
+    my @pools = grep { $_ eq 'metrics-server' ? ($on{metrics} && Hearth::Util::bool($m->{server})) : $on{$_} } POOLED;
+    my $db = $on{db};
+    my $leader = ($db && ref $db->{cluster} eq 'HASH' && ($db->{cluster}{role} // '') =~ /^(?:leader|primary|master)$/i) ? 1 : 0;
+    my $f = $cfg->{fleet};
+    my $nodes = ref $f eq 'HASH' ? $f->{nodes} : undef;
+    my $named = ref $nodes eq 'ARRAY' ? scalar(@$nodes) : defined $nodes ? 1 : 0;
+    return { pools => \@pools, vip_holder => ((grep { ref $_ eq 'HASH' && $_->{held} } @$vips) ? 1 : 0), db_leader => $leader,
+             master => ((-f (fleet_dir() . '/master.key') && $named) ? 1 : 0) };
+}
+
+# The plan of a roll-out, from the status answers of every node (the node_roles fields in each; an answer with `error`
+# is a node whose status could not be read):
+#   { canary => $node | undef, waves => [ [ $node, ... ], ... ], unknown => [ $node, ... ], masters => [ [ $node, ... ], ... ], self => $node | undef,
+#     names => { $node => its hostname, or its host } }
+# The canary is $opt{canary} (as it stands in the list, or its host), else the first node in the order given that is
+# a plain member -- its status read, no floating address held, not the database leader, not a master -- and not the node
+# running the command; failing that the first node whose status was read, failing that the first node. The other
+# members are dealt, in the order given, into waves so that no wave holds two nodes of one pool: each goes into the
+# first wave that holds none of its pools and has room ($opt{parallel} nodes at most, PARALLEL by default); a node
+# that holds a floating address or leads the database goes into the first such wave AFTER every wave with a member
+# of one of its pools -- the last wave of its pool, so the pool's others are already up on the new version when it
+# moves. A node whose status could not be read is kept apart (unknown): the runner gives each a wave of its own after
+# the waves, never beside another. The masters come after that, dealt into waves by the same rule (the edges and the
+# dns nodes of a suite are masters too: three edges must not restart together); the node running the command, when it
+# is in the list, is last of all. Deterministic given the inputs: the nodes keep the order they were given in.
+sub plan_waves ($rows, %opt) {
+    my $cap = (defined $opt{parallel} && $opt{parallel} =~ /^\d+$/ && $opt{parallel} > 0) ? $opt{parallel} : PARALLEL;
+    my $same = sub ($a, $b) { return (defined $a && defined $b && ($a eq $b || Hearth::Fleet::Client::host_of($a) eq Hearth::Fleet::Client::host_of($b))) ? 1 : 0 };
+    my @all = map { $_->{node} } grep { ref $_ eq 'HASH' && defined $_->{node} } @$rows;
+    my %row = map { $_->{node} => $_ } grep { ref $_ eq 'HASH' && defined $_->{node} } @$rows;
+    my ($self_node) = grep { $same->($_, $opt{self}) } @all;
+    my ($canary) = grep { $same->($_, $opt{canary}) } @all;
+    my @others = grep { !defined $self_node || $_ ne $self_node } @all;
+    unless (defined $canary) {
+        ($canary) = grep { my $r = $row{$_}; !$r->{error} && !$r->{vip_holder} && !$r->{db_leader} && !$r->{master} } @others;
+        ($canary) = grep { !$row{$_}{error} } @others unless defined $canary;
+        ($canary) = @others unless defined $canary;
+        $canary = $self_node unless defined $canary;      # a fleet of one node: it is the canary
+    }
+    undef $self_node if defined $self_node && defined $canary && $self_node eq $canary;
+    my %taken = map { $_ => 1 } grep { defined } ($canary, $self_node);
+    my @rest = grep { !$taken{$_} } @all;
+    return { canary => $canary, self => $self_node, names => { map { $_->{node} => ($_->{hostname} // Hearth::Fleet::Client::host_of($_->{node})) } grep { ref $_ eq 'HASH' && defined $_->{node} } @$rows },
+             unknown => [ grep { $row{$_}{error} } @rest ],
+             waves   => [ _deal(\%row, $cap, grep { !$row{$_}{error} && !$row{$_}{master} } @rest) ],
+             masters => [ _deal(\%row, $cap, grep { !$row{$_}{error} && $row{$_}{master} } @rest) ] };
+}
+# the nodes into waves (plan_waves' rule), as a list of [ nodes ]
+sub _deal ($row, $cap, @nodes) {
+    my @waves;    # { nodes => [...], pools => { pool => 1 } }
+    my $late = sub ($n) { return ($row->{$n}{vip_holder} || $row->{$n}{db_leader}) ? 1 : 0 };
+    for my $pass (0, 1) {
+        for my $n (grep { $late->($_) == $pass } @nodes) {
+            my @pools = ref $row->{$n}{pools} eq 'ARRAY' ? @{ $row->{$n}{pools} } : ();
+            my $i = 0;
+            if ($pass) { for my $w (0 .. $#waves) { $i = $w + 1 if grep { $waves[$w]{pools}{$_} } @pools } }
+            $i++ while $i <= $#waves && (@{ $waves[$i]{nodes} } >= $cap || grep { $waves[$i]{pools}{$_} } @pools);
+            $waves[$i] //= { nodes => [], pools => {} };
+            push @{ $waves[$i]{nodes} }, $n;
+            $waves[$i]{pools}{$_} = 1 for @pools;
+        }
+    }
+    return map { $_->{nodes} } @waves;
+}
+# the plan as the runner walks it: [ $label, \@nodes, $why ] in order -- canary, 1, 2, ... (an unknown node's own wave
+# numbered on, $why 'unknown'), masters (masters 1, masters 2, ... when there are several waves of them), self
+sub wave_list ($plan) {
+    my @l;
+    push @l, [ 'canary', [ $plan->{canary} ] ] if defined $plan->{canary};
+    my $n = 0;
+    push @l, [ ++$n, $_ ] for @{ $plan->{waves} // [] };
+    push @l, [ ++$n, [ $_ ], 'unknown' ] for @{ $plan->{unknown} // [] };
+    my @m = @{ $plan->{masters} // [] };
+    push @l, [ (@m == 1 ? 'masters' : 'masters ' . ($_ + 1)), $m[$_] ] for 0 .. $#m;
+    push @l, [ 'self', [ $plan->{self} ] ] if defined $plan->{self};
+    return @l;
+}
+# a wave's label in words: "wave 2", "canary", "masters", "self"
+sub wave_word ($label) { return ($label // '') =~ /^\d+$/ ? "wave $label" : ($label // '') }
+
+# the fleet feature's own settings (features.fleet: canary, parallel)
+sub _fleet_settings ($self) { my $c = eval { $self->{cli}->config->load } // {}; my $f = ref $c->{features} eq 'HASH' ? $c->{features}{fleet} : undef; return ref $f eq 'HASH' ? $f : {} }
+
+# upgrade and apply_all: the serial walk with $self->{serial}, else the plan and the waves. The rows in the order they
+# were made, each with its wave (none when serial); $self->{left} the hosts never started when the run stopped,
+# $self->{plan} the plan. $self->{canary} and $self->{cap} (--canary, --parallel) outrank features.fleet's canary and parallel.
+sub _rollout ($self, $what, @nodes) {
     @nodes = $self->nodes unless @nodes;
-    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet apply <node>...)\n" unless @nodes;
+    die "fleet: no nodes listed (fleet.nodes in the config, or hearth fleet $what <node>...)\n" unless @nodes;
+    $self->{left} = [];
+    return $self->_walk($what, @nodes) if $self->{serial};
+    my $fc = $self->_fleet_settings;
+    my $plan = plan_waves([ $self->ask_all('status', @nodes) ], canary => $self->{canary} // $fc->{canary}, parallel => $self->{cap} // $fc->{parallel}, self => $self->own_address);
+    my @order = wave_list($plan);
+    $self->{plan} = $plan;
+    $self->{on_plan}->($plan, [ @order ]) if ref $self->{on_plan} eq 'CODE';     # a copy: the walk below eats @order
     my @rows;
+    while (my $w = shift @order) {
+        my ($label, $members) = @$w;
+        my @r = $self->_wave($what, $label, @$members);
+        push @rows, @r;
+        # a job that FAILED stops the run once its wave is in (the others were in flight); the canary stops it unless it
+        # came out ok -- it is there to prove the upgrade before anything else is touched
+        next unless grep { _failed($_) } @r or ($label eq 'canary' && grep { $_->{error} || !$_->{ok} } @r);
+        $self->{left} = [ map { Hearth::Fleet::Client::host_of($_) } map { @{ $_->[1] } } @order ];
+        $self->{stopped} = $label;
+        last;
+    }
+    # a node not ok right after its upgrade (a daemon slow to come back) is asked once more at the end; the row is
+    # mended in place and handed on again, marked, so the terminal and the journal say it recovered
+    if ($what eq 'upgrade') {
+        for my $r (grep { !$_->{error} && !$_->{ok} } @rows) {
+            my $a = $self->_ask_again($r->{node}, 'status');
+            next unless $a->{ok} && !$a->{error};
+            @$r{qw(ok now recovered)} = (1, $a->{hearth}, 1);
+            $self->_row({ %$r, recheck => 1 });
+        }
+    }
+    return @rows;
+}
+# today's walk: one node after the other, in the order given; an upgrade that FAILED stops it, a failed apply does not
+sub _walk ($self, $what, @nodes) {
+    my @rows;
+    for my $i (0 .. $#nodes) {
+        my $r = $self->_row($self->_one_node($what, $nodes[$i]));
+        push @rows, $r;
+        next unless $what eq 'upgrade' && _failed($r);
+        $self->{left} = [ map { Hearth::Fleet::Client::host_of($_) } @nodes[ $i + 1 .. $#nodes ] ];
+        last;
+    }
+    return @rows;
+}
+# one wave: the node routine on every member at once -- a forked child each (as ask_both), which runs the routine and
+# writes its row back as one JSON document over its pipe; the parent collects the rows as the children end, in that order,
+# handing each to on_row the moment it arrives (printed and journaled then), and reaps the children. In this process, one
+# node after the other, when parallel is off (the tests' in-process fake client) or the wave is one node. A child that
+# dies without a row is a FAILED row (the node's state is not known: the run stops, as a die in the walk always did).
+sub _wave ($self, $what, $label, @nodes) {
+    my $par = $self->{parallel} // 1;
+    return map { $self->_row({ %{ $self->_one_node($what, $_) }, wave => $label }) } @nodes unless $par && @nodes > 1;
+    my (%kid, @rows);
+    my $sel = IO::Select->new;
     for my $node (@nodes) {
         my $host = Hearth::Fleet::Client::host_of($node);
-        my $before = $self->ask($node, 'status');
-        if ($before->{error}) { push @rows, $self->_row({ node => $host, error => $before->{error}, unreachable => 1 }); next }
-        my $j = $self->client->run($node, 'apply', $self->{sleep} ? (sleep => $self->{sleep}) : ());
-        my $ok = !$j->{error} && ($j->{state} // '') eq 'done';
-        push @rows, $self->_row({ node => $host, hostname => $before->{hostname}, ok => ($ok ? 1 : 0), out => $j->{log}, job => $j->{job}, ($j->{error} && !$j->{job} ? (unreachable => 1) : ()),
-                                  error => ($ok ? undef : $j->{error} // ('hearth apply exited ' . ($j->{rc} // '?') . ($j->{note} ? " -- $j->{note}" : ''))) });
+        pipe(my $r, my $w) or die "pipe: $!\n";
+        my $pid = fork;
+        die "fork: $!\n" unless defined $pid;
+        if (!$pid) {
+            close $r;
+            my $row = eval { $self->_one_node($what, $node) } // { node => $host, error => "$host: the $what of this node died here before it had a row: " . errmsg($@) };
+            print {$w} JSON::PP->new->encode($row);
+            close $w;
+            POSIX::_exit(0);     # not exit: no END blocks, no destructors of the parent's objects
+        }
+        close $w;
+        $kid{ fileno $r } = { node => $node, host => $host, pid => $pid, fh => $r, buf => '' };
+        $sel->add($r);
+    }
+    while ($sel->count) {
+        for my $fh ($sel->can_read) {
+            my $k = $kid{ fileno $fh };
+            my $n = sysread $fh, $k->{buf}, 65536, length $k->{buf};
+            next if $n || (!defined $n && $!{EINTR});
+            $sel->remove($fh); close $fh; waitpid $k->{pid}, 0;
+            my $row = eval { JSON::PP->new->decode($k->{buf}) };
+            $row = { node => $k->{host}, error => "$k->{host}: the $what of this node ended without a row (its child died)" } unless ref $row eq 'HASH';
+            push @rows, $self->_row({ %$row, wave => $label });
+        }
     }
     return @rows;
 }
@@ -182,8 +371,6 @@ sub doctor ($self, @nodes) {
 }
 
 # ---- the overview: both answers of every node, in one pass ----------------------------------------
-
-use constant PARALLEL => 10;    # nodes asked at once: a dead node costs its timeout once, not once per node
 
 sub overview_file ($self) { return Hearth::Fleet::Overview::file() }
 # this node asks the fleet: it has a master key and fleet.nodes names whom
