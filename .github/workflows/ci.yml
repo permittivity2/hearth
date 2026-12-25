@@ -120,10 +120,11 @@ jobs:
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin | grep "<h1>Admin</h1>" >/dev/null
           # hearth-cli's step-up: a recovery code answered on stdin buys a one-hour admin token (a TOTP code behind the one the
           # page just used would be refused: codes are only ever taken forward), the next admin call needs no code
-          python3 -c "import json; print(json.load(open('/tmp/enrol.json'))['recovery_codes'][0])" | hearth-cli admin fleet show | grep -E "^from\.hostname" >/dev/null
+          # (the fleet overview does not exist yet at this point of the job -- the fleet feature comes later -- so an identity ability)
+          python3 -c "import json; print(json.load(open('/tmp/enrol.json'))['recovery_codes'][0])" | hearth-cli admin accounts list | grep "ann@example.test" >/dev/null
           hearth-cli 2fa status | grep -E "^recovery_codes_left\s+9" >/dev/null
           hearth-cli admin status | grep "minutes left" >/dev/null
-          hearth-cli admin accounts list | grep "ann@example.test" >/dev/null
+          hearth-cli admin accounts show ann@example.test | grep -E "^roles\s+admin" >/dev/null
           hearth-cli logout >/dev/null
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "email=fromadmin@example.com&name=From+Admin&password=admin-made-pass-1" http://127.0.0.1/admin/accounts | grep 302 >/dev/null
           sudo hearth account list | grep "fromadmin@example.com" >/dev/null
