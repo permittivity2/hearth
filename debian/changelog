@@ -1,3 +1,16 @@
+hearthd (0.96.0) unstable; urgency=medium
+
+  [ drive ]
+  * The folder listing answers folders and files in one call: GET /api/list
+    (and the API's drive-list, hearth-cli's `drive ls`) names every entry
+    of the folder, folders first, each with its kind (folder, image, video,
+    pdf, text or null), its size (null for a folder), is_dir and its
+    modified time in ISO 8601 UTC. viewable=1 stays the quick view's own
+    filter (the files it can show, no folders). hearth-cli's table shows
+    NAME KIND SIZE MODIFIED. The first step of the drive plan
+    (tracker: the drive the whole way).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 08:08:15 -0600
 hearthd (0.95.2) unstable; urgency=medium
 
   [ api ]
