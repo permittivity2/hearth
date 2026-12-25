@@ -404,13 +404,15 @@ sub create_oauth_token ($self, %t) {
         undef, sha256_hex($t{token}), $t{kind}, $t{client_id}, $t{session_id}, $t{account_id}, $t{seconds} + 0, ($scoped ? ($t{scope}) : ()));
     return 1;
 }
-# a live token of that kind with its account: the token, its session and the account must all be good
+# a live token of that kind with its account: the token, its session and the account must all be good. A token with no
+# session is one Hearth minted for itself -- the API's two-minute mail tokens for a personal token, which has no session
+# (Hearth::API::Mail) -- and stands on its own expiry; the login's code flow always binds a session.
 sub oauth_token ($self, $raw, $kind) {
     return undef unless defined $raw && length $raw;
     return $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $kind);
 SELECT t.token_hash, t.kind, t.client_id, t.session_id, t.account_id, extract(epoch FROM t.expires_at)::bigint AS expires, a.email, a.display_name
-  FROM identity.oauth_tokens t JOIN identity.sessions s USING (session_id) JOIN identity.accounts a ON a.account_id = t.account_id
- WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > now() AND s.expires_at > now() AND a.status = 'active'
+  FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id LEFT JOIN identity.sessions s ON s.session_id = t.session_id
+ WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > now() AND (t.session_id IS NULL OR s.expires_at > now()) AND a.status = 'active'
 SQL
 }
 sub delete_oauth_token ($self, $raw) { return $self->{dbh}->do('DELETE FROM identity.oauth_tokens WHERE token_hash = ?', undef, sha256_hex($raw // '')) + 0 }

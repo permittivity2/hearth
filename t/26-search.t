@@ -12,7 +12,7 @@ use Hearth::Util qw(spew_atomic);
 use Hearth::Search::Sources;
 use Hearth::Search::AI;
 use Time::Local ();
-use Hearth::Search::IMAP;
+use Hearth::Mail::Client;
 
 plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
 $ENV{MOJO_REVERSE_PROXY} = 1;
@@ -308,10 +308,10 @@ is Hearth::Search::Sources::mail_criteria('a "b\\c', body => 0), 'OR OR SUBJECT 
 is Hearth::Search::Sources::mail_criteria('x', range => { from => '2026-12-01', to => '2026-12-31' }), 'OR OR SUBJECT "x" FROM "x" TO "x" SINCE 1-Dec-2026 BEFORE 1-Jan-2027', 'SINCE the first day, BEFORE the day after the last (IMAP dates)';
 is Hearth::Search::Sources::mail_criteria('x', range => { to => '2026-02-28' }), 'OR OR SUBJECT "x" FROM "x" TO "x" BEFORE 1-Mar-2026';
 is Hearth::Search::Sources::mail_criteria("caf\x{e9}"), "OR OR SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9 TO {5}\r\ncaf\xc3\xa9", 'a word that is not ASCII goes as a literal of its UTF-8 bytes';
-is_deeply [ Hearth::Search::IMAP::Client::split_literals("1 SEARCH SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9\r\n") ], [ "1 SEARCH SUBJECT {5}\r\n", "caf\xc3\xa9 FROM {5}\r\n", "caf\xc3\xa9\r\n" ], 'a command with several literals is cut after each marker';
-is_deeply [ Hearth::Search::IMAP::Client::split_literals("1 SEARCH SUBJECT {3}\r\n{9}\r\n z\r\n") ], [ "1 SEARCH SUBJECT {3}\r\n", "{9}\r\n z\r\n" ], 'what looks like a marker inside a literal is not one';
+is_deeply [ Hearth::Mail::Client::IMAP::split_literals("1 SEARCH SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9\r\n") ], [ "1 SEARCH SUBJECT {5}\r\n", "caf\xc3\xa9 FROM {5}\r\n", "caf\xc3\xa9\r\n" ], 'a command with several literals is cut after each marker';
+is_deeply [ Hearth::Mail::Client::IMAP::split_literals("1 SEARCH SUBJECT {3}\r\n{9}\r\n z\r\n") ], [ "1 SEARCH SUBJECT {3}\r\n", "{9}\r\n z\r\n" ], 'what looks like a marker inside a literal is not one';
 is Hearth::Search::Sources::_utf7('Sent &- Items &AOk-t&AOk-'), "Sent & Items \x{e9}t\x{e9}", 'folder names: modified UTF-7';
-{ my %h = Hearth::Search::IMAP::parse_headers("Subject: a\r\n b\r\nFrom: Ann <a\@x>\r\nTo: z\r\n\r\n"); is_deeply \%h, { subject => 'a b', from => 'Ann <a@x>', to => 'z' }, 'a header block, unfolded' }
+{ my %h = Hearth::Mail::Client::parse_headers("Subject: a\r\n b\r\nFrom: Ann <a\@x>\r\nTo: z\r\n\r\n"); is_deeply \%h, { subject => 'a b', from => 'Ann <a@x>', to => 'z' }, 'a header block, unfolded' }
 
 # ---- mail: where it is
 {

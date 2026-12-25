@@ -34,7 +34,7 @@ mkdir "$d/apt"; mkdir "$d/apt/sources.list.d"; mkdir "$d/lists";
 # ---- the contract: Hearth::API::Abilities holds every record, in order, and says which an account may use
 {
     my @all = Hearth::API::Abilities::all();
-    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, admin';
+    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::mail()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, mail, admin';
     is_deeply [ map { $_->{id} } @all[0 .. 2] ], [qw(sign-in refresh-token sign-out)], 'in the order the reference shows: the door first';
     ok((grep { $_->{id} eq 'fleet' && $_->{who} eq 'admin' } @all), 'the admin abilities are among them');
     ok !exists $all[0]{handler}, 'a record carries no code';
@@ -44,7 +44,7 @@ mkdir "$d/apt"; mkdir "$d/apt/sources.list.d"; mkdir "$d/lists";
     is scalar(Hearth::API::Abilities::visible(['admin'])), scalar @all, 'roles as a list too'; is scalar(Hearth::API::Abilities::visible()), scalar @user, 'no roles: the user set';
     ok Hearth::API::Abilities::is_admin('admin,user'); ok !Hearth::API::Abilities::is_admin('user'); ok !Hearth::API::Abilities::is_admin(undef);
     # the handlers: every shipped record has its sub, named after the id, in the module that registers it
-    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ admin => 'Hearth::API::Admin' ]) {
+    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ mail => 'Hearth::API::Mail' ], [ admin => 'Hearth::API::Admin' ]) {
         my ($list, $class) = @$pair;
         is ref Hearth::API::Abilities::handler_of($class, $_->{id}), 'CODE', "$class has a handler for $_->{id}" for Hearth::API::Abilities->can($list)->();
     }
@@ -292,12 +292,18 @@ unlink "$d/docs2/llms.txt";
 is_deeply [ $m2->reconcile ], ["wrote the API reference in $d/docs2 (19 files, 1 changed)"], 'reconcile puts a missing file back';
 # check
 is_deeply $m->check->{problems}, [], 'all well: no problem' or diag explain $m->check;
-is_deeply [ grep { !/apt source/ } @{ $m->check->{notes} } ], [], 'the reference is written, the login secret here: no note of either (the apt source note is checked below)';
+is_deeply [ grep { !/apt source|mail server/ } @{ $m->check->{notes} } ], [], 'the reference is written, the login secret here: no note of either (the apt source and mail server notes are checked below)';
 { unlink "$d/secrets/login.secret"; like join("\n", @{ $m->check->{notes} }), qr/^no login secret here \(\Q$d\E\/secrets\/login\.secret\): the second factor and the admin step-up cannot be checked on this node until hearth export \| import brings it$/m, 'check notes a missing login secret'; spew_atomic("$d/secrets/login.secret", ('s' x 64) . "\n", 0600) }
 { my $m3 = mod(); $m3->{docs_dir} = "$d/nowhere"; like join("\n", @{ $m3->check->{notes} }), qr/the reference is not written yet \(sudo hearth api docs\)/, 'check notes a missing reference' }
 { my $bare = FakeIdentity->new; like join("\n", @{ mod(identity => $bare)->check->{problems} }), qr/the OAuth client hearth-api is not registered: no sign-in token can be made \(sudo hearth apply\)/, 'check: the client is missing' }
 like join("\n", @{ mod(fcfg => { token_seconds => 'a day' })->check->{problems} }), qr/features\.api\.token_seconds must be a whole number of seconds/, 'check: token_seconds';
 is_deeply mod(fcfg => { token_seconds => 3600 })->check->{problems}, [], 'a number is fine';
+# the mail abilities' server (Hearth::API::Mail::settings): named, derived from the mail feature here, or missing -- a note, never a problem
+like join("\n", @{ $m->check->{notes} }), qr/^no mail server is known here: the mail abilities answer 503 until features\.api\.mail_host names one/m, 'check notes a node that knows no mail server';
+{ my $mm = mod(fcfg => { mail_host => '198.51.100.141' }); unlike join("\n", @{ $mm->check->{notes} }), qr/no mail server/, 'a mail_host: no note'; is_deeply $mm->check->{problems}, [], 'and an address is fine'; like $mm->status_text, qr/; mail via 198\.51\.100\.141$/, 'status says where the mail is' }
+like join("\n", @{ mod(fcfg => { mail_host => 'not a host!' })->check->{problems} }), qr/features\.api\.mail_host 'not a host!' is not an IPv4 address or a host name/, 'check: mail_host';
+like join("\n", @{ mod(fcfg => { mail_name => 'IMAP' })->check->{problems} }), qr/features\.api\.mail_name 'IMAP' is not a host name/, 'check: mail_name';
+like join("\n", @{ mod(fcfg => { smtp_name => [1] })->check->{problems} }), qr/features\.api\.smtp_name 'ARRAY/, 'check: smtp_name';
 like join("\n", @{ mod(fcfg => { apt_source => 'https://apt.example.com/apt' })->check->{problems} }), qr/features\.api\.apt_source is one apt line: deb \[signed-by=<keyring>\] <url> <suite> <component>/, 'check: apt_source is an apt line';
 is_deeply mod(fcfg => { apt_source => 'deb [signed-by=/etc/apt/keyrings/s.asc] https://apt.example.com/apt unstable main', apt_key_url => 'https://apt.example.com/apt/s.asc' })->check->{problems}, [], 'a line and a URL are fine';
 like join("\n", @{ mod(fcfg => { apt_key_url => 'apt.example.com/s.asc' })->check->{problems} }), qr/features\.api\.apt_key_url is an http\(s\) URL/, 'check: the key URL';

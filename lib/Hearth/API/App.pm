@@ -5,6 +5,7 @@ use Mojo::File ();
 use Hearth;
 use Hearth::API::Auth;
 use Hearth::API::Account;
+use Hearth::API::Mail;
 use Hearth::API::Admin;
 use Hearth::API::Reference ();
 use Hearth::API::Abilities ();
@@ -21,7 +22,7 @@ use Hearth::API::Abilities ();
 #                            account may use (no admin ability for a plain account); path as the reference shows it, a placeholder
 #                            in braces (/api/v1/blocks/{address}); params [{name,in,required,about}], enough to build the call.
 #                            hearth-cli reads it right after signing in and builds its command tree from it (index_record below).
-#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order,
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail and ::Admin register theirs at startup, in that order,
 #                            from the records of Hearth::API::Abilities (the contract; the handlers are named after the ids)
 #   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one): getting-started.md,
 #                            /llms.txt, /reference.md, /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files
@@ -81,6 +82,9 @@ use Hearth::API::Abilities ();
 
 has abilities => sub { [] };
 has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
+# the mail server as the person (Hearth::Mail::Client), made per request by the mail abilities: a code ref taking the
+# connection settings, so a test hands in a fake
+has mail_client => sub { return sub (%o) { require Hearth::Mail::Client; return Hearth::Mail::Client->new(%o) } };
 
 my %RANK = (read => 1, write => 2, admin => 3);
 sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
@@ -161,6 +165,7 @@ sub startup ($self) {
     # the abilities, in this order (the reference follows it)
     Hearth::API::Auth->register($self);
     Hearth::API::Account->register($self);
+    Hearth::API::Mail->register($self);
     Hearth::API::Admin->register($self);
     # the reference files, served as `hearth api docs` wrote them
     $r->get('/')->to('main#docs', file => 'getting-started.md');

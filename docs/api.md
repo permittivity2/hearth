@@ -28,6 +28,11 @@ features:
                                     # the suite's apt line hearth-cli installs from (the account page, getting-started);
                                     # unset: the line this node installed hearthd from, read from its apt sources
     apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published: the install block downloads it
+    mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587) -- the mail
+                                    # pool's vip; default features.search.mail_host, else the mail feature's vip (or the loopback)
+                                    # when mail runs on this node; with none the mail abilities answer 503
+    mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, else the host name)
+    smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
 ```
 
 ## Placement
@@ -132,12 +137,13 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
 | account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
+| mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity |
 
-Later phases bring the person's data through the one address -- mail as the person over IMAP/SMTP with
-XOAUTH2, the drive, notes and search relayed to their daemons with the account's session, then calendar
-and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a consent screen, and
-MCP at `api.<base_domain>/mcp`.
+Phase 2 brings the person's data through the one address: mail as the person over IMAP and submission with
+XOAUTH2 (below), the drive, notes and search relayed to their daemons with the token. Later phases: calendar
+and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a consent screen, and MCP at
+`api.<base_domain>/mcp`.
 
 **In code**: the records -- id, title, method, path, who, scope, summary, description, params, body,
 response, status, notes -- live in **`Hearth::API::Abilities`**, the contract, with no code attached, so
@@ -150,6 +156,60 @@ named after the id in its own module: `block-address` runs `Hearth::API::Account
 record without its sub fails the startup. The tests hold the old reference rule: a route without a
 record, or a record whose `who` disagrees with its `scope`, fails the build; no example may carry an
 address outside `example.com` or anything that looks like a token.
+
+## Mail
+
+The `mail` abilities are not a relay to another daemon: the API opens the mail servers themselves **as the
+person**, the way Roundcube and the search daemon do -- IMAP over TLS on 993 for the folders, the messages,
+the flags and the moves; submission on 587 for a message out. For each call it mints a token of its own:
+a two-minute access token of the OAuth client `hearth-api` in `identity.oauth_tokens`, bound to no session
+(so it can never pass as an API token: the resolver wants a session for an access token), which Dovecot and
+Postfix check by asking the login service (`/oauth/introspect`, the XOAUTH2 path `docs/mail.md` describes)
+and which is deleted when the call is answered, whatever happened. No password is anywhere in this, and
+nothing of the mail is kept on the API node. The certificate of the mail server is verified against the
+Hearth CA with the system store beside it (as Roundcube's connection) under the names `features.api.mail_name`
+(IMAP; `imap.<base_domain>` by default for an address) and `smtp_name` (`smtp.<base_domain>`). The code is
+`Hearth::Mail::Client` (`lib/Hearth/Mail/Client.pm`), shared with the search daemon's mail source, and the
+handlers `Hearth::API::Mail`.
+
+What a client sees:
+
+- `GET /mail/mailboxes` -- the folders with their counts and a `role` (inbox, drafts, sent, archive, junk,
+  trash) read from the server's special-use flags, so a client finds the Trash whatever it is called.
+- `GET /mail/messages?mailbox=INBOX&limit=50&before=<uid>&q=<words>` -- the headers of a folder, newest
+  first by UID, fifty at a time (`next` is the UID to pass as `before` for the older page); `q` runs the
+  server's own search (every word in the headers or the text, through Dovecot's full-text index when the mail
+  feature has it). Never a body. `has_attachments` says the message is `multipart/mixed`.
+- `GET /mail/messages/{uid}?mailbox=` -- one message: the headers, `text` (the text/plain part, else the
+  text/html one with its tags stripped; `text_from` says which), and the attachments listed with an index,
+  name, type and size. Reading does not mark the message read.
+- `GET /mail/messages/{uid}/attachments/{n}?mailbox=` -- **the bytes**, not JSON: the attachment's own
+  `Content-Type` and a `Content-Disposition` naming it (`curl -OJ`, or `hearth-cli mail attachment -o`).
+- `POST /mail/send` `{to[], cc[], bcc[], subject, text, from?, in_reply_to?}` -- plain text out through the
+  suite's submission port as the person, the Date and Message-ID set here, a copy appended to the Sent folder;
+  `202` with the Message-ID and the server's "queued as" line. **The addresses it may send as** are the
+  account's own, by the rule Postfix enforces at the door (`smtpd_sender_login_maps`, `docs/mail.md`,
+  "Sending"): the account's address, anything at its own domain (`<local>.<domain>`), an alias or a catch-all
+  of its -- what `my-addresses` lists; a blocked address of its own may still be written from; anything else is
+  `400`. `from` left out is the account's address; the display name on the From line is the account's. A reply
+  (`in_reply_to`) to mail that came to a masked address leaves from that address by the reply identity when the
+  suite has it on. No attachments in this version. Audited as `mail.sent` (from, how many recipients, the
+  Message-ID -- never the text).
+- `POST /mail/messages/{uid}/move` `{mailbox, to}`, `POST /mail/messages/{uid}/flags` `{seen, flagged,
+  answered}`, `DELETE /mail/messages/{uid}?mailbox=` (to the Trash, made when missing; from the Trash itself the
+  message is gone for good, audited as `mail.deleted`). Moving and flagging are mailbox housekeeping, as a mail
+  client does them, and are not audited.
+- `GET /mail/usage` -- the quota live from the mail server (bytes, the limit, the percentage), the message
+  counts summed over the folders, and the suite's own `limits` and `usage` as `/account` says them.
+
+Folder names are given and taken as a mail client shows them (the API translates the wire's modified UTF-7).
+A read token is enough for the GETs; the rest take a write token. Without a mail server known to the node
+(`features.api.mail_host`, or the mail feature here) every mail ability answers `503`, and `hearth doctor`
+notes it; a mailbox that cannot be opened answers `502` with the reason ("could not open your mailbox: the mail
+server's certificate is not trusted (it must carry the name imap.example.com)"). The node needs
+`libmail-imapclient-perl`, `libio-socket-ssl-perl` and `libemail-mime-perl` (the feature's packages, installed by
+`hearth apply`) and a way to 993 and 587 on the mail server -- on a pool, the mail nodes' firewall opens them
+to the nodes the API runs on as it does for the web pool's Roundcube.
 
 ## The reference
 

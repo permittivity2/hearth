@@ -37,6 +37,10 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #                                       # the suite's apt line hearth-cli installs from, shown on the account page and in
 #                                       # getting-started; when unset, the line this node installed hearthd from
 #       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published (the page shows the download)
+#       mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587); default
+#                                       # features.search.mail_host, else the mail feature's vip (or the loopback) when mail runs here
+#       mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, the host name otherwise)
+#       smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
 #
 #   hearth api status | url
 #   hearth api tokens <email> [--json]       the account's personal tokens: id, name, scope, created, last used, expires
@@ -172,11 +176,16 @@ sub check ($self) {
     push @{ $r->{problems} }, 'features.api.apt_key_url is an http(s) URL' if defined $f->{apt_key_url} && (ref $f->{apt_key_url} || $f->{apt_key_url} !~ m{^https?://\S+$});
     push @{ $r->{notes} }, 'no apt source for hearth-cli is known here: set features.api.apt_source so the account page and getting-started can say where it comes from' if !defined $f->{apt_source} && !defined eval { require Hearth::API::Abilities; Hearth::API::Abilities::node_apt_source() };
     push @{ $r->{notes} }, 'the reference is not written yet (sudo hearth api docs)' unless -f $self->docs_dir . '/llms.txt';
+    # the mail abilities (Hearth::API::Mail): where the mail server is, and the names its certificate must carry
+    my $name_ok = sub ($v) { return Hearth::Util::valid_hostname($v) || Hearth::Util::valid_ipv4($v) };
+    push @{ $r->{problems} }, "features.api.mail_host '$f->{mail_host}' is not an IPv4 address or a host name" if defined $f->{mail_host} && (ref $f->{mail_host} || !$name_ok->($f->{mail_host}));
+    push @{ $r->{problems} }, "features.api.$_ '$f->{$_}' is not a host name" for grep { defined $f->{$_} && (ref $f->{$_} || !Hearth::Util::valid_hostname($f->{$_})) } qw(mail_name smtp_name);
     # the second factor's app keys are sealed under the suite's login secret (docs/login.md "The second factor"): without it here
     # no step-up can be checked on this node
     push @{ $r->{notes} }, 'no login secret here (' . Hearth::Daemon::secrets_dir() . '/login.secret): the second factor and the admin step-up cannot be checked on this node until hearth export | import brings it' unless -f Hearth::Daemon::secrets_dir() . '/login.secret';
     # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
     my $cfg = eval { $self->config->load };
+    push @{ $r->{notes} }, 'no mail server is known here: the mail abilities answer 503 until features.api.mail_host names one (the mail pool\'s vip)' if $cfg && !$self->mail_settings($cfg);
     if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && Hearth::DB::Client::secret_readable($cfg) && $self->config->is_enabled('identity')) {
         my $ok = eval { $self->identity->oauth_table_ok };
         push @{ $r->{problems} }, 'the OAuth client hearth-api is not registered: no sign-in token can be made (sudo hearth apply)' if $ok && !eval { $self->identity->oauth_client(OAUTH_CLIENT) };
@@ -190,8 +199,12 @@ sub data ($self) { return ({ what => 'the API reference pages', path => $self->d
 sub status_text ($self) {
     my $t = $self->SUPER::status_text;
     my $n = eval { scalar @{ $self->app->abilities } };
-    return defined $n ? "$t; $n abilities" : $t;
+    $t .= "; $n abilities" if defined $n;
+    my $m = eval { $self->mail_settings($self->config->load) };
+    return $m ? "$t; mail via $m->{host}" : $t;
 }
+# where the mail abilities find the mail server (Hearth::API::Mail::settings), with this feature's own values as the module holds them
+sub mail_settings ($self, $cfg) { require Hearth::API::Mail; return Hearth::API::Mail::settings({ %$cfg, features => { %{ $cfg->{features} // {} }, api => $self->fcfg } }) }
 
 sub _stamp ($t) { return defined $t && length "$t" ? substr("$t", 0, 16) : '' }
 
