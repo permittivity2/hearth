@@ -1,3 +1,55 @@
+hearthd (0.98.0) unstable; urgency=medium
+
+  [ drive ]
+  * The drive the whole way, as old prod kept its files: an account's
+    files can live as blobs named by uuid under <root>/<id>/blobs/, with
+    the names, the folders, the trash and the shares in the suite's
+    database (drive.items is the truth; schema 007). Nothing changes by
+    itself: an account stays in the tree layout until `hearth drive
+    convert` (resumable, one rename per file, the metadata rows kept,
+    `--back` restores the tree, `--dry-run` tells), under `hearth drive
+    maintenance on` (the page and the API answer 503 with Retry-After).
+    `hearth drive fsck [--fix]` checks rows against blobs (orphans to
+    lost/, stale tmp writes, size mismatches; the counts in the doctor and
+    as hearth_drive_orphans), `hearth drive export <email> <dir>` writes
+    a readable tree, `hearth drive status` says the layouts. Names are
+    unique within a folder regardless of case (NFC); a share follows a
+    rename or a move; usage for a converted account is the sum of its
+    rows (trash included); dot names are hidden from listings (?all=1).
+    Downloads of a converted account are served by nginx (X-Accel-Redirect
+    to an internal location over the root) with the real name and the
+    daemon's ETag. Without the webdav feature, nginx's dav module cannot
+    serve a converted account: /dav/ answers 403 and the Sync page says so.
+  * A restore needs the database and the store from the same night: the
+    store alone is bytes without names (docs/drive.md, docs/backup.md).
+
+  [ webdav ]
+  * New feature: WebDAV served by Hearth at webdav.<base_domain> (RFC 4918
+    class 1 and 2: PROPFIND, PROPPATCH, MKCOL, GET/HEAD by nginx, PUT
+    streamed with the quota checked first, DELETE to the trash, COPY, MOVE,
+    LOCK/UNLOCK with the locks shared by every node of the pool), as its
+    own daemon hearth-webdav (user hearth-drive, 127.0.0.1:8088) behind
+    nginx; Basic on every request with the account password at the login
+    service or a personal API token as the password (a read token mounts
+    read-only); drive.<base_domain>/dav/ is proxied to it when enabled
+    (features.drive.nginx_dav: true keeps nginx's module for a release);
+    a bad-ips rule for failed sign-ins; litmus basic 16/16, copymove
+    13/13, locks 33/34 (shared locks refused by design). Requires drive;
+    serves converted accounts (blobs-v1). docs/webdav.md.
+
+  [ api ]
+  * Every drive ability's rows carry id, parent_id, is_dir, kind, size,
+    modified and created; item, file, rename, move, delete, restore,
+    destroy, share, grant and zip take id= or ids= beside path=; the trash
+    rows carry deleted_at and deleted_from; the account answer carries
+    drive.webdav_url. hearth-cli: --id / --ids on the drive commands, id
+    first in the drive tables.
+
+  [ web ]
+  * A proxied site may ask for proxy_set_header lines of its own
+    (proxy_headers).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 09:36:03 -0600
 hearthd (0.97.0) unstable; urgency=medium
 
   [ api ]
