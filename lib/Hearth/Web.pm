@@ -235,7 +235,8 @@ sub _valid_path ($p) { return defined $p && !ref $p && $p =~ m{^/[A-Za-z0-9._~/-
 # limit: { zone, rate, burst, paths => { <path> => { zone, rate, burst } } } -- a request-rate limit per client address on a
 # proxied site (nginx's limit_req; docs/web.md "Rate limits"): the zone's name and rate (20r/s, 5r/m), how many requests over
 # the rate are let through at once (burst; none when unset), and the same for exact paths that want a limit of their own on
-# top of the site's (a sign-in path). The problems with it, none when it is well-formed.
+# top of the site's (a sign-in path). { paths => { ... } } alone limits those paths and nothing else of the site (the login's
+# token endpoint, say, on a site whose pages want no limit). The problems with it, none when it is well-formed.
 sub _limit_problems ($site, $l) {
     return ("site $site: limit must be a mapping { zone, rate, burst, paths }") unless ref $l eq 'HASH';
     my $one = sub ($what, $h, $nested) {
@@ -247,7 +248,7 @@ sub _limit_problems ($site, $l) {
         push @q, "site $site: $what: unknown key '$_'" for grep { $nested ? !/^(?:zone|rate|burst)$/ : !/^(?:zone|rate|burst|paths)$/ } sort keys %$h;
         return @q;
     };
-    my @p = $one->('limit', $l, 0);
+    my @p = _site_wide($l) ? $one->('limit', $l, 0) : map { "site $site: limit: unknown key '$_' (paths alone: nothing else)" } grep { $_ ne 'paths' } sort keys %$l;
     if (defined $l->{paths}) {
         return (@p, "site $site: limit paths must be a mapping: path -> { zone, rate, burst }") unless ref $l->{paths} eq 'HASH';
         for my $path (sort keys %{ $l->{paths} }) {
@@ -259,11 +260,13 @@ sub _limit_problems ($site, $l) {
 }
 # the request-rate zones the sites ask for ({ name => rate }, for conf.d/hearth-limits.conf), and the problems: a zone is one
 # rate, so two sites asking different rates of one zone is one
+# does the limit cover the whole site (a zone of its own), or its paths alone
+sub _site_wide ($l) { return (defined $l->{zone} || defined $l->{rate} || !ref $l->{paths}) ? 1 : 0 }
 sub limit_zones ($sites) {
     my (%zone, @problems);
     for my $s (@$sites) {
         my $l = $s->{limit} or next;
-        for my $z ($l, map { $l->{paths}{$_} } sort keys %{ $l->{paths} // {} }) {
+        for my $z ((_site_wide($l) ? $l : ()), map { $l->{paths}{$_} } sort keys %{ $l->{paths} // {} }) {
             push @problems, "site $s->{name}: the limit zone $z->{zone} is $z->{rate} here and $zone{ $z->{zone} }{rate} on site $zone{ $z->{zone} }{site}: one zone, one rate" if $zone{ $z->{zone} } && $zone{ $z->{zone} }{rate} ne $z->{rate};
             $zone{ $z->{zone} } //= { rate => $z->{rate}, site => $s->{name} };
         }
@@ -447,8 +450,9 @@ EOT
     my ($limit_pre, $limit_paths) = ('', '');
     if (my $l = $site->{limit}) {
         my $req = sub ($z) { return "limit_req zone=$z->{zone}" . ($z->{burst} ? " burst=$z->{burst} nodelay" : '') . ';' };
-        $limit_pre = '    ' . $req->($l) . "\n    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
-        $limit_paths .= "    location = $_ {\n        " . $req->($l) . "\n        " . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
+        my $wide = _site_wide($l);      # paths alone: no limit_req on the server, only the 429 handler the paths' locations share
+        $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
+        $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
     my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $metrics$own$auth_pre$limit_pre    location / {

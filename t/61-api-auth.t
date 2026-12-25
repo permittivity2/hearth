@@ -61,7 +61,7 @@ use Hearth::Identity::Password;
             return { map { $_ => $a->{$_} } qw(account_id email display_name status recovery_email) };
         }
         # the resolver: an access token of the API's client with a live session, or a personal token; the account joined
-        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind IN \('access', 'personal', 'admin'\) AND t\.expires_at > now\(\)\s+AND \(t\.kind = 'personal' OR \(s\.session_id IS NOT NULL AND s\.expires_at > now\(\)\)\)/) {
+        if ($sql =~ /WHERE t\.token_hash = \? AND \(\(t\.client_id = \? AND t\.kind IN \('access', 'personal', 'admin'\)\) OR t\.kind = 'app'\) AND t\.expires_at > now\(\)\s+AND \(t\.kind IN \('personal', 'app'\) OR \(s\.session_id IS NOT NULL AND s\.expires_at > now\(\)\)\)/) {
             my $t = $self->_live_token($b[0]) or return undef;
             return undef unless $t->{client_id} eq $b[1] && $t->{kind} =~ /^(access|personal|admin)$/;
             return undef unless $t->{kind} eq 'personal' || $self->_live_session($t->{session_id});

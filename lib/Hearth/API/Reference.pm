@@ -19,6 +19,8 @@ use Hearth::API::Abilities ();
 #   <id>.md             one page per ability: who, parameters, example body and answer, notes, a cURL and a Perl example (a body
 #                       that carries a password is read from a file in both, never written on the command line)
 #   skill/SKILL.md      a Claude Code skill: look every call up here before writing it
+#   apps-and-ai-clients.md  OAuth 2.1 for an app or an AI client (the registration, the consent, the tokens, the connected apps) and
+#                       the MCP server at /mcp: how to connect a Claude (apps_and_ai_clients)
 #
 # The examples hold no real address or token: you@example.com, $TOKEN.
 #
@@ -39,7 +41,7 @@ sub base ($self) { return 'https://' . $self->host }
 
 sub files ($self) {
     my %f = ('llms.txt' => $self->llms_txt, 'getting-started.md' => $self->getting_started, 'reference.md' => $self->reference_md,
-             'reference.json' => $self->reference_json, 'skill/SKILL.md' => $self->skill_md);
+             'reference.json' => $self->reference_json, 'skill/SKILL.md' => $self->skill_md, 'apps-and-ai-clients.md' => $self->apps_and_ai_clients);
     $f{"$_->{id}.md"} = $self->page($_) for $self->abilities;
     return \%f;
 }
@@ -183,6 +185,7 @@ sub llms_txt ($self) {
 > each ability before calling it.
 
 - Getting started: $b/getting-started.md
+- Apps and AI clients (OAuth 2.1, the MCP server at $b/mcp): $b/apps-and-ai-clients.md
 - Everything on one page: $b/reference.md (as data: $b/reference.json)
 - The live index (with the token, like every page here): $b/api/v1
 - A Claude Code skill: $b/skill/SKILL.md
@@ -365,6 +368,10 @@ token like every page, so fetch it with your curl config file (section 2) into y
 $skill
 ```
 
+Claude itself -- Claude Code, Claude Desktop, claude.ai -- connects to your account over MCP at `$b/mcp`, with no
+token to copy: it registers itself, sends you to sign in and allow it, and every ability you may use is a tool it
+can call as you. `$b/apps-and-ai-clients.md` has the steps (`claude mcp add --transport http hearth $b/mcp`).
+
 ## 6. The statuses
 
 | Status | Meaning |
@@ -385,6 +392,121 @@ $skill
 `$b/llms.txt` -- the index. `$b/reference.md` -- every ability on one page. `$b/api/v1` -- the live index as JSON
 (with the token, like every page here).
 `$b/skill/SKILL.md` -- a Claude Code skill that looks every call up here before writing it.
+EOT
+}
+
+# OAuth 2.1 for apps and AI clients, and the MCP server: the page a developer or a Claude reads to connect (docs/api.md "Apps
+# and AI clients" is the operator's side of it)
+sub apps_and_ai_clients ($self) {
+    my ($b, $h) = ($self->base, $self->host);
+    my $bd = $self->{base_domain};
+    my $login = "https://login.$bd";
+    return <<"EOT";
+# Apps and AI clients: OAuth 2.1 and the MCP server at $h
+
+An app, an AI client or a script that should work **as you, without your password**, connects to this suite the way
+the big providers' apps do: OAuth 2.1 with the suite's own sign-in as the consent screen. You allow it once, it gets
+a token of its own, and you can disconnect it any time from the account page ("Connected apps") or with `DELETE
+$b/api/v1/auth/apps/{client_id}`. The token it gets is an API token like any other -- good at `$b/api/v1`, at the MCP
+server `$b/mcp`, and at every app of the suite -- with the scopes you allowed and never more than your account has:
+no app ever gets the administrator's abilities, those run on the one-hour admin token alone.
+
+## Connect a Claude
+
+Claude Code (and Claude Desktop, and claude.ai's connectors) speak MCP. Add this suite as an MCP server over HTTP:
+
+```sh
+claude mcp add --transport http hearth $b/mcp
+```
+
+The first call answers 401 with `WWW-Authenticate: Bearer resource_metadata="$b/.well-known/oauth-protected-resource"`.
+Claude reads that document, finds the authorization server ($login), registers itself there, opens a browser at
+`$login/oauth/authorize`: you sign in as on any site of the suite (your authenticator code is not asked for -- an
+app's token never carries administrator powers) and see **"Allow Claude?"** with what it asks -- to see your mail,
+files, notes, calendar and contacts; to change them; to stay connected -- and Allow or Deny. From then on every
+ability your account may use is a tool Claude can call as you: `calendar-events`, `notes-create`, `mail-list`,
+`drive-list`, `contacts-list`, `search`. A tool's description names the HTTP call it stands for; a refusal comes back
+in the API's words. The connected Claude shows under "Connected apps" on your account page with when it was last
+used, and one button disconnects it (its tokens die at once; it asks again the next time it wants in).
+
+In claude.ai: Settings, Connectors, Add custom connector, the URL `$b/mcp`; the same sign-in and consent follow. In
+Claude Desktop: Settings, Connectors, the same.
+
+## The flow, by hand
+
+Everything Claude does above a script can do with curl. The documents first:
+
+```sh
+curl -s $b/.well-known/oauth-protected-resource      # the resource: who its authorization server is, the scopes
+curl -s $login/.well-known/oauth-authorization-server # the server: the endpoints, S256, the auth methods
+```
+
+**Register** a public client (RFC 7591; no secret -- PKCE stands in for one; https redirect URIs, or http on
+localhost / 127.0.0.1 for a client on your own machine; a client address may register ten an hour):
+
+```sh
+curl -s -X POST $login/oauth/register -H 'Content-Type: application/json' \\
+  -d '{"client_name": "My script", "redirect_uris": ["http://localhost:8765/callback"], "token_endpoint_auth_method": "none"}'
+```
+
+The answer carries `client_id`. **PKCE**: make a verifier (43 to 128 characters of `A-Z a-z 0-9 - . _ ~`) and its
+challenge, `BASE64URL(SHA256(verifier))`:
+
+```sh
+V=\$(head -c 48 /dev/urandom | base64 | tr -d '=+/' | cut -c1-43)
+C=\$(printf %s "\$V" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=')
+```
+
+**Authorize**: open this in a browser (sign in, allow); the browser is sent to your redirect URI with `code=` and
+`state=` (and `iss=$login`):
+
+```text
+$login/oauth/authorize?response_type=code&client_id=<client_id>&redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback&scope=read+write+offline_access&state=<random>&code_challenge=\$C&code_challenge_method=S256
+```
+
+`scope` is any of `read` (look), `write` (change), `offline_access` (a refresh token: stay connected); none asked
+means all three. `prompt=consent` asks again even when you allowed this client before. **The tokens**:
+
+```sh
+curl -s -X POST $login/oauth/token -d grant_type=authorization_code -d client_id=<client_id> \\
+  -d redirect_uri=http://localhost:8765/callback -d code=<code> -d code_verifier="\$V"
+```
+
+answers `{"access_token": ..., "token_type": "Bearer", "expires_in": 3600, "refresh_token": ..., "scope": "write offline_access"}`.
+The access token lives an hour; `refresh_token` ninety days, and every refresh (`grant_type=refresh_token`,
+`refresh_token`, `client_id`) mints a new pair -- a client in use never falls off. A refresh whose answer was lost
+may be repeated within five minutes. `POST $login/oauth/revoke` with `token` and `client_id` ends a token early;
+disconnecting the app on the account page ends them all.
+
+## What an app's token may do
+
+Everything your account may, within its scope -- `read` reads, `write` reads and writes -- at `$b/api/v1`, at `$b/mcp`
+and at the suite's apps, except the account's own doors: sessions, the password, personal tokens, the second factor,
+the connected apps themselves and the recovery address answer `403` to an app's token (the person does those on the
+account page or with hearth-cli). `GET /api/v1/auth/introspect` says `"kind": "app"` for such a token. There is no
+sign-out for it: disconnect the app, or have it revoke its token at `$login/oauth/revoke`.
+
+## The MCP server
+
+`$b/mcp` is a Model Context Protocol server over Streamable HTTP: `POST` JSON-RPC 2.0 messages with
+`Authorization: Bearer <token>` (any API token works, not only an app's: a personal token from `hearth-cli tokens
+create`, or the one-hour admin token for the administrator's tools), `Accept: application/json, text/event-stream`;
+every answer is plain JSON. Protocol versions `2025-06-18` and `2025-03-26`; no sessions (`Mcp-Session-Id` is never
+issued, so the three API nodes behind the edge answer alike); `GET` answers 405 (no server-initiated stream).
+
+- `tools/list`: one tool per ability the token may use, named by the ability's id, with an input schema made from
+  its parameters. A `read` token sees the abilities that look; a `write` token those that change too; the admin
+  abilities appear with the admin token alone. The auth group (sessions, password, tokens, the second factor,
+  connected apps) is never a tool, nor is anything that carries bytes in or out (downloads, uploads).
+- `tools/call`: the ability itself, run as the account; the answer as `content` (the JSON as text) and
+  `structuredContent` (the object); a refusal as `isError` with the API's sentence.
+- `resources/list` and `resources/read`: this reference -- `hearth://api/llms.txt`, `hearth://api/getting-started.md`,
+  `hearth://api/apps-and-ai-clients.md`, `hearth://api/reference.md` -- as your account may use it.
+- `prompts/get getting-started`: the getting-started page as a first message.
+
+Every `tools/call` is audited (`mcp.call`) on top of what the ability itself records, and shows on the Activity pages.
+
+Back to [the index](llms.txt) - [getting started](getting-started.md) - [everything on one page](reference.md)
 EOT
 }
 

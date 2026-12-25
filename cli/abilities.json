@@ -177,6 +177,33 @@
       "who" : "signed-in"
     },
     {
+      "id" : "list-apps",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/apps",
+      "scope" : "read",
+      "summary" : "The apps and AI clients you allowed into your account on a consent page (OAuth): name, what they may do, since when, last used.",
+      "title" : "List the connected apps",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "revoke-app",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The app's client id from list-apps.",
+          "in" : "path",
+          "name" : "client_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/apps/{client_id}",
+      "scope" : "write",
+      "summary" : "The app's consent and every token of its for your account go; it asks again the next time it wants in.",
+      "title" : "Disconnect an app",
+      "who" : "signed-in"
+    },
+    {
       "id" : "accept-invitation",
       "method" : "POST",
       "params" : [
@@ -2713,6 +2740,33 @@
       "scope" : "admin",
       "summary" : "One mail domain with its counts, its DKIM keys and what DNS publishes for it now.",
       "title" : "Show a mail domain",
+      "who" : "admin"
+    },
+    {
+      "id" : "oauth-clients",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/oauth-clients",
+      "scope" : "admin",
+      "summary" : "The apps and AI clients registered with the login service (OAuth 2.1, RFC 7591): each with how many accounts allowed it.",
+      "title" : "List the OAuth clients",
+      "who" : "admin"
+    },
+    {
+      "id" : "delete-oauth-client",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The client id from oauth-clients.",
+          "in" : "path",
+          "name" : "client_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/oauth-clients/{client_id}",
+      "scope" : "admin",
+      "summary" : "The app is gone from the suite: every account's consent to it and every token of its go with it.",
+      "title" : "Remove an OAuth client",
       "who" : "admin"
     },
     {

@@ -96,7 +96,7 @@ like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login s
         if ($sql =~ /SELECT secret FROM identity\.second_factors WHERE account_id = \? AND kind = 'totp' AND confirmed_at IS NULL/) { my $f = $self->{factors}{ $b[0] }; return ($f && !defined $f->{confirmed_at}) ? { secret => $f->{secret} } : undef }
         if ($sql =~ /SELECT secret, last_code_at FROM identity\.second_factors WHERE account_id = \? AND kind = 'totp' AND confirmed_at IS NOT NULL/) { my $f = $self->{factors}{ $b[0] }; return ($f && defined $f->{confirmed_at}) ? { secret => $f->{secret}, last_code_at => $f->{last_code_at} } : undef }
         # the API's resolver (t/61 has the full one): an admin token here
-        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind IN \('access', 'personal', 'admin'\) AND t\.expires_at > now\(\)/) {
+        if ($sql =~ /WHERE t\.token_hash = \? AND \(\(t\.client_id = \? AND t\.kind IN \('access', 'personal', 'admin'\)\) OR t\.kind = 'app'\) AND t\.expires_at > now\(\)/) {
             my $t = $self->{tokens}{ $b[0] } or return undef; return undef unless $t->{client_id} eq $b[1] && $t->{expires} > $self->{now};
             return undef unless $t->{kind} eq 'personal' || ($self->{sessions}{ $t->{session_id} } && $self->{sessions}{ $t->{session_id} }{expires} > $self->{now});
             my $a = $self->{accounts}{ $t->{account_id} };
@@ -287,7 +287,7 @@ SKIP: {
     $t->post_ok('/api/v1/auth/admin-token' => $auth->($ANN) => json => { code => '123456' })->status_is(403)
       ->json_is('/error', 'an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)')->json_is('/how', '/auth/second-factor', 'no factor: 403 with how');
     $t->post_ok('/api/v1/auth/admin-token' => $auth->($BOB) => json => { code => '123456' })->status_is(403)->json_is('/error', 'needs the admin role', 'a plain account cannot step up');
-    $t->post_ok('/api/v1/auth/admin-token' => $auth->($PERS) => json => { code => '123456' })->status_is(400)->json_is('/error', 'the step-up starts from a sign-in token: a personal token cannot become an admin token');
+    $t->post_ok('/api/v1/auth/admin-token' => $auth->($PERS) => json => { code => '123456' })->status_is(400)->json_is('/error', 'the step-up starts from a sign-in token: a personal or an app\'s token cannot become an admin token');
     # personal tokens cap at write
     { package FakeStore; sub create_personal_token ($self, $id, %o) { die "not reached\n" } }
     $t->post_ok('/api/v1/auth/tokens' => $auth->($ANN) => json => { name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', 'admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token', 'scope admin: 400');

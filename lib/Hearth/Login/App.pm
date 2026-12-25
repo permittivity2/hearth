@@ -19,6 +19,7 @@ use Hearth::API::Abilities ();
 use Hearth::API::Reference ();
 use Hearth::Markdown ();
 use Hearth::App ();
+use Hearth::Login::OAuth ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -51,6 +52,8 @@ use Hearth::App ();
 #   POST /account/sessions/clear    sign out everywhere else
 #   POST /account/recovery          recovery_email: another address a forgot-password link may go to (empty clears it)
 #   POST /account/tokens/revoke     id: revoke one of the account's personal API tokens
+#   POST /account/apps/revoke       client_id: disconnect an app the account allowed in through OAuth (Connected apps: its
+#                                   consent and every token of its go; docs/login.md "Apps and AI clients")
 #   POST /account/second-factor/totp      start enrolling an authenticator app (Security): the page then shows the QR, the key
 #                                         in letters and the ten recovery codes, once
 #   POST /account/second-factor/confirm   code: the app's first code; the factor counts from then on
@@ -243,6 +246,7 @@ sub startup ($self) {
     $act->post('/sessions/clear')->to('main#sessions_clear');
     $act->post('/recovery')->to('main#recovery_set');
     $act->post('/tokens/revoke')->to('main#token_revoke');
+    $act->post('/apps/revoke')->to('main#app_revoke');
     $act->post('/second-factor/totp')->to('main#totp_enrol');
     $act->post('/second-factor/confirm')->to('main#totp_confirm');
     $act->post('/second-factor/off')->to('main#totp_off');
@@ -252,11 +256,18 @@ sub startup ($self) {
     $r->under('/second-factor')->to('main#same_origin')->post('/')->to('main#second_factor');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
-    # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live
+    # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live -- and OAuth 2.1
+    # for apps and AI clients (Hearth::Login::OAuth; docs/login.md "Apps and AI clients"): the metadata documents, the
+    # registration, the consent page's answer (from a page of ours), the revocation
     $r->get('/oauth/authorize')->to('main#oauth_authorize');
+    $r->under('/oauth/authorize')->to('main#same_origin')->post('/')->to('main#oauth_consent');
     $r->post('/oauth/token')->to('main#oauth_token');
+    $r->post('/oauth/register')->to('main#oauth_register');
+    $r->post('/oauth/revoke')->to('main#oauth_revoke');
     $r->get('/oauth/userinfo')->to('main#oauth_userinfo');
     $r->any([qw(GET POST)] => '/oauth/introspect')->to('main#oauth_introspect');
+    $r->get('/.well-known/oauth-authorization-server')->to('main#oauth_metadata');
+    $r->get('/.well-known/openid-configuration')->to('main#oauth_metadata');
     my $blk = $r->under('/block/:token')->to('main#same_origin');
     $blk->post('/')->to('main#block');
     $blk->post('/unblock')->to('main#block_unblock');
@@ -368,10 +379,11 @@ sub account_data ($c) {
     my $store = $c->app->store;
     my @sessions = eval { $store->sessions_of($s->{account_id}) };
     my $tokens = eval { $store->personal_tokens_of($s->{account_id}) } // [];
+    my $apps = eval { $store->consents_of($s->{account_id}) } // [];
     my $footer = Hearth::Identity::Account::footer_link(scalar eval { $c->app->blocklinks }, $s->{account_id});
     my @masked = $c->masked_addresses;
     my @delivering = grep { $_->{state} ne 'blocked' && !($_->{kind} eq 'catchall' && $_->{row}) } @masked;
-    return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens,
+    return (delivering => \@delivering, blocked => [ blocked_rows(@masked) ], domains => [ $c->domains_of ], sessions => \@sessions, tokens => $tokens, apps => $apps,
             blocklink => (defined $footer ? { on => $footer } : undef));
 }
 # the menu at the left: one item per block, with its count. On the account page itself the items are anchors and the first
@@ -390,6 +402,7 @@ sub account_nav ($c, $d, $active = 'addresses') {
                { key => 'recovery',   href => $to->('recovery'),    label => 'Recovery address' },
                { key => 'sessions',   href => $to->('sessions'),    label => 'Sessions', badge => scalar @{ $d->{sessions} } },
                { key => 'tokens',     href => $to->('tokens'),      label => 'Tokens', badge => scalar @{ $d->{tokens} } },
+               { key => 'apps',       href => $to->('apps'),        label => 'Connected apps', badge => scalar @{ $d->{apps} // [] } },
                ($c->api_in_suite ? { key => 'api', href => '/account/api', label => 'API' } : ()));
     $_->{active} = $_->{key} eq $active ? 1 : 0 for @nav;
     return \@nav;
@@ -516,6 +529,16 @@ sub token_revoke ($c) {
     my $ok = eval { $c->app->store->revoke_personal_token($s->{account_id}, $c->param('id') // '') };
     $c->flash(notice => $ok ? 'The token is revoked: whatever held it is out of the API now.' : 'No such token of yours: nothing to do.');
     return $c->redirect_to('/account');
+}
+
+# an app the account let in through OAuth (docs/login.md "Apps and AI clients"), disconnected: its consent and every token
+# of its for this account go; an unknown client id is a plain notice
+sub app_revoke ($c) {
+    my $s = $c->current;
+    my $id = $c->param('client_id') // '';
+    my $ok = $id =~ /^[A-Za-z0-9_.-]{1,128}$/ ? eval { $c->app->store->revoke_consent($s->{account_id}, $id, via => 'page') } : 0;
+    $c->flash(notice => $ok ? 'The app is disconnected: whatever it held of your account is out now. It will ask again if you use it.' : 'No such connected app: nothing to do.');
+    return $c->redirect_to('/account#apps');
 }
 
 # ---- the second factor (docs/login.md, "The second factor") ----------------------------------------------------
@@ -1327,11 +1350,19 @@ sub _oauth_redirect ($c, $uri, %q) {
     return $c->redirect_to($u->to_string);
 }
 
+# the client an authorize request names, or undef after a plain 400 (there is no trusted place to send the error yet)
+sub _oauth_client_named ($c) {
+    my $id = $c->param('client_id') // '';
+    my $client = length $id ? eval { $c->app->store->oauth_client($id) } : undef;
+    $c->render(text => "Unknown OAuth client.\n", status => 400) unless $client;
+    return $client;
+}
 sub oauth_authorize ($c) {
     $c->res->headers->cache_control('no-store');
+    my $client = $c->_oauth_client_named or return;
+    # an app that registered itself (or was registered as one): OAuth 2.1 -- PKCE, the consent page (Hearth::Login::OAuth)
+    return Hearth::Login::OAuth::authorize($c, $client) if ($client->{kind} // 'suite') eq 'app';
     my %p = map { $_ => ($c->param($_) // '') } qw(response_type client_id redirect_uri scope state);
-    my $client = length $p{client_id} ? eval { $c->app->store->oauth_client($p{client_id}) } : undef;
-    return $c->render(text => "Unknown OAuth client.\n", status => 400) unless $client;
     return $c->render(text => "The redirect URI is not the one registered for this client.\n", status => 400) unless $p{redirect_uri} eq $client->{redirect_uri};
     return $c->_oauth_redirect($p{redirect_uri}, error => 'unsupported_response_type', state => $p{state}) unless $p{response_type} eq 'code';
     my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
@@ -1340,16 +1371,25 @@ sub oauth_authorize ($c) {
     return $c->_oauth_redirect($p{redirect_uri}, code => $code, state => $p{state});
 }
 
-sub _oauth_client_auth ($c) {
-    my ($id, $secret) = ($c->param('client_id'), $c->param('client_secret'));
-    if ((my $auth = $c->req->headers->authorization // '') =~ /^Basic\s+(\S+)/) { ($id, $secret) = split /:/, Mojo::Util::b64_decode($1), 2 }
-    return (defined $id && length $id) ? eval { $c->app->store->oauth_client_ok($id, $secret) } : undef;
+# POST /oauth/authorize: the consent page's Allow or Deny (an app's flow alone; a suite client has no consent page)
+sub oauth_consent ($c) {
+    $c->res->headers->cache_control('no-store');
+    my $client = $c->_oauth_client_named or return;
+    return $c->render(text => "This client has no consent page.\n", status => 400) unless ($client->{kind} // 'suite') eq 'app';
+    return Hearth::Login::OAuth::consent($c, $client);
 }
+sub oauth_register ($c) { return Hearth::Login::OAuth::register($c) }
+sub oauth_revoke ($c)   { return Hearth::Login::OAuth::revoke($c) }
+sub oauth_metadata ($c) { return Hearth::Login::OAuth::render_metadata($c, Hearth::Login::OAuth::metadata($c->app->base_domain, registration => Hearth::Login::OAuth::settings($c->app)->{registration})) }
 
 sub oauth_token ($c) {
     $c->res->headers->cache_control('no-store');
     my $store = $c->app->store;
-    my $client = $c->_oauth_client_auth or return $c->render(json => { error => 'invalid_client' }, status => 401);
+    # the client: its id and secret in the body or as HTTP Basic -- a public client (an app) by its id alone, a suite client
+    # with its secret (Hearth::Login::OAuth::client_of)
+    my ($client, $why) = Hearth::Login::OAuth::client_of($c);
+    return $c->render(json => { error => 'invalid_client', error_description => $why }, status => 401) unless $client;
+    return Hearth::Login::OAuth::token($c, $client) if ($client->{kind} // 'suite') eq 'app';
     my $grant = $c->param('grant_type') // '';
     my ($session_id, $account_id);
     if ($grant eq 'authorization_code') {
@@ -1721,6 +1761,31 @@ window.addEventListener('hashchange',show);show()})();
 </div></form>
 </div>
 
+@@ oauth_consent.html.ep
+%# The consent page of the OAuth 2.1 flow (Hearth::Login::OAuth; docs/login.md "Apps and AI clients"): "<App> asks to ... as
+%# <you>", one line per scope, Allow / Deny posting the same request back with the decision. Stash: s, client, scope, lines,
+%# hidden (the request's parameters), client_link (its https address, when it gave one), error.
+% layout 'hearth', title => 'Allow ' . $client->{name} . '?', app_name => 'Sign in', menu_email => $s->{email};
+<div class="narrow">
+<h1>Allow <%= $client->{name} %>?</h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+<p class="lead"><strong><%= $client->{name} %></strong> asks to act as <strong><%= $s->{email} %></strong> on <%= app->base_domain %>. It would:</p>
+<form method="post" action="/oauth/authorize" class="panel"><div class="panel__body">
+% for my $k (sort keys %$hidden) {
+  <input type="hidden" name="<%= $k %>" value="<%= $hidden->{$k} %>">
+% }
+<ul class="consent">
+% for my $l (@$lines) {
+  <li><%= $l %></li>
+% }
+</ul>
+<p class="form-hint">Only what you can do yourself: an app never gets more than your account has, never your password, and never the administrator's abilities. You can disconnect it any time under <a href="/account#apps">Connected apps</a> on your account page.<% if ($client_link) { %> The app says it lives at <a href="<%= $client_link %>" rel="noopener nofollow"><%= $client_link %></a>.<% } %> Its id is <code><%= $client->{client_id} %></code>.</p>
+  <div class="form-actions"><button type="submit" class="btn btn-primary" name="decision" value="allow">Allow</button><button type="submit" class="btn btn-ghost" name="decision" value="deny">Deny</button></div>
+</div></form>
+</div>
+
 @@ expired.html.ep
 % layout 'hearth', title => 'Link expired';
 <div class="narrow">
@@ -1981,6 +2046,22 @@ window.addEventListener('hashchange',show);show()})();
 <p class="text-muted">None. A token is made through the API itself, signed in with your password.</p>
 % }
 </div></section>
+
+<section class="panel" id="apps"><div class="panel__head"><h2 class="panel__title">Connected apps <small>(<%= scalar @{ $apps // [] } %>)</small></h2></div><div class="panel__body">
+<p>Apps and AI clients you allowed into your account on a consent page of this site (OAuth): each acts as you, within what you allowed, until you disconnect it here -- its tokens stop working at once, and it asks again the next time it wants in. An app never has your password and never the administrator's abilities. Your own Claude connects to <code>https://api.<%= app->base_domain %>/mcp</code> this way (<a href="/account/api">the API page</a> says how).</p>
+% if (@{ $apps // [] }) {
+<div class="rows">
+% for my $k (@$apps) {
+%   my %sc = map { $_ => 1 } split /\s+/, ($k->{scope} // '');
+%   my $may = join ', ', ($sc{write} ? 'may read and change your things' : $sc{read} ? 'may read your things' : 'may do nothing'), ($sc{offline_access} ? 'stays connected' : 'until you close it');
+  <div class="item on"><div class="who"><span class="addr"><%= $k->{name} %></span><small><%= $may %> · since <%= substr("$k->{granted_at}", 0, 10) %> · last used <%= $k->{last_used_at} ? substr("$k->{last_used_at}", 0, 16) : 'never' %> · <%= ($k->{tokens} // 0) + 0 %> live token<%= ($k->{tokens} // 0) == 1 ? '' : 's' %> · <code><%= $k->{client_id} %></code></small></div>
+  <div class="acts"><form method="post" action="/account/apps/revoke"><input type="hidden" name="client_id" value="<%= $k->{client_id} %>"><button type="submit" class="btn btn-sm btn-danger">Disconnect</button></form></div></div>
+% }
+</div>
+% } else {
+<p class="text-muted">None. An app appears here once you allow it on its consent page.</p>
+% }
+</div></section>
 </div>
 
 @@ account_api.html.ep
@@ -2009,7 +2090,10 @@ window.addEventListener('hashchange',show);show()})();
 <pre><code>umask 077; curl -sS -u <%= $s->{email} %> -X POST '<%= $b %>/api/v1/auth/login' > session.json
 printf 'header = "Authorization: Bearer %s"\n' "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' < session.json)" > ~/.config/hearth-api/curlrc
 curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
-<h3>In Claude Code</h3>
+<h3>In Claude</h3>
+<p>Claude Code, Claude Desktop and claude.ai connect to your account over MCP at <code><%= $b %>/mcp</code>: add it as a connector (or with the line below), sign in here when the browser opens, allow it on the consent page, and every ability below is a tool it can use as you -- within what you allowed. The app shows under <a href="/account#apps">Connected apps</a>, where one button disconnects it.</p>
+<pre><code>claude mcp add --transport http hearth <%= $b %>/mcp</code></pre>
+<h3>In Claude Code, as a skill</h3>
 <p>A skill that looks every call up in this reference before writing it. It is behind your token like every page: fetch it with the curl config file above into your skills directory.</p>
 <pre><code><%= join "\n", @$skill %></code></pre>
 </div></section>

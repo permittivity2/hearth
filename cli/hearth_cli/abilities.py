@@ -41,6 +41,9 @@ NAMES = {
     "change-password": ("password", "change"),
     "list-sessions": ("sessions", "list"), "end-session": ("sessions", "end"), "sign-out-other-sessions": ("sessions", "end-others"),
     "list-tokens": ("tokens", "list"), "create-token": ("tokens", "create"), "revoke-token": ("tokens", "revoke"),
+    # the apps and AI clients allowed in through OAuth (the account page's Connected apps), and the administrator's view of the clients
+    "list-apps": ("apps", "ls"), "revoke-app": ("apps", "revoke"),
+    "oauth-clients": ("admin", "oauth-clients"), "delete-oauth-client": ("admin", "revoke-oauth-client"),
     "accept-invitation": ("invitation", "accept"),
     "account": ("account", "show"), "set-account": ("account", "set"), "activity": ("account", "activity"),
     "my-addresses": ("addresses", "list"),
@@ -95,6 +98,7 @@ GROUP_HELP = {
     ("footer",): "the footer in your incoming mail: the block link and the reply line",
     ("sessions",): "where you are signed in",
     ("tokens",): "your personal API tokens (for a script or an app)",
+    ("apps",): "the apps and AI clients you allowed into your account through OAuth: list them, disconnect one",
     ("password",): "your password",
     ("invitation",): "an invitation or reset link",
     ("drive",): "your drive: list, get and put files, folders, the trash, shares by link or with a person, a zip of several",
@@ -145,6 +149,8 @@ TABLE_COLUMNS = {
     "contacts-list": ("uid", "name", "email", "tel", "org", "starred", "labels"), "contacts-trash": ("uid", "name", "email", "tel", "trashed"),
     "contacts-labels": ("name", "count"),
     "list-domains": ("domain", "accounts", "aliases", "blocked", "dkim_selector", "mail_host", "dmarc_policy"),
+    "list-apps": ("client_id", "name", "scope", "granted_at", "last_used_at", "tokens"),
+    "oauth-clients": ("client_id", "name", "accounts", "tokens", "registered_by", "created_at", "last_used_at"),
 }
 
 METHOD_WORD = {"GET": "show", "POST": "add", "PUT": "set", "PATCH": "set", "DELETE": "remove"}

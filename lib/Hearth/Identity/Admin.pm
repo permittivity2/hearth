@@ -100,6 +100,8 @@ sub event_words ($event, $d) {
         'logout' => 'signed out',
         'second_factor.enrolled' => 'authenticator app enrolled', 'second_factor.removed' => 'authenticator app turned off', 'second_factor.reset' => 'second factor reset by an operator',
         'second_factor.failed' => 'a second-factor code was wrong', 'recovery_code.used' => 'a recovery code was used', 'admin.step_up' => 'stepped up as administrator',
+        'app.registered' => 'an app registered itself', 'app.connected' => 'an app was allowed in', 'app.revoked' => 'an app was disconnected', 'app.removed' => 'an app was removed by an administrator',
+        'token.refreshed' => 'a token was refreshed', 'token.replayed' => 'a spent refresh token was presented again', 'mcp.call' => 'an MCP tool was called',
     );
     my $w = $w{$event} // $event;
     $w = ($event eq 'role.granted' ? 'role granted' : 'role revoked') . (defined $d->{role} ? ": $d->{role}" : '') if $event =~ /^role\.(granted|revoked)$/;
@@ -109,6 +111,8 @@ sub event_words ($event, $d) {
     $w .= " ($d->{feature}: " . ($d->{limit} eq 'default' ? "the suite's default" : Hearth::Util::size_text($d->{limit})) . ')' if $event eq 'limit.set' && defined $d->{feature} && defined $d->{limit};
     $w .= " ($d->{kind}" . (defined $d->{request_id} ? " #$d->{request_id}" : '') . ')' if $event =~ /^request\./ && defined $d->{kind};
     $w .= " ($d->{name})" if $event =~ /^token\.(created|revoked)$/ && defined $d->{name};
+    $w .= ': ' . ($d->{name} // $d->{client}) . (($event eq 'app.connected' && defined $d->{scope}) ? " ($d->{scope})" : '') if $event =~ /^app\./ && (defined $d->{name} || defined $d->{client});
+    $w .= ": $d->{tool}" . (defined $d->{status} ? " ($d->{status})" : '') if $event eq 'mcp.call' && defined $d->{tool};
     $w .= " -- $d->{reason}" if $event eq 'token.revoked' && defined $d->{reason};
     $w .= ' with a recovery code' if $event eq 'admin.step_up' && ($d->{method} // '') eq 'recovery';
     $w .= " ($d->{left} left)" if $event eq 'recovery_code.used' && defined $d->{left};

@@ -5,6 +5,7 @@ use POSIX ();
 use Hearth::Fleet::Overview ();
 use Hearth::Util qw(write_secret random_token);
 use Hearth::Util ();
+use Hearth::Login::OAuth ();
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
@@ -23,6 +24,10 @@ use Hearth::Util ();
 #       reset_hours: 2                  # a reset link's life; invite_days: 7
 #       admin_second_factor: true       # the admin page asks administrators for an authenticator app's code once an hour
 #                                       #  (docs/login.md "The second factor"); false switches the step-up off for the suite
+#       oauth:                          # OAuth 2.1 for apps and AI clients (Hearth::Login::OAuth; docs/login.md "Apps and AI clients")
+#         registration: true            #   may apps register themselves (POST /oauth/register)
+#         registrations_per_hour: 10    #   how many one client address may register in an hour
+#         access_seconds: 3600          #   an app's access token; refresh_days: 90 -- its refresh token
 #
 # The cookie-signing secret (Mojolicious' own session cookie: the form's CSRF token, flash notices) lives
 # in /etc/hearth/secrets/login.secret, made here on the first apply and carried by `hearth export |
@@ -57,8 +62,13 @@ sub prepare ($self) {
 # round trip to the daemon; absolute_redirect is off on every site, so the Location stays a path behind an
 # edge too); everything else, /account and its POSTs, /login for a stranger sent to sign in, /logout, is the
 # same daemon and the same cookie (Domain=<base_domain>). login.<base_domain>/account keeps working.
+# The login site limits two paths of the OAuth 2.1 flow and nothing else (the pages want no limit): the token endpoint at
+# the API's sign-in rate (the zone the api site names for /api/v1/auth/login: one zone, one rate) and the registration at
+# one a second -- a client over the rate is answered 429 as JSON by nginx itself (docs/web.md "Rate limits").
+use constant LIMIT => { paths => { '/oauth/token' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 }, '/oauth/register' => { zone => 'hearth_oauth_register', rate => '1r/s', burst => 5 } } };
 sub http_sites ($self) {
     my ($login) = $self->SUPER::http_sites;
+    $login->{limit} = LIMIT;
     return ($login, { name => 'account', host => 'account', proxy => $self->listen, extra => "    location = / { return 302 /account; }\n" });
 }
 sub verbs ($self) {
@@ -75,6 +85,8 @@ sub check ($self) {
     push @{ $r->{problems} }, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
     push @{ $r->{problems} }, "admin_second_factor must be true or false (got '" . $self->fcfg->{admin_second_factor} . "')" if defined $self->fcfg->{admin_second_factor} && !ref $self->fcfg->{admin_second_factor} && $self->fcfg->{admin_second_factor} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
     push @{ $r->{notes} }, 'the second factor is switched off for administrators (features.login.admin_second_factor: false): the admin page runs on the password alone' if defined $self->fcfg->{admin_second_factor} && !Hearth::Util::bool($self->fcfg->{admin_second_factor});
+    push @{ $r->{problems} }, Hearth::Login::OAuth::setting_problems($self->fcfg);
+    push @{ $r->{notes} }, 'apps cannot register themselves (features.login.oauth.registration: false): an AI client connects only once an operator registers it' if ref $self->fcfg->{oauth} eq 'HASH' && defined $self->fcfg->{oauth}{registration} && !Hearth::Util::bool($self->fcfg->{oauth}{registration});
     push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
     push @{ $r->{notes} }, $self->overview_note;
     return $r;

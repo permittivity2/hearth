@@ -44,6 +44,9 @@ use Hearth::API::Account ();
 #   GET    /api/v1/admin/activity                     admin-activity: the audit log in words (?q= one address, ?limit=, ?before=)
 #   GET    /api/v1/admin/domains[?check=1]            list-domains: the mail domains with their counts and DKIM keys (the facts); check=1 asks DNS
 #   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
+#   GET    /api/v1/admin/oauth-clients                oauth-clients: the apps registered with the login service (OAuth 2.1), each with how
+#                                                     many accounts allowed it (docs/api.md "Apps and AI clients")
+#   DELETE /api/v1/admin/oauth-clients/<client_id>    delete-oauth-client: the app goes, with every consent and token of its (409 for a suite client)
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -353,6 +356,29 @@ sub show_domain ($c) {
     my $d = lc($c->param('domain') // '');
     return $c->api_error(404, 'no such mail domain') unless grep { $_ eq $d } @{ Hearth::API::Account::mail_domains($app) };
     return $c->render(json => domain_item($c, $d, facts($app), domain_counts($app), 1));
+}
+
+# ---- the OAuth clients (the apps; docs/api.md "Apps and AI clients") ---------------------------------------------------------
+
+sub oauth_client_item ($k) {
+    return { client_id => $k->{client_id}, name => $k->{name}, public => jbool($k->{public}), redirect_uris => $k->{redirect_uris}, client_uri => $k->{client_uri}, logo_uri => $k->{logo_uri},
+             scope => $k->{scope}, registered_by => $k->{registered_by}, created_at => iso($k->{created_at}), last_used_at => iso($k->{last_used_at}),
+             accounts => ($k->{accounts} // 0) + 0, tokens => ($k->{tokens} // 0) + 0 };
+}
+sub oauth_clients ($c) {
+    my @rows = map { oauth_client_item($_) } @{ $c->app->identity->oauth_apps // [] };
+    return $c->render(json => { items => \@rows, total => scalar @rows });
+}
+sub delete_oauth_client ($c) {
+    my $store = $c->app->identity;
+    my $id = $c->param('client_id') // '';
+    my $k = $id =~ /^[A-Za-z0-9_.-]{1,128}$/ ? eval { $store->oauth_client($id) } : undef;
+    return $c->api_error(404, 'no such OAuth client') unless $k;
+    return $c->api_error(409, 'this client is one of the suite\'s own (a feature registered it), not an app: it is not removed here') unless ($k->{kind} // 'suite') eq 'app';
+    my ($n) = grep { $_->{client_id} eq $id } @{ $store->oauth_apps // [] };
+    $store->remove_oauth_app($id, via => 'api');
+    $c->audit('app.removed', client => $id, name => $k->{name});
+    return $c->render(json => { ok => \1, accounts_disconnected => ($n ? $n->{accounts} + 0 : 0) });
 }
 
 sub admin_activity ($c) {

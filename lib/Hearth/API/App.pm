@@ -15,7 +15,10 @@ use Hearth::API::Admin;
 use Hearth::API::Relay;
 use Hearth::API::Reference ();
 use Hearth::API::Abilities ();
+use Hearth::API::MCP ();
+use Hearth::Login::OAuth ();
 use Hearth::App::Metrics ();
+use Hearth::Util ();
 
 # The public API, api.<base_domain> (docs/api.md): what a script, a phone, an AI client or another
 # system does instead of a browser page. JSON only: every answer is JSON, every error is
@@ -39,6 +42,12 @@ use Hearth::App::Metrics ();
 #                            `hearth api docs` writes under /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are:
 #                            the full set to an account with the admin role, the set under docs/user/ (no admin ability) to
 #                            everyone else -- so a page lists what the asker may use, and nothing of the reference is public
+#   POST /mcp                the suite's MCP server for the token's account (Hearth::API::MCP; docs/api.md "Apps and AI clients"): one
+#                            tool per ability the token may use, run in-process as the account; 401 with WWW-Authenticate: Bearer
+#                            resource_metadata=... without a token, which is what sends an MCP client into the OAuth flow
+#   GET  /.well-known/oauth-protected-resource[/mcp]   RFC 9728: who the authorization server is (https://login.<bd>) and the scopes
+#   GET  /.well-known/oauth-authorization-server       the login's OAuth 2.1 metadata, served here too (Hearth::Login::OAuth::metadata)
+#   GET  /.well-known/openid-configuration             the same document under the other name
 #   anything else            404 {"error":"no such ability"}; a handler that dies answers 500 {"error":"something went wrong ..."}
 #
 # The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
@@ -49,7 +58,10 @@ use Hearth::App::Metrics ();
 # name, ... } and keeps the answer in the stash. Scopes order read < write < admin; a token's scope must be at
 # least the ability's. A sign-in token is write, an administrator's too; a personal token is read or write; only an
 # admin token (kind admin, from POST /auth/admin-token with a code from the authenticator app) is scope admin. A bad
-# or missing token answers nothing here; the guards do.
+# or missing token answers nothing here; the guards do. A fifth kind, `app` -- an app's or an AI client's token from the
+# OAuth 2.1 flow at the login (docs/api.md "Apps and AI clients") -- is a read or write token like a personal one, except
+# that the account's own doors are not its business: every /auth/ ability but check-token, and set-account (the recovery
+# address), answer it 403 (NOT_FOR_APPS below).
 #
 # The guards render the error themselves and return undef, so a handler writes
 # `my $me = $c->need('write') or return;`:
@@ -103,6 +115,11 @@ sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
 use constant ADMIN_TOKEN_NEEDED => 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
 # the roles of a resolved token: the store answers a list; a session row would say 'admin,user'
 sub roles_of ($me) { my $r = $me->{roles}; return ref $r eq 'ARRAY' ? @$r : grep { length } split /,/, ($r // '') }
+# what an app's token may never do (the person does these on the account page, with hearth-cli or a personal token): the auth
+# group -- sessions, the password, personal tokens, the second factor, the connected apps themselves -- but check-token, and
+# the recovery address
+use constant NOT_FOR_APPS => 'an app\'s token may not do this: the account\'s own doors (sessions, password, tokens, the second factor, connected apps, the recovery address) are the person\'s, on the account page or with hearth-cli';
+sub not_for_apps ($a) { return ($a->{path} =~ m{^/auth(?:/|$)} && $a->{id} ne 'check-token') || $a->{id} eq 'set-account' ? 1 : 0 }
 # what the index says of one ability (GET /api/v1, and the copy hearth-cli ships as cli/abilities.json -- t/64-cli-abilities.t keeps
 # it current): the record without its prose and code, the path with placeholders in braces, and the parameters with name, in,
 # required and about, enough for a client to build the call -- a path parameter is an argument, a body one a field, a query one a ?name=
@@ -180,6 +197,7 @@ sub startup ($self) {
         my $id = delete $detail{account_id} // ($me ? $me->{account_id} : undef);
         $detail{via} = 'api';
         $detail{token} = $me->{name} if $me && ($me->{kind} // '') eq 'personal' && defined $me->{name} && length $me->{name};
+        $detail{app} = $me->{name} // $me->{client_id} if $me && ($me->{kind} // '') eq 'app';
         eval { $self->identity->_audit($id, $event, \%detail); 1 } or $c->app->log->error("api: could not record $event: $@");
         return 1;
     });
@@ -187,6 +205,13 @@ sub startup ($self) {
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     $r->get('/api/v1')->to('main#index');
+    # the OAuth 2.1 documents an app or an AI client reads before anything else (public, like every .well-known document):
+    # the protected-resource metadata for the API and for its MCP server (RFC 9728), and the login's own metadata here too
+    $r->get('/.well-known/oauth-protected-resource')->to('main#protected_resource', path => '');
+    $r->get('/.well-known/oauth-protected-resource/mcp')->to('main#protected_resource', path => '/mcp');
+    $r->get('/.well-known/oauth-authorization-server')->to('main#oauth_metadata');
+    $r->get('/.well-known/openid-configuration')->to('main#oauth_metadata');
+    Hearth::API::MCP->register($self);
     # the abilities, in this order (the reference follows it)
     Hearth::API::Auth->register($self);
     Hearth::API::Account->register($self);
@@ -228,11 +253,14 @@ sub ability ($self, %a) {
     push @{ $self->abilities }, $rec;
     my ($handler, $who, $scope) = @a{qw(handler who scope)};
     my $m = lc $a{method};
+    my $apps_may = not_for_apps($rec) ? 0 : 1;
     $self->routes->$m('/api/v1' . $a{path})->to(cb => sub ($c) {
         $c->res->headers->cache_control('no-store');
         $c->stash(ability => $rec);
-        if ($who eq 'admin') { $c->need_admin or return }
-        elsif ($who eq 'signed-in') { $c->need($scope) or return }
+        my $me;
+        if ($who eq 'admin') { $me = $c->need_admin or return }
+        elsif ($who eq 'signed-in') { $me = $c->need($scope) or return }
+        return $c->api_error(403, NOT_FOR_APPS) if $me && !$apps_may && ($me->{kind} // '') eq 'app';
         return $handler->($c);
     })->name("api-$id");
     return $rec;
@@ -244,6 +272,14 @@ use Mojo::File ();
 use Hearth;
 
 sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilities }) }
+
+# the OAuth 2.1 documents (Hearth::Login::OAuth): the protected-resource metadata of this API (and of /mcp), and the login's
+# metadata as the login serves it -- whether apps may register themselves is read from features.login here, as on the login
+sub protected_resource ($c) { return Hearth::Login::OAuth::render_metadata($c, Hearth::Login::OAuth::protected_resource($c->app->base_domain, $c->stash('path') // '')) }
+sub oauth_metadata ($c) {
+    my $f = $c->app->feature('login'); my $o = ref $f->{oauth} eq 'HASH' ? $f->{oauth} : {};
+    return Hearth::Login::OAuth::render_metadata($c, Hearth::Login::OAuth::metadata($c->app->base_domain, registration => (defined $o->{registration} ? (Hearth::Util::bool($o->{registration}) ? 1 : 0) : 1)));
+}
 
 # the index: behind the token like every page of the reference (the catalogue is nobody's to read unsigned; hearth-cli
 # fetches it once signed in), and the abilities the token's account may use -- the admin ones only for an account
@@ -260,7 +296,7 @@ sub index ($c) {
 # admin role, the set under user/ (written without the admin abilities) for everyone else, so a plain account never
 # learns a page that is not for it (404, as for a page that does not exist)
 my %TYPE  = (md => 'text/markdown;charset=UTF-8', json => 'application/json;charset=UTF-8', txt => 'text/plain;charset=UTF-8');
-my %FIXED = map { $_ => 1 } qw(getting-started.md llms.txt reference.md reference.json skill/SKILL.md);
+my %FIXED = map { $_ => 1 } qw(getting-started.md llms.txt reference.md reference.json skill/SKILL.md apps-and-ai-clients.md);
 sub docs ($c) {
     my $me = $c->need('read') or return;
     my $file = $c->stash('file') // '';

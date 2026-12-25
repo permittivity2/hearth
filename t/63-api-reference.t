@@ -140,7 +140,7 @@ check_records(@{ $sample->abilities });
 
 my $ref = Hearth::API::Reference->new(abilities => $sample->abilities, base_domain => 'example.com');
 my $files = $ref->files;
-is_deeply [ sort keys %$files ], [ sort qw(llms.txt getting-started.md reference.md reference.json skill/SKILL.md sign-in.md list-sessions.md end-session.md unblock-address.md add-request.md) ], 'every file: the five fixed ones and a page per ability';
+is_deeply [ sort keys %$files ], [ sort qw(llms.txt getting-started.md reference.md reference.json skill/SKILL.md apps-and-ai-clients.md sign-in.md list-sessions.md end-session.md unblock-address.md add-request.md) ], 'every file: the six fixed ones and a page per ability';
 # llms.txt: one line per ability with title, method, path, who and the link, grouped by the first word of the path
 like $files->{'llms.txt'}, qr/^# Hearth API at api\.example\.com$/m, 'llms.txt names the host';
 like $files->{'llms.txt'}, qr{^- Sign in: POST /api/v1/auth/login -- anyone -- https://api\.example\.com/sign-in\.md$}m, 'a line per ability: title, method, path, who, link';
@@ -249,7 +249,7 @@ check_files($files);
 like $files->{'llms.txt'}, qr{\{address\}}, 'llms.txt shows the relaxed placeholder in braces'; like $files->{'reference.md'}, qr{DELETE /api/v1/blocks/\{address\}}, 'reference.md too';
 # the shipped abilities write without complaint too, and keep the same rules
 my $shipped_files = Hearth::API::Reference->new(abilities => \@shipped, base_domain => 'example.com')->files;
-is scalar(keys %$shipped_files), 5 + @shipped, 'the shipped reference: a page per ability';
+is scalar(keys %$shipped_files), 6 + @shipped, 'the shipped reference: a page per ability';
 check_files($shipped_files) if @shipped;
 if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/, 'an empty registry says so' }
 
@@ -295,23 +295,23 @@ is_deeply [ $m->register_client ], [], 'and left alone the second time';
 { my $old = FakeIdentity->new; $old->{ok} = 0; is_deeply [ mod(identity => $old)->register_client ], [], 'an identity schema without the OAuth tables: nothing (reconcile tries again)' }
 # the docs: the directory, the files, written once, a stale page removed
 is_deeply [ $m->ensure_docs_dir ], ["made $d/docs (the API reference, served by the daemon)"]; ok -d "$d/docs"; is_deeply [ $m->ensure_docs_dir ], [], 'and once only';
-my @w = $m->write_docs; is scalar @w, 1; like $w[0], qr/^wrote the API reference in \Q$d\E\/docs \(19 files, 19 changed\)$/, 'write_docs: every file, twice: the full set and the user set';
-ok -f "$d/docs/$_", "$_ is on disk" for qw(llms.txt getting-started.md reference.md reference.json skill/SKILL.md sign-in.md add-request.md user/llms.txt user/getting-started.md user/reference.md user/reference.json user/skill/SKILL.md user/sign-in.md);
+my @w = $m->write_docs; is scalar @w, 1; like $w[0], qr/^wrote the API reference in \Q$d\E\/docs \(21 files, 21 changed\)$/, 'write_docs: every file, twice: the full set and the user set';
+ok -f "$d/docs/$_", "$_ is on disk" for qw(llms.txt getting-started.md reference.md reference.json skill/SKILL.md apps-and-ai-clients.md sign-in.md add-request.md user/llms.txt user/getting-started.md user/reference.md user/reference.json user/skill/SKILL.md user/sign-in.md);
 ok !-e "$d/docs/user/add-request.md", 'the admin ability has no page in the user set'; unlike slurp("$d/docs/user/llms.txt"), qr/add-request/, 'nor a line in its llms.txt'; like slurp("$d/docs/llms.txt"), qr/add-request/, 'the full set has both';
 is slurp("$d/docs/llms.txt"), $files->{'llms.txt'}, 'as the writer made it';
 is_deeply [ $m->write_docs ], [], 'nothing changed: nothing written, nothing said';
 spew_atomic("$d/docs/old-ability.md", "# Gone\n"); spew_atomic("$d/docs/sign-in.md", "stale\n"); spew_atomic("$d/docs/notes.conf", "kept: not a page\n"); spew_atomic("$d/docs/user/add-request.md", "# an admin page where a user looks\n");
-@w = $m->write_docs; like $w[0], qr/\(19 files, 1 changed, 2 stale removed\)$/, 'a changed page rewritten, a page whose ability is gone removed, in either set';
+@w = $m->write_docs; like $w[0], qr/\(21 files, 1 changed, 2 stale removed\)$/, 'a changed page rewritten, a page whose ability is gone removed, in either set';
 ok !-e "$d/docs/old-ability.md", 'the stale page is gone'; ok !-e "$d/docs/user/add-request.md", 'so is the admin page that strayed into the user set'; ok -e "$d/docs/notes.conf", 'a file that is not a page is left alone';
 # prepare and reconcile do the same
 my $m2 = mod(identity => FakeIdentity->new); $m2->{docs_dir} = "$d/docs2";
 my @p = $m2->prepare;
 ok((grep { /registered the OAuth client hearth-api/ } @p), 'prepare registers the client') or diag "@p";
-ok((grep { /^made \Q$d\E\/docs2/ } @p), 'prepare makes the directory'); ok((grep { /^wrote the API reference in \Q$d\E\/docs2 \(19 files, 19 changed\)/ } @p), 'prepare writes the reference');
+ok((grep { /^made \Q$d\E\/docs2/ } @p), 'prepare makes the directory'); ok((grep { /^wrote the API reference in \Q$d\E\/docs2 \(21 files, 21 changed\)/ } @p), 'prepare writes the reference');
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };
 is_deeply [ $m2->reconcile ], [], 'reconcile: the client is there, the reference current, the daemon answers: nothing to do';
 unlink "$d/docs2/llms.txt";
-is_deeply [ $m2->reconcile ], ["wrote the API reference in $d/docs2 (19 files, 1 changed)"], 'reconcile puts a missing file back';
+is_deeply [ $m2->reconcile ], ["wrote the API reference in $d/docs2 (21 files, 1 changed)"], 'reconcile puts a missing file back';
 # check
 is_deeply $m->check->{problems}, [], 'all well: no problem' or diag explain $m->check;
 is_deeply [ grep { !/apt source|mail server/ } @{ $m->check->{notes} } ], [], 'the reference is written, the login secret here: no note of either (the apt source and mail server notes are checked below)';
@@ -365,11 +365,11 @@ $ids->{tokens}{1} = []; ($rc, $out, $x) = run_verb($m, 'tokens', 'ann@example.co
 ($rc, $out, $x) = run_verb($m, 'tokens'); like $x, qr/^usage: hearth api tokens/; ($rc, $out, $x) = run_verb($m, 'tokens', 'revoke', 'ann@example.com'); like $x, qr/^usage: hearth api tokens/;
 ($rc, $out, $x) = run_verb($m, 'tokens', 'revoke', 'ann@example.com', 'not-an-id!'); like $x, qr/^usage: hearth api tokens/, 'an id is hex';
 ($rc, $out, $x) = run_verb($m, 'docs'); is $rc, 0, 'docs: ok' or diag $x; like $out, qr/^the API reference in \Q$d\E\/docs is current \(5 abilities\)$/m, 'docs says when nothing changed';
-($rc, $out, $x) = run_verb($m, 'docs', '--to', "$d/elsewhere"); is $rc, 0 or diag $x; like $out, qr/^wrote the API reference in \Q$d\E\/elsewhere \(19 files, 19 changed\)$/m, '--to writes somewhere else';
+($rc, $out, $x) = run_verb($m, 'docs', '--to', "$d/elsewhere"); is $rc, 0 or diag $x; like $out, qr/^wrote the API reference in \Q$d\E\/elsewhere \(21 files, 21 changed\)$/m, '--to writes somewhere else';
 ok -f "$d/elsewhere/skill/SKILL.md", 'the skill went along';
 ($rc, $out, $x) = run_verb($m, 'docs', 'extra'); like $x, qr/^usage: hearth api docs/;
 $cli->{opt}{'dry-run'} = 1; unlink "$d/elsewhere/llms.txt";
-($rc, $out, $x) = run_verb($m, 'docs', '--to', "$d/elsewhere"); like $out, qr/^would write the API reference in \Q$d\E\/elsewhere \(19 files, 1 changed\)$/m, 'dry run says would'; ok !-e "$d/elsewhere/llms.txt", 'and writes nothing';
+($rc, $out, $x) = run_verb($m, 'docs', '--to', "$d/elsewhere"); like $out, qr/^would write the API reference in \Q$d\E\/elsewhere \(21 files, 1 changed\)$/m, 'dry run says would'; ok !-e "$d/elsewhere/llms.txt", 'and writes nothing';
 $cli->{opt}{'dry-run'} = 0;
 
 done_testing;

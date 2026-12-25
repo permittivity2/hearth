@@ -46,6 +46,9 @@ use Hearth::App::Metrics ();
 #                                                                   token is shown once; scope read or write -- admin answers 400 (the admin
 #                                                                   token above is the one way to the admin abilities)
 #   DELETE /api/v1/auth/tokens/:id         revoke-token             the token stops working now
+#   GET    /api/v1/auth/apps               list-apps                the apps the account allowed in through OAuth (docs/api.md "Apps and AI
+#                                                                   clients"): {client_id, name, client_uri, scope, granted_at, last_used_at, tokens}
+#   DELETE /api/v1/auth/apps/:client_id    revoke-app               the app's consent and every token of its for this account go
 #   POST   /api/v1/auth/accept-invitation  accept-invitation        {token, password}: the one-time link's token (an invitation, or a reset link)
 #                                                                   sets the password and is spent; 410 when it is not valid any more
 #
@@ -236,6 +239,24 @@ sub revoke_token ($c) {
     return $c->render(json => { ok => \1 });
 }
 
+# ---- the connected apps (OAuth 2.1; docs/api.md "Apps and AI clients") -----------------------------------------------------
+
+sub app_row ($k) {
+    return { client_id => $k->{client_id}, name => $k->{name}, client_uri => $k->{client_uri}, logo_uri => $k->{logo_uri}, scope => $k->{scope},
+             granted_at => iso_time($k->{granted_at}), last_used_at => iso_time($k->{last_used_at}), tokens => ($k->{tokens} // 0) + 0 };
+}
+sub list_apps ($c) {
+    my $me = $c->api_current;
+    my @rows = map { app_row($_) } @{ $c->app->identity->consents_of($me->{account_id}) // [] };
+    return $c->render(json => { items => \@rows, total => scalar @rows });
+}
+sub revoke_app ($c) {
+    my $me = $c->api_current;
+    my $id = $c->param('client_id') // '';
+    return $c->api_error(404, 'no such connected app of yours') unless $id =~ /^[A-Za-z0-9_.-]{1,128}$/ && $c->app->identity->revoke_consent($me->{account_id}, $id, via_of($me));
+    return $c->render(json => { ok => \1 });
+}
+
 # ---- the second factor and the admin step-up ---------------------------------------------------------------------
 
 # does this suite ask its administrators for the factor (features.login.admin_second_factor, on unless switched off)
@@ -269,7 +290,7 @@ sub check_code ($c, $me, $b) {
 sub admin_token ($c) {
     my $me = $c->api_current;
     my $b = body($c) or return;
-    return $c->api_error(400, 'the step-up starts from a sign-in token: a personal token cannot become an admin token') unless ($me->{kind} // '') eq 'session' && defined $me->{session_id};
+    return $c->api_error(400, 'the step-up starts from a sign-in token: a personal or an app\'s token cannot become an admin token') unless ($me->{kind} // '') eq 'session' && defined $me->{session_id};
     return $c->api_error(403, 'needs the admin role') unless is_admin($me);
     my $store = $c->app->identity;
     my $method = 'none';

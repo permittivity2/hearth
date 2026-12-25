@@ -97,6 +97,10 @@ with both limits (nginx takes a location's own `limit_req` in place of the serve
 as `location /`. Behind the edges the address nginx limits by is the client's own, since the PROXY protocol gives it
 `$remote_addr` (above). The `api` feature's site asks for the limit shown; `hearth web render api` shows the result,
 and nginx logs a refused request in the site's error log (`limiting requests, excess: ... by zone "hearth_api"`).
+A `limit` of `paths` alone -- `limit => { paths => { '/oauth/token' => { ... } } }` -- limits those paths and nothing
+else of the site: the server block gets the 429 handler but no `limit_req` of its own, and each path's location its
+own limit alone. The login site does this for the OAuth 2.1 token and registration endpoints (`docs/login.md`, "Apps
+and AI clients"), whose pages want no limit.
 
 ## Sites behind the login
 

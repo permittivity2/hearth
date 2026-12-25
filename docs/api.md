@@ -143,7 +143,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 
 | Area | What |
 |---|---|
-| auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
+| auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, the connected apps list/revoke (the apps allowed in through OAuth 2.1, "Apps and AI clients" below), accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
 | account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
@@ -152,13 +152,105 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import |
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
-| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below) |
+| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below), the OAuth clients -- the registered apps, and removing one ("Apps and AI clients", below) |
 
 Phase 2 brought the person's data through the one address: mail as the person over IMAP and submission with
 XOAUTH2 ("Mail", below), the drive, notes and search relayed to their daemons with the token ("The relay",
 below). Phase 3 added the calendar and the contacts the same way (each app grew a JSON family beside its pages,
-"Calendar" and "Contacts" below) and the administrator's mail domains. Later phases: OAuth 2.1 for apps and AI
-clients with a consent screen, and MCP at `api.<base_domain>/mcp`.
+"Calendar" and "Contacts" below) and the administrator's mail domains. Phase 4 is OAuth 2.1 for apps and AI
+clients with a consent screen, the connected apps, and the MCP server at `api.<base_domain>/mcp` ("Apps and AI
+clients", below).
+
+## Apps and AI clients: OAuth 2.1, the connected apps, MCP at `api.<base_domain>/mcp`
+
+An app, an AI client or a script that should act as a person **without their password** gets its token the way
+the big providers' apps do: **OAuth 2.1 with the suite's login as the authorization server** and its sign-in page as
+the consent screen. The login's side -- the metadata documents, the self-registration (RFC 7591) and its switch,
+the authorization request with PKCE, the consent page, the token endpoint, the refresh rotation, the revocation,
+the schema -- is `docs/login.md`, "Apps and AI clients"; the page a developer or a Claude reads is the reference's
+`https://api.<bd>/apps-and-ai-clients.md` (behind the token like every page). What the API adds:
+
+- **The protected-resource metadata** (RFC 9728): `GET https://api.<bd>/.well-known/oauth-protected-resource`
+  (and `.../oauth-protected-resource/mcp` for the MCP server) says `{"resource": "https://api.<bd>",
+  "authorization_servers": ["https://login.<bd>"], "scopes_supported": ["read", "write", "offline_access"],
+  "bearer_methods_supported": ["header"]}` -- what an MCP client reads first; `/.well-known/oauth-authorization-server`
+  and `/.well-known/openid-configuration` serve the login's own document here too, so a client that looks at the
+  API host alone finds everything. The three are public, cached five minutes, with `Access-Control-Allow-Origin: *`
+  (the one place the API sends a CORS header: a .well-known document is meant to be read from anywhere).
+- **An app's token is an API token.** The access token the login mints is `identity.oauth_tokens` kind `app`
+  under the app's client id, bound to no session, scope `read` or `write` as the person consented -- never
+  `admin`: no app gets the administrator's abilities, those run on the one-hour admin token alone, which the
+  step-up mints from a sign-in token only. `api_token_resolve` takes it like the other kinds (`GET /auth/introspect`
+  says `"kind": "app"`, `"name"` the app's name), so **every ability and every app of the suite accept it**, the
+  relay carries it, the MCP server runs on it, and the same scope rule holds (a `read` token answers `403 this
+  token may only read` on a write). **What it may not do:** the account's own doors -- every `/auth/` ability but
+  `introspect` (sessions, the password, personal tokens, the second factor, the connected apps themselves) and
+  `set-account` (the recovery address) -- answer `403 {"error": "an app's token may not do this: ..."}`: an AI client
+  must never change a password, mint a token that outlives its consent or move the recovery address (the sign-out
+  ability is among them: the person disconnects the app, or the app revokes its token at the login). A write
+  through an app's token is audited with `app: <its name>` beside `via: api`, so Activity says which app did it.
+- **Connected apps.** `GET /auth/apps` (`list-apps`): what the account allowed -- `client_id`, `name`,
+  `client_uri`, `scope`, `granted_at`, `last_used_at` (moved when a token of the app opens a door, once a minute),
+  `tokens` (live ones); `DELETE /auth/apps/{client_id}` (`revoke-app`): the consent and every token and code of
+  that app for the account go in one transaction, audited `app.revoked`; the app asks again the next time it wants
+  in. The account page's "Connected apps" block is the same list with a Disconnect button (`docs/login.md`).
+  `hearth-cli apps ls|revoke`. For the administrator: `GET /admin/oauth-clients` (`oauth-clients`: every registered
+  app with its redirect URIs, who registered it, how many accounts allowed it, how many tokens live) and `DELETE
+  /admin/oauth-clients/{client_id}` (`delete-oauth-client`: the app is gone with every consent and token, audited
+  `app.removed`; a suite client -- Roundcube's, the API's own, the search daemon's -- answers 409);
+  `hearth-cli admin oauth-clients|revoke-oauth-client`.
+
+**The MCP server** (`Hearth::API::MCP`, `POST https://api.<bd>/mcp`): a Model Context Protocol server over the
+**Streamable HTTP** transport, part of the API daemon (no daemon of its own, no port, no session state, so the
+three API nodes behind the edge answer alike and `Mcp-Session-Id` is never issued). JSON-RPC 2.0 messages are
+POSTed with `Authorization: Bearer <token>`; every answer is plain JSON (`application/json`: one response, an array
+for a 2025-03-26 batch, `202` and no body for notifications alone); `GET` answers 405 (no server-initiated
+stream), `DELETE` 405 (nothing to end). Protocol versions `2025-06-18` and `2025-03-26` are spoken (another asked
+for in `initialize` is answered with `2025-06-18`; an `MCP-Protocol-Version` header naming one we do not speak is
+400). An `Origin` header from outside the suite is refused (403). **Without a token, or with a dead one, the
+answer is `401` with `WWW-Authenticate: Bearer resource_metadata="https://api.<bd>/.well-known/oauth-protected-resource"`**
+-- the one thing that makes an MCP client (Claude Code, Claude Desktop, claude.ai's connectors) read the
+metadata, register itself with the login, open the browser for the sign-in and the consent, and come back with an
+app's token. Any API token works as well: a personal token from `hearth-cli tokens create`, or the one-hour admin
+token for the administrator's tools.
+
+- `initialize`: the version, the capabilities (tools, resources, prompts), `serverInfo` `{name: "Hearth",
+  version}` and **instructions** that say whose account this is, what the token may do and how many tools there
+  are, how lists and errors read, and that the account's own doors are never tools.
+- `tools/list`: **one tool per ability the token may use**, named by the ability's id (`calendar-events`,
+  `notes-create`, `mail-list`, `contacts-list`, `search`, `block-address`): `Hearth::API::Abilities::visible` by
+  the account's roles, then by the token -- a `read` token sees the abilities of scope `read` (the GETs), a `write`
+  token the writes too, the admin abilities appear with the admin token alone (an administrator's plain sign-in
+  token sees none); an ability for anyone (the sign-in) is no tool; **the `auth` group is never a tool** (sessions,
+  the password, personal tokens, the second factor, the connected apps: the person's own); an ability that
+  carries bytes in or out (`drive-download`, `drive-upload`, `drive-zip`, `mail-attachment`, `notes-export`,
+  `contacts-import`, `contacts-vcard`: `mcp => 0` on its record) is left out -- the API itself carries those.
+  The tool's `title` is the ability's, its `description` the summary, the description, the HTTP call it stands
+  for and the notes; its `inputSchema` is made from the record's `params` (a path or query parameter and a body
+  field alike as a property; the type from the example -- a number an `integer`, a list an `array`, else a
+  `string`; `required` as the record says; a record with a raw `body` example takes one `body` object);
+  `annotations` carry `readOnlyHint` (a GET), `destructiveHint` (a DELETE), `idempotentHint`.
+- `tools/call`: **the ability itself, run in-process as the account** -- a request is built from the arguments
+  (path placeholders filled and escaped, query parameters as a query string, body fields as a JSON body) with the
+  caller's `Authorization` header and client address and dispatched through the daemon's own routes, so the same
+  guards, the same handler, the same audit rows and the same words apply, with no HTTP hop; a streamed answer (a
+  relay's) is gathered whole. A 2xx answer comes back as `content: [{type: "text", text: <the JSON>}]` and
+  `structuredContent` (the object; a bare list as `{result: [...]}`); a 4xx or 5xx as `isError: true` with
+  `"<status>: <the API's sentence>"` and the error object. A tool the token may not use is `-32602 Unknown tool`
+  (with a word on why when the ability exists); a missing or unknown argument `-32602 Invalid params`. Sixty
+  seconds a call. **Every call is audited** (`mcp.call`: the tool, the status, the milliseconds, `via: api`, the
+  app) on top of what the ability itself records.
+- `resources/list` and `resources/read`: the reference as the account may use it -- `hearth://api/llms.txt`,
+  `hearth://api/getting-started.md`, `hearth://api/apps-and-ai-clients.md`, `hearth://api/reference.md` (the files
+  `hearth api docs` wrote: the full set for an administrator, the user set for everyone else). `prompts/list` and
+  `prompts/get getting-started`: the getting-started page as a first message. `ping`, `logging/setLevel`
+  (accepted), `resources/templates/list` (none); anything else `-32601`.
+
+To connect a Claude: `claude mcp add --transport http hearth https://api.<bd>/mcp` (Claude Code); in claude.ai or
+Claude Desktop, Settings, Connectors, add the URL. The first call's 401 starts the flow; the person signs in on
+`login.<bd>` and sees "Allow Claude?"; from then on the tools work as them, and "Connected apps" on the account
+page shows the connection and disconnects it. `hearth mcp` (`docs/mcp.md`) is the other MCP server, the
+operator's, over ssh on a node: its tools are the CLI's verbs, not the account's abilities; the two do not cross.
 
 ## Drive, Notes, Calendar, Contacts, Search: the relay
 

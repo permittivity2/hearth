@@ -189,8 +189,89 @@ answers `sub`, `email`, `name`; `/oauth/introspect` (bearer, or `token=` as in R
 `{"active": true, "username": ..., "email": ...}` -- Dovecot asks this for XOAUTH2 sign-ins. Tokens are
 bound to the session that issued them and go with it: one logout, everywhere. Only hashes are stored.
 
-Clients are registered by the feature that needs one (webmail registers `roundcube` at apply); there is
-no verb for third parties yet.
+Clients are registered by the feature that needs one (webmail registers `roundcube` at apply). An app that is
+not the suite's own registers itself: the next section.
+
+## Apps and AI clients: OAuth 2.1, the consent page, the connected apps
+
+An app, an AI client or a script that should act as a person **without their password** -- a phone's or a
+laptop's Claude talking to `api.<base_domain>/mcp`, a tool someone wrote -- goes through the login service as
+the suite's **OAuth 2.1 authorization server** (`Hearth::Login::OAuth`; the client's side of the story is the
+reference page `https://api.<bd>/apps-and-ai-clients.md` and `docs/api.md` "Apps and AI clients"):
+
+- **The metadata documents.** `GET /.well-known/oauth-authorization-server` (RFC 8414) and
+  `/.well-known/openid-configuration` (the name clients try second) say who the issuer is
+  (`https://login.<bd>`), where the endpoints are, that PKCE is S256, the scopes (`read`, `write`,
+  `offline_access`), the client auth methods (`none` for public clients, `client_secret_post`/`_basic` for the
+  suite's own). The API serves the same document, and its own `/.well-known/oauth-protected-resource` says the
+  login is its authorization server. Public, cached five minutes, `Access-Control-Allow-Origin: *`.
+- **Self-registration** (RFC 7591). `POST /oauth/register` with a JSON document -- `redirect_uris` (https
+  anywhere, or plain http on `localhost` / `127.0.0.1` / `[::1]` for a client that listens on the person's own
+  machine, as Claude Code does), `client_name`, `client_uri`, `logo_uri`, `token_endpoint_auth_method: none`
+  (**only public clients register themselves**: a confidential client is an operator's doing), `scope` -- answers
+  `201` with a `client_id` (`app_` and 24 random characters). The row is `identity.oauth_clients` of kind `app`,
+  with the document kept (`metadata`) and the client address that registered it (`registered_by`). **Ten
+  registrations an hour per client address** (`features.login.oauth.registrations_per_hour`), 429 above that;
+  **`features.login.oauth.registration: false` turns it off** (403, and the metadata names no registration
+  endpoint; `hearth doctor` notes it). A client name is one line of at most 64 characters, shown on the consent
+  page as it was given.
+- **The authorization request.** `GET /oauth/authorize?response_type=code&client_id=...&redirect_uri=...&scope=...
+  &state=...&code_challenge=...&code_challenge_method=S256[&resource=https://api.<bd>/mcp][&prompt=consent]`. The
+  redirect URI must be **exactly one of the registered ones** (checked before anything else; a request that
+  fails this is answered with a plain 400 and never redirected). **PKCE is required** (S256; `plain` is
+  refused). The scope is any of the three; none asked for means all three, so a client that asks for nothing --
+  many do -- gets a refresh token and may write, and the consent page says so. `resource` (RFC 8707), when
+  given, must be the API's address or a path under it. A stranger is sent to `/login?next=` and comes back; an
+  API token in place of a browser session is refused (consent is given in a browser, signed in as oneself).
+- **The consent page.** "Allow <App>?": *<App> asks to act as you@example.com. It would:* one line per scope --
+  see your mail, files, notes, calendar and contacts; change them; stay connected -- with what the client said
+  of itself (its https address) and its id, **Allow** and **Deny**. Deny sends `error=access_denied` back. Allow
+  records the consent (`identity.oauth_consents`: the account, the client, the scopes as a union with any earlier
+  consent, when; audited `app.connected`) and sends a **code** (ten minutes, once, bound to the browser session,
+  carrying the challenge, the scope and the resource) with `state` and `iss` (RFC 9207). An account that allowed
+  this client these scopes before skips the page -- unless the client sends `prompt=consent`. The page is a
+  POST from a page of ours (the Origin check every form of the login has), in the suite's look.
+- **The tokens.** `POST /oauth/token`, `grant_type=authorization_code` with `code`, `redirect_uri` (as it was),
+  `client_id` and `code_verifier`: the code is spent on the first try whatever happens, the verifier must hash to
+  the code's challenge, the client and the URI must match; the answer is `{access_token, token_type: Bearer,
+  expires_in, refresh_token, scope}`. The access token is an **API token of kind `app`** in
+  `identity.oauth_tokens` under the app's client id, **bound to no session** (the person signing out of a
+  browser must not disconnect their phone's Claude), with the scope `read` or `write` as consented, good for
+  `features.login.oauth.access_seconds` (3600; the suite clients' `oauth_access_seconds` is the fallback).
+  `offline_access` in the consent adds a **refresh token** of `features.login.oauth.refresh_days` (90);
+  `grant_type=refresh_token` rotates it exactly as the API's own refresh does -- a new pair, the old one spent,
+  a lost answer honoured within five minutes (`Hearth::Identity::Store::app_refresh`) -- and each new refresh
+  token lives ninety days from then: an app in use never falls off, one left alone does. A consent that is gone
+  ends the refresh too. A public client authenticates with its id alone (`token_endpoint_auth_method: none`);
+  the suite's own clients still need their secret, and their flow -- no PKCE, no consent page, tokens bound to
+  the session -- is unchanged. `POST /oauth/revoke` (RFC 7009) with `token` and the client ends one token (200
+  whatever the token was).
+- **What the token opens.** `api.<bd>/api/v1` as the account, its MCP server `api.<bd>/mcp`, and every app of
+  the suite through nginx's `auth_request` (`Hearth::Identity::Store::api_token_resolve` takes kind `app` from
+  any registered client; `GET /auth/introspect` says `"kind": "app"`) -- within its scope, and never the
+  account's own doors: every `/auth/` ability but `introspect`, and the recovery address, answer 403 to an
+  app's token. Never the administrator's abilities: those run on the one-hour admin token alone, which no app
+  can get. The consent's `last_used_at` moves when a token of the app opens a door (once a minute).
+- **Connected apps.** The account page lists what the account allowed -- the app's name, what it may do, since
+  when, when last used, how many live tokens, its id -- with a **Disconnect** button (`POST
+  /account/apps/revoke`): the consent and every token and code of that app for the account go in one
+  transaction (audited `app.revoked`), and the app asks again the next time it wants in. The same over the API:
+  `GET /api/v1/auth/apps`, `DELETE /api/v1/auth/apps/{client_id}`, `hearth-cli apps ls|revoke`. An
+  administrator sees every registered app with how many accounts allowed it (`GET /api/v1/admin/oauth-clients`,
+  `hearth-cli admin oauth-clients`) and removes one that should not be there (`DELETE
+  /api/v1/admin/oauth-clients/{client_id}`, `hearth-cli admin revoke-oauth-client`: every consent and token of
+  its go; audited `app.removed`; a suite client answers 409).
+- **Limits.** The login site limits two paths and nothing else: `/oauth/token` at the API's sign-in rate (5 a
+  second with a burst of 10 per client address, the zone `hearth_api_login` the api site uses too) and
+  `/oauth/register` at one a second with a burst of 5 (`docs/web.md`, "Rate limits"); nginx answers 429 as JSON.
+  Only hashes of codes and tokens are stored; a secret-less client is a public one by design, which is why PKCE
+  is never optional here.
+
+The schema is `identity/012_oauth_apps.sql`: the app columns on `oauth_clients` (`kind`, `public`,
+`redirect_uris`, `client_uri`, `logo_uri`, `scope`, `registered_by`, `metadata`, `last_used_at`; `secret_hash`
+nullable), `oauth_consents`, PKCE and the scope on `oauth_codes`, the kind `app` on `oauth_tokens`. A login
+node reading a database not yet migrated answers the registration with 503 and says so; the suite clients'
+flow reads nothing new.
 
 ## The second factor
 
@@ -243,6 +324,12 @@ features:
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
     admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once an hour
+    oauth_access_seconds: 3600      # the suite's own OAuth clients' access tokens (Roundcube's), and the fallback for oauth.access_seconds
+    oauth:                          # OAuth 2.1 for apps and AI clients ("Apps and AI clients", above)
+      registration: true            #   may apps register themselves (POST /oauth/register); false: an operator registers every client
+      registrations_per_hour: 10    #   how many one client address may register in an hour (429 above)
+      access_seconds: 3600          #   an app's access token
+      refresh_days: 90              #   an app's refresh token; every refresh mints a new one with a fresh 90 days
 ```
 
 ## How it runs

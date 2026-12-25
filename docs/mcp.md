@@ -1,5 +1,23 @@
 # mcp -- all of hearthd for Claude, over the Model Context Protocol
 
+Hearth has **two MCP servers**, for two different people:
+
+| | the operator's: `hearth mcp` | the account's: `https://api.<base_domain>/mcp` |
+|---|---|---|
+| for whom | the person who runs the suite, and their Claude | any account of the suite, and their own Claude |
+| transport | stdio, started by the client over ssh (`ssh <node> sudo hearth mcp`) | Streamable HTTP, behind nginx on the API nodes |
+| authorisation | being allowed to `sudo` on the node | OAuth 2.1 with the suite's login as the consent screen (or any API token) |
+| the tools | every verb of every enabled feature on that node (`drive_grants`, `mail_queue`, `hearth_doctor`) | every ability of the API the token may use, run as the account (`notes-list`, `calendar-events`, `mail-send`) |
+| scope | the whole node; writes behind `mcp.writes` / `mcp.allow` | one account's own things, within the scopes the person allowed; never the administrator's abilities without the one-hour admin token |
+| where it is described | this page | `docs/api.md` "Apps and AI clients", and the reference page `https://api.<bd>/apps-and-ai-clients.md` |
+
+The rest of this page is the operator's server. The account's is part of the `api` feature (`Hearth::API::MCP`): one
+`claude mcp add --transport http hearth https://api.<bd>/mcp` connects a Claude to a person's own mail, files, notes,
+calendar and contacts after they sign in and allow it; the account page lists it under "Connected apps" and
+disconnects it. The two share nothing but the protocol: the operator's tools come from the CLI's verbs, the
+account's from the API's abilities, and an admin's API token carries the administrator's *abilities* (accounts,
+the fleet's state, the requests), not the operator's verbs -- a node is run from a node, as before.
+
 `hearth mcp` is a [Model Context Protocol](https://modelcontextprotocol.io/) server on **stdin and stdout**: an
 MCP client -- Claude Code on a workstation, Claude Desktop, anything that speaks the protocol -- starts it
 and gets **every verb of every enabled feature as a tool**, plus the top-level reads (`status`, `doctor`,
@@ -132,19 +150,13 @@ speak gets the `UnsupportedProtocolVersion` error (-32022) with the one it does.
 protocol messages: a verb's output -- its own, and that of any process it runs -- is caught at the file
 descriptor level while it runs; the server's own notes go to stderr, which MCP clients keep for their logs.
 
-## What comes next
+## The account's server
 
-This is the **operator scope**: whoever can `sudo hearth mcp` on a node has the whole node, which is right for
-the person running the suite and their Claude. The second cut is the **account scope** -- one person's own
-notes, files, calendar, contacts and mail, for *their* Claude -- which needs a different door:
-
-- **Streamable HTTP** at `mcp.<base_domain>` (or `login.<base_domain>/mcp`), a small daemon behind nginx like
-  the other apps, so a phone's or a laptop's Claude reaches it without ssh.
-- **OAuth 2.1** with the suite's own login as the authorisation server: `Hearth::Login::App` already has
-  `/oauth/authorize`, `/oauth/token` and `/oauth/userinfo` (Roundcube signs in through them), so the suite's
-  sign-in page is the consent screen; MCP's authorisation is OAuth 2.1 with PKCE and Client ID Metadata
-  Documents, tokens scoped per account, a "connected apps" list on the account page to revoke them.
-- **Tools per app**, acting as the account: notes (list, search, read, write), drive (list, read, upload,
-  share), calendar (events over CalDAV), contacts (CardDAV), mail (headers, search, send through the suite)
-  -- each through the app's own API with the account's session, so the app's permissions hold.
-- An admin's token may carry the operator tools as well, under the same `mcp.writes` / `mcp.allow` rules.
+The second cut, once "what comes next" here, is built and lives with the API (`docs/api.md`, "Apps and AI clients"):
+**Streamable HTTP at `https://api.<base_domain>/mcp`** on the API nodes (no daemon of its own: the API's), **OAuth
+2.1** with the suite's login as the authorisation server (PKCE, self-registration of public clients, a consent page
+"Allow Claude?", refresh tokens with the API's grace window, a "Connected apps" block on the account page), and
+**one tool per ability** the token may use, run in-process as the account -- notes, drive, calendar, contacts, mail,
+search, the account's addresses and blocks; the administrator's abilities with the one-hour admin token. What was
+planned and dropped: an admin's token carrying the operator's verbs over the account's server. The verbs stay on
+the node, behind `sudo`; the two servers do not cross.

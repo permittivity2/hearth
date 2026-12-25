@@ -378,8 +378,26 @@ sub oauth_table_ok ($self) {
 }
 # is the handle still connected (a fresh store is made when not)
 sub alive ($self) { return eval { $self->{dbh}->ping } ? 1 : 0 }
+# the client row; since identity 012 (oauth_app_cols) with kind (suite | app), public, redirect_uris (a list: the one URI of a
+# suite client, every one a registered app gave), client_uri, logo_uri, scope, registered_by, last_used_at
 sub oauth_client ($self, $id) {
-    return $self->{dbh}->selectrow_hashref('SELECT client_id, name, secret_hash, redirect_uri, created_at FROM identity.oauth_clients WHERE client_id = ?', undef, $id);
+    my $c = $self->{dbh}->selectrow_hashref('SELECT client_id, name, secret_hash, redirect_uri, created_at' . ($self->oauth_app_cols ? ', kind, public, redirect_uris::text AS redirect_uris, client_uri, logo_uri, scope, registered_by, last_used_at' : '') . ' FROM identity.oauth_clients WHERE client_id = ?', undef, $id) or return undef;
+    return _client_row($c);
+}
+# a row as the callers read it: kind suite unless said, redirect_uris a list (decoded; the one redirect_uri when the row has none)
+sub _client_row ($c) {
+    $c->{kind} //= 'suite';
+    $c->{public} = ($c->{public} // 0) ? 1 : 0;
+    my $list = defined $c->{redirect_uris} && !ref $c->{redirect_uris} ? eval { JSON::PP->new->decode($c->{redirect_uris}) } : $c->{redirect_uris};
+    $c->{redirect_uris} = ref $list eq 'ARRAY' && @$list ? $list : [ grep { defined && length } $c->{redirect_uri} ];
+    return $c;
+}
+# the OAuth 2.1 columns for apps (identity 012: oauth_clients.kind, oauth_consents, the PKCE columns); a database not migrated
+# yet is read without them. Checked once per handle.
+sub oauth_app_cols ($self) {
+    return $self->{oauth_app_cols} if defined $self->{oauth_app_cols};
+    my ($ok) = eval { $self->{dbh}->selectrow_array("SELECT 1 FROM information_schema.columns WHERE table_schema = 'identity' AND table_name = 'oauth_clients' AND column_name = 'kind'") };
+    return $self->{oauth_app_cols} = $ok ? 1 : 0;
 }
 sub oauth_clients ($self) {
     return @{ $self->{dbh}->selectall_arrayref('SELECT client_id, name, redirect_uri, created_at FROM identity.oauth_clients ORDER BY client_id', { Slice => {} }) };
@@ -396,15 +414,18 @@ sub oauth_client_ok ($self, $id, $secret) {
     my $c = $self->oauth_client($id) or return undef;
     return (defined $secret && Hearth::Util::same_string(sha256_hex($secret), $c->{secret_hash})) ? $c : undef;
 }
+# the PKCE challenge, the scope and the resource (identity 012) are an app's: named only when given, so the suite's own
+# clients write nothing ahead of the migration
 sub create_oauth_code ($self, %c) {
-    $self->{dbh}->do('INSERT INTO identity.oauth_codes (code_hash, client_id, session_id, account_id, redirect_uri, expires_at) VALUES (?, ?, ?, ?, ?, now() + make_interval(mins => ?))',
-        undef, sha256_hex($c{code}), $c{client_id}, $c{session_id}, $c{account_id}, $c{redirect_uri}, ($c{minutes} // 5) + 0);
+    my $app = (defined $c{code_challenge} || defined $c{scope} || defined $c{resource}) ? 1 : 0;
+    $self->{dbh}->do('INSERT INTO identity.oauth_codes (code_hash, client_id, session_id, account_id, redirect_uri, expires_at' . ($app ? ', code_challenge, scope, resource' : '') . ') VALUES (?, ?, ?, ?, ?, now() + make_interval(mins => ?)' . ($app ? ', ?, ?, ?' : '') . ')',
+        undef, sha256_hex($c{code}), $c{client_id}, $c{session_id}, $c{account_id}, $c{redirect_uri}, ($c{minutes} // 5) + 0, ($app ? ($c{code_challenge}, $c{scope}, $c{resource}) : ()));
     return 1;
 }
 # the code is spent as it is read: a second exchange of the same code gets nothing
 sub take_oauth_code ($self, $raw) {
     return undef unless defined $raw && length $raw;
-    return $self->{dbh}->selectrow_hashref('DELETE FROM identity.oauth_codes WHERE code_hash = ? AND expires_at > now() RETURNING client_id, session_id, account_id, redirect_uri', undef, sha256_hex($raw));
+    return $self->{dbh}->selectrow_hashref('DELETE FROM identity.oauth_codes WHERE code_hash = ? AND expires_at > now() RETURNING client_id, session_id, account_id, redirect_uri' . ($self->oauth_app_cols ? ', code_challenge, scope, resource' : ''), undef, sha256_hex($raw));
 }
 # scope (identity 010) is the API's: named only when given, so the login's and the search daemon's tokens read
 # nothing ahead of a migration (the column's default, write, is what they get)
@@ -441,26 +462,31 @@ use constant ADMIN_NOT_PERSONAL => 'admin abilities run on a one-hour admin toke
 use constant SECOND_FACTOR_TRIES => 5;        # wrong codes per account in ten minutes before the next try is refused (the second factor, below)
 
 # the token behind `Authorization: Bearer`, or undef: an access or admin token of the API's client whose session is
-# alive, or a personal token, not expired, of an active account (its status is read every time: suspended or archived
-# is refused at once). { account_id, email, display_name, roles => [..], status, kind => 'session' | 'personal' |
-# 'admin', scope, token_hash, session_id (undef for personal), name (personal), expires_at }. Says when the token was
-# last used, at most once a minute (every call would be a write otherwise); a session token keeps its session's
-# last_seen_at too.
+# alive, a personal token, or an app's token (kind app, any registered client, OAuth 2.1 -- docs/login.md "Apps and AI
+# clients"), not expired, of an active account (its status is read every time: suspended or archived is refused at
+# once). { account_id, email, display_name, roles => [..], status, kind => 'session' | 'personal' | 'admin' | 'app',
+# scope, token_hash, session_id (undef for personal and app), name (a personal token's; an app's is its client's name),
+# client_id, expires_at }. Says when the token was last used, at most once a minute (every call would be a write
+# otherwise); a session token keeps its session's last_seen_at too, an app token its consent's last_used_at.
 sub api_token_resolve ($self, $raw) {
     return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/;
     my $t = $self->{dbh}->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), API_CLIENT) or return undef;
-SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, a.email, a.display_name, a.status,
+SELECT t.token_hash, t.kind, t.scope, t.name, t.session_id, t.account_id, t.expires_at, t.client_id, c.name AS client_name, a.email, a.display_name, a.status,
        coalesce((SELECT string_agg(r.role, ',' ORDER BY r.role) FROM identity.account_roles r WHERE r.account_id = a.account_id), '') AS roles
   FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
   LEFT JOIN identity.sessions s ON s.session_id = t.session_id
- WHERE t.token_hash = ? AND t.client_id = ? AND t.kind IN ('access', 'personal', 'admin') AND t.expires_at > now()
-   AND (t.kind = 'personal' OR (s.session_id IS NOT NULL AND s.expires_at > now()))
+  LEFT JOIN identity.oauth_clients c ON c.client_id = t.client_id
+ WHERE t.token_hash = ? AND ((t.client_id = ? AND t.kind IN ('access', 'personal', 'admin')) OR t.kind = 'app') AND t.expires_at > now()
+   AND (t.kind IN ('personal', 'app') OR (s.session_id IS NOT NULL AND s.expires_at > now()))
 SQL
     return undef unless ($t->{status} // '') eq 'active';
     $t->{kind} = $t->{kind} eq 'access' ? 'session' : $t->{kind};
     $t->{roles} = [ grep { length } split /,/, $t->{roles} // '' ];
+    $t->{name} = delete $t->{client_name} if $t->{kind} eq 'app';
+    delete $t->{client_name};
     $self->{dbh}->do("UPDATE identity.oauth_tokens SET last_used_at = now() WHERE token_hash = ? AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", undef, $t->{token_hash});
-    $self->touch_session($t->{session_id}) if $t->{kind} ne 'personal';
+    $self->touch_session($t->{session_id}) if $t->{kind} !~ /^(?:personal|app)$/;
+    $self->touch_consent($t->{account_id}, $t->{client_id}) if $t->{kind} eq 'app';
     return $t;
 }
 # the public handle of a personal token, as the lists and the revoke verb name it: the first 12 characters of its hash
@@ -736,6 +762,185 @@ sub second_factor_tries ($self, $id, $minutes = 10) {
 sub second_factor_failed ($self, $id, %o) { $self->_audit($id, 'second_factor.failed', { (defined $o{client} ? (client => $o{client}) : ()), _via(%o) }); 1 }
 # the account's last step-ups, newest first (the Security block shows them)
 sub step_ups ($self, $email, $limit = 5) { return $self->audit_rows(email => $email, event => 'admin.step_up', limit => $limit) }
+
+# ---- OAuth 2.1 for apps and AI clients (schema 012; docs/login.md "Apps and AI clients") ----
+# A client that registered itself with the login service (RFC 7591: kind app, public -- no secret, PKCE in its place),
+# the consent an account gave it (identity.oauth_consents: the scopes, when, last used), and its tokens: an access token
+# of kind app and, with offline_access, a refresh token of kind refresh, both under the app's client id and bound to no
+# session -- signing out of a browser must not disconnect a phone's Claude; disconnecting the app (revoke_consent) does.
+# The login daemon calls these from Hearth::Login::OAuth; the API's connected-apps abilities and the account page read
+# consents_of and call revoke_consent; the administrator's abilities read oauth_apps and call remove_oauth_app.
+
+use constant APP_SCOPES => [qw(read write offline_access)];     # what an app may ask for: the API's two scopes, and a refresh token
+
+# a registered app: client_id, name, redirect_uris (a list), client_uri, logo_uri, scope (the scopes it may ask for, space
+# separated), registered_by (the client address), metadata (the registration document, a hash). Audited app.registered.
+sub register_oauth_app ($self, %m) {
+    die "the suite's database has no OAuth 2.1 tables yet (identity 012): sudo hearth apply\n" unless $self->oauth_app_cols;
+    my $uris = $m{redirect_uris}; die "an app needs at least one redirect URI\n" unless ref $uris eq 'ARRAY' && @$uris;
+    my $json = JSON::PP->new->canonical;
+    $self->{dbh}->do(<<'SQL', undef, $m{client_id}, $m{name}, $uris->[0], $json->encode($uris), $m{client_uri}, $m{logo_uri}, $m{scope} // join(' ', @{ +APP_SCOPES }), $m{registered_by}, $json->encode($m{metadata} // {}));
+INSERT INTO identity.oauth_clients (client_id, name, secret_hash, redirect_uri, kind, public, redirect_uris, client_uri, logo_uri, scope, registered_by, metadata)
+VALUES (?, ?, NULL, ?, 'app', true, ?::jsonb, ?, ?, ?, ?, ?::jsonb)
+SQL
+    $self->_audit(undef, 'app.registered', { client => $m{client_id}, name => $m{name}, (defined $m{registered_by} ? (by => $m{registered_by}) : ()) });
+    return $self->oauth_client($m{client_id});
+}
+# how many apps this client address registered in the last N minutes (the cap on self-registration)
+sub registrations_from ($self, $client, $minutes = 60) {
+    my ($n) = $self->{dbh}->selectrow_array("SELECT count(*) FROM identity.audit WHERE event = 'app.registered' AND at > now() - make_interval(mins => ?) AND details->>'by' = ?", undef, $minutes, $client // '');
+    return $n + 0;
+}
+# the registered apps, for an administrator: each with how many accounts allowed it, newest first
+sub oauth_apps ($self) {
+    return [] unless $self->oauth_app_cols;
+    return [ map { _client_row($_) } @{ $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }) } ];
+SELECT c.client_id, c.name, c.kind, c.public, c.redirect_uri, c.redirect_uris::text AS redirect_uris, c.client_uri, c.logo_uri, c.scope, c.registered_by, c.created_at, c.last_used_at,
+       (SELECT count(*) FROM identity.oauth_consents k WHERE k.client_id = c.client_id) AS accounts,
+       (SELECT count(*) FROM identity.oauth_tokens t WHERE t.client_id = c.client_id AND t.expires_at > now()) AS tokens
+  FROM identity.oauth_clients c WHERE c.kind = 'app' ORDER BY c.created_at DESC, c.client_id
+SQL
+}
+# an administrator removes a registered app: its consents, codes and tokens go with it (the CASCADEs). 1, or 0 when there is
+# no app of that id (the suite's own clients are the features' and are not removed here). Audited app.removed.
+sub remove_oauth_app ($self, $id, %o) {
+    my $c = $self->oauth_client($id);
+    return 0 unless $c && ($c->{kind} // 'suite') eq 'app';
+    $self->{dbh}->do('DELETE FROM identity.oauth_clients WHERE client_id = ?', undef, $id);
+    $self->_audit(undef, 'app.removed', { client => $id, name => $c->{name}, _via(%o) });
+    return 1;
+}
+
+# what the account allowed the client, or undef: { account_id, client_id, scope, granted_at, last_used_at }
+sub consent ($self, $account_id, $client_id) {
+    return undef unless $self->oauth_app_cols;
+    return $self->{dbh}->selectrow_hashref('SELECT account_id, client_id, scope, granted_at, last_used_at FROM identity.oauth_consents WHERE account_id = ? AND client_id = ?', undef, $account_id, $client_id);
+}
+# the account allows the client these scopes (space separated): a new row, or the union with what it allowed before.
+# Audited app.connected with the client's id, name and scope (via => 'page' | 'api' rides along).
+sub grant_consent ($self, $account_id, $client_id, $scope, %o) {
+    my %s = map { $_ => 1 } grep { length } split /\s+/, $scope // '';
+    my $have = $self->consent($account_id, $client_id);
+    $s{$_} = 1 for grep { length } split /\s+/, ($have ? $have->{scope} : '');
+    my $all = join ' ', grep { $s{$_} } @{ +APP_SCOPES };
+    $self->{dbh}->do(<<'SQL', undef, $account_id, $client_id, $all);
+INSERT INTO identity.oauth_consents (account_id, client_id, scope) VALUES (?, ?, ?)
+ON CONFLICT (account_id, client_id) DO UPDATE SET scope = EXCLUDED.scope
+SQL
+    my $c = $self->oauth_client($client_id);
+    $self->_audit($account_id, 'app.connected', { client => $client_id, name => ($c ? $c->{name} : undef), scope => $all, _via(%o) });
+    return $all;
+}
+# does the consent cover every scope asked for
+sub consent_covers ($consent, $scope) {
+    return 0 unless $consent;
+    my %have = map { $_ => 1 } split /\s+/, $consent->{scope} // '';
+    return (grep { !$have{$_} } grep { length } split /\s+/, $scope // '') ? 0 : 1;
+}
+# the apps the account allowed, newest first: [ { client_id, name, client_uri, logo_uri, scope, granted_at, last_used_at,
+# tokens (live ones) } ] -- what the account page's "Connected apps" and GET /auth/apps list
+sub consents_of ($self, $account_id) {
+    return [] unless $self->oauth_app_cols;
+    return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $account_id);
+SELECT k.client_id, c.name, c.client_uri, c.logo_uri, k.scope, k.granted_at, k.last_used_at,
+       (SELECT count(*) FROM identity.oauth_tokens t WHERE t.client_id = k.client_id AND t.account_id = k.account_id AND t.expires_at > now()) AS tokens
+  FROM identity.oauth_consents k JOIN identity.oauth_clients c ON c.client_id = k.client_id
+ WHERE k.account_id = ? ORDER BY k.granted_at DESC, k.client_id
+SQL
+}
+# the account disconnects the app: the consent and every token and code of that client for the account go, in one
+# transaction. 1, or 0 when the account never allowed it. Audited app.revoked.
+sub revoke_consent ($self, $account_id, $client_id, %o) {
+    my $have = $self->consent($account_id, $client_id) or return 0;
+    my $c = $self->oauth_client($client_id);
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $dbh->do('DELETE FROM identity.oauth_tokens WHERE client_id = ? AND account_id = ?', undef, $client_id, $account_id);
+        $dbh->do('DELETE FROM identity.oauth_codes WHERE client_id = ? AND account_id = ?', undef, $client_id, $account_id);
+        $dbh->do('DELETE FROM identity.oauth_consents WHERE account_id = ? AND client_id = ?', undef, $account_id, $client_id);
+        $self->_audit($account_id, 'app.revoked', { client => $client_id, name => ($c ? $c->{name} : undef), _via(%o) });
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return 1;
+}
+# the consent's last_used_at, at most once a minute (the resolver calls this for an app token)
+sub touch_consent ($self, $account_id, $client_id) {
+    return 0 unless $self->oauth_app_cols;
+    $self->{dbh}->do("UPDATE identity.oauth_consents SET last_used_at = now() WHERE account_id = ? AND client_id = ? AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", undef, $account_id, $client_id);
+    $self->{dbh}->do("UPDATE identity.oauth_clients SET last_used_at = now() WHERE client_id = ? AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", undef, $client_id);
+    return 1;
+}
+
+# the tokens an app gets at the end of the code flow, in one transaction: an access token (kind app, scope read and/or
+# write as consented, access_seconds -- 3600 by default) and, when the scope holds offline_access, a refresh token (kind
+# refresh, refresh_days -- 90 by default), both under the app's client id with no session. { token, refresh_token (or
+# undef), expires_in, scope }.
+sub issue_app_tokens ($self, %o) {
+    my ($secs, $days) = (int($o{access_seconds} // 3600) || 3600, int($o{refresh_days} // 90) || 90);
+    my @scopes = grep { length } split /\s+/, $o{scope} // '';
+    my $offline = grep { $_ eq 'offline_access' } @scopes;
+    my $scope = (grep { $_ eq 'write' } @scopes) ? 'write' : 'read';           # the token's own scope: the API's ranking
+    my ($access, $refresh) = (_random(48), $offline ? _random(48) : undef);
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    eval {
+        $self->create_oauth_token(token => $access, kind => 'app', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $secs, scope => $scope);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $o{client_id}, session_id => undef, account_id => $o{account_id}, seconds => $days * 86400, scope => $scope) if defined $refresh;
+        $dbh->commit;
+        1;
+    } or do { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" };
+    return { token => $access, refresh_token => $refresh, expires_in => $secs, scope => join(' ', $scope, ($offline ? 'offline_access' : ())) };
+}
+# an app's refresh token traded for a new pair, with the same rotation and grace window as the API's own (api_refresh has
+# the reasoning): undef when it is unknown, expired, not this client's, or its account not active -- or its consent gone (a
+# disconnected app stays disconnected); else { token, refresh_token, expires_in, scope, recovered }. No session is
+# involved: the new refresh token lives refresh_days from now, so an app in use never falls off and one left alone does.
+sub app_refresh ($self, $raw, $client_id, %o) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ && defined $client_id;
+    my ($secs, $days) = (int($o{access_seconds} // 3600) || 3600, int($o{refresh_days} // 90) || 90);
+    my $dbh = $self->{dbh};
+    $dbh->begin_work;
+    my $out = eval {
+        my $t = $dbh->selectrow_hashref(<<'SQL', undef, sha256_hex($raw), $client_id);
+SELECT t.token_hash, t.account_id, t.successor_hash, t.scope,
+       (t.rotated_at IS NOT NULL AND t.rotated_at > now() - interval '300 seconds') AS in_grace
+  FROM identity.oauth_tokens t JOIN identity.accounts a ON a.account_id = t.account_id
+  JOIN identity.oauth_consents k ON k.account_id = t.account_id AND k.client_id = t.client_id
+ WHERE t.token_hash = ? AND t.client_id = ? AND t.kind = 'refresh' AND t.session_id IS NULL AND t.expires_at > now() AND a.status = 'active'
+   FOR UPDATE OF t
+SQL
+        return { none => 1 } unless $t;
+        my $recovered = 0;
+        if (defined $t->{successor_hash}) {
+            my $next = $t->{in_grace} ? $dbh->selectrow_hashref('SELECT token_hash FROM identity.oauth_tokens WHERE token_hash = ? AND expires_at > now() AND successor_hash IS NULL FOR UPDATE', undef, $t->{successor_hash}) : undef;
+            unless ($next) { $self->_audit($t->{account_id}, 'token.replayed', { in_grace => ($t->{in_grace} ? 1 : 0), client => $client_id }); return { none => 1 } }
+            $recovered = 1;
+        }
+        my ($access, $refresh) = (_random(48), _random(48));
+        my $scope = $t->{scope} // 'write';
+        $self->create_oauth_token(token => $access,  kind => 'app',     client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $secs, scope => $scope);
+        $self->create_oauth_token(token => $refresh, kind => 'refresh', client_id => $client_id, session_id => undef, account_id => $t->{account_id}, seconds => $days * 86400, scope => $scope);
+        if ($recovered) {
+            $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ?, rotated_at = now() WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{successor_hash});
+            $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ? WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{token_hash});
+        }
+        else { $dbh->do('UPDATE identity.oauth_tokens SET successor_hash = ?, rotated_at = now() WHERE token_hash = ?', undef, sha256_hex($refresh), $t->{token_hash}) }
+        $self->_audit($t->{account_id}, 'token.refreshed', { recovered => $recovered, client => $client_id });
+        { token => $access, refresh_token => $refresh, expires_in => $secs, scope => "$scope offline_access", recovered => $recovered };
+    };
+    if (!$out) { my $e = $@; eval { $dbh->rollback }; die _clean($e) . "\n" }
+    $dbh->commit;
+    return $out->{none} ? undef : $out;
+}
+# an app revokes one of its own tokens (RFC 7009): an access token of kind app or a refresh token, under its client id.
+# 1 when one went, 0 otherwise -- the caller answers 200 either way, as the RFC has it.
+sub revoke_app_token ($self, $raw, $client_id) {
+    return 0 unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ && defined $client_id;
+    my $n = $self->{dbh}->do("DELETE FROM identity.oauth_tokens WHERE token_hash = ? AND client_id = ? AND kind IN ('app', 'refresh')", undef, sha256_hex($raw), $client_id);
+    return ($n && $n ne '0E0') ? 1 : 0;
+}
 
 # ---- one-time links: a password reset asked for on the sign-in page, an invitation to a new account ----
 # Only the token's SHA-256 is stored; the token travels in the mail (or is handed over) and is

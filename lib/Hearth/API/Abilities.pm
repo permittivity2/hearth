@@ -131,6 +131,23 @@ my @AUTH = (
         notes => [ 'A token that is not the account\'s, or is gone already, answers 404.' ],
     },
     {
+        id => 'list-apps', title => 'List the connected apps', method => 'GET', path => '/auth/apps', who => 'signed-in', scope => 'read',
+        summary => 'The apps and AI clients you allowed into your account on a consent page (OAuth): name, what they may do, since when, last used.',
+        description => 'What the account page\'s "Connected apps" shows. An app is a client that registered itself with the login service and that you allowed on its consent page '
+                     . '(docs/api.md "Apps and AI clients"); it acts as you within the scopes you allowed -- `read`, `write`, and `offline_access` for staying connected -- until you '
+                     . 'disconnect it (revoke-app). `tokens` counts its live tokens; `client_id` is the handle revoke-app takes. An app\'s own token may not call this: the auth '
+                     . 'abilities are the person\'s.',
+        response => '{"items": [{"client_id": "app_k3m9x2q7w1v5n8b4c6z0a2s4", "name": "Claude", "client_uri": "https://claude.ai", "scope": "read write offline_access", "granted_at": "2026-12-25T15:00:00Z", "last_used_at": "2026-12-25T15:20:00Z", "tokens": 2}], "total": 1}',
+    },
+    {
+        id => 'revoke-app', title => 'Disconnect an app', method => 'DELETE', path => '/auth/apps/:client_id', who => 'signed-in', scope => 'write',
+        summary => 'The app\'s consent and every token of its for your account go; it asks again the next time it wants in.',
+        description => 'The account page\'s Disconnect button. The app is not removed from the suite (an administrator does that with delete-oauth-client); only its way into your account is.',
+        params => [ { name => 'client_id', in => 'path', required => 1, about => 'The app\'s client id from list-apps.', example => 'app_k3m9x2q7w1v5n8b4c6z0a2s4' } ],
+        response => '{"ok": true}',
+        notes => [ 'An app you never allowed answers 404.' ],
+    },
+    {
         id => 'accept-invitation', title => 'Accept an invitation', method => 'POST', path => '/auth/accept-invitation', who => 'anyone',
         summary => 'Set the first password of an invited account with the token from its invitation link.',
         description => 'The invitation link an administrator sent reads login.<base_domain>/reset/<token>; its token is what goes here, with the password to set (ten characters or more). '
@@ -288,6 +305,7 @@ my @MAIL = (
     },
     {
         id => 'mail-attachment', title => 'Download an attachment', method => 'GET', path => '/mail/messages/:uid/attachments/:n', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'The bytes of one attachment, by its index from mail-read.',
         description => 'Not JSON: the answer is the file itself, with its own Content-Type and a Content-Disposition naming it, so `curl -OJ` or hearth-cli write it to disk as it was attached.',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
@@ -397,6 +415,7 @@ my @DRIVE = (
     },
     {
         id => 'drive-download', title => 'Download a file', method => 'GET', path => '/drive/file', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'The file\'s bytes, as the drive serves them.',
         description => 'The answer is the file itself: its Content-Type, `Content-Disposition: attachment; filename=...`, its length and an `ETag` come from the drive, and Range requests work as there. Ten minutes are allowed for it. ' . $BY_ID,
         params => [ { name => 'path', in => 'query', about => 'The file inside your drive (this or id).', example => 'Photos/a.jpg' },
@@ -408,6 +427,7 @@ my @DRIVE = (
     },
     {
         id => 'drive-upload', title => 'Upload files', method => 'POST', path => '/drive/upload', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'One or more files into a folder, as multipart/form-data.',
         description => 'The body is `multipart/form-data`, as a browser sends a form: `dir` the folder (empty for the top), one `file` part per file, and with `tree=1` a part\'s filename may carry a path inside the folder (`Trip/Day 1/a.jpg`: the folders are made on the way; `folder` parts name empty folders to make). A file bigger than the drive allows (`features.drive.max_file_mb`), over your quota, or with a name that will not do is skipped and named in `skipped`; the rest go in. The API takes bodies up to 64 MB in one request.',
         params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top.', example => 'Photos' },
@@ -521,6 +541,7 @@ my @DRIVE = (
     },
     {
         id => 'drive-zip', title => 'Download several items as one zip', method => 'POST', path => '/drive/zip', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'The items as one zip, streamed as it is made; a single file comes as itself.',
         description => 'Folders go in whole. The zip is named after `dir` (the folder the items are looked at from; empty for the top) and the day, in `Content-Disposition`. A selection over features.drive.max_zip_mb is refused with a word (400), so is one with an item that is not there any more; ten minutes are allowed for the download. The items are named by `paths`, by `ids`, or both.',
         params => [ { name => 'paths', in => 'body', about => 'The files and folders to put in the zip, by path.', example => ['Photos/a.jpg', 'Photos/Scans'] }, { name => 'ids', in => 'body', about => 'The files and folders, by id.', example => [57, 42] }, { name => 'dir', in => 'body', about => 'The folder they are looked at from (names inside the zip are relative to it); empty for the top.', example => 'Photos' } ],
@@ -552,6 +573,7 @@ my @NOTES = (
     },
     {
         id => 'notes-export', title => 'Export every note', method => 'GET', path => '/notes/export', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'Every note, the trash included, as one JSON array to keep or take elsewhere.',
         description => 'The answer is a download (`Content-Disposition: attachment; filename="notes-<date>.json"`): a JSON array of every note with its body.',
         response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "..."}]',
@@ -762,6 +784,7 @@ my @CONTACTS = (
     },
     {
         id => 'contacts-import', title => 'Import contacts', method => 'POST', path => '/contacts/import', who => 'signed-in', scope => 'write',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book.',
         description => 'Send the file\'s text as `text` in a JSON body (hearth-cli: `contacts import @file.vcf`), or the file itself -- as the body with `Content-Type: text/vcard` or `text/csv`, or as a multipart part named `file` with an optional `book` field. A card that is there already (the same UID, in a live book or the trash) is left alone, so importing the same file twice adds nothing. 50 MB at most.',
         params => [ { name => 'text', in => 'body', about => 'The contents of the .vcf or .csv.', example => "BEGIN:VCARD\nVERSION:3.0\nFN:Ann Other\nEMAIL:ann\@example.com\nEND:VCARD" },
@@ -826,6 +849,7 @@ my @CONTACTS = (
     },
     {
         id => 'contacts-vcard', title => 'Download a contact as a .vcf', method => 'GET', path => '/contacts/#uid/vcard', who => 'signed-in', scope => 'read',
+        mcp => 0,                 # bytes in or out: not an MCP tool (docs/api.md "Apps and AI clients")
         summary => 'The card itself, as the address book stores it: text/vcard, a download.',
         description => 'Not JSON: the answer is the vCard (3.0 or 4.0, as the card is), with a `Content-Disposition` naming it after the contact, every property a phone wrote included. contacts-get with `Accept: text/vcard` answers the same.',
         params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
@@ -999,6 +1023,25 @@ my @ADMIN = (
         params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.com' } ],
         response => '{"domain": "example.com", "base": true, "accounts": 8, "aliases": 120, "blocked": 14, "mail_host": "mail.example.com", "dmarc_policy": "quarantine", "dkim_selector": "hearth1", "dkim": [{"selector": "hearth1", "state": "signing", "signing": true, "nodes": ["mail-a", "mail-b"], "key_everywhere": true, "published": true}], "dns": {"resolver": "127.0.0.53", "checked_at": "2026-12-25T10:00:00Z", "mx": {"records": ["10 mail.example.com"], "points_here": true}, "spf": {"present": true, "record": "v=spf1 mx -all"}, "dmarc": {"present": true, "policy": "quarantine", "record": "v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com"}, "error": null}}',
         notes => [ 'A domain that is not one of the suite\'s mail domains answers 404.', 'Read-only: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail dkim rotate` for now.' ],
+    },
+# ---- the OAuth clients: the apps that registered themselves (docs/api.md "Apps and AI clients") --------------------
+    {
+        id => 'oauth-clients', title => 'List the OAuth clients', method => 'GET', path => '/admin/oauth-clients', who => 'admin',
+        summary => 'The apps and AI clients registered with the login service (OAuth 2.1, RFC 7591): each with how many accounts allowed it.',
+        description => 'Every client of kind `app` -- the ones that registered themselves at `POST https://login.<base_domain>/oauth/register`, or that an operator registered as one -- '
+                     . 'with its redirect URIs, the scopes it may ask for, who registered it (the client address), when, when a token of its last opened a door, how many accounts '
+                     . 'allowed it (`accounts`) and how many of its tokens are live. The suite\'s own clients (Roundcube, the API\'s, the search daemon\'s) are not apps and are not listed.',
+        response => '{"items": [{"client_id": "app_k3m9x2q7w1v5n8b4c6z0a2s4", "name": "Claude", "public": true, "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "client_uri": "https://claude.ai", "scope": "read write offline_access", "registered_by": "203.0.113.9", "created_at": "2026-12-25T15:00:00Z", "last_used_at": "2026-12-25T15:20:00Z", "accounts": 1, "tokens": 2}], "total": 1}',
+        notes => [ 'Whether apps may register themselves is `features.login.oauth.registration` (on unless switched off); the metadata document names no registration endpoint when it is off.' ],
+    },
+    {
+        id => 'delete-oauth-client', title => 'Remove an OAuth client', method => 'DELETE', path => '/admin/oauth-clients/:client_id', who => 'admin',
+        summary => 'The app is gone from the suite: every account\'s consent to it and every token of its go with it.',
+        description => 'For an app that should not be here -- a registration nobody recognises, a client that misbehaves. Each account that had allowed it is disconnected (audited `app.removed`). '
+                     . 'Only a client of kind `app` can be removed; the suite\'s own clients are the features\' and answer 409.',
+        params => [ { name => 'client_id', in => 'path', required => 1, about => 'The client id from oauth-clients.', example => 'app_k3m9x2q7w1v5n8b4c6z0a2s4' } ],
+        response => '{"ok": true, "accounts_disconnected": 1}',
+        notes => [ 'An unknown client id answers 404; one of the suite\'s own 409.' ],
     },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {
