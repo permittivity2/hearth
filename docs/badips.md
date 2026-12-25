@@ -71,6 +71,10 @@ What a node detects follows from the features it runs; `97-hearth-rules.conf` ca
 - **api** -- the same two lines from `hearth-api.service` (docs/api.md, "Tokens"), and `token refused from
   <client>` when a call carried a credential that opened nothing -- an unknown, expired, revoked or guessed
   token; nothing is written for a call without any: 30 in 10 minutes bans for an hour.
+- **webdav** -- the daemon checks HTTP Basic itself (a password at the login service, or a personal API token)
+  and writes `webdav sign-in failed for <address> from <client>` for every request whose credential opened no
+  account (docs/webdav.md, "Who is asking"): 20 in 10 minutes bans for an hour (`hearth-webdav-failed`). A
+  password still meets the login's own throttle behind it, so this is the slower line, like the login's.
 - **mail** -- the shipped Postfix and Dovecot rules in Hearth's terms. Hearth names its Postfix listeners
   `postfix/submission`, `postfix/edge` and `postfix/edge-submission`, and the shipped rules know only
   `postfix/smtpd`, `postfix/submission/smtpd` and `postfix/smtps/smtpd`, so the internet-facing listeners of
