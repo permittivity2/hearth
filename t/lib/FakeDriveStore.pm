@@ -41,6 +41,8 @@ sub _live ($self) { return grep { !defined $_->{deleted_at} } values %{ $self->{
 # ---- the layout marker ------------------------------------------------------------------------------------------------------
 sub layout_of ($self, $account_id) { $self->_note('layout_of', $account_id); return $self->{layouts}{$account_id} // 'blobs-v1' }
 sub set_layout ($self, $account_id, $layout) { $self->{layouts}{$account_id} = $layout; return }
+sub has_home ($self, $account_id) { return (exists $self->{layouts}{$account_id} || grep { $_->{account_id} == $account_id } values %{ $self->{rows} }) ? 1 : 0 }
+sub suite_layout ($self) { return 'blobs-v1' }
 
 # ---- the tree -----------------------------------------------------------------------------------------------------------------
 sub root_of ($self, $account_id) {

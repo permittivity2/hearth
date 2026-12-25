@@ -58,7 +58,10 @@ sub convert ($store, $id, %o) {
     my $home = $store->home_of($id);
     my %n = (folders => 0, files => 0, bytes => 0, trash => 0, renames => [], set_aside => 0, stale_rows => 0, shares_dropped => 0, grants_dropped => 0, leftovers => 0, seconds => 0, dry_run => ($o{dry_run} ? 1 : 0));
     return { %n, ok => 1, skipped => 'no folder' } unless -d $home;
-    return { %n, ok => 1, skipped => 'already in the blobs-v1 layout' } if $store->layout_of($id) eq 'blobs-v1';
+    if ($store->layout_of($id) eq 'blobs-v1') {
+        eval { $store->set_layout($id, 'blobs-v1') } unless $o{dry};     # a folder converted before the database key existed gets it now
+        return { %n, ok => 1, skipped => 'already in the blobs-v1 layout' };
+    }
     my $ctx = { store => $store, id => $id, home => $home, n => \%n, dry => ($o{dry_run} ? 1 : 0), dbh => $store->dbh };
     # a person's folder named like one of the store's directories makes way (a resumed run finds the store's own, marked)
     for my $d (OURS) {

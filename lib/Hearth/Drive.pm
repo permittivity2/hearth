@@ -363,9 +363,10 @@ sub layouts ($self) {
     my %n = (tree => 0, 'blobs-v1' => 0);
     my $store = $self->store;
     for my $a (@{ $self->identity->list(all => 1) }) {
-        next unless -d $self->folder($a->{account_id});
+        next unless $store->has_root_row($a->{account_id}) || -d $self->folder($a->{account_id});    # a root row: converted, whatever root can read of a shared store
         $n{ eval { $store->layout_of($a->{account_id}) } // 'tree' }++;
     }
+    $n{suite} = eval { $store->suite_layout } // 'tree';
     return \%n;
 }
 # a converted account has been checked by `hearth drive fsck` at some point (its counts feed the daemon's metrics); a note when never,
@@ -421,7 +422,7 @@ sub cmd_accounts ($self, @args) {
     my @rows;
     my $own = eval { $self->store->quotas } // {};
     for my $a (@{ $self->identity->list(all => 1) }) {
-        next unless -d $self->folder($a->{account_id});
+        next unless $self->store->has_root_row($a->{account_id}) || -d $self->folder($a->{account_id});    # a converted account counts even where root cannot read the store
         my $u = $self->usage($a->{account_id});
         next unless $u->{files} || $a->{status} eq 'active';
         # the trash: the rows of a converted account, the .Trash/ folder of one still in the tree layout
@@ -820,6 +821,8 @@ sub cmd_convert ($self, @args) {
     }
     $self->_convert_unlock;
     $self->say(sprintf('%d account%s: %s folder%s, %s file%s (%.1f MB), %s trash entr%s%s', $sum{accounts}, $sum{accounts} == 1 ? '' : 's', _n($sum{folders}), $sum{folders} == 1 ? '' : 's', _n($sum{files}), $sum{files} == 1 ? '' : 's', $sum{bytes} / 1048576, _n($sum{trash}), $sum{trash} == 1 ? 'y' : 'ies', $sum{renames} ? ", $sum{renames} rename" . ($sum{renames} == 1 ? '' : 's') : '')) if @rows > 1;
+    # a full run records the suite's layout: an account made from now on is born in it (Store::suite_layout)
+    if (!$dry && !$o->{account}) { eval { $self->store->set_suite_layout($o->{back} ? 'tree' : 'blobs-v1') }; $self->say($@ ? "could not record the suite's layout: " . errmsg($@) : ($o->{back} ? "the suite's layout is tree again" : "the suite's layout is blobs-v1 from now on: a new account's folder is born converted")) }
     $self->say('next: hearth drive fsck, then hearth drive maintenance off') if !$dry && !$o->{back} && $sum{accounts};
     $self->json(\@rows) if $self->opt('json');
     return $bad ? 1 : 0;

@@ -169,7 +169,8 @@ sub maintenance ($self) {
 sub unconverted ($self) {
     my $u = $self->{unconverted};
     return $u->{n} if $u && $u->{until} > time;
-    my $n = eval { scalar grep { $self->store->layout_of($_->{account_id}) eq 'tree' } grep { ($_->{status} // '') eq 'active' } @{ $self->identity->list } } // 0;
+    # an account without a folder has nothing to convert (its folder is born in the suite's layout): only real tree folders count
+    my $n = eval { scalar grep { $self->store->layout_of($_->{account_id}) eq 'tree' && (!$self->store->can('has_home') || $self->store->has_home($_->{account_id})) } grep { ($_->{status} // '') eq 'active' } @{ $self->identity->list } } // 0;
     $self->{unconverted} = { n => $n, until => time + 15 };
     return $n;
 }

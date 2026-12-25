@@ -251,6 +251,8 @@ sub root_of ($self, $id) {
     my $dbh = $self->{dbh};
     my $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     unless ($r) {
+        # a new account's folder is born in this layout: the directory and the marker, so the tools that read the disk agree
+        if (defined $self->{root} && !-d $self->home_of($id)) { _mkdir($self->home_of($id)); eval { $self->set_layout($id, 'blobs-v1') } }
         $dbh->do("INSERT INTO drive.items (account_id, parent_id, rel, name, is_dir, mtime, haystack) VALUES (?, NULL, '', '', true, ?, '') ON CONFLICT (account_id) WHERE parent_id IS NULL AND name = '' DO NOTHING", undef, $id, time);
         $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     }
@@ -623,21 +625,58 @@ SQL
 
 # ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------------
 # 'tree' (the old layout: names on the disk) or 'blobs-v1' (<root>/<id>/.hearth-layout says so); absent = tree
+# Decided from the database first: set_layout writes the key layout:<id> in drive.settings beside the marker file, so a verb
+# run as root on a shared store it cannot read still knows (a root row alone is not enough: the convert makes it before the
+# files move, and an interrupted run must still read as a tree so the next run finishes it). Else the marker in the folder
+# says. Else -- no marker and no folder at all -- a new account: the suite's layout (suite_layout, recorded by a full
+# `hearth drive convert`), so an account made after the conversion is born in blobs-v1 and never gets a tree to convert.
 sub layout_of ($self, $id) {
-    my $p = $self->home_of($id) . '/' . LAYOUT_MARKER;
-    open my $fh, '<', $p or return 'tree';
-    my $l = <$fh> // ''; close $fh;
-    $l =~ s/\s+$//;
-    return $l eq 'blobs-v1' ? 'blobs-v1' : 'tree';
+    return 'blobs-v1' if $self->layout_key($id) eq 'blobs-v1';
+    my $home = $self->home_of($id);
+    my $p = "$home/" . LAYOUT_MARKER;
+    if (open my $fh, '<', $p) {
+        my $l = <$fh> // ''; close $fh;
+        $l =~ s/\s+$//;
+        return $l eq 'blobs-v1' ? 'blobs-v1' : 'tree';
+    }
+    return 'tree' if -d $home;
+    return $self->suite_layout;
+}
+sub layout_key ($self, $id) {
+    return '' unless $self->{dbh};
+    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM drive.settings WHERE key = ?", undef, "layout:$id") };
+    return (defined $v && $v eq 'blobs-v1') ? 'blobs-v1' : '';
+}
+sub has_root_row ($self, $id) {
+    return 0 unless $self->{dbh} && eval { $self->tree_ok };
+    my ($n) = eval { $self->{dbh}->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id) };
+    return $n ? 1 : 0;
+}
+sub has_home ($self, $id) { return -d $self->home_of($id) ? 1 : 0 }
+# the suite's layout for folders that do not exist yet (drive.settings 'layout'): 'tree' until a full convert records 'blobs-v1'
+sub suite_layout ($self) {
+    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM drive.settings WHERE key = 'layout'") };
+    return (defined $v && $v eq 'blobs-v1') ? 'blobs-v1' : 'tree';
+}
+sub set_suite_layout ($self, $layout) {
+    if (($layout // 'tree') eq 'tree') { $self->{dbh}->do("DELETE FROM drive.settings WHERE key = 'layout'"); return 1 }
+    die "unknown layout '$layout'\n" unless $layout eq 'blobs-v1';
+    $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES ('layout', 'blobs-v1') ON CONFLICT (key) DO UPDATE SET value = 'blobs-v1', updated_at = now()");
+    return 1;
 }
 sub set_layout ($self, $id, $layout) {
     my $p = $self->home_of($id) . '/' . LAYOUT_MARKER;
-    if (($layout // 'tree') eq 'tree') { unlink $p; return 1 }
+    if (($layout // 'tree') eq 'tree') {
+        unlink $p;
+        eval { $self->{dbh}->do("DELETE FROM drive.settings WHERE key = ?", undef, "layout:$id") } if $self->{dbh};
+        return 1;
+    }
     die "unknown layout '$layout'\n" unless $layout eq 'blobs-v1';
     open my $fh, '>', "$p.new" or die "cannot write $p: $!\n";
     print {$fh} "$layout\n"; close $fh;
     chmod 0660, "$p.new";
     CORE::rename("$p.new", $p) or die "cannot write $p: $!\n";
+    eval { $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES (?, 'blobs-v1') ON CONFLICT (key) DO UPDATE SET value = 'blobs-v1', updated_at = now()", undef, "layout:$id") } if $self->{dbh};
     return 1;
 }
 

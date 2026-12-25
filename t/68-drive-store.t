@@ -327,4 +327,18 @@ is $dbh->selectrow_array("SELECT value FROM drive.settings WHERE key = 'maintena
   like $x2, qr/waited 5 s: another node's hearth drive convert holds the lock/, 'a second convert waits its deadline and says who holds the lock'; $other->rollback; }
 is $S->layout_of($bob), 'tree', 'and did nothing';
 
+# ---- the layout from the database, and a new account's folder born in the suite's layout -------------------------------
+{   my $dora = $mk->('dora@home.test');
+    is $S->suite_layout, 'tree', 'after the --back for everyone the suite\'s layout is tree again';
+    ok !$S->has_home($dora), 'dora has no folder'; is $S->layout_of($dora), 'tree', 'no folder, suite tree: tree';
+    $S->set_suite_layout('blobs-v1'); is $S->suite_layout, 'blobs-v1'; is $S->layout_of($dora), 'blobs-v1', 'no folder, suite blobs-v1: born converted';
+    is $S->layout_of($bob), 'tree', 'bob\'s existing tree folder stays a tree whatever the suite says';
+    my $root = $S->root_of($dora); ok $root->{item_id}, 'the root row'; ok -d "$sroot/$dora" && -f "$sroot/$dora/.hearth-layout", 'root_of made the folder with the marker';
+    is $S->layout_key($dora), 'blobs-v1', 'and the database key'; ok $S->has_root_row($dora); is $S->layout_of($dora), 'blobs-v1';
+    unlink "$sroot/$dora/.hearth-layout"; is $S->layout_of($dora), 'blobs-v1', 'the key decides even when the marker cannot be read';
+    $S->set_layout($dora, 'tree'); is $S->layout_key($dora), '', 'set_layout tree drops the key'; is $S->layout_of($dora), 'tree', 'a folder without key or marker is a tree';
+    $S->set_suite_layout('tree'); is $S->suite_layout, 'tree';
+    eval { $S->set_suite_layout('nope') }; like $@, qr/unknown layout/;
+}
+
 done_testing;

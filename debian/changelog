@@ -1,3 +1,21 @@
+hearthd (0.98.1) unstable; urgency=medium
+
+  [ drive ]
+  * An account's layout is decided from the database first: a root row
+    in drive.items means converted, whatever root can or cannot read of a
+    shared store (an NFS root with root squash hid every marker from the
+    verbs: `hearth drive status` counted 0 and 0, `accounts` said nobody
+    had a folder). A full `hearth drive convert` records the suite's
+    layout, and an account made after it is born in blobs-v1 (its folder
+    and marker made with its root row) instead of a tree nobody converts;
+    a full `--back` records tree again.
+
+  [ webdav ]
+  * The "accounts still in the old file layout" count and the doctor's
+    note count real tree folders only, not accounts that have no folder
+    yet.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 10:50:35 -0600
 hearthd (0.98.0) unstable; urgency=medium
 
   [ drive ]

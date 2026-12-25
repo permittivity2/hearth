@@ -481,8 +481,12 @@ change the owner and `hearth doctor` names the group and mode to set; uploads an
 
 ## The layout on disk
 
-An account's folder is in one of two layouts, and a marker file says which: `<root>/<account id>/.hearth-layout`
-holding `blobs-v1`, or no marker at all.
+An account's folder is in one of two layouts. The suite's database says which first (`drive.settings`, the key
+`layout:<account id>`, written together with a marker file `<root>/<account id>/.hearth-layout` holding `blobs-v1`
+-- the database so that a verb run as root on a shared store it cannot read still knows, the marker so that a look at
+the disk agrees); no key and no marker is the tree layout. A folder that does not exist yet is made in **the suite's
+layout**: `tree` until a full `hearth drive convert` records `blobs-v1` (the key `layout`), so an account made after
+the conversion is born converted and never has a tree to convert; a full `--back` records `tree` again.
 
 **The tree layout** (no marker) is what every folder had before 0.97.0 and keeps until it is converted: the names
 on the disk are the names, `Work/Reports/q3.pdf` is at `<root>/42/Work/Reports/q3.pdf`, the trash is `.Trash/`
