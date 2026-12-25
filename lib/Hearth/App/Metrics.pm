@@ -32,7 +32,7 @@ sub install ($app, %o) {
         my $status = $c->res->code // 200;
         my $class = int($status / 100) . 'xx';
         my $method = uc($c->req->method // 'GET');
-        $method = 'OTHER' unless $method =~ /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|PROPFIND|REPORT|MKCOL|MOVE|COPY)$/;   # no label from the wire
+        $method = 'OTHER' unless $method =~ /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|PROPFIND|PROPPATCH|REPORT|MKCOL|MOVE|COPY|LOCK|UNLOCK)$/;   # no label from the wire
         $m->{requests}{"$method\t$class"}++;
         for my $b (@BUCKETS) { $m->{buckets}{$b}++ if $dt <= $b }
         $m->{sum} += $dt;
