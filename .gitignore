@@ -28,3 +28,6 @@ debian/hearth-calendar-web.8
 debian/hearth-contacts.8
 __pycache__/
 *.pyc
+debian/hearth-cli/
+debian/hearth-cli.1
+debian/hearth-cli.*.debhelper
