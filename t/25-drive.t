@@ -404,7 +404,7 @@ sub mod (%o) { my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config =
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is $m->root, "$d/root", 'root (from the test env)'; is $m->unit, 'hearth-drive.service'; is $m->service_user, 'hearth-drive'; is_deeply [ $m->service_groups ], ['www-data'], 'in www-data to share files with nginx';
-is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare grants ungrant index purge import)], 'the verbs';
+is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url accounts quota recount shares unshare grants ungrant index purge import convert maintenance fsck export)], 'the verbs';
 my ($site) = $m->http_sites;
 is $site->{name}, 'drive'; is $site->{auth}, 1, 'the page is behind the login (cookie)'; is $site->{proxy}, 'http://127.0.0.1:8083';
 like $site->{extra}, qr/client_max_body_size 2048m;\n\s+proxy_request_buffering off;/, 'big uploads, streamed';

@@ -64,12 +64,15 @@ sub find ($home, $q, %o) {
 }
 # the index's answer, minus what is no longer on disk (a file trashed or moved since the sweep must not be offered):
 # each hit is stat'ed -- at most `limit` of them -- and a missing one is marked gone for the next ask
+# (an account in the blobs-v1 layout -- <home>/.hearth-layout says so -- has no names on the disk to check against: its
+# rows are the truth, every hit is kept)
 sub from_index ($index, $id, $home, $q, %o) {
     my $limit = $o{limit} // 20;
     my $r = $index->find($id, $q, %o, limit => $limit);
     my (@keep, @dead);
+    my $rows_are_truth = -f "$home/.hearth-layout" ? 1 : 0;
     for my $h (@{ $r->{hits} }) {
-        if (-e "$home/" . Encode::encode('UTF-8', $h->{rel}) || -e "$home/$h->{rel}") { push @keep, $h } else { push @dead, $h->{rel} }
+        if ($rows_are_truth || -e "$home/" . Encode::encode('UTF-8', $h->{rel}) || -e "$home/$h->{rel}") { push @keep, $h } else { push @dead, $h->{rel} }
     }
     $index->forget($id, $_) for @dead;
     $r->{hits} = \@keep;

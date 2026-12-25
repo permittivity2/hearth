@@ -374,7 +374,9 @@ feature's walk of the folder (dot entries are skipped).
 
 **The trash is the page's.** WebDAV clients see `.Trash` as a folder like any other (though nginx's
 PROPFIND hides dot entries, so a mounted drive does not show it) and a WebDAV `DELETE` is for good, at
-once -- a file deleted from a synced device is gone, as it would be on any network drive.
+once -- a file deleted from a synced device is gone, as it would be on any network drive. (For an account in the
+blobs-v1 layout, "The layout on disk" below, the trash is rows with `deleted_at` and the purge drops the old ones
+with their blobs; there is no `.Trash/` on the disk.)
 
 ## Quotas
 
@@ -474,6 +476,83 @@ before enabling drive -- owner `hearth-drive` (uid 5003 plus the container's uid
 change the owner and `hearth doctor` names the group and mode to set; uploads answer 500.
 
 
+## The layout on disk
+
+An account's folder is in one of two layouts, and a marker file says which: `<root>/<account id>/.hearth-layout`
+holding `blobs-v1`, or no marker at all.
+
+**The tree layout** (no marker) is what every folder had before 0.97.0 and keeps until it is converted: the names
+on the disk are the names, `Work/Reports/q3.pdf` is at `<root>/42/Work/Reports/q3.pdf`, the trash is `.Trash/`
+with its record, and `drive.items` is an index of it (above). Nothing of it changes when hearthd is upgraded.
+
+**The blobs-v1 layout**: the database is the truth about what an account has and how it is arranged, and the
+disk holds bytes under ids. Every file and folder is a row of `drive.items` (schema `drive`, migration 007):
+`parent_id` is the folder it sits in (NULL for the account's one root row), `name` its name, `blob` the uuid of
+its bytes, `deleted_at` and `deleted_from` the trash. The bytes are at
+`<root>/<account id>/blobs/<ab>/<uuid>` -- `ab` the uuid's first two hex characters, 256 buckets, so a
+million-file account never makes one directory of a million entries; a write in progress goes to
+`<root>/<account id>/tmp/<uuid>` and is renamed into `blobs/` when whole (the same filesystem: the rename is
+atomic, a crash leaves only `tmp/`). No folders on the disk, no `.Trash/`, no name anywhere on the NAS or in the
+borg archives of the store. A rename or a move is a row update; names are unique within a folder without regard to
+case (what Finder and Explorer assume) and stored in Unicode NFC, so a `Café` a Mac writes decomposed is the same
+`Café` typed on the page; the trash is rows with `deleted_at`, a trashed folder's children staying attached to it;
+Restore puts an item back into `deleted_from` if that folder still lives, else at the top, with ` (2)` after the name
+when it is taken. WebDAV locks are rows too (`drive.locks`), shared by every node of the pool. `Hearth::Drive::Store`
+is the one API over all of it (`root_of`, `child`, `children`, `resolve`, `path_to`, `make_folder`, `new_file` +
+`commit_blob`, `rename`, `move`, `trash`, `restore`, `destroy`, `copy`, `blob_path`, `usage`, `find`, the locks,
+`layout_of`); the page, WebDAV and the API go through it. `rel` stays a column on `drive.items` for one release
+(the search, the shares and the facts read it) and the Store keeps it in step -- a trashed item's rel is
+`.Trash/<item_id>/<name>`, out of every live path's way; it goes in release 3.
+
+**Converting.** One explicit verb per suite, never a side effect of an upgrade (33 nodes upgrading must not
+rearrange the NAS):
+
+```
+sudo hearth drive maintenance on                       the page and the API answer 503 "Drive is being upgraded, back in a few minutes" (Retry-After 120)
+sudo hearth drive convert --dry-run                    the report, nothing moved
+sudo hearth drive convert [--account <email>]          the tree layout -> blobs-v1, one account at a time, as the folder's owner
+sudo hearth drive fsck                                 every file row has its blob and the size matches, every blob has a row
+sudo hearth drive maintenance off
+```
+
+Run it once, on one drive node (the store is shared). It takes one PostgreSQL advisory lock
+(`hearth.drive.convert`) for the run, so a second node's `convert` waits `features.db.lock_wait_seconds` and then
+says who holds it. Per account: the root row; a walk of the tree, folder by folder -- a directory becomes an `is_dir`
+row, a file a row with a fresh uuid, its size and mtime from `stat`, and a `rename()` of the file into `blobs/`
+(same filesystem: instant; 37,459 files on NFS, a few minutes); **the rows the index wrote (0.84.0) are matched by
+path and kept**, so the facts, people, faces and tags survive and nothing is read again; `.Trash/` entries become
+trashed rows with the time and the folder from the record; the links and the grants get their `item_id` (a share
+follows a rename from now on; one whose path is gone is dropped and counted); the empty directories go; the marker
+is written last. Two names in one folder that differ only by case (allowed on Linux, refused by the row model) --
+the second is renamed `name (2)` and **listed**, the one name the report ever prints. A symlink or anything that is
+not a file or a folder is set aside under `<root>/<id>/lost/` and counted; a person's folder named `blobs`, `tmp`
+or `lost` at the top is renamed `blobs (2)` first. The report per account: folders, files, bytes, trash entries,
+renames, seconds. **Resumable**: the rows of a folder are written and committed before its files are moved, so a run
+cut short (a kill, a lost connection) leaves rows whose blobs are not there yet and files still in the tree -- the
+next run finds the files, matches the rows, moves the bytes and goes on from there; nothing is moved twice, nothing
+is orphaned.
+
+**Back.** `sudo hearth drive convert --back [--account <email>]` is the inverse: the tree rebuilt from the rows by
+`rename()` of every blob to its path, `.Trash/` and its record from the trashed rows, the marker removed, the live
+rows left as the index's rows (facts kept). Both directions take `--dry-run`. **`hearth drive export <email>
+<dir>`** writes an account's files as files under `<dir>` with their names from the rows, the trash under `Trash/`
+-- "I want my files as files", a move away, and the rollback that needs no `--back` (for a tree account it is a
+plain copy).
+
+**fsck.** `sudo hearth drive fsck [--fix] [--account <email>] [--json]`: for every account in blobs-v1, every
+file row has its blob and the size matches (`--fix` sets the row's size right and has the facts read again); every
+blob has a row (an orphan is **moved to `lost/`** with `--fix`, never deleted); a write in `tmp/` older than a day is
+removed with `--fix`; an entry under the account's folder that is none of the store's is counted as a stray. Counts
+only, exit 1 when something is wrong. A tree account says "nothing to check".
+
+**The sweep on a converted account** (`hearth drive index`, the nightly timer) walks nothing -- there is no tree to
+walk, and the walk must never run over `blobs/` -- and reads the facts of the file rows below the current extractor
+version from their blobs. The search's file source answers from the rows alone.
+
+**Backups and a restore.** The store is archived as before (one archive a night by one member of the pool) and the
+database dump runs nightly. **A drive restore needs the database and the store from the same night; the store
+alone is bytes without names.** `hearth drive export` on the restored pair gives the files back as files.
+
 ## Importing
 
 `sudo hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]` copies a directory
@@ -509,6 +588,10 @@ hearth drive ungrant <id>                     take back what was shared with a p
 hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
 hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above); --status: what is indexed and read, per account
 hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
+hearth drive convert [--account <email>] [--dry-run] [--back]   the tree layout -> blobs-v1 (or back): bytes under ids on the disk, the names in the rows
+hearth drive maintenance on|off|status        while on, the page and the API answer 503 "Drive is being upgraded, back in a few minutes"
+hearth drive fsck [--fix] [--account <email>] [--json]   the blobs against the rows; --fix sets orphans aside under lost/, drops stale tmp writes
+hearth drive export <email> <dir>             the account's files as files, with their names, the trash under Trash/
 ```
 
 **Deleting an account** (`hearth account deprovision <email> --purge`, or Delete on the admin page): the folder
@@ -526,7 +609,8 @@ when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav
 MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
 `create_full_put_path`, `autoindex` for a browser's look) and the public `/s/` location (`auth_request
 off`, the identity headers emptied), every active account's folder on apply (so a client finds something
-to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants, the file index).
+to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants, the file index,
+the tree and the locks). Under the account folders of a converted account: `.hearth-layout`, `blobs/`, `tmp/`, `lost/`.
 Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
 `libnginx-mod-http-dav-ext`, `libmojolicious-perl`, `libimage-exiftool-perl`, `libarchive-zip-perl`.
 

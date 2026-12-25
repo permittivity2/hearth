@@ -301,6 +301,19 @@ sub link_expiry ($l) { return $l->{expires_at} ? 'expires ' . Hearth::App::stamp
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     $self->max_request_size(($self->max_file_mb + 1) * 1048576);
+    # maintenance (hearth drive maintenance on, docs/drive.md "The layout on disk"): while the store is being converted every
+    # request but the daemon's own health and metrics answers 503 with a Retry-After -- in words on a page, in JSON for the API's
+    # relay. The switch is a row in drive.settings every node reads; it is looked at once every five seconds, not per request.
+    $self->hook(before_dispatch => sub ($c) {
+        my $path = $c->req->url->path->to_string;
+        return if $path eq '/healthz' || $path eq '/metrics';
+        if (($self->{maintenance_at} // 0) < time - 5) { $self->{maintenance} = eval { $self->store->maintenance_on } ? 1 : 0; $self->{maintenance_at} = time }
+        return unless $self->{maintenance};
+        $c->res->headers->header('Retry-After' => Hearth::Drive::Store::MAINTENANCE_RETRY);
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => { error => Hearth::Drive::Store::MAINTENANCE_TEXT }, status => 503) if ($c->req->headers->accept // '') =~ m{application/json} || $path =~ m{^/api/};
+        $c->render(text => Hearth::Drive::Store::MAINTENANCE_TEXT . "\n", status => 503);
+    });
     $self->helper(rel_url => sub ($c, $rel) { rel_url($rel) });
     $self->helper(qs => sub ($c, $v) { qs($v) });
     $self->helper(commas => sub ($c, $n) { commas($n) });
