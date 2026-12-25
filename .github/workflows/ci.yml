@@ -118,8 +118,10 @@ jobs:
           # the page's step-up with the next code, then the admin page opens
           curl -fsS -b /tmp/jar -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" -H "Origin: http://login.example.com" --data "code=$(python3 /tmp/totp.py /tmp/totp.secret 1)" http://127.0.0.1/second-factor | grep -E "^30[0-9]" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/admin | grep "<h1>Admin</h1>" >/dev/null
-          # hearth-cli's step-up: the code answered on stdin buys a one-hour admin token, the next admin call needs no code
-          python3 /tmp/totp.py /tmp/totp.secret -1 | hearth-cli admin fleet show | grep -E "^from\.hostname" >/dev/null
+          # hearth-cli's step-up: a recovery code answered on stdin buys a one-hour admin token (a TOTP code behind the one the
+          # page just used would be refused: codes are only ever taken forward), the next admin call needs no code
+          python3 -c "import json; print(json.load(open('/tmp/enrol.json'))['recovery_codes'][0])" | hearth-cli admin fleet show | grep -E "^from\.hostname" >/dev/null
+          hearth-cli 2fa status | grep -E "^recovery_codes_left\s+9" >/dev/null
           hearth-cli admin status | grep "minutes left" >/dev/null
           hearth-cli admin accounts list | grep "ann@example.test" >/dev/null
           hearth-cli logout >/dev/null
