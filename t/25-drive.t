@@ -392,17 +392,16 @@ spew_atomic("$d/nginx-drive.conf", "# Written by hearth (the drive feature): the
 my $mp = mod(pending => ['migrated drive to 007']); my @ch = $mp->prepare;
 like "@ch", qr/migrated drive to 007/, 'prepare applies the schema'; ok @migrated;
 like "@ch", qr/removed \Q$d\E\/nginx-drive\.conf \(nginx's dav module is not used any more: WebDAV is the webdav feature's\)/, 'the old lock-zone snippet goes (the module may be gone with it)'; ok !-e "$d/nginx-drive.conf";
-ok $mp->{nginx_changed}, 'nginx has to reload';
+ok !$mp->{nginx_changed}, 'no reload of its own: the web feature re-renders the drive site in the same apply and reloads nginx then (a check now would see the old site still naming the zone)';
 like "@ch", qr/wrote \Q$d\E\/systemd\/hearth-drive\.service\.d\/hearth-root\.conf/, 'a drop-in: the root is not the default here'; like slurp("$d/systemd/hearth-drive.service.d/hearth-root.conf"), qr/^\[Service\]\nReadWritePaths=\Q$root\E$/m; like "@cmds", qr/systemctl daemon-reload/;
 unlike "@ch", qr/mode/, 'the root is 2750 already: nothing said about it';
-@cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote|removed/, 'second prepare: nothing to write'; ok !$m2->{nginx_changed};
-# reconcile: reload nginx when it runs and the snippet went
+@cmds = (); my $m2 = mod(); @ch = $m2->prepare; unlike "@ch", qr/wrote|removed/, 'second prepare: nothing to write';
+# reconcile: the daemon answers, nothing else to do (no folders made on apply, no nginx of its own)
 $nginx_active = 1; @cmds = ();
 $health{res} = { success => 1, status => 200, reason => 'OK', content => qq({"ok":true,"hearthd":"$Hearth::VERSION","db":"ok"}) };   # the daemon answers (a silent one fails the apply)
 my @rc = $mp->reconcile;
-like "@rc", qr/reloaded nginx \(the WebDAV lock table is gone\)/, 'reloaded'; like "@cmds", qr/nginx -t.*systemctl --no-ask-password reload -- nginx\.service/s, 'tested first';
-unlike "@rc", qr/created the folder/, 'no folders are made on apply: a folder is born on its first use, by the daemon as the owner';
-@cmds = (); is_deeply [ $m->reconcile ], [], 'then nothing'; unlike "@cmds", qr/reload/, 'no reload without a change';
+unlike "@rc", qr/created the folder|reloaded nginx/, 'no folders are made on apply (a folder is born on its first use, by the daemon as the owner), no nginx reload of its own'; unlike "@cmds", qr/nginx -t|reload/, 'nginx is the web feature\'s to test and reload';
+@cmds = (); is_deeply [ $m->reconcile ], [], 'then nothing';
 # the root's mode: an upgrade finds 2770 (the tree layout's) and prepare tightens it; where root cannot (a share that squashes it) the owner does
 {
     chmod 02770, $root; my $w = mod(); $w->{owner_ids} = [ $>, (split / /, $))[0] ];      # ourselves: the chown is a no-op, the chmod ours

@@ -240,12 +240,13 @@ sub prepare ($self) {
                                : "$root is owned by $st[4]:$st[5] mode " . sprintf('%04o', $st[2] & 07777) . ' and could not be changed from here -- ' . $self->owner_fix;
         }
     }
-    # 0.98 and before wrote nginx's dav lock table here; the module is not used any more and may be gone, so the directive must go
+    # 0.98 and before wrote nginx's dav lock table here; the module is not used any more and may be gone, so the directive must go.
+    # The drive site that used the zone is re-rendered by the web feature in this same apply (its locations changed too), which
+    # tests and reloads nginx then -- the zone and its one user leave together; a check here would see the old site still naming it
     my $sp = nginx_snippet();
     if (-f $sp && slurp($sp) =~ /^# Written by hearth/) {
         unlink $sp unless $self->dry_run;
         push @changed, "removed $sp (nginx's dav module is not used any more: WebDAV is the webdav feature's)";
-        $self->{nginx_changed} = 1;
     }
     # the unit may only write under the default root (ProtectSystem=strict); another root needs a drop-in
     my $dp = dropin_path();
@@ -267,17 +268,6 @@ sub prepare ($self) {
 
 sub reconcile ($self) {
     my @changed = delete $self->{migrated} ? () : $self->migrate;
-    # the old snippet went with nginx already running: the web feature reloads nginx for its own changes only, so check and
-    # reload here
-    if (delete $self->{nginx_changed}) {
-        my ($arc) = $self->runner->('systemctl', '--no-ask-password', 'is-active', '--', 'nginx.service');
-        if ($arc == 0 && !$self->dry_run) {
-            my ($rc, $out, $err) = $self->runner->('nginx', '-t');
-            die "nginx rejected the configuration: " . errmsg($err || $out) . "\n" if $rc != 0;
-            $self->_run('systemctl', '--no-ask-password', 'reload', '--', 'nginx.service');
-            push @changed, 'reloaded nginx (the WebDAV lock table is gone)';
-        }
-    }
     return (@changed, $self->SUPER::reconcile);
 }
 
