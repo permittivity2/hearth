@@ -261,7 +261,9 @@ sub mod (%o) {
 }
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
-is_deeply [ $m->http_sites ], [ { name => 'api', host => 'api', proxy => 'http://127.0.0.1:8087', metrics => 'http://127.0.0.1:8087', extra => "    client_max_body_size 64m;\n" } ], 'the site: no auth_request (the daemon checks the token), big bodies allowed';
+is_deeply [ $m->http_sites ], [ { name => 'api', host => 'api', proxy => 'http://127.0.0.1:8087', metrics => 'http://127.0.0.1:8087', extra => "    client_max_body_size 64m;\n",
+                                  limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } } } ],
+    'the site: no auth_request (the daemon checks the token), big bodies allowed, 20 requests a second per client with a burst of 60 and 5 a second on the sign-in path (the web feature renders the limit)';
 is $m->service_user, 'hearth-api'; is $m->unit, 'hearth-api.service'; is $m->default_port, 8087; is_deeply [ $m->service_groups ], [];
 is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url tokens tokens docs)], 'the verbs';
 is_deeply [ $m->data ], [ { what => 'the API reference pages', path => "$d/docs" } ], 'forget --data removes the pages (made again on the next apply)';

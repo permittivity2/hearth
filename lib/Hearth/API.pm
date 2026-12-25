@@ -66,11 +66,14 @@ sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new
 sub app ($self) { return $self->{app} //= do { require Hearth::API::App; Hearth::API::App->new } }
 
 # the site: api.<base_domain>, a reverse proxy to the daemon with no auth_request (the daemon checks the token);
-# bodies up to 64 MB for the uploads a later phase relays. A request limit per client address wants a
-# limit_req_zone in nginx's http context, which the web feature has no hook for yet -- the sign-in throttle is
-# the limit for now (docs/api.md).
+# bodies up to 64 MB for the uploads the relay carries. A request limit per client address, kept by nginx itself
+# (the web feature's limit, docs/web.md "Rate limits"): 20 a second with a burst of 60 on the site, and on the
+# sign-in path 5 a second with a burst of 10 on top -- guessing a password is the one thing worth hammering; a
+# client over its rate is answered 429 as JSON before the daemon sees the call (docs/api.md "Limits"). Behind the
+# edges the address is the client's own (the PROXY protocol).
+use constant LIMIT => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } };
 sub http_sites ($self) {
-    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n" });
+    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n", limit => LIMIT });
 }
 
 # Before the unit starts: the service account (Hearth::Daemon), the directory the reference lives in,

@@ -42,7 +42,11 @@ use Hearth::Exporters ();
 # /etc/hearth/theme/landing/ still serves them from there, and the doctor says to move them.
 #
 # Other feature modules can bring their own sites: a module method http_sites()
-# returning { name, host, root|proxy } entries (a login service, a web app).
+# returning { name, host, root|proxy } entries (a login service, a web app). A proxied
+# site may ask for a request-rate limit per client address (limit => { zone, rate,
+# burst, paths }; docs/web.md "Rate limits"): the zones every site names are written
+# into nginx's http context as conf.d/hearth-limits.conf, and the site answers 429 as
+# JSON when a client is over its rate -- the API's site asks for one.
 # TLS: when the certificates feature is enabled and has issued the node
 # certificate, every site also listens on :443 with it. features.web.https_redirect
 # makes :80 answer only "go to https" (default: on with Let's Encrypt, off with the
@@ -149,12 +153,20 @@ sub sites ($self) {
                 # metrics: the daemon behind the site has /metrics (a Hearth daemon's own counters); the default server
                 # serves it to the metrics node as /_hearth/metrics/<name>/ (metrics_locations)
                 push @problems, "site $hs->{name}: metrics must be an http://host:port URL" if defined $hs->{metrics} && $hs->{metrics} !~ m{^http://[A-Za-z0-9.\[\]:_-]+(?::\d+)?/?$};
+                # limit: a request-rate limit per client address on a proxied site (_limit_problems; rendered by render, the
+                # zones by reconcile into conf.d/hearth-limits.conf)
+                my @lp = defined $hs->{limit} ? _limit_problems($hs->{name}, $hs->{limit}) : ();
+                push @problems, @lp;
+                push @problems, "site $hs->{name}: limit is for a proxied site (proxy:)" if defined $hs->{limit} && !@lp && $kind ne 'proxy';
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
-                           (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()) };
+                           (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
+                           (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()) };
             }
         }
     }
+    # one zone, one rate: two sites asking different rates of one limit zone is a problem (limit_zones)
+    push @problems, @{ (limit_zones(\@s))[1] };
     # sites behind the login need the login service
     if (my @auth = grep { $_->{auth} } @s) {
         my $login_on = $self->cli && $self->cli->config->is_enabled('login');
@@ -218,6 +230,54 @@ sub _autoindex ($v) {
 }
 # a path for a location block: absolute, plain characters only (no spaces, quotes, braces or variables)
 sub _valid_path ($p) { return defined $p && !ref $p && $p =~ m{^/[A-Za-z0-9._~/-]*$} ? 1 : 0 }
+
+# limit: { zone, rate, burst, paths => { <path> => { zone, rate, burst } } } -- a request-rate limit per client address on a
+# proxied site (nginx's limit_req; docs/web.md "Rate limits"): the zone's name and rate (20r/s, 5r/m), how many requests over
+# the rate are let through at once (burst; none when unset), and the same for exact paths that want a limit of their own on
+# top of the site's (a sign-in path). The problems with it, none when it is well-formed.
+sub _limit_problems ($site, $l) {
+    return ("site $site: limit must be a mapping { zone, rate, burst, paths }") unless ref $l eq 'HASH';
+    my $one = sub ($what, $h, $nested) {
+        return ("site $site: $what must be a mapping { zone, rate, burst }") unless ref $h eq 'HASH';
+        my @q;
+        push @q, "site $site: $what: zone must be a word of lower-case letters, digits and underscores" unless defined $h->{zone} && !ref $h->{zone} && $h->{zone} =~ /^[a-z][a-z0-9_]*$/;
+        push @q, "site $site: $what: rate must be requests a second or a minute, like 20r/s or 5r/m" unless defined $h->{rate} && !ref $h->{rate} && $h->{rate} =~ m{^[1-9]\d*r/[sm]$};
+        push @q, "site $site: $what: burst must be a whole number" if defined $h->{burst} && (ref $h->{burst} || $h->{burst} !~ /^\d+$/);
+        push @q, "site $site: $what: unknown key '$_'" for grep { $nested ? !/^(?:zone|rate|burst)$/ : !/^(?:zone|rate|burst|paths)$/ } sort keys %$h;
+        return @q;
+    };
+    my @p = $one->('limit', $l, 0);
+    if (defined $l->{paths}) {
+        return (@p, "site $site: limit paths must be a mapping: path -> { zone, rate, burst }") unless ref $l->{paths} eq 'HASH';
+        for my $path (sort keys %{ $l->{paths} }) {
+            push @p, "site $site: limit paths: '$path' is not a path (a path starts with / and has no spaces or quotes)" unless _valid_path($path);
+            push @p, $one->("limit $path", $l->{paths}{$path}, 1);
+        }
+    }
+    return @p;
+}
+# the request-rate zones the sites ask for ({ name => rate }, for conf.d/hearth-limits.conf), and the problems: a zone is one
+# rate, so two sites asking different rates of one zone is one
+sub limit_zones ($sites) {
+    my (%zone, @problems);
+    for my $s (@$sites) {
+        my $l = $s->{limit} or next;
+        for my $z ($l, map { $l->{paths}{$_} } sort keys %{ $l->{paths} // {} }) {
+            push @problems, "site $s->{name}: the limit zone $z->{zone} is $z->{rate} here and $zone{ $z->{zone} }{rate} on site $zone{ $z->{zone} }{site}: one zone, one rate" if $zone{ $z->{zone} } && $zone{ $z->{zone} }{rate} ne $z->{rate};
+            $zone{ $z->{zone} } //= { rate => $z->{rate}, site => $s->{name} };
+        }
+    }
+    return ({ map { $_ => $zone{$_}{rate} } keys %zone }, \@problems);
+}
+# the zones in nginx's http context (a limit_req_zone cannot live in a server block), keyed by the client's address -- behind
+# the edges the real one, the PROXY protocol gives nginx $remote_addr; '' when no site asks for one (the file goes)
+sub limits_file ($self) { return $self->nginx_dir . '/conf.d/hearth-limits.conf' }
+sub limits_text ($self, $zones) {
+    return '' unless %$zones;
+    return "# Managed by hearth (web feature) -- do not edit. The request-rate zones the sites ask for (a module's http_sites\n"
+         . "# entry's limit; docs/web.md \"Rate limits\"), keyed by the client's address; it goes when no site asks for one.\n"
+         . join('', map { "limit_req_zone \$binary_remote_addr zone=$_:10m rate=$zones->{$_};\n" } sort keys %$zones);
+}
 
 # where the login service listens / signs people in (for sites with auth: true)
 sub login_listen ($self) {
@@ -374,18 +434,23 @@ EOT
     my $nested = join '', map { "        location $_ {\n" . $path_lines->($_, '            ') . "        }\n" } grep { $_ ne '/' } sort keys %path;
     # a redirect site: one answer, on plain HTTP and TLS alike
     my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
-    my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
-$metrics$own$auth_pre    location / {
-$auth_in        proxy_pass $site->{proxy};
-$auth_hdr
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header X-Forwarded-Host \$host;
+    # the pass to the daemon, as location / has it and every location of the site's own that passes too (a limited path)
+    my $proxy = $site->{kind} ne 'proxy' ? '' : "        proxy_pass $site->{proxy};\n$auth_hdr\n        proxy_http_version 1.1;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Real-IP \$remote_addr;\n"
+              . "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto \$scheme;\n        proxy_set_header X-Forwarded-Host \$host;\n";
+    # a request-rate limit (limit): the site's zone on every request, a client over it answered 429 as JSON by nginx itself (the
+    # sites that ask are the daemons' APIs), and a location of its own for each path with a limit on top -- nginx takes a
+    # location's own limit_req in place of the server's, so the site's is said again there; the location passes to the daemon
+    # exactly as location / does. The zones themselves live in conf.d/hearth-limits.conf (limits_text).
+    my ($limit_pre, $limit_paths) = ('', '');
+    if (my $l = $site->{limit}) {
+        my $req = sub ($z) { return "limit_req zone=$z->{zone}" . ($z->{burst} ? " burst=$z->{burst} nodelay" : '') . ';' };
+        $limit_pre = '    ' . $req->($l) . "\n    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
+        $limit_paths .= "    location = $_ {\n        " . $req->($l) . "\n        " . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
-$extra
+    my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
+$metrics$own$auth_pre$limit_pre    location / {
+$auth_in$proxy    }
+$limit_paths$extra
 EOT
 $metrics$auth_pre    root $site->{root};
     index $index;
@@ -554,6 +619,20 @@ sub reconcile ($self) {
     # the landing page: the stock page with the admin's files from /etc/hearth/theme/landing over it, built into the
     # served root (landing_source; a node still serving its own files from /var/www/hearth/landing is left as it is)
     push @changed, $self->build_landing if grep { $_->{source} eq 'landing' } @$sites;
+    # the request-rate zones the sites ask for, in nginx's http context (conf.d/hearth-limits.conf): written before the sites, so
+    # nginx -t sees every zone a site names; gone when no site asks for one. Put back with the sites when nginx says no.
+    my ($zones) = limit_zones($sites);
+    my ($lf, $lt) = ($self->limits_file, $self->limits_text($zones));
+    my $lold = -f $lf ? slurp($lf) : undef;
+    if (($lold // '') ne $lt) {
+        $backup{$lf} = $lold;
+        unless ($self->dry_run) {
+            if ($lt eq '') { unlink $lf }
+            else { make_path(dirname($lf)) unless -d dirname($lf); spew_atomic($lf, $lt, 0644) }
+        }
+        push @changed, ($lt eq '' ? 'removed' : defined $lold ? 'updated' : 'wrote') . " $lf (the request-rate zones" . (%$zones ? ': ' . join(', ', sort keys %$zones) : ', none asked for now') . ')';
+        $touched++;
+    }
     my %want = map { ("hearth-$_->{name}.conf" => $_) } @$sites;
     for my $file (sort keys %want) {
         my $text = $self->render($want{$file});
@@ -627,6 +706,10 @@ sub forget ($self) {
     if (-f "$avail/default" && !-e "$enabled/default" && !-l "$enabled/default") {
         symlink "$avail/default", "$enabled/default" unless $self->dry_run;
         push @changed, "put nginx's stock default site back";
+    }
+    if (-f $self->limits_file) {
+        unlink $self->limits_file unless $self->dry_run;
+        push @changed, 'removed the request-rate zones (' . $self->limits_file . ')';
     }
     if (-d $self->landing_dir) {                      # built from the stock page and /etc/hearth/theme/landing: apply makes it again
         remove_tree($self->landing_dir) unless $self->dry_run;

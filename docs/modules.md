@@ -118,9 +118,11 @@ the file with `Hearth::Util::write_secret`. Tests set `HEARTH_SECRETS_DIR`.
 ## Other hooks
 
 - `http_sites()` -- the sites the web feature should serve for this module (`{ name, host, root | proxy,
-  auth => 1 | 'basic', extra => '<nginx lines>', metrics => '<the daemon>' }`; `docs/web.md`). `metrics` names
-  the daemon whose `/metrics` (a Hearth daemon's own counters) the web feature serves to the fleet's metrics node
-  as `/_hearth/metrics/<name>/` on the default server.
+  auth => 1 | 'basic', extra => '<nginx lines>', metrics => '<the daemon>', limit => { zone, rate, burst, paths } }`;
+  `docs/web.md`). `metrics` names the daemon whose `/metrics` (a Hearth daemon's own counters) the web feature
+  serves to the fleet's metrics node as `/_hearth/metrics/<name>/` on the default server. `limit` asks for a
+  request-rate limit per client address on a proxied site, answered 429 as JSON by nginx (`docs/web.md`, "Rate
+  limits"): the web feature writes the zones into nginx's http context (`conf.d/hearth-limits.conf`).
 - `firewall_ports()` -- what the firewall opens for it (default: the manifest's `ports`); `{ port, proto, from => [nets] }`
   opens a port to some addresses only (the db feature's 5432 to its `allow` list, the fleet listener's 8470 to the masters).
 - `firewall_forward()` -- what the firewall forwards for it (default: nothing): `{ in => <interface>, out => <interface>,

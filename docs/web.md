@@ -73,6 +73,31 @@ only an edge may claim one. `hearth status --json` reports `edge_port: 8443` so 
 the firewall feature opens :8443 to the edges only. Without TLS there is no edge listener (noted by
 `hearth status`).
 
+## Rate limits
+
+A module's proxied site may ask for a **request-rate limit per client address**, kept by nginx itself
+(`limit_req`), so a client that hammers a daemon is answered before the daemon sees the call. The `http_sites`
+entry says so:
+
+```perl
+limit => { zone => 'hearth_api', rate => '20r/s', burst => 60,
+           paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } }
+```
+
+`zone` names the shared memory nginx counts in, `rate` is requests a second (`r/s`) or a minute (`r/m`), `burst` how
+many requests over the rate are let through at once (none when unset); `paths` are exact paths that take a limit of
+their own **on top of** the site's -- a sign-in path, since guessing a password is the one thing worth hammering. A
+`limit_req_zone` cannot live in a server block, so the web feature collects the zones every site asks for and writes
+them into nginx's http context as **`/etc/nginx/conf.d/hearth-limits.conf`** (`limit_req_zone $binary_remote_addr
+zone=<name>:10m rate=<rate>;`, one line per zone; the file goes when no site asks for one). One zone is one rate: two
+sites asking different rates of one zone is a problem `hearth doctor` names. The site gets `limit_req` for its zone,
+`limit_req_status 429`, and an `error_page 429` to a named location that answers **`429` with the JSON body
+`{"error": "too many requests"}`** (the sites that ask are the daemons' APIs); each path gets a `location =` of its own
+with both limits (nginx takes a location's own `limit_req` in place of the server's) and the same pass to the daemon
+as `location /`. Behind the edges the address nginx limits by is the client's own, since the PROXY protocol gives it
+`$remote_addr` (above). The `api` feature's site asks for the limit shown; `hearth web render api` shows the result,
+and nginx logs a refused request in the site's error log (`limiting requests, excess: ... by zone "hearth_api"`).
+
 ## Sites behind the login
 
 Add `auth: true` to a site (the notes feature's site has it) and nginx asks the login service who the visitor is before serving anything

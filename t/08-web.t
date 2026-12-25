@@ -582,4 +582,62 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     system 'rm', '-rf', "$d/tls/bundles";
 }
 
+# ---- a request-rate limit on a module's proxied site (docs/web.md "Rate limits"): the zones in conf.d/hearth-limits.conf
+# (nginx's http context), limit_req on the site and on a path of its own, 429 as JSON; the file goes when no site asks
+{
+    no warnings 'redefine';
+    my %limit = (zone => 'hearth_shop', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_shop_login', rate => '5r/s', burst => 10 } });
+    my $shop = sub (%over) { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', limit => { %limit, %over } }) };
+    local *Hearth::Module::Shop::http_sites = sub { $shop->() };
+    my $wl = web(sites => { wiki => { root => '/srv/wiki' } });
+    my ($s, $p) = $wl->sites; is_deeply $p, [], 'a well-formed limit is no problem' or diag explain $p;
+    my %b = map { $_->{name} => $_ } @$s;
+    is_deeply $b{shop}{limit}, \%limit, 'carried on the site';
+    my $r = $wl->render($b{shop});
+    like $r, qr/^    limit_req zone=hearth_shop burst=60 nodelay;\n    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many \{\n        default_type application\/json;\n        return 429 '\{"error": "too many requests"\}';\n    \}\n    location \/ \{\n        proxy_pass http:\/\/127\.0\.0\.1:4000;\n/m,
+        'the site\'s limit before location /: the zone with its burst, 429 as the status, the JSON body from a named location' or diag $r;
+    like $r, qr/^    location = \/api\/v1\/auth\/login \{\n        limit_req zone=hearth_shop burst=60 nodelay;\n        limit_req zone=hearth_shop_login burst=10 nodelay;\n        proxy_pass http:\/\/127\.0\.0\.1:4000;\n\n        proxy_http_version 1\.1;\n(?:        proxy_set_header \S+ \S+;\n){5}    \}\n/m,
+        'the path: its own location with both limits (the site\'s said again: a location\'s limit_req replaces the server\'s) and the same pass to the daemon' or diag $r;
+    is scalar(() = $r =~ /proxy_pass /g), 2, 'the pass twice: location / and the path';
+    unlike $wl->render($b{wiki}), qr/limit_req|hearth_too_many/, 'a site without a limit has none of it';
+    is_deeply [ Hearth::Web::limit_zones($s) ], [ { hearth_shop => '20r/s', hearth_shop_login => '5r/s' }, [] ], 'the zones every site asks for, with their rates';
+    is $wl->limits_text({ hearth_shop => '20r/s', hearth_shop_login => '5r/s' }), "# Managed by hearth (web feature) -- do not edit. The request-rate zones the sites ask for (a module's http_sites\n# entry's limit; docs/web.md \"Rate limits\"), keyed by the client's address; it goes when no site asks for one.\nlimit_req_zone \$binary_remote_addr zone=hearth_shop:10m rate=20r/s;\nlimit_req_zone \$binary_remote_addr zone=hearth_shop_login:10m rate=5r/s;\n", 'the http-context file: one limit_req_zone per zone, by the client address, 10 MB each';
+    is $wl->limits_text({}), '', 'no zones: no file';
+    # a burst of none: the zone alone
+    like web()->render({ %{ $b{shop} }, limit => { zone => 'z', rate => '1r/m' } }), qr/^    limit_req zone=z;\n/m, 'no burst: limit_req with the zone alone';
+    # what is refused
+    for my $bad ([ 'limit must be a mapping { zone, rate, burst, paths }', limit => 'fast' ], [ "limit: zone must be a word of lower-case letters, digits and underscores", zone => 'Bad-Zone' ],
+                 [ 'limit: rate must be requests a second or a minute, like 20r/s or 5r/m', rate => '20/s' ], [ 'limit: burst must be a whole number', burst => 'many' ], [ "limit: unknown key 'delay'", delay => 1 ],
+                 [ 'limit paths must be a mapping: path -> { zone, rate, burst }', paths => [ '/x' ] ], [ "limit paths: 'login' is not a path (a path starts with / and has no spaces or quotes)", paths => { login => { zone => 'l', rate => '1r/s' } } ],
+                 [ 'limit /x: rate must be requests a second or a minute, like 20r/s or 5r/m', paths => { '/x' => { zone => 'l' } } ], [ "limit /x: unknown key 'paths'", paths => { '/x' => { zone => 'l', rate => '1r/s', paths => {} } } ]) {
+        my ($why, %over) = @$bad;
+        local *Hearth::Module::Shop::http_sites = sub { exists $over{limit} ? ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', limit => $over{limit} }) : $shop->(%over) };
+        my (undef, $pb) = web()->sites;
+        like "@$pb", qr/\Qsite shop: $why\E/, "refused: $why" or diag explain $pb;
+    }
+    { local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', root => '/srv/shop', limit => { zone => 'z', rate => '1r/s' } }) };
+      like "@{ (web()->sites)[1] }", qr/site shop: limit is for a proxied site \(proxy:\)/, 'a static site cannot have one' }
+    { local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000', limit => { zone => 'z', rate => '1r/s' } }, { name => 'shop2', host => 'shop2', proxy => 'http://127.0.0.1:4001', limit => { zone => 'z', rate => '2r/s' } }) };
+      like "@{ (web()->sites)[1] }", qr/site shop2: the limit zone z is 2r\/s here and 1r\/s on site shop: one zone, one rate/, 'two sites, one zone, two rates: a problem' }
+    # reconcile: the zones file before the sites, so nginx -t sees them; gone when no site asks; put back when nginx says no
+    ok !-e "$d/nginx/conf.d/hearth-limits.conf", 'no limits file yet';
+    @cmds = ();
+    my @ch = $wl->reconcile;
+    like "@ch", qr/wrote \Q$d\E\/nginx\/conf\.d\/hearth-limits\.conf \(the request-rate zones: hearth_shop, hearth_shop_login\)/, 'the zones file written' or diag explain \@ch;
+    like slurp("$d/nginx/conf.d/hearth-limits.conf"), qr/^limit_req_zone \$binary_remote_addr zone=hearth_shop:10m rate=20r\/s;\nlimit_req_zone \$binary_remote_addr zone=hearth_shop_login:10m rate=5r\/s;\n\z/m, 'with both zones';
+    like slurp("$d/nginx/sites-available/hearth-shop.conf"), qr/limit_req zone=hearth_shop burst=60 nodelay;/, 'the site with its limit';
+    ok((grep { /nginx -t/ } @cmds), 'tested');
+    is_deeply [ grep { /limits/ } $wl->reconcile ], [], 'second reconcile: nothing';
+    { local *Hearth::Module::Shop::http_sites = sub { ({ name => 'shop', host => 'shop', proxy => 'http://127.0.0.1:4000' }) };
+      like "@{[ web(sites => { wiki => { root => '/srv/wiki' } })->reconcile ]}", qr/removed \Q$d\E\/nginx\/conf\.d\/hearth-limits\.conf \(the request-rate zones, none asked for now\)/, 'no site asks any more: the file goes';
+      ok !-e "$d/nginx/conf.d/hearth-limits.conf", 'gone' }
+    $nginx_rc = 1;
+    like exception(sub { $wl->reconcile }), qr/nginx rejected the new configuration/, 'nginx says no';
+    ok !-e "$d/nginx/conf.d/hearth-limits.conf", 'the zones file was put back as it was: absent';
+    $nginx_rc = 0;
+    $wl->reconcile; ok -f "$d/nginx/conf.d/hearth-limits.conf", 'written again';
+    like "@{[ $wl->forget ]}", qr/removed the request-rate zones \(\Q$d\E\/nginx\/conf\.d\/hearth-limits\.conf\)/, 'forget removes it'; ok !-e "$d/nginx/conf.d/hearth-limits.conf", '... gone';
+    spew_atomic("$d/config.d/web.yml", "features:\n  web:\n    enabled: true\n    sites:\n      wiki:\n        root: /srv/wiki\n");
+}
+
 done_testing;
