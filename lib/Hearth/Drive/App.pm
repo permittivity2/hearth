@@ -1246,10 +1246,14 @@ sub dav_auth ($c) {
     return $c->render(json => { ok => \1, account_id => $id + 0 });
 }
 
+# how to mount the folder: the webdav feature's own address when it runs here (docs/webdav.md; the old /dav/ keeps answering),
+# else nginx's /dav/ on this site
 sub sync ($c) {
     my $url = $c->req->url->to_abs;
     $c->frame_any(undef);
-    $c->stash(dav => ($url->scheme // 'https') . '://' . $url->host . '/dav/', email => $c->current->{email}, name => 'Sync to a device');
+    my $webdav = $c->app->on('webdav') && !Hearth::Util::bool($c->app->fcfg->{nginx_dav}) ? 1 : 0;
+    my $dav = $webdav ? ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/' : ($url->scheme // 'https') . '://' . $url->host . '/dav/';
+    $c->stash(dav => $dav, webdav => $webdav, email => $c->current->{email}, name => 'Sync to a device');
     return $c->render('sync');
 }
 
@@ -2414,11 +2418,15 @@ html.qv-open { overflow: hidden; }
 <p>Your folder is also a WebDAV share. Phones, laptops and file managers mount it with your account:</p>
 <pre class="dav">Address:   <%= $dav %>
 Username:  <%= $email %>
-Password:  your account password</pre>
+Password:  your account password<% if ($webdav) { %>, or a personal API token (the account page's Tokens)<% } %></pre>
 <ul class="sync-list">
 <li><strong>Windows</strong>: File Explorer, This PC, "Map network drive", the address above.</li>
 <li><strong>macOS</strong>: Finder, Go, "Connect to Server", the address above.</li>
 <li><strong>GNOME Files / KDE Dolphin</strong>: Other Locations, <code><%= $dav =~ s/^https/davs/r %></code>.</li>
 <li><strong>Android / iOS</strong>: a file manager with WebDAV (Solid Explorer, Documents, Cx File Explorer, ...), the address above.</li>
 </ul>
+% if ($webdav) {
+<p class="drive-foot">Everything you see on this page is in that share, and the other way round. The share speaks WebDAV with locks, so programs that open files in place work too. What you delete there goes to the trash, like here. A token of its own for a phone means the phone never holds your password, and a read-only token means it can only read.</p>
+% } else {
 <p class="drive-foot">Everything you see on this page is in that share, and the other way round. The share speaks WebDAV with locks, so programs that open files in place work too. Deleting there is for good; the page's trash (the <code>.Trash</code> folder) is the page's.</p>
+% }

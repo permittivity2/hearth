@@ -1,0 +1,25 @@
+[Unit]
+Description=Hearth WebDAV (webdav.<base_domain>: the drive's files for Finder, Explorer and the phones)
+Documentation=man:hearth(8)
+After=network.target postgresql.service
+
+# No [Install] section: hearth ties this unit to hearth.target when the webdav
+# feature is enabled (hearth enable webdav) and masks it when it is not.
+[Service]
+Type=simple
+User=hearth-drive
+Group=hearth
+UMask=0007
+ExecStart=/usr/bin/hearth-webdav daemon
+Restart=on-failure
+RestartSec=2
+Environment=MOJO_MODE=production MOJO_REVERSE_PROXY=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/hearth/drive
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

@@ -32,6 +32,7 @@ systemd/hearth-drive-index.service usr/lib/systemd/system
 systemd/hearth-drive-index.timer usr/lib/systemd/system
 systemd/hearth-search.service usr/lib/systemd/system
 systemd/hearth-api.service usr/lib/systemd/system
+systemd/hearth-webdav.service usr/lib/systemd/system
 systemd/hearth-calendar-web.service usr/lib/systemd/system
 systemd/hearth-calendar-purge.service usr/lib/systemd/system
 systemd/hearth-calendar-purge.timer usr/lib/systemd/system

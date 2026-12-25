@@ -17,6 +17,7 @@ override_dh_auto_build:
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-fleet debian/hearth-fleet.8
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-ai debian/hearth-ai.8
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-api debian/hearth-api.8
+	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-webdav debian/hearth-webdav.8
 	# hearth-cli(1): from the parser and the copy of the ability index the package ships (cli/abilities.json)
 	PYTHONPATH=cli python3 cli/mkman.py --version "$(DEB_VERSION)" > debian/hearth-cli.1
 
@@ -37,7 +38,7 @@ execute_after_dh_install:
 
 override_dh_auto_clean:
 	dh_auto_clean
-	rm -f debian/hearth.8 debian/hearth-login.8 debian/hearth-notes.8 debian/hearth-drive.8 debian/hearth-search.8 debian/hearth-mail-blocklink.8 debian/hearth-calendar-web.8 debian/hearth-contacts.8 debian/hearth-fleet.8 debian/hearth-ai.8 debian/hearth-api.8
+	rm -f debian/hearth.8 debian/hearth-login.8 debian/hearth-notes.8 debian/hearth-drive.8 debian/hearth-search.8 debian/hearth-mail-blocklink.8 debian/hearth-calendar-web.8 debian/hearth-contacts.8 debian/hearth-fleet.8 debian/hearth-ai.8 debian/hearth-api.8 debian/hearth-webdav.8
 	rm -f debian/hearth-cli.1
 	rm -rf cli/hearth_cli/__pycache__ cli/tests/__pycache__ cli/.pytest_cache
 

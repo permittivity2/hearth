@@ -13,7 +13,7 @@ use Hearth::Drive::Convert;
 use POSIX ();
 use Hearth::Storage;
 use Hearth::VIP;
-use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text DEFAULT_QUOTA);
+use Hearth::Util qw(slurp spew_atomic table errmsg parse_size size_text bool DEFAULT_QUOTA);
 
 # Feature module `drive`: files, one folder per account, at drive.<base_domain>.
 # Two doors to the same folder:
@@ -136,14 +136,16 @@ sub record_default_quota ($self) {
     return $r ? ('recorded the default folder quota (' . size_text($self->quota_mb) . ") in the suite's database") : ();
 }
 
-# the site: the page behind the login, under /dav/ nginx's WebDAV with email + password,
-# and /s/ open to anyone with a link
+# the site: the page behind the login, under /dav/ WebDAV with email + password, and /s/ open to anyone with a link.
+# /dav/ is the webdav feature's daemon when that feature is enabled on this node (Hearth::WebDAV, docs/webdav.md: the
+# same share as webdav.<base_domain>, so what people mounted before keeps working; X-Hearth-Prefix puts /dav back on
+# every href), else nginx's own dav module as before -- and features.drive.nginx_dav: true keeps nginx's module on a
+# node for a release while the new door is tried.
+sub webdav_here ($self) { return $self->config->is_enabled('webdav') && !bool($self->fcfg->{nginx_dav}) ? 1 : 0 }
 sub http_sites ($self) {
     my ($root, $max) = ($self->root, int $self->max_file_mb);
     my $listen = $self->listen =~ s{/+$}{}r;
-    # WebDAV asks the drive daemon first (/dav-auth): who is this (the login service decides,
-    # email + password the HTTP way) and, for a PUT, does it fit the quota (the daemon's 403
-    # carries X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage).
+    my $dav = $self->webdav_here ? $self->dav_proxy_block($root) : $self->dav_nginx_block($root, $listen);
     # /s/ is public: no auth_request, the same proxy headers as the rest of the site, and the
     # identity headers emptied (nginx drops a header set to ""), so a visitor cannot forge one.
     # A converted account's bytes (docs/drive.md "The layout on disk") are served by nginx itself: the daemon answers a download
@@ -152,9 +154,10 @@ sub http_sites ($self) {
     # through nginx -- the site says so with X-Hearth-Accel: 1 (proxy_headers below, and in /s/); reached without nginx (tests) it
     # streams the file itself. add_header in a location replaces the server's, so the safety headers are said again; the ETag is
     # the daemon's (nginx's own is off), the policy and the no-store come from the daemon's answer ($upstream_http_*).
-    # WebDAV on a converted account: nginx's dav module cannot serve blobs, so /dav-auth answers 403 (X-Hearth-Dav: off, the words in
-    # its JSON) and nginx refuses the client with that 403 until the webdav feature takes /dav/ over (the next release); the page's
-    # Sync section says so. (A 503 from an auth_request subrequest is a 500 to the client and an error line per request.)
+    # WebDAV on a converted account without the webdav feature here: nginx's dav module cannot serve blobs, so /dav-auth answers
+    # 403 (X-Hearth-Dav: off, the words in its JSON) and nginx refuses the client with that 403; the page's Sync section says so.
+    # (A 503 from an auth_request subrequest is a 500 to the client and an error line per request.) With the webdav feature
+    # enabled, $dav proxies /dav/ to its daemon instead and every layout is served.
     my $extra = <<"EOT";
     client_max_body_size ${max}m;
     proxy_request_buffering off;
@@ -169,6 +172,51 @@ sub http_sites ($self) {
         add_header Content-Security-Policy \$upstream_http_content_security_policy;
         add_header Cache-Control \$upstream_http_cache_control;
     }
+$dav    location /s/ {
+        auth_request off;
+        proxy_pass $listen;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Hearth-Accel "1";
+        proxy_set_header X-Hearth-Account "";
+        proxy_set_header X-Hearth-Email "";
+        proxy_set_header X-Hearth-Roles "";
+        proxy_set_header X-Remote-User "";
+    }
+EOT
+    return ({ name => 'drive', host => 'drive', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra, proxy_headers => { 'X-Hearth-Accel' => '1' } });
+}
+# /dav/ to the webdav daemon (the request URI as it came, the daemon strips the prefix it is told of), /dav to /dav/, and the
+# internal location the daemon hands downloads to (Hearth::WebDAV::blob_location)
+sub dav_proxy_block ($self, $root) {
+    require Hearth::WebDAV;
+    my $wd = Hearth::WebDAV::listen_of($self->config->load);
+    return <<"EOT" . Hearth::WebDAV::blob_location($root);
+    location = /dav {
+        return 301 /dav/;
+    }
+    location /dav/ {
+        proxy_pass $wd;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Hearth-Prefix /dav;
+    }
+EOT
+}
+# nginx's own WebDAV, as before the webdav feature: it asks the drive daemon first (/dav-auth): who is this (the login
+# service decides, email + password the HTTP way) and, for a PUT, does it fit the quota (the daemon's 403 carries
+# X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage).
+sub dav_nginx_block ($self, $root, $listen) {
+    return <<"EOT";
     location = /_hearth/drive_auth {
         internal;
         proxy_pass $listen/dav-auth;
@@ -196,23 +244,7 @@ sub http_sites ($self) {
         create_full_put_path on;
         autoindex on;
     }
-    location /s/ {
-        auth_request off;
-        proxy_pass $listen;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header X-Forwarded-Host \$host;
-        proxy_set_header X-Hearth-Accel "1";
-        proxy_set_header X-Hearth-Account "";
-        proxy_set_header X-Hearth-Email "";
-        proxy_set_header X-Hearth-Roles "";
-        proxy_set_header X-Remote-User "";
-    }
 EOT
-    return ({ name => 'drive', host => 'drive', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra, proxy_headers => { 'X-Hearth-Accel' => '1' } });
 }
 
 # Before the daemon starts: the user (in www-data), the root (setgid, group www-data),
@@ -317,6 +349,7 @@ sub check ($self) {
             if defined $gid && ($st[5] != $gid || ($st[2] & 07777) != 02770);
     }
     push @{ $r->{notes} }, @{ $s{notes} };
+    push @{ $r->{notes} }, "features.drive.nginx_dav is on: /dav/ is still nginx's WebDAV module while the webdav feature runs here (docs/webdav.md)" if $self->config->is_enabled('webdav') && bool($self->fcfg->{nginx_dav});
     push @{ $r->{notes} }, 'the drive is in maintenance: the page and the API answer 503 until `hearth drive maintenance off`' if eval { $self->store->maintenance_on };
     my ($bad, $notes) = $self->index_health;
     push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;

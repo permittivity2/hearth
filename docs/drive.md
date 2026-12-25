@@ -8,12 +8,15 @@
   rename, move, delete (to a trash), several at once (ticked: trash, move, share, download as one zip),
   share by link or with another account (they see it under *Shared with me*, read-only). A small
   Mojolicious daemon of Hearth's own (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
-- **WebDAV** -- `https://drive.<base_domain>/dav/`, served by **nginx itself** (its `dav` module plus
-  `dav-ext` for PROPFIND and locks), with **email + password the HTTP way**: Windows Explorer ("Map
-  network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
-  iOS file managers mount it. nginx asks the login service (`/auth`, `docs/web.md` `auth: basic`) and
-  serves `<root>/<account id>/` as the share; nothing but nginx and the login service sees the password.
-  The page's "Sync to a device" shows the address.
+- **WebDAV** -- `https://drive.<base_domain>/dav/`, with **email + password the HTTP way**: Windows Explorer
+  ("Map network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
+  iOS file managers mount it. **With the `webdav` feature enabled on the node** (`docs/webdav.md`) the share is
+  Hearth's own daemon at `https://webdav.<base_domain>/` over the drive's rows and blobs -- a personal API token
+  works as the password, a DELETE goes to the trash, locks are shared by the pool -- and `/dav/` here is
+  proxied to it, so what was mounted before keeps working. Without it, as before: **nginx itself** (its `dav`
+  module plus `dav-ext` for PROPFIND and locks) asks the login service (`/auth`, `docs/web.md` `auth: basic`)
+  and serves `<root>/<account id>/` as the share (`features.drive.nginx_dav: true` keeps nginx's module on a
+  node for a release even with webdav enabled). The page's "Sync to a device" shows the address.
 - **A link** -- `https://drive.<base_domain>/s/<token>`: a file or a folder its owner shared, read-only,
   for anyone who has the link (below).
 
