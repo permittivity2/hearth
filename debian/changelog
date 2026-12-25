@@ -1,3 +1,27 @@
+hearthd (0.92.0) unstable; urgency=medium
+
+  [ db ]
+  * The connection limit is Hearth's: `features.db.max_connections` (200;
+    about three per node of the suite plus the roles, a few MB a slot) lands
+    in the Patroni cluster's shared configuration at bootstrap and in the
+    single node's conf.d alike. The suite had run at PostgreSQL's default of
+    100 and hit it on 2026-12-24: every daemon holds one idle connection,
+    33 nodes came to eighty, and the day's additions pushed past the limit
+    -- sign-ins and mail lookups refused with "remaining connection slots
+    are reserved", a fleet upgrade stopped half way.
+  * A changed value reaches a running cluster: the leader's apply sets it
+    with patronictl edit-config and says a restart is pending; `hearth db
+    restart [--pending]` applies it (the replicas first, the leader last, a
+    few seconds each; a single node restarts postgresql). The db doctor
+    counts connections against the running limit -- a note from 80 % with
+    the breakdown by role and client node, a problem from 95 % -- and says
+    when a set value still waits for its restart.
+  * db.prom carries the limit, the configured limit, the connections in
+    use and the per-role/per-client counts; the alert
+    DatabaseConnectionsNearLimit fires at 80 % for ten minutes; the db
+    dashboard gained a "Connections against the limit" panel.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 21:02:59 -0600
 hearthd (0.91.2) unstable; urgency=medium
 
   [ api ]
