@@ -1073,6 +1073,7 @@ sub login ($c) {
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
     if ($fails >= $c->app->max_failures) {
         eval { $store->login_throttled($email, $client) };
+        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");   # one journal line per refusal: the badips feature's rules read it (docs/badips.md)
         $c->stash(error => 'Too many failed sign-ins for this address or from here. Wait 15 minutes and try again.', email => $email, next => $next);
         $c->res->headers->header('Retry-After' => 900);
         return $c->render('form', status => 429);
@@ -1081,6 +1082,7 @@ sub login ($c) {
     my $ok = $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($pw, $store->password_hash($a->{account_id}));
     if (!$ok) {
         $store->login_failed($email, $c->tx->remote_address);
+        $c->app->log->warn('sign-in failed for ' . Hearth::Util::one_line($email) . " from $client");
         $c->stash(error => 'That email and password do not match an active account.', email => $email, next => $next);
         return $c->render('form', status => 401);
     }
@@ -1224,6 +1226,7 @@ sub basic_session ($c, $email, $pw) {
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
     if ($fails >= $c->app->max_failures) {
         eval { $store->login_throttled($email, $client) };
+        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");
         $c->res->headers->header('Retry-After' => 900);
         $c->render(json => { error => 'too many failed sign-ins; wait 15 minutes' }, status => 429);
         return undef;
@@ -1244,7 +1247,11 @@ sub basic_session ($c, $email, $pw) {
     return { account_id => $a->{account_id}, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status},
              roles => join(',', eval { $store->roles_of($a->{account_id}) }), basic => 1 };
 }
-sub _basic_fail ($c, $email, $client) { eval { $c->app->store->login_failed($email, $client) }; return undef }
+sub _basic_fail ($c, $email, $client) {
+    eval { $c->app->store->login_failed($email, $client) };
+    $c->app->log->warn('sign-in failed for ' . Hearth::Util::one_line($email) . " from $client");
+    return undef;
+}
 
 # One cookie for every site under base_domain (when the request came for one);
 # HttpOnly; Secure once we are behind TLS.

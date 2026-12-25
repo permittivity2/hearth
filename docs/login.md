@@ -218,6 +218,9 @@ refuses further attempts for that address or client with `429 Too Many Requests`
 right password or not, until the failures age out. Every refusal is an `identity.audit` event
 (`login.throttled`). `features.login.max_failures` sets the number. The count comes from the audit log,
 so it holds across restarts and nodes sharing a database.
+Each failure and each refusal is also one line in the daemon's journal, at warn level -- `sign-in failed for
+<address> from <client>`, `sign-in throttled for <address> from <client>` (what was typed is one word, the
+client's address the last) -- for the badips feature's rules to read (`docs/badips.md`, "Where to run it").
 
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher

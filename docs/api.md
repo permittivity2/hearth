@@ -47,6 +47,10 @@ token is read -- no cookie, no `?token=`, no HTTP Basic. Three kinds, all in `id
    the session. An unknown address and a wrong password answer the same 401; the login's throttle
    applies (ten failures in fifteen minutes per address or account: `429` + `Retry-After: 900`),
    because the daemon counts failures through the same store functions.
+   Each refusal is also one line in `hearth-api.service`'s journal, at warn level -- `sign-in failed for
+   <address> from <client>`, `sign-in throttled for <address> from <client>` -- and a call whose credential
+   opens nothing writes `token refused from <client>` (none for a call that sent none): the badips feature's
+   rules read them (`docs/badips.md`, "Where to run it").
 2. **Refresh with a grace window.** `POST /api/v1/auth/refresh` `{refresh_token}` spends the token
    and mints a new pair in one transaction. A refresh whose answer was lost (a dropped connection)
    may be repeated within five minutes and gets a working pair back, flagged `recovered: true`; a

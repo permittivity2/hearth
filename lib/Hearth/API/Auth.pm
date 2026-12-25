@@ -4,6 +4,7 @@ use Digest::SHA qw(sha256_hex);
 use POSIX ();
 use Time::Local ();
 use Hearth::Identity::Password;
+use Hearth::Util ();
 
 # The door of the API (docs/api.md, "Tokens"): sign in and hold a token, refresh it, sign out, see what the
 # token is, change the password, the sessions and the personal tokens, accept an invitation. register($app)
@@ -189,6 +190,7 @@ sub sign_in ($c) {
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
     if ($fails >= (int(feature($c, 'login', 'max_failures', 10)) || 10)) {
         eval { $store->login_throttled($email, $client) };
+        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");   # one journal line per refusal: the badips feature's rules read it (docs/badips.md)
         $c->res->headers->header('Retry-After' => 900);
         return $c->api_error(429, 'too many failed sign-ins for this address or from here; wait 15 minutes');
     }
@@ -196,6 +198,7 @@ sub sign_in ($c) {
                                session_days => int(feature($c, 'login', 'session_days', 30)) || 30);
     unless ($in) {
         eval { $store->login_failed($email, $client) };
+        $c->app->log->warn('sign-in failed for ' . Hearth::Util::one_line($email) . " from $client");
         return $c->api_error(401, 'that email and password do not match an active account');
     }
     return $c->render(json => { token => $in->{token}, refresh_token => $in->{refresh_token}, expires_in => $in->{expires_in} + 0, token_type => 'Bearer',

@@ -101,7 +101,13 @@ sub startup ($self) {
     });
     $self->helper(need => sub ($c, $scope = 'read') {
         my $me = $c->api_current;
-        unless ($me) { $c->res->headers->www_authenticate('Bearer'); return $c->api_error(401, 'not signed in') }
+        unless ($me) {
+            # one journal line when a credential was sent and opened nothing -- none for a call that sent none: the badips
+            # feature's rules read it (docs/badips.md); the stash keeps it to one line however often a handler asks
+            $c->app->log->warn('token refused from ' . $c->tx->remote_address) if length($c->req->headers->authorization // '') && !$c->stash->{api_token_refused_logged}++;
+            $c->res->headers->www_authenticate('Bearer');
+            return $c->api_error(401, 'not signed in');
+        }
         my $want = scope_rank($scope);
         return $c->api_error(403, $want >= $RANK{admin} ? 'needs an admin token' : 'this token may only read') if scope_rank($me->{scope} // 'write') < $want;
         return $me;
