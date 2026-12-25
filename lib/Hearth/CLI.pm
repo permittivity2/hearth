@@ -495,12 +495,13 @@ sub _rollout_options ($what, $args) {
     @$args = @rest;
     return %o;
 }
-# the plan of a roll-out in waves, one line per wave: "canary: a", "wave 1: b, c, d", "wave 4 (status unknown, alone): e", "masters: f", "self: g"
+# the plan of a roll-out in waves, one line per wave: "canary: a", "wave 1: b, c, d", "wave 4 (status unknown, alone): e", "wave 5 (masters): f", "self: g"
+my %WAVE_WHY = (unknown => ' (status unknown, alone)', masters => ' (masters)');
 sub _fleet_plan_lines ($plan, $order) {
     my $names = ref $plan->{names} eq 'HASH' ? $plan->{names} : {};
     return map {
         my ($label, $nodes, $why) = @$_;
-        Hearth::Fleet::wave_word($label) . ($why ? ' (status unknown, alone)' : '') . ': ' . join(', ', map { $names->{$_} // Hearth::Fleet::Client::host_of($_) } @$nodes)
+        Hearth::Fleet::wave_word($label) . ($WAVE_WHY{ $why // '' } // '') . ': ' . join(', ', map { $names->{$_} // Hearth::Fleet::Client::host_of($_) } @$nodes)
     } @$order;
 }
 

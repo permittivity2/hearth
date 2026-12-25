@@ -201,8 +201,10 @@ sub node_roles ($cfg, $rows, $vips) {
 #   { canary => $node | undef, waves => [ [ $node, ... ], ... ], unknown => [ $node, ... ], masters => [ [ $node, ... ], ... ], self => $node | undef,
 #     names => { $node => its hostname, or its host } }
 # The canary is $opt{canary} (as it stands in the list, or its host), else the first node in the order given that is
-# a plain member -- its status read, no floating address held, not the database leader, not a master -- and not the node
-# running the command; failing that the first node whose status was read, failing that the first node. The other
+# a plain member -- its status read, no floating address held, not the database leader, no edge (the front door is no
+# place to try an upgrade), not a master -- and not the node running the command; failing that the same without the
+# master rule (a suite whose every node asks the fleet: the first quiet one, not the first edge); failing that the first
+# node whose status was read, failing that the first node. The other
 # members are dealt, in the order given, into waves so that no wave holds two nodes of one pool: each goes into the
 # first wave that holds none of its pools and has room ($opt{parallel} nodes at most, PARALLEL by default); a node
 # that holds a floating address or leads the database goes into the first such wave AFTER every wave with a member
@@ -220,7 +222,9 @@ sub plan_waves ($rows, %opt) {
     my ($canary) = grep { $same->($_, $opt{canary}) } @all;
     my @others = grep { !defined $self_node || $_ ne $self_node } @all;
     unless (defined $canary) {
-        ($canary) = grep { my $r = $row{$_}; !$r->{error} && !$r->{vip_holder} && !$r->{db_leader} && !$r->{master} } @others;
+        my $quiet = sub ($n) { my $r = $row{$n}; return !$r->{error} && !$r->{vip_holder} && !$r->{db_leader} && !grep { $_ eq 'edge' } @{ ref $r->{pools} eq 'ARRAY' ? $r->{pools} : [] } };
+        ($canary) = grep { $quiet->($_) && !$row{$_}{master} } @others;
+        ($canary) = grep { $quiet->($_) } @others unless defined $canary;       # every node a master: a quiet one still beats an edge or a holder
         ($canary) = grep { !$row{$_}{error} } @others unless defined $canary;
         ($canary) = @others unless defined $canary;
         $canary = $self_node unless defined $canary;      # a fleet of one node: it is the canary
@@ -250,20 +254,20 @@ sub _deal ($row, $cap, @nodes) {
     }
     return map { $_->{nodes} } @waves;
 }
-# the plan as the runner walks it: [ $label, \@nodes, $why ] in order -- canary, 1, 2, ... (an unknown node's own wave
-# numbered on, $why 'unknown'), masters (masters 1, masters 2, ... when there are several waves of them), self
+# the plan as the runner walks it: [ $label, \@nodes, $why ] in order -- canary, then the waves numbered 1, 2, ... straight
+# through: the members' waves, an unknown node's own wave ($why 'unknown'), the masters' waves ($why 'masters'), then self.
+# One numbering, since a wave is a wave: the plan lines say which are the masters'.
 sub wave_list ($plan) {
     my @l;
     push @l, [ 'canary', [ $plan->{canary} ] ] if defined $plan->{canary};
     my $n = 0;
     push @l, [ ++$n, $_ ] for @{ $plan->{waves} // [] };
     push @l, [ ++$n, [ $_ ], 'unknown' ] for @{ $plan->{unknown} // [] };
-    my @m = @{ $plan->{masters} // [] };
-    push @l, [ (@m == 1 ? 'masters' : 'masters ' . ($_ + 1)), $m[$_] ] for 0 .. $#m;
+    push @l, [ ++$n, $_, 'masters' ] for @{ $plan->{masters} // [] };
     push @l, [ 'self', [ $plan->{self} ] ] if defined $plan->{self};
     return @l;
 }
-# a wave's label in words: "wave 2", "canary", "masters", "self"
+# a wave's label in words: "wave 2", "canary", "self"
 sub wave_word ($label) { return ($label // '') =~ /^\d+$/ ? "wave $label" : ($label // '') }
 
 # the fleet feature's own settings (features.fleet: canary, parallel)

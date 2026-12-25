@@ -203,8 +203,11 @@ the same payoff). The roll-out:
    as it was -- it still lands in a wave of its own pool, only not necessarily the last.
 2. **The canary**: one node, alone, first. `--canary <node>` names it (an address of `fleet.nodes`, or the name the
    fleet screen shows), else `features.fleet.canary`, else it is the first node of `fleet.nodes` that is a plain pool
-   member: its status read, no floating address held, not the database leader, not a master, and not the node the
-   command runs on. It is upgraded as every node is (the job, then its status asked up to eight times, two seconds
+   member: its status read, no floating address held, not the database leader, no edge (the front door is no place to
+   try an upgrade), not a master, and not the node the command runs on. On a suite where nearly every node is a master
+   (the edges, the web and mail trios, the ops node all asking the fleet) the same rule without the master part picks
+   it -- the first quiet master, never an edge or a holder -- and only a fleet with nothing quiet falls back to the
+   first node whose status was read. It is upgraded as every node is (the job, then its status asked up to eight times, two seconds
    apart, until it says ok). If its job FAILED, or it is not ok afterwards, or it could not be reached, the run ends
    there: nothing else has been touched.
 3. **The waves.** The other members -- every node that is not a master -- are dealt, in `fleet.nodes` order, into
@@ -222,8 +225,9 @@ the same payoff). The roll-out:
    unreachable and skipped, as always.
 5. **The masters** -- the nodes with a master key and `fleet.nodes`: the operator's box, the metrics server, and on a
    suite with edges and dns nodes those too, since they ask the fleet for routes and records -- come after the
-   waves, dealt into waves of their own by the same pool rule (three edges never restart together), and **the node
-   the command runs on is last of all** (its own listener restarts under it, as before).
+   waves, dealt into waves of their own by the same pool rule (three edges never restart together), numbered on from
+   the members' waves (the plan line says `(masters)`), and **the node the command runs on is last of all** (its own
+   listener restarts under it, as before).
 
 **The failure policy.** A job that **FAILED** (the package did not install, the apply died) lets its wave finish --
 the other nodes of the wave are already in flight -- and **stops the run**: nothing after that wave is started, the
@@ -235,10 +239,12 @@ now (0.92.0), asked again at the end of the run`). An **unreachable** node is re
 with `--serial` it reports the failure and walks on, as it always did.
 
 **The output.** The plan first, one line per wave -- `canary: node54`, `wave 1: node55, node57, node64, ...`,
-`wave 4 (status unknown, alone): 203.0.113.30`, `masters: node95`, `self: node97` -- then one line per node as it
-finishes, its wave in brackets (`node57 (wave 1): 0.91.1 -> 0.92.0`, the apply lines indented under it), the summary
-last. Every one of those lines goes to the journal too (`journalctl -t hearth`); `--json` prints the rows, each with
-its `wave` (`canary`, `1`, `2`, ..., `masters`, `self`).
+`wave 4 (status unknown, alone): 203.0.113.30`, `wave 5 (masters): node95`, `self: node97` -- then one line per node
+as it finishes, its wave in brackets (`node57 (wave 1): 0.91.1 -> 0.92.0`, the apply lines indented under it), the
+summary last. A wave is a number whatever its members' standing: the plan line alone says which waves are the
+masters' (a row labelled by standing misled on production, where notes and drive nodes came out as "masters").
+Every one of those lines goes to the journal too (`journalctl -t hearth`); `--json` prints the rows, each with its
+`wave` (`canary`, `1`, `2`, ..., `self`).
 
 ```sh
 sudo hearth fleet upgrade                        # a canary, then waves; the masters after; this node last

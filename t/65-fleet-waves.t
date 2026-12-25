@@ -77,11 +77,13 @@ sub last_wave_of_pool ($plan, $pool) { my $last; for my $i (0 .. $#{ $plan->{wav
     ok @$_ <= Hearth::Fleet::PARALLEL, 'a wave within the default cap' for @{ $plan->{waves} };
     is_deeply Hearth::Fleet::plan_waves([ status_of(@NODES) ], self => '10.0.0.97')->{waves}, Hearth::Fleet::plan_waves([ status_of(@NODES) ], self => '10.0.0.97')->{waves}, 'deterministic: the same inputs, the same plan';
     is_deeply [ map { "$_" } @{ $plan->{names} }{qw(10.0.0.54 10.0.0.56)} ], [ 'node54', '10.0.0.56' ], 'names: the hostname when the status said one, the host otherwise';
-    # the order the runner walks: canary, the waves, the unknown node alone, the masters, self
+    # the order the runner walks: canary, the waves, the unknown node alone, the masters, self -- one numbering throughout,
+    # the unknown node's and the masters' waves marked for the plan lines (a wave is a wave: "wave N", never "masters N")
     my @order = Hearth::Fleet::wave_list($plan);
-    is_deeply [ map { $_->[0] } @order ], [ 'canary', 1 .. scalar(@{ $plan->{waves} }) + 1, 'masters', 'self' ], 'the waves in order, the unknown node as a numbered wave of its own, then masters, then self' or diag explain \@order;
-    is_deeply $order[-3], [ scalar(@{ $plan->{waves} }) + 1, [ '10.0.0.56' ], 'unknown' ], 'the unknown node alone, marked'; is_deeply $order[-1], [ 'self', [ '10.0.0.97' ] ], 'self last';
-    is Hearth::Fleet::wave_word(2), 'wave 2'; is Hearth::Fleet::wave_word('canary'), 'canary'; is Hearth::Fleet::wave_word('masters 2'), 'masters 2';
+    my $nw = scalar @{ $plan->{waves} };
+    is_deeply [ map { $_->[0] } @order ], [ 'canary', 1 .. $nw + 2, 'self' ], 'the waves in order, the unknown node and the masters as numbered waves of their own, then self' or diag explain \@order;
+    is_deeply $order[-3], [ $nw + 1, [ '10.0.0.56' ], 'unknown' ], 'the unknown node alone, marked'; is_deeply $order[-2], [ $nw + 2, [ '10.0.0.95' ], 'masters' ], 'the masters\' wave, marked'; is_deeply $order[-1], [ 'self', [ '10.0.0.97' ] ], 'self last';
+    is Hearth::Fleet::wave_word(2), 'wave 2'; is Hearth::Fleet::wave_word('canary'), 'canary'; is Hearth::Fleet::wave_word('self'), 'self';
     # the cap
     $plan = Hearth::Fleet::plan_waves(\@st, self => '10.0.0.97', parallel => 3);
     ok !(grep { @$_ > 3 } @{ $plan->{waves} }), 'parallel => 3 caps every wave at three' or diag explain $plan->{waves};
@@ -92,10 +94,17 @@ sub last_wave_of_pool ($plan, $pool) { my $last; for my $i (0 .. $#{ $plan->{wav
     is $plan->{canary}, '10.0.0.72', 'the canary named'; ok !defined wave_of($plan, '10.0.0.72'), '... and in no wave';
     is Hearth::Fleet::plan_waves([ map { $_->{node} eq '10.0.0.72' ? { %$_, node => 'ops@10.0.0.72' } : $_ } @st ], canary => '10.0.0.72')->{canary}, 'ops@10.0.0.72', 'named by host, found as it stands in the list';
     is Hearth::Fleet::plan_waves(\@st, self => '10.0.0.97', canary => '10.0.0.97')->{self}, undef, 'the node running the command as the canary: it is not also self';
-    # the canary when no plain member is there: the first readable node, then the first node
+    # the canary when no plain member is there: a quiet master (no vip, not the leader, no edge), then the first readable
+    # node, then the first node
     my @m = map { { %$_, master => 1 } } status_of(@NODES[0 .. 2]);
     is Hearth::Fleet::plan_waves(\@m, self => '10.0.0.56')->{canary}, '10.0.0.54', 'every node a master: the first that is not self';
     is_deeply Hearth::Fleet::plan_waves(\@m, self => '10.0.0.56')->{masters}, [ [ '10.0.0.55' ] ], '... the other master after';
+    # a suite where nearly every node asks the fleet (edges, web and mail trios, the ops node), the edges first in fleet.nodes:
+    # the canary is the first master that is quiet -- never an edge (the front door), a vip holder or the database leader
+    my @estate = map { { %$_, master => 1 } } status_of([ 61, 'edge', holder => 1 ], [ 62, 'edge' ], [ 71, 'db', leader => 1 ], [ 81, 'mail', holder => 1 ], [ 82, 'mail' ], [ 91, undef ], [ 95, 'metrics-server monitor' ]);
+    is Hearth::Fleet::plan_waves(\@estate, self => '10.0.0.95')->{canary}, '10.0.0.82', 'every node a master: the first quiet one -- no edge, no holder, no leader' or diag explain Hearth::Fleet::plan_waves(\@estate, self => '10.0.0.95');
+    is Hearth::Fleet::plan_waves([ status_of([ 61, 'edge' ], [ 62, 'edge' ]), { %{ (status_of([ 54, 'notes' ]))[0] }, master => 1 } ])->{canary}, '10.0.0.54', 'two plain edges and a quiet master: the master, not an edge';
+    is Hearth::Fleet::plan_waves([ status_of([ 61, 'edge' ], [ 62, 'edge' ], [ 63, 'edge' ]) ])->{canary}, '10.0.0.61', 'nothing but edges: the first readable node after all';
     is Hearth::Fleet::plan_waves([ { node => 'a', error => 'x' }, { node => 'b', error => 'y' } ])->{canary}, 'a', 'nothing readable: the first node';
     is Hearth::Fleet::plan_waves([ { node => 'a', ok => 1, master => 1 } ], self => 'a')->{canary}, 'a', 'a fleet of one: the node itself is the canary';
     is Hearth::Fleet::plan_waves([ { node => 'a', ok => 1, master => 1 } ], self => 'a')->{self}, undef, '... and not self as well';
@@ -109,7 +118,9 @@ sub last_wave_of_pool ($plan, $pool) { my $last; for my $i (0 .. $#{ $plan->{wav
     is pool_clash(@$_), '', 'no wave of masters holds two of a pool: ' . join(' ', map { s/^10\.0\.0\.//r } @$_) for @{ $plan->{masters} };
     my ($edge_last) = grep { grep { $_ eq '10.0.0.61' } @{ $plan->{masters}[$_] } } 0 .. 2;
     is $edge_last, 2, 'the gateway holder in the last wave of the edge pool';
-    is_deeply [ map { $_->[0] } Hearth::Fleet::wave_list($plan) ], [ 'canary', 1 .. scalar(@{ $plan->{waves} }), 'masters 1', 'masters 2', 'masters 3', 'self' ], 'the labels: masters 1, 2, 3' or diag explain [ Hearth::Fleet::wave_list($plan) ];
+    my @wl = Hearth::Fleet::wave_list($plan);
+    is_deeply [ map { $_->[0] } @wl ], [ 'canary', 1 .. scalar(@{ $plan->{waves} }) + 3, 'self' ], 'the labels: the masters\' three waves numbered on from the members\' waves' or diag explain \@wl;
+    is_deeply [ map { $_->[2] // '' } @wl[ -4 .. -2 ] ], [ ('masters') x 3 ], '... each marked as the masters\' for the plan line';
     ok !(grep { $_ =~ /^10\.0\.0\.(?:6[123]|7[456]|95)$/ } map { @$_ } @{ $plan->{waves} }), 'no master in the ordinary waves';
 }
 
@@ -172,6 +183,7 @@ my $fu = Hearth::Fleet->new(cli => $cli->(), client => $fake, sleep => sub { }, 
     is_deeply \@seen, [ map { "$_->{hostname} $_->{wave}" } @rows ], 'each row handed to on_row as it was made';
     is_deeply [ map { "$_->{was}->$_->{now}" } @rows ], [ ('0.24.0->0.25.0') x 7 ], 'versions before and after';
     is $plan->{canary}, '10.0.0.2', 'the plan handed to on_plan'; is_deeply [ map { $_->[0] } @$order ], [ 'canary', 1, 2, 3, 'self' ], '... with the order walked';
+    ok !(grep { "$_->{wave}" =~ /master/ } @rows), 'no row is labelled by the node\'s standing: a wave is a number';
     is_deeply $fu->{left}, [], 'nothing left';
     # the status pass asked every node once before anything ran, then each node: status, the job, status
     my @first = map { "@$_" } @{ $fake->{calls} }[ 0 .. 6 ];
@@ -263,11 +275,14 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     local $Hearth::CLI::JOURNAL = 1;
     my ($rc, $out, $err) = run('fleet', 'upgrade');
     is $rc, 0, 'fleet upgrade ok' or diag $err;
-    # the CLI's own node is this machine, not 10.0.0.1: no self here, node1 is a master after the waves
-    like $out, qr/^canary: node2\nwave 1: node3, node5\nwave 2: node4, node7\nwave 3: node6\nmasters: node1\nnode2 \(canary\): 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nnode3 \(wave 1\): 0\.24\.0 -> 0\.25\.0\n/, 'the plan first, one line per wave, then the rows with their wave' or diag $out;
-    like $out, qr/^node1 \(masters\): 0\.24\.0 -> 0\.25\.0\n(  .*\n)?7 nodes, all ok$/m, 'the master last, the summary' or diag $out;
+    # the CLI's own node is this machine, not 10.0.0.1: no self here, node1 is a master after the waves -- in a wave numbered on,
+    # the plan line saying whose it is; its row says "wave 4", not "masters" (a label by standing misled on production, where
+    # notes and drive nodes were called masters)
+    like $out, qr/^canary: node2\nwave 1: node3, node5\nwave 2: node4, node7\nwave 3: node6\nwave 4 \(masters\): node1\nnode2 \(canary\): 0\.24\.0 -> 0\.25\.0\n  login: restarted hearth-login \(ran 0\.24\.0, now 0\.25\.0\)\nnode3 \(wave 1\): 0\.24\.0 -> 0\.25\.0\n/, 'the plan first, one line per wave (the masters\' marked), then the rows with their wave' or diag $out;
+    like $out, qr/^node1 \(wave 4\): 0\.24\.0 -> 0\.25\.0\n(  .*\n)?7 nodes, all ok$/m, 'the master last, in a numbered wave; the summary' or diag $out;
+    unlike $out, qr/\(masters\): 0\.24/, 'no row labelled "masters"';
     is $log[0], 'fleet upgrade: starting on 7 nodes: ' . join(' ', @FLEET), 'the journal: the start';
-    is_deeply [ @log[ 1 .. 5 ] ], [ 'fleet upgrade: canary: node2', 'fleet upgrade: wave 1: node3, node5', 'fleet upgrade: wave 2: node4, node7', 'fleet upgrade: wave 3: node6', 'fleet upgrade: masters: node1' ], '... the plan' or diag explain \@log;
+    is_deeply [ @log[ 1 .. 5 ] ], [ 'fleet upgrade: canary: node2', 'fleet upgrade: wave 1: node3, node5', 'fleet upgrade: wave 2: node4, node7', 'fleet upgrade: wave 3: node6', 'fleet upgrade: wave 4 (masters): node1' ], '... the plan' or diag explain \@log;
     is $log[6], 'fleet upgrade: node2 (canary): 0.24.0 -> 0.25.0', '... each row with its wave'; is $log[-1], 'fleet upgrade: 7 nodes, all ok', '... the summary';
     # a failure in a wave: the summary names what was left
     reset_fleet(); %fail = ('10.0.0.4' => 1); @log = ();
@@ -282,7 +297,7 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     # the flags
     reset_fleet();
     ($rc, $out, $err) = run('fleet', 'upgrade', '--parallel', '1', '--canary', 'node6');
-    is $rc, 0 or diag $err; like $out, qr/^canary: node6\nwave 1: node2\nwave 2: node3\nwave 3: node4\nwave 4: node5\nwave 5: node7\nmasters: node1\n/, '--parallel 1 --canary <name>: a wave per node, the canary found by its name' or diag $out;
+    is $rc, 0 or diag $err; like $out, qr/^canary: node6\nwave 1: node2\nwave 2: node3\nwave 3: node4\nwave 4: node5\nwave 5: node7\nwave 6 \(masters\): node1\n/, '--parallel 1 --canary <name>: a wave per node, the canary found by its name' or diag $out;
     reset_fleet();
     ($rc, $out, $err) = run('fleet', 'apply', '--serial');
     is $rc, 0; unlike $out, qr/canary|wave/, '--serial: no plan, no wave'; like $out, qr/^node1: applied\n  nothing to change\nnode2: applied\n/, '... today\'s rows' or diag $out;
@@ -296,7 +311,7 @@ sub run (@argv) { my ($out, $err) = ('', ''); open my $o, '>', \$out; open my $e
     reset_fleet();
     ($rc, $out, $err) = run('--json', 'fleet', 'upgrade');
     my $j = JSON::PP->new->decode($out);
-    is_deeply [ map { $_->{wave} } @$j ], [ 'canary', 1, 1, 2, 2, 3, 'masters' ], 'json rows carry the wave' or diag explain $j;
+    is_deeply [ map { $_->{wave} } @$j ], [ 'canary', 1, 1, 2, 2, 3, 4 ], 'json rows carry the wave: numbers throughout, the masters\' wave numbered on' or diag explain $j;
 }
 
 done_testing;
