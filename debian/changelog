@@ -1,3 +1,42 @@
+hearthd (0.100.0) unstable; urgency=medium
+
+  [ drive ]
+  * The drive serves the row model only: the old tree layout's code is
+    gone (the page's tree handlers, the filesystem walks of the index,
+    the search and the zip, the .Trash/ folder, /dav-auth, the running
+    usage total and `hearth drive recount`). A folder never converted is
+    answered 503 "this folder has not been converted yet: sudo hearth
+    drive convert" by the page, the API and WebDAV, and the doctor says
+    how many; `hearth drive convert [--account] [--dry-run]` stays for a
+    suite upgrading from 0.98 (resumable; a resumed run gives a case twin
+    the same "(2)" name as before), `--back` is gone (`hearth drive export`
+    is the way to files as files). A new account's folder is born
+    converted on any suite, made by the daemon on its first visit (no
+    folders are made on apply: root cannot on a share that squashes it).
+    `hearth drive import` writes rows and blobs. `accounts` shows the
+    LAYOUT; `status` counts the layouts.
+  * nginx's dav module is not used any more: libnginx-mod-http-dav-ext
+    leaves the package list, the lock-zone snippet and the old
+    conf.d/hearth-drive.conf go; drive.<base_domain>/dav/ proxies to the
+    webdav daemon when that feature is enabled here, else answers 503
+    "WebDAV is served by the webdav feature: sudo hearth enable webdav".
+  * One internal blob location, /_hearth/blob/, for the page and the
+    webdav daemon alike.
+  * Tighter modes: the root and the folders 2750, blobs 0640, tmp/ and
+    lost/ 0700 (nginx reads the blobs, writes nothing; the group-write bit
+    was only for nginx's dav module). `hearth apply` tightens the root (as
+    the owner where root cannot), `hearth drive fsck` counts loose modes
+    and `--fix` tightens them; run `sudo hearth drive fsck --fix` once on
+    a drive node of a suite converted by 0.98.
+  * The drive's own nginx snippet and the site that used it now change
+    together under the web feature's test and reload (0.98 could fail
+    `nginx -t` for a moment between the two).
+
+  [ search ]
+  * The files source asks the drive daemon alone; the walk of the drive
+    root is gone.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 12:44:08 -0600
 hearthd (0.99.0) unstable; urgency=medium
 
   [ api ]
