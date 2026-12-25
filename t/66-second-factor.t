@@ -50,7 +50,7 @@ like $sealed, qr/^v1:[A-Za-z0-9+\/=]+$/, 'sealed: v1 and base64';
 is Hearth::Identity::TOTP::unseal($sealed, 'the login secret'), $secret, 'unseals with the same key';
 isnt Hearth::Identity::TOTP::seal($secret, 'the login secret'), $sealed, 'a fresh nonce every time';
 like exception(sub { Hearth::Identity::TOTP::unseal($sealed, 'another secret') }), qr/does not open with this node's login secret/, 'the wrong key: refused, and the message says what to look at';
-like exception(sub { Hearth::Identity::TOTP::unseal($sealed =~ s/.$/x/r, 'the login secret') }), qr/does not open/, 'a changed byte: refused';
+like exception(sub { Hearth::Identity::TOTP::unseal($sealed =~ s/.$/ $& eq 'x' ? 'y' : 'x' /er, 'the login secret') }), qr/does not open/, 'a changed byte: refused (one that differs: the blob may already end in x)';
 like exception(sub { Hearth::Identity::TOTP::unseal('plain', 'the login secret') }), qr/not in a form this hearthd reads/;
 like exception(sub { Hearth::Identity::TOTP::seal($secret, '') }), qr/no login secret to seal/, 'no key: refused plainly';
 
