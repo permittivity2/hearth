@@ -95,8 +95,8 @@ unlike $rt, qr/journal =|postfix|dovecot/, 'nothing for daemons this node does n
 # a login + api node (the production login trio): every site's log under the probe, and the daemons' journals
 spew_atomic("$d/config.d/$_.yml", "features:\n  $_:\n    enabled: true\n") for qw(identity login api);
 $rt = bi()->rules_text;
-like $rt, qr/\[rule:nginx-probe\]\nsource  = \/var\/log\/nginx\/access\.log, \/var\/log\/nginx\/hearth-account\.access\.log, \/var\/log\/nginx\/hearth-api\.access\.log, \/var\/log\/nginx\/hearth-landing\.access\.log, \/var\/log\/nginx\/hearth-login\.access\.log\n/,
-    'the probe reads every site\'s log the web feature writes here (asked of the web module, by name)';
+like $rt, qr/\[rule:nginx-probe\]\nsource  = \/var\/log\/nginx\/access\.log, \/var\/log\/nginx\/hearth-account\.access\.log, \/var\/log\/nginx\/hearth-api\.access\.log, \/var\/log\/nginx\/hearth-developer\.access\.log, \/var\/log\/nginx\/hearth-landing\.access\.log, \/var\/log\/nginx\/hearth-login\.access\.log\n/,
+    'the probe reads every site\'s log the web feature writes here (asked of the web module, by name; the api feature\'s developer redirect has one too)';
 like $rt, qr/\[rule:nginx-catchall-flood\]\nsource  = \/var\/log\/nginx\/hearth-landing\.access\.log\n/, 'the flood stays on the landing, the default server';
 for my $daemon (qw(hearth-login hearth-api)) {
     my $service = $daemon =~ s/^hearth-//r;
