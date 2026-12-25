@@ -70,13 +70,17 @@ reads half:
   (seconds since the last good backup; absent without the backup feature, or while none has succeeded -- the
   doctor says so), `hearth_cert_days_left{name="node"}` (the node certificate; absent without the certificates
   feature), `hearth_version_info{version="..."} 1`, `hearth_feature_enabled{feature="..."} 1` per enabled feature.
-  No label carries a host or domain name: the scrape adds the node. Written only when the directory exists
+  No label carries a host or domain name: the scrape adds the node. When the check ran this node's own doctor (not
+  in fleet mode), also `hearth_security_updates_pending` (the OS's security updates waiting, counted hourly) and
+  `hearth_reboot_required` (1 while `/run/reboot-required` exists). Written only when the directory exists
   (the node exporter brought it); a node without it writes nothing and says nothing.
 - **`fleet.prom`** -- the fleet feature, on a node that asks the fleet (a master key and `fleet.nodes`), every
   minute with the fleet overview (`hearth fleet overview --write`, `hearth-fleet-refresh.timer`; `fleet.md`):
   `hearth_fleet_node_up{fleet_node,hostname,hearthd}` 1 when the node answered its listener, 0 when not;
   `hearth_fleet_feature_state{fleet_node,hostname,fleet_feature}` 0 off, 1 ok, 2 problem, 3 down (a unit not running), one
-  per node and feature of the grid; `hearth_fleet_overview_seconds`, when it was made. These labels do name
+  per node and feature of the grid; `hearth_fleet_node_security_updates{fleet_node,hostname}` (the OS's security updates waiting on the node, its
+  doctor's hourly count) and `hearth_fleet_node_reboot_required{fleet_node,hostname}` (1 while it needs a reboot) for every
+  node whose doctor counted them (it counts as root); `hearth_fleet_overview_seconds`, when it was made. These labels do name
   the nodes asked: that is the point of the series (the Fleet overview dashboard draws the grid from them).
 - **`mail.prom`** -- the mail feature, on the node that holds the mail vip, after every `hearth mail usage` (the timer,
   every ten minutes; `mail.md` "Quotas"): `hearth_mail_quota_bytes{account}` (the limit that holds, 0 = unlimited),

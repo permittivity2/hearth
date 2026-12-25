@@ -37,6 +37,12 @@ case "$1" in
             if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.78.0; then
                 systemctl try-restart systemd-journald.service >/dev/null 2>&1 || true
             fi
+            # The operating system's security updates apply themselves nightly: unattended-upgrades (a dependency)
+            # under the apt configuration hearthd ships (/etc/apt/apt.conf.d/52hearth-unattended-upgrades), run by
+            # apt's own two timers. The apt package enables them; a first install says so once more, in case.
+            if [ -z "$2" ]; then
+                systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+            fi
             if [ -n "$2" ]; then
                 # Upgrade: render what the new code renders differently (configs,
                 # schema migrations) and restart the daemons that need it -- without

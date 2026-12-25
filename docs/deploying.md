@@ -110,6 +110,24 @@ the **data plane** (everything Hearth does, the default route through the gatewa
     `fleet.nodes` -- not on the fleet screen, not watched, not backed up, because it serves nothing and may be off
     (`docs/fleet.md`, "An operator's box"). Run the fleet's upgrades from it, and it never falls behind.
 
+## Security updates
+
+Every Hearth node applies the operating system's security updates itself, nightly. hearthd depends on the stock
+`unattended-upgrades` package and ships `/etc/apt/apt.conf.d/52hearth-unattended-upgrades` (a conffile): the package
+lists are refreshed daily, `unattended-upgrades` runs daily under apt's own `apt-daily-upgrade.timer`, outdated
+downloads leave the apt cache weekly, and only the distribution's security pocket is applied (plus Ubuntu's Extended
+Security Maintenance pockets where a machine is attached to them) -- never `-updates`, `-backports` or another
+repository. hearthd itself comes from its own repository, so this never touches it: `hearth fleet upgrade`, or the
+admin page's button, rolls it out on purpose. Dependencies and kernels an upgrade leaves unused are removed. Nothing
+reboots a node on its own and no mail is sent; `hearth doctor` says what there is to know, on the node and through
+the fleet (`hearth fleet doctor`, the fleet screen): a **problem** when `unattended-upgrades` is not installed (a broken
+box -- the package depends on it); a **note** when a reboot is needed (`/run/reboot-required`, with the packages that
+asked), when the automatic updates have not run yet or last ran more than three days ago (apt's stamp under
+`/var/lib/apt/periodic/`), and when security updates wait -- counted with apt's simulation at most once an hour, the
+count kept in `/var/lib/hearth/security-updates.json` and carried as a number into `fleet.prom` on the metrics server
+and `hearth.prom` on a node that monitors itself (`docs/metrics-exposed.md`). A box that wants something else puts a
+later-sorting file in `/etc/apt/apt.conf.d/`.
+
 ## Lessons the first build taught (all fixed in the version named)
 
 - A feature's database role was never made on a remote database -- 0.64.0 provisions over the network.

@@ -153,6 +153,7 @@ sub _node_row ($a, $now) {
              reachable => _bool(1), error => undef, ok => _bool($s->{ok}), healthy => (defined $healthy ? _bool($healthy) : undef),
              (map { $_ => $s->{$_} } grep { defined $s->{$_} } qw(ram_mb ram_avail_mb disk_avail_mb uptime_seconds)),
              vips => (ref $s->{vips} eq 'ARRAY' ? $s->{vips} : []),      # the floating addresses the node reports: { feature, address, held } (docs/redundancy.md)
+             (ref $d->{numbers} eq 'HASH' ? (numbers => $d->{numbers}) : ()),     # what the doctor counted: security_updates_pending, reboot_required (fleet.prom)
              features => \%cells, warnings => \@warn, problems => \@node_problems };
 }
 
@@ -261,6 +262,13 @@ sub prom_text ($ov) {
             push @l, sprintf('hearth_fleet_feature_state{fleet_node="%s",hostname="%s",fleet_feature="%s"} %d', $q->($n->{node}), $q->($n->{hostname} // $n->{node}), $f, STATE_VALUE->{ $n->{features}{$f}{state} } // 0);
         }
     }
+    # the doctor's numbers a node reports (the OS's security updates waiting, counted hourly; the reboot flag): a sample per
+    # node that counted -- an older hearthd, or a doctor that did not run as root, reports none and has no sample
+    my @counted = grep { $_->{reachable} && ref $_->{numbers} eq 'HASH' } @{ $ov->{nodes} };
+    push @l, '# HELP hearth_fleet_node_security_updates Security updates waiting on the node at its doctor\'s last count.', '# TYPE hearth_fleet_node_security_updates gauge';
+    push @l, map { sprintf('hearth_fleet_node_security_updates{fleet_node="%s",hostname="%s"} %d', $q->($_->{node}), $q->($_->{hostname} // $_->{node}), $_->{numbers}{security_updates_pending}) } grep { defined $_->{numbers}{security_updates_pending} } @counted;
+    push @l, '# HELP hearth_fleet_node_reboot_required Whether the node needs a reboot for an update it took (1) or not (0).', '# TYPE hearth_fleet_node_reboot_required gauge';
+    push @l, map { sprintf('hearth_fleet_node_reboot_required{fleet_node="%s",hostname="%s"} %d', $q->($_->{node}), $q->($_->{hostname} // $_->{node}), $_->{numbers}{reboot_required} ? 1 : 0) } grep { defined $_->{numbers}{reboot_required} } @counted;
     push @l, '# HELP hearth_fleet_overview_seconds When the fleet overview was last made (unix time).', '# TYPE hearth_fleet_overview_seconds gauge', "hearth_fleet_overview_seconds $ov->{generated_at}";
     return join("\n", @l) . "\n";
 }

@@ -1,11 +1,14 @@
 package Hearth::Node;
 use v5.36;
 use Carp qw(croak);
-use Hearth::Util qw(run_cmd slurp);
+use JSON::PP ();
+use Hearth::Util qw(run_cmd slurp spew_atomic);
 
 # Facts about this machine that hearth reads: RAM, free disk, listening TCP
-# ports, installed package versions; plus the one thing it changes outside
-# systemd: installing stock packages with apt. Paths/runner are injectable.
+# ports, installed package versions, what the OS's own updates left behind;
+# plus the one thing it changes outside systemd: installing stock packages
+# with apt. Paths/runner are injectable; `root` is where the machine's
+# filesystem is read (a test lays one out in a directory), `euid` who asks.
 
 sub new ($class, %opt) {
     return bless {
@@ -14,8 +17,13 @@ sub new ($class, %opt) {
         dry_run  => $opt{dry_run} // 0,
         log      => $opt{log}     // sub { },
         root     => $opt{root}    // '/',
+        euid     => $opt{euid},
+        security_updates_file => $opt{security_updates_file},
     }, $class;
 }
+
+sub euid ($self) { return $self->{euid} // $> }                 # a test says 0: the doctor's root-only checks run against its runner
+sub _path ($self, $rel) { return ($self->{root} =~ s{/+$}{}r) . "/$rel" }
 
 sub hostname ($self) {
     my $h = eval { slurp("$self->{proc}/sys/kernel/hostname") } // '';
@@ -112,6 +120,49 @@ sub huge_log_files ($self, %o) {
     my ($rc, $out) = $self->{runner}->('find', $dir, '-xdev', '-type', 'f', '-size', "+${min}M", '-printf', '%p\t%s\n');
     return () unless $rc == 0 && defined $out;
     return map { my ($p, $s) = split /\t/; { path => $p, mb => int($s / 1048576) } } grep { /\t\d+$/ } split /\n/, $out;
+}
+
+# ---- the OS's own security updates --------------------------------------------------------------------------
+# hearthd depends on unattended-upgrades and ships the apt configuration that has it apply the security pocket
+# nightly (/etc/apt/apt.conf.d/52hearth-unattended-upgrades; docs/deploying.md "Security updates"). The doctor
+# reads what that machinery leaves behind: the reboot flag a kernel or libc upgrade raises, the stamp of the last
+# run, and -- at most once an hour, the answer kept beside the state -- how many security updates wait.
+
+# the packages that asked for a reboot (a list, possibly empty: nothing said which) while /run/reboot-required
+# exists; undef when it does not. A reboot clears the flag; nothing of Hearth reboots a node on its own.
+sub reboot_required ($self) {
+    return undef unless -e $self->_path('run/reboot-required');
+    my %seen;
+    return [ grep { length && !$seen{$_}++ } split /\n/, (eval { slurp($self->_path('run/reboot-required.pkgs')) } // '') ];
+}
+
+# when unattended-upgrades last ran (unix time: the stamp apt's daily script touches after each run), undef: never
+sub unattended_upgrades_last_run ($self) {
+    my @st = stat $self->_path('var/lib/apt/periodic/unattended-upgrades-stamp');
+    return @st ? $st[9] : undef;
+}
+
+# where the hourly count is kept: beside Hearth's state file, /var/lib/hearth/security-updates.json
+sub security_updates_file ($self) { return $self->{security_updates_file} // (($ENV{HEARTH_STATE} // '/var/lib/hearth/state.yml') =~ s{[^/]*$}{security-updates.json}r) }
+
+# the security updates waiting, { count, packages, checked (unix time) }: apt's simulation (`apt-get -s upgrade`,
+# about a second, no lock taken) at most once an hour -- the doctor runs every few minutes on every node, and for
+# every master through the listener -- with the answer kept in security_updates_file until it is an hour old.
+# When apt cannot say, the kept answer stands; undef when there is none.
+sub security_updates ($self, %o) {
+    my $now = $o{now} // time;
+    my $max_age = $o{max_age} // 3600;
+    my $f = $self->security_updates_file;
+    my $kept = -f $f ? eval { JSON::PP->new->decode(slurp($f)) } : undef;
+    $kept = undef unless ref $kept eq 'HASH' && defined $kept->{checked} && $kept->{checked} =~ /^\d+$/ && defined $kept->{count} && $kept->{count} =~ /^\d+$/;
+    return $kept if $kept && $now >= $kept->{checked} && $now - $kept->{checked} < $max_age;
+    local $ENV{LC_ALL} = 'C';
+    my ($rc, $out) = $self->{runner}->('apt-get', '-s', '-o', 'Debug::NoLocking=true', 'upgrade');
+    return $kept unless $rc == 0 && defined $out;
+    my @pkgs = map { /^Inst (\S+) .*-security/ ? $1 : () } split /\n/, $out;
+    my $r = { checked => $now, count => scalar @pkgs, packages => \@pkgs };
+    eval { spew_atomic($f, JSON::PP->new->canonical->encode($r) . "\n") };      # not writable (not root, no directory yet): counted again next time
+    return $r;
 }
 
 # set of TCP ports in LISTEN state (v4 + v6), from /proc/net

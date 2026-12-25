@@ -1,0 +1,39 @@
+// Shipped by hearthd (/etc/apt/apt.conf.d/52hearth-unattended-upgrades): the operating system's security updates
+// apply themselves, nightly, on every Hearth node. hearthd depends on the stock unattended-upgrades package for
+// this; apt's own two timers (apt-daily.timer, apt-daily-upgrade.timer) run it, and hearthd's postinst makes sure
+// they are enabled when it is first installed.
+//
+// What happens: the package lists are refreshed daily, unattended-upgrades runs daily, and downloads that are no
+// longer current are cleaned out of the apt cache weekly. Only the distribution's security pocket is applied --
+// plus the Extended Security Maintenance pockets Ubuntu names by default, which are empty names on a machine not
+// attached to them -- never -updates, -backports or a third-party repository. hearthd itself comes from its own
+// repository, so it is never touched here: `hearth fleet upgrade`, or the admin page's button, rolls it out on
+// purpose. Nothing here reboots a machine: `hearth doctor` notes a pending reboot and the operator picks the moment.
+// Dependencies and kernels an upgrade leaves unused are removed. No mail is sent: the doctor and the fleet screen
+// say what waits and when the updates last ran (docs/deploying.md, "Security updates").
+//
+// A box that wants something else: a later-sorting file in this directory (60-...) wins. This file is a conffile,
+// so dpkg keeps a local edit across upgrades.
+
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+
+// The two lists replace those of unattended-upgrades' own 50unattended-upgrades: an apt list named again in a
+// later file is appended to, not replaced, so each is cleared first.
+#clear Unattended-Upgrade::Allowed-Origins;
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}-security";
+    "${distro_id}ESMApps:${distro_codename}-apps-security";
+    "${distro_id}ESM:${distro_codename}-infra-security";
+};
+
+// Nothing is held back: the pockets above never carry hearthd, so no exclusion is needed for it.
+#clear Unattended-Upgrade::Package-Blacklist;
+Unattended-Upgrade::Package-Blacklist {
+};
+
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Mail "";

@@ -510,6 +510,28 @@ sub doctor_data ($self) {
     push @{ (defined $disk && $disk < 1024) ? \@bad : \@ok }, sprintf('disk: %s MB free on /', $disk // '?');
     # a log file that grew huge: something logs too much (the journal is capped, a syslog daemon's files are not)
     push @note, sprintf('%s is %s: something logs a lot (journalctl -t <program> finds it; the journal is capped, rsyslog\'s files rotate weekly)', $_->{path}, Hearth::Util::size_text($_->{mb})) for $self->node->huge_log_files;
+    # the OS's own security updates (Hearth::Node; docs/deploying.md "Security updates"): as root, since the hourly count
+    # is kept beside the state file -- a plain user's doctor would count again every run and could not remember
+    my %numbers;
+    if ($self->node->euid == 0) {
+        my $node = $self->node;
+        my $installed = $node->pkg_installed('unattended-upgrades');
+        push @bad, 'unattended-upgrades is not installed: no automatic security updates (hearthd depends on it: sudo apt-get install -f)' unless $installed;
+        if (my $pk = $node->reboot_required) {
+            push @note, 'a reboot is needed' . (@$pk ? ': ' . join(', ', @$pk) : ' (no package says why)') . ' (nothing reboots a node on its own: pick the moment)';
+            $numbers{reboot_required} = 1;
+        }
+        else { $numbers{reboot_required} = 0 }
+        if ($installed) {
+            my $last = $node->unattended_upgrades_last_run;
+            my $age = defined $last ? time - $last : undef;
+            push @note, 'automatic security updates ' . (defined $age ? sprintf('last ran %d days ago', $age / 86400) : 'have not run yet') . ' (apt-daily-upgrade.timer runs them nightly)' if !defined $age || $age > 3 * 86400;
+        }
+        if (my $su = $node->security_updates) {
+            $numbers{security_updates_pending} = $su->{count};
+            push @note, sprintf('%d security update%s (automatic upgrades apply them nightly)', $su->{count}, $su->{count} == 1 ? ' waits' : 's wait') if $su->{count};
+        }
+    }
     # the floating addresses: keepalived running, the holder flag agreeing with the interface, the config right
     require Hearth::VIP;
     my %v = Hearth::VIP::doctor($cfg, systemd => $sd, node => $self->node);
@@ -526,7 +548,10 @@ sub doctor_data ($self) {
         my ($rc, $out) = Hearth::Util::run_cmd('nft', 'list', 'ruleset');
         push @note, Hearth::Firewall::foreign_ruleset_note($out) if $rc == 0;
     }
-    return { hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true) };
+    # numbers: what the doctor counted as root (the security updates waiting, the reboot flag), for the fleet overview's
+    # fleet.prom and the monitor's hearth.prom (docs/metrics-exposed.md); absent when it did not count
+    return { hearth => $Hearth::VERSION, hostname => $self->node->hostname, ok => \@ok, problems => \@bad, notes => \@note, healthy => (@bad ? JSON::PP::false : JSON::PP::true),
+             (%numbers ? (numbers => \%numbers) : ()) };
 }
 
 sub cmd_features ($self, @rest) {

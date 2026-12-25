@@ -159,10 +159,11 @@ sub forget ($self) {
 
 # ---- the check --------------------------------------------------------------------------
 
-# the problems right now: [ "host: problem", ... ] -- every node's when fleet.nodes is set
+# the problems right now: [ "host: problem", ... ] -- every node's when fleet.nodes is set; then how many nodes answered,
+# and this node's own doctor numbers (the security updates waiting, the reboot flag) when its doctor ran here
 sub collect ($self) {
     my @nodes = $self->fleet_nodes;
-    my ($p, $n);
+    my ($p, $n, $numbers);
     if ($self->watch_fleet && @nodes) {
         my @answers = $self->{fleet_doctor} ? $self->{fleet_doctor}->(@nodes) : do { require Hearth::Fleet; Hearth::Fleet->new(cli => $self->cli)->doctor(@nodes) };
         my @p;
@@ -176,15 +177,16 @@ sub collect ($self) {
     else {
         my $d = $self->{doctor} ? $self->{doctor}->() : $self->cli->doctor_data;
         ($p, $n) = ([ map { $self->hostname . ": $_" } @{ $d->{problems} // [] } ], 1);
+        $numbers = $d->{numbers} if ref $d->{numbers} eq 'HASH';
     }
     # This run is the check: doctor's "the last check was N ago" about this very node is answered by
     # it running, not a problem to record (it would be mailed as broke-then-recovered after every gap).
     my $me = $self->hostname;
-    return ([ grep { !/^\Q$me\E: monitor: the last check was / } @$p ], $n);
+    return ([ grep { !/^\Q$me\E: monitor: the last check was / } @$p ], $n, $numbers);
 }
 
 sub run_check ($self) {
-    my ($problems, $nodes) = $self->collect;
+    my ($problems, $nodes, $numbers) = $self->collect;
     my $st = $self->state;
     my @old = @{ $st->{problems} // [] };
     my $changed = join("\n", sort @$problems) ne join("\n", sort @old);
@@ -202,7 +204,7 @@ sub run_check ($self) {
         $new{last_alert} = $stamp; $new{last_alert_subject} = $subject; $new{last_alert_sent} = $mailed ? JSON::PP::true : JSON::PP::false;
     }
     $self->save_state(%new);
-    my $r = { problems => $problems, nodes => $nodes, changed => $changed, mailed => $mailed, first => !$st->{last_run} };
+    my $r = { problems => $problems, nodes => $nodes, changed => $changed, mailed => $mailed, first => !$st->{last_run}, ($numbers ? (numbers => $numbers) : ()) };
     $self->write_metrics($r);
     return $r;
 }
@@ -212,7 +214,8 @@ sub run_check ($self) {
 # Written after every check into the textfile directory when it exists (the metrics feature's node exporter
 # brings it), whole and renamed into place, so a scrape never reads half. The names the metrics server's
 # rules use (docs/metrics-exposed.md): the doctor's problem count and when it last ran, the age of the last
-# good backup, the certificate's days left, the hearthd version, every enabled feature. No label carries a
+# good backup, the certificate's days left, the hearthd version, every enabled feature, and -- when this node's
+# own doctor ran for the check -- the OS's security updates waiting and the reboot flag. No label carries a
 # host or domain name: the scrape adds the node.
 
 sub metrics_file ($self) { return Hearth::Exporters::textfile_dir() . '/hearth.prom' }
@@ -232,6 +235,11 @@ sub metrics_text ($self, $r) {
         my $cert = eval { $self->cli->module('certificates') };
         my $left = $cert ? eval { $cert->days_left($cert->cert_info($cert->cert_file)) } : undef;
         push @l, '# HELP hearth_cert_days_left Days until the node certificate expires.', '# TYPE hearth_cert_days_left gauge', sprintf('hearth_cert_days_left{name="node"} %.2f', $left) if defined $left;
+    }
+    if (ref $r->{numbers} eq 'HASH') {
+        my $nm = $r->{numbers};
+        push @l, '# HELP hearth_security_updates_pending Security updates waiting on this node at the doctor\'s last count (hourly).', '# TYPE hearth_security_updates_pending gauge', "hearth_security_updates_pending $nm->{security_updates_pending}" if defined $nm->{security_updates_pending};
+        push @l, '# HELP hearth_reboot_required Whether this node needs a reboot for an update it took (1) or not (0).', '# TYPE hearth_reboot_required gauge', 'hearth_reboot_required ' . ($nm->{reboot_required} ? 1 : 0) if defined $nm->{reboot_required};
     }
     push @l, '# HELP hearth_version_info The hearthd this node runs.', '# TYPE hearth_version_info gauge', "hearth_version_info{version=\"$Hearth::VERSION\"} 1";
     push @l, '# HELP hearth_feature_enabled The features enabled on this node.', '# TYPE hearth_feature_enabled gauge';

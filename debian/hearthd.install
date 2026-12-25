@@ -60,3 +60,4 @@ systemd/hearth-fleet-requests.service usr/lib/systemd/system
 systemd/hearth-fleet-requests.timer usr/lib/systemd/system
 systemd/hearth-ai.service usr/lib/systemd/system
 systemd/journald.conf.d/hearth.conf usr/lib/systemd/journald.conf.d
+etc/apt/apt.conf.d/52hearth-unattended-upgrades etc/apt/apt.conf.d
