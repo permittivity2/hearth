@@ -61,9 +61,9 @@ use Hearth::Identity::Password;
             return { map { $_ => $a->{$_} } qw(account_id email display_name status recovery_email) };
         }
         # the resolver: an access token of the API's client with a live session, or a personal token; the account joined
-        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind IN \('access', 'personal'\) AND t\.expires_at > now\(\)\s+AND \(t\.kind = 'personal' OR \(s\.session_id IS NOT NULL AND s\.expires_at > now\(\)\)\)/) {
+        if ($sql =~ /WHERE t\.token_hash = \? AND t\.client_id = \? AND t\.kind IN \('access', 'personal', 'admin'\) AND t\.expires_at > now\(\)\s+AND \(t\.kind = 'personal' OR \(s\.session_id IS NOT NULL AND s\.expires_at > now\(\)\)\)/) {
             my $t = $self->_live_token($b[0]) or return undef;
-            return undef unless $t->{client_id} eq $b[1] && $t->{kind} =~ /^(access|personal)$/;
+            return undef unless $t->{client_id} eq $b[1] && $t->{kind} =~ /^(access|personal|admin)$/;
             return undef unless $t->{kind} eq 'personal' || $self->_live_session($t->{session_id});
             my $a = $self->{accounts}{ $t->{account_id} };
             return { token_hash => $b[0], kind => $t->{kind}, scope => $t->{scope}, name => $t->{name}, session_id => $t->{session_id}, account_id => $t->{account_id}, expires_at => $t->{expires},
@@ -84,8 +84,8 @@ use Hearth::Identity::Password;
             die "FOR UPDATE outside a transaction\n" unless $self->{in_tx};
             my $t = $self->_live_token($b[0]) or return undef; return defined $t->{successor_hash} ? undef : { token_hash => $b[0] };
         }
-        if ($sql =~ /SELECT session_id, account_id FROM identity\.oauth_tokens WHERE token_hash = \? AND client_id = \? AND kind IN \('access', 'refresh'\) AND session_id IS NOT NULL/) {
-            my $t = $self->{tokens}{ $b[0] } or return undef; return undef unless $t->{client_id} eq $b[1] && $t->{kind} =~ /^(access|refresh)$/ && defined $t->{session_id};
+        if ($sql =~ /SELECT session_id, account_id FROM identity\.oauth_tokens WHERE token_hash = \? AND client_id = \? AND kind IN \('access', 'refresh', 'admin'\) AND session_id IS NOT NULL/) {
+            my $t = $self->{tokens}{ $b[0] } or return undef; return undef unless $t->{client_id} eq $b[1] && $t->{kind} =~ /^(access|refresh|admin)$/ && defined $t->{session_id};
             return { session_id => $t->{session_id}, account_id => $t->{account_id} };
         }
         if ($sql =~ /SELECT token_hash, name FROM identity\.oauth_tokens WHERE account_id = \? AND kind = 'personal' AND left\(token_hash, 12\) = \?/) {
@@ -151,15 +151,15 @@ my $in = $st->api_login('Ann@example.com', 'open sesame', ip => '203.0.113.9', u
 ok $in, 'signed in';
 is_deeply [ sort keys %$in ], [qw(account_id email expires_in refresh_token roles scope token)], 'the answer: token, refresh_token, expires_in, account_id, email, roles, scope';
 is $in->{account_id}, 1; is $in->{email}, 'ann@example.com'; is_deeply $in->{roles}, [qw(admin user)], 'roles as a list'; is $in->{expires_in}, 3600, 'the life asked for';
-is $in->{scope}, 'admin', 'an administrator\'s sign-in token carries the admin scope (the person typed the password: the account\'s full power)';
+is $in->{scope}, 'write', 'an administrator\'s sign-in token is write like anyone\'s: the admin abilities take the one-hour admin token of the step-up';
 like $in->{token}, qr/^[A-Za-z0-9]{48}$/, 'a 48-character token'; like $in->{refresh_token}, qr/^[A-Za-z0-9]{48}$/, 'and refresh token'; isnt $in->{token}, $in->{refresh_token};
 is scalar keys %{ $dbh->{sessions} }, 1, 'one session'; my ($sid) = keys %{ $dbh->{sessions} };
 is_deeply [ @{ $dbh->{sessions}{$sid} }{qw(account_id client via user_agent)} ], [ 1, '203.0.113.9', 'api', 'curl/8.5.0' ], 'the session says it is the API\'s, with the client address and user agent';
 is $dbh->{sessions}{$sid}{expires}, $dbh->now + 7 * 86400, 'the session lives session_days';
 my ($acc, $ref) = map { $dbh->{tokens}{ sha256_hex($in->{$_}) } } qw(token refresh_token);
-is_deeply [ @$acc{qw(kind client_id session_id account_id scope)} ], [ 'access', 'hearth-api', $sid, 1, 'admin' ], 'the access token: the API\'s client, bound to the session, scope admin';
+is_deeply [ @$acc{qw(kind client_id session_id account_id scope)} ], [ 'access', 'hearth-api', $sid, 1, 'write' ], 'the access token: the API\'s client, bound to the session, scope write';
 is $acc->{expires}, $dbh->now + 3600, 'for token_seconds';
-is_deeply [ @$ref{qw(kind client_id session_id scope)} ], [ 'refresh', 'hearth-api', $sid, 'admin' ], 'the refresh token too'; is $ref->{expires}, $dbh->now + 7 * 86400, 'for the session\'s life';
+is_deeply [ @$ref{qw(kind client_id session_id scope)} ], [ 'refresh', 'hearth-api', $sid, 'write' ], 'the refresh token too'; is $ref->{expires}, $dbh->now + 7 * 86400, 'for the session\'s life';
 is_deeply last_event(), { account_id => 1, event => 'login.ok', details => { client => '203.0.113.9', via => 'api' } }, 'audited as a sign-in via the API';
 is $dbh->{commits}, 1, 'one transaction';
 # a plain account's sign-in token is write
@@ -182,7 +182,7 @@ delete $dbh->{sessions}{'p' x 48};
 my $me = $st->api_token_resolve($in->{token});
 ok $me, 'the access token resolves';
 is_deeply [ sort keys %$me ], [qw(account_id display_name email expires_at kind name roles scope session_id status token_hash)], 'the resolver\'s shape';
-is_deeply [ @$me{qw(kind scope session_id account_id email status)} ], [ 'session', 'admin', $sid, 1, 'ann@example.com', 'active' ], 'a session token, its scope (admin: she is one), its session named';
+is_deeply [ @$me{qw(kind scope session_id account_id email status)} ], [ 'session', 'write', $sid, 1, 'ann@example.com', 'active' ], 'a session token, its scope (write, though she is an administrator), its session named';
 is_deeply $me->{roles}, [qw(admin user)]; is $me->{name}, undef, 'no name (not personal)';
 is $dbh->{touches}, 1, 'last_used_at touched'; $st->api_token_resolve($in->{token}); is $dbh->{touches}, 1, 'not again within the minute';
 $dbh->now($dbh->now + 61); $st->api_token_resolve($in->{token}); is $dbh->{touches}, 2, 'touched again after a minute';
@@ -203,7 +203,7 @@ my $t0 = $dbh->now;
 my $r1 = $st->api_refresh($in->{refresh_token}, token_seconds => 600);
 ok $r1, 'refreshed'; is_deeply [ sort keys %$r1 ], [qw(expires_in recovered refresh_token token)], 'the answer\'s shape';
 ok !$r1->{recovered}, 'not a recovery'; is $r1->{expires_in}, 600;
-is $dbh->{tokens}{ sha256_hex($r1->{token}) }{scope}, 'admin', 'the new access token keeps the scope of the pair it replaces'; is $dbh->{tokens}{ sha256_hex($r1->{refresh_token}) }{scope}, 'admin', 'the new refresh token too';
+is $dbh->{tokens}{ sha256_hex($r1->{token}) }{scope}, 'write', 'the new access token keeps the scope of the pair it replaces'; is $dbh->{tokens}{ sha256_hex($r1->{refresh_token}) }{scope}, 'write', 'the new refresh token too';
 isnt $r1->{refresh_token}, $in->{refresh_token}, 'a new refresh token'; ok $st->api_token_resolve($r1->{token}), 'the new access token works';
 my $old = $dbh->{tokens}{ sha256_hex($in->{refresh_token}) };
 ok $old, 'the spent row stays'; is $old->{successor_hash}, sha256_hex($r1->{refresh_token}), 'pointing at its successor'; is $old->{rotated}, $t0, 'stamped when';
@@ -254,7 +254,7 @@ my @sql = @{ $dbh->{sql} }; my ($i) = grep { $sql[$_] =~ /FOR UPDATE OF t/ } 0 .
 # ---- personal tokens
 like exception(sub { $st->create_personal_token(1, name => '  ', scope => 'write') }), qr/needs a name/, 'a name is required';
 like exception(sub { $st->create_personal_token(1, name => 'x' x 65) }), qr/at most 64 characters/;
-like exception(sub { $st->create_personal_token(1, name => 'laptop', scope => 'root') }), qr/read, write or admin/, 'the scopes';
+like exception(sub { $st->create_personal_token(1, name => 'laptop', scope => 'root') }), qr/read or write/, 'the scopes';
 like exception(sub { $st->create_personal_token(1, name => 'laptop', days => 0) }), qr/between 1 and 3650 days/;
 like exception(sub { $st->create_personal_token(1, name => 'laptop', days => 'soon') }), qr/between 1 and 3650 days/;
 my $now = $dbh->now;
@@ -266,7 +266,9 @@ is_deeply [ @$prow{qw(kind client_id session_id account_id name scope)} ], [ 'pe
 is $prow->{expires}, $now + 30 * 86400, 'for the days asked';
 $dbh->now($now + 5);
 my $p2 = $st->create_personal_token(1, name => 'phone'); is $dbh->{tokens}{ sha256_hex($p2) }{scope}, 'write', 'write by default'; is $dbh->{tokens}{ sha256_hex($p2) }{expires}, $now + 5 + 365 * 86400, 'a year by default';
-my $p3 = $st->create_personal_token(2, name => 'bobs', scope => 'admin');
+like exception(sub { $st->create_personal_token(2, name => 'bobs', scope => 'admin') }), qr/^admin abilities run on a one-hour admin token from \/auth\/admin-token, never on a personal token$/, 'no personal token of scope admin: the step-up\'s token is the one way';
+like exception(sub { $st->create_personal_token(2, name => 'bobs', scope => 'root') }), qr/^a token's scope is read or write$/, 'and nothing else either';
+my $p3 = $st->create_personal_token(2, name => 'bobs', scope => 'write');
 my $pm = $st->api_token_resolve($p1);
 is_deeply [ @$pm{qw(kind scope name session_id account_id email)} ], [ 'personal', 'read', 'laptop script', undef, 1, 'ann@example.com' ], 'a personal token resolves: kind personal, its scope and name, no session';
 is_deeply $pm->{roles}, [qw(admin user)], 'with the account\'s roles (the scope, not the roles, is what limits it)';
@@ -349,7 +351,7 @@ SKIP: {
             my $a = $self->_acct($email); return undef unless $a && $a->{status} eq 'active' && Hearth::Identity::Password::verify($pw, $a->{hash});
             my $sid = 'sess' . ++$self->{nsess} . ('s' x 40);
             $self->{sessions}{$sid} = { session_id => $sid, account_id => $a->{account_id}, client => $o{ip}, via => 'api', user_agent => $o{ua}, created_at => $self->{now}, last_seen_at => $self->{now}, expires_at => $self->{now} + $o{session_days} * 86400 };
-            my $scope = (grep { $_ eq 'admin' } @{ $a->{roles} }) ? 'admin' : 'write';
+            my $scope = 'write';
             my $acc = $self->_mint(kind => 'access', account_id => $a->{account_id}, session_id => $sid, scope => $scope, expires => $self->{now} + $o{token_seconds});
             my $ref = $self->_mint(kind => 'refresh', account_id => $a->{account_id}, session_id => $sid, scope => $scope, expires => $self->{now} + $o{session_days} * 86400);
             $self->_audit($a->{account_id}, 'login.ok', { client => $o{ip}, via => 'api' });
@@ -437,7 +439,7 @@ SKIP: {
     ok $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('throttled') }/, 'and the badips rule does not read it';
     $fs->{failures} = [];
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => ' Ann@example.com ', password => 'open sesame' })->status_is(200)->json_is('/email', 'ann@example.com')->json_is('/account_id', 1)
-      ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'admin')->json_is('/expires_in', 3600)->json_is('/token_type', 'Bearer')->header_is('Cache-Control', 'no-store');
+      ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'write')->json_is('/expires_in', 3600)->json_is('/token_type', 'Bearer')->header_is('Cache-Control', 'no-store');
     my $in = $t->tx->res->json; like $in->{token}, qr/^[A-Za-z0-9]{48}$/, 'a token'; like $in->{refresh_token}, qr/^[A-Za-z0-9]{48}$/, 'a refresh token';
     # the index, with the token: the twelve abilities with their who and scope, a placeholder in braces
     my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1' => $auth->($in->{token}))->status_is(200)->tx->res->json->{abilities} };
@@ -482,7 +484,7 @@ SKIP: {
 
     # ---- the token checked
     $t->get_ok('/api/v1/auth/introspect' => $auth->($A))->status_is(200)->json_is('/active', $T)->json_is('/account_id', 1)->json_is('/email', 'ann@example.com')->json_is('/display_name', 'Ann')
-      ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'admin')->json_is('/kind', 'session')->json_is('/name', undef)->json_like('/expires_at', qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'ISO 8601 UTC');
+      ->json_is('/roles', [qw(admin user)])->json_is('/scope', 'write')->json_is('/kind', 'session')->json_is('/name', undef)->json_like('/expires_at', qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'ISO 8601 UTC');
     $t->get_ok('/api/v1/auth/introspect')->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'no token');
     is scalar(grep { /^token refused/ } @warned), 0, 'a call without any credential writes no journal line';
     $t->get_ok('/api/v1/auth/introspect' => $auth->('x' x 48))->status_is(401)->json_is('/error', 'not signed in');
@@ -500,7 +502,7 @@ SKIP: {
     $t->post_ok('/api/v1/auth/refresh' => \%from => json => { refresh_token => 'x' x 48 })->status_is(401)->json_is('/error', 'that refresh token is not valid any more: sign in again')->header_is('WWW-Authenticate', 'Bearer');
     $t->post_ok('/api/v1/auth/refresh' => \%from => json => { refresh_token => $A })->status_is(401, 'an access token is not a refresh token');
     my $r1 = $t->post_ok('/api/v1/auth/refresh' => \%from => json => { refresh_token => $R })->status_is(200)->json_is('/recovered', $F)->json_is('/expires_in', 3600)->json_is('/token_type', 'Bearer')->tx->res->json;
-    isnt $r1->{refresh_token}, $R, 'a new refresh token'; $t->get_ok('/api/v1/auth/introspect' => $auth->($r1->{token}))->status_is(200)->json_is('/scope', 'admin', 'the new access token works and keeps the scope');
+    isnt $r1->{refresh_token}, $R, 'a new refresh token'; $t->get_ok('/api/v1/auth/introspect' => $auth->($r1->{token}))->status_is(200)->json_is('/scope', 'write', 'the new access token works and keeps the scope');
     $fs->{now} += 100;
     my $r2 = $t->post_ok('/api/v1/auth/refresh' => \%from => json => { refresh_token => $R })->status_is(200)->json_is('/recovered', $T, 'the same refresh token within 300 s: honoured, flagged recovered')->tx->res->json;
     $t->get_ok('/api/v1/auth/introspect' => $auth->($r2->{token}))->status_is(200, 'and its pair works');
@@ -531,32 +533,36 @@ SKIP: {
     # ---- personal tokens: made, listed, used, the scope rule, revoked
     $t->get_ok('/api/v1/auth/tokens' => $auth->($A2))->status_is(200)->json_is('/items', [])->json_is('/total', 0);
     $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { scope => 'read' })->status_is(400)->json_is('/error', 'a token needs a name');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x', scope => 'root' })->status_is(400)->json_is('/error', 'a token\'s scope is read, write or admin');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x', scope => 'root' })->status_is(400)->json_is('/error', 'a token\'s scope is read or write');
     $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x', expires_days => 0 })->status_is(400)->json_is('/error', 'a token lives between 1 and 3650 days');
     $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'x' x 65 })->status_is(400)->json_is('/error', 'a token\'s name is at most 64 characters', 'the store\'s own checks come through');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => 'ops', scope => 'admin' })->status_is(403)->json_is('/error', 'needs an admin token', 'a write token cannot mint admin');
-    my $ops = $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'ops', scope => 'admin', expires_days => 30 })->status_is(201)->json_is('/name', 'ops')->json_is('/scope', 'admin')->tx->res->json;
+    my $not_personal = 'admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token';
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, 'no personal token of scope admin, for anyone');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'ops', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal, '... an administrator included');
+    my $ops = $t->post_ok('/api/v1/auth/tokens' => $auth->($A2) => json => { name => 'ops', scope => 'write', expires_days => 30 })->status_is(201)->json_is('/name', 'ops')->json_is('/scope', 'write')->tx->res->json;
     is_deeply [ sort keys %$ops ], [qw(expires_at id name scope token)], 'the answer: the token once, its id, name, scope, expiry';
     like $ops->{token}, qr/^[A-Za-z0-9]{48}$/; like $ops->{id}, qr/^[0-9a-f]{12}$/; like $ops->{expires_at}, qr/^\d{4}-\d\d-\d\dT/, 'ISO';
-    is_deeply $fs->{audit}[-1], { account_id => 1, event => 'token.created', details => { id => $ops->{id}, name => 'ops', scope => 'admin', days => 30 } }, 'the store\'s row, and no second one';
+    is_deeply $fs->{audit}[-1], { account_id => 1, event => 'token.created', details => { id => $ops->{id}, name => 'ops', scope => 'write', days => 30 } }, 'the store\'s row, and no second one';
     my $phone = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => ' phone ', scope => 'read' })->status_is(201)->json_is('/name', 'phone')->json_is('/scope', 'read', 'bob makes a read token')->tx->res->json;
     my $script = $t->post_ok('/api/v1/auth/tokens' => $auth->($BA) => json => { name => 'script' })->status_is(201)->json_is('/scope', 'write', 'write by default')->tx->res->json;
     # the tokens work, and say what they are
     $t->get_ok('/api/v1/auth/introspect' => $auth->($phone->{token}))->status_is(200)->json_is('/kind', 'personal')->json_is('/name', 'phone')->json_is('/scope', 'read')->json_is('/email', 'bob@example.com');
     $t->get_ok('/api/v1/auth/tokens' => $auth->($phone->{token}))->status_is(200)->json_is('/total', 2)->json_is('/items/0/name', 'script')->json_is('/items/0/current', $F)->json_is('/items/1/name', 'phone')->json_is('/items/1/current', $T, 'newest first, the current one marked');
     $t->post_ok('/api/v1/auth/tokens' => $auth->($phone->{token}) => json => { name => 'more' })->status_is(403)->json_is('/error', 'this token may only read', 'a read token on a write ability');
-    $t->post_ok('/api/v1/auth/tokens' => $auth->($script->{token}) => json => { name => 'up', scope => 'admin' })->status_is(403)->json_is('/error', 'needs an admin token');
+    $t->post_ok('/api/v1/auth/tokens' => $auth->($script->{token}) => json => { name => 'up', scope => 'admin' })->status_is(400)->json_is('/error', $not_personal);
     $t->post_ok('/api/v1/auth/logout' => $auth->($phone->{token}))->status_is(400)->json_is('/error', 'a personal token is revoked, not signed out');
     $t->get_ok('/api/v1/auth/tokens' => $auth->($A2))->json_is('/total', 1)->json_is('/items/0/id', $ops->{id}, 'ann sees only hers');
     $t->delete_ok("/api/v1/auth/tokens/$phone->{id}" => $auth->($A2))->status_is(404)->json_is('/error', 'no such token of yours', 'ann cannot revoke bob\'s');
     $t->delete_ok("/api/v1/auth/tokens/$phone->{id}" => $auth->($BA))->status_is(200)->json_is('/ok', $T);
     $t->get_ok('/api/v1/auth/introspect' => $auth->($phone->{token}))->status_is(401, 'the revoked token opens nothing');
     $t->delete_ok("/api/v1/auth/tokens/$phone->{id}" => $auth->($BA))->status_is(404, 'gone is gone');
-    # an admin token with the admin role passes need_admin; the admin role without an admin token does not (bob has neither)
+    # an admin ability takes the one-hour admin token alone (t/66 walks the step-up that mints it): an administrator's sign-in
+    # or personal token is told where to get one, a plain account that it lacks the role
     $t->app->ability(id => 'admin-probe', title => 'Probe', method => 'GET', path => '/test/admin', who => 'admin', summary => 'A probe.', response => '{}', handler => sub ($c) { $c->render(json => { by => $c->api_current->{email} }) });
-    $t->get_ok('/api/v1/test/admin' => $auth->($ops->{token}))->status_is(200)->json_is('/by', 'ann@example.com', 'the admin personal token runs an admin ability');
-    $t->get_ok('/api/v1/test/admin' => $auth->($A2))->status_is(200, 'so does her sign-in token (scope admin)');
-    $t->get_ok('/api/v1/test/admin' => $auth->($script->{token}))->status_is(403)->json_is('/error', 'needs an admin token');
+    my $needed = 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
+    $t->get_ok('/api/v1/test/admin' => $auth->($ops->{token}))->status_is(403)->json_is('/error', $needed)->json_is('/how', '/auth/admin-token', 'an administrator\'s personal token does not run an admin ability');
+    $t->get_ok('/api/v1/test/admin' => $auth->($A2))->status_is(403)->json_is('/error', $needed, 'nor does her sign-in token');
+    $t->get_ok('/api/v1/test/admin' => $auth->($script->{token}))->status_is(403)->json_is('/error', 'needs the admin role', 'a plain account lacks the role first');
 
     # ---- the password
     $t->post_ok('/api/v1/auth/password' => $auth->($BA) => json => { current => 'open sesame' })->status_is(400)->json_is('/error', 'current and new are required');

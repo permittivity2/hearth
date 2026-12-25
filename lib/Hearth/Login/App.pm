@@ -14,6 +14,7 @@ use Hearth::Util ();
 use Hearth::Quotas ();
 use Hearth::Identity::Account ();
 use Hearth::Identity::Admin ();
+use Hearth::Identity::TOTP ();
 use Hearth::API::Abilities ();
 use Hearth::API::Reference ();
 use Hearth::Markdown ();
@@ -48,6 +49,16 @@ use Hearth::Markdown ();
 #   POST /account/sessions/clear    sign out everywhere else
 #   POST /account/recovery          recovery_email: another address a forgot-password link may go to (empty clears it)
 #   POST /account/tokens/revoke     id: revoke one of the account's personal API tokens
+#   POST /account/second-factor/totp      start enrolling an authenticator app (Security): the page then shows the QR, the key
+#                                         in letters and the ten recovery codes, once
+#   POST /account/second-factor/confirm   code: the app's first code; the factor counts from then on
+#   POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
+# The second factor (docs/login.md, "The second factor"): an administrator's session proves it once an hour for the
+# admin page -- under('/admin') sends a session whose proof is older to /second-factor and back, and an admin without
+# a factor to the account page's Security block to enrol:
+#   GET  /second-factor             the code form (?next=/admin/... to go back to)
+#   POST /second-factor             code (six digits from the app, or a recovery code) -> the session's second_factor_at is
+#                                   now, back to next; a wrong code 401 and the form, five wrong in ten minutes 429
 #   GET  /account/api               the API as this account may use it (docs/login.md "The API"): the abilities from
 #                                   Hearth::API::Abilities -- the user ones, and for an administrator the admin group marked as
 #                                   needing the one-hour admin token -- each with its page (Hearth::API::Reference), how to install
@@ -127,6 +138,8 @@ has max_failures => sub ($self) { my $f = $self->hearth->{features}{login}; (ref
 has cookie_name  => 'hearth_session';
 has oauth_access_seconds => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{oauth_access_seconds} : undef) // 3600 };
 has reset_hours  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{reset_hours} : undef) // 2 };
+# does the admin page ask administrators for the second factor (on unless features.login.admin_second_factor says false)
+has admin_second_factor => sub ($self) { my $f = $self->hearth->{features}{login}; my $v = ref $f eq 'HASH' ? $f->{admin_second_factor} : undef; defined $v ? Hearth::Util::bool($v) : 1 };
 has invite_days  => sub ($self) { my $f = $self->hearth->{features}{login}; (ref $f eq 'HASH' ? $f->{invite_days} : undef) // 7 };
 has mailer       => sub ($self) { Hearth::Mailer->for_suite($self->hearth) };
 has fleet_overview_file => sub ($self) { Hearth::Fleet::Overview::file() };     # what the fleet feature's timer writes on a master (the fallback here)
@@ -224,7 +237,13 @@ sub startup ($self) {
     $act->post('/sessions/clear')->to('main#sessions_clear');
     $act->post('/recovery')->to('main#recovery_set');
     $act->post('/tokens/revoke')->to('main#token_revoke');
+    $act->post('/second-factor/totp')->to('main#totp_enrol');
+    $act->post('/second-factor/confirm')->to('main#totp_confirm');
+    $act->post('/second-factor/off')->to('main#totp_off');
     $me->get('/suggest')->to('main#account_suggest');      # the account's own addresses for the Block/Unblock box
+    # the admin page's step-up: the code form, and the code (from a page of ours)
+    $r->get('/second-factor')->to('main#second_factor_form');
+    $r->under('/second-factor')->to('main#same_origin')->post('/')->to('main#second_factor');
     # the click-to-block link from a mail: GET only shows, POST (from a page of ours) blocks
     $r->get('/block/:token')->to('main#block_form');
     # OAuth2 for the suite's own apps that cannot ride the cookie (Roundcube): code, token, who, is-it-live
@@ -313,8 +332,19 @@ sub same_origin ($c) {
 
 sub account ($c, %o) {
     my $s = $c->current;
+    my $store = $c->app->store;
     my %d = $c->account_data;
+    # the second factor (identity 011): the enrolled app, or a pending enrolment with its key for the QR; the last step-ups
+    my $sf = $c->factor_of($s->{account_id});
+    my $pending = ($sf && !$sf->{confirmed}) ? eval { $store->pending_totp($s->{account_id}) } : undef;
+    my $otpauth = defined $pending ? Hearth::Identity::TOTP::otpauth($pending, $s->{email}, $c->app->base_domain) : undef;
+    my @step_ups = ($sf && $sf->{confirmed}) ? map { audit_row($_) } eval { $store->step_ups($s->{email}, 5) } : ();
+    # the Tokens block says what the identity 011 migration did to a personal token of scope admin, while that row is recent
+    my @revoked_admin = grep { ($_->{detail}{reason} // '') =~ /admin token/ } map { audit_row($_) } eval { $store->audit_rows(email => $s->{email}, event => 'token.revoked', limit => 20) };
     $c->stash(s => $s, own_domain => $c->own_domain, %d, notice => $o{notice} // $c->flash('notice'), error => $o{error} // $c->flash('error'),
+              sf => $sf, pending_key => $pending, otpauth => $otpauth, qr => (defined $otpauth ? qr_data_uri($otpauth) : undef),
+              recovery_codes => $o{recovery_codes}, recovery_left => (($sf && $sf->{confirmed}) ? eval { $store->recovery_codes_left($s->{account_id}) } // 0 : 0),
+              step_ups => \@step_ups, admin_factor => ((is_admin($s) && $c->app->admin_second_factor) ? 1 : 0), revoked_admin => \@revoked_admin,
               nav => $c->account_nav(\%d), nav_label => 'Your account', nav_anchors => 1);
     return $c->render('account', status => ($o{error} ? 400 : 200));
 }
@@ -346,6 +376,7 @@ sub account_nav ($c, $d, $active = 'addresses') {
                { key => 'block-one',  href => $to->('block-one'),   label => 'Block/Unblock an address' },
                ($d->{blocklink} ? { key => 'footer-link', href => $to->('footer-link'), label => 'The footer link in your mail' } : ()),
                { key => 'password',   href => $to->('password'),    label => 'Password' },
+               { key => 'security',   href => $to->('security'),    label => 'Security' },
                { key => 'recovery',   href => $to->('recovery'),    label => 'Recovery address' },
                { key => 'sessions',   href => $to->('sessions'),    label => 'Sessions', badge => scalar @{ $d->{sessions} } },
                { key => 'tokens',     href => $to->('tokens'),      label => 'Tokens', badge => scalar @{ $d->{tokens} } },
@@ -477,6 +508,101 @@ sub token_revoke ($c) {
     return $c->redirect_to('/account');
 }
 
+# ---- the second factor (docs/login.md, "The second factor") ----------------------------------------------------
+#
+# An authenticator app (TOTP) enrolled from the account page's Security block, with ten recovery codes shown once;
+# the identity store does the arithmetic and keeps the rows. An administrator's session proves it once an hour for
+# the admin page: admin_only sends a stale session to /second-factor and back. The wrong-code throttle is the store's
+# count of second_factor.failed rows (five in ten minutes), as the sign-in's is.
+
+use constant NEED_FACTOR => 'The admin page needs a second factor: set up an authenticator app here first.';
+
+# the account's factor, or undef -- a store that cannot say (the tables not there yet) counts as none enrolled
+sub factor_of ($c, $id) { return scalar eval { $c->app->store->second_factor_of($id) } }
+# has the session proved the factor within the hour
+sub stepped_up ($s) { return (defined $s->{second_factor_epoch} && $s->{second_factor_epoch} > time - Hearth::Identity::Store::ADMIN_TOKEN_SECONDS) ? 1 : 0 }
+# too many wrong codes for the account lately: refuse before looking at this one (and say so in the journal)
+sub code_throttled ($c, $s) {
+    return 0 if (eval { $c->app->store->second_factor_tries($s->{account_id}, 10) } // 0) < Hearth::Identity::Store::SECOND_FACTOR_TRIES;
+    $c->app->log->warn('second-factor code refused for ' . Hearth::Util::one_line($s->{email}) . ' from ' . $c->tx->remote_address . ': too many wrong codes');
+    $c->res->headers->header('Retry-After' => 600);
+    return 1;
+}
+# a wrong code: the audit row the throttle counts, and a journal line
+sub code_wrong ($c, $s) {
+    eval { $c->app->store->second_factor_failed($s->{account_id}, client => $c->tx->remote_address, via => 'page') };
+    $c->app->log->warn('second-factor code wrong for ' . Hearth::Util::one_line($s->{email}) . ' from ' . $c->tx->remote_address);
+    return 1;
+}
+use constant CODE_WRONG     => 'That code is not right. Enter the six digits the app shows now, or a recovery code.';
+use constant CODE_THROTTLED => 'Too many wrong codes. Wait ten minutes and try again.';
+use constant CODE_BROKEN    => 'The second factor could not be checked on this node; its log says why.';
+# the QR the authenticator app scans, as a PNG data URI -- when Imager::QRCode is installed (libimager-qrcode-perl, which
+# the login feature installs); undef otherwise, and the key in letters with the otpauth link stand alone
+sub qr_data_uri ($text) {
+    return undef unless eval { require Imager::QRCode; 1 };
+    my $img = eval { Imager::QRCode->new(size => 5, margin => 2, level => 'M', casesensitive => 1, lightcolor => Imager::Color->new(255, 255, 255), darkcolor => Imager::Color->new(0, 0, 0))->plot($text) } or return undef;
+    my $png = '';
+    $img->write(data => \$png, type => 'png') or return undef;
+    return 'data:image/png;base64,' . Mojo::Util::b64_encode($png, '');
+}
+
+# GET /second-factor: the code form, for a signed-in account with a confirmed app (one without is sent to enrol)
+sub second_factor_form ($c, %o) {
+    my $s = $c->current or return $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->to_string));
+    my $f = $c->factor_of($s->{account_id});
+    unless ($f && $f->{confirmed}) { $c->flash(notice => NEED_FACTOR); return $c->redirect_to('/account#security') }
+    $c->res->headers->cache_control('no-store');
+    $c->stash(s => $s, next => $c->param('next') // '', error => $o{error});
+    return $c->render('second_factor', status => $o{status} // 200);
+}
+# POST /second-factor: the code; right, and the session's proof is now, back to next (a page under /admin)
+sub second_factor ($c) {
+    my $s = $c->current or return $c->redirect_to('/login?next=%2Fsecond-factor');
+    my $store = $c->app->store;
+    return $c->second_factor_form(error => CODE_THROTTLED, status => 429) if $c->code_throttled($s);
+    my $how = eval { $store->second_factor_ok($s->{account_id}, $c->param('code') // '', via => 'page') };
+    if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->second_factor_form(error => CODE_BROKEN, status => 500) }
+    unless ($how) { $c->code_wrong($s); return $c->second_factor_form(error => CODE_WRONG, status => 401) }
+    $store->admin_step_up($s->{account_id}, $s->{session_id}, token => 0, method => $how, via => 'page', client => $c->tx->remote_address);
+    return $c->redirect_to(_admin_next($c->param('next')));
+}
+# where to go after the step-up: a page under /admin, else the admin home
+sub _admin_next ($next) { return (defined $next && $next =~ m{^/admin(?:/[A-Za-z0-9_./-]*)?(?:\?[A-Za-z0-9_.%=&@+-]*)?$} && $next !~ m{//}) ? $next : '/admin' }
+
+# POST /account/second-factor/totp: start enrolling; the page shows the QR, the key and the recovery codes, once
+sub totp_enrol ($c) {
+    my $s = $c->current;
+    my $e = eval { $c->app->store->enrol_totp($s->{account_id}) } or return $c->account(error => ucfirst(Hearth::Util::errmsg($@)) . '.');
+    return $c->account(recovery_codes => $e->{recovery_codes}, notice => 'Scan the code with your authenticator app and keep the recovery codes, then enter the code the app shows to finish.');
+}
+# POST /account/second-factor/confirm: the app's first code; the factor counts from now on
+sub totp_confirm ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
+    my $ok = eval { $store->confirm_totp($s->{account_id}, $c->param('code') // '', via => 'page') };
+    if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->account(error => CODE_BROKEN) }
+    unless ($ok) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
+    $c->flash(notice => 'Your authenticator app is enrolled.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' The admin page asks for a code from it once an hour.' : ''));
+    return $c->redirect_to('/account#security');
+}
+# POST /account/second-factor/off: a current code (or a recovery code), and the app with its codes goes
+sub totp_off ($c) {
+    my $s = $c->current;
+    my $store = $c->app->store;
+    my $f = $c->factor_of($s->{account_id}) or return $c->account(error => 'No authenticator app is enrolled.');
+    if ($f->{confirmed}) {
+        return $c->account(error => CODE_THROTTLED) if $c->code_throttled($s);
+        my $how = eval { $store->second_factor_ok($s->{account_id}, $c->param('code') // '', via => 'page') };
+        if (my $e = $@) { $c->app->log->error('second factor: ' . Hearth::Util::errmsg($e)); return $c->account(error => CODE_BROKEN) }
+        unless ($how) { $c->code_wrong($s); return $c->account(error => CODE_WRONG) }
+    }
+    $store->remove_second_factor($s->{account_id}, via => 'page');
+    $c->flash(notice => 'The authenticator app is turned off and its recovery codes are void.' . ((is_admin($s) && $c->app->admin_second_factor) ? ' Set one up again before using the admin page.' : ''));
+    return $c->redirect_to('/account#security');
+}
+
 # GET /account/api: the API as this account may use it (docs/login.md "The API"). The abilities are Hearth::API::Abilities'
 # records -- the contract the API daemon registers from; nothing is asked of the daemon, which may run on another node --
 # the user ones for everyone and the admin group for an account holding the admin role, grouped as llms.txt groups them,
@@ -524,12 +650,18 @@ sub api_in_suite ($c) {
 
 sub is_admin ($s) { return $s && grep { $_ eq 'admin' } split /,/, ($s->{roles} // '') }
 
-# under('/admin'): signed in with the admin role, else off to the form (or 403)
+# under('/admin'): signed in with the admin role, else off to the form (or 403); then the second factor, unless the suite
+# switched it off -- a session that proved it within the hour goes on, one that has not is sent to /second-factor and
+# back here, an administrator without an enrolled app to the Security block to enrol
 sub admin_only ($c) {
     my $s = $c->current;
     if (!$s) { $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string)); return undef }
-    return 1 if is_admin($s);
-    $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403);
+    unless (is_admin($s)) { $c->render(text => "The admin page is for accounts with the admin role.\n", status => 403); return undef }
+    return 1 unless $c->app->admin_second_factor;
+    my $f = $c->factor_of($s->{account_id});
+    unless ($f && $f->{confirmed}) { $c->flash(notice => NEED_FACTOR); $c->redirect_to('/account#security'); return undef }
+    return 1 if stepped_up($s);
+    $c->redirect_to('/second-factor?next=' . Mojo::Util::url_escape($c->req->url->path_query));
     return undef;
 }
 
@@ -732,7 +864,7 @@ sub admin_account_page ($c, $a, %o) {
     my @recent = map { audit_row($_) } @audit[0 .. ($#audit < 9 ? $#audit : 9)];
     return $c->admin_render('admin_account', active => 'accounts', a => $a, roles => \@roles, sessions => scalar @sessions, last_login => $last_login, recent => \@recent,
                             limits => $c->limits, has_password => (eval { $store->password_hash($a->{account_id}) } ? 1 : 0), me => ($a->{account_id} == $s->{account_id} ? 1 : 0),
-                            store_features => [ $c->store_features ], %o);
+                            store_features => [ $c->store_features ], sf => $c->factor_of($a->{account_id}), %o);
 }
 
 # POST /admin/accounts: a new account with a password (the Invite page's second form)
@@ -1385,6 +1517,9 @@ form+form{margin-top:var(--space-6)}.check{min-height:40px;margin-right:var(--sp
 .table small.sub{display:block;color:var(--text-muted);font-size:var(--app-xs)}
 @media (max-width:860px){.kv{grid-template-columns:1fr}.kv dt{margin-top:var(--space-2)}}
 .sessions{list-style:none;color:var(--text-secondary);font-size:var(--app-sm)}.sessions li{padding:var(--space-2) 0;border-top:1px solid var(--border);overflow-wrap:anywhere}.sessions li:first-child{border-top:none;padding-top:0}
+/* the second factor: the QR on a white card (an app's camera wants contrast), the key in groups, the recovery codes as a block to copy */
+img.qr{display:block;background:#fff;padding:var(--space-2);border-radius:var(--radius-sm);width:200px;height:200px;image-rendering:pixelated}
+code.key{font-size:var(--app-md);letter-spacing:.06em;overflow-wrap:anywhere}pre.codes{font-size:var(--app-md);line-height:1.6;padding:var(--space-3) var(--space-4);background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);max-width:20rem;user-select:all}
 .app__main .btn{min-height:40px}code{font-size:var(--app-sm)}
 /* a row the filter box hid (.item is a flex box, so [hidden] alone would not do) */
 .item[hidden]{display:none}.item .check{min-height:0;margin:0}.item .check>span{overflow-wrap:anywhere}
@@ -1556,6 +1691,23 @@ window.addEventListener('hashchange',show);show()})();
   <div class="form-row"><label class="form-label" for="password2">Password, again</label>
   <input class="form-input" id="password2" name="password2" type="password" autocomplete="new-password" required minlength="10"></div>
   <div class="form-actions"><button type="submit" class="btn btn-primary">Set password</button></div>
+</div></form>
+</div>
+
+@@ second_factor.html.ep
+%# the admin page's step-up: one code, back to where the admin was going
+% layout 'hearth', title => 'Confirm it is you', app_name => 'Sign in', menu_email => $s->{email};
+<div class="narrow">
+<h1>Confirm it is you</h1>
+% if ($error) {
+<p class="banner banner--error error"><%= $error %></p>
+% }
+<p class="lead">The admin page asks for your second factor once an hour. Enter the six-digit code your authenticator app shows, or one of your recovery codes.</p>
+<form method="post" action="/second-factor" class="panel"><div class="panel__body">
+  <input type="hidden" name="next" value="<%= $next %>">
+  <div class="form-row"><label class="form-label" for="code">Code</label>
+  <input class="form-input" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required autofocus></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Continue</button><a class="btn btn-ghost" href="/account#security">Your account</a></div>
 </div></form>
 </div>
 
@@ -1743,6 +1895,45 @@ window.addEventListener('hashchange',show);show()})();
 </form>
 </div></section>
 
+<section class="panel" id="security"><div class="panel__head"><h2 class="panel__title">Security</h2></div><div class="panel__body">
+% if ($sf && $sf->{confirmed}) {
+<p>An authenticator app is enrolled since <%= when_text($sf->{enrolled_at}) %><%= $sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '' %>. <%= $recovery_left %> recovery code<%= $recovery_left == 1 ? '' : 's' %> left<%= $recovery_left ? ' -- each works once in place of the app' : ': turn the app off and set it up again for new ones' %>.<%= $admin_factor ? ' The admin page and the API\'s admin abilities ask for a code from it once an hour.' : '' %></p>
+<form method="post" action="/account/second-factor/off">
+  <div class="form-row"><label class="form-label" for="off-code">Turn it off <small>(a current code from the app, or a recovery code)</small></label>
+  <input class="form-input" id="off-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-danger">Turn the authenticator app off</button></div>
+</form>
+%   if (@$step_ups) {
+<h3>Last step-ups</h3>
+<ul class="sessions">
+%     for my $u (@$step_ups) {
+<li><%= when_text($u->{at}) %> · <%= ($u->{detail}{via} // '') eq 'api' ? 'through the API' : 'on the admin page' %><%= ($u->{detail}{method} // '') eq 'recovery' ? ' with a recovery code' : '' %><%= length($u->{client} // '') ? " · from $u->{client}" : '' %></li>
+%     }
+</ul>
+%   }
+% } elsif (defined $pending_key) {
+<p>Scan this with your authenticator app (Google Authenticator, Aegis, 1Password, Apple Passwords and the like), or type the key into it, then enter the six-digit code the app shows to finish. Nothing counts until you do.</p>
+%   if ($qr) {
+<p><img class="qr" src="<%= $qr %>" alt="QR code for the authenticator app" width="200" height="200"></p>
+%   }
+<p>Key: <code class="key"><%= join ' ', $pending_key =~ /.{1,4}/g %></code> (time-based, SHA1, six digits, 30 seconds)<br><a href="<%= $otpauth %>">Open in an authenticator app on this device</a></p>
+%   if ($recovery_codes) {
+<h3>Your recovery codes</h3>
+<p>Each works once in place of the app, for the day the phone is lost. Keep them where you keep passwords: they are not shown again.</p>
+<pre class="codes"><%= join "\n", @$recovery_codes %></pre>
+%   }
+<form method="post" action="/account/second-factor/confirm">
+  <div class="form-row"><label class="form-label" for="confirm-code">The code the app shows now</label>
+  <input class="form-input" id="confirm-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" required></div>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">Confirm</button></div>
+</form>
+<form method="post" action="/account/second-factor/totp"><div class="form-actions"><button type="submit" class="btn btn-ghost">Start over with a new key</button></div></form>
+% } else {
+<p>Second factor: none.<%= $admin_factor ? ' As an administrator you need one: the admin page and the API\'s admin abilities ask for a six-digit code from an authenticator app once an hour, on top of your password.' : ' An authenticator app on your phone adds a six-digit code to your password for administrator work; a plain account may set one up all the same.' %></p>
+<form method="post" action="/account/second-factor/totp"><div class="form-actions"><button type="submit" class="btn btn-primary">Set up an authenticator app</button></div></form>
+% }
+</div></section>
+
 <section class="panel" id="recovery"><div class="panel__head"><h2 class="panel__title">Recovery address</h2></div><div class="panel__body">
 <p>Where a "forgot your password" link is mailed. Without one it goes to your mailbox here -- the one you may be locked out of when you need the link. Another address of yours; leave the box empty to clear it.</p>
 <form method="post" action="/account/recovery">
@@ -1764,7 +1955,10 @@ window.addEventListener('hashchange',show);show()})();
 </div></section>
 
 <section class="panel" id="tokens"><div class="panel__head"><h2 class="panel__title">Tokens <small>(<%= scalar @$tokens %>)</small></h2></div><div class="panel__body">
-<p>Personal tokens made through the API at <code>api.<%= app->base_domain %></code> (<a href="/account/api">what it offers you</a>): a script or an app holding one acts as you, within its scope, until it expires or you revoke it here. Revoke any you do not recognise -- whatever holds it is out at once.</p>
+<p>Personal tokens made through the API at <code>api.<%= app->base_domain %></code> (<a href="/account/api">what it offers you</a>): a script or an app holding one acts as you, within its scope, until it expires or you revoke it here. Revoke any you do not recognise -- whatever holds it is out at once. No personal token runs the admin abilities: those take a one-hour admin token, minted with a code from your authenticator app (Security, above).</p>
+% if (@$revoked_admin) {
+<p class="banner banner--info">On <%= when_text($revoked_admin->[0]{at}) %> <%= @$revoked_admin == 1 ? 'your personal token ' . (defined $revoked_admin->[0]{detail}{name} ? "\"$revoked_admin->[0]{detail}{name}\" " : '') . 'of scope admin was' : scalar(@$revoked_admin) . ' personal tokens of scope admin were' %> revoked by the upgrade: admin abilities run on the one-hour admin token now.</p>
+% }
 % if (@$tokens) {
 <div class="rows">
 % for my $k (@$tokens) {
@@ -1949,6 +2143,7 @@ curl -s -K ~/.config/hearth-api/curlrc '<%= $b %>/api/v1/account'</code></pre>
   <dt>Last sign-in</dt><dd><%= $last_login ? when_text($last_login->{at}) : 'none among the last 200 events of this account' %></dd>
   <dt>Sessions</dt><dd><%= $sessions %> open</dd>
   <dt>Password</dt><dd><%= $has_password ? 'set' : 'none yet: an invitation link sets the first one' %></dd>
+  <dt>Second factor</dt><dd><%= $sf && $sf->{confirmed} ? 'authenticator app since ' . when_text($sf->{enrolled_at}) . ($sf->{last_used_at} ? ', last used ' . when_text($sf->{last_used_at}) : '') : $sf ? 'an authenticator app enrolment was started, not confirmed' : 'none' . ($has_admin ? ' -- the admin page and the API\'s admin abilities will ask for one' : '') %><% if ($sf && !$me) { %> (<code>sudo hearth account 2fa reset <%= $a->{email} %></code> on the administrator box removes it)<% } %></dd>
 </dl>
 </div></section>
 

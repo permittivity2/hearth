@@ -12,7 +12,8 @@ every ability is documented **on the same address** with a ready-to-run example 
 token, and for the asker alone: the reference is a per-login thing, nothing of it is public.
 
 Browser apps never carry a token (they ride the login's cookie as before); everything else holds a
-token in a file of its own, mode 0600. The daemon reads and writes the identity store in-process --
+token in a file of its own, mode 0600. The administrator's abilities take one token only, the **one-hour
+admin token** an administrator gets by proving a second factor (below, "Tokens"). The daemon reads and writes the identity store in-process --
 accounts, sessions, tokens, aliases, blocks, audit: the same `Hearth::Identity::Store` the login and
 the account page use -- so it needs `identity` here but not `login`: sessions and tokens live in the
 database, and any node with identity can answer.
@@ -42,8 +43,8 @@ behind the edge.
 
 Only hashes are stored; a token is shown once; `Authorization: Bearer <token>` is the one place a
 token is read -- no cookie, no `?token=`, no HTTP Basic (the sign-in itself is the one ability that
-takes Basic, below; on every other a Basic header is the usual `401 not signed in`). Three kinds, all
-in `identity.oauth_tokens` (migration `identity/010`):
+takes Basic, below; on every other a Basic header is the usual `401 not signed in`). Four kinds, all
+in `identity.oauth_tokens` (migrations `identity/010` and `011`):
 
 1. **Sign-in tokens.** `POST /api/v1/auth/login` `{email, password}` makes a session, like the sign-in
    page (the audit says `via: api`; the account page's sessions list shows it), and answers `{token,
@@ -75,17 +76,37 @@ in `identity.oauth_tokens` (migration `identity/010`):
    once; they have no session (a script or an AI client keeps working after the person signs out),
    `last_used_at` is touched at most once a minute, and the account page lists them with a Revoke
    button -- what a person sees when they wonder what still has their account. `hearth api tokens
-   <email>` lists them from the terminal; `hearth api tokens revoke <email> <id>` ends one.
+   <email>` lists them from the terminal; `hearth api tokens revoke <email> <id>` ends one. Scope `read`
+   or `write`: there is no personal token for the admin abilities (`scope: admin` answers 400 "admin
+   abilities run on a one-hour admin token from /auth/admin-token, never on a personal token"; the ones made
+   before `identity/011` were revoked by that migration, and the account page says so).
+4. **The admin token: the step-up.** `POST /api/v1/auth/admin-token` with a **sign-in token** of an account
+   holding the admin role and `{"code": "123456"}` -- the six digits the account's authenticator app shows
+   (`docs/login.md`, "The second factor") -- or `{"recovery_code": "..."}` answers `{"token", "expires_in": 3600,
+   "expires_at", "scope": "admin"}`: a token of kind `admin`, bound to the same session, good for an hour, no
+   refresh (step up again). It is the one token every admin ability takes; `GET /auth/introspect` says `"kind":
+   "admin"` and when the hour is up. Without an enrolled app the answer is `403 {"error": "an administrator
+   needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how":
+   "/auth/second-factor"}`; a wrong code `401 {"error": "that code is not right"}`, and after five wrong codes in
+   ten minutes the account answers 429 with `Retry-After: 600` until they age out. Every step-up is audited
+   (`admin.step_up`). A suite that wants no second factor of its administrators sets `features.login.
+   admin_second_factor: false`: the admin token is then minted on the sign-in token alone.
 
-**Scopes.** `read` < `write` < `admin`. A sign-in token carries the account's full power -- the person
-just typed the password: `admin` when the account holds the admin role at sign-in, `write` otherwise, and a
-refresh keeps it; a personal token takes the scope it was made with (`admin` only for an administrator, asked
-for with an admin token), the one kind narrowed by choice. An ability says what it needs; the guard
-answers `403 {"error": "this token may only read"}` or `403 {"error": "needs an admin token"}` when
-the token falls short, `401 {"error": "not signed in"}` with `WWW-Authenticate: Bearer` when there is
-no, an unknown or an expired token. Admin abilities need the `admin` role **and** an `admin`-scoped
-token: a leaked `write` token of an administrator cannot run the fleet. A suspended or archived account
-loses every token at once: the account's status is read on every call.
+   The factor itself through the API: `GET /auth/second-factor` (`required`, `enrolled`, `pending`,
+   `recovery_codes_left`), `POST /auth/second-factor/totp` (start enrolling: `secret`, `otpauth`, ten
+   `recovery_codes`, shown once; 409 while a confirmed app is enrolled), `POST /auth/second-factor/totp/confirm`
+   `{code}` (the app's first code; the factor counts from then), `DELETE /auth/second-factor/totp` (the admin
+   token, or `{code}` / `{recovery_code}`).
+
+**Scopes.** `read` < `write` < `admin`. A sign-in token is `write`, an administrator's too -- a day on a
+password alone is not what should run the fleet -- and a refresh keeps it; a personal token is `read` or
+`write`; only the admin token is `admin`. An ability says what it needs; the guard answers `403 {"error":
+"this token may only read"}` when a read token writes, and for an admin ability `403 {"error": "needs the
+admin role"}` to a plain account, else `403 {"error": "needs the one-hour admin token: POST /auth/admin-token
+with a code from your authenticator app (or a recovery code), then send that token", "how":
+"/auth/admin-token"}` to any token that is not the step-up's; `401 {"error": "not signed in"}` with
+`WWW-Authenticate: Bearer` when there is no, an unknown or an expired token. A suspended or archived
+account loses every token at once: the account's status is read on every call.
 
 Every write is audited through the identity audit (`via: api`, and the name of a personal token), so
 the Activity pages show API actions like any other.
@@ -108,7 +129,7 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 
 | Area | What |
 |---|---|
-| auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation |
+| auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
 | account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity |
@@ -272,7 +293,8 @@ hearth api docs [--to <dir>]             write the reference from the abilities 
 not registered (an apply makes it once the identity schema has the OAuth tables), a reference not yet
 written, a `token_seconds` that is not a number, an `apt_source` that is not an apt line or an
 `apt_key_url` that is not a URL; a note when no apt source for hearth-cli can be told (none in the config,
-none readable on the node).
+none readable on the node), and a note when the node has no login secret (the second factor's keys are
+sealed under it: `hearth export | import` brings it).
 
 ## Metrics it exposes
 

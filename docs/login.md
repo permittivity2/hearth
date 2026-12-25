@@ -64,6 +64,9 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   mail: the click-to-block link and the "Reply from the alias" line (below, "The footer link, per account"). Other
   per-account mail switches belong here as they come.
 - **Password** -- change it (the current one is required); every *other* session is signed out.
+- **Security** -- the second factor (below, "The second factor"): set up an authenticator app (a QR to scan, the key
+  in letters, one code to confirm), the ten recovery codes shown once, turn it off with a current code, and the last
+  step-ups (when, through the API or on the admin page, from where).
 - **Recovery address** -- another address of yours that a forgot-password link may be mailed to (identity 010):
   without one it goes to the mailbox here, which is what you may be locked out of when you need the link. An empty
   box clears it; the API's `/account` sets it too.
@@ -98,6 +101,9 @@ POST /account/blocklink        on=1|0 (the footer in your incoming mail)
 POST /account/sessions/clear
 POST /account/recovery         recovery_email (another address of yours; empty clears it)
 POST /account/tokens/revoke    id (a personal API token's handle, as the list carries it)
+POST /account/second-factor/totp      start enrolling an authenticator app: the page shows the QR, the key and the recovery codes once
+POST /account/second-factor/confirm   code (the app's first code): the factor counts from then on
+POST /account/second-factor/off       code (the app's, or a recovery code): the app and its codes go
 GET  /account/api              the API section: the abilities this account may use, hearth-cli, a token, the skill (signed in)
 ```
 The POSTs are accepted only from a page under `base_domain` (`Origin`, or `Referer`, header), on top of
@@ -182,6 +188,44 @@ bound to the session that issued them and go with it: one logout, everywhere. On
 Clients are registered by the feature that needs one (webmail registers `roundcube` at apply); there is
 no verb for third parties yet.
 
+## The second factor
+
+An **authenticator app** (TOTP, RFC 6238: Google Authenticator, Aegis, 1Password, Apple Passwords and the like --
+six digits every thirty seconds, nothing travels but the code) is the suite's second factor, enrolled from the account
+page's **Security** block: *Set up an authenticator app* shows a QR to scan (and the key in letters, with an
+`otpauth://` link for an app on the same device), the **ten recovery codes** -- each works once in place of the app,
+shown this once, to keep where passwords are kept -- and a box for the app's first code; nothing counts until that code
+confirms the app has the key. *Turn the authenticator app off* takes a current code (or a recovery code) and voids the
+codes. The app's key is kept **sealed under the suite's login secret** (`/etc/hearth/secrets/login.secret`, which every
+login and api node holds; `hearth export | import` carries it), so a copy of the database alone yields no keys; the
+recovery codes are hashed. A code is accepted once (the time step of the last accepted code is kept), with one step of
+drift either way for a phone's clock. Wrong codes are audit rows (`second_factor.failed`): **five in ten minutes** and
+the account's next try answers 429 until they age out -- on the page and through the API alike.
+
+**Administrators step up.** With `features.login.admin_second_factor: true` (the default) the **admin page** asks an
+administrator's session for the factor **once an hour**: `/admin/...` sends a session whose proof is older than that
+(`identity.sessions.second_factor_at`) to `/second-factor`, a one-field form (the app's code, or a recovery code), and
+back to the page it was going to; an administrator **without** an enrolled app is sent to the Security block with a
+sentence saying why. The sign-in itself and the session's life do not change: reading mail and files needs no code;
+administering does. The API's admin abilities ask the same way -- `POST /api/v1/auth/admin-token` with the code buys a
+**one-hour admin token** (`docs/api.md`, "Tokens"), and nothing else runs them: not an administrator's sign-in token,
+never a personal token. Every step-up is audited (`admin.step_up`, with `via` page or api and the method) and the
+Security block lists the last ones. `false` switches the step-up off for the suite: the admin page runs on the password
+alone and the admin token is minted on the sign-in token alone (`hearth doctor` notes it).
+
+An administrator locked out of their app (the phone is gone, the codes with it) asks an operator:
+`sudo hearth account 2fa reset <email>` on the administrator box removes the app and its codes (audited
+`second_factor.reset`, the person mailed), and they enrol again on the account page; `sudo hearth account 2fa status
+<email>` says what is enrolled, how many codes are left and the last step-ups. The admin page's account page shows the
+same line under *Who*. IMAP, SMTP, CalDAV and CardDAV clients send a password and nothing else: the factor does not
+reach them (app passwords, one per device, are their own item). The QR is drawn by `libimager-qrcode-perl`, which the
+login feature installs; the arithmetic and the sealing are `libcryptx-perl`'s, a dependency of hearthd already.
+
+```
+GET  /second-factor            the code form (?next=/admin/... to go back to); an account without an enrolled app is sent to /account#security
+POST /second-factor            code -> the session's proof is now, 302 to next (a page under /admin, else /admin); a wrong code: 401 and the form
+```
+
 ## Config
 
 ```yaml
@@ -194,6 +238,7 @@ features:
     mail_from: noreply@example.com
     reset_hours: 2                  # a reset link's life; an invitation's is invite_days
     invite_days: 7
+    admin_second_factor: true       # the admin page (and the API's admin token) ask administrators for an authenticator app's code once an hour
 ```
 
 ## How it runs
@@ -239,7 +284,9 @@ elsewhere; what was typed is one word, the client's address the last) -- for the
 ## The admin page: `login.<base_domain>/admin`
 For accounts with the `admin` role (the account page links to it, and so do the Admin tile of the launcher
 and the Admin entries of the account menu on every page, which a plain user never sees). Plain users get 403;
-signed-out visitors go to the sign-in form and back. One shell for every page: a **menu at the left** (the notes
+signed-out visitors go to the sign-in form and back; an administrator's session proves the **second factor once an
+hour** (above) -- a stale session is sent to `/second-factor` and back, one without an enrolled app to the account
+page's Security block. One shell for every page: a **menu at the left** (the notes
 pane's pattern, a drawer behind a Menu button on a phone) with the active item marked -- Home, Fleet, Accounts,
 Invite, Features (with Certificates, Backups, Mail and Fleet upgrades under it when the suite has those features),
 Activity, Requests (with the number of requests in flight) -- and the page at the right. The page never lists
@@ -259,8 +306,8 @@ every account: that list grows for ever; it is searched.
   their mailbox or drive limit, from the quota tables).
 - **The account page** (`/admin/accounts/show?email=`) -- who it is: address, name, **status in words** with its
   stamp (active; *suspended* since; *archived* since), roles, since when, the last sign-in (from the account's
-  audit rows), open sessions, whether a password is set; its **limits** (below); its recent activity, with a link
-  to all of it; and the **actions**, one panel each:
+  audit rows), open sessions, whether a password is set, the second factor (the app since when, or none); its
+  **limits** (below); its recent activity, with a link to all of it; and the **actions**, one panel each:
   - *Suspend* / *Unsuspend* -- status `disabled` / `active`: a suspended account is signed out everywhere, and
     sign-in, IMAP, SMTP and delivery to it and its addresses are refused (every gate reads `status = 'active'`);
     everything is kept.

@@ -334,7 +334,9 @@ third kind, the **one-hour admin token**: `POST $b/api/v1/auth/admin-token`, wit
 the code from your authenticator app in the body (`{"code": "123456"}`, or `{"recovery_code": "..."}`), answers
 `{"token": "...", "expires_in": 3600, "scope": "admin"}`. Send that token on the admin calls -- their examples write it
 as `\$ADMIN_TOKEN` -- and step up again when the hour is over. An administrator without a second factor enrolled (the
-Security section of the account page) gets 403 and a sentence saying so. hearth-cli asks for the code by itself.
+Security section of the account page, or `POST $b/api/v1/auth/second-factor/totp` then `.../totp/confirm` with the app's
+first code) gets 403 and a sentence saying so. A wrong code is 401; five wrong codes in ten minutes, and the account
+answers 429 for a while. hearth-cli asks for the code by itself.
 
 ## 5. hearth-cli, and a Claude Code skill
 
@@ -365,7 +367,7 @@ $skill
 | 201 | made |
 | 400 | the request was wrong; `error` says what |
 | 401 | not signed in: no, unknown or expired token (the answer carries `WWW-Authenticate: Bearer`) |
-| 403 | the token may not do this (its scope), or the account lacks the admin role |
+| 403 | the token may not do this (its scope, or an admin ability without the one-hour admin token: `how` says where to get it), or the account lacks the admin role |
 | 404 | no such ability, or no such thing of yours |
 | 409 | it exists already |
 | 410 | a link or an invitation that was spent or has expired |
@@ -413,8 +415,10 @@ Rules:
   refresh (`POST /api/v1/auth/refresh`); on a personal token, ask the person for a new one.
 - Lists come as `{"items": [...], "total": N}`; follow `next` when it is there.
 - The admin abilities (the `admin` group, listed only for an administrator) run on the one-hour admin token from
-  `POST /api/v1/auth/admin-token` (getting-started.md, section 4): ask the person to step up -- `hearth-cli` does it
-  on the first admin command -- and never try them with an ordinary token.
+  `POST $b/api/v1/auth/admin-token` (getting-started.md, section 4): a 403 whose `how` is `/auth/admin-token` means
+  exactly that. Ask the person for the six-digit code from their authenticator app only then -- never before it is
+  needed -- post it with the sign-in token, use the token it answers for the admin calls, and step up again when it
+  expires; `hearth-cli` does all of this on the first admin command. Never try an admin ability with an ordinary token.
 - The live index, `$b/api/v1` (with the token), says which abilities this server has for this account; a page that is
   not in `llms.txt` does not exist for it.
 EOT

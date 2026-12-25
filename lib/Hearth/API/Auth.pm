@@ -6,6 +6,8 @@ use POSIX ();
 use Time::Local ();
 use Mojo::Util ();
 use Hearth::Identity::Password;
+use Hearth::Identity::Store ();
+use Hearth::Identity::TOTP ();
 use Hearth::Util ();
 
 # The door of the API (docs/api.md, "Tokens"): sign in and hold a token, refresh it, sign out, see what the
@@ -24,14 +26,24 @@ use Hearth::Util ();
 #                                                                   spent in the last five minutes and its answer lost; 401 otherwise
 #   POST   /api/v1/auth/logout             sign-out                 the token's session ends, and every token of it; a personal token
 #                                                                   is refused with 400 (it is revoked, not signed out)
-#   GET    /api/v1/auth/introspect         check-token              {active, account_id, email, display_name, roles, scope, kind, expires_at, name}
+#   GET    /api/v1/auth/introspect         check-token              {active, account_id, email, display_name, roles, scope, kind, expires_at, name};
+#                                                                   kind admin and its expires_at for the one-hour admin token
+#   POST   /api/v1/auth/admin-token        admin-token              {code} or {recovery_code}, with a sign-in token of an administrator -> the
+#                                                                   one-hour admin token {token, expires_in, expires_at, scope admin}: what every
+#                                                                   admin ability takes; 403 + how without an enrolled factor, 401 for a wrong
+#                                                                   code, 429 after five wrong ones in ten minutes
+#   GET    /api/v1/auth/second-factor      second-factor            {required, enrolled: ["totp"], pending, recovery_codes_left}
+#   POST   /api/v1/auth/second-factor/totp enrol-totp               start enrolling an authenticator app: {secret, otpauth, recovery_codes} once
+#   POST   /api/v1/auth/second-factor/totp/confirm  confirm-totp    {code}: the first code from the app; the factor counts from then on
+#   DELETE /api/v1/auth/second-factor/totp remove-totp              the admin token, or {code} / {recovery_code}: the app and its codes go
 #   POST   /api/v1/auth/password           change-password          {current, new} (write); every other session ends, as on the page
 #   GET    /api/v1/auth/sessions           list-sessions            items: {id, created_at, last_seen_at, expires_at, client, user_agent, via, current}
 #   DELETE /api/v1/auth/sessions/:id       end-session              one session by its id from the list (the current one too)
 #   DELETE /api/v1/auth/sessions           sign-out-other-sessions  every session but the token's own (a personal token has none: all go)
 #   GET    /api/v1/auth/tokens             list-tokens              the account's personal tokens: {id, name, scope, created_at, last_used_at, expires_at, current}
 #   POST   /api/v1/auth/tokens             create-token             {name, scope, expires_days} -> 201 {token, id, name, scope, expires_at}; the
-#                                                                   token is shown once; scope admin only for an administrator holding an admin token
+#                                                                   token is shown once; scope read or write -- admin answers 400 (the admin
+#                                                                   token above is the one way to the admin abilities)
 #   DELETE /api/v1/auth/tokens/:id         revoke-token             the token stops working now
 #   POST   /api/v1/auth/accept-invitation  accept-invitation        {token, password}: the one-time link's token (an invitation, or a reset link)
 #                                                                   sets the password and is spent; 410 when it is not valid any more
@@ -203,13 +215,11 @@ sub create_token ($c) {
     my $scope = length str($b, 'scope') ? str($b, 'scope') : 'write';
     my $days = defined $b->{expires_days} && length "$b->{expires_days}" ? "$b->{expires_days}" : 365;
     return $c->api_error(400, 'a token needs a name') unless length $name;
-    return $c->api_error(400, 'a token\'s scope is read, write or admin') unless $scope =~ /^(?:read|write|admin)$/;
+    # no personal token runs the admin abilities: those take the one-hour admin token of the step-up (admin_token), so a
+    # token that outlives sign-ins never carries that power
+    return $c->api_error(400, Hearth::Identity::Store::ADMIN_NOT_PERSONAL) if $scope eq 'admin';
+    return $c->api_error(400, 'a token\'s scope is read or write') unless $scope =~ /^(?:read|write)$/;
     return $c->api_error(400, 'a token lives between 1 and 3650 days') unless $days =~ /^\d+$/ && $days >= 1 && $days <= 3650;
-    if ($scope eq 'admin') {
-        # the rule of the admin abilities, so a leaked write token of an administrator cannot mint its way up
-        return $c->api_error(403, 'needs an admin token') unless Hearth::API::App::scope_rank($me->{scope} // 'write') >= Hearth::API::App::scope_rank('admin');
-        return $c->api_error(403, 'needs the admin role') unless grep { $_ eq 'admin' } Hearth::API::App::roles_of($me);
-    }
     my $store = $c->app->identity;
     my $raw = eval { $store->create_personal_token($me->{account_id}, name => $name, scope => $scope, days => $days) };
     return $c->api_error(400, $@ =~ s/\s+$//r) unless defined $raw;
@@ -222,6 +232,103 @@ sub revoke_token ($c) {
     my $id = $c->param('id') // '';
     return $c->api_error(404, 'no such token of yours') unless $c->app->identity->revoke_personal_token($me->{account_id}, $id);
     return $c->render(json => { ok => \1 });
+}
+
+# ---- the second factor and the admin step-up ---------------------------------------------------------------------
+
+# does this suite ask its administrators for the factor (features.login.admin_second_factor, on unless switched off)
+sub second_factor_required ($c) { my $v = feature($c, 'login', 'admin_second_factor', undef); return defined $v ? Hearth::Util::bool($v) : 1 }
+sub is_admin ($me) { return (grep { $_ eq 'admin' } Hearth::API::App::roles_of($me)) ? 1 : 0 }
+# the throttle before a code is even looked at: five wrong codes for the account in ten minutes, and the next try is 429
+# until they age out (rendered; undef back means go on)
+sub code_throttled ($c, $me) {
+    my $tries = eval { $c->app->identity->second_factor_tries($me->{account_id}, 10) } // 0;
+    return undef if $tries < Hearth::Identity::Store::SECOND_FACTOR_TRIES;
+    $c->app->log->warn('second-factor code refused for ' . Hearth::Util::one_line($me->{email}) . ' from ' . client($c) . ': too many wrong codes');
+    $c->res->headers->header('Retry-After' => 600);
+    $c->api_error(429, 'too many wrong codes for this account; wait ten minutes');
+    return 1;
+}
+# a code that was wrong: the audit row the throttle counts, a journal line, 401 (rendered; undef back)
+sub code_wrong ($c, $me) {
+    eval { $c->app->identity->second_factor_failed($me->{account_id}, client => client($c), via_of($me)) };
+    $c->app->log->warn('second-factor code wrong for ' . Hearth::Util::one_line($me->{email}) . ' from ' . client($c));
+    return $c->api_error(401, 'that code is not right');
+}
+# the code or the recovery code of a body: ('totp'|'recovery', undef) when it checks, (undef, 'why') when neither was sent
+sub check_code ($c, $me, $b) {
+    my ($code, $rc) = (str($b, 'code'), str($b, 'recovery_code'));
+    return (undef, 'code (from the authenticator app) or recovery_code is required') unless length $code || length $rc;
+    my $store = $c->app->identity;
+    my $how = length $code ? ($store->verify_totp($me->{account_id}, $code) ? 'totp' : undef) : ($store->spend_recovery_code($me->{account_id}, $rc, via_of($me)) ? 'recovery' : undef);
+    return ($how, undef);
+}
+
+sub admin_token ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) or return;
+    return $c->api_error(400, 'the step-up starts from a sign-in token: a personal token cannot become an admin token') unless ($me->{kind} // '') eq 'session' && defined $me->{session_id};
+    return $c->api_error(403, 'needs the admin role') unless is_admin($me);
+    my $store = $c->app->identity;
+    my $method = 'none';
+    if (second_factor_required($c)) {
+        my $f = eval { $store->second_factor_of($me->{account_id}) };
+        return $c->api_error(403, 'an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)', how => '/auth/second-factor') unless $f && $f->{confirmed};
+        return if code_throttled($c, $me);
+        (my $how, my $why) = check_code($c, $me, $b);
+        return $c->api_error(400, $why) if defined $why;
+        return code_wrong($c, $me) unless $how;
+        $method = $how;
+    }
+    my $up = $store->admin_step_up($me->{account_id}, $me->{session_id}, method => $method, client => client($c), via_of($me));
+    return $c->render(json => { token => $up->{token}, expires_in => $up->{expires_in} + 0, expires_at => iso_time($up->{expires_at}), scope => 'admin', token_type => 'Bearer' });
+}
+
+sub second_factor ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    my $f = $store->second_factor_of($me->{account_id});
+    return $c->render(json => { required => bool(is_admin($me) && second_factor_required($c)), enrolled => [ ($f && $f->{confirmed}) ? 'totp' : () ],
+                                pending => bool($f && !$f->{confirmed}), recovery_codes_left => ($f && $f->{confirmed}) ? $store->recovery_codes_left($me->{account_id}) + 0 : 0 });
+}
+
+sub enrol_totp ($c) {
+    my $me = $c->api_current;
+    my $store = $c->app->identity;
+    my $f = $store->second_factor_of($me->{account_id});
+    return $c->api_error(409, 'a second factor is enrolled already: turn it off first (DELETE /auth/second-factor/totp with a current code)') if $f && $f->{confirmed};
+    my $e = $store->enrol_totp($me->{account_id});
+    return $c->render(json => { secret => $e->{secret}, otpauth => Hearth::Identity::TOTP::otpauth($e->{secret}, $me->{email}, $c->app->base_domain),
+                                recovery_codes => $e->{recovery_codes}, confirm => '/auth/second-factor/totp/confirm' });
+}
+
+sub confirm_totp ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) or return;
+    my $code = str($b, 'code');
+    return $c->api_error(400, 'code is required: the six digits the app shows') unless length $code;
+    my $store = $c->app->identity;
+    my $f = $store->second_factor_of($me->{account_id});
+    return $c->api_error(400, 'nothing to confirm: enrol first (POST /auth/second-factor/totp)') unless $f && !$f->{confirmed};
+    return if code_throttled($c, $me);
+    return code_wrong($c, $me) unless $store->confirm_totp($me->{account_id}, $code, via_of($me));
+    return $c->render(json => { enrolled => \1 });
+}
+
+sub remove_totp ($c) {
+    my $me = $c->api_current;
+    my $b = body($c) or return;
+    my $store = $c->app->identity;
+    my $f = $store->second_factor_of($me->{account_id});
+    return $c->api_error(404, 'no second factor is enrolled') unless $f;
+    if (($me->{kind} // '') ne 'admin' && $f->{confirmed}) {
+        return if code_throttled($c, $me);
+        (my $how, my $why) = check_code($c, $me, $b);
+        return $c->api_error(400, $why) if defined $why;
+        return code_wrong($c, $me) unless $how;
+    }
+    $store->remove_second_factor($me->{account_id}, via_of($me));
+    return $c->render(json => { enrolled => \0 });
 }
 
 sub accept_invitation ($c) {

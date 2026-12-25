@@ -4,6 +4,7 @@ use parent 'Hearth::Daemon';
 use POSIX ();
 use Hearth::Fleet::Overview ();
 use Hearth::Util qw(write_secret random_token);
+use Hearth::Util ();
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
@@ -20,6 +21,8 @@ use Hearth::Util qw(write_secret random_token);
 #       smtp: 127.0.0.1:25              # where reset and invitation mails go out (default: the mail feature
 #                                       #  here, else mail.<base_domain>:25); mail_from: noreply@<base_domain>
 #       reset_hours: 2                  # a reset link's life; invite_days: 7
+#       admin_second_factor: true       # the admin page asks administrators for an authenticator app's code once an hour
+#                                       #  (docs/login.md "The second factor"); false switches the step-up off for the suite
 #
 # The cookie-signing secret (Mojolicious' own session cookie: the form's CSRF token, flash notices) lives
 # in /etc/hearth/secrets/login.secret, made here on the first apply and carried by `hearth export |
@@ -70,6 +73,8 @@ sub check ($self) {
     push @{ $r->{problems} }, 'session_days must be a whole number of days' if defined $self->fcfg->{session_days} && $self->fcfg->{session_days} !~ /^\d+$/;
     push @{ $r->{problems} }, "$_ must be a whole number" for grep { defined $self->fcfg->{$_} && $self->fcfg->{$_} !~ /^\d+$/ } qw(reset_hours invite_days);
     push @{ $r->{problems} }, "smtp must be host:port (got '" . $self->fcfg->{smtp} . "')" if defined $self->fcfg->{smtp} && $self->fcfg->{smtp} !~ /^[A-Za-z0-9.\[\]:_-]+:\d+$/;
+    push @{ $r->{problems} }, "admin_second_factor must be true or false (got '" . $self->fcfg->{admin_second_factor} . "')" if defined $self->fcfg->{admin_second_factor} && !ref $self->fcfg->{admin_second_factor} && $self->fcfg->{admin_second_factor} !~ /^\s*(?:1|0|true|false|yes|no|on|off)\s*$/i;
+    push @{ $r->{notes} }, 'the second factor is switched off for administrators (features.login.admin_second_factor: false): the admin page runs on the password alone' if defined $self->fcfg->{admin_second_factor} && !Hearth::Util::bool($self->fcfg->{admin_second_factor});
     push @{ $r->{notes} }, 'no shared login secret yet (' . $self->secret_file . '; hearth apply makes one)' unless -f $self->secret_file;
     push @{ $r->{notes} }, $self->overview_note;
     return $r;

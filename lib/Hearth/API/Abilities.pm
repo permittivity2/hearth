@@ -35,7 +35,7 @@ my @AUTH = (
         summary => 'Get a token for the account with its email and password.',
         description => 'Makes a session for the account, like the sign-in page, and answers an access token with a refresh token. '
                      . 'Send the access token as `Authorization: Bearer <token>` on every call; it lives `expires_in` seconds (a day by default), '
-                     . 'the refresh token as long as the session. The token carries the account\'s full power: scope `admin` for an administrator, `write` otherwise. '
+                     . 'the refresh token as long as the session. The token has the scope `write`, an administrator\'s too: the admin abilities take the one-hour admin token from admin-token, minted with a code from the authenticator app. '
                      . 'The standard form works too, with no body: `Authorization: Basic base64(email:password)`, what `curl -sS -u you@example.com -X POST` sends after '
                      . 'asking for the password (nothing on the command line or in the shell\'s history) and `curl -n` reads from a `~/.netrc` of mode 0600; when both are sent '
                      . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
@@ -67,7 +67,7 @@ my @AUTH = (
     {
         id => 'check-token', title => 'Check the token', method => 'GET', path => '/auth/introspect', who => 'signed-in', scope => 'read',
         summary => 'What the token in the Authorization header is: whose, what kind, what scope, until when.',
-        description => 'The account behind the token with the token\'s own facts: `kind` is `session` (a sign-in token) or `personal`, `name` the personal token\'s name, `expires_at` when the token itself expires.',
+        description => 'The account behind the token with the token\'s own facts: `kind` is `session` (a sign-in token), `personal`, or `admin` (the one-hour token from admin-token); `name` the personal token\'s name; `expires_at` when the token itself expires -- for an admin token, when the hour is up.',
         response => '{"active": true, "account_id": 12, "email": "you@example.com", "display_name": "You", "roles": ["user"], "scope": "write", "kind": "session", "expires_at": "2026-12-25T10:00:00Z", "name": null}',
         notes => [ 'A token that is not valid any more never gets here: the guard answers 401 `{"error": "not signed in"}`.' ],
     },
@@ -111,13 +111,14 @@ my @AUTH = (
         id => 'create-token', title => 'Make a personal token', method => 'POST', path => '/auth/tokens', who => 'signed-in', scope => 'write', status => 201,
         summary => 'A token of its own for a script or an app: named, scoped, with a life of its own, shown once.',
         description => 'A personal token has no session: it keeps working after the person signs out, until it expires or is revoked (here, or on the account page). '
-                     . 'Scope `read` may only read, `write` (the default) reads and writes, `admin` runs the admin abilities -- only an administrator may ask for `admin`, and only with an admin token. '
-                     . 'A token never has more than its account, and a token cannot make one of a scope above its own.',
+                     . 'Scope `read` may only read, `write` (the default) reads and writes. There is no personal token for the admin abilities: those run on the one-hour admin token from admin-token, '
+                     . 'minted with a code from the authenticator app each time, never on a token that outlives sign-ins. A token cannot make one of a scope above its own.',
         params => [ { name => 'name', in => 'body', required => 1, about => 'What holds it, in a few words (up to 64 characters).', example => 'laptop script' },
-                    { name => 'scope', in => 'body', required => 0, about => 'read, write or admin; write when left out.', example => 'write' },
+                    { name => 'scope', in => 'body', required => 0, about => 'read or write; write when left out.', example => 'write' },
                     { name => 'expires_days', in => 'body', required => 0, about => 'Its life in days, 1 to 3650; 365 when left out.', example => 90 } ],
         response => '{"token": "...", "id": "9c1d2e3f4a5b", "name": "laptop script", "scope": "write", "expires_at": "2027-03-24T10:00:00Z"}',
-        notes => [ 'Keep the token in a file of its own, mode 0600: it is not shown again.' ],
+        notes => [ 'Keep the token in a file of its own, mode 0600: it is not shown again.',
+                   'Asking for scope `admin` answers 400 `{"error": "admin abilities run on a one-hour admin token from /auth/admin-token, never on a personal token"}`.' ],
     },
     {
         id => 'revoke-token', title => 'Revoke a personal token', method => 'DELETE', path => '/auth/tokens/:id', who => 'signed-in', scope => 'write',
@@ -136,6 +137,53 @@ my @AUTH = (
                     { name => 'password', in => 'body', required => 1, about => 'The password to set, ten characters or more.', example => '...' } ],
         response => '{"ok": true, "email": "you@example.com"}',
         notes => [ 'A token that was spent, has expired or is unknown answers 410 `{"error": "this link is not valid any more"}`, so does one of an account that is not active.' ],
+    },
+    # the second factor and the admin step-up (docs/login.md "The second factor"; docs/api.md "Tokens")
+    {
+        id => 'admin-token', title => 'Get the one-hour admin token', method => 'POST', path => '/auth/admin-token', who => 'signed-in', scope => 'write',
+        summary => 'Step up: a code from the authenticator app (or a recovery code) with a sign-in token of an administrator buys an admin token for an hour.',
+        description => 'Every admin ability takes this token and no other: not an administrator\'s sign-in token (a day on a password alone), never a personal token. '
+                     . 'Send a sign-in token of an account with the admin role and the six-digit code the authenticator app shows now (or one of the recovery codes, spent by this); '
+                     . 'the answer is a token of scope `admin`, kind `admin`, bound to the same session, good for `expires_in` seconds (an hour) -- then step up again, there is no refresh. '
+                     . 'The step-up is audited (`admin.step_up`), and the account page shows the last ones.',
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the authenticator app shows now.', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'One of the recovery codes instead, used once.', example => 'K7PQ2-XM4HC' } ],
+        response => '{"token": "...", "expires_in": 3600, "expires_at": "2026-12-24T11:00:00Z", "scope": "admin", "token_type": "Bearer"}',
+        notes => [ 'Without an enrolled authenticator app: 403 `{"error": "an administrator needs a second factor: enrol one on the account page (or POST /auth/second-factor/totp)", "how": "/auth/second-factor"}`.',
+                   'A wrong code answers 401 `{"error": "that code is not right"}`; after five wrong codes in ten minutes the account answers 429 with `Retry-After: 600` until they age out.',
+                   'An account without the admin role answers 403 `{"error": "needs the admin role"}`; a personal token answers 400: the step-up starts from a sign-in.',
+                   'A suite with `features.login.admin_second_factor: false` mints the token on the sign-in token alone, no code asked.' ],
+    },
+    {
+        id => 'second-factor', title => 'Show my second factor', method => 'GET', path => '/auth/second-factor', who => 'signed-in', scope => 'write',
+        summary => 'Whether this account needs a second factor, what is enrolled, and how many recovery codes are left.',
+        description => '`required` is true for an administrator on a suite that asks admins for the factor (the default). `enrolled` lists the confirmed factors (`totp`: an authenticator app); `pending` says an enrolment was started and awaits its first code.',
+        response => '{"required": true, "enrolled": ["totp"], "pending": false, "recovery_codes_left": 10}',
+    },
+    {
+        id => 'enrol-totp', title => 'Enrol an authenticator app', method => 'POST', path => '/auth/second-factor/totp', who => 'signed-in', scope => 'write',
+        summary => 'Start enrolling an authenticator app: the key for it, the otpauth link a QR carries, and ten recovery codes -- shown once.',
+        description => 'Add the key to the app (type `secret` in, or make a QR of `otpauth` and scan it), then send the app\'s first code to confirm-totp: the factor counts only from then. '
+                     . 'Keep the recovery codes where you keep passwords: each works once in place of the app. Starting again before confirming replaces the key and the codes.',
+        response => '{"secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "otpauth": "otpauth://totp/example.com:you@example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=example.com&algorithm=SHA1&digits=6&period=30", "recovery_codes": ["K7PQ2-XM4HC", "..."], "confirm": "/auth/second-factor/totp/confirm"}',
+        notes => [ 'While a confirmed app is enrolled this answers 409: turn that one off first (remove-totp, with a current code), so a leaked token cannot swap the factor.',
+                   'The key is kept sealed under the suite\'s login secret; nothing here is shown a second time.' ],
+    },
+    {
+        id => 'confirm-totp', title => 'Confirm the authenticator app', method => 'POST', path => '/auth/second-factor/totp/confirm', who => 'signed-in', scope => 'write',
+        summary => 'The first code from the app proves it has the key; the factor counts from now on.',
+        params => [ { name => 'code', in => 'body', required => 1, about => 'The six digits the app shows now.', example => '492039' } ],
+        response => '{"enrolled": true}',
+        notes => [ 'Nothing pending answers 400; a wrong code 401 `{"error": "that code is not right"}` (the same throttle as the step-up).' ],
+    },
+    {
+        id => 'remove-totp', title => 'Turn the authenticator app off', method => 'DELETE', path => '/auth/second-factor/totp', who => 'signed-in', scope => 'write',
+        summary => 'The app and its recovery codes stop counting: with the admin token, or with a current code.',
+        description => 'Send the one-hour admin token, or a sign-in or personal token with `code` (the app\'s six digits) or `recovery_code` in the body. An administrator on a suite that asks for the factor is sent to enrol again at the next admin ability.',
+        params => [ { name => 'code', in => 'body', required => 0, about => 'The six digits the app shows now (not needed with the admin token).', example => '492039' },
+                    { name => 'recovery_code', in => 'body', required => 0, about => 'A recovery code instead.', example => 'K7PQ2-XM4HC' } ],
+        response => '{"enrolled": false}',
+        notes => [ 'No app enrolled answers 404; a wrong code 401; the throttle of the step-up applies.' ],
     },
 );
 

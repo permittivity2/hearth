@@ -33,18 +33,21 @@ use Hearth::API::Abilities ();
 # The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
 # ?token=, no HTTP Basic (the sign-in ability alone takes `Authorization: Basic base64(email:password)` in place of
 # a body: Hearth::API::Auth). `api_current` resolves it once per request through the identity store
-# (api_token_resolve: a sign-in token of the OAuth client hearth-api, or a personal token) to
-# { account_id, email, display_name, roles, status, kind => 'session'|'personal', scope, name, ... }
-# and keeps the answer in the stash. Scopes order read < write < admin; a token's scope must be at
-# least the ability's. A bad or missing token answers nothing here; the guards do.
+# (api_token_resolve: a sign-in token of the OAuth client hearth-api, a personal token, or the one-hour admin token
+# the step-up mints) to { account_id, email, display_name, roles, status, kind => 'session'|'personal'|'admin', scope,
+# name, ... } and keeps the answer in the stash. Scopes order read < write < admin; a token's scope must be at
+# least the ability's. A sign-in token is write, an administrator's too; a personal token is read or write; only an
+# admin token (kind admin, from POST /auth/admin-token with a code from the authenticator app) is scope admin. A bad
+# or missing token answers nothing here; the guards do.
 #
 # The guards render the error themselves and return undef, so a handler writes
 # `my $me = $c->need('write') or return;`:
 #   $c->need($scope)    401 {"error":"not signed in"} + WWW-Authenticate: Bearer   no, unknown or expired token
 #                       403 {"error":"this token may only read"}                   a write ability, a read token
-#                       403 {"error":"needs an admin token"}                        an admin ability, a read or write token
-#   $c->need_admin      need('admin'), then 403 {"error":"needs the admin role"} unless the account holds it
-#   $c->api_error($status, 'plain words')    renders {"error": ...} and returns undef
+#                       403 {"error":"needs the one-hour admin token: ...", "how": "/auth/admin-token"}   scope admin asked of a lesser token
+#   $c->need_admin      need('read'), then 403 {"error":"needs the admin role"} unless the account holds it, then the
+#                       403 above unless the token is the admin token (kind admin)
+#   $c->api_error($status, 'plain words', %more)    renders {"error": ..., %more} and returns undef
 #   $c->audit($event, %detail)               an identity audit row for the signed-in account with via => 'api' and, for a
 #                                            personal token, token => its name; account_id => $id in %detail names another
 #                                            account (a sign-in, before there is a token). Every write audits.
@@ -81,6 +84,8 @@ has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
 
 my %RANK = (read => 1, write => 2, admin => 3);
 sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
+# what an admin ability says to a token that is not the admin token (docs/api.md, "Tokens")
+use constant ADMIN_TOKEN_NEEDED => 'needs the one-hour admin token: POST /auth/admin-token with a code from your authenticator app (or a recovery code), then send that token';
 # the roles of a resolved token: the store answers a list; a session row would say 'admin,user'
 sub roles_of ($me) { my $r = $me->{roles}; return ref $r eq 'ARRAY' ? @$r : grep { length } split /,/, ($r // '') }
 # what the index says of one ability (GET /api/v1, and the copy hearth-cli ships as cli/abilities.json -- t/64-cli-abilities.t keeps
@@ -111,9 +116,9 @@ sub startup ($self) {
         $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
         return $stash->{api_current} = $me;
     });
-    $self->helper(api_error => sub ($c, $status, $message) {
+    $self->helper(api_error => sub ($c, $status, $message, %more) {
         $c->res->headers->cache_control('no-store');
-        $c->render(json => { error => $message }, status => $status);
+        $c->render(json => { error => $message, %more }, status => $status);
         return undef;
     });
     $self->helper(need => sub ($c, $scope = 'read') {
@@ -126,12 +131,18 @@ sub startup ($self) {
             return $c->api_error(401, 'not signed in');
         }
         my $want = scope_rank($scope);
-        return $c->api_error(403, $want >= $RANK{admin} ? 'needs an admin token' : 'this token may only read') if scope_rank($me->{scope} // 'write') < $want;
+        if (scope_rank($me->{scope} // 'write') < $want) {
+            return $c->api_error(403, ADMIN_TOKEN_NEEDED, how => '/auth/admin-token') if $want >= $RANK{admin};
+            return $c->api_error(403, 'this token may only read');
+        }
         return $me;
     });
+    # the admin abilities: the role first (a plain account can never get an admin token, so that is what it hears), then
+    # the token must be the step-up's -- kind admin, scope admin -- not an administrator's sign-in or personal token
     $self->helper(need_admin => sub ($c) {
-        my $me = $c->need('admin') or return undef;
+        my $me = $c->need('read') or return undef;
         return $c->api_error(403, 'needs the admin role') unless grep { $_ eq 'admin' } roles_of($me);
+        return $c->api_error(403, ADMIN_TOKEN_NEEDED, how => '/auth/admin-token') unless ($me->{kind} // '') eq 'admin' && scope_rank($me->{scope}) >= $RANK{admin};
         return $me;
     });
     # an audit row (identity.audit) for the signed-in account: via api, and the name of a personal token
