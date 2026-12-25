@@ -346,6 +346,8 @@ my @MAIL = (
         summary => 'How much the mailbox holds against its limit, live from the mail server, and the folder counts.',
         description => '`bytes` and `limit_bytes` come from the mail server\'s quota as it stands now (null when it keeps none); `messages` and `unseen` sum the folders. `limits` and `usage` are what the account ability says, counted by the suite on its own clock.',
         response => '{"bytes": 3145728, "limit_bytes": 1099511627776, "percent": 0, "messages": 127, "unseen": 3, "mailboxes": 2, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {"mail": {"bytes": 3145728, "messages": 127, "counted_ago": 60}}}',
+    },
+);
 
 # ---- the drive, notes and search: relayed to the apps' own routes (Hearth::API::Relay; docs/api.md "Drive", "Notes", "Search") --------------
 my $RELAYED = 'The answer is the drive app\'s own, relayed as it is: its status, its JSON, its words.';
