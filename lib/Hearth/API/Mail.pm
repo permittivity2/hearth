@@ -30,16 +30,21 @@ use Mojo::Util ();
 #   DELETE /api/v1/mail/messages/:uid?mailbox=         mail-delete      to the Trash; from the Trash, gone (audited)
 #   GET    /api/v1/mail/usage                          mail-usage       the quota live from the server, the counts, and the suite's own numbers
 #
-# Where the mail is (settings): features.api.mail_host, else features.search.mail_host, else -- when the mail feature
-# runs on this node -- its vip or the loopback. The certificate is verified against the Hearth CA with the system store
-# beside it (as Roundcube's connection) under features.api.mail_name for IMAP (imap.<base_domain> for an address, the
-# host name otherwise) and smtp.<base_domain> for submission. No host known: every mail ability answers 503 and
-# `hearth doctor` says so.
+# Where the mail is (settings): features.api.mail_host, else features.search.mail_host, else features.webmail.mail_host
+# (a webmail node knows the mail server), else -- when the mail feature runs on this node -- its vip or the loopback,
+# else what the fleet overview says (Hearth::API::Relay->overview: the row a master keeps in the suite's database, else
+# a master's file) -- the mail vip a mail node reports holding, else any mail node's address -- kept for a minute between
+# reads. So the API on a login node finds the mail pool by itself, with nothing set by hand. The certificate is verified
+# against the Hearth CA with the system store beside it (as Roundcube's connection) under features.api.mail_name for
+# IMAP (imap.<base_domain> for an address, the host name otherwise) and smtp.<base_domain> for submission. No host known:
+# every mail ability answers 503 and `hearth doctor` says so.
 
 use constant OAUTH_CLIENT  => 'hearth-api';
 use constant TOKEN_SECONDS => 120;
 use constant TIMEOUT       => 20;
 use constant MAX_RECIPIENTS => 100;
+use constant FLEET_SECONDS  => 60;      # how long the mail server the fleet overview gave is kept before the overview is read again
+use constant NO_MAIL_SERVER => 'no mail server is known to this node: the fleet overview names no mail node, and features.api.mail_host is not set';
 
 sub register ($class, $app) {
     $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::mail();
@@ -47,23 +52,54 @@ sub register ($class, $app) {
 }
 
 # ---- where the mail is --------------------------------------------------------------------------------------------
-# { host, name, smtp_name, ca_file, ca_path }, or undef when nothing names a mail server. $cfg is the loaded config.
-sub settings ($cfg) {
+# { host, name, smtp_name, ca_file, ca_path }, or undef when nothing names a mail server. $cfg is the loaded config;
+# overview => a code ref that gives the fleet overview, asked only when the config names nothing and its answer kept
+# FLEET_SECONDS (fleet_mail_host); now => the clock, for a test.
+sub settings ($cfg, %o) {
     my $bd = $cfg->{base_domain} // '';
-    my $api = ref $cfg->{features}{api} eq 'HASH' ? $cfg->{features}{api} : {};
-    my $search = ref $cfg->{features}{search} eq 'HASH' ? $cfg->{features}{search} : {};
-    my $mail = ref $cfg->{features}{mail} eq 'HASH' ? $cfg->{features}{mail} : {};
+    my ($api, $search, $webmail, $mail) = map { ref $cfg->{features}{$_} eq 'HASH' ? $cfg->{features}{$_} : {} } qw(api search webmail mail);
     my $str = sub ($v) { return (defined $v && !ref $v && $v =~ /\S/) ? lc($v =~ s/^\s+|\s+$//gr) : undef };
-    my $host = $str->($api->{mail_host}) // $str->($search->{mail_host});
+    my $host = $str->($api->{mail_host}) // $str->($search->{mail_host}) // $str->($webmail->{mail_host});
     if (!defined $host && bool($mail->{enabled})) {
         my $vip = $str->($mail->{vip});
         $host = defined $vip && valid_ipv4($vip) ? $vip : '127.0.0.1';
     }
+    $host //= $str->(fleet_mail_host($o{overview}, $o{now} // time)) if $o{overview};
     return undef unless defined $host;
     my $name = $str->($api->{mail_name}) // (valid_ipv4($host) ? "imap.$bd" : $host);
     my $smtp = $str->($api->{smtp_name}) // (valid_ipv4($host) ? "smtp.$bd" : $host);
     my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt');
     return { host => $host, name => $name, smtp_name => $smtp, ca_file => $ca, ca_path => '/etc/ssl/certs' };
+}
+# the daemon's settings: its config, and the fleet overview the relay reads (Hearth::API::Relay->overview: the row in
+# the suite's database, else a master's file) for when the config names no mail server
+sub settings_of ($app) { return settings($app->hearth, overview => sub { $app->relay->overview }) }
+
+# the mail server the fleet overview knows (overview_mail_host), read through $get and kept FLEET_SECONDS -- a found
+# address and none alike, so a daemon that knows nothing does not ask the database on every call
+my %fleet;      # { host, at }
+sub fleet_mail_host ($get, $now = time) {
+    return $fleet{host} if exists $fleet{at} && $now - $fleet{at} < FLEET_SECONDS;
+    my $ov = eval { $get->() };
+    %fleet = (host => overview_mail_host($ov), at => $now);
+    return $fleet{host};
+}
+sub forget_fleet () { %fleet = (); return }
+# what the overview says of the mail pool. The rows that count are the reachable nodes whose mail feature is on (ok or
+# problem: a problem is the doctor's word, Dovecot may well answer). The mail vip one of them holds comes first -- on a
+# pool only the holder serves IMAP and submission (docs/mail.md, "The vip"), and the vip stays the pool's address through a
+# failover -- then a mail vip reported by any of them while nobody holds it, then the first one's own address. Nothing
+# when the overview knows no mail node.
+sub overview_mail_host ($ov) {
+    my @rows = grep { ref $_ eq 'HASH' && $_->{reachable} && defined $_->{node} && length $_->{node}
+                      && ref $_->{features} eq 'HASH' && ref $_->{features}{mail} eq 'HASH' && ($_->{features}{mail}{state} // 'off') =~ /^(?:ok|problem)$/ }
+               @{ (ref $ov eq 'HASH' && ref $ov->{nodes} eq 'ARRAY') ? $ov->{nodes} : [] };
+    my @vips = grep { ref $_ eq 'HASH' && ($_->{feature} // '') eq 'mail' && defined $_->{address} && valid_ipv4($_->{address}) }
+               map { @{ ref $_->{vips} eq 'ARRAY' ? $_->{vips} : [] } } @rows;
+    my ($held) = grep { $_->{held} } @vips;
+    return $held->{address} if $held;
+    return $vips[0]{address} if @vips;
+    return @rows ? $rows[0]{node} : undef;
 }
 
 # ---- the connection as the person ---------------------------------------------------------------------------------
@@ -77,7 +113,7 @@ sub mint ($store, $me) {
 sub session ($c) {
     my $me = $c->api_current;
     my $app = $c->app;
-    my $s = settings($app->hearth) or return $c->api_error(503, 'no mail server is known to this node: set features.api.mail_host');
+    my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
     my ($raw, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mailbox: ' . errmsg($@)) unless defined $raw;
     my $imap = $app->mail_client->(%$s, timeout => TIMEOUT);
@@ -239,7 +275,7 @@ sub mail_send ($c) {
     }
     my $acct = eval { $app->identity->find($me->{email}) } // {};
     my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => { address => $from, name => ($acct->{display_name} // $me->{display_name}) }, to => \@to, cc => \@cc, subject => $subject, text => $text, in_reply_to => $irt, references => $irt);
-    my $s = settings($app->hearth) or return $c->api_error(503, 'no mail server is known to this node: set features.api.mail_host');
+    my $s = settings_of($app) or return $c->api_error(503, NO_MAIL_SERVER);
     my ($tok, $drop) = eval { mint($app->identity, $me) };
     return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
     my $client = $app->mail_client->(%$s, timeout => TIMEOUT);

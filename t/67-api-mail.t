@@ -20,12 +20,14 @@ plan skip_all => 'Email::MIME is not installed (apt install libemail-mime-perl)'
 $ENV{MOJO_REVERSE_PROXY} = 1;
 $ENV{MOJO_LOG_LEVEL} = 'fatal';
 $ENV{HEARTH_TLS_DIR} = "$FindBin::Bin/no-such-dir"; $ENV{HEARTH_CA_DIR} = "$FindBin::Bin/no-such-dir";
+$ENV{HEARTH_FLEET_OVERVIEW} = "$FindBin::Bin/no-such-dir/fleet-overview.json";     # no master's file on this box: the overview is what a test hands in
 my $EPOCH = timegm(12, 40, 9, 24, 11, 2026);     # 2026-12-24T09:40:12Z, the stamp the messages below carry
 require Hearth::API::App;
 
 # ---- the pure helpers -----------------------------------------------------------------------------------------------
 {
-    # where the mail is: api.mail_host, else search.mail_host, else the mail feature here (vip, else the loopback), else nothing
+    # where the mail is: api.mail_host, else search.mail_host, else webmail.mail_host, else the mail feature here (vip, else the
+    # loopback), else the fleet overview's word, else nothing
     my $base = { base_domain => 'example.com', features => { api => { enabled => 1 } } };
     is Hearth::API::Mail::settings($base), undef, 'no mail anywhere: no settings';
     my $s = Hearth::API::Mail::settings({ %$base, features => { api => { mail_host => ' 198.51.100.141 ' } } });
@@ -35,10 +37,53 @@ require Hearth::API::App;
     is_deeply [ @$s{qw(host name smtp_name)} ], [ 'mail.example.net', 'mail.example.net', 'mail.example.net' ], 'a host name is its own certificate name';
     $s = Hearth::API::Mail::settings({ %$base, features => { api => { mail_host => '198.51.100.141', mail_name => 'imap.example.net', smtp_name => 'out.example.net' } } });
     is_deeply [ @$s{qw(name smtp_name)} ], [ 'imap.example.net', 'out.example.net' ], 'the names may be set';
-    is Hearth::API::Mail::settings({ %$base, features => { api => {}, search => { mail_host => '198.51.100.9' } } })->{host}, '198.51.100.9', 'the search daemon\'s mail_host is the next default';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, search => { mail_host => '198.51.100.9' }, webmail => { mail_host => '198.51.100.10' } } })->{host}, '198.51.100.9', 'the search daemon\'s mail_host is the next default';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, webmail => { mail_host => ' 198.51.100.10 ' }, mail => { enabled => 1, vip => '198.51.100.241' } } })->{host}, '198.51.100.10', 'then webmail\'s (a webmail node knows the mail server)';
     is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 1, vip => '198.51.100.241' } } })->{host}, '198.51.100.241', 'then the mail feature\'s vip';
     is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 1 } } })->{host}, '127.0.0.1', 'a mail node without a vip: the loopback (its certificate carries imap.<base_domain>)';
     is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 0, vip => '198.51.100.241' } } }), undef, 'a mail feature that is off counts for nothing';
+
+    # the fleet overview's word (overview_mail_host): the mail vip a reachable mail node holds, else a mail vip anyone reports,
+    # else the first mail node's own address; rows that are unreachable, without mail, or with mail off or down count for nothing
+    my $T = JSON::PP::true; my $F = JSON::PP::false;
+    my $row = sub ($node, $state, @vips) { { node => $node, hostname => $node =~ s/\..*//r, reachable => $T, features => { mail => { state => $state }, web => { state => 'ok' } }, vips => \@vips } };
+    my $vip = sub ($held, $address = '198.51.100.241') { { feature => 'mail', address => $address, held => $held ? $T : $F } };
+    my $ov = { generated_at => time, features => [qw(mail web)], nodes => [
+        { node => '198.51.100.1', reachable => $F, error => 'no answer', features => {} },
+        $row->('198.51.100.11', 'ok'),                                                           # a web node: no mail
+        $row->('198.51.100.21', 'ok', $vip->(0)), $row->('198.51.100.22', 'problem', $vip->(1), { feature => 'web', address => '198.51.100.240', held => $T }), $row->('198.51.100.23', 'ok', $vip->(0)) ] };
+    delete $ov->{nodes}[1]{features}{mail};
+    is Hearth::API::Mail::overview_mail_host($ov), '198.51.100.241', 'the mail vip the holder reports, whoever holds it and whatever the doctor says of the node';
+    $_->{vips}[0]{held} = $F for @{ $ov->{nodes} }[2 .. 4];
+    is Hearth::API::Mail::overview_mail_host($ov), '198.51.100.241', 'nobody holds it right now (a failover): still the vip -- it stays the pool\'s address';
+    $_->{vips} = [] for @{ $ov->{nodes} }[2 .. 4];
+    is Hearth::API::Mail::overview_mail_host($ov), '198.51.100.21', 'no vip anywhere: the first reachable mail node\'s own address';
+    $ov->{nodes}[2]{reachable} = $F; $ov->{nodes}[3]{features}{mail}{state} = 'down';
+    is Hearth::API::Mail::overview_mail_host($ov), '198.51.100.23', 'an unreachable node and one whose mail is down are passed over';
+    $ov->{nodes}[4]{features}{mail}{state} = 'off';
+    is Hearth::API::Mail::overview_mail_host($ov), undef, 'no mail node left: nothing';
+    is Hearth::API::Mail::overview_mail_host({}), undef, 'no overview at all: nothing'; is Hearth::API::Mail::overview_mail_host(undef), undef;
+
+    # settings() asks the overview only when the config names nothing, and keeps its answer a minute
+    my $reads = 0; my $answer = { nodes => [ $row->('198.51.100.21', 'ok', $vip->(1)) ] };
+    my $get = sub { $reads++; return $answer };
+    Hearth::API::Mail::forget_fleet();
+    my $now = 1_800_000_000;
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, search => { mail_host => '198.51.100.9' } } }, overview => $get, now => $now)->{host}, '198.51.100.9', 'a host from the config: the overview is not asked'; is $reads, 0;
+    $s = Hearth::API::Mail::settings($base, overview => $get, now => $now);
+    is_deeply [ @$s{qw(host name smtp_name)} ], [ '198.51.100.241', 'imap.example.com', 'smtp.example.com' ], 'nothing in the config: the vip from the overview, the names imap./smtp.<base_domain>'; is $reads, 1, 'one read';
+    $answer = { nodes => [] };
+    is Hearth::API::Mail::settings($base, overview => $get, now => $now + 59)->{host}, '198.51.100.241', 'the answer is kept for a minute'; is $reads, 1, 'no second read within it';
+    is Hearth::API::Mail::settings($base, overview => $get, now => $now + 60), undef, 'a minute on, the overview is read again: no mail node now, nothing'; is $reads, 2;
+    is Hearth::API::Mail::settings($base, overview => $get, now => $now + 90), undef, 'nothing is kept as well'; is $reads, 2, 'so a node that knows nothing does not read the overview on every call';
+    $answer = { nodes => [ $row->('198.51.100.22', 'ok') ] };
+    Hearth::API::Mail::forget_fleet();
+    is Hearth::API::Mail::settings($base, overview => $get, now => $now + 90)->{host}, '198.51.100.22', 'forgotten, read again: a mail node without a vip is its own address'; is $reads, 3;
+    $get = sub { die "the database is away\n" };
+    Hearth::API::Mail::forget_fleet();
+    is Hearth::API::Mail::settings($base, overview => $get, now => $now), undef, 'an overview that cannot be read is none';
+    is Hearth::API::Mail::settings($base), undef, 'no overview given (a plain config read): the config alone';
+    Hearth::API::Mail::forget_fleet();
 
     my %h = Hearth::Mail::Client::parse_headers("Subject: a\r\n b\r\nFrom: Ann <a\@example.com>\r\nTo: z\r\n\r\n");
     is_deeply \%h, { subject => 'a b', from => 'Ann <a@example.com>', to => 'z' }, 'a header block, unfolded';
@@ -286,8 +331,22 @@ $t->get_ok('/api/v1/mail/usage' => $R)->status_is(200)->json_is('/bytes', 314572
 # ---- the failures around the connection
 { local $mail->{bad_login} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(502)->json_is('/error', 'could not open your mailbox: could not sign in to the mail server'); is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped when the sign-in fails' }
 { local $store->{no_db} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(500)->json_like('/error', qr/^could not make a token for the mailbox: no database/) }
+# nothing names a mail server and the fleet overview knows no mail node: 503 on every mail ability
+{ package FakeRelay; sub new ($class, $ov) { bless { ov => $ov }, $class } sub overview ($self) { return $self->{ov} } }
 $app->hearth({ base_domain => 'example.com', features => { api => { enabled => 1 }, identity => {}, web => {} } });
-$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(503)->json_is('/error', 'no mail server is known to this node: set features.api.mail_host');
+$app->relay(FakeRelay->new({ nodes => [ { node => '198.51.100.11', reachable => JSON::PP::true, features => { web => { state => 'ok' } } } ] }));
+Hearth::API::Mail::forget_fleet();
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(503)->json_is('/error', 'no mail server is known to this node: the fleet overview names no mail node, and features.api.mail_host is not set');
 $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(503)->json_like('/error', qr/^no mail server is known/);
+# the overview names the mail pool: the API on a login node finds it by itself (the relay's read of the overview, cached a minute)
+$app->relay(FakeRelay->new({ nodes => [ { node => '198.51.100.21', reachable => JSON::PP::true, features => { mail => { state => 'ok' } }, vips => [ { feature => 'mail', address => '198.51.100.241', held => JSON::PP::true } ] } ] }));
+Hearth::API::Mail::forget_fleet();
+@made = ();
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200);
+is_deeply [ @{ $made[0] }{qw(host name smtp_name)} ], [ '198.51.100.241', 'imap.example.com', 'smtp.example.com' ], 'the mailbox opened at the mail vip the overview names, under the suite bundle\'s names';
+$app->relay(FakeRelay->new({}));
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200, 'the overview gone a moment later: the answer of a minute ago still serves');
+Hearth::API::Mail::forget_fleet();
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(503, '... until it is read again');
 
 done_testing;

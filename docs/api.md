@@ -35,8 +35,9 @@ features:
                                     # unset: the line this node installed hearthd from, read from its apt sources
     apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published: the install block downloads it
     mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587) -- the mail
-                                    # pool's vip; default features.search.mail_host, else the mail feature's vip (or the loopback)
-                                    # when mail runs on this node; with none the mail abilities answer 503
+                                    # pool's vip. Unset, the API finds it by itself: features.search.mail_host, else
+                                    # features.webmail.mail_host, else the mail feature's vip (or the loopback) when mail runs on
+                                    # this node, else the fleet overview's word ("Mail", below); with none the mail abilities answer 503
     mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, else the host name)
     smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
 ```
@@ -264,8 +265,20 @@ What a client sees:
   counts summed over the folders, and the suite's own `limits` and `usage` as `/account` says them.
 
 Folder names are given and taken as a mail client shows them (the API translates the wire's modified UTF-7).
-A read token is enough for the GETs; the rest take a write token. Without a mail server known to the node
-(`features.api.mail_host`, or the mail feature here) every mail ability answers `503`, and `hearth doctor`
+A read token is enough for the GETs; the rest take a write token.
+
+**Where the server comes from.** Nothing has to be set: on a real suite the API runs on the login nodes, which
+run neither mail nor search, and finds the mail pool from the fleet overview the masters keep. The order is
+`features.api.mail_host` (set by hand: an address or a host name), else `features.search.mail_host`, else
+`features.webmail.mail_host` (a webmail node knows the mail server), else the mail feature on the node itself
+(its vip, else the loopback), else the fleet overview (`Hearth::API::Relay->overview`, the same read that
+picks the nodes for drive, notes and search: the row in the suite's database, else a master's file) -- the
+mail vip a reachable mail node reports holding (on a pool only the holder serves IMAP and submission, and the
+vip stays the pool's address through a failover), else a mail vip any mail node reports, else the first mail
+node's own address; the overview's answer is kept for a minute. For an address the certificate names stay
+`imap.<base_domain>` and `smtp.<base_domain>` (the suite bundle carries them); a host name is its own name.
+`hearth api status` says `mail via <host>`. Without a mail server known to the node (the overview names no
+mail node and nothing is set) every mail ability answers `503`, and `hearth doctor`
 notes it; a mailbox that cannot be opened answers `502` with the reason ("could not open your mailbox: the mail
 server's certificate is not trusted (it must carry the name imap.example.com)"). The node needs
 `libmail-imapclient-perl`, `libio-socket-ssl-perl` and `libemail-mime-perl` (the feature's packages, installed by

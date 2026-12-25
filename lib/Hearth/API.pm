@@ -37,8 +37,10 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #                                       # the suite's apt line hearth-cli installs from, shown on the account page and in
 #                                       # getting-started; when unset, the line this node installed hearthd from
 #       apt_key_url: https://<where>/apt/<name>.asc   # where the key that line names is published (the page shows the download)
-#       mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587); default
-#                                       # features.search.mail_host, else the mail feature's vip (or the loopback) when mail runs here
+#       mail_host: 198.51.100.141       # the mail server the mail abilities open as the person (IMAP 993, submission 587). Unset, the
+#                                       # API finds it: features.search.mail_host, else features.webmail.mail_host, else the mail
+#                                       # feature's vip (or the loopback) when mail runs here, else the fleet overview's word -- the
+#                                       # mail vip a mail node holds, else any mail node's address (Hearth::API::Mail::settings)
 #       mail_name: imap.example.com     # the name its certificate carries for IMAP (default imap.<base_domain> for an address, the host name otherwise)
 #       smtp_name: smtp.example.com     # ... and for submission (default smtp.<base_domain> for an address)
 #
@@ -188,7 +190,7 @@ sub check ($self) {
     push @{ $r->{notes} }, 'no login secret here (' . Hearth::Daemon::secrets_dir() . '/login.secret): the second factor and the admin step-up cannot be checked on this node until hearth export | import brings it' unless -f Hearth::Daemon::secrets_dir() . '/login.secret';
     # the client the sign-in tokens need: asked only where the database can be reached from here (status runs unprivileged)
     my $cfg = eval { $self->config->load };
-    push @{ $r->{notes} }, 'no mail server is known here: the mail abilities answer 503 until features.api.mail_host names one (the mail pool\'s vip)' if $cfg && !$self->mail_settings($cfg);
+    push @{ $r->{notes} }, 'no mail server is known here: the fleet overview names no mail node, so the mail abilities answer 503 until one appears there or features.api.mail_host names one (the mail pool\'s vip)' if $cfg && !$self->mail_settings($cfg);
     if ($cfg && ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && Hearth::DB::Client::secret_readable($cfg) && $self->config->is_enabled('identity')) {
         my $ok = eval { $self->identity->oauth_table_ok };
         push @{ $r->{problems} }, 'the OAuth client hearth-api is not registered: no sign-in token can be made (sudo hearth apply)' if $ok && !eval { $self->identity->oauth_client(OAUTH_CLIENT) };
@@ -206,8 +208,21 @@ sub status_text ($self) {
     my $m = eval { $self->mail_settings($self->config->load) };
     return $m ? "$t; mail via $m->{host}" : $t;
 }
-# where the mail abilities find the mail server (Hearth::API::Mail::settings), with this feature's own values as the module holds them
-sub mail_settings ($self, $cfg) { require Hearth::API::Mail; return Hearth::API::Mail::settings({ %$cfg, features => { %{ $cfg->{features} // {} }, api => $self->fcfg } }) }
+# where the mail abilities find the mail server (Hearth::API::Mail::settings), with this feature's own values as the module holds
+# them and the fleet overview as this node reads it for when the config names none
+sub mail_settings ($self, $cfg) {
+    require Hearth::API::Mail;
+    return Hearth::API::Mail::settings({ %$cfg, features => { %{ $cfg->{features} // {} }, api => $self->fcfg } }, overview => sub { $self->fleet_overview($cfg) });
+}
+# the fleet overview (Hearth::Fleet::Overview::load): the row in the suite's database when this node has a database block
+# whose secret this user can read, else the file a master keeps here; {} when there is none to be had
+sub fleet_overview ($self, $cfg) {
+    require Hearth::Fleet::Overview;
+    my $store = (ref $cfg->{database} eq 'HASH' && %{ $cfg->{database} } && Hearth::DB::Client::secret_readable($cfg))
+        ? eval { require Hearth::Fleet::Store; Hearth::Fleet::Store->new(dbh => $self->dbh) } : undef;
+    my $ov = eval { scalar Hearth::Fleet::Overview::load(store => $store, path => Hearth::Fleet::Overview::file()) };
+    return ref $ov eq 'HASH' ? $ov : {};
+}
 
 sub _stamp ($t) { return defined $t && length "$t" ? substr("$t", 0, 16) : '' }
 
