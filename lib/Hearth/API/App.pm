@@ -6,6 +6,7 @@ use Hearth;
 use Hearth::API::Auth;
 use Hearth::API::Account;
 use Hearth::API::Admin;
+use Hearth::API::Reference ();
 
 # The public API, api.<base_domain> (docs/api.md): what a script, a phone, an AI client or another
 # system does instead of a browser page. JSON only: every answer is JSON, every error is
@@ -14,7 +15,8 @@ use Hearth::API::Admin;
 # checks the token itself).
 #
 #   GET  /healthz            {"ok":true,"hearthd":"...","db":"ok","abilities":N}
-#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]}
+#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]} -- path
+#                            as the reference shows it, a placeholder in braces (/api/v1/blocks/{address})
 #   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order
 #   GET  /                   the reference's getting-started page (Markdown); /getting-started.md, /llms.txt, /reference.md,
 #                            /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files `hearth api docs` writes under
@@ -22,7 +24,8 @@ use Hearth::API::Admin;
 #   anything else            404 {"error":"no such ability"}; a handler that dies answers 500 {"error":"something went wrong ..."}
 #
 # The token. A call carries `Authorization: Bearer <token>` and nothing else is read: no cookie, no
-# ?token=, no HTTP Basic. `api_current` resolves it once per request through the identity store
+# ?token=, no HTTP Basic (the sign-in ability alone takes `Authorization: Basic base64(email:password)` in place of
+# a body: Hearth::API::Auth). `api_current` resolves it once per request through the identity store
 # (api_token_resolve: a sign-in token of the OAuth client hearth-api, or a personal token) to
 # { account_id, email, display_name, roles, status, kind => 'session'|'personal', scope, name, ... }
 # and keeps the answer in the stash. Scopes order read < write < admin; a token's scope must be at
@@ -47,7 +50,7 @@ use Hearth::API::Admin;
 #       title   => 'Sign in',          # plain words, a verb first
 #       method  => 'POST',             # GET POST PUT PATCH DELETE
 #       path    => '/auth/login',      # under /api/v1 (prepended here); :name placeholders -- #name for a segment that may
-#                                      # hold a dot (an address); the reference shows {name}
+#                                      # hold a dot (an address); the index and the reference show {name}
 #       who     => 'anyone',           # anyone | signed-in | admin
 #       scope   => 'write',            # read | write | admin: what the token must have. None for anyone; admin for admin;
 #                                      # a signed-in ability defaults to read for GET and write otherwise
@@ -185,7 +188,7 @@ sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilitie
 sub index ($c) {
     $c->res->headers->cache_control('no-store');
     return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION,
-        abilities => [ map { { id => $_->{id}, title => $_->{title}, method => $_->{method}, path => "/api/v1$_->{path}", who => $_->{who}, scope => $_->{scope}, summary => $_->{summary} } } @{ $c->app->abilities } ] });
+        abilities => [ map { { id => $_->{id}, title => $_->{title}, method => $_->{method}, path => Hearth::API::Reference::show_path($_), who => $_->{who}, scope => $_->{scope}, summary => $_->{summary} } } @{ $c->app->abilities } ] });
 }
 
 # the reference files: only names of the shape the writer makes, read from the docs directory as they are

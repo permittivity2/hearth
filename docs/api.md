@@ -36,12 +36,19 @@ behind the edge.
 ## Tokens
 
 Only hashes are stored; a token is shown once; `Authorization: Bearer <token>` is the one place a
-token is read -- no cookie, no `?token=`, no HTTP Basic. Three kinds, all in `identity.oauth_tokens`
-(migration `identity/010`):
+token is read -- no cookie, no `?token=`, no HTTP Basic (the sign-in itself is the one ability that
+takes Basic, below; on every other a Basic header is the usual `401 not signed in`). Three kinds, all
+in `identity.oauth_tokens` (migration `identity/010`):
 
 1. **Sign-in tokens.** `POST /api/v1/auth/login` `{email, password}` makes a session, like the sign-in
    page (the audit says `via: api`; the account page's sessions list shows it), and answers `{token,
-   refresh_token, expires_in, account_id, email, roles}`. `token` is an access token of the built-in
+   refresh_token, expires_in, account_id, email, roles}`. The standard form works too and is the one
+   getting-started shows first: `Authorization: Basic base64(email:password)` with no body -- what
+   `curl -sS -u you@example.com -X POST .../auth/login` sends after prompting for the password (no echo,
+   nothing in the shell's history or in `ps`), and `curl -n` from a `~/.netrc` of mode 0600; when both are
+   sent the header wins, a header that is not Basic base64(email:password) answers 400, and the throttle
+   and the journal lines are the same (the password is never logged). Basic is base64, not secrecy: TLS
+   protects it, as it protects the body. `token` is an access token of the built-in
    OAuth client `hearth-api` (registered by the feature on enable, like the search daemon's
    `hearth-search`), good for `features.api.token_seconds` (a day); `refresh_token` lives as long as
    the session. An unknown address and a wrong password answer the same 401; the login's throttle
@@ -80,7 +87,9 @@ the Activity pages show API actions like any other.
 ## The abilities
 
 `GET /api/v1` is the live index: `{"version": "v1", "hearthd": "...", "abilities": [{id, title,
-method, path, who, scope, summary}]}`. `who` is `anyone`, `signed-in` or `admin`. Lists are envelopes,
+method, path, who, scope, summary}]}`. A placeholder in a path shows in braces, `/api/v1/blocks/{address}`,
+in the index as on every page, whatever the route spells it (`:name`, or `#name` for a segment that may
+hold a dot). `who` is `anyone`, `signed-in` or `admin`. Lists are envelopes,
 `{"items": [...], "total": N}`, with `"next"` when there is more. `DELETE` deletes, `PATCH` changes
 part of a thing, `PUT` sets a whole setting; `/admin/...` paths are the administrator's, never a
 `?user=` overload on a self-service route. Timestamps are ISO 8601, UTC. The address is the subject
@@ -125,6 +134,16 @@ The text files (`.md`, `.json`, `.txt`) carry `Access-Control-Allow-Origin: *`; 
 no CORS header. The examples name `you@example.com` and `$TOKEN`, never a real address or token. A
 page whose ability is gone is removed at the next apply. Pages with the shared theme come later;
 Markdown is what a client, and a person in a terminal, wants first.
+
+Getting started opens by saying whose accounts this `api.<bd>` serves (addresses under `<bd>` and its mail
+domains; an account of another suite signs in at that suite's own api host), and never puts a password or a
+token on a command line -- a command line is visible to every process and kept by the shell's history: the
+sign-in is `curl -sS -u you@example.com` first (Basic; curl asks for the password), then for a script the
+body form, the password read silently into a body file of mode 0600 and sent with `-d @login.json`, the
+file removed after; the token goes into a curl config file named with `-K` (the `-H "Authorization:
+Bearer $TOKEN"` shape is shown too, as the template the ability pages use). An ability page whose body
+carries a password (sign-in, the password change, the administrator setting one) has its cURL and Perl
+examples read the body from such a file as well.
 
 ## Limits
 

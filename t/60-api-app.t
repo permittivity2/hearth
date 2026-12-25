@@ -60,8 +60,10 @@ is $adm->{scope}, 'admin', 'an admin ability has the admin scope';
 $app->ability(id => 'boom', title => 'Boom', method => 'GET', path => '/test/boom', who => 'anyone', summary => 'Dies.', response => '{}', handler => sub ($c) { die "kaboom\n" });
 $app->ability(id => 'end-test-session', title => 'End a test session', method => 'DELETE', path => '/test/sessions/:id', who => 'signed-in', summary => 'Ends one.', response => '{"ended": true}',
               params => [ { name => 'id', in => 'path', required => 1, about => 'The session.', example => 'abc' } ], handler => sub ($c) { $c->render(json => { ended => \1, id => $c->param('id') }) });
-is scalar(@{ $app->abilities }) - $n0, 6, 'six abilities recorded, in order';
-is_deeply [ map { $_->{id} } @{ $app->abilities }[ $n0 .. $#{ $app->abilities } ] ], [qw(ping whoami poke fleet-peek boom end-test-session)], 'the order of registration is kept';
+$app->ability(id => 'unblock-test-address', title => 'Unblock a test address', method => 'DELETE', path => '/test/blocks/#address', who => 'signed-in', summary => 'Unblocks one.', response => '{"unblocked": true}',
+              params => [ { name => 'address', in => 'path', required => 1, about => 'The address.', example => 'shop.you@example.com' } ], handler => sub ($c) { $c->render(json => { unblocked => \1, address => $c->param('address') }) });
+is scalar(@{ $app->abilities }) - $n0, 7, 'seven abilities recorded, in order';
+is_deeply [ map { $_->{id} } @{ $app->abilities }[ $n0 .. $#{ $app->abilities } ] ], [qw(ping whoami poke fleet-peek boom end-test-session unblock-test-address)], 'the order of registration is kept';
 my %ok = (id => 'x-y', title => 'X', method => 'GET', path => '/x', who => 'anyone', summary => 's', response => '{}', handler => sub { });
 for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' already", path => '/ping' ], [ 'who is anyone, signed-in or admin', who => 'root' ],
              [ 'an ability for anyone takes no scope', scope => 'read' ], [ 'an admin ability has the scope admin', who => 'admin', scope => 'read' ],
@@ -73,7 +75,7 @@ for my $bad ([ 'that id is taken', id => 'ping' ], [ "GET /ping is 'ping' alread
     eval { $app->ability(%ok, %over) };
     like $@, qr/\Qability '\E[^']*\Q': $why\E/, "refused: $why";
 }
-is scalar(@{ $app->abilities }) - $n0, 6, 'nothing refused was recorded';
+is scalar(@{ $app->abilities }) - $n0, 7, 'nothing refused was recorded';
 
 # ---- the index, the health, the unknown path
 $t->get_ok('/api/v1')->status_is(200)->json_is('/version', 'v1')->json_is('/hearthd', $Hearth::VERSION)->header_is('Cache-Control', 'no-store');
@@ -81,7 +83,12 @@ my @idx = grep { $_->{id} =~ /^(ping|whoami|fleet-peek)$/ } @{ $t->tx->res->json
 is_deeply [ map { [ @$_{qw(id method path who scope)} ] } sort { $a->{id} cmp $b->{id} } @idx ],
           [ [ 'fleet-peek', 'GET', '/api/v1/test/admin/fleet', 'admin', 'admin' ], [ 'ping', 'GET', '/api/v1/ping', 'anyone', undef ], [ 'whoami', 'GET', '/api/v1/test/me', 'signed-in', 'read' ] ], 'the index: id, method, the full path, who, scope';
 ok exists $idx[0]{summary} && exists $idx[0]{title}, 'with title and summary';
-$t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n0 + 6);
+# a placeholder shows in braces, as the reference spells it, whether the route says :id or #address
+my %path = map { $_->{id} => $_->{path} } @{ $t->tx->res->json->{abilities} };
+is $path{'end-test-session'}, '/api/v1/test/sessions/{id}', 'the index: a :id placeholder shows as {id}';
+is $path{'unblock-test-address'}, '/api/v1/test/blocks/{address}', 'the index: a #address placeholder shows as {address}';
+is_deeply [ grep { m{/[:#*][A-Za-z_]} } values %path ], [], 'no raw placeholder anywhere in the index';
+$t->get_ok('/healthz')->status_is(200)->json_is('/ok', Mojo::JSON->true)->json_is('/db', 'ok')->json_is('/abilities', $n0 + 7);
 $t->get_ok('/api/v1/ping')->status_is(200)->json_is('/pong', Mojo::JSON->true, 'an ability for anyone needs no token');
 for my $p ('/api/v1/nothing', '/api/v1/test/me/extra', '/api/v2', '/api', '/nothing/at/all') {
     $t->get_ok($p)->status_is(404)->content_type_like(qr{^application/json})->json_is('/error', 'no such ability', "$p: the JSON 404");
@@ -118,6 +125,7 @@ $t->get_ok('/api/v1/test/admin/fleet' => $B)->status_is(200)->json_is('/by', 'bo
 $t->get_ok('/api/v1/test/admin/fleet' => $S)->status_is(200)->json_is('/by', 'bob@example.com', 'roles spelled as a session row has them');
 $t->get_ok('/api/v1/test/admin/fleet')->status_is(401)->json_is('/error', 'not signed in', 'no token on an admin ability: 401 first');
 $t->delete_ok('/api/v1/test/sessions/abc123' => $W)->status_is(200)->json_is('/id', 'abc123', 'a placeholder in the path');
+$t->delete_ok('/api/v1/test/blocks/shop.you@example.com' => $W)->status_is(200)->json_is('/address', 'shop.you@example.com', 'a #address placeholder takes a segment with dots');
 $t->delete_ok('/api/v1/test/sessions/abc123' => $R)->status_is(403)->json_is('/error', 'this token may only read', 'the guard runs before the handler, from the record alone');
 
 # ---- the audit helper: via api, the account, a personal token's name

@@ -3,6 +3,7 @@ use v5.36;
 use Digest::SHA qw(sha256_hex);
 use POSIX ();
 use Time::Local ();
+use Mojo::Util ();
 use Hearth::Identity::Password;
 use Hearth::Util ();
 
@@ -14,8 +15,10 @@ use Hearth::Util ();
 #
 #   POST   /api/v1/auth/login              sign-in                  {email, password} -> {token, refresh_token, expires_in, account_id,
 #                                                                   email, roles, scope}; 401 when they do not match an active account,
-#                                                                   429 + Retry-After: 900 when the sign-in throttle is up (the page's)
-#   POST   /api/v1/auth/refresh            refresh-token            {refresh_token} -> a new pair; `recovered: true` when the token was
+#                                                                   429 + Retry-After: 900 when the sign-in throttle is up (the page's);
+#                                                                   or Authorization: Basic base64(email:password) with no body, the
+#                                                                   standard form (the header wins; 400 when it is not that) -- here only
+#   POST   /api/v1/auth/refresh            refresh-token           {refresh_token} -> a new pair; `recovered: true` when the token was
 #                                                                   spent in the last five minutes and its answer lost; 401 otherwise
 #   POST   /api/v1/auth/logout             sign-out                 the token's session ends, and every token of it; a personal token
 #                                                                   is refused with 400 (it is revoked, not signed out)
@@ -43,11 +46,15 @@ sub register ($class, $app) {
         summary => 'Get a token for the account with its email and password.',
         description => 'Makes a session for the account, like the sign-in page, and answers an access token with a refresh token. '
                      . 'Send the access token as `Authorization: Bearer <token>` on every call; it lives `expires_in` seconds (a day by default), '
-                     . 'the refresh token as long as the session. The token carries the account\'s full power: scope `admin` for an administrator, `write` otherwise.',
-        params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account.', example => 'you@example.com' },
+                     . 'the refresh token as long as the session. The token carries the account\'s full power: scope `admin` for an administrator, `write` otherwise. '
+                     . 'The standard form works too, with no body: `Authorization: Basic base64(email:password)`, what `curl -sS -u you@example.com -X POST` sends after '
+                     . 'asking for the password (nothing on the command line or in the shell\'s history) and `curl -n` reads from a `~/.netrc` of mode 0600; when both are sent '
+                     . 'the header wins. Basic is base64, not secrecy: TLS protects it, as it protects the body.',
+        params => [ { name => 'email', in => 'body', required => 1, about => 'The address of the account (or both in the Basic header, with no body).', example => 'you@example.com' },
                     { name => 'password', in => 'body', required => 1, about => 'Its password.', example => '...' } ],
         response => '{"token": "...", "refresh_token": "...", "expires_in": 86400, "token_type": "Bearer", "account_id": 12, "email": "you@example.com", "roles": ["user"], "scope": "write"}',
         notes => [ 'An unknown address answers 401, the same as a wrong password.',
+                   'An Authorization header that is not Basic base64(email:password) answers 400. This is the one ability that reads Basic: every other reads a bearer token and nothing else, and answers a Basic header with the usual 401.',
                    'Ten failed sign-ins in fifteen minutes for an address or from a client address answer 429 with `Retry-After: 900` until the window passes.',
                    'The sign-in shows in the account page\'s sessions list as one made through the API, with the client address and user agent.' ],
         handler => \&sign_in);
@@ -179,9 +186,24 @@ sub iso_time ($ts) {
 
 # ---- the handlers ----------------------------------------------------------------------------------------------
 
+# Authorization: Basic base64(email:password), the standard form of a sign-in: what `curl -u you@example.com` sends after
+# asking for the password (nothing on the command line, nothing in the shell's history or in ps) and `curl -n` reads from
+# a ~/.netrc of mode 0600. Read on the sign-in ability only -- every other reads a bearer token and nothing else -- and
+# the header wins over a body. The address and the password, split at the first colon (a password may hold one); a
+# header that is not this is answered 400 here and nothing comes back.
+sub basic_credentials ($c) {
+    my ($b64) = ($c->req->headers->authorization // '') =~ m{^Basic\s+([A-Za-z0-9+/]+={0,2})\s*$};
+    my $plain = defined $b64 ? Mojo::Util::decode('UTF-8', Mojo::Util::b64_decode($b64)) : undef;
+    return ($1, $2) if defined $plain && $plain =~ /^([^:]*):(.*)\z/s;
+    $c->api_error(400, 'the Authorization header is not Basic base64(email:password)');
+    return ();
+}
+
 sub sign_in ($c) {
-    my $b = body($c) or return;
-    my ($email, $pw) = (str($b, 'email') =~ s/^\s+|\s+$//gr, str($b, 'password'));
+    my ($email, $pw);
+    if (length($c->req->headers->authorization // '')) { ($email, $pw) = basic_credentials($c) or return }
+    else { my $b = body($c) or return; ($email, $pw) = (str($b, 'email'), str($b, 'password')) }
+    $email =~ s/^\s+|\s+$//g;
     return $c->api_error(400, 'email and password are required') unless length $email && length $pw;
     my $store = $c->app->identity;
     my $client = client($c);

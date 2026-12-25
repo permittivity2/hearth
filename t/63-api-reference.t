@@ -86,8 +86,12 @@ like $p, qr/^\| `email` \| body \| yes \| The address of the account\. \| `"you\
 like $p, qr/Request body:\n\n```json\n\{\n   "email" : "you\@example\.com",\n   "password" : "\.\.\."\n\}\n```/, 'the example body from the body parameters';
 like $p, qr/Answer \(`200`\):\n\n```json\n\{"token": "\.\.\.", "refresh_token": "\.\.\.", "expires_in": 86400\}\n```/, 'the example answer as given';
 like $p, qr/^## Notes\n\n- An unknown address answers 401/m, 'the notes';
-like $p, qr/^curl -s -X POST 'https:\/\/api\.example\.com\/api\/v1\/auth\/login' \\\n  -H 'Content-Type: application\/json' \\\n  -d '\{"email":"you\@example\.com","password":"\.\.\."\}'$/m, 'cURL: no Bearer for anyone, the body on one line';
-like $p, qr/^my \$res = \$ua->post\('https:\/\/api\.example\.com\/api\/v1\/auth\/login' => json => \{ "email":"you\@example\.com","password":"\.\.\." \}\)->result;$/m, 'Perl with Mojo::UserAgent';
+# the body carries a password: the examples read it from a file (login.json, after the last word of the path), never from the command line
+like $p, qr/It carries a password, so the examples below read it from `login\.json`, a file only you can read \(`umask 077` before writing it, `rm` after the call\), never from the command line: a command line is visible to every process on the machine and kept by the shell's history\./, 'the page says why the body is in a file';
+like $p, qr/^# login\.json holds the request body above, made with umask 077 \(getting-started\.md shows how\); it never goes on the command line\ncurl -s -X POST 'https:\/\/api\.example\.com\/api\/v1\/auth\/login' \\\n  -H 'Content-Type: application\/json' \\\n  -d \@login\.json$/m, 'cURL: no Bearer for anyone, the body from the file';
+like $p, qr/^my \$body = Mojo::JSON::decode_json\(Mojo::File->new\('login\.json'\)->slurp\);/m, 'Perl reads the same file';
+like $p, qr/^my \$res = \$ua->post\('https:\/\/api\.example\.com\/api\/v1\/auth\/login' => json => \$body\)->result;$/m, 'Perl with Mojo::UserAgent';
+unlike $p, qr/"password"\s*:\s*"[^.]/, 'no password written out anywhere on the sign-in page';
 unlike $p, qr/\$TOKEN|Bearer/, 'nothing about a token on an ability for anyone';
 $p = $files->{'list-sessions.md'};
 like $p, qr/-- a signed-in account, with a token of scope read or above$/m, 'who for a signed-in ability names the scope';
@@ -114,21 +118,46 @@ is_deeply [ map { $_->{id} } @{ $j->{abilities} } ], [qw(sign-in list-sessions e
 ok !exists $j->{abilities}[0]{handler}, 'without the code'; is $j->{abilities}[2]{path}, '/api/v1/auth/sessions/{id}'; is $j->{abilities}[0]{page}, 'https://api.example.com/sign-in.md';
 # getting started and the skill
 like $files->{'getting-started.md'}, qr/^# Getting started with the Hearth API at api\.example\.com$/m;
-like $files->{'getting-started.md'}, qr{POST '?https://api\.example\.com/api/v1/auth/login}, 'how to sign in'; like $files->{'getting-started.md'}, qr/Authorization: Bearer \$TOKEN/, 'the header';
-like $files->{'getting-started.md'}, qr{/api/v1/auth/refresh}, 'the refresh'; like $files->{'getting-started.md'}, qr/\| 401 \|/, 'the statuses'; like $files->{'getting-started.md'}, qr/Retry-After/, 'the throttle';
+my $gs = $files->{'getting-started.md'};
+like $gs, qr/It serves the accounts of this suite -- an address under `example\.com` or\none of its mail domains; an account of another suite signs in at that suite's own `api\.<its domain>`\./, 'which accounts this api serves';
+# the sign-in: Basic first (one line, curl asks for the password), then the body form for a script -- the password read
+# silently into a 0600 body file, sent with -d \@login.json, the file removed; never on the command line
+like $gs, qr{^umask 077; curl -sS -u you\@example\.com -X POST 'https://api\.example\.com/api/v1/auth/login' > session\.json$}m, 'the Basic form: one line, curl asks for the password';
+like $gs, qr/Basic is base64, not secrecy: TLS is what protects it/, 'and what Basic is not';
+like $gs, qr/`curl -n` reads the address and password from a `~\/\.netrc` of mode 0600/, 'the netrc way for a script';
+ok index($gs, 'curl -sS -u you@example.com') < index($gs, "read -rsp 'password: '"), 'the Basic form comes first';
+like $gs, qr/^umask 077; read -rsp 'password: ' PW; echo$/m, 'the password is read without echo, under umask 077';
+like $gs, qr{^python3 -c 'import json,sys; print\(json\.dumps\(\{"email": sys\.argv\[1\], "password": sys\.stdin\.read\(\)\.rstrip\("\\n"\)\}\)\)' you\@example\.com <<<"\$PW" > login\.json; unset PW$}m, 'the body file is written from it, and the variable dropped';
+like $gs, qr{^curl -s -X POST 'https://api\.example\.com/api/v1/auth/login' -H 'Content-Type: application/json' -d \@login\.json > session\.json; rm login\.json$}m, 'how to sign in: the body from the file, the file removed';
+like $gs, qr/a command line is\s+visible to every process on the machine and kept by the shell's\s+history/, 'and why';
+unlike $gs, qr/-d '[^'\n]*"password"\s*:\s*"/, 'no password inside a -d body on the command line';
+unlike $gs, qr/"password"\s*:\s*"[^.]/, 'no password written out anywhere on getting started';
+# the token: a curl config file with -K is the safer way; the -H "$TOKEN" shape is shown as the template the pages use
+like $gs, qr{^printf 'header = "Authorization: Bearer %s"\\n' "\$\(python3 -c 'import json,sys; print\(json\.load\(sys\.stdin\)\["token"\]\)' < session\.json\)" > hearth\.curlrc\ncurl -s -K hearth\.curlrc 'https://api\.example\.com/api/v1/account'$}m, 'the header in a curl config file, named with -K';
+like $gs, qr/The safer way keeps the header in a\ncurl config file/, 'and said to be the safer way';
+like $gs, qr/Authorization: Bearer \$TOKEN/, 'the header on the command line, as the template';
+like $gs, qr{/api/v1/auth/refresh}, 'the refresh'; like $gs, qr/\| 401 \|/, 'the statuses'; like $gs, qr/Retry-After/, 'the throttle';
 like $files->{'skill/SKILL.md'}, qr/^---\nname: hearth-api\ndescription: .*api\.example\.com.*\nallowed-tools: WebFetch\(domain:api\.example\.com\)\n---\n/, 'the skill: name, description, allowed-tools';
 like $files->{'skill/SKILL.md'}, qr{Fetch `https://api\.example\.com/llms\.txt`}, 'look every call up first';
-# the rules over every generated file
-for my $f (sort keys %$files) {
-    my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.com$/i } $files->{$f} =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
-    is_deeply \@addr, [], "$f: no address outside example.com";
-    my @tok = $files->{$f} =~ /\b([A-Za-z0-9]{40,})\b/g;
-    is_deeply \@tok, [], "$f: nothing that looks like a token";
-    unlike $files->{$f}, qr/[^\x00-\x7f]/, "$f: plain ASCII";
+# the rules over every generated file: addresses, tokens, ASCII, no raw route placeholder (:id, #address) -- a path shows
+# {id} and {address} -- and no password on a command line
+sub check_files ($files) {
+    for my $f (sort keys %$files) {
+        my @addr = grep { !/\@(?:[a-z0-9-]+\.)*example\.com$/i } $files->{$f} =~ /([A-Za-z0-9._%+-]+\@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+        is_deeply \@addr, [], "$f: no address outside example.com";
+        my @tok = $files->{$f} =~ /\b([A-Za-z0-9]{40,})\b/g;
+        is_deeply \@tok, [], "$f: nothing that looks like a token";
+        unlike $files->{$f}, qr/[^\x00-\x7f]/, "$f: plain ASCII";
+        is_deeply [ $files->{$f} =~ m{(/api/v1\S*/[:#*][A-Za-z_]\w*)}g ], [], "$f: no raw placeholder in a path";
+        unlike $files->{$f}, qr/-d '[^'\n]*password/i, "$f: no password on a command line";
+    }
 }
-# the shipped abilities write without complaint too
+check_files($files);
+like $files->{'llms.txt'}, qr{\{address\}}, 'llms.txt shows the relaxed placeholder in braces'; like $files->{'reference.md'}, qr{DELETE /api/v1/blocks/\{address\}}, 'reference.md too';
+# the shipped abilities write without complaint too, and keep the same rules
 my $shipped_files = Hearth::API::Reference->new(abilities => \@shipped, base_domain => 'example.com')->files;
 is scalar(keys %$shipped_files), 5 + @shipped, 'the shipped reference: a page per ability';
+check_files($shipped_files) if @shipped;
 if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/, 'an empty registry says so' }
 
 # ---- the CLI module

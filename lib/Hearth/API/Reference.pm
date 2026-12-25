@@ -11,7 +11,8 @@ use Hearth;
 #   llms.txt            one line per ability -- title, method, path, who, a link to its page -- the index an AI client reads first
 #   getting-started.md  how to get a token, the Bearer header, 401 -> refresh, the statuses, the throttle
 #   reference.md        every ability on one page; reference.json the records as data
-#   <id>.md             one page per ability: who, parameters, example body and answer, notes, a cURL and a Perl example
+#   <id>.md             one page per ability: who, parameters, example body and answer, notes, a cURL and a Perl example (a body
+#                       that carries a password is read from a file in both, never written on the command line)
 #   skill/SKILL.md      a Claude Code skill: look every call up here before writing it
 #
 # The examples hold no real address or token: you@example.com, $TOKEN.
@@ -34,7 +35,8 @@ sub files ($self) {
 
 # ---- the pieces every page shares ------------------------------------------------------------------------------
 
-# /api/v1/auth/sessions/{id}: the path as the reference shows it (a placeholder in braces)
+# /api/v1/auth/sessions/{id}: the path as the reference and the live index (Hearth::API::App's GET /api/v1) show it --
+# a placeholder in braces, whatever the route spells it (:name, #name for a segment that may hold a dot, *name)
 sub show_path ($a) { return '/api/v1' . ($a->{path} =~ s/[:#*]([A-Za-z_]\w*)/{$1}/gr) }
 sub who_text ($a) {
     return 'anyone, no token needed' if $a->{who} eq 'anyone';
@@ -64,21 +66,48 @@ sub example_body ($a) {
 # a JSON text on one line, for a shell command (the record's text may be pretty)
 sub one_line ($text) { my $d = eval { JSON::PP->new->decode($text) }; return defined $d ? JSON::PP->new->canonical->encode($d) : ($text =~ s/\s*\n\s*/ /gr) }
 
+# A body that carries a password (a sign-in, a password change, the administrator setting one) is never written on
+# the command line in an example: a command line is visible to every process on the machine and kept by the shell's
+# history. Those examples read the body from a file only the person can read, named after the last word of the path
+# (login.json for /auth/login); the page says how to make it and getting-started.md shows the whole shape.
+sub holds_password ($a) {
+    return 1 if grep { ("$_->{name} " . ($_->{about} // '')) =~ /password/i } params_in($a, 'body');
+    return 1 if defined $a->{body} && $a->{body} =~ /password/i;
+    return 0;
+}
+sub body_file ($a) { my ($w) = reverse grep { /^[a-z]/ } split m{/}, $a->{path}; return ($w // 'body') . '.json' }
+
 sub curl_example ($self, $a) {
     my @l = ("curl -s" . ($a->{method} eq 'GET' ? '' : " -X $a->{method}") . " '" . $self->base . example_path($a) . "'");
     push @l, q(-H "Authorization: Bearer $TOKEN") unless $a->{who} eq 'anyone';
-    if (defined(my $body = example_body($a))) { push @l, q(-H 'Content-Type: application/json'), "-d '" . one_line($body) =~ s/'/'\\''/gr . "'" }
-    return join(" \\\n  ", @l) . "\n";
+    my $lead = '';
+    if (defined(my $body = example_body($a))) {
+        push @l, q(-H 'Content-Type: application/json');
+        if (holds_password($a)) {
+            my $f = body_file($a);
+            $lead = "# $f holds the request body above, made with umask 077 (getting-started.md shows how); it never goes on the command line\n";
+            push @l, "-d \@$f";
+        }
+        else { push @l, "-d '" . one_line($body) =~ s/'/'\\''/gr . "'" }
+    }
+    return $lead . join(" \\\n  ", @l) . "\n";
 }
 sub perl_example ($self, $a) {
     my $m = lc $a->{method};
     my $url = $self->base . example_path($a);
     my $hdr = $a->{who} eq 'anyone' ? '' : ' => {Authorization => "Bearer $ENV{TOKEN}"}';
     my $body = example_body($a);
-    my $json = defined $body ? ' => json => ' . one_line($body) =~ s/^\{/{ /r =~ s/\}$/ }/r : '';
+    my ($read, $json) = ('', '');
+    if (defined $body && holds_password($a)) {
+        # the same file as the cURL example: a password belongs in a file only the person can read, not in a script
+        my $f = body_file($a);
+        $read = "use Mojo::File ();\nuse Mojo::JSON ();\nmy \$body = Mojo::JSON::decode_json(Mojo::File->new('$f')->slurp);   # the request body, from a file only you can read\n";
+        $json = ' => json => $body';
+    }
+    elsif (defined $body) { $json = ' => json => ' . one_line($body) =~ s/^\{/{ /r =~ s/\}$/ }/r }
     return <<"EOT";
 use Mojo::UserAgent;
-my \$ua  = Mojo::UserAgent->new;
+${read}my \$ua  = Mojo::UserAgent->new;
 my \$res = \$ua->$m('$url'$hdr$json)->result;
 die \$res->json->{error} // \$res->message unless \$res->is_success;
 print \$res->body;
@@ -97,7 +126,10 @@ sub page ($self, $a) {
     }
     else { $md .= "None.\n" }
     $md .= "\n## Example\n\n";
-    if (defined(my $body = example_body($a))) { $md .= "Request body:\n\n```json\n$body\n```\n\n" }
+    if (defined(my $body = example_body($a))) {
+        $md .= "Request body:\n\n```json\n$body\n```\n\n";
+        $md .= "It carries a password, so the examples below read it from `" . body_file($a) . "`, a file only you can read (`umask 077` before writing it, `rm` after the call), never from the command line: a command line is visible to every process on the machine and kept by the shell's history.\n\n" if holds_password($a);
+    }
     $md .= "Answer (`$a->{status}`):\n\n```json\n" . ($a->{response} =~ s/\n\z//r) . "\n```\n";
     if (my @n = @{ $a->{notes} // [] }) { $md .= "\n## Notes\n\n" . join('', map { "- $_\n" } @n) }
     $md .= "\n## cURL\n\n```sh\n" . $self->curl_example($a) . "```\n";
@@ -170,29 +202,46 @@ sub getting_started ($self) {
     return <<"EOT";
 # Getting started with the Hearth API at $h
 
-The API lives at `$b/api/v1`. Every answer is JSON. Every error is JSON too, `{"error": "plain words"}`,
-with the status that says what went wrong (below). Lists come as `{"items": [...], "total": N}`, with `"next"` when
-there is more to fetch. Times are ISO 8601, UTC. `$b/llms.txt` lists every ability; each has a page,
-`$b/<id>.md`, with its parameters, an example answer, and a cURL and a Perl example written for it.
+The API lives at `$b/api/v1`. It serves the accounts of this suite -- an address under `$self->{base_domain}` or
+one of its mail domains; an account of another suite signs in at that suite's own `api.<its domain>`. Every answer is
+JSON. Every error is JSON too, `{"error": "plain words"}`, with the status that says what went wrong (below). Lists
+come as `{"items": [...], "total": N}`, with `"next"` when there is more to fetch. Times are ISO 8601, UTC.
+`$b/llms.txt` lists every ability; each has a page, `$b/<id>.md`, with its parameters, an example answer, and a cURL
+and a Perl example written for it.
 
 ## 1. Get a token
 
-Sign in with the account's address and password:
+Sign in with the account's address and password. The one-line way is HTTP Basic, the standard form: curl asks for the
+password without echoing it and sends it in the request header, so it is never on the command line, in the shell's
+history or in `ps`. `umask 077` makes every file this shell writes yours alone (mode 0600).
 
 ```sh
-curl -s -X POST '$b/api/v1/auth/login' \\
-  -H 'Content-Type: application/json' \\
-  -d '{"email": "you\@example.com", "password": "..."}'
+umask 077; curl -sS -u you\@example.com -X POST '$b/api/v1/auth/login' > session.json
 ```
 
-The answer:
+For a script, `curl -n` reads the address and password from a `~/.netrc` of mode 0600 (`machine $h login you\@example.com
+password ...`) in place of `-u`. Basic is base64, not secrecy: TLS is what protects it on the way, as it protects the
+body below.
+
+The other form is a JSON body, `{"email": ..., "password": ...}`, for a script that holds the password elsewhere. The
+password goes in a file only you can read and is removed after the call, never on the command line: a command line is
+visible to every process on the machine and kept by the shell's history. `read -rs` takes the password without echoing
+it.
+
+```sh
+umask 077; read -rsp 'password: ' PW; echo
+python3 -c 'import json,sys; print(json.dumps({"email": sys.argv[1], "password": sys.stdin.read().rstrip("\\n")}))' you\@example.com <<<"\$PW" > login.json; unset PW
+curl -s -X POST '$b/api/v1/auth/login' -H 'Content-Type: application/json' -d \@login.json > session.json; rm login.json
+```
+
+`session.json` holds the answer:
 
 ```json
 {"token": "...", "refresh_token": "...", "expires_in": 86400, "account_id": 12, "email": "you\@example.com", "roles": ["user"]}
 ```
 
-`token` is good for `expires_in` seconds (a day); `refresh_token` for as long as the session lives. Keep both in a
-file only you can read (mode 0600), never in a URL, a log or a shell history. An unknown address and a wrong password
+`token` is good for `expires_in` seconds (a day); `refresh_token` for as long as the session lives. Keep both in that
+file or another only you can read, never in a URL, a log or a shell history. An unknown address and a wrong password
 answer the same 401. Ten failed sign-ins in fifteen minutes from one address, or for one account, answer 429 with
 `Retry-After: 900`: wait that long.
 
@@ -202,11 +251,22 @@ once, lives on its own (a sign-out does not end it), and the account page lists 
 
 ## 2. Send it with every call
 
+Only the `Authorization` header is read: no cookie, no `?token=`, no HTTP Basic (that is the sign-in's own form, above;
+anywhere else it is a 401). The safer way keeps the header in a
+curl config file (yours alone under the same `umask`) and names the file with `-K`, so the token is never on a
+command line either:
+
+```sh
+printf 'header = "Authorization: Bearer %s"\\n' "\$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' < session.json)" > hearth.curlrc
+curl -s -K hearth.curlrc '$b/api/v1/account'
+```
+
+The short way puts the token on the command line from a variable; it is what every ability's page shows, as a
+template. Fine inside a script that reads the token from a file; at a prompt, prefer the config file:
+
 ```sh
 curl -s '$b/api/v1/account' -H "Authorization: Bearer \$TOKEN"
 ```
-
-Only the `Authorization` header is read: no cookie, no `?token=`, no HTTP Basic.
 
 ## 3. When a call answers 401
 

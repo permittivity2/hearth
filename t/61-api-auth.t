@@ -409,12 +409,12 @@ SKIP: {
     my %from = ('X-Forwarded-For' => '203.0.113.9', 'User-Agent' => 'curl/8.5.0');
     my $auth = sub ($tok) { return { Authorization => "Bearer $tok", %from } };
 
-    # the index names the twelve abilities with their who and scope
+    # the index names the twelve abilities with their who and scope, a placeholder in braces
     my %idx = map { $_->{id} => $_ } @{ $t->get_ok('/api/v1')->status_is(200)->tx->res->json->{abilities} };
     is_deeply [ map { [ @{ $idx{$_} }{qw(method path who scope)} ] } qw(sign-in refresh-token sign-out check-token change-password list-sessions end-session sign-out-other-sessions list-tokens create-token revoke-token accept-invitation) ],
         [ [ 'POST', '/api/v1/auth/login', 'anyone', undef ], [ 'POST', '/api/v1/auth/refresh', 'anyone', undef ], [ 'POST', '/api/v1/auth/logout', 'signed-in', 'read' ], [ 'GET', '/api/v1/auth/introspect', 'signed-in', 'read' ],
-          [ 'POST', '/api/v1/auth/password', 'signed-in', 'write' ], [ 'GET', '/api/v1/auth/sessions', 'signed-in', 'read' ], [ 'DELETE', '/api/v1/auth/sessions/:id', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/sessions', 'signed-in', 'write' ],
-          [ 'GET', '/api/v1/auth/tokens', 'signed-in', 'read' ], [ 'POST', '/api/v1/auth/tokens', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/tokens/:id', 'signed-in', 'write' ], [ 'POST', '/api/v1/auth/accept-invitation', 'anyone', undef ] ],
+          [ 'POST', '/api/v1/auth/password', 'signed-in', 'write' ], [ 'GET', '/api/v1/auth/sessions', 'signed-in', 'read' ], [ 'DELETE', '/api/v1/auth/sessions/{id}', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/sessions', 'signed-in', 'write' ],
+          [ 'GET', '/api/v1/auth/tokens', 'signed-in', 'read' ], [ 'POST', '/api/v1/auth/tokens', 'signed-in', 'write' ], [ 'DELETE', '/api/v1/auth/tokens/{id}', 'signed-in', 'write' ], [ 'POST', '/api/v1/auth/accept-invitation', 'anyone', undef ] ],
         'the twelve abilities: method, path, who, scope';
 
     # ---- sign-in: the shapes, the throttle
@@ -447,6 +447,34 @@ SKIP: {
     my ($A, $R) = @$in{qw(token refresh_token)};
     my $bob = $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'bob@example.com', password => 'open sesame' })->status_is(200)->json_is('/scope', 'write', 'a plain account: write')->tx->res->json;
     my ($BA) = $bob->{token};
+
+    # ---- sign-in with Authorization: Basic base64(email:password), the standard form (curl -u, curl -n): on this ability only,
+    # the header wins over a body, the same throttle and journal lines, the password never logged
+    require Mojo::Util;
+    my $basic = sub ($up) { return { %from, Authorization => 'Basic ' . Mojo::Util::b64_encode($up, '') } };
+    my @basic_sessions;   # the tokens of the sign-ins that succeed here, signed out below so the sessions counted later are the body form's
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:open sesame'))->status_is(200)->json_is('/email', 'bob@example.com')->json_is('/account_id', 2)->json_is('/scope', 'write')
+      ->json_is('/token_type', 'Bearer')->header_is('Cache-Control', 'no-store', 'Basic with the right password: the pair, no body sent');
+    { my $in = $t->tx->res->json; like $in->{token}, qr/^[A-Za-z0-9]{48}$/, 'a token'; like $in->{refresh_token}, qr/^[A-Za-z0-9]{48}$/, 'a refresh token'; push @basic_sessions, $in->{token} }
+    is_deeply $fs->{logins}[-1], { email => 'bob@example.com', ip => '203.0.113.9', ua => 'curl/8.5.0', token_seconds => 3600, session_days => 7 }, 'the store got the same facts as for the body form';
+    $t->post_ok('/api/v1/auth/login' => $basic->(' Bob@example.com :open sesame'))->status_is(200, 'the address is trimmed as in the body form'); push @basic_sessions, $t->tx->res->json->{token};
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:wrong'))->status_is(401)->json_is('/error', 'that email and password do not match an active account', 'Basic with the wrong password: the same 401');
+    is $warned[-1], 'sign-in failed for bob@example.com from 203.0.113.9', 'and the same journal line'; ok !(grep { /wrong|sesame/ } @warned), 'the password is never logged';
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:open sesame') => json => { email => 'bob@example.com', password => 'wrong' })->status_is(200, 'both sent: the header wins'); push @basic_sessions, $t->tx->res->json->{token};
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:wrong') => json => { email => 'bob@example.com', password => 'open sesame' })->status_is(401, '... whichever is right');
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:with: colons'))->status_is(401, 'split at the first colon: a password may hold one');
+    is $fs->{logins}[-1]{email}, 'bob@example.com', 'and the address was whole';
+    for my $h ('Basic not-base64!', 'Basic ' . Mojo::Util::b64_encode('no colon here', ''), 'Basic', 'Bearer ' . ('x' x 48), 'Digest abc') {
+        $t->post_ok('/api/v1/auth/login' => { %from, Authorization => $h } => json => { email => 'bob@example.com', password => 'open sesame' })->status_is(400)
+          ->json_is('/error', 'the Authorization header is not Basic base64(email:password)', "a header that is not Basic base64(email:password): 400 ($h)");
+    }
+    $t->post_ok('/api/v1/auth/login' => $basic->('bob@example.com:'))->status_is(400)->json_is('/error', 'email and password are required', 'an empty password in the header');
+    $t->post_ok('/api/v1/auth/login' => $basic->(':open sesame'))->status_is(400)->json_is('/error', 'email and password are required', 'an empty address too');
+    $t->get_ok('/api/v1/account' => $basic->('bob@example.com:open sesame'))->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'Basic on any other ability: only a bearer token counts there');
+    $t->post_ok('/api/v1/auth/logout' => $basic->('bob@example.com:open sesame'))->status_is(401, '... an auth ability that is not the sign-in too');
+    is scalar(grep { /^token refused from 203\.0\.113\.9$/ } @warned), 2, 'and each of those is a refused credential in the journal, as a bad bearer token is';
+    $t->post_ok('/api/v1/auth/logout' => $auth->($_))->status_is(200) for @basic_sessions;   # the sessions these sign-ins made
+    @warned = grep { !/^token refused/ } @warned; $fs->{failures} = [];                       # what the checks below count starts clean
 
     # ---- the token checked
     $t->get_ok('/api/v1/auth/introspect' => $auth->($A))->status_is(200)->json_is('/active', $T)->json_is('/account_id', 1)->json_is('/email', 'ann@example.com')->json_is('/display_name', 'Ann')

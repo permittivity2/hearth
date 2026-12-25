@@ -328,7 +328,7 @@ SKIP: {
     ok $ids{$_}, "ability $_ in the index" for qw(account set-account activity my-addresses blocked-list block-address unblock-address block-link set-block-link
                                                    list-accounts show-account invite set-status set-password grant-role revoke-role set-limits delete-account
                                                    fleet fleet-node fleet-problems fleet-features fleet-certificates fleet-backups fleet-mail fleet-upgrades list-requests add-request cancel-request admin-activity);
-    is $ids{'unblock-address'}{path}, '/api/v1/blocks/#address', 'an address in a path takes the relaxed placeholder'; is $ids{'show-account'}{who}, 'admin'; is $ids{'show-account'}{scope}, 'admin'; is $ids{account}{scope}, 'read'; is $ids{'block-address'}{scope}, 'write';
+    is $ids{'unblock-address'}{path}, '/api/v1/blocks/{address}', 'an address in a path takes the relaxed placeholder, shown in braces like every other'; is $ids{'show-account'}{who}, 'admin'; is $ids{'show-account'}{scope}, 'admin'; is $ids{account}{scope}, 'read'; is $ids{'block-address'}{scope}, 'write';
 
     # ---- the account: the guards, then the answer
     $t->get_ok('/api/v1/account')->status_is(401)->json_is('/error' => 'not signed in')->header_is('WWW-Authenticate' => 'Bearer');
