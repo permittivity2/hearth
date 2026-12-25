@@ -1,3 +1,18 @@
+hearthd (0.95.2) unstable; urgency=medium
+
+  [ api ]
+  * The mail server from the fleet overview, for real: 0.95.1's entry
+    described it, but its merge had been refused by a changed file in the
+    working tree and the release went out without the code. Now the mail
+    abilities, after features.api.mail_host, features.search.mail_host and
+    features.webmail.mail_host, ask the fleet overview in the suite's
+    database for the mail pool's vip (a mail node that reports holding it,
+    else any mail node's vip, else a mail node's address; the answer kept
+    60 s), so the login trio needs no hand-written setting. The 503 says
+    "the fleet overview names no mail node, and features.api.mail_host is
+    not set" only when both are true; the doctor's note likewise.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 03:44:29 -0600
 hearthd (0.95.1) unstable; urgency=medium
 
   [ api ]
