@@ -1,0 +1,23 @@
+# hearth-cli as a Python project, for a developer's `pip install -e cli/` and the tests (`cd cli && python3 -m pytest -q`).
+# The Debian package hearth-cli is built from the repo root with hearthd (debian/control, debian/rules) and does not
+# use this file: it installs the package as files and dh_python3 computes the dependencies.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hearth-cli"
+version = "0.0.0"
+description = "The command-line client of a Hearth suite's API"
+requires-python = ">=3.10"
+license = {text = "AGPL-3.0-or-later"}
+dependencies = ["requests", "PyYAML", "argcomplete"]
+
+[project.scripts]
+hearth-cli = "hearth_cli.cli:main"
+
+[tool.setuptools]
+packages = ["hearth_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

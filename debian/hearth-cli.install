@@ -1,0 +1,4 @@
+cli/hearth_cli/*.py usr/lib/python3/dist-packages/hearth_cli
+cli/bin/hearth-cli usr/bin
+cli/completions/hearth-cli usr/share/bash-completion/completions
+cli/abilities.json usr/share/hearth-cli

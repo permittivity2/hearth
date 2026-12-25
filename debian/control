@@ -4,7 +4,9 @@ Priority: optional
 Maintainer: Jeff Gardner <mailmasker-api01@forge.name>
 Build-Depends: debhelper-compat (= 13), perl (>= 5.36), libyaml-libyaml-perl,
  libxml-libxml-perl, libio-socket-ssl-perl, libdbi-perl, libdbd-pg-perl,
- libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>, libcryptx-perl <!nocheck>
+ libmojolicious-perl <!nocheck>, libemail-mime-perl <!nocheck>, libcryptx-perl <!nocheck>,
+ dh-python, python3, python3-requests, python3-yaml, python3-argcomplete,
+ python3-pytest <!nocheck>
 Standards-Version: 4.7.0
 Homepage: https://github.com/permittivity2/hearth
 Vcs-Git: https://github.com/permittivity2/hearth.git
@@ -28,3 +30,22 @@ Description: self-hosted suite as one config-gated package
  (the registrar: domains, nameservers, glue records and contacts at Namecheap)
  hang off the same CLI. Generic: one base_domain setting drives every derived
  name; no brand or domain is hardcoded.
+
+Package: hearth-cli
+Section: utils
+Architecture: all
+Depends: ${misc:Depends}, ${python3:Depends}, python3-requests, python3-yaml, python3-argcomplete
+Recommends: bash-completion
+Suggests: python3-qrcode
+Description: command-line client of a Hearth suite's API
+ hearth-cli talks to the API of a Hearth suite at api.<base domain>: sign in
+ once (the password is asked for, the tokens are kept in a file of mode 0600
+ and refreshed by themselves), then every ability the suite offers is a
+ command -- the account, its addresses and blocks, the sessions and personal
+ tokens, and for an administrator the accounts, the fleet and the requests,
+ on a one-hour admin token taken with a code from the authenticator app. The
+ command tree is built from the suite's own ability index, so an ability a
+ newer hearthd adds appears without a new hearth-cli. A table by default,
+ the server's JSON with -j, tab completion, a man page listing every
+ command. The one part of Hearth that is Python, so a Linux user can read
+ it, change it or take it apart for a tool of their own.

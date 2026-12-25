@@ -6,11 +6,13 @@ use FindBin ();
 use File::Find ();
 
 my $root = "$FindBin::Bin/..";
-my @dirs = grep { -e } map { "$root/$_" } qw(lib bin features etc systemd completions debian/hearthd.hearth.target debian/hearthd.hearth-apply.service debian/postinst debian/postrm);
+# cli/ is hearth-cli, the Python client: product code too, under the same rule
+my @dirs = grep { -e } map { "$root/$_" } qw(lib bin features etc systemd completions debian/hearthd.hearth.target debian/hearthd.hearth-apply.service debian/postinst debian/postrm cli);
 my $banned = qr/mailmasker|silverlinings|thedude|forge\.name|homelab|prod-homelab|10\.(?:20|45|50)\.\d+\.\d+|23\.116\.91\./i;
 
 my @hits;
 File::Find::find({ no_chdir => 1, wanted => sub {
+    if (-d $_ && m{/(?:__pycache__|\.pytest_cache|build|[^/]+\.egg-info)$}) { $File::Find::prune = 1; return }   # what a Python run or build leaves behind
     return unless -f $_;
     open my $fh, '<', $_ or die "$_: $!";
     while (my $l = <$fh>) { push @hits, "$_:$.: $l" if $l =~ $banned }

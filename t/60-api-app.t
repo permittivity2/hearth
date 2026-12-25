@@ -83,6 +83,12 @@ my @idx = grep { $_->{id} =~ /^(ping|whoami|fleet-peek)$/ } @{ $t->tx->res->json
 is_deeply [ map { [ @$_{qw(id method path who scope)} ] } sort { $a->{id} cmp $b->{id} } @idx ],
           [ [ 'fleet-peek', 'GET', '/api/v1/test/admin/fleet', 'admin', 'admin' ], [ 'ping', 'GET', '/api/v1/ping', 'anyone', undef ], [ 'whoami', 'GET', '/api/v1/test/me', 'signed-in', 'read' ] ], 'the index: id, method, the full path, who, scope';
 ok exists $idx[0]{summary} && exists $idx[0]{title}, 'with title and summary';
+# the parameters, as a client needs them to build the call: name, in, required (a JSON boolean), about; none is an empty list
+my %rec = map { $_->{id} => $_ } @{ $t->tx->res->json->{abilities} };
+is_deeply $rec{poke}{params}, [ { name => 'what', in => 'body', required => Mojo::JSON->true, about => 'What to poke.' } ], 'the index: the body parameters with name, in, required and about';
+is_deeply $rec{'end-test-session'}{params}, [ { name => 'id', in => 'path', required => Mojo::JSON->true, about => 'The session.' } ], 'the index: a path parameter';
+is_deeply $rec{ping}{params}, [], 'the index: an ability without parameters says so with an empty list';
+is_deeply [ sort keys %{ $rec{poke} } ], [ sort qw(id title method path who scope summary params) ], 'the index: nothing else of the record (no prose, no code)';
 # a placeholder shows in braces, as the reference spells it, whether the route says :id or #address
 my %path = map { $_->{id} => $_->{path} } @{ $t->tx->res->json->{abilities} };
 is $path{'end-test-session'}, '/api/v1/test/sessions/{id}', 'the index: a :id placeholder shows as {id}';

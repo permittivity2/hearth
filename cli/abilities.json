@@ -1,0 +1,799 @@
+{
+  "abilities" : [
+    {
+      "id" : "sign-in",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The address of the account (or both in the Basic header, with no body).",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        },
+        {
+          "about" : "Its password.",
+          "in" : "body",
+          "name" : "password",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/login",
+      "scope" : null,
+      "summary" : "Get a token for the account with its email and password.",
+      "title" : "Sign in",
+      "who" : "anyone"
+    },
+    {
+      "id" : "refresh-token",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The refresh token from sign-in or the last refresh.",
+          "in" : "body",
+          "name" : "refresh_token",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/refresh",
+      "scope" : null,
+      "summary" : "Trade a refresh token for a new access token and refresh token.",
+      "title" : "Refresh the token",
+      "who" : "anyone"
+    },
+    {
+      "id" : "sign-out",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/auth/logout",
+      "scope" : "read",
+      "summary" : "End the token's session: this token, its refresh token and every other token of the session stop working.",
+      "title" : "Sign out",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "check-token",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/introspect",
+      "scope" : "read",
+      "summary" : "What the token in the Authorization header is: whose, what kind, what scope, until when.",
+      "title" : "Check the token",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "change-password",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The password as it is.",
+          "in" : "body",
+          "name" : "current",
+          "required" : true
+        },
+        {
+          "about" : "The new password, ten characters or more.",
+          "in" : "body",
+          "name" : "new",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/password",
+      "scope" : "write",
+      "summary" : "Set a new password; the current one is required.",
+      "title" : "Change the password",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "list-sessions",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/sessions",
+      "scope" : "read",
+      "summary" : "Where the account is signed in: every live session, the API's and the browsers'.",
+      "title" : "List the sessions",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "end-session",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The session's id from list-sessions.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/sessions/{id}",
+      "scope" : "write",
+      "summary" : "Sign one session out, by its id from the list.",
+      "title" : "End a session",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "sign-out-other-sessions",
+      "method" : "DELETE",
+      "params" : [],
+      "path" : "/api/v1/auth/sessions",
+      "scope" : "write",
+      "summary" : "End every session of the account but the one this token belongs to.",
+      "title" : "Sign out the other sessions",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "list-tokens",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/auth/tokens",
+      "scope" : "read",
+      "summary" : "The account's personal tokens: name, scope, when made, last used, until when -- never the tokens themselves.",
+      "title" : "List the personal tokens",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "create-token",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "What holds it, in a few words (up to 64 characters).",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        },
+        {
+          "about" : "read, write or admin; write when left out.",
+          "in" : "body",
+          "name" : "scope",
+          "required" : false
+        },
+        {
+          "about" : "Its life in days, 1 to 3650; 365 when left out.",
+          "in" : "body",
+          "name" : "expires_days",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/auth/tokens",
+      "scope" : "write",
+      "summary" : "A token of its own for a script or an app: named, scoped, with a life of its own, shown once.",
+      "title" : "Make a personal token",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "revoke-token",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The token's id from list-tokens.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/tokens/{id}",
+      "scope" : "write",
+      "summary" : "The token stops working now.",
+      "title" : "Revoke a personal token",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "accept-invitation",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The token from the link.",
+          "in" : "body",
+          "name" : "token",
+          "required" : true
+        },
+        {
+          "about" : "The password to set, ten characters or more.",
+          "in" : "body",
+          "name" : "password",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/auth/accept-invitation",
+      "scope" : null,
+      "summary" : "Set the first password of an invited account with the token from its invitation link.",
+      "title" : "Accept an invitation",
+      "who" : "anyone"
+    },
+    {
+      "id" : "account",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/account",
+      "scope" : "read",
+      "summary" : "Who the token is: the account, its roles, limits and use.",
+      "title" : "Show my account",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "set-account",
+      "method" : "PATCH",
+      "params" : [
+        {
+          "about" : "The name shown beside the address, up to 100 characters.",
+          "in" : "body",
+          "name" : "display_name",
+          "required" : false
+        },
+        {
+          "about" : "Another address of yours, or null to clear it.",
+          "in" : "body",
+          "name" : "recovery_email",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/account",
+      "scope" : "write",
+      "summary" : "Set the display name or the recovery address.",
+      "title" : "Change my account",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "activity",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "How many, 50 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Only rows older than this id (the last id of the previous page).",
+          "in" : "query",
+          "name" : "before",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/account/activity",
+      "scope" : "read",
+      "summary" : "The account's audit log in words, newest first.",
+      "title" : "Show my activity",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "my-addresses",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/addresses",
+      "scope" : "read",
+      "summary" : "The own domain and every masked address known, with whether each is blocked.",
+      "title" : "List my addresses",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "blocked-list",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/blocks",
+      "scope" : "read",
+      "summary" : "The addresses of yours that refuse mail, newest block first.",
+      "title" : "List my blocked addresses",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "block-address",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The masked address.",
+          "in" : "body",
+          "name" : "address",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/blocks",
+      "scope" : "write",
+      "summary" : "Block one of your masked addresses: mail to it is refused from now on.",
+      "title" : "Block an address",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "unblock-address",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The blocked address.",
+          "in" : "path",
+          "name" : "address",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/blocks/{address}",
+      "scope" : "write",
+      "summary" : "Let mail through to a blocked address of yours again.",
+      "title" : "Unblock an address",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "block-link",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/settings/block-link",
+      "scope" : "read",
+      "summary" : "Whether your incoming mail carries the footer: the block link and the reply line.",
+      "title" : "Show the footer switch",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "set-block-link",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "true or false.",
+          "in" : "body",
+          "name" : "enabled",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/settings/block-link",
+      "scope" : "write",
+      "summary" : "Turn the footer in your incoming mail on or off.",
+      "title" : "Set the footer switch",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "list-accounts",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "Text of an address or a name.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "1: the archived accounts alone.",
+          "in" : "query",
+          "name" : "archived",
+          "required" : false
+        },
+        {
+          "about" : "1: every account, deprovisioned ones too.",
+          "in" : "query",
+          "name" : "all",
+          "required" : false
+        },
+        {
+          "about" : "How many, 50 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts",
+      "scope" : "admin",
+      "summary" : "Search the accounts by address or name, or list them by status.",
+      "title" : "Find accounts",
+      "who" : "admin"
+    },
+    {
+      "id" : "show-account",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}",
+      "scope" : "admin",
+      "summary" : "What the admin page shows of one account.",
+      "title" : "Show an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "invite",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The new account's address.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        },
+        {
+          "about" : "The display name.",
+          "in" : "body",
+          "name" : "name",
+          "required" : false
+        },
+        {
+          "about" : "true: the admin role too.",
+          "in" : "body",
+          "name" : "admin",
+          "required" : false
+        },
+        {
+          "about" : "true: answer the invitation link instead of mailing it.",
+          "in" : "body",
+          "name" : "link",
+          "required" : false
+        },
+        {
+          "about" : "With link: true, mail it as well.",
+          "in" : "body",
+          "name" : "mail",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/invite",
+      "scope" : "admin",
+      "summary" : "A new account without a password, and its invitation link.",
+      "title" : "Invite someone",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-status",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "active, suspended or archived.",
+          "in" : "body",
+          "name" : "status",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/status",
+      "scope" : "admin",
+      "summary" : "What the page's Suspend/Unsuspend and Archive/Restore buttons do.",
+      "title" : "Suspend, archive or restore an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-password",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The new password, 10 characters or more.",
+          "in" : "body",
+          "name" : "password",
+          "required" : false
+        },
+        {
+          "about" : "true: make a link instead.",
+          "in" : "body",
+          "name" : "reset_link",
+          "required" : false
+        },
+        {
+          "about" : "With reset_link: mail it too.",
+          "in" : "body",
+          "name" : "mail",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/password",
+      "scope" : "admin",
+      "summary" : "Set an account's password (their sessions end), or answer a reset link.",
+      "title" : "Set a password or make a reset link",
+      "who" : "admin"
+    },
+    {
+      "id" : "grant-role",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "One of the known roles.",
+          "in" : "body",
+          "name" : "role",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/roles",
+      "scope" : "admin",
+      "summary" : "Give an account a role (admin, user).",
+      "title" : "Grant a role",
+      "who" : "admin"
+    },
+    {
+      "id" : "revoke-role",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The role.",
+          "in" : "path",
+          "name" : "role",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/roles/{role}",
+      "scope" : "admin",
+      "summary" : "Take a role from an account.",
+      "title" : "Revoke a role",
+      "who" : "admin"
+    },
+    {
+      "id" : "set-limits",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The mailbox limit.",
+          "in" : "body",
+          "name" : "mail",
+          "required" : false
+        },
+        {
+          "about" : "The drive folder limit.",
+          "in" : "body",
+          "name" : "drive",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}/limits",
+      "scope" : "admin",
+      "summary" : "An account's mailbox or drive folder limit, as the page takes them.",
+      "title" : "Set the mailbox and drive limits",
+      "who" : "admin"
+    },
+    {
+      "id" : "delete-account",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The account id, or its address.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The account's address, typed to confirm.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/accounts/{id}",
+      "scope" : "admin",
+      "summary" : "Delete an account for good, the address typed in the body to confirm.",
+      "title" : "Delete an account",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet",
+      "scope" : "admin",
+      "summary" : "The fleet overview: every node, every feature on it, ok/problem/down.",
+      "title" : "Show the fleet",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-node",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The node's hostname or address.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/fleet/nodes/{name}",
+      "scope" : "admin",
+      "summary" : "One node's row of the overview, with its problem lines.",
+      "title" : "Show one node",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-problems",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/problems",
+      "scope" : "admin",
+      "summary" : "Everything that is not ok, node by node, in words; and the floating addresses.",
+      "title" : "List the fleet's problems",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-features",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/features",
+      "scope" : "admin",
+      "summary" : "One card per feature of the suite: nodes, ok/problem/down, the first problem, a headline from the facts.",
+      "title" : "List the features",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-certificates",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/certificates",
+      "scope" : "admin",
+      "summary" : "The suite's certificate bundles and every node's installed certificates, from the facts.",
+      "title" : "Show the certificates",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-backups",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/backups",
+      "scope" : "admin",
+      "summary" : "Per node: the last archive, the repository, how many archives, the next run.",
+      "title" : "Show the backups",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-mail",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/mail",
+      "scope" : "admin",
+      "summary" : "Per mail node: the queue, the mailboxes and when their use was counted, the DKIM selectors, who holds the vip.",
+      "title" : "Show the mail nodes",
+      "who" : "admin"
+    },
+    {
+      "id" : "fleet-upgrades",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/admin/fleet/upgrades",
+      "scope" : "admin",
+      "summary" : "Every node's hearthd and the version the apt repository offers; the nodes behind it.",
+      "title" : "Show the hearthd versions",
+      "who" : "admin"
+    },
+    {
+      "id" : "list-requests",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "queued, running, done, failed or cancelled.",
+          "in" : "query",
+          "name" : "state",
+          "required" : false
+        },
+        {
+          "about" : "One kind.",
+          "in" : "query",
+          "name" : "kind",
+          "required" : false
+        },
+        {
+          "about" : "How many, 50 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/requests",
+      "scope" : "admin",
+      "summary" : "The queue of requests the buttons make, newest first: queued, running, done, failed, cancelled.",
+      "title" : "List the requests",
+      "who" : "admin"
+    },
+    {
+      "id" : "add-request",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The request kind.",
+          "in" : "body",
+          "name" : "kind",
+          "required" : true
+        },
+        {
+          "about" : "certificates.renew: the bundle name.",
+          "in" : "body",
+          "name" : "bundle",
+          "required" : false
+        },
+        {
+          "about" : "certificates.renew: reissue though it is not due.",
+          "in" : "body",
+          "name" : "force",
+          "required" : false
+        },
+        {
+          "about" : "backup.run: the node (hostname).",
+          "in" : "body",
+          "name" : "node",
+          "required" : false
+        },
+        {
+          "about" : "*.purge-account: the deleted account's address.",
+          "in" : "body",
+          "name" : "account",
+          "required" : false
+        },
+        {
+          "about" : "*.purge-account: its id, when known (the drive folder is named by it).",
+          "in" : "body",
+          "name" : "account_id",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/requests",
+      "scope" : "admin",
+      "summary" : "Queue a request: what every button of the admin page does.",
+      "title" : "Ask the fleet for something",
+      "who" : "admin"
+    },
+    {
+      "id" : "cancel-request",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The request id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/admin/requests/{id}/cancel",
+      "scope" : "admin",
+      "summary" : "Cancel a queued request; one running or finished cannot be (409).",
+      "title" : "Cancel a request",
+      "who" : "admin"
+    },
+    {
+      "id" : "admin-activity",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "One address: its events alone (failed sign-ins name the address they were for).",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "How many, 50 by default, 500 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Only rows older than this id.",
+          "in" : "query",
+          "name" : "before",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/admin/activity",
+      "scope" : "admin",
+      "summary" : "The identity audit log in words, newest first: everyone's, or one address's.",
+      "title" : "Show the activity",
+      "who" : "admin"
+    }
+  ],
+  "version" : "v1"
+}

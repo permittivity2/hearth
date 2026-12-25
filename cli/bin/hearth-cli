@@ -1,0 +1,8 @@
+#!/usr/bin/python3
+# PYTHON_ARGCOMPLETE_OK
+# hearth-cli: the command-line client of a Hearth suite's API. The code is the hearth_cli package; this is the door.
+import sys
+
+from hearth_cli.cli import main
+
+sys.exit(main())

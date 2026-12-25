@@ -11,24 +11,33 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl libcryptx-perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl libcryptx-perl dh-python python3 python3-requests python3-yaml python3-argcomplete python3-pytest
       - name: Syntax
         run: for f in bin/hearth lib/Hearth.pm lib/Hearth/*.pm; do perl -Ilib -c "$f"; done
       - name: Tests
         run: prove -l -v t
+      - name: hearth-cli tests
+        run: cd cli && python3 -m pytest -q -p no:cacheprovider tests
       - name: Build the package
         run: |
           dpkg-buildpackage -us -uc -b
-          mkdir -p dist && mv ../hearthd_*.deb ../hearthd_*.buildinfo ../hearthd_*.changes dist/
+          mkdir -p dist && mv ../hearthd_*.deb ../hearth-cli_*.deb ../hearthd_*.buildinfo ../hearthd_*.changes dist/
           dpkg-deb -I dist/hearthd_*.deb
           dpkg-deb -c dist/hearthd_*.deb
+          dpkg-deb -I dist/hearth-cli_*.deb
+          dpkg-deb -c dist/hearth-cli_*.deb
       - name: Lintian
-        run: lintian --fail-on error,warning dist/hearthd_*.deb
+        run: lintian --fail-on error,warning dist/hearthd_*.deb dist/hearth-cli_*.deb
       - name: Install and smoke-test
         run: |
           set -x   # each command as it runs: a failing curl is then named by the line before the error
-          sudo apt-get install -y ./dist/hearthd_*.deb
+          sudo apt-get install -y ./dist/hearthd_*.deb ./dist/hearth-cli_*.deb
           hearth version
+          hearth-cli --version
+          hearth-cli --help >/dev/null
+          hearth-cli profile list
+          test -f /usr/share/man/man1/hearth-cli.1.gz
+          test -f /usr/share/bash-completion/completions/hearth-cli
           hearth features
           sudo hearth apply
           hearth status || true
@@ -77,6 +86,17 @@ jobs:
           curl -fsS -H "Host: login.example.com" http://127.0.0.1/login | grep "Sign in to example.com" >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -c /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: login.example.com" --data "email=ann@example.test&password=ci-password" http://127.0.0.1/login | grep 302 >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/whoami | grep '"email":"ann@example.test"' >/dev/null   # not -q: with pipefail, -q closing the pipe early kills the writer
+          # the API and hearth-cli for real: the daemon on the loopback, a sign-in with the password on stdin, the account's abilities
+          sudo hearth enable api
+          sudo hearth api status
+          echo "ci-password" | hearth-cli -p example.com login --api http://127.0.0.1:8087 ann@example.test
+          hearth-cli whoami | grep "ann@example.test" >/dev/null
+          hearth-cli account show | grep "^email" >/dev/null
+          hearth-cli -j sessions list | grep '"items"' >/dev/null
+          hearth-cli blocks list
+          hearth-cli profile list | grep "example.com" >/dev/null
+          hearth-cli admin fleet show 2>&1 | grep -i "admin" >/dev/null   # ann is an admin, but a sign-in token is no admin token: the server's answer, relayed
+          hearth-cli logout
           # the account page: no alias is made from it (every account owns <local>.<domain>); ann is not under a mail domain, so no domain of her own
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep "Your account" >/dev/null
           curl -fsS -b /tmp/jar -H "Host: login.example.com" http://127.0.0.1/account | grep -c "Make a random alias\|New alias\|/account/aliases" | grep -x 0 >/dev/null
@@ -676,7 +696,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl libcryptx-perl
+          sudo apt-get install -y --no-install-recommends build-essential debhelper lintian libyaml-libyaml-perl perl libxml-libxml-perl libio-socket-ssl-perl libdbi-perl libdbd-pg-perl libmojolicious-perl libemail-mime-perl libcryptx-perl dh-python python3 python3-requests python3-yaml python3-argcomplete python3-pytest
       - name: Build the package
         run: |
           dpkg-buildpackage -us -uc -b

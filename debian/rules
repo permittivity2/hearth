@@ -2,7 +2,7 @@
 include /usr/share/dpkg/pkg-info.mk
 
 %:
-	dh $@ --buildsystem=perl_makemaker
+	dh $@ --buildsystem=perl_makemaker --with python3
 
 override_dh_auto_build:
 	dh_auto_build
@@ -17,10 +17,29 @@ override_dh_auto_build:
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-fleet debian/hearth-fleet.8
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-ai debian/hearth-ai.8
 	pod2man --section=8 --center="Hearth" --release="hearthd $(DEB_VERSION)" bin/hearth-api debian/hearth-api.8
+	# hearth-cli(1): from the parser and the copy of the ability index the package ships (cli/abilities.json)
+	PYTHONPATH=cli python3 cli/mkman.py --version "$(DEB_VERSION)" > debian/hearth-cli.1
+
+# the Perl tests, then hearth-cli's (pytest, with its fake API in-process; nothing on the network)
+override_dh_auto_test:
+	dh_auto_test
+	cd cli && python3 -m pytest -q -p no:cacheprovider tests
+
+# hearthd's files go straight into its package as they always did; with two binary packages dh_auto_install would
+# stage them in debian/tmp and want every one listed. hearth-cli's files are listed in debian/hearth-cli.install.
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/hearthd
+
+# the package's version into the shipped module (the source keeps a placeholder): the User-Agent, and the sessions
+# list on the account page, then say which hearth-cli it was
+execute_after_dh_install:
+	sed -i 's/^__version__ = .*/__version__ = "$(DEB_VERSION)"/' debian/hearth-cli/usr/lib/python3/dist-packages/hearth_cli/__init__.py
 
 override_dh_auto_clean:
 	dh_auto_clean
 	rm -f debian/hearth.8 debian/hearth-login.8 debian/hearth-notes.8 debian/hearth-drive.8 debian/hearth-search.8 debian/hearth-mail-blocklink.8 debian/hearth-calendar-web.8 debian/hearth-contacts.8 debian/hearth-fleet.8 debian/hearth-ai.8 debian/hearth-api.8
+	rm -f debian/hearth-cli.1
+	rm -rf cli/hearth_cli/__pycache__ cli/tests/__pycache__ cli/.pytest_cache
 
 # hearth.target's lifecycle is in postinst/postrm by hand (see there): debhelper's
 # snippets would stop the target on `apt remove`, and every enabled daemon is

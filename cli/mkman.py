@@ -1,0 +1,179 @@
+#!/usr/bin/python3
+"""Writes hearth-cli(1) as roff, from the parser and the copy of the ability index the package ships
+(cli/abilities.json), so every group and command of the tree is in the man page the day it is built -- t/64 keeps
+that copy equal to the server's. Run from the repo root by debian/rules:
+
+    PYTHONPATH=cli python3 cli/mkman.py --version 0.93.0 > debian/hearth-cli.1
+
+and by the tests, which read the output as text."""
+
+import argparse
+import datetime
+import sys
+
+from hearth_cli import abilities
+
+
+def esc(text):
+    """Roff: a backslash doubled, a hyphen as a minus sign, a line that would start a request made plain."""
+    text = str(text).replace("\\", "\\\\").replace("-", "\\-")
+    if text.startswith((".", "'")):
+        text = "\\&" + text
+    return text
+
+
+def section(title):
+    return f".SH {esc(title)}\n"
+
+
+def para(text):
+    return esc(text) + "\n.PP\n"
+
+
+def item(term, body):
+    return f".TP\n{term}\n{esc(body)}\n"
+
+
+def bold(text):
+    return f"\\fB{esc(text)}\\fR"
+
+
+def italic(text):
+    return f"\\fI{esc(text)}\\fR"
+
+
+WHO = {"anyone": "no token needed", "admin": "an administrator, with the admin token"}
+
+
+def command_entry(cmd):
+    a = cmd.ability
+    words = " ".join(cmd.words)
+    args = " ".join([f"<{n}>" for n in cmd.path_params] + [f"<{p['name']}>" for p in cmd.positionals])
+    term = bold(f"hearth-cli {words}") + (" " + italic(args) if args else "")
+    opts = [(abilities.option_name(p) + " <value>", p.get("about") or "") for p in cmd.options + cmd.query]
+    opts += [(abilities.option_name(p), (p.get("about") or "") + " Asked for at the prompt.") for p in cmd.secret_optional]
+    who = WHO.get(a.get("who"), f"a signed-in account, scope {a.get('scope') or 'read'}")
+    text = f".TP\n{term}\n{esc(a['title'])}: {esc(a['summary'])} ({esc(a['method'])} {esc(a['path'])}; {esc(who)}.)\n"
+    for p in cmd.path_param_records + cmd.positionals:
+        if p.get("about"):
+            text += f".RS\n{italic('<' + p['name'] + '>')}: {esc(p['about'])}\n.RE\n"
+    for name, about in opts:
+        text += f".RS\n{bold(name)}: {esc(about)}\n.RE\n"
+    for p in cmd.secret_required:
+        text += f".RS\nThe {esc(abilities.SECRET_PROMPTS.get(p['name'], p['name']))} is asked for at the prompt.\n.RE\n"
+    if cmd.takes_body:
+        text += ".RS\n" + bold("--body <json>") + ": a raw JSON body (@file reads one, \\- standard input); fields given as options are set over it.\n.RE\n"
+    return text
+
+
+def manpage(version, index=None):
+    index = index or abilities.shipped_index()
+    cmds = abilities.commands(index)
+    today = datetime.date.today().isoformat()
+    out = f'.TH HEARTH\\-CLI 1 "{today}" "hearth\\-cli {esc(version)}" "User Commands"\n'
+    out += section("NAME") + "hearth\\-cli \\- the command\\-line client of a Hearth suite's API\n"
+    out += section("SYNOPSIS")
+    out += ".B hearth\\-cli\n[\\fB\\-j\\fR] [\\fB\\-p\\fR \\fI<bd>\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n"
+    out += ".B hearth\\-cli login\n[\\fB\\-\\-profile\\fR \\fI<bd>\\fR] [\\fB\\-\\-api\\fR \\fI<url>\\fR] [\\fB\\-\\-ca\\fR \\fI<file>\\fR] \\fI<email>\\fR\n.br\n"
+    out += ".B hearth\\-cli\n\\fBlogout\\fR | \\fBwhoami\\fR | \\fBupdate\\fR | \\fBprofile\\fR \\fIlist\\fR|\\fIuse\\fR|\\fIremove\\fR | \\fBadmin status\\fR | \\fB2fa\\fR \\fIstatus\\fR|\\fIenrol\\fR|\\fIconfirm\\fR|\\fIdisable\\fR\n.br\n"
+    out += ".B hearth\\-cli\n\\fI<group>\\fR \\fI<command>\\fR [\\fI<arguments>\\fR] [\\fB\\-\\-\\fR\\fI<field>\\fR \\fI<value>\\fR ...] [\\fB\\-\\-body\\fR \\fI<json>\\fR]\n"
+    out += section("DESCRIPTION")
+    out += para("hearth-cli talks to the API of a Hearth suite, https://api.<base domain>/api/v1: what a script or a person at a terminal does instead of a browser page. "
+                "Sign in once; from then on every ability the suite offers is a command, grouped by what it is about (account, blocks, sessions, admin fleet ...), "
+                "with a table by default and the server's JSON with -j.")
+    out += para("The command tree is not written by hand. The suite's index, GET /api/v1, lists every ability the signed-in account may use with its "
+                "method, path, who may call it and its parameters -- an administrator's index has the admin abilities, a plain account's has none, and the "
+                "server answers it to a token alone; hearth-cli fetches it right after the sign-in (and on hearth-cli update, and by itself when a day old), "
+                "caches it per profile and turns each ability into a subcommand: a placeholder in the path ({address}) is an argument, a required body field "
+                "is one too, the other fields and the query parameters are --name value options, a password is asked for at the prompt. So an ability a newer "
+                "hearthd adds appears without a new hearth-cli, and before a sign-in only login, profile and --help are there. The sections below list every "
+                "ability the hearthd this package was built from has; an account's own tree holds the ones it may use.")
+    out += section("OPTIONS")
+    out += item(bold("-j") + ", " + bold("--json"), "Print the answer as the server sent it, JSON, pretty, nothing else: for jq or another program. A global option: it goes before the command.")
+    out += item(bold("-p") + ", " + bold("--profile") + " " + italic("<bd>"), "The suite to talk to, by its base domain. Default: the profile in use (hearth-cli profile use), or HEARTH_CLI_PROFILE.")
+    out += item(bold("--version"), "Which hearth-cli this is.")
+    out += section("PROFILES")
+    out += para("A profile is one suite, named after its base domain (example.com), and holds the API's address, the account's email and, for a suite that runs "
+                "its own CA, the CA file given at login. hearth-cli login makes the profile and makes it the one in use; several suites or several accounts of "
+                "one suite are several profiles, switched with hearth-cli profile use, or for one command with -p. Nothing is guessed: with no profile in use "
+                "a command says so.")
+    out += section("LOGIN AND TOKENS")
+    out += para("hearth-cli login <email> asks for the password (never an argument: a command line is visible to every process and kept by the shell's history; "
+                "with no terminal the password is read from standard input, one line, so a script feeds it from a file of mode 0600) and sends it as HTTP Basic to "
+                "POST /api/v1/auth/login. The answer, a sign-in token good for a day and a refresh token good for the session, goes to "
+                "~/.config/hearth-cli/tokens/<bd>.json, mode 0600, and is never printed. When a call answers 401 the token is refreshed once, through "
+                "POST /api/v1/auth/refresh, and the call sent again; a refresh token that is dead ends with 'signed out: hearth-cli login'. "
+                "hearth-cli logout ends the session on the server and drops the tokens; hearth-cli whoami shows what the token is.")
+    out += section("THE ADMIN STEP-UP")
+    out += para("The administrator's abilities (the admin group) run on an admin token that lives one hour: POST /api/v1/auth/admin-token with the sign-in token "
+                "and a code from the authenticator app (or a recovery code). When an admin command finds no admin token, or one past its hour, it asks "
+                "'authenticator code:' and steps up, then runs; the admin token is kept beside the others and used until it runs out. hearth-cli admin status "
+                "says how long it has left. An administrator without a second factor is told to enrol one: hearth-cli 2fa enrol prints the key and the QR code "
+                "(with python3-qrcode) and the ten recovery codes, shown once; hearth-cli 2fa confirm <code> turns it on; 2fa status and 2fa disable as they say. "
+                "Against a server whose index has no /auth/admin-token (a hearthd before the second factor), an admin command is sent with the sign-in token "
+                "and the server's answer is relayed as it is.")
+    out += section("COMMANDS")
+    out += item(bold("hearth-cli login") + " [" + bold("--profile") + " " + italic("<bd>") + "] [" + bold("--api") + " " + italic("<url>") + "] [" + bold("--ca") + " " + italic("<file>") + "] " + italic("<email>"),
+                "Sign in. --profile names the profile (the suite's base domain; else it is taken from an --api at api.<bd>, else from the email's domain); --api when the API is not at https://api.<base domain>; --ca the suite's CA certificate when it runs its own CA.")
+    out += item(bold("hearth-cli logout"), "Sign out: the session ends, this box's tokens go.")
+    out += item(bold("hearth-cli whoami"), "Who the token is: account, kind, scope, until when (GET /api/v1/auth/introspect).")
+    out += item(bold("hearth-cli update"), "Fetch the suite's ability index again. It is fetched by itself when the cached one is a day old.")
+    out += item(bold("hearth-cli profile list"), "Every profile: API, email, the one in use, whether signed in, the admin token's minutes.")
+    out += item(bold("hearth-cli profile use") + " " + italic("<bd>"), "Make a profile the one in use.")
+    out += item(bold("hearth-cli profile remove") + " " + italic("<bd>"), "Forget a profile, its tokens and its cached index.")
+    out += item(bold("hearth-cli admin status"), "How long the admin token has left, or that the next admin command will ask for a code.")
+    out += item(bold("hearth-cli 2fa status"), "Whether a second factor is enrolled and how many recovery codes are left.")
+    out += item(bold("hearth-cli 2fa enrol"), "Enrol an authenticator app: the key, the otpauth URI, a QR code when python3-qrcode is installed, the recovery codes (shown once).")
+    out += item(bold("hearth-cli 2fa confirm") + " [" + italic("<code>") + "]", "Confirm the enrolment with a code the app shows (asked for when left out).")
+    out += item(bold("hearth-cli 2fa disable"), "Turn the second factor off; a current code is asked for.")
+    for g in abilities.groups(cmds):
+        here = [c for c in cmds if c.group == g]
+        if not here:
+            continue
+        out += section(" ".join(g).upper())
+        out += para(abilities.group_help(g)[0].upper() + abilities.group_help(g)[1:] + ".")
+        for c in here:
+            out += command_entry(c)
+    out += section("OUTPUT")
+    out += para("A list comes as a table, one row per item, the envelope's other numbers (total ...) underneath; a single thing as its facts, one per line, "
+                "nested ones as limits.mail.limit_mb; yes and no for true and false, - for null. -j prints the JSON answer as it came. An error is one line on "
+                "standard error in the server's words (with -j, {\"error\": ...}).")
+    out += section("FILES")
+    out += item(italic("~/.config/hearth-cli/config.yml"), "The profile in use and one entry per suite: api, email, ca. Mode 0600.")
+    out += item(italic("~/.config/hearth-cli/tokens/<bd>.json"), "The profile's tokens: token, refresh_token, expires_at, admin_token, admin_expires_at. Mode 0600.")
+    out += item(italic("~/.cache/hearth-cli/<bd>.json"), "The suite's ability index and when it was fetched.")
+    out += item(italic("/usr/share/hearth-cli/abilities.json"), "The copy of the server's full index this package was built from: this page is generated from it, and a record an older hearthd lists without its parameters takes them from here. It never builds the tree: that is the account's own index.")
+    out += item(italic("/usr/share/bash-completion/completions/hearth-cli"), "Tab completion of profiles, groups, commands and options (argcomplete).")
+    out += section("ENVIRONMENT")
+    out += item(bold("HEARTH_CLI_PROFILE"), "The profile to use when -p is not given.")
+    out += item(bold("HEARTH_CLI_CONFIG"), "Another configuration directory in place of ~/.config/hearth-cli.")
+    out += item(bold("XDG_CACHE_HOME"), "Where the cache lives, as for every program (default ~/.cache).")
+    out += section("EXIT STATUS")
+    out += item("0", "Done.")
+    out += item("1", "An error: the server refused, could not be reached, or something here was wrong; the line on standard error says what.")
+    out += item("2", "The command line could not be understood.")
+    out += item("130", "Interrupted.")
+    out += section("EXAMPLES")
+    out += ".nf\n"
+    for line in ("hearth-cli login you@example.com", "hearth-cli whoami", "hearth-cli account show", "hearth-cli blocks add deals@you.example.com",
+                 "hearth-cli blocks remove deals@you.example.com", "hearth-cli -j sessions list | jq -r '.items[] | .client'", "hearth-cli tokens create \"laptop script\" --scope read --expires-days 90",
+                 "hearth-cli admin accounts list --q ann", "hearth-cli admin fleet show", "hearth-cli admin requests add backup.run --node node-a",
+                 "hearth-cli login --api https://api.example.com --ca /etc/hearth/ca/ca.crt you@example.com", "hearth-cli -p other.example.com account show"):
+        out += esc(line) + "\n"
+    out += ".fi\n"
+    out += section("SEE ALSO")
+    out += para("hearth(8). The suite's own reference of every ability, with a cURL and a Perl example each, is served behind the login at https://api.<base domain>/ "
+                "and on the account page's API section.")
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="write hearth-cli(1) as roff on standard output")
+    ap.add_argument("--version", default="0.0.0")
+    args = ap.parse_args(argv)
+    sys.stdout.write(manpage(args.version))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -88,9 +88,10 @@ the Activity pages show API actions like any other.
 ## The abilities
 
 `GET /api/v1` is the live index: `{"version": "v1", "hearthd": "...", "abilities": [{id, title,
-method, path, who, scope, summary}]}`. A placeholder in a path shows in braces, `/api/v1/blocks/{address}`,
+method, path, who, scope, summary, params}]}`. A placeholder in a path shows in braces, `/api/v1/blocks/{address}`,
 in the index as on every page, whatever the route spells it (`:name`, or `#name` for a segment that may
-hold a dot). `who` is `anyone`, `signed-in` or `admin`. Lists are envelopes,
+hold a dot). `who` is `anyone`, `signed-in` or `admin`. `params` is the list a client needs to build the call,
+`[{name, in: path|query|body, required, about}]` -- what hearth-cli (below) turns into arguments and options. Lists are envelopes,
 `{"items": [...], "total": N}`, with `"next"` when there is more. `DELETE` deletes, `PATCH` changes
 part of a thing, `PUT` sets a whole setting; `/admin/...` paths are the administrator's, never a
 `?user=` overload on a self-service route. Timestamps are ISO 8601, UTC. The address is the subject
@@ -145,6 +146,76 @@ file removed after; the token goes into a curl config file named with `-K` (the 
 Bearer $TOKEN"` shape is shown too, as the template the ability pages use). An ability page whose body
 carries a password (sign-in, the password change, the administrator setting one) has its cURL and Perl
 examples read the body from such a file as well.
+
+## hearth-cli
+
+The command-line client, its own package `hearth-cli` built from `cli/` in the repo with hearthd (one
+`dpkg-buildpackage` makes both; the release publishes both `.deb`s). Python 3, on purpose the one part of
+Hearth that is: a Linux user can read it, change it or take it apart for a tool of their own, and it calls
+the same API anyone may. Install it from the suite's apt source (the one hearthd comes from):
+
+```sh
+sudo apt install hearth-cli
+hearth-cli login you@example.com                  # the password is asked for; the profile example.com is made
+hearth-cli whoami
+hearth-cli account show
+hearth-cli blocks add deals@you.example.com
+hearth-cli -j sessions list | jq -r '.items[].client'
+```
+
+**The tree is the index.** `hearth-cli` reads `GET /api/v1` -- with the account's token, right after `login`
+(and on `hearth-cli update`, and by itself when the cached copy is a day old): the index, like the rest of the
+reference, answers a bearer token alone and lists the abilities that account may use, so an administrator's tree
+has the `admin` group and a plain account's has not, and before a sign-in only `login`, `profile` and `--help`
+are there (the help says `sign in first: hearth-cli login <email>`) -- and turns every ability into a subcommand,
+grouped by what it is about: `account show|set|activity`, `addresses list`, `blocks list|add|remove`, `footer show|set`,
+`sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`, and for an
+administrator `admin accounts list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`.
+A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
+the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
+is asked for at the prompt, `--body '{...}'` sends a raw body. A small table in `cli/hearth_cli/abilities.py` names
+the ids that would read badly as commands; an id it does not know is placed by its path, so an ability a newer
+hearthd adds is a command without a new hearth-cli. The index is cached per profile
+(`~/.cache/hearth-cli/<bd>.json`); `cli/abilities.json` is the copy of the server's full registry the package
+ships, from which the man page is generated at build time and from which a record an older hearthd (0.92 and
+before) lists without `params` takes them -- never the tree itself, so nobody sees a command their account has
+not; `t/64-cli-abilities.t` keeps it equal to the server's (`UPDATE_CLI_ABILITIES=1 prove -l t/64-cli-abilities.t`
+rewrites it after a change to the abilities -- the test fails until it is).
+
+**Profiles.** One per suite, named after its base domain, in `~/.config/hearth-cli/config.yml` (mode 0600: the
+API's address, the email, a CA file for a suite with its own CA -- `hearth-cli login --api https://api.example.com
+--ca /etc/hearth/ca/ca.crt you@example.com`); `hearth-cli profile list|use|remove`, `-p <bd>` for one command,
+`HEARTH_CLI_PROFILE` in the environment. Nothing is guessed: with no profile in use a command says so.
+
+**Tokens.** `login` sends the password as HTTP Basic to `/auth/login` (never on the command line; with no terminal
+it is read from standard input, one line, so a script feeds it from a file of mode 0600) and keeps the pair in
+`~/.config/hearth-cli/tokens/<bd>.json`, mode 0600, never printed (`-j login` answers `{ok, email, profile, api,
+roles}`). A 401 is refreshed once through `/auth/refresh` and the call sent again; a dead refresh token ends with
+`signed out: hearth-cli login`. `logout` ends the session and drops the file; `whoami` is the introspection.
+
+**The admin step-up.** An ability of `who: admin` runs on the one-hour admin token. When none is held, or it is past
+its hour, the command asks `authenticator code:` (a recovery code works too), posts `/auth/admin-token` with the
+sign-in token, keeps the admin token beside the others (`admin_token`, `admin_expires_at`) and runs; the next admin
+commands use it until it runs out; `hearth-cli admin status` says how long it has left. An administrator without a
+second factor is told to enrol one: `hearth-cli 2fa enrol` prints the key, the otpauth URI, a QR code in the
+terminal when `python3-qrcode` is installed, and the ten recovery codes, shown once; `2fa confirm <code>` turns it
+on; `2fa status`, `2fa disable`. Against a server whose index has no `/auth/admin-token` (a hearthd before the second
+factor) no code is asked for: an admin command is sent with the sign-in token and the server's answer is relayed as
+it is (`needs an admin token`).
+
+**Output and errors.** A table by default (a list's items as rows, the envelope's `total` underneath; a single
+thing as its facts, nested ones as `limits.mail.limit_mb`; yes/no, `-` for null), `-j` the server's JSON as it came.
+An error is one line on stderr in the server's words (`-j`: `{"error": ...}`); exit 1 on an error, 2 on a command
+line that could not be understood, 130 when interrupted.
+
+**Completion and the man page.** `/usr/share/bash-completion/completions/hearth-cli` registers argcomplete, so
+profiles, groups, commands and options complete from the live tree (the cached index; nothing is fetched on a tab).
+`man hearth-cli` has the synopsis, the profiles, the tokens, the step-up, every group with its commands and their
+parameters (generated at build time from `cli/abilities.json` by `cli/mkman.py`), the files, the environment, the
+exit codes and examples. Tests: `cd cli && python3 -m pytest -q` runs against a fake API in-process (the sign-in,
+the refresh, the step-up, the generated commands, the rendering, the completion, the man page); the Debian build
+runs them too.
 
 ## Limits
 

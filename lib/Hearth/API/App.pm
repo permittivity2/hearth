@@ -15,8 +15,8 @@ use Hearth::API::Reference ();
 # checks the token itself).
 #
 #   GET  /healthz            {"ok":true,"hearthd":"...","db":"ok","abilities":N}
-#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary}]} -- path
-#                            as the reference shows it, a placeholder in braces (/api/v1/blocks/{address})
+#   GET  /api/v1             the index: {"version":"v1","hearthd":"...","abilities":[{id,title,method,path,who,scope,summary,params}]} -- path
+#                            as the reference shows it, a placeholder in braces (/api/v1/blocks/{address}); params [{name,in,required,about}]
 #   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account and ::Admin register theirs at startup, in that order
 #   GET  /                   the reference's getting-started page (Markdown); /getting-started.md, /llms.txt, /reference.md,
 #                            /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files `hearth api docs` writes under
@@ -76,6 +76,13 @@ my %RANK = (read => 1, write => 2, admin => 3);
 sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
 # the roles of a resolved token: the store answers a list; a session row would say 'admin,user'
 sub roles_of ($me) { my $r = $me->{roles}; return ref $r eq 'ARRAY' ? @$r : grep { length } split /,/, ($r // '') }
+# what the index says of one ability (GET /api/v1, and the copy hearth-cli ships as cli/abilities.json -- t/64-cli-abilities.t keeps
+# it current): the record without its prose and code, the path with placeholders in braces, and the parameters with name, in,
+# required and about, enough for a client to build the call -- a path parameter is an argument, a body one a field, a query one a ?name=
+sub index_record ($a) {
+    return { id => $a->{id}, title => $a->{title}, method => $a->{method}, path => Hearth::API::Reference::show_path($a), who => $a->{who}, scope => $a->{scope}, summary => $a->{summary},
+             params => [ map { { name => $_->{name}, in => $_->{in}, required => ($_->{required} ? \1 : \0), about => $_->{about} } } @{ $a->{params} // [] } ] };
+}
 
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
@@ -187,8 +194,7 @@ sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilitie
 
 sub index ($c) {
     $c->res->headers->cache_control('no-store');
-    return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION,
-        abilities => [ map { { id => $_->{id}, title => $_->{title}, method => $_->{method}, path => Hearth::API::Reference::show_path($_), who => $_->{who}, scope => $_->{scope}, summary => $_->{summary} } } @{ $c->app->abilities } ] });
+    return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION, abilities => [ map { Hearth::API::App::index_record($_) } @{ $c->app->abilities } ] });
 }
 
 # the reference files: only names of the shape the writer makes, read from the docs directory as they are

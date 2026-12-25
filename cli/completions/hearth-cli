@@ -1,0 +1,6 @@
+# Installed as /usr/share/bash-completion/completions/hearth-cli: bash-completion sources it the first time
+# hearth-cli is tab-completed in a shell, so nothing goes in ~/.bashrc. The completions come from hearth-cli
+# itself (register-python-argcomplete runs it with _ARGCOMPLETE set): the live argparse tree, built from the
+# suite's ability index -- the one cached by the last run, or the copy the package ships -- so profiles, groups,
+# commands and options complete, and an ability a newer hearthd adds completes without a change here.
+eval "$(register-python-argcomplete hearth-cli)"
