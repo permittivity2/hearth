@@ -134,7 +134,7 @@ sub redirect_uri_problem ($u) {
 }
 # a name an app gave of itself, fit to show on the consent page: one line, control characters gone, whitespace one space
 # each, trimmed, at most $max characters; undef when nothing is left
-sub clean_name ($s, $max) { return undef unless defined $s && !ref $s; $s =~ s/\p{Cc}+//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; $s = substr($s, 0, $max) =~ s/ $//r if length $s > $max; return length $s ? $s : undef }
+sub clean_name ($s, $max) { return undef unless defined $s && !ref $s; $s =~ s/\s+/ /g; $s =~ s/\p{Cc}+//g; $s =~ s/^ | $//g; $s = substr($s, 0, $max) =~ s/ $//r if length $s > $max; return length $s ? $s : undef }
 sub https_url ($s) { return undef unless defined $s && !ref $s && length $s <= 512 && $s =~ m{^https://[^\s"'<>]+$}; return $s }
 
 sub register ($c) {
