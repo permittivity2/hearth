@@ -314,6 +314,7 @@ system('rm', '-rf', "$d/export"); ($rc, $o, $x) = $run->('export', 'dave@home.te
 
 # ---- fsck finds and fixes; the purge drops old trash by rows
 my $orphan = "$home/blobs/ab/abababab-0000-4000-8000-000000000000"; make_path("$home/blobs/ab"); spew_atomic($orphan, 'orphan');
+chmod 0770, "$home/blobs/ab"; chmod 0644, $orphan;    # said outright: make_path and spew follow the umask, and a runner with umask 027 would write the orphan 0640 (not loose)
 spew_atomic("$home/tmp/stale", 'x'); utime time - 90000, time - 90000, "$home/tmp/stale"; spew_atomic("$home/tmp/fresh", 'y');
 my $top = $S->resolve($carol, 'top.txt'); spew_atomic($S->blob_path($top), 'top and more');
 chmod 0660, $S->blob_path($top);

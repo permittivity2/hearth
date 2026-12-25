@@ -468,7 +468,8 @@ jobs:
           grep "skipped leak (a symlink: not followed)" /tmp/drive-import.txt >/dev/null; grep "copied 1 file (0.0 MB) and 2 folders" /tmp/drive-import.txt >/dev/null; grep "ann@example.test: now using" /tmp/drive-import.txt >/dev/null
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Imported/Letters | grep "hello.txt" >/dev/null
           curl -fsS -u ann@example.test:ci-password -H "Host: drive.example.com" http://127.0.0.1/dav/Imported/Letters/hello.txt | grep "from the old system" >/dev/null
-          sudo sh -c 'stat -c "%U:%G %a" /srv/hearth/drive/*/Imported/Letters/hello.txt /srv/hearth/drive/*/Imported/Letters' | grep -x -e "hearth-drive:www-data 660" -e "hearth-drive:www-data 2770" | grep -c . | grep -x 2 >/dev/null
+          sudo sh -c 'stat -c "%U:%G %a" /srv/hearth/drive/*/blobs/*/*' | grep -vx "hearth-drive:www-data 640" | grep -c . | grep -x 0 >/dev/null   # 0.100.0: the bytes are blobs, 0640, no name on the disk
+          sudo sh -c 'ls -d /srv/hearth/drive/*/Imported' 2>/dev/null | grep -c . | grep -x 0 >/dev/null                                            # no folder called Imported exists on the disk
           printf '{"title":"Imported one","body":"from the old system","notebook":"Old","pinned":true,"created_at":"2024-01-02T03:04:05Z"}\n{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 2 notes for ann@example.test, 0 existed" >/dev/null
           printf '{"body":"Imported two"}\n' | sudo hearth notes import ann@example.test | grep "created 0 notes for ann@example.test, 1 existed" >/dev/null
           sudo hearth notes accounts | grep -E "^ann@example.test\s+4\s" >/dev/null                                                              # Groceries, Readme and the two imported
