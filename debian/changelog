@@ -1,3 +1,35 @@
+hearthd (0.91.0) unstable; urgency=medium
+
+  [ badips ]
+  * bad-ips on every node that sees sign-ins, not only the edges (which pass
+    the traffic through as streams and so saw nothing: three days of
+    production, no ban): the feature now writes rules for what runs on the
+    node -- the nginx probe rules over every site's access log; the login
+    daemon's and the API's journal lines (a sign-in failed, a sign-in
+    throttled, a token refused); and, with mail, the Postfix and Dovecot rules
+    rewritten for Hearth's listener names (postfix/edge, postfix/submission,
+    postfix/edge-submission: the shipped patterns knew only smtpd, so the
+    internet-facing listeners never counted). `role: report` on the mail,
+    login and webmail nodes; the edges keep `block` and drop what the others
+    report through the shared list (docs/badips.md, "Where to run it").
+
+  [ login, api ]
+  * One journal line per refused sign-in, with the client's address: "sign-in
+    failed for <address> from <client>", "sign-in throttled for ... from ..."
+    (only when that client's own failures reached the limit -- an account
+    under attack from elsewhere is refused with another line, so its owner's
+    address is never banned), and the API's "token refused from <client>".
+
+  [ node ]
+  * Automatic security updates: hearthd depends on unattended-upgrades and
+    ships /etc/apt/apt.conf.d/52hearth-unattended-upgrades -- the
+    distribution's security pockets only, nightly, no reboot by itself,
+    unused dependencies and kernels removed. The doctor notes a needed reboot
+    (and which packages want it), when the automatic upgrades last ran, and
+    how many security updates wait (counted at most once an hour); the fleet
+    overview and the metrics carry the two numbers per node.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 18:11:06 -0600
 hearthd (0.90.0) unstable; urgency=medium
 
   [ api ]
