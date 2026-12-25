@@ -85,7 +85,9 @@ that block and marks the item, and the address bar's `#blocked` does the same on
   -- `sudo apt install hearth-cli` with the suite's apt line and its key (`features.api.apt_source`,
   `apt_key_url`; `docs/api.md`), `hearth-cli login <your address>` (`--ca` on a suite that signs with its own
   authority, with where the certificate comes from), a token from a shell with curl (sign in as you, the token in a
-  curl config file), and the Claude Code skill fetched with the token -- and the abilities grouped as `llms.txt`
+  curl config file), and the Claude Code skill fetched with the token -- links to the reference in a browser at
+  `https://api.<bd>/` (*the API reference, as you*: the same records as pages in this look, with a search box;
+  `docs/api.md` "The reference") and to its Apps and AI clients page -- and the abilities grouped as `llms.txt`
   groups them (auth, account, addresses, blocks, settings; **admin** for an administrator only, marked *needs the
   one-hour admin token* with how to get one), each a row that opens on its page: the parameters table, the example
   body and answer, the notes, a cURL and a Perl example, rendered from the reference's Markdown

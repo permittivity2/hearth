@@ -452,50 +452,81 @@ dkim rotate` for now.
 
 The records are the documentation, and the reference is **per login, behind the token**: every page
 answers only to a call that carries `Authorization: Bearer <token>` (any scope -- a read token is
-enough; without one, `401 {"error": "not signed in"}` like any ability), and what it lists is what the
-token's account may use. An account holding the admin role gets everything; everyone else gets the user
-abilities, and an admin ability's page does not exist for them (404). `hearth api docs` -- and every
-`hearth apply` -- writes both sets from the records into `/var/lib/hearth/api/docs`: the full one at the
-top, the user one under `user/`; the daemon picks the set by the token's account and serves the file as
-it is:
+enough; without one, `401 {"error": "not signed in"}` like any ability) or, for a browser, the suite's
+session cookie (the login sets it for every site of the base domain), and what it lists is what the
+account may use. An account holding the admin role gets everything; everyone else gets the user
+abilities, and an admin ability's page does not exist for them (404). Nothing of it is public; what
+answers without a token is `/healthz`, the `.well-known` OAuth documents and the abilities for anyone
+(sign-in, refresh, accept-invitation).
+
+**The files.** `hearth api docs` -- and every `hearth apply` -- writes both sets from the records into
+`/var/lib/hearth/api/docs` (the full one at the top, the user one under `user/`); the daemon picks the set
+by the account and serves the file as it is:
 
 ```
-https://api.<bd>/                    getting-started.md: the token, the Bearer header, 401 -> refresh, the admin token, hearth-cli, the statuses
-https://api.<bd>/llms.txt            one line per ability -- title, method, path, who, a link -- what an AI client reads first
-https://api.<bd>/<id>.md             one page per ability: who, parameters, example body and answer, notes, a cURL and a Perl example
-https://api.<bd>/reference.md        every ability on one page;  /reference.json  the records as data
-https://api.<bd>/skill/SKILL.md      a Claude Code skill: ask the person for a token, keep it in a curl config file, look every call up here
-                                     before writing it (allowed-tools: Bash(curl:*) -- WebFetch cannot send the header)
+https://api.<bd>/getting-started.md   the three ways in (curl with HTTP Basic, hearth-cli, an app or a Claude over OAuth/MCP), the Bearer
+                                      header and the one-token-everywhere rule, 401 -> refresh, the scopes and the admin token, the limits,
+                                      the statuses
+https://api.<bd>/llms.txt             one line per ability -- title, method, path, who, its hearth-cli words, its MCP tool, a link to its
+                                      page -- what an AI client reads first
+https://api.<bd>/<id>.md              one page per ability: who may call it (role, scope, the admin token), every parameter with its type,
+                                      whether it is required and an example, the request body and the example answer, the errors it
+                                      answers, the notes, and four worked examples written from the record -- cURL, hearth-cli, Perl
+                                      (Mojo::UserAgent) and the MCP tools/call (or why the ability is no tool)
+https://api.<bd>/reference.md         every ability on one page;  /reference.json  every record as data, with its examples, its
+                                      hearth-cli command, its MCP tool and the errors
+https://api.<bd>/apps-and-ai-clients.md   OAuth 2.1 for an app or a Claude, and the MCP server (below)
+https://api.<bd>/skill/SKILL.md       a Claude Code skill: look every call up here before writing it, the families, when to use MCP
+                                      instead (allowed-tools: Bash(curl:*), Bash(hearth-cli:*) -- WebFetch cannot send the header)
 ```
 
-The files carry `Cache-Control: private` and no CORS header any more (nothing is public). The examples
-name `you@example.com`, `$TOKEN` and, on an admin ability, `$ADMIN_TOKEN` (the one-hour admin token),
-never a real address or token. A page whose ability is gone is removed at the next apply, in either set.
-`GET /api/v1`, the live index, is behind the token as well -- the catalogue too: 401 without one, the
-account's abilities with one, like `llms.txt`. What answers without a token is `/healthz` and the
-abilities for anyone: sign-in, refresh, accept-invitation.
+The examples name `you@example.com`, `$TOKEN` and, on an admin ability, `$ADMIN_TOKEN` (the one-hour admin
+token), never a real address or token; a body that carries a password (sign-in, the password change, the
+administrator setting one) is read from a file of mode 0600 in the cURL and the Perl, never written on the
+command line. The hearth-cli line is the exact command for the ability -- `hearth-cli blocks add
+deals@you.example.com`, `hearth-cli drive ls Photos --viewable 1 --all 1`, `hearth-cli admin fleet show` -- made
+by `Hearth::API::CLI`, hearth-cli's own mapping (`cli/hearth_cli/abilities.py`: NAMES and ARGUMENTS) in Perl,
+word for word; `t/63-api-reference.t` runs the Python module over the same records and fails when the two
+differ, so a renamed command reaches the pages or breaks the build. An ability hearth-cli covers with a built-in
+says so (`hearth-cli login`, `hearth-cli 2fa status`; the refresh and the admin step-up happen by themselves).
+The MCP section names the tool (the ability's id) and a `tools/call` body filled from the examples, or why there
+is none: an ability for anyone, the auth group (the account's own doors), bytes in or out. A page whose ability
+is gone is removed at the next apply, in either set. `GET /api/v1`, the live index, is behind the token as well
+(the catalogue too: 401 without one, the account's abilities with one, like `llms.txt`), and is what hearth-cli
+builds its tree from.
+
+**The pages, in a browser.** The daemon renders the same records as HTML, in the suite's look (`docs/theme.md`:
+the shared skin, the header with the launcher and the account menu), for a browser that carries the session
+cookie or a bearer -- `Accept: text/html` tells a browser from curl; a browser without a session is sent to the
+login and back. `https://api.<bd>/` (and `/reference`) is the reference as one page: a side nav with a search box
+over ids, titles and paths (plain script, inline; nothing is fetched from outside the suite) and a table of
+contents by family, every ability a section that opens on its parameters, answer, errors and notes with the
+four examples in tabs (cURL, hearth-cli, Perl, MCP) and a Copy button; `/reference/<id>` (and `/<id>`) one
+ability on its own; `/getting-started` and `/apps-and-ai-clients` the prose pages rendered from their Markdown.
+The role filter is the one the files have -- an administrator sees the `admin` family marked *needs the one-hour
+admin token*, a plain account does not -- and the HTML is rendered live from the records, never from the `.md`
+files and never written to disk, so the two cannot drift: Markdown stays the source. `Cache-Control: private,
+no-store`, `Vary: Accept`.
+
+**`developer.<bd>`.** The address the reference had before Hearth is a second site of the api feature: every
+path answers `301 https://api.<bd>/` -- the front page, not the same path (an old page's name means nothing
+here) -- so an old link lands on the reference. One more site record (`http_sites`), so the dns feature gives
+it an A record and the certificate bundle learns the name at the next apply, as for every site; it yields to a
+site of the config on the same name. The web feature's redirect sites take `keep_path => 0` for this (the
+default keeps the path, as `mail.<bd>` -> webmail does).
 
 **The account page's API section** (`docs/login.md`, "The API"): `account.<bd>/api`, behind the session
 like the rest of the account page, renders the same records for the signed-in person -- the abilities
-they may use, grouped as `llms.txt` groups them, each opening on its page (parameters, examples), the
+they may use, grouped as `llms.txt` groups them, each opening on its page (parameters, the four examples), the
 admin group marked *needs the one-hour admin token* for an administrator -- with the way in: `sudo apt
 install hearth-cli` from the suite's apt source (`features.api.apt_source`, above; when unset, the line
 the node itself installed hearthd from, read from `/etc/apt`: the entry whose package list carries
 hearthd, else the first that is not the distribution's), the key the line names (`apt_key_url` when
 set, else named for the administrator to hand over), `hearth-cli login <email>` (`--ca` on a suite that
-signs with its own authority), a token from a shell, and the Claude Code skill fetched with the token.
-Getting started carries the same install block. The login daemon loads `Hearth::API::Abilities` and
-`Hearth::API::Reference` for it and asks the API daemon nothing.
-
-Getting started opens by saying whose accounts this `api.<bd>` serves (addresses under `<bd>` and its mail
-domains; an account of another suite signs in at that suite's own api host), and never puts a password or a
-token on a command line -- a command line is visible to every process and kept by the shell's history: the
-sign-in is `curl -sS -u you@example.com` first (Basic; curl asks for the password), then for a script the
-body form, the password read silently into a body file of mode 0600 and sent with `-d @login.json`, the
-file removed after; the token goes into a curl config file named with `-K` (the `-H "Authorization:
-Bearer $TOKEN"` shape is shown too, as the template the ability pages use). An ability page whose body
-carries a password (sign-in, the password change, the administrator setting one) has its cURL and Perl
-examples read the body from such a file as well.
+signs with its own authority), a token from a shell, the Claude Code skill fetched with the token, and
+links to the reference in a browser (*the API reference, as you*) and the apps page. Getting started
+carries the same install block. The login daemon loads `Hearth::API::Abilities` and `Hearth::API::Reference`
+for it and asks the API daemon nothing.
 
 ## hearth-cli
 

@@ -124,7 +124,9 @@ Needs `hearth enable login`.
 ```
 
 Other features bring their own sites when they are enabled (a module's `http_sites()`), and
-`hearth web sites` shows where each came from.
+`hearth web sites` shows where each came from. A module's redirect site may drop the path asked for
+(`keep_path => 0`: every request answers the target as given -- the api feature's `developer.<base_domain>`, a 301
+to the reference's front page); a redirect of the config, like the webmail feature's `mail.<base_domain>`, keeps it.
 
 ## The landing page
 
