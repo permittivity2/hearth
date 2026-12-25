@@ -420,6 +420,707 @@
       "who" : "signed-in"
     },
     {
+      "id" : "drive-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The folder, relative to your top folder; empty or left out for the top.",
+          "in" : "query",
+          "name" : "path",
+          "required" : false
+        },
+        {
+          "about" : "1: only the kinds the quick view shows.",
+          "in" : "query",
+          "name" : "viewable",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/list",
+      "scope" : "read",
+      "summary" : "The files of one folder of your drive, in listing order.",
+      "title" : "List a folder",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-tree",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The folder; empty or left out for the top.",
+          "in" : "query",
+          "name" : "dir",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/tree",
+      "scope" : "read",
+      "summary" : "The sub-folders of a folder, and whether each has folders of its own.",
+      "title" : "List the sub-folders",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-item",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The file or folder inside your drive.",
+          "in" : "query",
+          "name" : "path",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/item",
+      "scope" : "read",
+      "summary" : "What one file (or folder) says about itself: size, when changed, its type, and what the drive's index read from it.",
+      "title" : "Show a file's facts",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-find",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The words.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "How many, 20 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "image, video, audio, pdf, doc or archive.",
+          "in" : "query",
+          "name" : "kind",
+          "required" : false
+        },
+        {
+          "about" : "Part of the camera's name.",
+          "in" : "query",
+          "name" : "camera",
+          "required" : false
+        },
+        {
+          "about" : "A person the index knows in a photo.",
+          "in" : "query",
+          "name" : "person",
+          "required" : false
+        },
+        {
+          "about" : "A tag.",
+          "in" : "query",
+          "name" : "tag",
+          "required" : false
+        },
+        {
+          "about" : "Changed since this unix time.",
+          "in" : "query",
+          "name" : "since",
+          "required" : false
+        },
+        {
+          "about" : "Changed until this unix time.",
+          "in" : "query",
+          "name" : "until",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/find",
+      "scope" : "read",
+      "summary" : "Files and folders anywhere in your drive whose name -- or whose facts, once indexed -- hold the words.",
+      "title" : "Find files",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-download",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The file inside your drive.",
+          "in" : "query",
+          "name" : "path",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/file",
+      "scope" : "read",
+      "summary" : "The file's bytes, as the drive serves them.",
+      "title" : "Download a file",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-upload",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The folder to upload into; empty for the top.",
+          "in" : "body",
+          "name" : "dir",
+          "required" : false
+        },
+        {
+          "about" : "The file(s): one or more multipart parts named file.",
+          "in" : "body",
+          "name" : "file",
+          "required" : true
+        },
+        {
+          "about" : "1: the filenames carry paths inside the folder.",
+          "in" : "body",
+          "name" : "tree",
+          "required" : false
+        },
+        {
+          "about" : "With tree=1: an empty folder to make (may repeat).",
+          "in" : "body",
+          "name" : "folder",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/upload",
+      "scope" : "write",
+      "summary" : "One or more files into a folder, as multipart/form-data.",
+      "title" : "Upload files",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-mkdir",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The folder to make it in; empty for the top.",
+          "in" : "body",
+          "name" : "dir",
+          "required" : false
+        },
+        {
+          "about" : "The new folder's name.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/mkdir",
+      "scope" : "write",
+      "summary" : "A new folder inside one of yours.",
+      "title" : "Make a folder",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-rename",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The file or folder.",
+          "in" : "body",
+          "name" : "path",
+          "required" : true
+        },
+        {
+          "about" : "Its new name.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/rename",
+      "scope" : "write",
+      "summary" : "A new name in the same folder.",
+      "title" : "Rename a file or folder",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-move",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The items to move.",
+          "in" : "body",
+          "name" : "paths",
+          "required" : true
+        },
+        {
+          "about" : "The folder to move them into; \"/\" or \"\" is the top.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/move",
+      "scope" : "write",
+      "summary" : "One or more items into another folder, each whole or not at all.",
+      "title" : "Move files or folders",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The file or folder; may repeat for several.",
+          "in" : "query",
+          "name" : "path",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/item",
+      "scope" : "write",
+      "summary" : "A file or folder goes to the trash (still on disk, still counted); drive-destroy or drive-empty-trash deletes for good.",
+      "title" : "Move to the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-trash",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/drive/trash",
+      "scope" : "read",
+      "summary" : "What is in the trash: each item's name there, its original name, where it came from, when, its kind and size.",
+      "title" : "List the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-restore",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The item's name in the trash, from drive-trash.",
+          "in" : "body",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/trash/restore",
+      "scope" : "write",
+      "summary" : "An item goes back where it came from (or to the top folder when that is gone).",
+      "title" : "Restore from the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-destroy",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The item's name in the trash.",
+          "in" : "path",
+          "name" : "name",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/trash/{name}",
+      "scope" : "write",
+      "summary" : "One item of the trash is deleted for good; its files and bytes are given back.",
+      "title" : "Delete from the trash for good",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-empty-trash",
+      "method" : "POST",
+      "params" : [],
+      "path" : "/api/v1/drive/trash/empty",
+      "scope" : "write",
+      "summary" : "Everything in the trash is deleted for good.",
+      "title" : "Empty the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-shares",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/drive/shares",
+      "scope" : "read",
+      "summary" : "Every public link you made and every person you shared with.",
+      "title" : "List what I share",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-share",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The file or folder.",
+          "in" : "body",
+          "name" : "path",
+          "required" : true
+        },
+        {
+          "about" : "1, 7 (the default), 30, or 0 for a link that never expires.",
+          "in" : "body",
+          "name" : "expires_days",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/shares",
+      "scope" : "write",
+      "summary" : "A public link to a file or folder: anyone holding it reads, nobody signs in.",
+      "title" : "Share by link",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-unshare",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The link's token, from drive-shares.",
+          "in" : "path",
+          "name" : "token",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/shares/{token}",
+      "scope" : "write",
+      "summary" : "The link stops working.",
+      "title" : "Take a link back",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-grant",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The file or folder.",
+          "in" : "body",
+          "name" : "path",
+          "required" : true
+        },
+        {
+          "about" : "An address of the account to share with.",
+          "in" : "body",
+          "name" : "email",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/grants",
+      "scope" : "write",
+      "summary" : "A file or folder shared read-only with another account of the suite, by one of its addresses.",
+      "title" : "Share with a person",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-revoke-grant",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The grant's id, from drive-shares.",
+          "in" : "path",
+          "name" : "grant_id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/drive/grants/{grant_id}",
+      "scope" : "write",
+      "summary" : "The person no longer sees the item.",
+      "title" : "Stop sharing with a person",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-shared",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/drive/shared",
+      "scope" : "read",
+      "summary" : "What others shared with you: each item, its owner, since when, and whether it is still there.",
+      "title" : "List what is shared with me",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "drive-zip",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The files and folders to put in the zip.",
+          "in" : "body",
+          "name" : "paths",
+          "required" : true
+        },
+        {
+          "about" : "The folder they are looked at from (names inside the zip are relative to it); empty for the top.",
+          "in" : "body",
+          "name" : "dir",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/drive/zip",
+      "scope" : "write",
+      "summary" : "The items as one zip, streamed as it is made; a single file comes as itself.",
+      "title" : "Download several items as one zip",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "Words to search for.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        },
+        {
+          "about" : "One notebook.",
+          "in" : "query",
+          "name" : "notebook",
+          "required" : false
+        },
+        {
+          "about" : "One folder of it.",
+          "in" : "query",
+          "name" : "folder",
+          "required" : false
+        },
+        {
+          "about" : "1: the pinned notes.",
+          "in" : "query",
+          "name" : "pinned",
+          "required" : false
+        },
+        {
+          "about" : "1: the trash.",
+          "in" : "query",
+          "name" : "trash",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notes",
+      "scope" : "read",
+      "summary" : "Your notes, newest change first, with a preview each; by words, notebook, folder, pinned, or the trash.",
+      "title" : "List my notes",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-create",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The title (the first line of the body stands in when empty).",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "The text, in the note's format.",
+          "in" : "body",
+          "name" : "body",
+          "required" : false
+        },
+        {
+          "about" : "markdown, text, html or wiki.",
+          "in" : "body",
+          "name" : "format",
+          "required" : false
+        },
+        {
+          "about" : "The notebook, if any.",
+          "in" : "body",
+          "name" : "notebook",
+          "required" : false
+        },
+        {
+          "about" : "A folder of the notebook (Taxes/2025).",
+          "in" : "body",
+          "name" : "folder",
+          "required" : false
+        },
+        {
+          "about" : "true to pin it.",
+          "in" : "body",
+          "name" : "pinned",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notes",
+      "scope" : "write",
+      "summary" : "A new note: title, body, format, notebook and folder.",
+      "title" : "Make a note",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-export",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/notes/export",
+      "scope" : "read",
+      "summary" : "Every note, the trash included, as one JSON array to keep or take elsewhere.",
+      "title" : "Export every note",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-get",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The note's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/notes/{id}",
+      "scope" : "read",
+      "summary" : "One note with its body and its revision (what notes-update needs).",
+      "title" : "Show a note",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-update",
+      "method" : "PUT",
+      "params" : [
+        {
+          "about" : "The note's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        },
+        {
+          "about" : "The title.",
+          "in" : "body",
+          "name" : "title",
+          "required" : false
+        },
+        {
+          "about" : "The text.",
+          "in" : "body",
+          "name" : "body",
+          "required" : false
+        },
+        {
+          "about" : "The revision you read.",
+          "in" : "body",
+          "name" : "revision",
+          "required" : true
+        },
+        {
+          "about" : "markdown, text, html or wiki.",
+          "in" : "body",
+          "name" : "format",
+          "required" : false
+        },
+        {
+          "about" : "The notebook.",
+          "in" : "body",
+          "name" : "notebook",
+          "required" : false
+        },
+        {
+          "about" : "A folder of it.",
+          "in" : "body",
+          "name" : "folder",
+          "required" : false
+        },
+        {
+          "about" : "true or false.",
+          "in" : "body",
+          "name" : "pinned",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/notes/{id}",
+      "scope" : "write",
+      "summary" : "Save a note: title and body with the revision you read; notebook, folder, format and pinned when given.",
+      "title" : "Change a note",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The note's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/notes/{id}",
+      "scope" : "write",
+      "summary" : "The note goes to the trash; notes-restore brings it back within features.notes.trash_days (30).",
+      "title" : "Move a note to the trash",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-restore",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The note's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/notes/{id}/restore",
+      "scope" : "write",
+      "summary" : "A note comes back from the trash.",
+      "title" : "Restore a note",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notes-versions",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The note's id.",
+          "in" : "path",
+          "name" : "id",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/notes/{id}/versions",
+      "scope" : "read",
+      "summary" : "The earlier texts of a note, newest first: the last features.notes.versions_kept (20) saves.",
+      "title" : "List a note's versions",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "notebooks",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/notebooks",
+      "scope" : "read",
+      "summary" : "Every notebook with how many notes it holds and its folders.",
+      "title" : "List my notebooks",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "search",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The words.",
+          "in" : "query",
+          "name" : "q",
+          "required" : true
+        },
+        {
+          "about" : "notes, files, calendar, contacts or mail; may repeat.",
+          "in" : "query",
+          "name" : "in",
+          "required" : false
+        },
+        {
+          "about" : "From this date (YYYY-MM-DD).",
+          "in" : "query",
+          "name" : "from",
+          "required" : false
+        },
+        {
+          "about" : "Until this date.",
+          "in" : "query",
+          "name" : "to",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/search",
+      "scope" : "read",
+      "summary" : "One search over your notes, files, calendar, contacts and mail -- whatever the suite runs -- asked live.",
+      "title" : "Search everything",
+      "who" : "signed-in"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [

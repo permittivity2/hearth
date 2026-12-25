@@ -1,0 +1,216 @@
+package Hearth::API::Relay;
+use Mojo::Base -base, -signatures;
+use Mojo::UserAgent;
+use Mojo::URL;
+use Mojo::Content::MultiPart;
+use Mojo::IOLoop;
+use Socket qw(getaddrinfo AI_NUMERICHOST SOCK_STREAM IPPROTO_TCP);
+use Sys::Hostname ();
+use Time::HiRes ();
+use Hearth::Fleet::Overview ();
+use Hearth::Util qw(errmsg);
+
+# The relay (docs/api.md, "Drive", "Notes", "Search"): the API's drive, notes and search abilities are the apps' own
+# JSON routes, reached through the API's one address. A relayed request goes to a node that runs the feature,
+# through the feature's own site -- https://drive.<base_domain>/api/list, say -- so nginx asks the login who the
+# token is (auth_request), the app resolves the token itself again (Hearth::App::current: a sign-in, personal or
+# admin token of the API is good at every app), and the app's answer is the API's answer: its status, its headers,
+# its body, streamed through as it comes. The relay adds nothing a client could not do itself against the app;
+# what it adds is the one address, the one token and the one reference.
+#
+#   my $relay = Hearth::API::Relay->new(app => $api_app);          # the API app: base_domain, the config, the log
+#   $relay->relay($c, feature => 'drive', path => '/api/list', query => 'path=Photos');          # GET, the query as given
+#   $relay->relay($c, feature => 'drive', path => '/mkdir', method => 'POST', form => { dir => '', name => 'New' });
+#   $relay->relay($c, feature => 'drive', path => '/upload', method => 'POST', body => 1);        # the request's own body, as it came
+#   $relay->relay($c, feature => 'drive', path => '/d/Photos/a.jpg', stream => 1);                # a download: the long timeout
+#
+# Which node. The fleet overview a master keeps in the suite's database (Hearth::Fleet::Overview::load -- the row
+# fleet.overview, else the file on a master; read again every overview_ttl seconds) says which nodes run the
+# feature and answer; this node comes first when it runs the feature itself (127.0.0.1 -- its own nginx), the
+# others in round robin per feature. With no overview yet and the feature not here: 503 {"error": "no node runs
+# <feature> in this suite"}. A node whose connection fails before anything was answered is passed over for the
+# next one (nothing reached it); when no node answers: 502 {"error": "<feature> is not reachable: <why>"}.
+#
+# How. The site's name is in the URL (https://<feature>.<bd>/...) so TLS carries it as SNI and the certificate
+# is checked against it, while the TCP connection goes to the node's own address (socket_options => PeerAddrInfo:
+# what curl --resolve does) -- never through DNS, never through the edges. The suite's CA (/etc/hearth/tls/ca.crt
+# or /etc/hearth/ca/ca.crt) and the public CAs (/etc/ssl/certs) are both trusted, as the fleet client trusts
+# them, so a suite on its own CA and one on Let's Encrypt work alike. Authorization passes through unchanged (the
+# token is checked at every hop), Accept: application/json is sent (the apps answer JSON to it instead of a page or
+# a redirect), Content-Type and the body as they came (a multipart upload keeps its parts and files), the client's
+# address in X-Forwarded-For. Timeouts: 60 s, 600 s for a body in or out (stream => 1, body => 1). Every relayed
+# request is one journal line: `relay drive -> 198.51.100.7 GET /api/list 200 in 12 ms`.
+
+has app => undef;
+has scheme => 'https';
+has port => 443;
+has ca_file => sub { my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt'); $ca };
+has ca_path => '/etc/ssl/certs';
+has connect_timeout => 10;
+has timeout => 60;
+has body_timeout => 600;
+has overview_ttl => 30;
+has nodes_for => undef;          # a code ref ($feature) -> [ { address, name, local } ] in place of candidates(): a test's nodes
+has round => sub { {} };         # the round robin's position per feature
+
+# the site a feature answers on: <feature>.<base_domain> (the daemon's site host is its name for these)
+sub site_host ($self, $feature) { return $feature . '.' . $self->app->base_domain }
+
+# ---- which node ------------------------------------------------------------------------------------------------------
+
+sub overview ($self) {
+    my $now = time;
+    return $self->{ov} if $self->{ov} && $now - ($self->{ov_at} // 0) < $self->overview_ttl;
+    my $store = eval { require Hearth::Fleet::Store; my $dbh = $self->app->identity->dbh; $dbh ? Hearth::Fleet::Store->new(dbh => $dbh) : undef };
+    my $ov = eval { Hearth::Fleet::Overview::load(store => $store) };
+    $self->app->log->warn('relay: the fleet overview could not be read: ' . errmsg($@)) if $@;
+    $self->{ov_at} = $now;
+    return $self->{ov} = (ref $ov eq 'HASH' ? $ov : {});
+}
+sub _short ($h) { return lc((split /\./, $h // '')[0] // '') }
+sub this_host ($self) { return $self->{this_host} //= _short(Sys::Hostname::hostname()) }
+
+# the nodes that run the feature: this one first when it does (its own nginx on the loopback), then every node of the
+# overview that is reachable and has the feature enabled (ok or problem: a problem is the doctor's word, the daemon may
+# well answer); each { address, name, local }
+sub candidates ($self, $feature) {
+    my @n;
+    push @n, { address => '127.0.0.1', name => 'this node', local => 1 } if $self->app->on($feature);
+    my $ov = $self->overview;
+    for my $row (@{ $ov->{nodes} // [] }) {
+        next unless ref $row eq 'HASH' && $row->{reachable} && defined $row->{node};
+        my $f = ref $row->{features} eq 'HASH' ? $row->{features}{$feature} : undef;
+        next unless ref $f eq 'HASH' && ($f->{state} // 'off') =~ /^(?:ok|problem)$/;
+        next if @n && $n[0]{local} && _short($row->{hostname}) eq $self->this_host;
+        push @n, { address => $row->{node}, name => $row->{hostname} // $row->{node} };
+    }
+    return \@n;
+}
+# the order to try: the local node first, the others from where the round robin stands for this feature
+sub order ($self, $feature) {
+    my @all = @{ ($self->nodes_for // sub ($f) { $self->candidates($f) })->($feature) };
+    my @local = grep { $_->{local} } @all;
+    my @rest = grep { !$_->{local} } @all;
+    if (@rest > 1) { my $i = $self->round->{$feature}++ % @rest; @rest = (@rest[$i .. $#rest], @rest[0 .. $i - 1]) }
+    return (@local, @rest);
+}
+
+# ---- the connection -----------------------------------------------------------------------------------------------------
+
+# a user agent for one node: TLS with the site's name (from the URL) and the connection to the node's address
+sub ua_for ($self, $node, $long) {
+    my $ua = Mojo::UserAgent->new(max_redirects => 0, connect_timeout => $self->connect_timeout, inactivity_timeout => ($long ? $self->body_timeout : $self->timeout));
+    $ua->transactor->compressed(0);      # no Accept-Encoding of our own: the bytes go through as the app sends them, headers and all
+    if ($self->scheme eq 'https') {
+        $ua->ca($self->ca_file) if defined $self->ca_file && -f $self->ca_file;
+        $ua->tls_options({ SSL_ca_path => $self->ca_path }) if defined $self->ca_path && -d $self->ca_path;
+    }
+    # the TCP connection goes to the node's address whatever the URL's host says (curl --resolve): an address as it is,
+    # a name through the resolver
+    my ($err, @info) = getaddrinfo($node->{address}, $self->port, { socktype => SOCK_STREAM, protocol => IPPROTO_TCP, flags => AI_NUMERICHOST });
+    ($err, @info) = getaddrinfo($node->{address}, $self->port, { socktype => SOCK_STREAM, protocol => IPPROTO_TCP }) if $err;
+    die "cannot resolve $node->{address}: $err\n" if $err || !@info;
+    $ua->socket_options({ PeerAddrInfo => [ $info[0] ] });
+    return $ua;
+}
+
+# the request to the app: the site's URL, the headers that pass through, the body as the ability says
+sub build_tx ($self, $ua, $c, $o) {
+    my $host = $self->site_host($o->{feature});
+    my $default = $self->scheme eq 'https' ? 443 : 80;
+    my $url = Mojo::URL->new($self->scheme . '://' . $host . ($self->port == $default ? '' : ':' . $self->port))->path($o->{path});
+    $url->query($o->{query}) if defined $o->{query} && length $o->{query};
+    my $method = uc($o->{method} // $c->req->method);
+    my $in = $c->req->headers;
+    my %h = (Accept => 'application/json', 'X-Forwarded-For' => $c->tx->remote_address);
+    $h{Authorization} = $in->authorization if defined $in->authorization;
+    %h = (%h, %{ $o->{headers} }) if ref $o->{headers} eq 'HASH';
+    my $tx = $o->{form} ? $ua->build_tx($method => $url => \%h => form => $o->{form}) : $ua->build_tx($method => $url => \%h);
+    if ($o->{body} && !$o->{form}) {
+        # the request's own body, as it came: a multipart upload keeps its parts (each one's headers and file), anything else its asset
+        my $content = $c->req->content;
+        $tx->req->headers->content_type($in->content_type) if defined $in->content_type;
+        if ($content->is_multipart) { $tx->req->content(Mojo::Content::MultiPart->new(headers => $tx->req->headers, parts => $content->parts)) }
+        else { $tx->req->content->asset($content->asset) }
+    }
+    return $tx;
+}
+
+# ---- the relay ---------------------------------------------------------------------------------------------------------
+
+# what the client never sees of the app's answer: the connection's own headers, and the app's cookie (Mojolicious' flash)
+my %DROP = map { $_ => 1 } qw(connection transfer-encoding keep-alive server date set-cookie content-length upgrade trailer te);
+
+sub relay ($self, $c, %o) {
+    my $feature = $o{feature} // die "relay: feature is required\n";
+    my @nodes = $self->order($feature);
+    return $c->api_error(503, "no node runs $feature in this suite") unless @nodes;
+    my $long = ($o{body} || $o{stream}) ? 1 : 0;
+    $c->render_later;
+    $c->inactivity_timeout($long ? $self->body_timeout : $self->timeout);
+    $self->_try($c, \%o, \@nodes, $long, [ Time::HiRes::gettimeofday ]);
+    return;
+}
+
+sub _try ($self, $c, $o, $nodes, $long, $t0) {
+    my $node = shift @$nodes;
+    my $ua = eval { $self->ua_for($node, $long) };
+    if (!$ua) {
+        my $why = errmsg($@);
+        return @$nodes ? $self->_try($c, $o, $nodes, $long, $t0) : $self->_failed($c, $o, $node, $why, $t0);
+    }
+    my $tx = $self->build_tx($ua, $c, $o);
+    my ($res, $started, $chunked) = ($tx->res, 0, 0);
+    # the answer streamed through: the status and headers once they are in, then every piece of the body as it comes, exactly
+    # as received (nothing inflated, nothing kept here)
+    $res->content->auto_decompress(0)->unsubscribe('read');
+    $res->content->on(body => sub ($content) {
+        $started = 1;
+        $c->res->code($res->code);
+        $c->res->message($res->message) if defined $res->message;
+        my $h = $res->headers;
+        for my $name (@{ $h->names }) {
+            next if $DROP{ lc $name };
+            $c->res->headers->header($name => $h->every_header($name)->@*);
+        }
+        if (defined(my $len = $h->content_length)) { $c->res->headers->content_length($len) }
+        else { $chunked = 1 }
+        $c->res->headers->cache_control('no-store') unless defined $h->cache_control;
+    });
+    $res->content->on(read => sub ($content, $bytes) { return unless length $bytes; $chunked ? $c->write_chunk($bytes) : $c->write($bytes) });
+    $c->stash('relay.ua' => $ua);      # alive until the answer is through
+    $ua->start($tx => sub ($ua, $tx) {
+        my $err = $tx->error;
+        my $code = $tx->res->code;
+        if ($err && !$started) {
+            my $why = $err->{message} // 'no answer';
+            # the connection never carried an answer: the next node, when there is one and nothing can have been done yet
+            # (a connection that was never made; or a GET or HEAD, which changes nothing)
+            my $fresh = $why =~ /^(?:Can't connect|Connect timeout|Connection refused|SSL connect|Network is unreachable|No route)/i || uc($o->{method} // $c->req->method) =~ /^(?:GET|HEAD)$/;
+            if (@$nodes && $fresh) { $self->_log($c, $o, $node, 502, $t0, $why =~ s/\s+$//r); return $self->_try($c, $o, $nodes, $long, $t0) }
+            return $self->_failed($c, $o, $node, $why, $t0);
+        }
+        if (!$started) {
+            # an answer with no body (a 204, a 304, a HEAD): headers only
+            $c->res->code($code // 502);
+            my $h = $tx->res->headers;
+            for my $name (@{ $h->names }) { next if $DROP{ lc $name }; $c->res->headers->header($name => $h->every_header($name)->@*) }
+        }
+        $self->_log($c, $o, $node, $code // 502, $t0);
+        $c->finish;
+    });
+    return;
+}
+sub _failed ($self, $c, $o, $node, $why, $t0) {
+    $why =~ s/\s+$//;
+    $self->_log($c, $o, $node, 502, $t0, $why);
+    return $c->api_error(502, "$o->{feature} is not reachable: $why");
+}
+sub _log ($self, $c, $o, $node, $status, $t0, $why = undef) {
+    my $ms = int(Time::HiRes::tv_interval($t0) * 1000);
+    my $path = $o->{path} . (defined $o->{query} && length $o->{query} ? "?$o->{query}" : '');
+    $self->app->log->info(sprintf 'relay %s -> %s %s %s %s in %d ms%s', $o->{feature}, $node->{address}, uc($o->{method} // $c->req->method), $path, $status, $ms, (defined $why ? " ($why)" : ''));
+    return;
+}
+
+1;

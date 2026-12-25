@@ -34,7 +34,10 @@ mkdir "$d/apt"; mkdir "$d/apt/sources.list.d"; mkdir "$d/lists";
 # ---- the contract: Hearth::API::Abilities holds every record, in order, and says which an account may use
 {
     my @all = Hearth::API::Abilities::all();
-    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, admin';
+    is scalar @all, scalar(Hearth::API::Abilities::auth()) + scalar(Hearth::API::Abilities::account()) + scalar(Hearth::API::Abilities::drive()) + scalar(Hearth::API::Abilities::notes()) + scalar(Hearth::API::Abilities::search()) + scalar(Hearth::API::Abilities::admin()), 'all = auth, account, drive, notes, search, admin';
+    my %order; my $n = 0; $order{ $_->{id} } = $n++ for @all;
+    ok $order{'drive-list'} > $order{'set-block-link'} && $order{'notes-list'} > $order{'drive-zip'} && $order{'search'} > $order{'notebooks'} && $order{'list-accounts'} > $order{'search'}, 'the relayed groups sit between the account and the admin';
+    ok $order{'notes-export'} < $order{'notes-get'}, 'notes-export is registered before notes-get: /notes/export is never read as an id';
     is_deeply [ map { $_->{id} } @all[0 .. 2] ], [qw(sign-in refresh-token sign-out)], 'in the order the reference shows: the door first';
     ok((grep { $_->{id} eq 'fleet' && $_->{who} eq 'admin' } @all), 'the admin abilities are among them');
     ok !exists $all[0]{handler}, 'a record carries no code';
@@ -44,7 +47,7 @@ mkdir "$d/apt"; mkdir "$d/apt/sources.list.d"; mkdir "$d/lists";
     is scalar(Hearth::API::Abilities::visible(['admin'])), scalar @all, 'roles as a list too'; is scalar(Hearth::API::Abilities::visible()), scalar @user, 'no roles: the user set';
     ok Hearth::API::Abilities::is_admin('admin,user'); ok !Hearth::API::Abilities::is_admin('user'); ok !Hearth::API::Abilities::is_admin(undef);
     # the handlers: every shipped record has its sub, named after the id, in the module that registers it
-    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ admin => 'Hearth::API::Admin' ]) {
+    for my $pair ([ auth => 'Hearth::API::Auth' ], [ account => 'Hearth::API::Account' ], [ drive => 'Hearth::API::Drive' ], [ notes => 'Hearth::API::Notes' ], [ search => 'Hearth::API::Search' ], [ admin => 'Hearth::API::Admin' ]) {
         my ($list, $class) = @$pair;
         is ref Hearth::API::Abilities::handler_of($class, $_->{id}), 'CODE', "$class has a handler for $_->{id}" for Hearth::API::Abilities->can($list)->();
     }
@@ -97,6 +100,18 @@ sub check_records (@abil) {
     }
 }
 if (@shipped) { check_records(@shipped) } else { pass 'no shipped ability yet: the skeleton (the modules register theirs)' }
+# a record may carry its own examples where the generated ones would mislead: the upload (multipart) and the download (bytes)
+{
+    my $f = Hearth::API::Reference->new(abilities => [ grep { $_->{id} =~ /^drive-(?:upload|download|zip|list)$/ } @shipped ], base_domain => 'example.com')->files;
+    like $f->{'drive-upload.md'}, qr/^Request body \(multipart\/form-data\):\n\n```text\ndir=Photos\nfile=\@a\.jpg/m, 'the upload page shows a multipart body as text, with its type';
+    like $f->{'drive-upload.md'}, qr/^curl -s -X POST 'https:\/\/api\.example\.com\/api\/v1\/drive\/upload' \\\n  -H "Authorization: Bearer \$TOKEN" \\\n  -F dir=Photos -F file=\@a\.jpg -F file=\@b\.jpg$/m, 'its own cURL: -F parts, the base filled in';
+    unlike $f->{'drive-upload.md'}, qr/-d '/, 'no JSON -d on the upload page';
+    like $f->{'drive-upload.md'}, qr/form => \{dir => 'Photos', file => \{file => 'a\.jpg'\}\}/, 'its own Perl: a form with a file';
+    like $f->{'drive-download.md'}, qr/^curl -s -OJ 'https:\/\/api\.example\.com\/api\/v1\/drive\/file\?path=Photos%2Fa\.jpg'/m, 'the download page: -OJ, saved under the drive\'s name';
+    like $f->{'drive-download.md'}, qr/\$res->save_to\('a\.jpg'\)/, 'and Perl saves to a file';
+    like $f->{'drive-zip.md'}, qr/^curl -s -X POST -OJ /m, 'the zip page too';
+    like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&viewable=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
+}
 
 # ---- a sample set, to exercise the writer and the rules on records of every shape
 my $sample = Hearth::API::App->new;
