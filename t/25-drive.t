@@ -40,6 +40,9 @@ my $ids;
                       sessions => { ('a' x 48) => 1, ('b' x 48) => 2 }, touched => {} }, shift }
     sub session ($self, $id) { my $acct = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{$acct}; return { session_id => $id, %$a, expires_at => '2027-01-01 00:00:00+00' } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
+    # the API's tokens (docs/api.md): a personal read token and a sign-in token of ann, as api_token_resolve answers them
+    sub api_token_resolve ($self, $raw) { my %t = (('r' x 48) => { kind => 'personal', scope => 'read', name => 'phone', session_id => undef }, ('w' x 48) => { kind => 'session', scope => 'write', name => undef, session_id => 'a' x 48 });
+                                          my $t = $t{$raw // ''} or return undef; my $a = $self->{accounts}{1}; return { %$t, %$a, roles => ['user'], expires_at => '2027-06-01 00:00:00+00' } }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub find_alias ($self, $address) { my $l = $self->{aliases}{ lc $address } or return undef; return { %$l, address => lc $address, email => $self->{accounts}{ $l->{account_id} }{email} } }
     sub list ($self, %o) { return [ sort { $a->{account_id} <=> $b->{account_id} } grep { $o{all} || $_->{status} ne 'deleted' } values %{ $self->{accounts} } ] }
@@ -621,6 +624,46 @@ $bb->get_ok('/api/tree?dir=')->status_is(200)->json_is('/dir' => '')->json_is('/
 $bb->get_ok('/api/tree?dir=Work')->status_is(200)->json_is('/folders' => [ { name => 'archive', rel => 'Work/archive', children => Mojo::JSON->false }, { name => 'Reports', rel => 'Work/Reports', children => Mojo::JSON->true } ], 'alphabetical regardless of case; files left out');
 $bb->get_ok('/api/tree?dir=Work/Reports/2026')->status_is(200)->json_is('/folders' => []);
 $bb->get_ok('/api/tree?dir=nope')->status_is(404)->json_is('/error' => 'no such folder'); $bb->get_ok('/api/tree?dir=../1')->status_is(400); $bb->get_ok('/api/tree?dir=.Trash')->status_is(400); $bb->get_ok('/api/tree?dir=out')->status_is(400, 'a symlink out of the folder');
+# an API token in place of the session (docs/api.md "One token everywhere"): a read token reads, and may not write; a sign-in token does both
+{
+    my $tk = fresh();
+    my %read = (Authorization => 'Bearer ' . ('r' x 48)); my %write = (Authorization => 'Bearer ' . ('w' x 48));
+    $tk->get_ok('/api/list?path=' => \%read)->status_is(200)->json_has('/items', 'a personal read token opens the drive\'s JSON');
+    $tk->get_ok('/api/tree?dir=' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token: 401 on an api path');
+    $tk->post_ok('/mkdir' => { %read, Accept => 'application/json' } => form => { dir => '', name => 'ByToken' })->status_is(403)->json_is('/error' => 'this token may only read', 'a read token may not POST');
+    ok !-d "$d/root/1/ByToken", 'nothing was made';
+    $tk->post_ok('/mkdir' => { %write, Accept => 'application/json' } => form => { dir => '', name => 'ByToken' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/path' => 'ByToken', 'a sign-in token writes (no Origin needed: a bearer is no browser)');
+    ok -d "$d/root/1/ByToken", 'the folder is there';
+    # the form routes answer JSON when asked (Accept: application/json -- the API's relay): what will not do is { error } with its status
+    my %j = (%write, Accept => 'application/json');
+    $tk->post_ok('/mkdir' => \%j => form => { dir => '', name => 'ByToken' })->status_is(409)->json_is('/error' => 'there is already something called ByToken here', 'a name taken: 409');
+    $tk->post_ok('/mkdir' => \%j => form => { dir => 'nowhere', name => 'x' })->status_is(404)->json_is('/error' => 'no such folder', 'a folder that is not there: 404 (nothing is made on the way)');
+    $tk->post_ok('/mkdir' => \%j => form => { dir => '', name => '..' })->status_is(400)->json_is('/error' => 'that folder name will not do');
+    $tk->post_ok('/upload' => \%j => form => { dir => 'ByToken', file => { content => 'hello', filename => 'h.txt' } })->status_is(200)->json_is('/uploaded' => 1);
+    $tk->post_ok('/rename' => \%j => form => { path => 'ByToken/h.txt', name => 'hi.txt' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/path' => 'ByToken/hi.txt')->json_is('/notice' => 'Renamed to hi.txt.', 'rename: JSON with the new path');
+    $tk->post_ok('/rename' => \%j => form => { path => 'ByToken/nope.txt', name => 'x.txt' })->status_is(404)->json_is('/error' => 'no such file or folder', 'rename of nothing: 404 JSON');
+    $tk->post_ok('/delete' => \%j => form => { path => 'ByToken/hi.txt' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/done' => [ 'ByToken/hi.txt' ]);
+    $tk->get_ok('/trash' => \%j)->status_is(200)->json_is('/total' => 1)->json_is('/items/0/original_name' => 'hi.txt')->json_is('/items/0/from' => 'ByToken')->json_is('/items/0/kind' => 'file')->json_is('/items/0/size' => 5, 'the trash as JSON');
+    my $tn = $tk->tx->res->json->{items}[0]{name};
+    $tk->post_ok('/trash/restore' => \%j => form => { name => $tn })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/name' => $tn)->json_is('/restored_to' => 'ByToken')->json_is('/path' => 'ByToken/hi.txt', 'restore: JSON');
+    ok -f "$d/root/1/ByToken/hi.txt", 'back in place';
+    $tk->post_ok('/trash/restore' => \%j => form => { name => $tn })->status_is(404)->json_is('/error' => 'no such item in the trash', 'restored already: 404 JSON');
+    $tk->post_ok('/delete' => \%j => form => { path => 'ByToken/hi.txt' })->status_is(200);
+    ($tn) = map { $_->{name} } @{ $tk->get_ok('/trash' => \%j)->tx->res->json->{items} };
+    $tk->post_ok('/trash/destroy' => \%j => form => { name => $tn })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/files' => 1)->json_is('/bytes' => 5, 'destroy: JSON with what went');
+    $tk->post_ok('/upload' => \%j => form => { dir => 'ByToken', file => { content => 'again', filename => 'a.txt' } })->status_is(200);
+    $tk->post_ok('/delete' => \%j => form => { path => 'ByToken/a.txt' })->status_is(200);
+    $tk->post_ok('/trash/empty' => \%j)->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/items' => 1)->json_is('/files' => 1)->json_is('/bytes' => 5, 'empty: JSON');
+    $tk->get_ok('/trash' => \%j)->status_is(200)->json_is('/total' => 0);
+    $tk->post_ok('/share' => \%j => form => { path => 'ByToken', expires => 7 })->status_is(200)->json_is('/ok' => Mojo::JSON->true);
+    my $stok = $tk->tx->res->json->{token};
+    $tk->get_ok('/shares' => \%j)->status_is(200)->json_is('/links/0/token' => $stok)->json_is('/links/0/path' => 'ByToken')->json_is('/links/0/kind' => 'folder')->json_is('/links/0/expired' => Mojo::JSON->false)->json_has('/people', 'the links and people as JSON');
+    $tk->post_ok('/shares/revoke' => \%j => form => { token => $stok })->status_is(200)->json_is('/ok' => Mojo::JSON->true);
+    $tk->get_ok('/shared' => \%j)->status_is(200)->json_is('/items' => [])->json_is('/total' => 0, 'shared with me as JSON');
+    $tk->post_ok('/zip' => \%j => form => { path => 'ByToken/none.txt', back => '' })->status_is(400)->json_is('/error' => 'none.txt is not there any more', 'a zip of nothing: 400 JSON');
+    $tk->post_ok('/delete' => \%j => form => { path => 'ByToken' })->status_is(200);
+    $tk->post_ok('/trash/empty' => \%j)->status_is(200);
+}
 fresh()->get_ok('/api/tree?dir=')->status_is(401)->json_is('/error' => 'not signed in', 'a stranger gets a 401, not a redirect');
 # search: names containing q anywhere in the folder, folders first then files, with where each one is
 $bb->get_ok('/search?q=report')->status_is(200)->text_like('title' => qr/^Search: report [^ ]{1,2} home\.test$/)->content_like(qr{<h1>Results for "report"</h1>})->content_like(qr{name="q" placeholder="Search in Drive" aria-label="Search in Drive" value="report"}, 'the box keeps the words');
@@ -796,7 +839,8 @@ $bb->get_ok('/f/Drop')->status_is(200)->content_unlike(qr/files? uploaded\./, 'n
   ->content_like(qr{<input class="upload__dirinput" type="file" webkitdirectory multiple aria-label="A folder to upload" tabindex="-1"><button type="button" class="btn upload__pickdir" hidden>Upload folder</button>}, 'a folder picker, shown by the script when the browser has one');
 $bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1, file => { content => 'x', filename => 'Trip/b.txt/under.txt' } })->status_is(200)->json_is('/uploaded' => 0)->json_is('/skipped' => [ 'Trip/b.txt (a file stands where the folder would go)' ]);
 $bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1, folder => [ 'Alone', 'Alone/In', '' ] })->status_is(200)->json_is('/uploaded' => 0)->json_is('/folders' => 2)->json_is('/skipped' => [])->json_is('/notice' => '0 files uploaded. 2 folders created.'); ok -d "$d/root/2/Drop/Alone/In", 'folders alone';
-$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1 })->status_is(400)->content_like(qr/Nothing was uploaded/);
+$bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', tree => 1 })->status_is(400)->json_is('/error' => 'nothing was uploaded', 'asked for JSON: the refusal is JSON too');
+$bb->post_ok('/upload' => { %origin } => form => { dir => 'Drop', tree => 1 })->status_is(400)->content_like(qr/Nothing was uploaded/, 'a plain form: the plain line');
 $bb->post_ok('/upload' => { %origin, Accept => 'application/json' } => form => { dir => 'Drop', file => { content => 'y', filename => 'Trip/Day 1/plain.txt' } })->status_is(200)->json_is('/uploaded' => 1); ok -f "$d/root/2/Drop/plain.txt", 'without tree=1 a path in the name is reduced to the name, as before';
 
 # ---- storage (Hearth::Storage): the pool of one is untouched; shared storage adds a RequiresMountsFor= drop-in and the doctor's view

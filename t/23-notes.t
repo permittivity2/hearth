@@ -25,6 +25,9 @@ require Hearth::CLI;
                       sessions => { ('a' x 48) => 1, ('b' x 48) => 2 }, touched => {} }, shift }
     sub session ($self, $id) { my $acct = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{$acct}; return { session_id => $id, %$a, expires_at => '2027-01-01 00:00:00+00' } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
+    # the API's tokens (docs/api.md): a personal read token and a sign-in token of ann, as api_token_resolve answers them
+    sub api_token_resolve ($self, $raw) { my %t = (('r' x 48) => { kind => 'personal', scope => 'read', name => 'phone', session_id => undef }, ('w' x 48) => { kind => 'session', scope => 'write', name => undef, session_id => 'a' x 48 });
+                                          my $t = $t{$raw // ''} or return undef; return { %$t, %{ $self->{accounts}{1} }, roles => ['user'], expires_at => '2027-06-01 00:00:00+00' } }
     sub find ($self, $email) { my ($a) = grep { lc $_->{email} eq lc $email } values %{ $self->{accounts} }; return $a }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
 
@@ -317,6 +320,19 @@ $ann->post_ok("/n/$wiki_id/unshare" => \%origin)->status_is(302);
 # the API carries the format
 $api2->get_ok("/api/notes/$html_id" => \%bearer2)->status_is(200)->json_is('/format' => 'html')->json_like('/body' => qr/^<p>hi/);
 $api2->post_ok('/api/notes' => \%bearer2 => json => { title => 'Api wiki', body => "'''b'''", format => 'wiki' })->status_is(201)->json_is('/format' => 'wiki');
+# an API token in place of the session id (docs/api.md "One token everywhere"): a read token lists, and may not write; a sign-in token writes
+{
+    my $tk = fresh();
+    my %read = (Authorization => 'Bearer ' . ('r' x 48)); my %write = (Authorization => 'Bearer ' . ('w' x 48));
+    $tk->get_ok('/api/notes' => \%read)->status_is(200)->json_has('/notes', 'a personal read token lists the notes');
+    $tk->post_ok('/api/notes' => \%read => json => { title => 'By token', body => 'no' })->status_is(403)->json_is('/error' => 'this token may only read', 'a read token may not POST');
+    $tk->post_ok('/api/notes' => \%write => json => { title => 'By token', body => 'yes' })->status_is(201)->json_is('/title' => 'By token', 'a sign-in token writes');
+    my $id = $tk->tx->res->json->{note_id};
+    $tk->delete_ok("/api/notes/$id" => \%read)->status_is(403, 'DELETE is a write too');
+    $tk->delete_ok("/api/notes/$id" => \%write)->status_is(200);
+    $tk->get_ok('/api/notes' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token: a stranger');
+    $tk->post_ok("/n/$id/destroy" => \%write)->status_is(302, 'gone for good (the verbs below count what is left)');
+}
 my $apiw_id = $api2->tx->res->json->{note_id};
 $api2->put_ok("/api/notes/$apiw_id" => \%bearer2 => json => { title => 'Api wiki', body => "''i''", revision => 1 })->status_is(200)->json_is('/format' => 'wiki', 'a PUT without format keeps it')->json_is('/revision' => 2);
 $api2->put_ok("/api/notes/$apiw_id" => \%bearer2 => json => { title => 'Api wiki', body => "''i''", revision => 2, format => 'md' })->status_is(200)->json_is('/format' => 'markdown', 'md is markdown');

@@ -90,7 +90,11 @@ sub holds_password ($a) {
 }
 sub body_file ($a) { my ($w) = reverse grep { /^[a-z]/ } split m{/}, $a->{path}; return ($w // 'body') . '.json' }
 
+# a record may carry its own examples (curl, perl: text) where the generated ones would mislead -- a multipart upload,
+# a download of bytes; $b in them is the API's base (https://api.<bd>)
+sub own_example ($self, $a, $key) { my $t = $a->{$key}; return undef unless defined $t && length $t; my $b = $self->base; $t =~ s/\$b\b/$b/g; return $t =~ s/\n?\z/\n/r }
 sub curl_example ($self, $a) {
+    if (defined(my $own = $self->own_example($a, 'curl'))) { return $own }
     my @l = ("curl -s" . ($a->{method} eq 'GET' ? '' : " -X $a->{method}") . " '" . $self->base . example_path($a) . "'");
     push @l, '-H "Authorization: Bearer $' . token_var($a) . '"' unless $a->{who} eq 'anyone';
     my $lead = '';
@@ -106,6 +110,7 @@ sub curl_example ($self, $a) {
     return $lead . join(" \\\n  ", @l) . "\n";
 }
 sub perl_example ($self, $a) {
+    if (defined(my $own = $self->own_example($a, 'perl'))) { return $own }
     my $m = lc $a->{method};
     my $url = $self->base . example_path($a);
     my $hdr = $a->{who} eq 'anyone' ? '' : ' => {Authorization => "Bearer $ENV{' . token_var($a) . '}"}';
@@ -140,7 +145,8 @@ sub page ($self, $a) {
     else { $md .= "None.\n" }
     $md .= "\n## Example\n\n";
     if (defined(my $body = example_body($a))) {
-        $md .= "Request body:\n\n```json\n$body\n```\n\n";
+        # a body that is not JSON (body_type: multipart/form-data, say) is shown as text, with its type named
+        $md .= defined $a->{body_type} ? "Request body ($a->{body_type}):\n\n```text\n$body\n```\n\n" : "Request body:\n\n```json\n$body\n```\n\n";
         $md .= "It carries a password, so the examples below read it from `" . body_file($a) . "`, a file only you can read (`umask 077` before writing it, `rm` after the call), never from the command line: a command line is visible to every process on the machine and kept by the shell's history.\n\n" if holds_password($a);
     }
     $md .= "Answer (`$a->{status}`):\n\n```json\n" . ($a->{response} =~ s/\n\z//r) . "\n```\n";

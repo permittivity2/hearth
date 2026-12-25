@@ -10,9 +10,11 @@ under `base_domain` can see; sessions live in `identity.sessions`.
 GET  /login            the form (?next=/where/to/go -- only relative paths or hosts under base_domain)
 POST /login            email + password -> 302 with the session cookie; 401 and the form otherwise
 GET  /whoami           {"account_id":1,"email":"...","display_name":"...","roles":["admin"],"expires_at":"..."}
-                       from the cookie or `Authorization: Bearer <session id>`; 401 when not signed in
+                       from the cookie or `Authorization: Bearer <...>` -- a session id, or a token of the suite's
+                       API (docs/api.md, "One token everywhere": a sign-in, personal or admin token opens every
+                       site as the account; a personal token needs no session); 401 when not signed in
 GET  /auth             for nginx's auth_request on a site with `auth: basic` (docs/web.md): the cookie, a
-                       bearer token, or HTTP Basic (email + password, what a phone's calendar client sends);
+                       bearer (a session id or an API token), or HTTP Basic (email + password, what a phone's calendar client sends);
                        200 with X-Hearth-* and X-Remote-User, else 401 with WWW-Authenticate. The sign-in
                        throttle applies; a checked password is remembered 10 minutes (the account's status
                        is read every time); a check is audited as `login.basic`, a wrong password as `login.failed`
@@ -22,7 +24,9 @@ GET  /healthz          {"ok":true,"hearthd":"0.6.0","db":"ok"}
 
 Other services check a visitor by calling `/whoami` with the cookie, or let nginx do it: a web site
 with `auth: true` uses `auth_request` against `/whoami` and forwards `X-Hearth-Account`,
-`X-Hearth-Email` and `X-Hearth-Roles` to the app (`docs/web.md`). Every sign-in, failure and sign-out
+`X-Hearth-Email` and `X-Hearth-Roles` to the app (`docs/web.md`). Since the subrequest carries the request's
+`Authorization` header, an API token opens such a site too; the app behind it resolves the token again itself
+(`Hearth::App::current`), and refuses a `read` token on anything but a GET or HEAD. Every sign-in, failure and sign-out
 is an `identity.audit` event.
 
 ## The account page: `account.<base_domain>`

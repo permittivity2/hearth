@@ -62,12 +62,17 @@ sub hearth_startup ($self, $class) {
     # /metrics (Hearth::App::Metrics), first so no guard of the app's own is in its way; the app's name
     # is the class's middle word (Hearth::Notes::App -> notes)
     Hearth::App::Metrics::install($self, app => lc(($class =~ /^Hearth::([A-Za-z]+)/)[0] // 'hearth'));
+    # who this is: the login's cookie, or `Authorization: Bearer <...>` -- a session id first (as a page's script sends it),
+    # else an API token (docs/api.md): a sign-in, personal or admin token of the suite's API is good at every app, so a
+    # script downloads a file from the drive with its token, and the API's relay reaches the app through its own site
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
         my $id = $c->cookie($self->cookie_name);
-        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
+        my $bearer;
+        if (!$id && (my $auth = $c->req->headers->authorization)) { ($bearer) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/; $id = $bearer }
         my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->identity->session($id) } : undef;
         eval { $self->identity->touch_session($id) } if $s;
+        $s //= current_from_token($self->identity, $bearer) if defined $bearer;
         return $c->stash->{current} = $s;
     });
     # the login service's address, with the scheme this request came in on (behind nginx: X-Forwarded-Proto)
@@ -94,6 +99,25 @@ sub human_size ($n) {
     return sprintf('%.0f KB', $n / 1024) if $n >= 1024;
     return "$n B";
 }
+# An API token as the apps see its holder: the same hash a session row gives (account_id, email, display_name,
+# status, roles as the comma-joined string, session_id -- undef for a personal token, expires_at: the token's),
+# plus api_token => 1, kind (session|personal|admin), scope (read|write|admin) and token_name. The store's
+# api_token_resolve checks the token (an unknown, expired or revoked one, or a suspended account: undef) and
+# touches last_used_at; a store without that function (a fake in a test) resolves nothing.
+sub current_from_token ($store, $raw) {
+    return undef unless defined $raw && $raw =~ /^[A-Za-z0-9]{32,128}$/ && $store && $store->can('api_token_resolve');
+    my $t = eval { $store->api_token_resolve($raw) };
+    return undef unless ref $t eq 'HASH' && defined $t->{account_id};
+    my $roles = ref $t->{roles} eq 'ARRAY' ? join(',', @{ $t->{roles} }) : ($t->{roles} // '');
+    return { account_id => $t->{account_id}, email => $t->{email}, display_name => $t->{display_name}, status => $t->{status}, roles => $roles,
+             session_id => $t->{session_id}, expires_at => $t->{expires_at}, api_token => 1, kind => $t->{kind}, scope => ($t->{scope} // 'write'), token_name => $t->{name} };
+}
+# a `read` token may only read: true for one on a request that is not a GET or a HEAD (the guards answer 403)
+sub token_may_only_read ($c, $cur = $c->current) {
+    return ($cur && $cur->{api_token} && ($cur->{scope} // '') eq 'read' && $c->req->method !~ /^(?:GET|HEAD)$/) ? 1 : 0;
+}
+use constant READ_ONLY_TOKEN => 'this token may only read';
+
 sub random_string ($n) {
     my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
     open my $fh, '<', '/dev/urandom' or die "cannot open /dev/urandom: $!\n";
@@ -109,10 +133,15 @@ use Hearth;
 
 sub is_api ($c) { return $c->req->url->path->to_string =~ m{^/api(?:/|$)} ? 1 : 0 }
 
-# under('/'): a session, or off to the login (and back here afterwards); the API gets a 401
+# under('/'): a session, or off to the login (and back here afterwards); the API gets a 401. An API token of scope
+# read on anything but a GET or HEAD: 403 JSON (docs/api.md "Scopes"), whatever the route
 sub signed_in ($c) {
     $c->res->headers->cache_control('no-store');
-    return 1 if $c->current;
+    if (my $cur = $c->current) {
+        return 1 unless Hearth::App::token_may_only_read($c, $cur);
+        $c->render(json => { error => Hearth::App::READ_ONLY_TOKEN }, status => 403);
+        return undef;
+    }
     return $c->render(json => { error => 'not signed in' }, status => 401) && undef if $c->is_api;
     $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
     return undef;

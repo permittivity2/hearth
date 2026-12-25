@@ -12,7 +12,13 @@ every ability is documented **on the same address** with a ready-to-run example 
 token, and for the asker alone: the reference is a per-login thing, nothing of it is public.
 
 Browser apps never carry a token (they ride the login's cookie as before); everything else holds a
-token in a file of its own, mode 0600. The administrator's abilities take one token only, the **one-hour
+token in a file of its own, mode 0600. **One token everywhere:** an API token -- a sign-in token, a personal
+token, the admin token -- is good at every app of the suite too, not only here: `Authorization: Bearer <token>`
+opens `drive.<bd>/api/list`, `notes.<bd>/api/notes` or `search.<bd>/api/search` as the account, through nginx's
+`auth_request` to the login and the app's own check (`Hearth::App::current` tries a bearer as a session id first,
+then as an API token). So a script downloads a file from the drive with its personal token and no session, and
+the relay below reaches the apps through their own sites like any client. A `read` token may only read there as
+well: anything but a GET or HEAD answers `403 {"error": "this token may only read"}`. The administrator's abilities take one token only, the **one-hour
 admin token** an administrator gets by proving a second factor (below, "Tokens"). The daemon reads and writes the identity store in-process --
 accounts, sessions, tokens, aliases, blocks, audit: the same `Hearth::Identity::Store` the login and
 the account page use -- so it needs `identity` here but not `login`: sessions and tokens live in the
@@ -139,25 +145,78 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | auth | sign-in, refresh, sign-out, check-token (introspection), change-password, sessions list/end/end-others, personal tokens list/create/revoke, accept-invitation, the admin step-up (admin-token) and the second factor (second-factor, enrol-totp, confirm-totp, remove-totp) |
 | account | the account (address, display name, roles, status, created, recovery address, its own `<local>.<base_domain>`, limits and usage for mail and drive), set display name and recovery address, activity |
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
+| drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
+| notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
+| search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
 | admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity |
 
-Phase 2 brings the person's data through the one address: mail as the person over IMAP and submission with
-XOAUTH2 (below), the drive, notes and search relayed to their daemons with the token. Later phases: calendar
-and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a consent screen, and MCP at
-`api.<base_domain>/mcp`.
+Phase 2 brought the person's data through the one address: mail as the person over IMAP and submission with
+XOAUTH2 ("Mail", below), the drive, notes and search relayed to their daemons with the token ("The relay",
+below). Later phases: calendar and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a
+consent screen, and MCP at `api.<base_domain>/mcp`.
+
+## Drive, Notes, Search: the relay
+
+The drive, notes and search abilities do nothing themselves: each is **relayed** (`Hearth::API::Relay`) to the
+app's own route on a node that runs the feature, through the feature's own site -- `GET /api/v1/drive/list` is
+`GET https://drive.<bd>/api/list` with the caller's `Authorization` header passed through unchanged (the token is
+checked at every hop: nginx's `auth_request` to the login, then the app itself), `Accept: application/json` (the
+apps answer JSON to it where a browser would get a page or a redirect), the body as it came (a multipart upload
+keeps its parts and files; a JSON body becomes the form the app's route takes where that is what it reads), and
+the client's address in `X-Forwarded-For`. The app's answer is the API's answer: its status, its headers (a
+download's `Content-Type`, `Content-Disposition` and length), its body streamed through as it comes -- nothing of
+a download or an upload is kept on the API node, and ten minutes are allowed for one (60 s otherwise). The
+app's own words come back as they are: `404 {"error": "no such folder"}`, `409 {"error": "stale revision", ...}`;
+the relay's own are `503 {"error": "no node runs drive in this suite"}` and `502 {"error": "drive is not
+reachable: <why>"}`.
+
+**Which node.** The fleet overview a master keeps in the suite's database (`docs/fleet.md`, "The fleet screen";
+the file on a master when there is no row) says which nodes run the feature and answer; the API node itself comes
+first when it runs the feature (its own nginx, on the loopback), the others take turns per feature; a node whose
+connection fails before anything was answered is passed over for the next. The connection goes to the node's
+own address while TLS carries the site's name (what `curl --resolve` does), never through DNS or the edges; the
+suite's CA (`/etc/hearth/tls/ca.crt`, else `/etc/hearth/ca/ca.crt`) and the public CAs (`/etc/ssl/certs`) are
+both trusted, as the fleet client trusts them. Every relayed request is one line in `hearth-api.service`'s
+journal: `relay drive -> 198.51.100.7 GET /api/list 200 in 12 ms`.
+
+**Drive** (`Hearth::API::Drive`; the app's routes in `docs/drive.md`): `GET /drive/list?path=` (the files of one
+folder), `GET /drive/tree?dir=` (its sub-folders), `GET /drive/item?path=` (a file's facts, from the index),
+`GET /drive/find?q=` (names and facts anywhere in the folder, with the index's filters), `GET /drive/file?path=`
+(the bytes; `curl -OJ` saves it under the drive's name), `POST /drive/upload` (`multipart/form-data`: `dir`, one
+or more `file` parts, `tree=1` for filenames that carry paths -- the API takes 64 MB in one request), `POST
+/drive/mkdir {dir, name}`, `POST /drive/rename {path, name}`, `POST /drive/move {paths, to}`, `DELETE
+/drive/item?path=` (to the trash), `GET /drive/trash`, `POST /drive/trash/restore {name}`, `DELETE
+/drive/trash/{name}`, `POST /drive/trash/empty`, `GET /drive/shares` (links and people), `POST /drive/shares
+{path, expires_days}` (a public link), `DELETE /drive/shares/{token}`, `POST /drive/grants {path, email}` (share
+with a person of the suite), `DELETE /drive/grants/{grant_id}`, `GET /drive/shared` (shared with me), `POST
+/drive/zip {paths, dir}` (one zip, streamed). The drive app answers JSON on its form routes when asked for it
+(`Accept: application/json`): `mkdir` and `rename` `{ok, path, notice}`, the trash actions, `GET /trash`,
+`/shares` and `/shared` as lists, and a refusal as `{error}` with its status (409 for a name taken).
+
+**Notes** (`Hearth::API::Notes`; `docs/notes.md`): `GET /notes[?q=&notebook=&folder=&pinned=1&trash=1]`, `POST
+/notes {title, body, format, notebook, folder, pinned}` (201), `GET /notes/export` (every note as one JSON
+download), `GET /notes/{id}`, `PUT /notes/{id} {title, body, revision, ...}` (409 with the current note when the
+revision is stale), `DELETE /notes/{id}` (to the trash), `POST /notes/{id}/restore`, `GET /notes/{id}/versions`,
+`GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through.
+
+**Search** (`Hearth::API::Search`; `docs/search.md`): `GET /search?q=&in=&from=&to=` -- the app's `/api/search`:
+the sources the node has, the range, and per source the total, the hits and an error line when one could not be
+asked.
 
 **In code**: the records -- id, title, method, path, who, scope, summary, description, params, body,
 response, status, notes -- live in **`Hearth::API::Abilities`**, the contract, with no code attached, so
 the login daemon can read them for the account page with no API running (`visible(@roles)` is what an
 account may use: everything for the admin role, the user abilities for everyone else). At the API
-daemon's startup `Hearth::API::Auth`, `::Account` and `::Admin` register them, in that order, with
+daemon's startup `Hearth::API::Auth`, `::Account`, `::Drive`, `::Notes`, `::Search` and `::Admin` register them, in that order, with
 `$app->ability(%record, handler => ...)` (`lib/Hearth/API/App.pm`: the one way a route is added;
 `ability()` prepends `/api/v1`, derives the guard from `who`, keeps the record), each binding the handler
 named after the id in its own module: `block-address` runs `Hearth::API::Account::block_address`, and a
 record without its sub fails the startup. The tests hold the old reference rule: a route without a
 record, or a record whose `who` disagrees with its `scope`, fails the build; no example may carry an
-address outside `example.com` or anything that looks like a token.
+address outside `example.com` or anything that looks like a token. A record whose generated examples would
+mislead -- the multipart upload, a download of bytes -- carries its own `curl` and `perl` text, and `body_type`
+names a body that is not JSON.
 
 ## Mail
 

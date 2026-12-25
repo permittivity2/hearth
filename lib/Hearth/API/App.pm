@@ -6,7 +6,11 @@ use Hearth;
 use Hearth::API::Auth;
 use Hearth::API::Account;
 use Hearth::API::Mail;
+use Hearth::API::Drive;
+use Hearth::API::Notes;
+use Hearth::API::Search;
 use Hearth::API::Admin;
+use Hearth::API::Relay;
 use Hearth::API::Reference ();
 use Hearth::API::Abilities ();
 use Hearth::App::Metrics ();
@@ -23,8 +27,11 @@ use Hearth::App::Metrics ();
 #                            account may use (no admin ability for a plain account); path as the reference shows it, a placeholder
 #                            in braces (/api/v1/blocks/{address}); params [{name,in,required,about}], enough to build the call.
 #                            hearth-cli reads it right after signing in and builds its command tree from it (index_record below).
-#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail and ::Admin register theirs at startup, in that order,
-#                            from the records of Hearth::API::Abilities (the contract; the handlers are named after the ids)
+#   *    /api/v1/...         the abilities: Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Search and ::Admin register
+#                            theirs at startup, in that order, from the records of Hearth::API::Abilities (the contract; the handlers
+#                            are named after the ids); the mail ones speak IMAP and submission as the person (Hearth::Mail::Client);
+#                            the drive, notes and search ones are relayed to the apps' own routes on a node that runs the feature
+#                            (Hearth::API::Relay, `relay` below) with the caller's token
 #   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one): getting-started.md,
 #                            /llms.txt, /reference.md, /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files
 #                            `hearth api docs` writes under /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are:
@@ -86,6 +93,7 @@ has docs_dir  => sub { $ENV{HEARTH_API_DOCS} // '/var/lib/hearth/api/docs' };
 # the mail server as the person (Hearth::Mail::Client), made per request by the mail abilities: a code ref taking the
 # connection settings, so a test hands in a fake
 has mail_client => sub { return sub (%o) { require Hearth::Mail::Client; return Hearth::Mail::Client->new(%o) } };
+has relay     => sub ($self) { Hearth::API::Relay->new(app => $self) };     # the relay to the apps (a test gives one with its own nodes)
 
 my %RANK = (read => 1, write => 2, admin => 3);
 sub scope_rank ($s) { return $RANK{ $s // '' } // 0 }
@@ -181,6 +189,9 @@ sub startup ($self) {
     Hearth::API::Auth->register($self);
     Hearth::API::Account->register($self);
     Hearth::API::Mail->register($self);
+    Hearth::API::Drive->register($self);
+    Hearth::API::Notes->register($self);
+    Hearth::API::Search->register($self);
     Hearth::API::Admin->register($self);
     # the reference files, served as `hearth api docs` wrote them
     $r->get('/')->to('main#docs', file => 'getting-started.md');

@@ -1,0 +1,108 @@
+package Hearth::API::Drive;
+use v5.36;
+use Mojo::Util ();
+use Hearth::API::Abilities ();
+
+# The drive through the API (docs/api.md, "Drive"): the account's files -- list, tree, find, what a file says about
+# itself, download, upload, folders, rename, move, the trash, sharing by link and with a person, a zip of several
+# items. Nothing is done here: every ability is relayed (Hearth::API::Relay) to the drive app's own route on a node
+# that runs the drive feature, through drive.<base_domain>, with the caller's token -- the app answers as it does
+# to its own page's script (Accept: application/json), and that answer is the API's. The records are
+# Hearth::API::Abilities' (drive()); register($app) binds each to the handler here named after its id.
+#
+#   GET    /api/v1/drive/list?path=              drive-list        -> GET  /api/list        { total, truncated, items: [ { name, rel, kind, size } ] }
+#   GET    /api/v1/drive/tree?dir=               drive-tree        -> GET  /api/tree        { dir, folders: [ { name, rel, children } ] }
+#   GET    /api/v1/drive/item?path=              drive-item        -> GET  /api/item        the file's facts (size, mtime, mime, the index's rows)
+#   GET    /api/v1/drive/find?q=                 drive-find        -> GET  /api/find        names and facts under the folder
+#   GET    /api/v1/drive/file?path=              drive-download    -> GET  /d/<path>        the bytes, Content-Type and Content-Disposition the app's
+#   POST   /api/v1/drive/upload                  drive-upload      -> POST /upload          multipart as it came: dir, file (one or more), tree
+#   POST   /api/v1/drive/mkdir {dir, name}       drive-mkdir       -> POST /mkdir           { ok, path, notice }
+#   POST   /api/v1/drive/rename {path, name}     drive-rename      -> POST /rename          { ok, path, notice }
+#   POST   /api/v1/drive/move {paths, to}        drive-move        -> POST /move            { ok, done, failed, notice }
+#   DELETE /api/v1/drive/item?path=              drive-delete      -> POST /delete          to the trash: { ok, done, failed, notice, trashed }
+#   GET    /api/v1/drive/trash                   drive-trash       -> GET  /trash           { items: [ { name, original_name, from, at, kind, size } ], total }
+#   POST   /api/v1/drive/trash/restore {name}    drive-restore     -> POST /trash/restore   { ok, name, restored_to, path }
+#   DELETE /api/v1/drive/trash/<name>            drive-destroy     -> POST /trash/destroy   { ok, name, files, bytes }
+#   POST   /api/v1/drive/trash/empty             drive-empty-trash -> POST /trash/empty     { ok, items, files, bytes }
+#   GET    /api/v1/drive/shares                  drive-shares      -> GET  /shares          { links, people }
+#   POST   /api/v1/drive/shares {path, expires_days}  drive-share  -> POST /share           { ok, token, url, links, people, summary, notice }
+#   DELETE /api/v1/drive/shares/<token>          drive-unshare     -> POST /shares/revoke   { ok, ..., notice }
+#   POST   /api/v1/drive/grants {path, email}    drive-grant       -> POST /grant           { ok, people, links, summary, notice }
+#   DELETE /api/v1/drive/grants/<grant_id>       drive-revoke-grant -> POST /grants/revoke  { ok, ..., notice }
+#   GET    /api/v1/drive/shared                  drive-shared      -> GET  /shared          { items: [ { grant_id, name, path, kind, owner, since, gone } ], total }
+#   POST   /api/v1/drive/zip {paths, dir}        drive-zip         -> POST /zip             the zip, streamed as it is made
+#
+# A JSON body is read where the record says body parameters (a form body is taken as well); the app's own words come
+# back as they are, errors included ({ error } with 400, 404, 409 from the app; 502 and 503 are the relay's).
+
+sub register ($class, $app) {
+    # the records are Hearth::API::Abilities' (the contract); the handler of each is the sub here named after its id
+    $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::drive();
+    return 1;
+}
+
+# ---- what the handlers share -------------------------------------------------------------------------------------------
+
+sub relay ($c, %o) { return $c->app->relay->relay($c, feature => 'drive', %o) }
+sub query ($c) { return $c->req->url->query->to_string }
+# the request's body as a hash: a JSON object, else the form (or query) fields; a field given more than once is a list
+sub body ($c) {
+    my $j = eval { $c->req->json };
+    return $j if ref $j eq 'HASH';
+    return { map { my @v = @{ $c->every_param($_) }; ($_ => (@v > 1 ? \@v : $v[0])) } @{ $c->req->params->names } };
+}
+sub str ($b, $k) { my $v = $b->{$k}; return (defined $v && !ref $v) ? "$v" : '' }
+sub list ($b, @keys) { for my $k (@keys) { my $v = $b->{$k}; return [ grep { defined && !ref } @$v ] if ref $v eq 'ARRAY'; return [ "$v" ] if defined $v && !ref $v } return [] }
+# a path as the drive's URL carries it: each segment escaped, the slashes kept
+sub path_url ($rel) { return join '/', map { Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $_), '^A-Za-z0-9\-._~') } split m{/}, ($rel // '') }
+
+# ---- the handlers, one per ability, named after the ids ----------------------------------------------------------------
+
+sub drive_list ($c) { return relay($c, path => '/api/list', query => query($c)) }
+sub drive_tree ($c) { return relay($c, path => '/api/tree', query => query($c)) }
+sub drive_item ($c) { return relay($c, path => '/api/item', query => query($c)) }
+sub drive_find ($c) { return relay($c, path => '/api/find', query => query($c)) }
+sub drive_download ($c) {
+    my $path = $c->param('path') // '';
+    return $c->api_error(400, 'path is required: the file inside your folder') unless length $path;
+    return relay($c, path => '/d/' . path_url($path), stream => 1);
+}
+sub drive_upload ($c) {
+    return $c->api_error(400, 'the body is multipart/form-data: dir, one or more file parts, tree') unless $c->req->content->is_multipart;
+    return relay($c, path => '/upload', method => 'POST', body => 1);
+}
+sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), name => str($b, 'name') }) }
+sub drive_rename ($c) { my $b = body($c); return relay($c, path => '/rename', method => 'POST', form => { path => str($b, 'path'), name => str($b, 'name') }) }
+sub drive_move ($c) {
+    my $b = body($c);
+    my $paths = list($b, 'paths', 'path');
+    return $c->api_error(400, 'paths is required: one or more paths inside your folder') unless @$paths;
+    return relay($c, path => '/move', method => 'POST', form => { path => $paths, to => str($b, 'to') });
+}
+sub drive_delete ($c) {
+    my $paths = [ grep { defined && length } @{ $c->every_param('path') } ];
+    return $c->api_error(400, 'path is required: the file or folder to move to the trash') unless @$paths;
+    return relay($c, path => '/delete', method => 'POST', form => { path => $paths });
+}
+sub drive_trash ($c) { return relay($c, path => '/trash') }
+sub drive_restore ($c) { my $b = body($c); return relay($c, path => '/trash/restore', method => 'POST', form => { name => str($b, 'name') }) }
+sub drive_destroy ($c) { return relay($c, path => '/trash/destroy', method => 'POST', form => { name => $c->param('name') // '' }) }
+sub drive_empty_trash ($c) { return relay($c, path => '/trash/empty', method => 'POST', form => {}) }
+sub drive_shares ($c) { return relay($c, path => '/shares') }
+sub drive_share ($c) {
+    my $b = body($c);
+    my $days = str($b, 'expires_days');
+    return relay($c, path => '/share', method => 'POST', form => { path => str($b, 'path'), expires => (length $days ? $days : 7) });
+}
+sub drive_unshare ($c) { return relay($c, path => '/shares/revoke', method => 'POST', form => { token => $c->param('token') // '' }) }
+sub drive_grant ($c) { my $b = body($c); return relay($c, path => '/grant', method => 'POST', form => { path => str($b, 'path'), email => str($b, 'email') }) }
+sub drive_revoke_grant ($c) { return relay($c, path => '/grants/revoke', method => 'POST', form => { grant_id => $c->param('grant_id') // '' }) }
+sub drive_shared ($c) { return relay($c, path => '/shared') }
+sub drive_zip ($c) {
+    my $b = body($c);
+    my $paths = list($b, 'paths', 'path');
+    return $c->api_error(400, 'paths is required: one or more paths inside your folder') unless @$paths;
+    return relay($c, path => '/zip', method => 'POST', form => { path => $paths, back => str($b, 'dir') }, stream => 1);
+}
+
+1;

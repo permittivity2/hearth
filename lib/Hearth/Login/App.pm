@@ -18,6 +18,7 @@ use Hearth::Identity::TOTP ();
 use Hearth::API::Abilities ();
 use Hearth::API::Reference ();
 use Hearth::Markdown ();
+use Hearth::App ();
 
 # The login service: sign in with a suite account, get a session cookie that
 # every site under base_domain can see. Runs as hearth-login behind nginx
@@ -26,10 +27,11 @@ use Hearth::Markdown ();
 #   GET  /healthz   {"ok":true,"hearthd":"0.6.0","db":"ok"}
 #   GET  /login     the form (?next=/where/to/go, same base_domain only)
 #   POST /login     email + password -> session cookie, 302 to next
-#   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer), 401 otherwise
+#   GET  /whoami    the signed-in account as JSON (cookie or Authorization: Bearer -- a session id, or an API token of
+#                   the suite's API: docs/api.md, "One token everywhere"), 401 otherwise
 #                   ?role=admin: 403 unless the account has that role (a site for admins only)
 #   GET  /auth      the same for nginx's auth_request on a site with auth: basic -- the cookie, a
-#                   bearer token, or HTTP Basic (email + password, for a phone's calendar client);
+#                   bearer (a session id or an API token), or HTTP Basic (email + password, for a phone's calendar client);
 #                   401 with WWW-Authenticate otherwise. A checked password is remembered 10 minutes.
 #   GET  /logout    end the session
 #   GET  /          the account page when signed in, else the form
@@ -203,12 +205,16 @@ sub startup ($self) {
     Hearth::App::Metrics::install($self, app => 'login');   # /metrics for the metrics node (through nginx)
     $self->mode('production') unless $ENV{MOJO_MODE};
     push @{ $self->renderer->classes }, __PACKAGE__;
+    # who this is: the cookie, or a bearer -- a session id first, else an API token (Hearth::App::current_from_token: the same
+    # hash a session gives, plus api_token, kind and scope), so nginx's auth_request passes a token to every site of the suite
     $self->helper(current => sub ($c) {
         return $c->stash->{current} if exists $c->stash->{current};
         my $id = $c->cookie($self->cookie_name);
-        if (!$id && (my $auth = $c->req->headers->authorization)) { ($id) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/ }
+        my $bearer;
+        if (!$id && (my $auth = $c->req->headers->authorization)) { ($bearer) = $auth =~ /^Bearer\s+([A-Za-z0-9]+)$/; $id = $bearer }
         my $s = ($id && $id =~ /^[A-Za-z0-9]{32,128}$/) ? eval { $self->store->session($id) } : undef;
         $self->store->touch_session($id) if $s;
+        $s //= Hearth::App::current_from_token($self->store, $bearer) if defined $bearer;
         return $c->stash->{current} = $s;
     });
     # the shared look (header, footer, stylesheet): the same helpers every app has
@@ -312,10 +318,14 @@ sub index ($c) {
 
 # ---- the account page ---------------------------------------------------------------
 
-# under('/account'): a session, or off to the form (and back here afterwards)
+# under('/account'): a session, or off to the form (and back here afterwards); an API token of scope read may not POST
 sub signed_in ($c) {
     my $s = $c->current;
-    return 1 if $s;
+    if ($s) {
+        return 1 unless Hearth::App::token_may_only_read($c, $s);
+        $c->render(json => { error => Hearth::App::READ_ONLY_TOKEN }, status => 403);
+        return undef;
+    }
     $c->redirect_to('/login?next=' . Mojo::Util::url_escape($c->req->url->path->to_string));
     return undef;
 }
@@ -1407,7 +1417,7 @@ sub auth ($c) {
     $h->header('X-Hearth-Roles' => $s->{roles} // '');
     $h->header('X-Remote-User' => lc $s->{email});      # one spelling for the stock apps behind it (Radicale's folder is named by it)
     $c->render(json => { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name},
-                         roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : 'session') });
+                         roles => [ grep { length } split /,/, $s->{roles} // '' ], via => ($s->{basic} ? 'basic' : $s->{api_token} ? 'token' : 'session') });
 }
 
 sub basic_session ($c, $email, $pw) {

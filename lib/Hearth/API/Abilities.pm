@@ -4,14 +4,14 @@ use Carp ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account, ::Mail and ::Admin register the routes from these records at the API daemon's startup
-# (Hearth::API::App's ability(), the one way a route is added), each binding the handler named after the id: the
-# ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this module too, with no API
-# running, for the account page's API section (docs/login.md): the abilities an account may use, each with its page
-# from Hearth::API::Reference. Nothing here touches a database.
+# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Search and ::Admin register the routes from these records
+# at the API daemon's startup (Hearth::API::App's ability(), the one way a route is added), each binding the handler
+# named after the id: the ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this
+# module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
+# use, each with its page from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, admin
-#   Hearth::API::Abilities::auth|account|mail|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, search, admin
+#   Hearth::API::Abilities::auth|account|mail|drive|notes|search|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -21,7 +21,9 @@ use Carp ();
 # A record's fields are Hearth::API::App's (the comment over ability() there): who is anyone, signed-in or admin;
 # an admin ability runs on the one-hour admin token (POST /api/v1/auth/admin-token) of an account holding the admin
 # role; a path placeholder is :name, or #name for a segment that may hold a dot (an address). The examples name
-# you@example.com and nothing that looks like a token: t/63 holds the rules.
+# you@example.com and nothing that looks like a token: t/63 holds the rules. A record whose generated examples would
+# mislead (a multipart upload, a download of bytes) carries its own `curl` and `perl` text ($b stands for the API's
+# base) and `body_type` names a body that is not JSON (Hearth::API::Reference).
 #
 # The apt source. The account page and getting-started say how to install hearth-cli: `sudo apt install hearth-cli`
 # from the suite's apt repository, the same one hearthd comes from. features.api.apt_source names its line
@@ -344,6 +346,249 @@ my @MAIL = (
         summary => 'How much the mailbox holds against its limit, live from the mail server, and the folder counts.',
         description => '`bytes` and `limit_bytes` come from the mail server\'s quota as it stands now (null when it keeps none); `messages` and `unseen` sum the folders. `limits` and `usage` are what the account ability says, counted by the suite on its own clock.',
         response => '{"bytes": 3145728, "limit_bytes": 1099511627776, "percent": 0, "messages": 127, "unseen": 3, "mailboxes": 2, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {"mail": {"bytes": 3145728, "messages": 127, "counted_ago": 60}}}',
+
+# ---- the drive, notes and search: relayed to the apps' own routes (Hearth::API::Relay; docs/api.md "Drive", "Notes", "Search") --------------
+my $RELAYED = 'The answer is the drive app\'s own, relayed as it is: its status, its JSON, its words.';
+my @DRIVE = (
+    {
+        id => 'drive-list', title => 'List a folder', method => 'GET', path => '/drive/list', who => 'signed-in', scope => 'read',
+        summary => 'The files of one folder of your drive, in listing order.',
+        description => 'The files alone (the sub-folders come from drive-tree), each with its name, its path inside your folder (`rel`), the kind the quick view knows (image, video, pdf, text, or null) and its size. At most 20,000; `truncated` says when there were more. ' . $RELAYED,
+        params => [ { name => 'path', in => 'query', about => 'The folder, relative to your top folder; empty or left out for the top.', example => 'Photos' },
+                    { name => 'viewable', in => 'query', about => '1: only the kinds the quick view shows.', example => '1' } ],
+        response => '{"total": 2, "truncated": false, "items": [{"name": "a.jpg", "rel": "Photos/a.jpg", "kind": "image", "size": 123456}, {"name": "notes.txt", "rel": "Photos/notes.txt", "kind": "text", "size": 1024}]}',
+        notes => [ 'A folder that is not there answers 404 `{"error": "no such folder"}`; a path that will not do (`..`, a control character, the trash) 400.',
+                   'Every drive ability answers 503 `{"error": "no node runs drive in this suite"}` when the suite has no drive node, and 502 when none of them can be reached.' ],
+    },
+    {
+        id => 'drive-tree', title => 'List the sub-folders', method => 'GET', path => '/drive/tree', who => 'signed-in', scope => 'read',
+        summary => 'The sub-folders of a folder, and whether each has folders of its own.',
+        params => [ { name => 'dir', in => 'query', about => 'The folder; empty or left out for the top.', example => 'Photos' } ],
+        response => '{"dir": "Photos", "folders": [{"name": "2026", "rel": "Photos/2026", "children": true}, {"name": "Scans", "rel": "Photos/Scans", "children": false}]}',
+    },
+    {
+        id => 'drive-item', title => 'Show a file\'s facts', method => 'GET', path => '/drive/item', who => 'signed-in', scope => 'read',
+        summary => 'What one file (or folder) says about itself: size, when changed, its type, and what the drive\'s index read from it.',
+        description => 'For a file the index has read (a photo\'s camera and date, a document\'s title, people and tags): `indexed` true, `rows` the facts as the details pane shows them, `bar` the one-line summary, `taken` the photo\'s date. A file not read yet is read now. A folder answers its name and when it changed.',
+        params => [ { name => 'path', in => 'query', required => 1, about => 'The file or folder inside your drive.', example => 'Photos/a.jpg' } ],
+        response => '{"path": "Photos/a.jpg", "name": "a.jpg", "is_dir": false, "kind": "image", "size": 123456, "mtime": 1766486412, "mime": "image/jpeg", "indexed": true, "taken": "2026-12-20 10:15", "bar": "4000 x 3000", "rows": [{"label": "Camera", "text": "A camera", "sensitive": false}], "people": [], "tags": []}',
+    },
+    {
+        id => 'drive-find', title => 'Find files', method => 'GET', path => '/drive/find', who => 'signed-in', scope => 'read',
+        summary => 'Files and folders anywhere in your drive whose name -- or whose facts, once indexed -- hold the words.',
+        description => 'The drive\'s index answers once your folder has been swept (words match the facts too: a camera, a place, a tag, a person), else the folder is walked; `indexed` says which. Newest first; `limit` 20 by default, 200 at most. The filters (`kind`, `camera`, `person`, `tag`, `since`, `until`) narrow by the facts.',
+        params => [ { name => 'q', in => 'query', about => 'The words.', example => 'holiday' }, { name => 'limit', in => 'query', about => 'How many, 20 by default, 200 at most.', example => '20' },
+                    { name => 'kind', in => 'query', about => 'image, video, audio, pdf, doc or archive.', example => 'image' }, { name => 'camera', in => 'query', about => 'Part of the camera\'s name.', example => 'Pixel' },
+                    { name => 'person', in => 'query', about => 'A person the index knows in a photo.', example => 'Ada' }, { name => 'tag', in => 'query', about => 'A tag.', example => 'beach' },
+                    { name => 'since', in => 'query', about => 'Changed since this unix time.', example => '1766000000' }, { name => 'until', in => 'query', about => 'Changed until this unix time.', example => '1767000000' } ],
+        response => '{"total": 1, "more": false, "truncated": false, "indexed": true, "hits": [{"name": "a.jpg", "rel": "Photos/a.jpg", "is_dir": false, "size": 123456, "mtime": 1766486412, "kind": "image"}]}',
+    },
+    {
+        id => 'drive-download', title => 'Download a file', method => 'GET', path => '/drive/file', who => 'signed-in', scope => 'read',
+        summary => 'The file\'s bytes, as the drive serves them.',
+        description => 'The answer is the file itself: its Content-Type, `Content-Disposition: attachment; filename=...` and its length come from the drive, and Range requests work as there. Ten minutes are allowed for it.',
+        params => [ { name => 'path', in => 'query', required => 1, about => 'The file inside your drive.', example => 'Photos/a.jpg' } ],
+        response => '"the file\'s bytes, with the drive\'s Content-Type and Content-Disposition (attachment; filename=a.jpg)"',
+        curl => "curl -s -OJ '\$b/api/v1/drive/file?path=Photos%2Fa.jpg' \\\n  -H \"Authorization: Bearer \$TOKEN\"       # -OJ: saved under the name the drive gives",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/drive/file?path=Photos%2Fa.jpg' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('a.jpg');",
+        notes => [ 'No such file answers 404 `{"error": "no such file"}`; a folder is not a file (404): drive-zip takes a folder.' ],
+    },
+    {
+        id => 'drive-upload', title => 'Upload files', method => 'POST', path => '/drive/upload', who => 'signed-in', scope => 'write',
+        summary => 'One or more files into a folder, as multipart/form-data.',
+        description => 'The body is `multipart/form-data`, as a browser sends a form: `dir` the folder (empty for the top), one `file` part per file, and with `tree=1` a part\'s filename may carry a path inside the folder (`Trip/Day 1/a.jpg`: the folders are made on the way; `folder` parts name empty folders to make). A file bigger than the drive allows (`features.drive.max_file_mb`), over your quota, or with a name that will not do is skipped and named in `skipped`; the rest go in. The API takes bodies up to 64 MB in one request.',
+        params => [ { name => 'dir', in => 'body', about => 'The folder to upload into; empty for the top.', example => 'Photos' },
+                    { name => 'file', in => 'body', required => 1, about => 'The file(s): one or more multipart parts named file.', example => '@a.jpg' },
+                    { name => 'tree', in => 'body', about => '1: the filenames carry paths inside the folder.', example => '0' },
+                    { name => 'folder', in => 'body', about => 'With tree=1: an empty folder to make (may repeat).', example => 'Trip/Empty' } ],
+        body_type => 'multipart/form-data', body => "dir=Photos\nfile=\@a.jpg\nfile=\@b.jpg",
+        curl => "curl -s -X POST '\$b/api/v1/drive/upload' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -F dir=Photos -F file=\@a.jpg -F file=\@b.jpg",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/drive/upload' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => form => {dir => 'Photos', file => {file => 'a.jpg'}})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\nprint \$res->body;",
+        response => '{"ok": true, "uploaded": 2, "folders": 0, "skipped": [], "notice": "2 files uploaded."}',
+        notes => [ 'A body that is not multipart answers 400; a folder that is not there 404.' ],
+    },
+    {
+        id => 'drive-mkdir', title => 'Make a folder', method => 'POST', path => '/drive/mkdir', who => 'signed-in', scope => 'write',
+        summary => 'A new folder inside one of yours.',
+        params => [ { name => 'dir', in => 'body', about => 'The folder to make it in; empty for the top.', example => 'Photos' }, { name => 'name', in => 'body', required => 1, about => 'The new folder\'s name.', example => '2027' } ],
+        response => '{"ok": true, "path": "Photos/2027", "notice": "Folder 2027 created."}',
+        notes => [ 'A name already there answers 409 `{"error": "there is already something called 2027 here"}`; a name that will not do 400; a folder that is not there 404.' ],
+    },
+    {
+        id => 'drive-rename', title => 'Rename a file or folder', method => 'POST', path => '/drive/rename', who => 'signed-in', scope => 'write',
+        summary => 'A new name in the same folder.',
+        description => 'Links and grants on the item keep pointing at the old path (the same as on the page); the index follows the rename.',
+        params => [ { name => 'path', in => 'body', required => 1, about => 'The file or folder.', example => 'Photos/a.jpg' }, { name => 'name', in => 'body', required => 1, about => 'Its new name.', example => 'b.jpg' } ],
+        response => '{"ok": true, "path": "Photos/b.jpg", "notice": "Renamed to b.jpg."}',
+        notes => [ '409 when something of that name is there already, 404 when the item is not, 400 for a name that will not do.' ],
+    },
+    {
+        id => 'drive-move', title => 'Move files or folders', method => 'POST', path => '/drive/move', who => 'signed-in', scope => 'write',
+        summary => 'One or more items into another folder, each whole or not at all.',
+        description => 'Each path is moved on its own (one rename each); an item that cannot go -- a name taken there, a folder into itself, gone meanwhile -- is in `failed` with why, the rest go. `ok` is true when at least one moved.',
+        params => [ { name => 'paths', in => 'body', required => 1, about => 'The items to move.', example => ['Photos/a.jpg', 'Photos/Scans'] }, { name => 'to', in => 'body', required => 1, about => 'The folder to move them into; "/" or "" is the top.', example => 'Albums' } ],
+        response => '{"ok": true, "done": ["Photos/a.jpg", "Photos/Scans"], "count": 2, "failed": [], "notice": "2 items moved to Albums."}',
+    },
+    {
+        id => 'drive-delete', title => 'Move to the trash', method => 'DELETE', path => '/drive/item', who => 'signed-in', scope => 'write',
+        summary => 'A file or folder goes to the trash (still on disk, still counted); drive-destroy or drive-empty-trash deletes for good.',
+        params => [ { name => 'path', in => 'query', required => 1, about => 'The file or folder; may repeat for several.', example => 'Photos/a.jpg' } ],
+        response => '{"ok": true, "done": ["Photos/a.jpg"], "count": 1, "failed": [], "notice": "a.jpg moved to the trash.", "trashed": 1}',
+        notes => [ 'One path that is not there answers 404; with several, each is reported in `done` or `failed`.' ],
+    },
+    {
+        id => 'drive-trash', title => 'List the trash', method => 'GET', path => '/drive/trash', who => 'signed-in', scope => 'read',
+        summary => 'What is in the trash: each item\'s name there, its original name, where it came from, when, its kind and size.',
+        response => '{"items": [{"name": "a.jpg", "original_name": "a.jpg", "from": "Photos", "at": 1766486412, "kind": "file", "size": 123456}], "total": 1}',
+        notes => [ 'The trash is emptied of items older than features.drive.trash_days (30) by the drive\'s own timer.' ],
+    },
+    {
+        id => 'drive-restore', title => 'Restore from the trash', method => 'POST', path => '/drive/trash/restore', who => 'signed-in', scope => 'write',
+        summary => 'An item goes back where it came from (or to the top folder when that is gone).',
+        params => [ { name => 'name', in => 'body', required => 1, about => 'The item\'s name in the trash, from drive-trash.', example => 'a.jpg' } ],
+        response => '{"ok": true, "name": "a.jpg", "restored_to": "Photos", "path": "Photos/a.jpg"}',
+        notes => [ 'An item that is not in the trash answers 404 `{"error": "no such item in the trash"}`.' ],
+    },
+    {
+        id => 'drive-destroy', title => 'Delete from the trash for good', method => 'DELETE', path => '/drive/trash/#name', who => 'signed-in', scope => 'write',
+        summary => 'One item of the trash is deleted for good; its files and bytes are given back.',
+        params => [ { name => 'name', in => 'path', required => 1, about => 'The item\'s name in the trash.', example => 'a.jpg' } ],
+        response => '{"ok": true, "name": "a.jpg", "files": 1, "bytes": 123456}',
+    },
+    {
+        id => 'drive-empty-trash', title => 'Empty the trash', method => 'POST', path => '/drive/trash/empty', who => 'signed-in', scope => 'write',
+        summary => 'Everything in the trash is deleted for good.',
+        response => '{"ok": true, "items": 3, "files": 12, "bytes": 4567890}',
+    },
+    {
+        id => 'drive-shares', title => 'List what I share', method => 'GET', path => '/drive/shares', who => 'signed-in', scope => 'read',
+        summary => 'Every public link you made and every person you shared with.',
+        response => '{"links": [{"token": "...", "url": "https://drive.example.com/s/...", "path": "Photos", "kind": "folder", "expires": "expires 2026-12-27 10:00", "expired": false, "downloads": 0, "since": "2026-12-20 10:00"}], "people": [{"grant_id": 3, "path": "Photos", "kind": "folder", "address": "ann@example.com", "since": "2026-12-20 10:00"}]}',
+    },
+    {
+        id => 'drive-share', title => 'Share by link', method => 'POST', path => '/drive/shares', who => 'signed-in', scope => 'write',
+        summary => 'A public link to a file or folder: anyone holding it reads, nobody signs in.',
+        params => [ { name => 'path', in => 'body', required => 1, about => 'The file or folder.', example => 'Photos' }, { name => 'expires_days', in => 'body', about => '1, 7 (the default), 30, or 0 for a link that never expires.', example => 7 } ],
+        response => '{"ok": true, "token": "...", "url": "https://drive.example.com/s/...", "summary": "1 link", "notice": "Link made for Photos, good for 7 days.", "people": [], "links": [{"token": "...", "url": "https://drive.example.com/s/...", "expires": "expires 2026-12-27 10:00", "downloads": 0}]}',
+        notes => [ 'An expiry other than 0, 1, 7 or 30 answers 400.' ],
+    },
+    {
+        id => 'drive-unshare', title => 'Take a link back', method => 'DELETE', path => '/drive/shares/#token', who => 'signed-in', scope => 'write',
+        summary => 'The link stops working.',
+        params => [ { name => 'token', in => 'path', required => 1, about => 'The link\'s token, from drive-shares.', example => '...' } ],
+        response => '{"ok": true, "summary": "", "notice": "The link is gone; it will not work any more.", "people": [], "links": []}',
+        notes => [ '`ok` false with its notice when the link was not yours or was gone already.' ],
+    },
+    {
+        id => 'drive-grant', title => 'Share with a person', method => 'POST', path => '/drive/grants', who => 'signed-in', scope => 'write',
+        summary => 'A file or folder shared read-only with another account of the suite, by one of its addresses.',
+        description => 'The address names an account (its own, or an alias of its): the item shows under their Shared with me, served from your folder. An unknown address, a paused alias or an account that is not active all get the same `ok` false and `notice` "No account with that address.", so nothing about anyone is given away.',
+        params => [ { name => 'path', in => 'body', required => 1, about => 'The file or folder.', example => 'Photos' }, { name => 'email', in => 'body', required => 1, about => 'An address of the account to share with.', example => 'ann@example.com' } ],
+        response => '{"ok": true, "summary": "ann@example.com", "notice": "Photos is now shared with ann@example.com.", "people": [{"grant_id": 3, "address": "ann@example.com", "since": "2026-12-20 10:00"}], "links": []}',
+    },
+    {
+        id => 'drive-revoke-grant', title => 'Stop sharing with a person', method => 'DELETE', path => '/drive/grants/:grant_id', who => 'signed-in', scope => 'write',
+        summary => 'The person no longer sees the item.',
+        params => [ { name => 'grant_id', in => 'path', required => 1, about => 'The grant\'s id, from drive-shares.', example => '3' } ],
+        response => '{"ok": true, "summary": "", "notice": "ann@example.com no longer sees Photos.", "people": [], "links": []}',
+    },
+    {
+        id => 'drive-shared', title => 'List what is shared with me', method => 'GET', path => '/drive/shared', who => 'signed-in', scope => 'read',
+        summary => 'What others shared with you: each item, its owner, since when, and whether it is still there.',
+        response => '{"items": [{"grant_id": 5, "name": "Plans", "path": "Work/Plans", "kind": "folder", "owner": "bob@example.com", "since": "2026-12-19 09:00", "gone": false, "url": "/shared/5"}], "total": 1}',
+        notes => [ 'The items are read at drive.<base_domain>/shared/<grant_id> (and a path under it), with the same token.' ],
+    },
+    {
+        id => 'drive-zip', title => 'Download several items as one zip', method => 'POST', path => '/drive/zip', who => 'signed-in', scope => 'write',
+        summary => 'The items as one zip, streamed as it is made; a single file comes as itself.',
+        description => 'Folders go in whole. The zip is named after `dir` (the folder the items are looked at from; empty for the top) and the day, in `Content-Disposition`. A selection over features.drive.max_zip_mb is refused with a word (400), so is one with an item that is not there any more; ten minutes are allowed for the download.',
+        params => [ { name => 'paths', in => 'body', required => 1, about => 'The files and folders to put in the zip.', example => ['Photos/a.jpg', 'Photos/Scans'] }, { name => 'dir', in => 'body', about => 'The folder they are looked at from (names inside the zip are relative to it); empty for the top.', example => 'Photos' } ],
+        response => '"the zip (application/zip), streamed; Content-Disposition names it <folder>-<date>.zip"',
+        curl => "curl -s -X POST -OJ '\$b/api/v1/drive/zip' \\\n  -H \"Authorization: Bearer \$TOKEN\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"paths\": [\"Photos/a.jpg\", \"Photos/Scans\"], \"dir\": \"Photos\"}'",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->post('\$b/api/v1/drive/zip' => {Authorization => \"Bearer \$ENV{TOKEN}\"} => json => {paths => ['Photos/a.jpg', 'Photos/Scans'], dir => 'Photos'})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('Photos.zip');",
+    },
+);
+
+my @NOTES = (
+    {
+        id => 'notes-list', title => 'List my notes', method => 'GET', path => '/notes', who => 'signed-in', scope => 'read',
+        summary => 'Your notes, newest change first, with a preview each; by words, notebook, folder, pinned, or the trash.',
+        description => 'The notes app\'s own list (notes.<base_domain>/api/notes), relayed as it is: every note with its title, format, notebook and folder, pinned, revision, stamps, a preview and its size -- the body comes with notes-get. `q` searches title and body; `notebook` one notebook (`folder` one folder of it and what is under it); `pinned=1` the pinned ones; `trash=1` what is in the trash.',
+        params => [ { name => 'q', in => 'query', about => 'Words to search for.', example => 'taxes' }, { name => 'notebook', in => 'query', about => 'One notebook.', example => 'Work' },
+                    { name => 'folder', in => 'query', about => 'One folder of it.', example => 'Taxes/2025' }, { name => 'pinned', in => 'query', about => '1: the pinned notes.', example => '1' }, { name => 'trash', in => 'query', about => '1: the trash.', example => '1' } ],
+        response => '{"notes": [{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "preview": "The first lines of the note", "size": 1234}]}',
+        notes => [ 'Every notes ability answers 503 `{"error": "no node runs notes in this suite"}` when the suite has no notes node, and 502 when none of them can be reached.' ],
+    },
+    {
+        id => 'notes-create', title => 'Make a note', method => 'POST', path => '/notes', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A new note: title, body, format, notebook and folder.',
+        description => 'The format is markdown (the default), text, html or wiki; the title up to 200 characters, the notebook name up to 100, the body up to features.notes.max_note_kb (1024 KB). A folder needs a notebook.',
+        params => [ { name => 'title', in => 'body', about => 'The title (the first line of the body stands in when empty).', example => 'Plans' }, { name => 'body', in => 'body', about => 'The text, in the note\'s format.', example => 'Call the bank.' },
+                    { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook, if any.', example => 'Work' },
+                    { name => 'folder', in => 'body', about => 'A folder of the notebook (Taxes/2025).', example => '' }, { name => 'pinned', in => 'body', about => 'true to pin it.', example => 'false' } ],
+        response => '{"note_id": 13, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 1, "created_at": "2026-12-21 10:00:00+00", "updated_at": "2026-12-21 10:00:00+00", "body": "Call the bank."}',
+        notes => [ 'What will not do answers 400 with the app\'s sentence, `{"error": "The title is too long (200 characters at most)."}` say.' ],
+    },
+    {
+        id => 'notes-export', title => 'Export every note', method => 'GET', path => '/notes/export', who => 'signed-in', scope => 'read',
+        summary => 'Every note, the trash included, as one JSON array to keep or take elsewhere.',
+        description => 'The answer is a download (`Content-Disposition: attachment; filename="notes-<date>.json"`): a JSON array of every note with its body.',
+        response => '[{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "..."}]',
+    },
+    {
+        id => 'notes-get', title => 'Show a note', method => 'GET', path => '/notes/:id', who => 'signed-in', scope => 'read',
+        summary => 'One note with its body and its revision (what notes-update needs).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 3, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 09:30:00+00", "body": "Call the bank.\nThen the plumber."}',
+        notes => [ 'A note that is not yours, or does not exist, answers 404 `{"error": "no such note"}`.' ],
+    },
+    {
+        id => 'notes-update', title => 'Change a note', method => 'PUT', path => '/notes/:id', who => 'signed-in', scope => 'write',
+        summary => 'Save a note: title and body with the revision you read; notebook, folder, format and pinned when given.',
+        description => 'The revision is the one notes-get (or the list) showed: a save on an older revision is refused with 409 and the current note in `current`, nothing merged, nothing lost. A key left out keeps the note\'s value; the earlier text becomes a version (notes-versions).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' }, { name => 'title', in => 'body', about => 'The title.', example => 'Plans' },
+                    { name => 'body', in => 'body', about => 'The text.', example => 'Call the bank. Done.' }, { name => 'revision', in => 'body', required => 1, about => 'The revision you read.', example => 3 },
+                    { name => 'format', in => 'body', about => 'markdown, text, html or wiki.', example => 'markdown' }, { name => 'notebook', in => 'body', about => 'The notebook.', example => 'Work' },
+                    { name => 'folder', in => 'body', about => 'A folder of it.', example => '' }, { name => 'pinned', in => 'body', about => 'true or false.', example => 'true' } ],
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": true, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        notes => [ 'A stale revision: 409 `{"error": "stale revision", "current": {...}}`; a note in the trash: 409 `{"error": "the note is in the trash"}`; no revision: 400.' ],
+    },
+    {
+        id => 'notes-delete', title => 'Move a note to the trash', method => 'DELETE', path => '/notes/:id', who => 'signed-in', scope => 'write',
+        summary => 'The note goes to the trash; notes-restore brings it back within features.notes.trash_days (30).',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
+        response => '{"ok": true, "trashed": 12}',
+    },
+    {
+        id => 'notes-restore', title => 'Restore a note', method => 'POST', path => '/notes/:id/restore', who => 'signed-in', scope => 'write',
+        summary => 'A note comes back from the trash.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
+        response => '{"note_id": 12, "title": "Plans", "format": "markdown", "notebook": "Work", "folder": "", "pinned": false, "revision": 4, "created_at": "2026-12-20 10:00:00+00", "updated_at": "2026-12-21 11:00:00+00", "body": "Call the bank. Done."}',
+        notes => [ 'A note that is not in the trash answers 409 `{"error": "the note is not in the trash"}`.' ],
+    },
+    {
+        id => 'notes-versions', title => 'List a note\'s versions', method => 'GET', path => '/notes/:id/versions', who => 'signed-in', scope => 'read',
+        summary => 'The earlier texts of a note, newest first: the last features.notes.versions_kept (20) saves.',
+        params => [ { name => 'id', in => 'path', required => 1, about => 'The note\'s id.', example => '12' } ],
+        response => '{"versions": [{"version_id": 40, "revision": 3, "title": "Plans", "format": "markdown", "size": 1200, "saved_at": "2026-12-21 09:30:00+00"}]}',
+        notes => [ 'A version is read and restored on the notes page (notes.<base_domain>/n/<id>/versions), with the same token.' ],
+    },
+    {
+        id => 'notebooks', title => 'List my notebooks', method => 'GET', path => '/notebooks', who => 'signed-in', scope => 'read',
+        summary => 'Every notebook with how many notes it holds and its folders.',
+        response => '{"notebooks": [{"name": "Work", "notes": 3, "folders": ["Taxes", "Taxes/2025"]}]}',
+    },
+);
+
+my @SEARCH = (
+    {
+        id => 'search', title => 'Search everything', method => 'GET', path => '/search', who => 'signed-in', scope => 'read',
+        summary => 'One search over your notes, files, calendar, contacts and mail -- whatever the suite runs -- asked live.',
+        description => 'The search app\'s own answer (search.<base_domain>/api/search), relayed: the sources it has here, the date range as read, and per source the total, whether there is more, the hits (title, snippet, a link into the app, when) and an error line when a source could not be asked. `in` picks sources (repeat it: in=notes&in=files); `from` and `to` are dates (contacts have no date). Nothing is indexed or copied: every app is asked when you search.',
+        params => [ { name => 'q', in => 'query', required => 1, about => 'The words.', example => 'butter' }, { name => 'in', in => 'query', about => 'notes, files, calendar, contacts or mail; may repeat.', example => 'notes' },
+                    { name => 'from', in => 'query', about => 'From this date (YYYY-MM-DD).', example => '2026-01-01' }, { name => 'to', in => 'query', about => 'Until this date.', example => '2026-12-31' } ],
+        response => '{"q": "butter", "sources": ["notes", "files"], "range": {"from": "2026-01-01", "to": "2026-12-31"}, "results": {"notes": {"total": 1, "more": false, "hits": [{"kind": "note", "title": "Butter", "snippet": "the <b>butter</b> recipe", "snippet_html": true, "url": "https://notes.example.com/n/12", "when": "2026-12-01 09:00"}], "error": null}, "files": {"total": 0, "more": false, "hits": [], "error": null}}}',
+        notes => [ 'Without `q`: 400 `{"error": "q is required"}`. 503 `{"error": "no node runs search in this suite"}` when the suite has no search node, 502 when none can be reached.' ],
     },
 );
 
@@ -506,8 +751,11 @@ sub complete ($r) {
 sub auth    { return map { complete($_) } @AUTH }
 sub account { return map { complete($_) } @ACCOUNT }
 sub mail    { return map { complete($_) } @MAIL }
+sub drive   { return map { complete($_) } @DRIVE }
+sub notes   { return map { complete($_) } @NOTES }
+sub search  { return map { complete($_) } @SEARCH }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), search(), admin()) }
 
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }
