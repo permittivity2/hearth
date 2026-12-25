@@ -62,7 +62,7 @@ calendar site's path leads to the web view's daemon (Radicale, the site's upstre
 
 ### The textfile collector
 The node exporter's textfile collector reads `*.prom` from `/var/lib/prometheus/node-exporter/` (the stock
-package's directory). Five features write there, each file whole and renamed into place so a scrape never
+package's directory). Six features write there, each file whole and renamed into place so a scrape never
 reads half:
 
 - **`hearth.prom`** -- the monitor, after every check (`hearth monitor run`, the timer): `hearth_doctor_problems`
@@ -87,6 +87,11 @@ reads half:
   `hearth_mail_quota_used_bytes{account}` and `hearth_mail_quota_messages{account}` as Dovecot last reported them,
   `hearth_mail_quota_default_bytes` (`features.mail.quota`), `hearth_mail_usage_counted_seconds`. The label names the
   account on purpose: the point of the numbers is to say whose mailbox is full (the metrics page is for admins).
+- **`db.prom`** -- the db feature, on every node that runs PostgreSQL, at every doctor run (the monitor's timer; `db.md`
+  "Connections"): `hearth_db_max_connections` (the limit PostgreSQL runs with), `hearth_db_max_connections_configured`
+  (`features.db.max_connections`; a difference is a restart waiting), `hearth_db_connections_used` (the client backends
+  open) and `hearth_db_connections{role,client}` (by database role and the client's address; `local` is the socket).
+  The `DatabaseConnectionsNearLimit` alert reads the first and third. A Patroni member writes its own copy's numbers.
 - **`badips.prom`** -- bad-ips itself, every `metrics_interval` seconds (30; `features.badips.metrics_interval`),
   when hearth's role file names the directory (`metrics_dir`): detections, reports pushed, drops by list and by
   port group, the ban list's size, the database connection, the feeds' age. The directory is `root:badips 0775`

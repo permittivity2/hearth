@@ -191,6 +191,96 @@
           },
           "unit" : "short"
         },
+        "overrides" : [
+          {
+            "matcher" : {
+              "id" : "byRegexp",
+              "options" : ".* limit"
+            },
+            "properties" : [
+              {
+                "id" : "custom.lineStyle",
+                "value" : {
+                  "dash" : [
+                    10,
+                    10
+                  ],
+                  "fill" : "dash"
+                }
+              },
+              {
+                "id" : "custom.fillOpacity",
+                "value" : 0
+              },
+              {
+                "id" : "color",
+                "value" : {
+                  "fixedColor" : "red",
+                  "mode" : "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos" : {
+        "h" : 8,
+        "w" : 24,
+        "x" : 0,
+        "y" : 4
+      },
+      "options" : {
+        "legend" : {
+          "displayMode" : "list",
+          "placement" : "bottom",
+          "showLegend" : true
+        },
+        "tooltip" : {
+          "mode" : "multi",
+          "sort" : "desc"
+        }
+      },
+      "targets" : [
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "hearth_db_connections_used",
+          "legendFormat" : "{{host}} in use",
+          "refId" : "A"
+        },
+        {
+          "datasource" : {
+            "type" : "prometheus",
+            "uid" : "hearth-prometheus"
+          },
+          "expr" : "hearth_db_max_connections",
+          "legendFormat" : "{{host}} limit",
+          "refId" : "B"
+        }
+      ],
+      "title" : "Connections against the limit (db.prom: every Hearth daemon holds one; the alert fires at 80 %)",
+      "type" : "timeseries"
+    },
+    {
+      "datasource" : {
+        "type" : "prometheus",
+        "uid" : "hearth-prometheus"
+      },
+      "fieldConfig" : {
+        "defaults" : {
+          "custom" : {
+            "drawStyle" : "line",
+            "fillOpacity" : 8,
+            "lineWidth" : 1,
+            "showPoints" : "never",
+            "stacking" : {
+              "mode" : "none"
+            }
+          },
+          "unit" : "short"
+        },
         "overrides" : []
       },
       "gridPos" : {

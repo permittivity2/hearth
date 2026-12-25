@@ -125,3 +125,16 @@ groups:
         annotations:
           summary: "{{ $labels.account }} has used nine tenths of its mailbox limit ({{ $value | humanize1024 }}B)"
           description: "hearth mail usage on a mail node shows every mailbox against its limit; raise it before delivery is refused."
+
+      # The database's connections (hearth_db_*: db.prom, written by the db feature's doctor on every node that runs postgres;
+      # docs/db.md "Connections"). Every Hearth daemon holds one idle connection for its life -- about three per node of the
+      # suite, plus the roles -- and past max_connections PostgreSQL refuses the next sign-in and mail lookup. Four fifths of
+      # the limit for ten minutes: time to raise features.db.max_connections (hearth apply, then hearth db restart).
+      - alert: DatabaseConnectionsNearLimit
+        expr: hearth_db_connections_used / hearth_db_max_connections > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the database is near its connection limit ({{ $value | humanizePercentage }} of max_connections in use)"
+          description: "hearth doctor on {{ $labels.host }} names the roles and the client nodes holding them. features.db.max_connections raises the limit: hearth apply writes it, hearth db restart applies it (a cluster: the replicas first, the leader last)."

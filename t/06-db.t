@@ -25,6 +25,7 @@ $ENV{HEARTH_SECRETS_DIR} = "$d/secrets";
 $ENV{HEARTH_SCHEMA_DIR}  = "$d/schema";
 $ENV{HEARTH_PG_ETC} = "$d/pgetc";
 $ENV{HEARTH_PG_LIB} = "$d/pglib";      # no server binaries: the host's own postgresql must not leak into the test
+$ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";   # where db.prom would go; made in the connections block below
 mkdir "$d/pgetc"; mkdir "$d/pgetc/18"; mkdir "$d/pgetc/18/main";
 spew_atomic("$d/pgetc/18/main/pg_hba.conf", "local   all   all   peer\nhost    all   all   127.0.0.1/32   scram-sha-256\n");
 spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
@@ -102,11 +103,15 @@ my @cmds;
 my %pg = (lsclusters => "18  main    5432 online postgres /var/lib/postgresql/18/main /var/log/postgresql/postgresql-18-main.log\n");
 my %have = (role => 0, db => 0, reads => 0);
 my (%remote, %local_roles);                    # the remote superuser path (psql over the network); roles on the local cluster
+my %survey = (max => 200, rows => '', pending => 0);   # what postgres answers the doctor's connection survey: the running limit, the client backends by role and client
 my $runner = sub (@cmd) {
     my $opt = ref $cmd[-1] eq 'HASH' ? pop @cmd : {};
     push @cmds, { argv => [@cmd], stdin => $opt->{stdin}, pgpassword => $ENV{PGPASSWORD} };
     return (0, $pg{lsclusters}, '') if $cmd[0] eq 'pg_lsclusters';
     return (0, '', '') if $cmd[0] eq 'systemctl' || $cmd[0] eq 'pg_dropcluster';
+    if ($cmd[0] eq 'runuser' && ($cmd[-1] // '') =~ /current_setting\('max_connections'\)/) { return (0, "$survey{max}|3\n", '') }
+    if ($cmd[0] eq 'runuser' && ($cmd[-1] // '') =~ /FROM pg_stat_activity/) { return (0, $survey{rows}, '') }
+    if ($cmd[0] eq 'runuser' && ($cmd[-1] // '') =~ /pending_restart/) { return (0, "$survey{pending}\n", '') }
     if ($cmd[0] eq 'psql') {
         my $q = $cmd[-1] // '';
         return (0, ($remote{roles}{$1} ? "1\n" : "0\n"), '') if $q =~ /rolname = '(\w+)'/;
@@ -173,15 +178,83 @@ is_deeply \@again, [], 'second reconcile changes nothing at all' or diag explain
     @cmds = ();
     my @ch = $mn->reconcile;
     like "@ch", qr/postgres listens on localhost, 203\.0\.113\.9, allows 203\.0\.113\.0\/24, 198\.51\.100\.0\/24.*restarted postgresql/, 'access opened and postgres restarted' or diag explain \@ch;
-    is slurp("$d/pgetc/18/main/conf.d/hearth.conf"), "# Managed by hearth (db feature) -- do not edit; change features.db.listen and run `hearth apply`.\nlisten_addresses = 'localhost, 203.0.113.9'\n", 'conf.d written';
+    is slurp("$d/pgetc/18/main/conf.d/hearth.conf"), "# Managed by hearth (db feature) -- do not edit; change features.db.listen or features.db.max_connections and run `hearth apply`.\nlisten_addresses = 'localhost, 203.0.113.9'\n"
+      . "# every Hearth daemon holds one idle connection: about three per node of the suite, plus the roles (docs/db.md, Connections)\nmax_connections = 200\n", 'conf.d written: the listen addresses and the connection limit (default 200)';
     like slurp("$d/pgetc/18/main/pg_hba.conf"), qr/^local   all   all   peer\nhost    all   all   127\.0\.0\.1\/32   scram-sha-256\n# BEGIN hearth .*\nhost    all             all             203\.0\.113\.0\/24\s+scram-sha-256\nhost\s+all\s+all\s+198\.51\.100\.0\/24\s+scram-sha-256\n# END hearth\n$/s, 'pg_hba block appended, the rest kept';
     ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password restart -- postgresql\.service/ } @cmds), 'restart command');
     @cmds = ();
     is_deeply [ grep { /listens|restarted/ } $mn->reconcile ], [], 'second run: nothing' or diag explain [ $mn->reconcile ];
     my $back = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1 }, runner => $runner, connect => sub { $fake });
     @ch = $back->reconcile;
-    like "@ch", qr/postgres listens on localhost only.*restarted postgresql/, 'closed again when the config drops listen/allow';
-    ok !-e "$d/pgetc/18/main/conf.d/hearth.conf", 'conf.d file removed'; unlike slurp("$d/pgetc/18/main/pg_hba.conf"), qr/hearth/, 'pg_hba block removed';
+    like "@ch", qr/postgres listens on localhost only, max_connections 200.*restarted postgresql/, 'closed again when the config drops listen/allow';
+    like slurp("$d/pgetc/18/main/conf.d/hearth.conf"), qr/^listen_addresses = 'localhost'\n.*\nmax_connections = 200\n$/m, 'conf.d stays, with the loopback and the limit'; unlike slurp("$d/pgetc/18/main/pg_hba.conf"), qr/hearth/, 'pg_hba block removed';
+}
+# ---- features.db.max_connections (docs/db.md "Connections"): into conf.d with a restart; the doctor's survey of the connections
+# in use by role and client node (a note from 80 %, a problem from 95 %), the pending restart when postgres still runs the old
+# limit, db.prom for the metrics server, and the verb that restarts
+{
+    my @journal;
+    my $mc = sub (%f) { Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, %f }, runner => $runner, connect => sub { $fake }, journal => sub (@l) { push @journal, @l }) };
+    like join("\n", @{ $mc->(max_connections => 'lots')->check->{problems} }), qr/^max_connections must be a whole number of connections, at least 10 \(the default is 200: about three per node of the suite, plus the roles\)$/m, 'a bad value is a problem';
+    like join("\n", @{ $mc->(max_connections => 5)->check->{problems} }), qr/max_connections must be a whole number/, 'too small too';
+    is $mc->(max_connections => 300)->max_connections, 300, 'the value'; is $mc->()->max_connections, 200, 'the default';
+    @cmds = ();
+    my @ch = $mc->(max_connections => 300)->reconcile;
+    like "@ch", qr/postgres listens on localhost only, max_connections 300.*restarted postgresql/, 'a changed limit: written and postgres restarted (the pool of one: seconds)' or diag explain \@ch;
+    like slurp("$d/pgetc/18/main/conf.d/hearth.conf"), qr/^max_connections = 300\n$/m, 'conf.d carries it';
+    ok((grep { "@{ $_->{argv} }" =~ /systemctl --no-ask-password restart -- postgresql\.service/ } @cmds), 'the restart ran');
+    @cmds = ();
+    is_deeply [ grep { /listens|restarted/ } $mc->(max_connections => 300)->reconcile ], [], 'again: nothing';
+    $mc->()->reconcile;                                                   # back to 200
+    # the survey: quiet below 80 %
+    $survey{rows} = "hearth|203.0.113.5|60\npdns|203.0.113.7|40\nbadips|203.0.113.8|30\nhearth|203.0.113.9|20\n";   # 150 of 200
+    my $r = $mc->()->check;
+    is_deeply [ @$r{qw(problems notes)} ], [ [], [] ], '150 of 200: nothing to say' or diag explain $r;
+    ok !-e "$d/textfile/db.prom", 'no textfile directory: no db.prom, no complaint';
+    mkdir "$d/textfile";
+    $mc->()->check;
+    is slurp("$d/textfile/db.prom"), join("\n",
+        '# HELP hearth_db_max_connections The max_connections this node\'s PostgreSQL runs with.', '# TYPE hearth_db_max_connections gauge', 'hearth_db_max_connections 200',
+        '# HELP hearth_db_max_connections_configured features.db.max_connections as hearth apply set it; a difference from the running value is a pending restart.', '# TYPE hearth_db_max_connections_configured gauge', 'hearth_db_max_connections_configured 200',
+        '# HELP hearth_db_connections_used Client connections open on this node\'s PostgreSQL (pg_stat_activity, client backends).', '# TYPE hearth_db_connections_used gauge', 'hearth_db_connections_used 150',
+        '# HELP hearth_db_connections Client connections by database role and by the client\'s address (local: over the socket).', '# TYPE hearth_db_connections gauge',
+        'hearth_db_connections{role="hearth",client="203.0.113.5"} 60', 'hearth_db_connections{role="pdns",client="203.0.113.7"} 40', 'hearth_db_connections{role="badips",client="203.0.113.8"} 30', 'hearth_db_connections{role="hearth",client="203.0.113.9"} 20') . "\n",
+        'db.prom: the running and configured limits, the connections in use, one series per role and client' or diag slurp("$d/textfile/db.prom");
+    # 80 %: a note with the five biggest holders and the rest counted
+    $survey{rows} .= "mail|203.0.113.6|10\nhearth|local|5\n";          # 165 of 200
+    $r = $mc->()->check;
+    is_deeply $r->{problems}, [], '165 of 200: no problem';
+    is_deeply $r->{notes}, [ "database connections: 165 of 200 in use (82 %; the last 3 are the superuser's): hearth from 203.0.113.5: 60, pdns from 203.0.113.7: 40, badips from 203.0.113.8: 30, hearth from 203.0.113.9: 20, mail from 203.0.113.6: 10 and 5 more -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'a note from 80 %, the holders by role and client node' or diag explain $r;
+    # 95 %: a problem
+    $survey{rows} = "hearth|203.0.113.5|120\npdns|203.0.113.7|72\n";   # 192 of 200
+    $r = $mc->()->check;
+    is_deeply $r->{problems}, [ "database connections: 192 of 200 in use (96 %; the last 3 are the superuser's): hearth from 203.0.113.5: 120, pdns from 203.0.113.7: 72 -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'a problem from 95 %' or diag explain $r;
+    is_deeply $r->{notes}, [], 'and not a note as well';
+    like slurp("$d/textfile/db.prom"), qr/^hearth_db_connections_used 192$/m, 'db.prom follows';
+    # postgres still runs the old limit: a note while there is room, a problem past 80 % of what runs
+    $survey{max} = 100; $survey{rows} = "hearth|203.0.113.5|30\n";
+    $r = $mc->()->check;
+    is_deeply [ @$r{qw(problems notes)} ], [ [], [ 'max_connections 200 is set but PostgreSQL still runs with 100: `sudo hearth db restart` applies it (postgresql restarts, a few seconds)' ] ], 'the configured limit not running yet: a note' or diag explain $r;
+    my $prom = slurp("$d/textfile/db.prom");
+    like $prom, qr/^hearth_db_max_connections 100$/m, 'db.prom shows the running limit...'; like $prom, qr/^hearth_db_max_connections_configured 200$/m, '... and the configured one';
+    $survey{rows} = "hearth|203.0.113.5|85\n";
+    $r = $mc->()->check;
+    is_deeply $r->{problems}, [ 'max_connections 200 is set but PostgreSQL still runs with 100: `sudo hearth db restart` applies it (postgresql restarts, a few seconds)' ], 'past 80 % of the running limit the pending restart is a problem' or diag explain $r;
+    is_deeply $r->{notes}, [ "database connections: 85 of 100 in use (85 %; the last 3 are the superuser's): hearth from 203.0.113.5: 85 -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)" ], 'and the 85 % stays a note (a problem from 95 %)';
+    # the verb: a plain restart; --pending asks pg_settings first
+    @cmds = (); @journal = ();
+    is $mc->()->cmd_restart, 0, 'hearth db restart';
+    is_deeply [ map { "@{ $_->{argv} }" } grep { $_->{argv}[0] eq 'systemctl' } @cmds ], [ 'systemctl --no-ask-password restart -- postgresql.service' ], 'restarts postgresql.service';
+    is_deeply \@journal, [ 'restart: systemctl restart postgresql.service -> ok' ], 'and says so in the journal';
+    @cmds = (); @journal = ();
+    is $mc->()->cmd_restart('--pending'), 0, '--pending with nothing pending';
+    ok !(grep { $_->{argv}[0] eq 'systemctl' } @cmds), 'no restart'; is_deeply \@journal, [], 'nothing journaled';
+    $survey{pending} = 1; @cmds = ();
+    $mc->()->cmd_restart('--pending');
+    ok((grep { $_->{argv}[0] eq 'systemctl' } @cmds), '--pending with a setting waiting: restarts');
+    like exception(sub { $mc->()->cmd_restart('--now') }), qr/usage: hearth db: unknown option '--now'/, 'a stray option is a usage error';
+    %survey = (max => 200, rows => '', pending => 0);
+    unlink "$d/textfile/db.prom";
 }
 my $pm = Hearth::DB->new(cli => cli_stub($cfg), name => 'db', config => $cfg, fcfg => { enabled => 1, manager => 'patroni' }, runner => $runner, http => sub { { status => 599 } });
 like exception(sub { $pm->reconcile }), qr/not among features\.db\.cluster\.members/, 'patroni without a cluster block: reconcile refuses (the rest: t/47-patroni.t)';

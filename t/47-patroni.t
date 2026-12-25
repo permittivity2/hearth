@@ -38,12 +38,14 @@ $ENV{HEARTH_SYSTEMD_ETC}  = "$d/etc";
 $ENV{HEARTH_ETC}          = "$d/hearth-etc";
 $ENV{HEARTH_VIP_DIR}      = "$d/vip";
 $ENV{HEARTH_KEEPALIVED_CONF} = "$d/keepalived.conf";   # the vip feature renders for cluster.vip during the apply below
+$ENV{HEARTH_TEXTFILE_DIR} = "$d/textfile";             # never made: the doctor's db.prom goes nowhere here
 spew_atomic("$d/features/db.yml", slurp("$FindBin::Bin/../features/db.yml"));
 spew_atomic("$d/hearth.conf", "base_domain: home.test\ninclude: $d/config.d/\n");
 mkdir "$d/schema/demo"; spew_atomic("$d/schema/demo/001_init.sql", "CREATE TABLE demo_things (id serial PRIMARY KEY);\n");
 
 # ---- the fakes: commands, the REST API, a database handle
-my (@cmds, %masked, %active, %have);
+my (@cmds, %masked, %active, %have, @patronictl, %patronictl);
+my %survey = (max => 200, rows => '');           # what this member's postgres answers the doctor's connection survey
 my %ip = (out => "2: eth0    inet 198.51.100.11/22 brd 198.51.103.255 scope global eth0\\       valid_lft forever preferred_lft forever\n"
                . "3: eth1    inet 203.0.113.11/24 brd 203.0.113.255 scope global eth1\\       valid_lft forever preferred_lft forever\n");
 my $lsclusters = '';
@@ -64,9 +66,12 @@ my $runner = sub (@cmd) {
         return (0, '', '');
     }
     return (0, '', '') if $cmd[0] eq 'pg_dropcluster';
+    if ($cmd[0] eq 'patronictl') { push @patronictl, [@cmd]; return ($patronictl{rc} // 0, $patronictl{out} // '', $patronictl{err} // '') }
     if ($cmd[0] eq 'runuser') {
         my $q = $cmd[-1] // '';
         return (0, ($su_answers ? "1\n" : ''), '') if $q eq 'SELECT 1';
+        return (0, "$survey{max}|3\n", '') if $q =~ /current_setting\('max_connections'\)/;
+        return (0, $survey{rows}, '') if $q =~ /FROM pg_stat_activity/;
         return (0, "$have{role}|$have{db}|" . ($have{reads} // 0) . "\n", '') if $q =~ /SELECT \(SELECT count\(\*\) FROM pg_roles/;
         return (0, ($have{prometheus} ? "1\n" : "0\n"), '') if $q =~ /rolname = 'prometheus'/;
         $have{role} = 1 if ($opt->{stdin} // '') =~ /CREATE ROLE hearth/;
@@ -85,6 +90,7 @@ my $http = sub ($port, $path) {
 };
 sub rest_leader () {
     %rest = ('2379 /health' => { content => { health => 'true' } }, '8008 /leader' => { content => { role => 'primary' } },
+             '8008 /config' => { content => { ttl => 30, loop_wait => 10, postgresql => { use_pg_rewind => JSON::PP::true, use_slots => JSON::PP::true, parameters => { max_connections => 200 } } } },   # a cluster Hearth bootstrapped
              '8008 /patroni' => { content => { state => 'running', role => 'primary', timeline => 2, patroni => { name => 'db1', scope => '18-main' } } },
              '8008 /cluster' => { content => { scope => '18-main', members => [ { name => 'db1', host => '203.0.113.11', port => 5432, role => 'leader', state => 'running', timeline => 2 },
                                                                                 { name => 'db2', host => '203.0.113.12', port => 5432, role => 'replica', state => 'streaming', timeline => 2, lag => 0 },
@@ -213,6 +219,8 @@ rest_leader();
     like $y, qr/^  post_init: \/usr\/libexec\/hearth\/hearth-db-post-init$/m, 'patroni: the post_init script';
     like $y, qr/^    ttl: 30\n    loop_wait: 10\n    retry_timeout: 10\n    maximum_lag_on_failover: 1048576\n/m, 'patroni: the dcs timings';
     like $y, qr/^      use_pg_rewind: true\n      use_slots: true\n/m, 'patroni: pg_rewind and slots';
+    like $y, qr/^      use_slots: true\n      parameters:\n        max_connections: 200\n\npostgresql:\n/m, 'patroni: the dcs parameters Hearth owns, seeded at bootstrap -- max_connections, the default 200';
+    like $y, qr/^# `patronictl -c \Q$d\E\/patroni\/18-main\.yml edit-config`, not here -- `hearth apply` on the leader does that\n# for the parameters Hearth owns \(max_connections, from features\.db\.max_connections\); a restart applies them\.\n/m, 'patroni: the header says how a change reaches a running cluster';
     like $y, qr/^  create_replica_method:\n    - pg_clonecluster\n  pg_clonecluster:\n    command: \/usr\/share\/patroni\/pg_clonecluster_patroni\n/m, 'patroni: Debian\'s clone helper';
     like $y, qr/^  listen: '\*:5432'\n  connect_address: 203\.0\.113\.11:5432\n  use_unix_socket: true\n/m, 'patroni: with a vip postgres binds every address (the vip arrives later)';
     like $y, qr/^  data_dir: \Q$d\E\/pgdata\/18\/main\n  bin_dir: \/usr\/lib\/postgresql\/18\/bin\n  config_dir: \Q$d\E\/pgetc\/18\/main\n  pgpass: \Q$d\E\/pgdata\/18-main\.pgpass\n/m, 'patroni: Debian\'s layout';
@@ -238,6 +246,7 @@ rest_leader();
     delete $active{'patroni@18-main.service'};
     # allow nets join the fleet network in pg_hba
     like slurp(do { mod(allow => ['198.51.100.0/22'])->prepare; "$d/patroni/18-main.yml" }), qr/203\.0\.113\.0\/24          scram-sha-256\n    - host    all             all             198\.51\.100\.0\/22         scram-sha-256\n/, 'features.db.allow adds pg_hba lines';
+    like slurp(do { mod(max_connections => 300)->prepare; "$d/patroni/18-main.yml" }), qr/^        max_connections: 300\n/m, 'features.db.max_connections in the dcs block';
     mod()->prepare;
     # dry run writes nothing
     unlink "$d/patroni/18-main.yml";
@@ -300,6 +309,39 @@ rest_leader();
     is $connects[0]{host}, '127.0.0.1', 'the leader provisions over its own loopback, not the vip (which may not float yet)';
     @cmds = ();
     is_deeply [ mod()->reconcile ], [], 'a second run on the leader changes nothing' or diag explain [ mod()->reconcile ];
+    # the parameters Hearth owns in the cluster's shared configuration (the DCS, GET /config): a running cluster whose
+    # max_connections is not the config's gets it by patronictl edit-config -- the leader's apply, never a restart
+    {
+        my $pending = "PostgreSQL needs a restart for it -- pending restart; sudo hearth db restart applies it (the replicas first, the leader last, a few seconds each)";
+        $rest{'8008 /config'} = { content => { ttl => 30, postgresql => { parameters => { max_connections => 100 } } } };
+        @cmds = (); @patronictl = ();
+        my @c = mod()->reconcile;
+        is_deeply \@c, [ "set max_connections 200 in the cluster's shared configuration (was 100): $pending" ], 'the leader puts the config\'s value into the running cluster, and names the pending restart' or diag explain \@c;
+        is_deeply \@patronictl, [ [ 'patronictl', '-c', "$d/patroni/18-main.yml", 'edit-config', '18-main', '--set', 'postgresql.parameters.max_connections=200', '--force' ] ], 'by patronictl edit-config --set ... --force' or diag explain \@patronictl;
+        ok !(grep { "@{ $_->{argv} }" =~ /restart/ } @cmds), 'and nothing is restarted';
+        $rest{'8008 /config'} = { content => { ttl => 30, postgresql => { use_slots => JSON::PP::true } } };
+        @patronictl = ();
+        like join("\n", mod()->reconcile), qr/^set max_connections 200 in the cluster's shared configuration \(was 100\): /m, 'a DCS that names no max_connections runs PostgreSQL\'s own 100';
+        is scalar @patronictl, 1, 'edit-config again';
+        $rest{'8008 /config'} = { content => { postgresql => { parameters => { max_connections => 200 } } } };
+        @patronictl = ();
+        like join("\n", mod(max_connections => 300)->reconcile), qr/^set max_connections 300 in the cluster's shared configuration \(was 200\): /m, 'features.db.max_connections 300 against a cluster at 200';
+        is $patronictl[0][6], 'postgresql.parameters.max_connections=300', 'the configured value goes in';
+        @patronictl = ();
+        is_deeply [ mod()->reconcile ], [], 'equal: nothing to do' or diag explain [ mod()->reconcile ]; is_deeply \@patronictl, [], 'and no patronictl';
+        # a replica leaves the DCS to the leader, whatever the cluster runs
+        rest_replica(); $rest{'8008 /config'} = { content => { postgresql => { parameters => { max_connections => 100 } } } };
+        is_deeply [ grep { /max_connections/ } mod()->reconcile ], [], 'a replica says nothing of it'; is_deeply \@patronictl, [], 'and runs no patronictl';
+        rest_leader(); $rest{'8008 /config'} = { content => { postgresql => { parameters => { max_connections => 100 } } } };
+        # a failing edit-config is the apply's error, in patronictl's words; a dry run says and does nothing
+        { local $patronictl{rc} = 1; local $patronictl{err} = "Error: Cluster 18-main not found in the DCS\n";
+          like exception(sub { mod()->reconcile }), qr/^patronictl edit-config failed: Error: Cluster 18-main not found in the DCS$/, 'edit-config failing stops the apply' }
+        @patronictl = ();
+        my $dry = mod(); $dry->{cli}{opt}{'dry-run'} = 1;
+        like join("\n", $dry->reconcile), qr/set max_connections 200 in the cluster's shared configuration \(was 100\)/, 'dry run: says what it would set';
+        is_deeply \@patronictl, [], 'and runs nothing';
+        rest_leader();
+    }
     # the exporter role on the leader, when metrics are wanted
     spew_atomic("$d/config.d/metrics.yml", "features:\n  metrics:\n    enabled: true\nfleet:\n  metrics: 203.0.113.50\n");
     @cmds = ();
@@ -350,6 +392,45 @@ rest_leader();
     $out = ''; mod()->cmd_status;
     like $out, qr/cluster: patroni is not answering on this node \(journalctl -u etcd\.service -u patroni\@18-main\.service\)/, 'status with Patroni down';
     rest_leader();
+}
+
+# ---- hearth db restart: patronictl for the replicas first, then for the leader (a replica must not run a smaller
+#      max_connections than its leader); --pending passes the flag; every command goes to the journal
+{
+    rest_leader();
+    my @journal;
+    my $m = mod(); $m->{journal} = sub (@l) { push @journal, @l };
+    @patronictl = (); %patronictl = (out => "Success: restart on member x\n");
+    is $m->cmd_restart, 0, 'hearth db restart';
+    is_deeply [ map { "@$_" } @patronictl ], [ "patronictl -c $d/patroni/18-main.yml restart 18-main db2 db3 --force", "patronictl -c $d/patroni/18-main.yml restart 18-main db1 --force" ], 'the replicas (db2, db3) first, the leader (db1) last' or diag explain \@patronictl;
+    is $out, "restarting the replicas (db2, db3)\n  Success: restart on member x\nrestarting the leader (db1)\n  Success: restart on member x\n", 'what it says';
+    is_deeply \@journal, [ "restart: patronictl -c $d/patroni/18-main.yml restart 18-main db2 db3 --force -> ok: Success: restart on member x",
+                           "restart: patronictl -c $d/patroni/18-main.yml restart 18-main db1 --force -> ok: Success: restart on member x" ], 'both commands in the journal';
+    ok !(grep { "@{ $_->{argv} }" =~ /^systemctl .*restart/ } @cmds), 'systemctl restarts nothing on a Patroni member';
+    @patronictl = ();
+    $m = mod(); $m->cmd_restart('--pending');
+    is_deeply [ map { "@$_" } @patronictl ], [ "patronictl -c $d/patroni/18-main.yml restart 18-main db2 db3 --pending --force", "patronictl -c $d/patroni/18-main.yml restart 18-main db1 --pending --force" ], '--pending: only the members Patroni marked';
+    like $out, qr/^restarting the replicas \(db2, db3\) where a restart is pending\n/, 'said so';
+    { local $patronictl{rc} = 1; local $patronictl{err} = "Error: restart failed\n";
+      like exception(sub { mod()->cmd_restart }), qr/^patronictl restart failed: Error: restart failed$/, 'a failing patronictl stops with its words' }
+    like exception(sub { mod()->cmd_restart('--now') }), qr/usage: hearth db: unknown option '--now'/, 'a stray option is a usage error';
+    %patronictl = (); %rest = ();
+    like exception(sub { mod()->cmd_restart }), qr/^patroni is not answering on this node \(journalctl -u etcd\.service -u patroni\@18-main\.service\)/, 'patroni down: said';
+    rest_leader();
+}
+
+# ---- the doctor on the connections (Hearth::DB::connection_lines, the survey over this member's own socket): the pending
+#      restart in Patroni's words; the rest of it is t/06-db.t
+{
+    rest_leader();
+    $survey{max} = 100; $survey{rows} = "hearth|203.0.113.30|40\n";
+    is notes(mod()), 'max_connections 200 is set but PostgreSQL still runs with 100: `sudo hearth db restart` applies it (Patroni restarts the replicas first, the leader last, a few seconds each)', 'the configured limit not running yet: a note naming the verb and the order';
+    is problems(mod()), '', 'no problem while there is room';
+    $survey{rows} = "hearth|203.0.113.30|96\n";
+    like problems(mod()), qr/^max_connections 200 is set but PostgreSQL still runs with 100: .*\ndatabase connections: 96 of 100 in use \(96 %; the last 3 are the superuser's\): hearth from 203\.0\.113\.30: 96 -- /, 'past 95 %: both are problems';
+    %survey = (max => 200, rows => '');
+    is notes(mod()), '', 'in step and quiet: nothing';
+    ok !-e "$d/textfile", 'no textfile directory was made for db.prom';
 }
 
 # ---- the doctor

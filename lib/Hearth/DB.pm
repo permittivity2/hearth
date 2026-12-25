@@ -27,9 +27,24 @@ use Hearth::DB::Cluster ();
 #   hearth db psql     psql as the suite's role (or --superuser for postgres)
 #   hearth db migrate  apply pending schema migrations
 #   hearth db init     what reconcile does, by hand
+#   hearth db restart  restart PostgreSQL for a setting that needs one (max_connections): a Patroni cluster's
+#                      replicas first, its leader last; --pending only where a restart is pending
+#
+# The connection limit (docs/db.md, "Connections"): every Hearth daemon holds one idle connection to the suite's
+# database, so a suite of thirty nodes with three daemons each sits at ninety before anyone signs in, and
+# PostgreSQL's own default of 100 ran out in production (sign-ins and mail lookups refused with "remaining
+# connection slots are reserved"). features.db.max_connections, default 200, goes into the single node's
+# conf.d file and into the Patroni cluster's shared configuration; the doctor counts the connections in use
+# by role and by client node and speaks at 80 % (a note) and 95 % (a problem); db.prom carries the numbers.
 
 sub secrets_dir { return $ENV{HEARTH_SECRETS_DIR} // '/etc/hearth/secrets' }
 sub password_file { return secrets_dir() . '/db.password' }
+
+use constant MAX_CONNECTIONS_DEFAULT => 200;    # PostgreSQL's own is 100; about 3 per node of the suite plus the roles, with room (a few MB each)
+use constant MAX_CONNECTIONS_MIN     => 10;     # below that nothing of the suite fits (the superuser keeps 3 of them)
+use constant CONNECTIONS_NOTE_AT     => 0.80;   # in use / running limit: the doctor notes from here ...
+use constant CONNECTIONS_PROBLEM_AT  => 0.95;   # ... and calls it a problem from here
+use constant CONNECTIONS_TOP         => 5;      # how many holders ("hearth from 203.0.113.5: 5") the doctor names
 
 sub init ($self, %o) {
     $self->{runner}  = $o{runner};      # injectable command runner (tests)
@@ -37,6 +52,7 @@ sub init ($self, %o) {
     $self->{http}    = $o{http};        # injectable sub ($port, $path) -> { status, content } (tests; Patroni's and etcd's REST)
     $self->{role_connect} = $o{role_connect};   # injectable sub ($role, $pw, $dbname) -> error text or undef (tests; role_connect_error)
     $self->{sleep}   = $o{sleep};       # injectable sub ($seconds) (tests; the wait between retries of superuser SQL)
+    $self->{journal} = $o{journal};     # injectable sub (@lines) (tests; what hearth db restart writes to the journal)
 }
 
 sub verbs ($self) {
@@ -45,6 +61,7 @@ sub verbs ($self) {
         { name => 'psql',    args => '[--superuser] [psql args]', summary => "a psql session as the suite's role (or as postgres)", code => 'cmd_psql', root => 1 },
         { name => 'init',    summary => 'create the role, database and schema bookkeeping (what enable does)', code => 'cmd_init', root => 1 },
         { name => 'migrate', args => '[<module>]', summary => 'apply pending schema migrations', code => 'cmd_migrate', root => 1 },
+        { name => 'restart', args => '[--pending]', summary => 'restart PostgreSQL for a setting that needs it (a cluster: the replicas first, the leader last; --pending: only where one is pending)', code => 'cmd_restart', root => 1 },
     );
 }
 
@@ -54,6 +71,15 @@ sub runner ($self) { return $self->{runner} // \&run_cmd }
 sub manager ($self) { return $self->fcfg->{manager} // 'systemd' }
 sub patroni ($self) { return $self->manager eq 'patroni' ? 1 : 0 }
 sub db_cfg ($self) { return $self->config->load->{database} }
+# features.db.max_connections, or the default; check() says when the value is not a number
+sub max_connections ($self) { my $v = $self->fcfg->{max_connections}; return (defined $v && $v =~ /^\d+$/ && $v >= MAX_CONNECTIONS_MIN) ? $v + 0 : MAX_CONNECTIONS_DEFAULT }
+# one line into the journal (ident hearth, as the fleet's lines: journalctl -t hearth)
+sub journal ($self, @l) {
+    return $self->{journal}->(@l) if $self->{journal};
+    require Sys::Syslog;
+    Sys::Syslog::openlog('hearth', 'ndelay,pid', 'daemon') unless $self->{syslog}++;
+    Sys::Syslog::syslog('info', '%s', "db $_") for @l;
+}
 
 # ---- the Patroni cluster's hooks (Hearth::DB::Cluster); every one a no-op under manager systemd ----
 
@@ -102,6 +128,8 @@ sub check ($self) {
     push @problems, "listen address '$_' is not an IPv4 address" for grep { !Hearth::Util::valid_ipv4($_) } $self->listen_addrs;
     push @problems, "allow network '$_' must be like 203.0.113.0/24" for grep { !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/ } $self->allow_nets;
     push @problems, 'allow lists networks but listen names no address: nobody can reach the cluster from outside' if scalar($self->allow_nets) && !scalar($self->listen_addrs) && !$self->patroni;
+    push @problems, 'max_connections must be a whole number of connections, at least ' . MAX_CONNECTIONS_MIN . ' (the default is ' . MAX_CONNECTIONS_DEFAULT . ': about three per node of the suite, plus the roles)'
+        if defined $self->fcfg->{max_connections} && ($self->fcfg->{max_connections} !~ /^\d+$/ || $self->fcfg->{max_connections} < MAX_CONNECTIONS_MIN);
     my ($cp, $cn) = Hearth::DB::Cluster::check($self);
     push @problems, @$cp;
     push @notes, @$cn;
@@ -132,7 +160,85 @@ sub check ($self) {
             }
         }
     }
+    # the connections: how full the limit is, by role and client node, and a configured limit postgres does not run yet --
+    # this node's own postgres over the socket (a Patroni member's own copy: the leader's is where the clients are); the
+    # numbers go to db.prom for the metrics server while here
+    if (my $s = $self->connection_survey) {
+        my ($sp, $sn) = $self->connection_lines($s);
+        push @problems, @$sp;
+        push @notes, @$sn;
+        $self->write_metrics($s);
+    }
     return Hearth::Exporters::merge_check($self, { problems => \@problems, notes => \@notes });
+}
+
+# ---- the connections: in use against the limit, by role and by client node ------------------------------
+#
+# PostgreSQL refuses the client past max_connections (the last superuser_reserved_connections of them, 3, are
+# the superuser's: "remaining connection slots are reserved" is that), and every Hearth daemon keeps one idle
+# connection open for its life: the login and the API on a login node, five on a search node, a pdns per dns
+# node, bad-ips on every node. The count is taken from this node's own postgres over the socket as postgres --
+# root; a plain user's `hearth status` gets nothing and says nothing -- in two queries: the running limit, then
+# the client backends grouped by role and client address (the socket counts as "local").
+
+use constant SURVEY_SQL => "SELECT usename, coalesce(host(client_addr), 'local'), count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2";
+
+# { max, reserved, used, rows => [ { role, client, n }, ... ] } (rows by size), or undef when postgres does not answer here
+sub connection_survey ($self) {
+    my $port = $self->local_port // return undef;
+    my @psql = ('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c');
+    my ($rc, $out) = $self->runner->(@psql, "SELECT current_setting('max_connections'), current_setting('superuser_reserved_connections')");
+    return undef unless $rc == 0 && ($out // '') =~ /^\s*(\d+)\|(\d+)\s*$/;
+    my %s = (max => $1 + 0, reserved => $2 + 0, used => 0, rows => []);
+    ($rc, $out) = $self->runner->(@psql, SURVEY_SQL);
+    return undef unless $rc == 0;
+    for my $line (split /\n/, $out // '') {
+        my ($role, $client, $n) = split /\|/, $line, -1;
+        next unless defined $n && $n =~ /^\d+$/;
+        push @{ $s{rows} }, { role => $role, client => $client, n => $n + 0 };
+        $s{used} += $n;
+    }
+    return \%s;
+}
+
+# the doctor's words (problems, notes): the configured limit postgres does not run yet -- a restart is pending, and
+# only the verb does it --, and the limit filling up: a note from 80 %, a problem from 95 %, with the biggest holders
+# by role and client node, so the fix is plain (which daemon, which node)
+sub connection_lines ($self, $s) {
+    my (@p, @n);
+    return (\@p, \@n) unless $s && $s->{max};
+    my $share = $s->{used} / $s->{max};
+    if ($self->max_connections != $s->{max}) {
+        my $how = $self->patroni ? 'Patroni restarts the replicas first, the leader last, a few seconds each' : 'postgresql restarts, a few seconds';
+        push @{ $share > CONNECTIONS_NOTE_AT ? \@p : \@n }, 'max_connections ' . $self->max_connections . " is set but PostgreSQL still runs with $s->{max}: `sudo hearth db restart` applies it ($how)";
+    }
+    if ($share >= CONNECTIONS_NOTE_AT) {
+        my @rows = @{ $s->{rows} };
+        my @top = map { ($_->{client} eq 'local' ? "$_->{role} over the socket" : "$_->{role} from $_->{client}") . ": $_->{n}" } splice(@rows, 0, CONNECTIONS_TOP);
+        my $more = 0; $more += $_->{n} for @rows;
+        push @{ $share >= CONNECTIONS_PROBLEM_AT ? \@p : \@n },
+            sprintf('database connections: %d of %d in use (%.0f %%; the last %d are the superuser\'s): %s%s -- features.db.max_connections raises the limit (about three per node of the suite, plus the roles)',
+                    $s->{used}, $s->{max}, 100 * $share, $s->{reserved}, join(', ', @top), ($more ? " and $more more" : ''));
+    }
+    return (\@p, \@n);
+}
+
+# db.prom for the node exporter's textfile collector (docs/metrics-exposed.md): the running limit, the configured one (a
+# difference is a pending restart), the connections in use, and one series per role and client address
+sub metrics_file ($self) { return Hearth::Exporters::textfile_dir() . '/db.prom' }
+sub metrics_text ($self, $s) {
+    my $q = sub ($v) { return ($v // '') =~ s/(["\\])/\\$1/gr };
+    my @l = ('# HELP hearth_db_max_connections The max_connections this node\'s PostgreSQL runs with.', '# TYPE hearth_db_max_connections gauge', "hearth_db_max_connections $s->{max}",
+             '# HELP hearth_db_max_connections_configured features.db.max_connections as hearth apply set it; a difference from the running value is a pending restart.', '# TYPE hearth_db_max_connections_configured gauge', 'hearth_db_max_connections_configured ' . $self->max_connections,
+             '# HELP hearth_db_connections_used Client connections open on this node\'s PostgreSQL (pg_stat_activity, client backends).', '# TYPE hearth_db_connections_used gauge', "hearth_db_connections_used $s->{used}",
+             '# HELP hearth_db_connections Client connections by database role and by the client\'s address (local: over the socket).', '# TYPE hearth_db_connections gauge');
+    push @l, map { sprintf('hearth_db_connections{role="%s",client="%s"} %d', $q->($_->{role}), $q->($_->{client}), $_->{n}) } @{ $s->{rows} };
+    return join("\n", @l) . "\n";
+}
+# into the textfile directory when it is there (the metrics feature brought it); 1 when written. Never dies: the numbers are a courtesy
+sub write_metrics ($self, $s) {
+    return 0 unless -d Hearth::Exporters::textfile_dir();
+    return eval { spew_atomic($self->metrics_file, $self->metrics_text($s), 0644); 1 } ? 1 : 0;
 }
 
 # The suite's role cannot authenticate while the superuser opens this node's postgres over the socket: the role's
@@ -201,7 +307,8 @@ sub exporter_setup ($self) {
 #       listen: [203.0.113.9]       # addresses postgres binds besides localhost (default: none)
 #       allow: [203.0.113.0/24]     # networks that may connect with a password (scram-sha-256)
 #
-# Written as the cluster's conf.d/hearth.conf and a pg_hba line; a change restarts postgres.
+# Written as the cluster's conf.d/hearth.conf (with max_connections, which postgres reads at start as well) and a
+# pg_hba line; a change restarts postgres -- the pool of one has no replica to keep up, a restart is seconds.
 
 sub listen_addrs ($self) { my $l = $self->fcfg->{listen} // []; return map { lc } (ref $l eq 'ARRAY' ? @$l : ($l)) }
 sub allow_nets ($self) { my $a = $self->fcfg->{allow} // []; return (ref $a eq 'ARRAY' ? @$a : ($a)) }
@@ -216,7 +323,10 @@ sub pg_conf_dir ($self, $cluster) { return ($self->{pg_etc} // $ENV{HEARTH_PG_ET
 
 sub cluster_access_conf ($self) {
     my @l = ('localhost', $self->listen_addrs);
-    return "# Managed by hearth (db feature) -- do not edit; change features.db.listen and run `hearth apply`.\nlisten_addresses = '" . join(', ', @l) . "'\n";
+    return "# Managed by hearth (db feature) -- do not edit; change features.db.listen or features.db.max_connections and run `hearth apply`.\n"
+         . "listen_addresses = '" . join(', ', @l) . "'\n"
+         . "# every Hearth daemon holds one idle connection: about three per node of the suite, plus the roles (docs/db.md, Connections)\n"
+         . 'max_connections = ' . $self->max_connections . "\n";
 }
 
 # the pg_hba lines hearth owns (between markers), replacing any earlier set
@@ -234,13 +344,10 @@ sub apply_cluster_access ($self, $online) {
     my $dir = $self->pg_conf_dir($online);
     return 0 unless -d $dir;
     my $conf = "$dir/conf.d/hearth.conf";
-    my $want = $self->cluster_access_conf;
-    if ($self->listen_addrs || -f $conf) {
-        if (!$self->listen_addrs) { if (-f $conf) { unlink $conf unless $self->dry_run; $changed = 1 } }
-        elsif (!-f $conf || slurp($conf) ne $want) {
-            unless ($self->dry_run) { make_path("$dir/conf.d"); spew_atomic($conf, $want, 0644); my ($u, $g) = ((getpwnam('postgres'))[2], (getgrnam('postgres'))[2]); chown $u, $g, $conf if defined $u && $> == 0 }
-            $changed = 1;
-        }
+    my $want = $self->cluster_access_conf;            # always there now: max_connections has a value whether or not listen is set
+    if (!-f $conf || slurp($conf) ne $want) {
+        unless ($self->dry_run) { make_path("$dir/conf.d"); spew_atomic($conf, $want, 0644); my ($u, $g) = ((getpwnam('postgres'))[2], (getgrnam('postgres'))[2]); chown $u, $g, $conf if defined $u && $> == 0 }
+        $changed = 1;
     }
     my $hba = "$dir/pg_hba.conf";
     if (-f $hba) {
@@ -331,7 +438,7 @@ sub reconcile ($self) {
     }
     if ($self->apply_cluster_access($online)) {
         my @l = $self->listen_addrs;
-        push @changed, 'postgres listens on ' . (@l ? join(', ', 'localhost', @l) : 'localhost only') . (scalar($self->allow_nets) ? ', allows ' . join(', ', $self->allow_nets) : '');
+        push @changed, 'postgres listens on ' . (@l ? join(', ', 'localhost', @l) : 'localhost only') . (scalar($self->allow_nets) ? ', allows ' . join(', ', $self->allow_nets) : '') . ', max_connections ' . $self->max_connections;
         unless ($self->dry_run) {
             my ($rc, $out, $err) = $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'postgresql.service');
             die "postgresql restart failed: " . errmsg($err || $out) . "\n" if $rc != 0;
@@ -375,6 +482,9 @@ sub reconcile_patroni ($self) {
         push @changed, "database: block written (config.d/database.yml): $host";
     }
     return (@changed, $self->exporter_setup) unless Hearth::DB::Cluster::is_leader($self);
+    # the parameters Hearth owns in the cluster's shared configuration (max_connections): edit-config when the running
+    # cluster has another value; never a restart (Hearth::DB::Cluster::sync_parameters says what applies it)
+    push @changed, Hearth::DB::Cluster::sync_parameters($self);
     my $port = Hearth::DB::Cluster::PG_PORT;
     my ($have_role, @rc) = $self->_ensure_role_and_db($port, $pw, $new_pw);
     push @changed, @rc;
@@ -709,6 +819,47 @@ sub cmd_init ($self, @args) {
     $self->say(@changed ? map { "  $_" } @changed : 'nothing to do');
     $self->say("this node is not the cluster's leader: the role's password and the migrations are the leader's to do (hearth db status names it)")
         if $self->patroni && !Hearth::DB::Cluster::is_leader($self);
+    return 0;
+}
+
+# A restart for a setting PostgreSQL reads at start (max_connections). On a Patroni cluster: `patronictl restart
+# <scope> <members> --force` for the replicas first, then for the leader -- a replica must never run a smaller
+# max_connections than its leader, so the order matters, and patronictl's own order is the members' names --,
+# each a few seconds; with --pending patronictl restarts only the members Patroni marked (the others answer that
+# the conditions are not met, which is fine). On a single node: postgresql.service, with --pending only when
+# pg_settings says a setting waits. Every command goes to the journal.
+sub cmd_restart ($self, @args) {
+    my $o = $self->getopts(\@args, 'pending');
+    die "usage: hearth db restart [--pending]\n" if @args;
+    my @flag = ($o->{pending} ? ('--pending') : ());
+    if ($self->patroni) {
+        my $ver = Hearth::DB::Cluster::pg_version($self) // die "no PostgreSQL server is installed here\n";
+        my $st = Hearth::DB::Cluster::cluster_state($self) // die 'patroni is not answering on this node (journalctl -u ' . join(' -u ', Hearth::DB::Cluster::units($self)) . ")\n";
+        my @members = grep { defined $_->{name} } @{ $st->{members} };
+        my @leader   = map { $_->{name} } grep { ($_->{role} // '') =~ /leader|primary|master/ } @members;
+        my @replicas = map { $_->{name} } grep { ($_->{role} // '') !~ /leader|primary|master/ } @members;
+        die "the cluster has no members Patroni knows of\n" unless @members;
+        for my $set ([ 'the replicas', @replicas ], [ 'the leader', @leader ]) {
+            my ($what, @names) = @$set;
+            next unless @names;
+            my @cmd = ('patronictl', '-c', Hearth::DB::Cluster::config_file($self, $ver), 'restart', Hearth::DB::Cluster::scope($self, $ver), @names, @flag, '--force');
+            $self->say("restarting $what (" . join(', ', @names) . ')' . ($o->{pending} ? ' where a restart is pending' : ''));
+            my ($rc, $out, $err) = $self->runner->(@cmd);
+            $self->journal("restart: @cmd -> " . ($rc == 0 ? 'ok' : "failed ($rc)") . (length($out // '') ? ': ' . join(' / ', grep { length } split /\n/, $out) : ''));
+            die "patronictl restart failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+            $self->say(map { "  $_" } grep { length } split /\n/, $out // '');
+        }
+        return 0;
+    }
+    my $port = $self->local_port // die "no postgresql cluster is online here\n";
+    if ($o->{pending}) {
+        my ($rc, $out) = $self->runner->('runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', $port, '-d', 'postgres', '-c', 'SELECT count(*) FROM pg_settings WHERE pending_restart');
+        if ($rc == 0 && ($out // '') =~ /^\s*0\s*$/) { $self->say('no setting waits for a restart'); return 0 }
+    }
+    my ($rc, $out, $err) = $self->runner->('systemctl', '--no-ask-password', 'restart', '--', 'postgresql.service');
+    $self->journal('restart: systemctl restart postgresql.service -> ' . ($rc == 0 ? 'ok' : "failed ($rc)"));
+    die "postgresql restart failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+    $self->say('restarted postgresql.service');
     return 0;
 }
 

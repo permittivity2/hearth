@@ -20,6 +20,54 @@ database:
 Point that block at a remote cluster or a pgbouncer by hand when the data lives elsewhere; the
 local `db` feature then stays off.
 
+## Connections
+
+```yaml
+features:
+  db:
+    max_connections: 200     # PostgreSQL's connection limit (default 200; PostgreSQL's own default is 100)
+```
+
+**Every Hearth daemon holds one idle connection** to the suite's database for its whole life: the login
+daemon and the API on a login node, five on a search node, a PowerDNS backend per dns node, Postfix and
+Dovecot's lookups on the mail pool, bad-ips on every node, the exporters. The rule of thumb is **about three
+per node of the suite, plus the roles' own** (pdns, badips, mail, roundcube) and a handful for `hearth`
+itself, backups and `psql` sessions -- a suite of thirty nodes sits near a hundred before anyone signs in.
+PostgreSQL's own default of 100 is what the daemons ran out of in production: past the limit the next
+sign-in and the next mail lookup are refused (`remaining connection slots are reserved for roles with the
+SUPERUSER attribute`) and a fleet upgrade stops half way. So the feature sets **`max_connections`, default
+200**: room for a suite of that size, and no higher by default because every connection, idle or not, costs
+a few MB of RAM on the database node (a slot's backend process) -- raise it when the suite grows, on a node
+with the memory for it. The last `superuser_reserved_connections` of the slots (PostgreSQL's 3; Hearth does
+not change it) are the superuser's, so `hearth db psql --superuser` still gets in when the suite has filled
+the rest.
+
+Where it lands: on a **single node**, in the cluster's `conf.d/hearth.conf` beside `listen_addresses`,
+and a changed value restarts `postgresql.service` at once as a listen change does (the pool of one has no
+replica to keep up; a restart is seconds). On a **Patroni cluster** it is one of the settings every member
+shares (`bootstrap.dcs.postgresql.parameters`, below): seeded when the cluster is made, and when the config's
+value is not what the running cluster has, `hearth apply` on the leader puts it in with `patronictl
+edit-config --set postgresql.parameters.max_connections=N --force` -- once, from the leader -- and reports
+**`pending restart`**: PostgreSQL reads this setting at start, every member keeps running with the old value
+until it is restarted, and Hearth never restarts a cluster's PostgreSQL by itself. **`sudo hearth db
+restart`** does it when you choose the moment: the replicas first, the leader last (a replica must never run a
+smaller `max_connections` than its leader, or it cannot follow it), each a few seconds; `--pending` restarts
+only the members Patroni marked. Until then the doctor says `max_connections 200 is set but PostgreSQL still
+runs with 100: sudo hearth db restart applies it (Patroni restarts the replicas first, the leader last, a few
+seconds each)` -- a note while there is room, a problem once the connections in use pass 80 % of what runs.
+
+**The doctor counts the connections** (`hearth status`, `hearth doctor`, the monitor; this node's own
+PostgreSQL over the socket, as root): the client backends in `pg_stat_activity` against the running
+`max_connections`, grouped by role and by the client node they come from. From **80 %** a note, from **95 %**
+a problem, each naming the five biggest holders so the fix is plain: `database connections: 165 of 200 in
+use (82 %; the last 3 are the superuser's): hearth from 203.0.113.5: 60, pdns from 203.0.113.7: 40, badips
+from 203.0.113.8: 30, ... and 5 more -- features.db.max_connections raises the limit (about three per node of
+the suite, plus the roles)`. The same numbers go to the metrics server as `db.prom` (`hearth_db_connections_used`,
+`hearth_db_max_connections`, `hearth_db_max_connections_configured`, `hearth_db_connections{role,client}`;
+`docs/metrics-exposed.md`), where the **Database** dashboard graphs them and the alert
+`DatabaseConnectionsNearLimit` mails at four fifths of the limit for ten minutes (`docs/metrics.md`). A
+Patroni member reports its own copy: the leader's numbers are the ones that matter, a replica's are a few.
+
 ## Managers
 
 `features.db.manager` picks who owns postgres on this node:
@@ -82,7 +130,9 @@ noted when missing); a cluster block under manager systemd is a problem.
      `/etc/postgresql/<ver>/main` --, the etcd3 hosts, the REST API on `0.0.0.0:8008` (the loopback
      for the leader check, the fleet address for the other members), the passwords from the secrets,
      `pg_hba` for the socket (peer), the loopback, the fleet network (the suite's role, and
-     `features.db.allow` if set) and replication from each member, `use_pg_rewind`, slots, and
+     `features.db.allow` if set) and replication from each member, `use_pg_rewind`, slots, the
+     parameters every member shares (`bootstrap.dcs.postgresql.parameters`: `max_connections` from
+     `features.db.max_connections`, "Connections" above), and
      `bootstrap.post_init: /usr/libexec/hearth/hearth-db-post-init`. The unit is the package's
      template, `patroni@<ver>-main.service`, gated under `hearth.target`, with a drop-in that orders
      it after etcd and makes it restart on failure.
@@ -125,13 +175,19 @@ hearth status --json                  the db row carries `cluster: { scope, lead
 sudo patronictl -c /etc/patroni/18-main.yml list        Patroni's own view
 sudo patronictl -c /etc/patroni/18-main.yml switchover  a planned move of the leader (and the vip)
 sudo patronictl -c /etc/patroni/18-main.yml edit-config the cluster's shared settings (ttl, parameters): kept in
-                                                        etcd after the bootstrap, not in the file Hearth writes
+                                                        etcd after the bootstrap, not in the file Hearth writes --
+                                                        max_connections is Hearth's: hearth apply on the leader sets it
+                                                        from the config, hearth db restart applies it
+sudo hearth db restart [--pending]                      restart PostgreSQL on every member for a setting that needs it,
+                                                        the replicas first and the leader last (--pending: only where
+                                                        Patroni marked one); each command in the journal (journalctl -t hearth)
 etcdctl endpoint health; etcdctl member list             the DCS
 ```
 
 The doctor (`hearth status`, `hearth doctor`, the monitor) says: etcd not healthy on this node;
 Patroni not answering; postgres not running under it; the cluster has no leader; this replica more
-than 16 MB (or an unknown amount) behind; `database.host` not the vip (a note). Two more from the race of a
+than 16 MB (or an unknown amount) behind; `database.host` not the vip (a note); the connections in use
+against the limit and a `max_connections` the members do not run yet ("Connections" above). Two more from the race of a
 fresh trio: on the **leader**, when the probe as `hearth` fails to authenticate while the superuser opens the
 socket, *the hearth role's password in the database is not the one in /etc/hearth/secrets/db.password: hearth
 apply resets it* (members enabled with secrets of their own, aligned by `export | import` afterwards, look like
@@ -210,6 +266,10 @@ sudo hearth db psql [args]       psql as the suite's role (password from the sec
 sudo hearth db psql --superuser  psql as postgres: the local cluster, or the configured database over the network
 sudo hearth db init              what enable does: role, database, config block, migrations (idempotent)
 sudo hearth db migrate [module]  apply pending schema migrations
+sudo hearth db restart [--pending]   restart PostgreSQL for a setting it reads at start (max_connections): on a Patroni
+                                 cluster the replicas first, the leader last, each a few seconds (--pending: only the
+                                 members Patroni marked); on a single node postgresql.service (--pending: only when
+                                 pg_settings says a setting waits). Every command goes to the journal (journalctl -t hearth).
 ```
 
 ## Schema migrations

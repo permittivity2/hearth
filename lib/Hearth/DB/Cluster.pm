@@ -37,8 +37,10 @@ use Hearth::VIP ();
 #                                 for the leader check, the fleet address for the other members), the
 #                                 superuser and replication passwords from /etc/hearth/secrets (carried
 #                                 by hearth export | hearth import), pg_hba for the members and the
-#                                 fleet network, and bootstrap.post_init = hearth-db-post-init, which
-#                                 makes the hearth role and database and the prometheus role
+#                                 fleet network, bootstrap.dcs with the settings every member shares
+#                                 (max_connections from features.db.max_connections; "the DCS" below),
+#                                 and bootstrap.post_init = hearth-db-post-init, which makes the hearth
+#                                 role and database and the prometheus role
 #   postgresql.service, postgresql@<ver>-<name>.service   MASKED: Patroni starts postgres, nobody else
 # The stock postgresql package would make a `main` cluster of its own on install: Hearth tells
 # postgresql-common not to (createcluster.d/hearth.conf, written before the install), and drops one
@@ -267,6 +269,47 @@ sub stuck_text ($why) {
     return $t;
 }
 
+# ---- the cluster's shared configuration (the DCS) ---------------------------------------------------
+#
+# Patroni keeps the settings every member must agree on in etcd: the timings and the PostgreSQL parameters
+# a replica must not run lower than its leader (max_connections among them). The bootstrap.dcs block of the
+# file above seeds it once, when the cluster is first made; a cluster that exists reads nothing from that
+# block any more, so a changed value reaches it through `patronictl edit-config` -- which is what `hearth
+# apply` on the leader does for the parameters Hearth owns (sync_parameters). Every member then marks its
+# restart as pending and keeps running with the old value: nobody restarts PostgreSQL by itself. `hearth db
+# restart` does, the replicas first and the leader last (a replica with a smaller max_connections than its
+# leader cannot follow it), and the doctor says so until then.
+
+# the parameters Hearth owns in the DCS, from the config: what the bootstrap seeds and what apply keeps in step
+sub dcs_parameters ($mod) { return (max_connections => $mod->max_connections) }
+# PostgreSQL's own value where the DCS names none (Patroni sets the same)
+use constant PG_DEFAULTS => { max_connections => 100 };
+
+# the cluster's dynamic configuration as Patroni keeps it (GET /config): { ttl, loop_wait, ..., postgresql => { parameters => {...} } }, or undef
+sub dynamic_config ($mod) { my $r = http($mod, REST_PORT, '/config'); return ref $r->{data} eq 'HASH' ? $r->{data} : undef }
+
+# the parameters Hearth owns, into the running cluster when they differ (the leader's apply, once per change):
+# `patronictl edit-config --set postgresql.parameters.<name>=<value> --force` through the runner. Never a
+# restart. Returns @changed, each line naming the pending restart and the verb that does it.
+sub sync_parameters ($mod) {
+    my $ver = pg_version($mod) // return ();
+    my $dc = dynamic_config($mod) // return ();
+    my $have = ref $dc->{postgresql} eq 'HASH' && ref $dc->{postgresql}{parameters} eq 'HASH' ? $dc->{postgresql}{parameters} : {};
+    my %want = dcs_parameters($mod);
+    my @c;
+    for my $k (sort keys %want) {
+        my $running = $have->{$k} // PG_DEFAULTS->{$k};
+        next if defined $running && "$running" eq "$want{$k}";
+        unless ($mod->dry_run) {
+            my ($rc, $out, $err) = $mod->runner->('patronictl', '-c', config_file($mod, $ver), 'edit-config', scope($mod, $ver), '--set', "postgresql.parameters.$k=$want{$k}", '--force');
+            die "patronictl edit-config failed: " . errmsg($err || $out) . "\n" if $rc != 0;
+        }
+        push @c, "set $k $want{$k} in the cluster's shared configuration (was " . ($running // 'unset') . "): PostgreSQL needs a restart for it -- "
+               . 'pending restart; sudo hearth db restart applies it (the replicas first, the leader last, a few seconds each)';
+    }
+    return @c;
+}
+
 # ---- what Hearth writes ----------------------------------------------------------------------------
 
 sub etcd_env_text ($mod) {
@@ -311,6 +354,7 @@ sub patroni_yaml ($mod, $ver) {
     my ($su, $rep) = map { my $f = secrets_dir() . "/$_"; -f $f ? read_secret($f) : '<written on apply>' } SUPERUSER_SECRET, REPLICATION_SECRET;
     # with a vip postgres must bind an address that arrives later: every address, then; without one, its own
     my $listen = defined $vip ? '*:' . PG_PORT : "$own,127.0.0.1:" . PG_PORT;
+    my %params = dcs_parameters($mod);
     my @nets = grep { defined } (fleet_net($mod), $mod->allow_nets);
     my @hba = (
         hba_line('local', 'all', 'all', '', 'peer'),
@@ -327,7 +371,8 @@ sub patroni_yaml ($mod, $ver) {
           . "# (the scope is <version>-<cluster>, as pg_createcluster_patroni wants it), the etcd cluster of the same members,\n"
           . "# the REST API on every address (the leader check on the loopback, the other members on the fleet address).\n"
           . "# The dcs section is the cluster's shared configuration, written once at bootstrap: later changes are\n"
-          . "# `patronictl -c " . config_file($mod, $ver) . " edit-config`, not here.\n"
+          . "# `patronictl -c " . config_file($mod, $ver) . " edit-config`, not here -- `hearth apply` on the leader does that\n"
+          . "# for the parameters Hearth owns (max_connections, from features.db.max_connections); a restart applies them.\n"
           . "scope: $scope\n"
           . "namespace: /hearth/\n"
           . "name: $host\n"
@@ -355,6 +400,8 @@ sub patroni_yaml ($mod, $ver) {
           . "    postgresql:\n"
           . "      use_pg_rewind: true\n"
           . "      use_slots: true\n"
+          . "      parameters:\n"
+          . join('', map { "        $_: $params{$_}\n" } sort keys %params)
           . "\n"
           . "postgresql:\n"
           . "  create_replica_method:\n"

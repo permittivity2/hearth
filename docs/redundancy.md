@@ -178,7 +178,9 @@ on a disabled feature is inert); removing the last vip removes the file, stops a
   `features.webmail.mail_host` the mail pool's vip for IMAP and submission: `docs/webmail.md`, "Webmail on the web pool".
 - **drive** -- multi-active on shared storage, the purge on the vip holder: `docs/drive.md`.
 - **calendar / contacts** -- Radicale active/passive on `features.calendar.vip`: `docs/calendar.md`.
-- **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`: `docs/db.md`.
+- **db** -- Patroni + etcd, the leader holding `features.db.cluster.vip`; the settings every member shares
+  (`max_connections`, from `features.db.max_connections`) live in etcd, `hearth apply` on the leader keeps them
+  in step and `hearth db restart` applies them, the replicas first: `docs/db.md`.
 - **edge** -- every route an upstream of every node that serves it, the mail vip for IMAP, a vip's sites at the vip;
   `gateway`, the fleet's default route, floated between the edges, the holder forwarding and NATing: `docs/edge.md`.
 - **fleet** -- what a node reports about its vips, and the fleet screen: `docs/fleet.md`.
