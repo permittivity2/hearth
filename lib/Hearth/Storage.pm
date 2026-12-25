@@ -203,7 +203,7 @@ sub check ($mod, $path, $user) {
 # ---- a directory on a store, seen and removed as the store's owner ------------------------------
 
 # Root in an unprivileged container is a foreign user to the storage server (squashed to nobody): it cannot open
-# the mailboxes (vmail 2770, Dovecot's 2700 domain directories), the drive (hearth-drive:www-data 2770) or the
+# the mailboxes (vmail 2770, Dovecot's 2700 domain directories), the drive (hearth-drive:www-data 2750) or the
 # collections (radicale 0750 under 0770). The owner can, and every node gives it the same pinned uid. When this
 # process is root and the user exists here, a look or a removal goes through runuser as that user; otherwise (a
 # test, a local store read as ourselves) in-process -- never both, so a test's fake runner sees the exact command.

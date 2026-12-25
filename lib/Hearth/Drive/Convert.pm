@@ -4,13 +4,16 @@ use Encode ();
 use Unicode::Normalize qw(NFC);
 use Time::HiRes ();
 use File::Copy ();
-use Hearth::Drive::Trash;
+use JSON::PP ();
 use Hearth::Drive::Store;
 
-# Moving an account's folder between the two layouts (docs/drive.md, "The layout on disk"), and the checks that go
-# with the new one. Everything here is a function over a Hearth::Drive::Store (its dbh and root) and one account,
-# run AS THE FOLDER'S OWNER by the verbs in Hearth::Drive (on shared storage root reads nothing); each returns a
-# report of counts -- never a file's name, except the renames the operator must know about.
+# Moving an account's folder from the old tree layout (names on the disk, what every folder had before 0.97.0) to
+# blobs-v1 (docs/drive.md, "The layout on disk"), and the checks that go with the new one. Everything here is a
+# function over a Hearth::Drive::Store (its dbh and root) and one account, run AS THE FOLDER'S OWNER by the verbs in
+# Hearth::Drive (on shared storage root reads nothing); each returns a report of counts -- never a file's name, except
+# the renames the operator must know about. This file is the one place that still reads a tree: the walk of its
+# folders and the page's old trash (<home>/.Trash/ with its record .Trash/.meta.json, { "<name here>": { name, from,
+# at } }) live here and nowhere else, for the suite that upgrades from 0.98 and runs `hearth drive convert` once.
 #
 #   convert($store, $id, dry_run => 0|1)   the tree layout -> blobs-v1: every file becomes a row and a blob, every
 #                                          folder a row, .Trash/ the trashed rows; the rows the 0.84.0 index wrote are
@@ -21,14 +24,14 @@ use Hearth::Drive::Store;
 #                                          whose blobs are not there yet and files still in the tree -- the next run
 #                                          finds the files, matches the rows, moves the bytes and goes on. The
 #                                          marker .hearth-layout is written last.
-#   back($store, $id, dry_run => 0|1)      the inverse: the tree rebuilt from the rows by rename() of every blob to
-#                                          its path, .Trash/ and its record from the trashed rows, the marker removed;
-#                                          the live rows stay as the index's rows (parent_id and blob cleared).
 #   fsck($store, $id, fix => 0|1)          every file row has its blob and the size matches; every blob has a row;
 #                                          tmp/ older than a day is removed with fix; an orphan blob is moved to
-#                                          lost/ with fix (never deleted).
+#                                          lost/ with fix (never deleted); the modes under the folder are what the
+#                                          Store says (tightened with fix).
 #   export($store, $id, $dir)              a readable tree of the account's files under $dir, the trash under Trash/
 #                                          (for a tree account: a plain copy).
+#   import_tree($store, $id, $src, %o)     the other way: a directory tree from another system into the account's rows
+#                                          and blobs (hearth drive import).
 # Names on the disk of the tree layout are UTF-8 bytes; the rows hold characters in NFC. Blob paths are ASCII.
 
 our $ABORT_AFTER;          # a test's hook: die once this many files have been moved (a conversion cut short)
@@ -37,8 +40,8 @@ use constant STORE_MARK => '.hearth-store';     # inside blobs/, tmp/ and lost/:
 
 sub _b ($s) { return Encode::encode('UTF-8', $s) }
 sub _c ($b) { return eval { Encode::decode('UTF-8', $b, Encode::FB_CROAK | Encode::LEAVE_SRC) } // $b }
-sub _mkdir ($dir) { return 1 if -d $dir; mkdir $dir, 0770 or -d $dir or die "cannot create $dir: $!\n"; return 1 }
-sub _mark ($dir) { _mkdir($dir); my $m = "$dir/" . STORE_MARK; unless (-f $m) { open my $fh, '>', $m or die "cannot write $m: $!\n"; print {$fh} "blobs-v1\n"; close $fh; chmod 0660, $m } return 1 }
+sub _mkdir ($dir, $mode = Hearth::Drive::Store::MODE_DIR) { return 1 if -d $dir; mkdir $dir, $mode or -d $dir or die "cannot create $dir: $!\n"; return 1 }
+sub _mark ($dir) { _mkdir($dir, $dir =~ m{/blobs$} ? Hearth::Drive::Store::MODE_DIR : Hearth::Drive::Store::MODE_PRIVATE); my $m = "$dir/" . STORE_MARK; unless (-f $m) { open my $fh, '>', $m or die "cannot write $m: $!\n"; print {$fh} "blobs-v1\n"; close $fh; chmod Hearth::Drive::Store::MODE_FILE, $m } return 1 }
 sub _ours ($home, $name) { return (-d "$home/$name" && -f "$home/$name/" . STORE_MARK) ? 1 : 0 }
 sub _mb ($b) { return sprintf('%.1f MB', ($b // 0) / 1048576) }
 
@@ -85,13 +88,28 @@ sub convert ($store, $id, %o) {
             $n{"${t}_dropped"} = $dbh->do("DELETE FROM drive.$t WHERE account_id = ? AND item_id IS NULL", undef, $id) + 0;
         }
         $n{leftovers} = _rmdirs($ctx, $home, 1);
+        $store->check_modes($id, fix => 1);          # the home itself was 2770 in the tree layout; the blobs are chmod'ed as they move
         $store->set_layout($id, 'blobs-v1');
-        my ($bytes, $files) = $store->usage($id);
-        eval { $store->set_usage($id, $bytes, $files) };
     }
     $n{seconds} = sprintf('%.1f', Time::HiRes::time - $t0) + 0;
     $n{ok} = 1;
     return \%n;
+}
+
+# a free name under $parent for an entry that must be renamed: "$name (2)", (3) ... -- a row of a candidate name that a run cut
+# short left without its bytes (a file row whose blob is not on the disk) is not in the way: it is the row this entry got
+# last time, and _upsert matches and reuses it, so a resumed run renames to the same name and leaves no row behind
+sub _free_row_name ($store, $parent, $name, $seen) {
+    my $busy = sub ($n) {
+        return 1 if $seen->{ lc $n };
+        my $c = $store->child($parent, $n) or return 0;
+        return 1 if $c->{is_dir} || !defined $c->{blob};
+        return -e $store->blob_path_of($c->{account_id}, $c->{blob}) ? 1 : 0;
+    };
+    my ($base, $ext) = $name =~ /^(.+?)(\.[^.]*)?$/;
+    $ext //= '';
+    for my $i (2 .. 9999) { my $n = "$base ($i)$ext"; return $n unless $busy->($n) }
+    return "$base " . time . $ext;
 }
 
 # one folder of the tree: its entries become rows (the sub-folders' rows and the files' rows in one transaction,
@@ -120,7 +138,7 @@ sub _convert_dir ($ctx, $dir, $parent, $rel_disk, $top = 0) {
         # for another entry that this name would collide with (its rel says which entry it is) -- the later one is renamed
         my $taken = $store->child($parent, $nfc);
         if ($seen{ lc $nfc }++ || ($taken && $taken->{rel} ne (length $parent->{rel} ? "$parent->{rel}/$nfc" : $nfc))) {
-            my $free = $store->free_name($parent, $nfc, map { $_ => 1 } keys %seen);
+            my $free = _free_row_name($store, $parent, $nfc, \%seen);
             push @{ $n->{renames} }, [ $rd, $free, 'a name differing only by case or form from another in the folder' ];
             $nfc = $free;
             $seen{ lc $nfc }++;
@@ -144,6 +162,7 @@ sub _convert_dir ($ctx, $dir, $parent, $rel_disk, $top = 0) {
         my $dest = $store->blob_path_of($ctx->{id}, $f->{row}{blob});
         _mkdir($dest =~ s{/[^/]+$}{}r);
         rename $f->{path}, $dest or die "cannot move a file into the store: $!\n";
+        chmod Hearth::Drive::Store::MODE_FILE, $dest;
         if (my $old = $f->{row}{_old_blob}) { my $op = $store->blob_path_of($ctx->{id}, $old); unlink $op if defined $op }
         $n->{files}++; $n->{bytes} += $f->{size};
         die "aborted after $n->{files} files (a test)\n" if defined $ABORT_AFTER && $n->{files} >= $ABORT_AFTER;
@@ -187,15 +206,43 @@ SQL
     return \%row;
 }
 
+# the page's old trash, read for the conversion: <home>/.Trash/ and its record. What is here, newest first:
+# { name (here), orig, from, at, kind => file|folder|link, size }; every value of the record is checked before use
+sub _trash_dir ($home) { return "$home/.Trash" }
+sub _trash_meta_path ($home) { return _trash_dir($home) . '/.meta.json' }
+sub _ok_user_name ($n) { return defined $n && Hearth::Drive::Store::user_name_ok($n) }
+sub _ok_rel ($rel) {
+    my @p = split m{/+}, $rel // '';
+    for (@p) { return 0 if !length || $_ eq '.' || $_ eq '..' || /[\x00-\x1f\x7f]/ }
+    return 0 if @p && $p[0] eq '.Trash';
+    return 1;
+}
+sub _trash_entries ($home) {
+    my $dir = _trash_dir($home);
+    opendir my $dh, $dir or return [];
+    my $meta = -f _trash_meta_path($home) ? eval { JSON::PP->new->utf8->decode(do { local (@ARGV, $/) = (_trash_meta_path($home)); <> }) } : undef;
+    $meta = {} unless ref $meta eq 'HASH';
+    my @out;
+    for my $b (grep { !/^\./ } readdir $dh) {
+        my @st = lstat "$dir/$b" or next;
+        my $n = _c($b);
+        my $e = ref $meta->{$n} eq 'HASH' ? $meta->{$n} : {};
+        my $kind = -l _ ? 'link' : -d _ ? 'folder' : 'file';
+        push @out, { name => $n, orig => (_ok_user_name($e->{name}) ? $e->{name} : $n), from => (defined $e->{from} && _ok_rel($e->{from}) ? $e->{from} : ''),
+                     at => (($e->{at} // '') =~ /^\d+$/ ? $e->{at} + 0 : $st[10]), kind => $kind, size => ($kind eq 'file' ? $st[7] : undef) };
+    }
+    closedir $dh;
+    return [ sort { $b->{at} <=> $a->{at} || lc $a->{name} cmp lc $b->{name} } @out ];
+}
+
 # .Trash/ -> trashed rows: deleted_at from the record (else the entry's ctime), deleted_from the recorded folder when it
 # still lives; a trashed folder's contents hang under its row. The record and the directory go at the end.
 sub _convert_trash ($ctx, $root) {
     my ($store, $n, $dry, $home, $id) = @{$ctx}{qw(store n dry home id)};
-    my $trash = Hearth::Drive::Trash->new(home => $home);
-    return unless -d $trash->dir;
+    return unless -d _trash_dir($home);
     my $dbh = $ctx->{dbh};
-    for my $e (@{ $trash->list }) {
-        my $path = $trash->dir . '/' . _b($e->{name});
+    for my $e (@{ _trash_entries($home) }) {
+        my $path = _trash_dir($home) . '/' . _b($e->{name});
         if ($e->{kind} eq 'link') {
             $n->{set_aside}++;
             unless ($dry) { my $lost = $store->lost_dir($id); my $as = _free_on_disk($lost, 'set-aside .Trash_' . $e->{name}); rename $path, "$lost/" . _b($as) or die "cannot set aside an entry: $!\n" }
@@ -230,10 +277,11 @@ sub _convert_trash ($ctx, $root) {
             my $dest = $store->blob_path_of($id, $row->{blob});
             _mkdir($dest =~ s{/[^/]+$}{}r);
             rename $path, $dest or die "cannot move a trashed file into the store: $!\n";
+            chmod Hearth::Drive::Store::MODE_FILE, $dest;
             $n->{files}++; $n->{bytes} += $st[7];
         }
     }
-    unless ($dry) { unlink $trash->meta_path }
+    unless ($dry) { unlink _trash_meta_path($home) }
     return;
 }
 
@@ -252,76 +300,6 @@ sub _rmdirs ($ctx, $dir, $top = 0) {
     return $left;
 }
 
-# ---- blobs-v1 -> the tree layout -----------------------------------------------------------------------------------------
-sub back ($store, $id, %o) {
-    my $t0 = Time::HiRes::time;
-    my $home = $store->home_of($id);
-    my %n = (folders => 0, files => 0, bytes => 0, trash => 0, missing => 0, seconds => 0, dry_run => ($o{dry_run} ? 1 : 0));
-    return { %n, ok => 1, skipped => 'no folder' } unless -d $home;
-    return { %n, ok => 1, skipped => 'in the tree layout already' } if $store->layout_of($id) ne 'blobs-v1';
-    my $ctx = { store => $store, id => $id, home => $home, n => \%n, dry => ($o{dry_run} ? 1 : 0), dbh => $store->dbh };
-    my $root = $store->root_of($id);
-    _back_dir($ctx, $root, $home);
-    my $trashed = $store->children($id, trashed => 1);
-    if (@$trashed) {
-        my $trash = Hearth::Drive::Trash->new(home => $home);
-        my %meta;
-        _mkdir($trash->dir) unless $ctx->{dry};
-        for my $t (@$trashed) {
-            $n{trash}++;
-            my $here = $ctx->{dry} ? $t->{name} : _free_on_disk($trash->dir, $t->{name});
-            my $from = defined $t->{deleted_from} ? $store->item($t->{deleted_from}) : undef;
-            $meta{$here} = { name => $t->{name}, from => (($from && $from->{is_dir} && !defined $from->{deleted_at} && $from->{rel} !~ m{^\.Trash/}) ? $store->path_to($from) : ''), at => $t->{deleted_at} };
-            if ($t->{is_dir}) { $n{folders}++; _mkdir($trash->dir . '/' . _b($here)) unless $ctx->{dry}; _back_dir($ctx, $t, $trash->dir . '/' . _b($here)) }
-            else { _back_file($ctx, $t, $trash->dir . '/' . _b($here)) }
-        }
-        $trash->save_meta(\%meta) unless $ctx->{dry};
-    }
-    unless ($ctx->{dry}) {
-        my $dbh = $ctx->{dbh};
-        $dbh->begin_work;
-        eval {
-            $dbh->do('DELETE FROM drive.locks WHERE account_id = ?', undef, $id);
-            $dbh->do("UPDATE drive.$_ SET item_id = NULL WHERE account_id = ?", undef, $id) for qw(shares grants);
-            $dbh->do('DELETE FROM drive.items WHERE account_id = ? AND deleted_at IS NOT NULL', undef, $id);                 # the trash and what hung under it, by cascade
-            $dbh->do("UPDATE drive.items SET parent_id = NULL, blob = NULL, sha256 = NULL, deleted_from = NULL WHERE account_id = ? AND parent_id IS NOT NULL", undef, $id);   # the live rows stay as the index's
-            $dbh->do("DELETE FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);        # the root row
-            $dbh->commit; 1;
-        } or do { my $e = $@; eval { $dbh->rollback }; die $e };
-        for my $d (OURS) {
-            my $p = "$home/$d";
-            next unless -d $p;
-            unlink "$p/" . STORE_MARK;
-            if ($d eq 'tmp') { opendir my $dh, $p or next; unlink "$p/$_" for grep { -f "$p/$_" } readdir $dh; closedir $dh }
-            if ($d eq 'blobs') { opendir my $dh, $p or next; rmdir "$p/$_" for grep { /^[0-9a-f]{2}$/ } readdir $dh; closedir $dh }
-            _mark($p) unless rmdir $p;    # lost/ with something in it stays the store's (marked, so a later conversion knows it), as does a blobs/ bucket that was not empty
-        }
-        $store->set_layout($id, 'tree');
-        eval { $store->mark_stale($id) };
-    }
-    $n{seconds} = sprintf('%.1f', Time::HiRes::time - $t0) + 0;
-    $n{ok} = 1;
-    return \%n;
-}
-sub _back_dir ($ctx, $row, $dir) {
-    my ($store, $n) = @{$ctx}{qw(store n)};
-    for my $c (@{ $store->children($row) }) {
-        my $p = "$dir/" . _b($c->{name});
-        if ($c->{is_dir}) { $n->{folders}++; _mkdir($p) unless $ctx->{dry}; _back_dir($ctx, $c, $p) }
-        else { _back_file($ctx, $c, $p) }
-    }
-    return;
-}
-sub _back_file ($ctx, $row, $path) {
-    my ($store, $n) = @{$ctx}{qw(store n)};
-    $n->{files}++; $n->{bytes} += $row->{size} // 0;
-    return if $ctx->{dry};
-    my $blob = $store->blob_path($row);
-    if (defined $blob && -f $blob) { rename $blob, $path or die "cannot move a file out of the store: $!\n" }
-    elsif (!-e $path) { $n->{missing}++ }          # a blob that is not there and no file at its place: counted, the row stays
-    return;
-}
-
 # ---- fsck ------------------------------------------------------------------------------------------------------------------
 sub fsck ($store, $id, %o) {
     my $home = $store->home_of($id);
@@ -329,7 +307,7 @@ sub fsck ($store, $id, %o) {
     my $layout = $store->layout_of($id);
     return { layout => 'tree', ok => 1 } if $layout ne 'blobs-v1';
     my $fix = $o{fix} ? 1 : 0;
-    my %n = (layout => 'blobs-v1', files => 0, missing => 0, size_mismatch => 0, orphans => 0, tmp_old => 0, strays => 0, lost => 0, fixed => 0);
+    my %n = (layout => 'blobs-v1', files => 0, missing => 0, size_mismatch => 0, orphans => 0, tmp_old => 0, strays => 0, lost => 0, modes => 0, fixed => 0);
     my $dbh = $store->dbh;
     my $rows = $dbh->selectall_arrayref('SELECT item_id, blob::text, size FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $id);
     my %known;
@@ -368,7 +346,10 @@ sub fsck ($store, $id, %o) {
     if (opendir my $lh, "$home/lost") { $n{lost} = grep { !/^\./ } readdir $lh; closedir $lh }
     my %ours = map { $_ => 1 } ('.', '..', OURS, Hearth::Drive::Store::LAYOUT_MARKER);
     if (opendir my $hh, $home) { $n{strays} = grep { !$ours{$_} } readdir $hh; closedir $hh }
-    $n{ok} = ($n{missing} + $n{size_mismatch} + $n{orphans} + $n{tmp_old} + $n{strays}) ? 0 : 1;
+    # the modes (Hearth::Drive::Store, the comment at its top): a folder converted before 0.99.0 is 2770/0660 from the tree layout
+    my ($loose, $tightened) = $store->check_modes($id, fix => $fix);
+    $n{modes} = $loose - $tightened; $n{fixed} += $tightened;
+    $n{ok} = ($n{missing} + $n{size_mismatch} + $n{orphans} + $n{tmp_old} + $n{strays} + $n{modes}) ? 0 : 1;
     return \%n;
 }
 
@@ -428,5 +409,68 @@ sub _export_file ($ctx, $row, $path) {
     $n->{files}++; $n->{bytes} += $row->{size} // 0;
     return;
 }
+
+# ---- import: a directory tree from another system into the account's drive (hearth drive import) ------------------------------
+# import_tree($store, $id, $src, into => [ folder names ], replace => 0|1, dry_run => 0|1, verbose => 0|1) ->
+#   { ok, files, bytes, dirs, existed, skipped, lines }
+# $src is walked in name order; every folder becomes a row (or is the one already there), every file a row and a blob --
+# copied into the store's tmp/ and committed as an upload is, the file's own mtime kept. A symlink, anything that is not a
+# file or a folder, a name starting with .Trash (the old page's trash) and a name the rows refuse (a dot name, a backslash)
+# are skipped and said; a file that is there already is left alone unless replace => 1. `lines` is what the verb prints
+# before its summary (skipped, left alone, and with verbose each file copied); nothing is written on a dry run.
+sub import_tree ($store, $id, $src, %o) {
+    my $dry = $o{dry_run} ? 1 : 0;
+    my %n = (ok => 1, files => 0, bytes => 0, dirs => 0, existed => 0, skipped => 0, lines => []);
+    my $say = sub (@l) { push @{ $n{lines} }, @l };
+    my $skip = sub ($rel, $why) { $n{skipped}++; $say->("skipped $rel ($why)") };
+    my $root = ($store->has_root_row($id) || !$dry) ? $store->root_of($id) : { item_id => undef, is_dir => 1, account_id => $id, rel => '' };     # a dry run on an account without rows writes none
+    my %at = ('' => $root);          # a path of names (joined by /) -> its folder row (a fake one on a dry run), or undef when it will not do
+    my $folder = sub ($path) {
+        return $at{$path} if exists $at{$path};
+        my @parts = split m{/}, $path;
+        my $name = pop @parts;
+        my $parent = __SUB__->(join '/', @parts) // return $at{$path} = undef;
+        my $have = defined $parent->{item_id} ? $store->child($parent, $name) : undef;
+        if ($have && !$have->{is_dir}) { $skip->($path, 'a file stands where the folder would go'); return $at{$path} = undef }
+        unless ($have) {
+            $n{dirs}++;
+            $have = $dry ? { item_id => undef, is_dir => 1, account_id => $id, rel => $path } : eval { $store->make_folder($parent, $name) };
+            unless ($have) { $skip->($path, 'cannot create the folder: ' . ($@ =~ s/\s+$//r)); return $at{$path} = undef }
+        }
+        return $at{$path} = $have;
+    };
+    my @into = @{ $o{into} // [] };
+    my $base = join '/', @into;
+    return { %n, ok => 1 } if length $base && !$folder->($base);
+    $src =~ s{/+$}{};
+    require File::Find;
+    File::Find::find({ no_chdir => 1, preprocess => sub { sort @_ }, wanted => sub {
+        my $p = $File::Find::name;
+        return if $p eq $src;
+        my $rel = _c(substr($p, length($src) + 1));
+        my $name = $rel =~ s{.*/}{}r;
+        if ($name =~ /^\.Trash/) { $File::Find::prune = 1; return $skip->($rel, "the page's trash") }
+        if (-l $p) { $File::Find::prune = 1; return $skip->($rel, 'a symlink: not followed') }
+        my @st = stat $p or return $skip->($rel, "cannot read: $!");
+        unless (Hearth::Drive::Store::user_name_ok($name)) { $File::Find::prune = 1; return $skip->($rel, 'not a usable name') }
+        my $where = join '/', grep { length } $base, ($rel =~ m{(.*)/} ? $1 : ());
+        if (-d _) { $File::Find::prune = 1 unless defined $folder->(join '/', grep { length } $base, $rel); return }
+        return $skip->($rel, 'not a file') unless -f _;
+        my $into = $folder->($where) // return;
+        my $have = defined $into->{item_id} ? $store->child($into, $name) : undef;
+        if ($have && $have->{is_dir}) { return $skip->($rel, 'a folder stands where the file would go') }
+        if ($have && !$o{replace}) { $n{existed}++; $say->("left alone $rel (there already; --replace overwrites)"); return }
+        unless ($dry) {
+            my $row = eval { $store->new_file($into, $name, replace => 1) } or return $skip->($rel, 'cannot make the file: ' . ($@ =~ s/\s+$//r));
+            my $tmp = $store->tmp_path($id, $row->{blob});
+            my $ok = eval { File::Copy::copy($p, $tmp) or die "$!\n"; utime $st[8], $st[9], $tmp; $store->commit_blob($row); 1 };
+            unless ($ok) { my $e = errmsg($@); eval { $store->abandon_blob($row) }; return $skip->($rel, "copy failed: $e") }
+        }
+        $n{files}++; $n{bytes} += $st[7];
+        $say->(($dry ? 'would copy ' : 'copied ') . $rel) if $o{verbose};
+    } }, $src);
+    return \%n;
+}
+sub errmsg ($e) { my $m = "$e"; $m =~ s/\s+at \S+ line \d+\.?\s*$//; $m =~ s/\s+$//; return $m }
 
 1;

@@ -1,6 +1,5 @@
 package Hearth::Drive::Store;
 use v5.36;
-use File::Find ();
 use File::Copy ();
 use Unicode::Normalize qw(NFC);
 use JSON::PP ();
@@ -8,21 +7,47 @@ use Hearth::Drive::Extract ();
 
 # The SQL behind the drive (schema drive): quotas (001: one row per account that
 # has its own limit; everyone else has features.drive.quota), share links (002),
-# the running usage total (003), grants (004: a file or folder shared with a
-# named account) -- and, since 007, the tree itself: drive.items as the truth about
-# what an account has and how it is arranged, the bytes on disk under ids (the
-# second half of this file: "the tree"). count_folder is the one walk both halves
-# (the daemon and the CLI) share, so it lives here too.
+# grants (004: a file or folder shared with a named account) -- and the tree itself
+# (007): drive.items as the truth about what an account has and how it is arranged,
+# the bytes on disk under ids (the second half of this file: "the tree"). drive.usage
+# (003) was the old tree layout's running total; the rows are summed instead (usage).
 #
 #   Hearth::Drive::Store->new(dbh => $dbh, root => '/srv/hearth/drive')
 #
 # root is where the blobs live (needed by the blob, layout and convert methods only).
+#
+# What is on the disk is the daemon's (hearth-drive) and readable by nginx (group www-data: it serves the
+# blobs by X-Accel-Redirect), never writable by the group: directories MODE_DIR 0750 (the setgid bit comes
+# from the root, 2750, so the group stays www-data), blobs MODE_FILE 0640, tmp/ and lost/ the daemon's
+# alone (MODE_PRIVATE 0700). The group-write bit of the old layout (0660/2770) was for nginx's dav module,
+# which wrote files itself; it is gone with it.
 
 sub new ($class, %o) { return bless { dbh => $o{dbh}, root => $o{root} }, $class }
 sub dbh ($self) { $self->{dbh} }
 sub root ($self, @set) { $self->{root} = $set[0] if @set; return $self->{root} }
 # the marker file in an account's folder that says it is in the blobs-v1 layout (layout_of, below)
 use constant LAYOUT_MARKER => '.hearth-layout';
+use constant { MODE_DIR => 0750, MODE_FILE => 0640, MODE_PRIVATE => 0700, MODE_ROOT => 02750 };
+# the internal nginx location the daemons hand a download to (X-Accel-Redirect: nginx does sendfile and the ranges, the
+# daemon decides and names the file); the drive site and the webdav site each carry exactly this one block
+use constant ACCEL_PREFIX => '/_hearth/blob';
+sub blob_location ($root) {
+    return <<"EOT";
+    location ^~ ${\ ACCEL_PREFIX }/ {
+        internal;
+        alias $root/;
+        etag off;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options SAMEORIGIN always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header ETag \$upstream_http_etag;
+        add_header Content-Security-Policy \$upstream_http_content_security_policy;
+        add_header Cache-Control \$upstream_http_cache_control;
+    }
+EOT
+}
+# the X-Accel-Redirect for a file row: <prefix>/<account id>/blobs/<ab>/<uuid>, the blob's path under the root
+sub accel_uri ($row) { my ($ab) = ($row->{blob} // '') =~ /^([0-9a-f]{2})/; return ACCEL_PREFIX . "/$row->{account_id}/blobs/$ab/$row->{blob}" }
 
 # is the drive schema in place? (the daemon may run before the first apply migrated it);
 # drive.grants is the newest table: when it is there, everything before it is too
@@ -51,58 +76,12 @@ sub quotas ($self) {
     return { map { $_->[0] => $_->[1] + 0 } @{ $self->{dbh}->selectall_arrayref('SELECT account_id, quota_mb FROM drive.quotas') } };
 }
 
-# ---- usage: the running total ------------------------------------------------------------
-use constant USAGE_MAX_AGE => 6 * 3600;    # a row older than this is recounted on its next use
-use Hearth::Util ();
-
-# files and bytes under a path: a file counts itself, a folder is walked, a symlink is nothing.
-# The trash's record (.Trash/.meta.json) is the page's own bookkeeping, written and removed
-# without a delta, so it is left out here too -- else every purge would drift the total by one
-sub count_folder ($path) {
-    return (0, 0) if -l $path;
-    return (1, -s $path) if -f $path;
-    return (0, 0) unless -d $path;
-    my ($files, $bytes) = (0, 0);
-    File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; return if m{/\.Trash/\.meta\.json$} || m{/\.hearth-(?:layout|store)$}; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);   # (nor the blobs-v1 layout's own markers)
-    return ($files, $bytes);
-}
-# the row: { bytes, files, age (seconds since the count), stale } or undef. For an account in the blobs-v1 layout (its root row is
-# in drive.items) the rows are the truth, not the running total -- the page and the WebDAV daemon write through the Store without
-# touching drive.usage -- so Hearth::Quotas::usage_source sums its file rows (the trash included, as the total counted it), and
-# every reader here and on the login nodes agrees; drive.usage stays the tree layout's mechanism
-sub _usage_from ($self) { require Hearth::Quotas; return Hearth::Quotas::usage_source('drive', $self->{tree_ok} ||= $self->tree_ok) }
-sub usage_for ($self, $id) {
-    my $r = $self->{dbh}->selectrow_hashref('SELECT bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM ' . $self->_usage_from . ' AS us WHERE account_id = ?', undef, $id) or return undef;
-    return { bytes => $r->{bytes} + 0, files => $r->{files} + 0, age => $r->{age} + 0, stale => ($r->{stale} ? 1 : 0) };
-}
-sub set_usage ($self, $id, $bytes, $files) {
-    $self->{dbh}->do('INSERT INTO drive.usage (account_id, bytes, files) VALUES (?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET bytes = EXCLUDED.bytes, files = EXCLUDED.files, counted_at = now(), stale = false', undef, $id, $bytes, $files);
-    return 1;
-}
-# what the caller wrote or removed itself; a row that is not there is made by the next fresh_usage
-sub add_usage ($self, $id, $bytes, $files = 0) {
-    return $self->{dbh}->do('UPDATE drive.usage SET bytes = greatest(0, bytes + ?), files = greatest(0, files + ?) WHERE account_id = ?', undef, int $bytes, int $files, $id) + 0;
-}
-sub mark_stale   ($self, $id) { return $self->{dbh}->do('UPDATE drive.usage SET stale = true WHERE account_id = ?', undef, $id) + 0 }
+# ---- usage: the rows are the truth; drive.usage (003) was the tree layout's running total -----------------
+# a legacy row of the running total goes with the account (account_purge); nothing writes the table any more
 sub forget_usage ($self, $id) { return $self->{dbh}->do('DELETE FROM drive.usage WHERE account_id = ?', undef, $id) + 0 }
-sub usages ($self) {
-    return { map { $_->{account_id} => { bytes => $_->{bytes} + 0, files => $_->{files} + 0, age => $_->{age} + 0, stale => ($_->{stale} ? 1 : 0) } }
-             @{ $self->{dbh}->selectall_arrayref('SELECT account_id, bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM ' . $self->_usage_from . ' AS us', { Slice => {} }) } };
-}
-# the total, trusted when the row is there, not stale and young enough -- else one recount, written back, so the
-# next caller trusts it (the SQL above is what the fakes replace in tests; this policy is not, so it sits above
-# them). force => 1 recounts regardless. The recount is a walk of the folder in the tree layout; a folder in the
-# blobs-v1 layout (its marker is in $dir) is summed from its rows instead -- a walk of blobs/ would count the
-# bytes right but every write in progress under tmp/ with them.
-sub fresh_usage ($self, $id, $dir, %o) {
-    my $u = $self->usage_for($id);
-    return $u if $u && !$o{force} && !$u->{stale} && $u->{age} < ($o{max_age} // USAGE_MAX_AGE);
-    my ($files, $bytes);
-    # a converted account (the database says so first: root may not read the marker on a shared store) is summed from its rows
-    if ($self->{dbh} && eval { $self->tree_ok } && $self->layout_of($id) eq 'blobs-v1') { ($bytes, $files) = $self->usage($id) }
-    else { ($files, $bytes) = count_folder($dir) }
-    $self->set_usage($id, $bytes, $files);
-    return { bytes => $bytes, files => $files, age => 0, stale => 0, counted => 1 };
+# how many file rows each account has: { account_id => files } (the doctor's "who has files")
+sub file_counts ($self) {
+    return { map { $_->[0] => $_->[1] + 0 } @{ $self->{dbh}->selectall_arrayref('SELECT account_id, count(*) FROM drive.items WHERE blob IS NOT NULL GROUP BY account_id') } };
 }
 
 # ---- share links -----------------------------------------------------------------------------
@@ -222,8 +201,8 @@ sub set_fsck_result ($self, $r) {
 # and a write in progress at <root>/<account id>/tmp/<uuid>, renamed into blobs/ when whole. Blob paths are
 # ASCII, so the byte/character dance of the tree layout (names encoded for the disk, decoded for the page)
 # disappears here: nothing of a name ever touches the filesystem.
-# `rel` ('Work/Reports/q3.pdf', the path from the account's root) is kept on every row this release because the
-# search, the shares and the metadata code read it: the Store maintains it on every rename, move, trash and
+# `rel` ('Work/Reports/q3.pdf', the path from the account's root) is kept on every row because the search's
+# haystack, the shares and the metadata code read it: the Store maintains it on every rename, move, trash and
 # restore, the subtree included. A trashed item's rel is '.Trash/<item_id>/<name>' (unique, out of every
 # live path's way, and what the search skips); its subtree hangs under that.
 # $parent and $item may be a row or an item_id wherever a method takes one.
@@ -244,6 +223,8 @@ sub item ($self, $id) {
 # a usable name: characters, 1..1024 of them, no '/', no control character, not '.' or '..' -- normalised to NFC
 sub name_ok ($n) { return defined $n && length $n && length($n) <= NAME_MAX && $n !~ m{[/\x00-\x1f\x7f]} && $n ne '.' && $n ne '..' ? 1 : 0 }
 sub norm_name ($n) { my $c = NFC($n // ''); die "bad name\n" unless name_ok($c); return $c }
+# a name a person types on the page or the API: name_ok, no backslash, not a dot name (those are a synced device's, stored but hidden), at most 255
+sub user_name_ok ($n) { return name_ok($n) && $n !~ /^\./ && $n !~ /\\/ && length($n) <= 255 ? 1 : 0 }
 sub _rel_of ($parent, $name) { return length($parent->{rel} // '') ? "$parent->{rel}/$name" : $name }
 sub _like_esc ($s) { return $s =~ s/([\\%_])/\\$1/gr }
 
@@ -253,7 +234,7 @@ sub root_of ($self, $id) {
     my $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     unless ($r) {
         # a new account's folder is born in this layout: the directory and the marker, so the tools that read the disk agree
-        if (defined $self->{root} && !-d $self->home_of($id)) { _mkdir($self->home_of($id)); eval { $self->set_layout($id, 'blobs-v1') } }
+        if (defined $self->{root} && !-d $self->home_of($id)) { _mkdir($self->home_of($id)); eval { $self->set_layout($id, 'blobs-v1') } }   # MODE_DIR; the setgid bit and the group from the root
         $dbh->do("INSERT INTO drive.items (account_id, parent_id, rel, name, is_dir, mtime, haystack) VALUES (?, NULL, '', '', true, ?, '') ON CONFLICT (account_id) WHERE parent_id IS NULL AND name = '' DO NOTHING", undef, $id, time);
         $r = $dbh->selectrow_hashref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND name = ''", undef, $id);
     }
@@ -374,13 +355,15 @@ sub make_folder ($self, $parent, $name) {
 
 # ---- blobs ---------------------------------------------------------------------------------------------------
 sub home_of ($self, $id) { die "the store has no root\n" unless defined $self->{root}; return "$self->{root}/$id" }
-sub _mkdir ($dir) { return 1 if -d $dir; mkdir $dir, 0770 or -d $dir or die "cannot create $dir: $!\n"; return 1 }
-# where a write in progress goes: <root>/<id>/tmp/<uuid> (the directory made on the way)
-sub tmp_path ($self, $id, $uuid) { my $d = $self->home_of($id) . '/tmp'; _mkdir($d); return "$d/$uuid" }
+# a directory of the store: MODE_DIR unless told otherwise (mkdir, never a chmod asking for the setgid bit: the unit's
+# RestrictSUIDSGID forbids that -- the bit comes down from the root on its own)
+sub _mkdir ($dir, $mode = MODE_DIR) { return 1 if -d $dir; mkdir $dir, $mode or -d $dir or die "cannot create $dir: $!\n"; return 1 }
+# where a write in progress goes: <root>/<id>/tmp/<uuid> (the directory made on the way, the daemon's alone)
+sub tmp_path ($self, $id, $uuid) { my $d = $self->home_of($id) . '/tmp'; _mkdir($d, MODE_PRIVATE); return "$d/$uuid" }
 # where the bytes live: <root>/<id>/blobs/<ab>/<uuid>; undef for a folder or a row without a blob
 sub blob_path_of ($self, $id, $uuid) { return undef unless defined $uuid && $uuid =~ /^([0-9a-f]{2})[0-9a-f-]{34}$/; return $self->home_of($id) . "/blobs/$1/$uuid" }
 sub blob_path ($self, $item) { my $r = $self->_row($item) // return undef; return $self->blob_path_of($r->{account_id}, $r->{blob}) }
-sub lost_dir ($self, $id) { my $d = $self->home_of($id) . '/lost'; _mkdir($d); return $d }
+sub lost_dir ($self, $id) { my $d = $self->home_of($id) . '/lost'; _mkdir($d, MODE_PRIVATE); return $d }
 sub fresh_uuid ($self) { return ($self->{dbh}->selectrow_array('SELECT gen_random_uuid()::text'))[0] }
 sub _kind_of ($name) { return Hearth::Drive::Extract::kind_of($name) }
 sub _mime_of ($name) { my $m = Hearth::Drive::Extract::mime_of($name); return defined $m ? split(m{/}, $m, 2) : (undef, undef) }
@@ -413,6 +396,7 @@ sub commit_blob ($self, $row) {
     my $dest = $self->blob_path_of($row->{account_id}, $row->{blob});
     _mkdir($self->home_of($row->{account_id}) . '/blobs');
     _mkdir($dest =~ s{/[^/]+$}{}r);
+    chmod MODE_FILE, $tmp;                                          # nginx (group www-data) reads it, nobody but the daemon writes
     CORE::rename($tmp, $dest) or die "cannot place the bytes of $row->{name}: $!\n";
     my ($mt, $ms) = _mime_of($row->{name});
     $self->{dbh}->do('UPDATE drive.items SET blob = ?::uuid, size = ?, mtime = ?, kind = ?, mime_type = ?, mime_subtype = ?, extractor_version = NULL, haystack = lower(rel), sha256 = NULL WHERE item_id = ?',
@@ -624,13 +608,14 @@ SQL
     return \@out;
 }
 
-# ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------------
-# 'tree' (the old layout: names on the disk) or 'blobs-v1' (<root>/<id>/.hearth-layout says so); absent = tree
-# Decided from the database first: set_layout writes the key layout:<id> in drive.settings beside the marker file, so a verb
-# run as root on a shared store it cannot read still knows (a root row alone is not enough: the convert makes it before the
-# files move, and an interrupted run must still read as a tree so the next run finishes it). Else the marker in the folder
-# says. Else -- no marker and no folder at all -- a new account: the suite's layout (suite_layout, recorded by a full
-# `hearth drive convert`), so an account made after the conversion is born in blobs-v1 and never gets a tree to convert.
+# ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------
+# 'blobs-v1' (this layout: the rows and the blobs) or 'tree' (the old layout, names on the disk, which nothing serves any
+# more: a suite upgraded from 0.98 that never ran `hearth drive convert`). Decided from the database first: set_layout
+# writes the key layout:<id> in drive.settings beside the marker file, so a verb run as root on a shared store it cannot
+# read still knows (a root row alone is not enough: the convert makes it before the files move, and an interrupted run
+# must still read as a tree so the next run finishes it). Else the marker in the folder says. Else a folder that exists
+# without either is a tree, and a folder that does not exist yet is blobs-v1: a new account is born in this layout
+# (root_of makes its folder with the marker and the key) and never has a tree to convert.
 sub layout_of ($self, $id) {
     return 'blobs-v1' if $self->layout_key($id) eq 'blobs-v1';
     my $home = $self->home_of($id);
@@ -640,8 +625,7 @@ sub layout_of ($self, $id) {
         $l =~ s/\s+$//;
         return $l eq 'blobs-v1' ? 'blobs-v1' : 'tree';
     }
-    return 'tree' if -d $home;
-    return $self->suite_layout;
+    return -d $home ? 'tree' : 'blobs-v1';
 }
 sub layout_key ($self, $id) {
     return '' unless $self->{dbh};
@@ -654,17 +638,8 @@ sub has_root_row ($self, $id) {
     return $n ? 1 : 0;
 }
 sub has_home ($self, $id) { return -d $self->home_of($id) ? 1 : 0 }
-# the suite's layout for folders that do not exist yet (drive.settings 'layout'): 'tree' until a full convert records 'blobs-v1'
-sub suite_layout ($self) {
-    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM drive.settings WHERE key = 'layout'") };
-    return (defined $v && $v eq 'blobs-v1') ? 'blobs-v1' : 'tree';
-}
-sub set_suite_layout ($self, $layout) {
-    if (($layout // 'tree') eq 'tree') { $self->{dbh}->do("DELETE FROM drive.settings WHERE key = 'layout'"); return 1 }
-    die "unknown layout '$layout'\n" unless $layout eq 'blobs-v1';
-    $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES ('layout', 'blobs-v1') ON CONFLICT (key) DO UPDATE SET value = 'blobs-v1', updated_at = now()");
-    return 1;
-}
+# the marker and the key: 'blobs-v1' writes both (the convert's last step, root_of's first), 'tree' removes both (a test's
+# way of making an unconverted folder)
 sub set_layout ($self, $id, $layout) {
     my $p = $self->home_of($id) . '/' . LAYOUT_MARKER;
     if (($layout // 'tree') eq 'tree') {
@@ -675,10 +650,44 @@ sub set_layout ($self, $id, $layout) {
     die "unknown layout '$layout'\n" unless $layout eq 'blobs-v1';
     open my $fh, '>', "$p.new" or die "cannot write $p: $!\n";
     print {$fh} "$layout\n"; close $fh;
-    chmod 0660, "$p.new";
+    chmod MODE_FILE, "$p.new";
     CORE::rename("$p.new", $p) or die "cannot write $p: $!\n";
     eval { $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES (?, 'blobs-v1') ON CONFLICT (key) DO UPDATE SET value = 'blobs-v1', updated_at = now()", undef, "layout:$id") } if $self->{dbh};
     return 1;
+}
+
+# ---- the modes under an account's folder (the comment at the top): what is loose, tightened with fix => 1 ------------------
+# Returns (loose, fixed): directories not MODE_DIR (tmp/ and lost/ not MODE_PRIVATE), blobs and markers not MODE_FILE. The
+# setgid bit on a directory is left as it is (inherited from the root, never asked for here).
+sub check_modes ($self, $id, %o) {
+    my $home = $self->home_of($id);
+    return (0, 0) unless -d $home;
+    my ($loose, $fixed) = (0, 0);
+    my $want = sub ($path, $mode) {
+        my @st = lstat $path or return;
+        return if -l _;
+        my $have = $st[2] & 0777;
+        return if $have == $mode;
+        $loose++;
+        $fixed++ if $o{fix} && chmod((($st[2] & 02000) | $mode), $path);
+    };
+    $want->($home, MODE_DIR);
+    $want->("$home/" . LAYOUT_MARKER, MODE_FILE) if -f "$home/" . LAYOUT_MARKER;
+    for my $d (qw(tmp lost)) { $want->("$home/$d", MODE_PRIVATE) if -d "$home/$d" }
+    if (-d "$home/blobs") {
+        $want->("$home/blobs", MODE_DIR);
+        $want->("$home/blobs/.hearth-store", MODE_FILE) if -f "$home/blobs/.hearth-store";
+        if (opendir my $bh, "$home/blobs") {
+            for my $ab (grep { /^[0-9a-f]{2}$/ } readdir $bh) {
+                $want->("$home/blobs/$ab", MODE_DIR);
+                opendir my $dh, "$home/blobs/$ab" or next;
+                $want->("$home/blobs/$ab/$_", MODE_FILE) for grep { !/^\./ } readdir $dh;
+                closedir $dh;
+            }
+            closedir $bh;
+        }
+    }
+    return ($loose, $fixed);
 }
 
 1;

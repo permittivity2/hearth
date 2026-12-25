@@ -6,6 +6,7 @@ use HTTP::Tiny;
 use JSON::PP ();
 use Hearth;
 use Hearth::Storage;
+use Hearth::Drive::Store ();
 use Hearth::Util qw(slurp spew_atomic bool errmsg);
 
 # Feature module `webdav`: WebDAV at webdav.<base_domain>, served by Hearth itself over the drive's row model
@@ -18,16 +19,15 @@ use Hearth::Util qw(slurp spew_atomic bool errmsg);
 #
 #   - the site webdav.<base_domain>: every method proxied to the daemon, bodies up to the drive's max_file_mb and
 #     streamed, a request-rate limit per client address (a PROPFIND storm is answered by nginx before the daemon sees
-#     it), and the internal /_blob/ location over the drive's root that an X-Accel-Redirect from the daemon hands a
-#     download to -- nginx does ranges, resumes and sendfile; the ETag stays the daemon's, the one PROPFIND gives
+#     it), and the one internal location over the drive's root (Hearth::Drive::Store::blob_location, the same block the
+#     drive site carries) that an X-Accel-Redirect from the daemon hands a download to -- nginx does ranges, resumes and
+#     sendfile; the ETag stays the daemon's, the one PROPFIND gives
 #   - the drive site's /dav/ (Hearth::Drive::http_sites): with webdav enabled on the node it is proxied to this
-#     daemon too, so what people mounted before keeps working; features.drive.nginx_dav: true keeps nginx's own
-#     module there for one release
+#     daemon too, so what people mounted before keeps working (without the feature it answers 503 with the words)
 #   - a drop-in when the drive's root is not the default (the unit may write under it; ProtectSystem=strict), and
 #     RequiresMountsFor= on shared storage, as the drive's unit has
-#   - the doctor: the drive and web features must be on; a note while features.drive.nginx_dav is set; a note for
-#     accounts whose files are still in the old tree layout (the daemon answers 503 for them until hearth drive
-#     convert runs; the health check counts them)
+#   - the doctor: the drive and web features must be on; a note for accounts whose files are still in the old tree
+#     layout (the daemon answers 503 for them until hearth drive convert runs; the health check counts them)
 #
 #   features:
 #     webdav:
@@ -56,12 +56,11 @@ sub nginx_extra ($self) {
     my $max = int $self->max_file_mb;
     return "    client_max_body_size ${max}m;\n    proxy_request_buffering off;\n" . blob_location($self->root);
 }
-# the internal location a download is handed to (X-Accel-Redirect: /_blob/<account id>/blobs/<ab>/<uuid>): nginx serves the
-# file under the root with ranges and sendfile; its own ETag (mtime-size) is turned off for the daemon's, so a client sees
-# one ETag in PROPFIND and GET alike
-sub blob_location ($root) {
-    return "    location /_blob/ {\n        internal;\n        alias $root/;\n        etag off;\n        add_header ETag \$upstream_http_etag;\n    }\n";
-}
+# the internal location a download is handed to (X-Accel-Redirect: <Hearth::Drive::Store::ACCEL_PREFIX>/<account id>/blobs/<ab>/
+# <uuid>): nginx serves the file under the root with ranges and sendfile; its own ETag (mtime-size) is turned off for the
+# daemon's, so a client sees one ETag in PROPFIND and GET alike. The drive site renders the very same block (one function), so
+# a node with both sites carries one location name.
+sub blob_location ($root) { return Hearth::Drive::Store::blob_location($root) }
 # where the webdav daemon listens, for a module that proxies to it (the drive's /dav/): the config's word, else the default
 sub listen_of ($cfg) {
     my $f = ref $cfg eq 'HASH' && ref $cfg->{features} eq 'HASH' ? $cfg->{features}{webdav} : undef;
@@ -111,8 +110,6 @@ sub health ($self) {
 sub check ($self) {
     my $r = $self->SUPER::check;
     push @{ $r->{problems} }, "webdav needs the $_ feature on this node (sudo hearth enable $_)" for grep { !$self->config->is_enabled($_) } qw(drive web);
-    my $bd = eval { $self->config->load->{base_domain} } // 'example.com';
-    push @{ $r->{notes} }, "features.drive.nginx_dav is on: drive.$bd/dav/ is still nginx's WebDAV module, not this daemon -- drop the setting once every client works through webdav.$bd" if bool($self->drive_cfg->{nginx_dav});
     my $h = $self->health;
     if (my $n = $h->{unconverted}) {
         push @{ $r->{notes} }, sprintf('%d account%s still in the old file layout: WebDAV answers 503 for %s until sudo hearth drive convert runs', $n, $n == 1 ? '' : 's', $n == 1 ? 'it' : 'them');

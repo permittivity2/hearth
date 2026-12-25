@@ -39,7 +39,6 @@ sub new ($class, %o) {
     return bless {
         dbh        => $o{dbh},            # a database handle with notes.notes, or undef
         drive_url  => $o{drive_url},      # the drive daemon's loopback address (files are asked of it as the person), or undef
-        drive_root => $o{drive_root},     # <root> of the drive feature: the fallback walk where there is no drive_url, or undef
         radicale   => $o{radicale},       # http://127.0.0.1:5232, or undef
         http       => $o{http} // \&_http,# code: ($method, $url, \%headers, $body) -> { status, content }
         urls       => $o{urls} // {},     # kind -> base URL of the app that shows a hit (notes, drive, calendar, contacts)
@@ -62,7 +61,7 @@ sub kinds ($self) {
     return grep { $self->has($_) } qw(notes files calendar contacts mail);
 }
 sub has ($self, $kind) {
-    return $kind eq 'notes' ? !!$self->{dbh} : $kind eq 'files' ? !!($self->{drive_url} || $self->{drive_root})
+    return $kind eq 'notes' ? !!$self->{dbh} : $kind eq 'files' ? !!$self->{drive_url}
          : ($kind eq 'calendar' || $kind eq 'contacts') ? !!$self->{radicale} : $kind eq 'mail' ? !!$self->{mail} : 0;
 }
 
@@ -148,11 +147,10 @@ SQL
 sub _first_line ($body) { my ($l) = grep { /\S/ } split /\n/, $body // ''; return _trim($l // 'Untitled', 80) }
 sub _cut ($hits, $limit) { my $total = @$hits; splice @$hits, $limit if @$hits > $limit; return { hits => $hits, total => $total, more => ($total > $limit ? 1 : 0), error => undef } }
 
-# ---- files: the names under the drive folder (never the content); dot entries, the page's .Trash among them, are skipped ----
-# Asked of the DRIVE DAEMON as the person (GET /api/find with the request's bearer token): the daemon owns the
-# folder, whereas this daemon's own user cannot read a shared (NFS, manage-gids) root -- see docs/backup.md,
-# "Shared storage". With no daemon address and a readable drive_root (tests, a lab) the same walk
-# (Hearth::Drive::Find) runs here. Either way the answer has the one shape of Hearth::Drive::Find.
+# ---- files: the names of the drive's rows (never the content); the dot names a synced device hid are the drive's to leave out ----
+# Asked of the DRIVE DAEMON as the person (GET /api/find with the request's bearer token): the daemon owns the rows
+# and the blobs, and nothing of a name is on the disk to walk (docs/drive.md, "The layout on disk"). The answer has
+# the shape of Hearth::Drive::Index::answer.
 sub file_filters ($self, @set) {
     if (@set) {
         my %f;
@@ -167,18 +165,13 @@ sub files ($self, $acct, $q) {
     my @words = _words($q);
     return { hits => [], total => 0, error => undef } unless @words || %ff;
     my ($t0, $t1) = _range_epochs($self->{range});
-    my $r;
-    if ($self->{drive_url}) {
-        my ($raw, $done) = $self->_token($acct);
-        die "could not ask the drive\n" unless defined $raw && length $raw;
-        $r = eval { $self->_drive_find($raw, $q, $t0, $t1, %ff) };
-        my $err = $@;
-        eval { $done->() } if $done;
-        die $err if $err;
-    } else {
-        require Hearth::Drive::Find;
-        $r = Hearth::Drive::Find::find("$self->{drive_root}/$acct->{account_id}", $q, limit => $self->{limit}, taken_from => $t0, taken_to => $t1, %ff);
-    }
+    die "no drive daemon address\n" unless $self->{drive_url};
+    my ($raw, $done) = $self->_token($acct);
+    die "could not ask the drive\n" unless defined $raw && length $raw;
+    my $r = eval { $self->_drive_find($raw, $q, $t0, $t1, %ff) };
+    my $err = $@;
+    eval { $done->() } if $done;
+    die $err if $err;
     my @hits = map { $self->_file_hit($_) } @{ $r->{hits} };
     return { hits => \@hits, total => $r->{total} // scalar(@hits), more => ($r->{more} ? 1 : 0), truncated => ($r->{truncated} ? 1 : 0), indexed => ($r->{indexed} ? 1 : 0), needs_index => ($r->{needs_index} ? 1 : 0), error => undef };
 }
@@ -481,7 +474,7 @@ sub _mail_hit ($self, $s, $folder) {
 }
 # for `hearth search probe`: the drive daemon's /healthz, nothing more (no session to search with)
 sub files_probe ($self) {
-    return 'walks the drive folder here (no drive daemon address)' unless $self->{drive_url};
+    die "no drive daemon address: the files are not searched here\n" unless $self->{drive_url};
     my $res = eval { $self->{http}->('GET', "$self->{drive_url}/healthz", {}, undef) };
     die "the drive daemon at $self->{drive_url} does not answer /healthz\n" unless $res && ($res->{status} // 0) == 200;
     return "asks the drive daemon at $self->{drive_url} (a signed-in session does the search); /healthz answers";

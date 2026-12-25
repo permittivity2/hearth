@@ -8,29 +8,30 @@
   rename, move, delete (to a trash), several at once (ticked: trash, move, share, download as one zip),
   share by link or with another account (they see it under *Shared with me*, read-only). A small
   Mojolicious daemon of Hearth's own (`hearth-drive.service`, user `hearth-drive`, `127.0.0.1:8083`).
-- **WebDAV** -- `https://drive.<base_domain>/dav/`, with **email + password the HTTP way**: Windows Explorer
-  ("Map network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`), Android and
-  iOS file managers mount it. **With the `webdav` feature enabled on the node** (`docs/webdav.md`) the share is
-  Hearth's own daemon at `https://webdav.<base_domain>/` over the drive's rows and blobs -- a personal API token
-  works as the password, a DELETE goes to the trash, locks are shared by the pool -- and `/dav/` here is
-  proxied to it, so what was mounted before keeps working. Without it, as before: **nginx itself** (its `dav`
-  module plus `dav-ext` for PROPFIND and locks) asks the login service (`/auth`, `docs/web.md` `auth: basic`)
-  and serves `<root>/<account id>/` as the share (`features.drive.nginx_dav: true` keeps nginx's module on a
-  node for a release even with webdav enabled). The page's "Sync to a device" shows the address.
+- **WebDAV** -- the `webdav` feature (`docs/webdav.md`): Hearth's own daemon at `https://webdav.<base_domain>/`
+  over the same rows and blobs, with **email + password the HTTP way** or a personal API token as the password:
+  Windows Explorer ("Map network drive"), macOS Finder ("Connect to Server"), GNOME Files and Dolphin (`davs://`),
+  Android and iOS file managers mount it; a DELETE there goes to the trash, locks are shared by the pool. With the
+  feature on the node, `https://drive.<base_domain>/dav/` is proxied to the same daemon, so what was mounted before
+  keeps working; without it `/dav/` answers `503 WebDAV is served by the webdav feature: sudo hearth enable webdav`.
+  nginx's `dav` module served names on the disk and there are none any more (below). The page's "Sync to a device"
+  shows the address, or says the feature is not on.
 - **A link** -- `https://drive.<base_domain>/s/<token>`: a file or a folder its owner shared, read-only,
   for anyone who has the link (below).
 
 The folder is `<root>/<account id>/` (`/srv/hearth/drive/42/`) -- the id, never the address: it is
-stable and safe in a path. The daemon runs in group `www-data`, the root is setgid and group-writable
-(`2770`), files are group-writable (`0660`), so what one door writes the other reads and changes.
-Symlinks are neither shown nor followed by the page.
+stable and safe in a path. **What is in it is bytes under ids**: the names and the tree are rows in the suite's
+database, the files' bytes blobs under `blobs/` ("The layout on disk", below). The daemons (`hearth-drive`, and the
+webdav feature's `hearth-webdav`) run as `hearth-drive` in group `www-data` and own everything under the root;
+nginx (`www-data`) reads the blobs to serve downloads and writes nothing: the root is `2750`, the directories
+`2750`, the blobs `0640`, `tmp/` and `lost/` the daemon's alone (`0700`).
 
 ```
 features:
   drive:
     enabled: true
     listen: http://127.0.0.1:8083   # where the page's daemon listens (loopback; nginx proxies to it)
-    root: /srv/hearth/drive          # where the files live
+    root: /srv/hearth/drive          # where the blobs live
     max_file_mb: 2048                # the biggest single upload, either door (nginx's client_max_body_size)
     max_zip_mb: 2048                 # the most a Download of several items (one zip, streamed) may add up to
     page_rows: 200                   # the rows of a folder on one page ("Large folders")
@@ -139,19 +140,17 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
 
 ## Finding by name (for the search page)
 
-(Once an account has been swept, `/api/find` answers from the index instead of walking and also matches what
-the files say about themselves, with more filters: see "Metadata and the index" below. What follows is the
-walk, which still answers for an account that has never been swept.)
-
 `GET /api/find?q=<words>[&limit=N][&since=<epoch>][&until=<epoch>]` for the signed-in account (the session
 cookie, or `Authorization: Bearer <session id>` as on every `/api` route, or the OAuth access token of the search
 daemon (client `hearth-search`, minted for the person's session, two minutes; no other client's token and no other
-route accepts it)); a stranger gets a 401. It answers `{ total, more, truncated, hits: [ { name, rel, is_dir, size, mtime } ] }`: every word must appear
-(any case) in the path under the account's folder, folders are hits too, dot entries (the trash) are skipped,
-symlinks are not followed, newest first, `limit` hits (default 20, at most 200), `since`/`until` bound the
-modification time, and a tree of more than 50 000 entries is searched that far (`truncated`). The search page's
-Files source (`docs/search.md`) asks here as the person, because this daemon owns the folders: a shared root's
-storage server (`manage-gids`) ignores another user's groups (`docs/backup.md`, "Shared storage").
+route accepts it)); a stranger gets a 401. It answers from the rows at once -- the index's haystack holds every
+path from the first row on, so nothing has to be swept first -- `{ total, more, truncated, indexed, indexed_at,
+hits: [ { id, parent_id, name, rel, is_dir, size, mtime, kind, taken, facts } ] }`: every word must appear (any
+case) in the path, folders are hits too, dot names (what a synced device hid) and the trash are left out, newest
+first, `limit` hits (default 20, at most 200), `since`/`until` bound the modification time; no words and no
+filter answer nothing. The search page's Files source (`docs/search.md`) asks here as the person, because this
+daemon owns the rows and the blobs; nothing of a name is on the disk to walk. The filters on what the files say
+about themselves are under "Metadata and the index".
 
 ## Metadata and the index
 
@@ -160,8 +159,9 @@ camera and the day it was taken, a video's length, a PDF's title and author, a z
 tags a photo manager wrote into a picture. They are shown on the page, and a search matches them ("turkey" finds
 the photo that is keyworded *turkey*, whatever it is called).
 
-**Where it lives.** Schema `drive` (`005_index`): `drive.items` (one row per file and folder: path, size, mtime,
-the best "when it was made" `content_created_at`, mime type, the extractor version it was read with, `gone_at`),
+**Where it lives.** Schema `drive` (`005_index`, and `007_items_tree` for the tree itself): `drive.items` (one row
+per file and folder -- the tree, "The layout on disk" -- with the best "when it was made" `content_created_at`, the
+mime type and the extractor version it was read with),
 `drive.metadata_keys` (the catalogue: label, value kind text/num/at, `sensitive`), `drive.metadata` (one row per
 file and key, exactly one of `value_text`, `value_num`, `value_at`), `drive.people` and `drive.photo_faces` (who is
 in an account's photos, one row per name whatever its capitals, and where), `drive.tags` (the tag tree, one row
@@ -188,41 +188,40 @@ sweep then reads again only what is below it.
 the AI is given are built from the non-sensitive facts only, and the catalogue's flag is checked again there.
 
 **The sweep.** `hearth drive index [--account <email>] [--full] [--status] [--json]`, run nightly by
-`hearth-drive-index.timer` (03:30, a random delay up to 45 minutes, low priority). It walks every account's folder
-*as the folder's owner* (the verb connects to the database as root, then forks a child that becomes `hearth-drive`
-with a connection of its own, made before it drops privileges: on shared storage only the owner reads the folder), upserts what is new or changed
-(size or mtime), marks what left as gone (the row is dropped after 30 days; a file that comes back is not gone),
-reads the facts of what changed and of what is below the current extractor version (`--full`: every file again),
-in batches of 200 per transaction, and records the sweep. One sweeper per account across the pool (a database
-advisory lock). The journal gets counts only: `ann@x: 31,204 files and folders seen, 12 new, 3 changed, 1 gone, 15
-read` -- never the name of a file. `--status` lists, per account, files, how many are read, how many wait, gone, and
-the last sweep. The first sweep of a big photo folder takes a while (about a minute per thousand pictures on NFS);
-it is incremental from then on. A node with a drive `vip` sweeps only while it holds it.
+`hearth-drive-index.timer` (03:30, a random delay up to 45 minutes, low priority). There is nothing to walk -- the
+rows are the truth about what exists, and nothing under `blobs/` has a name -- so the sweep is the extractor: every
+live file row read with an older extractor version, or never, is read from its blob (`--full`: every file again),
+in batches of 200 per transaction, *as the folder's owner* (the verb connects to the database as root, then forks a
+child that becomes `hearth-drive` with a connection of its own, made before it drops privileges: on shared storage
+only the owner reads the blobs), and the sweep is recorded. One sweeper per account across the pool (a database
+advisory lock). The journal gets counts only: `ann@x: 31,204 files and folders in the rows, 15 read` -- never the
+name of a file. `--status` lists, per account, files, how many are read, how many wait, and the last sweep. The
+first run over a big photo folder takes a while (about a minute per thousand pictures on NFS); it is incremental
+from then on. A node with a drive `vip` sweeps only while it holds it. A folder still in the old tree layout has
+no rows and is counted, not read, until `hearth drive convert`.
 
-**Between sweeps.** An upload (the page, one file or a dropped folder) is read at once, inline, so a new photo
-shows its facts the moment it is there; the page's rename, move and trash move or drop the rows at once; the
-quick view and the details pane read a file on demand when the index has not. What changes behind the page's back
-(a WebDAV client, an import, the trash's restore) shows at the next sweep -- `hearth drive index --account <email>`
-does it now.
+**Between sweeps.** An upload (the page, a dropped folder, a WebDAV PUT) is a new row whose bytes the extractor
+reads at once, inline, so a new photo shows its facts the moment it is there; a rename, a move and the trash are
+row updates and the facts stay with the row; the quick view and the details pane read a file on demand when the
+index has not. A replaced file (a new upload onto the name, a PUT) drops its extractor version and is read again
+at the next sweep -- `hearth drive index --account <email>` does it now.
 
 **The page.** *Details* in a row's menu (and the *Details* button or `i` in the quick view) opens a panel on the
 right with the file's name, size, type, modified time and its facts (camera, taken, dimensions, ISO, aperture,
 lens, keywords, place for the owner, people, tags, a document's author and pages ...). The quick view's top bar
-says "taken 2026-08-03 · Camera" for a photo. The same, as JSON: `GET /api/item?path=<rel>` ->
-`{ path, name, is_dir, kind, size, mtime, mime, indexed, taken, bar, rows: [ { label, text, sensitive } ], people,
-tags }` (the signed-in account's own files; a stranger gets 401).
+says "taken 2026-08-03 · Camera" for a photo. The same, as JSON: `GET /api/item?path=<rel>` (or `id=`) ->
+`{ id, parent_id, path, name, is_dir, kind, size, mtime, modified, created, mime, indexed, taken, bar, rows: [ {
+label, text, sensitive } ], people, tags }` (the signed-in account's own files; a stranger gets 401).
 
 **Search.** `GET /api/find` takes, besides `q`, `limit`, `since` and `until` (the file's modified time): `kind=image|video|audio|pdf|doc|archive`,
 `taken_from` and `taken_to` (epochs: the photo's own date, else the file's modified time), `camera=<words>` (make
-or model), `person=<name>` and `tag=<a tag, or one level of a path>`. With the account swept, the index answers
-(instant on 30,000 files; `indexed: true`, `indexed_at`, and per hit `kind`, `taken`, `taken_epoch`, `facts`),
-minus any file no longer on disk (each hit is checked and a missing one is marked gone). Words are matched as
-before (every word, any case) but against the haystack above, so they also find what a file says. Never swept: the
-walk answers by names and `kind`/`taken_*` (as modified time), says `indexed: false`, and a camera, person or tag
-filter answers nothing with `needs_index: true`. The search page (`docs/search.md`) passes all of these.
+or model), `person=<name>` and `tag=<a tag, or one level of a path>`. The rows answer (instant on 30,000 files;
+`indexed: true`, `indexed_at` the last sweep, and per hit `kind`, `taken`, `taken_epoch`, `facts`); words are
+matched against the haystack above, so they also find what a file says once the extractor has reached it, and a
+camera, person or tag filter finds nothing before that. The search page (`docs/search.md`) passes all of these.
 
-**The doctor** notes an account whose files have never been indexed and a sweep that is more than three days old, and
-reports a sweep that failed as a problem (counts, never a name).
+**The doctor** notes an account whose files the extractor has never read and a sweep that is more than three days
+old, and reports a sweep that failed as a problem (counts, never a name).
 
 ## Viewing
 
@@ -361,35 +360,25 @@ sudo hearth drive ungrant <id>                 take one back (the other account 
 
 ## The trash
 
-**Delete** on the page moves the file or folder into the account's `.Trash/` folder (a name already
-there gets a ` (2)`), and **Trash** (`/trash`) shows what is in it, where it came from and when it was
-deleted, with **Restore** (back into the folder it came from if that still exists, else the top folder,
-under its original name), **Delete for good**, and **Empty the trash**. What has sat there longer than
-`trash_days` (30) is dropped by `hearth-drive-purge.timer`, daily (`hearth drive purge`, with `--dry-run`
-to see what would go). Where an item came from and when is kept beside it in `.Trash/.meta.json`; an item
-with no record (a client moved it there itself) goes back to the top folder and is dated by its ctime.
-What is in the trash is **still on disk and still counts** towards the quota (the record file itself does
-not); it is hidden from the page's listings, from its paths (`/f/.Trash` is refused) and from the search
-feature's walk of the folder (dot entries are skipped).
-
-**The trash is the page's.** WebDAV clients see `.Trash` as a folder like any other (though nginx's
-PROPFIND hides dot entries, so a mounted drive does not show it) and a WebDAV `DELETE` is for good, at
-once -- a file deleted from a synced device is gone, as it would be on any network drive. (For an account in the
-blobs-v1 layout, "The layout on disk" below, the trash is rows with `deleted_at` and the purge drops the old ones
-with their blobs; there is no `.Trash/` on the disk.)
+**Delete** on the page moves the file or folder to the trash: its row gets `deleted_at` and remembers the folder
+it was in (`deleted_from`), and it leaves the listings (a trashed folder takes what is under it along). **Trash**
+(`/trash`) shows what is in it, where it came from and when it was deleted, with **Restore** (back into the folder
+it came from if that still exists, else the top folder; ` (2)` after the name when it is taken meanwhile -- the
+notice says what it is called now), **Delete for good**, and **Empty the trash**. Two items of one name may sit in
+the trash together: the page's forms and the API name the item by its `id`; a name the trash holds once still
+works. What has sat there longer than `trash_days` (30) is dropped by `hearth-drive-purge.timer`, daily (`hearth
+drive purge`, with `--dry-run` to see what would go): the rows and their blobs, as the folder's owner. What is in
+the trash **still counts** towards the quota; it is hidden from the page's listings, from its paths (`/f/.Trash`
+is refused) and from the search. A WebDAV `DELETE` (`docs/webdav.md`) goes to the same trash.
 
 ## Quotas
 
 `features.drive.quota` is everyone's limit (a terabyte, `1T`, unless set -- the same default as a mailbox's); `hearth drive quota <email> <size>` sets one account's
 (`10G`, `500M`, `1T`, `0` for unlimited -- K M G T P E, a B after is fine; `default` goes back to the common one), stored in `drive.quotas`
 (schema `drive`, migration 001, owned by the account). It holds for **both doors**: the page refuses
-an upload that would take the folder over (and says so; the others in the same batch still go), and
-every WebDAV request is checked by the daemon first -- nginx's `auth_request` goes to the daemon's
-`/dav-auth`, which asks the login service who it is and, for a `PUT`, whether the bytes fit; over the
-limit the client gets **507 Insufficient Storage** (only that: any other 403 under `/dav/` stays a 403).
-Replacing a file counts its old size first. A client that streams an upload without saying its size
-(chunked) is let in while the folder has room and refused once it is full, so one such upload can
-overshoot the quota by its own size. The page shows "Using 1.2 GB of 10 GB".
+an upload that would take the folder over (and says so; the others in the same batch still go), and the
+webdav daemon refuses a `PUT` that would not fit with **507 Insufficient Storage** before its bytes are kept
+(`docs/webdav.md`). Replacing a file counts its old size first. The page shows "Using 1.2 GB of 10 GB".
 
 ```
 sudo hearth drive quota ann@example.com          ann@example.com: limit 10 GB (the default), used 1.2 GB in 312 files
@@ -401,30 +390,19 @@ sudo hearth drive quota ann@example.com default  back to the common limit
 with an edit per row (a size, `0`, or `default`; `docs/login.md`, "Limits"). The login runs on nodes without the drive and
 writes `drive.quotas` straight in the suite's database; the daemon reads the table on every request, so the new limit
 holds at once. For the page to know the default, every drive node records its effective `features.drive.quota` in
-`drive.settings` (`default_quota_mb`) at each `hearth apply` (migration 006); the use it shows is the running total of
-`drive.usage` below.
+`drive.settings` (`default_quota_mb`) at each `hearth apply` (migration 006); the use it shows is the rows' sum below.
 
-## What a folder uses: a running total
+## What a folder uses
 
-(A folder in the blobs-v1 layout -- "The layout on disk" below -- has no running total: its rows are summed wherever
-the use is read, and nothing below applies to it. What follows is the tree layout's.)
-
-What each folder holds is **`drive.usage`** (migration 003: bytes, files, when it was counted, owned by the
-account), a running total rather than a walk of the folder on every request -- a folder with hundreds of
-thousands of files would make every WebDAV `PUT` slow. The daemon **adds and subtracts what it knows**: the
-page's uploads, what the trash drops for good, a WebDAV `PUT` with a `Content-Length` (less the size of
-the file it replaces). What it cannot know -- a WebDAV `DELETE`, `MOVE` or `COPY`, a `PUT` of unknown
-size -- **marks the row stale**, and the next request that needs the total (a `PUT` under a quota, the
-page) recounts the folder **once**, writes the row, and the deltas resume. A row older than six hours is
-recounted the same way. So someone who deletes files over WebDAV to make room is not blocked: the next
-upload sees the room after one walk. A `PUT` the daemon let through that never landed (the client gave up)
-leaves the total high until the next stale mark or six hours pass; `hearth drive recount` sets it right
-now. The table is shared across nodes like the rest of the database; the files are on this node, or on the storage
-the drive nodes share ("Several drive nodes").
+What each folder holds is **the sum of its file rows**, the trash included (`Hearth::Drive::Store::usage`;
+`Hearth::Quotas::usage_source` for the login nodes and the API), read wherever the use is shown -- the page's
+Storage bar, `hearth drive accounts|quota`, the doctor, the admin page, `GET /api/v1/account` -- so every reader
+agrees and nothing has to be kept in step: the page and the webdav daemon write rows, and the sum follows. A
+`PUT` under a quota is checked against the same sum. (`drive.usage`, migration 003, was the old tree layout's
+running total; it is read only for a folder a suite upgraded from 0.98 has not converted yet, and nothing writes it.)
 
 ```
-sudo hearth drive accounts            ACCOUNT  FILES  SIZE  QUOTA  TRASH  COUNTED  STATUS -- from the table, never a name
-sudo hearth drive recount [<email>]   count the folders again (one account, or everyone with a folder)
+sudo hearth drive accounts            ACCOUNT  FILES  SIZE  QUOTA  TRASH  LAYOUT  STATUS -- from the rows, never a name
 ```
 
 A `root` other than the default gets a systemd drop-in (`hearth-drive.service.d/hearth-root.conf`,
@@ -436,9 +414,10 @@ files are on this node unless the root is shared storage ("Several drive nodes",
 
 ## Several drive nodes
 
-The drive is **multi-active on shared storage**: every node writes distinct files (each account's folder is one
-tree, every file its own), and what the nodes must agree on -- how much each folder uses, the quotas, the links,
-the grants -- is in the suite's database already. So two or three drive nodes behind the edge all serve
+The drive is **multi-active on shared storage**: every node writes distinct blobs (a new upload is a new uuid,
+a write goes through `tmp/` and is renamed into place when whole), and what the nodes must agree on -- the names
+and the tree, how much each folder uses, the quotas, the links, the grants, the WebDAV locks -- is in the suite's
+database already, where the unique index settles two writes of one name from two nodes. So two or three drive nodes behind the edge all serve
 `drive.<base_domain>` at once, provided they all see the same `root`. Hearth never mounts anything: the admin
 provides the mount (fstab, a systemd mount unit, the container's mount point on its host); Hearth checks it
 (`docs/redundancy.md`, storage).
@@ -470,87 +449,75 @@ To add a node: mount the shared root there, at the same path (`findmnt -T /srv/h
 as shared*); put the node in the edge's `features.edge.nodes`, so the site is served from both. The database rows
 are the same from either node: `hearth drive accounts` shows the same totals on both.
 
-**Who owns the shared root.** nginx writes WebDAV uploads as `www-data` and the daemon as `hearth-drive`, so
-the root (and every folder under it) is `hearth-drive:www-data`, mode `2770`. On a local disk Hearth sets that
-itself. On a network share bind-mounted into an unprivileged container it cannot: the container's root is an
-ordinary uid on the storage server and may not change an owner it does not have. Set it on the storage side
-before enabling drive -- owner `hearth-drive` (uid 5003 plus the container's uid offset, 105003 with the default
-100000), group `www-data` (33 plus the offset, 100033), mode `2770`. Until then `hearth apply` says it could not
-change the owner and `hearth doctor` names the group and mode to set; uploads answer 500.
+**Who owns the shared root.** The daemons write as `hearth-drive` and nginx (`www-data`) reads the blobs to serve
+downloads, so the root (and every directory under it) is `hearth-drive:www-data`, mode `2750`, the blobs `0640`.
+On a local disk Hearth sets that itself. On a network share bind-mounted into an unprivileged container it cannot
+change the owner: the container's root is an ordinary uid on the storage server and may not change an owner it does
+not have. Set it on the storage side before enabling drive -- owner `hearth-drive` (uid 5003 plus the container's
+uid offset, 105003 with the default 100000), group `www-data` (33 plus the offset, 100033), mode `2750`. Until then
+`hearth apply` says it could not change the owner and `hearth doctor` names the group and mode to set; uploads
+answer 500. A root that is owned right but still `2770` from the tree layout is tightened by `hearth apply` -- as
+the owner where root cannot (a share that squashes it) -- and said once; `hearth drive fsck --fix` tightens what is
+under the account folders.
 
 
 ## The layout on disk
 
-An account's folder is in one of two layouts. The suite's database says which first (`drive.settings`, the key
-`layout:<account id>`, written together with a marker file `<root>/<account id>/.hearth-layout` holding `blobs-v1`
--- the database so that a verb run as root on a shared store it cannot read still knows, the marker so that a look at
-the disk agrees); no key and no marker is the tree layout. A folder that does not exist yet is made in **the suite's
-layout**: `tree` until a full `hearth drive convert` records `blobs-v1` (the key `layout`), so an account made after
-the conversion is born converted and never has a tree to convert; a full `--back` records `tree` again.
-
-**The tree layout** (no marker) is what every folder had before 0.97.0 and keeps until it is converted: the names
-on the disk are the names, `Work/Reports/q3.pdf` is at `<root>/42/Work/Reports/q3.pdf`, the trash is `.Trash/`
-with its record, and `drive.items` is an index of it (above). Nothing of it changes when hearthd is upgraded.
-
-**The blobs-v1 layout**: the database is the truth about what an account has and how it is arranged, and the
-disk holds bytes under ids. Every file and folder is a row of `drive.items` (schema `drive`, migration 007):
-`parent_id` is the folder it sits in (NULL for the account's one root row), `name` its name, `blob` the uuid of
-its bytes, `deleted_at` and `deleted_from` the trash. The bytes are at
-`<root>/<account id>/blobs/<ab>/<uuid>` -- `ab` the uuid's first two hex characters, 256 buckets, so a
-million-file account never makes one directory of a million entries; a write in progress goes to
-`<root>/<account id>/tmp/<uuid>` and is renamed into `blobs/` when whole (the same filesystem: the rename is
-atomic, a crash leaves only `tmp/`). No folders on the disk, no `.Trash/`, no name anywhere on the NAS or in the
-borg archives of the store. A rename or a move is a row update; names are unique within a folder without regard to
-case (what Finder and Explorer assume) and stored in Unicode NFC, so a `Café` a Mac writes decomposed is the same
-`Café` typed on the page; the trash is rows with `deleted_at`, a trashed folder's children staying attached to it;
-Restore puts an item back into `deleted_from` if that folder still lives, else at the top, with ` (2)` after the name
-when it is taken. WebDAV locks are rows too (`drive.locks`), shared by every node of the pool. `Hearth::Drive::Store`
-is the one API over all of it (`root_of`, `child`, `children`, `resolve`, `path_to`, `make_folder`, `new_file` +
-`commit_blob`, `rename`, `move`, `trash`, `restore`, `destroy`, `copy`, `blob_path`, `usage`, `find`, the locks,
-`layout_of`); the page, WebDAV and the API go through it. `rel` stays a column on `drive.items` for one release
-(the search, the shares and the facts read it) and the Store keeps it in step -- a trashed item's rel is
-`.Trash/<item_id>/<name>`, out of every live path's way; it goes in release 3.
-
-**The page serves both layouts.** Every handler of the page (`Hearth::Drive::App`) keeps its tree code and hands a
-converted account to `Hearth::Drive::Rows` -- the marker decides, per account, on every request -- so a suite may hold
-converted and unconverted folders side by side for the release. Over the rows: the listings come from `children`
-(folders first, then files, each by name regardless of case), the breadcrumbs from the parent chain, the tree's
-arrows from the folder rows, search and `/api/find` from the rows (`find`, the index's haystack: no sweep needed, the
-rows are the truth), the Storage bar from the rows' sum; an upload is a new row whose bytes go to `tmp/` and are
-renamed into `blobs/` when whole, the extractor reading them at once; New folder, Rename, Move, Trash, Restore, Delete
-for good and Empty are row updates; the zip streams the blobs under the rows' names. **A download is nginx's**: the
-daemon answers `/d/<path>`, `/i/<id>` and a link's `/s/<token>` with the headers -- `Content-Disposition` with the real
-name, the type from the name, `ETag "<uuid>-<mtime>"`, the quick view's policy for an inline picture or text -- and
-`X-Accel-Redirect` to the internal location `/_hearth/drive_blob/` over the root, which nginx serves itself (sendfile,
-ranges); the drive site tells the daemon the request came through nginx (`X-Hearth-Accel: 1`), and a daemon reached
-without nginx (a test) streams the blob itself with the same headers. **Shares and grants name their row** (`item_id`),
-so a link or a grant made on a converted account follows a rename or a move and dies with the item (a link of a path
-that was never matched at the conversion resolves by path, as before). **Ids everywhere**: every JSON answer carries
-the item's `id` and `parent_id`, and every door takes `id=` beside `path=` -- also on a folder still in the tree layout,
-where the id is the index's row id (null until the index has seen the entry); `/i/<id>` downloads by id. **Dot names**
-(`._*`, `.DS_Store`, anything a synced device hid) are stored, found by their exact path and served, and left out of
-the listings unless `?all=1` asks. **The trash** is rows: Restore and Delete for good take the item's id (two
-`report.pdf` may sit in the trash together; a name the trash holds once still works), and `GET /trash` says `id`,
-`deleted_at`, `deleted_from`. **What a converted folder uses is its rows** (the sum of the file rows, the trash
-included), read by the page, `hearth drive accounts|quota|recount`, the doctor, the admin page and the API alike
-(`Hearth::Quotas::usage_source`): a WebDAV daemon writing through the Store never has to keep the running total in
-step; `drive.usage` is the tree layout's mechanism alone.
-
-**WebDAV on a converted account, this release.** nginx's dav module serves names on the disk, and a converted folder
-has none, so `/dav-auth` answers 403 with `X-Hearth-Dav: off` and the words "WebDAV for this account comes back with
-the webdav feature" for an account in blobs-v1: a mounted drive sees 403 Forbidden until the `webdav` feature (the
-next release) serves `drive.<bd>/dav/` and `webdav.<bd>/` from the rows. The page's **Sync to a device** says so; a
-folder still in the tree layout keeps its door. The API's account answer already names the address a device will
-mount (`drive.webdav_url`: `https://webdav.<bd>/`).
-
-**Converting.** One explicit verb per suite, never a side effect of an upgrade (33 nodes upgrading must not
-rearrange the NAS):
+The database is the truth about what an account has and how it is arranged; the disk holds bytes under ids. Every
+file and folder is a row of `drive.items` (schema `drive`, migration 007): `parent_id` is the folder it sits in
+(NULL for the account's one root row, made on first use), `name` its name, `blob` the uuid of its bytes, `deleted_at`
+and `deleted_from` the trash. The bytes are at
 
 ```
-sudo hearth drive maintenance on                       the page and the API answer 503 "Drive is being upgraded, back in a few minutes" (Retry-After 120)
+<root>/<account id>/.hearth-layout          "blobs-v1": the marker (beside the key layout:<id> in drive.settings)
+<root>/<account id>/blobs/<ab>/<uuid>       the bytes; ab = the uuid's first two hex characters (256 buckets, so a
+                                            million-file account never makes one directory of a million entries)
+<root>/<account id>/tmp/<uuid>              a write in progress (an upload, a PUT, an import), renamed into blobs/ when
+                                            whole -- the same filesystem, so the rename is atomic and a crash leaves only tmp/
+<root>/<account id>/lost/                   what fsck set aside: an orphan blob, a symlink the conversion found
+```
+
+No folders on the disk, no `.Trash/`, no name anywhere on the NAS or in the borg archives of the store. A rename or a
+move is a row update; names are unique within a folder without regard to case (what Finder and Explorer assume) and
+stored in Unicode NFC, so a `Café` a Mac writes decomposed is the same `Café` typed on the page; a dot name (`._*`,
+`.DS_Store`, anything a synced device hid) is stored, served by its exact path and left out of the listings unless
+`?all=1` asks; blobs are immutable (a new upload onto a name is a new blob, the row repointed, the old one unlinked).
+WebDAV locks are rows too (`drive.locks`), shared by every node of the pool. `Hearth::Drive::Store` is the one API
+over all of it (`root_of`, `child`, `children`, `resolve`, `path_to`, `make_folder`, `new_file` + `commit_blob`,
+`rename`, `move`, `trash`, `restore`, `destroy`, `copy`, `blob_path`, `usage`, `find`, the locks, `layout_of`); the
+page, the webdav daemon and the API go through it, and every item they answer carries its `id` and `parent_id`
+(`docs/api.md`). `rel` (`Work/Reports/q3.pdf`) stays a column the Store maintains on every rename, move, trash and
+restore: the search's haystack, the shares and the facts read it.
+
+**Downloads are nginx's.** The daemon answers `/d/<path>`, `/i/<id>` and a link's `/s/<token>` with the headers --
+`Content-Disposition` with the real name, the type from the name, `ETag "<uuid>-<mtime>"`, the quick view's policy for
+an inline picture or text -- and `X-Accel-Redirect` to the one internal location `/_hearth/blob/` over the root,
+which nginx serves itself (sendfile, ranges); the webdav daemon's GET does the same, and both sites render the same
+block (`Hearth::Drive::Store::blob_location`). The drive site tells the daemon the request came through nginx
+(`X-Hearth-Accel: 1`); a daemon reached without nginx (a test) streams the blob itself with the same headers.
+
+**Shares and grants name their row** (`item_id`), so a link or a grant follows a rename or a move and dies with the
+item. **Modes:** the directories are `2750` (the setgid bit comes down from the root, so the group stays `www-data`),
+the blobs `0640`, `tmp/` and `lost/` `0700` -- the daemon's, readable by nginx, writable by nobody else.
+
+**The old tree layout** is what every folder had before 0.97.0: the names on the disk, `Work/Reports/q3.pdf` at
+`<root>/42/Work/Reports/q3.pdf`, the page's trash under `.Trash/`. Nothing serves it any more. A folder that is still
+in it -- a suite upgraded from 0.98 that never ran the conversion -- is answered **503 "this folder has not been
+converted yet: sudo hearth drive convert"** by the page, the API's drive abilities and the webdav daemon alike, and
+`hearth doctor`, `hearth drive status` and `hearth drive accounts` (`LAYOUT tree`) say so. A folder that does not exist
+yet is born in blobs-v1 (the daemon makes it, with the marker and the key, on the account's first visit or PUT), so a
+new account never has a tree to convert. Which layout a folder is in is decided from the database first (the key
+`layout:<account id>` in `drive.settings`, so a verb run as root on a shared store it cannot read still knows), then the
+marker file, then: a folder that exists without either is a tree.
+
+**Converting -- once, when upgrading a suite from 0.98.** One explicit verb, never a side effect of an upgrade
+(33 nodes upgrading must not rearrange the NAS):
+
+```
+sudo hearth drive maintenance on                       the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes" (Retry-After 120)
 sudo hearth drive convert --dry-run                    the report, nothing moved
 sudo hearth drive convert [--account <email>]          the tree layout -> blobs-v1, one account at a time, as the folder's owner
-sudo hearth drive fsck                                 every file row has its blob and the size matches, every blob has a row
+sudo hearth drive fsck                                 every file row has its blob and the size matches, every blob has a row, the modes are right
 sudo hearth drive maintenance off
 ```
 
@@ -558,78 +525,74 @@ Run it once, on one drive node (the store is shared). It takes one PostgreSQL ad
 (`hearth.drive.convert`) for the run, so a second node's `convert` waits `features.db.lock_wait_seconds` and then
 says who holds it. Per account: the root row; a walk of the tree, folder by folder -- a directory becomes an `is_dir`
 row, a file a row with a fresh uuid, its size and mtime from `stat`, and a `rename()` of the file into `blobs/`
-(same filesystem: instant; 37,459 files on NFS, a few minutes); **the rows the index wrote (0.84.0) are matched by
-path and kept**, so the facts, people, faces and tags survive and nothing is read again; `.Trash/` entries become
-trashed rows with the time and the folder from the record; the links and the grants get their `item_id` (a share
-follows a rename from now on; one whose path is gone is dropped and counted); the empty directories go; the marker
-is written last. Two names in one folder that differ only by case (allowed on Linux, refused by the row model) --
-the second is renamed `name (2)` and **listed**, the one name the report ever prints. A symlink or anything that is
-not a file or a folder is set aside under `<root>/<id>/lost/` and counted; a person's folder named `blobs`, `tmp`
-or `lost` at the top is renamed `blobs (2)` first. The report per account: folders, files, bytes, trash entries,
-renames, seconds. **Resumable**: the rows of a folder are written and committed before its files are moved, so a run
-cut short (a kill, a lost connection) leaves rows whose blobs are not there yet and files still in the tree -- the
-next run finds the files, matches the rows, moves the bytes and goes on from there; nothing is moved twice, nothing
-is orphaned.
+(same filesystem: instant; 37,459 files on NFS took seven minutes), its mode set to `0640`; **the rows the index wrote
+before (0.84.0) are matched by path and kept**, so the facts, people, faces and tags survive and nothing is read again;
+`.Trash/` entries become trashed rows with the time and the folder from the record; the links and the grants get
+their `item_id` (one whose path is gone is dropped and counted); the empty directories go; the modes under the
+folder are tightened; the marker and the key are written last. Two names in one folder that differ only by case
+(allowed on Linux, refused by the row model) -- the second is renamed `name (2)` and **listed**, the one name the
+report ever prints. A symlink or anything that is not a file or a folder is set aside under `lost/` and counted; a
+person's folder named `blobs`, `tmp` or `lost` at the top is renamed `blobs (2)` first. The report per account:
+folders, files, bytes, trash entries, renames, seconds. **Resumable**: the rows of a folder are written and committed
+before its files are moved, so a run cut short (a kill, a lost connection) leaves rows whose blobs are not there yet
+and files still in the tree -- the next run finds the files, matches the rows (a renamed case twin to the same name
+it got), moves the bytes and goes on from there; nothing is moved twice, nothing is orphaned. `Hearth::Drive::Convert`
+is the one place that still reads a tree. There is no way back and none is needed: `hearth drive export` gives the
+files back as files.
 
-**Back.** `sudo hearth drive convert --back [--account <email>]` is the inverse: the tree rebuilt from the rows by
-`rename()` of every blob to its path, `.Trash/` and its record from the trashed rows, the marker removed, the live
-rows left as the index's rows (facts kept). Both directions take `--dry-run`. **`hearth drive export <email>
-<dir>`** writes an account's files as files under `<dir>` with their names from the rows, the trash under `Trash/`
--- "I want my files as files", a move away, and the rollback that needs no `--back` (for a tree account it is a
-plain copy).
+**Export.** `hearth drive export <email> <dir>` writes an account's files as files under `<dir>` with their names
+from the rows, the trash under `Trash/` -- "I want my files as files", a move away, a restore read back.
 
-**fsck.** `sudo hearth drive fsck [--fix] [--account <email>] [--json]`: for every account in blobs-v1, every
-file row has its blob and the size matches (`--fix` sets the row's size right and has the facts read again); every
-blob has a row (an orphan is **moved to `lost/`** with `--fix`, never deleted); a write in `tmp/` older than a day is
-removed with `--fix`; an entry under the account's folder that is none of the store's is counted as a stray. Counts
-only, exit 1 when something is wrong. A tree account says "nothing to check".
+**fsck.** `sudo hearth drive fsck [--fix] [--account <email>] [--json]`: for every account, every file row has its
+blob and the size matches (`--fix` sets the row's size right and has the facts read again); every blob has a row (an
+orphan is **moved to `lost/`** with `--fix`, never deleted); a write in `tmp/` older than a day is removed with
+`--fix`; an entry under the account's folder that is none of the store's is counted as a stray; a mode that is not
+the store's (a folder converted before 0.99.0 is `2770`/`0660` from the tree layout) is counted and tightened with
+`--fix`. Counts only, exit 1 when something is wrong; a folder still in the tree layout is passed over (and says so
+when asked for by `--account`). The counts of a whole run feed `hearth_drive_orphans` and the doctor.
 
-**The sweep on a converted account** (`hearth drive index`, the nightly timer) walks nothing -- there is no tree to
-walk, and the walk must never run over `blobs/` -- and reads the facts of the file rows below the current extractor
-version from their blobs. The search's file source answers from the rows alone.
-
-**Backups and a restore.** The store is archived as before (one archive a night by one member of the pool) and the
-database dump runs nightly. **A drive restore needs the database and the store from the same night; the store
-alone is bytes without names.** `hearth drive export` on the restored pair gives the files back as files.
+**Backups and a restore.** The store is archived as before (one archive a night by one member of the pool,
+`docs/backup.md`) and the database dump runs nightly. **A drive restore needs the database and the store from the
+same night; the store alone is bytes without names.** `hearth drive export` on the restored pair gives the files
+back as files.
 
 ## Importing
 
 `sudo hearth drive import <email> <dir> [--into <subfolder>] [--replace] [--dry-run]` copies a directory
-tree that is already on this node (rsync it over first) into the account's folder -- its top, or
-`--into "Old files"`, made if missing -- keeping relative paths and modification times, and making owner
-and modes what the daemon would have made (`hearth-drive:www-data`, folders `2770`, files `0660`), so
-both doors read and write what came over. Symlinks are neither followed nor copied (a link may lead
-anywhere), names starting with `.Trash` are the page's and are skipped, and a file that is there already
-is left alone unless `--replace`, so an import can be run again after a partial one. Every skipped or
-left-alone item is reported (`--verbose` lists the copied ones too), then a summary line, then the
-account's usage counted afresh against its quota -- an import is not refused for going over, but it says
-so (uploads are, until room is made or the quota raised). Exit 1 when something was skipped. The account
-must exist (active or disabled).
+tree that is already on this node (rsync it over first) into the account's drive -- its top, or
+`--into "Old files"`, made if missing -- as rows and blobs, as an upload would (every folder a row, every file a
+row and a blob copied through `tmp/` and committed, the file's own modification time kept), as the folder's owner.
+Symlinks are neither followed nor copied (a link may lead anywhere), names starting with `.Trash` are the old
+page's trash and are skipped, a name the rows refuse (a dot name, a backslash) is skipped and said, and a file that
+is there already is left alone unless `--replace`, so an import can be run again after a partial one. Every skipped
+or left-alone item is reported (`--verbose` lists the copied ones too), then a summary line, then the account's use
+against its quota -- an import is not refused for going over, but it says so (uploads are, until room is made or
+the quota raised). Exit 1 when something was skipped. The account must exist (active or disabled); a folder still in
+the old tree layout takes nothing until it is converted.
 
 ```
 sudo hearth drive import ann@example.com /mnt/old/ann --into "Old files"
 skipped Photos/link (a symlink: not followed)
-copied 312 files (248.3 MB) and 18 folders from /mnt/old/ann into ann@example.com's folder (Old files), 1 skipped
+copied 312 files (248.3 MB) and 18 folders from /mnt/old/ann into ann@example.com's drive (Old files), 1 skipped
 ann@example.com: now using 248.3 MB of 10 GB in 312 files
 ```
 
 ## The verbs
 
 ```
-hearth drive status | url                     is the page's daemon answering (and the index: files, read, last sweep; how many accounts are in each layout, the last fsck); where it is served
-hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash (the rows of a converted account), when counted, the layout (--json) -- never a name
+hearth drive status | url                     is the page's daemon answering (and the index: files, read, last sweep; how many folders are converted, the last fsck); where it is served
+hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash, the layout -- never a name
 hearth drive quota <email> [<size>|default]   one account's limit and use
-hearth drive recount [<email>]                count the folders again
 hearth drive shares [<email>] [--json]        every public link
 hearth drive unshare <token>                  take a public link back
 hearth drive grants [<email>] [--json]        what is shared with whom
 hearth drive ungrant <id>                     take back what was shared with a person
 hearth drive purge                            drop what has sat in the trash longer than trash_days, and expired links (the timer)
-hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above); --status: what is indexed and read, per account
-hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the folder (above)
-hearth drive convert [--account <email>] [--dry-run] [--back]   the tree layout -> blobs-v1 (or back): bytes under ids on the disk, the names in the rows
-hearth drive maintenance on|off|status        while on, the page and the API answer 503 "Drive is being upgraded, back in a few minutes"
-hearth drive fsck [--fix] [--account <email>] [--json]   the blobs against the rows; --fix sets orphans aside under lost/, drops stale tmp writes
+hearth drive index [--account <email>] [--full] [--status] [--json]   the sweep (above): the extractor over the rows it has not reached; --status: what is read, per account
+hearth drive import <email> <dir> [--into <subfolder>] [--replace]   copy a directory tree into the drive, as rows and blobs (above)
+hearth drive convert [--account <email>] [--dry-run]   a folder still in the old tree layout (a suite upgraded from 0.98) -> blobs-v1, once
+hearth drive maintenance on|off|status        while on, the page, WebDAV and the API answer 503 "Drive is being upgraded, back in a few minutes"
+hearth drive fsck [--fix] [--account <email>] [--json]   the blobs against the rows and the modes; --fix sets orphans aside under lost/, drops stale tmp writes, tightens the modes
 hearth drive export <email> <dir>             the account's files as files, with their names, the trash under Trash/
 ```
 
@@ -643,16 +606,16 @@ is exactly `<root>/<id>` is ever removed.
 
 ## What hearth writes
 
-`/etc/nginx/conf.d/hearth-drive.conf` (the WebDAV lock table, `dav_ext_lock_zone`; nginx is reloaded
-when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav_methods PUT DELETE
-MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
-`create_full_put_path`, `autoindex` for a browser's look), the internal `/_hearth/drive_blob/` location over the root
-(a converted account's downloads, by `X-Accel-Redirect`; the site passes `X-Hearth-Accel: 1` to the daemon) and the
-public `/s/` location (`auth_request off`, the identity headers emptied), every active account's folder on apply (so a client finds something
-to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants, the file index,
-the tree and the locks). Under the account folders of a converted account: `.hearth-layout`, `blobs/`, `tmp/`, `lost/`.
-Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
-`libnginx-mod-http-dav-ext`, `libmojolicious-perl`, `libimage-exiftool-perl`, `libarchive-zip-perl`.
+The site `drive.<base_domain>`: the page behind the login, the one internal `/_hearth/blob/` location over the
+root (downloads by `X-Accel-Redirect`; the site passes `X-Hearth-Accel: 1` to the daemon; the webdav site carries
+the same block), `/dav/` proxied to the webdav daemon when that feature is on the node and a 503 with the words
+when it is not, and the public `/s/` location (`auth_request off`, the identity headers emptied); the root
+`hearth-drive:www-data 2750`; a drop-in `hearth-drive.service.d/hearth-root.conf` for a root that is not the default;
+and the schema `drive` (quotas, shares, grants, the file index, the settings, the tree and the locks). An account's
+folder is made by the daemon on its first use: `.hearth-layout`, `blobs/`, `tmp/`, `lost/`. The nginx snippet
+`/etc/nginx/conf.d/hearth-drive.conf` that 0.98 and before wrote for nginx's dav module is removed on apply (nginx
+reloaded once). Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
+`libmojolicious-perl`, `libimage-exiftool-perl`, `libarchive-zip-perl`.
 
 ## Not yet
 

@@ -1,13 +1,14 @@
-# The drive page over the row model (Hearth::Drive::Rows; docs/drive.md "The layout on disk"): a tree is seeded for an account
+# The drive page over the row model (Hearth::Drive::App; docs/drive.md "The layout on disk"): a tree is seeded for an account
 # and converted to blobs-v1 on a throwaway PostgreSQL cluster made for the test (skipped where none is installed), then every
 # door of the page is tried over the rows under Test::Mojo -- browse (folders first, breadcrumbs, paging), the quick view's
 # list, the tree's arrows, search and /api/find, /api/item with the extractor on a fresh upload, uploads (one, several, a
 # dropped folder, a replace that keeps the id), downloads (the real name, the bytes, ETag "<uuid>-<mtime>", 304, Range, inline
 # with the policy; X-Accel-Redirect when the request came through nginx), mkdir / rename / move / trash / restore / destroy /
-# empty, a link and a grant that follow a rename, the zip under the rows' names, dot names hidden unless ?all=1, /dav-auth
-# closing WebDAV, the Storage bar from the rows after every write, the maintenance 503, the daemon's fsck gauges -- the API's
-# drive abilities through Hearth::API::App relayed to this real drive app with id= -- and the verbs accounts, status and fsck.
-# t/25-drive.t is the tree layout's test and must keep passing as it is: nothing of it is repeated here.
+# empty, a link and a grant that follow a rename, the zip under the rows' names, dot names hidden unless ?all=1, an account
+# still in the old tree layout answered 503 everywhere, the sync page, the Storage bar from the rows after every write, the
+# maintenance 503, the daemon's fsck gauges -- the API's drive abilities through Hearth::API::App relayed to this real drive
+# app with id= -- and the verbs accounts, status and fsck. t/25-drive.t has the rest of the page (the file manager, sharing in
+# full, the CLI module); nothing of it is repeated here.
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
@@ -38,11 +39,11 @@ plan skip_all => 'a throwaway postgres would not start: ' . $out if $rc;
 my $connect = sub { my $h = DBI->connect("dbi:Pg:dbname=postgres;host=$sock;port=$port", 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1, pg_enable_utf8 => 1 }); $h->do('SET client_min_messages TO warning'); $h };
 my $dbh = $connect->();
 
-require Hearth::DB::Schema; require Hearth::Drive::Store; require Hearth::Drive::Index; require Hearth::Drive::Convert; require Hearth::Drive::Trash; require Hearth::Drive::App; require Hearth::Drive;
+require Hearth::DB::Schema; require Hearth::Drive::Store; require Hearth::Drive::Index; require Hearth::Drive::Convert; require Hearth::Drive::App; require Hearth::Drive;
 require Hearth::Identity::Store; require Hearth::CLI; require Hearth::Config; require Hearth::Quotas; require Mojo::JSON; require IO::Uncompress::Unzip;
 my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$FindBin::Bin/../schema"); $schema->ensure; $schema->apply('identity'); $schema->apply('drive');
 my $mk = sub ($email, $name) { $dbh->selectrow_array('INSERT INTO identity.accounts (email, display_name) VALUES (?, ?) RETURNING account_id', undef, $email, $name) };
-my ($ANN, $BOB) = ($mk->('ann@home.test', 'Ann'), $mk->('bob@home.test', 'Bob'));
+my ($ANN, $BOB, $CAROL) = ($mk->('ann@home.test', 'Ann'), $mk->('bob@home.test', 'Bob'), $mk->('carol@home.test', 'Carol'));
 my $root = "$d/root"; make_path($root); chmod 02770, $root; umask 0007;
 $ENV{HEARTH_DRIVE_ROOT} = $root;
 my $S = Hearth::Drive::Store->new(dbh => $dbh, root => $root);
@@ -52,7 +53,7 @@ my $IX = Hearth::Drive::Index->new(dbh => $dbh); $IX->catalogue;
 my $ids;
 {
     package FakeIdentity;
-    sub new ($class, %o) { bless { accounts => $o{accounts}, sessions => { ('a' x 48) => $o{ann}, ('b' x 48) => $o{bob} }, ann => $o{ann} }, $class }
+    sub new ($class, %o) { bless { accounts => $o{accounts}, sessions => { ('a' x 48) => $o{ann}, ('b' x 48) => $o{bob}, ('c' x 48) => $o{carol} }, ann => $o{ann} }, $class }
     sub session ($self, $id) { my $acct = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{$acct}; return { session_id => $id, %$a, expires_at => '2027-01-01 00:00:00+00' } }
     sub touch_session ($self, $id) { 1 }
     # the API's tokens as api_token_resolve answers them: a sign-in (write) token and a personal read token of ann
@@ -66,14 +67,13 @@ my $ids;
     sub _audit ($self, @a) { 1 }
     sub dbh { undef }
 }
-$ids = FakeIdentity->new(ann => $ANN, bob => $BOB, accounts => { $ANN => { account_id => $ANN, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'user' },
-                                                              $BOB => { account_id => $BOB, email => 'bob@home.test', display_name => 'Bob', status => 'active', roles => '' } });
-my %login_answer;
+$ids = FakeIdentity->new(ann => $ANN, bob => $BOB, carol => $CAROL, accounts => { $ANN => { account_id => $ANN, email => 'ann@home.test', display_name => 'Ann', status => 'active', roles => 'user' },
+                                                              $BOB => { account_id => $BOB, email => 'bob@home.test', display_name => 'Bob', status => 'active', roles => '' },
+                                                              $CAROL => { account_id => $CAROL, email => 'carol@home.test', display_name => 'Carol', status => 'active', roles => '' } });
 sub fresh (%o) {
     my $t = Test::Mojo->new('Hearth::Drive::App');
-    $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, quota => 0, %{ $o{fcfg} // {} } }, login => {} } });
+    $t->app->hearth({ base_domain => 'home.test', features => { drive => { max_file_mb => 1, quota => 0, %{ $o{fcfg} // {} } }, login => {}, %{ $o{features} // {} } } });
     $t->app->identity($ids); $t->app->store($S); $t->app->file_index($IX);
-    $t->app->auth_check(sub ($authorization, $cookie) { return $login_answer{ $authorization // $cookie // '' } // { status => 401, headers => { 'WWW-Authenticate' => 'Basic realm="home.test"' } } });
     $t->ua->max_redirects(0);
     $t->ua->on(start => sub ($ua, $tx) {
         $tx->req->headers->cookie(join '; ', grep { length } ($tx->req->headers->cookie // ''), 'hearth_session=' . $o{as}) if $o{as};
@@ -91,12 +91,13 @@ sub zip_entries ($bytes) {
 sub put ($parent, $name, $bytes, %o) { my $row = $S->new_file($parent, $name, %o); spew_atomic($S->tmp_path($row->{account_id}, $row->{blob}), $bytes); return $S->commit_blob($row) }
 sub blob_bytes ($row) { return slurp($S->blob_path($row)) }
 
-# ---- ann's tree, seeded and converted; bob's folder stays a tree (empty) --------------------------------------------------------
+# ---- ann's tree, seeded and converted; bob has no folder yet (born converted on his first visit); carol's folder is a tree
+# nobody converts (what a suite upgraded from 0.98 holds until hearth drive convert) --------------------------------------------
 my $home = "$root/$ANN";
-make_path("$home/Work/Reports", "$home/Photos", "$root/$BOB");
+make_path("$home/Work/Reports", "$home/Photos", "$home/.Trash", "$root/$CAROL");
 spew_atomic("$home/Work/Reports/q3.pdf", 'Q3' x 100); utime 1_600_000_000, 1_600_000_000, "$home/Work/Reports/q3.pdf";
-spew_atomic("$home/Work/notes.txt", "notes\n"); spew_atomic("$home/Photos/pic.jpg", 'jpg'); spew_atomic("$home/top.txt", 'top'); spew_atomic("$home/Work/old.txt", 'old');
-Hearth::Drive::Trash->new(home => $home)->add('Work/old.txt');
+spew_atomic("$home/Work/notes.txt", "notes\n"); spew_atomic("$home/Photos/pic.jpg", 'jpg'); spew_atomic("$home/top.txt", 'top'); spew_atomic("$root/$CAROL/hers.txt", 'c');
+spew_atomic("$home/.Trash/old.txt", 'old'); spew_atomic("$home/.Trash/.meta.json", '{"old.txt":{"name":"old.txt","from":"Work","at":1700000000}}');     # the old page's trash and its record
 my $cv = Hearth::Drive::Convert::convert($S, $ANN);
 ok $cv->{ok} && $S->layout_of($ANN) eq 'blobs-v1', 'the tree is converted: ann is in blobs-v1' or diag explain $cv;
 is $cv->{files}, 5, 'five files moved'; is $cv->{trash}, 1, 'one trash entry';
@@ -150,7 +151,7 @@ $ann->get_ok('/d/Work/notes.txt?inline=1')->status_is(200)->header_like('Content
 $ann->get_ok("/i/$q3->{item_id}")->status_is(200)->content_is('Q3' x 100)->header_like('Content-Disposition' => qr/filename="q3\.pdf"/, 'by id');
 $ann->get_ok('/i/999999')->status_is(404, 'an unknown id'); $ann->get_ok('/d/Work')->status_is(404, 'a folder is no file'); $ann->get_ok('/d/nope.txt')->status_is(404);
 # through nginx (the site sets X-Hearth-Accel: 1): the headers and the redirect, no body here
-$ann->get_ok('/d/Work/Reports/q3.pdf' => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_is('X-Accel-Redirect' => "/_hearth/drive_blob/$ANN/blobs/" . substr($q3->{blob}, 0, 2) . "/$q3->{blob}")
+$ann->get_ok('/d/Work/Reports/q3.pdf' => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_is('X-Accel-Redirect' => "/_hearth/blob/$ANN/blobs/" . substr($q3->{blob}, 0, 2) . "/$q3->{blob}")
     ->header_is('Content-Disposition' => q{attachment; filename="q3.pdf"; filename*=UTF-8''q3.pdf})->content_type_is('application/pdf')->header_is('ETag' => qq{"$q3->{blob}-1600000000"}, 'X-Accel-Redirect to the internal location, the name and the type for nginx to keep');
 ok -f "$root/$ANN/blobs/" . substr($q3->{blob}, 0, 2) . "/$q3->{blob}", 'which is where the blob is';
 $ann->get_ok('/d/Work/notes.txt?inline=1' => { 'X-Hearth-Accel' => 1 })->status_is(200)->header_like('Content-Security-Policy' => qr/^sandbox;/, 'the policy rides along for nginx to add');
@@ -236,14 +237,14 @@ my ($ub, $uf) = $S->usage($ANN);
 $ann->post_ok('/trash/empty' => { %origin, %j })->status_is(200)->json_is('/items' => 1)->json_is('/files' => 1)->json_is('/bytes' => 3, 'emptied: old.txt'); is $S->count_trash($ANN), 0; is_deeply [ $S->usage($ANN) ], [ $ub - 3, $uf - 1 ], 'usage after';
 $ann->post_ok('/trash/empty' => { %origin, %j })->json_is('/items' => 0);
 
-# ---- sharing: a link and a grant name their rows, follow a rename, serve from the rows; bob (a tree-layout account) reads ann's grant --------
+# ---- sharing: a link and a grant name their rows, follow a rename, serve from the rows; bob (a folder born converted) reads ann's grant --------
 $ann->post_ok('/share' => { %origin, %j } => form => { path => 'Work/Reports/q3.pdf', expires => 7 })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/id' => $q3->{item_id})->json_like('/token' => qr/^[A-Za-z0-9_-]{24}$/)->json_like('/url' => qr{^http://drive\.home\.test/s/})->json_is('/summary' => '2 links', 'a link by path (the one made above counts too)');
 my $tok = $ann->tx->res->json->{token};
 $ann->post_ok('/share' => { %origin, %j } => form => { id => $work->{item_id}, expires => 0 })->status_is(200)->json_is('/id' => $work->{item_id}, 'a link by id (a folder)'); my $ftok = $ann->tx->res->json->{token};
 is $dbh->selectrow_array('SELECT item_id FROM drive.shares WHERE token = ?', undef, $tok), $q3->{item_id}, 'the share names its row';
 my $pub = fresh();
 $pub->get_ok("/s/$tok")->status_is(200)->content_is('Q3' x 100)->header_like('Content-Disposition' => qr/filename="q3\.pdf"/)->header_is('X-Robots-Tag' => 'noindex, nofollow', 'the public link: the blob, no account');
-$pub->get_ok("/s/$tok" => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_like('X-Accel-Redirect' => qr{^/_hearth/drive_blob/}, 'through nginx likewise');
+$pub->get_ok("/s/$tok" => { 'X-Hearth-Accel' => 1 })->status_is(200)->content_is('')->header_like('X-Accel-Redirect' => qr{^/_hearth/blob/}, 'through nginx likewise');
 $pub->get_ok("/s/$ftok")->status_is(200)->content_like(qr{<h1>Shared with you: Work</h1>})->element_exists(qq{a.name[href="/s/$ftok/Reports"]})->element_exists(qq{a.name[href="/s/$ftok/notes.txt"]}, 'a shared folder lists from the rows');
 $pub->get_ok("/s/$ftok/Reports")->status_is(200)->element_exists(qq{a.name[href="/s/$ftok/Reports/q3.pdf"]}); $pub->get_ok("/s/$ftok/Reports/q3.pdf")->status_is(200)->content_is('Q3' x 100, 'a file inside the share');
 $pub->get_ok("/s/$ftok?list=1&viewable=1")->status_is(200)->json_is('/items/0/rel' => 'notes.txt', 'the quick view\'s list inside the share');
@@ -256,7 +257,7 @@ $ann->get_ok('/f/Photos')->status_is(200); { my $row = $ann->tx->res->dom->find(
 $ann->get_ok('/share?path=Photos/quarter.pdf' => \%j)->status_is(200)->json_is('/id' => $q3->{item_id})->json_is('/summary' => '2 links'); $ann->get_ok('/share?path=Photos/quarter.pdf')->status_is(200)->text_like('h1' => qr/^quarter\.pdf$/)->element_exists('a.menu-item[href="/d/Photos/quarter.pdf"]', 'the share panel as a page');
 $ann->post_ok('/delete' => \%origin => form => { id => $q3->{item_id} })->status_is(302); $pub->get_ok("/s/$tok")->status_is(404, 'in the trash: the link is dead'); $ann->post_ok('/trash/restore' => \%origin => form => { id => $q3->{item_id} })->status_is(302); $pub->get_ok("/s/$tok")->status_is(200, 'restored: alive again');
 $ann->post_ok('/shares/revoke' => { %origin, %j } => form => { token => $tok, path => 'Photos/quarter.pdf' })->status_is(200)->json_is('/summary' => '1 link'); $pub->get_ok("/s/$tok")->status_is(404, 'revoked');
-# a grant: ann shares with bob (whose own folder is still a tree)
+# a grant: ann shares with bob (whose own folder does not exist yet: his first visit makes it, in blobs-v1)
 $ann->post_ok('/grant' => { %origin, %j } => form => { id => $work->{item_id}, email => 'bob@home.test' })->status_is(200)->json_is('/ok' => Mojo::JSON->true)->json_is('/id' => $work->{item_id})->json_is('/people/0/address' => 'bob@home.test')->json_is('/notice' => 'Work is now shared with bob@home.test.');
 my $gid = $ann->tx->res->json->{people}[0]{grant_id};
 is $dbh->selectrow_array('SELECT item_id FROM drive.grants WHERE grant_id = ?', undef, $gid), $work->{item_id}, 'the grant names its row';
@@ -289,28 +290,28 @@ $ann->get_ok('/api/list?path=')->json_is('/total' => 4); ok !(grep { $_->{name} 
 $ann->get_ok('/api/list?path=&all=1')->json_is('/total' => 5); ok((grep { $_->{name} eq '.DS_Store' } @{ $ann->tx->res->json->{items} }), '?all=1 shows it');
 $ann->get_ok('/')->element_exists_not('a.name[href="/d/.DS_Store"]'); $ann->get_ok('/?all=1')->element_exists('a.name[href="/d/.DS_Store"]', 'the page too');
 $ann->get_ok('/d/.DS_Store')->status_is(200)->content_is('mac', 'served by its exact path'); $ann->get_ok('/d/Work/Reports/._quarter.pdf')->status_is(200)->content_is('apple double');
-$ann->get_ok('/api/find?q=DS_Store')->json_is('/total' => 1, 'find finds it by exact words (the index knows it)');
+$ann->get_ok('/api/find?q=DS_Store')->json_is('/total' => 0, 'find leaves the dot names out, as the listings do (?all=1 is the page\'s alone)');
 $ann->post_ok('/zip' => \%origin => form => { path => 'Work/Reports', back => 'Work' })->status_is(200); is_deeply [ sort keys %{ zip_entries($ann->tx->res->body) } ], [ 'Reports/' ], 'the zip leaves dot names out, as the page does';
 $S->destroy($ds); $S->destroy($ad);
 
-# ---- WebDAV's door is closed on a converted account; the sync page says so ----------------------------------------------------------------------
-my $dav = fresh(); my %basic = (Authorization => 'Basic ' . Mojo::Util::b64_encode('ann@home.test:pw', ''));
-$login_answer{ $basic{Authorization} } = { status => 200, headers => { 'X-Hearth-Account' => $ANN, 'X-Hearth-Email' => 'ann@home.test', 'X-Remote-User' => 'ann@home.test' } };
-$dav->get_ok('/dav-auth' => { %basic, 'X-Original-Method' => 'PROPFIND' })->status_is(403)->header_is('X-Hearth-Dav' => 'off')->json_is('/error' => 'WebDAV for this account comes back with the webdav feature')->json_is('/dav' => 'off', 'a converted account: 403 with X-Hearth-Dav off and the words');
-$dav->get_ok('/dav-auth')->status_is(401, 'a stranger is still a stranger first');
-my %bbasic = (Authorization => 'Basic ' . Mojo::Util::b64_encode('bob@home.test:pw', ''));
-$login_answer{ $bbasic{Authorization} } = { status => 200, headers => { 'X-Hearth-Account' => $BOB, 'X-Hearth-Email' => 'bob@home.test', 'X-Remote-User' => 'bob@home.test' } };
-$dav->get_ok('/dav-auth' => { %bbasic, 'X-Original-Method' => 'PROPFIND' })->status_is(200)->header_is('X-Hearth-Account' => $BOB, 'a tree-layout account keeps its door');
-$ann->get_ok('/sync')->status_is(200)->content_like(qr/Syncing this folder to a device is paused/, 'the sync page says it'); $bob->get_ok('/sync')->status_is(200)->content_unlike(qr/is paused/);
+# ---- an account still in the old tree layout (carol): 503 with the words everywhere but the health check; the sync page ------------
+my $carol = fresh(as => 'c' x 48);
+$carol->get_ok('/')->status_is(503)->header_is('Retry-After' => 600)->content_like(qr/^this folder has not been converted yet: sudo hearth drive convert$/m, 'the page: 503 with the words to run');
+$carol->get_ok('/api/list?path=')->status_is(503)->json_is('/error' => 'this folder has not been converted yet: sudo hearth drive convert', 'the API form says it in JSON');
+$carol->get_ok('/api/find?q=hers')->status_is(503)->json_like('/error' => qr/not been converted/, 'the search\'s files source too');
+$carol->post_ok('/upload' => \%origin => form => { dir => '', file => { content => 'x', filename => 'x.txt' } })->status_is(503, 'nothing is written'); ok -f "$root/$CAROL/hers.txt" && !-e "$root/$CAROL/blobs", 'her tree is untouched';
+$carol->get_ok('/healthz')->status_is(200, 'the health check answers');
+is $S->layout_of($CAROL), 'tree'; is $S->layout_of($BOB), 'blobs-v1', 'bob, with no folder yet, is born in blobs-v1'; ok -d "$root/$BOB" && -f "$root/$BOB/.hearth-layout", 'his visit above made it, with the marker';
+$ann->get_ok('/sync')->status_is(200)->content_like(qr/not switched on here/)->content_like(qr/sudo hearth enable webdav/)->content_unlike(qr{webdav\.home\.test}, 'without the webdav feature the sync page says what turns it on');
+fresh(as => 'a' x 48, features => { webdav => { enabled => 1 } })->get_ok('/sync' => { 'X-Forwarded-Proto' => 'https' })->status_is(200)->content_like(qr{Address:   https://webdav\.home\.test/\nUsername:  ann\@home\.test})->content_like(qr{davs://webdav\.home\.test/})->content_unlike(qr/not switched on/, 'with it: the address');
 
 # ---- the usage: the rows are the truth, for the page and for Hearth::Quotas (the login nodes, the API) -------------------------------------------
 my ($bytes, $files) = $S->usage($ANN);
-is_deeply $S->usage_for($ANN), { bytes => $bytes, files => $files, age => 0, stale => 0 }, 'usage_for reads the rows for a converted account';
-is_deeply Hearth::Quotas->new(dbh => $dbh)->usage_for('drive', $ANN), { bytes => $bytes, items => $files, age => 0 }, 'Hearth::Quotas too (the admin page, the API)';
-$dbh->do('INSERT INTO drive.usage (account_id, bytes, files) VALUES (?, 5, 1) ON CONFLICT (account_id) DO UPDATE SET bytes = 5, files = 1', undef, $BOB);
-is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND length(name) = 0', undef, $BOB), 0, 'bob (a tree-layout account) never got a root row from reading what ann shared';
-is_deeply Hearth::Quotas->new(dbh => $dbh)->usage_for('drive', $BOB), { bytes => 5, items => 1, age => 0 }, 'a tree-layout account: the running total, as before';
-is scalar(keys %{ $S->usages }), 2, 'usages: both'; is $S->usages->{$ANN}{files}, $files;
+is_deeply Hearth::Quotas->new(dbh => $dbh)->usage_for('drive', $ANN), { bytes => $bytes, items => $files, age => 0 }, 'Hearth::Quotas reads the rows (the admin page, the API)';
+$dbh->do('INSERT INTO drive.usage (account_id, bytes, files) VALUES (?, 5, 1) ON CONFLICT (account_id) DO UPDATE SET bytes = 5, files = 1', undef, $CAROL);
+is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND parent_id IS NULL AND length(name) = 0', undef, $CAROL), 0, 'carol (a tree-layout account) got no root row from the page: 503 before anything';
+is_deeply Hearth::Quotas->new(dbh => $dbh)->usage_for('drive', $CAROL), { bytes => 5, items => 1, age => 0 }, 'a tree-layout account: the old running total until it is converted';
+is_deeply $S->file_counts, { $ANN => $files, (map { $_ => ($S->usage($_))[1] } grep { ($S->usage($_))[1] } $BOB) }, 'file_counts: who has file rows';
 $ann->get_ok('/')->status_is(200); like $ann->tx->res->dom->at('.storage__text')->text, qr/^\d+ (?:B|KB) used$/, 'the bar';
 
 # ---- maintenance: 503 everywhere but the health and the metrics; the fsck gauges ---------------------------------------------------------------
@@ -373,19 +374,23 @@ $m->{identity} = Hearth::Identity::Store->new(dbh => $dbh); $m->{store} = $S;
 my $run = sub (@argv) { my $o = ''; open my $fh, '>', \$o; $cli->{out} = $fh; $cli->{err} = $fh; my $rc = eval { $m->run(@argv) }; my $x = $@; close $fh; $cli->{out} = \*STDOUT; $cli->{err} = \*STDERR; return ($rc, $o, $x) };
 $ann->post_ok('/delete' => \%origin => form => { path => 'top.txt' })->status_is(302);
 my ($o, $x); ($rc, $o, $x) = $run->('accounts'); is $rc, 0, 'accounts' or diag $x;
-like $o, qr/^ann\@home\.test\s+\d+\s+0\.0 MB\s+1 TB\s+1\s+(?:now|just now)\s+active$/m, 'TRASH from the rows for a converted account' or diag $o;
-like $o, qr/^bob\@home\.test\s+1\s+0\.0 MB\s+1 TB\s+0\s+/m, 'a tree account as before' or diag $o;
+like $o, qr/^ann\@home\.test\s+\d+\s+0\.0 MB\s+1 TB\s+1\s+blobs-v1\s+active$/m, 'FILES and TRASH from the rows, the layout' or diag $o;
+like $o, qr/^carol\@home\.test\s+0\s+0\.0 MB\s+1 TB\s+0\s+tree\s+active$/m, 'a folder still in the tree layout: no rows to count, said so' or diag $o;
+unlike $o, qr/COUNTED/, 'no running total any more';
 $cli->{opt}{json} = 1; ($rc, $o, $x) = $run->('accounts'); like $o, qr/"layout" : "blobs-v1"/, 'the layout in the JSON'; delete $cli->{opt}{json};
-($rc, $o, $x) = $run->('status'); is $rc, 0, 'status' or diag $x; like $o, qr/^  layout: 1 account in the tree layout, 1 in blobs-v1; no fsck yet \(sudo hearth drive fsck\)$/m, 'status says the layouts and that fsck never ran' or diag $o;
-like join("\n", @{ $m->check->{notes} }), qr/1 account is in the blobs-v1 layout and no fsck yet/, 'the doctor notes it';
+($rc, $o, $x) = $run->('status'); is $rc, 0, 'status' or diag $x; like $o, qr/^  layout: 2 accounts in blobs-v1, 1 still in the old tree layout \(sudo hearth drive convert\); no fsck yet \(sudo hearth drive fsck\)$/m, 'status says the layouts and that fsck never ran' or diag $o;
+like join("\n", @{ $m->check->{notes} }), qr/2 accounts are in the blobs-v1 layout and no fsck yet/, 'the doctor notes it';
+like join("\n", @{ $m->check->{notes} }), qr/1 account is still in the old tree layout: the page, WebDAV and the API answer 503 for it until sudo hearth drive convert runs/, 'and the unconverted folder';
 ($rc, $o, $x) = $run->('fsck'); is $rc, 0, 'fsck clean' or diag "$x\n$o"; like $o, qr/^ann\@home\.test: \d+ files checked, 0 missing, 0 size mismatches, 0 orphan blobs, 0 stale tmp writes, 0 stray entries -- ok$/m, 'clean' or diag $o;
-my $fr = $S->fsck_result; ok $fr && $fr->{accounts} == 1 && $fr->{orphans} == 0 && $fr->{ok} && $fr->{at} > time - 60, 'the counts are recorded' or diag explain $fr;
-($rc, $o, $x) = $run->('status'); like $o, qr/1 in blobs-v1; last fsck \d{4}-\d\d-\d\d \d\d:\d\d: 0 orphan blobs, 0 stale tmp writes, 0 missing$/m, 'status shows the last fsck' or diag $o;
+unlike $o, qr/carol/, 'a tree folder is passed over without a word (unless asked for by --account)';
+my $fr = $S->fsck_result; ok $fr && $fr->{accounts} == 2 && $fr->{orphans} == 0 && $fr->{ok} && $fr->{at} > time - 60, 'the counts are recorded' or diag explain $fr;
+($rc, $o, $x) = $run->('status'); like $o, qr/2 accounts in blobs-v1, 1 still in the old tree layout \(sudo hearth drive convert\); last fsck \d{4}-\d\d-\d\d \d\d:\d\d: 0 orphan blobs, 0 stale tmp writes, 0 missing$/m, 'status shows the last fsck' or diag $o;
 is_deeply [ grep { /fsck/ } @{ $m->check->{notes} } ], [], 'no note when fsck is clean';
+($rc, $o, $x) = $run->('fsck', '--account', 'carol@home.test'); like $o, qr/^carol\@home\.test: still in the old tree layout, nothing to check \(sudo hearth drive convert\)$/m, 'fsck on a tree folder, asked for';
 spew_atomic("$home/blobs/ab/abababab-0000-4000-8000-000000000001", 'orphan'); make_path("$home/blobs/ab"); spew_atomic("$home/blobs/ab/abababab-0000-4000-8000-000000000001", 'orphan');
 ($rc, $o, $x) = $run->('fsck'); is $rc, 1, 'an orphan: exit 1'; is $S->fsck_result->{orphans}, 1, 'recorded';
 $ann->get_ok('/metrics')->content_like(qr/^hearth_drive_orphans\{app="drive"\} 1$/m, 'and in the gauge'); like join("\n", @{ $m->check->{notes} }), qr/found 1 orphans/, 'and the doctor says so';
-($rc, $o, $x) = $run->('fsck', '--fix'); like $o, qr/1 fixed/, 'fixed' or diag $o; is $S->fsck_result->{orphans}, 0, 'the counts after --fix'; ok -e "$home/lost/abababab-0000-4000-8000-000000000001", 'the orphan set aside';
+($rc, $o, $x) = $run->('fsck', '--fix'); like $o, qr/\d+ fixed/, 'fixed' or diag $o; is $S->fsck_result->{orphans}, 0, 'the counts after --fix'; ok -e "$home/lost/abababab-0000-4000-8000-000000000001", 'the orphan set aside';
 $dbh->do(q{UPDATE drive.settings SET value = regexp_replace(value, '"at":\d+', '"at":1') WHERE key = 'fsck'}); is $S->fsck_result->{at}, 1;
 ($rc, $o, $x) = $run->('fsck', '--account', 'ann@home.test'); is $rc, 0; is $S->fsck_result->{at}, 1, 'one account alone records nothing (the gauges are the whole suite\'s)';
 

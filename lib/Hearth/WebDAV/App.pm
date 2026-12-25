@@ -9,6 +9,7 @@ use Digest::SHA qw(sha256_hex);
 use Unicode::Normalize qw(NFC);
 use Hearth;
 use Hearth::App::Metrics ();
+use Hearth::Drive::Store ();
 use Hearth::Util qw(parse_size DEFAULT_QUOTA one_line);
 
 # WebDAV at webdav.<base_domain>, served by Hearth over the drive's row model (docs/webdav.md): what Finder, Explorer,
@@ -28,7 +29,8 @@ use Hearth::Util qw(parse_size DEFAULT_QUOTA one_line);
 #   What is where: the request path, percent-decoded, UTF-8, NFC (macOS sends decomposed names), resolved by the
 #   store; `..`, `.` and control characters are refused (400). Everything the account has is listed, `._*` and
 #   `.DS_Store` included (the client that wrote them wants them back).
-#   GET answers with X-Accel-Redirect to nginx's internal /_blob/ location over the root (ranges, resumes and sendfile
+#   GET answers with X-Accel-Redirect to nginx's internal location over the root (Hearth::Drive::Store::ACCEL_PREFIX, the
+#   drive site's too; ranges, resumes and sendfile
 #   are nginx's; the ETag is ours, "<blob>-<mtime>", the one PROPFIND gives); without nginx (accel 0: the sandbox
 #   runner) the bytes are served here. PUT streams into the store's tmp_path as the body arrives, then commit_blob:
 #   Content-Length is checked against the quota first (507 when it will not fit; the body is drained into a sink).
@@ -623,7 +625,7 @@ sub get ($c) {
     if ($c->app->accel) {    # nginx serves the bytes from its internal location over the root: ranges, resumes, sendfile
         my $root = $c->app->root;
         my $rel = $path =~ m{^\Q$root\E(/.+)$} ? $1 : return $c->plain(500, 'the file is not under the root');
-        $h->header('X-Accel-Redirect' => '/_blob' . join('/', map { Mojo::Util::url_escape($_) } split m{/}, $rel));
+        $h->header('X-Accel-Redirect' => Hearth::Drive::Store::ACCEL_PREFIX() . join('/', map { Mojo::Util::url_escape($_) } split m{/}, $rel));
         $h->content_length(0);
         return $c->rendered(200);
     }

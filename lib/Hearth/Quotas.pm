@@ -7,9 +7,10 @@ use v5.36;
 #
 #   <f>.quotas    account_id, quota_mb        one row per account with a limit of its own (0 = unlimited);
 #                                              everyone else has the feature's default (mail 001, drive 001)
-#   <f>.usage     account_id, bytes, ...       what each account holds: the drive's running total (drive 003:
-#                                              bytes, files, counted_at, stale), the mailboxes as Dovecot last
-#                                              reported them (mail 004: bytes, messages, counted_at)
+#   <f>.usage     account_id, bytes, ...       what each account holds: the mailboxes as Dovecot last reported them
+#                                              (mail 004: bytes, messages, counted_at); the drive's is the sum of its
+#                                              file rows (usage_source below; drive.usage, 003, is the old tree
+#                                              layout's running total and is read only for a folder not converted yet)
 #   <f>.settings  key, value                   default_quota_mb: the feature's effective default
 #                                              (features.<f>.quota, a terabyte unless set), recorded by the
 #                                              feature's node at every apply so a node without its config can
@@ -35,11 +36,10 @@ sub table_ok    ($self, $f) { return $self->_reg(_feature($f) . '.quotas') }
 sub usage_ok    ($self, $f) { return $self->_reg(_feature($f) . '.usage') }
 # the drive's rows (drive 007: the tree in drive.items) are in the database -- once seen, for the life of the handle
 sub drive_rows_ok ($self) { return $self->{drive_rows_ok} ||= $self->_reg('drive.locks') }
-# where a feature's usage is read from: <f>.usage -- except the drive's for an account in the blobs-v1 layout (docs/drive.md,
-# "The layout on disk"; it has a root row in drive.items), whose rows ARE the truth: the page and the WebDAV daemon write
-# through Hearth::Drive::Store without touching the running total, so the total is the tree layout's mechanism alone and a
-# converted account is summed from its file rows (the trash included, as the total counted it). A table expression with
-# the columns of <f>.usage (account_id, bytes, <items>, counted_at); it needs an alias in a FROM.
+# where a feature's usage is read from: <f>.usage -- except the drive's, whose rows ARE the truth (docs/drive.md, "The layout
+# on disk"): an account with a root row in drive.items is summed from its file rows (the trash included); a drive.usage row is
+# read only for an account without one (a folder a suite upgraded from 0.98 has not converted yet, which serves nothing until
+# it is). A table expression with the columns of <f>.usage (account_id, bytes, <items>, counted_at); it needs an alias in a FROM.
 sub usage_source ($f, $rows_ok = 0) {
     return "$f.usage" unless $f eq 'drive' && $rows_ok;
     return <<'SQL';

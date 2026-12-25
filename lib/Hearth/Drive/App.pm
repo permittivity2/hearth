@@ -1,94 +1,91 @@
 package Hearth::Drive::App;
 use Mojo::Base 'Hearth::App', -signatures;
-use Mojo::UserAgent;
-use Mojo::Util qw(xml_escape url_escape encode decode);
+use Mojo::Util qw(xml_escape url_escape encode);
 use Mojolicious::Types;
 use Hearth;
 use Hearth::Theme;
 use Hearth::Drive::Store;
-use Hearth::Drive::Trash;
-use Hearth::Drive::Find;
 use Hearth::Drive::Index;
 use Hearth::Drive::Extract ();
 use Hearth::Drive::Zip;
-use Hearth::Drive::Rows;
 use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 
-# The drive page: the account's files, behind the login. Runs as hearth-drive
-# behind nginx (drive.<base_domain>, a web site with auth); reads the session
-# cookie itself (identity.sessions) and sends strangers to sign in. The folder
-# is <root>/<account id>/, the same one nginx serves as WebDAV under /dav/.
+# The drive page: the account's files, behind the login. Runs as hearth-drive behind nginx (drive.<base_domain>, a
+# web site with auth); reads the session cookie itself (identity.sessions) and sends strangers to sign in.
 #
-# The page is laid out like a desktop file manager, on the suite's shared look
-# (Hearth::Theme): the folder tree down the left (opened along the current path,
-# the rest fetched by /api/tree when an arrow is clicked), Shared with me, Sharing, Trash and
-# Storage under it, and the current folder's sub-folders and files on the right --
-# Name, Size, Shared (who the item is shared with: people and public links, made
-# and taken back from the row), Uploaded, Type.
+# Everything the page shows is rows (docs/drive.md, "The layout on disk"): an account's folders and files are rows of
+# drive.items, its bytes blobs under <root>/<account id>/blobs/<ab>/<uuid>, and Hearth::Drive::Store is the one way
+# to them. Names are characters throughout -- nothing of a name touches the filesystem. Paths in the URLs stay paths
+# (/f/Work/Reports) and resolve to rows; ids come in as `id=` and are turned into paths before the handler runs
+# (ids_to_paths), so every door takes both. A name starting with a dot (macOS's ._* and .DS_Store, anything a WebDAV
+# client wrote hidden) is stored and served (/d/, an exact path) but left out of the listings unless ?all=1 asks; the
+# trash is rows (Restore and Delete-for-good take the item's id, or its name when the trash holds one of it); a share or
+# a grant names its row, so it follows a rename or a move; a download is handed to nginx (X-Accel-Redirect to the
+# internal location over the blobs, Hearth::Drive::Store::ACCEL_PREFIX, when the request came through nginx -- the
+# site says so with X-Hearth-Accel: 1) with the name in Content-Disposition, the type from the name and ETag
+# "<uuid>-<mtime>", or streamed here when there is no nginx (tests). An account whose folder is still in the old tree
+# layout (a suite upgraded from 0.98 that never ran `hearth drive convert`) is answered 503 everywhere but the health
+# check, with the words to run.
 #
-# A folder is shown a page at a time (features.drive.page_rows, 200): a folder of thirty thousand files is
-# a page of 200 rows and a pager (1-200 of 30,371, Previous/Next as plain links on ?from=, Show all on ?show=all
-# for a folder of at most SHOW_ALL_MAX entries), because a page of every row is tens of megabytes and its
-# scripts (the selection bar, the quick view) would run seconds late or never. The rows are light too: the
-# Shared column and the row menu are one link each, and ONE popup of each kind per page is moved into the row
-# that asked and filled then (without scripts the links go to GET /share?path=, which renders the same panel).
-# The quick view steps through the whole folder, not the page: GET /api/list (a light JSON of the folder's
-# files) is fetched the first time the overlay opens. The select-all box in the head is three-state: the page's
-# rows, then every entry of the folder (the bar's form carries all=1&folder=<rel>), then none; Trash, Move,
-# Download and Share act on all of them server-side.
+# The page is laid out like a desktop file manager, on the suite's shared look (Hearth::Theme): the folder tree down
+# the left (opened along the current path, the rest fetched by /api/tree when an arrow is clicked), Shared with me,
+# Sharing, Trash and Storage under it, and the current folder's sub-folders and files on the right -- Name, Size,
+# Shared (who the item is shared with: people and public links, made and taken back from the row), Uploaded, Type.
 #
-#   GET  /healthz             {"ok":true,"hearthd":"0.38.0","db":"ok","root":"ok"}
+# A folder is shown a page at a time (features.drive.page_rows, 200): a folder of thirty thousand files is a page of
+# 200 rows and a pager (1-200 of 30,371, Previous/Next as plain links on ?from=, Show all on ?show=all for a folder of
+# at most SHOW_ALL_MAX entries), because a page of every row is tens of megabytes and its scripts (the selection bar,
+# the quick view) would run seconds late or never. The rows are light too: the Shared column and the row menu are one
+# link each, and ONE popup of each kind per page is moved into the row that asked and filled then (without scripts the
+# links go to GET /share?path=, which renders the same panel). The quick view steps through the whole folder, not the
+# page: GET /api/list (a light JSON of the folder's files) is fetched the first time the overlay opens. The select-all
+# box in the head is three-state: the page's rows, then every entry of the folder (the bar's form carries
+# all=1&folder=<rel>), then none; Trash, Move, Download and Share act on all of them server-side.
+#
+#   GET  /healthz             {"ok":true,"hearthd":"0.99.0","db":"ok","root":"ok"}
 #   GET  /                    the top folder;  GET /f/<path>  a folder
 #   GET  /d/<path>            download a file (?inline=1 shows a viewable kind: the quick view; see viewable())   (the placeholder is *rel: 'path' is Mojolicious' own)
+#   GET  /i/<id>              download a file by its id
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
-#   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
-#   GET  /api/list?path=<path> JSON: a folder's entries, listing order (folders first): { total, truncated, items: [ { name,
-#                             rel, kind, size, is_dir, modified } ] } (kind: folder|image|video|pdf|text|null; size null for a
-#                             folder; modified ISO 8601 UTC; ?viewable=1 keeps only the files the quick view shows; at most
-#                             LIST_CAP items); a shared folder answers the same on ?list=1 (rel inside the share)
+#   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { id, parent_id, name, rel, children, ... } ] } (the tree's arrows)
+#   GET  /api/list?path=<path> JSON: a folder's entries, listing order (folders first): { total, truncated, items: [ { id, parent_id,
+#                             name, rel, kind, size, is_dir, modified, created } ] } (kind: folder|image|video|pdf|text|null; size null
+#                             for a folder; ISO 8601 UTC; ?viewable=1 keeps only the files the quick view shows; at most LIST_CAP
+#                             items); a shared folder answers the same on ?list=1 (rel inside the share)
+#   GET  /api/item?path=<path> JSON: what the file says about itself (the details pane)
+#   GET  /api/find?q=         the search page's files source (a session, or the search daemon's own token)
 #   GET  /share?path=<path>   the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload
 #   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
-#   POST /rename              path + name              POST /delete   path... (to the trash: <folder>/.Trash/)  [all=1 folder=<rel> instead of path...: every entry of that folder]
-#   POST /move                path... + to (a folder; '' or '/' is the top): each by one rename, whole or not at all
+#   POST /rename              path + name              POST /delete   path... (to the trash)  [all=1 folder=<rel> instead of path...: every entry of that folder]
+#   POST /move                path... + to (a folder; '' or '/' is the top): each on its own, whole or not at all
 #   POST /zip                 path... + back: the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip);
 #                             a file alone is sent as itself; a selection over max_zip_mb (2048) is refused with a word
-#   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  name;  POST /trash/empty
+#   GET  /trash               what is in the trash;    POST /trash/restore | /trash/destroy  id (or name);  POST /trash/empty
 #   POST /share               path + expires (1|7|30|0 days) [+ back]: a public link;  POST /shares/revoke  token [+ path, back]
 #   POST /grant               path + email [+ back]: share with the account that address belongs to (its own or an alias);
 #                             POST /grants/revoke  grant_id [+ path, back];  GET /shares  everything shared: people and links
 #   GET  /shared              what others shared with me;  GET /shared/<grant_id>  a shared folder's listing (a shared
 #                             file: the download);  GET /shared/<grant_id>/<path>  inside the folder (a file downloads).
 #                             Only the account it was shared with gets anything here; everyone else a 404. Read-only.
-#   GET  /s/<token>           PUBLIC, no account: the shared file (streamed), or a folder's listing;  GET /s/<token>/<path>  inside it
-#   GET  /sync                how to mount the folder as WebDAV
-#   GET  /dav-auth            for nginx's auth_request on /dav/: asks the login service who this is (the
-#                             request's Authorization or cookie, passed on), answers 200 with X-Hearth-* and
-#                             X-Remote-User, 401 with the login's WWW-Authenticate, or 403 when a PUT would
-#                             take the folder over its quota (nginx turns that into 507)
+#   GET  /s/<token>           PUBLIC, no account: the shared file, or a folder's listing;  GET /s/<token>/<path>  inside it
+#   GET  /sync                how to mount the folder as WebDAV (the webdav feature's address)
 # POSTs must come from a page of ours (Origin or Referer under base_domain), or carry a bearer token (a session id, or
 # an API token: docs/api.md). A request sent with "Accept: application/json" (the page's own script, the API's relay)
-# is answered in JSON instead of a redirect or a page: /upload { ok, uploaded, folders, skipped, notice }, /mkdir and
-# /rename { ok, path, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links, people, summary, notice }
-# (ok false when nothing changed: no account with that address, say), /trash/restore { ok, name, restored_to },
-# /trash/destroy { ok, name, files, bytes }, /trash/empty { ok, items, files, bytes }; GET /trash { items, total },
-# GET /shares { links, people }, GET /shared { items, total }; and what will not do is { error } with its status
-# (400 a bad path or name, 404 nothing there, 409 a name taken) in place of the plain-text line.
-# /delete, /move, /zip and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
-# row belongs to the bar's form, so the ticked paths post together, script or no script), or all=1 with
-# folder=<rel> for every entry of that folder (the head box's third state); with several,
-# each item is done or reported on its own and the answer is { ok, done, failed: [ { path, why } ],
-# notice, ... } in JSON, or the notice in the flash and back to the folder.
-# Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner
-# typed; the shared path is served from the owner's folder, confined to it like a link's. A path
-# that was renamed or trashed is simply not there any more (404), for a link and a grant alike.
-# The quota: features.drive.quota for everyone (0: unlimited), drive.quotas per account.
-# What a folder uses is drive.usage, a running total (Hearth::Drive::Store::fresh_usage).
-# Paths are relative to the folder: no empty, '.', '..' or control-character
-# components, never under .Trash, and the real path must stay under the folder
-# (a symlink cannot lead out). The public handlers never look at who is asking:
-# the token is the whole credential, and nginx strips the identity headers on /s/.
-# Names on disk are bytes (UTF-8 as the uploads wrote them); they are decoded for the
-# page (dname) and encoded again in the links (rel_url), so "Café.jpg" reads as such.
+# is answered in JSON instead of a redirect or a page: /upload { ok, uploaded, folders, skipped, notice, items },
+# /mkdir and /rename { ok, path, id, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links, people,
+# summary, notice } (ok false when nothing changed: no account with that address, say), /trash/restore { ok, id, name,
+# restored_to, path }, /trash/destroy { ok, id, name, files, bytes }, /trash/empty { ok, items, files, bytes };
+# GET /trash { items, total }, GET /shares { links, people }, GET /shared { items, total }; and what will not do is
+# { error } with its status (400 a bad path or name, 404 nothing there, 409 a name taken) in place of the plain-text line.
+# /delete, /move, /zip and /grant take one path (a row's menu) or several (the selection bar: a checkbox per row belongs
+# to the bar's form, so the ticked paths post together, script or no script), or all=1 with folder=<rel> for every entry
+# of that folder (the head box's third state); with several, each item is done or reported on its own and the answer is
+# { ok, done, failed: [ { path, why } ], notice, ids, ... } in JSON, or the notice in the flash and back to the folder.
+# Sharing with a person (drive.grants) keeps the two ends' account ids and the address the owner typed; the shared
+# row is served from the owner's rows, confined to it like a link's. The quota: features.drive.quota for everyone (0:
+# unlimited), drive.quotas per account; what a folder uses is the sum of its file rows, the trash included. The
+# public handlers never look at who is asking: the token is the whole credential, and nginx strips the identity
+# headers on /s/.
 
 sub fcfg ($self) { return $self->feature('drive') }
 sub root        ($self) { return $ENV{HEARTH_DRIVE_ROOT} // $self->fcfg->{root} // '/srv/hearth/drive' }
@@ -98,64 +95,46 @@ sub trash_days  ($self) { return $self->fcfg->{trash_days} // 30 }
 sub page_rows   ($self) { my $n = $self->fcfg->{page_rows}; return defined $n && $n =~ /^[1-9]\d*$/ ? $n + 0 : 200 }   # rows of a folder on one page
 use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may be shown whole (Show all)
 use constant LIST_CAP => 20000;         # the most files /api/list names
+use constant LAYOUT_TTL => 5;           # seconds an account's layout is remembered (one SELECT otherwise, per request)
 sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set (Hearth::Util)
-sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
 sub store ($self, @set) {
     return $self->store_for('store', 'Hearth::Drive::Store', @set) if @set;
     my $s = $self->store_for('store', 'Hearth::Drive::Store');
-    $s->root($self->root) if ref $s && $s->can('root') && !defined $s->root;    # the blobs of a converted account live under the root (Hearth::Drive::Store, "the tree")
+    $s->root($self->root) if ref $s && $s->can('root') && !defined $s->root;    # the blobs live under the root
     return $s;
 }
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays
 sub tree_ok   ($self) { return $self->{tree_ok}   ||= eval { $self->store->tree_ok } ? 1 : 0 }     # the row model (007) likewise
-# is the account's folder in the blobs-v1 layout (docs/drive.md "The layout on disk")? Hearth::Drive::Rows answers its requests then;
-# the marker is read on every ask (one open: cheap, and never stale after a conversion)
-sub rows_layout ($self, $id) { return 0 unless defined $id && $self->schema_ok && $self->tree_ok; return ((eval { $self->store->layout_of($id) }) // 'tree') eq 'blobs-v1' ? 1 : 0 }
-# the index of the account's files (Hearth::Drive::Index): undef until its tables are there (the daemon may start before the
+# the layout of an account's folder (Hearth::Drive::Store::layout_of): 'blobs-v1' is what this page serves, 'tree' a folder a
+# suite upgraded from 0.98 never converted (every request about it is answered 503), 'unknown' before the schema is in place
+sub layout ($self, $id) {
+    return 'unknown' unless defined $id && $self->schema_ok && $self->tree_ok;
+    my $c = $self->{layouts} //= {};
+    my $e = $c->{$id};
+    return $e->{layout} if $e && $e->{until} > time;
+    my $l = eval { $self->store->layout_of($id) } // 'tree';
+    $c->{$id} = { layout => $l, until => time + LAYOUT_TTL };
+    return $l;
+}
+sub converted ($self, $id) { return $self->layout($id) eq 'blobs-v1' ? 1 : 0 }
+# the facts of the account's files (Hearth::Drive::Index): undef until its tables are there (the daemon may start before the
 # first apply migrated them); every use of it is best effort -- the page works without it
 sub file_index ($self, @set) { return $self->store_for('index', 'Hearth::Drive::Index', @set) }
 sub index_ok ($self) { return $self->{index_ok} ||= eval { $self->file_index->ok } ? 1 : 0 }
 sub with_index ($self, $do) { return undef unless $self->index_ok; my @r = eval { $do->($self->file_index) }; $self->log->warn("drive index: $@") if $@; return $r[0] }
-# who is this, for /dav-auth: the login service's /auth with the request's credentials, as
-# { status, headers => { 'X-Hearth-Account' => ..., 'WWW-Authenticate' => ... } } (a fake in tests)
-has auth_check => sub ($self) {
-    my $ua = Mojo::UserAgent->new(connect_timeout => 3, request_timeout => 5);
-    return sub ($authorization, $cookie) {
-        my %h = (defined $authorization ? (Authorization => $authorization) : (), defined $cookie ? (Cookie => $cookie) : ());
-        my $res = $ua->get($self->login_listen . '/auth' => \%h)->result;
-        return { status => $res->code, headers => { map { $_ => $res->headers->header($_) } grep { defined $res->headers->header($_) } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User WWW-Authenticate) } };
-    };
-};
 
-# the account's limit in bytes (0: none), and what it uses: the running total in drive.usage,
-# recounted once when missing, stale or old (never on every request); without the table yet, a count
+# the account's limit in bytes (0: none), and what it uses: the sum of its file rows, the trash included (nothing walked)
 sub limit_bytes ($self, $id) {
     my $mb = eval { $self->schema_ok ? $self->store->quota_for($id) : undef } // $self->quota_mb;
     return $mb * 1048576;
 }
 sub usage ($self, $id) {
-    my $dir = $self->root . "/$id";
-    my $u = eval { $self->schema_ok ? $self->store->fresh_usage($id, $dir) : undef };
+    my ($bytes) = eval { $self->store->usage($id) };
     $self->log->warn("usage of account $id: $@") if $@;
-    return $u->{bytes} if $u;
-    my (undef, $bytes) = Hearth::Drive::Store::count_folder($dir);
-    return $bytes;
-}
-# what we wrote or removed ourselves, or let WebDAV write with a known size
-sub add_usage ($self, $id, $bytes, $files = 0) {
-    return unless $bytes || $files;
-    eval { $self->store->add_usage($id, $bytes, $files) } or $self->log->warn("usage of account $id: $@") if $self->schema_ok;
-    return;
-}
-# WebDAV did something whose effect we cannot know: the next use recounts
-sub stale_usage ($self, $id) {
-    eval { $self->store->mark_stale($id) } or $self->log->warn("usage of account $id: $@") if $self->schema_ok;
-    return;
+    return $bytes // 0;
 }
 
 # ---- names, links, types ---------------------------------------------------------------------
-# a name from the disk (bytes), as the page shows it
-sub dname ($n) { return decode('UTF-8', $n) // $n }
 # a relative path in a URL: every segment percent-encoded (UTF-8), the slashes kept
 sub rel_url ($rel) { return join '/', map { url_escape(encode('UTF-8', $_), '^A-Za-z0-9\-._~') } split m{/}, ($rel // '') }
 sub folder_url ($rel) { return length($rel // '') ? '/f/' . rel_url($rel) : '/' }
@@ -163,6 +142,7 @@ sub folder_url ($rel) { return length($rel // '') ? '/f/' . rel_url($rel) : '/' 
 sub qs ($v) { return url_escape(encode('UTF-8', $v // ''), '^A-Za-z0-9\-._~/') }
 # 30371 -> 30,371
 sub commas ($n) { my $t = reverse int($n // 0); $t =~ s/(\d{3})(?=\d)/$1,/g; return scalar reverse $t }
+sub iso_time ($t) { return Hearth::Util::iso_time($t) }
 # the window of a listing of $total entries shown $size at a time from offset $from (anything but a whole number: 0;
 # past the end: the last page): { from, end (one past the last shown), total, size, prev, next (offsets, or undef),
 # paged (more than one page), all (shown whole), show_all (the Show all link is offered) }
@@ -233,49 +213,8 @@ sub view_mime ($name) {
 # own there; the page's script draws the same glyph for the folders it adds.
 my $CHEVRON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
 
-# ---- the folder tree ---------------------------------------------------------------------------
-# the sub-folders of a folder, alphabetical (case-insensitive); dot entries and symlinks left out:
-# [ { name, rel, children => 0|1 } ]  (children: has it sub-folders of its own, for the arrow)
-sub subfolders ($dir, $rel) {
-    opendir my $dh, $dir or return [];
-    my @out;
-    for my $n (sort { lc $a cmp lc $b || $a cmp $b } grep { !/^\./ } readdir $dh) {
-        lstat "$dir/$n" or next;
-        next unless -d _;
-        my $dn = dname($n);
-        push @out, { name => $dn, rel => (length $rel ? "$rel/$dn" : $dn), children => has_subfolder("$dir/$n") };
-    }
-    closedir $dh;
-    return \@out;
-}
-sub has_subfolder ($dir) {
-    opendir my $dh, $dir or return 0;
-    while (defined(my $n = readdir $dh)) { next if $n =~ /^\./; lstat "$dir/$n" or next; return 1 if -d _ }
-    return 0;
-}
-# the tree opened along <rel>: the top level, and the sub-folders (kids) of every folder on the way
-sub tree_path ($home, $rel) { return _tree_along($home, '', [ grep { length } split m{/}, $rel // '' ], 0) }
-sub _tree_along ($dir, $prel, $parts, $depth) {
-    my $list = subfolders($dir, $prel);
-    return $list if $depth >= @$parts;
-    for my $f (@$list) { $f->{kids} = _tree_along("$dir/" . encode('UTF-8', $f->{name}), $f->{rel}, $parts, $depth + 1) if $f->{name} eq $parts->[$depth] }
-    return $list;
-}
-# the whole tree (for a browser without scripts), up to a budget of folders: ($tree, $cut_short)
-sub tree_full ($home, $budget = 500) {
-    my $left = $budget;
-    my $t = _tree_all($home, '', \$left);
-    return ($t, $left <= 0 ? 1 : 0);
-}
-sub _tree_all ($dir, $prel, $left) {
-    my $list = subfolders($dir, $prel);
-    for my $f (@$list) {
-        last if $$left <= 0;
-        $$left--;
-        $f->{kids} = $f->{children} ? _tree_all("$dir/" . encode('UTF-8', $f->{name}), $f->{rel}, $left) : [];
-    }
-    return $list;
-}
+# ---- the folder tree, as HTML ------------------------------------------------------------------
+# the nodes come from the rows (the controller's subnodes: [ { id, name, rel, children => 0|1, kids? } ])
 # every folder of a tree, depth first (a folder, then what is under it): the Move box's suggestions
 sub tree_rels ($nodes) { return map { ($_->{rel}, tree_rels($_->{kids} // [])) } @$nodes }
 # the tree as HTML: nested lists; a folder with children gets an arrow (a link to the folder, which
@@ -332,10 +271,6 @@ sub startup ($self) {
     $self->helper(viewable => sub ($c, $name) { viewable($name) });
     $self->helper(share_summary => sub ($c, $links, $people = []) { share_summary($links, $people) });
     $self->helper(link_expiry => sub ($c, $l) { link_expiry($l) });
-    # is this request about a converted account (the row model, Hearth::Drive::Rows)? the signed-in account's folder for the
-    # page, a share's owner's for a link or a grant
-    $self->helper(rows_of => sub ($c, $id) { $self->rows_layout($id) });
-    $self->helper(rows => sub ($c) { $c->stash->{'drive.rows'} //= ($c->current ? $self->rows_layout($c->current->{account_id}) : 0) });
     # the daemon's own gauges beside the counters Hearth::App::Metrics keeps: what the last `hearth drive fsck` found (docs/drive.md)
     $self->{hearth_metrics}{extra} = sub {
         my $r = eval { $self->schema_ok ? $self->store->fsck_result : undef } // {};
@@ -345,7 +280,6 @@ sub startup ($self) {
     };
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
-    $r->get('/dav-auth')->to('main#dav_auth');
     # public: the token is the credential (never a session, never an identity header)
     $r->get('/s/:token' => [token => qr/[A-Za-z0-9_-]{22,128}/])->to('main#shared', rel => '');
     $r->get('/s/:token/*rel' => [token => qr/[A-Za-z0-9_-]{22,128}/])->to('main#shared');
@@ -353,9 +287,9 @@ sub startup ($self) {
     # the search page's files source: a session (cookie or bearer), or the short-lived OAuth access token the search
     # daemon minted for the person's session (client hearth-search only)
     $r->under('/')->to('main#find_auth')->get('/api/find')->to('main#api_find');
-    # every signed-in route takes ids beside paths (id= -> path, ids_to_paths; docs/api.md "Drive"): a row's own id on a converted
-    # account, the index's row id on a folder still in the tree layout
-    my $me = $r->under('/')->to('main#signed_in')->under('/')->to('main#ids_to_paths');
+    # every signed-in route is about a converted folder (503 otherwise) and takes ids beside paths (id= -> path, ids_to_paths;
+    # docs/api.md "Drive")
+    my $me = $r->under('/')->to('main#signed_in')->under('/')->to('main#converted')->under('/')->to('main#ids_to_paths');
     $me->get('/')->to('main#browse', rel => '');
     $me->get('/f/*rel')->to('main#browse');
     $me->get('/d/*rel')->to('main#download');
@@ -390,52 +324,56 @@ sub startup ($self) {
 
 package Hearth::Drive::App::Controller::Main;
 use Mojo::Base 'Hearth::App::Controller', -signatures;
-use Mojo::Util qw(encode);
-use Cwd ();
+use Mojo::Util qw(encode url_escape);
+use Mojo::Asset::File;
+use Mojo::Date;
 use Hearth;
-use Hearth::Drive::Trash;
+use Hearth::Drive::Store;
+use Hearth::Drive::Zip;
+use Hearth::Drive::Extract ();
+use Hearth::App ();
 use Hearth::Util qw(size_text);
 
-use constant { SEARCH_CAP => 200, SEARCH_DIRS => 5000 };
+use constant SEARCH_CAP => 200;
+use constant NOT_CONVERTED => 'this folder has not been converted yet: sudo hearth drive convert';
+use constant NO_SCHEMA     => 'the drive schema is not in place yet (sudo hearth apply)';
+sub iso_time ($t) { return Hearth::Util::iso_time($t) }
 
 sub healthz ($c) {
     my $root = -d $c->app->root && -w _ ? 'ok' : 'not writable';
     return $c->health($root eq 'ok', root => $root);
 }
-
-# the account's folder, made on first use. A new directory inherits the root's setgid bit
-# and group (www-data, so nginx's door shares it) from its parent; the unit's RestrictSUIDSGID
-# forbids asking for the bit, so it is never asked for (mkdir 0770, no chmod).
-sub home ($c) {
-    my $dir = $c->app->root . '/' . $c->current->{account_id};
-    unless (-d $dir) { mkdir $dir, 0770 or die "cannot create $dir: $!\n" }
-    return $dir;
+sub store ($c) { return $c->app->store }
+sub me ($c) { return $c->current->{account_id} }
+sub hidden ($name) { return ($name // '') =~ /^\./ ? 1 : 0 }
+sub show_all ($c) { return (($c->param('all') // '') eq '1') ? 1 : 0 }
+sub bad ($c, $msg = 'That path will not do.') { return $c->refuse(400, $msg) }
+sub missing ($c, $what = 'file or folder') { return $c->refuse(404, "No such $what.") }
+# what will not do, as a plain line -- or, for a caller that asked for JSON, { error } in the API's lower-case words
+sub refuse ($c, $status, $msg) {
+    return $c->render(json => { error => lcfirst($msg =~ s/\.\s*$//r) }, status => $status) if $c->wants_json;
+    return $c->render(text => "$msg\n", status => $status);
 }
-sub trash ($c) { return Hearth::Drive::Trash->new(home => $c->home) }
+sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/json} ? 1 : 0 }
 
-# a relative path from the request, cleaned: ('a/b', '/home/a/b') or () when it will not do.
-# home => another folder than the visitor's (a share's owner); the trash is never reached this way.
-# The path is bytes (UTF-8), as the disk has it; the rel stays characters, as the page shows it.
-sub resolve ($c, $rel, %o) {
-    $rel //= '';
-    $rel =~ s{\\}{/}g;
-    my @parts = grep { length } split m{/+}, $rel;
-    for (@parts) { return () if $_ eq '.' || $_ eq '..' || /[\x00-\x1f\x7f]/ }
-    return () if @parts && $parts[0] eq '.Trash';
-    my $home = $o{home} // $c->home;
-    my $path = join '/', $home, map { encode('UTF-8', $_) } @parts;
-    # the real path (of the deepest existing part) stays under the folder: no symlink leads out
-    my $probe = $path;
-    $probe =~ s{/[^/]+$}{} while !-e $probe && $probe ne $home;
-    my $real = Cwd::realpath($probe) // return ();
-    my $rhome = Cwd::realpath($home) // return ();
-    return () unless $real eq $rhome || index($real, "$rhome/") == 0;
-    return (join('/', @parts), $path);
+# under every signed-in route: the account's folder is in the blobs-v1 layout, or every answer is 503 with the words to run
+# (a folder a suite upgraded from 0.98 never converted); the webdav daemon and the API say the same
+sub converted ($c) {
+    return 1 if $c->app->converted($c->current->{account_id});
+    $c->not_converted;
+    return undef;
 }
-# under every signed-in route: `id=` (one or several) names items by their ids -- the rows' own on a converted account, the
-# index's row ids on a folder still in the tree layout -- and becomes `path` before the handler runs, beside any path
-# given, so every door takes both (the trash's restore and destroy read their own id: a trashed item). An id that is not
-# one of the account's live items is a 404, never a 403: another account's ids say nothing.
+sub not_converted ($c, $id = undef) {
+    my $text = $c->app->layout($id // $c->current->{account_id}) eq 'unknown' ? NO_SCHEMA : NOT_CONVERTED;
+    $c->res->headers->header('Retry-After' => 600);
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { error => $text }, status => 503) if $c->wants_json || $c->req->url->path->to_string =~ m{^/api/};
+    return $c->render(text => "$text\n", status => 503);
+}
+
+# under every signed-in route: `id=` (one or several) names items by their ids and becomes `path` before the handler runs,
+# beside any path given, so every door takes both (the trash's restore and destroy read their own id: a trashed item). An id
+# that is not one of the account's live items is a 404, never a 403: another account's ids say nothing.
 sub ids_to_paths ($c) {
     my @ids = grep { defined && length } @{ $c->every_param('id') };
     return 1 unless @ids;
@@ -446,19 +384,16 @@ sub ids_to_paths ($c) {
     $c->req->params->append(path => $rel->{$_}) for @ids;
     return 1;
 }
-# the live paths of the account's items by id: { id => rel } for those that are its (the rows' own on a converted account, the index's
-# rows on a tree-layout folder); an id that is nobody's, another account's, or in the trash is simply absent
+# the live paths of the account's items by id: { id => rel } for those that are its; an id that is nobody's, another
+# account's, or in the trash is simply absent
 sub rels_of_ids ($c, $ids) {
-    my $id = $c->current->{account_id};
+    my $id = me($c);
     my %rel;
-    if ($c->rows) {
-        for my $i (@$ids) {
-            my $r = $i =~ /^\d{1,18}$/ ? $c->app->store->item($i) : undef;
-            $rel{$i} = $r->{rel} if $r && $r->{account_id} == $id && Hearth::Drive::Store::is_live($r) && defined $r->{parent_id};
-        }
-        return \%rel;
+    for my $i (@$ids) {
+        my $r = $i =~ /^\d{1,18}$/ ? store($c)->item($i) : undef;
+        $rel{$i} = $r->{rel} if $r && $r->{account_id} == $id && Hearth::Drive::Store::is_live($r) && defined $r->{parent_id};
     }
-    return $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->rels_by_id($id, $ids) : {} }) // {};
+    return \%rel;
 }
 # GET /i/<id>: the file by its id (the route's own capture, so it is looked up here)
 sub download_id ($c) {
@@ -467,167 +402,143 @@ sub download_id ($c) {
     $c->stash(rel => $rel);
     return $c->download;
 }
-sub bad ($c, $msg = 'That path will not do.') { return $c->refuse(400, $msg) }
-sub missing ($c, $what = 'file or folder') { return $c->refuse(404, "No such $what.") }
-# what will not do, as a plain line -- or, for a caller that asked for JSON, { error } in the API's lower-case words
-sub refuse ($c, $status, $msg) {
-    return $c->render(json => { error => lcfirst($msg =~ s/\.\s*$//r) }, status => $status) if $c->wants_json;
-    return $c->render(text => "$msg\n", status => $status);
-}
-sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/json} ? 1 : 0 }
 
-# what every signed-in page carries: the folder tree opened along $rel (undef: no folder is
-# current), the whole tree for a browser without scripts, the trash's count, how many things others
-# shared with me, the use against the quota, and the flash from the last action
-# the frame of a page that is the same on both layouts (Sharing, Sync, a 404): the tree from the disk or from the rows
-sub frame_any ($c, $rel = undef) { return $c->rows ? Hearth::Drive::Rows::frame($c, $rel) : $c->frame($rel) }
-sub frame ($c, $rel = undef) {
-    my $home = $c->home;
-    my $id = $c->current->{account_id};
-    my ($full, $cut) = Hearth::Drive::App::tree_full($home);
-    $c->stash(tree => Hearth::Drive::App::tree_html(Hearth::Drive::App::tree_path($home, $rel), $rel),
-              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, folders => [ Hearth::Drive::App::tree_rels($full) ], rel => $rel,
-              used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $c->trash->count, shared_count => scalar @{ $c->grants_for_me },
-              notice => $c->flash('notice'), error => $c->flash('error'));
-    return $c;
+# a row as the listing's item: what _rows.html.ep and list_json read (name, rel, is_dir, size, mtime, type, view), plus the row's
+# id, parent_id and created (epoch) for the JSON answers
+sub item_of ($r, %o) {
+    my $name = $r->{name};
+    return { id => $r->{item_id}, parent_id => $r->{parent_id}, name => $name, rel => $r->{rel}, is_dir => $r->{is_dir}, size => ($r->{is_dir} ? undef : $r->{size} // 0), mtime => $r->{mtime} // 0, created => $r->{created_at},
+             type => Hearth::Drive::App::type_word($name, $r->{is_dir}), view => ($r->{is_dir} ? undef : Hearth::Drive::App::viewable($name)), (defined $o{parent} ? (parent => $o{parent}) : ()) };
 }
-# the owner's live links by path: { rel => [ { token, url, kind, expires_at, downloads }, ... ] }
-sub links_by_rel ($c) {
-    my $links = eval { $c->app->schema_ok ? $c->app->store->shares_of($c->current->{account_id}) : [] } // [];
-    my %by;
-    push @{ $by{ $_->{rel} } }, { %$_, url => $c->share_url($_->{token}) } for grep { !$_->{expired} } @$links;
-    return \%by;
+# the live children of a folder as items, folders first then files (the Store's order); the dot names left out unless all => 1
+sub list_rows ($c, $folder, %o) {
+    return [ map { item_of($_) } grep { $o{all} || !hidden($_->{name}) } @{ store($c)->children($folder) } ];
 }
-# the people the owner shared with, by path: { rel => [ { grant_id, address, grantee_id, created_at }, ... ] }
-sub people_by_rel ($c) {
-    my $grants = eval { $c->app->schema_ok ? $c->app->store->grants_of($c->current->{account_id}) : [] } // [];
-    my %by;
-    push @{ $by{ $_->{rel} } }, $_ for reverse @$grants;      # oldest first in a row: the list reads in the order they were added
-    return \%by;
+# a path from the request -> ($rel, $row): $rel undef when the path will not do, $row undef when nothing lives there.
+# account => another account's folder (a share's owner); the trash is never reached this way (a trashed item's rel is not a path)
+sub resolve ($c, $path, %o) {
+    my $p = ($path // '') =~ s{\\}{/}gr;
+    my $parts = Hearth::Drive::Store::path_parts($p) // return (undef, undef);
+    return (undef, undef) if @$parts && $parts->[0] eq '.Trash';
+    my $row = store($c)->resolve($o{account} // me($c), $p);
+    return (join('/', @$parts), ($row && Hearth::Drive::Store::is_live($row) ? $row : undef));
 }
-# what others shared with me (the owners active), newest first; nothing before the schema is there
-sub grants_for_me ($c) { return eval { $c->app->schema_ok ? $c->app->store->grants_for($c->current->{account_id}) : [] } // [] }
-# what is in a folder, sub-folders first then files, each alphabetical (case-insensitive); dot
-# entries (the trash among them) and symlinks are not shown (nor followed)
-sub list_dir ($c, $path, $rel) {
-    opendir my $dh, $path or return undef;
-    my (@dirs, @files);
-    for my $n (sort { lc $a cmp lc $b || $a cmp $b } grep { !/^\./ } readdir $dh) {
-        my @st = lstat "$path/$n" or next;
-        next if -l _;
-        my $is_dir = -d _ ? 1 : 0;
-        my $dn = Hearth::Drive::App::dname($n);
-        push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => (length $rel ? "$rel/$dn" : $dn), is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir), view => ($is_dir ? undef : Hearth::Drive::App::viewable($n)) };
-    }
-    closedir $dh;
-    return [ @dirs, @files ];
-}
+sub parent_rel ($rel) { return $rel =~ s{/?[^/]+$}{}r }
 sub crumbs ($rel) {
     my (@c, $acc);
     for my $p (grep { length } split m{/}, $rel // '') { $acc = defined $acc ? "$acc/$p" : $p; push @c, { name => $p, rel => $acc } }
     return \@c;
 }
 
+# ---- the frame: what every signed-in page carries -- the folder tree opened along $rel (undef: no folder is current), the
+# whole tree for a browser without scripts, the trash's count, how many things others shared with me, the use against the
+# quota, and the flash from the last action; all of it from the rows
+sub subnodes ($c, $folder) { return [ map { { name => $_->{name}, rel => $_->{rel}, children => $_->{children}, id => $_->{item_id} } } grep { !hidden($_->{name}) } @{ store($c)->subfolders($folder) } ] }
+sub tree_path ($c, $root, $rel) {
+    my @parts = grep { length } split m{/}, $rel // '';
+    my $along; $along = sub ($folder, $depth) {
+        my $list = subnodes($c, $folder);
+        return $list if $depth >= @parts;
+        for my $f (@$list) { $f->{kids} = $along->($f->{id}, $depth + 1) if lc $f->{name} eq lc $parts[$depth] }
+        return $list;
+    };
+    return $along->($root, 0);
+}
+sub tree_full ($c, $root, $budget = 500) {
+    my $left = $budget;
+    my $all; $all = sub ($folder) {
+        my $list = subnodes($c, $folder);
+        for my $f (@$list) { last if $left <= 0; $left--; $f->{kids} = $f->{children} ? $all->($f->{id}) : [] }
+        return $list;
+    };
+    my $t = $all->($root);
+    return ($t, $left <= 0 ? 1 : 0);
+}
+sub frame ($c, $rel = undef) {
+    my $id = me($c);
+    my $store = store($c);
+    my $root = $store->root_of($id);
+    my ($full, $cut) = tree_full($c, $root);
+    $c->stash(tree => Hearth::Drive::App::tree_html(tree_path($c, $root, $rel), $rel),
+              tree_full => Hearth::Drive::App::tree_html($full, $rel, full => 1), tree_cut => $cut, folders => [ Hearth::Drive::App::tree_rels($full) ], rel => $rel,
+              used => $c->app->usage($id), limit => $c->app->limit_bytes($id), trashed => $store->count_trash($id), shared_count => scalar @{ $c->grants_for_me },
+              notice => $c->flash('notice'), error => $c->flash('error'));
+    return $c;
+}
+# the owner's live links by path: { rel => [ { token, url, kind, expires_at, downloads }, ... ] }
+sub links_by_rel ($c) {
+    my $links = eval { $c->app->schema_ok ? store($c)->shares_of(me($c)) : [] } // [];
+    my %by;
+    push @{ $by{ $_->{rel} } }, { %$_, url => $c->share_url($_->{token}) } for grep { !$_->{expired} } @$links;
+    return \%by;
+}
+# the people the owner shared with, by path: { rel => [ { grant_id, address, grantee_id, created_at }, ... ] }
+sub people_by_rel ($c) {
+    my $grants = eval { $c->app->schema_ok ? store($c)->grants_of(me($c)) : [] } // [];
+    my %by;
+    push @{ $by{ $_->{rel} } }, $_ for reverse @$grants;      # oldest first in a row: the list reads in the order they were added
+    return \%by;
+}
+# what others shared with me (the owners active), newest first; nothing before the schema is there
+sub grants_for_me ($c) { return eval { $c->app->schema_ok ? store($c)->grants_for(me($c)) : [] } // [] }
+
+# ---- browse, the lists, the tree, search, facts ---------------------------------------------------------------------------
 sub browse ($c) {
-    return Hearth::Drive::Rows::browse($c) if $c->rows;
-    my ($rel, $path) = $c->resolve($c->stash('rel'));
+    my ($rel, $row) = resolve($c, $c->stash('rel'));
     return $c->bad unless defined $rel;
-    return $c->missing('folder') unless -d $path;
-    my $all = $c->list_dir($path, $rel) // return $c->render(text => "Cannot read that folder.\n", status => 500);
+    return $c->missing('folder') unless $row && $row->{is_dir};
+    $rel = $row->{rel};
+    my $all = list_rows($c, $row, all => show_all($c));
     my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
     my @page = @$all[ $pg->{from} .. $pg->{end} - 1 ];
-    $c->frame($rel);
+    frame($c, $rel);
     $c->stash(crumbs => crumbs($rel), items => \@page, pg => $pg, pager_base => Hearth::Drive::App::folder_url($rel), total => scalar @$all,
               list_url => '/api/list?path=' . Hearth::Drive::App::qs($rel) . '&viewable=1', dl_base => '/d/', links => $c->links_by_rel, people => $c->people_by_rel,
-              name => (length $rel ? $rel =~ s{.*/}{}r : 'My Drive'), back => $rel, q => '');
+              name => (length $rel ? $row->{name} : 'My Drive'), back => $rel, q => '');
     return $c->render('browse');
 }
-
-# a folder's files for the quick view, light: { total, truncated, items => [ { name, rel, kind, size } ] }, in listing order, at
-# most LIST_CAP items (total is how many there were); viewable => 1 keeps only the kinds the quick view shows
-# the folder's entries as light JSON: folders first then files (the listing order), each with its kind (folder, or what the
-# quick view knows: image video pdf text, else null), its size (null for a folder), is_dir and its modified time; viewable=1
-# is the quick view's own filter -- the files it can show, no folders. The API's drive-list and hearth-cli's `drive ls` read this.
+# the folder's entries as JSON: folders first then files (the listing order), each with its kind (folder, or what the quick
+# view knows: image video pdf text, else null), its size (null for a folder), is_dir, modified and created, and the row's
+# id and parent_id; viewable=1 is the quick view's own filter -- the files it can show, no folders. The API's drive-list
+# and hearth-cli's `drive ls` read this. ?all=1 shows the dot names.
 sub list_json ($items, %o) {
     my @f = $o{viewable} ? grep { !$_->{is_dir} && $_->{view} } @$items : @$items;
     my $total = @f;
-    splice @f, Hearth::Drive::App::LIST_CAP if @f > Hearth::Drive::App::LIST_CAP;
+    splice @f, Hearth::Drive::App::LIST_CAP() if @f > Hearth::Drive::App::LIST_CAP();
     return { total => $total, truncated => ($total > @f ? \1 : \0),
-             items => [ map { { name => $_->{name}, rel => $_->{rel}, kind => ($_->{is_dir} ? 'folder' : $_->{view}), size => ($_->{is_dir} ? undef : $_->{size} + 0),
-                                is_dir => ($_->{is_dir} ? \1 : \0), modified => Hearth::Util::iso_time($_->{mtime}) } } @f ] };
+             items => [ map { { id => $_->{id} + 0, parent_id => (defined $_->{parent_id} ? $_->{parent_id} + 0 : undef), name => $_->{name}, rel => $_->{rel}, kind => ($_->{is_dir} ? 'folder' : $_->{view}), size => ($_->{is_dir} ? undef : $_->{size} + 0),
+                                is_dir => ($_->{is_dir} ? \1 : \0), modified => iso_time($_->{mtime}), created => iso_time($_->{created}) } } @f ] };
 }
 sub api_list ($c) {
-    return Hearth::Drive::Rows::api_list($c) if $c->rows;
     $c->res->headers->cache_control('no-store');
-    my ($rel, $path) = $c->resolve($c->param('path'));
+    my ($rel, $row) = resolve($c, $c->param('path'));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
-    return $c->render(json => { error => 'no such folder' }, status => 404) unless -d $path;
-    my $items = $c->list_dir($path, $rel) // return $c->render(json => { error => 'cannot read that folder' }, status => 500);
-    my $j = list_json($items, viewable => $c->param('viewable'));
-    # the API's ids on a folder still in the tree layout: the index's row ids where it knows the entry (null where not; a converted
-    # account's rows carry their own -- Hearth::Drive::Rows); created is not known here
-    if (my $ids = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->ids_by_rel($c->current->{account_id}, [ (length $rel ? $rel : ()), map { $_->{rel} } @{ $j->{items} } ]) : undef })) {
-        my $pid = length $rel ? $ids->{$rel} : undef;
-        for my $it (@{ $j->{items} }) { @$it{qw(id parent_id created)} = ($ids->{ $it->{rel} }, $pid, undef) }
-    }
-    return $c->render(json => $j);
+    return $c->render(json => { error => 'no such folder' }, status => 404) unless $row && $row->{is_dir};
+    return $c->render(json => list_json(list_rows($c, $row, all => show_all($c)), viewable => $c->param('viewable')));
 }
-
-# the sharing panel of one item as a page (what the row's Shared link and its menu go to without scripts), and as JSON
-# (share_payload) for the page's one popup, filled when it opens. Below the panel: the item's own rename, move and trash.
-sub share_panel ($c) {
-    return Hearth::Drive::Rows::share_panel($c) if $c->rows;
-    return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
-    my ($rel, $path) = $c->resolve($c->param('path'));
-    return $c->bad unless defined $rel && length $rel;
-    return $c->missing unless -e $path && !-l $path;
+# the tree's arrows: a folder's sub-folders as JSON
+sub api_tree ($c) {
     $c->res->headers->cache_control('no-store');
-    return $c->render(json => $c->share_payload($rel)) if $c->wants_json;
-    my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
-    my $back = $c->param('back');
-    my ($brel, $bpath) = defined $back ? $c->resolve($back) : ();
-    $brel = $rel =~ s{/?[^/]+$}{}r unless defined $brel && -d $bpath;
-    $c->frame($brel);
-    $c->stash(rel => $brel, crumbs => crumbs($brel), item => $rel, name => ($rel =~ s{.*/}{}r), is_dir => (-d $path ? 1 : 0), view => (-d $path ? undef : Hearth::Drive::App::viewable($rel =~ s{.*/}{}r)),
-              back => $brel, links => $links->{$rel} // [], people => $people->{$rel} // [], q => '');
-    return $c->render('share_panel');
+    my ($rel, $row) = resolve($c, $c->param('dir'));
+    return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
+    return $c->render(json => { error => 'no such folder' }, status => 404) unless $row && $row->{is_dir};
+    return $c->render(json => { dir => $row->{rel}, folders => [ map { { id => $_->{item_id} + 0, parent_id => $_->{parent_id} + 0, name => $_->{name}, rel => $_->{rel}, children => ($_->{children} ? \1 : \0), is_dir => \1, kind => 'folder', modified => iso_time($_->{mtime}), created => iso_time($_->{created_at}) } }
+                                                                      grep { show_all($c) || !hidden($_->{name}) } @{ store($c)->subfolders($row) } ] });
 }
-
-# the names under the folder that contain q (case-insensitive), breadth first so the shallow
-# ones come first, SEARCH_CAP results from at most SEARCH_DIRS folders: fast on any drive
+# the names containing q anywhere in the folder (Store::find: folders first, then files, by name), with where each one is
 sub search ($c) {
-    return Hearth::Drive::Rows::search($c) if $c->rows;
-    my $q = $c->param('q') // '';
-    $q =~ s/^\s+|\s+$//g;
-    my (@dirs, @files, $more);
+    my $q = ($c->param('q') // '') =~ s/^\s+|\s+$//gr;
+    my (@items, $more);
     if (length $q) {
-        my $needle = lc encode('UTF-8', $q);          # the names on disk are bytes
-        my @queue = ([ $c->home, '' ]);
-        my $seen = 0;
-      WALK: while (my $next = shift @queue) {
-            my ($dir, $rel) = @$next;
-            last if ++$seen > SEARCH_DIRS;
-            opendir my $dh, $dir or next;
-            for my $n (grep { !/^\./ } readdir $dh) {
-                my @st = lstat "$dir/$n" or next;
-                next if -l _;
-                my $is_dir = -d _ ? 1 : 0;
-                my $dn = Hearth::Drive::App::dname($n);
-                my $r = length $rel ? "$rel/$dn" : $dn;
-                push @queue, [ "$dir/$n", $r ] if $is_dir;
-                next if index(lc $n, $needle) < 0;
-                if (@dirs + @files >= SEARCH_CAP) { $more = 1; last WALK }
-                push @{ $is_dir ? \@dirs : \@files }, { name => $dn, rel => $r, parent => $rel, is_dir => $is_dir, size => $st[7], mtime => $st[9], type => Hearth::Drive::App::type_word($n, $is_dir), view => ($is_dir ? undef : Hearth::Drive::App::viewable($n)) };
-            }
-            closedir $dh;
-        }
+        my $rows = store($c)->find(me($c), $q, limit => SEARCH_CAP + 1);
+        $more = @$rows > SEARCH_CAP ? 1 : 0;
+        splice @$rows, SEARCH_CAP if $more;
+        @items = map { item_of($_, parent => parent_rel($_->{rel})) } grep { !hidden($_->{name}) } @$rows;
     }
-    my $by = sub { lc $a->{name} cmp lc $b->{name} || $a->{rel} cmp $b->{rel} };
-    $c->frame(undef);
-    $c->stash(q => $q, items => [ (sort $by @dirs), (sort $by @files) ], more => ($more ? 1 : 0), links => $c->links_by_rel, people => $c->people_by_rel, name => 'Search');
+    frame($c, undef);
+    $c->stash(q => $q, items => \@items, more => ($more ? 1 : 0), links => $c->links_by_rel, people => $c->people_by_rel, name => 'Search');
     return $c->render('search');
 }
-
 sub find_auth ($c) {
     $c->res->headers->cache_control('no-store');
     return 1 if $c->current;
@@ -640,11 +551,14 @@ sub find_auth ($c) {
     $c->render(json => { error => 'not signed in' }, status => 401);
     return undef;
 }
-# GET /api/find?q=words[&limit=N][&since=epoch][&until=epoch] -- the names under the signed-in account's folder
-# (cookie or Authorization: Bearer): the search page's files source asks here, because this daemon owns the
-# folder (a shared root's storage server ignores supplementary groups). Hearth::Drive::Find is the walk.
+# GET /api/find?q=words[&limit=N][&since=epoch][&until=epoch][&kind=][&camera=][&person=][&tag=] -- the search page's files
+# source asks here as the signed-in person (cookie or Authorization: Bearer), because this daemon owns the rows and the
+# blobs. The rows are the truth, so the index answers whether or not the account was swept (the haystack holds every path
+# from the first row on; the facts come as the extractor reaches the files).
 sub api_find ($c) {
     $c->res->headers->cache_control('no-store');
+    my $id = me($c);
+    return $c->not_converted($id) unless $c->app->converted($id);
     my $q = $c->param('q') // '';
     my $limit = $c->param('limit') // 20;
     $limit = 20 unless $limit =~ /^\d+$/ && $limit > 0;
@@ -653,38 +567,31 @@ sub api_find ($c) {
     my %f = map { my $v = $c->param($_); (defined $v && length $v) ? ($_ => substr($v, 0, 200)) : () } qw(camera person tag);
     my $kind = $c->param('kind');
     $f{kind} = $kind if defined $kind && $kind =~ /^(?:image|video|audio|pdf|doc|archive)$/;
-    return Hearth::Drive::Rows::api_find($c, q => $q, o => { limit => $limit + 0, %t, %f }) if $c->rows;
-    # the index answers once the account has been swept (words match the facts too, and it is instant); before that the walk does,
-    # and says `indexed: false`
-    my $id = $c->current->{account_id};
-    my $home = $c->home;
-    my $r = $c->app->with_index(sub ($ix) { $ix->swept($id) ? Hearth::Drive::Find::from_index($ix, $id, $home, $q, limit => $limit + 0, %t, %f) : undef });
-    return $c->render(json => $r // Hearth::Drive::Find::find($home, $q, limit => $limit + 0, %t, %f));
+    my $r = $c->app->with_index(sub ($ix) { $ix->answer($id, $q, limit => $limit + 0, %t, %f) });
+    return $c->render(json => $r // { total => 0, more => 0, truncated => 0, indexed => 0, hits => [], error => 'the index is not there' });
 }
-
 # GET /api/item?path=<rel> -- what the file says about itself, for the details pane and the quick view's bar:
-# { path, name, is_dir, kind, size, mtime, mime, indexed, taken, bar, rows: [ { label, text, sensitive } ], people, tags }.
-# As the owner: the place (GPS) is among the rows, here and nowhere else. A file the index has not read yet (or has
-# read before it changed) is read now, so the pane works before the first sweep.
+# { id, parent_id, path, name, is_dir, kind, size, mtime, modified, created, mime, indexed, taken, bar, rows: [ { label, text,
+# sensitive } ], people, tags }. As the owner: the place (GPS) is among the rows, here and nowhere else. A file the index has not
+# read yet (or has read before it changed) is read now, so the pane works before the first sweep.
 sub api_item ($c) {
-    return Hearth::Drive::Rows::api_item($c) if $c->rows;
     $c->res->headers->cache_control('no-store');
-    my ($rel, $path) = $c->resolve($c->param('path'));
+    my ($rel, $row) = resolve($c, $c->param('path'));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel && length $rel;
-    return $c->render(json => { error => 'no such file or folder' }, status => 404) unless -e $path && !-l $path;
-    my @st = stat $path;
-    my $dir = -d _ ? 1 : 0;
-    my $name = $rel =~ s{.*/}{}r;
-    my $id = $c->current->{account_id};
-    # the API's id and parent_id: the index's row ids on this (tree-layout) folder, where it knows the entries; created is not known here
-    my $ids = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->ids_by_rel($id, [ $rel, (($rel =~ m{(.*)/}) ? $1 : ()) ]) : undef }) // {};
-    my %out = (id => $ids->{$rel}, parent_id => ($rel =~ m{(.*)/} ? $ids->{$1} : undef), path => $rel, name => $name, is_dir => ($dir ? \1 : \0), kind => ($dir ? undef : Hearth::Drive::Extract::kind_of($name)), size => ($dir ? undef : $st[7] + 0), mtime => $st[9] + 0,
-               modified => Hearth::Util::iso_time($st[9]), created => undef,
-               mime => ($dir ? undef : Hearth::Drive::Extract::mime_of($name)), indexed => \0, taken => undef, bar => '', rows => [], people => [], tags => []);
-    return $c->render(json => \%out) if $dir;
+    return $c->render(json => { error => 'no such file or folder' }, status => 404) unless $row;
+    my $name = $row->{name};
+    my %out = (id => $row->{item_id} + 0, parent_id => $row->{parent_id} + 0, path => $row->{rel}, name => $name, is_dir => ($row->{is_dir} ? \1 : \0), kind => ($row->{is_dir} ? undef : Hearth::Drive::Extract::kind_of($name)),
+               size => ($row->{is_dir} ? undef : $row->{size} + 0), mtime => $row->{mtime} + 0, modified => iso_time($row->{mtime}), created => iso_time($row->{created_at}),
+               mime => ($row->{is_dir} ? undef : Hearth::Drive::Extract::mime_of($name)), indexed => \0, taken => undef, bar => '', rows => [], people => [], tags => []);
+    return $c->render(json => \%out) if $row->{is_dir};
+    my $id = me($c);
     my $f = $c->app->with_index(sub ($ix) {
-        my $f = $ix->facts($id, $rel, owner => 1);
-        if (!$f || !defined $f->{extractor_version} || $f->{mtime} != $st[9] || ($f->{size} // -1) != $st[7]) { $ix->record_file($id, $rel, $path); $f = $ix->facts($id, $rel, owner => 1) }
+        my $f = $ix->facts($id, $row->{rel}, owner => 1);
+        if (!$f || !defined $f->{extractor_version} || $f->{mtime} != $row->{mtime} || ($f->{size} // -1) != $row->{size}) {
+            my $blob = store($c)->blob_path($row);
+            $ix->record_row($row, $blob) if defined $blob && -f $blob;
+            $f = $ix->facts($id, $row->{rel}, owner => 1);
+        }
         return $f;
     });
     if ($f) {
@@ -696,77 +603,105 @@ sub api_item ($c) {
     return $c->render(json => \%out);
 }
 
-# the tree's arrows: a folder's sub-folders as JSON
-sub api_tree ($c) {
-    return Hearth::Drive::Rows::api_tree($c) if $c->rows;
-    $c->res->headers->cache_control('no-store');
-    my ($rel, $path) = $c->resolve($c->param('dir'));
-    return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
-    return $c->render(json => { error => 'no such folder' }, status => 404) unless -d $path;
-    return $c->render(json => { dir => $rel, folders => [ map { { name => $_->{name}, rel => $_->{rel}, children => ($_->{children} ? \1 : \0) } } @{ Hearth::Drive::App::subfolders($path, $rel) } ] });
-}
-
-# a file, as a download (or inline) with its type and size
-# Inline only for the kinds the quick view knows (a .html or .js asked for inline is still a download: someone's page
-# never runs on the drive's own address); an inline image, video or text also carries a sandboxing policy so even a
-# direct visit to its address runs nothing. reply->file answers Range requests itself (206, Accept-Ranges), which video needs.
-sub _send ($c, $path, $name, $inline = 0) {
+# ---- downloads: the blob, by nginx or by hand ---------------------------------------------------------------------------------
+# the file's bytes with their name and type (inline for the kinds the quick view knows, with a sandboxing policy so even a
+# direct visit to its address runs nothing; a .html or .js asked for inline is still a download), ETag "<uuid>-<mtime>" and
+# Last-Modified; 304 to a fresh client; Range requests (206). Through nginx (X-Hearth-Accel: 1 on the request, set by the
+# drive site) the answer is the headers and X-Accel-Redirect: nginx serves the blob itself (sendfile, ranges) and keeps the
+# headers that matter (Content-Type, Content-Disposition, ETag, the policy).
+sub send_row ($c, $row, $inline = 0) {
+    my $path = store($c)->blob_path($row);
+    return $c->missing('file') unless defined $path && -f $path;
+    my $name = $row->{name};
     my $safe = $name =~ s/["\r\n\\]/_/gr;
     my $kind = $inline ? Hearth::Drive::App::viewable($name) : undef;
     my $h = $c->res->headers;
-    $h->content_disposition(($kind ? 'inline' : 'attachment') . qq{; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $name)));
-    $h->content_type($kind ? Hearth::Drive::App::view_mime($name) : ($c->app->types->file_type($name) // 'application/octet-stream'));
+    $h->content_disposition(($kind ? 'inline' : 'attachment') . qq{; filename="$safe"; filename*=UTF-8''} . url_escape(encode('UTF-8', $name)));
+    $h->content_type($kind ? Hearth::Drive::App::view_mime($name) : ((defined $row->{mime_type} && defined $row->{mime_subtype} ? "$row->{mime_type}/$row->{mime_subtype}" : undef) // $c->app->types->file_type($name) // 'application/octet-stream'));
     $h->header('X-Content-Type-Options' => 'nosniff');
     $h->header('Content-Security-Policy' => q{sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'}) if $kind && $kind ne 'pdf';
-    return $c->reply->file($path);
+    $h->etag(qq{"$row->{blob}-$row->{mtime}"});
+    $h->last_modified(Mojo::Date->new($row->{mtime})->to_string);
+    $h->cache_control('private, no-cache');
+    if ($c->req->headers->header('X-Hearth-Accel')) {
+        $h->header('X-Accel-Redirect' => Hearth::Drive::Store::accel_uri($row));
+        return $c->rendered(200);
+    }
+    return $c->rendered(304) if $c->app->static->is_fresh($c, {});
+    my $res = $c->res;
+    $res->code(200)->headers->accept_ranges('bytes');
+    my $asset = Mojo::Asset::File->new(path => $path);
+    if (my $range = $c->req->headers->range) {
+        my $size = $asset->size;
+        return $c->rendered(416) unless $size && $range =~ /^bytes=(\d+)?-(\d+)?/;
+        my ($start, $end) = ($1 // 0, defined $2 && $2 < $size ? $2 : $size - 1);
+        return $c->rendered(416) if $start > $end;
+        $res->code(206)->headers->content_length($end - $start + 1)->content_range("bytes $start-$end/$size");
+        $res->content->asset($asset->start_range($start)->end_range($end));
+    }
+    else { $res->content->asset($asset) }
+    return $c->rendered;
 }
 sub download ($c) {
-    return Hearth::Drive::Rows::download($c) if $c->rows;
-    my ($rel, $path) = $c->resolve($c->stash('rel'));
+    my ($rel, $row) = resolve($c, $c->stash('rel'));
     return $c->bad unless defined $rel && length $rel;
-    return $c->missing('file') unless -f $path && !-l $path;
-    return $c->_send($path, $rel =~ s{.*/}{}r, $c->param('inline'));
+    return $c->missing('file') unless $row && !$row->{is_dir};
+    return send_row($c, $row, $c->param('inline'));
 }
 
+# ---- writes: upload, mkdir, rename, delete, move -----------------------------------------------------------------------------
 sub _back ($c, $rel) { return $c->redirect_to(Hearth::Drive::App::folder_url($rel)) }
 # after an action: JSON for the page's script, else back to the folder
 sub _done ($c, $rel, %json) { return $c->wants_json ? $c->render(json => { ok => \1, %json }) : $c->_back($rel) }
-sub _name_ok ($n) { return Hearth::Drive::Trash::ok_name($n) }
-
+sub _name_ok ($n) { return Hearth::Drive::Store::user_name_ok($n) }
+sub _exists_err ($e) { return ($e // '') =~ /^exists$/m ? 1 : 0 }
+# the row made or kept for one uploaded file: new_file (+ replace), the bytes moved into tmp/, the commit; dies with a sentence
+sub _store_upload ($c, $folder, $name, $upload) {
+    my $store = store($c);
+    my $row = eval { $store->new_file($folder, $name, replace => 1) };
+    if (!$row) { my $e = $@ // ''; die "a folder stands where the file would go\n" if _exists_err($e); die "cannot make the file: " . ($e =~ s/\s+$//r) . "\n" }
+    my $tmp = $store->tmp_path($row->{account_id}, $row->{blob});
+    unless (eval { $upload->move_to($tmp); 1 }) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot write the file: " . ($e =~ s/\s+$//r) . "\n" }
+    my $done = eval { $store->commit_blob($row) };
+    unless ($done) { my $e = $@; eval { $store->abandon_blob($row) }; die "cannot place the file: " . ($e =~ s/\s+$//r) . "\n" }
+    return $done;
+}
 sub upload ($c) {
-    return Hearth::Drive::Rows::upload($c) if $c->rows;
-    my ($rel, $dir) = $c->resolve($c->param('dir'));
+    my ($rel, $dir) = resolve($c, $c->param('dir'));
     return $c->bad unless defined $rel;
-    return $c->missing('folder') unless -d $dir;
-    # tree=1 comes from the page's script with a dropped (or picked) folder: every file's name carries its
-    # path inside the drop ("Trip/Day 1/a.jpg"), folders may come alone (folder=Trip/Empty), and the script
-    # sends a big folder in several requests and tells the sum itself -- so no flash notice for these.
+    return $c->missing('folder') unless $dir && $dir->{is_dir};
+    $rel = $dir->{rel};
+    # tree=1 comes from the page's script with a dropped (or picked) folder: every file's name carries its path inside the drop
+    # ("Trip/Day 1/a.jpg"), folders may come alone (folder=Trip/Empty), and the script sends a big folder in several requests and
+    # tells the sum itself -- so no flash notice for these.
     my $tree = $c->param('tree') ? 1 : 0;
     my @ups = @{ $c->req->every_upload('file') };
     my @folders = $tree ? grep { length } @{ $c->every_param('folder') } : ();
     return $c->bad('Nothing was uploaded.') unless @ups || @folders;
     my $max = $c->app->max_file_mb * 1048576;
-    my $id = $c->current->{account_id};
+    my $id = me($c);
+    my $store = store($c);
     my ($limit, $used) = ($c->app->limit_bytes($id), $c->app->usage($id));
     my ($n, $made, @skipped, %placed, %under) = (0, 0);
-    # the directory (bytes) for a path inside $dir, every folder of it made on the way; undef when a
-    # part of it will not do (recorded once in @skipped, the files under it counted in %under)
+    my @rows;
+    # the folder row for a path inside $dir, every folder of it made on the way; undef when a part of it will not do (recorded
+    # once in @skipped, the files under it counted in %under)
     my $place = sub ($path) {
         return $placed{$path} if exists $placed{$path};
-        my ($d, $so_far) = ($dir, '');
+        my ($f, $so_far) = ($dir, '');
         for my $part (split m{/+}, $path) {
             $so_far .= (length $so_far ? '/' : '') . $part;
             if (exists $placed{$so_far} && !defined $placed{$so_far}) { return $placed{$path} = undef }
             if (!_name_ok($part)) { push @skipped, $so_far; $under{$so_far} = 0; return $placed{$so_far} = $placed{$path} = undef }
-            $d .= '/' . encode('UTF-8', $part);
-            if (!-d $d) {
-                if (-e $d) { push @skipped, "$so_far (a file stands where the folder would go)"; return $placed{$so_far} = $placed{$path} = undef }
-                mkdir $d, 0770 or do { push @skipped, "$so_far (cannot create the folder)"; return $placed{$so_far} = $placed{$path} = undef };   # setgid inherited from the parent
+            my $have = $store->child($f, $part);
+            if ($have && !$have->{is_dir}) { push @skipped, "$so_far (a file stands where the folder would go)"; return $placed{$so_far} = $placed{$path} = undef }
+            if (!$have) {
+                $have = eval { $store->make_folder($f, $part) } or do { push @skipped, "$so_far (cannot create the folder)"; return $placed{$so_far} = $placed{$path} = undef };
                 $made++;
             }
-            $placed{$so_far} = $d;
+            $placed{$so_far} = $f = $have;
         }
-        return $placed{$path} = $d;
+        return $placed{$path} = $f;
     };
     my $bad_parent = sub ($path) { my @p = split m{/+}, $path; while (@p) { my $k = join '/', @p; return $k if exists $under{$k}; pop @p } return undef };
     $place->($_) for @folders;
@@ -780,79 +715,86 @@ sub upload ($c) {
         my $shown = length $sub ? "$sub/$name" : $name;
         if (!_name_ok($name)) { push @skipped, ($shown || 'a file') . ' (not a usable name)'; next }
         if ($u->size > $max) { push @skipped, "$shown (bigger than " . $c->app->max_file_mb . ' MB)'; next }
-        my $file = "$into/" . encode('UTF-8', $name);
-        my $was = -f $file ? -s _ : undef;
+        my $have = $store->child($into, $name);
+        my $was = $have && !$have->{is_dir} ? $have->{size} : undef;
         if ($limit && $used - ($was // 0) + $u->size > $limit) { push @skipped, "$shown (over your quota of " . size_text($limit / 1048576) . ')'; next }
-        $u->move_to($file);
-        chmod 0660, $file;
+        my $row = eval { _store_upload($c, $into, $name, $u) };
+        unless ($row) { push @skipped, "$shown (" . ($@ =~ s/\.?\s*$//r) . ')'; next }
         $used += $u->size - ($was // 0);
-        $c->app->add_usage($id, $u->size - ($was // 0), defined $was ? 0 : 1);
         $n++;
-        # the new file's own facts, now: ExifTool reads headers in milliseconds (a 10 s alarm), so a photo shows its camera and
-        # date the moment it is there (best effort: the nightly sweep catches whatever this misses)
-        my $irel = join '/', grep { length } $rel, (length $sub ? $sub : ()), $name;
-        $c->app->with_index(sub ($ix) { $ix->record_file($id, $irel, $file) });
+        push @rows, $row;
+        # the new file's own facts, now: ExifTool reads headers in milliseconds, so a photo shows its camera and date the moment it
+        # is there (best effort: the nightly sweep catches whatever this misses)
+        my $blob = $store->blob_path($row);
+        $c->app->with_index(sub ($ix) { $ix->record_row($row, $blob) });
     }
     for (@skipped) { next unless exists $under{$_}; my $k = $under{$_}; $_ .= ' (not a usable name' . ($k ? ", $k file" . ($k == 1 ? '' : 's') . ' in it' : '') . ')' }
     my $notice = ($n == 1 ? '1 file uploaded.' : "$n files uploaded.") . ($made ? ($made == 1 ? ' 1 folder created.' : " $made folders created.") : '') . (@skipped ? ' Skipped: ' . join(', ', @skipped) : '');
     $c->flash(notice => $notice) if ($n || $made || @skipped) && !$tree;
-    return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice);
+    return $c->_done($rel, uploaded => $n, folders => $made, skipped => \@skipped, notice => $notice, items => [ map { { id => $_->{item_id} + 0, path => $_->{rel}, name => $_->{name}, size => $_->{size} + 0 } } @rows ]);
 }
-
 sub mkdir ($c) {
-    return Hearth::Drive::Rows::mkdir($c) if $c->rows;
-    my ($rel, $dir) = $c->resolve($c->param('dir'));
+    my ($rel, $dir) = resolve($c, $c->param('dir'));
     return $c->bad unless defined $rel;
-    return $c->missing('folder') unless -d $dir;
-    my $name = $c->param('name') // '';
-    $name =~ s/^\s+|\s+$//g;
+    return $c->missing('folder') unless $dir && $dir->{is_dir};
+    $rel = $dir->{rel};
+    my $name = ($c->param('name') // '') =~ s/^\s+|\s+$//gr;
     return $c->bad('That folder name will not do.') unless _name_ok($name);
-    my $new = "$dir/" . encode('UTF-8', $name);
-    if (-e $new) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($rel) }
-    mkdir $new, 0770 or return $c->refuse(500, "Cannot create the folder: $!");   # setgid inherited from the parent
+    my $new = eval { store($c)->make_folder($dir, $name) };
+    unless ($new) {
+        my $e = $@;
+        if (_exists_err($e)) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($rel) }
+        return $c->refuse(500, 'Cannot create the folder: ' . ($e =~ s/\s+$//r));
+    }
     $c->flash(notice => "Folder $name created.") unless $c->wants_json;
-    return $c->_done($rel, path => (length $rel ? "$rel/$name" : $name), notice => "Folder $name created.");
+    return $c->_done($rel, path => $new->{rel}, id => $new->{item_id} + 0, parent_id => $new->{parent_id} + 0, notice => "Folder $name created.");
 }
-
 sub rename ($c) {
-    return Hearth::Drive::Rows::rename($c) if $c->rows;
-    my ($rel, $path) = $c->resolve($c->param('path'));
+    my ($rel, $row) = resolve($c, $c->param('path'));
     return $c->bad unless defined $rel && length $rel;
-    return $c->missing unless -e $path && !-l $path;
-    my $name = $c->param('name') // '';
-    $name =~ s/^\s+|\s+$//g;
+    return $c->missing unless $row;
+    my $name = ($c->param('name') // '') =~ s/^\s+|\s+$//gr;
     return $c->bad('That name will not do.') unless _name_ok($name);
-    my $parent = $rel =~ s{/?[^/]+$}{}r;
-    my $to = ($path =~ s{/[^/]+$}{}r) . '/' . encode('UTF-8', $name);
-    if (-e $to) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($parent) }
-    rename $path, $to or return $c->refuse(500, "Cannot rename: $!");
-    my $new = (length $parent ? "$parent/" : '') . $name;
-    { my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) }) }
+    my $parent = parent_rel($row->{rel});
+    my $new = eval { store($c)->rename($row, $name) };
+    unless ($new) {
+        my $e = $@;
+        if (_exists_err($e)) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($parent) }
+        return $c->refuse(500, 'Cannot rename: ' . ($e =~ s/\s+$//r));
+    }
     $c->flash(notice => 'Renamed to ' . $name . '.') unless $c->wants_json;
-    return $c->_done($parent, path => $new, notice => 'Renamed to ' . $name . '.');
+    return $c->_done($parent, path => $new->{rel}, id => $new->{item_id} + 0, notice => 'Renamed to ' . $name . '.');
 }
 
 # ---- one item or several: the row's menu sends one path, the selection bar every ticked one --------
-# Each path is resolved and checked on its own, then $do->($rel, $path) acts on that one item (dying
-# with a sentence when it cannot), so an item that fails -- gone meanwhile, a name taken -- is reported
-# and the rest proceed; an item is whole or untouched (one rename(2) each). Returns (\@done, \@failed):
-# done [ { rel, name, dir } ], failed [ { rel, name, why, status } ] (status: what one path alone answers)
+# the items an action is about: the `path`s (ids were turned into paths before this), or -- all=1 with folder=<rel>, the head
+# box's third state -- every entry of that folder as the page lists it (dot names left out), whatever page it was ticked on
+sub all_mode ($c) { return (($c->param('all') // '') eq '1' && defined $c->param('folder')) ? 1 : 0 }
+sub paths_of ($c) {
+    return @{ $c->every_param('path') } unless $c->all_mode;
+    my ($rel, $row) = resolve($c, $c->param('folder'));
+    return () unless $row && $row->{is_dir};
+    return map { $_->{rel} } @{ list_rows($c, $row) };
+}
+# each path resolved to its row and acted on by $do->($row) (dying with a sentence when it cannot), so an item that fails --
+# gone meanwhile, a name taken -- is reported and the rest proceed. Returns (\@done, \@failed): done [ { rel, name, dir, id } ],
+# failed [ { rel, name, why, status } ] (status: what one path alone answers)
 sub _each ($c, $paths, $do) {
     my (@done, @failed);
     for my $p (@$paths) {
         my $name = ($p // '') =~ s{.*/}{}r;
-        my ($rel, $path) = $c->resolve($p);
+        my ($rel, $row) = resolve($c, $p);
         if (!defined $rel || !length $rel) { push @failed, { rel => ($p // ''), name => $name, why => 'that path will not do', status => 400 }; next }
-        if (!-e $path && !-l $path) { push @failed, { rel => $rel, name => $name, why => 'no such file or folder', status => 404 }; next }
-        my $dir = -d $path && !-l $path ? 1 : 0;
-        if (eval { $do->($rel, $path); 1 }) { push @done, { rel => $rel, name => $name, dir => $dir }; next }
+        if (!$row) { push @failed, { rel => $rel, name => $name, why => 'no such file or folder', status => 404 }; next }
+        if (eval { $do->($row); 1 }) { push @done, { rel => $row->{rel}, name => $row->{name}, dir => $row->{is_dir}, id => $row->{item_id} }; next }
         my $e = $@ =~ s/\n$//r;
-        push @failed, { rel => $rel, name => $name, why => lcfirst($e =~ s/\.$//r), status => ($e =~ /will not do/ ? 400 : $e =~ /^No such/ ? 404 : $e =~ /already/ ? 409 : 500) };
+        $e = "There is already something called $row->{name} there." if $e eq 'exists';
+        push @failed, { rel => $row->{rel}, name => $row->{name}, why => lcfirst($e =~ s/\.$//r), status => ($e =~ /will not do/ ? 400 : $e =~ /^No such/ ? 404 : $e =~ /already/ ? 409 : 500) };
     }
     return (\@done, \@failed);
 }
-# the answer after acting on several: JSON for the page's script ({ ok, done, failed, notice, %more }),
-# else the notice in the flash and back to the folder. ok: at least one item was done.
+# the answer after acting on several: JSON for the page's script ({ ok, done, failed, notice, %more }), else the notice in
+# the flash and back to the folder. ok: at least one item was done.
 sub _many_done ($c, $back, $done, $failed, $said, %more) {
     my @shown = @$failed > 12 ? @$failed[0 .. 11] : @$failed;
     my $notice = join ' ', grep { length } $said, (@$failed ? 'Could not: ' . join(', ', map { (length $_->{name} ? $_->{name} : 'the top folder') . " ($_->{why})" } @shown) . (@$failed > @shown ? ' and ' . (@$failed - @shown) . ' more' : '') . '.' : ());
@@ -861,99 +803,95 @@ sub _many_done ($c, $back, $done, $failed, $said, %more) {
     $c->flash((@$done ? 'notice' : 'error') => $notice);
     return $c->_back($back);
 }
+sub _one_failed ($c, $f) { return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->refuse($f->{status}, ucfirst($f->{why}) . '.') }
 sub _count ($n) { return $n == 1 ? '1 item' : "$n items" }
 # where to come back to: the folder the form names (`back`: the one being looked at), else the first path's own
 sub _back_folder ($c, $paths) {
-    for my $cand ($c->param('back'), (($paths->[0] // '') =~ s{/?[^/]+$}{}r)) {
+    for my $cand ($c->param('back'), parent_rel($paths->[0] // '')) {
         next unless defined $cand;
-        my ($rel, $path) = $c->resolve($cand);
-        return $rel if defined $rel && -d $path;
+        my ($rel, $row) = resolve($c, $cand);
+        return $row->{rel} if $row && $row->{is_dir};
     }
     return '';
 }
-
-# the items an action is about: the `path`s, or -- all=1 with folder=<rel>, the head box's third state -- every entry of that folder
-# as the page lists it (dot entries and symlinks left out), whatever page it was ticked on
-sub all_mode ($c) { return (($c->param('all') // '') eq '1' && defined $c->param('folder')) ? 1 : 0 }
-sub paths_of ($c) {
-    return @{ $c->every_param('path') } unless $c->all_mode;
-    my ($rel, $path) = $c->resolve($c->param('folder'));
-    return () unless defined $rel && -d $path;
-    return map { $_->{rel} } @{ $c->list_dir($path, $rel) // [] };
-}
-
-# to the trash (still on disk, still counted); the trash page deletes for good. One path answers as it
-# always has (400, 404); several are each reported, and the trash's new count comes back for the badge
+# to the trash (a row with deleted_at, still counted); the trash page deletes for good. One path answers as it always has
+# (400, 404); several are each reported, and the trash's new count comes back for the badge
 sub delete ($c) {
-    return Hearth::Drive::Rows::delete($c) if $c->rows;
-    my @paths = $c->paths_of;
+    my @paths = paths_of($c);
     return $c->bad unless @paths;
-    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel); my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->forget($id, $rel) }) });
-    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->refuse($f->{status}, ucfirst($f->{why}) . '.') }
+    my ($done, $failed) = _each($c, \@paths, sub ($row) { store($c)->trash($row) });
+    return _one_failed($c, $failed->[0]) if @paths == 1 && @$failed;
     my $said = !@$done ? '' : (@$done == 1 ? ($done->[0]{dir} ? "Folder $done->[0]{name}" : $done->[0]{name}) : _count(scalar @$done)) . ' moved to the trash.';
-    return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said, trashed => $c->trash->count);
+    return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, trashed => store($c)->count_trash(me($c)), ids => [ map { $_->{id} + 0 } @$done ]);
 }
-
-# into another folder (`to`: a path; '' or '/' is the top), one item or several, each by one rename -- so
-# whole or not at all. A name already there, a folder into itself, an item already there: said, the rest go.
-# Links and grants point at the old path, as after a rename.
+# into another folder (`to`: a path; '' or '/' is the top), one item or several, each a row update. A name already there, a
+# folder into itself, an item already there: said, the rest go. Links and grants name their rows and follow.
 sub move ($c) {
-    return Hearth::Drive::Rows::move($c) if $c->rows;
-    my @paths = $c->paths_of;
+    my @paths = paths_of($c);
     return $c->bad unless @paths;
     my $to = ($c->param('to') // '') =~ s/^\s+|\s+$//gr;
     if (!length $to) {                             # the box left empty (Enter in the bar's address box lands here): nothing moves
         return $c->render(json => { ok => \0, done => [], failed => [], notice => 'Say which folder to move to (/ is My Drive).' }) if $c->wants_json;
         $c->flash(error => 'Say which folder to move to (/ is My Drive).');
-        return $c->_back($c->_back_folder(\@paths));
+        return $c->_back(_back_folder($c, \@paths));
     }
     $to = '' if $to eq '/';
-    my ($trel, $tpath) = $c->resolve($to);
+    my ($trel, $target) = resolve($c, $to);
     return $c->bad('That folder will not do.') unless defined $trel;
-    return $c->missing('folder') unless -d $tpath && !-l $tpath;
-    my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) {
-        my $name = $rel =~ s{.*/}{}r;
-        die "A folder cannot be moved into itself.\n" if $trel eq $rel || index($trel, "$rel/") == 0;
-        die "It is there already.\n" if ($rel =~ s{/?[^/]+$}{}r) eq $trel;
-        my $dest = "$tpath/" . encode('UTF-8', $name);
-        die "There is already something called $name there.\n" if -e $dest || -l $dest;
-        CORE::rename($path, $dest) or die "Cannot move it: $!\n";
-        my ($id, $new) = ($c->current->{account_id}, (length $trel ? "$trel/" : '') . $name);
-        $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) });
+    return $c->missing('folder') unless $target && $target->{is_dir};
+    $trel = $target->{rel};
+    my ($done, $failed) = _each($c, \@paths, sub ($row) {
+        die "It is there already.\n" if ($row->{parent_id} // -1) == $target->{item_id};
+        my $r = eval { store($c)->move($row, $target) };
+        return $r if $r;
+        my $e = $@ // '';
+        die "A folder cannot be moved into itself.\n" if $e =~ /into itself/;
+        die "There is already something called $row->{name} there.\n" if _exists_err($e);
+        die 'Cannot move it: ' . ($e =~ s/\s+$//r) . "\n";
     });
-    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->refuse($f->{status}, ucfirst($f->{why}) . '.') }
+    return _one_failed($c, $failed->[0]) if @paths == 1 && @$failed;
     my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' moved to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
-    return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said);
+    return $c->_many_done(_back_folder($c, \@paths), $done, $failed, $said, ids => [ map { $_->{id} + 0 } @$done ]);
 }
 
-# the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip: pieces, never the whole), named after
-# the folder and the day. Folders go in whole; a selection over max_zip_mb is refused with a word, an item that
-# is not there any more stops it (nothing half sent); one file alone is simply the file.
+# ---- the zip: the rows walked, the blobs streamed under the rows' names ------------------------------------------------------------
+# the zip's entries for an item: a file, or a folder and everything live under it (dot names left out, as the page leaves them out)
+sub zip_entries ($c, $row, $name) {
+    my $store = store($c);
+    return ({ path => $store->blob_path($row), name => encode('UTF-8', $name), size => $row->{size} // 0, mtime => $row->{mtime} }) unless $row->{is_dir};
+    my @e = ({ name => encode('UTF-8', "$name/"), dir => 1, mtime => $row->{mtime} });
+    push @e, zip_entries($c, $_, "$name/$_->{name}") for grep { !hidden($_->{name}) } @{ $store->children($row) };
+    return @e;
+}
+# the ticked items as one zip, streamed as it is made (Hearth::Drive::Zip: pieces, never the whole), named after the folder and
+# the day. Folders go in whole; a selection over max_zip_mb is refused with a word, an item that is not there any more stops
+# it (nothing half sent); one file alone is simply the file.
 sub zip ($c) {
-    return Hearth::Drive::Rows::zip($c) if $c->rows;
-    my @paths = $c->paths_of;
-    my ($drel, $dpath) = $c->resolve($c->all_mode ? $c->param('folder') : $c->param('back'));
-    return $c->bad unless defined $drel && -d $dpath;
+    my @paths = paths_of($c);
+    my ($drel, $dir) = resolve($c, $c->all_mode ? $c->param('folder') : $c->param('back'));
+    return $c->bad unless defined $drel && $dir && $dir->{is_dir};
+    $drel = $dir->{rel};
     my $refuse = sub ($why) { return $c->refuse(400, $why) if $c->wants_json; $c->flash(error => $why); return $c->_back($drel) };
     return $refuse->('Nothing was ticked.') unless @paths;
     my (@items, @gone);
     for my $p (@paths) {
-        my ($rel, $path) = $c->resolve($p);
-        if (!defined $rel || !length $rel || !-e $path || -l $path) { push @gone, ($p // '') =~ s{.*/}{}r; next }
+        my ($rel, $row) = resolve($c, $p);
+        if (!defined $rel || !length $rel || !$row) { push @gone, ($p // '') =~ s{.*/}{}r; next }
         # entries are named from the folder being looked at; from the search page (no folder) by their whole path, so two a.txt stay apart
-        push @items, { rel => $rel, path => $path, name => encode('UTF-8', length $drel && index($rel, "$drel/") == 0 ? substr($rel, length($drel) + 1) : $rel) };
+        push @items, { row => $row, name => (length $drel && index($row->{rel}, "$drel/") == 0 ? substr($row->{rel}, length($drel) + 1) : $row->{rel}) };
     }
     return $refuse->(join(', ', @gone) . (@gone == 1 ? ' is' : ' are') . ' not there any more.') if @gone;
-    return $c->_send($items[0]{path}, $items[0]{rel} =~ s{.*/}{}r) if @items == 1 && -f $items[0]{path};
-    my $z = Hearth::Drive::Zip->new(items => \@items, stored => sub ($name) { Hearth::Drive::App::type_word($name) =~ /^(Image|Video|Audio|Archive)$/ ? 1 : 0 });
+    return send_row($c, $items[0]{row}) if @items == 1 && !$items[0]{row}{is_dir};
+    my @entries = map { zip_entries($c, $_->{row}, $_->{name}) } @items;
+    my $z = Hearth::Drive::Zip->new(entries => \@entries, stored => sub ($name) { Hearth::Drive::App::type_word($name) =~ /^(Image|Video|Audio|Archive)$/ ? 1 : 0 });
     my (undef, $bytes) = $z->plan;
     my $max_mb = $c->app->max_zip_mb;
     return $refuse->('That is ' . Hearth::App::human_size($bytes) . ' together; one download is limited to ' . size_text($max_mb) . '. Tick fewer items.') if $max_mb && $bytes > $max_mb * 1048576;
     my @t = localtime;
-    my $name = (length $drel ? $drel =~ s{.*/}{}r : 'Drive') . sprintf('-%04d-%02d-%02d.zip', $t[5] + 1900, $t[4] + 1, $t[3]);
+    my $name = (length $drel ? $dir->{name} : 'Drive') . sprintf('-%04d-%02d-%02d.zip', $t[5] + 1900, $t[4] + 1, $t[3]);
     my $safe = $name =~ s/["\r\n\\]/_/gr;
     $c->res->headers->content_type('application/zip');
-    $c->res->headers->content_disposition(qq{attachment; filename="$safe"; filename*=UTF-8''} . Mojo::Util::url_escape(encode('UTF-8', $name)));
+    $c->res->headers->content_disposition(qq{attachment; filename="$safe"; filename*=UTF-8''} . url_escape(encode('UTF-8', $name)));
     $c->inactivity_timeout(600);                 # a big zip to a slow line
     # one piece per turn of the event loop: the next is made when the last has gone out, so memory stays flat
     my $step;
@@ -967,45 +905,70 @@ sub zip ($c) {
     return $step->($c);
 }
 
+# ---- the trash: rows with deleted_at --------------------------------------------------------------------------------------------
+# a trashed row as the trash page and GET /trash show it: name, orig, from (the folder's path, '' when gone or the top), at, kind, size, id
+sub trash_item ($c, $r) {
+    my $from = defined $r->{deleted_from} ? store($c)->item($r->{deleted_from}) : undef;
+    my $from_rel = ($from && $from->{is_dir} && Hearth::Drive::Store::is_live($from)) ? $from->{rel} : '';
+    return { id => $r->{item_id}, parent_id => undef, name => $r->{name}, orig => $r->{name}, from => $from_rel, deleted_from => (length $from_rel ? $r->{deleted_from} : undef), at => $r->{deleted_at}, kind => ($r->{is_dir} ? 'folder' : 'file'),
+             is_dir => $r->{is_dir}, size => ($r->{is_dir} ? undef : $r->{size} // 0), mtime => $r->{mtime}, created => $r->{created_at} };
+}
 sub trash_list ($c) {
-    return Hearth::Drive::Rows::trash_list($c) if $c->rows;
-    my $items = $c->trash->list;
-    if ($c->wants_json) { $c->res->headers->cache_control('no-store'); return $c->render(json => { items => [ map { { id => undef, name => $_->{name}, original_name => $_->{orig}, from => $_->{from}, deleted_from => undef, at => $_->{at} + 0, deleted_at => Hearth::Util::iso_time($_->{at}), kind => $_->{kind}, is_dir => ($_->{kind} eq 'folder' ? \1 : \0), size => (defined $_->{size} ? $_->{size} + 0 : undef) } } @$items ], total => scalar @$items }) }
-    $c->frame(undef);
-    $c->stash(items => $items, name => 'Trash');
+    my @items = map { trash_item($c, $_) } @{ store($c)->children(me($c), trashed => 1) };
+    if ($c->wants_json) {
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => { items => [ map { { id => $_->{id} + 0, name => $_->{name}, original_name => $_->{orig}, from => $_->{from}, deleted_from => (defined $_->{deleted_from} ? $_->{deleted_from} + 0 : undef), at => $_->{at} + 0, deleted_at => iso_time($_->{at}),
+                                                      kind => $_->{kind}, is_dir => ($_->{is_dir} ? \1 : \0), size => (defined $_->{size} ? $_->{size} + 0 : undef), modified => iso_time($_->{mtime}), created => iso_time($_->{created}) } } @items ], total => scalar @items });
+    }
+    frame($c, undef);
+    $c->stash(items => \@items, name => 'Trash');
     return $c->render('trash');
 }
-sub _trash_name ($c) { my $n = $c->param('name') // ''; return Hearth::Drive::Trash::ok_name($n) ? $n : undef }
+# the trashed item an action names: by id (the form's hidden field, the API's id=), else by name -- one of that name in the trash;
+# several answer 409 (say which by id). Renders the refusal and returns undef when there is none.
+sub _trash_target ($c) {
+    my $store = store($c);
+    my $id = $c->param('id');
+    if (defined $id && length $id) {
+        return $c->bad('That item will not do.') && undef unless $id =~ /^\d{1,18}$/;
+        my $r = $store->item($id);
+        return $c->missing('item in the trash') && undef unless $r && $r->{account_id} == me($c) && defined $r->{deleted_at};
+        return $r;
+    }
+    my $name = $c->param('name') // '';
+    return $c->bad('That name will not do.') && undef unless Hearth::Drive::Store::user_name_ok($name) || $name =~ /^\.[^\/\\\x00-\x1f\x7f]+$/;
+    my $rows = $store->trashed_by_name(me($c), $name);
+    return $c->missing('item in the trash') && undef unless @$rows;
+    return $c->refuse(409, "The trash holds " . scalar(@$rows) . " items called $name; say which by its id.") && undef if @$rows > 1;
+    return $rows->[0];
+}
 sub trash_restore ($c) {
-    return Hearth::Drive::Rows::trash_restore($c) if $c->rows;
-    my $name = $c->_trash_name // return $c->bad('That name will not do.');
-    my $to = eval { $c->trash->restore($name) };
-    if (!defined $to) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
-    my $dir = $to =~ m{(.*)/} ? $1 : '';
-    return $c->render(json => { ok => \1, name => $name, restored_to => $dir, path => $to }) if $c->wants_json;
-    $c->flash(notice => "$name restored to " . (length $dir ? $dir : 'the top folder') . '.');
+    my $r = _trash_target($c) // return;
+    my $back = eval { store($c)->restore($r) };
+    return $c->refuse(500, ($@ // 'Cannot restore it.') =~ s/\s+$//r) unless $back;
+    my $dir = parent_rel($back->{rel});
+    return $c->render(json => { ok => \1, id => $back->{item_id} + 0, name => $back->{name}, restored_to => $dir, path => $back->{rel} }) if $c->wants_json;
+    $c->flash(notice => "$back->{name} restored to " . (length $dir ? $dir : 'the top folder') . '.');
     return $c->redirect_to('/trash');
 }
 sub trash_destroy ($c) {
-    return Hearth::Drive::Rows::trash_destroy($c) if $c->rows;
-    my $name = $c->_trash_name // return $c->bad('That name will not do.');
-    my ($files, $bytes) = eval { $c->trash->destroy($name) };
-    if ($@) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
-    $c->app->add_usage($c->current->{account_id}, -$bytes, -$files);
-    return $c->render(json => { ok => \1, name => $name, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
-    $c->flash(notice => "$name deleted for good.");
+    my $r = _trash_target($c) // return;
+    my ($files, $bytes) = eval { store($c)->destroy($r) };
+    return $c->refuse(500, ($@ // 'Cannot delete it.') =~ s/\s+$//r) if $@;
+    return $c->render(json => { ok => \1, id => $r->{item_id} + 0, name => $r->{name}, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
+    $c->flash(notice => "$r->{name} deleted for good.");
     return $c->redirect_to('/trash');
 }
 sub trash_empty ($c) {
-    return Hearth::Drive::Rows::trash_empty($c) if $c->rows;
-    my ($items, $files, $bytes) = $c->trash->empty;
-    $c->app->add_usage($c->current->{account_id}, -$bytes, -$files);
+    my $store = store($c);
+    my ($items, $files, $bytes) = (0, 0, 0);
+    for my $r (@{ $store->children(me($c), trashed => 1) }) { my ($f, $b) = $store->destroy($r); $items++; $files += $f; $bytes += $b }
     return $c->render(json => { ok => \1, items => $items + 0, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
     $c->flash(notice => $items ? 'The trash is empty.' : 'The trash was empty already.');
     return $c->redirect_to('/trash');
 }
 
-# ---- sharing: by link, and with a person --------------------------------------------------------
+# ---- sharing: by link, and with a person; a share or a grant names its row -----------------------------------------------------
 sub share_url ($c, $token) { my $u = $c->req->url->to_abs; return ($u->scheme // 'https') . '://' . $u->host . "/s/$token" }
 # what an item is shared as, for the row's panel: { ok, people => [ { grant_id, address, since } ],
 # links => [ { token, url, expires, downloads } ], summary, notice }; ok => 0 when the action changed nothing
@@ -1029,70 +992,85 @@ sub account_by_address ($c, $address) {
 # where a share action returns to: the folder named by `back` when it is one of the account's, else the links page
 sub _back_to ($c) {
     if (defined(my $b = $c->param('back'))) {
-        if ($c->rows) { my ($rel, $row) = Hearth::Drive::Rows::resolve($c, $b); return $c->_back($row->{rel}) if $row && $row->{is_dir}; return $c->redirect_to('/shares') }
-        my ($rel, $path) = $c->resolve($b);
-        return $c->_back($rel) if defined $rel && -d $path;
+        my ($rel, $row) = resolve($c, $b);
+        return $c->_back($row->{rel}) if $row && $row->{is_dir};
     }
     return $c->redirect_to('/shares');
 }
-sub share ($c) {
-    return Hearth::Drive::Rows::share($c) if $c->rows;
+# the sharing panel of one item as a page (what the row's Shared link and its menu go to without scripts), and as JSON
+# (share_payload) for the page's one popup, filled when it opens. Below the panel: the item's own rename, move and trash.
+sub share_panel ($c) {
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
-    my ($rel, $path) = $c->resolve($c->param('path'));
+    my ($rel, $row) = resolve($c, $c->param('path'));
     return $c->bad unless defined $rel && length $rel;
-    return $c->missing unless -e $path && !-l $path;
+    return $c->missing unless $row;
+    $rel = $row->{rel};
+    $c->res->headers->cache_control('no-store');
+    return $c->render(json => { %{ $c->share_payload($rel) }, id => $row->{item_id} + 0 }) if $c->wants_json;
+    my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
+    my ($brel, $bdir) = defined $c->param('back') ? resolve($c, $c->param('back')) : ();
+    $brel = $bdir && $bdir->{is_dir} ? $bdir->{rel} : parent_rel($rel);
+    frame($c, $brel);
+    $c->stash(rel => $brel, crumbs => crumbs($brel), item => $rel, name => $row->{name}, is_dir => $row->{is_dir}, view => ($row->{is_dir} ? undef : Hearth::Drive::App::viewable($row->{name})),
+              back => $brel, links => $links->{$rel} // [], people => $people->{$rel} // [], q => '');
+    return $c->render('share_panel');
+}
+sub share ($c) {
+    return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
+    my ($rel, $row) = resolve($c, $c->param('path'));
+    return $c->bad unless defined $rel && length $rel;
+    return $c->missing unless $row;
     my $days = $c->param('expires') // 7;
     return $c->bad('That expiry will not do.') unless $days =~ /^(0|1|7|30)$/;
-    my $token = $c->app->store->create_share($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $days);
-    my $notice = 'Link made for ' . ($rel =~ s{.*/}{}r) . ($days ? ", good for $days day" . ($days == 1 ? '' : 's') : ', with no expiry') . '.';
-    return $c->render(json => { %{ $c->share_payload($rel, $notice) }, token => $token, url => $c->share_url($token) }) if $c->wants_json;
+    my $token = store($c)->create_share(me($c), $row->{rel}, ($row->{is_dir} ? 'folder' : 'file'), $days, item_id => $row->{item_id});
+    my $notice = 'Link made for ' . $row->{name} . ($days ? ", good for $days day" . ($days == 1 ? '' : 's') : ', with no expiry') . '.';
+    return $c->render(json => { %{ $c->share_payload($row->{rel}, $notice) }, id => $row->{item_id} + 0, token => $token, url => $c->share_url($token) }) if $c->wants_json;
     $c->flash(notice => "$notice Copy it below.", new => $token);
     return $c->_back_to;
 }
 # everything the account shares: with whom (people) and by link
 sub shares ($c) {
-    my @links = $c->app->schema_ok ? @{ $c->app->store->shares_of($c->current->{account_id}) } : ();
+    my @links = $c->app->schema_ok ? @{ store($c)->shares_of(me($c)) } : ();
     $_->{url} = $c->share_url($_->{token}) for @links;
-    my @people = $c->app->schema_ok ? @{ $c->app->store->grants_of($c->current->{account_id}) } : ();
+    my @people = $c->app->schema_ok ? @{ store($c)->grants_of(me($c)) } : ();
     if ($c->wants_json) {
         $c->res->headers->cache_control('no-store');
         return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
                                    people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
     }
-    $c->frame_any(undef);
+    frame($c, undef);
     $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');
     return $c->render('shares');
 }
 sub share_revoke ($c) {
     my $token = $c->param('token') // '';
     return $c->bad('That link will not do.') unless $token =~ /^[A-Za-z0-9_-]{22,128}$/;
-    my $n = $c->app->schema_ok ? $c->app->store->revoke_share($token, $c->current->{account_id}) : 0;
+    my $n = $c->app->schema_ok ? store($c)->revoke_share($token, me($c)) : 0;
     my $notice = $n ? 'The link is gone; it will not work any more.' : 'That link was not yours or was gone already.';
-    if ($c->wants_json) { my ($rel) = $c->resolve($c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
+    if ($c->wants_json) { my ($rel) = resolve($c, $c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
     $c->flash($n ? 'notice' : 'error', $notice);
     return $c->_back_to;
 }
 # share with a person: the address names an account (its own or an alias); an unknown address, a paused
 # alias or an account that is not active all get the same answer, so nothing about anyone is given away
 sub grant ($c) {
-    return Hearth::Drive::Rows::grant($c) if $c->rows;
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
-    my @paths = $c->paths_of;
-    return $c->grant_many(\@paths) if @paths > 1 || $c->all_mode;
-    my ($rel, $path) = $c->resolve($c->param('path'));
+    my @paths = paths_of($c);
+    return grant_many($c, \@paths) if @paths > 1 || $c->all_mode;
+    my ($rel, $row) = resolve($c, $c->param('path'));
     return $c->bad unless defined $rel && length $rel;
-    return $c->missing unless -e $path && !-l $path;
-    my $name = $rel =~ s{.*/}{}r;
+    return $c->missing unless $row;
+    my $name = $row->{name};
     my ($notice, $ok) = ('', 0);
     if (my $who = $c->account_by_address($c->param('email'))) {
-        if ($who->{account_id} == $c->current->{account_id}) { $notice = 'That is your own address.' }
+        if ($who->{account_id} == me($c)) { $notice = 'That is your own address.' }
         else {
-            my $gid = $c->app->store->create_grant($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $who->{account_id}, $who->{address});
+            my $gid = store($c)->create_grant(me($c), $row->{rel}, ($row->{is_dir} ? 'folder' : 'file'), $who->{account_id}, $who->{address}, item_id => $row->{item_id});
             ($notice, $ok) = $gid ? ("$name is now shared with $who->{address}.", 1) : ("$name was shared with $who->{address} already.", 0);
         }
     }
     else { $notice = 'No account with that address.' }
-    return $c->render(json => $c->share_payload($rel, $notice, $ok)) if $c->wants_json;
+    return $c->render(json => { %{ $c->share_payload($row->{rel}, $notice, $ok) }, id => $row->{item_id} + 0 }) if $c->wants_json;
     $c->flash($ok ? 'notice' : 'error', $notice);
     return $c->_back_to;
 }
@@ -1101,64 +1079,65 @@ sub grant ($c) {
 # JSON carries each item's people and links (items: { rel => { summary, people, links } }) for its row's panel.
 sub grant_many ($c, $paths) {
     my $who = $c->account_by_address($c->param('email'));
-    my $notice = !$who ? 'No account with that address.' : $who->{account_id} == $c->current->{account_id} ? 'That is your own address.' : undef;
+    my $notice = !$who ? 'No account with that address.' : $who->{account_id} == me($c) ? 'That is your own address.' : undef;
     if (defined $notice) {
         return $c->render(json => { ok => \0, done => [], failed => [], notice => $notice }) if $c->wants_json;
         $c->flash(error => $notice);
-        return $c->_back($c->_back_folder($paths));
+        return $c->_back(_back_folder($c, $paths));
     }
     my $already = 0;
-    my ($done, $failed) = $c->_each($paths, sub ($rel, $path) { $c->app->store->create_grant($c->current->{account_id}, $rel, (-d $path ? 'folder' : 'file'), $who->{account_id}, $who->{address}) or $already++ });
+    my ($done, $failed) = _each($c, $paths, sub ($row) { store($c)->create_grant(me($c), $row->{rel}, ($row->{is_dir} ? 'folder' : 'file'), $who->{account_id}, $who->{address}, item_id => $row->{item_id}) or $already++ });
     my $said = !@$done ? ''
              : $already == @$done ? _count($already) . ($already == 1 ? ' was' : ' were') . " shared with $who->{address} already."
              : _count(scalar @$done) . (@$done == 1 ? ' is' : ' are') . " now shared with $who->{address}" . ($already ? " ($already of them already)" : '') . '.';
     my ($links, $people) = ($c->links_by_rel, $c->people_by_rel);
-    return $c->_many_done($c->_back_folder($paths), $done, $failed, $said,
+    return $c->_many_done(_back_folder($c, $paths), $done, $failed, $said,
                           items => { map { $_->{rel} => $c->share_payload($_->{rel}, undef, 1, $links->{ $_->{rel} } // [], $people->{ $_->{rel} } // []) } ($c->all_mode ? () : @$done) });
 }
 sub grant_revoke ($c) {
     my $gid = $c->param('grant_id') // '';
     return $c->bad('That grant will not do.') unless $gid =~ /^\d{1,18}$/;
-    my $g = $c->app->schema_ok ? $c->app->store->grant($gid) : undef;
-    my $n = $g && $g->{account_id} == $c->current->{account_id} ? $c->app->store->revoke_grant($gid, $c->current->{account_id}) : 0;
+    my $g = $c->app->schema_ok ? store($c)->grant($gid) : undef;
+    my $n = $g && $g->{account_id} == me($c) ? store($c)->revoke_grant($gid, me($c)) : 0;
     my $notice = $n ? "$g->{address} no longer sees " . ($g->{rel} =~ s{.*/}{}r) . '.' : 'That was not yours or was gone already.';
-    if ($c->wants_json) { my ($rel) = $c->resolve($c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
+    if ($c->wants_json) { my ($rel) = resolve($c, $c->param('path')); return $c->render(json => $c->share_payload($rel // '', $notice, $n)) }
     $c->flash($n ? 'notice' : 'error', $notice);
     return $c->_back_to;
 }
 
-# what others shared with me: the list, and each one served read-only out of its owner's folder
+# ---- what others shared with me: the list, and each one served read-only out of its owner's rows -----------------------------
+# a grant names its row and is there while the row lives; one made by path (before the owner's conversion) and never matched
+# resolves by path. An owner whose folder is not converted shows as gone (its rows are not the truth yet).
 sub shared_list ($c) {
-    return Hearth::Drive::Rows::shared_list($c) if $c->rows || $c->app->tree_ok;     # a grant of a converted owner is judged by its row, whatever the reader's own layout
     my $list = $c->grants_for_me;
-    for my $g (@$list) {                           # a path the owner renamed or trashed since is not there any more; say so instead of a dead link
-        my $home = $c->app->root . "/$g->{account_id}";
-        my ($rel, $path) = -d $home ? $c->resolve($g->{rel}, home => $home) : ();
-        $g->{gone} = defined $rel && -e $path && !-l $path ? 0 : 1;
+    my $store = store($c);
+    for my $g (@$list) {
+        my $row = $c->app->converted($g->{account_id}) ? (defined $g->{item_id} ? $store->item($g->{item_id}) : undef) // $store->resolve($g->{account_id}, $g->{rel}) : undef;
+        $g->{gone} = ($row && Hearth::Drive::Store::is_live($row) && $row->{account_id} == $g->{account_id}) ? 0 : 1;
+        $g->{rel} = $row->{rel} if $row && !$g->{gone};
         $g->{name} = $g->{rel} =~ s{.*/}{}r;
         $g->{type} = Hearth::Drive::App::type_word($g->{name}, $g->{kind} eq 'folder');
     }
     if ($c->wants_json) {
         $c->res->headers->cache_control('no-store');
-        return $c->render(json => { items => [ map { { grant_id => $_->{grant_id} + 0, name => $_->{name}, path => $_->{rel}, kind => $_->{kind}, owner => $_->{owner}, since => Hearth::App::stamp($_->{created_at}), gone => ($_->{gone} ? \1 : \0), url => "/shared/$_->{grant_id}" } } @$list ], total => scalar @$list });
+        return $c->render(json => { items => [ map { { grant_id => $_->{grant_id} + 0, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), name => $_->{name}, path => $_->{rel}, kind => $_->{kind}, is_dir => ($_->{kind} eq 'folder' ? \1 : \0), owner => $_->{owner}, since => Hearth::App::stamp($_->{created_at}), gone => ($_->{gone} ? \1 : \0), url => "/shared/$_->{grant_id}" } } @$list ], total => scalar @$list });
     }
-    $c->frame(undef);
+    frame($c, undef);
     $c->stash(items => $list, name => 'Shared with me');
     return $c->render('shared_list');
 }
 sub not_shared ($c) {
-    $c->frame_any(undef);
+    frame($c, undef);
     return $c->render('not_shared', status => 404, name => 'Shared with me');   # the sidenav keeps Shared with me marked
 }
 sub shared_item ($c) {
-    my $g = $c->app->schema_ok ? eval { $c->app->store->grant($c->stash('gid')) } : undef;
-    return $c->not_shared unless $g && $g->{grantee_id} == $c->current->{account_id};
+    my $g = $c->app->schema_ok ? eval { store($c)->grant($c->stash('gid')) } : undef;
+    return $c->not_shared unless $g && $g->{grantee_id} == me($c);
     return $c->_serve_shared($g, "/shared/$g->{grant_id}", gone => sub { $c->not_shared }, grant => $g);
 }
 
-# PUBLIC: what a link shows. Nothing here reads the session or the identity headers: the
-# token is looked up, the owner's folder comes from the row, and every path is confined to
-# the shared file or folder (the real path must stay inside it: no symlink leads out).
+# PUBLIC: what a link shows. Nothing here reads the session or the identity headers: the token is looked up, the owner
+# comes from the row, and every path is confined to the shared file or folder (rows are walked from it, never from the top).
 sub gone ($c) {
     $c->res->headers->header('X-Robots-Tag' => 'noindex, nofollow');
     return $c->render('gone', status => 404, token => '');
@@ -1166,94 +1145,59 @@ sub gone ($c) {
 sub shared ($c) {
     $c->res->headers->header('X-Robots-Tag' => 'noindex, nofollow');
     my $token = $c->stash('token');
-    my $s = $c->app->schema_ok ? eval { $c->app->store->share($token) } : undef;
+    my $s = $c->app->schema_ok ? eval { store($c)->share($token) } : undef;
     return $c->gone unless $s;
-    return $c->_serve_shared($s, "/s/$token", gone => sub { $c->gone }, count => sub { $c->app->store->count_download($token) }, token => $token);
+    return $c->_serve_shared($s, "/s/$token", gone => sub { $c->gone }, count => sub { store($c)->count_download($token) }, token => $token);
 }
-# a shared thing (a link's or a grant's row: account_id, rel, kind) under <base> in the URL: a file is
-# sent; a folder lists, and <rel> (the request's) goes inside it -- never outside, whatever the path says.
-# gone => what to answer when there is nothing to show; count => called for every file sent (links count)
+# a shared thing (a link's or a grant's row: account_id, rel, item_id, kind) under <base> in the URL: a file is sent; a
+# folder lists, and <rel> (the request's) goes inside it by walking rows from it -- never anywhere else, whatever the path
+# says. gone => what to answer when there is nothing to show; count => called for every file sent (links count)
 sub _serve_shared ($c, $s, $base, %o) {
-    return Hearth::Drive::Rows::serve_shared($c, $s, $base, %o) if $c->rows_of($s->{account_id});
+    return $c->not_converted($s->{account_id}) unless $c->app->converted($s->{account_id});
     my $gone = $o{gone};
-    my $home = $c->app->root . "/$s->{account_id}";
-    return $gone->() unless -d $home;
-    my ($srel, $spath) = $c->resolve($s->{rel}, home => $home);
-    return $gone->() unless defined $srel && length $srel && -e $spath && !-l $spath;
+    my $store = store($c);
+    my $top = defined $s->{item_id} ? $store->item($s->{item_id}) : $store->resolve($s->{account_id}, $s->{rel});
+    return $gone->() unless $top && $top->{account_id} == $s->{account_id} && Hearth::Drive::Store::is_live($top) && defined $top->{parent_id};
     my $sub = $c->stash('rel') // '';
-    if ($s->{kind} eq 'file') {
-        return $gone->() if length $sub || !-f $spath;
+    if ($s->{kind} eq 'file' || !$top->{is_dir}) {
+        return $gone->() if length $sub || $top->{is_dir};
         $o{count}->() if $o{count};
-        return $c->_send($spath, $srel =~ s{.*/}{}r, $c->param('inline'));
+        return send_row($c, $top, $c->param('inline'));
     }
-    return $gone->() unless -d $spath;
-    my ($rel, $path) = length $sub ? $c->resolve("$srel/$sub", home => $home) : ($srel, $spath);
-    return $gone->() unless defined $rel && (-e $path && !-l $path);
-    my ($real, $rshare) = (Cwd::realpath($path), Cwd::realpath($spath));
-    return $gone->() unless defined $real && defined $rshare && ($real eq $rshare || index($real, "$rshare/") == 0);
-    if (-f $path) { $o{count}->() if $o{count}; return $c->_send($path, $rel =~ s{.*/}{}r, $c->param('inline')) }
-    return $gone->() unless -d $path;
-    my $inside = substr($rel, length $srel) =~ s{^/}{}r;     # where we are inside the share
-    my $all = $c->list_dir($path, $inside) // return $gone->();
-    return $c->render(json => list_json($all, viewable => $c->param('viewable'))) if $c->param('list');     # the quick view's list: rel is inside the share
+    my $row = $top;
+    my $parts = Hearth::Drive::Store::path_parts($sub) // return $gone->();
+    for my $n (@$parts) { $row = $store->child($row, $n) or return $gone->() }
+    if (!$row->{is_dir}) { $o{count}->() if $o{count}; return send_row($c, $row, $c->param('inline')) }
+    my $inside = join '/', map { $_->{name} } @{ _chain($store, $top, $row) };
+    my $all = list_rows($c, $row, all => show_all($c));
+    $_->{rel} = length $inside ? "$inside/$_->{name}" : $_->{name} for @$all;     # rel inside the share
+    return $c->render(json => list_json($all, viewable => $c->param('viewable'))) if $c->param('list');     # the quick view's list
     my $pg = Hearth::Drive::App::page_window(scalar @$all, scalar $c->param('from'), $c->app->page_rows, ($c->param('show') // '') eq 'all');
     my $items = [ @$all[ $pg->{from} .. $pg->{end} - 1 ] ];
     $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$items;
     my $here = length $inside ? "$base/" . Hearth::Drive::App::rel_url($inside) : $base;
     my $crumbs = crumbs($inside);
     $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
-    $c->frame(undef) if $o{grant};                           # the grantee's own page around it (the public page has none)
-    $c->stash(share => $s, grant => $o{grant}, base => $base, name => ($srel =~ s{.*/}{}r), inside => $inside, crumbs => $crumbs, items => $items, pg => $pg, pager_base => $here, total => scalar @$all,
-                 list_url => "$here?list=1&viewable=1", dl_base => "$base/", token => ($o{token} // ''));
+    frame($c, undef) if $o{grant};     # the grantee's own page around it (the public page has none)
+    $c->stash(share => $s, grant => $o{grant}, base => $base, name => $top->{name}, inside => $inside, crumbs => $crumbs, items => $items, pg => $pg, pager_base => $here, total => scalar @$all,
+              list_url => "$here?list=1&viewable=1", dl_base => "$base/", token => ($o{token} // ''));
     return $c->render('shared');
 }
-
-# nginx's auth_request for /dav/ (internal). The login service decides who this is; we
-# add the quota: a PUT (or COPY) whose bytes would not fit is a 403, which nginx turns
-# into 507 Insufficient Storage. Everything else of the login's answer is passed on.
-# The usage total learns what it can: a PUT of known size is added (less the file it
-# replaces); a DELETE, MOVE, COPY or a PUT of unknown size marks it stale for a recount.
-sub dav_auth ($c) {
-    $c->res->headers->cache_control('no-store');
-    my $h = $c->req->headers;
-    my $r = eval { $c->app->auth_check->($h->authorization, $h->cookie) } // { status => 503, headers => {} };
-    if ($r->{status} != 200) {
-        $c->res->headers->www_authenticate($r->{headers}{'WWW-Authenticate'}) if $r->{headers}{'WWW-Authenticate'};
-        return $c->render(json => { error => ($r->{status} == 401 ? 'not signed in' : 'the login service did not answer') }, status => ($r->{status} == 401 ? 401 : 503));
-    }
-    my $id = $r->{headers}{'X-Hearth-Account'};
-    return $c->render(json => { error => 'no account in the answer' }, status => 503) unless defined $id && $id =~ /^\d+$/;
-    return Hearth::Drive::Rows::dav_off($c) if $c->rows_of($id);     # nginx's dav module cannot serve blobs: the door is closed until the webdav feature
-    my $method = uc($h->header('X-Original-Method') // 'GET');
-    if ($method =~ /^(PUT|COPY)$/) {
-        my $len = ($h->header('X-Original-Content-Length') // '') =~ /^(\d+)$/ ? $1 : undef;    # undef: chunked, the size is not known yet
-        # a PUT over an existing file replaces it: its size comes off first
-        my $was;
-        if ($method eq 'PUT' && ($h->header('X-Original-URI') // '') =~ m{^/dav/(.+)$}) {
-            my $rel = Mojo::Util::url_unescape($1);
-            my $path = $c->app->root . "/$id/$rel";
-            $was = -f $path && !-l $path ? -s _ : undef if $rel !~ m{(^|/)\.\.(/|$)};
-        }
-        if (my $limit = $c->app->limit_bytes($id)) {
-            my $used = $c->app->usage($id);
-            my $over = defined $len ? ($used - ($was // 0) + $len > $limit) : ($used >= $limit);
-            if ($over) { $c->res->headers->header('X-Hearth-Quota' => 'over'); return $c->render(json => { error => 'over quota', used => $used, limit => $limit }, status => 403) }
-        }
-        defined $len && $method eq 'PUT' ? $c->app->add_usage($id, $len - ($was // 0), defined $was ? 0 : 1) : $c->app->stale_usage($id);
-    }
-    $c->app->stale_usage($id) if $method eq 'DELETE' || $method eq 'MOVE';
-    $c->res->headers->header($_ => $r->{headers}{$_}) for grep { defined $r->{headers}{$_} } qw(X-Hearth-Account X-Hearth-Email X-Hearth-Roles X-Remote-User);
-    return $c->render(json => { ok => \1, account_id => $id + 0 });
+# the rows from under $top down to $row (not $top itself): the path inside the share
+sub _chain ($store, $top, $row) {
+    my @up;
+    my $r = $row;
+    for (1 .. 1000) { last if !$r || $r->{item_id} == $top->{item_id}; unshift @up, $r; $r = defined $r->{parent_id} ? $store->item($r->{parent_id}) : undef }
+    return \@up;
 }
 
-# how to mount the folder: the webdav feature's own address when it runs here (docs/webdav.md; the old /dav/ keeps answering),
-# else nginx's /dav/ on this site
+# how to mount the folder: the webdav feature's address (docs/webdav.md) when the feature runs here; without it the page
+# says the share is not on and what turns it on
 sub sync ($c) {
     my $url = $c->req->url->to_abs;
-    $c->frame_any(undef);
-    my $webdav = $c->app->on('webdav') && !Hearth::Util::bool($c->app->fcfg->{nginx_dav}) ? 1 : 0;
-    my $dav = $webdav ? ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/' : ($url->scheme // 'https') . '://' . $url->host . '/dav/';
-    $c->stash(dav => $dav, webdav => $webdav, email => $c->current->{email}, name => 'Sync to a device');
+    frame($c, undef);
+    my $webdav = $c->app->on('webdav') ? 1 : 0;
+    $c->stash(dav => ($url->scheme // 'https') . '://webdav.' . $c->app->base_domain . '/', webdav => $webdav, email => $c->current->{email}, name => 'Sync to a device');
     return $c->render('sync');
 }
 
@@ -2297,8 +2241,8 @@ html.qv-open { overflow: hidden; }
 % for my $i (@$items) {
   <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= theme_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name}), size => 18) %><%= $i->{name} %></span><div class="path only-md">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
   <td class="f hide-md"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m hide-md"><%= stamp($i->{at}) %></td>
-  <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="<%= defined $i->{id} ? 'id' : 'name' %>" value="<%= $i->{id} // $i->{name} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
-  <form method="post" action="/trash/destroy"><input type="hidden" name="<%= defined $i->{id} ? 'id' : 'name' %>" value="<%= $i->{id} // $i->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
+  <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="id" value="<%= $i->{id} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
+  <form method="post" action="/trash/destroy"><input type="hidden" name="id" value="<%= $i->{id} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
 % }
 </tbody>
 </table>
@@ -2412,21 +2356,18 @@ html.qv-open { overflow: hidden; }
 % layout 'drive', title => 'Sync to a device';
 <nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Sync to a device</span></nav>
 <h1>Sync to a device</h1>
-% if (stash('dav_off')) {
-<div class="banner banner--error" role="status">Syncing this folder to a device is paused while the drive is being moved to its new layout; it comes back with the next release, at the same address. The page, the links and the API work as before.</div>
-% }
+% if ($webdav) {
 <p>Your folder is also a WebDAV share. Phones, laptops and file managers mount it with your account:</p>
 <pre class="dav">Address:   <%= $dav %>
 Username:  <%= $email %>
-Password:  your account password<% if ($webdav) { %>, or a personal API token (the account page's Tokens)<% } %></pre>
+Password:  your account password, or a personal API token (the account page's Tokens)</pre>
 <ul class="sync-list">
 <li><strong>Windows</strong>: File Explorer, This PC, "Map network drive", the address above.</li>
 <li><strong>macOS</strong>: Finder, Go, "Connect to Server", the address above.</li>
 <li><strong>GNOME Files / KDE Dolphin</strong>: Other Locations, <code><%= $dav =~ s/^https/davs/r %></code>.</li>
 <li><strong>Android / iOS</strong>: a file manager with WebDAV (Solid Explorer, Documents, Cx File Explorer, ...), the address above.</li>
 </ul>
-% if ($webdav) {
 <p class="drive-foot">Everything you see on this page is in that share, and the other way round. The share speaks WebDAV with locks, so programs that open files in place work too. What you delete there goes to the trash, like here. A token of its own for a phone means the phone never holds your password, and a read-only token means it can only read.</p>
 % } else {
-<p class="drive-foot">Everything you see on this page is in that share, and the other way round. The share speaks WebDAV with locks, so programs that open files in place work too. Deleting there is for good; the page's trash (the <code>.Trash</code> folder) is the page's.</p>
+<div class="banner banner--error" role="status">Syncing this folder to a device is not switched on here: the WebDAV share is the <code>webdav</code> feature, which your administrator turns on with <code>sudo hearth enable webdav</code>. The page, the links and the API work as before.</div>
 % }

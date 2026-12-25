@@ -63,7 +63,7 @@ with "Can't exec pg_dump".
 
 On a pool the data sits on a share bind-mounted into unprivileged containers (`docs/redundancy.md`), and
 there the container's root is an ordinary foreign user to the storage server: `/var/mail/vhosts` (vmail,
-2770, and Dovecot makes its per-domain directories under it **2700**), `/srv/hearth/drive` (hearth-drive,
+2770, and Dovecot makes its per-domain directories under it **2700**), `/srv/hearth/drive` (hearth-drive:www-data 2750,
 group www-data, 2770) and `/var/lib/radicale/collections` (radicale, 0770) are closed to it, and a plain
 `borg create` as root ends in `Permission denied`. **Groups do not help:** a storage server exporting with
 `manage-gids` (the usual NFS setting) ignores the supplementary groups a client sends and honours only the
@@ -151,6 +151,11 @@ and the database dump; a store archived on its own is extracted by its name. Fro
 - **Mailboxes:** stop Dovecot, copy `var/mail/vhosts/<domain>/<user>` into place (owner `vmail`), start it.
 - **The database:** `sudo -u postgres pg_restore --clean --if-exists -d hearth <dir>/var/backups/hearth/stage/hearth.pgdump`
   (on the database node, with the suite's daemons stopped), then `sudo hearth apply`.
+- **The drive:** the store is bytes under ids and the names are rows (`docs/drive.md`, "The layout on disk"), so a
+  drive restore needs **the database and the store from the same night**: restore the dump, copy
+  `srv/hearth/drive/<account id>/` into place (owner `hearth-drive:www-data`, `2750`, the blobs `0640`), then
+  `sudo hearth drive fsck` says whether every row has its blob; `sudo hearth drive export <email> <dir>` gives the
+  files back as files from the restored pair. The store alone is bytes without names.
 
 **The drill** -- backups nobody has read back are a hope, not a plan. `hearth backup drill` extracts the
 newest root archive into a scratch directory under the stage, runs `pg_restore --list` on the database dump (it

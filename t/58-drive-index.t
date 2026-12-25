@@ -1,9 +1,10 @@
-# The drive's file index (Hearth::Drive::Extract, ::Index, ::Find::from_index, `hearth drive index`): the extractor against small
-# real files made here (a JPEG that ExifTool itself writes tags into, a zip, a PDF, garbage), the catalogue and its sensitive
-# keys, and -- on a throwaway PostgreSQL cluster made for the test (skipped where none is installed) -- the schema (drive 005 and
-# the cascade from identity.accounts), the sweep (new, changed, gone, the extractor version, full), the facts and who may see
-# the place, the search from the index (words match what the files say, kind, taken between, camera, person, tag), the page's own
-# moves, the verb's output, and the hit lines that go to Ask mode carrying no sensitive fact. The extractor tests need
+# The drive's file index (Hearth::Drive::Extract, ::Index, `hearth drive index`): the extractor against small real files made
+# here (a JPEG that ExifTool itself writes tags into, a zip, a PDF, garbage), the catalogue and its sensitive keys, and -- on a
+# throwaway PostgreSQL cluster made for the test (skipped where none is installed) -- the schema (drive 005 and the cascade from
+# identity.accounts), the sweep over the rows (the extractor reaches every file row once, a replaced file again, a bumped
+# extractor version re-reads, full, a budget), the facts and who may see the place, the search from the index (words match what
+# the files say, kind, taken between, camera, person, tag), the rows' own moves (a rename takes the facts along, the trash hides
+# them), the verb's output, and the hit lines that go to Ask mode carrying no sensitive fact. The extractor tests need
 # Image::ExifTool and Archive::Zip (libimage-exiftool-perl, libarchive-zip-perl) and skip without them.
 use v5.36;
 use Test::More;
@@ -112,7 +113,7 @@ SKIP: {
     skip 'a throwaway postgres would not start: ' . $out, 1 if $rc;
     my $connect = sub { my $h = DBI->connect("dbi:Pg:dbname=postgres;host=$sock;port=$port", 'postgres', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1, AutoInactiveDestroy => 1, pg_enable_utf8 => 1 }); $h->do('SET client_min_messages TO warning'); $h };
     my $dbh = $connect->();
-    require Hearth::DB::Schema; require Hearth::Drive::Index; require Hearth::Drive::Find; require Hearth::Identity::Store;
+    require Hearth::DB::Schema; require Hearth::Drive::Index; require Hearth::Drive::Store; require Hearth::Identity::Store;
     my $schema = Hearth::DB::Schema->new(dbh => $dbh, dir => "$root/schema"); $schema->ensure;
     $schema->apply('identity');
     my @done = $schema->apply('drive');
@@ -124,20 +125,24 @@ SKIP: {
     my ($ann, $bob) = ($mk->('ann@home.test'), $mk->('bob@home.test'));
     is_deeply Hearth::Identity::Store->new(dbh => $dbh)->schema_offenders, [], 'every drive table with an account_id cascades from identity.accounts (hearth account check-schema)';
 
-    # a tree
-    my $home = "$d/home/$ann"; make_path("$home/Trip", "$home/Docs", "$home/.Trash");
-    spew_atomic("$home/notes.txt", "plain notes\n"); spew_atomic("$home/.Trash/old.jpg", 'x'); symlink "$d/home", "$home/link";
-    jpeg("$home/Trip/lake.jpg", %PHOTO) if $have_et; spew_atomic("$home/Trip/lake.jpg", $JPEG) unless $have_et;
-    jpeg("$home/Trip/other.jpg", Make => 'Maple', Model => 'Leaf 3', DateTimeOriginal => '2019:05:01 12:00:00', Keywords => 'garden') if $have_et;
-    spew_atomic("$home/Docs/plan.pdf", slurp("$d/x/plan.pdf")) if -f "$d/x/plan.pdf"; spew_atomic("$home/archive.zip", slurp("$d/z/a.zip")) if -f "$d/z/a.zip";
-    utime 1_700_000_000, 1_700_000_000, "$home/notes.txt";
-    my $files = grep { -f } map { "$home/$_" } qw(notes.txt Trip/lake.jpg Trip/other.jpg Docs/plan.pdf archive.zip);
-    my $entries = 2 + $files;                                             # Trip and Docs; the trash and the symlink are not counted
+    # ann's rows and blobs (the row model: Hearth::Drive::Store; the index reads the facts from the blobs)
+    my $sroot = "$d/home"; make_path($sroot); chmod 02770, $sroot; umask 0007;
+    my $S = Hearth::Drive::Store->new(dbh => $dbh, root => $sroot);
+    my $put = sub ($parent, $name, $bytes, %o) { my $row = $S->new_file($parent, $name, replace => $o{replace}); spew_atomic($S->tmp_path($row->{account_id}, $row->{blob}), $bytes); utime $o{mtime}, $o{mtime}, $S->tmp_path($row->{account_id}, $row->{blob}) if $o{mtime}; return $S->commit_blob($row) };
+    my $put_file = sub ($parent, $name, $path) { return $put->($parent, $name, slurp($path)) };
+    my $R = $S->root_of($ann);
+    my ($trip, $docs) = ($S->make_folder($R, 'Trip'), $S->make_folder($R, 'Docs'));
+    my $notes = $put->($R, 'notes.txt', "plain notes\n", mtime => 1_700_000_000);
+    if ($have_et) { jpeg("$d/x/lake.jpg", %PHOTO); $put_file->($trip, 'lake.jpg', "$d/x/lake.jpg") } else { $put->($trip, 'lake.jpg', $JPEG) }
+    if ($have_et) { jpeg("$d/x/other.jpg", Make => 'Maple', Model => 'Leaf 3', DateTimeOriginal => '2019:05:01 12:00:00', Keywords => 'garden'); $put_file->($trip, 'other.jpg', "$d/x/other.jpg") }
+    $put_file->($docs, 'plan.pdf', "$d/x/plan.pdf") if -f "$d/x/plan.pdf"; $put_file->($R, 'archive.zip', "$d/z/a.zip") if -f "$d/z/a.zip";
+    my $files = $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL', undef, $ann);
+    my $entries = 2 + $files;                                             # Trip and Docs, and the files
 
     my @log;
-    my $r = $ix->sweep($ann, $home, log => sub { push @log, @_ });
-    ok $r->{ok}, 'the sweep ran' or diag $r->{error}; is $r->{seen}, $entries, 'every file and folder seen (the trash and the symlink are not)'; is $r->{new}, $entries, 'all new'; is $r->{gone}, 0;
-    my $st = $ix->status($ann); is $st->{files}, $files, 'files indexed'; is $st->{items}, $entries; is $st->{pending}, 0, 'and every one has been looked at (version stamped, readable or not)';
+    my $r = $ix->sweep($ann, $S, log => sub { push @log, @_ });
+    ok $r->{ok}, 'the sweep ran' or diag $r->{error}; is $r->{seen}, $entries, 'every live row seen'; is $r->{extracted}, $files, 'every file read (its blob)'; is $r->{pending}, 0;
+    my $st = $ix->status($ann); is $st->{files}, $files, 'files indexed'; is $st->{items}, $entries + 1, 'the rows, the root among them'; is $st->{pending}, 0, 'and every one has been looked at (version stamped, readable or not)';
     ok $ix->swept($ann)->{ok}, 'the sweep is recorded'; ok !$ix->swept($bob), 'bob was never swept';
     my $it = $ix->facts($ann, 'notes.txt'); is $it->{kind}, 'doc'; is $it->{mime}, 'text/plain'; is_deeply $it->{facts}, [], 'plain text: nothing to read, still indexed';
     SKIP: {
@@ -155,28 +160,27 @@ SKIP: {
         is $dbh->selectrow_array("SELECT to_char(content_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') FROM drive.items WHERE rel = 'Trip/lake.jpg'"), '2026-08-03', 'content_created_at';
         my ($n1) = $dbh->selectrow_array('SELECT count(*) FROM drive.metadata WHERE value_num IS NOT NULL AND value_text IS NOT NULL'); is $n1, 0, 'exactly one value per row';
     }
-    # again: nothing changed, nothing read
-    $r = $ix->sweep($ann, $home); is_deeply [ @$r{qw(new changed gone extracted)} ], [ 0, 0, 0, 0 ], 'a second sweep finds nothing to do';
-    # a changed file is read again; a new one is new; a removed one is gone
-    spew_atomic("$home/notes.txt", "plain notes, longer now\n");
-    spew_atomic("$home/Trip/new.jpg", $JPEG); unlink "$home/archive.zip" if -f "$home/archive.zip";
-    utime(time + 2, time + 2, "$home/Trip");   # the folder's mtime certainly differs now: a known folder is never "changed" (its children count)
-    $r = $ix->sweep($ann, $home); is $r->{new}, 1, 'one new'; is $r->{changed}, 1, 'one changed'; is $r->{gone}, ($have_zip ? 1 : 0), 'one gone'; is $r->{extracted}, 2, 'the new and the changed were read';
-    is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE gone_at IS NOT NULL"), ($have_zip ? 1 : 0), 'marked gone, not deleted';
-    ok !$ix->facts($ann, 'archive.zip'), 'a gone file has no facts';
-    spew_atomic("$home/archive.zip", slurp("$d/z/a.zip")) if $have_zip; $r = $ix->sweep($ann, $home); is $r->{gone}, 0; is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE gone_at IS NOT NULL"), 0, 'back again: not gone';
+    # again: nothing to read
+    $r = $ix->sweep($ann, $S); is $r->{extracted}, 0, 'a second sweep finds nothing to do';
+    # a replaced file is read again (the commit drops its extractor version); a new one is new; a destroyed one has no facts
+    $put->($R, 'notes.txt', "plain notes, longer now\n", replace => 1);
+    my $new = $put->($trip, 'new.jpg', $JPEG);
+    my $zip_row = $S->resolve($ann, 'archive.zip'); $S->destroy($zip_row) if $zip_row;
+    $r = $ix->sweep($ann, $S); is $r->{extracted}, 2, 'the new and the replaced were read';
+    ok !$ix->facts($ann, 'archive.zip'), 'a destroyed file has no facts (its row went)';
     # the extractor version: everything below it is read again, nothing else
     $dbh->do("UPDATE drive.items SET extractor_version = 0 WHERE rel IN ('Trip/lake.jpg', 'notes.txt')");
-    $r = $ix->sweep($ann, $home); is $r->{extracted}, 2, 'a bumped extractor re-reads only what is below it';
-    $r = $ix->sweep($ann, $home, full => 1); is $r->{extracted}, scalar(grep { !$_->{is_dir} } @{ Hearth::Drive::Index::walk($home) }), 'full: every file again';
-    $r = $ix->sweep($ann, $home, extract => 0); is $r->{extracted}, 0, 'extract => 0: names only';
+    $r = $ix->sweep($ann, $S); is $r->{extracted}, 2, 'a bumped extractor re-reads only what is below it';
+    $r = $ix->sweep($ann, $S, full => 1); is $r->{extracted}, $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND blob IS NOT NULL AND deleted_at IS NULL', undef, $ann), 'full: every file again';
     # a budget: the rest waits
     $dbh->do("UPDATE drive.items SET extractor_version = NULL WHERE NOT is_dir");
-    $r = $ix->sweep($ann, $home, max_extract => 1); is $r->{extracted}, 1, 'a budget of one'; ok $r->{pending} >= 1, 'the rest is pending'; $r = $ix->sweep($ann, $home); is $r->{pending}, 0, 'and the next sweep finishes it';
+    $r = $ix->sweep($ann, $S, max_extract => 1); is $r->{extracted}, 1, 'a budget of one'; ok $r->{pending} >= 1, 'the rest is pending'; $r = $ix->sweep($ann, $S); is $r->{pending}, 0, 'and the next sweep finishes it';
+    # a blob that is not there is left to fsck: pending, not an error
+    { my $lost = $put->($R, 'lost.txt', 'x'); unlink $S->blob_path($lost); $dbh->do('UPDATE drive.items SET extractor_version = NULL WHERE item_id = ?', undef, $lost->{item_id});
+      $r = $ix->sweep($ann, $S); ok $r->{ok}; is $r->{pending}, 1, 'a missing blob: pending, for fsck to say'; $S->destroy($lost) }
 
     # the search from the index
     my $find = sub (@a) { return $ix->find($ann, @a) };
-    my @names = sub ($r) { map { $_->{rel} } @{ $r->{hits} } };
     is_deeply [ map { $_->{rel} } @{ $find->('notes')->{hits} } ], ['notes.txt'], 'a word in the name';
     SKIP: {
         skip 'Image::ExifTool is not installed', 24 unless $have_et;
@@ -185,7 +189,7 @@ SKIP: {
         is $find->('ada')->{total}, 1, 'a person'; is $find->('acme')->{total}, 1, 'the camera maker'; is $find->('turkey acme')->{total}, 1, 'every word must match'; is $find->('turkey maple')->{total}, 0, 'across two photos: none';
         is $find->('40.5')->{total}, 0, 'the place cannot be found by searching for it';
         my @img = map { $_->{rel} } @{ $find->('trip', kind => 'image')->{hits} }; is_deeply [ sort @img ], [ 'Trip/lake.jpg', 'Trip/new.jpg', 'Trip/other.jpg' ], 'kind=image';
-        is $find->('trip', kind => 'video')->{total}, 0, 'kind=video'; is $find->('plan', kind => 'pdf')->{total}, (-f "$home/Docs/plan.pdf" ? 1 : 0), 'kind=pdf';
+        is $find->('trip', kind => 'video')->{total}, 0, 'kind=video'; is $find->('plan', kind => 'pdf')->{total}, (-f "$d/x/plan.pdf" ? 1 : 0), 'kind=pdf';
         is_deeply [ map { $_->{rel} } @{ $find->('jpg', taken_from => 1_546_300_800, taken_to => 1_577_836_800)->{hits} } ], ['Trip/other.jpg'], 'taken in 2019 (the photo\'s own date)';
         is_deeply [ map { $_->{rel} } @{ $find->('lake', taken_from => 1_785_000_000 - 86400 * 400)->{hits} } ], ['Trip/lake.jpg'], 'taken since';
         is_deeply [ map { $_->{rel} } @{ $find->('notes', taken_from => time - 3600)->{hits} } ], ['notes.txt'], 'a file with no photo date falls back to its modified time'; is $find->('notes', taken_to => time - 3600)->{total}, 0, 'and out of the range it is out';
@@ -198,59 +202,58 @@ SKIP: {
         # likes: % and _ are letters
         is $find->('%')->{total}, 0, 'a percent sign is just a letter'; is $find->('_____')->{total}, 0;
     }
-    # from the index: the walk's shape, minus what is no longer on disk
-    my $fi = Hearth::Drive::Find::from_index($ix, $ann, $home, 'notes'); is $fi->{indexed}, 1; is $fi->{hits}[0]{rel}, 'notes.txt'; ok $fi->{indexed_at}, 'with the time of the sweep';
-    unlink "$home/notes.txt"; $fi = Hearth::Drive::Find::from_index($ix, $ann, $home, 'notes'); is $fi->{total}, 0, 'a file trashed since the sweep is not offered'; is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE rel = 'notes.txt' AND gone_at IS NOT NULL"), 1, 'and is marked gone';
-    # the page's own moves
-    my $moved = $ix->rename_path($ann, 'Trip', 'Journey'); ok $moved >= 3, 'a folder renamed takes what is under it'; ok $ix->facts($ann, 'Journey/new.jpg'), 'the facts follow'; ok !$ix->facts($ann, 'Trip/new.jpg'), 'the old path is empty';
-    is $ix->find($ann, 'journey')->{total}, $moved, 'and search finds the new name'; is $ix->find($ann, 'trip')->{total}, 0, 'not the old one';
+    # the daemon's answer: the hits with indexed and the time of the sweep; a hit carries the row's id; the trash is never offered
+    my $fi = $ix->answer($ann, 'notes'); is $fi->{indexed}, 1; is $fi->{hits}[0]{rel}, 'notes.txt'; is $fi->{hits}[0]{id}, $S->resolve($ann, 'notes.txt')->{item_id}, 'the row\'s id'; ok $fi->{indexed_at}, 'with the time of the sweep';
+    $S->trash($S->resolve($ann, 'notes.txt')); $fi = $ix->answer($ann, 'notes'); is $fi->{total}, 0, 'a file in the trash is not offered';
+    # the rows' own moves: a rename takes the facts along
+    my $journey = $S->rename($trip, 'Journey'); ok $ix->facts($ann, 'Journey/new.jpg'), 'the facts follow a renamed folder'; ok !$ix->facts($ann, 'Trip/new.jpg'), 'the old path is empty';
+    is $ix->find($ann, 'journey')->{total}, 1 + scalar(@{ $S->children($journey) }), 'and search finds the new name (the folder and what is under it)'; is $ix->find($ann, 'trip')->{total}, 0, 'not the old one';
     is $ix->find($ann, 'new.jpg')->{hits}[0]{name}, 'new.jpg', 'the name is the last part';
-    is $ix->forget($ann, 'Journey'), $moved, 'forget takes a folder and what is under it'; is $ix->find($ann, 'journey')->{total}, 0;
+    $S->trash($journey); is $ix->find($ann, 'journey')->{total}, 0, 'a trashed folder takes what is under it out of the search';
     # an upload: one file, now
-    make_path("$home/Up"); jpeg("$home/Up/fresh.jpg", Make => 'Zed', Model => 'Z9', DateTimeOriginal => '2026-12-01 08:00:00', Keywords => 'snow') if $have_et; spew_atomic("$home/Up/fresh.jpg", $JPEG) unless $have_et;
-    ok $ix->record_file($ann, 'Up/fresh.jpg', "$home/Up/fresh.jpg"), 'record_file'; is $ix->find($ann, 'fresh')->{total}, 1, 'a new file is found at once'; is $ix->find($ann, 'snow')->{total}, ($have_et ? 1 : 0), 'by what it says';
-    ok !$ix->record_file($ann, 'Up/none.jpg', "$home/Up/none.jpg"), 'a file that is not there is nothing';
-    # a name that is not ASCII: characters in the index, bytes on the disk
-    spew_atomic("$home/Caf\xc3\xa9 menu.txt", 'x'); spew_atomic("$home/latin1-\xe9.txt", 'x'); $ix->sweep($ann, $home);
+    my $up = $S->make_folder($R, 'Up');
+    if ($have_et) { jpeg("$d/x/fresh.jpg", Make => 'Zed', Model => 'Z9', DateTimeOriginal => '2026-12-01 08:00:00', Keywords => 'snow') }
+    my $fresh = $have_et ? $put_file->($up, 'fresh.jpg', "$d/x/fresh.jpg") : $put->($up, 'fresh.jpg', $JPEG);
+    ok $ix->record_row($fresh, $S->blob_path($fresh)), 'record_row'; is $ix->find($ann, 'fresh')->{total}, 1, 'a new file is found at once'; is $ix->find($ann, 'snow')->{total}, ($have_et ? 1 : 0), 'by what it says';
+    ok !$ix->record_row($fresh, "$sroot/$ann/blobs/none"), 'a blob that is not there is nothing';
+    # a name that is not ASCII: characters in the rows
+    $put->($R, "Caf\x{e9} menu.txt", 'x'); $ix->sweep($ann, $S);
     is_deeply [ map { $_->{name} } @{ $ix->find($ann, "caf\x{e9}")->{hits} } ], [ "Caf\x{e9} menu.txt" ], 'a UTF-8 name is found by its characters';
-    is $ix->find($ann, 'latin1')->{total}, 1, 'a name that is not UTF-8 is not lost';
-    ok $ix->record_file($ann, "Caf\x{e9} menu.txt", "$home/Caf\xc3\xa9 menu.txt"), 'and an upload of it is recorded';
-    # a folder that is not there: an account that never used the drive is skipped quietly; one the index knows is an error, and nothing is marked gone
-    my $nof = $mk->('nof@home.test'); my $rn = $ix->sweep($nof, "$d/home/none"); ok $rn->{ok} && $rn->{skipped}, 'no folder, no rows: skipped, not an error'; is $ix->status($nof)->{items}, 0;
-    my $before = $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NULL", undef, $ann);
-    $rn = $ix->sweep($ann, "$d/home/unreadable"); ok !$rn->{ok}, 'a folder the index knows that cannot be read fails the sweep'; like $rn->{error}, qr/not readable/; is $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ? AND gone_at IS NULL", undef, $ann), $before, 'and marks nothing gone';
-    $ix->sweep($ann, $home);    # (back to what it was)
+    # an account without rows: nothing to read, no error (a sweep is recorded all the same)
+    my $nof = $mk->('nof@home.test'); my $rn = $ix->sweep($nof, $S); ok $rn->{ok} && !$rn->{seen} && !$rn->{extracted}, 'no rows: nothing read, not an error'; is $ix->status($nof)->{items}, 0;
     # a second account: same names, apart
-    my $home2 = "$d/home/$bob"; make_path($home2); spew_atomic("$home2/notes.txt", 'bob'); my $rb = $ix->sweep($bob, $home2); is $rb->{seen}, 1; is $ix->find($bob, 'notes')->{total}, 1; is $ix->find($ann, 'notes')->{total}, 0, 'ann\'s is gone (trashed above)';
+    my $RB = $S->root_of($bob); $put->($RB, 'notes.txt', 'bob'); my $rb = $ix->sweep($bob, $S); is $rb->{seen}, 1; is $ix->find($bob, 'notes')->{total}, 1; is $ix->find($ann, 'notes')->{total}, 0, 'ann\'s is in the trash';
     ok $dbh->selectrow_array("SELECT count(*) FROM drive.items WHERE account_id = ?", undef, $bob), 'bob has his own rows';
     # the status
     my $all = $ix->status; is $all->{accounts}, 2, 'two accounts with rows'; is scalar @{ $all->{sweeps} }, 3, 'a sweep recorded per account (ann, nof, bob)'; is $ix->status($bob)->{files}, 1;
     # the verb, as a module (not root: the sweep runs in-process)
     {
         require Hearth::Drive; require Hearth::Config; require Hearth::CLI;
-        $ENV{HEARTH_DRIVE_ROOT} = "$d/home"; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
+        $ENV{HEARTH_DRIVE_ROOT} = $sroot; $ENV{HEARTH_NO_ROOT_CHECK} = 1;
         spew_atomic("$d/hearth.conf", "base_domain: home.test\ndatabase: { host: 127.0.0.1 }\nfeatures: { drive: { enabled: true } }\n");
         my $cli = bless { out => \*STDOUT, err => \*STDERR, opt => {}, config => Hearth::Config->new(conf_path => "$d/hearth.conf") }, 'Hearth::CLI';
         my $m = Hearth::Drive->new(cli => $cli, name => 'drive', config => $cli->{config}, fcfg => { enabled => 1 }, runner => sub { (0, '', '') }, connect => sub { $dbh }, migrate => sub { () });
         my $run = sub (@argv) { my $o = ''; open my $fh, '>', \$o; $cli->{out} = $fh; $cli->{err} = $fh; my $rc = eval { $m->run(@argv) }; my $x = $@; close $fh; $cli->{out} = \*STDOUT; $cli->{err} = \*STDERR; return ($rc, $o, $x) };
         my ($rc, $o, $x) = $run->('index', '--status'); is $rc, 0, 'index --status' or diag $x; like $o, qr/^ACCOUNT\s+FILES\s+READ\s+WAITING\s+GONE\s+LAST SWEEP$/m, 'a table'; like $o, qr/^ann\@home\.test\s+\d+/m, 'ann\'s row'; unlike $o, qr/lake|notes|fresh/, 'never the name of a file';
         $cli->{opt}{json} = 1; ($rc, $o, $x) = $run->('index', '--status'); delete $cli->{opt}{json}; like $o, qr/"extractor_version" : \d+/, 'JSON'; like $o, qr/"email" : "ann\@home\.test"/;
-        spew_atomic("$home2/more.txt", 'm'); ($rc, $o, $x) = $run->('index', '--account', 'bob@home.test'); is $rc, 0, 'index --account' or diag $x;
-        like $o, qr/^bob\@home\.test: 3? ?\d+ files? and folders? seen, \d+ new, \d+ changed, \d+ gone, \d+ read$/m, 'counts only' or diag $o; unlike $o, qr/more\.txt|notes\.txt/, 'no file names in the journal';
+        $put->($RB, 'more.txt', 'm'); ($rc, $o, $x) = $run->('index', '--account', 'bob@home.test'); is $rc, 0, 'index --account' or diag $x;
+        like $o, qr/^bob\@home\.test: 2 files and folders in the rows, 1 read$/m, 'counts only' or diag $o; unlike $o, qr/more\.txt|notes\.txt/, 'no file names in the journal';
         is $ix->find($bob, 'more')->{total}, 1, 'the new file is indexed';
         ($rc, $o, $x) = $run->('index', '--account', 'nobody@home.test'); like $x, qr/no account nobody/, 'an unknown account'; ($rc, $o, $x) = $run->('index', 'stray'); like $x, qr/usage: hearth drive index/, 'usage';
         ($rc, $o, $x) = $run->('--dry-run', 'index'); ok 1; $cli->{opt}{'dry-run'} = 1; ($rc, $o, $x) = $run->('index'); like $o, qr/^would sweep \d+ accounts?$/m, 'dry run'; delete $cli->{opt}{'dry-run'};
-        $dbh->do('INSERT INTO drive.usage (account_id, bytes, files) VALUES (?, 100, 3), (?, 10, 1)', undef, $ann, $bob);
+        # a folder still in the old tree layout (no rows): said, nothing read
+        my $tree = $mk->('tree@home.test'); make_path("$sroot/$tree"); spew_atomic("$sroot/$tree/old.txt", 'o');
+        ($rc, $o, $x) = $run->('index'); is $rc, 0; like $o, qr/^1 account is still in the old tree layout: nothing to read until sudo hearth drive convert$/m, 'a tree folder is named by count' or diag $o; is $dbh->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ?', undef, $tree), 0, 'and got no rows';
         # the doctor: a failed sweep is a problem; one never run, a note
         $dbh->do('UPDATE drive.sweeps SET ok = false, error = $1 WHERE account_id = $2', undef, 'boom', $bob); my ($bad, $notes) = $m->index_health; is scalar @$bad, 1, 'a failed sweep is a problem'; like $bad->[0], qr/failed for 1 account/; unlike $bad->[0], qr/boom/, 'with no detail in the line';
-        $dbh->do('UPDATE drive.sweeps SET ok = true'); $dbh->do('DELETE FROM drive.sweeps WHERE account_id = ?', undef, $bob); ($bad, $notes) = $m->index_health; is scalar @$bad, 0; like join("\n", @$notes), qr/1 of 2 accounts have never had their files indexed/, 'never run: a note';
+        $dbh->do('UPDATE drive.sweeps SET ok = true'); $dbh->do('DELETE FROM drive.sweeps WHERE account_id = ?', undef, $bob); ($bad, $notes) = $m->index_health; is scalar @$bad, 0; like join("\n", @$notes), qr/1 of 2 accounts have never had their files read by the extractor/, 'never run: a note (who has files: the rows say)';
         $dbh->do("UPDATE drive.sweeps SET finished_at = now() - interval '9 days'"); ($bad, $notes) = $m->index_health; like join("\n", @$notes), qr/sweep is late for 2 accounts/, 'late: a note';
         ($rc, $o) = $run->('status'); like $o, qr/index: \d+ files? in \d+ accounts?/, 'hearth drive status shows the index' ; $cli->{opt}{json} = 1; ($rc, $o) = $run->('status'); delete $cli->{opt}{json}; like $o, qr/"index" :/, 'and JSON has it';
     }
     # the hit lines that go to Ask mode carry no sensitive fact
     {
         require Hearth::Search::Sources;
-        my $src = Hearth::Search::Sources->new(drive_root => "$d/home", urls => { drive => 'https://drive.home.test' });
+        my $src = Hearth::Search::Sources->new(drive_url => 'http://127.0.0.1:8083', urls => { drive => 'https://drive.home.test' });
         my $hit = $src->_file_hit({ name => 'lake.jpg', rel => 'Trip/lake.jpg', is_dir => 0, size => 10, mtime => 1_700_000_000, taken => '2026-08-03 09:37', facts => { 'image.camera_model' => 'Test Cam X1', 'media.width' => 4032, 'media.height' => 3024, 'gps.latitude' => 40.5, 'gps.longitude' => -111.25, 'gps.altitude_m' => 1500 } });
         is $hit->{when}, 'taken 2026-08-03', 'the hit says when the photo was taken'; like $hit->{snippet}, qr/^in Trip \x{b7} Test Cam X1 \x{b7} 4032 x 3024\z/, 'the camera and the size in the line';
         unlike join("\n", map { $_ // '' } values %$hit), qr/40\.5|111\.25|1500/, 'no coordinates anywhere in the hit';
