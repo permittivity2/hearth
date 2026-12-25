@@ -1,3 +1,14 @@
+hearthd (0.98.2) unstable; urgency=medium
+
+  [ drive ]
+  * `hearth drive accounts|quota|recount` count a converted account from
+    its rows even where root cannot see its folder (an NFS store with
+    root squash showed 0 files and 0.0 MB for every converted account),
+    and the recount decides by the database-first layout, not the marker
+    file alone. The page and the API were right already (they run as the
+    folder's owner).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 11:06:12 -0600
 hearthd (0.98.1) unstable; urgency=medium
 
   [ drive ]

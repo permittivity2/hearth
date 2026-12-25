@@ -98,7 +98,8 @@ sub fresh_usage ($self, $id, $dir, %o) {
     my $u = $self->usage_for($id);
     return $u if $u && !$o{force} && !$u->{stale} && $u->{age} < ($o{max_age} // USAGE_MAX_AGE);
     my ($files, $bytes);
-    if (-f "$dir/" . LAYOUT_MARKER && $self->{dbh} && eval { $self->tree_ok }) { ($bytes, $files) = $self->usage($id) }
+    # a converted account (the database says so first: root may not read the marker on a shared store) is summed from its rows
+    if ($self->{dbh} && eval { $self->tree_ok } && $self->layout_of($id) eq 'blobs-v1') { ($bytes, $files) = $self->usage($id) }
     else { ($files, $bytes) = count_folder($dir) }
     $self->set_usage($id, $bytes, $files);
     return { bytes => $bytes, files => $files, age => 0, stale => 0, counted => 1 };

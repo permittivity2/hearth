@@ -410,7 +410,8 @@ sub index_health ($self) {
 # total in drive.usage, recounted when missing, stale or old (force => 1: now); a count without the table
 sub usage ($self, $id, %o) {
     my $dir = $self->folder($id);
-    return { files => 0, bytes => 0 } unless -d $dir;
+    # a converted account is counted from its rows whatever root can read of a shared store (its folder may be invisible to root)
+    return { files => 0, bytes => 0 } unless -d $dir || eval { $self->store->has_root_row($id) };
     return $self->store->fresh_usage($id, $dir, %o) if eval { $self->store->table_ok };
     my ($files, $bytes) = Hearth::Drive::Store::count_folder($dir);
     return { files => $files, bytes => $bytes };
