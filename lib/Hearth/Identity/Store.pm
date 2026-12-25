@@ -182,6 +182,15 @@ SELECT count(*) FROM identity.audit
 SQL
     return $n + 0;
 }
+# the failures from this client alone: whether the person at this address is the guesser (the throttle above counts
+# the account's too, so an account under attack from elsewhere is throttled for its owner as well)
+sub recent_failures_from ($self, $client, $minutes = 15) {
+    my ($n) = $self->{dbh}->selectrow_array(<<'SQL', undef, $minutes, $client // '');
+SELECT count(*) FROM identity.audit
+ WHERE event = 'login.failed' AND at > now() - make_interval(mins => ?) AND details->>'client' = ?
+SQL
+    return $n + 0;
+}
 sub login_throttled ($self, $email, $client) { $self->_audit(undef, 'login.throttled', { email => lc $email, client => $client }); 1 }
 sub basic_ok ($self, $id, $client) { $self->_audit($id, 'login.basic', { client => $client }); 1 }
 # an account's live sessions, newest first

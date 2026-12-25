@@ -39,6 +39,7 @@ require Hearth::Login;
     sub delete_oauth_token ($self, $raw) { return delete $self->{oauth_tokens}{ $raw // '' } ? 1 : 0 }
     sub login_failed ($self, $email, $client) { push @{ $self->{audit} }, "login.failed:$email"; push @{ $self->{failures} }, [ lc $email, $client ]; $self->_event(undef, 'login.failed', { email => lc $email, client => $client }); 1 }
     sub recent_failures ($self, $email, $client, $minutes = 15) { return scalar grep { $_->[0] eq lc $email || $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
+    sub recent_failures_from ($self, $client, $minutes = 15) { return scalar grep { $_->[1] eq ($client // '') } @{ $self->{failures} // [] } }
     sub login_throttled ($self, $email, $client) { push @{ $self->{audit} }, "login.throttled:$email"; 1 }
     sub count_sessions ($self) { return scalar keys %{ $self->{sessions} } }
     sub set_password ($self, $id, $hash) { $self->{accounts}{$id}{hash} = $hash; push @{ $self->{audit} }, "password.set:$id"; $self->_event($id, 'password.set', {}); 1 }
@@ -161,6 +162,13 @@ is $store->{audit}[-1], 'login.throttled:ann@home.test', "the form's throttle is
 is $warned[-1], 'sign-in throttled for ann@home.test from 127.0.0.1', 'and written to the journal';
 ok $warned[-1] =~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $+{ip} eq '127.0.0.1', 'the badips rule for throttled sign-ins reads it';
 $store->{failures} = [];
+# the account under attack from elsewhere: its owner is throttled too (the count is for the address OR the client), but
+# their own address has not failed -- the line says refused, not throttled, and no badips rule counts it
+push @{ $store->{failures} }, [ 'ann@home.test', '198.51.100.7' ] for 1 .. 10;
+$t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame' })->status_is(429)->header_is('Retry-After' => 900);
+is $warned[-1], 'sign-in refused for ann@home.test from 127.0.0.1: the account is throttled', "the owner's attempt is refused, not throttled: their address is not the guesser";
+ok $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $warned[-1] !~ /${\ Hearth::BadIPs::daemon_match('failed') }/, 'and no badips rule reads it';
+$store->{failures} = [];
 
 $t->post_ok('/login' => form => { email => 'ann@home.test', password => 'open sesame', next => '/apps/wiki' })->status_is(302)->header_is(Location => '/apps/wiki');
 my $cookie = $t->tx->res->cookie('hearth_session');
@@ -237,6 +245,10 @@ $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
     $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(429)->header_is('Retry-After' => 900);
     is $store->{audit}[-1], 'login.throttled:ann@home.test', 'throttled is audited';
     is $warned[-1], 'sign-in throttled for ann@home.test from 127.0.0.1', 'and written to the journal';
+    $store->{failures} = [];
+    push @{ $store->{failures} }, [ 'ann@home.test', '198.51.100.7' ] for 1 .. 10;
+    $ta->get_ok('/auth' => $basic->('ann@home.test', 'open sesame'))->status_is(429, 'the account under attack from elsewhere: the owner waits too');
+    is $warned[-1], 'sign-in refused for ann@home.test from 127.0.0.1: the account is throttled', 'but the line is refused, not throttled: their address is not banned';
     $store->{failures} = [];
     # a disabled account is refused at once, even with the password remembered
     $store->{accounts}{1}{status} = 'disabled';

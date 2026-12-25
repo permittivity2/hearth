@@ -188,9 +188,12 @@ sub sign_in ($c) {
     # the sign-in page's throttle, through the same store functions: too many failures lately for this address or
     # from this client, and the attempt is refused before the password is even looked at
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
-    if ($fails >= (int(feature($c, 'login', 'max_failures', 10)) || 10)) {
+    my $max = int(feature($c, 'login', 'max_failures', 10)) || 10;
+    if ($fails >= $max) {
         eval { $store->login_throttled($email, $client) };
-        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");   # one journal line per refusal: the badips feature's rules read it (docs/badips.md)
+        # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
+        # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $max));
         $c->res->headers->header('Retry-After' => 900);
         return $c->api_error(429, 'too many failed sign-ins for this address or from here; wait 15 minutes');
     }

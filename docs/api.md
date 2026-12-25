@@ -48,7 +48,9 @@ token is read -- no cookie, no `?token=`, no HTTP Basic. Three kinds, all in `id
    applies (ten failures in fifteen minutes per address or account: `429` + `Retry-After: 900`),
    because the daemon counts failures through the same store functions.
    Each refusal is also one line in `hearth-api.service`'s journal, at warn level -- `sign-in failed for
-   <address> from <client>`, `sign-in throttled for <address> from <client>` -- and a call whose credential
+   <address> from <client>`, `sign-in throttled for <address> from <client>` -- the latter only when this
+   client's own failures reached the limit, else `sign-in refused for <address> from <client>: the account is
+   throttled` -- and a call whose credential
    opens nothing writes `token refused from <client>` (none for a call that sent none): the badips feature's
    rules read them (`docs/badips.md`, "Where to run it").
 2. **Refresh with a grace window.** `POST /api/v1/auth/refresh` `{refresh_token}` spends the token

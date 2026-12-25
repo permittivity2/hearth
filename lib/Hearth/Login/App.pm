@@ -1073,7 +1073,9 @@ sub login ($c) {
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
     if ($fails >= $c->app->max_failures) {
         eval { $store->login_throttled($email, $client) };
-        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");   # one journal line per refusal: the badips feature's rules read it (docs/badips.md)
+        # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
+        # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $c->app->max_failures));
         $c->stash(error => 'Too many failed sign-ins for this address or from here. Wait 15 minutes and try again.', email => $email, next => $next);
         $c->res->headers->header('Retry-After' => 900);
         return $c->render('form', status => 429);
@@ -1226,7 +1228,7 @@ sub basic_session ($c, $email, $pw) {
     my $fails = eval { $store->recent_failures($email, $client, 15) } // 0;
     if ($fails >= $c->app->max_failures) {
         eval { $store->login_throttled($email, $client) };
-        $c->app->log->warn('sign-in throttled for ' . Hearth::Util::one_line($email) . " from $client");
+        $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $c->app->max_failures));
         $c->res->headers->header('Retry-After' => 900);
         $c->render(json => { error => 'too many failed sign-ins; wait 15 minutes' }, status => 429);
         return undef;

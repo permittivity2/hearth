@@ -61,8 +61,10 @@ What a node detects follows from the features it runs; `97-hearth-rules.conf` ca
 - **login** -- the daemon writes one journal line per refused sign-in, the form's and HTTP Basic's
   through `/auth` alike: `sign-in failed for <address> from <client>` and `sign-in throttled for <address>
   from <client>`, at warn level in `hearth-login.service`'s journal (docs/login.md, "Brute force"). A
-  throttled line means the login's own throttle has already seen ten failures for that address or from
-  that client, so **one** throttled line in 15 minutes bans for an hour; plain failures ban at 20 in 10
+  throttled line means ten failures already came **from that client**, so **one** throttled line in 15
+  minutes bans for an hour (an account under attack from elsewhere is throttled for its owner too, but the
+  owner's own attempt writes `sign-in refused for <address> from <client>: the account is throttled`, which no
+  rule counts -- the victim's address is never banned); plain failures ban at 20 in 10
   minutes (an hour), slower than the throttle, which stays the first line of defence. What was typed into
   the email field is one word in the line (whitespace replaced) and the client's address is always its last
   word, so nothing typed can plant one.
