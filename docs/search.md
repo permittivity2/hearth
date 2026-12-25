@@ -78,7 +78,8 @@ features:
 there is no mail source (the page does not show Mail). The certificate is verified against the Hearth CA when the node
 has one (with the system store beside it), else the system store -- as Roundcube's connection (`docs/webmail.md`). The
 node needs `libmail-imapclient-perl` (the feature's packages) and a way to 993 on the mail server (the mail pool's
-firewall opens it to the web pool as it does for Roundcube).
+firewall opens it to the web pool as it does for Roundcube). The connection is `Hearth::Mail::Client`, the client the API's
+mail abilities share (`docs/api.md`, "Mail").
 
 **What is searched.** INBOX first, then Sent, Archive, then every other folder; Trash and Junk (by special-use flag, or
 the names Trash, Junk, Spam) are left out. In each folder the server's `SORT (REVERSE ARRIVAL)` when it has it, else

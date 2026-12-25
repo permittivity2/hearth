@@ -420,6 +420,259 @@
       "who" : "signed-in"
     },
     {
+      "id" : "mailboxes",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/mail/mailboxes",
+      "scope" : "read",
+      "summary" : "The folders of the mailbox with how many messages each holds, and how many are unread.",
+      "title" : "List my mailboxes",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-list",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        },
+        {
+          "about" : "How many, 50 by default, 200 at most.",
+          "in" : "query",
+          "name" : "limit",
+          "required" : false
+        },
+        {
+          "about" : "Only messages with a UID below this one (the previous page's `next`).",
+          "in" : "query",
+          "name" : "before",
+          "required" : false
+        },
+        {
+          "about" : "Words to search the folder for.",
+          "in" : "query",
+          "name" : "q",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages",
+      "scope" : "read",
+      "summary" : "The messages of one folder, newest first: the headers, never the bodies.",
+      "title" : "List messages",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-read",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}",
+      "scope" : "read",
+      "summary" : "One message: the headers, its text, and the list of its attachments.",
+      "title" : "Read a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-attachment",
+      "method" : "GET",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The attachment's index from mail-read, 1 for the first.",
+          "in" : "path",
+          "name" : "n",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/attachments/{n}",
+      "scope" : "read",
+      "summary" : "The bytes of one attachment, by its index from mail-read.",
+      "title" : "Download an attachment",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-send",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The recipients: a list of addresses, or one.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        },
+        {
+          "about" : "Copy recipients, a list.",
+          "in" : "body",
+          "name" : "cc",
+          "required" : false
+        },
+        {
+          "about" : "Blind copies, a list (delivered, not written in the headers).",
+          "in" : "body",
+          "name" : "bcc",
+          "required" : false
+        },
+        {
+          "about" : "The subject line.",
+          "in" : "body",
+          "name" : "subject",
+          "required" : false
+        },
+        {
+          "about" : "The message, plain text.",
+          "in" : "body",
+          "name" : "text",
+          "required" : false
+        },
+        {
+          "about" : "One of your own addresses; yours when left out.",
+          "in" : "body",
+          "name" : "from",
+          "required" : false
+        },
+        {
+          "about" : "The Message-ID this answers, for a reply.",
+          "in" : "body",
+          "name" : "in_reply_to",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/send",
+      "scope" : "write",
+      "summary" : "Send plain text from one of your own addresses; a copy lands in Sent.",
+      "title" : "Send a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-move",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder it is in.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder it is in; INBOX when left out.",
+          "in" : "body",
+          "name" : "mailbox",
+          "required" : false
+        },
+        {
+          "about" : "The folder to move it to.",
+          "in" : "body",
+          "name" : "to",
+          "required" : true
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/move",
+      "scope" : "write",
+      "summary" : "Move one message to another folder.",
+      "title" : "Move a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-flag",
+      "method" : "POST",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "body",
+          "name" : "mailbox",
+          "required" : false
+        },
+        {
+          "about" : "true: read; false: unread.",
+          "in" : "body",
+          "name" : "seen",
+          "required" : false
+        },
+        {
+          "about" : "true: flagged (starred); false: not.",
+          "in" : "body",
+          "name" : "flagged",
+          "required" : false
+        },
+        {
+          "about" : "true: answered; false: not.",
+          "in" : "body",
+          "name" : "answered",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}/flags",
+      "scope" : "write",
+      "summary" : "Mark a message read or unread, flagged or not, answered or not.",
+      "title" : "Set the flags of a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-delete",
+      "method" : "DELETE",
+      "params" : [
+        {
+          "about" : "The message's UID in the folder.",
+          "in" : "path",
+          "name" : "uid",
+          "required" : true
+        },
+        {
+          "about" : "The folder; INBOX when left out.",
+          "in" : "query",
+          "name" : "mailbox",
+          "required" : false
+        }
+      ],
+      "path" : "/api/v1/mail/messages/{uid}",
+      "scope" : "write",
+      "summary" : "Move a message to the Trash; a message already in the Trash is deleted for good.",
+      "title" : "Delete a message",
+      "who" : "signed-in"
+    },
+    {
+      "id" : "mail-usage",
+      "method" : "GET",
+      "params" : [],
+      "path" : "/api/v1/mail/usage",
+      "scope" : "read",
+      "summary" : "How much the mailbox holds against its limit, live from the mail server, and the folder counts.",
+      "title" : "Show my mailbox use",
+      "who" : "signed-in"
+    },
+    {
       "id" : "list-accounts",
       "method" : "GET",
       "params" : [

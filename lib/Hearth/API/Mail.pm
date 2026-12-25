@@ -1,0 +1,325 @@
+package Hearth::API::Mail;
+use v5.36;
+use Hearth::API::Abilities ();
+use Hearth::API::Account ();
+use Hearth::Mail::Client ();
+use Hearth::Util qw(valid_ipv4 bool errmsg);
+use JSON::PP ();
+use Encode ();
+use Mojo::Util ();
+
+# The mailbox through the API (docs/api.md, "Mail"): not a relay to another daemon but the mail servers themselves,
+# asked as the person -- IMAP over TLS on 993 for the folders, the messages, the flags and the moves, submission on
+# 587 for a message out -- the way Roundcube and the search daemon do it. The API signs in with XOAUTH2 and a token
+# it mints for the call: a two-minute access token of its own OAuth client (hearth-api) in identity.oauth_tokens, bound
+# to no session (so it can never be taken for an API token: Hearth::Identity::Store::api_token_resolve wants a session
+# for an access token), which Dovecot and Postfix check by asking the login service (/oauth/introspect), and which is
+# deleted when the call is answered, whatever happened. Nothing of the mail is kept on this node.
+#
+# The records are Hearth::API::Abilities' (mail(): the contract, and the reference); register($app) binds each to the
+# handler here named after its id. Every one is for a signed-in account: GETs take a read token, the rest a write token.
+#
+#   GET    /api/v1/mail/mailboxes                      mailboxes        the folders with counts and roles (inbox, sent, trash ...)
+#   GET    /api/v1/mail/messages?mailbox=&limit=&before=&q=   mail-list   the headers, newest first by UID; q = the server's search
+#   GET    /api/v1/mail/messages/:uid?mailbox=         mail-read        headers, the text (plain, else html stripped), the attachments' list
+#   GET    /api/v1/mail/messages/:uid/attachments/:n   mail-attachment  the bytes, with their type and name
+#   POST   /api/v1/mail/send                           mail-send        {to[], cc[], bcc[], subject, text, from?, in_reply_to?} -> 202; from must be
+#                                                                       the account's (Hearth::Identity::Store::address_kind: the rule Postfix enforces)
+#   POST   /api/v1/mail/messages/:uid/move             mail-move        {mailbox, to}
+#   POST   /api/v1/mail/messages/:uid/flags            mail-flag        {seen, flagged, answered}
+#   DELETE /api/v1/mail/messages/:uid?mailbox=         mail-delete      to the Trash; from the Trash, gone (audited)
+#   GET    /api/v1/mail/usage                          mail-usage       the quota live from the server, the counts, and the suite's own numbers
+#
+# Where the mail is (settings): features.api.mail_host, else features.search.mail_host, else -- when the mail feature
+# runs on this node -- its vip or the loopback. The certificate is verified against the Hearth CA with the system store
+# beside it (as Roundcube's connection) under features.api.mail_name for IMAP (imap.<base_domain> for an address, the
+# host name otherwise) and smtp.<base_domain> for submission. No host known: every mail ability answers 503 and
+# `hearth doctor` says so.
+
+use constant OAUTH_CLIENT  => 'hearth-api';
+use constant TOKEN_SECONDS => 120;
+use constant TIMEOUT       => 20;
+use constant MAX_RECIPIENTS => 100;
+
+sub register ($class, $app) {
+    $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::mail();
+    return 1;
+}
+
+# ---- where the mail is --------------------------------------------------------------------------------------------
+# { host, name, smtp_name, ca_file, ca_path }, or undef when nothing names a mail server. $cfg is the loaded config.
+sub settings ($cfg) {
+    my $bd = $cfg->{base_domain} // '';
+    my $api = ref $cfg->{features}{api} eq 'HASH' ? $cfg->{features}{api} : {};
+    my $search = ref $cfg->{features}{search} eq 'HASH' ? $cfg->{features}{search} : {};
+    my $mail = ref $cfg->{features}{mail} eq 'HASH' ? $cfg->{features}{mail} : {};
+    my $str = sub ($v) { return (defined $v && !ref $v && $v =~ /\S/) ? lc($v =~ s/^\s+|\s+$//gr) : undef };
+    my $host = $str->($api->{mail_host}) // $str->($search->{mail_host});
+    if (!defined $host && bool($mail->{enabled})) {
+        my $vip = $str->($mail->{vip});
+        $host = defined $vip && valid_ipv4($vip) ? $vip : '127.0.0.1';
+    }
+    return undef unless defined $host;
+    my $name = $str->($api->{mail_name}) // (valid_ipv4($host) ? "imap.$bd" : $host);
+    my $smtp = $str->($api->{smtp_name}) // (valid_ipv4($host) ? "smtp.$bd" : $host);
+    my ($ca) = grep { -f } (($ENV{HEARTH_TLS_DIR} // '/etc/hearth/tls') . '/ca.crt', ($ENV{HEARTH_CA_DIR} // '/etc/hearth/ca') . '/ca.crt');
+    return { host => $host, name => $name, smtp_name => $smtp, ca_file => $ca, ca_path => '/etc/ssl/certs' };
+}
+
+# ---- the connection as the person ---------------------------------------------------------------------------------
+# the two-minute token: ($raw, $drop) -- $drop deletes it
+sub mint ($store, $me) {
+    my $raw = Hearth::Util::random_token(48, 'alnum');
+    $store->create_oauth_token(token => $raw, kind => 'access', client_id => OAUTH_CLIENT, session_id => undef, account_id => $me->{account_id}, seconds => TOKEN_SECONDS);
+    return ($raw, sub { eval { $store->delete_oauth_token($raw) } });
+}
+# a signed-in IMAP connection, or nothing with the error rendered: ($imap, $done) -- $done logs out and drops the token
+sub session ($c) {
+    my $me = $c->api_current;
+    my $app = $c->app;
+    my $s = settings($app->hearth) or return $c->api_error(503, 'no mail server is known to this node: set features.api.mail_host');
+    my ($raw, $drop) = eval { mint($app->identity, $me) };
+    return $c->api_error(500, 'could not make a token for the mailbox: ' . errmsg($@)) unless defined $raw;
+    my $imap = $app->mail_client->(%$s, timeout => TIMEOUT);
+    unless (eval { $imap->login($me->{email}, $raw); 1 }) {
+        my $e = errmsg($@); $drop->(); eval { $imap->logout };
+        return $c->api_error(502, "could not open your mailbox: $e");
+    }
+    return ($imap, sub { eval { $imap->logout }; $drop->() });
+}
+# a failure inside a handler: die fail($status, $words) for one the client caused; a plain die is the server's (502)
+sub fail ($status, $words) { die { status => $status, error => $words } }
+sub mail_error ($c, $e) {
+    return $c->api_error($e->{status}, $e->{error}) if ref $e eq 'HASH' && $e->{status};
+    my $m = errmsg($e);
+    return $c->api_error(404, $m) if $m =~ /^no mailbox named|^no such message/;
+    return $c->api_error(502, "the mail server failed: $m");
+}
+# run $code with the mailbox open as the person, drop the token afterwards, render what it returns ({json}, or {data, type, disposition})
+sub with_mailbox ($c, $code) {
+    my ($imap, $done) = session($c);
+    return unless $imap;
+    my $r = eval { $code->($imap) };
+    my $err = $@;
+    $done->();
+    return mail_error($c, $err) if $err || !ref $r;
+    if (exists $r->{data}) {
+        my $h = $c->res->headers;
+        $h->content_type($r->{type} // 'application/octet-stream');
+        $h->content_disposition($r->{disposition}) if defined $r->{disposition};
+        return $c->render(data => $r->{data});
+    }
+    return $c->render(json => $r->{json}, status => $r->{status} // 200);
+}
+
+# ---- what the handlers share --------------------------------------------------------------------------------------
+my $ADDRESS = qr/^[^\s@"<>]+@[^\s@"<>]+\.[^\s@"<>]+$/;
+sub jbool ($v) { return $v ? JSON::PP::true : JSON::PP::false }
+# the folder named in the query or the body: INBOX when none; on the wire in modified UTF-7
+sub folder_param ($c, $b = undef) {
+    my $m = $b && exists $b->{mailbox} ? $b->{mailbox} : $c->param('mailbox');
+    $m = 'INBOX' unless defined $m && !ref $m && length($m =~ s/^\s+|\s+$//gr);
+    fail(400, 'a folder name has no control characters and at most 255 characters') if $m =~ /[\x00-\x1f\x7f]/ || length $m > 255;
+    return Hearth::Mail::Client::utf7_encode($m);
+}
+sub uid_param ($c) { my $u = $c->param('uid') // ''; fail(400, 'the uid is a whole number') unless $u =~ /^[1-9]\d*$/ && $u < 2**32; return $u + 0 }
+# the IMAP flags of a message as the API says them
+sub flag_set ($flags) {
+    my %f = map { lc($_) => 1 } @{ $flags // [] };
+    return { seen => jbool($f{'\seen'}), flagged => jbool($f{'\flagged'}), answered => jbool($f{'\answered'}), draft => jbool($f{'\draft'}) };
+}
+sub iso ($epoch) { return defined $epoch ? Hearth::Util::iso_time($epoch) : undef }
+# one row of the list from a summary
+sub list_item ($s) {
+    my $ct = lc($s->{content_type} // '');
+    return { uid => $s->{uid} + 0, from => Hearth::Mail::Client::decode_header($s->{from}), to => Hearth::Mail::Client::decode_header($s->{to}), cc => Hearth::Mail::Client::decode_header($s->{cc}),
+             subject => Hearth::Mail::Client::decode_header($s->{subject}), date => iso(Hearth::Mail::Client::parse_date($s->{date}) // Hearth::Mail::Client::parse_date($s->{internal})),
+             flags => flag_set($s->{flags}), size => (defined $s->{size} && $s->{size} =~ /^\d+$/ ? $s->{size} + 0 : undef), has_attachments => jbool($ct =~ m{^multipart/(?:mixed|report)} ? 1 : 0) };
+}
+# a list in the body: a list of strings, one string, or nothing -> the addresses, each checked
+sub address_list ($b, $key) {
+    my $v = $b->{$key};
+    return () unless defined $v;
+    my @l = ref $v eq 'ARRAY' ? @$v : ($v);
+    my @out;
+    for my $a (@l) {
+        fail(400, "$key: every recipient is an address like someone\@example.com") if !defined $a || ref $a;
+        my $x = $a =~ s/^\s+|\s+$//gr;
+        next unless length $x;
+        fail(400, "$key: '$x' is not an address") unless $x =~ $ADDRESS && length $x <= 254;
+        push @out, $x;
+    }
+    return @out;
+}
+# the Trash: the folder flagged \Trash, else one named Trash, made when there is none
+sub trash_of ($imap) { return $imap->special('\trash') // $imap->ensure_folder('Trash') }
+
+# ---- the handlers, one per ability, named after the ids ------------------------------------------------------------
+
+sub mailboxes ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my @items = map { { name => $_->{name}, role => $_->{role}, messages => $_->{messages} + 0, unseen => $_->{unseen} + 0 } } $imap->mailboxes;
+        return { json => { items => \@items, total => scalar @items } };
+    });
+}
+
+sub mail_list ($c) {
+    my $limit = Hearth::API::Account::limit_param($c, 50, 200);
+    my $before = ($c->param('before') // '') =~ /^\d+$/ ? $c->param('before') + 0 : undef;
+    my $q = $c->param('q'); $q = undef unless defined $q && $q =~ /\S/;
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $count = $imap->open($folder);
+        my $uids = $count ? $imap->uids((defined $before ? (before => $before) : ()), (defined $q ? (q => $q) : ())) : [];
+        my $total = defined $q ? scalar(@$uids) : $count;
+        my @page = @$uids > $limit ? @{$uids}[0 .. $limit - 1] : @$uids;
+        my @items = map { list_item($_) } $imap->summaries(@page);
+        return { json => { mailbox => Hearth::Mail::Client::utf7_decode($folder), items => \@items, total => $total + 0, next => (@$uids > $limit ? $page[-1] + 0 : undef) } };
+    });
+}
+
+sub mail_read ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        $imap->open($folder);
+        my $raw = $imap->message($uid);
+        my $m = Hearth::Mail::Client::parse_message($raw);
+        my ($from_addr) = Hearth::Mail::Client::addresses_of($m->{from});
+        my $flags = $imap->flags($uid);
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), from => $m->{from}, from_address => $from_addr, to => $m->{to}, cc => $m->{cc}, reply_to => $m->{reply_to},
+                           subject => $m->{subject}, date => iso($m->{date_epoch}), message_id => $m->{message_id}, in_reply_to => $m->{in_reply_to}, flags => flag_set($flags),
+                           size => $m->{size}, text => $m->{text}, text_from => $m->{text_from}, attachments => $m->{attachments} } };
+    });
+}
+
+sub mail_attachment ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        my $n = $c->param('n') // '';
+        fail(400, 'the attachment index is a whole number from 1') unless $n =~ /^[1-9]\d*$/;
+        $imap->open($folder);
+        my $m = Hearth::Mail::Client::parse_message($imap->message($uid));
+        my $a = $m->{attachments}[ $n - 1 ] or fail(404, "the message has no attachment $n" . (@{ $m->{attachments} } ? ' (it has ' . scalar(@{ $m->{attachments} }) . ')' : ''));
+        my $part = $m->{parts}[ $n - 1 ];
+        (my $plain = $a->{name}) =~ s/[\x00-\x1f\x7f"\\\/]/_/g;
+        my $ascii = $plain =~ s/[^\x20-\x7e]/_/gr;
+        my $disp = qq{attachment; filename="$ascii"} . ($plain ne $ascii ? "; filename*=UTF-8''" . Mojo::Util::url_escape(Encode::encode('UTF-8', $plain)) : '');
+        return { data => $part->body, type => $a->{type}, disposition => $disp };
+    });
+}
+
+sub mail_send ($c) {
+    my $me = $c->api_current;
+    my $app = $c->app;
+    my $b = Hearth::API::Account::body($c) // return;
+    my (@to, @cc, @bcc, $from, $subject, $text, $irt);
+    eval {
+        @to = address_list($b, 'to'); @cc = address_list($b, 'cc'); @bcc = address_list($b, 'bcc');
+        fail(400, 'to: at least one recipient') unless @to;
+        fail(400, 'at most ' . MAX_RECIPIENTS . ' recipients in all') if @to + @cc + @bcc > MAX_RECIPIENTS;
+        for my $k (qw(subject text from in_reply_to)) { fail(400, "$k is a string") if defined $b->{$k} && ref $b->{$k} }
+        $subject = $b->{subject} // ''; $subject =~ s/[\r\n]+/ /g; $subject =~ s/^\s+|\s+$//g;
+        fail(400, 'the subject is at most 500 characters') if length $subject > 500;
+        $text = $b->{text} // '';
+        fail(400, 'the text is at most 5 MB') if length $text > 5 * 1024 * 1024;
+        $from = lc(($b->{from} // '') =~ s/^\s+|\s+$//gr);
+        $from = lc $me->{email} unless length $from;
+        fail(400, "from: '$from' is not an address") unless $from =~ $ADDRESS;
+        $irt = $b->{in_reply_to}; $irt = undef unless defined $irt && $irt =~ /\S/;
+        if (defined $irt) { $irt =~ s/^\s+|\s+$//g; $irt = "<$irt>" unless $irt =~ /^<.*>$/; fail(400, 'in_reply_to is one Message-ID like <id@host>') if $irt =~ /[\s<>]/ && $irt !~ /^<[^\s<>]+>$/ }
+        1;
+    } or return mail_error($c, $@);
+    # the sender: one of the account's own addresses, by the rule Postfix enforces at the submission port (a blocked one is still the account's)
+    my $kind = eval { $app->identity->address_kind($me->{account_id}, $from, Hearth::API::Account::mail_domains($app)) };
+    unless ($kind) {
+        my $own = Hearth::Identity::Account::own_domain($me->{email}, Hearth::API::Account::mail_domains($app));
+        return $c->api_error(400, "you may send only from your own addresses: $me->{email}" . (defined $own ? ", anything\@$own" : '') . ', an alias or a catch-all of yours (see my-addresses)');
+    }
+    my $acct = eval { $app->identity->find($me->{email}) } // {};
+    my ($raw_msg, $mid) = Hearth::Mail::Client::compose(from => { address => $from, name => ($acct->{display_name} // $me->{display_name}) }, to => \@to, cc => \@cc, subject => $subject, text => $text, in_reply_to => $irt, references => $irt);
+    my $s = settings($app->hearth) or return $c->api_error(503, 'no mail server is known to this node: set features.api.mail_host');
+    my ($tok, $drop) = eval { mint($app->identity, $me) };
+    return $c->api_error(500, 'could not make a token for the mail server: ' . errmsg($@)) unless defined $tok;
+    my $client = $app->mail_client->(%$s, timeout => TIMEOUT);
+    my $sent = eval { $client->send(email => $me->{email}, token => $tok, from => $from, to => [ @to, @cc, @bcc ], message => $raw_msg) };
+    my $err = errmsg($@);
+    unless ($sent) {
+        $drop->();
+        return $c->api_error(400, $err) if $err =~ /refused (?:a recipient|the sender)/;
+        return $c->api_error(502, "the message was not sent: $err");
+    }
+    # a copy in Sent, as a mail client keeps one -- best effort: the message is on its way whatever happens here
+    my $saved = eval { $client->login($me->{email}, $tok); my $f = $client->special('\sent') // $client->ensure_folder('Sent'); $client->append($f, $raw_msg, '\Seen'); Hearth::Mail::Client::utf7_decode($f) };
+    eval { $client->logout };
+    $drop->();
+    $c->audit('mail.sent', from => $from, recipients => scalar(@to) + scalar(@cc) + scalar(@bcc), message_id => $mid);
+    return $c->render(json => { message_id => $mid, from => $from, to => \@to, cc => \@cc, bcc => \@bcc, queued => $sent->{queued}, saved_to => $saved }, status => 202);
+}
+
+sub mail_move ($c) {
+    my $b = Hearth::API::Account::body($c) // return;
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c, $b);
+        my $uid = uid_param($c);
+        my $to = $b->{to};
+        fail(400, 'to: the folder to move the message to') unless defined $to && !ref $to && length($to =~ s/^\s+|\s+$//gr);
+        fail(400, 'a folder name has no control characters and at most 255 characters') if $to =~ /[\x00-\x1f\x7f]/ || length $to > 255;
+        my $dest = Hearth::Mail::Client::utf7_encode($to =~ s/^\s+|\s+$//gr);
+        fail(400, 'the message is in that folder already') if lc $dest eq lc $folder;
+        $imap->select($folder);
+        fail(404, 'no such message') unless $imap->flags($uid);
+        my $new = $imap->move($uid, $dest);
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), to => Hearth::Mail::Client::utf7_decode($dest), new_uid => $new } };
+    });
+}
+
+my %FLAG = (seen => '\Seen', flagged => '\Flagged', answered => '\Answered');
+sub mail_flag ($c) {
+    my $b = Hearth::API::Account::body($c) // return;
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c, $b);
+        my $uid = uid_param($c);
+        my (@add, @remove);
+        for my $k (sort keys %FLAG) { next unless exists $b->{$k}; if (bool($b->{$k})) { push @add, $FLAG{$k} } else { push @remove, $FLAG{$k} } }
+        fail(400, 'nothing to change: give seen, flagged or answered as true or false') unless @add || @remove;
+        $imap->select($folder);
+        fail(404, 'no such message') unless $imap->flags($uid);
+        $imap->set_flags($uid, add => \@add, remove => \@remove);
+        return { json => { uid => $uid, mailbox => Hearth::Mail::Client::utf7_decode($folder), flags => flag_set($imap->flags($uid)) } };
+    });
+}
+
+sub mail_delete ($c) {
+    return with_mailbox($c, sub ($imap) {
+        my $folder = folder_param($c);
+        my $uid = uid_param($c);
+        my $trash = trash_of($imap);
+        $imap->select($folder);
+        fail(404, 'no such message') unless $imap->flags($uid);
+        my $name = Hearth::Mail::Client::utf7_decode($folder);
+        if (lc $folder eq lc $trash) {
+            $imap->destroy($uid);
+            $c->audit('mail.deleted', mailbox => $name, uid => $uid);
+            return { json => { uid => $uid, mailbox => $name, trashed => JSON::PP::false, to => undef, new_uid => undef, deleted => JSON::PP::true } };
+        }
+        my $new = $imap->move($uid, $trash);
+        return { json => { uid => $uid, mailbox => $name, trashed => JSON::PP::true, to => Hearth::Mail::Client::utf7_decode($trash), new_uid => $new, deleted => JSON::PP::false } };
+    });
+}
+
+sub mail_usage ($c) {
+    my $me = $c->api_current;
+    my %suite = Hearth::API::Account::limits_and_usage($c->app, $me->{account_id});
+    return with_mailbox($c, sub ($imap) {
+        my @boxes = $imap->mailboxes;
+        my ($n, $u) = (0, 0);
+        for (@boxes) { $n += $_->{messages}; $u += $_->{unseen} }
+        my $q = $imap->quota;
+        my $pct = ($q && $q->{limit_bytes}) ? int(100 * $q->{bytes} / $q->{limit_bytes} + 0.5) : undef;
+        return { json => { bytes => ($q ? $q->{bytes} : undef), limit_bytes => ($q ? $q->{limit_bytes} : undef), percent => $pct, messages => $n, unseen => $u, mailboxes => scalar @boxes, %suite } };
+    });
+}
+
+1;

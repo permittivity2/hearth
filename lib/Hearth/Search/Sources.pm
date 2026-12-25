@@ -10,6 +10,7 @@ use MIME::Base64 ();
 use Time::Local qw(timelocal timegm);
 use Hearth::Util qw(valid_ipv4 bool);
 use Hearth::Drive::Extract ();
+use Hearth::Mail::Client ();
 
 # What the search page asks, live and on the person's own behalf -- no copy of
 # anyone's data here, only the question and the answer:
@@ -23,7 +24,7 @@ use Hearth::Drive::Extract ();
 #             access token the daemon mints itself in identity.oauth_tokens (client `hearth-search`,
 #             bound to the signed-in session, deleted after the search) -- Dovecot asks the login
 #             about it, exactly as for Roundcube. Subject, sender and recipients always, the body
-#             of folders of at most mail_body_max messages. Hearth::Search::IMAP is the connection.
+#             of folders of at most mail_body_max messages. Hearth::Mail::Client is the connection (shared with the API).
 # Every source answers { hits => [...], total => N, error => undef | 'why' }; a
 # hit is { kind, title, snippet, when, url }. One source failing costs the page
 # that section and nothing else. A date range (range => { from, to }, YYYY-MM-DD,
@@ -45,13 +46,13 @@ sub new ($class, %o) {
         limit      => $o{limit} // 20,
         range      => $o{range} // {},    # { from => 'YYYY-MM-DD', to => 'YYYY-MM-DD' }, either may be missing
         mail       => $o{mail},           # mail_settings(): { host, name, webmail_url, body_max, ca_file, ca_path }, or undef: no mail source
-        imap       => $o{imap} // \&_imap,# code: (%mail_settings, timeout => s) -> an object like Hearth::Search::IMAP
+        imap       => $o{imap} // \&_imap,# code: (%mail_settings, timeout => s) -> an object like Hearth::Mail::Client
         token      => $o{token} // ($o{store} ? store_token($o{store}, redirect_uri => $o{redirect_uri}) : undef),   # code: ($acct) -> ($access_token, $cleanup_code)
         budget     => $o{budget} // 10,   # seconds for the whole mail source
         now        => $o{now} // sub { time },
     }, $class;
 }
-sub _imap (%o) { require Hearth::Search::IMAP; return Hearth::Search::IMAP->new(%o) }
+sub _imap (%o) { return Hearth::Mail::Client->new(%o) }
 sub _http ($method, $url, $headers, $body) {
     my $r = HTTP::Tiny->new(timeout => 8)->request($method, $url, { headers => $headers, (defined $body ? (content => $body) : ()) });
     return { status => $r->{status}, content => $r->{content} // '' };
@@ -370,13 +371,8 @@ sub mail_settings ($cfg) {
     return { host => $host, name => $name, webmail_url => ($url =~ s{/+$}{}r), fts => ((!defined $f->{mail_fts} || bool($f->{mail_fts})) ? 1 : 0), body_max => (defined $max && !ref $max && $max =~ /^\d+$/ ? $max + 0 : 5000), ca_file => $ca, ca_path => '/etc/ssl/certs' };
 }
 
-# one word as an IMAP string: quoted, or a literal when it is not plain ASCII (the search says CHARSET UTF-8)
-sub _imap_word ($w) {
-    $w =~ s/[\x00-\x1f\x7f]//g;
-    if ($w =~ /[^\x20-\x7e]/) { my $b = Encode::encode('UTF-8', $w); return '{' . length($b) . "}\r\n" . $b }
-    $w =~ s/(["\\])/\\$1/g;
-    return qq("$w");
-}
+# one word as an IMAP string: quoted, or a literal when it is not plain ASCII (the search says CHARSET UTF-8); the client's
+sub _imap_word ($w) { return Hearth::Mail::Client::imap_word($w) }
 sub _imap_date ($ymd) { my ($y, $m, $d) = $ymd =~ /^(\d{4})-(\d\d)-(\d\d)$/ or return undef; return sprintf('%d-%s-%04d', $d, $MON{ $m + 0 }, $y) }
 # the search keys for the words and the range: every word in the subject, the sender or a recipient (or, with
 # body => 1, the text too); SINCE the first day and BEFORE the day after the last
@@ -394,11 +390,8 @@ sub mail_criteria ($q, %o) {
     return join ' ', @k;
 }
 
-# modified UTF-7 (IMAP folder names) -> characters
-sub _utf7 ($s) {
-    $s =~ s{&([^-]*)-}{ my $b = $1; $b eq '' ? '&' : do { $b =~ tr{,}{/}; $b .= '=' x ((4 - length($b) % 4) % 4); Encode::decode('UTF-16BE', MIME::Base64::decode_base64($b)) } }ge;
-    return $s;
-}
+# modified UTF-7 (IMAP folder names) -> characters; the client's
+sub _utf7 ($s) { return Hearth::Mail::Client::utf7_decode($s) }
 sub _mime ($v) { return '' unless defined $v; my $d = eval { Encode::decode('MIME-Header', $v) }; return $d // $v }
 sub _internal ($d) {      # '22-Dec-2026 03:04:05 +0100' -> epoch
     return undef unless defined $d && $d =~ /^\s*(\d{1,2})-(\w{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)/ && $MONNUM{$2};

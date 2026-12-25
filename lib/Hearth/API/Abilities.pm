@@ -4,14 +4,14 @@ use Carp ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account and ::Admin register the routes from these records at the API daemon's startup
+# Hearth::API::Auth, ::Account, ::Mail and ::Admin register the routes from these records at the API daemon's startup
 # (Hearth::API::App's ability(), the one way a route is added), each binding the handler named after the id: the
 # ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this module too, with no API
 # running, for the account page's API section (docs/login.md): the abilities an account may use, each with its page
 # from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, admin
-#   Hearth::API::Abilities::auth|account|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, admin
+#   Hearth::API::Abilities::auth|account|mail|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -252,6 +252,101 @@ my @ACCOUNT = (
     },
 );
 
+my @MAIL = (
+# ---- the mailbox, as the person: IMAP and submission with a two-minute token of the API's own (docs/api.md, "Mail") ----
+    {
+        id => 'mailboxes', title => 'List my mailboxes', method => 'GET', path => '/mail/mailboxes', who => 'signed-in', scope => 'read',
+        summary => 'The folders of the mailbox with how many messages each holds, and how many are unread.',
+        description => 'INBOX first, then Drafts, Sent, Archive, Junk and Trash, then the rest by name. `role` names the special folders (inbox, drafts, sent, archive, junk, trash; null for an ordinary one) whatever they are called on the server, so a client finds the Trash without guessing. Names are the folder names a mail client shows (decoded); pass them back as they are.',
+        response => '{"items": [{"name": "INBOX", "role": "inbox", "messages": 120, "unseen": 3}, {"name": "Trash", "role": "trash", "messages": 7, "unseen": 0}], "total": 2}',
+        notes => [ 'The API opens the mailbox as you, over IMAP with a token it mints for the call and deletes after it; nothing of your mail is kept on the API node.',
+                   'Without a mail server known to the node (features.api.mail_host) every mail ability answers 503; a mailbox that cannot be opened answers 502 with the reason.' ],
+    },
+    {
+        id => 'mail-list', title => 'List messages', method => 'GET', path => '/mail/messages', who => 'signed-in', scope => 'read',
+        summary => 'The messages of one folder, newest first: the headers, never the bodies.',
+        description => 'Fifty at a time by UID, newest first; `before` pages (the `next` of the previous answer). `q` searches the folder with the server\'s own search (every word in the headers or the text, through the full-text index when the mail server has one). Each item: `uid` (the handle every other mail ability takes, together with the folder), `from`, `to`, `cc`, `subject` as the headers spell them, `date` (the Date header, ISO 8601 UTC; the arrival time when there is none), `flags` (seen, flagged, answered, draft), `size` in bytes and `has_attachments`.',
+        params => [ { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' },
+                    { name => 'limit', in => 'query', about => 'How many, 50 by default, 200 at most.', example => '50' },
+                    { name => 'before', in => 'query', about => 'Only messages with a UID below this one (the previous page\'s `next`).', example => '4021' },
+                    { name => 'q', in => 'query', about => 'Words to search the folder for.', example => 'invoice december' } ],
+        response => '{"mailbox": "INBOX", "items": [{"uid": 4120, "from": "Ann <ann@example.com>", "to": "you@example.com", "cc": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "flags": {"seen": false, "flagged": false, "answered": false, "draft": false}, "size": 4812, "has_attachments": false}], "total": 120, "next": 4120}',
+        notes => [ '`has_attachments` reads the message\'s type (multipart/mixed carries attachments); the exact list is in mail-read.',
+                   '`total` is the folder\'s count, or the number of matches with `q`; `next` is the last UID of the page when there are older ones, null at the end.',
+                   'A folder that does not exist answers 404.' ],
+    },
+    {
+        id => 'mail-read', title => 'Read a message', method => 'GET', path => '/mail/messages/:uid', who => 'signed-in', scope => 'read',
+        summary => 'One message: the headers, its text, and the list of its attachments.',
+        description => 'The text is the message\'s text/plain part; a message with only HTML is given with the tags stripped (`text_from` says which: plain, html or none). Attachments are listed with an index, name, type and size -- the bytes come from mail-attachment. Reading leaves the message as it was: it is not marked read (mail-flag does that).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
+                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' } ],
+        response => '{"uid": 4120, "mailbox": "INBOX", "from": "Ann <ann@example.com>", "from_address": "ann@example.com", "to": "you@example.com", "cc": null, "reply_to": null, "subject": "Lunch on Friday?", "date": "2026-12-24T10:40:12Z", "message_id": "<a1b2c3@example.com>", "in_reply_to": null, "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}, "size": 4812, "text": "Are you free at noon?\n", "text_from": "plain", "attachments": [{"index": 1, "name": "menu.pdf", "type": "application/pdf", "size": 20480}]}',
+        notes => [ 'A message that is not in the folder answers 404.' ],
+    },
+    {
+        id => 'mail-attachment', title => 'Download an attachment', method => 'GET', path => '/mail/messages/:uid/attachments/:n', who => 'signed-in', scope => 'read',
+        summary => 'The bytes of one attachment, by its index from mail-read.',
+        description => 'Not JSON: the answer is the file itself, with its own Content-Type and a Content-Disposition naming it, so `curl -OJ` or hearth-cli write it to disk as it was attached.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
+                    { name => 'n', in => 'path', required => 1, about => 'The attachment\'s index from mail-read, 1 for the first.', example => '1' },
+                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' } ],
+        response => '{"note": "the answer is the attachment itself (bytes), not JSON"}',
+        notes => [ 'An index the message does not have answers 404.' ],
+    },
+    {
+        id => 'mail-send', title => 'Send a message', method => 'POST', path => '/mail/send', who => 'signed-in', scope => 'write', status => 202,
+        summary => 'Send plain text from one of your own addresses; a copy lands in Sent.',
+        description => 'The message goes out through the suite\'s submission port as you: the Date and Message-ID set here, the text as UTF-8, no attachments in this version. `from` is one of the addresses that are yours -- your address, anything at your own domain, an alias or a catch-all of yours (what my-addresses lists) -- or left out for your address; any other answers 400. A blocked address of yours may still be written from. The display name on the From line is your account\'s.',
+        params => [ { name => 'to', in => 'body', required => 1, about => 'The recipients: a list of addresses, or one.', example => '["ann@example.com"]' },
+                    { name => 'cc', in => 'body', about => 'Copy recipients, a list.', example => '[]' },
+                    { name => 'bcc', in => 'body', about => 'Blind copies, a list (delivered, not written in the headers).', example => '[]' },
+                    { name => 'subject', in => 'body', about => 'The subject line.', example => 'Lunch on Friday?' },
+                    { name => 'text', in => 'body', about => 'The message, plain text.', example => 'Are you free at noon?' },
+                    { name => 'from', in => 'body', about => 'One of your own addresses; yours when left out.', example => 'shop@you.example.com' },
+                    { name => 'in_reply_to', in => 'body', about => 'The Message-ID this answers, for a reply.', example => '<a1b2c3@example.com>' } ],
+        response => '{"message_id": "<1766572812.8f3a@you.example.com>", "from": "shop@you.example.com", "to": ["ann@example.com"], "cc": [], "bcc": [], "queued": "2.0.0 Ok: queued as 4F2B1C0D3E", "saved_to": "Sent"}',
+        notes => [ 'Up to 100 recipients in all; an address that is not an address answers 400; one the server refuses answers 400 with the server\'s words.',
+                   'A reply to mail that came to one of your masked addresses leaves from that address by itself when `in_reply_to` names it and the reply identity is on in the suite (docs/mail.md, "Reply from the alias").',
+                   'The send is audited (`mail.sent`: from, how many recipients, the Message-ID -- never the text).' ],
+    },
+    {
+        id => 'mail-move', title => 'Move a message', method => 'POST', path => '/mail/messages/:uid/move', who => 'signed-in', scope => 'write',
+        summary => 'Move one message to another folder.',
+        description => 'The folder is made when it does not exist. The message gets a new UID in the folder it lands in; `new_uid` says it when the server tells.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder it is in.', example => '4120' },
+                    { name => 'mailbox', in => 'body', about => 'The folder it is in; INBOX when left out.', example => 'INBOX' },
+                    { name => 'to', in => 'body', required => 1, about => 'The folder to move it to.', example => 'Archive' } ],
+        response => '{"uid": 4120, "mailbox": "INBOX", "to": "Archive", "new_uid": 88}',
+    },
+    {
+        id => 'mail-flag', title => 'Set the flags of a message', method => 'POST', path => '/mail/messages/:uid/flags', who => 'signed-in', scope => 'write',
+        summary => 'Mark a message read or unread, flagged or not, answered or not.',
+        description => 'Each key given is set true or false; one left out is kept. The answer is the message\'s flags as they are afterwards.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
+                    { name => 'mailbox', in => 'body', about => 'The folder; INBOX when left out.', example => 'INBOX' },
+                    { name => 'seen', in => 'body', about => 'true: read; false: unread.', example => 'true' },
+                    { name => 'flagged', in => 'body', about => 'true: flagged (starred); false: not.', example => 'false' },
+                    { name => 'answered', in => 'body', about => 'true: answered; false: not.', example => 'false' } ],
+        response => '{"uid": 4120, "mailbox": "INBOX", "flags": {"seen": true, "flagged": false, "answered": false, "draft": false}}',
+        notes => [ 'Nothing to change (no key given) answers 400.' ],
+    },
+    {
+        id => 'mail-delete', title => 'Delete a message', method => 'DELETE', path => '/mail/messages/:uid', who => 'signed-in', scope => 'write',
+        summary => 'Move a message to the Trash; a message already in the Trash is deleted for good.',
+        description => 'What a mail client\'s Delete does: the message goes to the Trash folder (made when missing), and from the Trash itself it is gone for good -- that step is audited (`mail.deleted`).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The message\'s UID in the folder.', example => '4120' },
+                    { name => 'mailbox', in => 'query', about => 'The folder; INBOX when left out.', example => 'INBOX' } ],
+        response => '{"uid": 4120, "mailbox": "INBOX", "trashed": true, "to": "Trash", "new_uid": 9, "deleted": false}',
+    },
+    {
+        id => 'mail-usage', title => 'Show my mailbox use', method => 'GET', path => '/mail/usage', who => 'signed-in', scope => 'read',
+        summary => 'How much the mailbox holds against its limit, live from the mail server, and the folder counts.',
+        description => '`bytes` and `limit_bytes` come from the mail server\'s quota as it stands now (null when it keeps none); `messages` and `unseen` sum the folders. `limits` and `usage` are what the account ability says, counted by the suite on its own clock.',
+        response => '{"bytes": 3145728, "limit_bytes": 1099511627776, "percent": 0, "messages": 127, "unseen": 3, "mailboxes": 2, "limits": {"mail": {"limit_mb": 1048576, "own_limit": false, "over": false}}, "usage": {"mail": {"bytes": 3145728, "messages": 127, "counted_ago": 60}}}',
+    },
+);
+
 my @ADMIN = (
 # ---- accounts -------------------------------------------------------------------------------------------------
     {
@@ -410,8 +505,9 @@ sub complete ($r) {
 }
 sub auth    { return map { complete($_) } @AUTH }
 sub account { return map { complete($_) } @ACCOUNT }
+sub mail    { return map { complete($_) } @MAIL }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), admin()) }
+sub all     { return (auth(), account(), mail(), admin()) }
 
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

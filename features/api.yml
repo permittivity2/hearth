@@ -2,7 +2,7 @@ name: api
 summary: The public API at api.<base_domain> -- what a script, a phone or an AI client does instead of a browser page; every answer JSON, every ability documented on the same address
 module: Hearth::API
 requires: [identity, web]
-packages: [libmojolicious-perl]
+packages: [libmojolicious-perl, libmail-imapclient-perl, libio-socket-ssl-perl, libemail-mime-perl]   # the mail abilities: IMAP and submission as the person (docs/api.md, "Mail")
 units: [hearth-api.service]
 ports: [8087]
 footprint:

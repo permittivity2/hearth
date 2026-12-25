@@ -270,6 +270,8 @@ domains, `Hearth::Util::own_domain` is the same rule in Perl):
   address, from its aliases (exact or catch-all), and from anything at its own domain -- and from nothing else
   (`554 5.7.1 Sender address rejected: not owned by user`). A blocked address can still be written from: it is
   still hers. New in this version: before it, an authenticated account could send from any address at all.
+  The API's `mail-send` checks the same rule before it hands a message to the submission port, and says which addresses
+  are the account's when it refuses one (`docs/api.md`, "Mail").
 - **DKIM** -- the SigningTable gets `*@*.<domain>` next to `*@<domain>`, so mail from `shop@ann.example.com`
   is signed with example.com's key, `d=example.com`. DMARC's relaxed alignment (its default, and
   what Hearth publishes) counts that as aligned. No key per account.

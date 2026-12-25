@@ -1,0 +1,293 @@
+# The mail abilities of the API (Hearth::API::Mail, docs/api.md "Mail") over a fake mail client and a fake identity
+# store: the two-minute token minted for the call and deleted after it, the folders, the list with its paging and
+# search, a message read with its text and attachments, an attachment's bytes, a message sent (the sender checked
+# against the account's own addresses, the copy in Sent, the audit), moved, flagged, deleted to the Trash and from it,
+# the usage; a read token refused on a write; the errors (no mail server known, a mailbox that will not open, a folder
+# or message that is not there). Then the client's pure helpers: where the mail is, the headers, UTF-7, dates, HTML,
+# the message parsed and composed.
+use v5.36;
+use Test::More;
+use FindBin ();
+use lib "$FindBin::Bin/../lib";
+use Hearth;
+use Hearth::Mail::Client;
+use Hearth::API::Mail;
+use JSON::PP ();
+use Time::Local qw(timegm);
+
+plan skip_all => 'Mojolicious is not installed (apt install libmojolicious-perl)' unless eval { require Test::Mojo; 1 };
+plan skip_all => 'Email::MIME is not installed (apt install libemail-mime-perl)' unless eval { require Email::MIME; 1 };
+$ENV{MOJO_REVERSE_PROXY} = 1;
+$ENV{MOJO_LOG_LEVEL} = 'fatal';
+$ENV{HEARTH_TLS_DIR} = "$FindBin::Bin/no-such-dir"; $ENV{HEARTH_CA_DIR} = "$FindBin::Bin/no-such-dir";
+my $EPOCH = timegm(12, 40, 9, 24, 11, 2026);     # 2026-12-24T09:40:12Z, the stamp the messages below carry
+require Hearth::API::App;
+
+# ---- the pure helpers -----------------------------------------------------------------------------------------------
+{
+    # where the mail is: api.mail_host, else search.mail_host, else the mail feature here (vip, else the loopback), else nothing
+    my $base = { base_domain => 'example.com', features => { api => { enabled => 1 } } };
+    is Hearth::API::Mail::settings($base), undef, 'no mail anywhere: no settings';
+    my $s = Hearth::API::Mail::settings({ %$base, features => { api => { mail_host => ' 198.51.100.141 ' } } });
+    is_deeply [ @$s{qw(host name smtp_name ca_path)} ], [ '198.51.100.141', 'imap.example.com', 'smtp.example.com', '/etc/ssl/certs' ], 'an address: the certificate names are imap./smtp.<base_domain>';
+    ok !defined $s->{ca_file}, 'no Hearth CA on this box: the system store';
+    $s = Hearth::API::Mail::settings({ %$base, features => { api => { mail_host => 'Mail.Example.net' } } });
+    is_deeply [ @$s{qw(host name smtp_name)} ], [ 'mail.example.net', 'mail.example.net', 'mail.example.net' ], 'a host name is its own certificate name';
+    $s = Hearth::API::Mail::settings({ %$base, features => { api => { mail_host => '198.51.100.141', mail_name => 'imap.example.net', smtp_name => 'out.example.net' } } });
+    is_deeply [ @$s{qw(name smtp_name)} ], [ 'imap.example.net', 'out.example.net' ], 'the names may be set';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, search => { mail_host => '198.51.100.9' } } })->{host}, '198.51.100.9', 'the search daemon\'s mail_host is the next default';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 1, vip => '198.51.100.241' } } })->{host}, '198.51.100.241', 'then the mail feature\'s vip';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 1 } } })->{host}, '127.0.0.1', 'a mail node without a vip: the loopback (its certificate carries imap.<base_domain>)';
+    is Hearth::API::Mail::settings({ %$base, features => { api => {}, mail => { enabled => 0, vip => '198.51.100.241' } } }), undef, 'a mail feature that is off counts for nothing';
+
+    my %h = Hearth::Mail::Client::parse_headers("Subject: a\r\n b\r\nFrom: Ann <a\@example.com>\r\nTo: z\r\n\r\n");
+    is_deeply \%h, { subject => 'a b', from => 'Ann <a@example.com>', to => 'z' }, 'a header block, unfolded';
+    is Hearth::Mail::Client::decode_header('=?UTF-8?B?aMOpbGxv?='), "h\x{e9}llo", 'a MIME-encoded header decoded';
+    is Hearth::Mail::Client::utf7_decode('Sent &- Items &AOk-t&AOk-'), "Sent & Items \x{e9}t\x{e9}", 'folder names: modified UTF-7 in';
+    is Hearth::Mail::Client::utf7_encode("Sent & Items \x{e9}t\x{e9}"), 'Sent &- Items &AOk-t&AOk-', '... and out';
+    is Hearth::Mail::Client::utf7_encode('INBOX/Plain'), 'INBOX/Plain', 'ASCII is left as it is';
+    is Hearth::Mail::Client::utf7_decode(Hearth::Mail::Client::utf7_encode("\x{65e5}\x{672c}")), "\x{65e5}\x{672c}", 'a round trip';
+    is Hearth::Mail::Client::imap_word('pie'), '"pie"', 'a word quoted'; is Hearth::Mail::Client::imap_word("caf\x{e9}"), "{5}\r\ncaf\xc3\xa9", 'a word that is not ASCII is a literal';
+    is Hearth::Mail::Client::parse_date('Thu, 24 Dec 2026 10:40:12 +0100'), $EPOCH, 'an RFC 5322 date with an offset';
+    is Hearth::Mail::Client::parse_date('24-Dec-2026 09:40:12 +0000'), $EPOCH, 'an INTERNALDATE';
+    is Hearth::Mail::Client::parse_date('Thu, 24 Dec 2026 04:40:12 EST'), $EPOCH, 'a zone by name';
+    is Hearth::Mail::Client::parse_date('Thu, 24 Dec 2026 09:40 GMT'), $EPOCH - 12, 'no seconds';
+    is Hearth::Mail::Client::parse_date('yesterday'), undef, 'nonsense is nothing';
+    is Hearth::Mail::Client::strip_html('<html><head><style>p{}</style></head><body><p>Hi &amp; bye</p><script>x()</script><div>Next&nbsp;line<br>more</div></body></html>'), "Hi & bye\nNext line\nmore", 'HTML to the text a person reads';
+    is Hearth::Mail::Client::address_line([ { address => 'a@example.com', name => 'Ann' }, 'b@example.com', { address => 'c@example.com', name => 'Smith, John' } ]), 'Ann <a@example.com>, b@example.com, "Smith, John" <c@example.com>', 'address lines: a name quoted when it needs it';
+    is_deeply [ Hearth::Mail::Client::addresses_of('Ann <A@Example.com>, "B, C" <b@example.com>, b@example.com') ], [ 'a@example.com', 'b@example.com' ], 'the bare addresses of a line, lower-cased, once each';
+    is_deeply [ Hearth::Mail::Client::IMAP::split_literals("1 SEARCH SUBJECT {5}\r\ncaf\xc3\xa9 FROM {5}\r\ncaf\xc3\xa9\r\n") ], [ "1 SEARCH SUBJECT {5}\r\n", "caf\xc3\xa9 FROM {5}\r\n", "caf\xc3\xa9\r\n" ], 'a command with several literals is cut after each marker';
+    is Hearth::Mail::Client::xoauth2('ann@example.com', 'tok'), 'dXNlcj1hbm5AZXhhbXBsZS5jb20BYXV0aD1CZWFyZXIgdG9rAQE=', 'the XOAUTH2 line';
+    is_deeply Hearth::Mail::Client::parse_quota("* QUOTAROOT \"INBOX\" \"User quota\"\r\n", "* QUOTA \"User quota\" (STORAGE 3072 1073741824 MESSAGE 12 0)\r\n", "7 OK Getquotaroot completed\r\n"), { bytes => 3145728, limit_bytes => 1099511627776 }, 'a GETQUOTAROOT answer: STORAGE used and limit, kilobytes to bytes';
+    is_deeply Hearth::Mail::Client::parse_quota("* QUOTA \"User quota\" (STORAGE 10 0)\r\n"), { bytes => 10240, limit_bytes => undef }, 'a limit of 0 is none';
+    is Hearth::Mail::Client::parse_quota("* QUOTAROOT \"INBOX\"\r\n", "7 OK done\r\n"), undef, 'no root, no quota';
+}
+# a message composed: UTF-8 text, the headers encoded, Date and Message-ID set; and parsed back
+my ($raw, $mid) = Hearth::Mail::Client::compose(from => { address => 'shop@ann.example.com', name => 'Ann' }, to => ['bob@example.com'], cc => ['c@example.com'], subject => "H\x{e9}llo", text => "Caf\x{e9}?\r\nYes", in_reply_to => '<p1@example.com>', references => '<p1@example.com>', now => $EPOCH);
+like $mid, qr/^<[^@\s]+\@ann\.example\.com>$/, 'the Message-ID is made at the sender\'s domain';
+(my $lines = $raw) =~ s/\r\n/\n/g;     # the wire's CRLF, for the line checks
+like $lines, qr/^From: Ann <shop\@ann\.example\.com>$/m, 'From with the name'; like $lines, qr/^To: bob\@example\.com$/m; like $lines, qr/^Cc: c\@example\.com$/m;
+like $lines, qr/^Subject: =\?UTF-8\?/m, 'the subject encoded'; like $lines, qr/^Date: Thu, 24 Dec 2026 /m, 'the Date set'; like $lines, qr/^In-Reply-To: <p1\@example\.com>$/m; like $lines, qr/^Message-ID: \Q$mid\E$/m;
+like $lines, qr/^Content-Type: text\/plain; charset=UTF-8$/mi, 'plain text in UTF-8'; like $lines, qr/^Content-Transfer-Encoding: quoted-printable$/m;
+{
+    my $m = Hearth::Mail::Client::parse_message($raw);
+    is $m->{subject}, "H\x{e9}llo", 'parsed back: the subject decoded'; is $m->{from}, 'Ann <shop@ann.example.com>'; is $m->{text}, "Caf\x{e9}?\nYes\n", 'the text, line ends normalised';
+    is $m->{text_from}, 'plain'; is_deeply $m->{attachments}, [], 'no attachments'; is $m->{date_epoch}, $EPOCH, 'the date as an epoch'; is $m->{in_reply_to}, '<p1@example.com>';
+}
+# a multipart message: text and html alternatives, a PDF attached, an inline image with a name -- the text is the plain part, the files are listed
+my $mixed = join "\r\n",
+    'From: Ann <ann@example.com>', 'To: you@example.com', 'Subject: Menu', 'Date: Thu, 24 Dec 2026 10:40:12 +0100', 'Message-ID: <m1@example.com>', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="outer"', '',
+    '--outer', 'Content-Type: multipart/alternative; boundary="inner"', '',
+    '--inner', 'Content-Type: text/plain; charset=UTF-8', '', 'See the menu.', '--inner', 'Content-Type: text/html; charset=UTF-8', '', '<p>See the <b>menu</b>.</p>', '--inner--',
+    '--outer', 'Content-Type: application/pdf; name="menu.pdf"', 'Content-Disposition: attachment; filename="menu.pdf"', 'Content-Transfer-Encoding: base64', '', 'JVBERi0xLjQK', '--outer', 'Content-Type: image/png', 'Content-Disposition: inline; filename="logo.png"', 'Content-Transfer-Encoding: base64', '', 'iVBORw0KGgo=', '--outer--', '';
+{
+    my $m = Hearth::Mail::Client::parse_message($mixed);
+    is $m->{text}, 'See the menu.', 'the plain alternative is the text (the line end before the boundary is the boundary\'s)'; is $m->{text_from}, 'plain';
+    is_deeply $m->{attachments}, [ { index => 1, name => 'menu.pdf', type => 'application/pdf', size => 9 }, { index => 2, name => 'logo.png', type => 'image/png', size => 8 } ], 'the attachments, indexed, with name, type and size';
+    is $m->{parts}[0]->body, "%PDF-1.4\n", 'the bytes behind an attachment';
+    my $html_only = "From: a\@example.com\r\nTo: b\@example.com\r\nSubject: x\r\nContent-Type: text/html\r\n\r\n<div>Only <i>HTML</i> here</div>\r\n";
+    my $h = Hearth::Mail::Client::parse_message($html_only);
+    is $h->{text}, 'Only HTML here', 'HTML alone: the tags stripped'; is $h->{text_from}, 'html'; is $h->{date_epoch}, undef, 'no Date header';
+}
+
+# ---- the fakes --------------------------------------------------------------------------------------------------------
+{
+    package FakeStore;
+    # api_token_resolve as the store answers it; address_kind by the store's rule for ann (her address, her domain ann.example.com, her aliases);
+    # create/delete_oauth_token record what the API minted
+    my %ann = (account_id => 1, email => 'ann@example.com', display_name => 'Ann', roles => ['user'], status => 'active');
+    sub new { bless { tokens => { ('r' x 48) => { %ann, kind => 'personal', scope => 'read', name => 'phone', session_id => undef }, ('w' x 48) => { %ann, kind => 'session', scope => 'write', name => undef, session_id => 's1' } },
+                      minted => [], dropped => [], audit => [], aliases => { 'news@example.com' => { enabled => 1 }, 'old@example.com' => { enabled => 0 }, '@catch.example.com' => { enabled => 1 } } }, shift }
+    sub api_token_resolve ($self, $raw) { my $t = $self->{tokens}{$raw} or return undef; return { %$t } }
+    sub find ($self, $email) { return lc $email eq 'ann@example.com' ? { %ann, created_at => '2026-12-01 09:00:00+00' } : undef }
+    sub create_oauth_token ($self, %t) { die "no database\n" if $self->{no_db}; push @{ $self->{minted} }, { %t }; 1 }
+    sub delete_oauth_token ($self, $raw) { push @{ $self->{dropped} }, $raw; 1 }
+    sub address_kind ($self, $id, $address, $domains = undef) {
+        my $a = lc $address;
+        return { kind => 'primary' } if $a eq 'ann@example.com';
+        return undef if $a eq 'bob@example.com';
+        return { kind => 'alias', alias => $self->{aliases}{$a} } if $self->{aliases}{$a};
+        my ($dom) = $a =~ /@(.+)$/;
+        return { kind => 'catchall' } if $self->{aliases}{"\@$dom"};
+        return { kind => 'domain' } if $dom eq 'ann.example.com';
+        return undef;
+    }
+    sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
+    sub count_sessions ($self) { 1 }
+    sub dbh { undef }
+
+    package FakeMail;
+    # Hearth::Mail::Client with a mailbox in memory: folders => { name => { attrs, messages => { uid => { raw, flags } } } }
+    sub new ($class, %o) { my $s = bless { log => [], sent => [], %o }, $class; $s->{folders} //= {}; return $s }
+    sub login ($s, $email, $tok) { push @{ $s->{log} }, "login $email"; $s->{token} = $tok; die "could not sign in to the mail server\n" if $s->{bad_login}; 1 }
+    sub logout ($s) { push @{ $s->{log} }, 'logout'; 1 }
+    sub folders ($s) { return map { { name => $_, attrs => [ @{ $s->{folders}{$_}{attrs} // [] } ] } } sort keys %{ $s->{folders} } }
+    sub mailboxes ($s) {
+        my @o;
+        for my $f ($s->folders) { my $m = $s->{folders}{ $f->{name} }{messages} // {}; push @o, { name => Hearth::Mail::Client::utf7_decode($f->{name}), raw => $f->{name}, role => Hearth::Mail::Client::role_of($f), messages => scalar(keys %$m), unseen => scalar(grep { !grep { $_ eq '\Seen' } @{ $_->{flags} } } values %$m) } }
+        return sort { ($a->{role} // 'zz') cmp ($b->{role} // 'zz') } @o;
+    }
+    sub _f ($s, $name) { my $f = $s->{folders}{$name} or die "no mailbox named " . Hearth::Mail::Client::utf7_decode($name) . "\n"; $s->{cur} = $name; return $f }
+    sub open ($s, $name) { push @{ $s->{log} }, "examine $name"; return scalar keys %{ $s->_f($name)->{messages} } }
+    sub select ($s, $name) { push @{ $s->{log} }, "select $name"; return scalar keys %{ $s->_f($name)->{messages} } }
+    sub uids ($s, %o) {
+        push @{ $s->{log} }, 'uids ' . join(' ', map { "$_=$o{$_}" } sort keys %o);
+        my $m = $s->{folders}{ $s->{cur} }{messages};
+        my @u = reverse sort { $a <=> $b } keys %$m;
+        @u = grep { $_ < $o{before} } @u if defined $o{before};
+        @u = grep { my $r = $m->{$_}{raw}; my $q = $o{q}; (grep { index(lc $r, lc $_) >= 0 } split ' ', $q) == split(' ', $q) } @u if defined $o{q};
+        return \@u;
+    }
+    sub summaries ($s, @uids) {
+        my $m = $s->{folders}{ $s->{cur} }{messages};
+        return map { my $e = $m->{$_}; my ($hdr) = split /\r\n\r\n/, $e->{raw}; my %h = Hearth::Mail::Client::parse_headers($hdr);
+                     { uid => $_, internal => '24-Dec-2026 09:40:12 +0000', size => length $e->{raw}, flags => [ @{ $e->{flags} } ], subject => $h{subject}, from => $h{from}, to => $h{to}, cc => $h{cc}, date => $h{date}, message_id => $h{'message-id'}, content_type => $h{'content-type'} } } grep { $m->{$_} } @uids;
+    }
+    sub message ($s, $uid) { my $e = $s->{folders}{ $s->{cur} }{messages}{$uid} or die "no such message\n"; return $e->{raw} }
+    sub flags ($s, $uid) { my $e = $s->{folders}{ $s->{cur} }{messages}{$uid} or return undef; return [ @{ $e->{flags} } ] }
+    sub set_flags ($s, $uid, %o) { my $e = $s->{folders}{ $s->{cur} }{messages}{$uid}; my %f = map { $_ => 1 } @{ $e->{flags} }; $f{$_} = 1 for @{ $o{add} // [] }; delete $f{$_} for @{ $o{remove} // [] }; $e->{flags} = [ sort keys %f ]; 1 }
+    sub ensure_folder ($s, $name) { $s->{folders}{$name} //= { attrs => [], messages => {} }; push @{ $s->{log} }, "ensure $name"; return $name }
+    sub special ($s, $use) { my ($f) = grep { grep { $_ eq lc $use } @{ $_->{attrs} } } $s->folders; return $f ? $f->{name} : undef }
+    sub move ($s, $uid, $to) { my $e = delete $s->{folders}{ $s->{cur} }{messages}{$uid}; $s->ensure_folder($to); my $new = 1 + (sort { $b <=> $a } keys %{ $s->{folders}{$to}{messages} }, 100)[0]; $s->{folders}{$to}{messages}{$new} = $e; push @{ $s->{log} }, "move $uid $to"; return $new }
+    sub destroy ($s, $uid) { delete $s->{folders}{ $s->{cur} }{messages}{$uid}; push @{ $s->{log} }, "destroy $uid"; 1 }
+    sub append ($s, $folder, $raw, @flags) { $s->ensure_folder($folder); $s->{folders}{$folder}{messages}{ 500 + keys %{ $s->{folders}{$folder}{messages} } } = { raw => $raw, flags => [@flags] }; push @{ $s->{log} }, "append $folder"; return 501 }
+    sub quota ($s) { return $s->{quota} }
+    sub send ($s, %m) { push @{ $s->{log} }, 'send'; die "the mail server refused a recipient: 550 5.1.1 <nobody\@example.com>: Recipient address rejected\n" if grep { $_ eq 'nobody@example.com' } @{ $m{to} }; die "the mail server did not answer on the submission port\n" if $s->{smtp_down}; push @{ $s->{sent} }, { %m }; return { queued => '2.0.0 Ok: queued as 4F2B1C0D3E' } }
+}
+my $msg1 = "From: Bob <bob\@example.com>\r\nTo: ann\@example.com\r\nSubject: =?UTF-8?B?THVuY2g/?=\r\nDate: Thu, 24 Dec 2026 10:40:12 +0100\r\nMessage-ID: <l1\@example.com>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nNoon?\r\n";
+sub mailbox () {
+    return { INBOX => { attrs => [], messages => { 1 => { raw => "From: a\@example.com\r\nTo: ann\@example.com\r\nSubject: old\r\nDate: Mon, 1 Dec 2026 08:00:00 +0000\r\n\r\nfirst\r\n", flags => ['\Seen'] },
+                                                   2 => { raw => $msg1, flags => [] }, 3 => { raw => $mixed =~ s/you\@example\.com/ann\@example.com/r, flags => ['\Seen', '\Flagged'] } } },
+             Sent => { attrs => ['\sent'], messages => {} }, Trash => { attrs => ['\trash'], messages => { 7 => { raw => "Subject: junk\r\n\r\nx\r\n", flags => [] } } },
+             Lists => { attrs => [], messages => {} } };
+}
+
+my $store = FakeStore->new;
+my $mail = FakeMail->new(folders => mailbox(), quota => { bytes => 3145728, limit_bytes => 1073741824 });
+my @made;
+my $t = Test::Mojo->new('Hearth::API::App');
+my $app = $t->app;
+$app->hearth({ base_domain => 'example.com', features => { api => { enabled => 1, mail_host => '198.51.100.141' }, identity => {}, web => {}, mail => { enabled => 1, domains => ['example.com'] } } });
+$app->identity($store);
+$app->mail_client(sub (%o) { push @made, { %o }; return $mail });
+my $R = { Authorization => 'Bearer ' . ('r' x 48) };
+my $W = { Authorization => 'Bearer ' . ('w' x 48) };
+
+# ---- the records are registered
+ok((grep { $_->{id} eq 'mail-send' && $_->{path} eq '/mail/send' && $_->{scope} eq 'write' && $_->{status} == 202 } @{ $app->abilities }), 'the mail abilities are registered from the contract');
+is scalar(grep { $_->{path} =~ m{^/mail/} } @{ $app->abilities }), 9, 'nine of them';
+
+# ---- the mailboxes, and the token's life
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(200)->json_is('/total', 4)->json_is('/items/0/name', 'INBOX')->json_is('/items/0/role', 'inbox')->json_is('/items/0/messages', 3)->json_is('/items/0/unseen', 1)
+  ->json_is('/items/1/role', 'sent')->json_is('/items/2/role', 'trash')->json_is('/items/3/name', 'Lists')->json_is('/items/3/role', undef);
+is scalar @{ $store->{minted} }, 1, 'one token minted for the call';
+my $tok = $store->{minted}[0];
+is_deeply [ @$tok{qw(kind client_id session_id account_id seconds)} ], [ 'access', 'hearth-api', undef, 1, 120 ], 'an access token of hearth-api, no session, two minutes';
+ok !exists $tok->{scope}, 'no scope named (the column\'s default): it is not an API token -- no session, so the resolver never takes it';
+is_deeply $store->{dropped}, [ $tok->{token} ], 'and deleted when the call was answered';
+is $mail->{token}, $tok->{token}, 'the client signed in with it';
+is_deeply [ @{ $made[0] }{qw(host name smtp_name timeout)} ], [ '198.51.100.141', 'imap.example.com', 'smtp.example.com', 20 ], 'the client made from the settings';
+is_deeply [ grep { /^(login|logout)/ } @{ $mail->{log} } ], [ 'login ann@example.com', 'logout' ], 'signed in as the person, signed out after';
+$t->get_ok('/api/v1/mail/mailboxes' => $W)->status_is(200)->json_is('/total', 4); is scalar @{ $store->{minted} }, 2, 'a session token mints one too'; is $store->{minted}[1]{session_id}, undef, 'still bound to no session';
+$t->get_ok('/api/v1/mail/mailboxes')->status_is(401)->json_is('/error', 'not signed in');
+
+# ---- the list: newest first, paging, the search, the shape of a row
+$t->get_ok('/api/v1/mail/messages' => $R)->status_is(200)->json_is('/mailbox', 'INBOX')->json_is('/total', 3)->json_is('/next', undef)
+  ->json_is('/items/0/uid', 3)->json_is('/items/0/has_attachments', JSON::PP::true)->json_is('/items/0/flags/flagged', JSON::PP::true)->json_is('/items/0/flags/seen', JSON::PP::true)
+  ->json_is('/items/1/uid', 2)->json_is('/items/1/subject', 'Lunch?')->json_is('/items/1/from', 'Bob <bob@example.com>')->json_is('/items/1/date', '2026-12-24T09:40:12Z')->json_is('/items/1/flags/seen', JSON::PP::false)->json_is('/items/1/has_attachments', JSON::PP::false)
+  ->json_is('/items/2/uid', 1)->json_is('/items/2/date', '2026-12-01T08:00:00Z');
+ok !exists $t->tx->res->json->{items}[1]{text}, 'a row carries no body';
+$t->get_ok('/api/v1/mail/messages?limit=2' => $R)->status_is(200)->json_is('/total', 3)->json_is('/next', 2)->json_has('/items/1')->json_hasnt('/items/2');
+$t->get_ok('/api/v1/mail/messages?limit=2&before=2' => $R)->status_is(200)->json_is('/items/0/uid', 1)->json_is('/next', undef)->json_is('/total', 3);
+$t->get_ok('/api/v1/mail/messages?q=noon' => $R)->status_is(200)->json_is('/total', 1)->json_is('/items/0/uid', 2);
+like $mail->{log}[-2], qr/^uids q=noon$/, 'the words go to the server\'s search';
+$t->get_ok('/api/v1/mail/messages?mailbox=Lists' => $R)->status_is(200)->json_is('/total', 0)->json_is('/items', []);
+$t->get_ok('/api/v1/mail/messages?mailbox=Nope' => $R)->status_is(404)->json_is('/error', 'no mailbox named Nope');
+is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped on a failure too';
+$t->get_ok('/api/v1/mail/messages?mailbox=' . ('x' x 300) => $R)->status_is(400)->json_like('/error', qr/at most 255/);
+
+# ---- a message read, an attachment downloaded
+$t->get_ok('/api/v1/mail/messages/2' => $R)->status_is(200)->json_is('/uid', 2)->json_is('/mailbox', 'INBOX')->json_is('/subject', 'Lunch?')->json_is('/from_address', 'bob@example.com')
+  ->json_is('/text', "Noon?\n")->json_is('/text_from', 'plain')->json_is('/attachments', [])->json_is('/message_id', '<l1@example.com>')->json_is('/date', '2026-12-24T09:40:12Z')->json_is('/flags/seen', JSON::PP::false);
+is_deeply $mail->{folders}{INBOX}{messages}{2}{flags}, [], 'reading did not mark it read';
+$t->get_ok('/api/v1/mail/messages/3' => $R)->status_is(200)->json_is('/text', 'See the menu.')->json_is('/attachments/0/name', 'menu.pdf')->json_is('/attachments/1/type', 'image/png');
+$t->get_ok('/api/v1/mail/messages/3/attachments/1' => $R)->status_is(200)->content_type_is('application/pdf')->header_is('Content-Disposition', 'attachment; filename="menu.pdf"')->content_is("%PDF-1.4\n");
+$t->get_ok('/api/v1/mail/messages/3/attachments/3' => $R)->status_is(404)->json_like('/error', qr/no attachment 3 \(it has 2\)/);
+$t->get_ok('/api/v1/mail/messages/2/attachments/1' => $R)->status_is(404)->json_like('/error', qr/no attachment 1$/);
+$t->get_ok('/api/v1/mail/messages/9' => $R)->status_is(404)->json_is('/error', 'no such message');
+$t->get_ok('/api/v1/mail/messages/abc' => $R)->status_is(400)->json_is('/error', 'the uid is a whole number');
+
+# ---- sending: the sender rule, the copy in Sent, the audit, the refusals
+my $n_audit = @{ $store->{audit} };
+$t->post_ok('/api/v1/mail/send' => $R => json => { to => 'bob@example.com', text => 'hi' })->status_is(403)->json_is('/error', 'this token may only read');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => ['bob@example.com', 'carol@example.com'], cc => 'dave@example.com', subject => "Lunch\x{e9}", text => "Noon it is.\n", in_reply_to => 'l1@example.com' })
+  ->status_is(202)->json_is('/from', 'ann@example.com')->json_is('/to', ['bob@example.com', 'carol@example.com'])->json_is('/cc', ['dave@example.com'])->json_is('/bcc', [])->json_like('/message_id', qr/^<.+\@example\.com>$/)->json_is('/queued', '2.0.0 Ok: queued as 4F2B1C0D3E')->json_is('/saved_to', 'Sent');
+my $sent = $mail->{sent}[-1];
+is_deeply [ @$sent{qw(email from)} ], [ 'ann@example.com', 'ann@example.com' ], 'the SASL identity is the account, the envelope sender the from'; is_deeply $sent->{to}, [qw(bob@example.com carol@example.com dave@example.com)], 'every recipient in the envelope';
+is $sent->{token}, $store->{minted}[-1]{token}, 'sent with a token minted for the call'; is $store->{dropped}[-1], $sent->{token}, 'and dropped after';
+my $sl = $sent->{message} =~ s/\r\n/\n/gr;
+like $sl, qr/^From: Ann <ann\@example\.com>$/m, 'the From line carries the account\'s name'; like $sl, qr/^In-Reply-To: <l1\@example\.com>$/m, 'in_reply_to gets its brackets'; like $sl, qr/^Subject: =\?UTF-8\?/m;
+like $sl, qr/^To: bob\@example\.com, carol\@example\.com$/m, 'To in the headers'; like $sl, qr/^Cc: dave\@example\.com$/m, 'Cc in the headers'; unlike $sl, qr/^Bcc:/mi, 'never a Bcc line';
+my ($copy) = values %{ $mail->{folders}{Sent}{messages} }; is $copy->{raw}, $sent->{message}, 'the copy in Sent is the message as sent'; is_deeply $copy->{flags}, ['\Seen'], 'read';
+is $store->{audit}[-1]{event}, 'mail.sent', 'audited'; is_deeply [ @{ $store->{audit}[-1]{details} }{qw(from recipients via)} ], [ 'ann@example.com', 3, 'api' ], 'from, how many, via api'; ok !grep({ /Noon/ } values %{ $store->{audit}[-1]{details} }), 'never the text';
+# the addresses the account may send as: its own domain, an alias (blocked or not), a catch-all; another account's address no
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'Shop@Ann.example.com', text => 'x' })->status_is(202)->json_is('/from', 'shop@ann.example.com');
+like $mail->{sent}[-1]{message} =~ s/\r\n/\n/gr, qr/^From: Ann <shop\@ann\.example\.com>$/m, 'a masked address at the own domain, lower-cased';
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'old@example.com', text => 'x' })->status_is(202, 'a blocked alias of hers may still be written from');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', from => 'anything@catch.example.com', text => 'x' })->status_is(202, 'an address her catch-all takes');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'bob@example.com', text => 'x' })->status_is(400)->json_like('/error', qr/^you may send only from your own addresses: ann\@example\.com, anything\@ann\.example\.com, an alias or a catch-all of yours/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'stranger@elsewhere.example.net', text => 'x' })->status_is(400)->json_like('/error', qr/your own addresses/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'ann@example.com', from => 'not an address', text => 'x' })->status_is(400)->json_is('/error', "from: 'not an address' is not an address");
+is scalar(grep { $_->{event} eq 'mail.sent' } @{ $store->{audit} }), 4, 'four sends audited, the refused ones not';
+# the body's shape
+$t->post_ok('/api/v1/mail/send' => $W => json => { text => 'x' })->status_is(400)->json_is('/error', 'to: at least one recipient');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => [], text => 'x' })->status_is(400)->json_is('/error', 'to: at least one recipient');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'nope', text => 'x' })->status_is(400)->json_is('/error', "to: 'nope' is not an address");
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => [ { a => 1 } ] })->status_is(400)->json_like('/error', qr/^to: every recipient is an address/);
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => [ map { "r$_\@example.com" } 1 .. 101 ] })->status_is(400)->json_is('/error', 'at most 100 recipients in all');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', subject => [1] })->status_is(400)->json_is('/error', 'subject is a string');
+$t->post_ok('/api/v1/mail/send' => $W => '[1]')->status_is(400)->json_is('/error', 'the body must be a JSON object');
+# the server's refusals: a recipient it will not take is the client's fault (400, its words); a server down is 502
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'nobody@example.com', text => 'x' })->status_is(400)->json_like('/error', qr/^the mail server refused a recipient: 550 5\.1\.1/);
+is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped on a refusal';
+{ local $mail->{smtp_down} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(502)->json_is('/error', 'the message was not sent: the mail server did not answer on the submission port') }
+# a copy that cannot be saved does not unsend the message
+{ local $mail->{bad_login} = 1; $t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(202)->json_is('/saved_to', undef, 'sent, no copy: saved_to is null') }
+
+# ---- move, flags, delete
+$mail->{folders} = mailbox();
+$t->post_ok('/api/v1/mail/messages/2/move' => $R => json => { to => 'Lists' })->status_is(403);
+$t->post_ok('/api/v1/mail/messages/2/move' => $W => json => { to => 'Lists' })->status_is(200)->json_is('/uid', 2)->json_is('/mailbox', 'INBOX')->json_is('/to', 'Lists')->json_is('/new_uid', 101);
+ok !$mail->{folders}{INBOX}{messages}{2}, 'gone from INBOX'; ok $mail->{folders}{Lists}{messages}{101}, 'in Lists';
+$t->post_ok('/api/v1/mail/messages/101/move' => $W => json => { mailbox => 'Lists', to => 'Archive' })->status_is(200)->json_is('/to', 'Archive'); ok $mail->{folders}{Archive}, 'a folder that was not there is made';
+$t->post_ok('/api/v1/mail/messages/1/move' => $W => json => {})->status_is(400)->json_is('/error', 'to: the folder to move the message to');
+$t->post_ok('/api/v1/mail/messages/1/move' => $W => json => { to => 'INBOX' })->status_is(400)->json_is('/error', 'the message is in that folder already');
+$t->post_ok('/api/v1/mail/messages/99/move' => $W => json => { to => 'Lists' })->status_is(404)->json_is('/error', 'no such message');
+$t->post_ok('/api/v1/mail/messages/1/flags' => $W => json => { seen => JSON::PP::false, flagged => 'true' })->status_is(200)->json_is('/flags/seen', JSON::PP::false)->json_is('/flags/flagged', JSON::PP::true)->json_is('/flags/answered', JSON::PP::false);
+is_deeply $mail->{folders}{INBOX}{messages}{1}{flags}, ['\Flagged'], 'the flags on the server';
+$t->post_ok('/api/v1/mail/messages/1/flags' => $W => json => { answered => 1 })->status_is(200)->json_is('/flags/answered', JSON::PP::true)->json_is('/flags/flagged', JSON::PP::true, 'a flag not named is kept');
+$t->post_ok('/api/v1/mail/messages/1/flags' => $W => json => {})->status_is(400)->json_like('/error', qr/^nothing to change/);
+$t->post_ok('/api/v1/mail/messages/1/flags' => $W => json => { seen => 1, mailbox => 'Nope' })->status_is(404);
+my $n2 = @{ $store->{audit} };
+$t->delete_ok('/api/v1/mail/messages/3' => $W)->status_is(200)->json_is('/trashed', JSON::PP::true)->json_is('/to', 'Trash')->json_is('/deleted', JSON::PP::false)->json_is('/new_uid', 101);
+ok !$mail->{folders}{INBOX}{messages}{3}, 'out of INBOX'; ok $mail->{folders}{Trash}{messages}{101}, 'in the Trash'; is scalar @{ $store->{audit} }, $n2, 'a move to the Trash is not audited';
+$t->delete_ok('/api/v1/mail/messages/101?mailbox=Trash' => $W)->status_is(200)->json_is('/deleted', JSON::PP::true)->json_is('/trashed', JSON::PP::false)->json_is('/mailbox', 'Trash');
+ok !$mail->{folders}{Trash}{messages}{101}, 'gone for good'; is $store->{audit}[-1]{event}, 'mail.deleted', 'and audited'; is_deeply [ @{ $store->{audit}[-1]{details} }{qw(mailbox uid)} ], [ 'Trash', 101 ];
+$t->delete_ok('/api/v1/mail/messages/3' => $R)->status_is(403, 'a read token deletes nothing');
+# no Trash on the server: one is made
+delete $mail->{folders}{Trash};
+$t->delete_ok('/api/v1/mail/messages/1' => $W)->status_is(200)->json_is('/to', 'Trash'); ok $mail->{folders}{Trash}, 'the Trash made';
+
+# ---- usage
+$t->get_ok('/api/v1/mail/usage' => $R)->status_is(200)->json_is('/bytes', 3145728)->json_is('/limit_bytes', 1073741824)->json_is('/percent', 0)->json_is('/messages', 2)->json_is('/unseen', 2)->json_has('/limits')->json_has('/usage');
+{ local $mail->{quota} = undef; $t->get_ok('/api/v1/mail/usage' => $R)->status_is(200)->json_is('/bytes', undef)->json_is('/percent', undef, 'a server without quotas: nulls') }
+{ local $mail->{quota} = { bytes => 900, limit_bytes => 1000 }; $t->get_ok('/api/v1/mail/usage' => $R)->json_is('/percent', 90) }
+
+# ---- the failures around the connection
+{ local $mail->{bad_login} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(502)->json_is('/error', 'could not open your mailbox: could not sign in to the mail server'); is $store->{dropped}[-1], $store->{minted}[-1]{token}, 'the token is dropped when the sign-in fails' }
+{ local $store->{no_db} = 1; $t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(500)->json_like('/error', qr/^could not make a token for the mailbox: no database/) }
+$app->hearth({ base_domain => 'example.com', features => { api => { enabled => 1 }, identity => {}, web => {} } });
+$t->get_ok('/api/v1/mail/mailboxes' => $R)->status_is(503)->json_is('/error', 'no mail server is known to this node: set features.api.mail_host');
+$t->post_ok('/api/v1/mail/send' => $W => json => { to => 'bob@example.com', text => 'x' })->status_is(503)->json_like('/error', qr/^no mail server is known/);
+
+done_testing;
