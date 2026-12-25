@@ -403,6 +403,9 @@ holds at once. For the page to know the default, every drive node records its ef
 
 ## What a folder uses: a running total
 
+(A folder in the blobs-v1 layout -- "The layout on disk" below -- has no running total: its rows are summed wherever
+the use is read, and nothing below applies to it. What follows is the tree layout's.)
+
 What each folder holds is **`drive.usage`** (migration 003: bytes, files, when it was counted, owned by the
 account), a running total rather than a walk of the folder on every request -- a folder with hundreds of
 thousands of files would make every WebDAV `PUT` slow. The daemon **adds and subtracts what it knows**: the
@@ -501,6 +504,38 @@ is the one API over all of it (`root_of`, `child`, `children`, `resolve`, `path_
 (the search, the shares and the facts read it) and the Store keeps it in step -- a trashed item's rel is
 `.Trash/<item_id>/<name>`, out of every live path's way; it goes in release 3.
 
+**The page serves both layouts.** Every handler of the page (`Hearth::Drive::App`) keeps its tree code and hands a
+converted account to `Hearth::Drive::Rows` -- the marker decides, per account, on every request -- so a suite may hold
+converted and unconverted folders side by side for the release. Over the rows: the listings come from `children`
+(folders first, then files, each by name regardless of case), the breadcrumbs from the parent chain, the tree's
+arrows from the folder rows, search and `/api/find` from the rows (`find`, the index's haystack: no sweep needed, the
+rows are the truth), the Storage bar from the rows' sum; an upload is a new row whose bytes go to `tmp/` and are
+renamed into `blobs/` when whole, the extractor reading them at once; New folder, Rename, Move, Trash, Restore, Delete
+for good and Empty are row updates; the zip streams the blobs under the rows' names. **A download is nginx's**: the
+daemon answers `/d/<path>`, `/i/<id>` and a link's `/s/<token>` with the headers -- `Content-Disposition` with the real
+name, the type from the name, `ETag "<uuid>-<mtime>"`, the quick view's policy for an inline picture or text -- and
+`X-Accel-Redirect` to the internal location `/_hearth/drive_blob/` over the root, which nginx serves itself (sendfile,
+ranges); the drive site tells the daemon the request came through nginx (`X-Hearth-Accel: 1`), and a daemon reached
+without nginx (a test) streams the blob itself with the same headers. **Shares and grants name their row** (`item_id`),
+so a link or a grant made on a converted account follows a rename or a move and dies with the item (a link of a path
+that was never matched at the conversion resolves by path, as before). **Ids everywhere**: every JSON answer carries
+the item's `id` and `parent_id`, and every door takes `id=` beside `path=` -- also on a folder still in the tree layout,
+where the id is the index's row id (null until the index has seen the entry); `/i/<id>` downloads by id. **Dot names**
+(`._*`, `.DS_Store`, anything a synced device hid) are stored, found by their exact path and served, and left out of
+the listings unless `?all=1` asks. **The trash** is rows: Restore and Delete for good take the item's id (two
+`report.pdf` may sit in the trash together; a name the trash holds once still works), and `GET /trash` says `id`,
+`deleted_at`, `deleted_from`. **What a converted folder uses is its rows** (the sum of the file rows, the trash
+included), read by the page, `hearth drive accounts|quota|recount`, the doctor, the admin page and the API alike
+(`Hearth::Quotas::usage_source`): a WebDAV daemon writing through the Store never has to keep the running total in
+step; `drive.usage` is the tree layout's mechanism alone.
+
+**WebDAV on a converted account, this release.** nginx's dav module serves names on the disk, and a converted folder
+has none, so `/dav-auth` answers 403 with `X-Hearth-Dav: off` and the words "WebDAV for this account comes back with
+the webdav feature" for an account in blobs-v1: a mounted drive sees 403 Forbidden until the `webdav` feature (the
+next release) serves `drive.<bd>/dav/` and `webdav.<bd>/` from the rows. The page's **Sync to a device** says so; a
+folder still in the tree layout keeps its door. The API's account answer already names the address a device will
+mount (`drive.webdav_url`: `https://webdav.<bd>/`).
+
 **Converting.** One explicit verb per suite, never a side effect of an upgrade (33 nodes upgrading must not
 rearrange the NAS):
 
@@ -574,8 +609,8 @@ ann@example.com: now using 248.3 MB of 10 GB in 312 files
 ## The verbs
 
 ```
-hearth drive status | url                     is the page's daemon answering (and the index: files, read, last sweep); where it is served
-hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash, when counted -- never a name
+hearth drive status | url                     is the page's daemon answering (and the index: files, read, last sweep; how many accounts are in each layout, the last fsck); where it is served
+hearth drive accounts [--json]                who has files: how many, how much, the limit, the trash (the rows of a converted account), when counted, the layout (--json) -- never a name
 hearth drive quota <email> [<size>|default]   one account's limit and use
 hearth drive recount [<email>]                count the folders again
 hearth drive shares [<email>] [--json]        every public link
@@ -604,8 +639,9 @@ is exactly `<root>/<id>` is ever removed.
 `/etc/nginx/conf.d/hearth-drive.conf` (the WebDAV lock table, `dav_ext_lock_zone`; nginx is reloaded
 when it changes), the site `drive.<base_domain>` with the `/dav/` location (`dav_methods PUT DELETE
 MKCOL COPY MOVE`, `dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK`, `alias <root>/$hearth_account/`,
-`create_full_put_path`, `autoindex` for a browser's look) and the public `/s/` location (`auth_request
-off`, the identity headers emptied), every active account's folder on apply (so a client finds something
+`create_full_put_path`, `autoindex` for a browser's look), the internal `/_hearth/drive_blob/` location over the root
+(a converted account's downloads, by `X-Accel-Redirect`; the site passes `X-Hearth-Accel: 1` to the daemon) and the
+public `/s/` location (`auth_request off`, the identity headers emptied), every active account's folder on apply (so a client finds something
 to mount before the first visit to the page), and the schema `drive` (quotas, shares, usage, grants, the file index,
 the tree and the locks). Under the account folders of a converted account: `.hearth-layout`, `blobs/`, `tmp/`, `lost/`.
 Units: `hearth-drive.service`, `hearth-drive-purge.timer`, `hearth-drive-index.timer`. Packages:
@@ -622,3 +658,7 @@ feature's (`docs/search.md`).
 The **`hearth`** job (`docs/metrics-exposed.md`): the daemon answers `/metrics` -- requests by method and status
 class, a latency histogram, requests in flight, `hearth_build_info` with the hearthd it runs -- and nginx serves it
 to `fleet.metrics` alone as `/_hearth/metrics/drive/` on the node's default server (by address, any Host), no login.
+Its own gauges, from the last `hearth drive fsck` of the whole suite (its counts are kept in `drive.settings`; 0 until
+it has run once -- the doctor notes a converted account with no fsck yet): `hearth_drive_orphans` (blobs without a
+row), `hearth_drive_tmp_stale` (writes in progress older than a day) and `hearth_drive_fsck_timestamp_seconds` (when
+it ran). `--fix` sets the orphans aside and drops the stale writes, and the counts it records say so.
