@@ -82,6 +82,16 @@ sub counts ($self) {
     return \%n;
 }
 
+# the accounts (not deleted) and the alias rows (and how many of those are blocked) by the domain of the address: { 'example.com'
+# => { accounts, aliases, blocked }, 'ann.example.com' => { aliases, blocked }, ... } -- the admin's list of mail domains adds up a
+# domain and the own domains under it
+sub domain_counts ($self) {
+    my %n;
+    for my $r (@{ $self->{dbh}->selectall_arrayref(q{SELECT lower(split_part(email, '@', 2)), count(*) FROM identity.accounts WHERE status <> 'deleted' GROUP BY 1}) }) { $n{ $r->[0] }{accounts} = $r->[1] + 0 }
+    for my $r (@{ $self->{dbh}->selectall_arrayref(q{SELECT lower(split_part(address, '@', 2)), count(*), count(*) FILTER (WHERE NOT enabled) FROM identity.aliases GROUP BY 1}) }) { $n{ $r->[0] }{aliases} = $r->[1] + 0; $n{ $r->[0] }{blocked} = $r->[2] + 0 }
+    return \%n;
+}
+
 sub roles_of ($self, $id) {
     return map { $_->[0] } @{ $self->{dbh}->selectall_arrayref('SELECT role FROM identity.account_roles WHERE account_id = ? ORDER BY role', undef, $id) };
 }

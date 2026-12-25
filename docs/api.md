@@ -148,18 +148,21 @@ Phase 1 (this release) is the door and the account, served from the identity sto
 | addresses and blocks | the account's own domain and every masked address seen (with its blocked state), the blocks, block and unblock an address, the footer switch (the block link and the reply line in incoming mail -- the reply identity itself is the suite's setting, `features.mail.reply_identity`, with no switch per account) |
 | drive | the account's files, relayed to the drive app (below): list, tree, item, find, download, upload, mkdir, rename, move, trash (list, restore, destroy, empty), shares and grants, shared with me, zip |
 | notes | the account's notes, relayed to the notes app: list, create, get, update, delete, restore, versions, notebooks, export |
+| calendar | the account's calendars and events, relayed to the calendar app's JSON family ("Calendar", below): calendars list/create, the events of a range (one row per occurrence), one event or one occurrence of a series, add, change, delete, the settings, the AI's suggestions |
+| contacts | the account's address book, relayed to the contacts app's JSON family ("Contacts", below): the books, the paged list with its filters, one card (as JSON or as a .vcf), add, change, trash and restore, labels, favorites, an import |
 | search | one search over everything the suite runs, relayed to the search app |
 | mail | the mailbox as the person over IMAP and submission ("Mail", below): the folders, the messages of a folder (headers; the server's search), one message with its text and attachments, an attachment's bytes, send, move, flags, delete to the Trash, the mailbox's use |
-| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity |
+| admin | accounts (search, show, invite, status, password or reset link, roles, limits, delete with the address typed), the fleet (overview, node, problems, features, certificates, backups, mail, the hearthd versions), the requests (list, add, cancel: every button of the admin page), activity, the mail domains ("The mail domains", below) |
 
 Phase 2 brought the person's data through the one address: mail as the person over IMAP and submission with
 XOAUTH2 ("Mail", below), the drive, notes and search relayed to their daemons with the token ("The relay",
-below). Later phases: calendar and contacts, the admin's mail domains, OAuth 2.1 for apps and AI clients with a
-consent screen, and MCP at `api.<base_domain>/mcp`.
+below). Phase 3 added the calendar and the contacts the same way (each app grew a JSON family beside its pages,
+"Calendar" and "Contacts" below) and the administrator's mail domains. Later phases: OAuth 2.1 for apps and AI
+clients with a consent screen, and MCP at `api.<base_domain>/mcp`.
 
-## Drive, Notes, Search: the relay
+## Drive, Notes, Calendar, Contacts, Search: the relay
 
-The drive, notes and search abilities do nothing themselves: each is **relayed** (`Hearth::API::Relay`) to the
+The drive, notes, calendar, contacts and search abilities do nothing themselves: each is **relayed** (`Hearth::API::Relay`) to the
 app's own route on a node that runs the feature, through the feature's own site -- `GET /api/v1/drive/list` is
 `GET https://drive.<bd>/api/list` with the caller's `Authorization` header passed through unchanged (the token is
 checked at every hop: nginx's `auth_request` to the login, then the app itself), `Accept: application/json` (the
@@ -201,6 +204,44 @@ download), `GET /notes/{id}`, `PUT /notes/{id} {title, body, revision, ...}` (40
 revision is stale), `DELETE /notes/{id}` (to the trash), `POST /notes/{id}/restore`, `GET /notes/{id}/versions`,
 `GET /notebooks` -- the app's `/api/notes` family as it is, the JSON bodies passed through.
 
+**Calendar** (`Hearth::API::Calendar`; the app's JSON family in `docs/calendar.md`, "The JSON routes"): the calendar
+app does everything over CalDAV as the account, exactly as its pages do, so a phone, the page and a call never
+disagree. `GET /calendar/calendars` (slug, name, colour; `timezone`), `POST /calendar/calendars {name}` (201), `GET
+/calendar/events?from=&to=&calendar=` (every occurrence that touches the days from..to, both included -- today and
+thirty days on by default, 400 days at most -- one row each: a series is expanded, every occurrence but its first
+carries `recurrence_id`, the key the next three take to name that one occurrence; `changed` marks one a client changed
+on its own), `POST /calendar/events {calendar, title, start, end, all_day, location, description, repeat}` (201; the
+first calendar when none is named; an end left out is an hour or a day after the start; `repeat` daily, weekly,
+monthly, yearly), `GET /calendar/events/{calendar}/{file}[?recurrence_id=]` (the event with every field, `repeat`
+none|daily|weekly|monthly|yearly|custom and the raw `rrule`, the etag), `PATCH ...` (a key given is set, the rest
+stays; a start alone moves the end with it; with `recurrence_id` the one occurrence changes -- a RECURRENCE-ID override
+in the same file -- else the series; `etag` in the body refuses the change over someone else's with 409 and the stored
+event in `current`), `DELETE ...[?recurrence_id=&etag=]` (the file, or an EXDATE on the master; `deleted` event,
+series or occurrence), `GET/PUT /calendar/settings` (the suite's zone and week start -- the calendar keeps none per
+account -- and the account's mail-links switches; the PUT sets `mail_links`; automatic proposals are agreed to on the
+page), `GET /calendar/suggestions`, `POST /calendar/suggestions/{token}/save|dismiss` (the AI's proposals from
+incoming mail, for an account that turned them on; 404 on a suite whose calendar AI is off). **Times** are ISO 8601
+with the offset of the suite's calendar zone (`2026-01-20T16:00:00+01:00`) and are taken the same way (an offset or
+`Z` honoured, none meaning that zone); a whole-day event has dates with the end exclusive, as iCalendar has it (one
+day on the 15th: start `2026-01-15`, end `2026-01-16`). An event is named by its calendar's slug and its file (how
+CalDAV stores it), never by the uid alone.
+
+**Contacts** (`Hearth::API::Contacts`; the app's JSON family in `docs/contacts.md`, "The JSON routes"): over CardDAV as
+the account, as the page. `GET /contacts/books` (and the trash book), `GET /contacts?q=&label=&starred=1&limit=&offset=`
+(the list the page shows, searched and filtered the same way, a hundred at a time, `next` the next offset; each row a
+summary with the first email and phone on their own), `POST /contacts {given, family, prefix, additional, suffix | name,
+nickname, org, title, birthday, note, emails, tels, urls, addresses, labels, starred}` (201; emails, tels and urls
+are lists of plain values or of `{value, type, pref}`), `GET /contacts/{uid}` (every field the page knows; the photo's
+type and size, not its bytes; `Accept: text/vcard` answers the card itself), `PATCH /contacts/{uid}` (a key given is
+set, a list given replaces its list, the rest -- a phone's own fields too -- stays; `etag` in the body refuses the change
+over a phone's with 409 and the stored card in `current`), `DELETE /contacts/{uid}` (to the Trash book), `GET
+/contacts/trash`, `POST /contacts/{uid}/restore`, `GET /contacts/labels` (in use, with counts), `POST
+/contacts/{uid}/labels {labels}`, `DELETE /contacts/{uid}/labels/{label}`, `POST|DELETE /contacts/{uid}/star` (the
+Favorites: the category Starred, a group on a phone), `GET /contacts/{uid}/vcard` (text/vcard, a download), `POST
+/contacts/import` (a .vcf or a Google CSV: `{text, book, name}` as JSON, the file as the body with its type, or a
+multipart `file`; a card there already is left alone). `/contacts/books`, `trash`, `labels` and `import` are routed
+before `/contacts/{uid}`, so a card whose uid is one of those four words is reached through the page only.
+
 **Search** (`Hearth::API::Search`; `docs/search.md`): `GET /search?q=&in=&from=&to=` -- the app's `/api/search`:
 the sources the node has, the range, and per source the total, the hits and an error line when one could not be
 asked.
@@ -209,7 +250,7 @@ asked.
 response, status, notes -- live in **`Hearth::API::Abilities`**, the contract, with no code attached, so
 the login daemon can read them for the account page with no API running (`visible(@roles)` is what an
 account may use: everything for the admin role, the user abilities for everyone else). At the API
-daemon's startup `Hearth::API::Auth`, `::Account`, `::Drive`, `::Notes`, `::Search` and `::Admin` register them, in that order, with
+daemon's startup `Hearth::API::Auth`, `::Account`, `::Mail`, `::Drive`, `::Notes`, `::Calendar`, `::Contacts`, `::Search` and `::Admin` register them, in that order, with
 `$app->ability(%record, handler => ...)` (`lib/Hearth/API/App.pm`: the one way a route is added;
 `ability()` prepends `/api/v1`, derives the guard from `who`, keeps the record), each binding the handler
 named after the id in its own module: `block-address` runs `Hearth::API::Account::block_address`, and a
@@ -284,6 +325,24 @@ server's certificate is not trusted (it must carry the name imap.example.com)").
 `libmail-imapclient-perl`, `libio-socket-ssl-perl` and `libemail-mime-perl` (the feature's packages, installed by
 `hearth apply`) and a way to 993 and 587 on the mail server -- on a pool, the mail nodes' firewall opens them
 to the nodes the API runs on as it does for the web pool's Roundcube.
+
+## The mail domains
+
+The administrator's `GET /admin/domains` and `GET /admin/domains/{domain}` (`Hearth::API::Admin`, on the admin token
+like every admin ability) say what the admin page's Mail card knows and a little more, per mail domain -- the base
+domain and every domain of `features.mail.domains`: how many accounts have their address there, how many alias rows
+sit at the domain and at the own domains under it (`<local>.<domain>`: an account's masked addresses, aliases,
+forwards, catch-alls) and how many of those are blocked (counted in the suite's database by `Hearth::Identity::Store`'s
+`domain_counts`), the DKIM selectors the mail nodes report in their facts (`fleet.facts`, written every minute:
+which selector signs, which is next or retiring, which nodes hold the key, `key_everywhere`), the mail host and the
+DMARC policy the mail feature is set to. The facts now carry each selector's public key as well, so the API node can
+ask DNS whether the record out there is the one the nodes sign with: `show-domain` always does (the first nameserver
+of `/etc/resolv.conf`, two seconds a question, `Hearth::DNS::Probe`), `list-domains` only with `check=1` (a suite with
+many domains would otherwise wait on a lookup per record); `dns` then holds the MX records (`points_here` when one
+names the mail host), the SPF TXT, the DMARC TXT with its policy, and on each selector row `published` (true, false, or
+null when the nodes' facts carry no key -- hearthd before this version on the mail nodes) and `record_present`. Nothing
+is changed through these two: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail
+dkim rotate` for now.
 
 ## The reference
 
@@ -362,9 +421,13 @@ grouped by what it is about: `account show|set|activity`, `addresses list`, `blo
 `sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`; the apps
 through the API, `drive ls|tree|show|find|get|put|mkdir|mv|rename|rm|trash|restore|destroy|empty-trash|shares|share|
 unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versions|notebooks|export`, `search <words>
-[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`; and for an administrator `admin accounts
+[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`, `cal ls|mkcal|events|show|new|edit|rm|settings|set|suggestions|save-suggestion|dismiss-suggestion`
+(`cal new "Dentist" --start 2026-01-20T16:00 --calendar family`; `cal events --from 2026-01-01 --to 2026-01-31`; `cal rm family 7f3a9c.ics
+--recurrence-id 20260121T090000` takes one occurrence out), `contacts books|ls|show|new|edit|rm|trash|restore|labels|label|unlabel|star|unstar|vcard|import`
+(`contacts new --given Ann --family Other --emails ann@example.com --labels Friends`; `contacts label <uid> Work Friends`; `contacts import @contacts.vcf`;
+`contacts vcard <uid> -o ann.vcf`); and for an administrator `admin accounts
 list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
-show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`.
+show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`, `admin domains [--check 1]`, `admin domain <domain>`.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
 is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two

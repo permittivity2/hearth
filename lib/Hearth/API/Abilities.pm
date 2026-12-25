@@ -4,14 +4,14 @@ use Carp ();
 
 # The contract of the API: every ability's record -- id, title, method, path, who, scope, summary, description,
 # parameters, example body and answer, status, notes -- in the order the reference shows them, with no code attached.
-# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Search and ::Admin register the routes from these records
+# Hearth::API::Auth, ::Account, ::Mail, ::Drive, ::Notes, ::Calendar, ::Contacts, ::Search and ::Admin register the routes from these records
 # at the API daemon's startup (Hearth::API::App's ability(), the one way a route is added), each binding the handler
 # named after the id: the ability `block-address` runs Hearth::API::Account::block_address. The login daemon loads this
 # module too, with no API running, for the account page's API section (docs/login.md): the abilities an account may
 # use, each with its page from Hearth::API::Reference. Nothing here touches a database.
 #
-#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, search, admin
-#   Hearth::API::Abilities::auth|account|mail|drive|notes|search|admin()  one module's records
+#   Hearth::API::Abilities::all()                 every record, in order: auth, account, mail, drive, notes, calendar, contacts, search, admin
+#   Hearth::API::Abilities::auth|account|mail|drive|notes|calendar|contacts|search|admin()  one module's records
 #   Hearth::API::Abilities::visible(@roles)       the records an account with these roles may use: every one for an
 #                                                 administrator, the user ones (who anyone | signed-in) for everyone else
 #   Hearth::API::Abilities::is_admin(@roles)      does the list hold the admin role
@@ -582,6 +582,240 @@ my @NOTES = (
     },
 );
 
+# ---- the calendar and the contacts: relayed to the apps' JSON families (Hearth::API::Calendar, ::Contacts; docs/api.md "Calendar", "Contacts") ---
+my $EVENT = '{"calendar": "family", "calendar_name": "Family", "color": "#2F6DB5", "file": "7f3a9c.ics", "uid": "7f3a9c", "etag": "\"a1b2\"", "title": "Dentist", "location": "Main St 3", "description": "Bring the card.", "start": "2026-01-20T16:00:00+01:00", "end": "2026-01-20T17:00:00+01:00", "all_day": false, "recurring": false, "repeat": "none", "rrule": null, "changed_occurrences": 0, "excluded_occurrences": 0, "recurrence_id": null, "changed": false, "sequence": 0, "created": "2026-01-02T09:00:00Z", "last_modified": "2026-01-02T09:00:00Z"}';
+my $TIMES = 'Times are ISO 8601 with the offset of the suite\'s calendar zone (`2026-01-20T16:00:00+01:00`); a whole-day event has dates, the end exclusive as iCalendar has it (one day on the 15th: start `2026-01-15`, end `2026-01-16`).';
+my @CALENDAR = (
+    {
+        id => 'calendars', title => 'List my calendars', method => 'GET', path => '/calendar/calendars', who => 'signed-in', scope => 'read',
+        summary => 'The account\'s calendars: slug, name, colour.',
+        description => 'The calendar app\'s own answer (calendar.<base_domain>/app/api/calendars), relayed as it is: every calendar of the account that takes events, as a phone sees them over CalDAV, each with the slug the other calendar abilities name it by, its name and its colour. `timezone` is the zone every time below is given in.',
+        response => '{"items": [{"slug": "family", "name": "Family", "color": "#2F6DB5"}], "total": 1, "timezone": "Europe/Berlin"}',
+        notes => [ 'Every calendar ability answers 503 `{"error": "no node runs calendar in this suite"}` when the suite has no calendar node, 502 when none can be reached, and 503 `{"error": "The calendar server did not answer: ..."}` when Radicale is down on the node asked.' ],
+    },
+    {
+        id => 'calendar-create', title => 'Make a calendar', method => 'POST', path => '/calendar/calendars', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A new calendar, named; a phone synced to the account sees it too.',
+        params => [ { name => 'name', in => 'body', required => 1, about => 'Its name, 1 to 100 characters; the slug is made from it.', example => 'Family' } ],
+        response => '{"slug": "family", "name": "Family"}',
+        notes => [ 'A calendar of that name there already answers 409.' ],
+    },
+    {
+        id => 'calendar-events', title => 'List events', method => 'GET', path => '/calendar/events', who => 'signed-in', scope => 'read',
+        summary => 'Every occurrence in a range of days, one row each; a series shows on each of its days.',
+        description => 'The occurrences of every calendar (or of one) that touch the days from `from` to `to`, both included -- today and the thirty days on when left out, 400 days at most -- in the order the day view has them. A series is expanded (the common rules; one the app does not expand shows its first day): every occurrence but the first carries `recurrence_id`, the key calendar-event, calendar-update and calendar-delete take to name that one occurrence; `changed` marks an occurrence a client changed on its own. ' . $TIMES,
+        params => [ { name => 'from', in => 'query', about => 'The first day (YYYY-MM-DD); today when left out.', example => '2026-01-01' },
+                    { name => 'to', in => 'query', about => 'The last day, included; thirty days after from when left out.', example => '2026-01-31' },
+                    { name => 'calendar', in => 'query', about => 'One calendar, by its slug; every one when left out.', example => 'family' } ],
+        response => '{"items": [{"calendar": "family", "calendar_name": "Family", "color": "#2F6DB5", "file": "7f3a9c.ics", "uid": "7f3a9c", "etag": "\"a1b2\"", "title": "Dentist", "location": "Main St 3", "description": "", "start": "2026-01-20T16:00:00+01:00", "end": "2026-01-20T17:00:00+01:00", "all_day": false, "recurring": false, "recurrence_id": null, "changed": false}, {"calendar": "work", "calendar_name": "Work", "color": "#2E8B57", "file": "standup.ics", "uid": "standup", "etag": "\"c3d4\"", "title": "Standup", "location": "", "description": "", "start": "2026-01-21T09:00:00+01:00", "end": "2026-01-21T09:15:00+01:00", "all_day": false, "recurring": true, "recurrence_id": "20260121T090000", "changed": false}], "total": 2, "from": "2026-01-01", "to": "2026-01-31", "timezone": "Europe/Berlin", "errors": []}',
+        notes => [ 'A calendar that would not answer costs the list that calendar and a line in `errors`.', 'An event is named by its calendar\'s slug and its file (the two path parameters of the other abilities), never by the uid alone: that is how CalDAV stores it.' ],
+    },
+    {
+        id => 'calendar-add', title => 'Add an event', method => 'POST', path => '/calendar/events', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A new event in one of your calendars, written over CalDAV as a phone would.',
+        description => 'The start is a date-time (an offset or Z is honoured; none means the suite\'s calendar zone) or a date for a whole-day event; the end is an hour (a day) after the start when left out. The title is required (200 characters at most), the location up to 200, the description up to 20000. `repeat` makes a series: daily, weekly, monthly or yearly. ' . $TIMES,
+        params => [ { name => 'calendar', in => 'body', about => 'The calendar\'s slug; the first calendar when left out.', example => 'family' },
+                    { name => 'title', in => 'body', required => 1, about => 'The title.', example => 'Dentist' },
+                    { name => 'start', in => 'body', required => 1, about => 'When it starts: a date-time, or a date for a whole day.', example => '2026-01-20T16:00:00+01:00' },
+                    { name => 'end', in => 'body', about => 'When it ends (exclusive for a whole day); an hour or a day after the start when left out.', example => '2026-01-20T17:00:00+01:00' },
+                    { name => 'all_day', in => 'body', about => 'true for a whole-day event (a date as start says the same).', example => 'false' },
+                    { name => 'location', in => 'body', about => 'Where.', example => 'Main St 3' },
+                    { name => 'description', in => 'body', about => 'The notes of the event.', example => 'Bring the card.' },
+                    { name => 'repeat', in => 'body', about => 'none (the default), daily, weekly, monthly or yearly.', example => 'none' } ],
+        response => $EVENT,
+        notes => [ 'What will not do answers 400 with the app\'s sentence (`{"error": "The end is not after the start."}`); a calendar that is not yours 404; an account with no calendar yet 404 (calendar-create makes one).' ],
+    },
+    {
+        id => 'calendar-event', title => 'Show an event', method => 'GET', path => '/calendar/events/#calendar/#file', who => 'signed-in', scope => 'read',
+        summary => 'One event with every field, or one occurrence of a series.',
+        description => 'With `recurrence_id` (from calendar-events) the answer is that one occurrence: its own fields when a client changed it on its own (`changed` true), else the series\' fields on that day. `repeat` is none, daily, weekly, monthly, yearly or custom (a rule the app does not write itself; `rrule` has it); `changed_occurrences` and `excluded_occurrences` count what was changed or deleted one by one. The etag is what calendar-update and calendar-delete may send to refuse a change over someone else\'s. ' . $TIMES,
+        params => [ { name => 'calendar', in => 'path', required => 1, about => 'The calendar\'s slug.', example => 'family' }, { name => 'file', in => 'path', required => 1, about => 'The event\'s file, from calendar-events.', example => '7f3a9c.ics' },
+                    { name => 'recurrence_id', in => 'query', about => 'One occurrence of a series, by its key from calendar-events.', example => '20260121T090000' } ],
+        response => $EVENT,
+        notes => [ 'No such event, calendar or occurrence answers 404.' ],
+    },
+    {
+        id => 'calendar-update', title => 'Change an event', method => 'PATCH', path => '/calendar/events/#calendar/#file', who => 'signed-in', scope => 'write',
+        summary => 'Change what is given of an event, or of one occurrence of a series; the rest stays.',
+        description => 'A key given is set, one left out is kept -- a new start alone moves the end with it, the length kept. With `recurrence_id` the one occurrence changes (a RECURRENCE-ID override in the same file, as RFC 5545 has it; a phone sees the same change), without it the series: a new start or repeat on a series makes it whole again, as the page warns. Send the `etag` you read to refuse the change when the event changed meanwhile (409, the stored event in `current`); without it the change goes over what is there. ' . $TIMES,
+        params => [ { name => 'calendar', in => 'path', required => 1, about => 'The calendar\'s slug.', example => 'family' }, { name => 'file', in => 'path', required => 1, about => 'The event\'s file.', example => '7f3a9c.ics' },
+                    { name => 'recurrence_id', in => 'query', about => 'One occurrence of a series, by its key.', example => '20260121T090000' },
+                    { name => 'title', in => 'body', about => 'The title.', example => 'Dentist (moved)' }, { name => 'start', in => 'body', about => 'When it starts.', example => '2026-01-21T16:00:00+01:00' },
+                    { name => 'end', in => 'body', about => 'When it ends.', example => '2026-01-21T17:00:00+01:00' }, { name => 'all_day', in => 'body', about => 'true or false.', example => 'false' },
+                    { name => 'location', in => 'body', about => 'Where.', example => 'Main St 3' }, { name => 'description', in => 'body', about => 'The notes.', example => 'Bring the card.' },
+                    { name => 'repeat', in => 'body', about => 'none, daily, weekly, monthly, yearly, or custom to keep a rule of a client\'s own.', example => 'none' },
+                    { name => 'etag', in => 'body', about => 'The etag you read; a stale one answers 409.', example => '"a1b2"' } ],
+        response => $EVENT,
+    },
+    {
+        id => 'calendar-delete', title => 'Delete an event', method => 'DELETE', path => '/calendar/events/#calendar/#file', who => 'signed-in', scope => 'write',
+        summary => 'Delete an event (a whole series), or take one occurrence out of a series.',
+        description => 'Without `recurrence_id` the file goes (a series with every occurrence); with it the master gets an EXDATE for that day and the series goes on, as the page\'s "Delete this event" on an occurrence does. `etag` in the query refuses the deletion when the event changed meanwhile (409).',
+        params => [ { name => 'calendar', in => 'path', required => 1, about => 'The calendar\'s slug.', example => 'family' }, { name => 'file', in => 'path', required => 1, about => 'The event\'s file.', example => '7f3a9c.ics' },
+                    { name => 'recurrence_id', in => 'query', about => 'One occurrence of a series, by its key.', example => '20260121T090000' }, { name => 'etag', in => 'query', about => 'The etag you read.', example => '"a1b2"' } ],
+        response => '{"ok": true, "deleted": "event"}',
+        notes => [ '`deleted` is event, series or occurrence. An event gone already answers 200 with `gone` true.' ],
+    },
+    {
+        id => 'calendar-settings', title => 'Show my calendar settings', method => 'GET', path => '/calendar/settings', who => 'signed-in', scope => 'read',
+        summary => 'The zone and the week start the suite\'s calendar uses, and the account\'s mail-links switches.',
+        description => 'The time zone and the first day of the week are the suite\'s (features.calendar.timezone, week_start: the calendar keeps none per account; the times every calendar ability gives are in this zone). `mail_links` is the account\'s own: whether incoming mail gets an "Add this to your calendar" line, and whether the AI proposes events from it by itself (null when the suite does not run mail links); `ai` says whether the calendar\'s AI is on here.',
+        response => '{"timezone": "Europe/Berlin", "week_start": "monday", "mail_links": {"enabled": true, "auto_propose": false}, "ai": true}',
+    },
+    {
+        id => 'set-calendar-settings', title => 'Set my calendar settings', method => 'PUT', path => '/calendar/settings', who => 'signed-in', scope => 'write',
+        summary => 'Turn the "Add this to your calendar" line in your incoming mail on or off.',
+        description => 'The same switch as the calendar\'s settings page. Turning it off turns automatic proposals off too; turning those on means agreeing to a notice, which is done on the page (an `auto_propose` of true here answers 400).',
+        params => [ { name => 'mail_links', in => 'body', required => 1, about => 'true or false.', example => 'true' } ],
+        response => '{"timezone": "Europe/Berlin", "week_start": "monday", "mail_links": {"enabled": true, "auto_propose": false}, "ai": true}',
+    },
+    {
+        id => 'calendar-suggestions', title => 'List the suggestions', method => 'GET', path => '/calendar/suggestions', who => 'signed-in', scope => 'read',
+        summary => 'The events the AI found in your incoming mail, waiting for you to save or dismiss them.',
+        description => 'For an account that turned "Propose automatically" on (set on the calendar\'s settings page): each proposal with the mail it came from, what the AI read -- title, when, where, why -- and `dated`, false when no date was found (then it can only be opened on the page). On a suite whose calendar AI is off this answers 404.',
+        response => '{"items": [{"token": "...", "title": "Dinner at Ann\'s", "when": "2026-01-24 19:00", "where": "Main St 3", "kind": "meal", "why": "the mail names a day and a time", "confidence": "high", "sender": "ann@example.com", "subject": "Dinner on Saturday?", "dated": true}], "total": 1}',
+    },
+    {
+        id => 'save-suggestion', title => 'Save a suggestion', method => 'POST', path => '/calendar/suggestions/:token/save', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'The suggested event goes into your first calendar as proposed.',
+        params => [ { name => 'token', in => 'path', required => 1, about => 'The suggestion\'s token from calendar-suggestions.', example => '...' } ],
+        response => $EVENT,
+        notes => [ 'A suggestion already saved answers 409; one that is not valid any more (expired, or not yours) 404; a proposal without a date 400 (open it on the page).' ],
+    },
+    {
+        id => 'dismiss-suggestion', title => 'Dismiss a suggestion', method => 'POST', path => '/calendar/suggestions/:token/dismiss', who => 'signed-in', scope => 'write',
+        summary => 'Drop a suggestion; mail from that sender is asked about less often the more you dismiss.',
+        params => [ { name => 'token', in => 'path', required => 1, about => 'The suggestion\'s token.', example => '...' } ],
+        response => '{"ok": true, "token": "..."}',
+    },
+);
+
+my $CARD = '{"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "+1 555 0100", "emails": [{"value": "ann@example.com", "type": "home", "pref": true}], "tels": [{"value": "+1 555 0100", "type": "cell", "pref": true}], "org": "Example Ltd", "title": "Engineer", "nickname": "", "starred": false, "labels": ["Friends"], "birthday": "1990-04-12", "has_photo": false, "book": "contacts", "updated": "2026-12-20T10:00:00Z", "etag": "\"e12\"", "n": {"family": "Other", "given": "Ann", "additional": "", "prefix": "", "suffix": ""}, "org_units": [], "urls": [], "addresses": [{"type": "home", "pobox": "", "ext": "", "street": "Main St 3", "city": "Springfield", "region": "", "code": "12345", "country": "", "text": "Main St 3\nSpringfield 12345"}], "note": "", "photo": null, "trashed": null, "version": "3.0"}';
+my @CONTACT_FIELDS = (
+    { name => 'given', in => 'body', about => 'The first name.', example => 'Ann' }, { name => 'family', in => 'body', about => 'The last name.', example => 'Other' },
+    { name => 'prefix', in => 'body', about => 'A prefix (Dr).', example => '' }, { name => 'additional', in => 'body', about => 'A middle name.', example => '' }, { name => 'suffix', in => 'body', about => 'A suffix.', example => '' },
+    { name => 'name', in => 'body', about => 'The name as one piece, when the parts are not given.', example => 'Ann Other' },
+    { name => 'nickname', in => 'body', about => 'A nickname.', example => '' }, { name => 'org', in => 'body', about => 'The company.', example => 'Example Ltd' }, { name => 'title', in => 'body', about => 'The job title.', example => 'Engineer' },
+    { name => 'birthday', in => 'body', about => 'YYYY-MM-DD, or --MM-DD without the year.', example => '1990-04-12' }, { name => 'note', in => 'body', about => 'Notes.', example => '' },
+    { name => 'emails', in => 'body', about => 'A list of addresses, or of {value, type: home|work|other, pref}.', example => ['ann@example.com'] },
+    { name => 'tels', in => 'body', about => 'A list of numbers, or of {value, type: cell|home|work|main|fax|pager|other, pref}.', example => ['+1 555 0100'] },
+    { name => 'urls', in => 'body', about => 'A list of websites, or of {value, type}.', example => [] },
+    { name => 'addresses', in => 'body', about => 'A list of {street, city, region, code, country, type: home|work|other}.', example => [{ street => 'Main St 3', city => 'Springfield', code => '12345', type => 'home' }] },
+    { name => 'labels', in => 'body', about => 'A list of labels (the vCard\'s categories; a phone shows them as groups).', example => ['Friends'] },
+    { name => 'starred', in => 'body', about => 'true: a favorite.', example => 'false' },
+);
+my @CONTACTS = (
+    {
+        id => 'address-books', title => 'List my address books', method => 'GET', path => '/contacts/books', who => 'signed-in', scope => 'read',
+        summary => 'The account\'s address books with how many contacts each holds, and the trash.',
+        description => 'The contacts app\'s own answer (contacts.<base_domain>/api/books), relayed as it is: every address book of the account as a phone sees them over CardDAV. The trash is an address book of its own, made when the first contact is deleted (null before).',
+        response => '{"items": [{"slug": "contacts", "name": "Contacts", "contacts": 120}], "total": 1, "trash": {"slug": "trash", "name": "Trash", "contacts": 2}}',
+        notes => [ 'Every contacts ability answers 503 `{"error": "no node runs contacts in this suite"}` when the suite has no contacts node, 502 when none can be reached, and 503 `{"error": "The contacts server did not answer: ..."}` when Radicale is down on the node asked.' ],
+    },
+    {
+        id => 'contacts-list', title => 'List my contacts', method => 'GET', path => '/contacts', who => 'signed-in', scope => 'read',
+        summary => 'The contacts, alphabetical by name, a hundred at a time; by words, by label, or the favorites.',
+        description => 'Every contact of every live address book as the page lists them (the trash apart): `q` searches name, nickname, company, title, emails, phones, labels and notes as the page\'s box does (a run of three digits or more matches a phone number); `label` one label; `starred=1` the favorites. Each row is a summary -- uid (the handle every other contacts ability takes), name, the first email and phone on their own, every email and phone with its type, company, title, nickname, starred, labels, birthday, has_photo, the address book, when last changed and the etag; contacts-get has the rest. `offset` and `limit` page; `next` is the offset of the next page, null at the end.',
+        params => [ { name => 'q', in => 'query', about => 'Words to search for.', example => 'ann' }, { name => 'label', in => 'query', about => 'One label.', example => 'Friends' },
+                    { name => 'starred', in => 'query', about => '1: the favorites alone.', example => '1' },
+                    { name => 'limit', in => 'query', about => 'How many, 100 by default, 500 at most.', example => '100' }, { name => 'offset', in => 'query', about => 'Skip this many (the previous answer\'s `next`).', example => '0' } ],
+        response => '{"items": [{"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "+1 555 0100", "emails": [{"value": "ann@example.com", "type": "home", "pref": true}], "tels": [{"value": "+1 555 0100", "type": "cell", "pref": true}], "org": "Example Ltd", "title": "Engineer", "nickname": "", "starred": true, "labels": ["Friends"], "birthday": "1990-04-12", "has_photo": false, "book": "contacts", "updated": "2026-12-20T10:00:00Z", "etag": "\"e12\""}], "total": 1, "offset": 0, "limit": 100, "next": null}',
+    },
+    {
+        id => 'contacts-create', title => 'Add a contact', method => 'POST', path => '/contacts', who => 'signed-in', scope => 'write', status => 201,
+        summary => 'A new card in your first address book (made as "Contacts" when you have none), written over CardDAV as a phone would.',
+        description => 'A name (its parts, or `name` as one piece), a company, an email address or a phone number is needed; fields are 200 characters at most, a label 100, the notes 20000. The emails, phones and websites are lists of plain values or of `{value, type, pref}`; the first is preferred when none says so. A phone synced to the account sees the card at its next sync.',
+        params => \@CONTACT_FIELDS,
+        response => $CARD,
+        notes => [ 'What will not do answers 400 with the app\'s sentence (`{"error": "An email address does not look like one."}`).' ],
+    },
+    {
+        id => 'contacts-trash', title => 'List the trash', method => 'GET', path => '/contacts/trash', who => 'signed-in', scope => 'read',
+        summary => 'The contacts in the trash, newest deletion first, with when each was deleted.',
+        description => 'A contact in the trash goes for good after features.contacts.trash_days (30); contacts-restore brings it back before then. Phones that sync every address book see the trash as a list called "Trash".',
+        response => '{"items": [{"uid": "8d2e1f", "name": "Ann Other", "email": "ann@example.com", "tel": "", "emails": [{"value": "ann@example.com", "type": "home", "pref": true}], "tels": [], "org": "", "title": "", "nickname": "", "starred": false, "labels": [], "birthday": "", "has_photo": false, "book": "trash", "updated": "2026-12-22T10:00:00Z", "etag": "\"e40\"", "trashed": "2026-12-22T10:00:00Z"}], "total": 1, "days": 30}',
+    },
+    {
+        id => 'contacts-labels', title => 'List my labels', method => 'GET', path => '/contacts/labels', who => 'signed-in', scope => 'read',
+        summary => 'Every label in use with how many contacts carry it.',
+        description => 'A label lives on the contacts that carry it (the vCard\'s categories, which a phone shows as groups): there is no list of labels of its own, so a label with no contact is not here. Starred is the Favorites group and not a label.',
+        response => '{"items": [{"name": "Friends", "count": 12}, {"name": "Work", "count": 30}], "total": 2}',
+    },
+    {
+        id => 'contacts-import', title => 'Import contacts', method => 'POST', path => '/contacts/import', who => 'signed-in', scope => 'write',
+        summary => 'Cards from a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export, into an address book.',
+        description => 'Send the file\'s text as `text` in a JSON body (hearth-cli: `contacts import @file.vcf`), or the file itself -- as the body with `Content-Type: text/vcard` or `text/csv`, or as a multipart part named `file` with an optional `book` field. A card that is there already (the same UID, in a live book or the trash) is left alone, so importing the same file twice adds nothing. 50 MB at most.',
+        params => [ { name => 'text', in => 'body', about => 'The contents of the .vcf or .csv.', example => "BEGIN:VCARD\nVERSION:3.0\nFN:Ann Other\nEMAIL:ann\@example.com\nEND:VCARD" },
+                    { name => 'book', in => 'body', about => 'The address book\'s slug; the first one when left out.', example => 'contacts' },
+                    { name => 'name', in => 'body', about => 'The file\'s name, when the text could be either kind (a .csv is read as Google\'s export).', example => 'contacts.vcf' } ],
+        response => '{"ok": true, "cards": 3, "added": 2, "existed": 1, "failed": 0, "book": {"slug": "contacts", "name": "Contacts"}}',
+        notes => [ 'Text with no card in it (and not a Google CSV) answers 400; an address book that is not yours 404.' ],
+    },
+    {
+        id => 'contacts-get', title => 'Show a contact', method => 'GET', path => '/contacts/#uid', who => 'signed-in', scope => 'read',
+        summary => 'One card with every field the page knows -- or the card itself as a .vcf with `Accept: text/vcard`.',
+        description => 'The name in parts (`n`), nickname, company and its units, title, birthday, notes, every email, phone, website and address with its type, labels, starred, the photo\'s type and size (or its link; the bytes are not given here), which address book, when last changed, the etag (what contacts-update may send) and, for a card in the trash, when it was deleted. Everything else a phone wrote on the card stays as it is and travels in the .vcf.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid from contacts-list.', example => '8d2e1f' } ],
+        response => $CARD,
+        notes => [ 'No such contact answers 404. A contact in the trash is answered, with `trashed` set.' ],
+    },
+    {
+        id => 'contacts-update', title => 'Change a contact', method => 'PATCH', path => '/contacts/#uid', who => 'signed-in', scope => 'write',
+        summary => 'Change what is given of a card; the rest stays, a phone\'s own fields too.',
+        description => 'A key given is set, one left out is kept: a list given replaces that list whole (`emails: []` takes every address off). Send the `etag` you read to refuse the change when the card changed meanwhile -- on a phone, say -- (409, the stored card in `current`); without it the change goes over what is there. The photo is not changed here.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' }, @CONTACT_FIELDS, { name => 'etag', in => 'body', about => 'The etag you read; a stale one answers 409.', example => '"e12"' } ],
+        response => $CARD,
+    },
+    {
+        id => 'contacts-delete', title => 'Move a contact to the trash', method => 'DELETE', path => '/contacts/#uid', who => 'signed-in', scope => 'write',
+        summary => 'The card moves to the Trash address book; contacts-restore brings it back within features.contacts.trash_days (30).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '{"ok": true, "uid": "8d2e1f", "trashed": true, "days": 30}',
+    },
+    {
+        id => 'contacts-restore', title => 'Restore a contact', method => 'POST', path => '/contacts/#uid/restore', who => 'signed-in', scope => 'write',
+        summary => 'A card comes back from the trash into your first address book.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid, from contacts-trash.', example => '8d2e1f' } ],
+        response => $CARD,
+        notes => [ 'A contact that is not in the trash answers 404.' ],
+    },
+    {
+        id => 'contacts-label', title => 'Label a contact', method => 'POST', path => '/contacts/#uid/labels', who => 'signed-in', scope => 'write',
+        summary => 'Add one or more labels to a card; the ones it has stay.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' }, { name => 'labels', in => 'body', required => 1, about => 'A list of labels to add (1 to 100 characters each).', example => ['Friends'] } ],
+        response => '{"uid": "8d2e1f", "labels": ["Friends", "Work"], "etag": "\"e13\""}',
+        notes => [ 'Starred is the Favorites group, not a label: contacts-star does that.' ],
+    },
+    {
+        id => 'contacts-unlabel', title => 'Take a label off a contact', method => 'DELETE', path => '/contacts/#uid/labels/#label', who => 'signed-in', scope => 'write',
+        summary => 'The card loses one label; the label stays on every other card that carries it.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' }, { name => 'label', in => 'path', required => 1, about => 'The label.', example => 'Work' } ],
+        response => '{"uid": "8d2e1f", "labels": ["Friends"], "etag": "\"e14\""}',
+        notes => [ 'A label the card does not carry answers 404.' ],
+    },
+    {
+        id => 'contacts-star', title => 'Make a contact a favorite', method => 'POST', path => '/contacts/#uid/star', who => 'signed-in', scope => 'write',
+        summary => 'The card joins the Favorites (the label Starred, which a phone shows as a group).',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '{"uid": "8d2e1f", "starred": true, "etag": "\"e15\""}',
+    },
+    {
+        id => 'contacts-unstar', title => 'Take a contact out of the favorites', method => 'DELETE', path => '/contacts/#uid/star', who => 'signed-in', scope => 'write',
+        summary => 'The card leaves the Favorites.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '{"uid": "8d2e1f", "starred": false, "etag": "\"e16\""}',
+    },
+    {
+        id => 'contacts-vcard', title => 'Download a contact as a .vcf', method => 'GET', path => '/contacts/#uid/vcard', who => 'signed-in', scope => 'read',
+        summary => 'The card itself, as the address book stores it: text/vcard, a download.',
+        description => 'Not JSON: the answer is the vCard (3.0 or 4.0, as the card is), with a `Content-Disposition` naming it after the contact, every property a phone wrote included. contacts-get with `Accept: text/vcard` answers the same.',
+        params => [ { name => 'uid', in => 'path', required => 1, about => 'The contact\'s uid.', example => '8d2e1f' } ],
+        response => '"BEGIN:VCARD ... END:VCARD, as text/vcard"',
+        curl => "curl -s -OJ '\$b/api/v1/contacts/8d2e1f/vcard' \\\n  -H \"Authorization: Bearer \$TOKEN\"       # -OJ: saved under the name the app gives (ann-other.vcf)",
+        perl => "use Mojo::UserAgent;\nmy \$ua  = Mojo::UserAgent->new;\nmy \$res = \$ua->get('\$b/api/v1/contacts/8d2e1f/vcard' => {Authorization => \"Bearer \$ENV{TOKEN}\"})->result;\ndie \$res->json->{error} // \$res->message unless \$res->is_success;\n\$res->save_to('ann-other.vcf');",
+    },
+);
+
 my @SEARCH = (
     {
         id => 'search', title => 'Search everything', method => 'GET', path => '/search', who => 'signed-in', scope => 'read',
@@ -730,6 +964,23 @@ my @ADMIN = (
         params => [ { name => 'id', in => 'path', required => 1, about => 'The request id.', example => '8' } ],
         response => '{"request_id": 8, "state": "cancelled"}',
     },
+# ---- the mail domains ----------------------------------------------------------------------------------------------
+    {
+        id => 'list-domains', title => 'List the mail domains', method => 'GET', path => '/admin/domains', who => 'admin',
+        summary => 'The suite\'s mail domains: accounts and addresses at each, the DKIM keys as the mail nodes report them, and with check=1 what DNS publishes.',
+        description => 'The base domain and every domain of features.mail.domains (an account under one owns <local>.<domain>): how many accounts have their address there, how many alias rows (an account\'s own-domain addresses, aliases, forwards and catch-alls at the domain and under it) and how many of those are blocked; the DKIM selectors the mail nodes report in their facts (which signs, which is next or retiring, whether every mail node holds the key); the mail host and the DMARC policy the mail feature is set to. With `check=1` the API node asks its resolver for each domain\'s MX, SPF and DMARC records and each selector\'s key (`dns`, as show-domain gives it); without it `dns` is null and nothing is looked up -- a suite with many domains answers at once that way.',
+        params => [ { name => 'check', in => 'query', about => '1: look the records up in DNS for every domain (a few seconds for many domains).', example => '0' } ],
+        response => '{"items": [{"domain": "example.com", "base": true, "accounts": 8, "aliases": 120, "blocked": 14, "mail_host": "mail.example.com", "dmarc_policy": "quarantine", "dkim_selector": "hearth1", "dkim": [{"selector": "hearth1", "state": "signing", "signing": true, "nodes": ["mail-a", "mail-b"], "key_everywhere": true, "published": null}], "dns": null}], "total": 1, "checked": false, "nodes": 2}',
+        notes => [ 'The DKIM rows come from the mail nodes\' facts (hearth-fleet-requests.timer writes them every minute); a suite whose nodes have written none has an empty `dkim` and `nodes` 0.', 'The counts are read from the suite\'s database here, so they are current to the second.' ],
+    },
+    {
+        id => 'show-domain', title => 'Show a mail domain', method => 'GET', path => '/admin/domains/#domain', who => 'admin',
+        summary => 'One mail domain with its counts, its DKIM keys and what DNS publishes for it now.',
+        description => 'What list-domains says of the domain, and `dns`: the API node asks its resolver (the first nameserver of /etc/resolv.conf) for the MX records (`points_here` when one names the mail host), the SPF TXT at the apex (`present`, `record`), the DMARC TXT at _dmarc (`present`, `policy`, `record`) and, per DKIM selector, the TXT at <selector>._domainkey -- `published` true when it carries the key the mail nodes report, false when it is missing or another key, null when the nodes\' facts carry no key to compare (hearthd before 0.96 on the mail nodes). `error` names a lookup that failed; `resolver` the server asked.',
+        params => [ { name => 'domain', in => 'path', required => 1, about => 'The domain.', example => 'example.com' } ],
+        response => '{"domain": "example.com", "base": true, "accounts": 8, "aliases": 120, "blocked": 14, "mail_host": "mail.example.com", "dmarc_policy": "quarantine", "dkim_selector": "hearth1", "dkim": [{"selector": "hearth1", "state": "signing", "signing": true, "nodes": ["mail-a", "mail-b"], "key_everywhere": true, "published": true}], "dns": {"resolver": "127.0.0.53", "checked_at": "2026-12-25T10:00:00Z", "mx": {"records": ["10 mail.example.com"], "points_here": true}, "spf": {"present": true, "record": "v=spf1 mx -all"}, "dmarc": {"present": true, "policy": "quarantine", "record": "v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com"}, "error": null}}',
+        notes => [ 'A domain that is not one of the suite\'s mail domains answers 404.', 'Read-only: the catch-all and the DKIM rotation stay with `hearth account alias` and `hearth mail dkim rotate` for now.' ],
+    },
 # ---- the activity ------------------------------------------------------------------------------------------------
     {
         id => 'admin-activity', title => 'Show the activity', method => 'GET', path => '/admin/activity', who => 'admin',
@@ -755,9 +1006,11 @@ sub account { return map { complete($_) } @ACCOUNT }
 sub mail    { return map { complete($_) } @MAIL }
 sub drive   { return map { complete($_) } @DRIVE }
 sub notes   { return map { complete($_) } @NOTES }
+sub calendar { return map { complete($_) } @CALENDAR }
+sub contacts { return map { complete($_) } @CONTACTS }
 sub search  { return map { complete($_) } @SEARCH }
 sub admin   { return map { complete($_) } @ADMIN }
-sub all     { return (auth(), account(), mail(), drive(), notes(), search(), admin()) }
+sub all     { return (auth(), account(), mail(), drive(), notes(), calendar(), contacts(), search(), admin()) }
 
 sub is_admin (@roles) { return (grep { ($_ // '') eq 'admin' } map { ref $_ eq 'ARRAY' ? @$_ : split /,/, ($_ // '') } @roles) ? 1 : 0 }
 sub visible (@roles) { my $adm = is_admin(@roles); return grep { $adm || $_->{who} ne 'admin' } all() }

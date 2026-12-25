@@ -33,6 +33,23 @@ use Hearth::Contacts::DAV;
 #                              pair is not proposed again
 #   GET  /import  POST /import a .vcf (vCard 3.0 or 4.0) or Google's CSV export, uploaded; cards there already (by UID) skipped
 #   GET  /export               every contact as one .vcf;  GET /p/<book>/<file>  a card's photo (for the list's avatars)
+#   The JSON family, /api/... (docs/contacts.md "The JSON routes"): what the page does, as JSON -- for the API (Hearth::API::Contacts
+#   relays /api/v1/contacts/... here with the caller's token; nginx's auth_request names the account as for a page) and for a
+#   script of one's own. An error is {"error": "..."} with 400, 404, 409 (changed meanwhile; the stored card in `current`) or 503.
+#   GET    /api/books                        { items: [ { slug, name, contacts } ], total, trash }
+#   GET    /api/contacts?q=&label=&starred=1&limit=&offset=   { items: [ summary ], total, offset, limit, next }: the list, searched and
+#                                            filtered as the page's is, 100 at a time (500 at most); a summary is uid, name, email, tel,
+#                                            emails, tels, org, title, nickname, starred, labels, birthday, has_photo, book, updated, etag
+#   POST   /api/contacts {given, family, prefix, additional, suffix | name, nickname, org, title, birthday, note, emails, tels, urls,
+#                         addresses, labels, starred}            201 the card (emails, tels, urls: addresses, or { value, type, pref })
+#   GET    /api/contacts/<uid>               the card, every field (Accept: text/vcard: the card as a .vcf);  GET /api/contacts/<uid>/vcard  the .vcf
+#   PATCH  /api/contacts/<uid> {..., etag}   a key left out is kept; a stale etag: 409 with the stored card
+#   DELETE /api/contacts/<uid>               to the trash;  GET /api/trash  what is there;  POST /api/contacts/<uid>/restore  back
+#   GET    /api/labels                       { items: [ { name, count } ], total }
+#   POST   /api/contacts/<uid>/labels {labels}   the card gains them;  DELETE /api/contacts/<uid>/labels/<name>  loses one
+#   POST   /api/contacts/<uid>/star          a favorite;  DELETE .../star  not
+#   POST   /api/import                       a .vcf or a Google CSV: a multipart `file` (and `book`), JSON { text, book, name }, or the raw
+#                                            body; { ok, cards, added, existed, failed, book }
 # POSTs must come from a page under base_domain (Origin or Referer). The form knows FN, N, NICKNAME, EMAIL, TEL,
 # ADR, ORG, TITLE, BDAY, URL, NOTE, CATEGORIES and PHOTO; everything else a phone wrote stays as it was. A PHOTO that
 # is a link is shown as the picture only for http(s): the browser fetches it (Hearth never does), sending no referrer.
@@ -92,6 +109,22 @@ sub startup ($self) {
     $act->post('/merge')->to('main#merge');
     $act->post('/merge/not')->to('main#not_duplicates');
     $act->post("/import")->to("main#do_import");
+    # the JSON family under /api/ (the API's contacts abilities relay here; a script of one's own may call it with a token)
+    $me->get('/api/books')->to('main#api_books');
+    $me->get('/api/contacts')->to('main#api_list');
+    $me->get('/api/trash')->to('main#api_trash');
+    $me->get('/api/labels')->to('main#api_labels');
+    $me->get('/api/contacts/#uid/vcard')->to('main#api_vcard');
+    $me->get('/api/contacts/#uid')->to('main#api_card');
+    $act->post('/api/contacts')->to('main#api_create');
+    $act->patch('/api/contacts/#uid')->to('main#api_update');
+    $act->delete('/api/contacts/#uid')->to('main#api_remove');
+    $act->post('/api/contacts/#uid/restore')->to('main#api_restore');
+    $act->post('/api/contacts/#uid/labels')->to('main#api_label');
+    $act->delete('/api/contacts/#uid/labels/#label')->to('main#api_unlabel');
+    $act->post('/api/contacts/#uid/star')->to('main#api_star');
+    $act->delete('/api/contacts/#uid/star')->to('main#api_unstar');
+    $act->post('/api/import')->to('main#api_import');
 }
 
 package Hearth::Contacts::App::Controller::Main;
@@ -338,6 +371,10 @@ sub fields ($c) {
         $f{error} = !$mime ? 'The photo must be a JPEG, PNG, GIF or WebP image.' : $up->size > 2 * 1024 * 1024 ? 'The photo is too big (2 MB at most).' : undef;
         $f{photo} = { mime => $mime, data => $bytes } if $mime && !$f{error};
     }
+    return _check_fields(%f);
+}
+# the checks the form's fields and a JSON body's share: error => why not (an error already there stands)
+sub _check_fields (%f) {
     $f{error} //= !length $f{fn} && !length $f{org} && !@{ $f{emails} } && !@{ $f{tels} } ? 'A name, a company, an email address or a phone number is needed.'
                : (grep { length($_) > 200 } @f{qw(prefix given additional family suffix nickname org title)}, map { $_->{value} } @{ $f{emails} }, @{ $f{tels} }, @{ $f{urls} }) ? 'A field is too long (200 characters at most).'
                : (grep { length($_) > 100 } @{ $f{labels} }) ? 'A label is too long (100 characters at most).'
@@ -603,6 +640,299 @@ sub export ($c) {
         my @d = (localtime)[5, 4, 3];
         $c->res->headers->content_disposition(sprintf('attachment; filename="contacts-%04d-%02d-%02d.vcf"', $d[0] + 1900, $d[1] + 1, $d[2]));
         return $c->render(data => $text, format => 'vcf');
+    });
+}
+
+# ---- the JSON family, /api/... (the header above; docs/contacts.md "The JSON routes") ----------------------------------------
+# What the page does, answered as JSON for the API's relay (Hearth::API::Contacts) and for a script with a token: the same CardDAV
+# reads and writes as the account, the same checks (_check_fields), the same cards written (_apply) -- so a phone, the page and a
+# call never disagree. Every answer is JSON (a card as text/vcard where asked), every error { error }.
+sub _b ($v) { return $v ? \1 : \0 }
+sub _jerr ($c, $status, $msg, %more) { $c->res->headers->cache_control('no-store'); $c->render(json => { error => $msg, %more }, status => $status); return undef }
+sub _jbody ($c) {
+    my $raw = $c->req->body // '';
+    return {} unless $raw =~ /\S/;
+    my $j = eval { $c->req->json };
+    return $j if ref $j eq 'HASH';
+    return $c->_jerr(400, 'the body must be a JSON object');
+}
+# the cards first, as the page has it: a Radicale that will not answer is a 503 in words
+sub _api_page ($c, $code) {
+    my $ok = eval { $c->rows; 1 };
+    return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@)) unless $ok;
+    $c->res->headers->cache_control('no-store');
+    return $code->();
+}
+sub _typed_json ($e) { return { value => $e->{value}, type => $e->{type}, pref => _b($e->{pref}), (length($e->{label} // '') ? (label => $e->{label}) : ()) } }
+# a row of the list as the API's summary: the fields the list shows, the first email and phone on their own for a table
+sub _card_summary ($r) {
+    my $card = $r->{card};
+    return { uid => $r->{uid}, name => $r->{name}, email => $r->{email}, tel => $r->{tel}, emails => [ map { _typed_json($_) } @{ $r->{emails} } ], tels => [ map { _typed_json($_) } @{ $r->{tels} } ],
+             org => $r->{org}, title => $r->{title}, nickname => $r->{nickname}, starred => _b($r->{starred}), labels => $r->{labels}, birthday => ($r->{bday} // ''),
+             has_photo => _b($r->{photo} || $r->{photo_uri}), book => $r->{book}{slug}, updated => $card->rev, etag => $r->{etag} };
+}
+# the whole card
+sub _card_json ($r, $trashed = 0) {
+    my $card = $r->{card};
+    my $photo = $card->photo;
+    return { %{ _card_summary($r) }, n => $card->n, org_units => [ $card->org_units ], urls => [ map { { value => $_->{value}, type => $_->{type} } } $card->urls ],
+             addresses => [ map { my $a = $_; +{ map { $_ => $a->{$_} } qw(type pobox ext street city region code country text) } } $card->adrs ], note => $card->note,
+             photo => ($photo ? ($photo->{data} ? { mime => $photo->{mime}, bytes => length $photo->{data} } : { uri => $photo->{uri} }) : undef),
+             trashed => ($trashed ? ($card->trashed // '') : undef), version => $card->version };
+}
+# a list field of the body -- emails, tels, urls: strings ("ann@example.com") or { value, type, pref } -- as the form gives it
+sub _json_list ($list, $types) {
+    return undef unless ref $list eq 'ARRAY';
+    my %ok = map { $_->[0] => 1 } @$types;
+    my @out;
+    for my $e (@$list) {
+        my ($v, $t, $p) = ref $e eq 'HASH' ? ($e->{value}, $e->{type}, $e->{pref}) : (ref $e ? (undef) : ($e, undef, undef));
+        $v = _trim($v);
+        next unless length $v;
+        push @out, { value => $v, type => ($ok{ lc($t // '') } ? lc $t : 'other'), pref => ($p ? 1 : 0) };
+    }
+    $out[0]{pref} = 1 if @out && !grep { $_->{pref} } @out;
+    return \@out;
+}
+# the form's fields from a JSON body, over the stored card's (a key left out keeps its value; nothing stored for a new card):
+# given, family, prefix, additional, suffix (or `name` as one piece), nickname, org, title, birthday, note, emails, tels, urls,
+# addresses [{ street, city, region, code, country, type }], labels. Checked as the form is; error => why not.
+sub _json_fields ($b, $card = undef) {
+    my %f;
+    my $n = $card ? $card->n : {};
+    for my $k (qw(prefix given additional family suffix)) { return (error => "$k is text") if ref $b->{$k}; $f{$k} = exists $b->{$k} ? _trim($b->{$k}) : ($n->{$k} // '') }
+    for my $k ([ nickname => sub { $card->nickname } ], [ org => sub { $card->org } ], [ title => sub { $card->title } ], [ birthday => sub { $card->bday }, 'bday' ]) {
+        my ($key, $have, $into) = @$k; $into //= $key;
+        return (error => "$key is text") if ref $b->{$key};
+        $f{$into} = exists $b->{$key} ? _trim($b->{$key}) : ($card ? $have->() : '');
+    }
+    return (error => 'note is text') if ref $b->{note};
+    $f{note} = exists $b->{note} ? (($b->{note} // '') =~ s/\r\n?/\n/gr =~ s/^\s+|\s+$//gr) : ($card ? $card->note : '');
+    for my $k ([ emails => \@EMAIL_TYPES, sub { [ $card->emails ] } ], [ tels => \@TEL_TYPES, sub { [ $card->tels ] } ], [ urls => \@EMAIL_TYPES, sub { [ $card->urls ] } ]) {
+        my ($key, $types, $have) = @$k;
+        if (exists $b->{$key}) { $f{$key} = _json_list($b->{$key}, $types) // return (error => "$key is a list of addresses, or of { value, type }") }
+        else { $f{$key} = $card ? [ map { { value => $_->{value}, type => $_->{type}, pref => $_->{pref} } } @{ $have->() } ] : [] }
+    }
+    if (exists $b->{addresses}) {
+        return (error => 'addresses is a list of { street, city, region, code, country, type }') unless ref $b->{addresses} eq 'ARRAY' && !grep { ref $_ ne 'HASH' } @{ $b->{addresses} };
+        my @adr;
+        for my $a (@{ $b->{addresses} }) {
+            my %one = map { $_ => _trim($a->{$_}) } qw(pobox ext city region code country);
+            $one{street} = ($a->{street} // '') =~ s/\r\n?/\n/gr =~ s/^\s+|\s+$//gr;
+            $one{type} = lc($a->{type} // '') =~ /^(home|work)$/ ? $1 : 'other';
+            push @adr, \%one if grep { length } @one{qw(pobox ext street city region code country)};
+        }
+        $f{adrs} = \@adr;
+    }
+    else { $f{adrs} = $card ? [ $card->adrs ] : [] }
+    if (exists $b->{labels}) { return (error => 'labels is a list of names') unless ref $b->{labels} eq 'ARRAY'; $f{labels} = [ grep { length } map { _trim($_) =~ s/,/ /gr } grep { !ref } @{ $b->{labels} } ] }
+    else { $f{labels} = $card ? [ $card->labels ] : [] }
+    my $parts = join ' ', grep { length } @f{qw(prefix given additional family suffix)};
+    return (error => 'name is text') if ref $b->{name};
+    $f{fn} = length $parts ? $parts : exists $b->{name} ? _trim($b->{name}) : ($card ? $card->fn : '');
+    $f{photo_remove} = 0;
+    return _check_fields(%f);
+}
+# the trash and back, as the page does it (restore): a card of the trash goes into the first address book again
+sub _from_trash ($c, $r) {
+    my $book = $c->default_book;
+    $r->{card}->set_trashed(undef);
+    my $file = $r->{file};
+    my $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1);
+    if ($res->{stale}) { $file = ($file =~ s/\.vcf$//r) . '-' . random_token(8, 'hex') . '.vcf'; $res = $c->app->dav->put($c->me, $book->{href} . Hearth::Calendar::DAV::esc($file), $r->{card}->to_string, create => 1) }
+    die "the address book would not take the card back\n" if $res->{stale};
+    $c->app->dav->delete($c->me, $r->{href}, etag => $r->{etag});
+    return { %$r, book => $book, file => $file, href => $book->{href} . Hearth::Calendar::DAV::esc($file), etag => $res->{etag} };
+}
+# cards from a file's text into an address book (the import's core): the counts
+sub _import_cards ($c, $raw, $name, $book) {
+    my ($cards) = Hearth::Contacts::Book::parse_import($raw, $name // '');
+    return { cards => 0, added => 0, existed => 0, failed => 0, book => undef } unless @$cards;
+    my %have = map { $_->{uid} => 1 } grep { length $_->{uid} } @{ $c->rows }, @{ (eval { $c->trash_rows }) // [] };
+    my ($added, $existed, $failed) = (0, 0, 0);
+    for my $card (@$cards) {
+        my $uid = $card->uid;
+        unless (defined $uid && length $uid) { $uid = 'hearth-' . substr(Digest::SHA::sha1_hex(do { my $t = $card->to_string; utf8::encode($t); $t }), 0, 32); $card->add('UID', $uid) }
+        if ($have{$uid}++) { $existed++; next }
+        my $res = eval { $c->app->dav->put($c->me, $book->{href} . Hearth::Contacts::Book::card_file($uid), $card->to_string, create => 1) };
+        $res && !$res->{stale} ? $added++ : $failed++;
+    }
+    return { cards => scalar @$cards, added => $added, existed => $existed, failed => $failed, book => { slug => $book->{slug}, name => $book->{name} } };
+}
+# one change to a stored card written with If-Match; answers the 503 or 409 itself and returns nothing then, else the row with its new etag
+sub _json_rewrite ($c, $r, $code) {
+    $code->($r->{card});
+    $r->{card}->touch;
+    my $res = eval { $c->app->dav->put($c->me, $r->{href}, $r->{card}->to_string, etag => $r->{etag}) };
+    return $c->_jerr(503, 'The contacts server refused the change: ' . _clean($@)) unless $res;
+    return $c->_jerr(409, "$r->{name} was changed somewhere else meanwhile; read it again first.") if $res->{stale};
+    return _row({ %$r, etag => $res->{etag} });
+}
+sub _api_find ($c) {
+    my $r = $c->_find($c->param('uid'));
+    return $r // $c->_jerr(404, 'No such contact.');
+}
+sub _vcard_answer ($c, $r) {
+    my $name = lc($r->{name}) =~ s/[^a-z0-9]+/-/gr =~ s/^-+|-+$//gr;
+    $c->res->headers->content_disposition('attachment; filename="' . (substr($name, 0, 60) || 'contact') . '.vcf"');
+    return $c->render(data => do { my $t = $r->{card}->export_string; utf8::encode($t); $t }, format => 'vcf');
+}
+
+sub api_books ($c) {
+    return $c->_api_page(sub {
+        my $books = $c->books;
+        my %n; $n{ $_->{book}{slug} }++ for @{ $c->rows };
+        my @items = map { { slug => $_->{slug}, name => $_->{name}, contacts => ($n{ $_->{slug} } // 0) + 0 } } @{ $books->{live} };
+        my $trash = $books->{trash} ? { slug => $books->{trash}{slug}, name => $books->{trash}{name}, contacts => scalar @{ (eval { $c->trash_rows }) // [] } } : undef;
+        return $c->render(json => { items => \@items, total => scalar @items, trash => $trash });
+    });
+}
+sub api_list ($c) {
+    return $c->_api_page(sub {
+        my $q = _trim($c->param('q'));
+        my $label = _trim($c->param('label'));
+        my @rows = @{ $c->rows };
+        @rows = grep { my $r = $_; grep { lc $_ eq lc $label } @{ $r->{labels} } } @rows if length $label;
+        @rows = grep { $_->{starred} } @rows if $c->param('starred');
+        if (length $q) {
+            my $lq = lc $q;
+            my $digits = $q =~ s/\D//gr;
+            @rows = grep { my $r = $_;
+                CORE::index(lc join("\n", $r->{name}, $r->{nickname}, $r->{org}, $r->{title}, (map { $_->{value} } @{ $r->{emails} }, @{ $r->{tels} }), @{ $r->{labels} }, $r->{card}->note), $lq) >= 0
+                || (length $digits >= 3 && grep { CORE::index($_->{value} =~ s/\D//gr, $digits) >= 0 } @{ $r->{tels} }) } @rows;
+        }
+        my $limit = ($c->param('limit') // '') =~ /^\d+$/ ? $c->param('limit') + 0 : 100; $limit = 500 if $limit > 500; $limit = 1 if $limit < 1;
+        my $offset = ($c->param('offset') // '') =~ /^\d+$/ ? $c->param('offset') + 0 : 0;
+        my @page = @rows[ ($offset < @rows ? $offset : scalar @rows) .. ($offset + $limit - 1 < $#rows ? $offset + $limit - 1 : $#rows) ];
+        return $c->render(json => { items => [ map { _card_summary($_) } @page ], total => scalar @rows, offset => $offset, limit => $limit, next => ($offset + $limit < @rows ? $offset + $limit : undef) });
+    });
+}
+sub api_card ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_find($c->param('uid'));
+        my $trashed = 0;
+        if (!$r) { $r = $c->_find($c->param('uid'), eval { $c->trash_rows } // []); $trashed = 1 if $r }
+        return $c->_jerr(404, 'No such contact.') unless $r;
+        return $c->_vcard_answer($r) if ($c->req->headers->accept // '') =~ m{text/vcard|text/x-vcard};
+        return $c->render(json => _card_json($r, $trashed));
+    });
+}
+sub api_vcard ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_find($c->param('uid')) // $c->_find($c->param('uid'), eval { $c->trash_rows } // []);
+        return $c->_jerr(404, 'No such contact.') unless $r;
+        return $c->_vcard_answer($r);
+    });
+}
+sub api_create ($c) {
+    return $c->_api_page(sub {
+        my $b = $c->_jbody // return;
+        my %f = _json_fields($b);
+        return $c->_jerr(400, $f{error}) if $f{error};
+        my $uid = random_token(32, 'hex');
+        my $card = _apply(Hearth::Contacts::VCard->new(uid => $uid), %f);
+        $card->set_starred($b->{starred} ? 1 : 0) if exists $b->{starred};
+        my $book = eval { $c->default_book } or return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@));
+        my $file = Hearth::Contacts::Book::card_file($uid);
+        my $r = eval { $c->app->dav->put($c->me, $book->{href} . $file, $card->to_string, create => 1) };
+        return $c->_jerr(503, 'The contacts server refused the card: ' . ($r ? 'that name is taken; try again' : _clean($@))) if !$r || $r->{stale};
+        return $c->render(json => _card_json(_row({ href => $book->{href} . $file, file => $file, etag => $r->{etag}, book => $book, card => $card, uid => $uid })), status => 201);
+    });
+}
+sub api_update ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my $b = $c->_jbody // return;
+        my %f = _json_fields($b, $r->{card});
+        return $c->_jerr(400, $f{error}) if $f{error};
+        my $etag = defined $b->{etag} && length $b->{etag} ? "$b->{etag}" : $r->{etag};
+        my $card = _apply($r->{card}, %f);
+        $card->set_starred($b->{starred} ? 1 : 0) if exists $b->{starred};
+        my $res = eval { $c->app->dav->put($c->me, $r->{href}, $card->to_string, etag => $etag) };
+        return $c->_jerr(503, 'The contacts server refused the change: ' . _clean($@)) unless $res;
+        if ($res->{stale}) {
+            my $cur = $c->_find($r->{uid}, Hearth::Contacts::Book::entries($c->app->dav, $c->me, [ $r->{book} ]));
+            return $c->_jerr(409, 'This contact was changed somewhere else after you read it; read it again before changing it.', current => ($cur ? _card_json(_row($cur)) : undef));
+        }
+        return $c->render(json => _card_json(_row({ %$r, etag => $res->{etag} })));
+    });
+}
+sub api_remove ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my $ok = eval { $c->_to_trash($r) };
+        return $c->_jerr(503, 'Could not move it to the trash: ' . _clean($@)) unless $ok;
+        return $c->render(json => { ok => \1, uid => $r->{uid}, trashed => \1, days => $c->app->trash_days });
+    });
+}
+sub api_trash ($c) {
+    return $c->_api_page(sub {
+        my $rows = eval { $c->trash_rows };
+        return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@)) unless $rows;
+        return $c->render(json => { items => [ map { { %{ _card_summary($_) }, trashed => ($_->{card}->trashed // '') } } @$rows ], total => scalar @$rows, days => $c->app->trash_days });
+    });
+}
+sub api_restore ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_find($c->param('uid'), eval { $c->trash_rows } // []);
+        return $c->_jerr(404, 'That contact is not in the trash.') unless $r;
+        my $back = eval { $c->_from_trash($r) };
+        return $c->_jerr(503, 'Could not restore it: ' . _clean($@)) unless $back;
+        return $c->render(json => _card_json(_row($back)));
+    });
+}
+sub api_labels ($c) {
+    return $c->_api_page(sub {
+        my $l = $c->label_counts;
+        return $c->render(json => { items => $l, total => scalar @$l });
+    });
+}
+sub api_label ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my $b = $c->_jbody // return;
+        my @new = grep { length && length($_) <= 100 && lc $_ ne 'starred' } map { _trim($_) =~ s/,/ /gr } grep { !ref } (ref $b->{labels} eq 'ARRAY' ? @{ $b->{labels} } : defined $b->{labels} ? ($b->{labels}) : ()), (defined $b->{label} && !ref $b->{label} ? ($b->{label}) : ());
+        return $c->_jerr(400, 'labels is required: a list of names (1 to 100 characters each; Starred is the Favorites group)') unless @new;
+        my %have = map { lc $_ => 1 } @{ $r->{labels} };
+        my $row = $c->_json_rewrite($r, sub ($card) { $card->set_categories([ @{ $r->{labels} }, (grep { !$have{ lc $_ }++ } @new), ($card->starred ? 'Starred' : ()) ]) }) // return;
+        return $c->render(json => { uid => $r->{uid}, labels => $row->{labels}, etag => $row->{etag} });
+    });
+}
+sub api_unlabel ($c) {
+    return $c->_api_page(sub {
+        my $r = $c->_api_find // return;
+        my $name = _trim($c->param('label'));
+        return $c->_jerr(404, "$r->{name} does not carry the label \"$name\".") unless grep { lc $_ eq lc $name } @{ $r->{labels} };
+        my $row = $c->_json_rewrite($r, sub ($card) { $card->set_categories([ (grep { lc $_ ne lc $name } @{ $r->{labels} }), ($card->starred ? 'Starred' : ()) ]) }) // return;
+        return $c->render(json => { uid => $r->{uid}, labels => $row->{labels}, etag => $row->{etag} });
+    });
+}
+sub api_star ($c) { return $c->_api_page(sub { my $r = $c->_api_find // return; my $row = $c->_json_rewrite($r, sub ($card) { $card->set_starred(1) }) // return; return $c->render(json => { uid => $r->{uid}, starred => \1, etag => $row->{etag} }) }) }
+sub api_unstar ($c) { return $c->_api_page(sub { my $r = $c->_api_find // return; my $row = $c->_json_rewrite($r, sub ($card) { $card->set_starred(0) }) // return; return $c->render(json => { uid => $r->{uid}, starred => \0, etag => $row->{etag} }) }) }
+# an import: a .vcf or Google CSV as a multipart `file`, as JSON { text, book }, or as the raw body (text/vcard, text/csv, text/plain)
+sub api_import ($c) {
+    return $c->_api_page(sub {
+        my ($raw, $name, $slug);
+        if (my $up = $c->req->upload('file')) {
+            return $c->_jerr(400, 'The file is too big (50 MB at most).') if $up->size > 50 * 1024 * 1024;
+            $raw = $up->slurp; $name = $up->filename // ''; $slug = $c->param('book');
+        }
+        elsif (($c->req->headers->content_type // '') =~ m{^application/json}) {
+            my $b = $c->_jbody // return;
+            return $c->_jerr(400, 'text is required: the contents of a .vcf (or a Google CSV export)') unless defined $b->{text} && !ref $b->{text} && length $b->{text};
+            $raw = $b->{text}; $name = $b->{name} // ''; $slug = $b->{book};
+        }
+        else { $raw = $c->req->body // ''; $name = $c->param('name') // ''; $slug = $c->param('book') }
+        return $c->_jerr(400, 'The body is too big (50 MB at most).') if length $raw > 50 * 1024 * 1024;
+        utf8::decode($raw) unless utf8::is_utf8($raw);
+        return $c->_jerr(400, 'Nothing to import: send a .vcf (vCard 3.0 or 4.0) or a Google Contacts CSV export.') unless $raw =~ /\S/;
+        my $books = $c->books;
+        my ($book) = grep { $_->{slug} eq ($slug // '') } @{ $books->{live} };
+        return $c->_jerr(404, 'No such address book.') if defined $slug && length $slug && !$book;
+        $book //= eval { $c->default_book } or return $c->_jerr(503, 'The contacts server did not answer: ' . _clean($@));
+        my $r = $c->_import_cards($raw, $name, $book);
+        return $c->_jerr(400, 'Nothing to import: the text holds no vCard and is not a Google Contacts CSV export.') unless $r->{cards};
+        return $c->render(json => { %$r, ok => \1 });
     });
 }
 

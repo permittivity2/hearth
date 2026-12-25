@@ -252,6 +252,25 @@ did, a whole-day event never gains an hour -- and `DTSTART` is always the first 
 `RDATE`: such an event is shown on its first day only, marked `↻?` (hover says why); the phone that wrote
 the rule still shows every occurrence, and the event can still be edited here.
 
+## The JSON routes
+
+Beside its pages the web view answers a JSON family under `/app/api/` -- the same CalDAV reads and writes as the
+account, the same checks, the same files written, so a phone, the page and a call never disagree. It is what the
+suite's API relays `/api/v1/calendar/...` to (`docs/api.md`, "Calendar"; `Hearth::API::Calendar`) with the caller's
+token, and a script of one's own may call it with a token too (`Authorization: Bearer <token>`: nginx asks the login
+who that is, as for a page). `GET /app/api/calendars` and `POST /app/api/calendars {name}`; `GET
+/app/api/events?from=&to=&calendar=` (every occurrence touching the days from..to, one row each, an occurrence of a
+series carrying `recurrence_id`); `POST /app/api/events {calendar, title, start, end, all_day, location, description,
+repeat}`; `GET|PATCH|DELETE /app/api/events/<calendar>/<file>[?recurrence_id=]` (one event, or one occurrence: a PATCH
+with `recurrence_id` writes a RECURRENCE-ID override, a DELETE an EXDATE -- what "This event only" does on the page;
+`etag` refuses a change over someone else's with 409); `GET|PUT /app/api/settings` (the zone and the week start, the
+account's mail-links switch); `GET /app/api/suggestions`, `POST /app/api/suggestions/<token>/save|dismiss`. Times are
+ISO 8601 with the offset of `features.calendar.timezone` (`2026-01-20T16:00:00+01:00`), a whole-day event dates with
+the end exclusive (one day on the 15th: start `2026-01-15`, end `2026-01-16`); times come in the same way, an offset
+or `Z` honoured, none meaning the suite's zone. Every error is `{"error": "..."}`: 400 with the form's own sentence,
+404, 409 with the stored event in `current`, 503 when Radicale did not answer. The full list with every field is in
+the header of `lib/Hearth/Calendar/App.pm` and on the API's reference pages.
+
 ## One occurrence of a series
 
 Clicking an occurrence of a repeating event -- any day of it but the first -- opens its form with a choice at

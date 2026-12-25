@@ -42,6 +42,8 @@ use Hearth::API::Account ();
 #                                                     backup.run {node}, mail|drive|calendar.purge-account {account, account_id}
 #   POST   /api/v1/admin/requests/<id>/cancel         cancel-request: a queued one
 #   GET    /api/v1/admin/activity                     admin-activity: the audit log in words (?q= one address, ?limit=, ?before=)
+#   GET    /api/v1/admin/domains[?check=1]            list-domains: the mail domains with their counts and DKIM keys (the facts); check=1 asks DNS
+#   GET    /api/v1/admin/domains/<domain>             show-domain: one domain, DNS asked (MX, SPF, DMARC, each selector's key)
 #
 # Without the fleet.requests table (nodes before 0.89.0) the requests abilities answer 503 with the page's sentence.
 
@@ -295,6 +297,63 @@ sub cancel_request ($c) {
     return $c->render(json => { request_id => $id + 0, state => 'cancelled' });
 }
 # ---- the activity ------------------------------------------------------------------------------------------------
+# ---- the mail domains -----------------------------------------------------------------------------------------------
+# the counts per domain from the identity store (none when the store cannot say: an old store, no database)
+sub domain_counts ($app) { my $store = $app->identity; return ($store->can('domain_counts') ? eval { $store->domain_counts } : undef) // {} }
+# the resolver this node asks: the first nameserver of /etc/resolv.conf (HEARTH_RESOLV_CONF in a test)
+sub resolver () { my ($ns) = (eval { Hearth::Util::slurp($ENV{HEARTH_RESOLV_CONF} // '/etc/resolv.conf') } // '') =~ /^\s*nameserver\s+(\S+)/m; return $ns }
+# one DNS question through Hearth::DNS::Probe (a test sets $app->{dns_probe}): the data strings of the answers of that type, or dies
+sub dns_txt ($app, $server, $name, $type) {
+    my $probe = $app->{dns_probe} // sub ($server, $name, $type) { require Hearth::DNS::Probe; return Hearth::DNS::Probe::query($server, $name, $type, 2) };
+    my $r = $probe->($server, $name, $type);
+    my @d = map { $_->{data} // '' } grep { ($_->{type} // '') eq $type } @{ $r->{answers} // [] };
+    return $type eq 'TXT' ? [ map { join '', /"([^"]*)"/g } @d ] : \@d;
+}
+# what DNS publishes for a domain now: the MX records, the SPF and DMARC TXTs, and per DKIM selector whether the key the mail
+# nodes report is the one out there; { resolver, checked_at, mx, spf, dmarc, error } and `published` set on the selector rows
+sub dns_check ($app, $item) {
+    my $server = resolver();
+    my %dns = (resolver => $server, checked_at => iso(time), mx => undef, spf => undef, dmarc => undef, error => undef);
+    unless ($server) { $dns{error} = 'no resolver: /etc/resolv.conf names no nameserver'; return \%dns }
+    my $d = $item->{domain};
+    my @errors;
+    my $ask = sub ($name, $type) { my $r = eval { dns_txt($app, $server, $name, $type) }; push @errors, "$name $type: " . Hearth::Util::errmsg($@) if $@; return $r };
+    if (my $mx = $ask->($d, 'MX')) {
+        my $host = lc($item->{mail_host} // '');
+        $dns{mx} = { records => $mx, points_here => jbool(length $host && scalar(grep { lc($_) =~ /(?:^|\s)\Q$host\E\.?$/ } @$mx)) };
+    }
+    if (my $txt = $ask->($d, 'TXT')) { my ($spf) = grep { /^v=spf1\b/i } @$txt; $dns{spf} = { present => jbool(defined $spf), record => $spf } }
+    if (my $txt = $ask->("_dmarc.$d", 'TXT')) { my ($rec) = grep { /^v=DMARC1\b/i } @$txt; my ($p) = defined $rec ? $rec =~ /\bp=([a-z]+)/i : (); $dns{dmarc} = { present => jbool(defined $rec), policy => (defined $p ? lc $p : undef), record => $rec } }
+    for my $row (@{ $item->{dkim} }) {
+        my $txt = $ask->("$row->{selector}._domainkey.$d", 'TXT') or next;
+        my ($rec) = grep { /^v=DKIM1\b/i || /\bp=/ } @$txt;
+        $row->{record_present} = jbool(defined $rec);
+        $row->{published} = defined $row->{public} ? jbool(defined $rec && index($rec =~ s/\s+//gr, "p=$row->{public}") >= 0) : undef;
+    }
+    $dns{error} = join('; ', @errors) if @errors;
+    return \%dns;
+}
+sub domain_item ($c, $domain, $facts, $counts, $check) {
+    my $app = $c->app;
+    my $item = Hearth::Identity::Admin::domain($domain, $facts, $counts, base => $app->base_domain);
+    $item->{dns} = $check ? dns_check($app, $item) : undef;
+    delete $_->{public} for @{ $item->{dkim} };          # the key itself is not for the answer: published says what matters
+    return $item;
+}
+sub list_domains ($c) {
+    my $app = $c->app;
+    my $check = ($c->param('check') // '') =~ /^(?:1|true|yes)$/i ? 1 : 0;
+    my ($facts, $counts) = (facts($app), domain_counts($app));
+    my @items = map { domain_item($c, $_, $facts, $counts, $check) } @{ Hearth::API::Account::mail_domains($app) };
+    return $c->render(json => { items => \@items, total => scalar @items, checked => jbool($check), nodes => scalar(grep { ($_->{feature} // '') eq 'mail' } @$facts) });
+}
+sub show_domain ($c) {
+    my $app = $c->app;
+    my $d = lc($c->param('domain') // '');
+    return $c->api_error(404, 'no such mail domain') unless grep { $_ eq $d } @{ Hearth::API::Account::mail_domains($app) };
+    return $c->render(json => domain_item($c, $d, facts($app), domain_counts($app), 1));
+}
+
 sub admin_activity ($c) {
     my $store = $c->app->identity;
     my $q = $c->param('q') // ''; $q =~ s/^\s+|\s+$//g;

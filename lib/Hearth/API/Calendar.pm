@@ -1,0 +1,68 @@
+package Hearth::API::Calendar;
+use v5.36;
+use Mojo::Util ();
+use Hearth::API::Abilities ();
+
+# The calendar through the API (docs/api.md, "Calendar"): the account's calendars and events, relayed (Hearth::API::Relay)
+# to the calendar app's JSON family on a node that runs the calendar feature, through calendar.<base_domain>/app/api/...,
+# with the caller's token. The app does everything over CalDAV as the account (Hearth::Calendar::App, "The JSON family"),
+# so a phone, the page and a call always agree; its answers come back as they are, its words included. The records are
+# Hearth::API::Abilities' (calendar()); register($app) binds each to the handler here named after its id.
+#
+#   GET    /api/v1/calendar/calendars                        calendars             -> GET    /app/api/calendars
+#   POST   /api/v1/calendar/calendars {name}                 calendar-create       -> POST   /app/api/calendars
+#   GET    /api/v1/calendar/events?from=&to=&calendar=       calendar-events       -> GET    /app/api/events
+#   POST   /api/v1/calendar/events {...}                     calendar-add          -> POST   /app/api/events
+#   GET    /api/v1/calendar/events/<cal>/<file>[?recurrence_id=]   calendar-event  -> GET    /app/api/events/<cal>/<file>[?recurrence_id=]
+#   PATCH  /api/v1/calendar/events/<cal>/<file>[?recurrence_id=]   calendar-update -> PATCH  (the same)
+#   DELETE /api/v1/calendar/events/<cal>/<file>[?recurrence_id=&etag=]  calendar-delete -> DELETE (the same)
+#   GET    /api/v1/calendar/settings                         calendar-settings     -> GET    /app/api/settings
+#   PUT    /api/v1/calendar/settings {mail_links}            set-calendar-settings -> PUT    /app/api/settings
+#   GET    /api/v1/calendar/suggestions                      calendar-suggestions  -> GET    /app/api/suggestions
+#   POST   /api/v1/calendar/suggestions/<token>/save         save-suggestion       -> POST   /app/api/suggestions/<token>/save
+#   POST   /api/v1/calendar/suggestions/<token>/dismiss      dismiss-suggestion    -> POST   /app/api/suggestions/<token>/dismiss
+#
+# The JSON bodies go through as they came; a path segment (the calendar's slug, the event's file) is checked here for
+# the shape CalDAV gives it -- one segment, nothing hidden -- before anything is relayed.
+
+sub register ($class, $app) {
+    $app->ability(%$_, handler => Hearth::API::Abilities::handler_of(__PACKAGE__, $_->{id})) for Hearth::API::Abilities::calendar();
+    return 1;
+}
+
+sub relay ($c, %o) { return $c->app->relay->relay($c, feature => 'calendar', %o) }
+sub query ($c) { return $c->req->url->query->to_string }
+sub esc ($s) { return Mojo::Util::url_escape(Mojo::Util::encode('UTF-8', $s), '^A-Za-z0-9\-._~') }
+# the event's place: /app/api/events/<calendar>/<file>, each one path segment (a slug and a file as CalDAV names them); 400 otherwise
+sub event_path ($c) {
+    my ($cal, $file) = ($c->param('calendar') // '', $c->param('file') // '');
+    for my $v ($cal, $file) { if (!length $v || $v =~ m{/} || $v =~ /^\./ || length $v > 255) { $c->api_error(400, 'the calendar is its slug and the event its file, as calendar-events gives them'); return undef } }
+    return '/app/api/events/' . esc($cal) . '/' . esc($file);
+}
+# the occurrence (and the etag) a query names, as the app's query
+sub occurrence_query ($c) {
+    my @q;
+    for my $k (qw(recurrence_id etag)) { my $v = $c->param($k); push @q, "$k=" . esc($v) if defined $v && length $v }
+    return join '&', @q;
+}
+sub token ($c) {
+    my $t = $c->param('token') // '';
+    return $t if $t =~ /^[0-9a-f]{64}$/;
+    $c->api_error(404, 'This link is not valid. It may have expired (links from mail last a few weeks), or it belongs to another account.');
+    return undef;
+}
+
+sub calendars ($c) { return relay($c, path => '/app/api/calendars') }
+sub calendar_create ($c) { return relay($c, path => '/app/api/calendars', method => 'POST', body => 1) }
+sub calendar_events ($c) { return relay($c, path => '/app/api/events', query => query($c)) }
+sub calendar_add ($c) { return relay($c, path => '/app/api/events', method => 'POST', body => 1) }
+sub calendar_event ($c) { my $p = event_path($c) // return; return relay($c, path => $p, query => occurrence_query($c)) }
+sub calendar_update ($c) { my $p = event_path($c) // return; return relay($c, path => $p, method => 'PATCH', query => occurrence_query($c), body => 1) }
+sub calendar_delete ($c) { my $p = event_path($c) // return; return relay($c, path => $p, method => 'DELETE', query => occurrence_query($c)) }
+sub calendar_settings ($c) { return relay($c, path => '/app/api/settings') }
+sub set_calendar_settings ($c) { return relay($c, path => '/app/api/settings', method => 'PUT', body => 1) }
+sub calendar_suggestions ($c) { return relay($c, path => '/app/api/suggestions') }
+sub save_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/save", method => 'POST') }
+sub dismiss_suggestion ($c) { my $t = token($c) // return; return relay($c, path => "/app/api/suggestions/$t/dismiss", method => 'POST') }
+
+1;

@@ -96,6 +96,24 @@ Laid out like Google Contacts, on the suite's shared look (`docs/theme.md`):
   marker would stay on every phone for thirty days. A phone that syncs every address book of the account
   shows the trash as a list called "Trash"; leave it unticked there (DAVx5 does by default for new books).
 
+## The JSON routes
+
+Beside its pages the app answers a JSON family under `/api/` -- the same CardDAV reads and writes as the account,
+the same checks, the same cards written. It is what the suite's API relays `/api/v1/contacts/...` to (`docs/api.md`,
+"Contacts"; `Hearth::API::Contacts`) with the caller's token, and a script of one's own may call it with a token too
+(`Authorization: Bearer <token>`). `GET /api/books`; `GET /api/contacts?q=&label=&starred=1&limit=&offset=` (the list
+the page shows, searched and filtered the same way, a hundred at a time); `POST /api/contacts {...}` (the fields the
+form knows: the name in parts or as one piece, nickname, org, title, birthday, note, emails, tels, urls, addresses,
+labels, starred); `GET /api/contacts/<uid>` (as JSON, or the card itself with `Accept: text/vcard`; `GET
+/api/contacts/<uid>/vcard` the same as a download); `PATCH /api/contacts/<uid>` (a key given is set, a list given
+replaces its list, everything else -- a phone's own properties too -- stays; `etag` refuses a change over a phone's
+with 409 and the stored card in `current`); `DELETE /api/contacts/<uid>` (to the Trash book), `GET /api/trash`, `POST
+/api/contacts/<uid>/restore`; `GET /api/labels`, `POST /api/contacts/<uid>/labels {labels}`, `DELETE
+/api/contacts/<uid>/labels/<name>`; `POST|DELETE /api/contacts/<uid>/star`; `POST /api/import` (a .vcf or a Google
+CSV as a multipart `file`, as JSON `{text, book, name}`, or as the raw body). Every error is `{"error": "..."}`: 400
+with the form's own sentence, 404, 409, 503 when Radicale did not answer. The full list is in the header of
+`lib/Hearth/Contacts/App.pm` and on the API's reference pages.
+
 ## How it writes
 
 A new contact is a vCard 3.0 (the version every phone and Google write) with a random hex UID as the file's
