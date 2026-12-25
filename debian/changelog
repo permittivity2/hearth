@@ -1,3 +1,49 @@
+hearthd (0.95.0) unstable; urgency=medium
+
+  [ api ]
+  * Phase two: the person's data through the one address. Mail as the
+    person over IMAP and submission (Hearth::Mail::Client, shared with the
+    search daemon): the mailboxes, a folder's messages (headers, the
+    server's search), one message with its text and attachments, an
+    attachment's bytes, send as one of the account's own addresses, move,
+    flags, delete, usage. Drive, notes and search relayed
+    (Hearth::API::Relay) to the app's own route on a node that runs the
+    feature, through the feature's site with the caller's token, bodies
+    streamed both ways: list, tree, item, find, download, upload, mkdir,
+    rename, move, trash, shares, grants, zip; notes list, create, get,
+    update, delete, restore, versions, notebooks, export; search.
+  * Every API token is good at every app: the apps and the login's auth
+    resolve a bearer that is no session id as an API token, so a script's
+    personal token reaches drive.<bd>/api/list as well; a read token is
+    refused on anything but GET there.
+  * The api site's own limits: 20 requests a second per client address
+    with a burst of 60, 5 a second on the sign-in, a JSON 429 from nginx;
+    refused tokens counted (hearth_api_refused_total), one audit row per
+    client and minute, the alerts ApiTokenRefusals and ApiSignInThrottles.
+    features.api.mail_host|mail_name|smtp_name for the mail server.
+
+  [ web ]
+  * A daemon's site may ask for request limits: the web feature writes the
+    zones to conf.d/hearth-limits.conf and renders limit_req with a JSON
+    429 (docs/web.md, "Rate limits").
+
+  [ dns ]
+  * A CAA record (0 issue "letsencrypt.org") at every zone's apex when
+    Let's Encrypt signs the suite; features.dns.caa: false turns it off.
+
+  [ fleet ]
+  * The waves are numbered straight through ("wave 4 (masters)" on the plan
+    line, "(wave 4)" on the rows); the canary prefers a plain node that
+    holds no vip, is not the database leader and runs no edge.
+
+  [ cli ]
+  * hearth-cli streams files in and out (drive put/get/zip, a mail
+    attachment: -o <path> or the name the server gives, -o - for stdout),
+    takes mail bodies from a file or stdin (--text @file, --text -), repeats
+    --to, has the drive, notes, search and mail groups with their names and
+    tables, and --body-file for any JSON body. The man page covers them.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 02:45:34 -0600
 hearthd (0.94.0) unstable; urgency=medium
 
   [ cli ]
