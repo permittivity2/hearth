@@ -344,7 +344,7 @@ jobs:
           sudo hearth drive quota ann@example.test default >/dev/null
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/two.bin -H "Host: drive.example.com" http://127.0.0.1/dav/two.bin | grep 201 >/dev/null
           sudo hearth drive accounts | grep "ann@example.test" >/dev/null
-          # drive shares + trash: a public link needs no cookie (and identity headers count for nothing), the page's delete goes to the trash, the usage table recounts
+          # drive shares + trash: a public link needs no cookie (and identity headers count for nothing), the page's delete goes to the trash, the usage is the rows' sum
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" --data "path=page.txt&expires=7" http://127.0.0.1/share | grep 302 >/dev/null
           token=$(sudo hearth drive shares ann@example.test --json | perl -MJSON::PP -0ne 'print JSON::PP::decode_json($_)->[0]{token}')
           curl -fsS -H "Host: drive.example.com" -H "X-Hearth-Account: 1" http://127.0.0.1/s/$token | grep "hello from the page" >/dev/null
@@ -352,7 +352,7 @@ jobs:
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" --data "path=page.txt" http://127.0.0.1/delete | grep 302 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/trash | grep "page.txt" >/dev/null
           curl -sS -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" http://127.0.0.1/s/$token | grep 404 >/dev/null              # in the trash: the link finds nothing
-          sudo hearth drive recount ann@example.test | grep "ann@example.test: " >/dev/null
+          sudo hearth drive accounts | grep -E "ann@example.test +[0-9]+ +[0-9.]+ .B" >/dev/null   # the usage is the rows' sum (0.100.0: no running total, no recount)
           sudo hearth drive purge | grep "dropped 0 items" >/dev/null
           # drive sharing with a person: ann shares Docs with bob (a second account, signed in to his own jar); bob sees it under Shared with me, opens and downloads, and loses it when ann takes it back
           echo "ci-password" | sudo hearth account add bob@example.test
