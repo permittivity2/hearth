@@ -37,6 +37,9 @@ use JSON::PP ();
 #       hostmaster: hostmaster        # SOA contact, hostmaster@base_domain
 #       ttl: 300
 #       zones: [other.example]        # more zones (SOA + NS; add records below)
+#       caa: true                     # a CAA record at every zone's apex naming Let's Encrypt as the one authority that may
+#                                     # issue for it, while features.certificates.manager is letsencrypt (default on; none
+#                                     # when the Hearth CA signs: it is no public authority to name)
 #       records:
 #         - { name: mail, type: A, content: 203.0.113.6 }            # mail.<base_domain>
 #         - { name: '@', type: MX, content: '10 mail.example.com.' }
@@ -133,6 +136,14 @@ sub health_port  ($self) { return $self->fcfg->{health_port} // 443 }
 sub health_ttl   ($self) { return $self->fcfg->{health_ttl} // 120 }
 # LUA records are in use: health_aware, and more than one public address to choose between
 sub lua_active ($self) { my @ips = $self->public_ips; return ($self->health_aware && @ips > 1) ? 1 : 0 }
+# CAA (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the suite (features.certificates.manager), every zone's
+# apex says so -- `0 issue "letsencrypt.org"`, so no other authority issues for the domain -- unless features.dns.caa is off;
+# nothing with the Hearth CA, which is no public authority to name. A config CAA record at the apex replaces it, as every
+# config record replaces the derived one of its name and type.
+use constant CAA_ISSUER => 'letsencrypt.org';
+sub letsencrypt ($self) { return (($self->config->feature('certificates')->{manager} // 'internal') eq 'letsencrypt') ? 1 : 0 }
+sub caa ($self) { my $v = $self->fcfg->{caa}; return (!(defined $v && !bool($v)) && $self->letsencrypt) ? 1 : 0 }
+sub caa_content { return '0 issue "' . CAA_ISSUER . '"' }
 sub lua_content ($self, @ips) {
     return sprintf q{A "ifportup(%d, {%s}, {selector='all', backupSelector='all', minimumFailures=2, interval=20})"}, $self->health_port, join(',', map { "'$_'" } @ips);
 }
@@ -279,10 +290,12 @@ sub desired ($self) {
     my $ttl = $self->ttl;
     my @ns  = $self->nameservers;
     my $own = [ { who => 'here', feature => 'dns' } ];
+    my $caa = $self->caa;
     my %z;
     for my $zone ($self->zones) {
         my @r = ({ name => $zone, type => 'SOA', content => "$ns[0] " . $self->hostmaster . " 0 10800 3600 604800 3600", ttl => $ttl, from => $own });
         push @r, map { { name => $zone, type => 'NS', content => $_, ttl => $ttl, from => $own } } @ns;
+        push @r, { name => $zone, type => 'CAA', content => caa_content(), ttl => $ttl, from => $own } if $caa;     # Let's Encrypt is the one authority for the zone (caa)
         if ($zone eq $bd) {
             push @r, $self->public_records($bd, $ttl, $own, @ips);     # the apex: an A per address, or the health-aware LUA record
             # a nameserver name gets one address (its glue at the registrar is one address too): the i-th edge
@@ -389,6 +402,8 @@ sub check ($self) {
     push @problems, 'health_port must be a port number (1-65535)' if defined $f->{health_port} && ($f->{health_port} !~ /^\d+$/ || $f->{health_port} < 1 || $f->{health_port} > 65535);
     push @problems, 'health_ttl must be a whole number of seconds' if defined $f->{health_ttl} && $f->{health_ttl} !~ /^\d+$/;
     push @problems, 'cache_ttl must be a whole number of seconds (0: no caches)' if defined $f->{cache_ttl} && $f->{cache_ttl} !~ /^\d+$/;
+    push @problems, 'caa must be true or false' if defined $f->{caa} && !ref $f->{caa} && $f->{caa} !~ /^\s*(1|0|true|false|yes|no|on|off)\s*$/i;
+    push @notes, 'caa is on but the certificates manager is not letsencrypt: no CAA record is derived (the Hearth CA is no public authority to name)' if defined $f->{caa} && bool($f->{caa}) && !$self->letsencrypt;
     my $extra = $f->{records} // [];
     if (ref $extra ne 'ARRAY') { push @problems, 'records must be a list of { name, type, content }' }
     else {

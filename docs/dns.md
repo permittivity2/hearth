@@ -42,6 +42,9 @@ features:
     ttl: 300
     zones: [other.example]        # more zones: SOA + NS, the records the features publish for names under them (a site's
                                   # host, a mail domain's MX/SPF/DKIM/DMARC), and the records you list for them
+    caa: true                     # a CAA record at every zone's apex naming Let's Encrypt as the one authority that may
+                                  # issue, while features.certificates.manager is letsencrypt (default on; none with the
+                                  # Hearth CA -- "The CAA record")
     records:
       - { name: mail, type: A, content: 203.0.113.6 }           # mail.<base_domain>
       - { name: '@', type: MX, content: '10 mail.example.com.' }
@@ -56,6 +59,19 @@ writes: anything else found in them is removed on apply. Zones created by other 
 
 Delegation is the registrar's job: `hearth registrar ns <base_domain> set ns1.<base_domain> ...` and
 `hearth registrar glue <base_domain> ns1.<base_domain> set <public_ip>` (the registrar feature).
+
+## The CAA record
+
+When Let's Encrypt signs for the suite (`features.certificates.manager: letsencrypt`, `docs/certificates.md`), every
+zone served here -- `base_domain` and each of `zones` -- gets **`<zone>. CAA 0 issue "letsencrypt.org"`** at its
+apex beside the SOA and NS: a certification authority checks CAA before issuing, so with the record in place no other
+authority issues a certificate for the domain or any name under it, whoever asks. With the Hearth CA signing there is
+no record: the suite's own CA is no public authority to name, and a CAA record naming nobody would stop nothing. The
+record follows the manager -- switch to Let's Encrypt and the next apply publishes it, switch back and it goes --
+and **`features.dns.caa: false`** turns it off (the doctor notes a `caa: true` beside a manager that is not Let's
+Encrypt). A config record `{ name: '@', type: CAA, content: '0 issue "other-ca.example"' }` replaces the derived one,
+as every config record does; add `issuewild` or `iodef` records the same way. `hearth dns test <zone> CAA` shows what
+the nameserver answers.
 
 ## Health-aware records
 

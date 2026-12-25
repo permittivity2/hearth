@@ -38,6 +38,13 @@ is_deeply $p->{answers}[0], { name => 'www.home.test', type => 'A', ttl => 300, 
 is $p->{answers}[1]{type}, 'SOA', 'SOA type'; like $p->{answers}[1]{data}, qr/^ns1\.home\.test hostmaster\.home\.test 2026120701 10800 3600 604800 3600$/, 'SOA decoded';
 like exception(sub { Hearth::DNS::Probe::parse($answer, 999) }), qr/id mismatch/, 'id checked';
 like exception(sub { Hearth::DNS::Probe::build('x', 'BOGUS') }), qr/unknown record type/, 'type checked';
+{   # a CAA answer: flags, the tag, the value (what `hearth dns test <zone> CAA` shows)
+    my ($cid, $cq) = Hearth::DNS::Probe::build('home.test', 'CAA', 77);
+    like $cq, qr/\x01\x01\x00\x01$/, 'CAA is type 257';
+    my $rd = pack('C2', 0, 5) . 'issue' . 'letsencrypt.org';
+    my $ans = pack('n6', 77, 0x8400, 1, 1, 0, 0) . substr($cq, 12) . pack('n', 0xC00C) . pack('n2 N n', 257, 1, 300, length $rd) . $rd;
+    is_deeply Hearth::DNS::Probe::parse($ans, 77)->{answers}[0], { name => 'home.test', type => 'CAA', ttl => 300, data => '0 issue "letsencrypt.org"' }, 'CAA decoded in its presentation form';
+}
 
 # ---- the module with fakes
 my (@cmds, %dbm, $dbh);
@@ -879,6 +886,32 @@ ok((grep { $_->{name} eq 'sel._domainkey.home.test' && $_->{type} eq 'TXT' } @{ 
     unlike join("\n", @{ dns(public_ip => [@two])->check->{problems} }), qr/LUA|lua/, 'the switch off: none of this';
     $dbm{active} = 0; delete $dbm{current_config};
     unlink "$d/config.d/fleet.yml";
+}
+
+# ---- the CAA record (docs/dns.md, "The CAA record"): with Let's Encrypt signing for the suite every zone's apex names it as
+# the one authority that may issue; nothing with the Hearth CA; features.dns.caa: false turns it off; a config CAA replaces it
+{
+    my $caa = sub ($want, $zone) { return [ map { $_->{content} } grep { $_->{name} eq $zone && $_->{type} eq 'CAA' } @{ $want->{$zone} } ] };
+    my $w = dns(public_ip => '203.0.113.5', zones => ['other.example'])->desired;
+    is_deeply [ $caa->($w, 'home.test'), $caa->($w, 'other.example') ], [ [], [] ], 'the Hearth CA signs (no manager set): no CAA record anywhere';
+    spew_atomic("$d/config.d/certificates.yml", "features:\n  certificates:\n    enabled: true\n    manager: letsencrypt\n");
+    my $m = dns(public_ip => '203.0.113.5', zones => ['other.example']);
+    ok $m->caa, 'manager letsencrypt: caa is on by default';
+    $w = $m->desired;
+    is_deeply $caa->($w, 'home.test'), [ '0 issue "letsencrypt.org"' ], 'base_domain: one CAA record at the apex, Let\'s Encrypt the one issuer';
+    is_deeply $caa->($w, 'other.example'), [ '0 issue "letsencrypt.org"' ], 'every other zone served here too';
+    my ($rec) = grep { $_->{type} eq 'CAA' } @{ $w->{'home.test'} };
+    is_deeply [ $rec->{ttl}, $rec->{from} ], [ 300, [ { who => 'here', feature => 'dns' } ] ], 'the zone\'s ttl, from the dns feature here';
+    ok !(grep { $_->{type} eq 'CAA' && $_->{name} ne 'home.test' && $_->{name} ne 'other.example' } map { @$_ } values %$w), 'at the apexes only';
+    is_deeply $caa->(dns(public_ip => '203.0.113.5', zones => ['other.example'], caa => 0)->desired, 'other.example'), [], 'caa: false turns it off';
+    is_deeply $caa->(dns(public_ip => '203.0.113.5', caa => 'false')->desired, 'home.test'), [], '... the word too';
+    is_deeply $caa->(dns(public_ip => '203.0.113.5', records => [ { name => '@', type => 'CAA', content => '0 issue "ca.other.example"' } ])->desired, 'home.test'), [ '0 issue "ca.other.example"' ], 'a config CAA at the apex replaces the derived one';
+    like "@{ dns(public_ip => '203.0.113.5', caa => 'maybe')->check->{problems} }", qr/caa must be true or false/, 'a value that is neither is a problem';
+    is_deeply [ grep { /caa/ } @{ dns(public_ip => '203.0.113.5', caa => 1)->check->{notes} } ], [], 'caa: true with letsencrypt: nothing to note';
+    unlink "$d/config.d/certificates.yml";
+    is_deeply $caa->(dns(public_ip => '203.0.113.5', caa => 1)->desired, 'home.test'), [], 'caa: true with the Hearth CA: still no record (it is no public authority to name)';
+    like "@{ dns(public_ip => '203.0.113.5', caa => 1)->check->{notes} }", qr/caa is on but the certificates manager is not letsencrypt: no CAA record is derived/, '... and the doctor notes it';
+    is_deeply [ Hearth::DNS::_store_form({ type => 'CAA', content => '0 issue "letsencrypt.org"' }) ], [ 0, '0 issue "letsencrypt.org"' ], 'stored as written (pdns\'s generic backend keeps CAA in its presentation form): flags, tag, value';
 }
 
 # ---- forget: the pdns file and pending challenges go; zones and the role are the database's

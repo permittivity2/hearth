@@ -6,9 +6,9 @@ use IO::Select;
 # A small DNS client (UDP, one question) for `hearth dns test` and status:
 # query($server, $name, $type) -> { rcode, aa, answers => [ { name, type, ttl, data } ] }
 # or dies with a one-line message. Pure core Perl; A, AAAA, NS, SOA, CNAME, MX,
-# TXT, PTR and SRV data are decoded, anything else is hex.
+# TXT, PTR, SRV and CAA data are decoded, anything else is hex.
 
-my %TYPE = (A => 1, NS => 2, CNAME => 5, SOA => 6, PTR => 12, MX => 15, TXT => 16, AAAA => 28, SRV => 33, ANY => 255);
+my %TYPE = (A => 1, NS => 2, CNAME => 5, SOA => 6, PTR => 12, MX => 15, TXT => 16, AAAA => 28, SRV => 33, CAA => 257, ANY => 255);
 my %NAME = reverse %TYPE;
 my %RCODE = (0 => 'NOERROR', 1 => 'FORMERR', 2 => 'SERVFAIL', 3 => 'NXDOMAIN', 4 => 'NOTIMP', 5 => 'REFUSED');
 
@@ -77,6 +77,7 @@ sub _rdata ($buf, $off, $t, $rd) {
     if ($t == 15) { my ($pref) = unpack 'n', $rd; return "$pref " . (_name($buf, $off + 2))[0] }
     if ($t == 16) { my @s; my $p = 0; while ($p < length $rd) { my $l = ord substr($rd, $p, 1); push @s, substr($rd, $p + 1, $l); $p += 1 + $l } return join ' ', map { "\"$_\"" } @s }
     if ($t == 33) { my ($pr, $w, $po) = unpack 'n3', $rd; return "$pr $w $po " . (_name($buf, $off + 6))[0] }
+    if ($t == 257) { my ($flags, $tl) = unpack 'C2', $rd; return "$flags " . substr($rd, 2, $tl) . ' "' . substr($rd, 2 + $tl) . '"' }     # flags, tag, value: 0 issue "ca.example"
     return unpack 'H*', $rd;
 }
 
