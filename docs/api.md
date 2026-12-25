@@ -65,7 +65,9 @@ in `identity.oauth_tokens` (migrations `identity/010` and `011`):
    client's own failures reached the limit, else `sign-in refused for <address> from <client>: the account is
    throttled` -- and a call whose credential
    opens nothing writes `token refused from <client>` (none for a call that sent none): the badips feature's
-   rules read them (`docs/badips.md`, "Where to run it").
+   rules read them (`docs/badips.md`, "Where to run it"). The refused credential is also an audit row,
+   `token.refused`, with the client's address and the first six characters of the credential's hash (never the
+   credential), one row a minute per client, and a count on the daemon's `/metrics` ("Limits", below).
 2. **Refresh with a grace window.** `POST /api/v1/auth/refresh` `{refresh_token}` spends the token
    and mints a new pair in one transaction. A refresh whose answer was lost (a dropped connection)
    may be repeated within five minutes and gets a working pair back, flagged `recovered: true`; a
@@ -272,12 +274,25 @@ runs them too.
 
 ## Limits
 
-- Bodies up to 64 MB (`client_max_body_size`, for the uploads a later phase relays to the drive).
-- The sign-in throttle, above. A request limit per client address (`limit_req`) wants a
-  `limit_req_zone` in nginx's http context, which the web feature has no hook for yet: **a follow-up**
-  -- the web feature grows an http-context hook, and the API site gets a zone of 20 requests a second
-  with a burst of 60.
-- One Mojolicious prefork with the stock worker count, like every Hearth daemon; 48 MB declared.
+- Bodies up to 64 MB (`client_max_body_size`, for the uploads the relay carries to the drive).
+- **A request limit per client address, kept by nginx** (`docs/web.md`, "Rate limits"): 20 requests a second
+  with a burst of 60 on the whole site, and on `POST /api/v1/auth/login` 5 a second with a burst of 10 on top --
+  guessing a password is the one thing worth hammering. A client over its rate is answered **`429`** with the JSON
+  body `{"error": "too many requests"}` by nginx itself, before the daemon sees the call; the site's error log
+  names the client (`limiting requests, excess: ... by zone "hearth_api"`). Behind the edges the address is the
+  client's own (the PROXY protocol). The zones live in `/etc/nginx/conf.d/hearth-limits.conf`, written by the web
+  feature on apply.
+- The sign-in throttle, above: ten failures in fifteen minutes for an address or from a client, and the next
+  attempts are refused (`429`, `Retry-After: 900`) until they age out.
+- **Refused tokens are counted and recorded.** A credential that opens nothing (no such token, expired, its
+  session ended) is one journal line, one step on the daemon's counter `hearth_api_refused_total`, and an
+  `identity.audit` row `token.refused` -- the client's address and the first six characters of the credential's
+  SHA-256 (a prefix of the id `hearth api tokens` lists a personal token by), never the credential -- written at most
+  **once a minute per client address**, so a scan that sends thousands leaves a line a minute, not a table
+  (`sudo hearth account audit` shows them). The throttle's refusals step `hearth_api_signin_throttled_total`. The
+  shipped alert rules read both: `ApiTokenRefusals` (more than 60 refusals in ten minutes on one node) and
+  `ApiSignInThrottles` (more than 20 throttled sign-ins in ten minutes), `docs/metrics.md`.
+- One Mojolicious daemon process, like every Hearth daemon; 48 MB declared.
 
 ## The verbs
 
@@ -300,4 +315,7 @@ sealed under it: `hearth export | import` brings it).
 
 The daemon's own counters (requests by method and status, latency buckets, in flight) at `/metrics`,
 read by the metrics node through the web feature as `/_hearth/metrics/api/` on the node's default
-server; on the site itself `/metrics` answers 404 (`docs/metrics-exposed.md`).
+server; on the site itself `/metrics` answers 404 (`docs/metrics-exposed.md`). Beside them two of the
+API's own: `hearth_api_refused_total` (credentials that opened nothing) and
+`hearth_api_signin_throttled_total` (sign-ins the throttle refused), both `{app="api"}`; the alerts
+`ApiTokenRefusals` and `ApiSignInThrottles` in the shipped rules read them ("Limits", above).

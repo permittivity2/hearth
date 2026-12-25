@@ -8,6 +8,7 @@ use Hearth::API::Account;
 use Hearth::API::Admin;
 use Hearth::API::Reference ();
 use Hearth::API::Abilities ();
+use Hearth::App::Metrics ();
 
 # The public API, api.<base_domain> (docs/api.md): what a script, a phone, an AI client or another
 # system does instead of a browser page. JSON only: every answer is JSON, every error is
@@ -99,6 +100,10 @@ sub index_record ($a) {
 sub startup ($self) {
     $self->hearth_startup(__PACKAGE__);
     $self->controller_class('Hearth::API::App::Controller::Main');
+    # the daemon's own counters beside the request counts, at /metrics for the metrics node (docs/api.md "Metrics it exposes";
+    # the ApiTokenRefusals and ApiSignInThrottles alerts read them)
+    Hearth::App::Metrics::counter($self, hearth_api_refused_total => 'Calls whose credential opened nothing: no such token, expired, or its session ended.');
+    Hearth::App::Metrics::counter($self, hearth_api_signin_throttled_total => 'Sign-ins refused by the throttle: too many failures lately for the address or from the client.');
     # every error is JSON: the unknown path, and an exception in a handler (the log has the details)
     $self->hook(before_render => sub ($c, $args) {
         my $t = $args->{template} // '';
@@ -124,9 +129,19 @@ sub startup ($self) {
     $self->helper(need => sub ($c, $scope = 'read') {
         my $me = $c->api_current;
         unless ($me) {
-            # one journal line when a credential was sent and opened nothing -- none for a call that sent none: the badips
-            # feature's rules read it (docs/badips.md); the stash keeps it to one line however often a handler asks
-            $c->app->log->warn('token refused from ' . $c->tx->remote_address) if length($c->req->headers->authorization // '') && !$c->stash->{api_token_refused_logged}++;
+            # a credential that was sent and opened nothing: one journal line (the badips feature's rules read it, docs/badips.md),
+            # the daemon's counter (hearth_api_refused_total: the ApiTokenRefusals alert) and an audit row -- token.refused, with
+            # the client's address and the first six characters of the credential's hash, never the credential; the store keeps it
+            # to one row a minute per client, a scan sends thousands. None of it for a call that sent none; the stash keeps it to
+            # once however often a handler asks.
+            my $auth = $c->req->headers->authorization // '';
+            if (length $auth && !$c->stash->{api_token_refused_logged}++) {
+                my $client = $c->tx->remote_address;
+                $c->app->log->warn("token refused from $client");
+                Hearth::App::Metrics::count($self, 'hearth_api_refused_total');
+                my $cred = $auth =~ /^\S+\s+(\S.*?)\s*$/ ? $1 : $auth;
+                eval { $self->identity->token_refused($client, $cred); 1 } or $c->app->log->error('api: the refused token could not be recorded: ' . ($@ =~ s/\s+$//r));
+            }
             $c->res->headers->www_authenticate('Bearer');
             return $c->api_error(401, 'not signed in');
         }

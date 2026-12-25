@@ -161,6 +161,8 @@ The rules (`/usr/share/hearth/metrics/rules/`):
 | `HearthMailboxOverQuota` | a mailbox has been over its limit for 30 min: it can neither receive nor move mail (`hearth_mail_quota_used_bytes` vs `hearth_mail_quota_bytes`, from `mail.prom`) | warning |
 | `HearthMailboxNearlyFull` | a mailbox has used nine tenths of its limit for an hour | warning |
 | `DatabaseConnectionsNearLimit` | the database is near its connection limit: more than four fifths of `max_connections` in use for 10 min (`hearth_db_connections_used` vs `hearth_db_max_connections`, from `db.prom`; `db.md` "Connections") | warning |
+| `ApiTokenRefusals` | the API on a node refused more than 60 credentials in 10 min: a script looping on a stale token, or somebody guessing (`hearth_api_refused_total`, the hearth-api daemon's own counter; the `token.refused` audit rows name the client addresses; `api.md` "Limits") | warning |
+| `ApiSignInThrottles` | the API's sign-in throttle on a node refused more than 20 attempts in 10 min: a password being guessed through the API, or a client whose stored password is wrong and keeps trying (`hearth_api_signin_throttled_total`; the `login.throttled` audit rows say which address and client) | warning |
 | `FleetNodeUnreachable` | a node has not answered its fleet listener for 5 min (from the fleet screen's numbers, `hearth_fleet_node_up`) | critical |
 | `FleetFeatureNotWell` | a feature on a node is in problem or down on the fleet screen for 15 min (`hearth_fleet_feature_state`) | warning |
 | `Watchdog` | always; routed nowhere: its presence proves Prometheus reaches Alertmanager | -- |

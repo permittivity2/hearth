@@ -138,3 +138,28 @@ groups:
         annotations:
           summary: "{{ $labels.host }}: the database is near its connection limit ({{ $value | humanizePercentage }} of max_connections in use)"
           description: "hearth doctor on {{ $labels.host }} names the roles and the client nodes holding them. features.db.max_connections raises the limit: hearth apply writes it, hearth db restart applies it (a cluster: the replicas first, the leader last)."
+
+      # The API's own counters (hearth_api_*: the hearth-api daemon's /metrics on every node that runs the api feature, scraped
+      # through nginx; docs/api.md "Limits"). More than sixty credentials refused in ten minutes on one node: a script looping on
+      # a stale token, or somebody guessing. The audit log has one token.refused row a minute per client address with the first
+      # six characters of each credential's hash (hearth account audit), and the badips rules read the daemon's journal lines.
+      - alert: ApiTokenRefusals
+        expr: increase(hearth_api_refused_total[10m]) > 60
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the API refused {{ $value | printf \"%.0f\" }} tokens in ten minutes"
+          description: "On {{ $labels.host }}: hearth account audit (the token.refused rows name the client addresses); journalctl -u hearth-api.service; hearth badips status shows whether the address is banned."
+
+      # More than twenty API sign-ins refused by the throttle in ten minutes on one node (ten failures in fifteen minutes for an
+      # address or from a client, and the next attempts are refused): a password being guessed through the API, or a client whose
+      # stored password is wrong and keeps trying. The rows are login.throttled, with the address and the client.
+      - alert: ApiSignInThrottles
+        expr: increase(hearth_api_signin_throttled_total[10m]) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.host }}: the API's sign-in throttle refused {{ $value | printf \"%.0f\" }} attempts in ten minutes"
+          description: "On {{ $labels.host }}: hearth account audit shows the login.throttled rows (which address, which client); journalctl -u hearth-api.service has the same lines; the badips rules ban a client whose own failures reached the limit."

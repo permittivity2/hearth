@@ -216,10 +216,14 @@ SKIP: {
             $r->post('/made')->to(cb => sub ($c) { $c->render(text => 'made', status => 201) });
             $r->get('/boom')->to(cb => sub ($c) { $c->render(text => 'bad', status => 500) });
             $r->get('/slow')->to(cb => sub ($c) { select(undef, undef, undef, 0.03); $c->render(text => 'slow') });
+            # an app's own counter: declared with its help text, bumped where the thing happens
+            Hearth::App::Metrics::counter($self, hearth_demo_things_total => 'Things that happened.');
+            $r->get('/thing')->to(cb => sub ($c) { Hearth::App::Metrics::count($self, 'hearth_demo_things_total'); $c->render(text => 'done') });
         }
     }
     my $t = Test::Mojo->new('Hearth::Demo::App');
     $t->get_ok('/metrics')->status_is(200)->content_type_like(qr{^text/plain; version=0\.0\.4})->content_like(qr/^# TYPE hearth_http_requests_total counter$/m, 'the counter is declared even before a request');
+    $t->get_ok('/metrics')->content_like(qr/^# HELP hearth_demo_things_total Things that happened\.\n# TYPE hearth_demo_things_total counter\nhearth_demo_things_total\{app="demo"\} 0$/m, 'an app\'s own counter is declared at zero, with its help text and the app label');
     $t->get_ok('/ok')->status_is(200); $t->get_ok('/ok'); $t->post_ok('/made')->status_is(201); $t->get_ok('/boom')->status_is(500); $t->get_ok('/nope')->status_is(404); $t->get_ok('/slow');
     my $m = $t->get_ok('/metrics')->status_is(200)->tx->res->text;
     like $m, qr/^hearth_http_requests_total\{app="demo",method="GET",status_class="2xx"\} 3$/m, 'GET 2xx counted (the scrapes are not)' or diag $m;
@@ -231,6 +235,10 @@ SKIP: {
     like $m, qr/^hearth_build_info\{app="demo",version="\Q$Hearth::VERSION\E"\} 1$/m, 'the build';
     like $m, qr/^process_start_time_seconds\{app="demo"\} \d{10}$/m, 'start time';
     like $m, qr/^process_resident_memory_bytes\{app="demo"\} \d+$/m, 'memory' if -r '/proc/self/statm';
+    # the app's own counter, bumped where the thing happens
+    $t->get_ok('/thing')->status_is(200); $t->get_ok('/thing');
+    $t->get_ok('/metrics')->content_like(qr/^hearth_demo_things_total\{app="demo"\} 2$/m, 'an app\'s own counter counts');
+    is Hearth::App::Metrics::count($t->app, 'hearth_nobody_declared_total'), undef, 'a counter nobody declared is not made up on the way';
     ok !($t->tx->res->headers->set_cookie), 'no cookie on a scrape';
     require Hearth::Login::App;
     my $l = Test::Mojo->new('Hearth::Login::App'); $l->app->hearth({ base_domain => 'home.test', features => { login => {} } });

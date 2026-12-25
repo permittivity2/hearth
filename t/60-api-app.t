@@ -34,6 +34,8 @@ require Mojo::JSON;
     }, audit => [], asked => [] }, shift }
     sub api_token_resolve ($self, $raw) { push @{ $self->{asked} }, $raw; die "the database went away\n" if $raw eq ('d' x 48); my $t = $self->{tokens}{$raw} or return undef; return { %$t } }
     sub _audit ($self, $id, $event, $details) { push @{ $self->{audit} }, { account_id => $id, event => $event, details => { %$details } }; 1 }
+    # token_refused as the store has it: the client and the credential (the store keeps the hash's first six characters, one row a minute per client)
+    sub token_refused ($self, $client, $raw) { die "no database\n" if $self->{refuse_dies}; push @{ $self->{refused} }, [ $client, $raw ]; 1 }
     sub count_sessions ($self) { return 1 }
 }
 
@@ -135,6 +137,26 @@ is scalar @{ $store->{asked} }, 0, 'none of those reached the store';
 $t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401)->json_is('/error', 'not signed in')->header_is('WWW-Authenticate', 'Bearer', 'an unknown token');
 is_deeply $store->{asked}, [ 'z' x 48 ], 'the raw token went to the resolver, once';
 $t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('d' x 48) })->status_is(401, 'a resolver that dies: not signed in, never a 500');
+# a credential that opened nothing is counted and recorded (docs/api.md "Limits"): the daemon's counter at /metrics, for the
+# ApiTokenRefusals alert, and the store's token.refused row -- the client's address and the credential, never kept as such
+{
+    my $refused = sub { my ($n) = $t->get_ok('/metrics')->status_is(200)->tx->res->text =~ /^hearth_api_refused_total\{app="api"\} (\d+)$/m; return $n };
+    my $n0 = $refused->();
+    ok defined $n0 && $n0 >= 2, 'the refusals so far are counted (the unknown token and the resolver that died among them)' or diag $n0;
+    like $t->get_ok('/metrics')->tx->res->text, qr/^# HELP hearth_api_signin_throttled_total Sign-ins refused by the throttle.*\n# TYPE hearth_api_signin_throttled_total counter\nhearth_api_signin_throttled_total\{app="api"\} 0$/m, 'the throttle counter is declared beside it, at zero';
+    $store->{refused} = [];
+    $t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401);
+    is $refused->(), $n0 + 1, 'one more refused credential: the counter rose by one';
+    is_deeply $store->{refused}, [ [ '127.0.0.1', 'z' x 48 ] ], 'the store was told once: the client address and the credential' or diag explain $store->{refused};
+    $t->get_ok('/api/v1/test/me')->status_is(401);
+    is $refused->(), $n0 + 1, 'a call that sent no credential is no refusal'; is scalar @{ $store->{refused} }, 1, '... and is not recorded';
+    $t->get_ok('/api/v1/test/me' => { Authorization => 'Basic ' . ('w' x 48) })->status_is(401);
+    is_deeply $store->{refused}[-1], [ '127.0.0.1', 'w' x 48 ], 'a credential of the wrong kind is recorded too, without its scheme word';
+    $store->{refuse_dies} = 1;
+    $t->get_ok('/api/v1/test/me' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401)->json_is('/error', 'not signed in', 'a store that cannot record it: the 401 stands');
+    is $refused->(), $n0 + 3, '... and it is counted all the same';
+    $store->{refuse_dies} = 0;
+}
 my $R = { Authorization => 'Bearer ' . ('r' x 48) };
 my $W = { Authorization => 'Bearer ' . ('w' x 48) };
 my $A = { Authorization => 'Bearer ' . ('a' x 48) };

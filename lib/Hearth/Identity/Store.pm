@@ -815,6 +815,19 @@ sub count ($self) {
     return ($all + 0, $active + 0);
 }
 
+# a credential sent to the API that opened nothing (no such token, expired, its session gone): one audit row a minute per
+# client address -- token.refused, with the address and the first six characters of the credential's SHA-256 (a prefix of
+# the id a personal token is listed by), never the credential -- so a scan that sends thousands leaves a line a minute, not
+# a table. 1 when the row was written, 0 when this minute's row for the client is there already.
+sub token_refused ($self, $client, $raw) {
+    my $n = $self->{dbh}->do(<<'SQL', undef, $client // '', substr(sha256_hex($raw // ''), 0, 6), $client // '');
+INSERT INTO identity.audit (account_id, event, details)
+SELECT NULL, 'token.refused', jsonb_build_object('client', ?::text, 'hash', ?::text)
+ WHERE NOT EXISTS (SELECT 1 FROM identity.audit WHERE event = 'token.refused' AND at > now() - interval '1 minute' AND details->>'client' = ?)
+SQL
+    return (($n // 0) + 0) > 0 ? 1 : 0;
+}
+
 # an event of an account's (or of nobody's: undef), with its details: what every verb here records; the API's daemon
 # records its own through this
 sub audit ($self, $id, $event, $details = {}) { $self->_audit($id, $event, $details); 1 }

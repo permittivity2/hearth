@@ -9,6 +9,7 @@ use Hearth::Identity::Password;
 use Hearth::Identity::Store ();
 use Hearth::Identity::TOTP ();
 use Hearth::Util ();
+use Hearth::App::Metrics ();
 
 # The door of the API (docs/api.md, "Tokens"): sign in and hold a token, refresh it, sign out, see what the
 # token is, change the password, the sessions and the personal tokens, accept an invitation. The records are
@@ -122,6 +123,7 @@ sub sign_in ($c) {
     my $max = int(feature($c, 'login', 'max_failures', 10)) || 10;
     if ($fails >= $max) {
         eval { $store->login_throttled($email, $client) };
+        Hearth::App::Metrics::count($c->app, 'hearth_api_signin_throttled_total');     # the daemon's counter: the ApiSignInThrottles alert
         # one journal line per refusal, for the badips feature's rules (docs/badips.md): "throttled" only when this client's own
         # failures reached the limit -- an account under attack from elsewhere must not get its owner's address banned
         $c->app->log->warn(Hearth::Util::throttle_words($email, $client, (eval { $store->recent_failures_from($client, 15) } // 0) >= $max));

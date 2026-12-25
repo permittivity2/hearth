@@ -118,7 +118,10 @@ Every sign-in, failure, throttle, password change, role change, alias change and
 for even though no account is linked. The second factor's events: `second_factor.enrolled`, `second_factor.removed`
 (the person turned it off), `second_factor.reset` (an operator did), `second_factor.failed` (a wrong code; five in ten
 minutes and the account's next try is refused), `recovery_code.used` (with how many are left), `admin.step_up` (the
-method -- totp or recovery -- and via api or page).
+method -- totp or recovery -- and via api or page). The API's `token.refused` (`docs/api.md`, "Limits") is nobody's
+row: a credential that opened nothing, with the client's address and the first six characters of the credential's
+hash (a prefix of the id a personal token is listed by) -- one row a minute per client, so a scan leaves a line a
+minute, not a table.
 
 ## The second factor from the terminal
 ```

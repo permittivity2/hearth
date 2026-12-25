@@ -428,6 +428,7 @@ SKIP: {
     $t->post_ok('/api/v1/auth/login' => \%from => json => { email => 'ann@example.com', password => 'open sesame' })->status_is(429)->header_is('Retry-After', 900)
       ->json_is('/error', 'too many failed sign-ins for this address or from here; wait 15 minutes', 'the throttle (max_failures from features.login), before the password is looked at');
     is $fs->{throttled}, 1, 'audited as throttled'; is scalar @{ $fs->{logins} }, 3, 'the store was not asked to sign in';
+    like $t->get_ok('/metrics')->status_is(200)->tx->res->text, qr/^hearth_api_signin_throttled_total\{app="api"\} 1$/m, 'and counted at /metrics for the metrics node (the ApiSignInThrottles alert)';
     is $warned[-1], 'sign-in throttled for ann@example.com from 203.0.113.9', 'the throttle writes its own journal line';
     { require Hearth::BadIPs; ok $warned[-1] =~ /${\ Hearth::BadIPs::daemon_match('throttled') }/ && $+{ip} eq '203.0.113.9', 'which the badips rule reads' }
     $fs->{failures} = [];
