@@ -334,6 +334,7 @@ jobs:
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -F dir= -F file=@/tmp/page.txt http://127.0.0.1/upload | grep 302 >/dev/null
           curl -sS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep 401 >/dev/null                  # no password: the webdav daemon asks for one
           curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
+          curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -X MKCOL -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/ | grep 201 >/dev/null   # RFC 4918: a PUT into a missing folder is 409, so the folder first
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/page.txt -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Docs | grep "dav.txt" >/dev/null
           sudo hearth drive quota ann@example.test | grep "limit 1 TB (the default)" >/dev/null   # the drive had no common limit before 0.87.0
