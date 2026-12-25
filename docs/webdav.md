@@ -152,4 +152,6 @@ MOVE and COPY are labelled as themselves), plus `hearth_webdav_signin_failed_tot
 ## Not yet
 
 Shared locks (every real client takes exclusive ones); `Depth: infinity` PROPFIND; properties set by PROPPATCH
-being stored; a per-account switch to turn the share off.
+being stored; a per-account switch to turn the share off. The bare daemon does not answer `Expect: 100-continue`
+itself (Mojolicious does not); nginx, which always fronts it, answers the `100 Continue` and never passes the
+header on -- so only a tool aimed straight at `127.0.0.1:8088` sees the difference (litmus' `http` suite).
