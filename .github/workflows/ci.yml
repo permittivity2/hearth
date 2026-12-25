@@ -305,8 +305,10 @@ jobs:
           sudo grep "^From: shop@mailbox.example.com" "$out" >/dev/null
           if curl -sS --url smtp://127.0.0.1:587 --ssl-reqd --insecure --user mailbox@example.com:ci-password --mail-from hostmaster@example.com --mail-rcpt hostmaster@example.com -T /tmp/from.eml; then echo "submission accepted a sender the account does not own"; exit 1; fi
           sudo hearth doctor
-          # the apps: notes, calendar (radicale), drive (nginx webdav) and search, all behind the login; ann's jar is still good
+          # the apps: notes, calendar (radicale), drive and search, all behind the login; ann's jar is still good; webdav is
+          # Hearth's own WebDAV daemon over the drive (drive.<bd>/dav/ proxies to it; without it that door answers 503)
           sudo hearth enable notes calendar drive search
+          sudo hearth enable webdav
           hearth status | grep -E "^(notes|calendar|drive|search) " | grep -c "enabled" | grep 4 >/dev/null
           sudo hearth notes status; sudo hearth drive status; sudo hearth search status
           sudo hearth calendar status || { sudo journalctl -u radicale --no-pager -n 40; exit 1; }
@@ -330,7 +332,7 @@ jobs:
           # drive: the page and the WebDAV door on one folder, the quota for both
           echo "hello from the page" > /tmp/page.txt
           curl -fsS -b /tmp/jar -o /dev/null -w "%{http_code}\n" -H "Host: drive.example.com" -H "Origin: http://drive.example.com" -F dir= -F file=@/tmp/page.txt http://127.0.0.1/upload | grep 302 >/dev/null
-          curl -fsS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep 401 >/dev/null                 # no password, no folder
+          curl -sS -o /dev/null -w "%{http_code}\n" -X PROPFIND -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep 401 >/dev/null                  # no password: the webdav daemon asks for one
           curl -fsS -u ann@example.test:ci-password -X PROPFIND -H "Depth: 1" -H "Host: drive.example.com" http://127.0.0.1/dav/ | grep "page.txt" >/dev/null
           curl -fsS -u ann@example.test:ci-password -o /dev/null -w "%{http_code}\n" -T /tmp/page.txt -H "Host: drive.example.com" http://127.0.0.1/dav/Docs/dav.txt | grep 201 >/dev/null
           curl -fsS -b /tmp/jar -H "Host: drive.example.com" http://127.0.0.1/f/Docs | grep "dav.txt" >/dev/null
