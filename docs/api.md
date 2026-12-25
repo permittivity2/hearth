@@ -335,6 +335,9 @@ hearth-cli whoami
 hearth-cli account show
 hearth-cli blocks add deals@you.example.com
 hearth-cli -j sessions list | jq -r '.items[].client'
+hearth-cli drive put --dir Photos a.jpg b.jpg       # streamed up; a folder goes up whole
+hearth-cli drive get Photos/a.jpg -o a.jpg          # a file answer is saved; -o - for a pipe
+hearth-cli mail send --to ann@example.com --subject "The plan" --text @plan.txt
 ```
 
 **The tree is the index.** `hearth-cli` reads `GET /api/v1` -- with the account's token, right after `login`
@@ -343,14 +346,19 @@ reference, answers a bearer token alone and lists the abilities that account may
 has the `admin` group and a plain account's has not, and before a sign-in only `login`, `profile` and `--help`
 are there (the help says `sign in first: hearth-cli login <email>`) -- and turns every ability into a subcommand,
 grouped by what it is about: `account show|set|activity`, `addresses list`, `blocks list|add|remove`, `footer show|set`,
-`sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`, and for an
-administrator `admin accounts list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
+`sessions list|end|end-others`, `tokens list|create|revoke`, `password change`, `invitation accept`; the apps
+through the API, `drive ls|tree|show|find|get|put|mkdir|mv|rename|rm|trash|restore|destroy|empty-trash|shares|share|
+unshare|grant|revoke-grant|shared|zip`, `notes ls|new|show|edit|rm|restore|versions|notebooks|export`, `search <words>
+[--in <source>]`, `mail boxes|ls|read|attachment|send|mv|flag|rm|usage`; and for an administrator `admin accounts
+list|show|invite|status|password|grant-role|revoke-role|limits|delete`, `admin fleet
 show|node|problems|features|certificates|backups|mail|upgrades`, `admin requests list|add|cancel`, `admin activity`.
 A placeholder in the path (`{address}`) is an argument, a required body field is one too (`blocks add <address>`),
 the other fields and the query parameters are `--name value` options (`admin accounts list --q ann`), a password
-is asked for at the prompt, `--body '{...}'` sends a raw body. A small table in `cli/hearth_cli/abilities.py` names
-the ids that would read badly as commands; an id it does not know is placed by its path, so an ability a newer
-hearthd adds is a command without a new hearth-cli. The index is cached per profile
+is asked for at the prompt, `--body '{...}'` sends a raw body and `--body-file <path>` reads one from a file. Two
+small tables in `cli/hearth_cli/abilities.py` name the ids that would read badly as commands and the few whose
+arguments the rule would spell badly (`search <words>`, `drive mv <paths>... <to>`, `mail send --to a@b --to c@d`);
+an id they do not know is placed by its path, so an ability a newer hearthd adds is a command without a new
+hearth-cli. The index is cached per profile
 (`~/.cache/hearth-cli/<bd>.json`); `cli/abilities.json` is the copy of the server's full registry the package
 ships, from which the man page is generated at build time and from which a record an older hearthd (0.92 and
 before) lists without `params` takes them -- never the tree itself, so nobody sees a command their account has
@@ -378,18 +386,36 @@ on; `2fa status`, `2fa disable`. Against a server whose index has no `/auth/admi
 factor) no code is asked for: an admin command is sent with the sign-in token and the server's answer is relayed as
 it is (`needs an admin token`).
 
-**Output and errors.** A table by default (a list's items as rows, the envelope's `total` underneath; a single
-thing as its facts, nested ones as `limits.mail.limit_mb`; yes/no, `-` for null), `-j` the server's JSON as it came.
-An error is one line on stderr in the server's words (`-j`: `{"error": ...}`); exit 1 on an error, 2 on a command
-line that could not be understood, 130 when interrupted.
+**Files and prose.** An ability whose answer is a file -- `drive get` (the bytes of `/drive/file`), `drive zip`,
+`mail attachment`, `notes export`; anything the server answers with a `Content-Type` that is not JSON or a
+`Content-Disposition: attachment` -- is streamed to a file, never held in memory: `-o <path>` says where, else the
+name the server gives in `Content-Disposition` goes in the current directory (never over a file that is there),
+and `-o -` writes the bytes to standard output for a pipe; one line says `saved <name> (<size>)` (`-j`: `{saved,
+bytes, content_type}`). `drive put [--dir <folder>] <file or folder>...` streams local files up as multipart with
+the length told up front (`dir`, `file`..., and for a folder `tree=1` with every file under its path and `folder=`
+for an empty one, as the drive's page sends a dropped folder), in requests of at most 48 MB of files -- the API
+takes bodies of 64 MB -- and adds the answers up: `uploaded 3 files (2.1 MB) to Photos, 1 folder made`; a skipped
+file is named and the exit status is 1. A field of prose (`mail send --text`, `notes new|edit --body`) takes
+`@file` for a file's contents or `-` for standard input in place of the words; a field that takes several values
+is repeated (`--to a@example.com --to b@example.com`) or listed as arguments (`drive mv <paths>... <to>`). On the
+notes commands `--body` is the note's body, so the raw JSON body is `--body-file` alone there.
+
+**Output and errors.** A table by default (a list's items as rows, the envelope's `total` underneath -- a list of
+messages shows uid, date, from and subject, a list of files name, size and kind, `-j` has every field; an envelope
+whose list goes by another name, the notes' `{notes: [...]}`, reads the same way, and a search answer is one table
+per source); a single thing as its facts, nested ones as `limits.mail.limit_mb`, a text of several lines (a note's
+body, a message's text) last as a block; yes/no, `-` for null, a size as `1.2 MB`), `-j` the server's JSON as it
+came. An error is one line on stderr in the server's words (`-j`: `{"error": ...}`); exit 1 on an error, 2 on a
+command line that could not be understood, 130 when interrupted.
 
 **Completion and the man page.** `/usr/share/bash-completion/completions/hearth-cli` registers argcomplete, so
 profiles, groups, commands and options complete from the live tree (the cached index; nothing is fetched on a tab).
 `man hearth-cli` has the synopsis, the profiles, the tokens, the step-up, every group with its commands and their
 parameters (generated at build time from `cli/abilities.json` by `cli/mkman.py`), the files, the environment, the
 exit codes and examples. Tests: `cd cli && python3 -m pytest -q` runs against a fake API in-process (the sign-in,
-the refresh, the step-up, the generated commands, the rendering, the completion, the man page); the Debian build
-runs them too.
+the refresh, the step-up, the generated commands, the rendering, the completion, the man page, and the drive, notes,
+search and mail abilities with a multipart parser for the uploads and attachments for the downloads); the Debian
+build runs them too.
 
 ## Limits
 

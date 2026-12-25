@@ -5,7 +5,7 @@
     hearth-cli profile list | use <bd> | remove <bd>                        the suites this box knows
     hearth-cli admin status                                                 how long the admin token has left
     hearth-cli 2fa status | enrol | confirm [<code>] | disable              the second factor an administrator needs
-    hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>]
+    hearth-cli <group> <command> [<arguments>] [--<field> <value>] [--body <json>] [--body-file <path>] [-o <file>]
                                                                             every ability of the suite, from its index
 
 The groups and commands come from the ability index (hearth_cli/abilities.py) as the account sees it: GET /api/v1
@@ -17,7 +17,9 @@ on stderr in the server's words; the exit status is 1 for an error, 2 for a comm
 understood, 130 when interrupted.
 
 A password or a code is read at the prompt, never from an argument; with no terminal (a script) it is read from
-standard input, one line.
+standard input, one line. A field of prose (--text, the notes' --body) takes @file or - for the words. An answer
+that is a file is saved (-o <path>, else under the server's name; -o - for standard output) and one line says
+so; `drive put` streams local files and folders up as multipart.
 """
 
 import argparse
@@ -30,9 +32,12 @@ import sys
 import argcomplete
 
 from . import __version__, abilities, render, store
-from .client import ApiError, Client, Session, NotSignedIn
+from .client import ApiError, Bytes, Client, MultipartBody, Session, NotSignedIn
 
 PROG = "hearth-cli"
+# an upload is sent in requests of at most this many bytes of files (the API takes bodies of 64 MB): a folder of
+# any size goes up in several, one file bigger than this goes alone and the server says if it is too big
+UPLOAD_BATCH_BYTES = 48 * 1024 * 1024
 
 
 # ---- prompts ----------------------------------------------------------------------------------------------------------
@@ -59,6 +64,19 @@ def ask_code():
         return None
 
 
+def read_text(value):
+    """A field of prose as typed: @file reads the file, - reads standard input to its end, anything else is the words."""
+    if value == "-":
+        return sys.stdin.read()
+    if value.startswith("@") and len(value) > 1:
+        try:
+            with open(value[1:], encoding="utf-8") as f:
+                return f.read()
+        except OSError as e:
+            raise ApiError(1, f"{value[1:]}: {e.strerror or e}") from None
+    return value
+
+
 # ---- the context of one run ---------------------------------------------------------------------------------------------
 
 class Context:
@@ -79,8 +97,8 @@ class Context:
             self._session = Session(self.profile, self.entry["api"], ca=self.entry.get("ca"), ask_code=ask_code, offers_step_up=self.offers_step_up())
         return self._session
 
-    def emit(self, data):
-        render.emit(data, self.json)
+    def emit(self, data, columns=None):
+        render.emit(data, self.json, columns=columns)
 
     def say(self, text, data=None):
         """A sentence for a person; with -j the data instead (never a token)."""
@@ -94,7 +112,7 @@ def fetch_index(session):
     """GET /api/v1 with the session's token: the abilities this account may use (a plain account's index has no admin
     abilities; the server keeps the reference behind the token)."""
     _, body, _ = session.call("GET", "/api/v1")
-    if not isinstance(body.get("abilities"), list):
+    if not isinstance(body, dict) or not isinstance(body.get("abilities"), list):
         raise ApiError(0, f"{session.client.api} did not answer an ability index")
     return body
 
@@ -286,11 +304,141 @@ def cmd_2fa_disable(args, ctx):
 
 # ---- the generated commands --------------------------------------------------------------------------------------------------
 
+class UsageError(ApiError):
+    """A command line that could not be understood once parsed (a required option left out): exit 2, like argparse."""
+
+    def __init__(self, message):
+        super().__init__(2, message)
+
+
 def run_ability(cmd, args, ctx):
-    method, path, query, body = abilities.build_call(cmd, args, read_secret)
-    _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None)
-    ctx.emit(data)
+    if cmd.multipart:
+        return run_upload(cmd, args, ctx)
+    method, path, query, body = abilities.build_call(cmd, args, read_secret, read_text)
+    # a required option may come in the raw body instead, so argparse does not insist on it; here it is checked
+    missing = abilities.missing_required(cmd, query, body)
+    if missing:
+        raise UsageError(f"{' '.join(cmd.words)}: the following arguments are required: {', '.join(missing)}")
+    output = getattr(args, "output", None)
+    # a file ability is asked for the bytes, JSON first so a refusal still comes in the server's words
+    _, data, _ = ctx.session().call(method, path, who=cmd.ability.get("who") or "signed-in", json=body or None, params=query or None,
+                                    accept="application/json, */*;q=0.5" if cmd.bytes or output else None)
+    if isinstance(data, Bytes):
+        return save_bytes(data, output, ctx, fallback=_fallback_name(path, query))
+    ctx.emit(data, columns=cmd.columns)
     return 0
+
+
+def _fallback_name(path, query):
+    """A name for a file the server did not name: the last word of the path asked for, else of the route."""
+    for key in ("path", "name"):
+        if query.get(key):
+            name = os.path.basename(query[key].rstrip("/"))
+            if name and name not in (".", ".."):
+                return name
+    tail = os.path.basename(path.rstrip("/"))
+    return tail if tail and tail not in (".", "..") else "download"
+
+
+def save_bytes(data, output, ctx, fallback="download"):
+    """The file answer to where it goes: -o <path> (overwritten), -o - to standard output, else the server's name in
+    the current directory (never over a file that is there: say -o). One line says what was saved and how big."""
+    if output == "-":
+        out = sys.stdout.buffer
+        n = 0
+        for chunk in data.chunks():
+            out.write(chunk)
+            n += len(chunk)
+        out.flush()
+        return 0
+    if output and os.path.isdir(output):
+        output = os.path.join(output, data.filename or fallback)   # -o <folder>: the server's name, in there
+    path = output or data.filename or fallback
+    if not output and os.path.exists(path):
+        raise ApiError(1, f"{path} is here already: name the copy with -o <path>, or -o - for standard output")
+    tmp = path + ".part"
+    try:
+        n = 0
+        with open(tmp, "wb") as f:
+            for chunk in data.chunks():
+                f.write(chunk)
+                n += len(chunk)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise ApiError(1, f"could not write {path}: {e.strerror or e}") from None
+    ctx.say(f"saved {path} ({render.human_size(n)})", {"saved": path, "bytes": n, "content_type": data.content_type})
+    return 0
+
+
+def run_upload(cmd, args, ctx):
+    """drive put: the local files and folders named go up as multipart, a folder with its files under their paths
+    (tree=1, as the drive's page sends a dropped folder), in requests of at most UPLOAD_BATCH_BYTES of files. The
+    answers are added up: how many files went, how many folders were made, what was skipped and why."""
+    fields = []
+    for p in cmd.options:
+        value = abilities.value_of(p, getattr(args, abilities.dest(p, "o"), None), read_text)
+        if value is not None:
+            fields.append((p["name"], "1" if value is True else "0" if value is False else str(value)))
+    missing = abilities.missing_required(cmd, {}, dict(fields))
+    if missing:
+        raise UsageError(f"{' '.join(cmd.words)}: the following arguments are required: {', '.join(missing)}")
+    given = []
+    for p in cmd.positionals:
+        value = getattr(args, abilities.dest(p, "a"), None)
+        given += value if isinstance(value, list) else [value] if value else []
+    files, folders, tree = [], [], False
+    for local in given:
+        if os.path.isdir(local):
+            tree = True
+            top = os.path.basename(os.path.normpath(local))
+            for root, dirs, names in os.walk(local):
+                rel = os.path.relpath(root, local)
+                here = top if rel == "." else f"{top}/{rel.replace(os.sep, '/')}"
+                if not names and not dirs:
+                    folders.append(here)
+                for name in sorted(names):
+                    full = os.path.join(root, name)
+                    if os.path.isfile(full):
+                        files.append((full, f"{here}/{name}"))
+        elif os.path.isfile(local):
+            files.append((local, os.path.basename(local)))
+        else:
+            raise ApiError(1, f"{local}: no such file or folder")
+    if not files and not folders:
+        raise ApiError(1, "nothing to upload")
+    if tree:
+        fields.append(("tree", "1"))
+    batches, batch, size = [], [], 0
+    for full, name in files:
+        n = os.stat(full).st_size
+        if batch and size + n > UPLOAD_BATCH_BYTES:
+            batches.append(batch)
+            batch, size = [], 0
+        batch.append((full, name))
+        size += n
+    batches.append(batch)
+    total = {"ok": True, "uploaded": 0, "folders": 0, "skipped": [], "bytes": sum(os.stat(f).st_size for f, _ in files), "requests": len(batches)}
+    for i, batch in enumerate(batches):
+        body = MultipartBody(fields + ([("folder", f) for f in folders] if i == 0 else []), [("file", full, name) for full, name in batch])
+        _, data, _ = ctx.session().call(cmd.ability["method"], cmd.ability["path"], who=cmd.ability.get("who") or "signed-in", data=body)
+        if isinstance(data, dict):
+            total["uploaded"] += int(data.get("uploaded") or 0)
+            total["folders"] += int(data.get("folders") or 0)
+            total["skipped"] += list(data.get("skipped") or [])
+            if data.get("ok") is False:
+                total["ok"] = False
+    into = dict(fields).get("dir") or "/"
+    words = f"uploaded {total['uploaded']} file{'s' if total['uploaded'] != 1 else ''} ({render.human_size(total['bytes'])}) to {into}"
+    if total["folders"]:
+        words += f", {total['folders']} folder{'s' if total['folders'] != 1 else ''} made"
+    if total["skipped"]:
+        words += "; skipped: " + ", ".join(str(s) for s in total["skipped"])
+    ctx.say(words, total)
+    return 0 if total["ok"] and not total["skipped"] else 1
 
 
 def _raw_body(text):
@@ -298,8 +446,7 @@ def _raw_body(text):
     if text == "-":
         text = sys.stdin.read()
     elif text.startswith("@"):
-        with open(text[1:]) as f:
-            text = f.read()
+        text = _slurp(text[1:])
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -307,6 +454,36 @@ def _raw_body(text):
     if not isinstance(data, dict):
         raise argparse.ArgumentTypeError("--body must be a JSON object")
     return data
+
+
+def _raw_body_file(path):
+    """--body-file <path>: the JSON body from a file."""
+    try:
+        data = json.loads(_slurp(path))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{path} is not JSON: {e}") from None
+    if not isinstance(data, dict):
+        raise argparse.ArgumentTypeError(f"{path} must hold a JSON object")
+    return data
+
+
+def _slurp(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        raise argparse.ArgumentTypeError(f"{path}: {e.strerror or e}") from None
+
+
+def _field_help(rec):
+    text = rec.get("about") or ""
+    if rec.get("required"):
+        text += " Required."
+    if rec.get("list"):
+        text += " Several: repeat the option."
+    if abilities.is_text(rec):
+        text += " @file reads a file, - standard input."
+    return text.strip()
 
 
 def add_ability_parser(parent, cmd):
@@ -317,15 +494,20 @@ def add_ability_parser(parent, cmd):
     for rec in cmd.path_param_records:
         p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or f"the {rec['name']}")
     for rec in cmd.positionals:
-        p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", help=rec.get("about") or "")
+        nargs = {"1": None, "?": "?", "+": "+"}[rec["nargs"]]
+        help_text = "local files and folders (a folder goes up whole, with its path)" if cmd.multipart else _field_help(rec)
+        p.add_argument(abilities.dest(rec, "a"), metavar=f"<{rec['name']}>", nargs=nargs, help=help_text)
     for rec in cmd.options:
-        p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), metavar="<value>", help=rec.get("about") or "")
-    for rec in cmd.query:
-        p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "q"), metavar="<value>", help=rec.get("about") or "")
+        # a required field is checked after parsing (run_ability), since --body or --body-file may carry it
+        p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "o"), metavar="<value>", help=_field_help(rec), action="append" if rec.get("list") else "store")
     for rec in cmd.secret_optional:
         p.add_argument(abilities.option_name(rec), dest=abilities.dest(rec, "s"), action="store_true", help=(rec.get("about") or "") + " (asked for at the prompt)")
     if cmd.takes_body:
-        p.add_argument("--body", dest="raw_body", type=_raw_body, metavar="<json>", help="a raw JSON body (@file reads one, - standard input); fields given as options are set over it")
+        if cmd.raw_body_option:
+            p.add_argument("--body", dest="raw_body", type=_raw_body, metavar="<json>", help="a raw JSON body (@file reads one, - standard input); fields given as options are set over it")
+        p.add_argument("--body-file", dest="raw_body", type=_raw_body_file, metavar="<path>", help="a raw JSON body from a file; fields given as options are set over it")
+    if cmd.bytes:
+        p.add_argument("-o", "--output", dest="output", metavar="<file>", help="where to save the file (default: the name the server gives, here; - for standard output)")
     p.set_defaults(func=functools.partial(run_ability, cmd))
     return p
 
@@ -459,7 +641,7 @@ def main(argv=None):
         if e.status == 429 and e.headers.get("Retry-After") and "wait" not in message:
             message += f" (wait {e.headers['Retry-After']} seconds)"
         emit_error(message, args.json)
-        return 1
+        return 2 if isinstance(e, UsageError) else 1
 
 
 if __name__ == "__main__":
