@@ -63,8 +63,9 @@ in `identity.oauth_tokens` (migration `identity/010`):
 2. **Refresh with a grace window.** `POST /api/v1/auth/refresh` `{refresh_token}` spends the token
    and mints a new pair in one transaction. A refresh whose answer was lost (a dropped connection)
    may be repeated within five minutes and gets a working pair back, flagged `recovered: true`; a
-   token revoked by a sign-out has no successor and stays dead. One sign-out ends the session, and
-   with it every token hanging off it.
+   token revoked by a sign-out has no successor and stays dead. A refresh ends nothing else: the
+   earlier sign-in token keeps working until its own day is up (both hang off one session). One
+   sign-out ends the session, and with it every token hanging off it.
 3. **Personal tokens.** `POST /api/v1/auth/tokens` `{name, scope, expires_days}` answers the token
    once; they have no session (a script or an AI client keeps working after the person signs out),
    `last_used_at` is touched at most once a minute, and the account page lists them with a Revoke

@@ -1,3 +1,20 @@
+hearthd (0.91.2) unstable; urgency=medium
+
+  [ api ]
+  * Sign in with HTTP Basic: `POST /api/v1/auth/login` takes
+    `Authorization: Basic base64(email:password)` as well as the JSON body,
+    so `curl -sS -u you@example.com -X POST .../auth/login` asks for the
+    password itself (nothing in the shell's history or in ps) and `curl -n`
+    reads a 0600 ~/.netrc. Only the sign-in takes it; every other ability
+    stays bearer-only. Same throttle, same journal lines.
+  * The live index prints a placeholder as {address} and {id}, as the pages
+    do, not as the route's own spelling.
+  * The getting-started page opens with whose accounts the API serves, shows
+    the Basic sign-in first and the body-file form second, keeps every
+    password out of command lines in every example, and says that a refresh
+    does not end the earlier token (one sign-out ends both).
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Thu, 24 Dec 2026 20:05:21 -0600
 hearthd (0.91.1) unstable; urgency=medium
 
   [ node ]
