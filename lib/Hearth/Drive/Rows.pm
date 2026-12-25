@@ -618,7 +618,7 @@ sub shared_list ($c) {
         $c->res->headers->cache_control('no-store');
         return $c->render(json => { items => [ map { { grant_id => $_->{grant_id} + 0, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), name => $_->{name}, path => $_->{rel}, kind => $_->{kind}, is_dir => ($_->{kind} eq 'folder' ? \1 : \0), owner => $_->{owner}, since => Hearth::App::stamp($_->{created_at}), gone => ($_->{gone} ? \1 : \0), url => "/shared/$_->{grant_id}" } } @$list ], total => scalar @$list });
     }
-    frame($c, undef);
+    $c->frame_any(undef);     # the reader's own tree, from the disk or from the rows
     $c->stash(items => $list, name => 'Shared with me');
     return $c->render('shared_list');
 }
@@ -649,7 +649,7 @@ sub serve_shared ($c, $s, $base, %o) {
     my $here = length $inside ? "$base/" . Hearth::Drive::App::rel_url($inside) : $base;
     my $crumbs = crumbs($inside);
     $_->{href} = "$base/" . Hearth::Drive::App::rel_url($_->{rel}) for @$crumbs;
-    frame($c, undef) if $o{grant};
+    $c->frame_any(undef) if $o{grant};     # the grantee's own frame, from its own layout (never a root row made for a tree-layout grantee)
     $c->stash(share => $s, grant => $o{grant}, base => $base, name => $top->{name}, inside => $inside, crumbs => $crumbs, items => $items, pg => $pg, pager_base => $here, total => scalar @$all,
               list_url => "$here?list=1&viewable=1", dl_base => "$base/", token => ($o{token} // ''));
     return $c->render('shared');

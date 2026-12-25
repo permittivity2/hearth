@@ -440,22 +440,33 @@ sub ids_to_paths ($c) {
     my @ids = grep { defined && length } @{ $c->every_param('id') };
     return 1 unless @ids;
     return 1 if $c->req->url->path->to_string =~ m{^/trash/(?:restore|destroy)$};
+    my $rel = $c->rels_of_ids(\@ids);
+    if (my @missing = grep { !defined $rel->{$_} } @ids) { $c->missing(@missing == 1 ? 'file or folder' : 'files or folders'); return undef }
+    # appended to the request's own parameters (`path` is a reserved stash name: a capture of that name is never read)
+    $c->req->params->append(path => $rel->{$_}) for @ids;
+    return 1;
+}
+# the live paths of the account's items by id: { id => rel } for those that are its (the rows' own on a converted account, the index's
+# rows on a tree-layout folder); an id that is nobody's, another account's, or in the trash is simply absent
+sub rels_of_ids ($c, $ids) {
     my $id = $c->current->{account_id};
     my %rel;
     if ($c->rows) {
-        for my $i (@ids) {
+        for my $i (@$ids) {
             my $r = $i =~ /^\d{1,18}$/ ? $c->app->store->item($i) : undef;
             $rel{$i} = $r->{rel} if $r && $r->{account_id} == $id && Hearth::Drive::Store::is_live($r) && defined $r->{parent_id};
         }
+        return \%rel;
     }
-    else { my $m = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->rels_by_id($id, \@ids) : {} }) // {}; %rel = %$m }
-    if (my @missing = grep { !defined $rel{$_} } @ids) { $c->missing(@missing == 1 ? 'file or folder' : 'files or folders'); return undef }
-    my @paths = ((grep { defined && length } @{ $c->every_param('path') }), map { $rel{$_} } @ids);
-    $c->param(path => @paths == 1 ? $paths[0] : \@paths);
-    return 1;
+    return $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->rels_by_id($id, $ids) : {} }) // {};
 }
-# GET /i/<id>: the file by its id (the id became `path` above)
-sub download_id ($c) { $c->stash(rel => scalar $c->param('path')); return $c->download }
+# GET /i/<id>: the file by its id (the route's own capture, so it is looked up here)
+sub download_id ($c) {
+    my $i = $c->stash('id');
+    my $rel = $c->rels_of_ids([$i])->{$i} // return $c->missing('file');
+    $c->stash(rel => $rel);
+    return $c->download;
+}
 sub bad ($c, $msg = 'That path will not do.') { return $c->refuse(400, $msg) }
 sub missing ($c, $what = 'file or folder') { return $c->refuse(404, "No such $what.") }
 # what will not do, as a plain line -- or, for a caller that asked for JSON, { error } in the API's lower-case words
@@ -1118,7 +1129,7 @@ sub grant_revoke ($c) {
 
 # what others shared with me: the list, and each one served read-only out of its owner's folder
 sub shared_list ($c) {
-    return Hearth::Drive::Rows::shared_list($c) if $c->rows;
+    return Hearth::Drive::Rows::shared_list($c) if $c->rows || $c->app->tree_ok;     # a grant of a converted owner is judged by its row, whatever the reader's own layout
     my $list = $c->grants_for_me;
     for my $g (@$list) {                           # a path the owner renamed or trashed since is not there any more; say so instead of a dead link
         my $home = $c->app->root . "/$g->{account_id}";
