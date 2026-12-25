@@ -62,9 +62,15 @@ sub drive_list ($c) { return relay($c, path => '/api/list', query => query($c)) 
 sub drive_tree ($c) { return relay($c, path => '/api/tree', query => query($c)) }
 sub drive_item ($c) { return relay($c, path => '/api/item', query => query($c)) }
 sub drive_find ($c) { return relay($c, path => '/api/find', query => query($c)) }
+# an item by path or by id (docs/api.md "Drive": the app turns id= into the path itself, 404 for an id that is not the account's):
+# the form fields for one item, or the lists for several
+sub which ($b, %o) { my %f; $f{path} = str($b, 'path') if length str($b, 'path'); $f{id} = str($b, 'id') if str($b, 'id') =~ /^\d+$/; return %f }
+sub which_many ($b) { my %f; my $p = list($b, 'paths', 'path'); my $i = [ grep { /^\d+$/ } @{ list($b, 'ids', 'id') } ]; $f{path} = $p if @$p; $f{id} = $i if @$i; return %f }
 sub drive_download ($c) {
     my $path = $c->param('path') // '';
-    return $c->api_error(400, 'path is required: the file inside your folder') unless length $path;
+    my $id = $c->param('id') // '';
+    return relay($c, path => "/i/$id", stream => 1) if $id =~ /^\d{1,18}$/;
+    return $c->api_error(400, 'path or id is required: the file inside your folder') unless length $path;
     return relay($c, path => '/d/' . path_url($path), stream => 1);
 }
 sub drive_upload ($c) {
@@ -72,37 +78,57 @@ sub drive_upload ($c) {
     return relay($c, path => '/upload', method => 'POST', body => 1);
 }
 sub drive_mkdir ($c) { my $b = body($c); return relay($c, path => '/mkdir', method => 'POST', form => { dir => str($b, 'dir'), name => str($b, 'name') }) }
-sub drive_rename ($c) { my $b = body($c); return relay($c, path => '/rename', method => 'POST', form => { path => str($b, 'path'), name => str($b, 'name') }) }
+sub drive_rename ($c) {
+    my $b = body($c);
+    my %w = which($b);
+    return $c->api_error(400, 'path or id is required: the file or folder to rename') unless %w;
+    return relay($c, path => '/rename', method => 'POST', form => { %w, name => str($b, 'name') });
+}
 sub drive_move ($c) {
     my $b = body($c);
-    my $paths = list($b, 'paths', 'path');
-    return $c->api_error(400, 'paths is required: one or more paths inside your folder') unless @$paths;
-    return relay($c, path => '/move', method => 'POST', form => { path => $paths, to => str($b, 'to') });
+    my %w = which_many($b);
+    return $c->api_error(400, 'paths or ids is required: one or more items inside your folder') unless %w;
+    return relay($c, path => '/move', method => 'POST', form => { %w, to => str($b, 'to') });
 }
 sub drive_delete ($c) {
     my $paths = [ grep { defined && length } @{ $c->every_param('path') } ];
-    return $c->api_error(400, 'path is required: the file or folder to move to the trash') unless @$paths;
-    return relay($c, path => '/delete', method => 'POST', form => { path => $paths });
+    my $ids = [ grep { defined && /^\d{1,18}$/ } @{ $c->every_param('id') } ];
+    return $c->api_error(400, 'path or id is required: the file or folder to move to the trash') unless @$paths || @$ids;
+    return relay($c, path => '/delete', method => 'POST', form => { (@$paths ? (path => $paths) : ()), (@$ids ? (id => $ids) : ()) });
 }
 sub drive_trash ($c) { return relay($c, path => '/trash') }
-sub drive_restore ($c) { my $b = body($c); return relay($c, path => '/trash/restore', method => 'POST', form => { name => str($b, 'name') }) }
-sub drive_destroy ($c) { return relay($c, path => '/trash/destroy', method => 'POST', form => { name => $c->param('name') // '' }) }
+sub drive_restore ($c) {
+    my $b = body($c);
+    my $id = str($b, 'id');
+    return relay($c, path => '/trash/restore', method => 'POST', form => { (length $id ? (id => $id) : (name => str($b, 'name'))) });
+}
+sub drive_destroy ($c) {
+    my $id = $c->param('id') // '';
+    return relay($c, path => '/trash/destroy', method => 'POST', form => { ($id =~ /^\d{1,18}$/ ? (id => $id) : (name => $c->param('name') // '')) });
+}
 sub drive_empty_trash ($c) { return relay($c, path => '/trash/empty', method => 'POST', form => {}) }
 sub drive_shares ($c) { return relay($c, path => '/shares') }
 sub drive_share ($c) {
     my $b = body($c);
+    my %w = which($b);
+    return $c->api_error(400, 'path or id is required: the file or folder to share') unless %w;
     my $days = str($b, 'expires_days');
-    return relay($c, path => '/share', method => 'POST', form => { path => str($b, 'path'), expires => (length $days ? $days : 7) });
+    return relay($c, path => '/share', method => 'POST', form => { %w, expires => (length $days ? $days : 7) });
 }
 sub drive_unshare ($c) { return relay($c, path => '/shares/revoke', method => 'POST', form => { token => $c->param('token') // '' }) }
-sub drive_grant ($c) { my $b = body($c); return relay($c, path => '/grant', method => 'POST', form => { path => str($b, 'path'), email => str($b, 'email') }) }
+sub drive_grant ($c) {
+    my $b = body($c);
+    my %w = which($b);
+    return $c->api_error(400, 'path or id is required: the file or folder to share') unless %w;
+    return relay($c, path => '/grant', method => 'POST', form => { %w, email => str($b, 'email') });
+}
 sub drive_revoke_grant ($c) { return relay($c, path => '/grants/revoke', method => 'POST', form => { grant_id => $c->param('grant_id') // '' }) }
 sub drive_shared ($c) { return relay($c, path => '/shared') }
 sub drive_zip ($c) {
     my $b = body($c);
-    my $paths = list($b, 'paths', 'path');
-    return $c->api_error(400, 'paths is required: one or more paths inside your folder') unless @$paths;
-    return relay($c, path => '/zip', method => 'POST', form => { path => $paths, back => str($b, 'dir') }, stream => 1);
+    my %w = which_many($b);
+    return $c->api_error(400, 'paths or ids is required: one or more items inside your folder') unless %w;
+    return relay($c, path => '/zip', method => 'POST', form => { %w, back => str($b, 'dir') }, stream => 1);
 }
 
 1;

@@ -146,9 +146,29 @@ sub http_sites ($self) {
     # carries X-Hearth-Quota: over, and only that 403 becomes 507 Insufficient Storage).
     # /s/ is public: no auth_request, the same proxy headers as the rest of the site, and the
     # identity headers emptied (nginx drops a header set to ""), so a visitor cannot forge one.
+    # A converted account's bytes (docs/drive.md "The layout on disk") are served by nginx itself: the daemon answers a download
+    # with the headers (Content-Type, Content-Disposition with the real name, ETag, the quick view's policy) and X-Accel-Redirect
+    # to the internal location over the root, nginx does sendfile and the ranges. The daemon only does so when the request came
+    # through nginx -- the site says so with X-Hearth-Accel: 1 (proxy_headers below, and in /s/); reached without nginx (tests) it
+    # streams the file itself. add_header in a location replaces the server's, so the safety headers are said again; the ETag is
+    # the daemon's (nginx's own is off), the policy and the no-store come from the daemon's answer ($upstream_http_*).
+    # WebDAV on a converted account: nginx's dav module cannot serve blobs, so /dav-auth answers 403 (X-Hearth-Dav: off, the words in
+    # its JSON) and nginx refuses the client with that 403 until the webdav feature takes /dav/ over (the next release); the page's
+    # Sync section says so. (A 503 from an auth_request subrequest is a 500 to the client and an error line per request.)
     my $extra = <<"EOT";
     client_max_body_size ${max}m;
     proxy_request_buffering off;
+    location ^~ /_hearth/drive_blob/ {
+        internal;
+        alias $root/;
+        etag off;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options SAMEORIGIN always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        add_header ETag \$upstream_http_etag;
+        add_header Content-Security-Policy \$upstream_http_content_security_policy;
+        add_header Cache-Control \$upstream_http_cache_control;
+    }
     location = /_hearth/drive_auth {
         internal;
         proxy_pass $listen/dav-auth;
@@ -185,13 +205,14 @@ sub http_sites ($self) {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Hearth-Accel "1";
         proxy_set_header X-Hearth-Account "";
         proxy_set_header X-Hearth-Email "";
         proxy_set_header X-Hearth-Roles "";
         proxy_set_header X-Remote-User "";
     }
 EOT
-    return ({ name => 'drive', host => 'drive', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra });
+    return ({ name => 'drive', host => 'drive', proxy => $self->listen, metrics => $self->listen, auth => 1, extra => $extra, proxy_headers => { 'X-Hearth-Accel' => '1' } });
 }
 
 # Before the daemon starts: the user (in www-data), the root (setgid, group www-data),
@@ -299,7 +320,32 @@ sub check ($self) {
     push @{ $r->{notes} }, 'the drive is in maintenance: the page and the API answer 503 until `hearth drive maintenance off`' if eval { $self->store->maintenance_on };
     my ($bad, $notes) = $self->index_health;
     push @{ $r->{problems} }, @$bad; push @{ $r->{notes} }, @$notes;
+    push @{ $r->{notes} }, @{ $self->fsck_health };
     return $r;
+}
+
+# the layout of every account's folder (docs/drive.md "The layout on disk"): { tree => n, 'blobs-v1' => n }, over the accounts that
+# have a folder (root reads the marker; on a shared root it reads nothing and every folder counts as a tree)
+sub layouts ($self) {
+    my %n = (tree => 0, 'blobs-v1' => 0);
+    my $store = $self->store;
+    for my $a (@{ $self->identity->list(all => 1) }) {
+        next unless -d $self->folder($a->{account_id});
+        $n{ eval { $store->layout_of($a->{account_id}) } // 'tree' }++;
+    }
+    return \%n;
+}
+# a converted account has been checked by `hearth drive fsck` at some point (its counts feed the daemon's metrics); a note when never,
+# and what the last check found when it found something
+sub fsck_health ($self) {
+    return [] unless eval { $self->store->tree_ok };
+    my $l = eval { $self->layouts } // {};
+    return [] unless $l->{'blobs-v1'};
+    my $r = eval { $self->store->fsck_result };
+    return [ sprintf('%d account%s in the blobs-v1 layout and no fsck yet (sudo hearth drive fsck checks the blobs against the rows; its counts feed hearth_drive_orphans)', $l->{'blobs-v1'}, $l->{'blobs-v1'} == 1 ? ' is' : 's are') ] unless $r;
+    my @found = grep { $r->{$_} } qw(missing size_mismatch orphans tmp_stale strays);
+    return [] unless @found;
+    return [ 'the last hearth drive fsck (' . _stamp($r->{at}) . ') found ' . join(', ', map { "$r->{$_} " . ($_ =~ tr/_/ /r) } @found) . ' (sudo hearth drive fsck --fix)' ];
 }
 
 # the file index (hearth drive index): a sweep that failed is a problem, one that has never run or is late is a note.
@@ -345,8 +391,10 @@ sub cmd_accounts ($self, @args) {
         next unless -d $self->folder($a->{account_id});
         my $u = $self->usage($a->{account_id});
         next unless $u->{files} || $a->{status} eq 'active';
-        push @rows, { account_id => $a->{account_id} + 0, email => $a->{email}, status => $a->{status}, files => $u->{files}, bytes => $u->{bytes}, counted => _ago($u),
-                      trash => Hearth::Drive::Trash->new(home => $self->folder($a->{account_id}))->count, quota_mb => $own->{ $a->{account_id} } // $self->quota_mb };
+        # the trash: the rows of a converted account, the .Trash/ folder of one still in the tree layout
+        my $layout = (eval { $self->store->layout_of($a->{account_id}) }) // 'tree';
+        push @rows, { account_id => $a->{account_id} + 0, email => $a->{email}, status => $a->{status}, files => $u->{files}, bytes => $u->{bytes}, counted => _ago($u), layout => $layout,
+                      trash => ($layout eq 'blobs-v1' ? $self->store->count_trash($a->{account_id}) : Hearth::Drive::Trash->new(home => $self->folder($a->{account_id}))->count), quota_mb => $own->{ $a->{account_id} } // $self->quota_mb };
     }
     if ($self->opt('json')) { $self->json(\@rows); return 0 }
     return $self->say('nobody has a drive folder yet') // 0 unless @rows;
@@ -384,7 +432,11 @@ sub cmd_status ($self, @args) {
     die "usage: hearth drive status [--json]\n" if @args;
     my $h = $self->health;
     my $st = eval { my $ix = $self->index_store; $ix->ok ? $ix->status : undef };
-    if ($self->opt('json')) { $self->json({ %$h, index => $st }); return $h->{up} ? 0 : 1 }
+    # the layouts (docs/drive.md "The layout on disk") and the last fsck, once the row model is in the database
+    my $tree_ok = eval { $self->store->tree_ok } ? 1 : 0;
+    my $layouts = $tree_ok ? (eval { $self->layouts } // undef) : undef;
+    my $fsck = $tree_ok ? eval { $self->store->fsck_result } : undef;
+    if ($self->opt('json')) { $self->json({ %$h, index => $st, layouts => $layouts, fsck => $fsck }); return $h->{up} ? 0 : 1 }
     $self->say($h->{up} ? sprintf('drive: answering on %s (hearthd %s, db %s)', $self->listen, $h->{hearthd} // '?', $h->{db} // '?')
                         : "drive: not answering on " . $self->listen . " ($h->{error})");
     $self->say('  ' . $self->url_label . ' ' . $self->url . '/');
@@ -392,6 +444,10 @@ sub cmd_status ($self, @args) {
         my @last = sort { ($b->{finished} // 0) <=> ($a->{finished} // 0) } @{ $st->{sweeps} };
         $self->say(sprintf('  index: %s file%s in %d account%s, %s read, %s waiting; last sweep %s', _n($st->{files}), $st->{files} == 1 ? '' : 's', $st->{accounts}, $st->{accounts} == 1 ? '' : 's',
                            _n($st->{extracted}), _n($st->{pending}), @last && defined $last[0]{finished} ? _stamp($last[0]{finished}) . ($last[0]{ok} ? '' : ' (FAILED)') : 'never'));
+    }
+    if ($layouts) {
+        $self->say(sprintf('  layout: %d account%s in the tree layout, %d in blobs-v1%s', $layouts->{tree}, $layouts->{tree} == 1 ? '' : 's', $layouts->{'blobs-v1'},
+                           $layouts->{'blobs-v1'} ? ($fsck ? sprintf('; last fsck %s: %d orphan blob%s, %d stale tmp write%s, %d missing', _stamp($fsck->{at}), $fsck->{orphans} // 0, ($fsck->{orphans} // 0) == 1 ? '' : 's', $fsck->{tmp_stale} // 0, ($fsck->{tmp_stale} // 0) == 1 ? '' : 's', $fsck->{missing} // 0) : '; no fsck yet (sudo hearth drive fsck)') : ''));
     }
     return $h->{up} ? 0 : 1;
 }
@@ -767,7 +823,18 @@ sub cmd_fsck ($self, @args) {
         $self->say(sprintf('%s: %s file%s checked, %d missing, %d size mismatch%s, %d orphan blob%s, %d stale tmp write%s, %d stray entr%s%s%s%s', $a->{email}, _n($r->{files}), $r->{files} == 1 ? '' : 's', $r->{missing}, $r->{size_mismatch}, $r->{size_mismatch} == 1 ? '' : 'es',
                            $r->{orphans}, $r->{orphans} == 1 ? '' : 's', $r->{tmp_old}, $r->{tmp_old} == 1 ? '' : 's', $r->{strays}, $r->{strays} == 1 ? 'y' : 'ies', $r->{lost} ? ", $r->{lost} under lost/" : '', $r->{fixed} ? ", $r->{fixed} fixed" : '', $r->{ok} ? ' -- ok' : ($fix ? '' : ' -- --fix sets orphans aside and drops stale writes')));
     }
+    my @checked = grep { ($_->{layout} // '') eq 'blobs-v1' && !defined $_->{error} } @rows;
     $self->say('nothing to check: no account is in the blobs-v1 layout yet (hearth drive convert)') unless grep { ($_->{layout} // '') eq 'blobs-v1' } @rows;
+    # the counts of a whole run (every account, not --account) are kept in drive.settings for the daemon's metrics (hearth_drive_orphans,
+    # hearth_drive_tmp_stale) and the doctor; what --fix fixed is gone from the counts, so a run after --fix records what is left
+    if (@checked && !defined $o->{account} && !$self->dry_run) {
+        my %sum = (accounts => scalar @checked, ok => ((grep { !$_->{ok} } @checked) ? 0 : 1));
+        for my $k (qw(files missing size_mismatch orphans strays lost fixed)) { $sum{$k} = 0; $sum{$k} += $_->{$k} // 0 for @checked }
+        $sum{tmp_stale} = 0; $sum{tmp_stale} += $_->{tmp_old} // 0 for @checked;
+        $sum{$_} = $sum{$_} - ($fix ? 0 : 0) for qw(orphans tmp_stale);
+        if ($fix) { $sum{orphans} = 0; $sum{tmp_stale} = 0 }      # --fix set the orphans aside and dropped the stale writes: none are left
+        eval { $self->store->set_fsck_result(\%sum); 1 } or $self->say_err('the fsck counts could not be recorded: ' . errmsg($@));
+    }
     $self->json(\@rows) if $self->opt('json');
     return $bad ? 1 : 0;
 }

@@ -3,6 +3,7 @@ use v5.36;
 use File::Find ();
 use File::Copy ();
 use Unicode::Normalize qw(NFC);
+use JSON::PP ();
 use Hearth::Drive::Extract ();
 
 # The SQL behind the drive (schema drive): quotas (001: one row per account that
@@ -20,6 +21,8 @@ use Hearth::Drive::Extract ();
 sub new ($class, %o) { return bless { dbh => $o{dbh}, root => $o{root} }, $class }
 sub dbh ($self) { $self->{dbh} }
 sub root ($self, @set) { $self->{root} = $set[0] if @set; return $self->{root} }
+# the marker file in an account's folder that says it is in the blobs-v1 layout (layout_of, below)
+use constant LAYOUT_MARKER => '.hearth-layout';
 
 # is the drive schema in place? (the daemon may run before the first apply migrated it);
 # drive.grants is the newest table: when it is there, everything before it is too
@@ -63,9 +66,13 @@ sub count_folder ($path) {
     File::Find::find({ wanted => sub { return if -l $_; return unless -f $_; return if m{/\.Trash/\.meta\.json$} || m{/\.hearth-(?:layout|store)$}; $files++; $bytes += -s _ }, no_chdir => 1 }, $path);   # (nor the blobs-v1 layout's own markers)
     return ($files, $bytes);
 }
-# the row: { bytes, files, age (seconds since the count), stale } or undef
+# the row: { bytes, files, age (seconds since the count), stale } or undef. For an account in the blobs-v1 layout (its root row is
+# in drive.items) the rows are the truth, not the running total -- the page and the WebDAV daemon write through the Store without
+# touching drive.usage -- so Hearth::Quotas::usage_source sums its file rows (the trash included, as the total counted it), and
+# every reader here and on the login nodes agrees; drive.usage stays the tree layout's mechanism
+sub _usage_from ($self) { require Hearth::Quotas; return Hearth::Quotas::usage_source('drive', $self->{tree_ok} ||= $self->tree_ok) }
 sub usage_for ($self, $id) {
-    my $r = $self->{dbh}->selectrow_hashref('SELECT bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM drive.usage WHERE account_id = ?', undef, $id) or return undef;
+    my $r = $self->{dbh}->selectrow_hashref('SELECT bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM ' . $self->_usage_from . ' AS us WHERE account_id = ?', undef, $id) or return undef;
     return { bytes => $r->{bytes} + 0, files => $r->{files} + 0, age => $r->{age} + 0, stale => ($r->{stale} ? 1 : 0) };
 }
 sub set_usage ($self, $id, $bytes, $files) {
@@ -80,43 +87,51 @@ sub mark_stale   ($self, $id) { return $self->{dbh}->do('UPDATE drive.usage SET 
 sub forget_usage ($self, $id) { return $self->{dbh}->do('DELETE FROM drive.usage WHERE account_id = ?', undef, $id) + 0 }
 sub usages ($self) {
     return { map { $_->{account_id} => { bytes => $_->{bytes} + 0, files => $_->{files} + 0, age => $_->{age} + 0, stale => ($_->{stale} ? 1 : 0) } }
-             @{ $self->{dbh}->selectall_arrayref('SELECT account_id, bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM drive.usage', { Slice => {} }) } };
+             @{ $self->{dbh}->selectall_arrayref('SELECT account_id, bytes, files, stale, extract(epoch FROM now() - counted_at)::bigint AS age FROM ' . $self->_usage_from . ' AS us', { Slice => {} }) } };
 }
-# the total, trusted when the row is there, not stale and young enough -- else one recount of
-# the folder, written back, so the next caller trusts it (the SQL above is what the fakes
-# replace in tests; this policy is not, so it sits above them). force => 1 recounts regardless.
+# the total, trusted when the row is there, not stale and young enough -- else one recount, written back, so the
+# next caller trusts it (the SQL above is what the fakes replace in tests; this policy is not, so it sits above
+# them). force => 1 recounts regardless. The recount is a walk of the folder in the tree layout; a folder in the
+# blobs-v1 layout (its marker is in $dir) is summed from its rows instead -- a walk of blobs/ would count the
+# bytes right but every write in progress under tmp/ with them.
 sub fresh_usage ($self, $id, $dir, %o) {
     my $u = $self->usage_for($id);
     return $u if $u && !$o{force} && !$u->{stale} && $u->{age} < ($o{max_age} // USAGE_MAX_AGE);
-    my ($files, $bytes) = count_folder($dir);
+    my ($files, $bytes);
+    if (-f "$dir/" . LAYOUT_MARKER && $self->{dbh} && eval { $self->tree_ok }) { ($bytes, $files) = $self->usage($id) }
+    else { ($files, $bytes) = count_folder($dir) }
     $self->set_usage($id, $bytes, $files);
     return { bytes => $bytes, files => $files, age => 0, stale => 0, counted => 1 };
 }
 
 # ---- share links -----------------------------------------------------------------------------
+# A share names a path (rel) and, since 007, the row it is about (item_id): a share of a converted account follows a
+# rename or a move, because every read below takes the item's current rel over the share's own (coalesce), and the
+# row's cascade takes the share with the item when that is destroyed. On a folder still in the tree layout item_id is
+# NULL and rel is all there is, as before.
 sub _token () { return Hearth::Util::random_token(24, 'alnum') }     # 24 of 62: ~143 bits
-# a new link for <rel> of the account, good for <days> days (0: for ever); returns the token
-sub create_share ($self, $id, $rel, $kind, $days = 0) {
+# a new link for <rel> of the account, good for <days> days (0: for ever); item_id => the row (a converted account); returns the token
+sub create_share ($self, $id, $rel, $kind, $days = 0, %o) {
     my $token = _token();
-    $self->{dbh}->do('INSERT INTO drive.shares (token, account_id, rel, kind, expires_at) VALUES (?, ?, ?, ?, CASE WHEN ?::int > 0 THEN now() + make_interval(days => ?::int) END)', undef, $token, $id, $rel, $kind, int $days, int $days);
+    $self->{dbh}->do('INSERT INTO drive.shares (token, account_id, rel, kind, item_id, expires_at) VALUES (?, ?, ?, ?, ?, CASE WHEN ?::int > 0 THEN now() + make_interval(days => ?::int) END)', undef, $token, $id, $rel, $kind, $o{item_id}, int $days, int $days);
     return $token;
 }
 # a link that works now: the share with its owner's id, or undef (unknown, expired, owner not active)
 sub share ($self, $token) {
     return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $token);
-SELECT s.token, s.account_id, s.rel, s.kind, s.created_at, s.expires_at, s.downloads
-  FROM drive.shares s JOIN identity.accounts a USING (account_id)
+SELECT s.token, s.account_id, coalesce(i.rel, s.rel) AS rel, s.item_id, s.kind, s.created_at, s.expires_at, s.downloads
+  FROM drive.shares s JOIN identity.accounts a USING (account_id) LEFT JOIN drive.items i ON i.item_id = s.item_id
  WHERE s.token = ? AND a.status = 'active' AND (s.expires_at IS NULL OR s.expires_at > now())
 SQL
 }
 sub count_download ($self, $token) { return $self->{dbh}->do('UPDATE drive.shares SET downloads = downloads + 1 WHERE token = ?', undef, $token) + 0 }
 # the owner's links, newest first, expired ones flagged (they stay listed until revoked or purged)
 sub shares_of ($self, $id) {
-    return $self->{dbh}->selectall_arrayref('SELECT token, rel, kind, created_at, expires_at, downloads, (expires_at IS NOT NULL AND expires_at <= now()) AS expired FROM drive.shares WHERE account_id = ? ORDER BY created_at DESC, token', { Slice => {} }, $id);
+    return $self->{dbh}->selectall_arrayref('SELECT s.token, coalesce(i.rel, s.rel) AS rel, s.item_id, s.kind, s.created_at, s.expires_at, s.downloads, (s.expires_at IS NOT NULL AND s.expires_at <= now()) AS expired FROM drive.shares s LEFT JOIN drive.items i ON i.item_id = s.item_id WHERE s.account_id = ? ORDER BY s.created_at DESC, s.token', { Slice => {} }, $id);
 }
 # every link (one account's with $id), with the owner's address, for the operator
 sub all_shares ($self, $id = undef) {
-    return $self->{dbh}->selectall_arrayref('SELECT s.token, s.account_id, a.email, s.rel, s.kind, s.created_at, s.expires_at, s.downloads, (s.expires_at IS NOT NULL AND s.expires_at <= now()) AS expired FROM drive.shares s JOIN identity.accounts a USING (account_id)'
+    return $self->{dbh}->selectall_arrayref('SELECT s.token, s.account_id, a.email, coalesce(i.rel, s.rel) AS rel, s.item_id, s.kind, s.created_at, s.expires_at, s.downloads, (s.expires_at IS NOT NULL AND s.expires_at <= now()) AS expired FROM drive.shares s JOIN identity.accounts a USING (account_id) LEFT JOIN drive.items i ON i.item_id = s.item_id'
                                             . (defined $id ? ' WHERE s.account_id = ?' : '') . ' ORDER BY lower(a.email), s.created_at DESC, s.token', { Slice => {} }, (defined $id ? ($id) : ()));
 }
 # the owner takes a link back (scoped to the account, so nobody revokes another's); the operator any
@@ -130,20 +145,21 @@ sub drop_expired_shares ($self) { return $self->{dbh}->do('DELETE FROM drive.sha
 # the account's own or an alias, kept as typed so the owner's page never shows whose alias it
 # was. Returns the new grant_id, or undef when that path is shared with that address already (the same account under
 # another of its addresses is another row: telling the owner otherwise would say whose alias it is).
-sub create_grant ($self, $id, $rel, $kind, $grantee, $address) {
-    my ($gid) = $self->{dbh}->selectrow_array('INSERT INTO drive.grants (account_id, rel, kind, grantee_id, address) VALUES (?, ?, ?, ?, ?) ON CONFLICT (account_id, rel, address) DO NOTHING RETURNING grant_id', undef, $id, $rel, $kind, $grantee, $address);
+sub create_grant ($self, $id, $rel, $kind, $grantee, $address, %o) {
+    my ($gid) = $self->{dbh}->selectrow_array('INSERT INTO drive.grants (account_id, rel, kind, grantee_id, address, item_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account_id, rel, address) DO NOTHING RETURNING grant_id', undef, $id, $rel, $kind, $grantee, $address, $o{item_id});
     return $gid;
 }
-# what the owner shared with people, newest first: { grant_id, rel, kind, grantee_id, address, created_at }
+# what the owner shared with people, newest first: { grant_id, rel, item_id, kind, grantee_id, address, created_at }
+# (rel is the item's current path where the grant names its row, the grant's own otherwise -- as with the links)
 sub grants_of ($self, $id) {
-    return $self->{dbh}->selectall_arrayref('SELECT grant_id, rel, kind, grantee_id, address, created_at FROM drive.grants WHERE account_id = ? ORDER BY created_at DESC, grant_id DESC', { Slice => {} }, $id);
+    return $self->{dbh}->selectall_arrayref('SELECT g.grant_id, coalesce(i.rel, g.rel) AS rel, g.item_id, g.kind, g.grantee_id, g.address, g.created_at FROM drive.grants g LEFT JOIN drive.items i ON i.item_id = g.item_id WHERE g.account_id = ? ORDER BY g.created_at DESC, g.grant_id DESC', { Slice => {} }, $id);
 }
 # what others shared with this account, newest first, with the owner's address; an owner who is
-# not active shares nothing (as with links): { grant_id, account_id, owner, rel, kind, created_at }
+# not active shares nothing (as with links): { grant_id, account_id, owner, rel, item_id, kind, created_at }
 sub grants_for ($self, $grantee) {
     return $self->{dbh}->selectall_arrayref(<<'SQL', { Slice => {} }, $grantee);
-SELECT g.grant_id, g.account_id, a.email AS owner, g.rel, g.kind, g.created_at
-  FROM drive.grants g JOIN identity.accounts a USING (account_id)
+SELECT g.grant_id, g.account_id, a.email AS owner, coalesce(i.rel, g.rel) AS rel, g.item_id, g.kind, g.created_at
+  FROM drive.grants g JOIN identity.accounts a USING (account_id) LEFT JOIN drive.items i ON i.item_id = g.item_id
  WHERE g.grantee_id = ? AND a.status = 'active'
  ORDER BY g.created_at DESC, g.grant_id DESC
 SQL
@@ -151,8 +167,8 @@ SQL
 # one grant that works now (the owner active), with both ends, or undef
 sub grant ($self, $gid) {
     return $self->{dbh}->selectrow_hashref(<<'SQL', undef, $gid);
-SELECT g.grant_id, g.account_id, a.email AS owner, g.rel, g.kind, g.grantee_id, g.address, g.created_at
-  FROM drive.grants g JOIN identity.accounts a USING (account_id)
+SELECT g.grant_id, g.account_id, a.email AS owner, coalesce(i.rel, g.rel) AS rel, g.item_id, g.kind, g.grantee_id, g.address, g.created_at
+  FROM drive.grants g JOIN identity.accounts a USING (account_id) LEFT JOIN drive.items i ON i.item_id = g.item_id
  WHERE g.grant_id = ? AND a.status = 'active'
 SQL
 }
@@ -162,7 +178,7 @@ sub revoke_grant ($self, $gid, $id = undef) {
 }
 # every grant (one account's with $id), with the owner's address and the other account's own, for the operator
 sub all_grants ($self, $id = undef) {
-    return $self->{dbh}->selectall_arrayref('SELECT g.grant_id, g.account_id, o.email, g.rel, g.kind, g.grantee_id, g.address, w.email AS grantee, g.created_at FROM drive.grants g JOIN identity.accounts o ON o.account_id = g.account_id JOIN identity.accounts w ON w.account_id = g.grantee_id'
+    return $self->{dbh}->selectall_arrayref('SELECT g.grant_id, g.account_id, o.email, coalesce(i.rel, g.rel) AS rel, g.item_id, g.kind, g.grantee_id, g.address, w.email AS grantee, g.created_at FROM drive.grants g JOIN identity.accounts o ON o.account_id = g.account_id JOIN identity.accounts w ON w.account_id = g.grantee_id LEFT JOIN drive.items i ON i.item_id = g.item_id'
                                             . (defined $id ? ' WHERE g.account_id = ?' : '') . ' ORDER BY lower(o.email), g.created_at DESC, g.grant_id', { Slice => {} }, (defined $id ? ($id) : ()));
 }
 
@@ -182,10 +198,23 @@ sub set_maintenance ($self, $on) {
 use constant MAINTENANCE_TEXT  => 'Drive is being upgraded, back in a few minutes';
 use constant MAINTENANCE_RETRY => 120;
 
+# ---- the last fsck (hearth drive fsck): its counts, kept in drive.settings for the daemon's metrics and the doctor -------------
+# { at (epoch), accounts (checked, in blobs-v1), orphans, tmp_stale, missing, size_mismatch, strays, ok } or undef when it never ran
+sub fsck_result ($self) {
+    my ($v) = eval { $self->{dbh}->selectrow_array("SELECT value FROM drive.settings WHERE key = 'fsck'") };
+    my $r = defined $v ? eval { JSON::PP::decode_json($v) } : undef;
+    return ref $r eq 'HASH' ? $r : undef;
+}
+sub set_fsck_result ($self, $r) {
+    my $v = JSON::PP->new->canonical->encode({ %$r, at => $r->{at} // time });
+    $self->{dbh}->do("INSERT INTO drive.settings (key, value) VALUES ('fsck', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()", undef, $v);
+    return 1;
+}
+
 # ==== the tree (schema 007) =====================================================================================
 # Every item is a hashref row of drive.items:
 #   { item_id, account_id, parent_id, name, is_dir (0|1), blob (uuid text|undef), size, mtime (epoch), kind,
-#     mime_type, deleted_at (epoch|undef: trashed), deleted_from, created_at (epoch), rel }
+#     mime_type, mime_subtype, deleted_at (epoch|undef: trashed), deleted_from, created_at (epoch), rel }
 # Names are characters (Perl strings), stored in Unicode NFC and compared without regard to case within a
 # folder (the partial unique index of 007 enforces it; `child` asks the same way). The bytes of a file are at
 #   <root>/<account id>/blobs/<ab>/<uuid>     (ab = the uuid's first two hex characters)
@@ -199,7 +228,7 @@ use constant MAINTENANCE_RETRY => 120;
 # $parent and $item may be a row or an item_id wherever a method takes one.
 
 use constant NAME_MAX => 1024;
-my $ROW_COLS = 'item_id, account_id, parent_id, name, is_dir, blob::text AS blob, size, mtime, kind, mime_type, rel, deleted_from, '
+my $ROW_COLS = 'item_id, account_id, parent_id, name, is_dir, blob::text AS blob, size, mtime, kind, mime_type, mime_subtype, rel, deleted_from, '
              . 'extract(epoch FROM deleted_at)::bigint AS deleted_at, extract(epoch FROM created_at)::bigint AS created_at';
 
 sub _id ($x) { return ref $x eq 'HASH' ? $x->{item_id} : $x }
@@ -252,6 +281,22 @@ sub count_children ($self, $parent, %o) {
     return ($self->{dbh}->selectrow_array('SELECT count(*) FROM drive.items WHERE ' . join(' AND ', @w), undef, _id($parent)))[0] + 0;
 }
 sub count_trash ($self, $id) { return ($self->{dbh}->selectrow_array('SELECT count(*) FROM drive.items WHERE account_id = ? AND deleted_at IS NOT NULL', undef, $id))[0] + 0 }
+# the live sub-folders of a folder, by name regardless of case, each row with `children` (has it live sub-folders of its
+# own: the tree's arrow) -- one query, for the page's tree and /api/tree
+sub subfolders ($self, $parent) {
+    return [ map { my $r = _fix($_); $r->{children} = $r->{children} ? 1 : 0; $r } @{ $self->{dbh}->selectall_arrayref(
+        "SELECT $ROW_COLS, EXISTS (SELECT 1 FROM drive.items k WHERE k.parent_id = i.item_id AND k.is_dir AND k.deleted_at IS NULL) AS children FROM drive.items i WHERE parent_id = ? AND is_dir AND deleted_at IS NULL ORDER BY lower(name), name, item_id",
+        { Slice => {} }, _id($parent)) } ];
+}
+# the trashed items of the account with that name (any case, NFC), newest first -- the trash may hold several
+sub trashed_by_name ($self, $id, $name) {
+    my $c = NFC($name // '');
+    return [] unless length $c;
+    return [ map { _fix($_) } @{ $self->{dbh}->selectall_arrayref("SELECT $ROW_COLS FROM drive.items WHERE account_id = ? AND deleted_at IS NOT NULL AND lower(name) = lower(?) ORDER BY deleted_at DESC, item_id DESC", { Slice => {} }, $id, $c) } ];
+}
+# is the item live: not in the trash and not under something that is (a trashed folder's children carry no mark of their
+# own; their rel does)
+sub is_live ($r) { return ($r && !defined $r->{deleted_at} && ($r->{rel} // '') !~ m{^\.Trash/}) ? 1 : 0 }
 # the segments of a path ('' or '/' = the root), or undef when it will not do: '..', '.', control characters, empty segments
 sub path_parts ($path) {
     my $p = $path // '';
@@ -576,9 +621,8 @@ SQL
     return \@out;
 }
 
-# ---- the layout marker: which layout an account's folder is in -----------------------------------------------------
+# ---- the layout marker: which layout an account's folder is in (LAYOUT_MARKER, declared at the top) -----------------------
 # 'tree' (the old layout: names on the disk) or 'blobs-v1' (<root>/<id>/.hearth-layout says so); absent = tree
-use constant LAYOUT_MARKER => '.hearth-layout';
 sub layout_of ($self, $id) {
     my $p = $self->home_of($id) . '/' . LAYOUT_MARKER;
     open my $fh, '<', $p or return 'tree';

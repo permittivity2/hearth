@@ -69,7 +69,7 @@ my $r = $S->root_of($ann);
 ok $r && $r->{is_dir} && !defined $r->{parent_id} && $r->{name} eq '' && $r->{rel} eq '', 'the root row: is_dir, no parent, no name';
 is $S->root_of($ann)->{item_id}, $r->{item_id}, 'made once';
 isnt $S->root_of($bob)->{item_id}, $r->{item_id}, 'one per account';
-is_deeply [ sort keys %$r ], [ sort qw(item_id account_id parent_id name is_dir blob size mtime kind mime_type deleted_at deleted_from created_at rel) ], 'the row\'s keys';
+is_deeply [ sort keys %$r ], [ sort qw(item_id account_id parent_id name is_dir blob size mtime kind mime_type mime_subtype deleted_at deleted_from created_at rel) ], 'the row\'s keys';
 is $S->resolve($ann, '')->{item_id}, $r->{item_id}, "'' is the root"; is $S->resolve($ann, '/')->{item_id}, $r->{item_id}, "'/' too";
 my $work = $S->make_folder($r, 'Work');
 ok $work->{is_dir} && $work->{parent_id} == $r->{item_id} && $work->{rel} eq 'Work' && $work->{name} eq 'Work', 'a folder under the root';

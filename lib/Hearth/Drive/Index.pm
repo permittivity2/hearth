@@ -2,6 +2,7 @@ package Hearth::Drive::Index;
 use v5.36;
 use Encode ();
 use POSIX ();
+use Hearth::Util ();
 use Hearth::Drive::Extract qw(extract best_created_at keys_catalogue mime_of kind_of is_sensitive);
 
 # The drive's own index of what each account has (schema drive, 005): one row per file and folder
@@ -245,6 +246,37 @@ SQL
     return $ok ? 1 : 0;
 }
 
+# an upload on a converted account (docs/drive.md "The layout on disk"): the row is there already (Hearth::Drive::Store::new_file
+# + commit_blob made it), its bytes are at $path (the blob); what is left is the extractor, now, as record_file does for a path
+sub record_row ($self, $row, $path) {
+    my $dbh = $self->{dbh};
+    return 0 unless ref $row eq 'HASH' && defined $row->{item_id} && defined $path && -f $path;
+    $dbh->begin_work;
+    my $ok = eval { $self->_read($row->{account_id}, $row->{item_id}, $row->{rel}, $row->{name}, $path); 1 };
+    $ok ? $dbh->commit : eval { $dbh->rollback };
+    return $ok ? 1 : 0;
+}
+
+# the index's row ids of paths on an account still in the tree layout (the API's `id` there): { rel => item_id } for the
+# rels the index knows (gone ones left out); a converted account's rows are the tree itself and are not asked here
+sub ids_by_rel ($self, $id, $rels) {
+    return {} unless @{ $rels // [] };
+    my %out;
+    for (my $i = 0; $i < @$rels; $i += 1000) {
+        my @chunk = @$rels[ $i .. ($i + 999 > $#$rels ? $#$rels : $i + 999) ];
+        my $rows = $self->{dbh}->selectall_arrayref('SELECT rel, item_id FROM drive.items WHERE account_id = ? AND gone_at IS NULL AND rel = ANY(?::text[])', undef, $id, \@chunk);
+        $out{ $_->[0] } = $_->[1] + 0 for @$rows;
+    }
+    return \%out;
+}
+# the other way: the live rels of the index's rows by id (the API's `id=` on a tree-layout account): { item_id => rel }
+sub rels_by_id ($self, $id, $ids) {
+    my @ok = grep { defined && /^\d+$/ } @{ $ids // [] };
+    return {} unless @ok;
+    my $rows = $self->{dbh}->selectall_arrayref('SELECT item_id, rel FROM drive.items WHERE account_id = ? AND gone_at IS NULL AND item_id = ANY(?::bigint[])', undef, $id, '{' . join(',', @ok) . '}');
+    return { map { $_->[0] + 0 => $_->[1] } @$rows };
+}
+
 # the page deleted, trashed, renamed or moved something: the index follows at once (a folder takes what is under it)
 sub forget ($self, $id, $rel) {
     my $like = _like_esc($rel) . '/%';
@@ -302,8 +334,8 @@ sub find ($self, $id, $q, %o) {
     my $limit = $o{limit} // 20;
     my ($total) = $dbh->selectrow_array("SELECT count(*) FROM drive.items i WHERE $where", undef, @b);
     my $rows = $dbh->selectall_arrayref(<<"SQL", { Slice => {} }, @b, $limit + 1);
-SELECT i.item_id, i.rel, i.name, i.is_dir, i.kind, i.size, i.mtime, extract(epoch FROM i.content_created_at)::bigint AS taken_epoch,
-       to_char(i.content_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS taken
+SELECT i.item_id, i.parent_id, i.rel, i.name, i.is_dir, i.kind, i.size, i.mtime, extract(epoch FROM i.content_created_at)::bigint AS taken_epoch,
+       to_char(i.content_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS taken, extract(epoch FROM i.created_at)::bigint AS created_at
   FROM drive.items i WHERE $where
  ORDER BY coalesce(extract(epoch FROM i.content_created_at)::bigint, i.mtime) DESC, i.rel LIMIT ?
 SQL
@@ -317,8 +349,11 @@ SELECT m.item_id, k.key_name, m.value_text, m.value_num FROM drive.metadata m JO
 SQL
         for my $r (@$m) { $by{ $r->{item_id} }{facts}{ $r->{key_name} } = defined $r->{value_text} ? $r->{value_text} : $r->{value_num} + 0 }
     }
-    return { total => $total + 0, more => $more, truncated => 0, hits => [ map { { name => $_->{name}, rel => $_->{rel}, is_dir => ($_->{is_dir} ? 1 : 0), size => (defined $_->{size} && !$_->{is_dir} ? $_->{size} + 0 : undef),
-        mtime => $_->{mtime} + 0, kind => $_->{kind}, taken => $_->{taken}, taken_epoch => (defined $_->{taken_epoch} ? $_->{taken_epoch} + 0 : undef), facts => ($_->{facts} // {}) } } @$rows ] };
+    # id and parent_id are the rows' own; on a converted account (parent_id set) created is the row's, on a tree-layout account
+    # the index's rows have no parent and created is not known (the row dates from the sweep that saw the file, not the file)
+    return { total => $total + 0, more => $more, truncated => 0, hits => [ map { { id => $_->{item_id} + 0, parent_id => (defined $_->{parent_id} ? $_->{parent_id} + 0 : undef), name => $_->{name}, rel => $_->{rel}, is_dir => ($_->{is_dir} ? 1 : 0), size => (defined $_->{size} && !$_->{is_dir} ? $_->{size} + 0 : undef),
+        mtime => $_->{mtime} + 0, modified => Hearth::Util::iso_time($_->{mtime}), created => (defined $_->{parent_id} && defined $_->{created_at} ? Hearth::Util::iso_time($_->{created_at}) : undef),
+        kind => $_->{kind}, taken => $_->{taken}, taken_epoch => (defined $_->{taken_epoch} ? $_->{taken_epoch} + 0 : undef), facts => ($_->{facts} // {}) } } @$rows ] };
 }
 
 # ---- reading: one file's facts, the account's status ----------------------------------------------------------------------------

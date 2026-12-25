@@ -128,7 +128,7 @@ $t->get_ok('/api/v1/drive/file?path=Photos%2Fa%20b%3Fc.jpg' => \%read)->status_i
 is last_seen()->{path}, '/d/Photos/a%20b%3Fc.jpg', 'a path with a space and a question mark travels escaped: the app\'s *rel placeholder reads it back, the ? is no query';
 is last_seen()->{query}, '', 'and nothing of it became a query';
 $t->get_ok('/api/v1/drive/file?path=..' => \%read)->status_is(400)->json_is('/error' => 'that path will not do', 'the app\'s refusal, as JSON');
-$t->get_ok('/api/v1/drive/file' => \%read)->status_is(400)->json_is('/error' => 'path is required: the file inside your folder', 'no path: the API says so itself, nothing relayed');
+$t->get_ok('/api/v1/drive/file' => \%read)->status_is(400)->json_is('/error' => 'path or id is required: the file inside your folder', 'no path: the API says so itself, nothing relayed');
 $t->get_ok('/api/v1/drive/list?path=' . ('x' x 3) . '&empty=1' => \%read);     # just to move on
 $relay->nodes_for(sub ($f) { [ { address => '127.0.0.1', name => 'node-a' } ] });
 
@@ -143,7 +143,7 @@ $t->post_ok('/api/v1/drive/rename' => \%write => json => { path => 'Photos/a.jpg
 is_deeply last_seen()->{params}, { path => ['Photos/a.jpg'], name => ['b.jpg'] };
 $t->post_ok('/api/v1/drive/move' => \%write => json => { paths => [ 'Photos/a.jpg', 'Photos/Scans' ], to => 'Albums' })->status_is(200)->json_is('/seen/path' => '/move');
 is_deeply last_seen()->{params}, { path => [ 'Photos/a.jpg', 'Photos/Scans' ], to => ['Albums'] }, 'paths: one `path` field each, as the app\'s form has it';
-$t->post_ok('/api/v1/drive/move' => \%write => json => { to => 'Albums' })->status_is(400)->json_is('/error' => 'paths is required: one or more paths inside your folder');
+$t->post_ok('/api/v1/drive/move' => \%write => json => { to => 'Albums' })->status_is(400)->json_is('/error' => 'paths or ids is required: one or more items inside your folder');
 $t->delete_ok('/api/v1/drive/item?path=Photos%2Fa.jpg&path=Photos%2Fb.jpg' => \%write)->status_is(200)->json_is('/seen/method' => 'POST')->json_is('/seen/path' => '/delete', 'DELETE /drive/item is the app\'s POST /delete');
 is_deeply last_seen()->{params}, { path => [ 'Photos/a.jpg', 'Photos/b.jpg' ] }, 'every path given';
 $t->delete_ok('/api/v1/drive/item' => \%write)->status_is(400);

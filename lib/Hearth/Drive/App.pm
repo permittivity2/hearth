@@ -11,6 +11,7 @@ use Hearth::Drive::Find;
 use Hearth::Drive::Index;
 use Hearth::Drive::Extract ();
 use Hearth::Drive::Zip;
+use Hearth::Drive::Rows;
 use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 
 # The drive page: the account's files, behind the login. Runs as hearth-drive
@@ -99,8 +100,17 @@ use constant SHOW_ALL_MAX => 2000;      # a folder up to this many entries may b
 use constant LIST_CAP => 20000;         # the most files /api/list names
 sub quota_mb    ($self) { my $q = $self->fcfg->{quota} // DEFAULT_QUOTA; return 0 if $q =~ /^(0|unlimited|none)$/i; return parse_size($q) // parse_size(DEFAULT_QUOTA) }   # a terabyte unless set (Hearth::Util)
 sub login_listen ($self) { return ($self->feature('login')->{listen} // 'http://127.0.0.1:8081') =~ s{/+$}{}r }
-sub store ($self, @set) { return $self->store_for('store', 'Hearth::Drive::Store', @set) }
+sub store ($self, @set) {
+    return $self->store_for('store', 'Hearth::Drive::Store', @set) if @set;
+    my $s = $self->store_for('store', 'Hearth::Drive::Store');
+    $s->root($self->root) if ref $s && $s->can('root') && !defined $s->root;    # the blobs of a converted account live under the root (Hearth::Drive::Store, "the tree")
+    return $s;
+}
 sub schema_ok ($self) { return $self->{schema_ok} ||= eval { $self->store->table_ok } ? 1 : 0 }    # once there, it stays
+sub tree_ok   ($self) { return $self->{tree_ok}   ||= eval { $self->store->tree_ok } ? 1 : 0 }     # the row model (007) likewise
+# is the account's folder in the blobs-v1 layout (docs/drive.md "The layout on disk")? Hearth::Drive::Rows answers its requests then;
+# the marker is read on every ask (one open: cheap, and never stale after a conversion)
+sub rows_layout ($self, $id) { return 0 unless defined $id && $self->schema_ok && $self->tree_ok; return ((eval { $self->store->layout_of($id) }) // 'tree') eq 'blobs-v1' ? 1 : 0 }
 # the index of the account's files (Hearth::Drive::Index): undef until its tables are there (the daemon may start before the
 # first apply migrated them); every use of it is best effort -- the page works without it
 sub file_index ($self, @set) { return $self->store_for('index', 'Hearth::Drive::Index', @set) }
@@ -322,6 +332,17 @@ sub startup ($self) {
     $self->helper(viewable => sub ($c, $name) { viewable($name) });
     $self->helper(share_summary => sub ($c, $links, $people = []) { share_summary($links, $people) });
     $self->helper(link_expiry => sub ($c, $l) { link_expiry($l) });
+    # is this request about a converted account (the row model, Hearth::Drive::Rows)? the signed-in account's folder for the
+    # page, a share's owner's for a link or a grant
+    $self->helper(rows_of => sub ($c, $id) { $self->rows_layout($id) });
+    $self->helper(rows => sub ($c) { $c->stash->{'drive.rows'} //= ($c->current ? $self->rows_layout($c->current->{account_id}) : 0) });
+    # the daemon's own gauges beside the counters Hearth::App::Metrics keeps: what the last `hearth drive fsck` found (docs/drive.md)
+    $self->{hearth_metrics}{extra} = sub {
+        my $r = eval { $self->schema_ok ? $self->store->fsck_result : undef } // {};
+        return join '', "# HELP hearth_drive_orphans Blobs without a row at the last hearth drive fsck (0 when it never ran).\n", "# TYPE hearth_drive_orphans gauge\n", sprintf("hearth_drive_orphans{app=\"drive\"} %d\n", $r->{orphans} // 0),
+                        "# HELP hearth_drive_tmp_stale Writes in progress older than a day at the last hearth drive fsck (0 when it never ran).\n", "# TYPE hearth_drive_tmp_stale gauge\n", sprintf("hearth_drive_tmp_stale{app=\"drive\"} %d\n", $r->{tmp_stale} // 0),
+                        "# HELP hearth_drive_fsck_timestamp_seconds When hearth drive fsck last ran (unix time; 0 never).\n", "# TYPE hearth_drive_fsck_timestamp_seconds gauge\n", sprintf("hearth_drive_fsck_timestamp_seconds{app=\"drive\"} %d\n", $r->{at} // 0);
+    };
     my $r = $self->routes;
     $r->get('/healthz')->to('main#healthz');
     $r->get('/dav-auth')->to('main#dav_auth');
@@ -332,10 +353,13 @@ sub startup ($self) {
     # the search page's files source: a session (cookie or bearer), or the short-lived OAuth access token the search
     # daemon minted for the person's session (client hearth-search only)
     $r->under('/')->to('main#find_auth')->get('/api/find')->to('main#api_find');
-    my $me = $r->under('/')->to('main#signed_in');
+    # every signed-in route takes ids beside paths (id= -> path, ids_to_paths; docs/api.md "Drive"): a row's own id on a converted
+    # account, the index's row id on a folder still in the tree layout
+    my $me = $r->under('/')->to('main#signed_in')->under('/')->to('main#ids_to_paths');
     $me->get('/')->to('main#browse', rel => '');
     $me->get('/f/*rel')->to('main#browse');
     $me->get('/d/*rel')->to('main#download');
+    $me->get('/i/:id' => [id => qr/\d{1,18}/])->to('main#download_id');
     $me->get('/search')->to('main#search');
     $me->get('/api/tree')->to('main#api_tree');
     $me->get('/api/list')->to('main#api_list');
@@ -408,6 +432,30 @@ sub resolve ($c, $rel, %o) {
     return () unless $real eq $rhome || index($real, "$rhome/") == 0;
     return (join('/', @parts), $path);
 }
+# under every signed-in route: `id=` (one or several) names items by their ids -- the rows' own on a converted account, the
+# index's row ids on a folder still in the tree layout -- and becomes `path` before the handler runs, beside any path
+# given, so every door takes both (the trash's restore and destroy read their own id: a trashed item). An id that is not
+# one of the account's live items is a 404, never a 403: another account's ids say nothing.
+sub ids_to_paths ($c) {
+    my @ids = grep { defined && length } @{ $c->every_param('id') };
+    return 1 unless @ids;
+    return 1 if $c->req->url->path->to_string =~ m{^/trash/(?:restore|destroy)$};
+    my $id = $c->current->{account_id};
+    my %rel;
+    if ($c->rows) {
+        for my $i (@ids) {
+            my $r = $i =~ /^\d{1,18}$/ ? $c->app->store->item($i) : undef;
+            $rel{$i} = $r->{rel} if $r && $r->{account_id} == $id && Hearth::Drive::Store::is_live($r) && defined $r->{parent_id};
+        }
+    }
+    else { my $m = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->rels_by_id($id, \@ids) : {} }) // {}; %rel = %$m }
+    if (my @missing = grep { !defined $rel{$_} } @ids) { $c->missing(@missing == 1 ? 'file or folder' : 'files or folders'); return undef }
+    my @paths = ((grep { defined && length } @{ $c->every_param('path') }), map { $rel{$_} } @ids);
+    $c->param(path => @paths == 1 ? $paths[0] : \@paths);
+    return 1;
+}
+# GET /i/<id>: the file by its id (the id became `path` above)
+sub download_id ($c) { $c->stash(rel => scalar $c->param('path')); return $c->download }
 sub bad ($c, $msg = 'That path will not do.') { return $c->refuse(400, $msg) }
 sub missing ($c, $what = 'file or folder') { return $c->refuse(404, "No such $what.") }
 # what will not do, as a plain line -- or, for a caller that asked for JSON, { error } in the API's lower-case words
@@ -420,6 +468,8 @@ sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/j
 # what every signed-in page carries: the folder tree opened along $rel (undef: no folder is
 # current), the whole tree for a browser without scripts, the trash's count, how many things others
 # shared with me, the use against the quota, and the flash from the last action
+# the frame of a page that is the same on both layouts (Sharing, Sync, a 404): the tree from the disk or from the rows
+sub frame_any ($c, $rel = undef) { return $c->rows ? Hearth::Drive::Rows::frame($c, $rel) : $c->frame($rel) }
 sub frame ($c, $rel = undef) {
     my $home = $c->home;
     my $id = $c->current->{account_id};
@@ -468,6 +518,7 @@ sub crumbs ($rel) {
 }
 
 sub browse ($c) {
+    return Hearth::Drive::Rows::browse($c) if $c->rows;
     my ($rel, $path) = $c->resolve($c->stash('rel'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless -d $path;
@@ -495,17 +546,26 @@ sub list_json ($items, %o) {
                                 is_dir => ($_->{is_dir} ? \1 : \0), modified => Hearth::Util::iso_time($_->{mtime}) } } @f ] };
 }
 sub api_list ($c) {
+    return Hearth::Drive::Rows::api_list($c) if $c->rows;
     $c->res->headers->cache_control('no-store');
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
     return $c->render(json => { error => 'no such folder' }, status => 404) unless -d $path;
     my $items = $c->list_dir($path, $rel) // return $c->render(json => { error => 'cannot read that folder' }, status => 500);
-    return $c->render(json => list_json($items, viewable => $c->param('viewable')));
+    my $j = list_json($items, viewable => $c->param('viewable'));
+    # the API's ids on a folder still in the tree layout: the index's row ids where it knows the entry (null where not; a converted
+    # account's rows carry their own -- Hearth::Drive::Rows); created is not known here
+    if (my $ids = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->ids_by_rel($c->current->{account_id}, [ (length $rel ? $rel : ()), map { $_->{rel} } @{ $j->{items} } ]) : undef })) {
+        my $pid = length $rel ? $ids->{$rel} : undef;
+        for my $it (@{ $j->{items} }) { @$it{qw(id parent_id created)} = ($ids->{ $it->{rel} }, $pid, undef) }
+    }
+    return $c->render(json => $j);
 }
 
 # the sharing panel of one item as a page (what the row's Shared link and its menu go to without scripts), and as JSON
 # (share_payload) for the page's one popup, filled when it opens. Below the panel: the item's own rename, move and trash.
 sub share_panel ($c) {
+    return Hearth::Drive::Rows::share_panel($c) if $c->rows;
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->bad unless defined $rel && length $rel;
@@ -525,6 +585,7 @@ sub share_panel ($c) {
 # the names under the folder that contain q (case-insensitive), breadth first so the shallow
 # ones come first, SEARCH_CAP results from at most SEARCH_DIRS folders: fast on any drive
 sub search ($c) {
+    return Hearth::Drive::Rows::search($c) if $c->rows;
     my $q = $c->param('q') // '';
     $q =~ s/^\s+|\s+$//g;
     my (@dirs, @files, $more);
@@ -581,6 +642,7 @@ sub api_find ($c) {
     my %f = map { my $v = $c->param($_); (defined $v && length $v) ? ($_ => substr($v, 0, 200)) : () } qw(camera person tag);
     my $kind = $c->param('kind');
     $f{kind} = $kind if defined $kind && $kind =~ /^(?:image|video|audio|pdf|doc|archive)$/;
+    return Hearth::Drive::Rows::api_find($c, q => $q, o => { limit => $limit + 0, %t, %f }) if $c->rows;
     # the index answers once the account has been swept (words match the facts too, and it is instant); before that the walk does,
     # and says `indexed: false`
     my $id = $c->current->{account_id};
@@ -594,6 +656,7 @@ sub api_find ($c) {
 # As the owner: the place (GPS) is among the rows, here and nowhere else. A file the index has not read yet (or has
 # read before it changed) is read now, so the pane works before the first sweep.
 sub api_item ($c) {
+    return Hearth::Drive::Rows::api_item($c) if $c->rows;
     $c->res->headers->cache_control('no-store');
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel && length $rel;
@@ -601,10 +664,13 @@ sub api_item ($c) {
     my @st = stat $path;
     my $dir = -d _ ? 1 : 0;
     my $name = $rel =~ s{.*/}{}r;
-    my %out = (path => $rel, name => $name, is_dir => ($dir ? \1 : \0), kind => ($dir ? undef : Hearth::Drive::Extract::kind_of($name)), size => ($dir ? undef : $st[7] + 0), mtime => $st[9] + 0,
+    my $id = $c->current->{account_id};
+    # the API's id and parent_id: the index's row ids on this (tree-layout) folder, where it knows the entries; created is not known here
+    my $ids = $c->app->with_index(sub ($ix) { $ix->dbh ? $ix->ids_by_rel($id, [ $rel, (($rel =~ m{(.*)/}) ? $1 : ()) ]) : undef }) // {};
+    my %out = (id => $ids->{$rel}, parent_id => ($rel =~ m{(.*)/} ? $ids->{$1} : undef), path => $rel, name => $name, is_dir => ($dir ? \1 : \0), kind => ($dir ? undef : Hearth::Drive::Extract::kind_of($name)), size => ($dir ? undef : $st[7] + 0), mtime => $st[9] + 0,
+               modified => Hearth::Util::iso_time($st[9]), created => undef,
                mime => ($dir ? undef : Hearth::Drive::Extract::mime_of($name)), indexed => \0, taken => undef, bar => '', rows => [], people => [], tags => []);
     return $c->render(json => \%out) if $dir;
-    my $id = $c->current->{account_id};
     my $f = $c->app->with_index(sub ($ix) {
         my $f = $ix->facts($id, $rel, owner => 1);
         if (!$f || !defined $f->{extractor_version} || $f->{mtime} != $st[9] || ($f->{size} // -1) != $st[7]) { $ix->record_file($id, $rel, $path); $f = $ix->facts($id, $rel, owner => 1) }
@@ -621,6 +687,7 @@ sub api_item ($c) {
 
 # the tree's arrows: a folder's sub-folders as JSON
 sub api_tree ($c) {
+    return Hearth::Drive::Rows::api_tree($c) if $c->rows;
     $c->res->headers->cache_control('no-store');
     my ($rel, $path) = $c->resolve($c->param('dir'));
     return $c->render(json => { error => 'that path will not do' }, status => 400) unless defined $rel;
@@ -643,6 +710,7 @@ sub _send ($c, $path, $name, $inline = 0) {
     return $c->reply->file($path);
 }
 sub download ($c) {
+    return Hearth::Drive::Rows::download($c) if $c->rows;
     my ($rel, $path) = $c->resolve($c->stash('rel'));
     return $c->bad unless defined $rel && length $rel;
     return $c->missing('file') unless -f $path && !-l $path;
@@ -655,6 +723,7 @@ sub _done ($c, $rel, %json) { return $c->wants_json ? $c->render(json => { ok =>
 sub _name_ok ($n) { return Hearth::Drive::Trash::ok_name($n) }
 
 sub upload ($c) {
+    return Hearth::Drive::Rows::upload($c) if $c->rows;
     my ($rel, $dir) = $c->resolve($c->param('dir'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless -d $dir;
@@ -720,6 +789,7 @@ sub upload ($c) {
 }
 
 sub mkdir ($c) {
+    return Hearth::Drive::Rows::mkdir($c) if $c->rows;
     my ($rel, $dir) = $c->resolve($c->param('dir'));
     return $c->bad unless defined $rel;
     return $c->missing('folder') unless -d $dir;
@@ -734,6 +804,7 @@ sub mkdir ($c) {
 }
 
 sub rename ($c) {
+    return Hearth::Drive::Rows::rename($c) if $c->rows;
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->bad unless defined $rel && length $rel;
     return $c->missing unless -e $path && !-l $path;
@@ -803,6 +874,7 @@ sub paths_of ($c) {
 # to the trash (still on disk, still counted); the trash page deletes for good. One path answers as it
 # always has (400, 404); several are each reported, and the trash's new count comes back for the badge
 sub delete ($c) {
+    return Hearth::Drive::Rows::delete($c) if $c->rows;
     my @paths = $c->paths_of;
     return $c->bad unless @paths;
     my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel); my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->forget($id, $rel) }) });
@@ -815,6 +887,7 @@ sub delete ($c) {
 # whole or not at all. A name already there, a folder into itself, an item already there: said, the rest go.
 # Links and grants point at the old path, as after a rename.
 sub move ($c) {
+    return Hearth::Drive::Rows::move($c) if $c->rows;
     my @paths = $c->paths_of;
     return $c->bad unless @paths;
     my $to = ($c->param('to') // '') =~ s/^\s+|\s+$//gr;
@@ -846,6 +919,7 @@ sub move ($c) {
 # the folder and the day. Folders go in whole; a selection over max_zip_mb is refused with a word, an item that
 # is not there any more stops it (nothing half sent); one file alone is simply the file.
 sub zip ($c) {
+    return Hearth::Drive::Rows::zip($c) if $c->rows;
     my @paths = $c->paths_of;
     my ($drel, $dpath) = $c->resolve($c->all_mode ? $c->param('folder') : $c->param('back'));
     return $c->bad unless defined $drel && -d $dpath;
@@ -883,14 +957,16 @@ sub zip ($c) {
 }
 
 sub trash_list ($c) {
+    return Hearth::Drive::Rows::trash_list($c) if $c->rows;
     my $items = $c->trash->list;
-    if ($c->wants_json) { $c->res->headers->cache_control('no-store'); return $c->render(json => { items => [ map { { name => $_->{name}, original_name => $_->{orig}, from => $_->{from}, at => $_->{at} + 0, kind => $_->{kind}, size => (defined $_->{size} ? $_->{size} + 0 : undef) } } @$items ], total => scalar @$items }) }
+    if ($c->wants_json) { $c->res->headers->cache_control('no-store'); return $c->render(json => { items => [ map { { id => undef, name => $_->{name}, original_name => $_->{orig}, from => $_->{from}, deleted_from => undef, at => $_->{at} + 0, deleted_at => Hearth::Util::iso_time($_->{at}), kind => $_->{kind}, is_dir => ($_->{kind} eq 'folder' ? \1 : \0), size => (defined $_->{size} ? $_->{size} + 0 : undef) } } @$items ], total => scalar @$items }) }
     $c->frame(undef);
     $c->stash(items => $items, name => 'Trash');
     return $c->render('trash');
 }
 sub _trash_name ($c) { my $n = $c->param('name') // ''; return Hearth::Drive::Trash::ok_name($n) ? $n : undef }
 sub trash_restore ($c) {
+    return Hearth::Drive::Rows::trash_restore($c) if $c->rows;
     my $name = $c->_trash_name // return $c->bad('That name will not do.');
     my $to = eval { $c->trash->restore($name) };
     if (!defined $to) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
@@ -900,6 +976,7 @@ sub trash_restore ($c) {
     return $c->redirect_to('/trash');
 }
 sub trash_destroy ($c) {
+    return Hearth::Drive::Rows::trash_destroy($c) if $c->rows;
     my $name = $c->_trash_name // return $c->bad('That name will not do.');
     my ($files, $bytes) = eval { $c->trash->destroy($name) };
     if ($@) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
@@ -909,6 +986,7 @@ sub trash_destroy ($c) {
     return $c->redirect_to('/trash');
 }
 sub trash_empty ($c) {
+    return Hearth::Drive::Rows::trash_empty($c) if $c->rows;
     my ($items, $files, $bytes) = $c->trash->empty;
     $c->app->add_usage($c->current->{account_id}, -$bytes, -$files);
     return $c->render(json => { ok => \1, items => $items + 0, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
@@ -940,12 +1018,14 @@ sub account_by_address ($c, $address) {
 # where a share action returns to: the folder named by `back` when it is one of the account's, else the links page
 sub _back_to ($c) {
     if (defined(my $b = $c->param('back'))) {
+        if ($c->rows) { my ($rel, $row) = Hearth::Drive::Rows::resolve($c, $b); return $c->_back($row->{rel}) if $row && $row->{is_dir}; return $c->redirect_to('/shares') }
         my ($rel, $path) = $c->resolve($b);
         return $c->_back($rel) if defined $rel && -d $path;
     }
     return $c->redirect_to('/shares');
 }
 sub share ($c) {
+    return Hearth::Drive::Rows::share($c) if $c->rows;
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
     my ($rel, $path) = $c->resolve($c->param('path'));
     return $c->bad unless defined $rel && length $rel;
@@ -965,10 +1045,10 @@ sub shares ($c) {
     my @people = $c->app->schema_ok ? @{ $c->app->store->grants_of($c->current->{account_id}) } : ();
     if ($c->wants_json) {
         $c->res->headers->cache_control('no-store');
-        return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
-                                   people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
+        return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
+                                   people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, id => (defined $_->{item_id} ? $_->{item_id} + 0 : undef), kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
     }
-    $c->frame(undef);
+    $c->frame_any(undef);
     $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');
     return $c->render('shares');
 }
@@ -984,6 +1064,7 @@ sub share_revoke ($c) {
 # share with a person: the address names an account (its own or an alias); an unknown address, a paused
 # alias or an account that is not active all get the same answer, so nothing about anyone is given away
 sub grant ($c) {
+    return Hearth::Drive::Rows::grant($c) if $c->rows;
     return $c->render(text => "Sharing needs the drive schema (sudo hearth apply).\n", status => 503) unless $c->app->schema_ok;
     my @paths = $c->paths_of;
     return $c->grant_many(\@paths) if @paths > 1 || $c->all_mode;
@@ -1037,6 +1118,7 @@ sub grant_revoke ($c) {
 
 # what others shared with me: the list, and each one served read-only out of its owner's folder
 sub shared_list ($c) {
+    return Hearth::Drive::Rows::shared_list($c) if $c->rows;
     my $list = $c->grants_for_me;
     for my $g (@$list) {                           # a path the owner renamed or trashed since is not there any more; say so instead of a dead link
         my $home = $c->app->root . "/$g->{account_id}";
@@ -1054,7 +1136,7 @@ sub shared_list ($c) {
     return $c->render('shared_list');
 }
 sub not_shared ($c) {
-    $c->frame(undef);
+    $c->frame_any(undef);
     return $c->render('not_shared', status => 404, name => 'Shared with me');   # the sidenav keeps Shared with me marked
 }
 sub shared_item ($c) {
@@ -1081,6 +1163,7 @@ sub shared ($c) {
 # sent; a folder lists, and <rel> (the request's) goes inside it -- never outside, whatever the path says.
 # gone => what to answer when there is nothing to show; count => called for every file sent (links count)
 sub _serve_shared ($c, $s, $base, %o) {
+    return Hearth::Drive::Rows::serve_shared($c, $s, $base, %o) if $c->rows_of($s->{account_id});
     my $gone = $o{gone};
     my $home = $c->app->root . "/$s->{account_id}";
     return $gone->() unless -d $home;
@@ -1129,6 +1212,7 @@ sub dav_auth ($c) {
     }
     my $id = $r->{headers}{'X-Hearth-Account'};
     return $c->render(json => { error => 'no account in the answer' }, status => 503) unless defined $id && $id =~ /^\d+$/;
+    return Hearth::Drive::Rows::dav_off($c) if $c->rows_of($id);     # nginx's dav module cannot serve blobs: the door is closed until the webdav feature
     my $method = uc($h->header('X-Original-Method') // 'GET');
     if ($method =~ /^(PUT|COPY)$/) {
         my $len = ($h->header('X-Original-Content-Length') // '') =~ /^(\d+)$/ ? $1 : undef;    # undef: chunked, the size is not known yet
@@ -1153,7 +1237,7 @@ sub dav_auth ($c) {
 
 sub sync ($c) {
     my $url = $c->req->url->to_abs;
-    $c->frame(undef);
+    $c->frame_any(undef);
     $c->stash(dav => ($url->scheme // 'https') . '://' . $url->host . '/dav/', email => $c->current->{email}, name => 'Sync to a device');
     return $c->render('sync');
 }
@@ -2198,8 +2282,8 @@ html.qv-open { overflow: hidden; }
 % for my $i (@$items) {
   <tr><td class="n"><span class="name <%= $i->{kind} eq 'folder' ? 'dir' : 'file' %>"><%= theme_icon($i->{kind} eq 'folder' ? 'Folder' : type_word($i->{name}), size => 18) %><%= $i->{name} %></span><div class="path only-md">from <%= length $i->{from} ? $i->{from} : 'the top folder' %>, deleted <%= stamp($i->{at}) %></div></td><td class="s num"><%= defined $i->{size} ? human_size($i->{size}) : '—' %></td>
   <td class="f hide-md"><%= length $i->{from} ? $i->{from} : 'the top folder' %></td><td class="m hide-md"><%= stamp($i->{at}) %></td>
-  <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
-  <form method="post" action="/trash/destroy"><input type="hidden" name="name" value="<%= $i->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
+  <td class="a"><div class="actions"><form method="post" action="/trash/restore"><input type="hidden" name="<%= defined $i->{id} ? 'id' : 'name' %>" value="<%= $i->{id} // $i->{name} %>"><button type="submit" class="btn btn-sm">Restore</button></form>
+  <form method="post" action="/trash/destroy"><input type="hidden" name="<%= defined $i->{id} ? 'id' : 'name' %>" value="<%= $i->{id} // $i->{name} %>"><button type="submit" class="btn btn-sm btn-danger">Delete for good</button></form></div></td></tr>
 % }
 </tbody>
 </table>
@@ -2313,6 +2397,9 @@ html.qv-open { overflow: hidden; }
 % layout 'drive', title => 'Sync to a device';
 <nav class="breadcrumb" aria-label="Where you are"><a href="/">Home</a><span class="breadcrumb__sep">/</span><span aria-current="page">Sync to a device</span></nav>
 <h1>Sync to a device</h1>
+% if (stash('dav_off')) {
+<div class="banner banner--error" role="status">Syncing this folder to a device is paused while the drive is being moved to its new layout; it comes back with the next release, at the same address. The page, the links and the API work as before.</div>
+% }
 <p>Your folder is also a WebDAV share. Phones, laptops and file managers mount it with your account:</p>
 <pre class="dav">Address:   <%= $dav %>
 Username:  <%= $email %>

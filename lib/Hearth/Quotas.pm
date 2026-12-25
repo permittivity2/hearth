@@ -33,6 +33,25 @@ sub _reg ($self, $table) { my ($ok) = eval { $self->{dbh}->selectrow_array("SELE
 # is the feature's quota table in the database? (the suite runs the feature somewhere and it applied at least once)
 sub table_ok    ($self, $f) { return $self->_reg(_feature($f) . '.quotas') }
 sub usage_ok    ($self, $f) { return $self->_reg(_feature($f) . '.usage') }
+# the drive's rows (drive 007: the tree in drive.items) are in the database -- once seen, for the life of the handle
+sub drive_rows_ok ($self) { return $self->{drive_rows_ok} ||= $self->_reg('drive.locks') }
+# where a feature's usage is read from: <f>.usage -- except the drive's for an account in the blobs-v1 layout (docs/drive.md,
+# "The layout on disk"; it has a root row in drive.items), whose rows ARE the truth: the page and the WebDAV daemon write
+# through Hearth::Drive::Store without touching the running total, so the total is the tree layout's mechanism alone and a
+# converted account is summed from its file rows (the trash included, as the total counted it). A table expression with
+# the columns of <f>.usage (account_id, bytes, <items>, counted_at); it needs an alias in a FROM.
+sub usage_source ($f, $rows_ok = 0) {
+    return "$f.usage" unless $f eq 'drive' && $rows_ok;
+    return <<'SQL';
+(SELECT u.account_id, u.bytes, u.files, u.counted_at, u.stale FROM drive.usage u
+  WHERE NOT EXISTS (SELECT 1 FROM drive.items r WHERE r.account_id = u.account_id AND r.parent_id IS NULL AND r.name = '')
+ UNION ALL
+ SELECT r.account_id, coalesce(sum(i.size), 0)::bigint AS bytes, count(i.item_id)::bigint AS files, now() AS counted_at, false AS stale
+   FROM drive.items r LEFT JOIN drive.items i ON i.account_id = r.account_id AND NOT i.is_dir AND i.blob IS NOT NULL
+  WHERE r.parent_id IS NULL AND r.name = '' GROUP BY r.account_id)
+SQL
+}
+sub _usage_from ($self, $f) { return usage_source($f, $f eq 'drive' ? $self->drive_rows_ok : 0) }
 sub settings_ok ($self, $f) { return $self->_reg(_feature($f) . '.settings') }
 
 # ---- the default: what the feature's config says, recorded where other nodes can read it -----------------------
@@ -77,13 +96,13 @@ sub last_counted ($self, $f) {
 # { account_id => { bytes, items, age } }: age in seconds since the count; {} without the usage table
 sub usages ($self, $f) {
     my $items = $ITEMS{ _feature($f) };
-    my $rows = eval { $self->{dbh}->selectall_arrayref("SELECT account_id, bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM $f.usage", { Slice => {} }) } // [];
+    my $rows = eval { $self->{dbh}->selectall_arrayref("SELECT account_id, bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM " . $self->_usage_from($f) . " AS us", { Slice => {} }) } // [];
     return { map { $_->{account_id} => { bytes => $_->{bytes} + 0, items => $_->{items} + 0, age => $_->{age} + 0 } } @$rows };
 }
 # one account's row: { bytes, items, age (seconds since the count) }, or undef (never counted, or no usage table)
 sub usage_for ($self, $f, $id) {
     my $items = $ITEMS{ _feature($f) };
-    my $r = eval { $self->{dbh}->selectrow_hashref("SELECT bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM $f.usage WHERE account_id = ?", undef, $id) } or return undef;
+    my $r = eval { $self->{dbh}->selectrow_hashref("SELECT bytes, $items AS items, extract(epoch FROM now() - counted_at)::bigint AS age FROM " . $self->_usage_from($f) . " AS us WHERE account_id = ?", undef, $id) } or return undef;
     return { bytes => $r->{bytes} + 0, items => $r->{items} + 0, age => $r->{age} + 0 };
 }
 # the mail feature's record of one mailbox (the drive keeps its own running total through Hearth::Drive::Store)

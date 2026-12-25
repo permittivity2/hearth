@@ -67,6 +67,14 @@ sub limit_param ($c, $default, $cap) { my $n = $c->param('limit') // ''; $n = $n
 
 # ---- the answers' shapes ---------------------------------------------------------------------------------------------
 
+# the drive's own block of the account answer: where a device mounts the folder (webdav.<base_domain>, the webdav feature's
+# site -- the plan's address; docs/drive.md "The layout on disk"); absent for a suite whose database has no drive tables
+sub drive_block ($app) {
+    my $q = quotas($app);
+    return () unless $q && eval { $q->table_ok('drive') };
+    return (drive => { webdav_url => 'https://webdav.' . $app->base_domain . '/' });
+}
+
 # the limits and the use of an account as /account and the admin's show-account say them: { limits => { mail => { limit_mb,
 # own_limit, over }, drive }, usage => { mail => { bytes, messages, counted_ago }, drive => { bytes, files, counted_ago } } }
 # -- a feature without tables is absent from limits, one never counted absent from usage
@@ -115,6 +123,7 @@ sub account ($c) {
         status => $a->{status} // $me->{status}, created_at => iso($a->{created_at}), recovery_email => $a->{recovery_email},
         domain => Hearth::Identity::Account::own_domain($me->{email}, mail_domains($app)),
         limits_and_usage($app, $me->{account_id}),
+        drive_block($app),
         token => { kind => $me->{kind}, scope => $me->{scope}, name => $me->{name}, expires_at => iso($me->{expires_at}) },
     });
 }

@@ -111,7 +111,7 @@ if (@shipped) { check_records(@shipped) } else { pass 'no shipped ability yet: t
     like $f->{'drive-download.md'}, qr/^curl -s -OJ 'https:\/\/api\.example\.com\/api\/v1\/drive\/file\?path=Photos%2Fa\.jpg'/m, 'the download page: -OJ, saved under the drive\'s name';
     like $f->{'drive-download.md'}, qr/\$res->save_to\('a\.jpg'\)/, 'and Perl saves to a file';
     like $f->{'drive-zip.md'}, qr/^curl -s -X POST -OJ /m, 'the zip page too';
-    like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&viewable=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
+    like $f->{'drive-list.md'}, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos&viewable=1&all=1' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'a plain record keeps the generated example';
 }
 
 # ---- a sample set, to exercise the writer and the rules on records of every shape

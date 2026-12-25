@@ -103,15 +103,15 @@ GROUP_HELP = {
 # not carry is still a positional (drive put's local files are no parameter of the API).
 ARGUMENTS = {
     "search": [("q", "+")],
-    "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "1")],
-    "drive-download": [("path", "1")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
-    "drive-move": [("paths", "+"), ("to", "1")], "drive-zip": [("paths", "+")], "drive-delete": [("path", "1")],
-    "drive-share": [("path", "1")], "drive-grant": [("path", "1"), ("email", "1")],
+    "drive-list": [("path", "?")], "drive-tree": [("dir", "?")], "drive-find": [("q", "1")], "drive-item": [("path", "?")],
+    "drive-download": [("path", "?")], "drive-upload": [("file", "+")], "drive-mkdir": [("name", "1")],
+    "drive-move": [("paths", "+"), ("to", "1")], "drive-zip": [("paths", "+")], "drive-delete": [("path", "?")], "drive-restore": [("name", "?")],
+    "drive-share": [("path", "?")], "drive-grant": [("path", "?"), ("email", "1")], "drive-rename": [("path", "?"), ("name", "1")],
     "notes-create": [("title", "1")], "notes-update": [],
     "mail-list": [("mailbox", "?")], "mail-move": [("to", "1")], "mail-send": [],
 }
 # fields that take several values: a list in the body (a positional "+" gives them as one, an option is repeated)
-LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc")}
+LIST_FIELDS = {("drive-move", "paths"), ("drive-zip", "paths"), ("drive-move", "ids"), ("drive-zip", "ids"), ("mail-send", "to"), ("mail-send", "cc"), ("mail-send", "bcc")}
 # a field that holds prose: `@file` sends the file's contents, `-` standard input, anything else the words themselves
 TEXT_FIELDS = ("text", "body", "content")
 # abilities whose answer is a file: they take -o <path> (the bytes are saved either way, under the server's name)
@@ -121,7 +121,7 @@ MULTIPART = {"drive-upload"}
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
     "mail-list": ("uid", "date", "from", "subject"),
-    "drive-list": ("name", "kind", "size", "modified"), "drive-find": ("name", "size", "kind"), "drive-trash": ("name", "size", "kind"),
+    "drive-list": ("id", "name", "kind", "size", "modified"), "drive-find": ("id", "name", "size", "kind"), "drive-trash": ("id", "name", "size", "kind", "deleted_at"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
 }
 
