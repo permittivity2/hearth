@@ -41,8 +41,9 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #   GET  /d/<path>            download a file (?inline=1 shows a viewable kind: the quick view; see viewable())   (the placeholder is *rel: 'path' is Mojolicious' own)
 #   GET  /search?q=           files and folders whose name contains q, anywhere in the folder (capped)
 #   GET  /api/tree?dir=<path> JSON: the sub-folders of a folder { dir, folders: [ { name, rel, children } ] } (the tree's arrows)
-#   GET  /api/list?path=<path> JSON: a folder's files, listing order: { total, truncated, items: [ { name, rel, kind, size } ] }
-#                             (kind: image|video|pdf|text|null; ?viewable=1 keeps only the kinds the quick view shows; at most
+#   GET  /api/list?path=<path> JSON: a folder's entries, listing order (folders first): { total, truncated, items: [ { name,
+#                             rel, kind, size, is_dir, modified } ] } (kind: folder|image|video|pdf|text|null; size null for a
+#                             folder; modified ISO 8601 UTC; ?viewable=1 keeps only the files the quick view shows; at most
 #                             LIST_CAP items); a shared folder answers the same on ?list=1 (rel inside the share)
 #   GET  /share?path=<path>   the sharing panel (and the item's rename/move/trash) as a page; as JSON the row's share_payload
 #   POST /upload              dir + file(s) [tree=1: names carry paths, folder=path]   POST /mkdir    dir + name
@@ -469,11 +470,16 @@ sub browse ($c) {
 
 # a folder's files for the quick view, light: { total, truncated, items => [ { name, rel, kind, size } ] }, in listing order, at
 # most LIST_CAP items (total is how many there were); viewable => 1 keeps only the kinds the quick view shows
+# the folder's entries as light JSON: folders first then files (the listing order), each with its kind (folder, or what the
+# quick view knows: image video pdf text, else null), its size (null for a folder), is_dir and its modified time; viewable=1
+# is the quick view's own filter -- the files it can show, no folders. The API's drive-list and hearth-cli's `drive ls` read this.
 sub list_json ($items, %o) {
-    my @f = grep { !$_->{is_dir} && (!$o{viewable} || $_->{view}) } @$items;
+    my @f = $o{viewable} ? grep { !$_->{is_dir} && $_->{view} } @$items : @$items;
     my $total = @f;
     splice @f, Hearth::Drive::App::LIST_CAP if @f > Hearth::Drive::App::LIST_CAP;
-    return { total => $total, truncated => ($total > @f ? \1 : \0), items => [ map { { name => $_->{name}, rel => $_->{rel}, kind => $_->{view}, size => $_->{size} + 0 } } @f ] };
+    return { total => $total, truncated => ($total > @f ? \1 : \0),
+             items => [ map { { name => $_->{name}, rel => $_->{rel}, kind => ($_->{is_dir} ? 'folder' : $_->{view}), size => ($_->{is_dir} ? undef : $_->{size} + 0),
+                                is_dir => ($_->{is_dir} ? \1 : \0), modified => Hearth::Util::iso_time($_->{mtime}) } } @f ] };
 }
 sub api_list ($c) {
     $c->res->headers->cache_control('no-store');

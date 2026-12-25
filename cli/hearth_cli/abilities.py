@@ -121,7 +121,7 @@ MULTIPART = {"drive-upload"}
 # the columns of a list's table, where the whole record would be too wide for a terminal (-j has every field)
 TABLE_COLUMNS = {
     "mail-list": ("uid", "date", "from", "subject"),
-    "drive-list": ("name", "size", "kind"), "drive-find": ("name", "size", "kind"), "drive-trash": ("name", "size", "kind"),
+    "drive-list": ("name", "kind", "size", "modified"), "drive-find": ("name", "size", "kind"), "drive-trash": ("name", "size", "kind"),
     "notes-list": ("note_id", "title", "notebook", "folder", "pinned", "updated_at"),
 }
 

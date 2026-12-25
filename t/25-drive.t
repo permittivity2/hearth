@@ -993,8 +993,13 @@ is fresh()->app->page_rows, 200, 'the default page'; is fresh(fcfg => { page_row
     $ann->get_ok('/search?q=img0'); ok !$ann->tx->res->dom->at('nav.pager'), 'search: no pager'; ok !$ann->tx->res->dom->at('form#sel input[name="all"]') && !$ann->tx->res->dom->at('table.files[data-list]'), 'no all=1 and no list there';
 }
 # the light list: the folder's files, listing order, kind and size; viewable=1 keeps what the quick view shows; capped
-$ann->get_ok('/api/list?path=Big')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/total' => 447)->json_is('/truncated' => Mojo::JSON->false)->json_is('/items/0' => { name => 'img0001.jpg', rel => 'Big/img0001.jpg', kind => 'image', size => 1 })->json_is('/items/99/kind' => undef, 'a file of no viewable kind has null')->json_is('/items/99/name' => 'img0100.zip');
-is scalar @{ $ann->tx->res->json->{items} }, 447, 'files only (the three folders are not in it)';
+$ann->get_ok('/api/list?path=Big')->status_is(200)->header_is('Cache-Control' => 'no-store')->json_is('/total' => 450)->json_is('/truncated' => Mojo::JSON->false)->json_is('/items/0/name' => 'd1')->json_is('/items/0/rel' => 'Big/d1')->json_is('/items/3' => { name => 'img0001.jpg', rel => 'Big/img0001.jpg', kind => 'image', size => 1, is_dir => Mojo::JSON->false, modified => Hearth::Util::iso_time((stat "$d/root/1/Big/img0001.jpg")[9]) })->json_is('/items/102/kind' => undef, 'a file of no viewable kind has null')->json_is('/items/102/name' => 'img0100.zip');
+is scalar @{ $ann->tx->res->json->{items} }, 450, 'folders and files in one list';
+{   my $it = $ann->tx->res->json->{items};
+    is_deeply [ map { $_->{name} } @$it[0..3] ], [ qw(d1 d2 d3 img0001.jpg) ], 'the folders first, then the files (listing order)';
+    is $it->[0]{kind}, 'folder'; ok $it->[0]{is_dir}, 'a folder says so'; is $it->[0]{size}, undef, 'a folder has no size';
+    is $it->[3]{kind}, 'image'; ok !$it->[3]{is_dir}; like $it->[3]{modified}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'modified in ISO 8601 UTC';
+}
 $ann->get_ok('/api/list?path=Big&viewable=1')->json_is('/total' => 443)->json_is('/items/98/name' => 'img0099.jpg')->json_is('/items/99/name' => 'img0101.jpg', 'viewable=1: the zips are left out');
 $ann->get_ok('/api/list')->status_is(200)->json_has('/total'); $ann->get_ok('/api/list?path=nope')->status_is(404); $ann->get_ok('/api/list?path=../2')->status_is(400); $ann->get_ok('/api/list?path=Big/img0001.jpg')->status_is(404, 'a file is no folder'); $bob->get_ok('/api/list?path=Big')->status_is(404, 'bob has no such folder');
 fresh()->get_ok('/api/list?path=Big')->status_isnt(200, 'signed in only');

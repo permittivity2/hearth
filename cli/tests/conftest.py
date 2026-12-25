@@ -379,7 +379,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def item(rel):
             data = files[rel]
-            return {"name": rel.rsplit("/", 1)[-1], "rel": rel, "kind": (mimetypes.guess_type(rel)[0] or "file").split("/")[0], "size": len(data)}
+            return {"name": rel.rsplit("/", 1)[-1], "rel": rel, "kind": (mimetypes.guess_type(rel)[0] or "file").split("/")[0], "size": len(data),
+                    "is_dir": False, "modified": "2026-12-24T09:00:00Z"}
 
         def ensure(folder):
             made = 0

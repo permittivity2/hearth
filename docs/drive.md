@@ -112,8 +112,10 @@ over 800 KB, and grew with the folder) and the scripts are there at once.
   a person.
 - **The quick view steps through the whole folder**, not the 200 on the page: the first time the overlay opens,
   the page fetches `GET /api/list?path=<folder>&viewable=1` -- `{ total, truncated, items: [ { name, rel, kind,
-  size } ] }`, the folder's files in listing order, `kind` one of `image video pdf text` (or null for a file it
-  cannot show; `viewable=1` leaves those out), at most 20,000 items (`truncated: true` beyond, and the position
+  size, is_dir, modified } ] }`, in listing order, `kind` one of `image video pdf text` (or null for a file it
+  cannot show, `folder` for a folder; `viewable=1` leaves both out: it is the quick view's own filter -- without it
+  the list is the whole folder, folders first, what the API's drive-list and hearth-cli's `drive ls` show), at most
+  20,000 items (`truncated: true` beyond, and the position
   reads *3 of 20,000+*) -- and Previous/Next, the arrow keys and swipes go through that list (*3 of 6,934*). The
   row underneath follows only when the file is on the current page; a reload (`#view=<name>`) reopens a file on
   another page from the list. A list that does not come (an error) leaves the page's own rows to step through. A

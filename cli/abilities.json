@@ -683,7 +683,7 @@
           "required" : false
         },
         {
-          "about" : "1: only the kinds the quick view shows.",
+          "about" : "1: only the files the quick view can show, no folders (the page's own use).",
           "in" : "query",
           "name" : "viewable",
           "required" : false
@@ -691,7 +691,7 @@
       ],
       "path" : "/api/v1/drive/list",
       "scope" : "read",
-      "summary" : "The files of one folder of your drive, in listing order.",
+      "summary" : "What is in one folder of your drive: its folders first, then its files, in listing order.",
       "title" : "List a folder",
       "who" : "signed-in"
     },

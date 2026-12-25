@@ -57,12 +57,12 @@ def test_drive_put_and_get_round_trip(signed_in, run, tmp_path, monkeypatch):
     assert [(f["name"], f["filename"], f["content_type"]) for f in body["files"]] == [("file", "a.txt", "text/plain"), ("file", "b.bin", "application/octet-stream")]
     assert body["files"][1]["data"] == b.read_bytes(), "the bytes arrive as they were"
     assert api.files["ann@example.com"]["Photos/b.bin"] == b.read_bytes()
-    # the list is a table of name, size and kind
+    # the list is a table of name, kind, size and modified time (folders would come first, with kind folder)
     code, out, err = run("drive", "ls", "Photos")
     assert code == 0, err
     lines = out.splitlines()
-    assert lines[0].split() == ["NAME", "SIZE", "KIND"]
-    assert lines[1].split() == ["a.txt", "6", "B", "text"] and lines[2].split()[0] == "b.bin" and "KB" in lines[2]
+    assert lines[0].split() == ["NAME", "KIND", "SIZE", "MODIFIED"]
+    assert lines[1].split() == ["a.txt", "text", "6", "B", "2026-12-24T09:00:00Z"] and lines[2].split()[0] == "b.bin" and "KB" in lines[2]
     assert lines[-1] == "total 2  truncated no"
     assert api.log[-1][4] == {"path": "Photos"}
     # back down, to a named file
