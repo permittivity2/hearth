@@ -161,6 +161,8 @@ $L->post_ok('/oauth/register' => \%from => json => { redirect_uris => ['https://
 $L->post_ok('/oauth/register' => \%from => json => { redirect_uris => ['https://app.example.com/cb'], grant_types => ['password'] })->status_is(400)->json_is('/error' => 'invalid_client_metadata');
 $L->post_ok('/oauth/register' => \%from => 'not json')->status_is(400)->json_is('/error' => 'invalid_client_metadata', 'not JSON: refused');
 $L->post_ok('/oauth/register' => \%from => json => { redirect_uris => ['http://127.0.0.1:8765/cb'] })->status_is(201)->json_like('/client_name' => qr/^An app at 127\.0\.0\.1$/, 'a loopback URI is fine; a name is made when none was given');
+is Hearth::Login::OAuth::clean_name("  My\tlittle\n script\x00 ", 64), 'My little script', 'a name keeps its spaces, one each, and loses control characters';
+is Hearth::Login::OAuth::clean_name('x' x 70, 64), 'x' x 64, 'cut to 64'; is Hearth::Login::OAuth::clean_name(" \n ", 64), undef, 'nothing left: none';
 my $LOOP = $L->tx->res->json->{client_id};
 {
     my $n0 = @{ $store->{registrations} };

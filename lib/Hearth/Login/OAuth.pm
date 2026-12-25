@@ -132,7 +132,9 @@ sub redirect_uri_problem ($u) {
     return undef if $scheme eq 'http' && ($host eq 'localhost' || $host eq '127.0.0.1' || $host eq '[::1]' || $host eq '::1');
     return 'a redirect URI is https, or http on localhost / 127.0.0.1 / [::1] for a client on this machine';
 }
-sub one_line ($s, $max) { return undef unless defined $s && !ref $s; $s = Hearth::Util::one_line($s, $max); $s =~ s/^\s+|\s+$//g; return length $s ? $s : undef }
+# a name an app gave of itself, fit to show on the consent page: one line, control characters gone, whitespace one space
+# each, trimmed, at most $max characters; undef when nothing is left
+sub clean_name ($s, $max) { return undef unless defined $s && !ref $s; $s =~ s/\p{Cc}+//g; $s =~ s/\s+/ /g; $s =~ s/^ | $//g; $s = substr($s, 0, $max) =~ s/ $//r if length $s > $max; return length $s ? $s : undef }
 sub https_url ($s) { return undef unless defined $s && !ref $s && length $s <= 512 && $s =~ m{^https://[^\s"'<>]+$}; return $s }
 
 sub register ($c) {
@@ -159,7 +161,7 @@ sub register ($c) {
     return json_error($c, 400, 'invalid_client_metadata', 'response_types may hold code alone') if grep { ref $_ || $_ ne 'code' } @responses;
     my $scope = scope_of($m->{scope}, DEFAULT_SCOPE);
     return json_error($c, 400, 'invalid_client_metadata', 'scope may hold read, write and offline_access') unless defined $scope;
-    my $name = one_line($m->{client_name}, 64) // 'An app at ' . (Mojo::URL->new($uris[0])->host // 'somewhere');
+    my $name = clean_name($m->{client_name}, 64) // 'An app at ' . (Mojo::URL->new($uris[0])->host // 'somewhere');
     my $row = eval { $store->register_oauth_app(client_id => 'app_' . Hearth::Util::random_token(24, 'alnum'), name => $name, redirect_uris => \@uris, client_uri => https_url($m->{client_uri}),
                                                 logo_uri => https_url($m->{logo_uri}), scope => $scope, registered_by => $client, metadata => $m) };
     unless ($row) { $app->log->error('oauth: an app could not be registered: ' . Hearth::Util::errmsg($@)); return json_error($c, 500, 'server_error', 'the app could not be registered: ' . Hearth::Util::errmsg($@)) }
