@@ -112,6 +112,8 @@ is_deeply [ sort keys %{ $src->all($ann, 'holiday', 'files', 'notes', 'nope') } 
     sub new { bless { sessions => { ('a' x 48) => $ann }, touched => {} }, shift }
     sub session ($self, $id) { my $a = $self->{sessions}{$id} or return undef; return { session_id => $id, %$a, expires_at => '2027-01-01' } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
+    # the API's tokens (docs/api.md): a personal read token of ann, as api_token_resolve answers it
+    sub api_token_resolve ($self, $raw) { return ($raw // '') eq ('r' x 48) ? { %$ann, kind => 'personal', scope => 'read', name => 'phone', session_id => undef, roles => ['user'], expires_at => '2027-06-01' } : undef }
     sub find ($self, $email) { return lc $email eq 'ann@home.test' ? $ann : undef }
     sub count_sessions ($self) { die "db gone\n" if $self->{dead}; return 1 }
     package FakeSources;
@@ -155,6 +157,9 @@ $b->get_ok('/?q=x')->status_is(200)->text_like('p.err' => qr/Could not ask: the 
 my $none = fresh(as => 'a' x 48, sources => FakeSources->new(kinds => []));
 $none->get_ok('/?q=x')->status_is(200)->content_like(qr/Nothing to search here yet/);
 $a->get_ok('/api/search?q=butter')->status_is(200)->json_is('/q' => 'butter')->json_is('/sources' => [qw(notes files)])->json_is('/results/notes/total' => 1)->json_is('/results/files/hits/1/kind' => 'folder');
+# an API token in place of the session (docs/api.md "One token everywhere"): a personal read token searches as the account
+fresh()->get_ok('/api/search?q=butter' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200)->json_is('/q' => 'butter')->json_is('/results/notes/total' => 1, 'a read token searches');
+fresh()->get_ok('/api/search?q=butter' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token: a stranger');
 $a->get_ok('/api/search')->status_is(400)->json_is('/error' => 'q is required');
 my $t2 = fresh(); $t2->get_ok('/api/search?q=x' => { Authorization => 'Bearer ' . ('a' x 48) })->status_is(200, 'a bearer token works for the API');
 ok $ids->{touched}{ 'a' x 48 }, 'sessions are touched';

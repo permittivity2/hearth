@@ -29,6 +29,9 @@ require Hearth::Identity::TOTP;
     sub session ($self, $id) { my $s = $self->{sessions}{$id} or return undef; my $a = $self->{accounts}{ $s->{account_id} }; return undef unless $a->{status} eq 'active';
                                return { %$s, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => $a->{roles}, recovery_email => $a->{recovery_email} } }
     sub touch_session ($self, $id) { $self->{touched}{$id}++; 1 }
+    # the API's tokens (docs/api.md), as api_token_resolve answers them: the raw token -> the account with kind, scope, name, session_id
+    sub api_token_resolve ($self, $raw) { my $t = $self->{api_tokens}{$raw // ''} or return undef; my $a = $self->{accounts}{ $t->{account_id} }; return undef unless $a && $a->{status} eq 'active';
+                                          return { %$t, email => $a->{email}, display_name => $a->{display_name}, status => $a->{status}, roles => [ grep { length } split /,/, $a->{roles} ], expires_at => '2027-06-01 00:00:00+00' } }
     sub delete_session ($self, $id) { return 0 unless delete $self->{sessions}{$id}; delete $self->{oauth_tokens}{$_} for grep { $self->{oauth_tokens}{$_}{session_id} eq $id } keys %{ $self->{oauth_tokens} // {} }; push @{ $self->{audit} }, 'logout'; 1 }
     # OAuth2 (schema 007): clients by id, codes taken once, tokens bound to the session
     sub oauth_client ($self, $id) { return $self->{oauth_clients}{$id} }
@@ -241,6 +244,19 @@ $t->get_ok('/account')->status_is(200)->text_is('a.launcher__tile[href="//login.
 my $t2 = Test::Mojo->new('Hearth::Login::App'); $t2->app->hearth($t->app->hearth); $t2->app->store($store); $t2->ua->max_redirects(0);
 $t2->get_ok('/whoami' => { Authorization => "Bearer $sid" })->status_is(200)->json_is('/email' => 'ann@home.test');
 $t2->get_ok('/whoami' => { Authorization => 'Bearer nope' })->status_is(401);
+# an API token is good here too (docs/api.md "One token everywhere"): a personal read token with no session, a sign-in token, an admin token
+$store->{api_tokens}{ 'r' x 48 } = { account_id => 1, kind => 'personal', scope => 'read', name => 'phone', session_id => undef };
+$store->{api_tokens}{ 'w' x 48 } = { account_id => 1, kind => 'session', scope => 'write', name => undef, session_id => $sid };
+$store->{api_tokens}{ 'o' x 48 } = { account_id => 2, kind => 'personal', scope => 'write', name => 'old', session_id => undef };
+$t2->get_ok('/whoami' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200)->json_is('/email' => 'ann@home.test')->json_is('/roles' => [qw(admin user)])->json_is('/account_id' => 1)->json_like('/expires_at' => qr/^2027-06-01/, 'a personal read token: whoami answers the account, the token\'s own expiry');
+$t2->get_ok('/whoami?role=admin' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200, 'the roles are the account\'s');
+$t2->get_ok('/auth' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200)->json_is('/via' => 'token')->header_is('X-Hearth-Account' => 1)->header_is('X-Remote-User' => 'ann@home.test', '/auth for nginx: the token opens a site with auth: basic too');
+$t2->get_ok('/auth' => { Authorization => 'Bearer ' . ('w' x 48) })->status_is(200)->json_is('/via' => 'token', 'a sign-in token (it is not the session id itself)');
+$t2->get_ok('/whoami' => { Authorization => 'Bearer ' . ('o' x 48) })->status_is(401, 'a token of a disabled account opens nothing');
+$t2->get_ok('/whoami' => { Authorization => 'Bearer ' . ('z' x 48) })->status_is(401, 'an unknown token: a stranger');
+$t2->get_ok('/account' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200, 'the account page reads with a read token');
+$t2->post_ok('/account/recovery' => { Authorization => 'Bearer ' . ('r' x 48), Origin => 'https://login.home.test' } => form => { recovery_email => 'x@home.test' })->status_is(403)->json_is('/error' => 'this token may only read', 'a read token may not POST: 403 JSON before anything else');
+$t2->get_ok('/account' => { Authorization => 'Bearer ' . ('r' x 48) })->status_is(200, 'and still reads');
 # /auth: for nginx's auth_request on a site with auth: basic -- cookie, bearer or HTTP Basic
 {
     my $ta = Test::Mojo->new('Hearth::Login::App'); $ta->app->hearth($t->app->hearth); $ta->app->store($store); $ta->ua->max_redirects(0);

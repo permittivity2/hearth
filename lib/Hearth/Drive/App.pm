@@ -63,10 +63,14 @@ use Hearth::Util qw(parse_size size_text DEFAULT_QUOTA);
 #                             request's Authorization or cookie, passed on), answers 200 with X-Hearth-* and
 #                             X-Remote-User, 401 with the login's WWW-Authenticate, or 403 when a PUT would
 #                             take the folder over its quota (nginx turns that into 507)
-# POSTs must come from a page of ours (Origin or Referer under base_domain). A POST sent with
-# "Accept: application/json" (the page's own script) is answered in JSON instead of a redirect:
-# /upload { ok, uploaded, folders, skipped, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links,
-# people, summary, notice } (ok false when nothing changed: no account with that address, say).
+# POSTs must come from a page of ours (Origin or Referer under base_domain), or carry a bearer token (a session id, or
+# an API token: docs/api.md). A request sent with "Accept: application/json" (the page's own script, the API's relay)
+# is answered in JSON instead of a redirect or a page: /upload { ok, uploaded, folders, skipped, notice }, /mkdir and
+# /rename { ok, path, notice }, /share, /shares/revoke, /grant and /grants/revoke { ok, links, people, summary, notice }
+# (ok false when nothing changed: no account with that address, say), /trash/restore { ok, name, restored_to },
+# /trash/destroy { ok, name, files, bytes }, /trash/empty { ok, items, files, bytes }; GET /trash { items, total },
+# GET /shares { links, people }, GET /shared { items, total }; and what will not do is { error } with its status
+# (400 a bad path or name, 404 nothing there, 409 a name taken) in place of the plain-text line.
 # /delete, /move, /zip and /grant take one path (a row's menu) or several (the selection bar: a checkbox per
 # row belongs to the bar's form, so the ticked paths post together, script or no script), or all=1 with
 # folder=<rel> for every entry of that folder (the head box's third state); with several,
@@ -390,8 +394,13 @@ sub resolve ($c, $rel, %o) {
     return () unless $real eq $rhome || index($real, "$rhome/") == 0;
     return (join('/', @parts), $path);
 }
-sub bad ($c, $msg = 'That path will not do.') { return $c->render(text => "$msg\n", status => 400) }
-sub missing ($c, $what = 'file or folder') { return $c->render(text => "No such $what.\n", status => 404) }
+sub bad ($c, $msg = 'That path will not do.') { return $c->refuse(400, $msg) }
+sub missing ($c, $what = 'file or folder') { return $c->refuse(404, "No such $what.") }
+# what will not do, as a plain line -- or, for a caller that asked for JSON, { error } in the API's lower-case words
+sub refuse ($c, $status, $msg) {
+    return $c->render(json => { error => lcfirst($msg =~ s/\.\s*$//r) }, status => $status) if $c->wants_json;
+    return $c->render(text => "$msg\n", status => $status);
+}
 sub wants_json ($c) { return ($c->req->headers->accept // '') =~ m{application/json} ? 1 : 0 }
 
 # what every signed-in page carries: the folder tree opened along $rel (undef: no folder is
@@ -694,14 +703,15 @@ sub upload ($c) {
 sub mkdir ($c) {
     my ($rel, $dir) = $c->resolve($c->param('dir'));
     return $c->bad unless defined $rel;
+    return $c->missing('folder') unless -d $dir;
     my $name = $c->param('name') // '';
     $name =~ s/^\s+|\s+$//g;
     return $c->bad('That folder name will not do.') unless _name_ok($name);
     my $new = "$dir/" . encode('UTF-8', $name);
-    if (-e $new) { $c->flash(error => "There is already something called $name here."); return $c->_back($rel) }
-    mkdir $new, 0770 or return $c->render(text => "Cannot create the folder: $!\n", status => 500);   # setgid inherited from the parent
-    $c->flash(notice => "Folder $name created.");
-    return $c->_back($rel);
+    if (-e $new) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($rel) }
+    mkdir $new, 0770 or return $c->refuse(500, "Cannot create the folder: $!");   # setgid inherited from the parent
+    $c->flash(notice => "Folder $name created.") unless $c->wants_json;
+    return $c->_done($rel, path => (length $rel ? "$rel/$name" : $name), notice => "Folder $name created.");
 }
 
 sub rename ($c) {
@@ -713,11 +723,12 @@ sub rename ($c) {
     return $c->bad('That name will not do.') unless _name_ok($name);
     my $parent = $rel =~ s{/?[^/]+$}{}r;
     my $to = ($path =~ s{/[^/]+$}{}r) . '/' . encode('UTF-8', $name);
-    if (-e $to) { $c->flash(error => "There is already something called $name here."); return $c->_back($parent) }
-    rename $path, $to or return $c->render(text => "Cannot rename: $!\n", status => 500);
-    { my ($id, $new) = ($c->current->{account_id}, (length $parent ? "$parent/" : '') . $name); $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) }) }
-    $c->flash(notice => 'Renamed to ' . $name . '.');
-    return $c->_back($parent);
+    if (-e $to) { return $c->refuse(409, "There is already something called $name here.") if $c->wants_json; $c->flash(error => "There is already something called $name here."); return $c->_back($parent) }
+    rename $path, $to or return $c->refuse(500, "Cannot rename: $!");
+    my $new = (length $parent ? "$parent/" : '') . $name;
+    { my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) }) }
+    $c->flash(notice => 'Renamed to ' . $name . '.') unless $c->wants_json;
+    return $c->_done($parent, path => $new, notice => 'Renamed to ' . $name . '.');
 }
 
 # ---- one item or several: the row's menu sends one path, the selection bar every ticked one --------
@@ -776,7 +787,7 @@ sub delete ($c) {
     my @paths = $c->paths_of;
     return $c->bad unless @paths;
     my ($done, $failed) = $c->_each(\@paths, sub ($rel, $path) { $c->trash->add($rel); my $id = $c->current->{account_id}; $c->app->with_index(sub ($ix) { $ix->forget($id, $rel) }) });
-    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
+    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->refuse($f->{status}, ucfirst($f->{why}) . '.') }
     my $said = !@$done ? '' : (@$done == 1 ? ($done->[0]{dir} ? "Folder $done->[0]{name}" : $done->[0]{name}) : _count(scalar @$done)) . ' moved to the trash.';
     return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said, trashed => $c->trash->count);
 }
@@ -807,7 +818,7 @@ sub move ($c) {
         my ($id, $new) = ($c->current->{account_id}, (length $trel ? "$trel/" : '') . $name);
         $c->app->with_index(sub ($ix) { $ix->rename_path($id, $rel, $new) });
     });
-    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->render(text => ucfirst($f->{why}) . ".\n", status => $f->{status}) }
+    if (@paths == 1 && @$failed) { my $f = $failed->[0]; return $f->{status} == 400 ? $c->bad : $f->{status} == 404 ? $c->missing : $c->refuse($f->{status}, ucfirst($f->{why}) . '.') }
     my $said = @$done ? (@$done == 1 ? $done->[0]{name} : _count(scalar @$done)) . ' moved to ' . (length $trel ? $trel : 'the top folder') . '.' : '';
     return $c->_many_done($c->_back_folder(\@paths), $done, $failed, $said);
 }
@@ -819,7 +830,7 @@ sub zip ($c) {
     my @paths = $c->paths_of;
     my ($drel, $dpath) = $c->resolve($c->all_mode ? $c->param('folder') : $c->param('back'));
     return $c->bad unless defined $drel && -d $dpath;
-    my $refuse = sub ($why) { $c->flash(error => $why); return $c->_back($drel) };
+    my $refuse = sub ($why) { return $c->refuse(400, $why) if $c->wants_json; $c->flash(error => $why); return $c->_back($drel) };
     return $refuse->('Nothing was ticked.') unless @paths;
     my (@items, @gone);
     for my $p (@paths) {
@@ -853,30 +864,35 @@ sub zip ($c) {
 }
 
 sub trash_list ($c) {
+    my $items = $c->trash->list;
+    if ($c->wants_json) { $c->res->headers->cache_control('no-store'); return $c->render(json => { items => [ map { { name => $_->{name}, original_name => $_->{orig}, from => $_->{from}, at => $_->{at} + 0, kind => $_->{kind}, size => (defined $_->{size} ? $_->{size} + 0 : undef) } } @$items ], total => scalar @$items }) }
     $c->frame(undef);
-    $c->stash(items => $c->trash->list, name => 'Trash');
+    $c->stash(items => $items, name => 'Trash');
     return $c->render('trash');
 }
 sub _trash_name ($c) { my $n = $c->param('name') // ''; return Hearth::Drive::Trash::ok_name($n) ? $n : undef }
 sub trash_restore ($c) {
     my $name = $c->_trash_name // return $c->bad('That name will not do.');
     my $to = eval { $c->trash->restore($name) };
-    if (!defined $to) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->render(text => "$e\n", status => 500) }
+    if (!defined $to) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
     my $dir = $to =~ m{(.*)/} ? $1 : '';
+    return $c->render(json => { ok => \1, name => $name, restored_to => $dir, path => $to }) if $c->wants_json;
     $c->flash(notice => "$name restored to " . (length $dir ? $dir : 'the top folder') . '.');
     return $c->redirect_to('/trash');
 }
 sub trash_destroy ($c) {
     my $name = $c->_trash_name // return $c->bad('That name will not do.');
     my ($files, $bytes) = eval { $c->trash->destroy($name) };
-    if ($@) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->render(text => "$e\n", status => 500) }
+    if ($@) { my $e = $@ =~ s/\n$//r; return $e =~ /not in the trash/ ? $c->missing('item in the trash') : $c->refuse(500, $e) }
     $c->app->add_usage($c->current->{account_id}, -$bytes, -$files);
+    return $c->render(json => { ok => \1, name => $name, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
     $c->flash(notice => "$name deleted for good.");
     return $c->redirect_to('/trash');
 }
 sub trash_empty ($c) {
     my ($items, $files, $bytes) = $c->trash->empty;
     $c->app->add_usage($c->current->{account_id}, -$bytes, -$files);
+    return $c->render(json => { ok => \1, items => $items + 0, files => $files + 0, bytes => $bytes + 0 }) if $c->wants_json;
     $c->flash(notice => $items ? 'The trash is empty.' : 'The trash was empty already.');
     return $c->redirect_to('/trash');
 }
@@ -928,6 +944,11 @@ sub shares ($c) {
     my @links = $c->app->schema_ok ? @{ $c->app->store->shares_of($c->current->{account_id}) } : ();
     $_->{url} = $c->share_url($_->{token}) for @links;
     my @people = $c->app->schema_ok ? @{ $c->app->store->grants_of($c->current->{account_id}) } : ();
+    if ($c->wants_json) {
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => { links => [ map { { token => $_->{token}, url => $_->{url}, path => $_->{rel}, kind => $_->{kind}, expires => Hearth::Drive::App::link_expiry($_), expired => ($_->{expired} ? \1 : \0), downloads => $_->{downloads} + 0, since => Hearth::App::stamp($_->{created_at}) } } @links ],
+                                   people => [ map { { grant_id => $_->{grant_id} + 0, path => $_->{rel}, kind => $_->{kind}, address => $_->{address}, since => Hearth::App::stamp($_->{created_at}) } } @people ] });
+    }
     $c->frame(undef);
     $c->stash(links => \@links, people => \@people, new => $c->flash('new'), name => 'Sharing');
     return $c->render('shares');
@@ -1004,6 +1025,10 @@ sub shared_list ($c) {
         $g->{gone} = defined $rel && -e $path && !-l $path ? 0 : 1;
         $g->{name} = $g->{rel} =~ s{.*/}{}r;
         $g->{type} = Hearth::Drive::App::type_word($g->{name}, $g->{kind} eq 'folder');
+    }
+    if ($c->wants_json) {
+        $c->res->headers->cache_control('no-store');
+        return $c->render(json => { items => [ map { { grant_id => $_->{grant_id} + 0, name => $_->{name}, path => $_->{rel}, kind => $_->{kind}, owner => $_->{owner}, since => Hearth::App::stamp($_->{created_at}), gone => ($_->{gone} ? \1 : \0), url => "/shared/$_->{grant_id}" } } @$list ], total => scalar @$list });
     }
     $c->frame(undef);
     $c->stash(items => $list, name => 'Shared with me');
