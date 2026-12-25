@@ -160,6 +160,7 @@ sub sites ($self) {
                 push @problems, "site $hs->{name}: limit is for a proxied site (proxy:)" if defined $hs->{limit} && !@lp && $kind ne 'proxy';
                 push @s, { name => $hs->{name}, hosts => \@hosts, kind => $kind, $kind => $hs->{$kind}, default => 0, source => $n, auth => (_auth($hs->{auth}) // 0),
                            (defined $hs->{php} ? (php => $hs->{php}) : ()), (defined $hs->{extra} ? (extra => $hs->{extra}) : ()), (defined $hs->{role} ? (role => $hs->{role}) : ()), ($hs->{yield} ? (yield => 1) : ()),
+                           ($kind eq 'redirect' && exists $hs->{keep_path} && !$hs->{keep_path} ? (keep_path => 0) : ()),
                            (ref $hs->{proxy_headers} eq 'HASH' && $kind eq 'proxy' ? (proxy_headers => $hs->{proxy_headers}) : ()),
                            (defined $hs->{metrics} && $kind eq 'proxy' ? (metrics => $hs->{metrics} =~ s{/+$}{}r) : ()),
                            (defined $hs->{limit} && !@lp && $kind eq 'proxy' ? (limit => $hs->{limit}) : ()) };
@@ -436,8 +437,9 @@ EOT
     };
     my $root_lines = exists $path{'/'} ? $path_lines->('/', '        ') : '';
     my $nested = join '', map { "        location $_ {\n" . $path_lines->($_, '            ') . "        }\n" } grep { $_ ne '/' } sort keys %path;
-    # a redirect site: one answer, on plain HTTP and TLS alike
-    my $to = $site->{kind} eq 'redirect' ? $site->{redirect} =~ s{/+\z}{}r : '';
+    # a redirect site: one answer, on plain HTTP and TLS alike -- the same path at the other name, or (keep_path 0, a
+    # module's site whose old paths mean nothing there) the target as given, whatever was asked for
+    my $to = $site->{kind} ne 'redirect' ? '' : (exists $site->{keep_path} && !$site->{keep_path}) ? $site->{redirect} : ($site->{redirect} =~ s{/+\z}{}r) . '$request_uri';
     # the pass to the daemon, as location / has it and every location of the site's own that passes too (a limited path); a
     # module's own request headers for its daemon (proxy_headers: the drive tells its daemon the request came through nginx)
     my $own_hdr = join '', map { "        proxy_set_header $_ \"$site->{proxy_headers}{$_}\";\n" } sort keys %{ $site->{proxy_headers} // {} };
@@ -454,7 +456,7 @@ EOT
         $limit_pre = ($wide ? '    ' . $req->($l) . "\n" : '') . "    limit_req_status 429;\n    error_page 429 = \@hearth_too_many;\n    location \@hearth_too_many {\n        default_type application/json;\n        return 429 '{\"error\": \"too many requests\"}';\n    }\n";
         $limit_paths .= "    location = $_ {\n" . ($wide ? '        ' . $req->($l) . "\n" : '') . '        ' . $req->($l->{paths}{$_}) . "\n$auth_in$proxy    }\n" for sort keys %{ $l->{paths} // {} };
     }
-    my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to\$request_uri;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
+    my $body = $site->{kind} eq 'redirect' ? "    location / {\n        return 301 $to;\n    }\n$extra" : $site->{kind} eq 'proxy' ? <<"EOT" : <<"EOT";
 $metrics$own$auth_pre$limit_pre    location / {
 $auth_in$proxy    }
 $limit_paths$extra

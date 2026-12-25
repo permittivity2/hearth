@@ -88,3 +88,16 @@ def test_an_index_without_params_takes_them_from_the_shipped_copy():
     assert [p["name"] for p in cmds["block-address"].positionals] == ["address"]
     assert [p["name"] for p in cmds["activity"].query] == ["limit", "before"]
     assert cmds["list-notes"].path_params == ["id"] and cmds["list-notes"].ability["params"] == []
+
+
+def test_usage_lines_name_every_generated_command():
+    """usage_lines: what the API's reference prints as the hearth-cli line of every ability (Hearth::API::CLI keeps the same
+    mapping in Perl; t/63-api-reference.t compares the two)."""
+    lines = abilities.usage_lines(abilities.shipped_index())
+    cmds = abilities.commands(abilities.shipped_index())
+    assert set(lines) == {c.ability["id"] for c in cmds}
+    assert lines["block-address"] == "hearth-cli blocks add <address>"
+    assert lines["drive-move"] == "hearth-cli drive mv <paths>... <to> [--ids <value>]"
+    assert lines["drive-download"] == "hearth-cli drive get [<path>] [--id <value>] [-o <file>]"
+    assert "sign-in" not in lines and "admin-token" not in lines, "the built-ins are not generated"
+    assert all(v.startswith("hearth-cli ") for v in lines.values())

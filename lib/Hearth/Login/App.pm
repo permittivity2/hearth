@@ -2076,7 +2076,10 @@ window.addEventListener('hashchange',show);show()})();
 % unless ($api_on) {
 <p class="banner banner--error error">This suite does not run the API yet: nothing answers at <%= $ref->host %>. Below is what it offers once an administrator enables the api feature.</p>
 % }
-<p class="lead">Everything you do on these pages, a script, a phone or an AI client can do for you over HTTPS at <code><%= $b %>/api/v1</code>: sign in with your address and password, hold a token, and call the abilities below -- every answer is JSON, every error a sentence. This page lists the abilities your account may use, each with its parameters and a ready-to-run example; the same reference answers at <code><%= $b %>/llms.txt</code> to a call that carries your token.</p>
+<p class="lead">Everything you do on these pages, a script, a phone or an AI client can do for you over HTTPS at <code><%= $b %>/api/v1</code>: sign in with your address and password, hold a token, and call the abilities below -- every answer is JSON, every error a sentence. This page lists the abilities your account may use, each with its parameters and ready-to-run examples (cURL, hearth-cli, Perl, MCP); the same reference answers at <code><%= $b %>/llms.txt</code> to a call that carries your token.</p>
+% if ($api_on) {
+<p>In a browser: <a href="<%= $b %>/">the API reference, as you</a> -- the same abilities as pages in this look, with a search box and every example -- and <a href="<%= $b %>/apps-and-ai-clients">Apps and AI clients</a>, how an app or a Claude connects to your account without your password.</p>
+% }
 
 <section class="panel" id="api-start"><div class="panel__head"><h2 class="panel__title">Getting started</h2></div><div class="panel__body">
 <h3>hearth-cli, the command line</h3>

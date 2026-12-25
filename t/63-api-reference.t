@@ -10,6 +10,7 @@
 use v5.36;
 use Test::More;
 use File::Temp qw(tempdir);
+use File::Path qw(make_path);
 use FindBin ();
 use lib "$FindBin::Bin/../lib";
 use Hearth;
@@ -22,6 +23,7 @@ $ENV{HEARTH_NO_ROOT_CHECK} = 1;
 require Hearth::API::App;
 require Hearth::API::Abilities;
 require Hearth::API::Reference;
+require Hearth::API::CLI;
 require Hearth::API;
 require Hearth::CLI;
 require Hearth::Config;
@@ -143,15 +145,18 @@ my $files = $ref->files;
 is_deeply [ sort keys %$files ], [ sort qw(llms.txt getting-started.md reference.md reference.json skill/SKILL.md apps-and-ai-clients.md sign-in.md list-sessions.md end-session.md unblock-address.md add-request.md) ], 'every file: the six fixed ones and a page per ability';
 # llms.txt: one line per ability with title, method, path, who and the link, grouped by the first word of the path
 like $files->{'llms.txt'}, qr/^# Hearth API at api\.example\.com$/m, 'llms.txt names the host';
-like $files->{'llms.txt'}, qr{^- Sign in: POST /api/v1/auth/login -- anyone -- https://api\.example\.com/sign-in\.md$}m, 'a line per ability: title, method, path, who, link';
-like $files->{'llms.txt'}, qr{^- End a session: DELETE /api/v1/auth/sessions/\{id\} -- signed-in \(write\) -- https://api\.example\.com/end-session\.md$}m, 'a placeholder shows in braces, the scope beside who';
+like $files->{'llms.txt'}, qr{^- Sign in: POST /api/v1/auth/login -- anyone -- hearth-cli login -- https://api\.example\.com/sign-in\.md$}m, 'a line per ability: title, method, path, who, the hearth-cli words (a built-in here), link';
+like $files->{'llms.txt'}, qr{^- End a session: DELETE /api/v1/auth/sessions/\{id\} -- signed-in \(write\) -- hearth-cli sessions end -- https://api\.example\.com/end-session\.md$}m, 'a placeholder shows in braces, the scope beside who, the generated command';
+like $files->{'llms.txt'}, qr{^- Unblock an address: DELETE /api/v1/blocks/\{address\} -- signed-in \(write\) -- hearth-cli blocks remove -- tool unblock-address -- }m, 'an ability that is an MCP tool names it';
+unlike $files->{'llms.txt'}, qr{^- Sign in: .* -- tool }m, 'an ability for anyone is no tool';
 like $files->{'llms.txt'}, qr{^- Unblock an address: DELETE /api/v1/blocks/\{address\} -- signed-in}m, 'the relaxed placeholder too';
 like $files->{'llms.txt'}, qr/^## auth\n.*^## blocks\n.*^## admin\n/ms, 'grouped by the first word of the path, in the order first seen';
 like $files->{'llms.txt'}, qr{^- Getting started: https://api\.example\.com/getting-started\.md$}m;
 # a page
 my $p = $files->{'sign-in.md'};
 like $p, qr/^# Sign in\n\n`POST \/api\/v1\/auth\/login` -- anyone, no token needed\n\nGet a token for the account\.\n\nMakes a session/, 'the page: title, the call, who, summary, description';
-like $p, qr/^\| `email` \| body \| yes \| The address of the account\. \| `"you\@example\.com"` \|$/m, 'the parameters table';
+like $p, qr/^\| Name \| In \| Type \| Required \| About \| Example \|$/m, 'the parameters table has a type column';
+like $p, qr/^\| `email` \| body \| string \| yes \| The address of the account\. \| `"you\@example\.com"` \|$/m, 'the parameters table';
 like $p, qr/Request body:\n\n```json\n\{\n   "email" : "you\@example\.com",\n   "password" : "\.\.\."\n\}\n```/, 'the example body from the body parameters';
 like $p, qr/Answer \(`200`\):\n\n```json\n\{"token": "\.\.\.", "refresh_token": "\.\.\.", "expires_in": 86400\}\n```/, 'the example answer as given';
 like $p, qr/^## Notes\n\n- An unknown address answers 401/m, 'the notes';
@@ -165,7 +170,7 @@ unlike $p, qr/\$TOKEN|Bearer/, 'nothing about a token on an ability for anyone';
 $p = $files->{'list-sessions.md'};
 like $p, qr/-- a signed-in account, with a token of scope read or above$/m, 'who for a signed-in ability names the scope';
 like $p, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/auth\/sessions\?limit=20' \\\n  -H "Authorization: Bearer \$TOKEN"$/m, 'cURL: GET with the query string and the Bearer header, no body';
-like $p, qr/^\| `limit` \| query \| no \| How many\. \| `20` \|$/m, 'a number stays a number';
+like $p, qr/^\| `limit` \| query \| integer \| no \| How many\. \| `20` \|$/m, 'a number stays a number, and is typed as one';
 like $p, qr/\$ua->get\('https:\/\/api\.example\.com\/api\/v1\/auth\/sessions\?limit=20' => \{Authorization => "Bearer \$ENV\{TOKEN\}"\}\)->result;/, 'Perl: the header, no body';
 unlike $p, qr/Request body/, 'no body parameters: no request body section';
 $p = $files->{'end-session.md'};
@@ -180,7 +185,7 @@ like $p, qr/Request body:\n\n```json\n\{"kind": "backup\.run", "node": "web1"\}\
 like $p, qr/^## Parameters\n\nNone\.$/m, 'no parameters: the section says so';
 like $p, qr/-d '\{"kind":"backup\.run","node":"web1"\}'/, 'and put on one line for the shell';
 # reference.md and .json
-like $files->{'reference.md'}, qr/^\| \[Sign in\]\(sign-in\.md\) \| `POST \/api\/v1\/auth\/login` \| anyone \| Get a token for the account\. \|$/m, 'reference.md: the table';
+like $files->{'reference.md'}, qr/^\| \[Sign in\]\(sign-in\.md\) \| `POST \/api\/v1\/auth\/login` \| anyone \| `login` \| Get a token for the account\. \|$/m, 'reference.md: the table, with the hearth-cli words';
 like $files->{'reference.md'}, qr/^## Sign in\n/m, 'and every page, one heading down'; like $files->{'reference.md'}, qr/^### cURL$/m; unlike $files->{'reference.md'}, qr/^Back to \[the index\]/m;
 my $j = JSON::PP->new->decode($files->{'reference.json'});
 is $j->{version}, 'v1'; is $j->{base}, 'https://api.example.com/api/v1'; is scalar @{ $j->{abilities} }, 5;
@@ -207,14 +212,18 @@ like $gs, qr{^printf 'header = "Authorization: Bearer %s"\\n' "\$\(python3 -c 'i
 like $gs, qr/The safer way keeps the header in a\ncurl config file/, 'and said to be the safer way';
 like $gs, qr/Authorization: Bearer \$TOKEN/, 'the header on the command line, as the template';
 like $gs, qr{/api/v1/auth/refresh}, 'the refresh'; like $gs, qr/\| 401 \|/, 'the statuses'; like $gs, qr/Retry-After/, 'the throttle';
-like $files->{'skill/SKILL.md'}, qr/^---\nname: hearth-api\ndescription: .*api\.example\.com.*\nallowed-tools: Bash\(curl:\*\)\n---\n/, 'the skill: name, description, allowed-tools (curl: the pages want the token, which WebFetch cannot send)';
+like $files->{'skill/SKILL.md'}, qr/^---\nname: hearth-api\ndescription: .*api\.example\.com.*\nallowed-tools: Bash\(curl:\*\), Bash\(hearth-cli:\*\)\n---\n/, 'the skill: name, description, allowed-tools (curl: the pages want the token, which WebFetch cannot send; hearth-cli)';
+like $files->{'skill/SKILL.md'}, qr/^When to use MCP instead: /m, 'the skill says when MCP is the better way'; like $files->{'skill/SKILL.md'}, qr/^- `auth` \(3\): sign-in, list-sessions, end-session$/m, 'and lists the families with their abilities';
 like $files->{'skill/SKILL.md'}, qr{Fetch `https://api\.example\.com/llms\.txt`}, 'look every call up first';
 like $files->{'skill/SKILL.md'}, qr/The API and its reference answer only to a call that carries a token/, 'the skill says the reference is behind the token';
 like $files->{'skill/SKILL.md'}, qr{curl -sS -K ~/\.config/hearth-api/curlrc <url>}, 'and how to pass it: a curl config file, never the command line';
 like $files->{'skill/SKILL.md'}, qr/Never ask for the token to be pasted into the conversation/, 'and never into the conversation';
 like $files->{'skill/SKILL.md'}, qr/run on the one-hour admin token/, 'the admin abilities need the one-hour admin token';
 # getting started: the reference behind the token, the admin token, hearth-cli (no apt source known here: the line says so)
-like $gs, qr/The reference answers to the same token as the API \(section 2\), and lists what\nyour account may use/, 'getting started says the pages want the token';
+like $gs, qr/The reference answers to the same token as the API\s+\(section 2\), and lists what\s+your account may use/, 'getting started says the pages want the token';
+like $gs, qr/^## 1\. Get a token -- three ways in$/m; like $gs, qr/^\*\*With curl\.\*\* /m; like $gs, qr/^\*\*With hearth-cli\.\*\* /m; like $gs, qr/^\*\*As an app or a Claude\.\*\* /m, 'the three ways in';
+like $gs, qr/^## 2\. Send it with every call -- one token, everywhere$/m; like $gs, qr/\*\*One token, everywhere\.\*\* The token is good at every app of the suite/, 'the one-token-everywhere rule';
+like $gs, qr/^## 6\. Limits$/m; like $gs, qr/20 requests a second per client address on each of its nodes, with a burst of 60/, 'the limits'; like $gs, qr/^\| 502, 503 \|/m, 'the relay statuses';
 like $gs, qr{^## 4\. Scopes, and the admin token$}m; like $gs, qr{POST https://api\.example\.com/api/v1/auth/admin-token}, 'the step-up'; like $gs, qr/one-hour admin token/;
 like $gs, qr{^## 5\. hearth-cli, and a Claude Code skill$}m;
 like $gs, qr/^# the suite's apt source is not named yet \(features\.api\.apt_source\): ask your administrator for its line, then\nsudo apt install hearth-cli\nhearth-cli login you\@example\.com$/m, 'no apt source: the install block says so';
@@ -253,6 +262,145 @@ is scalar(keys %$shipped_files), 6 + @shipped, 'the shipped reference: a page pe
 check_files($shipped_files) if @shipped;
 if (!@shipped) { like $shipped_files->{'llms.txt'}, qr/\(none registered yet\)/, 'an empty registry says so' }
 
+# ---- hearth-cli's words for every ability (Hearth::API::CLI), and hearth-cli's own mapping (cli/hearth_cli/abilities.py) agree
+{
+    my $u = Hearth::API::CLI::usage_of(\@shipped);
+    ok scalar(keys %$u) >= 100, 'a usage line for every generated command (' . scalar(keys %$u) . ')';
+    is $u->{'block-address'}, 'hearth-cli blocks add <address>', 'a required body field is a positional';
+    is $u->{'drive-move'}, 'hearth-cli drive mv <paths>... <to> [--ids <value>]', 'ARGUMENTS: the positionals of a command the rule would spell badly';
+    is $u->{'search'}, 'hearth-cli search <q>... [--in <value>] [--from <value>] [--to <value>]', 'a command at the top of the tree';
+    is $u->{'drive-download'}, 'hearth-cli drive get [<path>] [--id <value>] [-o <file>]', 'a bytes ability takes -o';
+    ok !exists $u->{'sign-in'} && !exists $u->{'admin-token'} && !exists $u->{'second-factor'} && !exists $u->{'refresh-token'}, 'the built-ins and the hidden paths are not generated commands';
+    my %by = map { $_->{id} => $_ } @shipped;
+    is_deeply Hearth::API::CLI::command($by{'sign-in'}, \@shipped), { builtin => 'hearth-cli login you@example.com' }, 'sign-in: the built-in';
+    like Hearth::API::CLI::command($by{'refresh-token'}, \@shipped)->{builtin}, qr/^\(no command: hearth-cli refreshes the token by itself/, 'the refresh: by itself';
+    like Hearth::API::CLI::command($by{'admin-token'}, \@shipped)->{builtin}, qr/^\(no command: hearth-cli asks for the authenticator code by itself/, 'the step-up: by itself';
+    is Hearth::API::CLI::command($by{'second-factor'}, \@shipped)->{builtin}, 'hearth-cli 2fa status', 'the second factor: its built-in group';
+    is Hearth::API::CLI::example($by{'block-address'}, \@shipped), 'hearth-cli blocks add deals@you.example.com', 'an example filled from the record';
+    is Hearth::API::CLI::example($by{'drive-list'}, \@shipped), 'hearth-cli drive ls Photos --viewable 1 --all 1', 'query parameters as options';
+    is Hearth::API::CLI::example($by{'create-token'}, \@shipped), "hearth-cli tokens create 'laptop script' --scope write --expires-days 90", 'a value with a space is quoted, an underscore is a dash';
+    like Hearth::API::CLI::example($by{'change-password'}, \@shipped), qr/^hearth-cli password change   # the current password and the new password is asked for at the prompt$/, 'a password is asked for, never on the line';
+    is Hearth::API::CLI::example($by{'drive-upload'}, \@shipped), 'hearth-cli drive put --dir Photos a.jpg b.jpg', 'the upload: local files';
+    is Hearth::API::CLI::example($by{'drive-download'}, \@shipped), 'hearth-cli drive get Photos/a.jpg -o a.jpg', 'a download saves to a file; the alternative parameter (id) is left out';
+    is Hearth::API::CLI::example($by{'mail-send'}, \@shipped), "hearth-cli mail send --to ann\@example.com --subject 'Lunch on Friday?' --text 'Are you free at noon?' --from shop\@you.example.com --in-reply-to '<a1b2c3\@example.com>'", 'a list written as JSON in the record is the option repeated, an empty one left out';
+    like Hearth::API::CLI::example($by{'contacts-import'}, \@shipped), qr/^hearth-cli contacts import \@contacts\.vcf /, 'a text of several lines comes from a file';
+    is Hearth::API::CLI::example($by{'accept-invitation'}, \@shipped), 'hearth-cli invitation accept <token>   # the password is asked for at the prompt', 'a "..." example is a placeholder';
+    is Hearth::API::CLI::example($by{'fleet'}, \@shipped), 'hearth-cli admin fleet show', 'an admin command';
+    # the Python side over the same records: cli/abilities.json, which t/64 keeps equal to the registry
+    SKIP: {
+        my $root = "$FindBin::Bin/..";
+        my $py = `python3 -c 'import sys, json; sys.path.insert(0, sys.argv[1]); from hearth_cli import abilities; print(json.dumps(abilities.usage_lines(json.load(open(sys.argv[2])))))' "$root/cli" "$root/cli/abilities.json" 2>/dev/null`;
+        skip 'python3 with the cli package could not run here', 2 unless $? == 0 && defined $py && length $py;
+        my $theirs = JSON::PP->new->decode($py);
+        is scalar(keys %$theirs), scalar(keys %$u), 'hearth-cli generates the same number of commands';
+        is_deeply $u, $theirs, 'and names every one the same way (Hearth::API::CLI is cli/hearth_cli/abilities.py word for word: change one, change the other)'
+            or diag join "\n", map { "$_: perl '" . ($u->{$_} // '') . "' python '" . ($theirs->{$_} // '') . "'" } grep { ($u->{$_} // '') ne ($theirs->{$_} // '') } sort keys %{ { %$u, %$theirs } };
+    }
+}
+
+# ---- every shipped page: the four examples, nothing left unfilled, the MCP word as the server's tool list has it; reference.json
+# round-trips every record with its examples
+{
+    my $all = Hearth::API::Reference->new(abilities => \@shipped, base_domain => 'example.com');
+    require Hearth::API::MCP;
+    my %tool = map { $_->{id} => 1 } Hearth::API::MCP::tools_for($app, { scope => 'admin', kind => 'admin', roles => ['admin'] });
+    for my $a (@shipped) {
+        my $p = $all->page($a);
+        like $p, qr/^## cURL\n\n```sh\n.*curl /ms, "$a->{id}: a cURL example";
+        like $p, qr/^## hearth-cli\n\n(?:```sh\nhearth-cli |hearth-cli covers this by itself: |Not in hearth-cli)/m, "$a->{id}: a hearth-cli example, or the word that there is none";
+        like $p, qr/^## Perl\n\n```perl\nuse Mojo::UserAgent;/m, "$a->{id}: a Perl example";
+        like $p, qr/^## Errors\n\nEvery error is/m, "$a->{id}: the errors"; like $p, qr/^\| 429 \| /m, "$a->{id}: the rate limit among them";
+        like $p, qr/^## Parameters\n\n(?:\| Name \| In \| Type \| Required \| About \| Example \|$|None\.$)/m, "$a->{id}: typed parameters";
+        unlike $p, qr/\$b\b/, "$a->{id}: the base is filled in"; unlike $p, qr{/api/v1\S*<\w+>}, "$a->{id}: no path placeholder left unfilled";
+        my ($tool) = Hearth::API::Reference::mcp_tool($a);
+        is((defined $tool ? 1 : 0), ($tool{ $a->{id} } ? 1 : 0), "$a->{id}: the page's MCP word agrees with the server's tool list");
+        if (defined $tool) { like $p, qr/^## MCP\n\nThe tool `\Q$a->{id}\E` of the MCP server at `https:\/\/api\.example\.com\/mcp`/m, "$a->{id}: the tools/call"; like $p, qr/"name" : "\Q$a->{id}\E"/, "$a->{id}: named in the call" }
+        else { like $p, qr/^## MCP\n\nNo MCP tool: /m, "$a->{id}: says why there is no tool" }
+    }
+    my $j = JSON::PP->new->decode($all->reference_json);
+    is scalar @{ $j->{abilities} }, scalar @shipped, 'reference.json: one record per ability'; is $j->{mcp}, 'https://api.example.com/mcp', 'and where the MCP server is';
+    my %by = map { $_->{id} => $_ } @{ $j->{abilities} };
+    for my $a (@shipped) {
+        my $r = $by{ $a->{id} } or do { fail "$a->{id} is in reference.json"; next };
+        is_deeply [ @$r{qw(title method who summary status)} ], [ @$a{qw(title method who summary status)} ], "$a->{id}: title, method, who, summary, status round-trip";
+        is_deeply [ map { $_->{name} } @{ $r->{params} } ], [ map { $_->{name} } @{ $a->{params} // [] } ], "$a->{id}: every parameter, in order"; ok((!grep { !defined $_->{type} } @{ $r->{params} }), "$a->{id}: each typed");
+        is $r->{path}, Hearth::API::Reference::show_path($a), "$a->{id}: the path as shown"; ok !exists $r->{handler}, "$a->{id}: no code";
+        is_deeply $r->{notes}, $a->{notes} // [], "$a->{id}: the notes"; is $r->{response}, $a->{response}, "$a->{id}: the example answer";
+        ok defined $r->{examples}{curl} && defined $r->{examples}{perl}, "$a->{id}: the curl and perl examples as data"; is $r->{html}, "https://api.example.com/reference/$a->{id}", "$a->{id}: its HTML page";
+        is((defined $r->{examples}{mcp} ? 1 : 0), (defined $r->{mcp_tool} ? 1 : 0), "$a->{id}: an MCP example exactly when it is a tool");
+        is((defined $r->{examples}{cli} ? 1 : 0), (defined $r->{cli} ? 1 : 0), "$a->{id}: a hearth-cli example exactly when hearth-cli has it");
+    }
+    is $by{'drive-list'}{cli}{usage}, 'hearth-cli drive ls [<path>] [--viewable <value>] [--all <value>]', 'the hearth-cli usage as data';
+    is $by{'drive-list'}{params}[0]{type}, 'string'; is $by{'create-token'}{params}[2]{type}, 'integer', 'the types come from the examples';
+    is $by{'sign-in'}{cli}{builtin}, 'hearth-cli login you@example.com', 'a built-in as data'; is $by{'drive-download'}{mcp_tool}, undef; like $by{'drive-download'}{mcp_tool_why}, qr/bytes/, 'and why a download is no tool';
+    is $by{'fleet'}{group}, 'admin', 'the family';
+}
+
+# ---- the HTML view (Hearth::API::App + Hearth::API::Reference's html_*): the same records as pages for a browser, behind the
+# token or the suite's cookie, filtered by the role as the files are; a stranger in a browser goes to the login
+{
+    package FakeDocsStore;
+    my %ann = (account_id => 1, email => 'ann@example.com', display_name => 'Ann', roles => ['user'], status => 'active');
+    sub new { bless { tokens => { ('u' x 48) => { %ann, kind => 'personal', scope => 'read', name => 'phone' }, ('a' x 48) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => [qw(admin user)], kind => 'admin', scope => 'admin' } },
+                      sessions => { ('c' x 40) => { %ann, roles => 'user', session_id => ('c' x 40) }, ('d' x 40) => { %ann, account_id => 2, email => 'bob@example.com', display_name => 'Bob', roles => 'admin,user', session_id => ('d' x 40) } } }, shift }
+    sub api_token_resolve ($s, $raw) { my $t = $s->{tokens}{$raw} or return undef; return { %$t } }
+    sub session ($s, $id) { my $x = $s->{sessions}{$id} or return undef; return { %$x } }
+    sub touch_session { 1 } sub count_sessions { 1 } sub token_refused { 1 } sub _audit { 1 }
+}
+{
+    local $ENV{HEARTH_THEME_STOCK} = "$FindBin::Bin/../share/theme"; local $ENV{HEARTH_THEME_DIR} = "$d/no-theme-built-here";
+    my $t = Test::Mojo->new('Hearth::API::App');
+    my $h = $t->app; $h->hearth({ base_domain => 'example.com', features => { api => {}, identity => {}, web => {} } }); $h->identity(FakeDocsStore->new); $h->docs_dir("$d/html-docs");
+    my @all = @{ $h->abilities }; my @user = grep { $_->{who} ne 'admin' } @all;
+    my %HTML = (Accept => 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8');
+    my ($U, $A, $C, $D) = ('Bearer ' . ('u' x 48), 'Bearer ' . ('a' x 48), 'hearth_session=' . ('c' x 40), 'hearth_session=' . ('d' x 40));
+    # a stranger: a browser is sent to the login and back here; anything else hears the JSON 401 as ever
+    $t->get_ok('/' => \%HTML)->status_is(302)->header_like(Location => qr{^http://login\.example\.com/login\?next=http%3A%2F%2F[^&]+%2F$}, 'a stranger in a browser: to the login, and back here after');
+    $t->get_ok('/reference/drive-list' => \%HTML)->status_is(302, 'one page too'); $t->get_ok('/getting-started' => \%HTML)->status_is(302);
+    $t->get_ok('/')->status_is(401)->json_is('/error', 'not signed in', 'curl without a token: 401 as ever, no page');
+    $t->get_ok('/' => { %HTML, Cookie => 'hearth_session=' . ('z' x 40) })->status_is(302, 'an unknown cookie is a stranger');
+    # a user's token, in a browser: the index with the user's families and not the admin's
+    $t->get_ok('/' => { %HTML, Authorization => $U })->status_is(200)->content_type_like(qr{^text/html})->header_like(Vary => qr/Accept/)->header_is('Cache-Control', 'private, no-store')
+      ->text_like('h1' => qr/The API/)->element_exists('nav.ref-nav input.ref-search', 'the search box')->element_exists('script#ref-index', 'the search index')
+      ->element_exists_not('#g-admin', 'no admin family for a user')->element_exists_not('#fleet', 'no admin ability')->content_like(qr/as <strong>ann\@example\.com<\/strong>/, 'as the person')
+      ->content_like(qr/The abilities your account may use are listed; the administrator's are not\./)->element_exists('header.topbar', 'the suite\'s header')->content_like(qr/_theme\/theme\.css/, 'the skin\'s stylesheet');
+    my $dom = $t->tx->res->dom;
+    is_deeply [ map { $_->attr('id') } $dom->find('details.ref-ability')->each ], [ map { $_->{id} } @user ], 'the index lists exactly the user abilities, in order';
+    my $idx = JSON::PP->new->decode($dom->at('script#ref-index')->text); is_deeply [ map { $_->{id} } @$idx ], [ map { $_->{id} } @user ], 'the search index is the same list';
+    is_deeply [ sort keys %{ $idx->[0] } ], [qw(group id method path title who)], 'with what the search box looks at';
+    is scalar($dom->find('a.ref-nav__item')->size), scalar @user, 'one side-nav link per ability'; is_deeply [ map { $_->all_text =~ s/\s+/ /gr =~ s/^ | $//gr } $dom->find('.ref-nav__group')->each ], [ map { $_->[0] . ' ' . scalar(@{ $_->[1] }) } Hearth::API::Reference->new(abilities => \@user)->groups ], 'the families in the side nav, with their counts';
+    is scalar($dom->find('.ref-ex')->size), scalar @user, 'every ability has its examples block'; is scalar($dom->find('.ref-ex .ref-pane[data-pane=cli]')->size), scalar @user, 'each with a hearth-cli pane'; is scalar($dom->find('.ref-ex .ref-pane[data-pane=mcp]')->size), scalar @user, 'and an MCP pane';
+    like $dom->at('#drive-list .ref-pane[data-pane=cli]')->all_text, qr/^hearth-cli drive ls Photos --viewable 1 --all 1\n/, 'the hearth-cli pane holds the line'; like $dom->at('#drive-list .ref-pane[data-pane=curl]')->all_text, qr/^curl -s 'https:\/\/api\.example\.com\/api\/v1\/drive\/list\?path=Photos/, 'the cURL pane';
+    like $dom->at('#drive-list .ref-pane[data-pane=mcp]')->all_text, qr/"method" : "tools\/call"/, 'the MCP pane'; like $dom->at('#drive-download .ref-pane[data-pane=mcp]')->all_text, qr/^No MCP tool: it carries bytes/, 'and why there is none for a download';
+    ok $dom->at('#drive-list .ref-params td'), 'the parameters table'; like $dom->at('#drive-list .ref-call')->all_text, qr/GET\s+\/api\/v1\/drive\/list\s+a signed-in account, with a token of scope read or above/, 'the call line';
+    unlike $t->tx->res->body, qr/<script[^>]+src="(?!\/_theme\/)|<link[^>]+href="(?!\/_theme\/)|url\(https?:|\@import/, 'nothing fetched from outside the suite: no script or stylesheet of another origin (the skin\'s come from /_theme/)';
+    # the admin token: the admin family too
+    $t->get_ok('/' => { %HTML, Authorization => $A })->status_is(200)->element_exists('#g-admin')->element_exists('#fleet', 'an admin ability is there')->content_like(qr/You are an administrator/)->content_like(qr/needs the one-hour admin token/);
+    is scalar($t->tx->res->dom->find('details.ref-ability')->size), scalar @all, 'an administrator sees every ability';
+    like $t->tx->res->dom->at('#fleet .ref-pane[data-pane=curl]')->all_text, qr/Bearer [\$]ADMIN_TOKEN/, 'an admin example holds the admin token';
+    # the suite's cookie, as a browser carries it: a user's, an administrator's
+    $t->get_ok('/' => { %HTML, Cookie => $C })->status_is(200)->element_exists_not('#g-admin')->content_like(qr/as <strong>ann\@example\.com<\/strong>/, 'the user\'s cookie: the user set');
+    $t->get_ok('/' => { %HTML, Cookie => $D })->status_is(200)->element_exists('#g-admin')->content_like(qr/as <strong>bob\@example\.com<\/strong>/, 'the administrator\'s cookie: everything');
+    $t->get_ok('/reference' => { %HTML, Cookie => $C })->status_is(200)->text_like('h1' => qr/The API/, '/reference is the index too');
+    # one ability's page: the three examples and the MCP call; an admin page does not exist for a user
+    $t->get_ok('/reference/drive-list' => { %HTML, Authorization => $U })->status_is(200)->text_is('h1', 'List a folder')->element_exists('.ref-nav__item.is-active[data-id=drive-list]', 'marked in the side nav')
+      ->element_exists('.ref-pane[data-pane=curl]')->element_exists('.ref-pane[data-pane=cli]')->element_exists('.ref-pane[data-pane=perl]')->element_exists('.ref-pane[data-pane=mcp]')->element_exists('.breadcrumb a[href="/#g-drive"]');
+    $t->get_ok('/reference/fleet' => { %HTML, Authorization => $U })->status_is(404)->content_type_like(qr{^text/html})->text_is('h1', 'No such ability', 'an admin page is not there for a user, as a page');
+    $t->get_ok('/reference/fleet' => { %HTML, Authorization => $A })->status_is(200)->text_is('h1', 'Show the fleet');
+    $t->get_ok('/reference/no-such' => { %HTML, Cookie => $D })->status_is(404);
+    $t->get_ok('/drive-list' => { %HTML, Cookie => $C })->status_is(200)->text_is('h1', 'List a folder', 'the extension-less name in a browser is the page');
+    $t->get_ok('/fleet' => { %HTML, Cookie => $C })->status_is(404, 'and the role filter holds there too');
+    # the files: with the cookie too now, the role filter as before; the prose pages rendered for a browser
+    make_path("$d/html-docs/user"); spew_atomic("$d/html-docs/user/drive-list.md", "# List a folder (user file)\n"); spew_atomic("$d/html-docs/drive-list.md", "# List a folder (admin file)\n");
+    spew_atomic("$d/html-docs/user/getting-started.md", "# Getting started\n\nSome `code` here.\n\n```sh\ncurl -s x\n```\n"); spew_atomic("$d/html-docs/user/llms.txt", "# Hearth API\n");
+    $t->get_ok('/drive-list.md' => { Cookie => $C })->status_is(200)->content_type_is('text/markdown;charset=UTF-8')->content_is("# List a folder (user file)\n", 'the cookie opens the Markdown too, the user set');
+    $t->get_ok('/drive-list.md' => { Cookie => $D })->status_is(200)->content_is("# List a folder (admin file)\n", 'the administrator\'s cookie: the full set');
+    $t->get_ok('/llms.txt' => { Cookie => $C })->status_is(200)->content_is("# Hearth API\n"); $t->get_ok('/llms.txt')->status_is(401, 'no cookie, no token: 401');
+    $t->get_ok('/getting-started' => { %HTML, Cookie => $C })->status_is(200)->content_type_like(qr{^text/html})->text_is('main h1', 'Getting started')->element_exists('main pre code', 'rendered from the Markdown, in the chrome');
+    $t->get_ok('/getting-started' => { Cookie => $C })->status_is(200)->content_type_is('text/markdown;charset=UTF-8', 'not a browser: the Markdown as ever');
+    $t->get_ok('/apps-and-ai-clients' => { %HTML, Cookie => $C })->status_is(503, 'a prose page not written yet says so');
+}
+
 # ---- the CLI module
 {
     package FakeIdentity;
@@ -282,8 +430,9 @@ sub mod (%o) {
 sub run_verb ($m, @argv) { my $out = ''; open my $o, '>', \$out; $m->{cli}{out} = $o; my $rc = eval { $m->run(@argv) }; my $x = $@; close $o; $m->{cli}{out} = \*STDOUT; return ($rc, $out, $x) }
 my $m = mod();
 is_deeply [ $m->http_sites ], [ { name => 'api', host => 'api', proxy => 'http://127.0.0.1:8087', metrics => 'http://127.0.0.1:8087', extra => "    client_max_body_size 64m;\n",
-                                  limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } } } ],
-    'the site: no auth_request (the daemon checks the token), big bodies allowed, 20 requests a second per client with a burst of 60 and 5 a second on the sign-in path (the web feature renders the limit)';
+                                  limit => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } } },
+                                { name => 'developer', host => 'developer', redirect => 'https://api.example.com/', keep_path => 0, yield => 1 } ],
+    'the sites: the api (no auth_request -- the daemon checks the token -- big bodies allowed, 20 requests a second per client with a burst of 60 and 5 a second on the sign-in path, which the web feature renders) and developer.<bd>, a 301 to the reference\'s front page for every path, which yields to a site of the config';
 is $m->service_user, 'hearth-api'; is $m->unit, 'hearth-api.service'; is $m->default_port, 8087; is_deeply [ $m->service_groups ], [];
 is_deeply [ map { $_->{name} } $m->verbs ], [qw(status url tokens tokens docs)], 'the verbs';
 is_deeply [ $m->data ], [ { what => 'the API reference pages', path => "$d/docs" } ], 'forget --data removes the pages (made again on the next apply)';

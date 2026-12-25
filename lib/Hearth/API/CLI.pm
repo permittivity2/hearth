@@ -1,0 +1,257 @@
+package Hearth::API::CLI;
+use v5.36;
+use JSON::PP ();
+use Hearth;
+
+# What hearth-cli, the suite's command-line client (cli/ in the repo, its own package; docs/api.md "hearth-cli"),
+# calls an ability -- so the reference can print the exact command beside the cURL and the Perl of every page.
+# hearth-cli builds its command tree from the ability index at run time (cli/hearth_cli/abilities.py: NAMES says
+# where an id goes, ARGUMENTS how the few that would read badly take their arguments, the rest follow one rule);
+# this module is that mapping in Perl, word for word, and t/63-api-reference.t runs the Python module over the
+# same records to keep the two equal. Change one, change the other.
+#
+#   Hearth::API::CLI::words($a)        the command's words after `hearth-cli` ('blocks', 'add'), or undef for an ability
+#                                      hearth-cli covers with a built-in (the sign-in: `hearth-cli login`) or not at all
+#   Hearth::API::CLI::usage($a)        the command as the help shows it: hearth-cli blocks add <address>
+#   Hearth::API::CLI::example($a)      a line that runs, filled from the record's examples: hearth-cli blocks add deals@you.example.com
+#   Hearth::API::CLI::builtin($a)      for an ability words() does not name: the built-in line, or what hearth-cli does instead
+#   Hearth::API::CLI::command($a)      { words, usage, example } or { builtin => '...' } (undef: not in hearth-cli at all)
+#   Hearth::API::CLI::usage_of(\@all)  { id => usage } for every ability that is a generated command (the test's dump)
+
+# NAMES of cli/hearth_cli/abilities.py: where an id goes. undef: a built-in covers it.
+my %NAMES = (
+    'sign-in' => undef, 'refresh-token' => undef, 'sign-out' => undef, 'check-token' => undef,
+    'change-password' => [qw(password change)],
+    'list-sessions' => [qw(sessions list)], 'end-session' => [qw(sessions end)], 'sign-out-other-sessions' => [qw(sessions end-others)],
+    'list-tokens' => [qw(tokens list)], 'create-token' => [qw(tokens create)], 'revoke-token' => [qw(tokens revoke)],
+    'list-apps' => [qw(apps ls)], 'revoke-app' => [qw(apps revoke)],
+    'oauth-clients' => [qw(admin oauth-clients)], 'delete-oauth-client' => [qw(admin revoke-oauth-client)],
+    'accept-invitation' => [qw(invitation accept)],
+    'account' => [qw(account show)], 'set-account' => [qw(account set)], 'activity' => [qw(account activity)],
+    'my-addresses' => [qw(addresses list)],
+    'blocked-list' => [qw(blocks list)], 'block-address' => [qw(blocks add)], 'unblock-address' => [qw(blocks remove)],
+    'block-link' => [qw(footer show)], 'set-block-link' => [qw(footer set)],
+    'drive-list' => [qw(drive ls)], 'drive-tree' => [qw(drive tree)], 'drive-item' => [qw(drive show)], 'drive-find' => [qw(drive find)],
+    'drive-download' => [qw(drive get)], 'drive-upload' => [qw(drive put)], 'drive-mkdir' => [qw(drive mkdir)], 'drive-move' => [qw(drive mv)],
+    'drive-rename' => [qw(drive rename)], 'drive-delete' => [qw(drive rm)], 'drive-trash' => [qw(drive trash)], 'drive-restore' => [qw(drive restore)],
+    'drive-destroy' => [qw(drive destroy)], 'drive-empty-trash' => [qw(drive empty-trash)], 'drive-shares' => [qw(drive shares)],
+    'drive-share' => [qw(drive share)], 'drive-unshare' => [qw(drive unshare)], 'drive-grant' => [qw(drive grant)],
+    'drive-revoke-grant' => [qw(drive revoke-grant)], 'drive-shared' => [qw(drive shared)], 'drive-zip' => [qw(drive zip)],
+    'notes-list' => [qw(notes ls)], 'notes-create' => [qw(notes new)], 'notes-get' => [qw(notes show)], 'notes-update' => [qw(notes edit)],
+    'notes-delete' => [qw(notes rm)], 'notes-restore' => [qw(notes restore)], 'notes-versions' => [qw(notes versions)],
+    'notebooks' => [qw(notes notebooks)], 'notes-export' => [qw(notes export)],
+    'calendars' => [qw(cal ls)], 'calendar-create' => [qw(cal mkcal)], 'calendar-events' => [qw(cal events)], 'calendar-event' => [qw(cal show)],
+    'calendar-add' => [qw(cal new)], 'calendar-update' => [qw(cal edit)], 'calendar-delete' => [qw(cal rm)],
+    'calendar-settings' => [qw(cal settings)], 'set-calendar-settings' => [qw(cal set)],
+    'calendar-suggestions' => [qw(cal suggestions)], 'save-suggestion' => [qw(cal save-suggestion)], 'dismiss-suggestion' => [qw(cal dismiss-suggestion)],
+    'address-books' => [qw(contacts books)], 'contacts-list' => [qw(contacts ls)], 'contacts-get' => [qw(contacts show)], 'contacts-create' => [qw(contacts new)],
+    'contacts-update' => [qw(contacts edit)], 'contacts-delete' => [qw(contacts rm)], 'contacts-trash' => [qw(contacts trash)], 'contacts-restore' => [qw(contacts restore)],
+    'contacts-labels' => [qw(contacts labels)], 'contacts-label' => [qw(contacts label)], 'contacts-unlabel' => [qw(contacts unlabel)],
+    'contacts-star' => [qw(contacts star)], 'contacts-unstar' => [qw(contacts unstar)], 'contacts-vcard' => [qw(contacts vcard)], 'contacts-import' => [qw(contacts import)],
+    'search' => [qw(search)],
+    'mailboxes' => [qw(mail boxes)], 'mail-list' => [qw(mail ls)], 'mail-read' => [qw(mail read)], 'mail-attachment' => [qw(mail attachment)],
+    'mail-send' => [qw(mail send)], 'mail-move' => [qw(mail mv)], 'mail-flag' => [qw(mail flag)], 'mail-delete' => [qw(mail rm)], 'mail-usage' => [qw(mail usage)],
+    'list-accounts' => [qw(admin accounts list)], 'show-account' => [qw(admin accounts show)], 'invite' => [qw(admin accounts invite)],
+    'set-status' => [qw(admin accounts status)], 'set-password' => [qw(admin accounts password)],
+    'grant-role' => [qw(admin accounts grant-role)], 'revoke-role' => [qw(admin accounts revoke-role)],
+    'set-limits' => [qw(admin accounts limits)], 'delete-account' => [qw(admin accounts delete)],
+    'fleet' => [qw(admin fleet show)], 'fleet-node' => [qw(admin fleet node)], 'fleet-problems' => [qw(admin fleet problems)],
+    'fleet-features' => [qw(admin fleet features)], 'fleet-certificates' => [qw(admin fleet certificates)],
+    'fleet-backups' => [qw(admin fleet backups)], 'fleet-mail' => [qw(admin fleet mail)], 'fleet-upgrades' => [qw(admin fleet upgrades)],
+    'list-requests' => [qw(admin requests list)], 'add-request' => [qw(admin requests add)], 'cancel-request' => [qw(admin requests cancel)],
+    'admin-activity' => [qw(admin activity)],
+    'list-domains' => [qw(admin domains)], 'show-domain' => [qw(admin domain)],
+);
+# abilities under these paths are hearth-cli built-ins of their own (2fa ..., the admin step-up): not generated
+my @HIDDEN_PREFIXES = ('/auth/second-factor', '/auth/admin-token');
+# ARGUMENTS: the positionals of the few commands the rule would spell badly, in order, with how many each takes
+my %ARGUMENTS = (
+    'search' => [ [ q => '+' ] ],
+    'drive-list' => [ [ path => '?' ] ], 'drive-tree' => [ [ dir => '?' ] ], 'drive-find' => [ [ q => '1' ] ], 'drive-item' => [ [ path => '?' ] ],
+    'drive-download' => [ [ path => '?' ] ], 'drive-upload' => [ [ file => '+' ] ], 'drive-mkdir' => [ [ name => '1' ] ],
+    'drive-move' => [ [ paths => '+' ], [ to => '1' ] ], 'drive-zip' => [ [ paths => '+' ] ], 'drive-delete' => [ [ path => '?' ] ], 'drive-restore' => [ [ name => '?' ] ],
+    'drive-share' => [ [ path => '?' ] ], 'drive-grant' => [ [ path => '?' ], [ email => '1' ] ], 'drive-rename' => [ [ path => '?' ], [ name => '1' ] ],
+    'notes-create' => [ [ title => '1' ] ], 'notes-update' => [],
+    'mail-list' => [ [ mailbox => '?' ] ], 'mail-move' => [ [ to => '1' ] ], 'mail-send' => [],
+    'calendar-add' => [ [ title => '1' ] ], 'calendar-update' => [], 'calendar-create' => [ [ name => '1' ] ],
+    'contacts-create' => [], 'contacts-update' => [], 'contacts-label' => [ [ labels => '+' ] ], 'contacts-import' => [ [ text => '1' ] ],
+);
+my %LIST_FIELDS = map { $_ => 1 } ('drive-move paths', 'drive-zip paths', 'drive-move ids', 'drive-zip ids', 'mail-send to', 'mail-send cc', 'mail-send bcc',
+    'contacts-create emails', 'contacts-create tels', 'contacts-create urls', 'contacts-create labels',
+    'contacts-update emails', 'contacts-update tels', 'contacts-update urls', 'contacts-update labels', 'contacts-label labels');
+my %TEXT_FIELDS = map { $_ => 1 } qw(text body content);
+my %BYTES = map { $_ => 1 } qw(drive-download drive-zip mail-attachment notes-export contacts-vcard);
+my %MULTIPART = map { $_ => 1 } qw(drive-upload);
+my %METHOD_WORD = (GET => 'show', POST => 'add', PUT => 'set', PATCH => 'set', DELETE => 'remove');
+# the built-ins, for the abilities words() leaves out
+my %BUILTIN = (
+    'sign-in' => 'hearth-cli login you@example.com', 'sign-out' => 'hearth-cli logout', 'check-token' => 'hearth-cli whoami',
+    'refresh-token' => '(no command: hearth-cli refreshes the token by itself when a call answers 401)',
+    'admin-token' => '(no command: hearth-cli asks for the authenticator code by itself when an admin command needs the token; `hearth-cli admin status` says how long it has left)',
+    'second-factor' => 'hearth-cli 2fa status', 'enrol-totp' => 'hearth-cli 2fa enrol', 'confirm-totp' => 'hearth-cli 2fa confirm', 'remove-totp' => 'hearth-cli 2fa disable',
+);
+# a hand-written example where the generated one would mislead (the upload's positionals are local files, not form parts)
+my %EXAMPLE = ('drive-upload' => 'hearth-cli drive put --dir Photos a.jpg b.jpg',
+               'set-password' => 'hearth-cli admin accounts password 12 --reset-link true   # or --password: the new password is asked for at the prompt',
+               'add-request' => 'hearth-cli admin requests add backup.run --node node-a');
+
+sub placeholders ($a) { return $a->{path} =~ /[:#*]([A-Za-z_]\w*)/g }
+sub is_secret ($p) { return lc("$p->{name} " . ($p->{about} // '')) =~ /password/ ? 1 : 0 }
+sub is_list ($id, $p) { return 1 if $LIST_FIELDS{"$id $p->{name}"}; return lc($p->{about} // '') =~ /\b(?:a list of|one or more|repeatable)\b/ ? 1 : 0 }
+sub is_text ($p) { return ($p->{in} // '') eq 'body' && $TEXT_FIELDS{ $p->{name} } ? 1 : 0 }
+sub option_name ($p) { return '--' . ($p->{name} =~ tr/_/-/r) }
+sub hidden ($a) { for my $h (@HIDDEN_PREFIXES) { return 1 if index($a->{path}, $h) == 0 } return 0 }
+
+sub _variants ($w) {
+    my %v = ($w => 1);
+    $v{ substr($w, 0, -3) . 'y' } = 1 if $w =~ /ies$/;
+    $v{ substr($w, 0, -2) } = 1 if $w =~ /es$/;
+    if ($w =~ /s$/) { $v{ substr($w, 0, -1) } = 1 } else { $v{"${w}s"} = 1 }
+    return keys %v;
+}
+sub fallback_words ($a) {
+    my @segs = grep { length && !/^[:#*{]/ } split m{/}, $a->{path};
+    @segs = ('other') unless @segs;
+    my @group = ($segs[0] eq 'admin' && @segs > 1) ? @segs[0, 1] : ($segs[0]);
+    my %drop = map { $_ => 1 } map { _variants($_) } @group;
+    my @rest = grep { !$drop{$_} } split /-/, $a->{id};
+    return (@group, @rest ? join('-', @rest) : ($METHOD_WORD{ $a->{method} } // 'run'));
+}
+
+# the words of every generated command, by id, as hearth-cli's commands() makes them: an id NAMES leaves out is placed by
+# its path, and two ids that would land on the same words keep the second apart by its id (so the list must be walked in
+# the index's order, the whole list at once)
+sub words_of ($all) {
+    my (%w, %seen);
+    for my $a (@$all) {
+        next if exists $NAMES{ $a->{id} } && !defined $NAMES{ $a->{id} };
+        next if hidden($a);
+        my @w = $NAMES{ $a->{id} } ? @{ $NAMES{ $a->{id} } } : fallback_words($a);
+        @w = (@w[0 .. $#w - 1], $a->{id}) if $seen{ join ' ', @w }++;
+        $w{ $a->{id} } = \@w;
+    }
+    return \%w;
+}
+sub words ($a, $all = undef) { return $all ? words_of($all)->{ $a->{id} } : words_of([$a])->{ $a->{id} } }
+
+# the shape of the command: path parameters, positionals, options (the Command class of abilities.py)
+sub shape ($a) {
+    my $id = $a->{id};
+    my @path = placeholders($a);
+    my %is_path = map { $_ => 1 } @path;
+    my @params = @{ $a->{params} // [] };
+    my %by_name = map { $_->{name} => $_ } @params;
+    my @path_records = map { $by_name{$_} // { name => $_, in => 'path', required => 1 } } @path;
+    my @fields = grep { ($_->{in} // '') =~ /^(?:body|query)$/ && !$is_path{ $_->{name} } } @params;
+    my @secret_required = grep { is_secret($_) && $_->{required} } @fields;
+    my @secret_optional = grep { is_secret($_) && !$_->{required} } @fields;
+    my @plain = map { +{ %$_, list => is_list($id, $_) } } grep { !is_secret($_) } @fields;
+    my (@pos, @opt);
+    if (my $spec = $ARGUMENTS{$id}) {
+        my %named = map { $_->[0] => 1 } @$spec;
+        my %known = map { $_->{name} => $_ } @plain;
+        @pos = map { my ($n, $nargs) = @$_; +{ %{ $known{$n} // { name => $n, in => 'body', required => ($nargs ne '?' ? 1 : 0), about => '', list => ($nargs eq '+' ? 1 : 0) } }, nargs => $nargs } } @$spec;
+        my @rest = map { +{ %$_, required => ($_->{required} ? 1 : 0) } } grep { !$named{ $_->{name} } } @plain;
+        @opt = ((grep { $_->{required} } @rest), (grep { !$_->{required} } @rest));
+    }
+    else {
+        @pos = map { +{ %$_, nargs => ($_->{list} ? "+" : "1") } } grep { ($_->{in} // '') eq 'body' && $_->{required} } @plain;
+        @opt = map { +{ %$_, required => 0 } } grep { !(($_->{in} // '') eq 'body' && $_->{required}) } @plain;
+    }
+    return { path => \@path_records, positionals => \@pos, options => \@opt, secret_required => \@secret_required, secret_optional => \@secret_optional,
+             bytes => ($BYTES{$id} ? 1 : 0), multipart => ($MULTIPART{$id} ? 1 : 0) };
+}
+sub positional_usage ($p) { my $w = "<$p->{name}>"; return $p->{nargs} eq '+' ? "$w..." : $p->{nargs} eq '?' ? "[$w]" : $w }
+
+# the command as hearth-cli's help and man page show it (Command.usage_words)
+sub usage ($a, $all = undef) {
+    my $w = words($a, $all) or return undef;
+    my $s = shape($a);
+    my @parts = ('hearth-cli', @$w);
+    push @parts, map { "<$_->{name}>" } @{ $s->{path} };
+    push @parts, map { positional_usage($_) } @{ $s->{positionals} };
+    push @parts, map { $_->{required} ? option_name($_) . ' <value>' : '[' . option_name($_) . ' <value>]' } @{ $s->{options} };
+    push @parts, map { '[' . option_name($_) . ']' } @{ $s->{secret_optional} };
+    push @parts, '[-o <file>]' if $s->{bytes};
+    return join ' ', @parts;
+}
+sub usage_of ($all) { my %u; for my $a (@$all) { my $u = usage($a, $all); $u{ $a->{id} } = $u if defined $u } return \%u }
+
+# a value as it goes on a command line: bare when it is one plain word, in single quotes otherwise
+sub shell_word ($v) {
+    $v = defined $v ? "$v" : '';
+    return $v if length $v && $v =~ m{^[A-Za-z0-9@%+=:,./_-]+$};
+    return "'" . ($v =~ s/'/'\\''/gr) . "'";
+}
+# the example values of a parameter for the command line: a list's items one by one, a scalar once; nothing for a
+# parameter without an example or whose example is an object (the record's `body` carries those: --body)
+sub example_values ($p) {
+    my $ex = $p->{example};
+    return () unless defined $ex;
+    # a list written as JSON text in the record ('["ann@example.com"]') is a list here
+    $ex = JSON::PP->new->decode($ex) if !ref $ex && $ex =~ /^\[.*\]$/s && eval { JSON::PP->new->decode($ex); 1 };
+    my @v = ref $ex eq 'ARRAY' ? @$ex : ($ex);
+    return () if grep { ref } @v;
+    return grep { length } map { JSON::PP::is_bool($_) ? ($_ ? 'true' : 'false') : "$_" } @v;
+}
+# the options an example leaves out: one that stands in for another parameter ("the item's id instead of its path", "it
+# wins over the name"), or one another parameter names as its alternative ("the name (this or id)")
+sub alternatives ($a) {
+    my %alt;
+    for my $p (@{ $a->{params} // [] }) {
+        my $about = $p->{about} // '';
+        $alt{ $p->{name} } = 1 if $about =~ /\binstead\b|\bwins over\b/;
+        $alt{$1} = 1 if $about =~ /\(this or (\w+)\)/;
+    }
+    return \%alt;
+}
+# a value for the command line: a record's '...' (some token) is shown as <name>; a text of several lines comes from a file
+sub example_word ($a, $p, $v, $multipart = 0) {
+    return "<$p->{name}>" if $v eq '...';
+    $v =~ s/^\@// if $multipart;
+    if (is_text($p) && $v =~ /\n/) {
+        my ($named) = grep { $_->{name} eq 'name' && defined $_->{example} && !ref $_->{example} && $_->{example} =~ /\.\w+$/ } @{ $a->{params} // [] };
+        return '@' . ($named ? $named->{example} : "$p->{name}.txt");
+    }
+    return shell_word($v);
+}
+
+# a line that runs, from the record's examples: hearth-cli <words> <path values> <positionals> --option value ...; a
+# password is asked for at the prompt (a comment says so), an option without an example is left out
+sub example ($a, $all = undef) {
+    return $EXAMPLE{ $a->{id} } if $EXAMPLE{ $a->{id} };
+    my $w = words($a, $all) or return undef;
+    my $s = shape($a);
+    my @parts = ('hearth-cli', @$w);
+    my $alt = alternatives($a);
+    for my $p (@{ $s->{path} }) { my @v = example_values($p); push @parts, @v ? example_word($a, $p, $v[0]) : "<$p->{name}>" }
+    for my $p (@{ $s->{positionals} }) {
+        my @v = example_values($p);
+        if (!@v) { push @parts, "<$p->{name}>" unless $p->{nargs} eq '?'; next }
+        push @parts, map { example_word($a, $p, $_, $s->{multipart}) } ($p->{nargs} eq '+' ? @v : $v[0]);
+    }
+    for my $p (grep { !$alt->{ $_->{name} } } @{ $s->{options} }) {
+        my @v = example_values($p);
+        push @parts, map { (option_name($p), example_word($a, $p, $_)) } ($p->{list} ? @v : @v ? $v[0] : ());
+    }
+    push @parts, '-o', shell_word(bytes_name($a)) if $s->{bytes} && defined bytes_name($a);
+    my $line = join ' ', @parts;
+    $line .= '   # the ' . join(' and the ', map { $_->{name} eq 'current' ? 'current password' : $_->{name} eq 'new' ? 'new password' : $_->{name} } @{ $s->{secret_required} }) . ' is asked for at the prompt' if @{ $s->{secret_required} };
+    return $line;
+}
+# the file a bytes ability saves to in its example: the last word of the path parameter's example (a.jpg), when there is one
+sub bytes_name ($a) {
+    for my $p (@{ $a->{params} // [] }) { next unless $p->{name} =~ /^(?:path|name)$/ && defined $p->{example} && !ref $p->{example}; my ($n) = $p->{example} =~ m{([^/]+)/?$}; return $n if defined $n && length $n }
+    return undef;
+}
+
+sub builtin ($a) { return $BUILTIN{ $a->{id} } }
+
+# everything the reference says of hearth-cli for one ability: the generated command, a built-in, or nothing
+sub command ($a, $all = undef) {
+    if (my $u = usage($a, $all)) { return { words => words($a, $all), usage => $u, example => example($a, $all) } }
+    if (my $b = builtin($a)) { return { builtin => $b } }
+    return undef;
+}
+
+1;

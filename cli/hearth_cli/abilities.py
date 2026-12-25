@@ -415,3 +415,10 @@ def _query_text(v):
 def missing_required(cmd, query, body):
     """The required options a command line left out (the raw body may have carried them): their option names."""
     return [option_name(p) for p in cmd.options if p.get("required") and p["name"] not in (query if p.get("in") == "query" else body)]
+
+
+def usage_lines(index=None):
+    """{id: usage} for every generated command of an index (the shipped copy by default): the command as the help shows
+    it, `hearth-cli blocks add <address>`. The API's reference prints the same lines from its own copy of this mapping
+    (Hearth::API::CLI); t/63-api-reference.t compares the two over every ability, so a change here reaches the pages."""
+    return {c.ability["id"]: "hearth-cli " + c.usage_words() for c in commands(index or shipped_index())}

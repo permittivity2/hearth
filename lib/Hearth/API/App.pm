@@ -37,11 +37,17 @@ use Hearth::Util ();
 #                            the handlers are named after the ids); the mail ones speak IMAP and submission as the person
 #                            (Hearth::Mail::Client); the drive, notes, calendar, contacts and search ones are relayed to the apps' own
 #                            routes on a node that runs the feature (Hearth::API::Relay, `relay` below) with the caller's token
-#   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one): getting-started.md,
-#                            /llms.txt, /reference.md, /reference.json, /<id>.md (or /<id>), /skill/SKILL.md -- the files
-#                            `hearth api docs` writes under /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are:
-#                            the full set to an account with the admin role, the set under docs/user/ (no admin ability) to
-#                            everyone else -- so a page lists what the asker may use, and nothing of the reference is public
+#   GET  /                   the reference, behind the same token as the API (any scope; 401 JSON without one) -- or, for a browser,
+#                            behind the suite's session cookie (docs_current below): getting-started.md, /llms.txt, /reference.md,
+#                            /reference.json, /<id>.md, /skill/SKILL.md -- the files `hearth api docs` writes under
+#                            /var/lib/hearth/api/docs (Hearth::API::Reference), served as they are: the full set to an account
+#                            with the admin role, the set under docs/user/ (no admin ability) to everyone else -- so a page lists
+#                            what the asker may use, and nothing of the reference is public. A browser (Accept: text/html) gets the
+#                            same reference as pages in the suite's look, rendered live from the records with the same role filter
+#                            (Hearth::API::Reference's html_*): GET / and /reference the index (a table of contents by family, a
+#                            search box, every ability with its four examples), /reference/<id> and /<id> one ability,
+#                            /getting-started and /apps-and-ai-clients the pages rendered from their Markdown; a browser without
+#                            a session is sent to the login and back. The HTML is never written to disk: Markdown is the source.
 #   POST /mcp                the suite's MCP server for the token's account (Hearth::API::MCP; docs/api.md "Apps and AI clients"): one
 #                            tool per ability the token may use, run in-process as the account; 401 with WWW-Authenticate: Bearer
 #                            resource_metadata=... without a token, which is what sends an MCP client into the OAuth flow
@@ -152,6 +158,23 @@ sub startup ($self) {
         $stash->{current} = $me;      # Hearth::App's `current` sees the same person -- and never a cookie
         return $stash->{api_current} = $me;
     });
+    # who reads the reference: the bearer (api_current), or -- for a browser -- the suite's session cookie, which the login sets for
+    # every site of the base domain (Hearth::App's `current` reads the same cookie); the API's abilities themselves never read it.
+    # The answer looks like api_current's (account_id, email, roles, kind => 'cookie', scope read), and the theme's header sees
+    # the person through the stash
+    $self->helper(docs_current => sub ($c) {
+        my $stash = $c->stash;
+        return $stash->{docs_current} if exists $stash->{docs_current};
+        my $me = $c->api_current;
+        if (!$me && (my $id = $c->cookie($self->cookie_name))) {
+            my $s = $id =~ /^[A-Za-z0-9]{32,128}$/ ? eval { $self->identity->session($id) } : undef;
+            if (ref $s eq 'HASH' && defined $s->{account_id}) {
+                $me = { account_id => $s->{account_id}, email => $s->{email}, display_name => $s->{display_name}, roles => $s->{roles}, status => $s->{status}, kind => 'cookie', scope => 'read', session_id => $s->{session_id} };
+                $stash->{current} = $s;
+            }
+        }
+        return $stash->{docs_current} = $me;
+    });
     $self->helper(api_error => sub ($c, $status, $message, %more) {
         $c->res->headers->cache_control('no-store');
         $c->render(json => { error => $message, %more }, status => $status);
@@ -222,8 +245,10 @@ sub startup ($self) {
     Hearth::API::Contacts->register($self);
     Hearth::API::Search->register($self);
     Hearth::API::Admin->register($self);
-    # the reference files, served as `hearth api docs` wrote them
-    $r->get('/')->to('main#docs', file => 'getting-started.md');
+    # the reference: the files as `hearth api docs` wrote them, and the HTML view for a browser (docs, html_index, html_page)
+    $r->get('/')->to('main#front');
+    $r->get('/reference')->to('main#html_index');
+    $r->get('/reference/:id' => [ id => qr/[a-z0-9][a-z0-9-]*/ ])->to('main#html_page');
     $r->get('/skill/SKILL.md')->to('main#docs', file => 'skill/SKILL.md');
     $r->get('/:file' => [ file => qr/[a-z0-9][a-z0-9-]*(?:\.(?:md|json|txt))?/ ])->to('main#docs');
 }
@@ -269,7 +294,10 @@ sub ability ($self, %a) {
 package Hearth::API::App::Controller::Main;
 use Mojo::Base 'Hearth::App::Controller', -signatures;
 use Mojo::File ();
+use Mojo::Util ();
 use Hearth;
+use Hearth::API::Reference ();
+use Hearth::API::Abilities ();
 
 sub healthz ($c) { return $c->health(1, abilities => scalar @{ $c->app->abilities }) }
 
@@ -291,19 +319,83 @@ sub index ($c) {
     return $c->render(json => { version => 'v1', hearthd => $Hearth::VERSION, abilities => [ map { Hearth::API::App::index_record($_) } @abil ] });
 }
 
-# the reference files, behind the token like every ability (any scope: a read token is enough; 401 JSON without one): only
-# names of the shape the writer makes, read as they are from the docs directory -- the full set for an account with the
-# admin role, the set under user/ (written without the admin abilities) for everyone else, so a plain account never
-# learns a page that is not for it (404, as for a page that does not exist)
+# the reference files, behind the token like every ability (any scope: a read token is enough; 401 JSON without one) or,
+# for a browser, the suite's session cookie: only names of the shape the writer makes, read as they are from the docs
+# directory -- the full set for an account with the admin role, the set under user/ (written without the admin abilities)
+# for everyone else, so a plain account never learns a page that is not for it (404, as for a page that does not exist).
+# A name without an extension asked for by a browser (Accept: text/html) is the HTML view: an ability's page, or one of
+# the two prose pages rendered from its Markdown.
 my %TYPE  = (md => 'text/markdown;charset=UTF-8', json => 'application/json;charset=UTF-8', txt => 'text/plain;charset=UTF-8');
 my %FIXED = map { $_ => 1 } qw(getting-started.md llms.txt reference.md reference.json skill/SKILL.md apps-and-ai-clients.md);
+my %PROSE = ('getting-started' => 'Getting started', 'apps-and-ai-clients' => 'Apps and AI clients');
+# does the client want a page: a browser says text/html in Accept; curl, a script and an AI client do not
+sub wants_html ($c) { return (($c->req->headers->accept // '') =~ m{text/html}) ? 1 : 0 }
+# the reader: the token or the cookie; a stranger is sent to the login (a browser) or told 401 as JSON (anything else, with
+# the refused token recorded as `need` does)
+sub docs_guard ($c) {
+    $c->res->headers->append(Vary => 'Accept');
+    my $me = $c->docs_current;
+    return $me if $me;
+    return $c->need('read') unless wants_html($c);
+    $c->redirect_to($c->login_base . '/login?next=' . Mojo::Util::url_escape($c->req->url->to_abs->to_string));
+    return undef;
+}
+# the reference writer for this reader: the abilities the account may use, out of the live app's (Hearth::API::Reference)
+sub reference_for ($c, $me) {
+    my $app = $c->app;
+    my $admin = Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me));
+    my @abil = grep { $admin || $_->{who} ne 'admin' } @{ $app->abilities };
+    my $cfg = $app->hearth;
+    my $certs = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {};
+    return (Hearth::API::Reference->new(abilities => \@abil, all => $app->abilities, base_domain => $app->base_domain,
+                                       apt_source => Hearth::API::Abilities::apt_source($cfg), apt_key_url => Hearth::API::Abilities::apt_key_url($cfg),
+                                       own_ca => (($certs->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1)), $admin);
+}
+# a page in the suite's look: the theme's head, header and footer around what the writer made
+sub html_render ($c, $title, $body, $status = 200) {
+    $c->res->headers->cache_control('private, no-store');
+    return $c->render(inline => <<'EOT', title => $title, body => $body, style => Hearth::API::Reference::html_style(), script => Hearth::API::Reference::html_script(), status => $status, format => 'html');
+<!doctype html><html lang="en"><head><%= theme_head $title %><style><%== $style %></style></head><body class="app">
+<%= theme_header app => 'API', home => '/', links => [ { href => '/getting-started', label => 'Getting started' } ] %>
+<div class="app__body"><%== $body %></div>
+<%= theme_footer %>
+<script><%== $script %></script></body></html>
+EOT
+}
+# GET /: the HTML index for a browser, getting-started.md for everyone else
+sub front ($c) { return wants_html($c) ? $c->html_index : do { $c->stash(file => 'getting-started.md'); $c->docs } }
+sub html_index ($c) {
+    my $me = $c->docs_guard or return;
+    my ($ref, $admin) = reference_for($c, $me);
+    return html_render($c, 'The API', $ref->html_index(email => $me->{email}, admin => $admin));
+}
+sub html_page ($c) {
+    my $me = $c->docs_guard or return;
+    my ($ref, $admin) = reference_for($c, $me);
+    my $id = $c->stash('id') // '';
+    my ($a) = grep { $_->{id} eq $id } $ref->abilities;
+    return html_render($c, 'No such ability', '<main class="app__main ref-main"><h1>No such ability</h1><p>There is no ability <code>' . Hearth::API::Reference::esc($id) . '</code> for your account. <a href="/">The reference</a> lists what there is.</p></main>', 404) unless $a;
+    return html_render($c, $a->{title}, $ref->html_page($a));
+}
 sub docs ($c) {
-    my $me = $c->need('read') or return;
+    my $me = $c->docs_guard or return;
     my $file = $c->stash('file') // '';
+    if ($file !~ /\./ && wants_html($c)) {
+        # a browser asked for a page by name: an ability's, or a prose page from its Markdown
+        if (grep { $_->{id} eq $file } @{ $c->app->abilities }) { $c->stash(id => $file); return $c->html_page }
+        if (my $title = $PROSE{$file}) {
+            my $md = docs_file($c, $me, "$file.md");
+            return $c->api_error(503, 'the reference has not been written yet (sudo hearth api docs)') unless defined $md;
+            my ($ref) = reference_for($c, $me);
+            return html_render($c, $title, $ref->html_markdown($md));
+        }
+        $c->stash(id => $file);
+        return $c->html_page;
+    }
     $file .= '.md' unless $file =~ /\./;
     return $c->api_error(404, 'no such ability') unless $file =~ m{^(?:[a-z0-9][a-z0-9-]*\.(md|json|txt)|skill/SKILL\.(md))$};
     my $ext = $1 // $2;
-    my $path = $c->app->docs_dir . (Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) ? '' : '/user') . "/$file";
+    my $path = docs_path($c, $me, $file);
     unless (-f $path) {
         return $c->api_error(503, 'the reference has not been written yet (sudo hearth api docs)') if $FIXED{$file};
         return $c->api_error(404, 'no such ability');
@@ -315,5 +407,8 @@ sub docs ($c) {
     $h->cache_control('private, max-age=300');
     return $c->render(data => $text);
 }
+# the file of the reader's set: the full set for an administrator, user/ for everyone else
+sub docs_path ($c, $me, $file) { return $c->app->docs_dir . (Hearth::API::Abilities::is_admin(Hearth::API::App::roles_of($me)) ? '' : '/user') . "/$file" }
+sub docs_file ($c, $me, $file) { my $p = docs_path($c, $me, $file); return -f $p ? eval { Mojo::File->new($p)->slurp } : undef }
 
 1;

@@ -355,7 +355,8 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
 {
     package Hearth::Module::Buy;
     use parent 'Hearth::Module';
-    sub http_sites ($self) { return ({ name => 'buy', host => 'buy', redirect => 'https://shop.home.test/', yield => 1 }, { name => 'buy-wiki', host => 'wiki', redirect => 'https://shop.home.test', yield => 1 }) }
+    sub http_sites ($self) { return ({ name => 'buy', host => 'buy', redirect => 'https://shop.home.test/', yield => 1 }, { name => 'buy-wiki', host => 'wiki', redirect => 'https://shop.home.test', yield => 1 },
+                                     { name => 'buy-old', host => 'old', redirect => 'https://shop.home.test/', keep_path => 0, yield => 1 }) }
 }
 {
     $INC{'Hearth/Module/Buy.pm'} = 1;
@@ -369,6 +370,8 @@ sub exception ($code) { local $@; eval { $code->(); 1 } ? undef : $@ }
     is $r{go}{kind}, 'redirect', 'a config site may redirect';
     like $wr->render($r{go}), qr/^server \{\n    listen 80;\n    listen \[::\]:80;\n    server_name go\.home\.test;\n.*    location \/ \{\n        return 301 https:\/\/elsewhere\.example\$request_uri;\n    \}\n\}\n\z/ms, 'renders as one answer' or diag $wr->render($r{go});
     like $wr->render($r{buy}), qr/return 301 https:\/\/shop\.home\.test\$request_uri;/, 'a trailing slash is not doubled';
+    is $r{'buy-old'}{keep_path}, 0, 'a module site may drop the path'; like $wr->render($r{'buy-old'}), qr/^    location \/ \{\n        return 301 https:\/\/shop\.home\.test\/;\n    \}$/m, 'keep_path 0: every path answers the target as given (the api feature\'s developer.<bd>)';
+    unlike $wr->render($r{'buy-old'}), qr/request_uri/, 'and the path asked for is not carried';
     my (undef, $p1) = web(sites => { go => { redirect => 'ftp://x' } })->sites; like "@$p1", qr/redirect must be a URL/, 'the target is checked';
     my (undef, $p2) = web(sites => { go => { redirect => 'https://x.example', root => '/srv/x' } })->sites; like "@$p2", qr/root, proxy and redirect are alternatives/, 'one of root, proxy, redirect';
     # with TLS the redirect site answers on :443 too, without the plain-HTTP "go to https" hop

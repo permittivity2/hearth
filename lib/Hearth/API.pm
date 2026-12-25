@@ -17,11 +17,13 @@ use Hearth::Util qw(table slurp spew_atomic random_token errmsg);
 #   - the OAuth client `hearth-api` in the identity store (identity.oauth_clients): the sign-in
 #     tokens the API mints belong to it, as the search daemon's mail tokens belong to hearth-search
 #   - the reference (Hearth::API::Reference): llms.txt, getting-started.md, one Markdown page per
-#     ability, reference.md/.json and a Claude Code skill, written from the abilities the app
-#     registers into /var/lib/hearth/api/docs on every apply (and by `hearth api docs`), where the
-#     daemon serves them at https://api.<base_domain>/ behind the token -- twice: everything, for
-#     an account with the admin role, and under docs/user/ the same files without the admin
-#     abilities, for everyone else (nothing of the reference is public)
+#     ability (with its cURL, hearth-cli, Perl and MCP examples), reference.md/.json and a Claude Code
+#     skill, written from the abilities the app registers into /var/lib/hearth/api/docs on every apply
+#     (and by `hearth api docs`), where the daemon serves them at https://api.<base_domain>/ behind the
+#     token -- twice: everything, for an account with the admin role, and under docs/user/ the same
+#     files without the admin abilities, for everyone else (nothing of the reference is public); the
+#     daemon renders the same records as HTML pages for a signed-in browser (never written to disk)
+#   - the site developer.<base_domain>: a 301 to https://api.<base_domain>/ for every path (old links)
 #   - the verbs an operator wants: an account's personal tokens, and revoking one
 #
 # It needs identity (the stores it reads and writes in-process) and web (nginx) on the node; the
@@ -78,8 +80,14 @@ sub app ($self) { return $self->{app} //= do { require Hearth::API::App; Hearth:
 # client over its rate is answered 429 as JSON before the daemon sees the call (docs/api.md "Limits"). Behind the
 # edges the address is the client's own (the PROXY protocol).
 use constant LIMIT => { zone => 'hearth_api', rate => '20r/s', burst => 60, paths => { '/api/v1/auth/login' => { zone => 'hearth_api_login', rate => '5r/s', burst => 10 } } };
+# ... and developer.<base_domain>, the address the reference had before Hearth: every path answers a 301 to the reference's
+# front page at https://api.<bd>/ (keep_path 0: an old link's path means nothing here), so old links keep working; one more
+# site record, with its A record and its name on the certificate like any site's, and it yields to a site of the config on
+# the same name (docs/api.md "The reference")
 sub http_sites ($self) {
-    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n", limit => LIMIT });
+    my $bd = $self->config->load->{base_domain} // 'localhost';
+    return ({ name => 'api', host => 'api', proxy => $self->listen, metrics => $self->listen, extra => "    client_max_body_size 64m;\n", limit => LIMIT },
+            { name => 'developer', host => 'developer', redirect => "https://api.$bd/", keep_path => 0, yield => 1 });
 }
 
 # Before the unit starts: the service account (Hearth::Daemon), the directory the reference lives in,
@@ -167,7 +175,7 @@ sub reference ($self, $abilities) {
     require Hearth::API::Abilities;
     my $cfg = $self->config->load;
     my $certs = ref $cfg->{features}{certificates} eq 'HASH' ? $cfg->{features}{certificates} : {};
-    return Hearth::API::Reference->new(abilities => $abilities, base_domain => $cfg->{base_domain} // 'example.com',
+    return Hearth::API::Reference->new(abilities => $abilities, all => $self->app->abilities, base_domain => $cfg->{base_domain} // 'example.com',
                                        apt_source => Hearth::API::Abilities::apt_source($cfg), apt_key_url => Hearth::API::Abilities::apt_key_url($cfg),
                                        own_ca => (($certs->{manager} // 'internal') eq 'letsencrypt' ? 0 : 1));
 }
