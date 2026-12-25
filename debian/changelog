@@ -1,3 +1,42 @@
+hearthd (0.99.0) unstable; urgency=medium
+
+  [ api ]
+  * Phase 4: apps and AI clients. OAuth 2.1 at login.<base_domain>:
+    authorization code with PKCE (S256 required), public clients
+    registered by themselves (RFC 7591; https or loopback redirect URIs;
+    ten an hour per address; features.login.oauth.registration: false
+    turns it off), a consent page in the suite's look ("Allow <App>?",
+    remembered per app and scope; prompt=consent asks again), refresh
+    tokens rotated with a five-minute grace (90 days;
+    features.login.oauth.refresh_days), access tokens of an hour
+    (features.login.oauth.access_seconds), revocation (RFC 7009), the
+    metadata documents (RFC 8414 on login and api, RFC 9728
+    oauth-protected-resource on api). An app's token is an API token of
+    kind app, good at every app of the suite, read or write, never admin;
+    it may not touch the person's own doors (the auth abilities) or the
+    recovery address. Roundcube's own flow is untouched.
+  * Connected apps: the account page lists the apps an account allowed
+    (scopes, since, last used) with Disconnect, which ends every token of
+    the app at once; GET /api/v1/auth/apps, DELETE /auth/apps/{client_id};
+    the administrator's GET/DELETE /admin/oauth-clients. 120 abilities.
+  * MCP at api.<base_domain>/mcp: a Streamable HTTP server (2025-06-18
+    and 2025-03-26, stateless, plain JSON) with one tool per ability the
+    token may use (a read token 31, a write token 69, an admin token 94;
+    the bytes-carrying abilities stay with the API), the reference pages
+    as resources, every call audited; without a token it answers 401 with
+    the resource_metadata hint, so a Claude client starts the flow on its
+    own: `claude mcp add --transport http hearth https://api.<bd>/mcp`.
+  * hearth-cli: `apps ls|revoke`, `admin oauth-clients|revoke-oauth-client`.
+  * The reference gains "Apps and AI clients" (the flow by hand with curl).
+
+  [ login ]
+  * /oauth/token and /oauth/register carry request-rate limits (5 r/s
+    shared with the API's sign-in; 1 r/s for registrations).
+
+  [ web ]
+  * A site may limit chosen paths alone, with no site-wide zone.
+
+ -- Jeff Gardner <mailmasker-api01@forge.name>  Fri, 25 Dec 2026 12:11:18 -0600
 hearthd (0.98.2) unstable; urgency=medium
 
   [ drive ]
