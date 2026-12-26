@@ -898,7 +898,7 @@ sub set_encrypted ($self, $id, $on) {
 sub encrypted_flag ($self, $id) { my ($v) = eval { $self->{dbh}->selectrow_array('SELECT value FROM drive.settings WHERE key = ?', undef, "encrypted:$id") }; return (defined $v && $v eq 'yes') ? 1 : 0 }
 # how many accounts carry the flag and how many have a key (the doctor: keys in the database mean files the suite key must open)
 sub encryption_counts ($self) {
-    my ($flagged) = eval { $self->{dbh}->selectrow_array("SELECT count(*) FROM drive.settings WHERE key LIKE 'encrypted:%' AND value = 'yes'") };
+    my ($flagged) = eval { $self->{dbh}->selectrow_array("SELECT count(*) FROM drive.settings s JOIN identity.accounts a ON s.key = 'encrypted:' || a.account_id WHERE s.value = 'yes'") };
     my ($keys) = $self->keys_ok ? eval { $self->{dbh}->selectrow_array('SELECT count(*) FROM drive.keys') } : (0);
     return { accounts => ($flagged // 0) + 0, keys => ($keys // 0) + 0 };
 }

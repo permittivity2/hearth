@@ -924,6 +924,7 @@ sub account_purge ($self, $email, %o) {
     die "refusing to remove $dir: not an account's folder under " . $self->root . "\n" unless $dir =~ m{^\Q${\ $self->root}\E/\d+$};
     Hearth::Storage::remove_dir($self, $self->service_user, $dir, %o);
     eval { $self->store->forget_usage($id) };    # a legacy running-total row; the account row takes the rest along (or took it already)
+    eval { $self->store->set_encrypted($id, 0) };  # its encrypted:<id> in drive.settings (the key row went with the account)
     return ("removed the $obj->{what} $obj->{detail}");
 }
 # the admin page (docs/login.md "Features"; the worker is hearth fleet requests, docs/fleet.md): drive.purge-account { email, account_id }
