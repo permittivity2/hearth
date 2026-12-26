@@ -20,6 +20,7 @@ CONFIG=${SENTRY_CONFIG:-$HOME/claude/hearth/sentry/suites.yml}
 log() { printf '%s sentry: %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "$*"; exit 3; }
 cfg() { perl -I"$HERE/lib" -MSentry::Suites -e 'my $c = Sentry::Suites::load($ARGV[0]); my $v = $c; $v = ref $v eq "HASH" ? $v->{$_} : undef for split /\./, $ARGV[1]; print ref $v eq "ARRAY" ? join(" ", @$v) : $v // ""' "$CONFIG" "$1"; }
+scfg() { perl -I"$HERE/lib" -MSentry::Suites -e 'my $v = Sentry::Suites::load($ARGV[0])->{suites}{$ARGV[1]}{$ARGV[2]}; print ref $v eq "ARRAY" ? join(" ", @$v) : $v // ""' "$CONFIG" "$1" "$2"; }   # a suite name holds dots: never through cfg
 enabled_suites() { perl -I"$HERE/lib" -MSentry::Suites -e 'print join " ", Sentry::Suites::enabled_suites(Sentry::Suites::load($ARGV[0]))' "$CONFIG"; }
 
 MODE=${1:-}; shift || true
@@ -184,7 +185,7 @@ case $MODE in
     tick)
         woke=''
         for s in $SUITES; do
-            node=$(cfg "suites.$s.metrics_node"); [ -n "$node" ] || { log "$s: no metrics_node; nothing to look at"; continue; }
+            node=$(scfg "$s" metrics_node); [ -n "$node" ] || { log "$s: no metrics_node; nothing to look at"; continue; }
             set +e
             alerts=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- "$node" 'sudo hearth --json metrics alerts' 2>/dev/null | jq -r '.alerts[]?.labels.alertname // .alerts[]?.alertname // empty' 2>/dev/null | sort -u)
             set -e

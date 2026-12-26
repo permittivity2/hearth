@@ -12,7 +12,7 @@ echo "analyst: $([ "$(cfg analyst.enabled)" = 1 ] && echo on || echo 'off (the d
 echo
 echo "== last collection per suite"
 for s in $(perl -I"$HERE/lib" -MSentry::Suites -e 'print join " ", sort keys %{ Sentry::Suites::load($ARGV[0])->{suites} }' "$CONFIG"); do
-    en=$(cfg "suites.$s.enabled")
+    en=$(perl -I"$HERE/lib" -MSentry::Suites -e 'print Sentry::Suites::load($ARGV[0])->{suites}{$ARGV[1]}{enabled} // ""' "$CONFIG" "$s")   # the name holds dots: not through cfg
     last=$(ls -d "$SENTRY_DIR"/runs/*/"$s" 2>/dev/null | sort | tail -1 || true)
     if [ -z "$last" ]; then printf '  %-16s %s\n' "$s" "$([ "$en" = 1 ] && echo 'never collected' || echo 'disabled, never collected')"; continue; fi
     d=$(basename "$(dirname "$last")")
