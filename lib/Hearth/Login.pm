@@ -3,9 +3,10 @@ use v5.36;
 use parent 'Hearth::Daemon';
 use POSIX ();
 use Hearth::Fleet::Overview ();
-use Hearth::Util qw(write_secret random_token);
+use Hearth::Util qw(write_secret random_token table);
 use Hearth::Util ();
 use Hearth::Login::OAuth ();
+use Hearth::Identity::Store ();
 
 # Feature module `login` (CLI side; the daemon is Hearth::Login::App behind
 # /usr/bin/hearth-login and hearth-login.service). Everything a Hearth daemon
@@ -75,7 +76,38 @@ sub verbs ($self) {
     return (
         { name => 'status', summary => 'is the daemon answering, which version, how many live sessions', code => 'cmd_status', root => 1, read => 1 },
         { name => 'url', summary => 'where to sign in', code => 'cmd_url', read => 1 },
+        { name => 'apps', summary => 'the apps and AI clients registered with the login (OAuth 2.1): how many accounts connected each, live tokens, when last used', code => 'cmd_apps', root => 1, read => 1 },
+        { name => 'app', args => 'remove <client_id>', summary => 'remove a registered app: every consent and token of its goes with it (the suite\'s own clients, which features registered, stay)', code => 'cmd_app', root => 1 },
     );
+}
+
+# the identity store (the OAuth clients live in identity's schema): the terminal's door to what the admin page and
+# the API's admin/oauth-clients abilities show and remove
+sub identity ($self) { return $self->{identity} //= Hearth::Identity::Store->new(dbh => $self->dbh) }
+
+# hearth login apps [--json]: the registered apps (kind app), newest first -- never the suite's own clients
+sub cmd_apps ($self, @args) {
+    die "usage: hearth login apps [--json]\n" if @args;
+    my $rows = $self->identity->oauth_apps // [];
+    if ($self->opt('json')) { $self->json($rows); return 0 }
+    $self->say(@$rows ? table([ 'CLIENT ID', 'NAME', 'KIND', 'ACCOUNTS', 'TOKENS', 'REGISTERED', 'LAST USED', 'REDIRECT' ],
+        map { [ $_->{client_id}, $_->{name} // '', ($_->{public} ? 'public' : 'confidential'), ($_->{accounts} // 0) + 0, ($_->{tokens} // 0) + 0,
+                substr($_->{created_at} // '', 0, 16), substr($_->{last_used_at} // '', 0, 16),
+                join(' ', @{ ref $_->{redirect_uris} eq 'ARRAY' ? $_->{redirect_uris} : [ grep { defined && length } $_->{redirect_uri} ] }) ] } @$rows)
+        : 'no apps registered (an AI client registers itself at the first connection; docs/login.md "Apps and AI clients")');
+    return 0;
+}
+
+# hearth login app remove <client_id>: the app, its consents and its tokens go (the CASCADEs); audited app.removed via cli
+sub cmd_app ($self, @args) {
+    my ($what, $id) = @args;
+    die "usage: hearth login app remove <client_id>\n" unless defined $what && $what eq 'remove' && defined $id && @args == 2 && $id =~ /^[A-Za-z0-9_.-]{1,128}$/;
+    my $k = $self->identity->oauth_client($id) or die "hearth login app remove: no OAuth client $id (hearth login apps lists them)\n";
+    die "hearth login app remove: $id is one of the suite's own clients (a feature registered it), not an app: it is not removed here\n" unless ($k->{kind} // 'suite') eq 'app';
+    my ($n) = grep { $_->{client_id} eq $id } @{ $self->identity->oauth_apps // [] };
+    $self->identity->remove_oauth_app($id, via => 'cli');
+    $self->say('removed ' . ($k->{name} // $id) . " ($id): " . (($n ? $n->{accounts} : 0) + 0) . ' account(s) disconnected, their tokens revoked');
+    return 0;
 }
 
 sub check ($self) {

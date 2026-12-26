@@ -359,8 +359,14 @@ features:
 ## Verbs
 
 ```
-sudo hearth login status     is the daemon answering, which version, database ok
-hearth login url             http://login.<base_domain>/
+sudo hearth login status                    is the daemon answering, which version, database ok
+hearth login url                            http://login.<base_domain>/
+sudo hearth login apps [--json]             the apps and AI clients registered with the login (OAuth 2.1): client id, name,
+                                            public or confidential, how many accounts connected it, live tokens, when
+                                            registered and last used, its redirect addresses -- what the admin page's
+                                            Apps list and the API's admin/oauth-clients show
+sudo hearth login app remove <client_id>    the app goes with every consent and token of its (audited app.removed); a
+                                            client a feature registered for itself (webmail, search) is refused
 ```
 
 ## Brute force

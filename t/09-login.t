@@ -600,6 +600,30 @@ is_deeply [ $mod->http_sites ], [ { name => 'login', host => 'login', proxy => '
 is $mod->status_text, 'not answering', 'status text when down';
 like join("\n", @{ $mod->check->{notes} }), qr/needs the database/, 'note without a database';
 {
+    # hearth login apps | app remove <client_id>: the terminal's door to the registered OAuth apps (what the admin page and the
+    # API's admin/oauth-clients show), over the identity store; the suite's own clients are never removed here
+    package FakeAppStore {
+        sub new { bless { apps => [ { client_id => 'app_one', name => 'Claude', kind => 'app', public => 1, redirect_uris => ['http://127.0.0.1:1/cb'], created_at => '2026-12-25 10:00:00+00', last_used_at => '2026-12-25 11:00:00+00', accounts => 2, tokens => 3 } ], removed => [] }, shift }
+        sub oauth_apps ($s) { return [ @{ $s->{apps} } ] }
+        sub oauth_client ($s, $id) { return $id eq 'suite_webmail' ? { client_id => $id, name => 'webmail', kind => 'suite' } : (grep { $_->{client_id} eq $id } @{ $s->{apps} })[0] }
+        sub remove_oauth_app ($s, $id, %o) { push @{ $s->{removed} }, [ $id, $o{via} ]; $s->{apps} = [ grep { $_->{client_id} ne $id } @{ $s->{apps} } ]; return 1 }
+    }
+    require Hearth::CLI;   # the test's $cli is a bare blessed hash; the verbs print through Hearth::CLI::say
+    my $fake = FakeAppStore->new; $mod->{identity} = $fake;
+    my $run = sub (@argv) { my ($m, @a) = @argv; my $o = ''; open my $fh, '>', \$o; my $saved = $mod->{cli}{out}; $mod->{cli}{out} = $fh; my $rc = eval { $mod->$m(@a) }; my $x = $@; close $fh; $mod->{cli}{out} = $saved; return ($rc, $o, $x) };
+    my ($rc, $out, $x) = $run->('cmd_apps');
+    is($rc, 0, 'hearth login apps') or diag "died: $x"; like $out, qr/^CLIENT ID\s+NAME\s+KIND\s+ACCOUNTS\s+TOKENS\s+REGISTERED\s+LAST USED\s+REDIRECT$/m, 'the table head';
+    like $out, qr/^app_one\s+Claude\s+public\s+2\s+3\s+2026-12-25 10:00\s+2026-12-25 11:00\s+http:\/\/127\.0\.0\.1:1\/cb$/m, 'one row per app, its counts and redirect';
+    (undef, undef, my $err) = $run->('cmd_app', 'remove', 'app_none'); like $err, qr/^hearth login app remove: no OAuth client app_none \(hearth login apps lists them\)$/, 'an unknown id';
+    (undef, undef, $err) = $run->('cmd_app', 'remove', 'suite_webmail'); like $err, qr/one of the suite's own clients .* not removed here/, 'a feature\'s own client is refused';
+    (undef, undef, $err) = $run->('cmd_app', 'drop', 'app_one'); like $err, qr/^usage: hearth login app remove <client_id>$/, 'the one word is remove';
+    ($rc, $out) = $run->('cmd_app', 'remove', 'app_one');
+    is $rc, 0, 'remove'; like $out, qr/^removed Claude \(app_one\): 2 account\(s\) disconnected, their tokens revoked$/m, 'says what went';
+    is_deeply $fake->{removed}, [ [ 'app_one', 'cli' ] ], 'the store removed it, via cli (audited app.removed)';
+    ($rc, $out) = $run->('cmd_apps'); like $out, qr/^no apps registered/, 'and the list is empty after';
+    delete $mod->{identity};
+}
+{
     # the fleet screen's overview: none, or none for five minutes, is a note here -- the masters' timer is the thing to look at
     local $ENV{HEARTH_FLEET_OVERVIEW} = "$d/fleet-overview.json";
     like join("\n", @{ $mod->check->{notes} }), qr/^no fleet overview yet: no master of this suite has refreshed it \(the admin page shows the grid once one has; hearth fleet key and fleet\.nodes on a node make it a master\)$/m, 'no overview anywhere: a note';

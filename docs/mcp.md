@@ -9,7 +9,7 @@ Hearth has **two MCP servers**, for two different people:
 | authorisation | being allowed to `sudo` on the node | OAuth 2.1 with the suite's login as the consent screen (or any API token) |
 | the tools | every verb of every enabled feature on that node (`drive_grants`, `mail_queue`, `hearth_doctor`) | every ability of the API the token may use, run as the account (`notes-list`, `calendar-events`, `mail-send`) |
 | scope | the whole node; writes behind `mcp.writes` / `mcp.allow` | one account's own things, within the scopes the person allowed; never the administrator's abilities without the one-hour admin token |
-| where it is described | this page | `docs/api.md` "Apps and AI clients", and the reference page `https://api.<bd>/apps-and-ai-clients.md` |
+| where it is described | this page | `docs/api.md` "Apps and AI clients", the page `https://api.<bd>/apps-and-ai-clients` behind the suite login, and every ability's reference page (`https://api.<bd>/reference/<id>`), whose MCP tab shows the tool and a `tools/call` body |
 
 The rest of this page is the operator's server. The account's is part of the `api` feature (`Hearth::API::MCP`): one
 `claude mcp add --transport http hearth https://api.<bd>/mcp` connects a Claude to a person's own mail, files, notes,
@@ -157,6 +157,12 @@ The second cut, once "what comes next" here, is built and lives with the API (`d
 2.1** with the suite's login as the authorisation server (PKCE, self-registration of public clients, a consent page
 "Allow Claude?", refresh tokens with the API's grace window, a "Connected apps" block on the account page), and
 **one tool per ability** the token may use, run in-process as the account -- notes, drive, calendar, contacts, mail,
-search, the account's addresses and blocks; the administrator's abilities with the one-hour admin token. What was
+search, the account's addresses and blocks; the administrator's abilities with the one-hour admin token. It speaks
+Streamable HTTP (the 2025-06-18 and 2025-03-26 revisions, stateless JSON answers, the Origin checked), answers a
+request without a token with `401` and `WWW-Authenticate: Bearer resource_metadata="https://api.<bd>/.well-known/oauth-protected-resource"`
+so a client starts the OAuth flow by itself, leaves out the abilities that carry bytes (a file download or upload has
+no tool; the reference says so under each), serves the reference's pages as its resources, and audits every call
+(`mcp.call`). The tool names are the ability ids (`drive-list`, `calendar-add`); the reference page of each ability
+shows the exact call under its MCP tab, and `https://api.<bd>/llms.txt` lists every ability with its tool. What was
 planned and dropped: an admin's token carrying the operator's verbs over the account's server. The verbs stay on
 the node, behind `sudo`; the two servers do not cross.
